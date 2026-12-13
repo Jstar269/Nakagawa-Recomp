@@ -2344,6 +2344,19 @@ void sr_hle_test_sysreg_reset(void) {
 
 static void hle_record_unsupported_import_stop(uint32_t, const char *);
 
+/* The open issue a stop at an import cites, in its UNSUPPORTED_IMPORT line and its boot event
+ * (#4317): the ad hoc stack's design (#1139) for sceNetAdhoc, the offline infrastructure calls
+ * (#4323) for the rest of sceNet, sceHttp and sceSsl, and the path from a disc to Play (#308) for
+ * everything else. The native player's known causes (src/player/player_state.c) match it. */
+unsigned hle_import_stop_issue(const char *import_name) {
+    if (!import_name) return 308u;
+    if (strncmp(import_name, "sceNetAdhoc", 11) == 0) return 1139u;
+    if (strncmp(import_name, "sceNet", 6) == 0 || strncmp(import_name, "sceHttp", 7) == 0 ||
+        strncmp(import_name, "sceSsl", 6) == 0)
+        return 4323u;
+    return 308u;
+}
+
 /* A handler that meets an argument shape this runtime does not model stops the run by name,
  * exactly as an import with no handler does: one UNSUPPORTED_IMPORT line, the player's
  * "unsupported-import-<name>" stop card, and exit 7. Returning an invented error code would
@@ -2361,7 +2374,8 @@ uint32_t hle_unmodelled_stop(const char *import_name, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(detail, sizeof(detail), fmt, ap);
     va_end(ap);
-    fprintf(stderr, "UNSUPPORTED_IMPORT: %s %s; the run stops here (#308)\n", import_name, detail);
+    fprintf(stderr, "UNSUPPORTED_IMPORT: %s %s; the run stops here (#%u)\n", import_name, detail,
+            hle_import_stop_issue(import_name));
 #ifdef SR_HLE_THREAD_SELFTEST
     s_hle_unmodelled_stops++;
     return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
@@ -4765,7 +4779,7 @@ static void hle_record_unsupported_import_stop(uint32_t nid, const char *name) {
     if (!events) return;
     fprintf(events,
             "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
-            boundary, 308u);
+            boundary, hle_import_stop_issue(name && name[0] ? name : NULL));
     fclose(events);
 }
 

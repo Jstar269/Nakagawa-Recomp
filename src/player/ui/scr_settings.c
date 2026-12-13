@@ -2465,7 +2465,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         const char *online_line = model->achievements_enabled ? NULL
             : model->achievements_available
             ? NK_UI_STR(SETTINGS_ACHIEVEMENTS_OFF_PENDING_CONSENT)
-            : SCR_ONLINE_NOT_BUILT_LINE;
+            : SCR_ONLINE_OFF_UNTIL_ON_LINE;
         if (online_line != NULL) {
             nk_ui_text_role(ui, FLOW_ID_LEAD, online_line, NK_UI_TYPE_BODY_S, theme->warning);
         }

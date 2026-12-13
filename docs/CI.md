@@ -63,7 +63,8 @@ groups (#3166) make 22, the guest fixture builds, split out of the public-export
 beside them), make 23, a fifth and a sixth Python shard (#3166) make 25, and installer and
 Windows-runtime changes add one path-gated Windows installer job. The nightly schedule and a manual
 run add the informational C coverage job (`c_coverage`): 27 jobs in all, with the installer job
-they also run. Nothing was dropped and no
+they also run. The Linux arm64 canary (`linux_arm64`, [#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444))
+makes 28. Nothing was dropped and no
 command changed; jobs were merged and their steps run one after another. Three things differ in
 when or how a step runs, and none of them skips a step
 where it ran before:
@@ -88,6 +89,7 @@ The jobs:
 | `public_export` ("Public export audit") | 2 jobs: `public_export` 0.2 min, `profile_zero_fixture` 0.4 min | 1 job: the export audit. The fixture builds were its later steps (the merged job's median 0.7 min) until they became `guest_fixtures` again |
 | `guest_fixtures` ("Guest fixtures built from source") | the `profile_zero_fixture` job above | 1 job again, on the Python, Windows and installer routes: the profile-zero, Nakagawa Font Copy and homebrew builds |
 | `linux_gcc16` | 1 job, 3.3 min | unchanged (not required, a container job on a hosted runner) |
+| `linux_arm64` ("Linux arm64 canary") | not present | 1 job, added later, on the native route: `linux_gcc16`'s container on a hosted arm64 runner (not required; [Linux arm64 canary](#linux-arm64-canary)) |
 | `c_coverage` ("C coverage (informational)") | not present | 1 job, added later, on the nightly schedule and a manual run only (not required, a hosted runner; [Coverage](#coverage)) |
 | `coverage_upload` ("Upload coverage to Codecov (informational)") | not present | 1 job, added later, about a minute after `python_tools` (and `c_coverage`) end: the only job with `id-token: write`, it runs no candidate byte (not required, a hosted runner; [Coverage](#coverage)) |
 | `native_tools` | 3 parts, 7.9-9.2 min | 5 parts since #3166 ([Native gates in parallel parts](#native-gates-in-parallel-parts)): `core`, `translation`, `gpu`, `player`, `routes`, medians 7.0-15.1 min over 12 successful full runs (measured 2026-11-27 to 2026-11-28: core 15.1, translation 9.1, gpu 12.9, player 12.3, routes 7.0), against 6.4-12.9 expected from the step medians |
@@ -626,14 +628,28 @@ pixel's coordinate moved one pixel across the line (on both sides of it and on i
 256-texel-wide texture, the line drawn from either end, the texture function applied after the
 coverage, and the game's state on a target textured from itself. It also holds every pixel of long
 exact 45-degree lines to the on-the-line texel, and pins one unmeasured choice: flat shading keeps
-the coverage alpha. `ge-aa-line-mutants` compiles `src/rt/ge.c`
-thirteen more times with `SR_GE_AA_LINE_MUTANT` (1: the enable ignored, 2: the vertex alpha kept,
+the coverage alpha. It checks which pixels lines and line strips draw against the
+diamond-exit rule fitted to the same measurements (#3340): a line that ends on a pixel's diamond
+leaves that pixel out, zero-length and sub-pixel lines can draw nothing, and a pixel two strip
+segments both leave is drawn twice. `ge-aa-line-mutants` compiles `src/rt/ge.c`
+fifteen more times with `SR_GE_AA_LINE_MUTANT` (1: the enable ignored, 2: the vertex alpha kept,
 3: the texel moved the other way, 4: a centre on the line moved +1, 5: bilinear forced, 6: the
 pixel's centre sampled, 7: no size / 512 scale, 8: the texel moved along the line, 9: the coverage
 applied after the texture function, 10: the distance to the line measured in float32 instead of on
 the 1/16-pixel grid, 11: u scaled by the texture's height, 12: the side of a reversed line flipped,
-13: the coverage applied before flat shading picks the alpha) and requires each to fail with its
-own message.
+13: the coverage applied before flat shading picks the alpha, 14: a segment that ends on a pixel's
+diamond counted as leaving it before its end, 15: `(int) len` pixels stepped from the first vertex's)
+and requires each to fail with its own message.
+
+The same selftest lights one triangle per case to pin the T&L's black-specular skip (#1296): the
+power of a specular term whose light or material specular colour is zero in every channel is
+skipped only where it is finite, and a black material specular avoids its power calls
+(`g_ge_specular_skips`, which counts none at coefficient 0, where no power is called either way).
+`ge-specular-skip-mutants` compiles `src/rt/ge.c` seven more times with
+`SR_GE_SPECULAR_SKIP_MUTANT` (1: a power above 1 skipped too, so an infinite power no longer
+fails the vertex closed, 2, 4 and 5: the green, blue or red channel untested, 3: the specular
+colour register tested where MATERIALUPDATE takes the vertex colour, 6: no power skipped, 7: a
+skip counted at coefficient 0) and requires each to fail with its own message.
 
 ### Ubuntu packages and mirror outages
 
@@ -952,7 +968,7 @@ interlock is a SKIP that passes the target, and the hosted step fails on a dst-r
 A further step runs `gpu-ace-selftest` (Ace Mode's texture filtering: through-mode draws keep the PSP's
 sample points, a transformed linear draw gets the anisotropic sampler) and `gpu-mips-selftest` (host-built
 mip chains at render scales 4, 2 and 1, with 16x filtering and with mips off), then the mutants that must
-fail for their own reason: `gpu-mips-mutant`'s four, `tex-scale-gate-mutant` (texture scaling without its
+fail for their own reason: `gpu-mips-mutant`'s five, `tex-scale-gate-mutant` (texture scaling without its
 Ace gate) and `gpu-coherence-selftest-movie-mutant`'s three movie cells. A `SKIP` line in its log fails the
 step.
 `fsr3-pass-selftest` runs FSR 3's eight compute passes on
@@ -1063,6 +1079,39 @@ ships it and `assets/prereq_manifest.json` pins it. This job adds GCC 16 against
 Then one pull request adds `linux_gcc16` to `ci_required`'s `needs` and to
 `tools/ci_required.py`, under `RUN_NATIVE`, and changes the wiring tests to pin it as required.
 Branch protection does not change: `CI required` stays the one required context.
+
+### Linux arm64 canary
+
+The `linux_arm64` job ("Linux arm64 canary") runs the native core suite (`native-core-tests`),
+the FPU conversion selftest (`fp-convert-selftest`), the vendored FFmpeg H.264 media selftest
+(`psmf-media-selftest` with `H264_FFMPEG=1`, plain C on every host as the Android app carries it)
+and the headless display smoke (`display-smoke-run`) on a hosted `ubuntu-24.04-arm` runner,
+under the same condition as
+`native_tools` (`run_native`). It is stage 2 of
+[#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444): the AArch64 host paths, the
+FPCR rounding and flush path of `src/rt/fp_convert.h` and the asm coroutine switch of
+`src/rt/sr_coro.c` (`coro-selftest-asm`, part of the core suite on every POSIX host), had run
+only in the Android emulator under ARM translation and on one Android device, never in hosted
+CI.
+
+- **Image and packages.** The job uses `linux_gcc16`'s container exactly: the same `fedora:45`
+  digest, which is a multi-architecture index, so the arm64 runner pulls its `linux/arm64`
+  image, and the same pinned packages, which Fedora 45's GA repository carries for aarch64 at
+  the same versions. Its `--init`, `SR_SOURCE_COMMIT` and `safe.directory` steps are there for
+  the reasons [GCC 16 canary](#gcc-16-canary) gives.
+- **The machine is checked.** The `runs-on: ubuntu-24.04-arm` label is what selects a native
+  arm64 runner. The install step first requires `uname -m` inside the container to be
+  `aarch64`, so a run whose container sees x86-64 fails instead of passing for the wrong
+  architecture. The check does not prove the run is native: an AArch64 process under QEMU's
+  user-mode emulation also reports `aarch64`.
+- **Not covered yet.** The profile-zero production route (`profile-zero-e2e`) and the Python
+  route tests do not run here: they need the pinned Python tool closure, which this container
+  does not install. The Android title libraries are AArch64 too, but they link Bionic, not
+  glibc; `android_build` checks them as a device loads them.
+- **Not required.** `ci_required` does not need the job; a failure shows red on this job and on
+  the run without blocking a merge, and the job has no `continue-on-error`.
+  `tools/test_public_ci_wiring.py` (`LinuxArm64CanaryWiringTests`) pins this. Making it
+  required follows the same criteria as the GCC 16 canary, judged on this job's own runs.
 
 ## Local readiness before opening a pull request
 

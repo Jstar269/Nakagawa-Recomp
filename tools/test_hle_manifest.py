@@ -2538,7 +2538,8 @@ static uint32_t h_SynthReal(CpuState *s) {
                 "0xa2246614": ("sceNetAdhocDiscoverTerm", "0x80010086"),
                 "0x011f03c1": ("sceRtcGetAccumulativeTime", "0x80020002"),
                 "0x191cdeff": ("sceSslEnd", "0x80010086"),
-                "0x5963991b": ("sceNetApctlDelHandler", "0x80010086"),
+                # sceNetApctlDelHandler left this list once the offline Apctl handlers were
+                # modelled from PSPAutotests net/inet/offline (#4317).
                 "0xf9d8eb63": ("sceHttpsEnd", "0x80010086"),
                 "0x3eaba285": ("sceHttpAddExtraHeader", "0x80010086"),
                 "0x438a385a": ("sceGeSaveContext", "0x80020002"),
@@ -3330,7 +3331,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-GE-SAMPLE-001",
                 "PSP-GE-SYNC-001", "PSP-GE-THROUGHZ-001", "PSP-GE-TIMING-001", "PSP-GE-WEIGHT-001",
                 "PSP-GE-XFER-MIRROR-001",
-                "PSP-HLE-AUDIO-REST-001", "PSP-HLE-AUDIO-SRC-001",
+                "PSP-HLE-ADHOCCTL-SWITCH-001", "PSP-HLE-AUDIO-REST-001", "PSP-HLE-AUDIO-SRC-001",
                 "PSP-HLE-CTRL-LATCH-001",
                 "PSP-HLE-GE-EDRAM-001", "PSP-HLE-HPRM-001", "PSP-HLE-INTR-001", "PSP-HLE-IO-SEEK-001",
                 "PSP-HLE-IO-SEEK-002", "PSP-HLE-IO-TRUNC-001", "PSP-HLE-ISSUES-001",

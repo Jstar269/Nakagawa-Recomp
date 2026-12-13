@@ -46,7 +46,8 @@ typedef struct SrGuestInterpFault {
 typedef struct SrGuestInterpCallBoundary {
     uint32_t resume_pc;
     /* A linked call owes its caller the $sp it was called with, as a callable native body
-     * does (#1935); a live frame's continuation owes none. */
+     * does (#1935); so does a live frame's continuation, the $sp its abandoned call was made
+     * with (#3576). */
     uint32_t entry_sp;
     uint8_t owes_entry_sp;
     /* The innermost AOT return boundary is this call's own, begun by a generated call site

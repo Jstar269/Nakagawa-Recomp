@@ -1890,6 +1890,51 @@ class TestGateStatusVocabulary(unittest.TestCase):
             self.assertEqual(contrib_check.docs_gate([page]).status, contrib_check.PASS)
         run.assert_called_once()
 
+    def test_markdown_uses_the_hosted_pin_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(contrib_check, "ROOT", Path(tmp)), \
+                mock.patch.object(contrib_check, "find_tool", return_value="npx"), \
+                mock.patch.object(contrib_check.subprocess, "run") as run:
+            workflow = Path(tmp) / ".github/workflows/ci.yml"
+            workflow.parent.mkdir(parents=True)
+            for version in ("1.2.3", "4.5.6"):
+                package = f"markdownlint-cli2@{version}"
+                workflow.write_text(f"        run: npx --yes {package}\n", encoding="utf-8")
+                run.return_value = _Completed(0, f"markdownlint-cli2 v{version} (markdownlint v1.0.0)\n")
+                gate = contrib_check.markdown_gate(["docs/a.md", "tools/b.py", "page.mdx"])
+                self.assertEqual(run.call_args.args[0], [
+                    "npx", "--offline", "--no-install", package, "--no-globs", "docs/a.md", "page.mdx",
+                ])
+                self.assertEqual(gate.status, contrib_check.PASS, gate.detail)
+
+            # A different executable on PATH can still return zero. Check the lint run itself.
+            for banner in ("", "markdownlint-cli2 v4.5.60 (markdownlint v1.0.0)\n"):
+                run.return_value = _Completed(0, banner)
+                gate = contrib_check.markdown_gate(["docs/a.md"])
+                self.assertEqual(gate.status, contrib_check.FAIL)
+                self.assertIn("4.5.6", gate.detail)
+            run.return_value = _Completed(1, stderr="ENOTCACHED")
+            gate = contrib_check.markdown_gate(["docs/a.md"])
+            self.assertEqual(gate.status, contrib_check.FAIL)
+            self.assertIn("markdownlint-cli2@4.5.6", gate.detail)
+            self.assertIn("ENOTCACHED", gate.detail)
+
+    def test_markdown_refuses_a_missing_or_ambiguous_pin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(contrib_check, "ROOT", Path(tmp)), \
+                mock.patch.object(contrib_check, "find_tool", return_value="npx"), \
+                mock.patch.object(contrib_check, "_run") as run:
+            workflow = Path(tmp) / ".github/workflows/ci.yml"
+            workflow.parent.mkdir(parents=True)
+            for body in (None, "  run: npx --yes markdownlint-cli2@latest\n",
+                         "  run: npx --yes markdownlint-cli2@1.2.3\n" * 2):
+                if body is not None:
+                    workflow.write_text(body, encoding="utf-8")
+                gate = contrib_check.markdown_gate(["docs/a.md"])
+                self.assertEqual(gate.status, contrib_check.FAIL)
+                self.assertIn("ci.yml", gate.detail)
+                run.assert_not_called()
+
     def test_a_runtime_change_runs_the_core_purity_gate(self) -> None:
         gate = contrib_check.purity_gate(["src/rt/hle.c"])
         self.assertEqual(gate.name, "core-purity")
@@ -2963,6 +3008,22 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
         self.assertEqual(len(parallel), 4)
         separated = {f"tools.{name}" for group in data.separate for name in group}
         self.assertEqual(set(alone[0].modules), separated & set(modules))
+
+    def test_the_native_route_module_has_its_own_floor_above_its_hosted_weight(self) -> None:
+        """#3610: ``test_player_package_route`` weighs 2.2 s on hosted runners, where it skips, so it got
+        the 1800 s floor, and on a Windows workstation it took 1935 s on its own after #4093 (2449 s
+        before).  Failing before: its limit was ``UNIT_MIN_TIMEOUT``.  Another module keeps the
+        default floor, and a heavier hosted weight still raises the limit past the module floor."""
+        data = contrib_check.ci_test_shards.load_weight_data()
+        module = "tools.test_player_package_route"
+        self.assertLess(6 * contrib_check._module_weight(module, data), contrib_check.UNIT_MIN_TIMEOUT)
+        parallel, alone = contrib_check.plan_unit_batches([module, "tools.test_unmeasured_a"], data, 1)
+        limits = {name: limit for unit in (*parallel, *alone)
+                  for name, limit in zip(unit.modules, unit.limits, strict=True)}
+        self.assertGreater(limits[module], 1935)
+        self.assertEqual(limits["tools.test_unmeasured_a"], contrib_check.UNIT_MIN_TIMEOUT)
+        self.assertEqual(contrib_check._unit_timeout(2000.0, module), 12000)
+        self.assertEqual(contrib_check._unit_timeout(2.0, "tools.test_other"), contrib_check.UNIT_MIN_TIMEOUT)
 
     def test_a_split_module_weighs_the_sum_of_its_class_weights(self) -> None:
         """#3374 review: ``test_production_smoke`` is listed under ``split`` and has only

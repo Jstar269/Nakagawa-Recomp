@@ -58,9 +58,11 @@ attestation check for `nakagawa_player.exe`. That check needs the GitHub CLI; pl
 
 ## 3. Extract and start
 
-Right-click the checked ZIP, choose **Extract All** and extract everything into a new folder you can find again.
-Open the folder, then its `bin` folder, and start `nakagawa_player.exe`. Leave the other extracted files where they
-are ([Install, update and uninstall](SETUP.md#install-update-and-uninstall-windows)).
+Right-click the checked ZIP, choose **Extract All** and pick a new folder you can find again. The ZIP includes
+thousands of small files, so this can take a few minutes. Wait for Windows to finish extracting them.
+
+Open the new folder, then its `bin` folder, and start `nakagawa_player.exe`. Leave the other extracted files where
+they are ([Install, update and uninstall](SETUP.md#install-update-and-uninstall-windows)).
 
 The player is not code-signed, so Windows SmartScreen may show a warning the first time. That warning is about the
 missing publisher signature. Do the checks in section 2 first, and do not turn SmartScreen off. If your antivirus
@@ -147,6 +149,26 @@ so use the table to find the key.
 **Esc**, **F1** or the controller's **Guide** button asks for the pause menu, and **Resume** continues. Save with the
 game's own save feature before **Quit to library**: anything the game has not saved is lost. If a game stays on a
 black screen, go back to its library page and choose **Stop game**.
+
+### Turn on Ace mode
+
+We recommend Hot Shots Tennis because its Ace package targets one game update per guest VBLANK instead of one
+every two. At normal speed that means about 59.94 updates a second instead of 29.97. The button rounds the target
+to 60. Your PC may run the game more slowly. Ace also includes the Enhanced picture options.
+The player starts in **Authentic** by default. Play one match that way first to check the game works on your PC,
+then follow these steps to turn on Ace.
+
+1. Quit to the library and open the game's page. Scroll down to the **Enhancements** card; it sits below
+   **What to expect**, under the **PLAY** button.
+2. Choose **PLAY MODE: AUTHENTIC (LIBRARY DEFAULT)**. Each press moves to the next mode: Authentic, then Enhanced,
+   then Ace. Stop when it reads **PLAY MODE: ACE**. A **60 FPS GAME LOGIC: ON** button appears beside it.
+3. The badge at the top changes to **NEEDS SETUP**, and the package card says the enhanced runtime package is
+   missing. That is expected: Ace is a second build of the game. Choose **BUILD PACKAGE**. It compiles only the parts
+   that differ and reuses the rest; in our run on 2026-12-10 it compiled 43 of 184 parts and took about nine minutes
+   on a busy 24-thread PC. Then choose **PLAY**.
+
+The **READY** badge means the Ace package is ready to play. To switch back, press **PLAY MODE** until it reads
+**AUTHENTIC (LIBRARY DEFAULT)**. The player keeps the first package, so you can play again without a rebuild.
 
 ## 7. Find and protect your saves
 

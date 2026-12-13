@@ -164,7 +164,7 @@ class StrictUnit:
 #: reports implicit declarations that the real build never sees.
 STRICT_C_UNITS: dict[str, StrictUnit] = {
     "tests/native/hle_thread_selftest.c": StrictUnit(
-        recipes=("hle-thread-selftest-build", "$(PSP_ORACLE_SMOKE_EXE)"),
+        recipes=("$(HLE_THREAD_SELFTEST_BIN)", "$(PSP_ORACLE_SMOKE_EXE)"),
         # SR_SDL3VK comes from $(CFLAGS): the harness includes sched.c, whose SDL3 host
         # services exist only in an SDL3 build (#3734), and it is one by design.
         defines=("SR_HLE_THREAD_SELFTEST", "SR_CORO_LIFECYCLE_TEST", "SR_SCHED_LIVENESS_TEST",
@@ -1985,7 +1985,7 @@ def hosted_tree_readers(paths: list[str], modules: list[str]) -> list[str]:
     return sorted(set(TREE_READER_HOSTED_ONLY) - set(modules))
 
 
-def _run(label: str, command: list[str], *, timeout: int) -> Gate:
+def _run(label: str, command: list[str], *, timeout: int, expected_banner: str = "") -> Gate:
     try:
         result = subprocess.run(
             command, cwd=ROOT, capture_output=True, text=True, timeout=timeout,
@@ -1995,6 +1995,9 @@ def _run(label: str, command: list[str], *, timeout: int) -> Gate:
     except subprocess.TimeoutExpired:
         return Gate(label, FAIL, f"timed out after {timeout}s: {' '.join(command)}")
     if result.returncode == 0:
+        if expected_banner and not result.stdout.startswith(expected_banner + " "):
+            first = result.stdout.partition("\n")[0] or "no version reported"
+            return Gate(label, FAIL, f"expected {expected_banner}, got {first}")
         return Gate(label, PASS)
     text = (result.stdout + result.stderr).strip()
     output = text.splitlines()
@@ -2039,6 +2042,14 @@ def _unittest_failure_notes(stderr: str) -> list[str]:
 #: The time limit of one test module's process never falls below this.  It counts from that module's
 #: own start, never from the start of the step, so the modules before it do not spend it.
 UNIT_MIN_TIMEOUT = 1800
+#: A module whose local work is far larger than its hosted weight gets its own floor, which replaces
+#: ``UNIT_MIN_TIMEOUT`` for it (never lowers a limit).  The weights are hosted measurements, and the
+#: hosted Linux shards skip most of ``tools.test_player_package_route`` (no toolchain), so its weight
+#: is 2.2 s; on a Windows workstation the module builds the native player and launches real titles.
+#: Measured there, through the build lock under load: 2449 s (#3610, 82 tests) before the class
+#: seeded its builds (#4093), and 1475 s inside ``contrib-check`` and 1935 s on its own after it (#4093,
+#: 109 tests).  3600 s is about 1.9 times the slowest of those and still names a hang (#3610).
+UNIT_MODULE_MIN_TIMEOUT: dict[str, int] = {"tools.test_player_package_route": 3600}
 #: Local seconds allowed per measured hosted second (``tools/ci_test_weights.json``).  Those weights
 #: were taken under coverage on hosted runners.  A Windows workstation ran 31 selected modules in one
 #: process in 2.7 times their weight; in four parallel processes, on a machine other sessions were
@@ -2074,8 +2085,9 @@ class ModuleRun:
     gate: Gate
 
 
-def _unit_timeout(planned_seconds: float) -> int:
-    return max(UNIT_MIN_TIMEOUT, math.ceil(UNIT_TIMEOUT_PER_MEASURED_SECOND * planned_seconds))
+def _unit_timeout(planned_seconds: float, module: str = "") -> int:
+    floor = max(UNIT_MIN_TIMEOUT, UNIT_MODULE_MIN_TIMEOUT.get(module, 0))
+    return max(floor, math.ceil(UNIT_TIMEOUT_PER_MEASURED_SECOND * planned_seconds))
 
 
 def _unit_jobs() -> int:
@@ -2115,7 +2127,7 @@ def plan_unit_batches(modules: list[str], data: ci_test_shards.WeightData, jobs:
     Every module runs in a process of its own, with a time limit scaled to its own measured work.
     """
     def batch(group: list[str]) -> UnitBatch:
-        return UnitBatch(tuple(group), tuple(_unit_timeout(_module_weight(module, data)) for module in group))
+        return UnitBatch(tuple(group), tuple(_unit_timeout(_module_weight(module, data), module) for module in group))
 
     exclusive_names = frozenset().union(*data.separate) if data.separate else frozenset()
     exclusive = [module for module in modules if module.rsplit(".", 1)[-1] in exclusive_names]
@@ -2566,11 +2578,23 @@ def markdown_gate(paths: list[str]) -> Gate:
     npx = find_tool("npx")
     if npx is None:
         return Gate("markdownlint", SKIP, "npx is not installed")
-    return _run(
+    # Share the hosted pin without running workflow text or fetching a missing package.
+    try:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        return Gate("markdownlint", FAIL, f"cannot read ci.yml: {exc}")
+    pins = re.findall(r"^[ \t]+run: npx --yes (markdownlint-cli2@[0-9]+\.[0-9]+\.[0-9]+)[ \t]*$",
+                      workflow, re.MULTILINE)
+    if len(pins) != 1:
+        return Gate("markdownlint", FAIL, "expected one exact markdownlint-cli2 pin in ci.yml")
+    gate = _run(
         "markdownlint",
-        [npx, "--no-install", "markdownlint-cli2", "--no-globs", *markdown],
-        timeout=600,
+        [npx, "--offline", "--no-install", pins[0], "--no-globs", *markdown],
+        timeout=600, expected_banner=pins[0].replace("@", " v"),
     )
+    if gate.status == FAIL and "ENOTCACHED" in gate.output:
+        gate.detail = f"run npx --yes {pins[0]} once to populate the offline cache. {gate.detail}"
+    return gate
 
 
 def build_locations() -> dict[str, str]:

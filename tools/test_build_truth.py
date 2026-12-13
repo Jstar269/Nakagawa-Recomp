@@ -34,7 +34,7 @@ import build_profile
 import codegen
 import hle_sources
 import title_codegen_plan
-from makefile_text import read_makefile  # noqa: E402
+from makefile_text import read_makefile, selftest_object_rules  # noqa: E402
 
 
 _MTIME_MARGIN_NS = 2_000_000_000
@@ -555,7 +555,7 @@ def _logical_lines(makefile: str) -> list[tuple[int, str]]:
 
 #: A link that names a response file (`@$(BUILD_DIR)/x.rsp`) and the `$(file >...)` statement
 #: that writes it.
-_RESPONSE_FILE_REF = re.compile(r"@\$\(BUILD_DIR\)/([\w.-]+\.rsp)\b")
+_RESPONSE_FILE_REF = re.compile(r"@\$\(BUILD_DIR\)/([\w.-]+\.rsp)")
 _RESPONSE_FILE_WRITE = re.compile(r"^\$\(file >\$\(BUILD_DIR\)/([\w.-]+\.rsp),(.*)\)\s*$")
 
 
@@ -566,15 +566,27 @@ def _with_response_file_inputs(logical: list[tuple[int, str]]) -> list[tuple[int
     earlier `$(file >$(BUILD_DIR)/x.rsp,<words>)` statement: a long BUILD_ROOT would push the
     list past the shell's line limit. The link's inputs are those words, so these scans read
     them as part of the link statement. The checks themselves are unchanged.
+
+    A per-object selftest's link reads `@<folder>/link.rsp`, which its rule set's compile record
+    writes from the objects of the set's inputs (tools/makefile_text.py, #4169). Its words are
+    those inputs, with the variables that name them expanded as `_expanded` does: the inputs are
+    a variable (`$(HLE_THREAD_SELFTEST_INPUTS)`), and the words it stands for are what the link
+    links, `$(HLE_SRCS)` among them.
     """
     written: dict[str, str] = {}
     for _, text in logical:
         match = _RESPONSE_FILE_WRITE.match(text.strip())
         if match:
             written[match.group(1)] = match.group(2)
+    joined = "\n".join(text for _, text in logical)
+    selftest_rules = selftest_object_rules(joined)
+    variables = _make_variables(joined) if selftest_rules else {}
     result: list[tuple[int, str]] = []
     for number, text in logical:
-        words = [written[name] for name in _RESPONSE_FILE_REF.findall(text) if name in written]
+        operands = text.split()
+        references = (_RESPONSE_FILE_REF.fullmatch(operand) for operand in operands)
+        words = [written[match[1]] for match in references if match is not None and match[1] in written]
+        words += [_expanded(rule.inputs, variables) for rule in selftest_rules if rule.response_file in operands]
         result.append((number, " ".join([text, *words])))
     return result
 
@@ -1006,16 +1018,21 @@ def _hle_link_supplies_h264_backends(link: str, makefile: str) -> bool:
     return True
 
 
-def _hle_link_h264_offenders(makefile: str) -> list[str]:
-    """Find Makefile link commands that compile HLE without its PSMF backends."""
+def _hle_links(makefile: str) -> list[tuple[int, str]]:
+    """(line, statement) for each Makefile link command that links a runtime HLE source."""
     logical = _with_response_file_inputs(_logical_lines(makefile))
     variables = _make_variables(makefile)
-    hle_links = [
+    return [
         (number, text)
         for number, text in logical
         if _is_link_statement(text)
         and any(source in _expanded(text, variables) for source in hle_sources.RUNTIME_HLE_SOURCES)
     ]
+
+
+def _hle_link_h264_offenders(makefile: str) -> list[str]:
+    """Find Makefile link commands that compile HLE without its PSMF backends."""
+    hle_links = _hle_links(makefile)
     if not hle_links:
         return ["Makefile has no link command containing a runtime HLE source"]
     return [
@@ -1030,6 +1047,22 @@ class HlePsmfPlayerBackendLinkDependencyTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.makefile = read_makefile(ROOT)
+
+    def test_response_file_inputs_require_the_complete_operand(self) -> None:
+        response = "@$(HLE_TITLE_SELFTEST_OBJ_DIR)/link.rsp"
+        logical = _logical_lines(self.makefile)
+        [(number, link)] = [
+            (number, text) for number, text in logical
+            if _is_link_statement(text) and "$(HLE_TITLE_SELFTEST_EXE)" in text
+        ]
+        self.assertIn(response, link.split())
+        edited = link.replace(response, response + ".bak")
+        statements = [(n, edited if n == number else text) for n, text in logical]
+        self.assertEqual(dict(_with_response_file_inputs(statements))[number], edited)
+
+        writer = "$(file >$(BUILD_DIR)/objects.rsp,src/rt/audio_resample.o)"
+        other_link = "$(CC) -o output @$(BUILD_DIR)/objects.rsp.bak"
+        self.assertEqual(_with_response_file_inputs([(1, writer), (2, other_link)])[1], (2, other_link))
 
     def test_runtime_sources_keep_both_h264_backends(self) -> None:
         sources = _rt_runtime_sources(self.makefile)
@@ -1056,10 +1089,14 @@ class HlePsmfPlayerBackendLinkDependencyTests(unittest.TestCase):
     def test_guard_rejects_direct_and_filtered_out_backend_regressions(self) -> None:
         """The source guard catches both selftest link shapes that #616 repaired."""
         direct_pattern = "src/rt/h264_mf.c src/rt/h264_null.c"
-        self.assertEqual(self.makefile.count(direct_pattern), 3)
+        # The two production-HLE selftests spell the pair once, in the input list they share, and
+        # link it through their response files (#4169), so count the links that name it.
+        direct_links = [number for number, text in _hle_links(self.makefile) if direct_pattern in text]
+        self.assertEqual(len(direct_links), 3)
         direct_regression = self.makefile.replace(direct_pattern, "")
         direct_offenders = _hle_link_h264_offenders(direct_regression)
-        self.assertEqual(len(direct_offenders), 3, "all three direct HLE links must be guarded")
+        self.assertEqual([int(offender.split(":")[1]) for offender in direct_offenders], direct_links,
+                         "all three direct HLE links must be guarded")
 
         filter_pattern = "$(BUILD_DIR)/psmf_producer.o,$(RT_OBJS)"
         self.assertEqual(self.makefile.count(filter_pattern), 1)

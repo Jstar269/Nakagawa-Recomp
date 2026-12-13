@@ -27,7 +27,7 @@ import tempfile
 import threading
 import traceback
 import time
-from typing import TYPE_CHECKING, Any, BinaryIO, NoReturn, Protocol, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, NoReturn, Protocol, TextIO, cast
 import zipfile
 import zlib
 
@@ -2300,13 +2300,18 @@ def _find_sdl3_runtime_dll() -> Path | None:
 
 def _find_configured_runtime_dll(filename: str) -> Path | None:
     candidates: list[Path] = []
-    configured_dll = os.environ.get("SDL3_DLL")
-    if configured_dll:
-        candidates.append(Path(configured_dll).parent / filename)
-    for variable in ("VULKAN_SDK", "VK_SDK_PATH", "SDL3_DIR", "SDL3_PATH"):
+    # SDL's neighbours supply iconv first. For the Vulkan loader, try the SDK
+    # used by the build before looking beside an explicit SDL DLL (#4422).
+    providers = ("SDL3_DLL", "VULKAN_SDK", "VK_SDK_PATH")
+    if filename == "vulkan-1.dll":
+        providers = ("VULKAN_SDK", "VK_SDK_PATH", "SDL3_DLL")
+    for variable in (*providers, "SDL3_DIR", "SDL3_PATH"):
         configured_root = os.environ.get(variable)
         if configured_root:
             root = Path(configured_root)
+            if variable == "SDL3_DLL":
+                candidates.append(root.parent / filename)
+                continue
             candidates.extend((root / "Bin" / filename,
                                root / "bin" / filename,
                                root / filename))
@@ -2980,6 +2985,21 @@ class _BuildProgressReporter:
             if not text.endswith("\n"):
                 self._log_stream.write("\n")
             self._log_stream.flush()
+
+    def log_output(self, text: str, stream: TextIO) -> None:
+        """Echo planner output only when the stream has a separate destination."""
+        self.log(text)
+        if self.is_json_stdout:
+            return
+        if self._log_stream is not None:
+            # The player also redirects stdout and stderr to --log-file.
+            try:
+                if os.path.sameopenfile(stream.fileno(), self._log_stream.fileno()):
+                    return
+            except (AttributeError, OSError, ValueError):
+                # A captured console stream may have no file descriptor.
+                pass
+        stream.write(text)
 
     def close(self) -> None:
         if self._saved_stdout is not None:
@@ -4229,9 +4249,7 @@ def _package_codegen(st):
         else:
             import shlex
             cmd_line = "COMMAND: " + shlex.join(planner)
-        if not reporter.is_json_stdout:
-            print(cmd_line)
-        reporter.log(cmd_line)
+        reporter.log_output(cmd_line + "\n", sys.stdout)
 
     build_environment = _runtime_build_environment(
         instruction_trace=bool(getattr(args, "instruction_trace", False))
@@ -4271,13 +4289,9 @@ def _package_codegen(st):
         )
         stage_ms = int((time.perf_counter() - stage_started) * 1000)
         if staged.stdout:
-            reporter.log(staged.stdout)
-            if not reporter.is_json_stdout:
-                sys.stdout.write(staged.stdout)
+            reporter.log_output(staged.stdout, sys.stdout)
         if staged.stderr:
-            reporter.log(staged.stderr)
-            if not reporter.is_json_stdout:
-                sys.stderr.write(staged.stderr)
+            reporter.log_output(staged.stderr, sys.stderr)
         if staged.returncode != 0:
             if stage_observer is not None:
                 stage_observer("codegen", "FAIL", stage_ms)
@@ -4350,9 +4364,7 @@ def _package_compile(st):
                 check=False,
             )
     if completed.stdout:
-        reporter.log(completed.stdout)
-        if not reporter.is_json_stdout:
-            sys.stdout.write(completed.stdout)
+        reporter.log_output(completed.stdout, sys.stdout)
     if aot_stage_dir is not None and reuse_source is None:
         _record_aot_stage_decision(args, completed.stdout)
     if st.reuse_cache_stage:
@@ -4370,9 +4382,7 @@ def _package_compile(st):
                 int((time.perf_counter() - compile_started) * 1000),
             )
         if completed.stderr:
-            reporter.log(completed.stderr)
-            if not reporter.is_json_stdout:
-                sys.stderr.write(completed.stderr)
+            reporter.log_output(completed.stderr, sys.stderr)
         _report_planner_library_refusal(completed.stderr or "", reporter)
         if "PUBLIC_SAFE=0 requires the private PGF and PGD backends" in (
             completed.stderr + completed.stdout
@@ -4988,7 +4998,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         inputs = report_bundle.ReportInputs(
             user_data_root=user_root, logs_dir=logs_dir, config_dir=config_dir,
             title_id=args.title or "", title_name=args.title_name or "", region=args.region or "",
-            flight_recorder=args.flight_recorder)
+            flight_recorder=args.flight_recorder, build_commit=args.build_commit or "")
         doctor = (
             (lambda _root: "nk_doctor was skipped (--no-doctor).")
             if args.no_doctor else report_bundle.run_doctor
@@ -8245,6 +8255,7 @@ def main() -> int:
     p_report.add_argument("--title", help="Disc id of the game the report is about")
     p_report.add_argument("--title-name", help="Display name, used in the file name")
     p_report.add_argument("--region", help="Region of the title, for about.txt")
+    p_report.add_argument("--build-commit", help="The source commit the player was built from (its About page)")
     p_report.add_argument("--user-data-root", type=Path, help="Override player per-user data directory")
     p_report.add_argument("--logs-dir", type=Path, help="The player's logs folder")
     p_report.add_argument("--config-dir", type=Path, help="The player's settings folder")

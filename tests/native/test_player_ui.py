@@ -5405,6 +5405,23 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertGreater(sum(frame["presented"] == "0" for frame in idle),
                            len(idle) // 2, stdout)
 
+    def test_an_expose_from_a_move_loop_presents_before_the_pump_runs(self) -> None:
+        """#4308: Windows runs its own loop while the window is dragged, so the frame loop does
+        not run; SDL still sends the expose, and an event watch redraws from it. A pushed
+        expose must present a frame at once. Failing-before: no watch, so nothing presented."""
+        run = self.run_player("ready", ("WAIT_LAID_OUT=5000", "MODAL_EXPOSE", "WAIT_MS=500"))
+        stdout = str(run["stdout"])
+        self.assert_next_ui_active(stdout)
+        addressed = re.search(r"modal_expose window_id=(\d+) launcher_id=([1-9]\d*)", stdout)
+        self.assertIsNotNone(addressed, stdout)
+        assert addressed is not None
+        self.assertEqual(addressed[1], addressed[2], "the expose addresses the launcher window")
+        match = re.search(r"modal_expose presents_before=(\d+) presents_after=(\d+)", stdout)
+        self.assertIsNotNone(match, stdout)
+        assert match is not None
+        before, after = (int(value) for value in match.groups())
+        self.assertGreater(after, before, stdout)
+
     def test_a_screen_that_changes_without_an_event_presents(self) -> None:
         """#4027: a change no SDL event reports (a synthetic build the frame loop polls to
         its end) still presents the frame that shows it: its draw list differs from the
@@ -7279,12 +7296,20 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_problem_report_page_previews_then_writes_one_local_bundle(self) -> None:
         """#1849: the Problem report page lists every file with a size, Create writes the
-        ZIP on this PC, and the page then shows where it went."""
+        ZIP on this PC, and the page then shows where it went. The installed CLI has
+        no Git metadata, so the source commit must come from the running player (#4316)."""
         # The GPU probe in the report tool takes up to ~10 s on a hosted runner, so the waits are long.
         # The report tool refuses a data folder inside the repository, where the
         # sandbox lies, so the regression build writes under a folder outside it.
         with tempfile.TemporaryDirectory(prefix="nk-report-test-") as tmp:
-            env = {**self.CLI_INSTALL_ROOT, "NK_UI_TEST_REPORT_DATA_ROOT": tmp}
+            install = Path(tmp) / "install"
+            shutil.copytree(ROOT / "tools", install / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+            version = self.run_player_args(Path(tmp), "--version")
+            self.assertEqual(version.returncode, 0, version.stderr)
+            commit = re.search(r"\(commit ([0-9a-f]+)\)", version.stdout)
+            expected_commit = commit.group(1) if commit else "unknown"
+            env = {"NK_INSTALL_ROOT": str(install), "NK_UI_TEST_REPORT_DATA_ROOT": tmp,
+                   "GIT_CEILING_DIRECTORIES": tmp}
             # Wait for the previewed phase (2), press Create, then wait for done (4); 6 is
             # the no-Python page, which ends either wait and skips the test below.
             run = self.next_ui_run(
@@ -7313,6 +7338,8 @@ class NativePlayerUiTests(unittest.TestCase):
             with zipfile.ZipFile(written) as bundle:
                 self.assertIn("about.txt", bundle.namelist())
                 self.assertEqual(sorted(bundle.namelist()), sorted(names[-len(bundle.namelist()):]))
+                about = bundle.read("about.txt").decode("utf-8").splitlines()
+                self.assertIn(f"Source commit: {expected_commit}", about)
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["view"], "problem_report")
@@ -8948,7 +8975,7 @@ class NativePlayerUiTests(unittest.TestCase):
         for field in ("Nakagawa Recomp v", "Problem: Game stopped early",
                       "Code: RUNTIME_SEMANTIC_BOUNDARY",
                       "Reason: Stopped at unsupported-import-scenetadhocinit",
-                      "tracked in issue 308", "Last boot events:",
+                      "tracked in issue 1139", "Last boot events:",
                       "BOOT_EVENT phase=stop reason=semantic-boundary"):
             self.assertIn(field, report.group(2))
         frames = copied["frames"]
@@ -8979,9 +9006,9 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         disc = frames[0]["selected_disc"]
         repo = "https://github.com/Jstar269/nakagawa-recomp"
-        # A known cause (an unsupported import, #308) leads with its issue.
+        # An unsupported ad hoc import leads with its issue, #1139.
         self.assertEqual(len(urls), 3, stdout)
-        self.assertEqual(urls[0], f"{repo}/issues/308")
+        self.assertEqual(urls[0], f"{repo}/issues/1139")
         report = urlsplit(urls[1])
         self.assertEqual(f"{report.scheme}://{report.netloc}{report.path}",
                          f"{repo}/discussions/new")
@@ -9390,6 +9417,27 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["next_route"], "1", "the dialog closed onto the library")
         self.assertEqual(int(frames[-1]["games"]), int(frames[0]["games"]) - 1,
                          "the title left although its frame was not drawn")
+
+    def test_remove_confirmed_during_a_failed_expose_redraw_still_removes(self) -> None:
+        """The expose redraw consumes the confirmation before the normal frame draws."""
+        open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
+        run = self.run_player(
+            "library", (*open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                        "KEY_RIGHT", "WAIT_MS=100", "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400"),
+            wait_background=True,
+            env_extra={"NK_UI_TEST_FAIL_REMOVE_CONFIRM_FRAME": "1"})
+        stdout = str(run["stdout"])
+        self.assert_next_ui_active(stdout)
+        self.assertRegex(stdout, r"modal_expose window_id=\d+ launcher_id=\d+\n"
+                                 r"\[PLAYER_UI_TEST\] UI_FRAME_NOT_DRAWN\n"
+                                 r"\[PLAYER_UI_TEST\] modal_expose presents_before=(\d+)"
+                                 r" presents_after=\1\n")
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(self.REMOVE_CONFIRM, [frame["next_focus"] for frame in frames])
+        self.assertEqual(frames[-1]["next_route"], "1", "the dialog closed onto the library")
+        self.assertEqual(int(frames[-1]["games"]), int(frames[0]["games"]) - 1,
+                         "the title left although the expose redraw failed")
 
     def test_remove_from_library_names_a_plan_it_cannot_make(self) -> None:
         """Audit F-b2900997: when the removal plan cannot be made (here a runtime root so

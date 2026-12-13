@@ -161,7 +161,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             {PLAYER_UI_ID_WIZARD_BACK, NK_UI_STR(WIZARD_BACK), 0u, PLAYER_UI_WIZARD_BACK}
         };
         wizard_text(ui, 0u, NK_UI_STR(WIZARD_OPTIONS_TITLE), NK_UI_TYPE_TITLE_XL, theme->paper);
-        wizard_text(ui, 1u, SCR_ONLINE_NOT_BUILT_LINE, NK_UI_TYPE_BODY, theme->muted);
+        wizard_text(ui, 1u, SCR_ONLINE_OFF_UNTIL_ON_LINE, NK_UI_TYPE_BODY, theme->muted);
         if (scr_wizard_box_begin(ui, 0u)) {
             WizardColumn column = scr_online_developer_column(ui, model->online_mode,
                                                               model->developer_mode,

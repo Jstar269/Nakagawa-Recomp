@@ -246,18 +246,21 @@ native player is the repository's only user interface.
 
 Most work needs no game, no disc and no PSP. The repository builds and tests with synthetic fixtures that it
 generates itself, so you can set up, change code and prove the change without anyone's retail data. The
-make targets below are the real ones; run them from the repository root with MSYS2 UCRT64's `bin` folder on
-`PATH` (Windows) or with `make CC=gcc` (Linux). Times are rough, for the first, cold build of a fresh worktree;
-later runs reuse built objects and are faster.
+commands below run from the repository root. On Windows, put MSYS2 UCRT64's `bin` folder on `PATH`.
+On Linux, activate the [Python 3.15 environment](docs/LINUX_DEVELOPMENT.md#prerequisites) first.
 
-| Command | What it proves | Time |
-| --- | --- | --- |
-| `python tools/nk_doctor.py --scope build` | Your toolchain is complete. | seconds |
-| `mingw32-make --no-print-directory display-smoke` | Builds the whole pipeline (generator, compiler, runtime) on a synthetic fixture and checks the presented frame. | a few minutes |
-| `mingw32-make --no-print-directory native-core-tests` | The native runtime self-tests (scheduler, memory, GE, UI core). | a few minutes |
-| `python -m unittest tools.test_<name>` | One Python tooling module. Pick the module that matches the file you changed. | seconds to a minute |
-| `python -m unittest tools.test_lint_docs tools.test_dco_policy` | The documentation and DCO policy gates, for a docs change. | seconds |
-| `mingw32-make contrib-check` | The gates that apply to the files you changed (see below). | about a minute for a docs change |
+| Check | Windows | Linux | What it proves |
+| --- | --- | --- | --- |
+| Build tools | `python tools/nk_doctor.py --scope build` · seconds | `python tools/nk_doctor.py --scope build` · under 1 s | On Linux, checks Python, gcc and Make. Check SDL3, Vulkan and PSPDEV separately. |
+| Display | `mingw32-make --no-print-directory display-smoke` · a few minutes | `make CC=gcc GAME_NAME=ci BUILD_DIR=build/ds-check display-smoke` · 4 min | Builds a synthetic fixture through the generator, compiler and runtime and checks the presented frame. |
+| Native core | `mingw32-make --no-print-directory native-core-tests` · a few minutes | `make CC=gcc GAME_NAME=ci BUILD_DIR=build/nt-check native-core-tests` · 20 min first run, 16 min on repeat | Exercises the scheduler, memory, GE and UI core. |
+| One Python module | `python -m unittest tools.test_lint_docs` · seconds to a minute | `python -m unittest tools.test_lint_docs` · 10–13 s | Replace `tools.test_lint_docs` with the module that matches your change. |
+| Documentation | `python -m unittest tools.test_lint_docs tools.test_dco_policy` · seconds | `python -m unittest tools.test_lint_docs tools.test_dco_policy` · 10–14 s | Checks the documentation and DCO policy. |
+| Changes since the base | `mingw32-make contrib-check` · about a minute for docs | `make CC=gcc contrib-check` · 7 min for changes to this file and the Linux guide | Runs the gates selected for your changed files (see below). |
+
+Windows times are estimates. The Linux times are individual runs on Ubuntu 24.04 under WSL 2
+with a Ryzen 9 5900X (12 cores, 24 threads), Python 3.15.2 and serial Make. Other work was
+running on the same machine. Allow extra time for a first build.
 
 Two more routes also need no game:
 
@@ -328,6 +331,10 @@ instead, so upstream's own warnings do not fail it; project files in those folde
 line. It finishes in minutes, and a documentation
 change usually takes seconds. It is a *subset*: `make check` and `make readiness` remain the
 authoritative gates, and CI still runs the hosted matrix.
+
+For Markdown, `contrib-check` runs the version of `markdownlint-cli2` pinned in the hosted workflow.
+It uses `npx` offline and installs nothing. If npm reports `ENOTCACHED`, run the
+[documentation check](#the-full-gates) once with network access to cache that version, then retry.
 
 Each Python test module runs in a `unittest` process of its own, one after another. Its time limit
 is six times its measured seconds in `tools/ci_test_weights.json`, never less than 30 minutes, and

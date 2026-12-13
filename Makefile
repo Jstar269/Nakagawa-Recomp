@@ -31,6 +31,13 @@ GAME_ENTRY ?= 0x08804000
 NK_INFO_ONLY_GOALS := help
 NK_INFO_ONLY := $(if $(MAKECMDGOALS),$(if $(filter-out $(NK_INFO_ONLY_GOALS),$(MAKECMDGOALS)),,1),)
 
+# Reject mixed work before discovery or profile setup can change the preview.
+ifneq ($(filter clean-preview,$(MAKECMDGOALS)),)
+ifneq ($(filter-out clean-preview $(NK_INFO_ONLY_GOALS),$(MAKECMDGOALS)),)
+$(error clean-preview may only accompany help. Run other goals separately)
+endif
+endif
+
 
 # ---------------------------------------------------------------------------
 # GENERIC TITLE CONTRACT (title-neutral, host-portable):

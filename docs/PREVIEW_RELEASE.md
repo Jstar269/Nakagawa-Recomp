@@ -88,6 +88,17 @@ mingw32-make --no-print-directory display-smoke
 
 ## Recreate the package
 
+Start from the fresh clone above. The full-history check visits every local ref, including stashes,
+so a long-lived development checkout can make it much slower.
+
+Before running the recipe, set `$env:TEMP` in this PowerShell session to an existing, writable folder
+with a short absolute path near a drive root. Do not change the system-wide setting. Both layouts
+are built beneath this directory before the ZIP is written. The default per-user temp directory can
+make the staging path too long for Git for Windows. If the export stops at `git add .` with exit code
+128 and the staging path is long, use a shorter temp path and start again with a new artifact directory.
+[Issue #4194](https://github.com/Jstar269/Nakagawa-Recomp/issues/4194) records why the second layout
+can fail even if the first succeeds.
+
 The binary staging step passes `-ExcludeOptionalFonts` to `tools/copy_build_assets.ps1`, so the optional repository font directory is not copied into the attested bundle.
 
 The attestation workflow runs `"$PYTHON" tools/stage_runtime_dlls.py --target dist/bin --include-ui-fonts --runtime-manifest` (Windows CPython 3.15.2) under `set -euo pipefail`, then checks the result with `--verify-runtime-manifest`, which with `--require-identical` also fails unless `dist/bin/SDL3.dll` has the bytes of the locked UCRT64 install's `SDL3.dll` (`STAGED_FILE_MISMATCH`, or `STAGED_FILE_UNREADABLE` when one of the two cannot be read); a nonzero exit aborts the job before artifact upload. The runtime manifest, `bin/runtime-manifest.json`, is attested with the binaries ([layout](RUNTIME_PACKAGING_ARCHITECTURE.md#8-portable-layout-runtime-identity-and-user-state)). Packaging copies the verified runtime files byte-for-byte and does not run the stager again.
@@ -262,7 +273,8 @@ function New-WindowsReleaseLayout([string]$Layout) {
     @(
         "Nakagawa Recomp $Version",
         '',
-        'To start: open the bin folder and run nakagawa_player.exe.',
+        'Extract the whole ZIP into a new folder first. This can take a few minutes.',
+        'When extraction finishes, open the bin folder and run nakagawa_player.exe.',
         'To check the download first, see docs\RELEASE_NOTES_v0.0.4.md, "Checking your download".',
         'You need your own copy of a PSP game; nothing in this folder contains game data.'
     ) | Set-Content -LiteralPath (Join-Path $Layout 'START HERE.txt') -Encoding utf8NoBOM
@@ -365,6 +377,66 @@ python3 tools/stage_install.py --portable-tar "$OUT/nakagawa-recomp-$VERSION-lin
 `--archive-stage` and `--zip-stage` are the same option. The checks are the ZIP's: `SHA256SUMS.txt` is rewritten, the runtime manifest in `bin/` is verified, links, special files and `.git` are refused, and the closed archive is audited against the reference before it gets its final name. Every entry sits under one folder named after the archive (`nakagawa-recomp-<version>-linux-x64/`), so unpacking it never spreads files into the current folder; each folder has its own entry. Entries are PAX, in ordinal path order, owned by user and group 0 with no names, dated `SOURCE_DATE_EPOCH`, with mode 0755 for folders and for files that have an execute bit in the stage and 0644 for the rest; the gzip stream carries no file name and time 0. The audit holds the archive to that form: it reads the gzip stream through its CRC-32 and length trailer and refuses anything after it, and it refuses a folder that is not 0755, a file that is neither 0644 nor 0755, and a `bin/nakagawa_player` that is not 0755. An output name that is a link to another file name is refused (`PORTABLE_TAR_ALIAS`), because the top-level folder is named after the file the archive lands in. Write it on a Linux file system: on Windows the tool refuses (`PORTABLE_TAR_MODE_UNKNOWN`), because the stage's execute bits are not known there. `python tools/publish_audit.py --artifact <archive> --artifact-reference <pins>` repeats the audit on a downloaded copy.
 
 What is not there yet: the two Linux jobs have not run on a candidate, because they run only on a dispatch from `main` for a frozen candidate; the first such run is their first test, and a failure there is a defect in the job, not a reason to skip it. Without `--approved-bundle` the reference must be a separately approved pin map (the `nakagawa-release-artifact-reference` JSON above). The Linux archive has no `production_smoke` binary.
+
+#### Start the finished Linux archive
+
+Before publishing, run this Bash check on a clean Ubuntu 24.04 host with `xvfb`, `xauth` and the X11 runtime libraries. Use the same `OUT`, `VERSION` and full `CANDIDATE_SHA` as above. The hosted `candidate_linux_start` check exercises the staged folder offscreen. This check opens an X server and starts the player from the audited download in a fresh folder, without repairing any file modes.
+
+```bash
+(
+  set -euo pipefail
+  name="nakagawa-recomp-${VERSION:?}-linux-x64"
+  archive="${OUT:?}/$name.tar.gz"
+  digest=$(sha256sum < "$archive" | cut -d' ' -f1)
+  python3 - "$OUT/portable-tar-record.json" "${CANDIDATE_SHA:?}" "$digest" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    record = json.load(f)
+if (record["source_commit"], record["sha256"]) != tuple(sys.argv[2:]):
+    sys.exit("Wrong candidate or archive digest")
+PY
+  work=$(mktemp -d)
+  work=$(realpath "$work")
+  trap 'rm -rf -- "$work"' EXIT
+  mkdir "$work/test install" "$work/home"
+  tar -xzf "$archive" -C "$work/test install"
+  bin="$work/test install/$name/bin"
+  (cd "$bin/.." && sha256sum --quiet -c SHA256SUMS.txt)
+  player="$bin/nakagawa_player"
+  test -x "$player"
+  for file in "$player" "$bin/libSDL3.so.0" "$bin/libSDL3_ttf.so.0"; do
+    test -f "$file"
+    test ! -L "$file"
+  done
+  cd "$work"
+  env -i PATH=/usr/bin:/bin ldd "$player" | grep -F "libSDL3.so.0 => $bin/libSDL3.so.0 (" >/dev/null
+  clean=(env -i PATH=/usr/bin:/bin HOME="$work/home" SDL_VIDEO_DRIVER=x11
+         SDL_AUDIO_DRIVER=dummy SDL_LOGGING=trace)
+  rc=0
+  "${clean[@]}" timeout 60s "$player" --screenshot "$work/no-display.bmp" >control.log 2>&1 || rc=$?
+  test "$rc" = 1
+  grep -Fq 'SDL_Init failed' control.log
+  "${clean[@]}" xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+    timeout 60s "$player" --screenshot "$work/player.bmp" >player.log 2>&1
+  grep -F "SDL chose video backend 'x11'" player.log
+  python3 - <<'PY'
+import pathlib, struct, sys
+bmp = pathlib.Path("player.bmp").read_bytes()
+if bmp[:2] != b"BM" or len(bmp) < 54:
+    sys.exit("Missing BMP header")
+width, height = struct.unpack_from("<ii", bmp, 18)
+offset, = struct.unpack_from("<I", bmp, 10)
+bits, = struct.unpack_from("<H", bmp, 28)
+stride = ((width * bits + 31) // 32) * 4
+if width <= 0 or height == 0 or bits not in (24, 32) or len(bmp) < offset + stride * abs(height):
+    sys.exit("Incomplete screenshot")
+print(f"Player image {width}x{abs(height)}")
+PY
+  echo "PASS candidate=$CANDIDATE_SHA archive=$name.tar.gz sha256=$digest SDL_video=x11"
+)
+```
+
+Keep the final line, SDL's backend message and the image dimensions with the candidate's release evidence. The first launch must fail at video initialization with no display. The second must report X11 and render the player. A screenshot alone can succeed with a dummy driver. A failed command or missing result blocks this check. Audio output and controller input still need a person to try them on a desktop.
 
 ### Build the Windows installer
 
@@ -565,6 +637,9 @@ name, and refuses a file whose checksum changed after it first recorded it. The 
   `nakagawa-recomp-<version>-linux-x64.tar.gz` is optional and preserves Linux executable permissions.
   Each archive requires its own `.sha256`. The Windows installer below is the only extra download
   allowed for the same platform.
+- **One Android APK when shipping Android.** Use `nakagawa-recomp-<version>-android-arm64.apk`
+  and its `.sha256`. Obtainium selects the APK separately from the desktop archives. Leave debug and
+  showcase APKs out of the release. Follow the [Android signing steps](RELEASE_SIGNING.md) before publishing.
 - **The installer, optional, beside the ZIP and never alone**:
   `nakagawa-recomp-<version>-windows-x64-setup.exe` with its `.sha256` (and optional `.minisig`). It is not a name
   a filter drops, so the contract relies on how a launcher ranks files: Quiver Launcher ranks a ZIP ahead of an
@@ -597,8 +672,11 @@ With the installer, add `$SetupExe` and `"$SetupExe.sha256"` to that list. If th
 the Linux archive, add its `.tar.gz` and `.tar.gz.sha256` files as well (see
 [the Linux asset-name starter task](https://github.com/Jstar269/Nakagawa-Recomp/issues/2648)).
 
-Run it before the signatures exist, and again with `"$Zip.sha256.minisig"` and `"$Zip.sha256.minisig2"`
-added, before anything is attached to a release. `tools/test_stage_install.py` keeps the rule from drifting.
+For Android, add `$Apk` and `"$Apk.sha256"`, where `$Apk` names the signed Android package.
+Check the list before signing the checksums. Check it again with `"$Zip.sha256.minisig"` and
+`"$Zip.sha256.minisig2"` and, for Android, `"$Apk.sha256.minisig"` and `"$Apk.sha256.minisig2"`.
+Do both checks before attaching files to a release. The check validates names only.
+`tools/test_stage_install.py` keeps the rule from drifting.
 
 Wine and Proton: the Windows ZIP is the build used there. The smoke run and its known limits are in
 [`SETUP.md`](SETUP.md#wine-and-proton).

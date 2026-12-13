@@ -40,6 +40,7 @@ and does not pretend to be that tool.
 from __future__ import annotations
 
 import ctypes
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
@@ -124,7 +125,10 @@ PROJECT_AUTHORED_PREFIXES = ("assets/", "THIRD_PARTY_NOTICES/")
 GUEST_DERIVED_SUFFIXES = (".c", ".h", ".bin", ".toml")
 # The package files that record the manifest's own identity. Two routes that bind
 # the same guest to two different manifests must differ in exactly these.
-MANIFEST_IDENTIFIED = ("build-report.json", "package.json", "completion-manifest.json")
+# title-manifest.json is a byte copy of the build's input manifest, which tools/nk_cli.py
+# checks against package.json's recorded manifest hash (#4100, #4188).
+MANIFEST_IDENTIFIED = ("build-report.json", "package.json", "completion-manifest.json",
+                       "title-manifest.json")
 # What the runtime writes when a launch stops short of a clean exit. The player hands
 # the child its boot-event file as the destination of the child's stdout and stderr
 # (src/core/nk_launch.c), so the file carries both the named stop record
@@ -170,13 +174,23 @@ _CACHE_ENTRY_RE = re.compile(rb"/entries/(?:[0-9a-f]{%d}|[0-9A-F]{6}~[0-9]+)/"
 # agree, since the stem is a property of the guest.
 TITLE_IDENTIFIED = MANIFEST_IDENTIFIED + ("THIRD_PARTY_NOTICES.txt", "SOURCE.txt")
 # Every Makefile $(file >...) output is build-only and omitted from the runtime
-# package. The two selftest response files and cosim response file are not produced
-# by a package build, but stay classified as unpackaged for the inventory check.
+# package. Player, selftest and cosim response files are generated for their own
+# programs and stay classified as unpackaged for the inventory check.
 MAKE_WRITTEN_IDENTICAL: tuple[str, ...] = ()
 MAKE_WRITTEN_UNPACKAGED = (
     "link-objects.rsp", ".runtime-profile-entries", ".runtime-invalidate.lst",
     ".codegen-profile-entries", "psmf_media_selftest.rsp",
     "psmf_media_focused_selftest.rsp", "cosim_link_objs.rsp",
+    ".player-ui-flags-entries", ".player-ui-invalidate.lst",
+    "player-link.rsp", "player-ui-test-link.rsp", "player-ui-pseudo-link.rsp",
+)
+
+# These records control selftest linking. The configured title chooses its record
+# basename at build time. None belongs in the runtime package.
+SELFTEST_LINK_RECORDS = (
+    "hle_thread_selftest.exe.link-record", "hle_thread_selftest.exe.recorded",
+    "hle_dialog_render_selftest.exe.link-record", "hle_dialog_render_selftest.exe.recorded",
+    "hle_title_production_selftest_*.exe.link-record", "hle_title_production_selftest_*.exe.recorded",
 )
 
 
@@ -723,13 +737,18 @@ class TestPlayerPackageDeterminism(unittest.TestCase):
         PACKAGE again and get the same package identity back rather than a new one.
         """
         before = digest_map(self.packages["a"])
+        # The same route as the first build: the player puts the UCRT64 bin first on its build's
+        # PATH, and the cache key names the compiler driver found there. A direct nk_cli run under
+        # this process's PATH can find another driver first (a compiler cache's gcc.exe), which
+        # rightly keys another package, so it could not tell a reuse from a rebuild (#4189).
         rebuilt = subprocess.run(
-            [sys.executable, str(TOOLS / "nk_cli.py"), "build-package", DISC_ID,
-             "--user-data-root", str(self.roots["a"])],
+            [str(self.harness), "--build-package", str(ROOT), str(self.roots["a"]), DISC_ID,
+             str(self.roots["a"] / "logs")],
             cwd=ROOT, capture_output=True, text=True, timeout=1800,
         )
         self.assertEqual(rebuilt.returncode, 0,
                          rebuilt.stdout[-4000:] + rebuilt.stderr[-4000:])
+        self.assertIn("PACKAGE_BUILD_ROUTE status=PASS", rebuilt.stdout)
         self.assertTrue(
             "PACKAGE_REUSED:" in rebuilt.stdout or "Package reused:" in rebuilt.stdout,
             "an unchanged input set did not reuse its verified package",
@@ -896,9 +915,10 @@ class TestPlayerPackageDeterminism(unittest.TestCase):
             self.assertIn(name, pair.identical,
                           f"{name} is missing from a package or differs between the two "
                           "manifest routes")
-        for name in MAKE_WRITTEN_UNPACKAGED:
-            self.assertNotIn(name, pair.left_names | pair.right_names,
-                             f"{name} is in a package, so it needs a comparison rule")
+        for pattern in (*MAKE_WRITTEN_UNPACKAGED, *SELFTEST_LINK_RECORDS):
+            leaked = sorted(name for name in pair.left_names | pair.right_names
+                            if fnmatchcase(name, pattern))
+            self.assertEqual(leaked, [], f"{pattern} matches packaged files that need a comparison rule")
 
         # No compiler intermediates are promoted, so only a compiled executable
         # could contribute to this set. The two routes link the same guest.
@@ -935,9 +955,13 @@ class TestPlayerPackageDeterminism(unittest.TestCase):
 # as the single value ``a``.
 _MAKE_ASSIGNMENT_RE = re.compile(
     r"^\s*(?:override\s+)?(?:export\s+)?([A-Za-z0-9_]+)\s*(::?=|\?=|\+=|!=|=)\s*(.*?)\s*$")
+_MAKE_TARGET_ASSIGNMENT_RE = re.compile(r"^[^\s:#][^:#]*:\s+(.+)$")
+_MAKE_THREAD_BIN_FORWARD_RE = re.compile(
+    r"\$\(MAKE\)[^\n]*\bhle-thread-selftest-build\b[^\n]*"
+    r"HLE_THREAD_SELFTEST_BIN=\$\(HLE_THREAD_SELFTEST_BIN\)")
 _MAKE_VARIABLE_RE = re.compile(r"\$\(([A-Za-z0-9_]+)\)")
 _MAKE_CALL_ARGUMENT_RE = re.compile(r"\$\(([0-9]+)\)")
-_BUILD_DIR_FILE_RE = re.compile(r"\$\(BUILD_DIR\)/([^\s$()/]+)")
+_BUILD_FILE_RE = re.compile(r"\$\((?:BUILD_DIR|BUILD_ROOT)\)/([^\s$()/\\]+)")
 # A tab-led line is a recipe, where `-include` is the compiler's force-include flag
 # (the H.264 subset's rule), not a make directive.
 _MAKE_INCLUDE_RE = re.compile(r"^ *-?include[ \t]+(.+)$", re.MULTILINE)
@@ -990,39 +1014,59 @@ def _make_arguments(reference: str) -> list[str]:
 
 
 def make_file_writes(makefile: str) -> dict[str, str]:
-    """Each file a Makefile writes into ``$(BUILD_DIR)`` with ``$(file >...)`` or ``>>``.
+    """Each file a Makefile writes with ``$(file >...)`` or ``>>`` into a build directory.
 
     Maps the file's name to the line that writes it; the search for ``$(file >`` is a
     prefix of the append form, so both are found. The target is resolved through
     variables with a single definition and through the arguments of each ``$(call)``
     of the variable the write is defined in. A target that does not resolve to
-    ``$(BUILD_DIR)/<name>`` raises, so a write this reader cannot place fails the
-    inventory instead of escaping it.
+    file directly in ``$(BUILD_DIR)`` or ``$(BUILD_ROOT)`` raises, so a write this
+    reader cannot place fails the inventory instead of escaping it.
     """
     lines = [line for line in makefile.splitlines() if not line.lstrip().startswith("#")]
     text = "\n".join(lines)
     definitions: dict[str, set[str]] = {}
+    thread_bin_overrides: set[str] = set()
+    # The dialog recipe passes its target-specific thread binary to recursive
+    # Make. Inventory the child's writes under that basename too.
+    forwards_thread_bin = _MAKE_THREAD_BIN_FORWARD_RE.search(text.replace("\\\n", " "))
     for line in lines:
         assignment = _MAKE_ASSIGNMENT_RE.match(line)
-        if assignment:
-            name, operator, value = assignment.groups()
-            # An append or a shell assignment is never the same definition as a plain
-            # value, even with equal text.
-            if operator in ("+=", "!="):
-                value = f"{operator} {value}"
-            definitions.setdefault(name, set()).add(value)
+        if assignment is None:
+            if forwards_thread_bin:
+                rule = _MAKE_TARGET_ASSIGNMENT_RE.match(line)
+                scoped = _MAKE_ASSIGNMENT_RE.fullmatch(rule.group(1)) if rule else None
+                if scoped and scoped.group(1) == "HLE_THREAD_SELFTEST_BIN":
+                    if scoped.group(2) in ("+=", "!="):
+                        raise ValueError(f"cannot place writes from the thread binary override {line!r}")
+                    thread_bin_overrides.add(scoped.group(3))
+            continue
+        name, operator, value = assignment.groups()
+        # An append or a shell assignment is never the same definition as a plain
+        # value, even with equal text.
+        if operator in ("+=", "!="):
+            value = f"{operator} {value}"
+        definitions.setdefault(name, set()).add(value)
 
-    def expand(name: str) -> str:
-        values = definitions.get(name, set())
-        if len(values) != 1:
-            raise ValueError(f"$({name}) has {len(values)} definitions, so a write to it "
-                             "cannot be placed")
-        return next(iter(values))
+    if len(thread_bin_overrides) > 1:
+        raise ValueError("the recursive thread binary has ambiguous target-specific definitions")
 
-    def resolve(target: str) -> str:
+    def resolve(target: str, thread_bin: str | None = None) -> str:
+        def expand(name: str) -> str:
+            values = definitions.get(name, set())
+            if len(values) != 1:
+                raise ValueError(f"$({name}) has {len(values)} definitions, so a write to it "
+                                 "cannot be placed")
+            if name == "HLE_TITLE_CONFIG":
+                # Make callers select this component. Preserve the whole family for comparison.
+                return "*"
+            if name == "HLE_THREAD_SELFTEST_BIN" and thread_bin is not None:
+                return thread_bin
+            return next(iter(values))
+
         for _ in range(_MAKE_EXPANSION_ROUNDS):
             expanded = _MAKE_VARIABLE_RE.sub(
-                lambda m: m.group(0) if m.group(1) == "BUILD_DIR" else expand(m.group(1)),
+                lambda m: m.group(0) if m.group(1) in ("BUILD_DIR", "BUILD_ROOT") else expand(m.group(1)),
                 target)
             if expanded == target:
                 return target.strip()
@@ -1047,12 +1091,15 @@ def make_file_writes(makefile: str) -> dict[str, str]:
             calls = re.finditer(r"\$\(call " + re.escape(owner.group(1)) + ",", text)
             targets = [_make_arguments(_make_reference(text, call.start()))
                        [int(argument.group(1))] for call in calls]
+        # The scoped destinations go through the same placement checks.
+        targets += [resolve(each, variant) for each in targets for variant in thread_bin_overrides]
+
         for each in targets:
             resolved = resolve(each)
-            named = _BUILD_DIR_FILE_RE.fullmatch(resolved)
-            if named is None:
+            named = _BUILD_FILE_RE.fullmatch(resolved)
+            if named is None or named.group(1) in (".", ".."):
                 raise ValueError(f"{line!r} writes {resolved!r}, which is not a file "
-                                 "directly in $(BUILD_DIR)")
+                                 "directly in $(BUILD_DIR) or $(BUILD_ROOT)")
             writes[named.group(1)] = line
     return writes
 
@@ -1140,27 +1187,62 @@ class TestMakeWrittenFilesAreClassified(unittest.TestCase):
             written = make_file_writes(makefile_sources(ROOT))
         except ValueError as error:
             self.fail(f"the Makefile's $(file >...) writes cannot be inventoried: {error}")
-        classified = {*PATH_ECHOES, *MAKE_WRITTEN_IDENTICAL, *MAKE_WRITTEN_UNPACKAGED}
+        unpackaged = {*MAKE_WRITTEN_UNPACKAGED, *SELFTEST_LINK_RECORDS}
+        classified = {*PATH_ECHOES, *MAKE_WRITTEN_IDENTICAL, *unpackaged}
         self.assertEqual(
             {name: line for name, line in written.items() if name not in classified}, {},
-            "the Makefile writes these files into BUILD_DIR, and the package determinism "
+            "the Makefile writes these files into BUILD_DIR or BUILD_ROOT, and the package determinism "
             "contract does not classify them: add each to PATH_ECHOES, "
-            "MAKE_WRITTEN_IDENTICAL or MAKE_WRITTEN_UNPACKAGED with its reason")
+            "MAKE_WRITTEN_IDENTICAL, MAKE_WRITTEN_UNPACKAGED or SELFTEST_LINK_RECORDS with its reason")
         self.assertEqual(
-            sorted({*MAKE_WRITTEN_IDENTICAL, *MAKE_WRITTEN_UNPACKAGED} - set(written)), [],
+            sorted({*MAKE_WRITTEN_IDENTICAL, *unpackaged} - set(written)), [],
             "these are classified as $(file >...) writes, but the Makefile no longer "
             "writes them that way")
 
+    def test_named_command_record_write_covers_each_title_config(self):
+        synthetic = ("HLE_TITLE_CONFIG ?= generic\n"
+                     "EXE := $(BUILD_DIR)/hle_title_production_selftest_$(HLE_TITLE_CONFIG).exe\n"
+                     "record = $(file >$(1),$(2))\n"
+                     "$(EXE).recorded: $(EXE)\n"
+                     "\t$(call record,$(EXE).recorded,command)\n")
+        self.assertEqual(set(make_file_writes(synthetic)),
+                         {"hle_title_production_selftest_*.exe.recorded"})
+        with self.assertRaisesRegex(ValueError, "not a file directly"):
+            make_file_writes(synthetic.replace("$(EXE).recorded,command", "$@,command"))
+
+    def test_dialog_target_records_are_classified(self):
+        dialog_records = {"hle_dialog_render_selftest.exe.link-record",
+                          "hle_dialog_render_selftest.exe.recorded"}
+        makefile = makefile_sources(ROOT)
+        self.assertLessEqual(dialog_records, make_file_writes(makefile).keys())
+        self.assertLessEqual(dialog_records, set(SELFTEST_LINK_RECORDS))
+        without_forward = makefile.replace('"HLE_THREAD_SELFTEST_BIN=$(HLE_THREAD_SELFTEST_BIN)"', "")
+        self.assertTrue(dialog_records.isdisjoint(make_file_writes(without_forward)))
+
+    def test_dialog_override_must_have_an_unambiguous_direct_destination(self):
+        makefile = makefile_sources(ROOT)
+        nested = makefile.replace("$(BUILD_DIR)/hle_dialog_render_selftest.exe",
+                                  "$(BUILD_DIR)/sub/hle_dialog_render_selftest.exe")
+        with self.assertRaisesRegex(ValueError, "not a file directly"):
+            make_file_writes(nested)
+        alternative = "\nalternate: HLE_THREAD_SELFTEST_BIN = $(BUILD_DIR)/alternate.exe\n"
+        with self.assertRaisesRegex(ValueError, "ambiguous target-specific definitions"):
+            make_file_writes(makefile + alternative)
+
     def test_the_reader_resolves_writes_and_refuses_what_it_cannot_place(self):
         synthetic = ("LIST := $(BUILD_DIR)/objects.lst\n"
+                     "SHARED := $(BUILD_ROOT)/shared.lst\n"
                      "record = $(file >$(2),$($(1)))\n"
                      "HASH := $(call record,ENTRIES,$(BUILD_DIR)/.entries)\n"
                      "out:\n\t$(file >$(LIST),$(subst \\,/,$(OBJS)))\n"
+                     "\t$(file >$(SHARED),$(OBJS))\n"
                      "\t$(file >>$(BUILD_DIR)/appended.lst,$(OBJS))\n")
         self.assertEqual(sorted(make_file_writes(synthetic)),
-                         [".entries", "appended.lst", "objects.lst"])
+                         [".entries", "appended.lst", "objects.lst", "shared.lst"])
         for unplaced in ("out:\n\t$(file >$@,x)\n",
-                         "out:\n\t$(file >$(BUILD_ROOT)/x.lst,x)\n",
+                         "out:\n\t$(file >$(BUILD_ROOT)/sub/x.lst,x)\n",
+                         "out:\n\t$(file >$(BUILD_ROOT)/sub\\x.lst,x)\n",
+                         "out:\n\t$(file >$(BUILD_ROOT)/..,x)\n",
                          "out:\n\t$(file >$(BUILD_DIR)/sub/x.lst,x)\n",
                          # An appended or shell-assigned target is not one plain value,
                          # even when the appended text repeats the first definition.

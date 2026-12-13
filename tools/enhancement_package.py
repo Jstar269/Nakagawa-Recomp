@@ -75,6 +75,7 @@ SITE_TRANSFORMS = frozenset({
     "probability_per_update_x0.5",
     "gate_30hz",
     "vblank_wait_2_to_1",
+    "vblank_wait_test_first",
     "retention_m_to_sqrt(m)",
     "accel_x0.25",
     "launch_velocity_x0.5",
@@ -348,6 +349,7 @@ SITE_KEYS = frozenset({
     "odd_phase_condition",
     "velocity_offset",
     "gravity_axis",
+    "counter_site",
     *REFERENCE_KEYS,
 })
 
@@ -447,6 +449,38 @@ def _unique_package_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+# A package or symbol map nests a few levels. The decoder recurses once per level, so a file nested past
+# this is refused by name before it is decoded, whatever the interpreter's recursion limit or C stack.
+MAX_JSON_NESTING = 64
+
+
+def _check_json_nesting(text: str, label: str) -> None:
+    """Refuse JSON text whose arrays and objects nest deeper than MAX_JSON_NESTING, without recursion.
+
+    One pass over the characters with an in-string flag, an escape flag and a depth counter, so the work is
+    linear in the text's length whatever it holds (an unterminated string just ends the scan)."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > MAX_JSON_NESTING:
+                raise EnhancementPackageError(
+                    f"{label} nests JSON arrays or objects deeper than {MAX_JSON_NESTING} levels")
+        elif char in "]}":
+            depth -= 1
+
+
 def load_package(path: Path | str, *, reject_duplicate_keys: bool = False) -> dict[str, Any]:
     """Load an enhancement package JSON file."""
     package_path = Path(path)
@@ -459,9 +493,11 @@ def load_package(path: Path | str, *, reject_duplicate_keys: bool = False) -> di
         raise EnhancementPackageError(f"Package file not found: {package_path}")
     try:
         with package_path.open("r", encoding="utf-8") as f:
-            data = json.load(f, object_pairs_hook=(
-                _unique_package_members if reject_duplicate_keys else None
-            ))
+            text = f.read()
+        _check_json_nesting(text, f"Package JSON {package_path}")
+        data = json.loads(text, object_pairs_hook=(
+            _unique_package_members if reject_duplicate_keys else None
+        ))
     except UnicodeDecodeError as exc:
         raise EnhancementPackageError(f"Package JSON is not valid UTF-8 in {package_path}: {exc}") from exc
     except json.JSONDecodeError as exc:
@@ -890,6 +926,15 @@ def validate_package(data: Any) -> dict[str, Any]:
             for key in SITE_REFERENCES.get(site["transform"], ()):
                 if site[key] not in site_ids or site[key] == site["id"]:
                     fail(f"sites[{idx}].{key}", f"{key} {site[key]!r} must name another site of this package")
+            counter = site.get("counter_site")
+            if counter is not None:
+                target = next((s for s in sites if s["id"] == counter and s is not site), None)
+                if target is None or target["transform"] != "vblank_wait_2_to_1":
+                    fail(f"sites[{idx}].counter_site",
+                         f"counter_site {counter!r} must name a vblank_wait_2_to_1 site of this package")
+                if target["function"] != site["function"]:
+                    fail(f"sites[{idx}].counter_site",
+                         f"counter_site {counter!r} must be in the same function as the wait it tests")
         _validate_reference_roles(sites)
         for idx, site in enumerate(sites):
             capability = GUEST_WRITE_CAPABILITIES.get(site["transform"])
@@ -914,6 +959,12 @@ def validate_package(data: Any) -> dict[str, Any]:
             _check_instruction_location(boundary, "update_boundary", "update_boundary")
             if (boundary["function"], boundary["insn_offset"]) in seen_positions:
                 fail("update_boundary", "update_boundary must not be a rewritten site")
+        elif any(site["transform"] == "vblank_wait_test_first" for site in sites):
+            fail(
+                "update_boundary",
+                "A package with a vblank_wait_test_first site must declare update_boundary: the wait is "
+                "skipped at most once per logic update, counted where each update begins",
+            )
         elif any(site["transform"] in GATE_TRANSFORMS for site in sites):
             fail(
                 "update_boundary",
@@ -1117,6 +1168,13 @@ def _validate_site_extras(site: Mapping[str, Any], path: str) -> None:
             fail(f"{path}.word_count", "launch_velocity_x0.5 rewrites a lui/ori float pair (word_count 2)")
     elif "acceleration_site" in site:
         fail(f"{path}.acceleration_site", "acceleration_site belongs only to launch_velocity_x0.5")
+    if transform == "vblank_wait_test_first":
+        if not isinstance(site.get("counter_site"), str):
+            fail(path, "vblank_wait_test_first needs counter_site, the vblank_wait_2_to_1 site of its loop's compare")
+        if site["word_count"] != 1:
+            fail(f"{path}.word_count", "vblank_wait_test_first names one jal (word_count 1)")
+    elif "counter_site" in site:
+        fail(f"{path}.counter_site", "counter_site belongs only to vblank_wait_test_first")
     if ("low_insn_offset" in site) != ("low_stock_digest" in site):
         fail(path, "low_insn_offset and low_stock_digest go together")
     if "low_insn_offset" in site:
@@ -1538,7 +1596,7 @@ _V2_SITE_ONLY_KEYS = frozenset({
     "intervals", "stock_intervals", "gate_phase", "split", "bound", "field_type", "order", "role", "unit",
     "rounding", "note",
 })
-V2_SITE_KEYS = ((SITE_KEYS - {"clip_register", "clip_offsets", "odd_phase_condition"})
+V2_SITE_KEYS = ((SITE_KEYS - {"clip_register", "clip_offsets", "odd_phase_condition", "counter_site"})
                 | _V2_SITE_ONLY_KEYS | {"off_phase_condition"})
 _V2_DATA_SITE_ONLY_KEYS = frozenset({"intervals", "bound", "role", "unit", "rounding", "note"})
 V2_DATA_SITE_KEYS = DATA_SITE_KEYS | _V2_DATA_SITE_ONLY_KEYS
@@ -2208,7 +2266,9 @@ def load_symbol_map_with_digest(path: Path | str) -> tuple[dict[str, int], str]:
 
 def _parse_symbol_map(sym_path: Path, data: bytes) -> dict[str, int]:
     try:
-        raw = json.loads(data.decode("utf-8"))
+        text = data.decode("utf-8")
+        _check_json_nesting(text, f"Symbol map JSON {sym_path}")
+        raw = json.loads(text)
     except json.JSONDecodeError as exc:
         raise EnhancementPackageError(f"Failed to parse symbol map JSON {sym_path}: {exc}") from exc
     if not isinstance(raw, dict):
@@ -3172,6 +3232,105 @@ def _check_even_counter(site_path: str, fn_addr: int, site_addr: int, word: int,
         pc -= 4
     fail(site_path, f"count_x2_even's counter ${rs} is not loaded from memory in the straight-line code "
                     f"before the compare (fail-closed refusal)")
+
+
+WAIT_TEST_FIRST_SPAN_WORDS = 16      # the jal to the loop's compare, at most
+WAIT_TEST_FIRST_CLEAR_WORDS = 32     # the loop's exit to the counter's clear, at most
+
+
+def _check_wait_test_first(site_path: str, fn_addr: int, site_addr: int, counter: Any,
+                           read_words_fn: Any) -> dict[str, Any]:
+    """vblank_wait_test_first (contract section 9.2): the jal at ``site_addr`` is the VBLANK wait of
+    a do-while loop whose compare is the ``vblank_wait_2_to_1`` site ``counter``. Returns the
+    counter's guest address, the rewritten bound and whether the compare is signed.
+
+    The resolver refuses the site unless, in address order: the jal's delay slot is not a control
+    transfer; the compare follows the jal in the same function, at most 16 words on, with no
+    branch, jump or call between the delay slot and the compare; the compare is a ``slti`` or
+    ``sltiu`` whose source register is loaded in that straight-line code by an ``lw`` from an
+    absolute address (a ``lui`` of its base register before it), and not written again before the
+    compare; the next word is a ``beq``/``beql`` of the compare's result against ``$zero`` to a
+    target after it (false leaves the loop); a branch between that word and its target goes back
+    to the jal (the loop); and on the taken exit, a ``sw $zero`` clears that same address in the
+    delay slot or within 32 words of the target before any control transfer. Skipping the wait
+    is then exactly the compare being false before the call."""
+    _site, counter_path, counter_fn, cmp_addr, cmp_words = counter
+    cmp_word = int(cmp_words[0]) & 0xFFFFFFFF
+
+    def word_at(pc: int) -> int:
+        w = _read_word(read_words_fn, pc)
+        if w is None:
+            fail(site_path, f"vblank_wait_test_first cannot read the word at 0x{pc:08x} (fail-closed refusal)")
+        return int(w) & 0xFFFFFFFF
+
+    if counter_fn != fn_addr:
+        fail(site_path, f"vblank_wait_test_first's compare {counter_path} is in another function "
+                        f"(fail-closed refusal)")
+    if not site_addr + 8 <= cmp_addr <= site_addr + 4 * WAIT_TEST_FIRST_SPAN_WORDS:
+        fail(site_path, f"vblank_wait_test_first's compare at 0x{cmp_addr:08x} does not follow the jal at "
+                        f"0x{site_addr:08x} within {WAIT_TEST_FIRST_SPAN_WORDS} words (fail-closed refusal)")
+    op = cmp_word >> 26
+    if op not in (0x0A, 0x0B) or _sx16(cmp_word & 0xFFFF) != 2:
+        fail(site_path, f"vblank_wait_test_first's compare 0x{cmp_word:08x} is not slti/sltiu rX, 2 "
+                        f"(fail-closed refusal)")
+    rs, rt = (cmp_word >> 21) & 31, (cmp_word >> 16) & 31
+    if rt == 0:
+        fail(site_path, "vblank_wait_test_first's compare writes $zero (fail-closed refusal)")
+    slot = word_at(site_addr + 4)
+    if _branch_target(slot, site_addr + 4) is not None or _is_reserved_zero_branch(slot) or _is_jump(slot):
+        fail(site_path, f"vblank_wait_test_first's delay slot 0x{slot:08x} is a control transfer "
+                        f"(fail-closed refusal)")
+    words = {pc: word_at(pc) for pc in range(fn_addr if site_addr - 4 * _LOOKBACK < fn_addr
+                                                 else site_addr - 4 * _LOOKBACK, cmp_addr + 8, 4)}
+    address = None
+    for pc in range(site_addr + 8, cmp_addr, 4):
+        w = words[pc]
+        if _branch_target(w, pc) is not None or _is_reserved_zero_branch(w) or _is_jump(w):
+            fail(site_path, f"vblank_wait_test_first: 0x{w:08x} at 0x{pc:08x} transfers control between the "
+                            f"wait and its compare (fail-closed refusal)")
+        written = _gpr_destination(w)
+        if written == -1:
+            fail(site_path, f"vblank_wait_test_first cannot tell what 0x{w:08x} at 0x{pc:08x} writes "
+                            f"(fail-closed refusal)")
+        if written == rs:
+            # The last write before the compare decides: a lui that builds the address comes first.
+            address = _global_address(words, pc, w) if (w >> 26) == 0x23 else None
+    if address is None:
+        fail(site_path, f"vblank_wait_test_first: the compare's ${rs} is not loaded by an lw from an absolute "
+                        f"address, as its last write between the wait and the compare (fail-closed refusal)")
+    exit_word = word_at(cmp_addr + 4)
+    exit_target = _branch_target(exit_word, cmp_addr + 4)
+    if (exit_word >> 26) not in (0x04, 0x14) or (exit_word >> 21) & 31 != rt or (exit_word >> 16) & 31 != 0 \
+            or exit_target is None or exit_target <= cmp_addr + 8:
+        fail(site_path, f"vblank_wait_test_first: 0x{exit_word:08x} after the compare is not a forward "
+                        f"beq ${rt}, $zero out of the loop (fail-closed refusal)")
+    if not any(_branch_target(word_at(pc), pc) == site_addr for pc in range(cmp_addr + 8, exit_target, 4)):
+        fail(site_path, f"vblank_wait_test_first: nothing between the compare and 0x{exit_target:08x} branches "
+                        f"back to the wait, so it is not a wait loop (fail-closed refusal)")
+    # Only use instructions executed on the taken exit, starting at its delay slot.
+    # A nearby store or address setup on the untaken path does not prove a clear.
+    clear_bases: dict[int, int] = {}
+    for pc in (cmp_addr + 8, *range(exit_target, exit_target + 4 * WAIT_TEST_FIRST_CLEAR_WORDS, 4)):
+        w = word_at(pc)
+        if _branch_target(w, pc) is not None or _is_jump(w):
+            break
+        clear_op = w >> 26
+        if clear_op == 0x01 or (clear_op == 0 and w & 0x3F in (0x0C, 0x0D, 0x30, 0x31, 0x32, 0x33, 0x34, 0x36)):
+            break  # REGIMM without a recognized branch, syscall, break or a trap
+        written = _gpr_destination(w)
+        if written < 0:
+            break
+        if clear_op == 0x2B and (w >> 16) & 31 == 0:
+            base = clear_bases.get((w >> 21) & 31)
+            if base is not None and (base + _sx16(w & 0xFFFF)) & 0xFFFFFFFF == address:
+                return {"counter": address, "bound": 1, "signed": op == 0x0A}
+        if written:
+            if clear_op == 0x0F:
+                clear_bases[written] = (w & 0xFFFF) << 16
+            else:
+                clear_bases.pop(written, None)
+    fail(site_path, f"vblank_wait_test_first: no sw $zero clears the counter 0x{address:08x} on the "
+                    f"straight-line exit within {WAIT_TEST_FIRST_CLEAR_WORDS} words of its target (fail-closed refusal)")
 
 
 # --- gate_30hz_alt: the static proof that the alternates stand for the skipped update ----------
@@ -4307,6 +4466,9 @@ def verify_and_resolve_sites(
                 _check_hold_callee(site_path, site_addr, stock_words[0], read_words_fn)
             elif site["transform"] == "count_x2_even":
                 _check_even_counter(site_path, fn_addr, site_addr, stock_words[0], read_words_fn)
+            elif site["transform"] == "vblank_wait_test_first":
+                rewrites[0].update(_check_wait_test_first(site_path, fn_addr, site_addr,
+                                                          located[site["counter_site"]], read_words_fn))
             elif site["transform"] == "gate_30hz_phase":
                 _check_phase_gate(site_path, fn_addr, site_addr, rewrites[0], read_words_fn, known_functions)
             elif site["transform"] == "launch_from_rest_60hz":
@@ -5094,6 +5256,13 @@ def _plan_word_rewrite(site: Mapping[str, Any], w: int,
         if op in _IMM_ARITH_OPS + (0x0D,) and simm16 == 2:
             return {"kind": "word", "word": _with_imm(w, 1)}
         _refuse(site, w, "expects an immediate of 2")
+
+    if tf == "vblank_wait_test_first":
+        # The jal of a wait loop's VBLANK wait: the resolver adds the counter the loop's compare
+        # reads (_check_wait_test_first); codegen checks that the call reaches the wait import.
+        if is_jal:
+            return {"kind": "wait_test_first"}
+        _refuse(site, w, "vblank_wait_test_first takes the jal of the loop's VBLANK wait")
 
     if site.get("operand") == "f64_high":
         # The upper word of a double: sign, 11-bit exponent (bits 4..14 of the lui
