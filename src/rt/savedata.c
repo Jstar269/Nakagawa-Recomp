@@ -2787,7 +2787,20 @@ static uint32_t do_list(uint32_t param, uint32_t size, const char *game) {
 #ifdef _WIN32
     wchar_t canonical_root[MAX_PATH * 2];
     if (!ms_canonical_root(canonical_root, sizeof(canonical_root)/sizeof(wchar_t)) ||
-        !sr_vfs_dir_is_contained(root, canonical_root)) {
+        !sd_host_is_dir(ms_root())) {
+        fprintf(stderr, "savedata: LIST refused: could not resolve the Memory Stick folder\n");
+        return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
+    }
+    if (!sr_vfs_dir_is_contained(root, canonical_root)) {
+        /* Windows also reports PATH_NOT_FOUND below a regular file. Only a
+         * missing PSP directory or a missing child of a real PSP directory
+         * means there are no saves. */
+        char psp[PATH_MAX];
+        if (!path_join(psp, sizeof(psp), ms_root(), "PSP") ||
+            save_dir_state(psp) < 0 || save_dir_state(root) != 0) {
+            fprintf(stderr, "savedata: LIST refused: could not resolve the save folder\n");
+            return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
+        }
         MEM_W32(idList + 4, 0);
         return 0;
     }
