@@ -1518,23 +1518,44 @@ static void check_listing_lookup_cases(const char *base) {
           "(%d rows, exists %d, when '%s')", count, count > 0 ? rows[0].exists : -1,
           count > 0 ? rows[0].when : "");
 
-    /* LIST: an access error, not a list without SLOT00. */
+    /* A plain file sorts between the two saves. It cannot hide either one,
+     * but an inaccessible save must still prevent a partial LIST. */
+    char stray[700];
+    snprintf(stray, sizeof(stray), "%s/PSP/SAVEDATA/ULUS99999SLOT00A", root);
+    CHECK(write_file(stray, "STRAY"), "create a plain file beside the saves");
     set_save_request(root, SD_LIST, "");
     sr_w32(PARAM + SDP_idList, LOOKUP_IDLIST);
-    sr_w32(LOOKUP_IDLIST + 0u, 8u);
+    sr_w32(LOOKUP_IDLIST + 0u, 3u);
     sr_w32(LOOKUP_IDLIST + 4u, 0xa5a5a5a5u);
     sr_w32(LOOKUP_IDLIST + 8u, LOOKUP_ENTRIES);
+    uint8_t untouched[3 * SAVEDATA_IDLIST_ENTRY];
+    memset(untouched, 0xa5, sizeof(untouched));
+    memcpy(SR_HOST(LOOKUP_ENTRIES), untouched, sizeof(untouched));
     g_load_lookup_fault = 1;
     result = sr_savedata_execute(PARAM);
     g_load_lookup_fault = 0;
     CHECK(result == 0x80110305u && MEM_R32(LOOKUP_IDLIST + 4u) == 0xa5a5a5a5u &&
-              MEM_R8(LOOKUP_ENTRIES + 52u) == 0,
+              !memcmp(SR_HOST(LOOKUP_ENTRIES), untouched, sizeof(untouched)),
           "LIST with an inaccessible save returns access error, idList unchanged (0x%08x, %u rows)",
           result, (unsigned)MEM_R32(LOOKUP_IDLIST + 4u));
     result = sr_savedata_execute(PARAM);
-    CHECK(result == 0 && MEM_R32(LOOKUP_IDLIST + 4u) == 2u,
-          "LIST recovered lookup lists both saves (0x%08x, %u rows)", result,
+    CHECK(result == 0 && MEM_R32(LOOKUP_IDLIST + 4u) == 2u &&
+              !memcmp(SR_HOST(LOOKUP_ENTRIES + 52u), "SLOT00", 7u) &&
+              !memcmp(SR_HOST(LOOKUP_ENTRIES + SAVEDATA_IDLIST_ENTRY + 52u), "SLOT01", 7u) &&
+              !memcmp(SR_HOST(LOOKUP_ENTRIES + 2u * SAVEDATA_IDLIST_ENTRY), untouched,
+                      SAVEDATA_IDLIST_ENTRY),
+          "LIST skips a plain file and lists both saves (0x%08x, %u rows)", result,
           (unsigned)MEM_R32(LOOKUP_IDLIST + 4u));
+    CHECK(read_file(stray, content, sizeof(content)) && !strcmp(content, "STRAY"),
+          "LIST leaves the plain file intact");
+    CHECK(unlink(stray) == 0 && mkfifo(stray, 0600) == 0, "replace the plain file with a FIFO");
+    sr_w32(LOOKUP_IDLIST + 4u, 0xa5a5a5a5u);
+    memcpy(SR_HOST(LOOKUP_ENTRIES), untouched, sizeof(untouched));
+    result = sr_savedata_execute(PARAM);
+    CHECK(result == 0x80110305u && MEM_R32(LOOKUP_IDLIST + 4u) == 0xa5a5a5a5u &&
+              !memcmp(SR_HOST(LOOKUP_ENTRIES), untouched, sizeof(untouched)),
+          "LIST must not treat a FIFO as a regular file (0x%08x)", result);
+    CHECK(unlink(stray) == 0, "remove the FIFO");
 
     /* SIZES: SIZES_ACCESS_ERROR, never SIZES_NO_DATA ("a brand-new save"). */
     set_save_request(root, SD_SIZES, "DATA.BIN");
@@ -1935,7 +1956,19 @@ int32_t sr_savedata_console_offset_minutes(void) { return 0; }
  * runs here. */
 void sr_savestate_user_write(const char *what) { (void)what; }
 
+/* LIST can ignore a plain file only if its attributes can be read. */
+static const wchar_t *denied_attributes;
+static DWORD listing_attributes(const wchar_t *path) {
+    if (denied_attributes && !wcscmp(path, denied_attributes)) {
+        denied_attributes = NULL;  /* A retry would see the file. */
+        SetLastError(ERROR_ACCESS_DENIED);
+        return INVALID_FILE_ATTRIBUTES;
+    }
+    return GetFileAttributesW(path);
+}
+#define GetFileAttributesW listing_attributes
 #include "savedata.c"
+#undef GetFileAttributesW
 
 #define PARAM 0x08800000u
 #define DATA 0x08900000u
@@ -2158,9 +2191,9 @@ static void begin_list(uint32_t mode, const char *first, const char *second) {
     if (second) set_guest_string(LIST_NAMES + SAVEDATA_LIST_ENTRY, second);
 }
 
-/* #4164, the other modes, with a file at SLOT00's name (its state is not known) and SLOT01
- * healthy: LIST, SIZES and GETSIZE answer with their access error and leave the game's blocks as
- * they were; a list row that cannot be looked up is never an empty row, for the in-window list's
+/* #4164, the other modes, with a file at SLOT00's name and SLOT01 healthy. LIST refuses a
+ * failed attribute lookup but skips a confirmed file. SIZES and GETSIZE still report access
+ * errors. A row that cannot be looked up is never an empty row, for the in-window list's
  * label or for a LISTSAVE focus. A "<>" LISTLOAD finds only directories, so its case uses
  * ms-listing-junction, which the test prepares: SLOT00 there is a junction to a folder outside the
  * Memory Stick, a directory the listing finds and the contained lookup refuses. */
@@ -2171,7 +2204,7 @@ static void check_listing_lookup_windows(void) {
     CHECK(save_slot("SLOT00", "ORIGINAL") == 0 && save_slot("SLOT01", "SECOND") == 0,
           "Windows listing lookup fixture");
     _snwprintf(slot, MAX_PATH, L"%ls\\PSP\\SAVEDATA\\ULUS99999SLOT00", root);
-    _snwprintf(held, MAX_PATH, L"%ls.held", slot);
+    _snwprintf(held, MAX_PATH, L"%ls\\PSP\\SAVEDATA\\ULUS99999EARLY", root);
     _snwprintf(data, MAX_PATH, L"%ls\\DATA.BIN", held);
     _snwprintf(empty_row, MAX_PATH, L"%ls\\PSP\\SAVEDATA\\ULUS99999SLOT02\\DATA.BIN", root);
     slot[MAX_PATH - 1] = held[MAX_PATH - 1] = data[MAX_PATH - 1] = empty_row[MAX_PATH - 1] = 0;
@@ -2193,14 +2226,28 @@ static void check_listing_lookup_windows(void) {
 
     begin_request(SD_LIST, "");
     sr_w32(PARAM + SDP_idList, IDLIST);
-    sr_w32(IDLIST + 0u, 8u);
+    sr_w32(IDLIST + 0u, 3u);
     sr_w32(IDLIST + 4u, 0xa5a5a5a5u);
     sr_w32(IDLIST + 8u, ENTRIES);
+    uint8_t untouched[3 * SAVEDATA_IDLIST_ENTRY];
+    memset(untouched, 0xa5, sizeof(untouched));
+    memcpy(SR_HOST(ENTRIES), untouched, sizeof(untouched));
+    denied_attributes = slot;
     uint32_t result = sr_savedata_execute(PARAM);
+    CHECK(!denied_attributes, "Windows LIST reached the failed attribute lookup");
+    denied_attributes = NULL;
     CHECK(result == 0x80110305u && MEM_R32(IDLIST + 4u) == 0xa5a5a5a5u &&
-              MEM_R8(ENTRIES + 52u) == 0,
+              !memcmp(SR_HOST(ENTRIES), untouched, sizeof(untouched)),
           "Windows LIST with an inaccessible save returns access error, idList unchanged "
           "(0x%08x, %u rows)", result, (unsigned)MEM_R32(IDLIST + 4u));
+    result = sr_savedata_execute(PARAM);
+    CHECK(result == 0 && MEM_R32(IDLIST + 4u) == 2u &&
+              !memcmp(SR_HOST(ENTRIES + 52u), "EARLY", 6u) &&
+              !memcmp(SR_HOST(ENTRIES + SAVEDATA_IDLIST_ENTRY + 52u), "SLOT01", 7u) &&
+              !memcmp(SR_HOST(ENTRIES + 2u * SAVEDATA_IDLIST_ENTRY), untouched,
+                      SAVEDATA_IDLIST_ENTRY),
+          "Windows LIST skips a plain file and lists both saves (0x%08x, %u rows)",
+          result, (unsigned)MEM_R32(IDLIST + 4u));
 
     begin_request(SD_SIZES, "SLOT00");
     sr_w32(PARAM + SDP_msData, MS_DATA);

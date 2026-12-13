@@ -2483,46 +2483,32 @@ static int dir_exists(const char *dir) {
 #endif
 }
 
-/* The state of the save directory `dir`: 1 it exists, 0 it is absent, -1 not known. Absent
- * means only that the host reports nothing at that name (file or path not found); a file, a
- * link, a junction, an unreadable directory or any other error is not known, never absent, so
- * that "cannot tell" is never answered as "no save". The name itself is looked at, not what a
- * link there points to. */
-static int save_dir_state(const char *dir) {
+/* 1 for a contained directory, 0 for a missing name, -1 for an unknown state.
+ * Only LIST can also omit a confirmed regular file or a rejected link. Use the
+ * same lookup of the name itself so a retry cannot hide a lookup error. */
+static int save_dir_lookup(const char *dir, int list_entry) {
     if (dir_exists(dir)) return 1;
 #ifdef _WIN32
-    int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dir, -1, NULL, 0);
-    if (need <= 0) return -1;
-    wchar_t *wpath = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+    wchar_t *wpath = sr_vfs_utf8_to_wide_slashes(dir, NULL);
     if (!wpath) return -1;
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dir, -1, wpath, need);
-    for (wchar_t *p = wpath; *p; p++) if (*p == L'/') *p = L'\\';
     const DWORD attrs = GetFileAttributesW(wpath);
     const DWORD err = attrs == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
     free(wpath);
-    return attrs == INVALID_FILE_ATTRIBUTES &&
-                   (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
-               ? 0
-               : -1;
+    if (attrs == INVALID_FILE_ATTRIBUTES)
+        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? 0 : -1;
+    if (list_entry && ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) ||
+                       !(attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)))) return 0;
 #else
     struct stat st;
-    return lstat(dir, &st) != 0 && errno == ENOENT ? 0 : -1;
+    if (lstat(dir, &st) != 0) return errno == ENOENT ? 0 : -1;
+    if (list_entry && (S_ISLNK(st.st_mode) || S_ISREG(st.st_mode))) return 0;
 #endif
+    return -1;
 }
 
-/* 1 when the host reports `path` itself as a link (a symbolic link; on Windows any reparse
- * point, a junction included), without following it. */
-static int sd_host_is_link(const char *path) {
-#ifdef _WIN32
-    wchar_t *wpath = sr_vfs_utf8_to_wide_slashes(path, NULL);
-    if (!wpath) return 0;
-    const DWORD attrs = GetFileAttributesW(wpath);
-    free(wpath);
-    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-#else
-    struct stat st;
-    return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
-#endif
+/* For a named save or the save root, an occupied path is never absent. */
+static int save_dir_state(const char *dir) {
+    return save_dir_lookup(dir, 0);
 }
 
 /* Read a host file into a guest PspUtilitySavedataFileData block {buf, bufSize, size, unk}.
@@ -2822,18 +2808,16 @@ static uint32_t do_list(uint32_t param, uint32_t size, const char *game) {
          * component rules apply before anything is opened or listed. */
         if (!path_sanitize(name)) continue;
         if (!path_join(path, sizeof(path), root, name)) continue;
-        /* Contained on every host: a link to a folder outside the Memory Stick is no save, so
-         * it is not listed and its target's time is never read (savedata_save_time). Any other
-         * entry that cannot be looked up may be a save: an access error, never a shorter list
-         * that shows its slot as free (#4164); the game's buffers are untouched. */
-        const int state = save_dir_state(path);
-        if (state < 0 && !sd_host_is_link(path)) {
+        /* A plain file or a rejected link is no save. An unknown entry may be
+         * one, so refuse the entire list before writing any guest output. */
+        const int state = save_dir_lookup(path, 1);
+        if (state < 0) {
             fprintf(stderr, "savedata: LIST refused: PSP/SAVEDATA/%s lookup failed; the list is "
                     "not reported without it\n", name);
             free(rows); free(times); free_names(names, name_count);
             return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
         }
-        if (state <= 0) continue;
+        if (!state) continue;
         (void)savedata_recover(path);     /* settle an unfinished SAVE before its time is read */
         rows[found] = name;
         times[found] = savedata_save_time(path);
