@@ -9601,6 +9601,52 @@ class NativePlayerUiTests(unittest.TestCase):
                          "with its package, Ace follows Enhanced and the badge says Ace")
         self.assertEqual(self.title_play(packaged), {}, "back to the library: nothing is kept")
 
+    def test_next_ui_play_mode_stays_visible_after_ace_returns_to_authentic(self) -> None:
+        """#4268. Switching to Authentic inserts the Fonts card above the same focus."""
+        # With 60 FPS off, PLAY starts enabled and one Down reaches Play mode.
+        ace = {"mode": "ace", "logic_60": "off"}
+        settings = {"text_size": 125, "title_play": {"TEST00006": ace}}
+        down = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300")
+        with tempfile.TemporaryDirectory(prefix=".title-focus-", dir=ROOT) as tmp:
+            for activate in (False, True):
+                with self.subTest(activate=activate):
+                    shot = Path(tmp) / ("activated.bmp" if activate else "down.bmp")
+                    events = down + (("KEY_RETURN", "WAIT_MS=4000") if activate else ())
+                    run = self.next_ui_run(
+                        "ready", events, width=1280, height=720, screenshot_path=shot,
+                        post_build_ready=True, wait_background=True, settings=settings,
+                        enhancement_packages={"TEST00006": "display-smoke-v1"})
+                    self.assertEqual(self.focus_trail(run)[-2:],
+                                     [self.TITLE_PRIMARY, self.TITLE_PLAY_MODE])
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual(frames[-1]["next_primary_label"], "PLAY")
+                    self.assertEqual(self.play_badges(run, "TEST00006"),
+                                     [("Ace", "Ace")] + ([("none", "Library default")]
+                                                         if activate else []))
+
+                    width, height, bits, pixels = read_bmp(shot)
+                    self.assertEqual((width, height), (1280, 720))
+                    step = bits // 8
+                    stride = width * step  # already aligned at this width
+                    rows = [pixels[i:i + stride] for i in range(0, height * stride, stride)]
+                    if struct.unpack_from("<i", shot.read_bytes(), 22)[0] > 0:
+                        rows.reverse()  # positive BMP height stores the bottom row first
+
+                    # The bar starts at the full-width divider, above its fill.
+                    divider = height - 56
+                    self.assertGreater(rows[divider].count(bytes.fromhex("2d231c")), width * .95)
+                    self.assertGreater(rows[divider + 1].count(bytes.fromhex("211812")), width * .95)
+                    # Look for BOTH horizontal strokes in the right column. With
+                    # the bottom clipped, the top alone still clears the divider.
+                    # The 44 px button has a 3 px gap and a 3 px ring on each side.
+                    blue = bytes.fromhex("f09f6b")
+                    bands = {y for y in range(height // 2, divider)
+                             if rows[y][width // 2 * step:].count(blue) >= 80}
+                    strokes = {y for y in bands if {y + 1, y + 2} <= bands}
+                    self.assertTrue(any(y + 53 in strokes for y in strokes),
+                                    f"Missing full PLAY MODE ring above {divider}: {sorted(bands)}")
+
     def test_next_ui_enhanced_page_mode_cycles_without_unavailable_ace(self) -> None:
         """Review #2644 D3: on the page of a game with no package of its own, the Play mode row
         steps Library default, Authentic and Enhanced and never stops at Ace, which that game
