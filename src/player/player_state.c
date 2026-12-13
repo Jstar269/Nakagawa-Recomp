@@ -17100,6 +17100,18 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         (void)player_app_rebuild_queue_save(app);
         return;
     }
+    if (queue->deferred_start_error.error_code[0]) {
+        if (queue->paused) {
+            /* Setup can finish in either library view. Leave any intervening
+               card alone, then show the original failure once, before Resume. */
+            if (app->active_view != VIEW_LIBRARY && app->active_view != PLAYER_VIEW_READY_LIBRARY) {
+                return;
+            }
+            app->last_error = queue->deferred_start_error;
+            app->active_view = VIEW_ERROR;
+        }
+        queue->deferred_start_error.error_code[0] = '\0';
+    }
     /* Paused: the person's Pause, or a build that could not start. A build
        that ran when Pause came was followed above; no next one starts. */
     if (queue->paused || queue->held || app->build_session.is_building ||
@@ -17155,7 +17167,20 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         (void)player_app_rebuild_queue_save(app);
         player_dev_log_add(app, "rebuild", "%s: %s started", entry->disc_id,
                            entry->kind == PLAYER_QUEUE_BUILD ? "build" : "rebuild");
+        bool in_setup = app->active_view == VIEW_SETUP_WIZARD;
+        uint64_t previous_generation = app->build_session.session_generation;
         if (!player_app_start_package_build_view(app, index, false, NULL)) {
+            if (in_setup && app->active_view == VIEW_ERROR) {
+                queue->deferred_start_error = app->last_error;
+                app->active_view = VIEW_SETUP_WIZARD;
+                /* A failed spawn also marks the new session failed. Its card
+                   is already saved; don't report it again next frame. A
+                   refusal before session creation leaves the old outcome alone. */
+                const PackageBuildSession *session = &app->build_session;
+                if (session->is_failed && session->session_generation != previous_generation) {
+                    app->build_outcome_handled_generation = session->session_generation;
+                }
+            }
             entry->state = PLAYER_REBUILD_PENDING;
             queue->paused = true;
             (void)player_app_rebuild_queue_save(app);

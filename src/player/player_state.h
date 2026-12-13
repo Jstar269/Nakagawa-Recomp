@@ -1079,6 +1079,9 @@ typedef struct {
        or the build tool download was cancelled); Resume, Rebuild all or Add to
        queue starts it again. */
     bool paused;
+    /* Setup keeps the screen until the library returns. Keep its queued start
+       error separate from any error setup itself needs to show. Session only. */
+    ErrorState deferred_start_error;
     /* The person paused it (the queue screen's Pause): the build that runs
        finishes, and no next one starts until Resume. Saved as the
        rebuild-queue-paused marker, so it stays paused after a restart; Add to

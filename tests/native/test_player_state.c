@@ -5838,6 +5838,146 @@ static void queue_run_tool_download(PlayerApp *app, const char *user_root, bool 
 }
 #endif
 
+/* #4406: while the first package builds, start a disc copy in setup. The next
+   build can start behind it, but a refusal must wait for the library. */
+typedef enum {
+    QUEUE_START_OK,
+    QUEUE_START_NO_CLI,
+    QUEUE_START_LOG_BLOCKED
+} QueueStartCase;
+
+static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
+                                          bool download, QueueStartCase start) {
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    char sep = nk_platform_path_separator();
+    char path[NATIVE_TEST_PATH_MAX + 192];
+    char cli[NK_MAX_PATH];
+    char hidden[NK_MAX_PATH + 16];
+    char log_path[NK_MAX_PATH + 32];
+    char reason[2048];
+
+    /* Reuse the two discs and the synthetic installer from the download test. */
+    snprintf(path, sizeof(path), "%s%cpackages%cULUS99998", user_root, sep, sep);
+    assert(test_remove_tree(path));
+    player_app_runtime_package_cache_invalidate(app);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(player_app_build_queue_add(app, 0));
+    assert(player_app_build_queue_add(app, 3));
+    if (download) {
+#if defined(_WIN32) || defined(_WIN64)
+        /* An incomplete installation requests the tools even with gcc on PATH. */
+        snprintf(path, sizeof(path), "%s%cprerequisites%cinstalled.json", user_root, sep, sep);
+        assert(!nk_platform_file_exists(path));
+        write_text_file(path, "{}\n");
+        player_app_rebuild_queue_step(app);
+        assert(nk_remove_utf8(path) == 0);
+        queue_run_tool_download(app, user_root, false);
+        assert(player_app_prereq_take_resume(app));
+        assert(player_app_prereq_resume_build(app));
+#else
+        assert(false);
+#endif
+    }
+    player_app_rebuild_queue_step(app);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(strcmp(app->build_session.disc_id, "ULUS99998") == 0);
+    player_app_start_setup_wizard(app);
+    player_app_wizard_begin_extraction(app);
+    assert(player_app_wizard_take_extraction_request(app));
+    player_app_wizard_set_extraction_progress(app, 30, 3, 10, "synthetic.bin");
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    player_app_runtime_package_cache_invalidate(app);
+    assert(player_app_validate_runtime_package(app, &app->games[0], NULL, reason,
+                                               sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+    player_app_rebuild_queue_build_checked(app, true);
+    assert(queue->entries[0].state == PLAYER_REBUILD_DONE);
+
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    if (start == QUEUE_START_NO_CLI) {
+        assert(package_builder_find_cli(app->install_root, cli, sizeof(cli)));
+        assert(native_test_path_within(cli, native_test_get_root()));
+        snprintf(hidden, sizeof(hidden), "%s.hidden", cli);
+        assert(nk_rename_utf8(cli, hidden) == 0);
+    } else if (start == QUEUE_START_LOG_BLOCKED) {
+        /* A nonempty directory in place of the log makes the real spawn fail. */
+        char logs[NK_MAX_PATH];
+        assert(player_app_logs_dir(logs, sizeof(logs)));
+        snprintf(log_path, sizeof(log_path), "%s%cbuild_ULUS99995.log", logs, sep);
+        assert(native_test_path_within(log_path, native_test_get_root()));
+        if (nk_platform_file_exists(log_path)) assert(nk_remove_utf8(log_path) == 0);
+        assert(nk_platform_mkdir_p(log_path));
+        write_tree_file(log_path, "blocker", "fixture");
+    }
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.is_extracting);
+    assert(app->wizard.extraction_percent == 30 && !player_app_wizard_cancel_requested(app));
+    if (start != QUEUE_START_OK) {
+        assert(queue->active && queue->paused && !app->build_session.is_building);
+        assert(queue->entries[1].state == PLAYER_REBUILD_PENDING);
+        assert(app->build_session.is_failed == (start == QUEUE_START_LOG_BLOCKED));
+        /* On the next frame main applies the builder outcome before stepping
+           the queue. A failed spawn must not open a second error card. */
+        assert(!player_app_apply_build_outcome(app));
+        player_app_rebuild_queue_step(app);
+        assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.is_extracting);
+        /* A wizard error can own the card in the meantime. */
+        player_app_set_error(app, "SETUP_TEST", "Setup", "Fixture", "Back", VIEW_SETUP_WIZARD);
+        player_app_rebuild_queue_step(app);
+        assert(app->active_view == VIEW_ERROR && strcmp(app->last_error.error_code, "SETUP_TEST") == 0);
+        player_app_set_view(app, app->last_error.return_view);
+    } else {
+        assert(!queue->paused && app->build_session.is_building);
+        assert(queue->entries[1].state == PLAYER_REBUILD_ACTIVE);
+    }
+
+    /* Simulate the worker's promoted root on one route, the Fonts step on the other. */
+    if (download) {
+        app->inspecting_game.assets_staged = true;
+        snprintf(app->inspecting_game.prepared_root, sizeof(app->inspecting_game.prepared_root),
+                 "%s", user_root);
+    }
+    player_app_wizard_finish_extraction(app, NK_OK, NULL);
+    if (!download) {
+        player_app_rebuild_queue_step(app);
+        assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SYSTEM_FONTS);
+        player_app_wizard_next(app);
+        player_app_wizard_next(app);
+    }
+    assert(app->active_view == (download ? PLAYER_VIEW_READY_LIBRARY : VIEW_LIBRARY));
+    player_app_rebuild_queue_step(app);
+    if (start != QUEUE_START_OK) {
+        assert(app->active_view == VIEW_ERROR);
+        if (start == QUEUE_START_NO_CLI) {
+            assert(strcmp(app->last_error.error_code, "CLI_NOT_FOUND") == 0);
+            assert(strstr(app->last_error.details, "nk_cli.py") != NULL);
+            assert(nk_rename_utf8(hidden, cli) == 0);
+        } else {
+            assert(strcmp(app->last_error.error_code, "SPAWN_FAILED") == 0);
+            assert(test_remove_tree(log_path));
+        }
+        assert(app->last_error.message[0] && app->last_error.recovery_action_label[0]);
+        assert(app->last_error.return_view == VIEW_LIBRARY);
+        player_app_set_view(app, app->last_error.return_view);
+        player_app_rebuild_queue_step(app);
+        assert(app->active_view == VIEW_LIBRARY && queue->paused && !app->build_session.is_building);
+        assert(player_app_build_queue_resume(app));
+        player_app_rebuild_queue_step(app);
+    }
+    assert(app->active_view != VIEW_ERROR && !queue->paused);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(strcmp(app->build_session.disc_id, "ULUS99995") == 0);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    /* The reuse stub writes no second package. */
+    player_app_rebuild_queue_build_checked(app, false);
+    assert(!queue->active);
+    memset(&app->inspecting_game, 0, sizeof(app->inspecting_game));
+    printf("[PLAYER_STATE_TEST] setup during queued start (download=%d, case=%d) PASS\n",
+           download, start);
+}
+
 /* #4309: a queued build that first has to download the build tools. The download runs in
  * the build session the queue's start made, and the queue took it for the build: the build
  * that followed was never the queue's, so the queue paused after that one game, and a
@@ -6006,7 +6146,12 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     printf("[PLAYER_STATE_TEST] the build queue goes on to the next game after a tool "
            "download PASS\n");
 
+    test_queue_start_during_setup(app, user_root, false, QUEUE_START_OK);
+    test_queue_start_during_setup(app, user_root, false, QUEUE_START_NO_CLI);
+    test_queue_start_during_setup(app, user_root, false, QUEUE_START_LOG_BLOCKED);
 #if defined(_WIN32) || defined(_WIN64)
+    test_queue_start_during_setup(app, user_root, true, QUEUE_START_OK);
+    test_queue_start_during_setup(app, user_root, true, QUEUE_START_NO_CLI);
     snprintf(path, sizeof(path), "%s%cassets%cprereq_manifest.json", app->install_root, sep, sep);
     assert(nk_remove_utf8(path) == 0);
 #endif
