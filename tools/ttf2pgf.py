@@ -2831,7 +2831,7 @@ def _build_manifest(
     # Added in converter 0.10.0, likewise only when given: the measured table rule 18 applied.
     if horizontal_metrics is not None:
         table: HorizontalMetrics = horizontal_metrics["table"]
-        parameters["horizontal_metrics"] = {
+        metrics: dict[str, object] = {
             "path": table.file_name,
             "sha256": table.sha256,
             "slot": table.slot,
@@ -2846,7 +2846,8 @@ def _build_manifest(
             },
         }
         if horizontal_metrics["edge_strengths"] is not None:
-            parameters["horizontal_metrics"]["balanced_embolden_x"] = horizontal_metrics["edge_strengths"]
+            metrics["balanced_embolden_x"] = horizontal_metrics["edge_strengths"]
+        parameters["horizontal_metrics"] = metrics
     manifest = {
         "converter": {
             "name": CONVERTER_NAME,
