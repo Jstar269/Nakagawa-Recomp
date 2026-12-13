@@ -2030,9 +2030,8 @@ class MakefileSpanBindingTests(unittest.TestCase):
     def test_span_participates_in_the_codegen_profile_hash(self) -> None:
         # Changing the span must invalidate previously generated code. The codegen
         # profile's entries are NK_CODEGEN_PROFILE_ENTRIES; the span is one of them.
-        # Normal build parses hash the exported entries in a batch, with the
-        # individual profile_hash path retained for parses before the build directory
-        # is ready. The record recipe reads the same entries from its environment.
+        # The batch hashes the entries from a file. The record recipe reads
+        # the same entries from its environment.
         export_line = next(
             line for line in self.makefile.splitlines()
             if line.startswith("export NK_CODEGEN_PROFILE_ENTRIES :=")
@@ -2042,13 +2041,7 @@ class MakefileSpanBindingTests(unittest.TestCase):
             line for line in self.makefile.splitlines()
             if line.startswith("CODEGEN_PROFILE_HASH :=")
         ]
-        self.assertIn(
-            "CODEGEN_PROFILE_HASH := $(word 1,$(_PROFILE_HASHES))", hash_lines
-        )
-        self.assertTrue(any(
-            "$(call profile_hash,NK_CODEGEN_PROFILE_ENTRIES," in line
-            for line in hash_lines
-        ))
+        self.assertEqual(hash_lines, ["CODEGEN_PROFILE_HASH := $(word 1,$(_PROFILE_HASHES))"])
         self.assertIn(
             "$(file >$(BUILD_DIR)/.codegen-profile-entries,$(NK_CODEGEN_PROFILE_ENTRIES))",
             self.makefile,
