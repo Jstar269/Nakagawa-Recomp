@@ -17,7 +17,7 @@
  *     .nakagawa-stick.owner       the title of the game that holds the lock, for STICK_IN_USE
  *     .nakagawa-claims/           which stick paths each game used
  *     <DISC_ID>/, <title ID>/, X???#####/, unidentified/
- *                                 the per-game sticks of v0.0.1 to v0.0.3, left in place
+ *                                 the per-game sticks of v0.0.1 to v0.0.4, left in place
  *
  * nk_memstick_layout_paths names every one of these, so the move, the launcher and the player
  * all build them here; nk_memstick_layout_is_reserved_name tells the move which entries of
