@@ -23,7 +23,7 @@ Output (default under build/<game>/decompme/f_<addr>/, which is gitignored):
     cfg.json       optional (--with-cfg) advisory function ownership and xrefs
 
 PRIVACY: the emitted bytes/asm are derived from a retail game. This tool never
-uploads them; it writes only into the (gitignored) output directory. Creating a
+uploads them. Output outside build/ may be tracked by Git. Creating a
 decomp.me scratch - especially on the public service - is a separate, deliberate
 step. Treat target assembly as proprietary-derived until you decide otherwise.
 See docs/DECOMPME_INTEGRATION.md.
@@ -53,6 +53,8 @@ def sha256_hex(b: bytes) -> str:
 def sha256_file_hex(path: str | Path, *, chunk_bytes: int | None = None) -> str:
     """Hash *path* in bounded chunks without reading the whole file into memory."""
     step = HASH_CHUNK_BYTES if chunk_bytes is None else chunk_bytes
+    if step < 1:
+        raise ValueError("chunk_bytes must be at least 1")
     digest = hashlib.sha256()
     with Path(path).open("rb") as handle:
         while chunk := handle.read(step):
@@ -324,9 +326,15 @@ def main(argv=None) -> int:
     name = args.name or f"f_{addr:08x}"
     outdir = Path(args.output) if args.output else (REPO / "build" / args.game / "decompme" / f"f_{addr:08x}")
 
+    destination = outdir.resolve()
+    if destination.is_relative_to(REPO.resolve() / "build"):
+        location = "The destination is in the gitignored build/ directory."
+    else:
+        location = "The destination is outside the repository's build/ directory. Keep this bundle private."
     sys.stderr.write(
-        "[decompme_export] PRIVACY: output is retail-derived and written only to the\n"
-        "  gitignored build dir. It is NOT uploaded. Creating a public decomp.me scratch\n"
+        f"[decompme_export] PRIVACY: retail-derived output goes to {destination}\n"
+        f"  {location}\n"
+        "  It is NOT uploaded. Creating a public decomp.me scratch\n"
         "  from it is a separate, deliberate decision. See docs/DECOMPME_INTEGRATION.md.\n")
 
     meta = export_function(args.elf, addr, args.base, outdir, name,
