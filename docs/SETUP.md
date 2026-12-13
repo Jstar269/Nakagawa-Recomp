@@ -645,6 +645,11 @@ ZIP's own Vulkan headers and loader import library whether or not a Vulkan SDK i
 whose `prereqs` folder lacks `include\vulkan\vulkan.h` or `lib\libvulkan-1.dll.a` is refused with
 `PREREQUISITE_BUNDLE_INVALID` naming the missing file.
 
+On Windows, when **BUILD PACKAGE** puts the per-user download's `bin` first on the build child's
+`PATH`, it uses that download's Vulkan headers and loader import library, even from a source
+checkout. The player sets `VULKAN_SDK` to `<data folder>\prerequisites\msys64\ucrt64` and removes
+`VK_SDK_PATH` in the child only. A checkout using your own toolchain inherits both variables unchanged.
+
 ## 1. Install the core toolchain
 
 Install [MSYS2](https://www.msys2.org/), open its **UCRT64** terminal, and run the two commands below. On a new
