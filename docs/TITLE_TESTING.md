@@ -293,13 +293,13 @@ References and diff images are game pixels: the tool refuses an output folder in
   the next with `cpu.runUntilTime`. Frame `n` is the display period that starts at vblank `n` (1001/60
   ms each, counted from boot). A capture is taken half a period after vblank `n`. A press for frame
   `n` is set half a period before vblank `n`, so the controller sample at vblank `n` is the first to
-  see it. PPSSPP's reported time can trail the deadline by a microsecond or so, because it
-  truncates whenever its clock rebases. So a stop up to 1000 µs early is accepted, and so is one up
-  to the next vblank's margin late. A stop outside that window is a `FAIL`, and each run prints
-  how far its stops strayed.
+  see it. On a PPSSPP development build, the reported time sometimes fell about a microsecond
+  short of the deadline. That drift is unmeasured on 2.0. The driver accepts a stop up to 1000 µs
+  early or up to the next vblank's margin late. A stop outside that window is a `FAIL`, and each
+  run prints how far its stops strayed.
 - **Input.** Only the legacy `<frame> <mask> <width> [<lx> <ly>]` table is accepted, with the same
-  rules for overlapping rows as the runtime. A route program waits on guest state that PPSSPP cannot
-  report, so it is refused. Nakagawa's scripted input waits for the guest to read each press
+  rules for overlapping rows as the runtime. The driver refuses route programs because it
+  cannot evaluate their conditions. Nakagawa's scripted input waits for the guest to read each press
   ([Scripted input is delivered in guest time](DEBUGGING.md#scripted-input-is-delivered-in-guest-time)),
   and PPSSPP does not. A route whose presses land only because of that wait therefore disagrees,
   and the disagreement is a `FAIL`.
@@ -313,13 +313,16 @@ References and diff images are game pixels: the tool refuses an output folder in
   summary. Any `FAIL` exits 1, and `NO_REFERENCE` or `NOT_RUN` exits 3: neither is a pass. Every scene
   that differs gets `<scene>.diff.png` in `<out>/diff`: the capture dimmed to a third, with every
   pixel over the threshold in magenta.
-- **What PPSSPP must have.** `capture` needs a PPSSPP whose debugger has `cpu.runUntilTime` and
-  reports its process id in `version`. Both arrived after v1.20.4. With an older build the result
-  is `NOT_RUN ppsspp-too-old` and nothing is stored. A missing PPSSPP or disc is
-  `NOT_RUN no-ppsspp` or `NOT_RUN no-disc`.
+- **What PPSSPP must have.** For `capture`, use PPSSPP 2.0 or later. The driver checks the debugger
+  for a process id (`pid`) in `version`, emulated time (`us`) in `cpu.status` and the `cpu.runUntilTime`
+  request. PPSSPP `v2.0` has all three. `v1.20.4` has none.
+  The [2.0 check](https://github.com/Jstar269/nakagawa-recomp/issues/4161) used no game.
+  A full 2.0 capture remains `NOT_RUN`. A missing feature gives `NOT_RUN ppsspp-too-old` and saves no
+  new reference. A missing PPSSPP or disc gives `NOT_RUN no-ppsspp` or `NOT_RUN no-disc`.
 - **Network.** The driver itself (not PPSSPP) connects only to `127.0.0.1`. PPSSPP's debugger web
   server reports this machine's local IP address and port to `report.ppsspp.org` while it runs, for
-  its remote-disc discovery. While a capture runs, PPSSPP's debugger also listens on every network
+  its remote-disc discovery. Use PPSSPP's main program for capture. PPSSPP 2.0's separate headless
+  program defaults to a loopback-only debugger. The main program's debugger listens on every network
   interface of this computer and allows reading and writing the game's memory, so other devices on
   the same network can reach it; run captures on a trusted network or with the host firewall
   blocking inbound connections to PPSSPP. `capture` will not start PPSSPP until
