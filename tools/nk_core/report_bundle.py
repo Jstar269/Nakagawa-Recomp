@@ -540,9 +540,17 @@ def _project_identity(project_root: Path, build_commit: str = "") -> tuple[str, 
     version = "unknown"
     header = project_root / "src" / "player" / "ui" / "player_ui_nk.h"
     try:
-        match = re.search(r'#define\s+NK_PLAYER_VERSION\s+"([^"]+)"', header.read_text(encoding="utf-8"))
-        if match:
-            version = match.group(1)
+        # Match make_app_icon.read_version without importing its build-time app identity checks.
+        # C joins adjacent literals, so the first one alone could mislabel a development build.
+        definitions = re.findall(r"^[ \t]*#[ \t]*define[ \t]+NK_PLAYER_VERSION\b.*$",
+                                 header.read_text(encoding="utf-8"), re.M)
+        if len(definitions) == 1:
+            number = r"(?:0|[1-9][0-9]*)"
+            match = re.fullmatch(
+                rf'#define[ \t]+NK_PLAYER_VERSION[ \t]+"({number}\.{number}\.{number}(?:-(?:dev|rc\.[1-9][0-9]*))?)"'
+                r'[ \t]*(?://.*|/\*(?:[^*]|\*(?!/))*\*/[ \t]*)?', definitions[0])
+            if match:
+                version = match.group(1)
     except OSError:
         pass
     if build_commit:

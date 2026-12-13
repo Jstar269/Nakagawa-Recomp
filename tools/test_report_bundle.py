@@ -815,6 +815,25 @@ class InstalledCopyGapTests(unittest.TestCase):
         data: bytes = next(e for e in plan.entries if e.arcname == "about.txt").data
         return data.decode("utf-8")
 
+    def test_about_requires_one_plain_player_version_literal(self) -> None:
+        header = self.staged / "src" / "player" / "ui" / "player_ui_nk.h"
+        header.parent.mkdir(parents=True)
+        for value, expected in (
+            ('"0.1.0" "-dev"', "unknown"),
+            ('"0.1.0" /* suffix */ "-dev"', "unknown"),
+            ('"0.1.0" NK_SUFFIX', "unknown"),
+            ('"0.1.0"\n#define NK_PLAYER_VERSION "0.2.0"', "unknown"),
+            ('"0.1.0-beta.1"', "unknown"),
+            ('"0.1.0"', "0.1.0"),
+            ('"0.1.0-dev" /* next */', "0.1.0-dev"),
+            ('"0.1.0-rc.2" // candidate', "0.1.0-rc.2"),
+        ):
+            with self.subTest(value=value):
+                header.write_text(f"#define NK_PLAYER_VERSION {value}\n", encoding="utf-8")
+                about = self.about_for(build_commit="0123abc")
+                self.assertIn(f"Nakagawa version: {expected}\n", about)
+                self.assertIn("Source commit: 0123abc\n", about)
+
     def test_about_names_the_build_commit_and_the_region_of_the_disc_id(self) -> None:
         """about.txt takes the commit the player was built from, and the region the disc id states."""
         about = self.about_for(title_id="ULUS10041", region="", build_commit="0123abc")
