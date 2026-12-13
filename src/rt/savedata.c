@@ -3258,10 +3258,10 @@ typedef struct {
     int64_t time;
 } SaveListRow;
 
-static int save_list_has(const SaveListRow *rows, size_t count, const char *name) {
+static const SaveListRow *save_list_find(const SaveListRow *rows, size_t count, const char *name) {
     for (size_t i = 0; i < count; i++)
-        if (!strcmp(rows[i].name, name)) return 1;
-    return 0;
+        if (!strcmp(rows[i].name, name)) return &rows[i];
+    return NULL;
 }
 
 /* One row: whether this game's save of that name exists, and its time ("save times"). An
@@ -3374,14 +3374,19 @@ static uint32_t save_list_rows(uint32_t list, uint32_t mode, const char *game, S
                 if (strncmp(name, game, gl) != 0 || !path_sanitize(name)) continue;
                 if (!path_join(path, sizeof(path), root, name)) continue;
                 if (!sd_host_is_dir(path)) continue;
-                if (strlen(name + gl) > 20u || save_list_has(rows, count, name + gl)) continue;
+                if (strlen(name + gl) > 20u || save_list_find(rows, count, name + gl)) continue;
                 save_list_add(&rows[count], game, name + gl);
                 if (rows[count].exists != 0) count++;
                 break;
             }
             continue;
         }
-        save_list_add(&rows[count], game, ent);
+        /* Both the window and the selector identify a choice by name alone. Keep repeated
+         * LISTDELETE rows in place, but never let a second lookup make an unavailable
+         * choice deletable while building the same list. */
+        const SaveListRow *prior = mode == SD_LISTDELETE ? save_list_find(rows, count, ent) : NULL;
+        if (prior) rows[count] = *prior;
+        else save_list_add(&rows[count], game, ent);
         if (rows[count].exists != 0 || mode == SD_LISTSAVE) count++;
     }
     free_names(names, name_count);

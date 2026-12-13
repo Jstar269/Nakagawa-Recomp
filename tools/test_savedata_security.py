@@ -446,12 +446,13 @@ int __wrap_futimens(int fd, const struct timespec times[2]) {
 #define SR_HLE_THREAD_SELFTEST 1
 #endif
 #if defined(LOAD_LOOKUP_FAULT) && !defined(_WIN32)
-/* One failed descriptor lookup of an existing save, independent of the runner's uid. */
-static int g_load_lookup_fault;
+/* Refuse all lookups of SLOT00, or just the first one, independent of the runner's uid. */
+static int g_load_lookup_fault, g_load_lookup_once;
 int __real_openat(int dirfd, const char *path, int flags, ...);
 int __wrap_openat(int dirfd, const char *path, int flags, ...) {
-    if (g_load_lookup_fault && (flags & O_DIRECTORY) &&
+    if ((g_load_lookup_fault || g_load_lookup_once) && (flags & O_DIRECTORY) &&
         !strcmp(path, "ULUS99999SLOT00")) {
+        g_load_lookup_once = 0;
         errno = EACCES;
         return -1;
     }
@@ -1957,6 +1958,41 @@ static void check_fat_rollback(const char *root) {
 #endif
 
 """ + LISTDELETE_CASES + r"""
+#if defined(LOAD_LOOKUP_FAULT) && defined(SR_CD_BACKEND_POSIX_AT)
+/* The selector and the window both return a name, so a later occurrence cannot authorize
+ * deleting the first unavailable row. A healthy repeated name still gives two choices. */
+static void check_repeated_delete(int window) {
+    sr_w32(PARAM + SDP_mode, SD_LISTDELETE);
+    set_guest_string(PARAM + SDP_gameName, "ULUS99999");
+    sr_w32(PARAM + SDP_saveNameList, LIST_NAMES);
+    g_load_lookup_once = 1;
+    for (int healthy = 0; healthy <= 1; healthy++) {
+        const char *name = healthy ? "SLOT01" : "SLOT00";
+        set_guest_string(LIST_NAMES, name);
+        set_guest_string(LIST_NAMES + SAVEDATA_LIST_ENTRY, name);
+        select_delete(window ? "" : name);
+        uint32_t result;
+        if (window) {
+            SaveListEntry rows[2];
+            uint32_t mode = 0;
+            int focus = -1;
+            int count = sr_savedata_list_rows(PARAM, 0x600u, &mode, rows, 2, &focus);
+            CHECK(count == 2, "LISTDELETE keeps both occurrences of %s", name);
+            for (int i = 0; i < count; i++) {
+                int unavailable = !strcmp(rows[i].when, "Unavailable");
+                CHECK(!strcmp(rows[i].name, name) && rows[i].exists && unavailable == !healthy,
+                      "LISTDELETE occurrence %d of %s shows the expected state", i, name);
+            }
+            result = sr_savedata_execute_list_choice(PARAM, 0x600u, name);
+        } else {
+            result = sr_savedata_execute(PARAM);
+        }
+        CHECK(!g_load_lookup_once && result == (healthy ? 0u : 0x80110345u),
+              "LISTDELETE repeated %s after one failed lookup (0x%08x)", name, result);
+    }
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc < 2 || argc > 3) return 2;
     uint8_t *arena = (uint8_t *)calloc(1, ARENA);
@@ -1979,6 +2015,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "listing-lookup") && argc == 3) check_listing_lookup_cases(argv[2]);
 #if defined(LOAD_LOOKUP_FAULT) && defined(SR_CD_BACKEND_POSIX_AT)
     else if (!strcmp(argv[1], "listdelete-lookup")) check_listdelete_lookup();
+    else if (!strcmp(argv[1], "repeat-selector")) check_repeated_delete(0);
+    else if (!strcmp(argv[1], "repeat-window")) check_repeated_delete(1);
 #endif
     else if (!strcmp(argv[1], "bounds") && argc == 3) check_bounds_cases(argv[2]);
     else if (!strcmp(argv[1], "sfoalloc") && argc == 3) check_sfo_alloc_cases(argv[2]);
@@ -2752,22 +2790,34 @@ class TestSavedataSecurityProduction(unittest.TestCase):
             self.assertNotIn("SKIP", run.stdout)
             _assert_listing_lookup_logged(self, run.stderr)
 
+    def _run_listdelete_case(self, exe, root, case):
+        saves = root / "PSP" / "SAVEDATA"
+        first, second = saves / "ULUS99999SLOT00", saves / "ULUS99999SLOT01"
+        for slot, data in ((first, b"ORIGINAL"), (second, b"SECOND")):
+            slot.mkdir(parents=True)
+            (slot / "DATA.BIN").write_bytes(data)
+        run = subprocess.run([exe, case], cwd=root.parent, capture_output=True, text=True,
+                             env=dict(os.environ, SR_MEMSTICK=str(root)), timeout=30)
+        self.assertTrue((first / "DATA.BIN").is_file(), run.stdout + run.stderr)
+        self.assertEqual((first / "DATA.BIN").read_bytes(), b"ORIGINAL")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertFalse(second.exists())
+        return run
+
     def test_listdelete_keeps_but_refuses_an_unavailable_row(self):
         with scratch_dir.TemporaryDirectory(prefix="savedata_listdelete_") as tmp:
             exe = _build_windows(tmp) if os.name == "nt" else _build(tmp, load_lookup=True)
-            root = Path(tmp) / "ms-listdelete"
-            saves = root / "PSP" / "SAVEDATA"
-            first, second = (saves / ("ULUS99999" + name) for name in ("SLOT00", "SLOT01"))
-            for slot, data in ((first, b"ORIGINAL"), (second, b"SECOND")):
-                slot.mkdir(parents=True)
-                (slot / "DATA.BIN").write_bytes(data)
-            run = subprocess.run([exe, "listdelete-lookup"], cwd=tmp, capture_output=True, text=True,
-                                 env=dict(os.environ, SR_MEMSTICK=str(root)), timeout=30)
-            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            run = self._run_listdelete_case(exe, Path(tmp) / "ms-listdelete", "listdelete-lookup")
             refusal = "LISTDELETE refused: PSP/SAVEDATA/ULUS99999SLOT00 was unavailable"
             self.assertGreaterEqual(run.stderr.count(refusal), 5, run.stderr)
-            self.assertEqual((first / "DATA.BIN").read_bytes(), b"ORIGINAL")
-            self.assertFalse(second.exists())
+
+    @unittest.skipIf(os.name == "nt", "the one-shot descriptor lookup fault runs in the WSL POSIX lane")
+    def test_listdelete_repeated_name_after_one_failed_lookup(self):
+        with scratch_dir.TemporaryDirectory(prefix="savedata_repeat_") as tmp:
+            exe = _build(tmp, load_lookup=True)
+            for case in ("repeat-selector", "repeat-window"):
+                with self.subTest(case=case):
+                    self._run_listdelete_case(exe, Path(tmp) / case, case)
 
     @unittest.skipIf(os.name == "nt", "the POSIX savedata bounds cases run in the WSL POSIX lane")
     def test_guest_bounds_name_sizes_list_links_and_large_sfo(self):
