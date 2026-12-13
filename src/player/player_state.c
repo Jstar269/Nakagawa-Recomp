@@ -2941,15 +2941,25 @@ bool player_app_graphics_preset_note(const PlayerApp *app, char *out, size_t cap
     if (row->part[PLAYER_PART_UPSCALE] == 1 &&
         app->fsr1_session_preset == player_app_graphics_preset(app) &&
         app->fsr1_session_refusal != NK_FSR1_REFUSAL_NONE) {
-        const int n = snprintf(out, cap,
-            app->fsr1_session_refusal == NK_FSR1_REFUSAL_QUEUE_NO_COMPUTE
-                ? NK_UI_STR(SETTINGS_PRESET_FSR1_QUEUE_REFUSED)
-                : app->fsr1_session_refusal == NK_FSR1_REFUSAL_IMAGE_LIMIT
-                    ? NK_UI_STR(SETTINGS_PRESET_FSR1_SIZE_REFUSED)
-                    : app->fsr1_session_refusal == NK_FSR1_REFUSAL_IMAGE_ALLOCATION
-                        ? NK_UI_STR(SETTINGS_PRESET_FSR1_ALLOCATION_REFUSED)
-                        : NK_UI_STR(SETTINGS_PRESET_FSR1_STARTUP_REFUSED),
-            row->label);
+        const char *format;
+        switch (app->fsr1_session_refusal) {
+        case NK_FSR1_REFUSAL_QUEUE_NO_COMPUTE:
+            format = NK_UI_STR(SETTINGS_PRESET_FSR1_QUEUE_REFUSED);
+            break;
+        case NK_FSR1_REFUSAL_STARTUP:
+            format = NK_UI_STR(SETTINGS_PRESET_FSR1_STARTUP_REFUSED);
+            break;
+        case NK_FSR1_REFUSAL_IMAGE_LIMIT:
+            format = NK_UI_STR(SETTINGS_PRESET_FSR1_SIZE_REFUSED);
+            break;
+        case NK_FSR1_REFUSAL_IMAGE_ALLOCATION:
+            format = NK_UI_STR(SETTINGS_PRESET_FSR1_ALLOCATION_REFUSED);
+            break;
+        default:
+            format = NK_UI_STR(SETTINGS_PRESET_FSR1_UNKNOWN_REFUSED);
+            break;
+        }
+        const int n = snprintf(out, cap, format, row->label);
         if (n <= 0 || (size_t)n >= cap) {
             out[0] = '\0';
             return false;

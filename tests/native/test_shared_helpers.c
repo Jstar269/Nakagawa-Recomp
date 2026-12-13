@@ -425,6 +425,18 @@ static void test_preset_refusal_events(void) {
                  "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_allocation") == 0 &&
           nk_fsr1_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_allocation\n") == NK_FSR1_REFUSAL_IMAGE_ALLOCATION,
           "a refused FSR 1 allocation has its own reason");
+    const NkFsr1Refusal future = nk_fsr1_refusal_event_parse(
+        "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_limit_extra t_ns=123\r\n");
+    CHECK(future == NK_FSR1_REFUSAL_UNKNOWN && nk_fsr1_refusal_event(future) == NULL,
+          "an unknown FSR 1 reason is a refusal the launcher reads but never emits");
+    CHECK(nk_fsr1_refusal_event_parse(NULL) == NK_FSR1_REFUSAL_NONE &&
+          nk_fsr1_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=") == NK_FSR1_REFUSAL_NONE &&
+          nk_fsr1_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason= t_ns=5") == NK_FSR1_REFUSAL_NONE &&
+          nk_fsr1_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=\t\n") == NK_FSR1_REFUSAL_NONE &&
+          nk_fsr1_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=t_ns=5") == NK_FSR1_REFUSAL_NONE &&
+          nk_fsr1_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=anime4k reason=new_reason") == NK_FSR1_REFUSAL_NONE &&
+          nk_fsr1_refusal_event_parse("stderr: BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=new_reason") == NK_FSR1_REFUSAL_NONE,
+          "empty reasons and unrelated lines are not FSR 1 refusals");
 }
 
 static void test_render_path(void) {
