@@ -856,12 +856,26 @@ int sdl3vk_pause_input_selftest(void) {
     PAUSE_CHECK(SDL_GetGamepadFromID(extra_id) == NULL, "the stand-in gamepad is still open");
     s_pad_filter_on = 1;
     s_pad_filter_count = 0;
+    /* A remote can arrive before a controller (#4287). It remains usable until
+     * the controller opens. Promotion is not a disconnect or a pause. */
+    SDL_VirtualJoystickDesc remote = desc;
+    remote.name = "Nakagawa virtual remote";
+    remote.naxes = 0;
+    remote.axis_mask = 0;
+    SDL_JoystickID remote_id = SDL_AttachVirtualJoystick(&remote);
+    if (remote_id) pause_test_allow_pad(remote_id);
+    (void)pause_test_sample();
+    PAUSE_CHECK(remote_id && s_pad && SDL_GetGamepadID(s_pad) == remote_id,
+                "a remote alone should remain usable");
+    (void)sdl3vk_take_pause_request();
     SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
     SDL_Joystick *joy = id ? SDL_OpenJoystick(id) : NULL;
     if (id) pause_test_allow_pad(id);
     if (!joy) {
         fprintf(stderr, "pause_input_selftest: virtual gamepad unavailable: %s\n", SDL_GetError());
         if (id) SDL_DetachVirtualJoystick(id);
+        if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
+        if (remote_id) SDL_DetachVirtualJoystick(remote_id);
         SDL_DetachVirtualJoystick(extra_id);
         s_pad_filter_on = 0;
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
@@ -875,7 +889,24 @@ int sdl3vk_pause_input_selftest(void) {
     (void)pause_test_sample();
     PAUSE_CHECK(s_pad != NULL, "the virtual gamepad was not opened");
     PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id,
-                "the first selftest pad did not replace the pre-open gamepad");
+                "a controller did not take over from a remote");
+    PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                "promoting a controller paused the game");
+    PAUSE_CHECK(!remote_id || !SDL_GetGamepadFromID(remote_id), "the replaced remote stayed open");
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, true);
+    PAUSE_CHECK(pause_test_sample() & cross, "the promoted controller cannot play with the remote connected");
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
+    PAUSE_CHECK(!(pause_test_sample() & cross), "the promoted controller did not release Cross");
+    (void)sdl3vk_take_pad_pulses();
+    /* Repeat with both devices already present. The stand-in must still be ignored. */
+    if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
+    pad_rescan(0);
+    PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id, "startup did not prefer the controller");
+    if (remote_id) SDL_DetachVirtualJoystick(remote_id);
+    (void)pause_test_sample();
+    PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id &&
+                sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                "unplugging the replaced remote disturbed the controller");
     PAUSE_CHECK(cross && circle && cross != circle, "default mapping lacks cross/circle");
     (void)sdl3vk_take_pause_request();
     (void)sdl3vk_take_pad_pulses();

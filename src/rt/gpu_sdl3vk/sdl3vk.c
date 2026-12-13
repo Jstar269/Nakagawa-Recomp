@@ -96,12 +96,51 @@ static SDL_JoystickID   s_pad_filter_ids[4];
 static int              s_pad_filter_count;
 
 /* Whether the input layer may open this pad: always, unless the pad filter is on and the pad is
- * not one it allows. Calls no SDL function; each caller opens the pad itself. */
+ * not one it allows. Check before opening even a temporary candidate. */
 static int pad_allowed(SDL_JoystickID id) {
     if (!s_pad_filter_on) return 1;
     for (int i = 0; i < s_pad_filter_count; i++)
         if (s_pad_filter_ids[i] == id) return 1;
     return 0;
+}
+
+static NkPadCandidate pad_candidate(SDL_Gamepad *pad) {
+    SDL_Joystick *joy = pad ? SDL_GetGamepadJoystick(pad) : NULL;
+    return (NkPadCandidate){pad ? SDL_GetGamepadID(pad) : 0,
+                            joy ? SDL_GetNumJoystickAxes(joy) : 0,
+                            joy ? SDL_GetNumJoystickHats(joy) : 0};
+}
+
+/* SDL opens Android HID devices through Java. Keep a working remote until a
+ * controller actually opens, and never displace a controller for a peer. */
+static void pad_consider_on_this_stack(void *arg) {
+    const SDL_JoystickID id = *(const SDL_JoystickID *)arg;
+    if (!id || !pad_allowed(id)) return;
+    const NkPadCandidate current = pad_candidate(s_pad);
+    if (current.id == id || nk_pad_is_controller(current)) return;
+    SDL_Gamepad *next = SDL_OpenGamepad(id);
+    if (!next) return;
+    if (!nk_pad_should_select(current, pad_candidate(next))) {
+        SDL_CloseGamepad(next);
+        return;
+    }
+    if (s_pad) SDL_CloseGamepad(s_pad);
+    s_pad = next;
+}
+
+static void pad_consider(SDL_JoystickID id) {
+    sr_coro_call_on_thread_stack(pad_consider_on_this_stack, &id);
+}
+
+/* An earlier remote must not mask a controller at startup or after a loss. */
+static void pad_rescan(SDL_JoystickID removed) {
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    for (int i = 0; ids && i < count; i++) {
+        if (ids[i] != removed) pad_consider(ids[i]);
+        if (nk_pad_is_controller(pad_candidate(s_pad))) break;
+    }
+    SDL_free(ids);
 }
 
 static VkInstance       s_inst;
@@ -1662,12 +1701,7 @@ int sdl3vk_init(const char *title) {
     }
 
     sdl3vk_init_input_profile();
-    if (SDL_HasGamepad()) {
-        int npads = 0;
-        SDL_JoystickID *ids = SDL_GetGamepads(&npads);
-        if (ids && npads > 0 && pad_allowed(ids[0])) s_pad = SDL_OpenGamepad(ids[0]);
-        SDL_free(ids);
-    }
+    pad_rescan(0);
     fprintf(stderr, "sdl3vk: init ok (%ux%u swapchain, fmt %d, gamepad=%s)\n",
             s_swap_ext.width, s_swap_ext.height, (int)s_swap_fmt, s_pad ? "yes" : "no");
     return 1;
@@ -2158,18 +2192,12 @@ static void poll_input_on_this_stack(void *arg) {
             break;
 #endif
         case SDL_EVENT_GAMEPAD_ADDED:
-            if (!s_pad && pad_allowed(ev.gdevice.which)) s_pad = SDL_OpenGamepad(ev.gdevice.which);
+            pad_consider(ev.gdevice.which);
             break;
         case SDL_EVENT_GAMEPAD_REMOVED:
             if (s_pad && SDL_GetGamepadID(s_pad) == ev.gdevice.which) {
                 SDL_CloseGamepad(s_pad); s_pad = NULL;
-                /* A gamepad still connected takes over, so the player can answer the pause
-                 * with it: its own ADDED event came while this one was open, and was passed by. */
-                int npads = 0;
-                SDL_JoystickID *ids = SDL_GetGamepads(&npads);
-                for (int i = 0; ids && i < npads && !s_pad; i++)
-                    if (ids[i] != ev.gdevice.which && pad_allowed(ids[i])) s_pad = SDL_OpenGamepad(ids[i]);
-                SDL_free(ids);
+                pad_rescan(ev.gdevice.which);
                 /* The controller in use went away mid-game either way: the game pauses. */
                 pause_request_latch(SDL3VK_PAUSE_REQUEST_PAD_LOST);
             }
