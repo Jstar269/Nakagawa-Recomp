@@ -2300,13 +2300,18 @@ def _find_sdl3_runtime_dll() -> Path | None:
 
 def _find_configured_runtime_dll(filename: str) -> Path | None:
     candidates: list[Path] = []
-    configured_dll = os.environ.get("SDL3_DLL")
-    if configured_dll:
-        candidates.append(Path(configured_dll).parent / filename)
-    for variable in ("VULKAN_SDK", "VK_SDK_PATH", "SDL3_DIR", "SDL3_PATH"):
+    # SDL's neighbours supply iconv first. For the Vulkan loader, try the SDK
+    # used by the build before looking beside an explicit SDL DLL (#4422).
+    providers = ("SDL3_DLL", "VULKAN_SDK", "VK_SDK_PATH")
+    if filename == "vulkan-1.dll":
+        providers = ("VULKAN_SDK", "VK_SDK_PATH", "SDL3_DLL")
+    for variable in (*providers, "SDL3_DIR", "SDL3_PATH"):
         configured_root = os.environ.get(variable)
         if configured_root:
             root = Path(configured_root)
+            if variable == "SDL3_DLL":
+                candidates.append(root.parent / filename)
+                continue
             candidates.extend((root / "Bin" / filename,
                                root / "bin" / filename,
                                root / filename))

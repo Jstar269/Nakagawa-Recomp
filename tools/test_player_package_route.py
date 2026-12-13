@@ -625,6 +625,45 @@ class TestPackageRuntimeDependencies(unittest.TestCase):
             self.assertEqual((package / "libiconv-2.dll").read_bytes(), iconv.read_bytes())
             self.assertEqual((package / "vulkan-1.dll").read_bytes(), vulkan.read_bytes())
 
+    def test_runtime_package_prefers_vulkan_loader_over_one_beside_explicit_sdl(self):
+        with tempfile.TemporaryDirectory(prefix="nk-loader-") as temporary:
+            root = Path(temporary)
+            sdl = root / "Separate SDL" / "bin"
+            sdk = root / "Downloaded Tools" / "ucrt64"
+            other = root / "Alternate SDK"
+            for directory in (sdl, sdk / "bin", other / "Bin"):
+                directory.mkdir(parents=True)
+                (directory / "libiconv-2.dll").write_bytes(b"other iconv")
+            (sdl / "SDL3.dll").write_bytes(b"chosen SDL")
+            (sdl / "libiconv-2.dll").write_bytes(b"SDL iconv")
+            (sdl / "vulkan-1.dll").write_bytes(b"SDL loader")
+            (sdk / "bin" / "vulkan-1.dll").write_bytes(b"SDK loader")
+            (other / "Bin" / "vulkan-1.dll").write_bytes(b"alternate loader")
+            for case, primary, alternate, expected in (
+                ("pinned", str(sdk), str(other), b"SDK loader"),
+                ("alternate", str(root / "missing"), str(other), b"alternate loader"),
+                ("fallback", "", "", b"SDL loader"),
+                ("existing", str(sdk), str(other), b"already packaged"),
+            ):
+                with self.subTest(case=case):
+                    package = root / case
+                    package.mkdir()
+                    if case == "existing":
+                        (package / "vulkan-1.dll").write_bytes(b"already packaged")
+                    with (
+                        patch.dict(os.environ, {
+                            "SDL3_DLL": str(sdl / "SDL3.dll"), "SDL3_DIR": "", "SDL3_PATH": "",
+                            "VULKAN_SDK": primary, "VK_SDK_PATH": alternate,
+                        }),
+                        patch("nk_cli._windows_host", return_value=True),
+                        patch("nk_cli._linux_host", return_value=False),
+                        patch("nk_cli._runtime_dll_stager"),
+                    ):
+                        nk_cli._stage_runtime_assets(package)
+                    self.assertEqual((package / "vulkan-1.dll").read_bytes(), expected)
+                    self.assertEqual((package / "SDL3.dll").read_bytes(), b"chosen SDL")
+                    self.assertEqual((package / "libiconv-2.dll").read_bytes(), b"SDL iconv")
+
     def test_runtime_package_fails_closed_without_vulkan_loader(self):
         with tempfile.TemporaryDirectory(prefix="nk-vulkan-package-") as temporary:
             root = Path(temporary)
@@ -638,8 +677,8 @@ class TestPackageRuntimeDependencies(unittest.TestCase):
             package = root / "package"
             package.mkdir()
             with patch.dict(os.environ, {
-                "SDL3_DIR": str(provider), "SDL3_DLL": "",
-                "VULKAN_SDK": str(root / "missing-sdk"),
+                "SDL3_DIR": str(provider), "SDL3_DLL": "", "SDL3_PATH": "",
+                "VULKAN_SDK": str(root / "missing-sdk"), "VK_SDK_PATH": "",
             }):
                 with patch("nk_cli._windows_host", return_value=True), patch("nk_cli.shutil.which", return_value=None):
                     with assert_refuses(self, nk_cli.PackageBuildError, "vulkan-1.dll"):
