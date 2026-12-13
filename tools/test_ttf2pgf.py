@@ -1387,6 +1387,9 @@ class ProjectCodePointCoverageTests(unittest.TestCase):
                 draws = self._latin_faces_draw(stem)
                 full = convert(data, code_points=ttf2pgf.latin_cyrillic_text_code_points(draws), **extra,
                                **arguments).image
+                if index == 8:
+                    self.assertEqual(hashlib.sha256(full).hexdigest(),
+                                     "16cf3f53d7e6780aa37a2008c4661827d56f9ffb2a8f67aa4e95213567089fc3")
                 latin_1 = {code for code in ttf2pgf.latin_1_text_code_points().codes if draws(code)}
                 first = convert(data, code_points=_code_set(latin_1), **extra, **arguments).image
 
@@ -1934,6 +1937,9 @@ def _convert_arguments(tokens: list[str]) -> dict:
     if "--fit-em" in tokens:
         tokens.remove("--fit-em")
         arguments["fit_em"] = True
+    if "--balance-edges" in tokens:
+        tokens.remove("--balance-edges")
+        arguments["balance_edges"] = True
     if "--horizontal-metrics" in tokens:
         at = tokens.index("--horizontal-metrics")
         path = tokens[at + 1].replace("$(PSP_MEASURED_LATIN_METRICS)", _makefile_flags("PSP_MEASURED_LATIN_METRICS")[0])
@@ -2708,6 +2714,61 @@ class HorizontalMetricsTests(CliRefusalMixin):
                 # a row (l); every miss is listed in the manifest, never hidden.
                 letters = {ord(c) for c in string.ascii_letters}
                 self.assertLessEqual(wider & letters, {ord("l")})
+
+    def test_small_regular_leaves_clearance_inside_the_measured_box(self) -> None:
+        """#4284: facing edge columns in abutting boxes, with no extra space or advance."""
+        glyphs = _glyph_map(ProjectLatinStrikeTests._convert(8).glyphs)
+        for pair in ("ei", "on"):
+            with self.subTest(pair=pair):
+                left, right = (glyphs[ord(c)] for c in pair)
+                trailing = left.samples[left.width - 1::left.width]
+                leading = right.samples[::right.width]
+                self.assertLess(max(trailing), 4)
+                # Align rows by the baseline. Count only ink on both sides of a join.
+                overlap = sum(min(sample, leading[y]) for row, sample in enumerate(trailing)
+                              if 0 <= (y := row + right.adjust_y - left.adjust_y) < right.height)
+                self.assertLessEqual(overlap, 7)
+
+    def test_edge_fit_preserves_strokes_weight_and_metrics(self) -> None:
+        tokens = _makefile_flags("PROJECT_LATIN_SMALL_STRIKE_ARGS") + _makefile_flags("PROJECT_LATIN_8_SPACING")
+        options = _convert_arguments(tokens)
+        self.assertTrue(options.pop("balance_edges", False))
+        data, pin = _latin_source("Geist-Regular")
+        stock = convert(data, input_path="Geist-Regular.ttf", output_path="nkltn.pgf", pin=pin,
+                        code_points=_code_set(ProjectLatinStrikeTests.CODES), **options)
+        fitted = ProjectLatinStrikeTests._convert(8)
+        self.assertNotIn("balanced_embolden_x", stock.manifest["parameters"]["horizontal_metrics"])
+        record = fitted.manifest["parameters"]["horizontal_metrics"]
+        strengths = record["balanced_embolden_x"]
+        self.assertEqual((strengths["U+0065"], strengths["U+006F"]), (4, 3))
+        self.assertEqual((record["width_factors"]["U+0065"], record["width_factors"]["U+006F"]), (843, 826))
+        for old, new in zip(stock.glyphs, fitted.glyphs, strict=True):
+            with self.subTest(code=old.code):
+                self.assertEqual(old, dataclasses.replace(new, samples=old.samples))
+                if f"U+{old.code:04X}" not in strengths:
+                    self.assertEqual(old.samples, new.samples)
+                    continue
+                self.assertLessEqual(abs(sum(new.samples) - sum(old.samples)) * 50, sum(old.samples))
+                self.assertLess(max(new.samples[::new.width]), 8)
+                self.assertLess(max(new.samples[new.width - 1::new.width]), 8)
+                old_mask = [int(v >= 8) for v in old.samples]
+                new_mask = [int(v >= 8) for v in new.samples]
+                for row in range(old.height):
+                    self.assertEqual(len(_clusters(old_mask, row, old.width)), len(_clusters(new_mask, row, new.width)))
+
+    def test_stroke_joins_include_diagonals_and_distinguish_disconnected_runs(self) -> None:
+        # Each image has two runs above one. The lower run can touch both or just the first.
+        joined = (8, 7, 8, 0, 8, 0)
+        broken = (8, 7, 8, 8, 7, 0)
+        self.assertEqual(ttf2pgf._stroke_runs(joined, 3), [(2, []), (1, [(0, 0), (1, 0)])])
+        self.assertEqual(ttf2pgf._stroke_runs(broken, 3), [(2, []), (1, [(0, 0)])])
+
+    def test_edge_fit_is_only_enabled_for_the_small_regular_face(self) -> None:
+        for index in range(16):
+            self.assertEqual("--balance-edges" in _makefile_flags(f"PROJECT_LATIN_{index}_SPACING"), index == 8)
+        for extra in ([], ["--horizontal-metrics", self.TABLE, "--horizontal-metrics-slot", "ltn0"],
+                      ["--horizontal-metrics", self.TABLE, "--horizontal-metrics-slot", "ltn8", "--font-type", "Bold"]):
+            self.assert_cli_refused("conflicting-parameters", self.tmp / "out.pgf", FONT, "--balance-edges", *extra)
 
     def test_measured_codes_take_the_table_and_others_keep_the_options(self) -> None:
         plain = _glyph_map(self._convert().glyphs)

@@ -73,6 +73,11 @@ underscore, the braces, the en dash and the per mille sign among them), which st
 conversion manifest lists them. The two lines of Hot Shots Tennis's auto-save dialog come out 215 and 186 pixels long
 against the PSP's 214 and 185, and the copyright lines of Kurulin Fusion's title screen break and line up as on a PSP.
 
+The small regular Latin stand-in (`ltn8`) also lightens the right edge of some letters where the boxes nearly
+touch. This leaves more visible room between letters without moving them or changing the space character.
+The converter keeps each adjusted letter's ink within 2% of its original amount and checks how the strokes
+join at half coverage (rule 19 of the converter specification).
+
 ## Without your PSP's fonts: what changes
 
 You don't need a PSP to play. Missing PSP fonts never stop a game from starting: the fonts above stand in, and the
