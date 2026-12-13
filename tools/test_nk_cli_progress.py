@@ -509,6 +509,57 @@ class NkCliProgressTests(unittest.TestCase):
             row = json.loads(events_path.read_text(encoding="utf-8"))
         self.assertEqual(set(row), {"stage", "status", "message"})
 
+    def test_compile_output_reaches_each_destination_once(self) -> None:
+        # The player redirects both streams to --log-file. A CLI caller may
+        # redirect just one, or keep both separate from the build log.
+        cases = ((True, True, 0), (True, True, 7), (True, False, 7), (False, True, 7), (False, False, 7))
+        for out_to_log, err_to_log, code in cases:
+            with self.subTest(stdout=out_to_log, stderr=err_to_log, code=code), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                log, progress = root / "build.log", root / "progress.jsonl"
+                child = root / "planner.py"
+                child.write_text(
+                    "import os, sys\n"
+                    "with open(os.environ['NK_COMPILE_PROGRESS_FILE'], 'w') as f:\n"
+                    "    print('{\"completed\": 1, \"total\": 2}', file=f)\n"
+                    "print('building')\n"
+                    "print('building')\n"
+                    "if int(sys.argv[1]):\n"
+                    "    print('compiler error: bad input', file=sys.stderr)\n"
+                    "sys.exit(int(sys.argv[1]))\n",
+                    encoding="utf-8",
+                )
+                out, err = root / "stdout.txt", io.StringIO()
+                reporter = nk_cli._BuildProgressReporter(progress, log)
+                with (
+                    contextlib.closing(reporter),
+                    log.open("a", encoding="utf-8") as redirected,
+                    out.open("a", encoding="utf-8") as separate,
+                    contextlib.redirect_stdout(redirected if out_to_log else separate),
+                    contextlib.redirect_stderr(redirected if err_to_log else err),
+                ):
+                    st = nk_cli._PackageBuild(
+                        args=argparse.Namespace(), stage_observer=None, reporter=reporter,
+                        entry={}, entry_root=root, entry_package=root / "package", user_root=root,
+                    )
+                    nk_cli._package_codegen(st)
+                    st.command = [sys.executable, str(child), str(code)]
+                    self.assertEqual(nk_cli._package_compile(st), code or None)
+                lines = log.read_text(encoding="utf-8").splitlines()
+                counts = (sum(line.startswith("COMMAND: ") for line in lines),
+                          lines.count("building"), lines.count("compiler error: bad input"))
+                self.assertEqual(counts, (1, 2, 1 if code else 0))
+                console = out.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(console.count("building"), 0 if out_to_log else 2)
+                self.assertEqual(sum(line.startswith("COMMAND: ") for line in console), int(not out_to_log))
+                self.assertEqual(err.getvalue(), "" if err_to_log else "compiler error: bad input\n")
+                events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+                expected = ["START", "RUNNING"] + (["FAIL"] if code else [])
+                self.assertEqual([event["status"] for event in events], expected)
+                self.assertEqual(events[1]["completed"], 1)
+                if code:
+                    self.assertIn("compiler error: bad input", events[-1]["message"])
+
     def test_package_build_passes_the_progress_file_to_the_planner(self) -> None:
         # The planner reads its progress destination from the environment, under the
         # name both modules use.
