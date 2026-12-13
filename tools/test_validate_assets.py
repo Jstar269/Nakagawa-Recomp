@@ -525,7 +525,9 @@ class SgdStreamTests(ValidatorCliBase):
 
     def test_sgd_backslash_fallback_distinguishes_ambiguous_from_missing(self) -> None:
         archive = _clean_tree(self.tree)
-        (archive / "bgm.sgd").write_bytes(b"SYNTHETIC\0other\\jingle.at3\0other\\ghost.at3\0")
+        (archive / "bgm.sgd").write_bytes(
+            b"\0".join((b"SYNTHETIC", rb"other\jingle.at3", rb"other\ghost.at3", b""))
+        )
         _write_reference(self.ref, {})
         proc = _run_validator(self.tree, self.ref)
 
