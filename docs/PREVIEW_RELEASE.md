@@ -378,6 +378,66 @@ python3 tools/stage_install.py --portable-tar "$OUT/nakagawa-recomp-$VERSION-lin
 
 What is not there yet: the two Linux jobs have not run on a candidate, because they run only on a dispatch from `main` for a frozen candidate; the first such run is their first test, and a failure there is a defect in the job, not a reason to skip it. Without `--approved-bundle` the reference must be a separately approved pin map (the `nakagawa-release-artifact-reference` JSON above). The Linux archive has no `production_smoke` binary.
 
+#### Start the finished Linux archive
+
+Before publishing, run this Bash check on a clean Ubuntu 24.04 host with `xvfb`, `xauth` and the X11 runtime libraries. Use the same `OUT`, `VERSION` and full `CANDIDATE_SHA` as above. The hosted `candidate_linux_start` check exercises the staged folder offscreen. This check opens an X server and starts the player from the audited download in a fresh folder, without repairing any file modes.
+
+```bash
+(
+  set -euo pipefail
+  name="nakagawa-recomp-${VERSION:?}-linux-x64"
+  archive="${OUT:?}/$name.tar.gz"
+  digest=$(sha256sum < "$archive" | cut -d' ' -f1)
+  python3 - "$OUT/portable-tar-record.json" "${CANDIDATE_SHA:?}" "$digest" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    record = json.load(f)
+if (record["source_commit"], record["sha256"]) != tuple(sys.argv[2:]):
+    sys.exit("Wrong candidate or archive digest")
+PY
+  work=$(mktemp -d)
+  work=$(realpath "$work")
+  trap 'rm -rf -- "$work"' EXIT
+  mkdir "$work/test install" "$work/home"
+  tar -xzf "$archive" -C "$work/test install"
+  bin="$work/test install/$name/bin"
+  (cd "$bin/.." && sha256sum --quiet -c SHA256SUMS.txt)
+  player="$bin/nakagawa_player"
+  test -x "$player"
+  for file in "$player" "$bin/libSDL3.so.0" "$bin/libSDL3_ttf.so.0"; do
+    test -f "$file"
+    test ! -L "$file"
+  done
+  cd "$work"
+  env -i PATH=/usr/bin:/bin ldd "$player" | grep -F "libSDL3.so.0 => $bin/libSDL3.so.0 (" >/dev/null
+  clean=(env -i PATH=/usr/bin:/bin HOME="$work/home" SDL_VIDEO_DRIVER=x11
+         SDL_AUDIO_DRIVER=dummy SDL_LOGGING=trace)
+  rc=0
+  "${clean[@]}" timeout 60s "$player" --screenshot "$work/no-display.bmp" >control.log 2>&1 || rc=$?
+  test "$rc" = 1
+  grep -Fq 'SDL_Init failed' control.log
+  "${clean[@]}" xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+    timeout 60s "$player" --screenshot "$work/player.bmp" >player.log 2>&1
+  grep -F "SDL chose video backend 'x11'" player.log
+  python3 - <<'PY'
+import pathlib, struct, sys
+bmp = pathlib.Path("player.bmp").read_bytes()
+if bmp[:2] != b"BM" or len(bmp) < 54:
+    sys.exit("Missing BMP header")
+width, height = struct.unpack_from("<ii", bmp, 18)
+offset, = struct.unpack_from("<I", bmp, 10)
+bits, = struct.unpack_from("<H", bmp, 28)
+stride = ((width * bits + 31) // 32) * 4
+if width <= 0 or height == 0 or bits not in (24, 32) or len(bmp) < offset + stride * abs(height):
+    sys.exit("Incomplete screenshot")
+print(f"Player image {width}x{abs(height)}")
+PY
+  echo "PASS candidate=$CANDIDATE_SHA archive=$name.tar.gz sha256=$digest SDL_video=x11"
+)
+```
+
+Keep the final line, SDL's backend message and the image dimensions with the candidate's release evidence. The first launch must fail at video initialization with no display. The second must report X11 and render the player. A screenshot alone can succeed with a dummy driver. A failed command or missing result blocks this check. Audio output and controller input still need a person to try them on a desktop.
+
 ### Build the Windows installer
 
 The installer is a per-user `Setup.exe` that carries the ZIP's exact files ([#2208](https://github.com/Jstar269/nakagawa-recomp/issues/2208)).
