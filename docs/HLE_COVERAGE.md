@@ -26,8 +26,8 @@ Classes are listed strongest first. A path takes the first class whose source na
 | `hardware-measured` | 64 | 77 |
 | `ppsspp-derived` | 201 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 402 | 187 |
-| `unverified` | 62 | 22 |
+| `synthetic` | 404 | 187 |
+| `unverified` | 60 | 22 |
 | total | 729 | 374 |
 
 The VFPU census also lists 301 forms the runtime refuses at the
@@ -53,6 +53,14 @@ them, so they carry no class; `python tools/vfpu_coverage_report.py` lists them.
 At run time `sr_syscall` logs one line the first time each `unverified` NID with a handler is
 called: `HLE: unverified: <name> (NID 0x<nid>) has no recorded evidence (docs/HLE_COVERAGE.md)`.
 Controlled refusals already log their own line once.
+
+The SAS reverb controls (`__sceSasRevType`, `__sceSasRevParam`, `__sceSasRevEVOL` and
+`__sceSasRevVON`) store settings. Stereo output still plays only the dry mix and ignores
+the dry and wet switches. The first stereo request with an active effect type, wet output
+on and a positive wet volume on either side logs `SAS_REVERB_UNMODELED` once per process.
+Four-channel output carries the raw sends. The synthetic warning test exercises
+`RevType`, `RevEVOL`, `RevVON` and `SetOutputmode`. The mixer does not model reverb
+([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 VFPU forms are reported by word pattern, because a census form is not a word range. For each
 `unverified` form the ledger derives the `(mask, match)` word patterns in `src/rt/hle_evidence.h`:
@@ -676,7 +684,7 @@ a title that translates none has generated code unchanged.
 | `0xd4475aa8` | `sceRegGetKeyInfo` | system | `synthetic` | HLE selftest dispatch |
 | `0xd4b95ffb` | `sceUtilitySavedataUpdate` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xd59ead2f` | `sceKernelWakeupThread` | kernel_thread | `synthetic` | HLE selftest dispatch; unlinked hardware note |
-| `0xd5a229c9` | `__sceSasRevEVOL` | audio | `unverified` | no recorded evidence |
+| `0xd5a229c9` | `__sceSasRevEVOL` | audio | `synthetic` | HLE selftest dispatch |
 | `0xd5c28cc0` | `sceAtracEndEntry` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0xd5ebbbcd` | `__sceSasSetSteepWave` | audio | `synthetic` | HLE selftest dispatch |
 | `0xd61e6961` | `sceKernelReleaseSubIntrHandler` | kernel_interrupt | `synthetic` | HLE selftest dispatch |
@@ -786,7 +794,7 @@ a title that translates none has generated code unchanged.
 | `0xf8f0752e` | `sceFontPixelToPointV` | font | `synthetic` | HLE selftest dispatch |
 | `0xf919f628` | `sceKernelTotalFreeMemSize` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0xf9275d98` | `sceKernelLoadModuleBufferUsbWlan` | kernel_module | `synthetic` | HLE selftest dispatch |
-| `0xf983b186` | `__sceSasRevVON` | audio | `unverified` | no recorded evidence |
+| `0xf983b186` | `__sceSasRevVON` | audio | `synthetic` | HLE selftest dispatch |
 | `0xf9d8eb63` | `sceHttpsEnd` | network | `synthetic` | HLE selftest dispatch |
 | `0xfa324b4e` | `sceNetAdhocGameModeUpdateReplica` | network | `synthetic` | HLE selftest dispatch |
 | `0xfa835cde` | `sceKernelGetTlsAddr` | kernel_memory | `synthetic` | HLE selftest dispatch; unlinked hardware note |

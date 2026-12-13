@@ -1,12 +1,13 @@
 # Compatibility
 
 Status: CURRENT. This page says how far each tested game, and each part of the PSP, gets in Nakagawa Recomp today,
-and what still needs work, with the issue that tracks it. Nakagawa is built not to fake what it can't do yet; one
-known exception is the PSP's sound reverb (SAS effect), which a game can turn on and gets success with no reverb
-played and no log line ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)). When a game needs something Nakagawa
-doesn't support, it usually stops and names the missing piece, but not always: some games end without naming a
-cause, and some keep running on a black screen ([whole library](#whole-library)). This page lists those stopping
-points.
+and what still needs work, with the issue that tracks it. When a game needs something Nakagawa doesn't support,
+it usually stops and names the missing piece. Some games end without naming a cause, and some keep running on a
+black screen ([whole library](#whole-library)). This page lists those stopping points.
+
+Games can also keep running with a missing effect. Nakagawa accepts the PSP's SAS reverb settings but plays
+only the dry mix in stereo, even if the game turns that mix off. The first active stereo reverb request logs
+`SAS_REVERB_UNMODELED` ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 ## Status words
 
@@ -329,9 +330,9 @@ later counts are higher. The [showcase video](https://youtu.be/mddOVOH1U6g) show
 
 ## Subsystem compatibility
 
-Each row comes from the maintained engineering contracts and the live GitHub issues. Where an API or feature isn't
-supported, Nakagawa Recomp stops at a named point instead of pretending it worked; the known exception is the SAS
-reverb ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
+Each row comes from the maintained engineering contracts and the live GitHub issues. Unsupported operations
+usually stop at a named point. SAS reverb logs a warning and lets the game continue
+([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 | Subsystem | State | Current capability & boundaries | Tracking issue |
 | :--- | :--- | :--- | :--- |

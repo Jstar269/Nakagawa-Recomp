@@ -441,14 +441,15 @@ yourself: its pictures come from your copy of the game.
 
 ## When something is not supported yet
 
-Nakagawa is built not to fake what it can't do: it doesn't pretend that
-something unsupported, missing or not built yet worked. One known exception is
-the PSP's sound reverb (SAS effect): a game that turns it on gets success, but
-no reverb is played and nothing is logged
-([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)). When a game needs something
-Nakagawa doesn't support, it usually stops and names the missing piece, but
-not always: some games end without naming a cause, and some keep running on
-a black screen.
+When a game needs something Nakagawa doesn't support, it usually stops and
+names the missing piece. Some games end without naming a cause, and some
+keep running on a black screen.
+
+If you see `SAS_REVERB_UNMODELED`, the game asked for the PSP's reverb
+effect in stereo. Nakagawa tells the game the request succeeded and lets
+it continue. You hear only the dry mix, even if the game asked to turn it off.
+The warning appears once per process
+([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 - **Game not in the built-in list:** a valid PSP disc with no profile yet is
   imported with the **EXPERIMENTAL** badge (see [Status of retail games](#status-of-retail-games)).
