@@ -1085,7 +1085,7 @@ def _help_counts(description: str) -> list[int]:
 _COUNTED_MUTANT_TARGETS = frozenset({
     "ge-vertex-cache-mutants", "ge-list-window-mutants", "ge-aa-line-mutants", "ge-specular-skip-mutants",
     "gpu-coherence-selftest-snapbar-mutants", "gpu-coherence-twin-mutants", "gpu-dst-read-mutants",
-    "gpu-stencil-once-mutants", "gpu-logic-op-mutants", "gpu-line-mutants",
+    "gpu-stencil-once-mutants", "gpu-logic-op-mutants", "gpu-line-mutants", "gpu-mips-mutant",
 })
 
 
