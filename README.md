@@ -129,8 +129,8 @@ the player takes and what you need.
 **If you're stuck:** ask in [Help](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/help) on
 Discussions; [Getting help](#getting-help) says where each kind of question goes.
 
-**To help:** try a game you own and
-[report how far it gets](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/compatibility-reports).
+**To help:** try a game you own and tell us how far it gets in the
+[game report form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=game_report.yml).
 For code, most work needs no game, no disc and no PSP, because the repository tests itself with fixtures it
 generates. Set up on [Windows](docs/SETUP.md) or [Linux](docs/LINUX_DEVELOPMENT.md), run
 `mingw32-make contrib-check` (on Linux, `make contrib-check`), then follow
@@ -253,8 +253,8 @@ You need:
 
 Ratings are the words the player shows. Hot Shots Tennis and the two showcase demos are rated from the player's own record;
 every other rating comes from the game's status in [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md#status-words),
-which has the full detail for every game and every part of the PSP. To report how a game runs, post in
-[Compatibility reports](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/compatibility-reports).
+which has the full detail for every game and every part of the PSP. To report how a game runs, use the
+[game report form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=game_report.yml).
 
 ## How it works
 
@@ -337,8 +337,10 @@ Nakagawa Recomp is a small, early project run by one maintainer, and
 - Stuck setting up the player or building a game: read [`docs/SETUP.md`](docs/SETUP.md) and
   [`docs/YOUR_OWN_GAMES.md`](docs/YOUR_OWN_GAMES.md), then ask in
   [Help](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/help).
-- How far a game gets: [Compatibility reports](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/compatibility-reports),
-  one thread per game.
+- To report how far a game gets, use the
+  [game report form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=game_report.yml).
+- To compare experiences with other players, join
+  [Compatibility reports in Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/compatibility-reports).
 - A bug: the [bug report form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=bug_report.yml),
   after searching the [open issues](https://github.com/Jstar269/Nakagawa-Recomp/issues).
 - A security problem, or a rights-holder concern: privately, as [`SECURITY.md`](SECURITY.md) describes, never in a
@@ -353,7 +355,7 @@ Please don't share game files, decrypted files, private paths or personal data a
 - **Fix something small.** Pick a [good first issue](https://github.com/Jstar269/Nakagawa-Recomp/labels/good%20first%20issue). Check that it is free before you claim it. Use [Contributing without a game disc](CONTRIBUTING.md#contributing-without-a-game-disc) to get started.
 - **Make a game's Ace Mode.** Start with the [Ace Mode or mod proposal form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=ace_mode_proposal.yml). Give each improvement its own line. Read the [enhancement rules](docs/ENHANCEMENT_CONTRACT.md) before you build it.
 
-To talk about how a game ran, use [Compatibility reports in Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/compatibility-reports).
+To talk about a game with other players, join [Compatibility reports in Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions/categories/compatibility-reports).
 
 For code, most work needs no game, no disc and no PSP: the repository tests itself with fixtures it generates.
 
