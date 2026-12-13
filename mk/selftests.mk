@@ -975,9 +975,12 @@ psmf-media-focused-selftest: native-core-objects-core $(PSMF_MEDIA_FOCUSED_RT_OB
 
 # The focused link (#307) builds the runtime scheduler and SDL3 audio backend. Only the
 # Linux aggregate can omit it, and only after discovery. A clean goal bypasses discovery.
-# Keep the direct target and builds that require or explicitly select SDL3 unchanged.
-NATIVE_CORE_NO_SDL3 := $(if $(strip $(SDL3_DIR) $(filter 1,$(NK_REQUIRE_SDL3)) \
-    $(filter clean distclean clean-preview,$(MAKECMDGOALS))),,$(filter posix-Linux-none,$(NK_TARGET_OS)-$(HOST_KIND)-$(SDL3_PROVIDER)))
+# An explicit media goal must never be announced as skipped, even in a mixed invocation.
+NATIVE_CORE_NO_SDL3 := $(filter posix-Linux-none,$(NK_TARGET_OS)-$(HOST_KIND)-$(SDL3_PROVIDER))
+ifneq ($(strip $(SDL3_EXPLICIT_REQUEST) $(filter 1,$(NK_REQUIRE_SDL3)) \
+    $(filter clean distclean clean-preview psmf-media-focused-selftest,$(MAKECMDGOALS))),)
+NATIVE_CORE_NO_SDL3 :=
+endif
 ifeq ($(NATIVE_CORE_NO_SDL3),)
 native-core-tests: psmf-media-focused-selftest
 endif

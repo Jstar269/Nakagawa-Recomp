@@ -162,7 +162,9 @@ subset**. It prints `SKIP psmf-media-focused-selftest` because that test links t
 audio backend. The core, player and other selftests still run. `tex-scale-selftest`,
 `nk-ui-overlay-host-selftest`, `nk-ui-sdlr-selftest` and the SDL translation part of
 `nk-ui-focus-selftest` report their own skips. Install SDL3 and set `NK_REQUIRE_SDL3=1` to make
-missing SDL3 a failure. Run `clean` separately so Make checks for SDL3.
+missing SDL3 a failure. Setting `SDL3_DIR` or `SDL3_PATH` also keeps the full suite, even if
+the path is wrong. Naming `psmf-media-focused-selftest` alongside `native-core-tests` runs
+the media test once. Run `clean` separately so Make checks for SDL3.
 
 On a Linux host with no SDL3 installed, `NK_HEADLESS_SDL3=1` builds the selftests that open no
 window and touch no GPU or audio device against a test-only stand-in for the SDL3 thread, timer and
