@@ -1471,6 +1471,44 @@ class PackageCacheTests(unittest.TestCase):
             shutil.copyfile(root / "nk-fake-cc", moved / "nk-fake-cc")
             self.assertEqual(self._identity(environment, moved_programs, root=moved), first)
 
+    def test_object_key_tracks_the_compiler_and_assembler_only(self) -> None:
+        environment, programs = self._fake_toolchain(self.root)
+        driver = self.root / environment["CC"]
+        command = package_cache.parse_compile_command("nk-fake-cc -c a.c -o a.o")
+
+        def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "-v":
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="fixed version")
+            name = argv[1].removeprefix("-print-prog-name=")
+            return subprocess.CompletedProcess(argv, 0, stdout=str(programs[name]), stderr="")
+
+        def key() -> str:
+            identity = package_cache.object_compiler_identity(environment["CC"], environment=environment)
+            assert identity is not None
+            return str(package_cache.object_cache_key(
+                command, compiler_identity_text=identity, build_dir="", preprocessed=b"int x;\n",
+            ))
+
+        with mock.patch.object(package_cache.shutil, "which", return_value=str(driver)), \
+                mock.patch.object(package_cache.subprocess, "run", side_effect=run):
+            original = key()
+            for name in ("cc1", "as", "ld"):
+                with self.subTest(program=name):
+                    path = programs[name]
+                    before = path.read_bytes()
+                    path.write_bytes(before.upper())
+                    changed = key()
+                    path.write_bytes(before)
+                    if name == "ld":
+                        self.assertEqual(changed, original)
+                    else:
+                        self.assertNotEqual(changed, original)
+                    self.assertEqual(key(), original)
+
+            programs["as"].unlink()
+            self.assertIsNone(package_cache.object_compiler_identity(environment["CC"], environment=environment))
+        self.assertIn("|as:unavailable|", self._identity(environment, programs, root=self.root))
+
     def test_compiler_identity_changes_the_native_key_alone(self) -> None:
         old = self.key(compiler="gcc:" + "1" * 64)
         new = self.key(compiler="gcc:" + "1" * 64 + "|version=16.2.0|as:" + "2" * 64)
