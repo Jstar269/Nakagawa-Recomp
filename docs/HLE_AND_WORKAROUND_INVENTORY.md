@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **725** (dedicated **675**, fake_success **3**, controlled_unsupported **47**).
-Semantic handler census: **652** handlers across **30** API families, covering **682** handler-associated NID registrations.
+Registered NIDs: **729** (dedicated **680**, fake_success **3**, controlled_unsupported **46**).
+Semantic handler census: **657** handlers across **30** API families, covering **687** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 23 |
-| `partial` | 425 | 438 |
+| `partial` | 430 | 443 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 7 |
 | `unreviewed` | 209 | 213 |
@@ -76,7 +76,7 @@ Semantic handler census: **652** handlers across **30** API families, covering *
 | `sceMp3` | 0 | 2 | 0 | 0 | 20 | 22 | 22 |
 | `sceMpeg` | 0 | 12 | 0 | 2 | 26 | 40 | 40 |
 | `sceMpegbase` | 0 | 6 | 0 | 0 | 0 | 6 | 6 |
-| `sceNet` | 0 | 48 | 0 | 0 | 13 | 61 | 61 |
+| `sceNet` | 0 | 53 | 0 | 0 | 13 | 66 | 66 |
 | `sceNp` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceOpen` | 0 | 0 | 0 | 0 | 1 | 1 | 1 |
 | `scePower` | 0 | 19 | 0 | 0 | 0 | 19 | 24 |
@@ -89,7 +89,7 @@ Semantic handler census: **652** handlers across **30** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 1 | 0 | 0 | 1 | 2 | 3 |
-| **Total** | **14** | **425** | **1** | **3** | **209** | **652** | **682** |
+| **Total** | **14** | **430** | **1** | **3** | **209** | **657** | **687** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -425,9 +425,11 @@ Semantic handler census: **652** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_update_stall_unknown_id
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_guest_sentinel
 - **`h_GeSetCallback`** (`sceGe`): `sceGeSetCallback` (0xa4fc06a4)
-  - Limitation: registration with null handlers returning an ID is captured on the PSP-3000 (the P1/P2 envelope is CAPTURED, not acceptance-eligible); the PSP returned 1 for the first registration it saw while this runtime hands out the lowest free ID from 0, the table size (16 here) and the full-table result are not measured, and a struct that is not readable returns the illegal-address code unmeasured (#341)
+  - Limitation: registration with null handlers returning an ID is captured on the PSP-3000 (the P1/P2 envelope is CAPTURED, not acceptance-eligible); the PSP returned 1 for the first registration it saw while this runtime hands out the lowest free ID from 0, the table size (16 here) is not measured, a full table returns 0x80000022 following uOFW and recorded by no PSP cell, and a struct that is not readable returns the illegal-address code unmeasured (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-NULLCODE-001: sceGeSetCallback with a {NULL, NULL} struct returned ID 1 and queued no handler)
+  - Evidence: uOFW src/kd/ge/ge.c (f7b0623168842f02cddbdbf9437ac0c2380c51c8, MIT): with all 16 IDs set, sceGeSetCallback returns 0x80000022 and registers nothing
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_guest_sentinel
+  - Evidence: tests/native/hle_thread_selftest.c:test_ge_set_callback_full_table_refuses
 - **`h_GeUnsetCallback`** (`sceGe`): `sceGeUnsetCallback` (0x05db22ce)
   - Limitation: unsetting a registered ID returning 0 is captured on the PSP-3000 (CAPTURED, not acceptance-eligible); an ID outside the 16-entry table is refused with 0x80000100 and an unregistered ID inside it returns 0, both following uOFW and recorded by no PSP cell (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-NULLCODE-001: sceGeUnsetCallback of the ID that sceGeSetCallback returned gave 0)
@@ -1387,6 +1389,33 @@ Semantic handler census: **652** handlers across **30** API families, covering *
   - Limitation: PPSSPP-derived, not PSP-measured (derived-translated from PPSSPP rev 3bc60270eae3069f13dfbfdb7292a7e1375de6f6); stays fail-closed (0x80010086) unless SR_ADHOC_ENABLED=1 (#1139)
   - Evidence: tests/native/hle_thread_selftest.c:test_adhoc_offline_refusal_stays_closed
   - Evidence: tests/native/hle_thread_selftest.c:test_adhoc_online_all_39_handlers_real_tcp
+- **`h_NetApctlAddHandler`** (`sceNet`): `sceNetApctlAddHandler` (0x8abadd51)
+  - Limitation: callbacks never run while disconnected. A full table takes precedence even over an unmapped handler (PPSSPP-derived). NULL or unmapped handlers with space available and calls outside initialized Apctl stop by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): the same callback gets ids 0 and 1. After deleting id 1 a distinct callback gets 1, then a third returns 0x80410a0f
+  - Evidence: PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): with Apctl initialized and disconnected, a first and a second handler get ids; with those two added, the second function again and NULL return 0x80410a0f; a freed id is given again
+  - Evidence: PPSSPP Core/HLE/sceNet.cpp:sceNetApctlAddHandler and NetApctl_AddHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): two handlers for a game, checked first, and the lowest free id from 0
+- **`h_NetApctlDelHandler`** (`sceNet`): `sceNetApctlDelHandler` (0x5963991b)
+  - Limitation: 0x80410a82 for ids from 2 up other than 2, 99, 100 and -1 is PPSSPP-derived. Each modelled error logs once. Calls outside initialized Apctl stop by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): ids 2 and 99 return 0x80410a82. Deleting the duplicate registration succeeds
+  - Evidence: PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): DelHandler of an added id returns 0, again on the freed id 0x80410a09, and ids 100 and -1 return 0x80410a82
+  - Evidence: PPSSPP Core/HLE/sceNet.cpp:sceNetApctlDelHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): every id from the two-handler limit up returns 0x80410a82
+- **`h_NetApctlGetState`** (`sceNet`): `sceNetApctlGetState` (0x5deac81b)
+  - Limitation: only initialized, disconnected Apctl with WLAN on. Unsupported ordering or an invalid output span stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): GetState returns 0 and writes state 0
+- **`h_NetApctlInit`** (`sceNet`): `sceNetApctlInit` (0xe2f91f9b)
+  - Limitation: disconnected Inet with WLAN on only. No thread is created. The smallest successful stack is unknown. Other successes above 0x200 within priorities 0x08-0x77 are PPSSPP-derived and log once. Unsupported arguments, later Inet lifetimes and Inet Term while active stop by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): with stack 0x1600 priorities 0x08, 0x30 and 0x77 succeed, 0x07 and 0x78 return 0x80020193. At priority 0x30 stacks 0x1ff and 0x200 return 0x80410a0e
+  - Evidence: PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): after Net and Inet setup with no access point, sceNetApctlInit(0x1600, 0x30) returns 0, again 0x80410a01, and Init after Term 0 in the same Inet lifetime
+  - Evidence: PPSSPP Core/HLE/sceNet.cpp:sceNetApctlInit (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): Init consults only the initialized flag, whatever its stack size and priority
+- **`h_NetApctlTerm`** (`sceNet`): `sceNetApctlTerm` (0xb3edd0ec)
+  - Limitation: disconnected Inet with WLAN on only. Term with handlers still added or in a later Inet lifetime stops by name. LoadExec resets Apctl and its handlers
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): Term before the first Init returns 0
+  - Evidence: PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): Term after Init returns 0 and Term again returns 0, with no handler left added
 - **`h_NetEtherNtostr`** (`sceNet`): `sceNetEtherNtostr` (0x89360950)
   - Limitation: formats a readable six-byte MAC address into the bounded 18-byte lowercase text form without a network stack and returns the text address; the return value (PPSSPP treats the call as void), invalid pointer precedence and the complete text domain are not hardware measured
   - Evidence: tests/native/hle_thread_selftest.c:test_named_refusals
@@ -2013,7 +2042,7 @@ Disc modules with no HLE handler, such as `psmf.prx` and the small `libccc`, `li
 hash libraries, always run as translated code, so there is nothing to compare for them.
 `sceAtrac3plus`, `sceSasCore` and `sceMp3` are HLE only. No surveyed title translates a disc
 module for them, and their importers would otherwise load the firmware copy, which the project
-never carries. For the same reason HLE is the only path for `sceMpeg` in titles that do not ship
+never ships and cannot run yet (the user's own copy is planned, #4143). For the same reason HLE is the only path for `sceMpeg` in titles that do not ship
 `mpeg.prx`.
 
 **Comparing the two forms.** Where both forms exist, the HLE handler can be checked against the

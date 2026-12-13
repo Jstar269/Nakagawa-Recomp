@@ -390,6 +390,43 @@ static void test_boot_events(void) {
 
 /* #2151: each start-up outcome gives its path, and the event line the runtime writes reads
    back as that path in the player. */
+static void test_preset_refusal_events(void) {
+    static const struct { NkTwinRefusal reason; const char *wire; } cases[] = {
+        {NK_TWIN_REFUSAL_FORMAT_BLIT, "BOOT_EVENT phase=twin_refused reason=format_blit"},
+        {NK_TWIN_REFUSAL_STARTUP, "BOOT_EVENT phase=twin_refused reason=startup_failed"},
+        {NK_TWIN_REFUSAL_ALLOCATION, "BOOT_EVENT phase=twin_refused reason=allocation_failed"}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        CHECK(strcmp(nk_twin_refusal_event(cases[i].reason), cases[i].wire) == 0,
+              "full colour refusal has the documented wire name");
+        char timed[160];
+        snprintf(timed, sizeof(timed), "%s t_ns=123\r\n", cases[i].wire);
+        CHECK(nk_twin_refusal_event_parse(timed) == cases[i].reason,
+              "full colour refusal survives a timestamp and line end");
+    }
+    CHECK(nk_twin_refusal_event(NK_TWIN_REFUSAL_NONE) == NULL &&
+          nk_twin_refusal_event(NK_TWIN_REFUSAL_UNKNOWN) == NULL &&
+          nk_twin_refusal_event((NkTwinRefusal)99) == NULL,
+          "a missing or unknown refusal emits no event");
+    CHECK(nk_twin_refusal_event_parse("BOOT_EVENT phase=twin_refused reason=format_blit_extra") == NK_TWIN_REFUSAL_UNKNOWN &&
+          nk_twin_refusal_event_parse("BOOT_EVENT phase=twin_refused reason=new_reason t_ns=5\n") == NK_TWIN_REFUSAL_UNKNOWN &&
+          nk_twin_refusal_event_parse("BOOT_EVENT phase=twin_refused reason=") == NK_TWIN_REFUSAL_UNKNOWN,
+          "a full colour refusal whose reason this build does not know is still a refusal");
+    CHECK(nk_twin_refusal_event_parse(NULL) == NK_TWIN_REFUSAL_NONE &&
+          nk_twin_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=startup_failed") == NK_TWIN_REFUSAL_NONE &&
+          nk_twin_refusal_event_parse("BOOT_EVENT phase=twin_refusedX reason=format_blit") == NK_TWIN_REFUSAL_NONE &&
+          nk_twin_refusal_event_parse("stderr: BOOT_EVENT phase=twin_refused reason=format_blit") == NK_TWIN_REFUSAL_NONE,
+          "other messages do not become full colour refusals");
+    CHECK(strcmp(nk_fsr1_refusal_event(NK_FSR1_REFUSAL_IMAGE_LIMIT),
+                 "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_limit") == 0 &&
+          nk_fsr1_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_limit t_ns=123") == NK_FSR1_REFUSAL_IMAGE_LIMIT,
+          "a refused FSR 1 size reports the device limit");
+    CHECK(strcmp(nk_fsr1_refusal_event(NK_FSR1_REFUSAL_IMAGE_ALLOCATION),
+                 "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_allocation") == 0 &&
+          nk_fsr1_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_allocation\n") == NK_FSR1_REFUSAL_IMAGE_ALLOCATION,
+          "a refused FSR 1 allocation has its own reason");
+}
+
 static void test_render_path(void) {
     static const struct {
         bool vulkan_asked, vulkan_started, gpu_ge_asked, gpu_ge_started, vulkan_cpu;
@@ -1162,6 +1199,7 @@ int main(void) {
     test_read_file_bounded();
     test_size_format();
     test_boot_events();
+    test_preset_refusal_events();
     test_render_path();
     test_render_missing_features();
     test_render_fallback_event();

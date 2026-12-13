@@ -153,8 +153,9 @@ class RedactionTests(unittest.TestCase):
                 self.assertEqual(rb._newest([vanished, present]), [present])
 
     def test_unrelated_text_is_unchanged(self) -> None:
+        # A drive path is a local path, so it is replaced (#4327); the other lines stay.
         text = "[PLAYER] boot ok\nD:/Games/psp/game.iso\n/opt/nakagawa/bin\n"
-        self.assertEqual(rb.redact_text(text, IDENTITY), text)
+        self.assertEqual(rb.redact_text(text, IDENTITY), "[PLAYER] boot ok\n<path>\n/opt/nakagawa/bin\n")
 
     def test_environment_identity_reads_the_account(self) -> None:
         env = {"USERPROFILE": f"C:\\{USERS}\\Zed", "HOME": f"/{HOMEDIR}/zed", "USERNAME": "Zed", "USER": "zed",
@@ -193,6 +194,48 @@ class RedactionTests(unittest.TestCase):
         scrubbed = rb._scrub_json({"accounts": [{"name": "ok", "password": marker}]})
         self.assertEqual(scrubbed, {"accounts": [{"name": "ok", "password": "<removed>"}]})
         self.assertNotIn(marker, json.dumps(scrubbed))
+
+
+class OutsideProfilePathTests(unittest.TestCase):
+    """A path outside the profile folder (a drive, a UNC share, a WSL drive mount) is replaced by
+    ``<path>`` to the end of its line, as a profile folder is; other text stays (#4327)."""
+
+    def test_drive_unc_and_mount_paths_are_replaced(self) -> None:
+        cases = {
+            "D:\\Games\\SyntheticTitle\\EBOOT.PBP": "<path>",
+            "D:/Games/SyntheticTitle/EBOOT.PBP": "<path>",
+            "d:\\\\Games\\\\SyntheticTitle\\\\x": "<path>",                 # JSON-escaped
+            "\\\\\\\\NASBOX\\\\media\\\\games": "<path>",                  # JSON-escaped UNC share
+            "\\\\NASBOX\\media\\games\\x.iso": "<path>",
+            "\\\\?\\D:\\Games\\x": "<path>",
+            "file:///D:/Games/x": "<path>",
+            "/mnt/d/Games/SyntheticTitle/x": "<path>",
+            "step 3 ok: D:\\Games\\x, then done": "step 3 ok: <path>, then done",
+            "[Errno 2] No such file or directory: 'D:\\Games\\x.py'":
+                "[Errno 2] No such file or directory: '<path>'",
+            "D:\\Program Files (x86)\\Games\\x": "<path>",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(rb.redact_text(text, rb.Identity()), expected)
+
+    def test_a_posix_home_of_another_account_is_a_home_folder(self) -> None:
+        out = rb.redact_text(f"/{HOMEDIR}/otheruser/games/x and /{USERS}/otheruser/y", IDENTITY)
+        self.assertEqual(out, "~/games/x and ~/y")
+        self.assertNotIn("otheruser", out)
+
+    def test_other_text_and_the_disc_id_stay_readable(self) -> None:
+        keep = [
+            "nk_doctor printed nothing (exit 1): ModuleNotFoundError: No module named 'nk_core'",
+            "disc ULUS10591 region NA, 2.5/3 frames at 60 fps",
+            "src/player/main.c:2389 and tools/nk_cli.py:4991",
+            "time 12:30:44, a note: ok, a/b and /usr/lib/x",
+            "https://example.invalid/page and file:/x",
+            f"C:\\{USERS}\\Public\\Documents",          # a generic profile folder keeps its shape
+        ]
+        for text in keep:
+            with self.subTest(text=text):
+                self.assertEqual(rb.redact_text(text, IDENTITY), text)
 
 
 class ExclusionTests(unittest.TestCase):
@@ -686,6 +729,60 @@ class BundleTests(unittest.TestCase):
         self.assertIn("GPU on <host>", about_out)
         self.assertNotIn(HOST.lower(), about_out.lower())
 
+    def test_doctor_output_drive_and_unc_paths_never_reach_nk_doctor_txt(self) -> None:
+        """A drive or UNC path in what nk_doctor prints (#4327) is replaced in nk_doctor.txt."""
+        doctor_text = ('{"checks": [{"name": "toolchain", "detail": "D:\\\\Games\\\\SyntheticTitle\\\\x.iso"}],'
+                       ' "share": "\\\\\\\\NASBOX\\\\media"}')
+        plan = rb.build_plan(
+            self.fx.inputs(), IDENTITY, ROOT, now=NOW,
+            doctor=lambda _r: doctor_text, gpu=lambda: ["GPU"], memory=lambda: None,
+        )
+        doctor_out = next(e for e in plan.entries if e.arcname == "nk_doctor.txt").data.decode("utf-8")
+        for needle in ("syntheticTitle", "nasbox", "games"):
+            self.assertNotIn(needle.lower(), doctor_out.lower())
+        self.assertIn('"detail": "<path>"', doctor_out)
+        self.assertIn('"share": "<path>"', doctor_out)
+        self.assertIn('"name": "toolchain"', doctor_out)
+
+    def test_doctor_zip_redacts_a_path_after_public_documents(self) -> None:
+        public = f"C:\\{USERS}\\Public\\Documents"
+        for private in (r"D:\SyntheticDrive\game.iso", "\\\\SYNTHETIC-NAS\\media\\game.iso"):
+            with self.subTest(private=private):
+                plan = rb.build_plan(
+                    self.fx.inputs(), IDENTITY, ROOT, now=NOW,
+                    doctor=lambda _r, private=private: f"Checked {public} then {private}",
+                    gpu=lambda: [], memory=lambda: None,
+                )
+                with self.written(plan) as archive:
+                    doctor_out = archive.read("nk_doctor.txt").decode("utf-8")
+                self.assertEqual(doctor_out, f"Checked {public} then <path>\n")
+
+    def test_doctor_zip_redacts_share_after_json_escaped_newline(self) -> None:
+        for separator in ("\n", "\r", "\t"):
+            with self.subTest(separator=repr(separator)):
+                detail = "Toolchain found" + separator + BS * 2 + "SYNTHETIC-NAS" + BS + "media" + BS + "game.iso"
+                doctor_text = json.dumps({"checks": [{"name": "toolchain", "detail": detail}]})
+                plan = rb.build_plan(
+                    self.fx.inputs(), IDENTITY, ROOT, now=NOW,
+                    doctor=lambda _r, text=doctor_text: text, gpu=lambda: [], memory=lambda: None,
+                )
+                with self.written(plan) as archive:
+                    doctor_out = archive.read("nk_doctor.txt").decode("utf-8")
+                self.assertEqual(json.loads(doctor_out)["checks"][0],
+                                 {"name": "toolchain", "detail": "Toolchain found" + separator + "<path>"})
+                for marker in ("SYNTHETIC-NAS", "media", "game.iso"):
+                    self.assertNotIn(marker, doctor_out)
+
+    def test_doctor_zip_redacts_the_last_wsl_drive_letter(self) -> None:
+        plan = rb.build_plan(
+            self.fx.inputs(), IDENTITY, ROOT, now=NOW,
+            doctor=lambda _r: "Checked /mnt/z/SyntheticMount/game.iso",
+            gpu=lambda: [], memory=lambda: None,
+        )
+        with self.written(plan) as archive:
+            doctor_out = archive.read("nk_doctor.txt").decode("utf-8")
+        self.assertEqual(doctor_out, "Checked <path>\n")
+
     def test_write_bundle_clamps_pre_1980_timestamp_and_compresses_entries(self) -> None:
         """write_bundle must clamp pre-1980 clocks to 1980 and store entries with ZIP_DEFLATED."""
         plan = build(self.fx.inputs())
@@ -697,6 +794,101 @@ class BundleTests(unittest.TestCase):
             for info in infos:
                 self.assertEqual(info.date_time[0], 1980)
                 self.assertEqual(info.compress_type, zipfile.ZIP_DEFLATED)
+
+
+class InstalledCopyGapTests(unittest.TestCase):
+    """#4316: a report from an installed copy (no .git, no --region) and nk_doctor under embeddable Python."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.fx = Fixture(self.base)
+        # The staged layout: a folder with tools/ and no .git, as tools/stage_install.py exports it.
+        self.staged = self.base / "staged"
+        (self.staged / "tools").mkdir(parents=True)
+        (self.staged / "tools" / "nk_cli.py").write_text("# staged\n", encoding="utf-8")
+
+    def about_for(self, **kwargs: object) -> str:
+        plan = rb.build_plan(self.fx.inputs(**kwargs), IDENTITY, self.staged, now=NOW, doctor=no_doctor,
+                             gpu=no_gpu, memory=lambda: 16 * 1024 ** 3)
+        data: bytes = next(e for e in plan.entries if e.arcname == "about.txt").data
+        return data.decode("utf-8")
+
+    def test_about_names_the_build_commit_and_the_region_of_the_disc_id(self) -> None:
+        """about.txt takes the commit the player was built from, and the region the disc id states."""
+        about = self.about_for(title_id="ULUS10041", region="", build_commit="0123abc")
+        self.assertIn("Source commit: 0123abc\n", about)
+        self.assertIn("Region: NA\n", about)
+
+    def test_a_region_given_by_the_caller_wins_over_the_disc_id(self) -> None:
+        self.assertIn("Region: EU\n", self.about_for(title_id="ULUS10041", region="EU"))
+
+    def test_an_unlisted_disc_id_region_stays_unknown(self) -> None:
+        self.assertIn("Region: unknown\n", self.about_for(title_id="TEST00001", region=""))
+
+    def test_a_missing_build_commit_without_git_stays_unknown(self) -> None:
+        self.assertIn("Source commit: unknown\n", self.about_for(build_commit=""))
+
+    def test_the_player_hands_the_report_the_commit_its_about_page_shows(self) -> None:
+        """Source-shape check (the repo's pattern for main.c, which has no unit seam): the player's report
+        thread passes NK_PLAYER_BUILD_COMMIT, the macro the About page shows, as --build-commit."""
+        main = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        start = main.index("static int SDLCALL player_report_thread_main(")
+        body = main[start:main.index("\n}\n", start)]
+        self.assertIn('argv[argc++] = "--build-commit";\n'
+                      "        argv[argc++] = NK_PLAYER_BUILD_COMMIT;\n", body)
+
+    def test_run_doctor_starts_when_the_script_folder_is_not_on_the_path(self) -> None:
+        """The player's embeddable Python does not put the script's folder on sys.path (PYTHONSAFEPATH
+        models that): nk_doctor must still import its own modules beside it."""
+        root = self.base / "doctor-root"
+        (root / "tools").mkdir(parents=True)
+        (root / "tools" / "doctor_helper_4316.py").write_text("ANSWER = '{\"ok\": true}'\n", encoding="utf-8")
+        (root / "tools" / "nk_doctor.py").write_text(
+            "import doctor_helper_4316\nprint(doctor_helper_4316.ANSWER)\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"PYTHONSAFEPATH": "1"}):
+            self.assertEqual(rb.run_doctor(root), '{"ok": true}')
+
+    def test_run_doctor_says_why_it_printed_nothing(self) -> None:
+        root = self.base / "crash-doctor-root"
+        (root / "tools").mkdir(parents=True)
+        (root / "tools" / "nk_doctor.py").write_text(
+            "import sys\nsys.exit('the check could not start')\n", encoding="utf-8")
+        self.assertEqual(rb.run_doctor(root, include_failure_detail=True),
+                         "nk_doctor printed nothing (exit 1): the check could not start.")
+
+    def test_doctor_failure_does_not_export_stderr(self) -> None:
+        private_path = r"Q:\SyntheticLibrary\example.iso"
+        diagnostic = f"Cannot open {private_path}"
+        (self.staged / "tools" / "nk_doctor.py").write_text(
+            f"import sys\nsys.exit({diagnostic!r})\n", encoding="utf-8")
+        plan = rb.build_plan(self.fx.inputs(), IDENTITY, self.staged, now=NOW,
+                             gpu=no_gpu, memory=lambda: None)
+        written = rb.write_bundle(plan, self.base / "reports", now=NOW)
+        with zipfile.ZipFile(written) as archive:
+            doctor = archive.read("nk_doctor.txt").decode("utf-8")
+        self.assertNotIn(private_path, doctor)
+        self.assertEqual(doctor, "nk_doctor printed nothing (exit 1).\n")
+
+    def bundled_doctor_failure(self, error: Exception) -> str:
+        (self.staged / "tools" / "nk_doctor.py").touch()
+        with mock.patch.object(rb.subprocess, "run", side_effect=error) as launch:
+            plan = rb.build_plan(self.fx.inputs(build_commit="0123abc"), IDENTITY, self.staged, now=NOW,
+                                 gpu=no_gpu, memory=lambda: None)
+        launch.assert_called_once()
+        written = rb.write_bundle(plan, self.base / "reports", now=NOW)
+        with zipfile.ZipFile(written) as archive:
+            return archive.read("nk_doctor.txt").decode("utf-8")
+
+    def test_doctor_launch_failure_does_not_export_exception(self) -> None:
+        error = OSError("synthetic doctor launch diagnostic")
+        self.assertEqual(self.bundled_doctor_failure(error), "nk_doctor could not run.\n")
+
+    def test_doctor_timeout_does_not_export_command(self) -> None:
+        command = [r"Q:\SyntheticInstall\python.exe", r"Q:\SyntheticInstall\tools\nk_doctor.py", "--json"]
+        error = subprocess.TimeoutExpired(command, timeout=90)
+        self.assertEqual(self.bundled_doctor_failure(error), "nk_doctor timed out.\n")
 
 
 class NoNetworkTests(unittest.TestCase):

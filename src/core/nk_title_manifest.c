@@ -5510,6 +5510,95 @@ static bool nk_title_manifest_read_experimental_profile_impl(
     return valid;
 }
 
+bool nk_title_manifest_read_package_title(
+    const NkRuntimePackageInfo *package, const char *disc_id, const char *title_id,
+    NkTitleEntrySnapshot *out_title, char *error_buf, size_t error_buf_len) {
+    if (error_buf && error_buf_len) error_buf[0] = '\0';
+    if (out_title) memset(out_title, 0, sizeof(*out_title));
+    char normalized[10], digest[65];
+    char *text = NULL;
+    size_t length = 0;
+    if (!package || !out_title || !title_id ||
+        !nk_manifest_normalize_disc_id(disc_id, normalized) ||
+        !package->launch_manifest_path[0] ||
+        !package_read_json(package->launch_manifest_path, NK_MANIFEST_MAX_BYTES,
+                           NULL, &text, &length, error_buf, error_buf_len)) return false;
+    package_hash_bytes(text, length, digest);
+    if (strcmp(digest, package->launch_manifest_sha256) != 0) {
+        free(text);
+        if (error_buf && error_buf_len) snprintf(error_buf, error_buf_len,
+            "Packaged title manifest differs from the build input.");
+        return false;
+    }
+    OverlayStorageSlot *validated = (OverlayStorageSlot *)calloc(1, sizeof(*validated));
+    bool matches = false;
+    if (validated) {
+        nk_title_catalog_lock();
+        bool parsed = nk_manifest_validate_buffer_locked(
+            text, length, false, validated, error_buf, error_buf_len);
+        const NkTitleEntry *title = &validated->entry;
+        matches = parsed && title->id && strcmp(title->id, title_id) == 0 &&
+            title->primary_disc_id && strcmp(title->primary_disc_id, normalized) == 0 &&
+            nk_title_catalog_snapshot_copy_locked(title, out_title);
+        nk_title_catalog_unlock();
+    }
+    free(validated);
+    free(text);
+    if (!matches && error_buf && error_buf_len && !error_buf[0]) {
+        snprintf(error_buf, error_buf_len,
+            "Packaged title manifest is invalid or does not match the library disc.");
+    }
+    return matches;
+}
+
+static bool package_entry_matches(const JsonNode *node, uint32_t address) {
+    char expected[11];
+    const char *actual = NULL;
+    snprintf(expected, sizeof(expected), "0x%08x", (unsigned)address);
+    return package_string(node, &actual) && strcmp(actual, expected) == 0;
+}
+
+bool nk_title_manifest_read_package_title_for_display(
+    const char *user_data_root, const char *disc_id, const char *enhancement_package_id,
+    const char *title_id, uint32_t player_abi_version, NkTitleEntrySnapshot *out_title,
+    char *error_buf, size_t error_buf_len) {
+    if (error_buf && error_buf_len) error_buf[0] = '\0';
+    if (out_title) memset(out_title, 0, sizeof(*out_title));
+    char normalized[10], relative[NK_MAX_PATH], root[NK_MAX_PATH * 2];
+    char path[NK_MAX_PATH * 2], *text = NULL;
+    size_t length = 0;
+    if (!user_data_root || !out_title || !title_id ||
+        !nk_manifest_normalize_disc_id(disc_id, normalized) ||
+        !package_variant_relative(normalized, enhancement_package_id, relative, sizeof(relative)) ||
+        !package_join_path(root, sizeof(root), user_data_root, relative) ||
+        !package_path_is_within(user_data_root, root) ||
+        !package_direct_file(root, "package.json", path, sizeof(path)) ||
+        !package_read_json(path, NK_MANIFEST_MAX_BYTES, NULL, &text, &length,
+                           error_buf, error_buf_len)) return false;
+    JsonNode *package = json_parse(text, length, error_buf, error_buf_len);
+    free(text);
+    if (!package) return false;
+    const char *exe_relative = NULL, *exe_hash = NULL, *input_exe_hash = NULL;
+    NkRuntimePackageInfo info = {0};
+    bool valid = package_validate_contract(package, title_id, player_abi_version,
+                    &exe_relative, &exe_hash, &input_exe_hash, error_buf, error_buf_len) &&
+        package_direct_file(root, "title-manifest.json", info.launch_manifest_path,
+                            sizeof(info.launch_manifest_path));
+    if (valid) {
+        snprintf(info.launch_manifest_sha256, sizeof(info.launch_manifest_sha256), "%s",
+                 obj_get(obj_get(obj_get(package, "inputs"), "manifest"), "sha256")->u.str_val);
+        valid = nk_title_manifest_read_package_title(
+            &info, normalized, title_id, out_title, error_buf, error_buf_len) &&
+            package_entry_matches(obj_get(obj_get(package, "executable"), "guest_entry"),
+                                   out_title->entry.executable_entry) &&
+            package_entry_matches(obj_get(obj_get(package, "runtime"), "run_entry"),
+                                   out_title->entry.run_entry);
+    }
+    json_free(package);
+    if (!valid) nk_title_catalog_snapshot_release(out_title);
+    return valid;
+}
+
 bool nk_title_manifest_read_experimental_profile(
     const char *user_data_root, const char *disc_id, const char *title_id,
     const char *selected_executable, NkTitleEntrySnapshot *out_title,
@@ -6151,14 +6240,41 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     if (is_experimental) {
         char profile_hash[65];
         char profile_error[320] = "";
-        if (!nk_title_manifest_read_experimental_profile(
+        char manifest_path[NK_MAX_PATH * 2];
+        bool has_manifest = package_join_path(manifest_path, sizeof(manifest_path),
+                                               package_root, "title-manifest.json") &&
+                            !nk_platform_path_missing(manifest_path);
+        if (has_manifest) {
+            NkTitleEntrySnapshot snapshot = {0};
+            bool valid = package_direct_file(package_root, "title-manifest.json",
+                                               resolved_info.launch_manifest_path,
+                                               sizeof(resolved_info.launch_manifest_path));
+            snprintf(resolved_info.launch_manifest_sha256,
+                     sizeof(resolved_info.launch_manifest_sha256), "%s",
+                     obj_get(obj_get(obj_get(package, "inputs"), "manifest"), "sha256")->u.str_val);
+            valid = valid && nk_title_manifest_read_package_title(
+                &resolved_info, normalized, title_id, &snapshot,
+                profile_error, sizeof(profile_error));
+            valid = valid && package_entry_matches(
+                        obj_get(obj_get(package, "executable"), "guest_entry"),
+                        snapshot.entry.executable_entry) &&
+                    package_entry_matches(obj_get(obj_get(package, "runtime"), "run_entry"),
+                                          snapshot.entry.run_entry);
+            nk_title_catalog_snapshot_release(&snapshot);
+            if (!valid) {
+                package_rebuild_reason(reason, reason_size, profile_error[0] ? profile_error :
+                    "Packaged title manifest is missing or its launch entries differ from the package.");
+                json_free(package);
+                return NK_RUNTIME_PACKAGE_STALE;
+            }
+        } else if (!nk_title_manifest_read_experimental_profile(
                 user_data_root, normalized, title_id, selected_executable,
                 NULL, profile_hash, profile_error, sizeof(profile_error))) {
             package_rebuild_reason(reason, reason_size, profile_error);
             json_free(package);
             return NK_RUNTIME_PACKAGE_STALE;
         }
-        if (strcmp(input_exe_hash, profile_hash) != 0) {
+        if (!has_manifest && strcmp(input_exe_hash, profile_hash) != 0) {
             package_rebuild_reason(reason, reason_size,
                 "Package executable input hash is stale for the experimental profile.");
             json_free(package);
@@ -6792,9 +6908,9 @@ bool nk_title_manifest_source_build_identity(const char *source_root,
 
 bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
                                                   const char *disc_id,
+                                                  const char *enhancement_package_id,
                                                   NkPackageBuildIdentity *out) {
-    char normalized[10];
-    char package_relative[NK_MAX_DISC_ID_LEN + 32];
+    char package_relative[NK_MAX_DISC_ID_LEN + NK_MAX_ENHANCEMENT_PACKAGE_ID + 32];
     char package_root[NK_MAX_PATH * 2];
     char resolved_root[NK_MAX_PATH * 2];
     char package_path[NK_MAX_PATH * 2];
@@ -6804,9 +6920,8 @@ bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (!user_data_root || !*user_data_root ||
-        !nk_manifest_normalize_disc_id(disc_id, normalized)) return false;
-    snprintf(package_relative, sizeof(package_relative), "packages%c%s",
-             nk_platform_path_separator(), normalized);
+        !package_variant_relative(disc_id, enhancement_package_id, package_relative,
+                                  sizeof(package_relative))) return false;
     if (!package_join_path(package_root, sizeof(package_root), user_data_root,
                            package_relative) ||
         !nk_platform_dir_exists(package_root) ||

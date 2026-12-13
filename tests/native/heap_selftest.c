@@ -52,20 +52,21 @@ void sr_ge_vram_write_commit(uint32_t addr, uint32_t width) { (void)addr; (void)
 
 uint32_t g_sr_debug = 0;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count = 0;
+int g_sr_mem_watch_count_storage = 0;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_metadata_watch = 0;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
 unsigned g_sr_mem_watch_context_count = 0;
 int g_sr_mem_watch_context_fpr = -1;
 uint32_t g_sr_mem_watch_context_fpr_value = 0;
-uint32_t g_sr_store_context_pc = 0;
+uint32_t g_sr_store_context_pc_storage = 0;
 unsigned g_sr_store_context_count = 0;
 unsigned g_sr_store_context_limit = 0;
 int g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset = 0;
 unsigned g_sr_store_context_mem_words = 0;
-int g_sr_last_writer_enabled = 0;
+int g_sr_last_writer_enabled_storage = 0;
 void sr_note_mem_write(uint32_t addr, uint32_t width, uint32_t val, uint32_t pc) {
     (void)addr; (void)width; (void)val; (void)pc;
 }
@@ -1136,6 +1137,43 @@ static void test_mem_reset_empties_the_heap(void) {
     free(full);
 }
 
+/* sr_mem_init arms the heap watch from SR_HEAP_WATCH and keeps the store instruments' armed bit
+ * (#3978) with it: while that bit is clear the generated stores take the inline path, which
+ * reports no header write. Each round starts from the opposite bit, as an earlier run left it. */
+static void heap_watch_env(int armed) {
+#ifdef _WIN32
+    _putenv_s("SR_HEAP_WATCH", armed ? "1" : "");
+#else
+    if (armed) setenv("SR_HEAP_WATCH", "1", 1);
+    else unsetenv("SR_HEAP_WATCH");
+#endif
+}
+
+static void test_heap_watch_arms_the_full_store_path(void) {
+    uint8_t *saved = g_mem;
+    for (int armed = 1; armed >= 0; armed--) {
+        uint8_t *arena = (uint8_t *)calloc(SR_GUEST_ARENA_SIZE, 1u);
+        CHECK(arena != NULL, "heap-watch arena allocation failed");
+        if (!arena) break;
+        heap_watch_env(armed);
+        sr_store_armed_note(SR_STORE_ARMED_HEAP_WATCH, !armed);
+        g_mem = NULL;
+        CHECK(sr_mem_adopt_arena(arena, SR_GUEST_ARENA_SIZE), "the heap-watch arena was refused");
+        sr_mem_init();
+        CHECK(g_sr_heap_watch == armed, "SR_HEAP_WATCH=%d left the heap watch at %d", armed,
+              g_sr_heap_watch);
+        CHECK(((sr_store_armed() & SR_STORE_ARMED_HEAP_WATCH) != 0u) == (armed != 0),
+              "SR_HEAP_WATCH=%d left the armed word at 0x%x", armed, (unsigned)sr_store_armed());
+        CHECK(sr_store_plain() == !armed, "SR_HEAP_WATCH=%d: stores %s the inline path", armed,
+              armed ? "still take" : "do not take");
+        sr_set_heap_watch(0);
+        s_adopted_arena = NULL;
+        g_mem = saved;
+        free(arena);
+    }
+    heap_watch_env(0);
+}
+
 /* ---- memalign: the leading and trailing split (emitter-reached _memalign_r) ---------- */
 
 static int on_free_list(uint32_t hdr) {
@@ -1242,6 +1280,7 @@ int main(void) {
     test_free_and_realloc_refuse_a_smashed_size_word();
     test_mem_reset_empties_the_heap();
     test_memalign_splits_and_coalesces();
+    test_heap_watch_arms_the_full_store_path();
 
     if (g_failures) {
         fprintf(stderr, "heap selftest: %d FAILURE(S)\n", g_failures);

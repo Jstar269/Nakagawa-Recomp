@@ -29,11 +29,20 @@ summary names none of it.
   [`docs/ARCHIVE_VFS.md`](ARCHIVE_VFS.md); title inputs
   remain local-only.
 - The versioned title-manifest/toolkit boundary is described in
-  [`assets/titles/README.md`](../assets/titles/README.md); only generic and
-  synthetic manifests are public-scope. Analyzer executable spans and
-  manifest-derived build settings now have one explicit owner
+  [`assets/titles/README.md`](../assets/titles/README.md). The public tree holds
+  generic, synthetic and showcase manifests and the Hot Shots Tennis manifest
+  for `UCUS98701`. That title manifest holds disc identity, module names,
+  addresses, profiles and runtime bindings, and no game bytes; its presence
+  does not establish compatibility with another title. Analyzer executable
+  spans and manifest-derived build settings now have one explicit owner
   ([`docs/TITLE_CODEGEN_PLAN.md`](TITLE_CODEGEN_PLAN.md)).
-- PGD/amctrl surfaces remain excluded pending qualified provenance and
+- PGD-protected data stays unsupported: the runtime links
+  `src/rt/pgd_unavailable.c` and refuses it
+  ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). Of amctrl,
+  the public tree carries only a decrypt-only subset without the PGD functions,
+  `src/core/nk_psp_amctrl.c`, which turns the PSN release of a UMD game
+  (NPUMDIMG) into its disc image ([`docs/SETUP.md`](SETUP.md#encrypted-executables));
+  the rest of amctrl remains excluded pending qualified provenance and
   distribution review. The derived PGF reader `src/rt/pgf.c` was retired on
   2026-10-25; the public PGF reader is the project-authored
   `src/rt/pgf_public.c` ([#474](https://github.com/Jstar269/nakagawa-recomp/pull/474)).
@@ -47,7 +56,14 @@ remains on the linked live issue.
   is closed. Its request concerned GitHub-side collection of unreachable commits;
   tracker closure alone does not establish that those objects were collected.
 - PSP DMA copy semantics: [issue #23](https://github.com/Jstar269/nakagawa-recomp/issues/23) is closed; see the live issue.
-- Post-save prize-ceremony progression: [issue #63](https://github.com/Jstar269/nakagawa-recomp/issues/63) is closed; see the live issue.
+- Exhibition court entry and serve-ready progression: [issue #63](https://github.com/Jstar269/nakagawa-recomp/issues/63)
+  is closed after PR #161 restored deterministic Exhibition route loading. The
+  closing report names verified `COURT_VISIBLE` and `COURT_SERVE_READY`
+  checkpoints and progression into live gameplay. Earlier analysis in the issue
+  disproved the original post-save prize-ceremony premise; the closure is not
+  evidence that a match, a post-match save or a prize ceremony completed. The
+  observations come from that report: its private captures are not in this
+  repository. See the live issue.
 - Audio stuttering during qualified gameplay: [issue #67](https://github.com/Jstar269/nakagawa-recomp/issues/67) is closed; see the live issue.
 - Guest virtual/vblank rate drift: [issue #70](https://github.com/Jstar269/nakagawa-recomp/issues/70) is closed; see the live issue.
 - Title-#2 readiness debt: [issue #98](https://github.com/Jstar269/nakagawa-recomp/issues/98) is closed; see the live issue.
@@ -55,9 +71,13 @@ remains on the linked live issue.
 - Trusted refresh path for modified source hashes in the public provenance
   ledger: established through [issue #132](https://github.com/Jstar269/nakagawa-recomp/issues/132)
   and documented under "Reviewed refresh of an existing public path" in
-  [`docs/PUBLICATION_READINESS.md`](PUBLICATION_READINESS.md). A content
-  hash may be refreshed in place for a path whose classification and record are
-  unchanged; establishing or re-authenticating an attestation needs the
+  [`docs/PUBLICATION_READINESS.md`](PUBLICATION_READINESS.md). Superseded:
+  that record let a content hash be refreshed in place, but since
+  [#1673](https://github.com/Jstar269/nakagawa-recomp/issues/1673) the committed
+  ledger carries claims only and no content hash, so an edit to an existing
+  public path changes no control
+  ([Refreshing after an ordinary change](PUBLICATION_READINESS.md#refreshing-after-an-ordinary-change)).
+  Establishing or re-authenticating an attestation still needs the
   maintainer-controlled trusted evidence this workflow requires.
 - Exotic VFPU NaN/Inf matrix and multiply bit-pattern program:
   [issue #40](https://github.com/Jstar269/nakagawa-recomp/issues/40).
@@ -91,8 +111,11 @@ overstated. State it exactly this way:
   `src/rt/guest_interp.h` and is checked in both directions against the cells that execute
   it ([`tests/fixtures/cosim/README.md`](../tests/fixtures/cosim/README.md)).
 - Unsupported forms still **fail closed** rather than being decoded as some unrelated
-  arithmetic form. Nested interpreted calls are outside the current floor: the interpreter
-  carries one call boundary, not a stack of them.
+  arithmetic form. The cosimulation fixtures cover a three-frame nested call chain run in
+  the interpreter (`rs`) and an interpreted middle frame that calls a registered native body
+  and then resumes (`xnest`). Those are specific call shapes, not a claim about every nested
+  interpreted call: beyond them nested interpreted calls stay unproven
+  ([`tests/fixtures/cosim/README.md`](../tests/fixtures/cosim/README.md)).
 - The interpreter is **not an all-Allegrex interpreter**, and AOT coverage remains a
   correctness requirement outside the supported floor.
 
@@ -101,10 +124,13 @@ Do not restate this as "arbitrary valid-input AOT to interpreter and back is pro
 ## Evidence boundary
 
 The active public repository contains source-owned runtime/tooling, synthetic
-fixtures, and explicit provenance controls. It excludes decrypted modules, generated
-retail translation, title assets, saves, captures, private routes, private
-oracles, keys, unresolved PGF/PGD implementations, the extended ISO/audio
-backends, and historical private work products. A public-scope build therefore
+fixtures, public title manifests, and explicit provenance controls. It excludes decrypted
+modules, generated retail translation, title assets, saves, captures, private routes,
+private oracles, console-bound or user keys, unresolved PGF/PGD implementations, the
+extended ISO/audio backends, and historical private work products. Its source does carry
+the public game-decryption key tables that PPSSPP also ships, in
+`src/core/nk_psp_builtin_keys.c` ([`README.md`](../README.md),
+[`AGENTS.md` section 5](../AGENTS.md#5-private-and-public-boundaries)). A public-scope build therefore
 proves only that the fail-closed generic boundary compiles; it does not prove
 that a private title boots or plays.
 

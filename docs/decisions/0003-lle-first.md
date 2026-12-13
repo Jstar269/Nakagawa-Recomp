@@ -12,8 +12,15 @@ to write, but every replaced library is a second implementation that can differ 
 ## Decision
 
 Run guest code wherever that needs no firmware: a game's own modules execute as translated code. HLE stays only
-at the kernel and hardware boundary, where the PSP's own system software would otherwise be required. Firmware is
-never decrypted or run.
+at the kernel and hardware boundary, where the PSP's own system software would otherwise be required. Firmware was
+never decrypted or run when this was decided; the amendment below changes that.
+
+## Amendment (2026-12-09)
+
+The maintainer decided to allow the user's own firmware, as PPSSPP 2.0 does
+([#4142](https://github.com/Jstar269/nakagawa-recomp/issues/4142)). A module of the user's own firmware may run as
+guest code, with the HLE kept as the fallback when the user has not installed it. The rule is `AGENTS.md` section 5
+and section 6 (LLE first); [#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143) tracks the first slice.
 
 ## Consequences
 

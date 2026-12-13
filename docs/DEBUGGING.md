@@ -513,8 +513,18 @@ repository ignores `*.nkcap`, and a capture is never committed or published.
 The player's launcher sets `SR_CODE_CAPTURE` for every title it starts, to the title's own folder
 `<user data>/cache/bringup/<DISC_ID>/captures` (created on launch, removed with the title's build
 cache). A value you set yourself is kept, and an empty one turns the capture off where the platform
-keeps empty variables. `nk_cli.py bringup` uses the same folder, always, and loops: every build
-translates each capture the folder holds (one `--code-capture=<file>` per capture in
+keeps empty variables. The player's BUILD PACKAGE and REBUILD PACKAGE (`nk_cli.py build-package`)
+translate every capture that folder holds, so a rebuild takes the call the last run stopped at
+(#4010). This translation in the player's build is Experimental: it is shown on synthetic captures
+only, not yet measured on a retail title (#1933). Each capture must parse and carry the name the
+runtime gives its bytes. The build's preflight refuses a damaged or misnamed file as
+`PACKAGE_CODE_CAPTURE_INVALID` before anything is built, and the player shows the refusal on its
+**Build not started** card: the message names the file and its folder and says to remove it, then
+build again. The file is never skipped or removed for you. The
+build log says how many captures it translates (`CODE_CAPTURES:`), and the package's cache metadata in
+`package.json` and `build-report.json` records the count as `codegen_options.code_captures`, which a
+build without captures leaves out. `nk_cli.py bringup` uses the same folder and the same check,
+always, and loops: every build translates each capture the folder holds (one `--code-capture=<file>` per capture in
 `CODEGEN_USER_ARGS`, so the package cache key changes with the set). When a launch stops at a capture
 the build did not translate, it builds and launches again, up to `--capture-rounds N` rounds
 (default 4, at most 16). The report's `code_capture` field and the summary list every round. It
@@ -680,7 +690,7 @@ observations.
 | `HLE: controlled refusal: <name> (NID 0x<nid>) returned 0x<code>; in the works (#341)` | `hle_note_unsupported()` (`src/rt/hle.c`) | Once per NID. The handler is registered only to answer a fixed error code (`0x8...`), because the function is not modelled yet. The game gets that error, not an invented success. Find the handler with the "Find an HLE handler" recipe in [Quick recipes](#quick-recipes). |
 | `HLE: compatibility exception: <name> (NID 0x<nid>) keeps result 0; semantics in the works (<issue>)` | `hle_note_success_exception()` (`src/rt/hle.c`) | Once per NID, after the handler ran. The handler returns 0 so the game can go on, but the real semantics are not modelled; `<issue>` is the tracking issue. If the game misbehaves near this call, start from that issue. |
 | `HLE unimplemented summary: <name> (NID 0x<nid>) -> 0x<code>; in the works (#341)` or `HLE unimplemented summary: <name> (NID 0x<nid>) kept compatibility result 0; in the works (<issue>)` | `hle_unsupported_summary()` (`src/rt/hle.c`), registered by `hle_register_unsupported_summary()` | Printed once at process exit (registered with `atexit`), one line for each NID that earlier printed a controlled refusal or a compatibility exception. It is the same information gathered at the end of the log. A run that ends with `_Exit`, such as the stop below, does not print it. |
-| `UNSUPPORTED_IMPORT: <name> <detail>; the run stops here (#308)` | `hle_unmodelled_stop()` (`src/rt/hle.c`) | A handler met an argument shape the runtime does not model. Under the scheduler the run exits with code 7 and the player shows an `unsupported-import-<name>` stop card. See `UNSUPPORTED_IMPORT` in [`FAILURE_CODES.md`](FAILURE_CODES.md). Fix or model the case; do not work around the stop. |
+| `UNSUPPORTED_IMPORT: <name> <detail>; the run stops here (#<issue>)` | `hle_unmodelled_stop()` (`src/rt/hle.c`) | A handler met an argument shape the runtime does not model. `<issue>` is 1139 for a `sceNetAdhoc` import, 4323 for another `sceNet`, `sceHttp` or `sceSsl` import, and 308 for any other (`hle_import_stop_issue()`). Under the scheduler the run exits with code 7 and the player shows an `unsupported-import-<name>` stop card. See `UNSUPPORTED_IMPORT` in [`FAILURE_CODES.md`](FAILURE_CODES.md). Fix or model the case; do not work around the stop. |
 | `HLE: unimplemented nid 0x<nid> (<name>) (thread uid 0x<uid>)`, then an indented line `-> add a handler in src/rt/hle.c: sr_hle_register(0x<nid>u, "<name>", h_...);` | `sr_syscall()` (`src/rt/hle.c`) | The game called an import with no handler at all (`<name>` is `unknown` if the NID is not in the name table). The run stops: exit code 7 under the scheduler, an HLE-miss stop otherwise. Add a handler, or an unsupported registration, for that NID. |
 
 Two more lines come from registration and mean a build problem, not a game problem:
@@ -2256,7 +2266,8 @@ $env:SR_WATCH = '0x08a00000:4'; $env:SR_FLIGHT = 'watch,hle;256'; $env:SR_FLIGHT
 
 Switches. `SR_FLIGHT_RECORDER_LINKED` is a compile-time define that the Makefile adds to the runtime, generated-code
 and GE compile flags. When it is defined, each `SR_FLIGHT_RECORD_CLASS` site calls `sr_flight_class_enabled()`,
-and guest store helpers test `g_sr_watch_enabled` first. `SR_FLIGHT` arms the recorder at run time, and
+and arming `SR_WATCH` sets its bit of the store instruments' armed word, which the guest store helpers
+test first. `SR_FLIGHT` arms the recorder at run time, and
 with it unset the recorder stays disarmed. The Makefile has no switch that omits the define, so the
 recorder-absent build passes `-USR_FLIGHT_RECORDER_LINKED` through an overridden `DEPFLAGS`. The compile rules place
 `DEPFLAGS` after `CFLAGS`, `RECOMP_FLAGS` and `GE_CFLAGS`, so the undefine wins on the compile lines the

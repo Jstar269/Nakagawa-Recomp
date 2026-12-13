@@ -5201,6 +5201,31 @@ def _emit_jal(ctx, out, addr, w, ds, dsw):
         out.append(f'    if (!nk_ace_load_skip_wait(s, "{_ace_id}", {G(addr)})) {{')
         out.extend(_call_stmt.split("\n"))
         out.append("    }")
+    elif _jal_rw is not None and _jal_rw["kind"] == "wait_test_first":
+        # vblank_wait_test_first (contract section 9.2): the delay slot above ran as stock. With the
+        # toggle on, the loop's own compare is tested before its wait: when the VBLANK counter it
+        # reads has already reached the rewritten bound (a VBLANK came while the update ran), the
+        # call to sceDisplayWaitVblankStart is skipped and the loop leaves at once, as it would after
+        # the wait. At most one skip per logic update (the boundary's count); the runtime skips only
+        # where waits are permitted, and then blocks 1 us so ready threads of any priority run.
+        _site_id = ENHANCEMENT_SITES[addr]["id"]
+        _count = "(int32_t)_nk_count >= (int32_t)" if _jal_rw["signed"] else "_nk_count >= "
+        _counter = f"0x{_jal_rw['counter']:08x}u"
+        out.append("    { int _nk_skip = 0;")
+        out.append("      if (nk_enhancement_on()) { static uint32_t _nk_tf_update; static unsigned char _nk_tf_seen;")
+        out.append(f"        {_guest_word_read('_nk_count', _counter, addr, bool(lle_cpu))}")
+        out.append(f"        if ({_count}{_jal_rw['bound']}u && !(_nk_tf_seen && _nk_tf_update == nk_enhancement_updates)) {{")
+        # The helper can dispatch another guest before returning. Reserve the current update
+        # before that dispatch. A refusal returns without dispatching and leaves the stock call.
+        out.append("          uint32_t _nk_tf_previous_update = _nk_tf_update;")
+        out.append("          unsigned char _nk_tf_previous_seen = _nk_tf_seen;")
+        out.append("          _nk_tf_update = nk_enhancement_updates; _nk_tf_seen = 1u;")
+        out.append(f'          _nk_skip = sr_enhancement_wait_skip(s, "{_site_id}", {G(addr)});')
+        out.append("          if (!_nk_skip) { _nk_tf_update = _nk_tf_previous_update; _nk_tf_seen = _nk_tf_previous_seen; }")
+        out.append("        } }")
+        out.append("      if (!_nk_skip) {")
+        out.extend(_call_stmt.split("\n"))
+        out.append("      } }")
     elif _jal_rw is not None and _jal_rw["kind"] == "clip_x_widen":
         # clip_x_widen (contract section 10.8): the stock call runs unchanged; when it returns,
         # the runtime scales the x row of the clip matrices at the offsets from the pointer the
@@ -7328,7 +7353,7 @@ def _refuse_uncallable_control_sites(sites):
         stock = site["stock_words"][0]
         if is_control(stock) and not (
             (stock >> 26) == 3 and not is_jal_pc_read(addr, stock) and site["rewrite"]["kind"] in (
-                "gate", "clip_x_widen", "gate_phase", "launch_from_rest")
+                "gate", "clip_x_widen", "gate_phase", "launch_from_rest", "wait_test_first")
         ):
             raise enhancement_package.EnhancementPackageError(
                 f"site {site['id']}: only a jal call site can be rewritten among "
@@ -7502,6 +7527,7 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
             ENHANCEMENT_SITES = {a: site for a, site in ENHANCEMENT_SITES.items()
                                  if site["rewrite"]["kind"] != "reference"}
             _refuse_uncallable_control_sites(ENHANCEMENT_SITES)
+            _check_wait_test_first_targets(elf, ENHANCEMENT_SITES)
             _number_enhancement_store_sites()
             if any(row["digests"] for row in ENHANCEMENT_STORE_SITES):
                 ENHANCEMENT_STORE_KEY = enhancement_package.published_digest_key(elf.data)
@@ -7567,6 +7593,29 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
                     _read_loaded_data, pkg_validated)
         except enhancement_package.EnhancementPackageError as exc:
             raise _Refusal(1, f"codegen: enhancement package refused (fail-closed): {exc}\n") from None
+
+
+def _check_wait_test_first_targets(elf, sites):
+    """A vblank_wait_test_first site's jal must reach the primary image's import stub of
+    sceDisplayWaitVblankStart: skipping any other call is not what the transform declares
+    (contract section 9.2). Refuses the package otherwise."""
+    tested = {addr: site for addr, site in sites.items() if site["rewrite"]["kind"] == "wait_test_first"}
+    if not tested:
+        return
+    impmap = primary_import_map(elf)
+    for addr, site in sorted(tested.items()):
+        stock = site["stock_words"][0]
+        if is_jal_pc_read(addr, stock):
+            raise enhancement_package.EnhancementPackageError(
+                f"site {site['id']}: a jal PC-read site cannot carry a call rewrite (fail-closed refusal)")
+        target = jump_target(addr, stock)
+        import_ = impmap.get(target)
+        if import_ is None or import_[1] != enhancement_package.VBLANK_WAIT_SKIP_NID:
+            called = f"import NID 0x{import_[1]:08x}" if import_ is not None else "no import stub"
+            raise enhancement_package.EnhancementPackageError(
+                f"site {site['id']}: vblank_wait_test_first needs a jal to the "
+                f"{enhancement_package.VBLANK_WAIT_SKIP_IMPORT} import stub; its jal reaches "
+                f"0x{target:08x}, {called} (fail-closed refusal)")
 
 
 def _verified_ace_part_sites(elf, pkg_validated, sym_map, read_words, known, boundary):
@@ -7857,6 +7906,12 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
         'executable span(s)\\n");'
     )
     if ENHANCEMENT_PKG_META is not None:
+        if ENHANCEMENT_PKG_META["timing"]:
+            # The runtime learns that the rewritten logic is on (#3946), before any of it is applied,
+            # whatever the launch line says and whether or not the timing identity is recorded:
+            # the acceptance checkpoint, the boot log and the flight bundle read it.
+            main_out.append(f"    if (nk_enhancement_on()) "
+                            f"sr_timing_package_activate({c_string(ENHANCEMENT_PKG_META['id'])});")
         main_out.append("    if (nk_enhancement_on()) nk_enhancement_apply_data();")
         main_out += _enhancement_soft_shadow_call()
         if ENHANCEMENT_STORE_SITES:

@@ -6,8 +6,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import hle_sources  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CC = shutil.which("gcc")
@@ -15,6 +20,166 @@ CC = shutil.which("gcc")
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: C compiler unavailable")
 class LiteHostTests(unittest.TestCase):
+    def test_virtual_pad_latch_ignores_host_pump_order(self) -> None:
+        assert CC is not None
+        presenter = (ROOT / "src/platform/n3ds/lite_present.c").read_text(encoding="utf-8")
+        route = hle_sources.function_text("void sr_ctrl_sample(void) {")
+        pump = presenter.split("void gui_pump(void) {", 1)[1].split("\n}\n", 1)[0]
+        latch = route.split("void sr_ctrl_sample(void) {", 1)[1].split("/* The left stick.", 1)[0]
+        fixture_code = r"""
+#include <stdint.h>
+#include <string.h>
+#define __3DS__ 1
+#define LITE_OS_QUIT 2
+static int s_ready = 1, s_quit, deterministic = 1, reads;
+static uint32_t fresh, held, sampled;
+static int aptMainLoop(void) { return 1; }
+static int sched_clock_deterministic(void) { return deterministic; }
+static int sched_pause_pending(void) { return 0; }
+static int sr_replay_pad_skip(int pause) { return pause; }
+static void lite_quit(const char *why, int how) { (void)why; (void)how; s_quit = 1; }
+static void nk_lite_poll_pad(void) { ++reads; held = fresh; }
+static void lite_poll_present(void) {}
+"""
+        exercise = r"""
+int main(void) {
+    fresh = 0x4000;
+    gui_pump();
+    if (reads != 0) return 1;
+    sample();
+    if (reads != 1 || sampled != 0x4000) return 2;
+    fresh = 0;
+    gui_pump();
+    if (reads != 1) return 3;
+    sample();
+    if (reads != 2 || sampled != 0) return 4;
+    deterministic = 0;
+    gui_pump();
+    sample();
+    return reads != 3;
+}
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            source = Path(scratch) / "pad.c"
+            exe = Path(scratch) / "pad.exe"
+            source.write_text(
+                fixture_code + "void gui_pump(void) {" + pump + "\n}\n"
+                + "void sample(void) {" + latch + "\nsampled = held;\n}\n" + exercise,
+                encoding="utf-8",
+            )
+            subprocess.run([CC, "-std=c11", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(exe)],
+                           check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_title_log_flushes_on_period_and_stop(self) -> None:
+        assert CC is not None
+        code = (ROOT / "src/platform/n3ds/lite_main.c").read_text(encoding="utf-8")
+        start = code.index("static void lite_log_flush(")
+        flush = code[start:code.index("\n}\n", start) + 3]
+        support = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define SYSCLOCK_ARM11 100
+typedef int LightLock;
+static LightLock card_log_lock;
+static void LightLock_Lock(LightLock *lock) { assert((*lock)++ == 0); }
+static void LightLock_Unlock(LightLock *lock) { assert(--(*lock) == 0); }
+static uint64_t tick, card_log_tick;
+static uint64_t svcGetSystemTick(void) { return tick; }
+static FILE *card_log;
+static char pending_log[16] = "boot";
+static size_t pending_log_size = 4, dropped_log_bytes;
+static unsigned card_log_batches;
+"""
+        exercise = r"""
+int main(void) {
+    card_log = tmpfile();
+    assert(card_log);
+    tick = 299;
+    lite_log_flush(0);
+    assert(card_log_batches == 0 && pending_log_size == 4);
+    tick = 300;
+    lite_log_flush(0);
+    assert(card_log_batches == 1 && pending_log_size == 0);
+    memcpy(pending_log, "stop", 4);
+    pending_log_size = 4;
+    tick = 301;
+    lite_log_flush(0);
+    assert(card_log_batches == 1 && pending_log_size == 4);
+    lite_log_flush(1);
+    assert(card_log_batches == 2 && pending_log_size == 0);
+    rewind(card_log);
+    char actual[8];
+    assert(fread(actual, 1, sizeof actual, card_log) == sizeof actual);
+    assert(memcmp(actual, "bootstop", sizeof actual) == 0);
+    fclose(card_log);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            source = Path(scratch) / "lite_log.c"
+            exe = source.with_suffix(".exe")
+            source.write_text(support + flush + exercise, encoding="utf-8")
+            subprocess.run(
+                [CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_random_service_closes_after_each_open(self) -> None:
+        assert CC is not None
+        code = (ROOT / "src/core/nk_platform_n3ds.c").read_text(encoding="utf-8")
+        start = code.index("bool nk_platform_random_bytes(")
+        implementation = code[start:code.index("\n}\n", start) + 3]
+        support = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+typedef int Result;
+#define R_FAILED(result) ((result) < 0)
+#define R_SUCCEEDED(result) ((result) >= 0)
+static unsigned opens, reads, closes;
+static Result open_result, read_result;
+static Result psInit(void) { ++opens; return open_result; }
+static void psExit(void) { ++closes; }
+static Result PS_GenerateRandomBytes(void *out, size_t n) {
+    ++reads;
+    if (read_result >= 0) memset(out, 42, n);
+    return read_result;
+}
+"""
+        exercise = r"""
+int main(void) {
+    unsigned char bytes[16] = {0};
+    assert(nk_platform_random_bytes(NULL, 0) && !nk_platform_random_bytes(NULL, 1));
+    assert(opens == 0 && reads == 0 && closes == 0);
+    open_result = -1;
+    assert(!nk_platform_random_bytes(bytes, sizeof bytes));
+    assert(opens == 1 && reads == 0 && closes == 0);
+    open_result = 0;
+    read_result = -1;
+    assert(!nk_platform_random_bytes(bytes, sizeof bytes));
+    assert(opens == 2 && reads == 1 && closes == 1);
+    read_result = 0;
+    assert(nk_platform_random_bytes(bytes, sizeof bytes));
+    assert(opens == 3 && reads == 2 && closes == 2);
+    for (size_t i = 0; i < sizeof bytes; ++i) assert(bytes[i] == 42);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            source = Path(scratch) / "random.c"
+            exe = source.with_suffix(".exe")
+            source.write_text(support + implementation + exercise, encoding="utf-8")
+            subprocess.run(
+                [CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
     def test_frame_scaler_and_pad(self) -> None:
         assert CC is not None
         with tempfile.TemporaryDirectory() as scratch:
@@ -155,6 +320,178 @@ int main(void) {
                 check=True,
             )
             subprocess.run([str(exe)], check=True)
+
+    def test_stops_are_named_on_the_bottom_screen(self) -> None:
+        assert CC is not None
+        harness = r"""
+#include "lite_log.h"
+#include <assert.h>
+#include <string.h>
+
+int main(void) {
+    assert(strstr(nk_lite_stop_sentence("LITE_NEW_3DS_REQUIRED"), "New Nintendo 3DS"));
+    assert(nk_lite_stop_sentence("LITE_64M_RAM_REQUIRED: PARAM.SFO MEMSIZE=1 requests extended RAM"));
+    assert(nk_lite_stop_sentence("LITE_TITLE_IMAGE_SIZE_MISMATCH: expected 4 bytes, found 3"));
+    assert(!nk_lite_stop_sentence("LITE_NEW_3DS_REQUIRED_SOON"));
+    assert(!nk_lite_stop_sentence("UNKNOWN_CODE") && !nk_lite_stop_sentence(NULL));
+    NkLiteNamedLine t = {0};
+    const char *log = "LITE_MEMORY commit_limit=1\nordinary text\nUNREGISTERED_NID: sceFoo";
+    nk_lite_track_named(&t, log, strlen(log));
+    assert(strcmp(t.named, "LITE_MEMORY commit_limit=1") == 0);  /* the last line is not complete */
+    nk_lite_track_named(&t, " 0x1234\r\n", 9);
+    assert(strcmp(t.named, "UNREGISTERED_NID: sceFoo 0x1234 ") == 0);
+    const char *plain = "lower_case: no\nABC: too short\nNOUNDERSCORE: no\n";
+    nk_lite_track_named(&t, plain, strlen(plain));
+    assert(strcmp(t.named, "UNREGISTERED_NID: sceFoo 0x1234 ") == 0);
+    char long_line[400];
+    memset(long_line, 'x', sizeof long_line);
+    memcpy(long_line, "LITE_LONG_STOP: ", 16);
+    long_line[sizeof long_line - 1] = '\n';
+    nk_lite_track_named(&t, long_line, sizeof long_line);
+    assert(strncmp(t.named, "LITE_LONG_STOP: xxx", 19) == 0 && strlen(t.named) == sizeof t.line - 1u);
+    nk_lite_track_named(&t, "LITE_X_Y\n", 9);
+    assert(strcmp(t.named, "LITE_X_Y") == 0);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            src = Path(scratch) / "stops.c"
+            exe = Path(scratch) / ("stops.exe" if os.name == "nt" else "stops")
+            src.write_text(harness, encoding="utf-8")
+            subprocess.run(
+                [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I",
+                 str(ROOT / "src/platform/n3ds"), str(src), "-o", str(exe)], check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_every_failing_exit_reaches_the_stop_screen(self) -> None:
+        code = (ROOT / "src/platform/n3ds/lite_main.c").read_text(encoding="utf-8")
+
+        def body(signature: str) -> str:
+            start = code.index(signature)
+            return code[start:code.index("\n}\n", start) + 3]
+
+        self.assertIn("lite_show_stop(reason);", body("static int fail_start("))
+        self.assertIn("lite_stop_if_failed(result);", body("_Noreturn void __wrap_exit("))
+        self.assertIn("lite_stop_if_failed(result);", body("_Noreturn void __wrap__Exit("))
+        main = body("int main(void)")
+        self.assertIn('lite_show_stop("LITE_SD_LOG_UNAVAILABLE");', main)
+        self.assertIn('fail_start("LITE_NEW_3DS_REQUIRED")', main)
+        self.assertIn("lite_stop_if_failed(result);", main)
+        screen = body("static void lite_show_stop(")
+        self.assertIn("consoleInit(GFX_BOTTOM, NULL);", screen)
+        self.assertIn("KEY_START", screen)
+        self.assertIn("aptMainLoop()", screen)
+        # The title log device records the last named line for codes the screen does not know.
+        self.assertIn("nk_lite_track_named(&named_line, bytes, size);", body("static ssize_t lite_log_write("))
+
+    def test_stop_screen_shows_the_code_and_waits_for_start(self) -> None:
+        # lite_show_stop and lite_stop_if_failed as written, over libctru stand-ins that record
+        # what reaches the bottom screen and press START on the third frame.
+        assert CC is not None
+        code = (ROOT / "src/platform/n3ds/lite_main.c").read_text(encoding="utf-8")
+
+        def body(signature: str) -> str:
+            start = code.index(signature)
+            return code[start:code.index("\n}\n", start) + 3]
+
+        support = r"""
+#define SR_LITE_TITLE_DISC_ID "TEST01234"
+#include "lite_log.h"
+#include <assert.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#define LITE_SD_LOG "sdmc:/3ds/nakagawa-lite/TEST01234/log.txt"
+#define GFX_BOTTOM 1
+#define KEY_START 8u
+typedef int LightLock;
+static LightLock card_log_lock;
+static void LightLock_Lock(LightLock *lock) { assert((*lock)++ == 0); }
+static void LightLock_Unlock(LightLock *lock) { assert(--(*lock) == 0); }
+static NkLiteNamedLine named_line;
+static NkLiteExit outcome;
+static int stop_shown, gfx_active, gfx_inits, gfx_exits, frames, bottom_console;
+static char screen[1024];
+int nk_lite_gfx_active(void) { return gfx_active; }
+static void gfxInitDefault(void) { gfx_inits++; }
+static void gfxExit(void) { gfx_exits++; }
+static void consoleInit(int screen_id, void *console) { assert(!console); bottom_console = screen_id == GFX_BOTTOM; }
+static int aptMainLoop(void) { return 1; }
+static void hidScanInput(void) { frames++; }
+static unsigned hidKeysDown(void) { return frames == 3 ? KEY_START : 0u; }
+static void gfxFlushBuffers(void) {}
+static void gfxScreenSwapBuffers(int screen_id, bool stereo) { assert(screen_id == GFX_BOTTOM && !stereo); }
+static void gspWaitForVBlank(void) {}
+#define printf screen_printf
+static int screen_printf(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    size_t used = strlen(screen);
+    int n = vsnprintf(screen + used, sizeof screen - used, format, args);
+    va_end(args);
+    return n;
+}
+"""
+        exercise = r"""
+#undef printf
+static void reset(void) {
+    stop_shown = gfx_inits = gfx_exits = frames = bottom_console = 0;
+    screen[0] = 0;
+    memset(&outcome, 0, sizeof outcome);
+}
+
+int main(void) {
+    /* A known code: its sentence and the log path, on the bottom screen, until START. */
+    reset();
+    lite_show_stop("LITE_NEW_3DS_REQUIRED");
+    assert(bottom_console && frames == 3 && gfx_inits == 1 && gfx_exits == 1);
+    assert(strstr(screen, "LITE_NEW_3DS_REQUIRED") && strstr(screen, "New Nintendo 3DS"));
+    assert(strstr(screen, LITE_SD_LOG) && strstr(screen, "Press START to exit."));
+    /* Shown once: a second stop in the same run adds nothing. */
+    lite_show_stop("LITE_SD_LOG_UNAVAILABLE");
+    assert(!strstr(screen, "LITE_SD_LOG_UNAVAILABLE") && frames == 3);
+    /* A code the screen does not know shows the runtime's last named line. */
+    reset();
+    const char *log = "LITE_MEMORY ok=1\nUNREGISTERED_NID: sceFoo 0x1234\n";
+    nk_lite_track_named(&named_line, log, strlen(log));
+    lite_show_stop("LITE_RUNTIME_STOPPED");
+    assert(strstr(screen, "UNREGISTERED_NID: sceFoo 0x1234") && !strstr(screen, "LITE_RUNTIME_STOPPED"));
+    /* While the presenter owns gfx, the screen borrows it and leaves it running. */
+    reset();
+    gfx_active = 1;
+    lite_show_stop("LITE_ROMFS_UNAVAILABLE");
+    assert(gfx_inits == 0 && gfx_exits == 0 && strstr(screen, "LITE_ROMFS_UNAVAILABLE"));
+    gfx_active = 0;
+    /* Either a failing status or a remembered failure stops on the screen; a clean exit does not. */
+    reset();
+    lite_stop_if_failed(0);
+    assert(!stop_shown && !screen[0]);
+    reset();
+    lite_stop_if_failed(1);
+    assert(stop_shown);
+    reset();
+    nk_lite_remember_exit(&outcome, "LITE_METADATA_UNREADABLE", 1);
+    lite_stop_if_failed(0);
+    assert(stop_shown && strstr(screen, "LITE_METADATA_UNREADABLE"));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            source = Path(scratch) / "stop_screen.c"
+            exe = Path(scratch) / ("stop_screen.exe" if os.name == "nt" else "stop_screen")
+            source.write_text(support + body("static void lite_show_stop(") +
+                              body("static void lite_stop_if_failed(") + exercise, encoding="utf-8")
+            build = subprocess.run(
+                [CC, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-I",
+                 str(ROOT / "src/platform/n3ds"), str(source), "-o", str(exe)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr[-4000:])
+            run = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("LITE_STOP_SHOWN code=UNREGISTERED_NID: sceFoo 0x1234", run.stderr)
 
     def test_only_completed_frame_intervals_are_averaged(self) -> None:
         assert CC is not None

@@ -415,6 +415,17 @@ _LINK_TAKES_A_PLACE = ("ARCHIVE_LINK_REJECTED: package link has the same name as
 _WINDOWS_CANT_RESOLVE_FILENAME = 1921
 
 
+def _host_link_text(text: str) -> str:
+    """A symlink's target spelled with the host's separators (#3979).
+
+    A Python whose separator is "/" (MSYS2's) makes a relative target with "/", and Windows
+    then fails to stat a loop made of such links with ERROR_INVALID_NAME (123), not the
+    ERROR_CANT_RESOLVE_FILENAME (1921) that ``_refuse_symlink_loops`` looks for, so the loop
+    would be installed. Native Windows spells the target with "\\" already.
+    """
+    return text.replace("/", "\\") if os.name == "nt" else text
+
+
 def _refuse_symlink_loops(made: list[Path]) -> None:
     """Refuse the archive when a symlink it made cannot be followed because it loops.
 
@@ -565,8 +576,8 @@ def _extract_tar(item: dict, archive: Path, target: Path, notices_root: Path,
                 _check_resolved_link(member, source_path, destination, target)
                 try:
                     if member.issym():
-                        os.symlink(os.path.relpath(source_path, destination.parent), destination,
-                                   target_is_directory=source_path.is_dir())
+                        os.symlink(_host_link_text(os.path.relpath(source_path, destination.parent)),
+                                   destination, target_is_directory=source_path.is_dir())
                     else:
                         os.link(source_path, destination)
                     made_progress = True

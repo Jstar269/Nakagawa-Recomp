@@ -1966,6 +1966,23 @@ _register_campaign_probe(
     "hle-self-stop-unload", "PSP-HLE-SELFSTOP-001", HLE_SELF_STOP_ROWS,
 )
 
+# hle-module-nostart (196, probe_hle_measure.c): #3939's start, stop, unload and reload of modules
+# that declare no start routine, loaded from host0 (the helpers are cases 197-199, built from
+# probe_hle_nostart_helper.c). Every record is PASS with its raw words; an unwritten word is the
+# preset sentinel.
+HLE_MODULE_NOSTART_ROWS = (
+    ("nostart-load-query", 11), ("nostart-start", 3), ("nostart-unload-started", 3),
+    ("nostart-unload-started-stop", 4), ("nostart-stop-unload", 7), ("nostart-stop-loaded", 5),
+    ("nostart-start-twice", 7), ("nostart-reload-loaded", 6), ("nostart-reload-started", 10),
+    ("nostart-reload-after-unload", 11), ("nostart-lib-load-start", 14),
+    ("nostart-lib-reload-started", 3), ("nostart-lib-unload-started", 6),
+    ("stoponly-load-query", 11), ("stoponly-unload-started", 7),
+    ("stoponly-unload-started-stop", 7), ("stoponly-stop-unload", 9), ("nostart-cleanup", 9),
+)
+_register_campaign_probe(
+    "hle-module-nostart", "PSP-HLE-MODULE-NOSTART-001", HLE_MODULE_NOSTART_ROWS,
+)
+
 # hle-audio-rest (159, probe_hle_measure.c): #279's rest length after each of 32 blocking
 # outputs on a 1024-, 2048- and 4096-frame stereo channel, then the drain and the release.
 HLE_AUDIO_REST_FRAMES = (1024, 2048, 4096)
@@ -2017,6 +2034,22 @@ HLE_UTILITY_NETCONF_SHARING_ROWS = (
 _register_campaign_probe(
     "hle-utility-netconf-sharing", "PSP-HLE-UTILITY-DIALOG-002",
     HLE_UTILITY_NETCONF_SHARING_ROWS,
+)
+
+# hle-adhocctl-switch (204, probe_hle_measure.c): #4084's ad hoc control calls with the WLAN
+# switch in the position the run finds it; the first and last rows record the switch. A row a
+# worker did not reach is SKIP with result 1 (a setup call failed) or 2 (the probe's watchdog
+# ended the worker); adhocsw-watchdog is FAIL when either worker was ended that way.
+HLE_ADHOCCTL_SWITCH_ROWS = (
+    ("adhocsw-switch-begin", 2), ("adhocsw-load", 2), ("adhocsw-init", 4),
+    ("adhocsw-handler", 3), ("adhocsw-create", 11), ("adhocsw-create-leave", 11),
+    ("adhocsw-connect", 11), ("adhocsw-connect-leave", 11), ("adhocsw-scan", 11),
+    ("adhocsw-scan-info", 2), ("adhocsw-connect-empty", 11),
+    ("adhocsw-connect-empty-leave", 11), ("adhocsw-term", 6), ("adhocsw-switch-end", 2),
+    ("adhocsw-watchdog", 4),
+)
+_register_campaign_probe(
+    "hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", HLE_ADHOCCTL_SWITCH_ROWS,
 )
 
 # hle-utility-attended-netconf, -sharing and -gamedata (189-191, probe_hle_measure.c): #1386's
@@ -4131,7 +4164,8 @@ VFPU_RAW_WORD_CASES = frozenset({"vfpu-transcendental-corpus"})
 #: stream with either is not a measurement of the cells it names.
 HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause", "vfpu-forms2",
                                    "vfpu-funnel", "vfpu-sort", "vfpu-unmodeled", "vfpu-quad-wb", "vfpu-convert", "vfpu-cc-cmov", "vfpu-vus2i", "vfpu-basic-arith",
-                                   "hle-io-seek", "hle-io-seek-edges", "hle-nickname-limit", "hle-self-stop-unload", "vfpu-wide-dot-matrix",
+                                   "hle-io-seek", "hle-io-seek-edges", "hle-nickname-limit", "hle-self-stop-unload",
+                                   "hle-module-nostart", "vfpu-wide-dot-matrix",
                                    "vfpu-mfv-mtv", "vfpu-constants", "vfpu-round-sep",
                                    "vfpu-prefix-state",
                                    "vfpu-wider-ops",

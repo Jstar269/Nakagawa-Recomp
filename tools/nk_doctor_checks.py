@@ -17,7 +17,8 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Any, Iterable
+import tempfile
+from typing import Any, Callable, Iterable, Mapping
 import time
 import uuid
 
@@ -1239,6 +1240,208 @@ def discover_sdl3_provider(
     raise Sdl3ProviderError(
         "SDL3 dependency is missing. Install with: sudo apt install libsdl3-dev (or distribution equivalent)."
     )
+
+
+def linux_sdl3_gap() -> str | None:
+    """Why SDL3's development files cannot be used here, or None when they can."""
+    try:
+        discover_sdl3_provider()
+    except Sdl3ProviderError as exc:
+        return str(exc)
+    return None
+
+
+# What the Vulkan check of a Linux package build asks Make to run (#4053). The recipe is
+# written with the build's own variables, so the header is looked for where the compile line
+# looks ($(CC) with $(CFLAGS)) and the loader where the title's link line looks
+# (mk/housekeeping.mk: $(CC) $(CFLAGS) $(LDFLAGS) ... $(LIBS)). No folder is named here.
+#
+# The loader is asked by linking a program that calls the loader's entry point,
+# vkGetInstanceProcAddr (declared here, so this half needs no Vulkan header), with that link
+# line's flags and its whole, unchanged $(LIBS), and with the linker reporting every file that
+# references or defines that symbol (-Wl,--trace-symbol). Nothing reads or sorts the arguments
+# of LIBS: the shell splits them as it splits the title's link line and the linker searches
+# them as it would there (#4097). The answer is what the linker reported, never how an
+# argument is spelled, and never the link's exit status alone, which flags such as
+# -Wl,--unresolved-symbols=ignore-all, --warn-unresolved-symbols or -z undefs make zero with no
+# loader at all:
+#   - missing: the linker could not find a Vulkan library it was asked for, or it referenced
+#     the entry point and found no definition (an "undefined reference", or a link whose flags
+#     let it succeed without one);
+#   - found: a file the link reads defines the entry point, whether a shared or a static
+#     loader, and whatever else failed (a missing SDL3 has its own check). The question is
+#     whether the title's link resolves the loader, so a library of the link's own that defines
+#     it counts too: the title links to that definition the same way;
+#   - anything else (no status, no reference reported, a link that stopped before resolving
+#     symbols, or one where another library is missing and nothing defines the entry point:
+#     GNU ld then names the missing library and reports no undefined reference) is no answer,
+#     and no answer is never "found": the check names the failure, the linker's words included.
+# The header and the loader are separate recipe lines, each in its own shell.
+_VULKAN_PROBE_GOAL = "nk-vulkan-build-probe"
+_VULKAN_PROBE_HEADER = "NK_VULKAN_HEADER"
+_VULKAN_PROBE_LINK_STATUS = "NK_VULKAN_LINK_STATUS"
+_VULKAN_PROBE_LINK_OUTPUT = "nk-vulkan-link.txt"
+_VULKAN_LOADER_SYMBOL = "vkGetInstanceProcAddr"
+_VULKAN_PROBE_PROGRAM = (
+    f"extern void *{_VULKAN_LOADER_SYMBOL}(void *, const char *); "
+    f"int main(void) {{ return {_VULKAN_LOADER_SYMBOL}((void *)0, \"\") != (void *)0; }}"
+)
+_VULKAN_PROBE_RULE = (
+    f"{_VULKAN_PROBE_GOAL}:\n"
+    "\t-@if printf '%s\\n' '#include <vulkan/vulkan.h>' | $(CC) -E -x c $(CFLAGS) - >/dev/null 2>&1; "
+    f"then echo {_VULKAN_PROBE_HEADER}=found; else echo {_VULKAN_PROBE_HEADER}=missing; fi\n"
+    f"\t-@printf '%s\\n' '{_VULKAN_PROBE_PROGRAM}' | $(CC) $(CFLAGS) $(LDFLAGS) "
+    "-o \"$(BUILD_ROOT)/nk-vulkan-probe\" -x c - -x none $(LIBS) "
+    f"-Wl,--trace-symbol={_VULKAN_LOADER_SYMBOL} "
+    f">\"$(BUILD_ROOT)/{_VULKAN_PROBE_LINK_OUTPUT}\" 2>&1; echo {_VULKAN_PROBE_LINK_STATUS}=$$?\n"
+)
+# The --eval arguments, in order. Make reads them before the Makefile; the recipe is expanded
+# when it runs, with the Makefile's own values.
+_VULKAN_PROBE_EVALS = (f".PHONY: {_VULKAN_PROBE_GOAL}", _VULKAN_PROBE_RULE)
+# What the linkers print (GNU ld, gold, lld): a library they could not find ("cannot find
+# NAME", with or without ": No such file or directory"; "unable to find library NAME"), and,
+# for --trace-symbol, "FILE: reference to SYMBOL" and "FILE: [shared |lazy ]definition of
+# SYMBOL", and an unresolved reference ("undefined reference to `SYMBOL'", "undefined symbol:
+# SYMBOL").
+_LINKER_NOT_FOUND = re.compile(
+    r"(?:cannot find|unable to find library) (.+?)(?:: No such file or directory)?$")
+_LOADER_REFERENCE = re.compile(rf": reference to {_VULKAN_LOADER_SYMBOL}$")
+_LOADER_DEFINITION = re.compile(rf": (?:shared |lazy )?definition of {_VULKAN_LOADER_SYMBOL}$")
+_LOADER_UNDEFINED = re.compile(
+    rf"undefined (?:reference to [`']{_VULKAN_LOADER_SYMBOL}'|symbol: {_VULKAN_LOADER_SYMBOL}$)")
+
+
+class VulkanProbeUnanswered(RuntimeError):
+    """The build's Vulkan check gave no answer; the message says why."""
+
+
+def _names_vulkan_library(name: str) -> bool:
+    """Whether a library the linker could not find is Vulkan's: -lvulkan*, -l:libvulkan*, or
+    a file named libvulkan*. The linker reports one name per line, as it searched for it."""
+    if name.startswith("-l:"):
+        return name[3:].rpartition("/")[2].startswith("libvulkan")
+    if name.startswith("-l"):
+        return name[2:].startswith("vulkan")
+    return name.rpartition("/")[2].startswith("libvulkan")
+
+
+def linux_vulkan_gaps(environ: Mapping[str, str], *,
+                      make_command: str | None = None) -> tuple[bool, bool]:
+    """(header found, loader library found), asked of the build itself.
+
+    Make evaluates the Makefile as the build will, in `environ`, and runs two recipe lines:
+    one preprocesses `#include <vulkan/vulkan.h>` with the compile flags, the other links a
+    program that calls vkGetInstanceProcAddr as the title's link line does, with its whole
+    LIBS, and the linker reports who references and who defines that symbol. Its build folder
+    is a temporary one, removed afterwards.
+
+    Raises VulkanProbeUnanswered, naming the cause, when there is no answer: no Make or
+    compiler, Make did not run the recipe (a Makefile it cannot evaluate, a LIBS the shell
+    cannot parse), or a link that reported neither a definition nor an unresolved reference
+    of the entry point. No answer is never read as found.
+    """
+    path = environ.get("PATH")
+    compiler = environ.get("CC") or "gcc"
+    make = shutil.which(make_command or "make", path=path)
+    if make is None or shutil.which(compiler, path=path) is None:
+        raise VulkanProbeUnanswered(
+            f"the check needs {make_command or 'make'} and the C compiler {compiler}, and "
+            "this system's PATH has not both")
+    root = Path(__file__).resolve().parent.parent
+    try:
+        with tempfile.TemporaryDirectory(prefix="nk-vulkan-probe-") as build_root:
+            result = subprocess.run(
+                [make, "--no-print-directory", f"BUILD_ROOT={Path(build_root).as_posix()}",
+                 *(argument for text in _VULKAN_PROBE_EVALS for argument in ("--eval", text)),
+                 _VULKAN_PROBE_GOAL],
+                cwd=root, env=dict(environ), capture_output=True, text=True, check=False,
+                timeout=120,
+            )
+            link_output = Path(build_root) / _VULKAN_PROBE_LINK_OUTPUT
+            linker = (link_output.read_text(encoding="utf-8", errors="replace").splitlines()
+                      if link_output.is_file() else [])
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise VulkanProbeUnanswered(f"Make did not finish: {exc}") from exc
+    answers = result.stdout.splitlines()
+    make_said = " ".join(result.stderr.split()[-40:]) or f"Make exited {result.returncode}"
+    if f"{_VULKAN_PROBE_HEADER}=found" in answers:
+        header = True
+    elif f"{_VULKAN_PROBE_HEADER}=missing" in answers:
+        header = False
+    else:
+        raise VulkanProbeUnanswered(f"Make did not run the header check ({make_said})")
+    status = [line.partition("=")[2] for line in answers
+              if line.startswith(f"{_VULKAN_PROBE_LINK_STATUS}=")]
+    if len(status) != 1 or not status[0].isdigit():
+        raise VulkanProbeUnanswered(f"Make did not run the link check ({make_said})")
+    not_found = [match.group(1) for line in linker
+                 if (match := _LINKER_NOT_FOUND.search(line))]
+    if any(_names_vulkan_library(name) for name in not_found):
+        return header, False
+    if any(_LOADER_REFERENCE.search(line) for line in linker):
+        if any(_LOADER_DEFINITION.search(line) for line in linker):
+            return header, True
+        if status[0] == "0" or any(_LOADER_UNDEFINED.search(line) for line in linker):
+            return header, False
+    failure = "; ".join(line.strip() for line in linker if line.strip())[-400:]
+    raise VulkanProbeUnanswered(
+        f"the build's link line (exit {status[0]}) reported neither a definition nor an "
+        f"unresolved reference of {_VULKAN_LOADER_SYMBOL}" + (f": {failure}" if failure else ""))
+
+
+def linux_build_library_gaps(
+    environ: Mapping[str, str], *,
+    sdl3_gap: Callable[[], str | None] | None = None,
+    vulkan_gaps: Callable[[Mapping[str, str]], tuple[bool, bool]] | None = None,
+    make_command: str | None = None,
+) -> str | None:
+    """The refusal for a Linux package build whose development files are missing (#4053).
+
+    A game is compiled against SDL3's and Vulkan's headers and linked with both libraries.
+    Without them the build used to run for minutes and stop in the compiler with no name
+    the player could show. The message names each missing piece and what provides it, or,
+    when the Vulkan check could give no answer, why (a check with no answer never passes).
+
+    The package planner (tools/title_codegen_plan.py --check-build-libraries) asks this as
+    its first act, in the environment Make will run in and with the Make it will run
+    (`make_command`), so a build whose inputs are refused for a reason of their own, or that
+    reuses a finished package, is never asked.
+    """
+    sdl3_missing = (sdl3_gap or linux_sdl3_gap)()
+    unanswered: str | None = None
+    try:
+        if vulkan_gaps is not None:
+            header, library = vulkan_gaps(environ)
+        else:
+            header, library = linux_vulkan_gaps(environ, make_command=make_command)
+    except VulkanProbeUnanswered as exc:
+        header = library = True
+        unanswered = str(exc)
+    missing: list[str] = []
+    fixes: list[str] = []
+    if sdl3_missing:
+        missing.append("SDL3's development files (its headers and libSDL3.so)")
+        fixes.append(
+            "For SDL3, install libsdl3-dev where your distribution has it; Ubuntu 24.04 has "
+            "none: build SDL3 as docs/LINUX_DEVELOPMENT.md shows."
+        )
+    if not header or not library:
+        missing.append("Vulkan's " + (
+            "headers and loader library" if not header and not library
+            else "headers (vulkan/vulkan.h)" if not header else "loader library (libvulkan.so)"
+        ))
+        fixes.append("For Vulkan, install libvulkan-dev (vulkan-loader-devel and vulkan-headers "
+                     "on Fedora).")
+    parts: list[str] = []
+    if missing:
+        parts.append("building a game needs " + " and ".join(missing) +
+                     ", which this system does not have. " + " ".join(fixes))
+    if unanswered:
+        parts.append("Whether this system has Vulkan's headers and loader library could not be "
+                     f"checked: {unanswered}.")
+    if not parts:
+        return None
+    return "BUILD_LIBRARIES_MISSING: " + " ".join(parts)
 
 
 _DEFAULT_SYSTEM_INCLUDE_DIRS = frozenset(("/usr/include", "/usr/local/include"))

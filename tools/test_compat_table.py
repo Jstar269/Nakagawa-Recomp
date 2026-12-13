@@ -165,6 +165,11 @@ class TierRuleTests(unittest.TestCase):
         self.assertIn("| Playable start to end | not measured |", block)
         self.assertIn("commit `0123456789ab`, with a 2400 s time budget per disc and a 30 s "
                       "first launch", block)
+        # SAMPLE has 2 of its 5 discs in Does not build: the settings sentence counts the discs
+        # run with those settings and never says that all 5 were built (#4090).
+        self.assertIn("| Does not build | 0 | 0 | 1 | 1 | 2 |", block)
+        self.assertIn("5 disc images counted. 5 discs run at commit `0123456789ab`", block)
+        self.assertNotIn(" built from ", block)
         self.assertIn("3,500 discs, version 2026-06-13", block)
         self.assertIn(
             "2 without a current package in this run (not built yet or replaced by a later "
@@ -180,7 +185,7 @@ class TierRuleTests(unittest.TestCase):
                                                       "2026-10-31"))
         mixed = json.loads(json.dumps(SAMPLE))
         mixed["titles"][0]["run_settings"]["title_timeout_seconds"] = 5400
-        self.assertIn("not all built with the same settings",
+        self.assertIn("not all run with the same settings",
                       compat_table.render_markdown(compat_table.summarize(mixed), "2026-10-31"))
         # Decrypting or not is a setting of its own: the runs are not compared as one.
         decrypting = json.loads(json.dumps(SAMPLE))
@@ -190,7 +195,7 @@ class TierRuleTests(unittest.TestCase):
         block = compat_table.render_markdown(compat_table.summarize(decrypting), "2026-10-31")
         self.assertIn("decrypting each disc's program", block)
         self.assertIn("without decrypting", block)
-        self.assertIn("not all built with the same settings", block)
+        self.assertIn("not all run with the same settings", block)
 
 
 class PrivacyTests(unittest.TestCase):
@@ -988,8 +993,13 @@ class UnguardedRenderTests(unittest.TestCase):
     def test_the_settings_sentence_compares_only_when_settings_differ(self) -> None:
         """One setting is not followed by the 'compare row by row' warning, and an empty
         library says no disc was counted."""
-        self.assertNotIn("not all built with the same settings", self.render(SAMPLE))
+        self.assertNotIn("not all run with the same settings", self.render(SAMPLE))
         self.assertIn("No disc was counted.", self.render(manifest([])))
+        # One disc that did not build: it was run, and the sentence counts it as one disc run.
+        failed = self.render(manifest([record("TEST76001", "Lone", "BUILD_FAILED",
+                                               failure="BUILD_FAILED")]))
+        self.assertIn("1 disc image counted. 1 disc run at", failed)
+        self.assertNotIn(" built from ", failed)
 
 
 class UnguardedDocumentTests(unittest.TestCase):

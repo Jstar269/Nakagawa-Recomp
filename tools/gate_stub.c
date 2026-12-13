@@ -262,6 +262,9 @@ void     sr_cheats_run_end(void) {}
 /* The gate has no patch drawing: driver.c asks for tess=2..4, the stub keeps the PSP's division (1)
  * and ace_finish reports the feature as never run. */
 int      ge_patch_tess_init(int factor) { (void)factor; return 1; }
+/* The gate has no software renderer, so no twin allocation for driver.c's refusal report (#2150)
+ * to hear about: the registration is kept and never called. */
+void     ge_set_twin_refusal_report(void (*report)(void)) { (void)report; }
 
 /* --- Extracted-data preparation stub (hle.c seam; the gate never scans) --- */
 int sr_host_data_prepare(void) { return 4; /* SR_DATA_STATE_DISABLED */ }
@@ -310,19 +313,20 @@ typedef struct {
     int match_value;
 } SrMemWatch;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int      g_sr_mem_watch_count = 0;
+int      g_sr_mem_watch_count_storage = 0;
+atomic_uint_least32_t g_sr_store_armed;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
 unsigned g_sr_mem_watch_context_count = 0;
 int      g_sr_mem_watch_context_fpr = -1;
 uint32_t g_sr_mem_watch_context_fpr_value = 0;
-uint32_t g_sr_store_context_pc = 0;
+uint32_t g_sr_store_context_pc_storage = 0;
 unsigned g_sr_store_context_limit = 0;
 unsigned g_sr_store_context_count = 0;
 int      g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset = 0;
 unsigned g_sr_store_context_mem_words = 0;
-int      g_sr_last_writer_enabled = 0;
+int      g_sr_last_writer_enabled_storage = 0;
 void     sr_debug_init_watches(void) {}
 int      sr_debug_streams_init(void) { return 0; }   /* the gate keeps the C runtime's streams */
 int      sr_check_mem_watch(uint32_t addr, uint32_t val, int write, uint32_t pc) {

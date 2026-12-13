@@ -161,7 +161,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             {PLAYER_UI_ID_WIZARD_BACK, NK_UI_STR(WIZARD_BACK), 0u, PLAYER_UI_WIZARD_BACK}
         };
         wizard_text(ui, 0u, NK_UI_STR(WIZARD_OPTIONS_TITLE), NK_UI_TYPE_TITLE_XL, theme->paper);
-        wizard_text(ui, 1u, SCR_ONLINE_NOT_BUILT_LINE, NK_UI_TYPE_BODY, theme->muted);
+        wizard_text(ui, 1u, SCR_ONLINE_OFF_UNTIL_ON_LINE, NK_UI_TYPE_BODY, theme->muted);
         if (scr_wizard_box_begin(ui, 0u)) {
             WizardColumn column = scr_online_developer_column(ui, model->online_mode,
                                                               model->developer_mode,
@@ -500,11 +500,15 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             }
             wizard_text(ui, 4u,
                         safe_text(model->font_message,
-                                  NK_UI_STR(WIZARD_PSP_FONT_IMPORT_HELP)),
+                                  pc ? NK_UI_STR(WIZARD_PSP_FONT_IMPORT_HELP)
+                                     : NK_UI_STR(WIZARD_PSP_FONT_IMPORT_HELP_DEVICE)),
                         NK_UI_TYPE_CAPTION,
                         model->font_message != NULL && model->font_message[0] != '\0'
                             ? note_rgba(theme, model->font_message_kind) : theme->muted);
-            wizard_buttons(ui, WIZ_ID_EXTRA, font_buttons, 3u, &result);
+            /* Get fonts from my PSP searches drives for a PSP connected by USB, which only a
+               PC can do; on Android the step offers Choose font files first (#4034). */
+            wizard_buttons(ui, WIZ_ID_EXTRA, pc ? font_buttons : font_buttons + 1,
+                           pc ? 3u : 2u, &result);
             nk_ui_end_container(ui);
         }
         wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 4u, &result);

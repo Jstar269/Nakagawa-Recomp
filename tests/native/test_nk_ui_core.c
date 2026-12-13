@@ -2740,6 +2740,73 @@ static int test_image_command(void) {
     return 1;
 }
 
+/* One small screen for the digest test, with one thing changed by `variant`. */
+enum {
+    DIGEST_BASE, DIGEST_RECT_COLOUR, DIGEST_RECT_MOVED, DIGEST_RADIUS, DIGEST_TEXT,
+    DIGEST_FONT, DIGEST_SIZE, DIGEST_SPACING, DIGEST_IMAGE_SERIAL, DIGEST_WAVES_PHASE,
+    DIGEST_CLIP, DIGEST_EXTRA_COMMAND, DIGEST_VARIANTS
+};
+
+static uint64_t digest_screen(NkUiDrawBuffer *buffer, int variant) {
+    static const uint8_t pixels[4] = {255u, 255u, 255u, 255u};
+    NkUiImage image = {1u, 1u, (uint8_t *)pixels, variant == DIGEST_IMAGE_SERIAL ? 8u : 7u};
+    static NkUiWavesCommand waves;
+    NkUiWavePalette palette;
+    NkUiRect panel = {10.0f, variant == DIGEST_RECT_MOVED ? 21.0f : 20.0f, 200.0f, 80.0f};
+    NkUiPixelRect clip = {0, 0, variant == DIGEST_CLIP ? 319 : 320, 240};
+    const char *text = variant == DIGEST_TEXT ? "Plaz" : "Play";
+    nk_ui_draw_buffer_reset(buffer);
+    if (!nk_ui_waves_palette(0u, &palette)) return 0u;
+    nk_ui_waves_command(variant == DIGEST_WAVES_PHASE ? 1.5 : 1.0, 320.0f, 240.0f, &palette,
+                        &waves);
+    if (!nk_ui_draw_add_custom(buffer, NK_UI_CUSTOM_WAVES, &waves,
+                               (NkUiPixelRect){0, 0, 320, 240}, 1u) ||
+        !nk_ui_draw_add_scissor(buffer, true, clip, 2u) ||
+        !nk_ui_draw_add_rect(buffer, panel, 1.0f, variant == DIGEST_RADIUS ? 6.0f : 4.0f,
+                             variant == DIGEST_RECT_COLOUR ? 0x202A36FFu : 0x1E2733FFu, 3u) ||
+        !nk_ui_draw_add_border(buffer, panel, 1.0f, 1.0f, 0x6B9FF0FFu, 3u) ||
+        !nk_ui_draw_add_text_spaced(buffer, (NkUiPixelRect){20, 30, 120, 50}, text, 4u,
+                                    variant == DIGEST_FONT ? 2 : 1,
+                                    variant == DIGEST_SIZE ? 16 : 15,
+                                    variant == DIGEST_SPACING ? 0.5f : 0.0f, 0xF5F7FAFFu,
+                                    4u) ||
+        !nk_ui_draw_add_image(buffer, &image, (NkUiPixelRect){140, 30, 172, 62}, 0xFFFFFFFFu,
+                              5u) ||
+        !nk_ui_draw_add_scissor(buffer, false, clip, 2u)) {
+        return 0u;
+    }
+    if (variant == DIGEST_EXTRA_COMMAND &&
+        !nk_ui_draw_add_rect(buffer, (NkUiRect){0.0f, 0.0f, 1.0f, 1.0f}, 1.0f, 0.0f,
+                             0x00000000u, 6u)) {
+        return 0u;
+    }
+    return nk_ui_draw_list_digest(&buffer->list);
+}
+
+/* The digest the launcher draws on change by (#4027): the same list gives the same digest,
+   frame after frame, and every change a frame can make (a colour, a box, a corner, text, a
+   font or size, an image's pixels, the waves' step, a scissor, a command more) changes it. */
+static int test_draw_list_digest(void) {
+    NkUiDrawBuffer buffer;
+    uint64_t base;
+    int variant;
+    memset(&buffer, 0, sizeof(buffer));
+    base = digest_screen(&buffer, DIGEST_BASE);
+    CHECK(base != 0u, "the screen is built");
+    CHECK(digest_screen(&buffer, DIGEST_BASE) == base, "the same frame twice, the same digest");
+    for (variant = DIGEST_BASE + 1; variant < DIGEST_VARIANTS; ++variant) {
+        uint64_t changed = digest_screen(&buffer, variant);
+        if (changed == 0u || changed == base) {
+            fprintf(stderr, "FAIL: digest variant %d\n", variant);
+            nk_ui_draw_buffer_destroy(&buffer);
+            return 0;
+        }
+    }
+    CHECK(nk_ui_draw_list_digest(NULL) == 0u, "no list, digest 0");
+    nk_ui_draw_buffer_destroy(&buffer);
+    return 1;
+}
+
 /* The app icon: a transparent rounded corner, the ink tile, a blue block and the
    paper bar, row padding left alone, and refusals for sizes it does not draw. */
 static int test_app_icon(void) {
@@ -3599,7 +3666,8 @@ int main(int argc, char **argv) {
         !test_click_needs_press_and_release_on_one_control() ||
         !test_control_owns_horizontal() || !test_wave_caps() ||
         !test_image_decode() || !test_image_decode_bounds() ||
-        !test_image_resample_wide_average() || !test_image_command() || !test_app_icon() ||
+        !test_image_resample_wide_average() || !test_image_command() ||
+        !test_draw_list_digest() || !test_app_icon() ||
         !test_display_text_rules() || !test_list_lines() || !test_layout_error_kinds() ||
         !test_layout_errors_reported() || !test_pointer_hover_and_press() ||
         !test_pointer_respects_clip() || !test_scroll_container() ||

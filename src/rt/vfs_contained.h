@@ -137,10 +137,18 @@
  * evidence rather than a claim; production builds never define it. */
 #if defined(SR_CD_FORCE_UNSUPPORTED_BACKEND)
 #define SR_CD_BACKEND_NONE 1
-#elif defined(__3DS__)
-/* devkitARM newlib declares the *at flags, but libctru's archive services
- * do not implement descriptor-relative walks or directory locks. */
+#elif defined(__3DS__) || defined(SR_CD_TEST_FAT)
 #define SR_CD_BACKEND_3DS 1
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+#ifndef SR_CD_TEST_FAT
+#include <3ds.h>
+#endif
 #elif defined(_WIN32)
 #define SR_CD_BACKEND_WINDOWS 1
 #include <dirent.h>
@@ -201,8 +209,8 @@
 #define SR_CD_REL_MAX 512
 /* One path component. */
 #define SR_CD_NAME_MAX 256
-/* A backend-constructed HOST path. Only the Windows backend builds one; the
- * POSIX backend never materializes a full pathname at all. */
+/* A checked host pathname for the Windows and SDMC backends. The POSIX
+ * backend uses directory handles. */
 #define SR_CD_HOST_PATH_MAX 4096
 /* One enumeration batch and the pass ceiling for a shallow directory delete.
  * Entries are collected, the enumeration is closed, and only then are names
@@ -264,6 +272,8 @@ typedef struct sr_cd_root {
     char prefix[SR_CD_HOST_PATH_MAX];
 #elif defined(SR_CD_BACKEND_POSIX_AT)
     int fd;
+#elif defined(SR_CD_BACKEND_3DS)
+    char path[SR_CD_HOST_PATH_MAX];
 #else
     int unused;
 #endif
@@ -275,7 +285,7 @@ static inline const char *sr_cd_backend_name(void) {
 #elif defined(SR_CD_BACKEND_POSIX_AT)
     return "posix-descriptor-relative";
 #elif defined(SR_CD_BACKEND_3DS)
-    return "3ds-contained-io-unavailable";
+    return "3ds-fat-sdmc";
 #else
     return "unsupported";
 #endif
@@ -292,6 +302,9 @@ static inline unsigned sr_cd_backend_guarantees(void) {
     /* DIR_OBJECT_BOUND is deliberately absent: POSIX.1-2008 cannot express a
      * descriptor-addressed directory removal. Detection is implemented and a
      * detected replacement fails closed, but detection is not a guarantee. */
+    return SR_CD_GUARANTEE_CONTAINMENT | SR_CD_GUARANTEE_NO_LINK_TRAVERSAL |
+           SR_CD_GUARANTEE_TYPE_ENFORCED;
+#elif defined(SR_CD_BACKEND_3DS)
     return SR_CD_GUARANTEE_CONTAINMENT | SR_CD_GUARANTEE_NO_LINK_TRAVERSAL |
            SR_CD_GUARANTEE_TYPE_ENFORCED;
 #else
@@ -499,11 +512,7 @@ static inline sr_cd_status sr_cd_ms0_guest_relpath(const char *guest,
         rel[i] = tail[i] == '\\' ? '/' : tail[i];
     rel[len] = '\0';
     if (sr_cd_ms0_guest_has_dos_device(guest)) return SR_CD_INVALID_PATH;
-#if defined(SR_CD_BACKEND_3DS)
-    return sr_cd_rel_is_canonical(rel) ? SR_CD_UNSUPPORTED_HOST : SR_CD_INVALID_PATH;
-#else
     return sr_cd_rel_is_acceptable(rel) ? SR_CD_OK : SR_CD_INVALID_PATH;
-#endif
 }
 
 /* An ENUMERATED directory entry. These names came FROM the host, so the rule is
@@ -1557,6 +1566,365 @@ static inline sr_cd_status sr_cd_set_mode(const sr_cd_root *root, const char *re
     return status;
 }
 
+#elif defined(SR_CD_BACKEND_3DS)
+
+/* SDMC is the ARM11 FAT archive. Its namespace has files and directories,
+ * with no link or mount objects. Every pathname below is absolute on SDMC,
+ * generated from the title root plus checked, root-relative components.
+ * On FAT this bounds a rename race to that namespace. Like POSIX, this
+ * backend does not promise object-bound directory removal. The PC fixture
+ * rejects links in its stand-in filesystem, which does support those objects. */
+static inline int sr_cd_component_is_host_ok(const char *s, size_t len) {
+    if (!s || !len || s[len - 1] == '.' || s[len - 1] == ' ' ||
+        sr_vfs_is_dos_device_name(s, len)) return 0;
+    for (size_t i = 0; i < len; ++i)
+        if ((unsigned char)s[i] < 32 || strchr("<>:\"\\|?*", s[i])) return 0;
+    return 1;
+}
+
+static inline sr_cd_status sr_cd__fat_errno(void) {
+    switch (errno) {
+    case ENOENT: return SR_CD_NOT_FOUND;
+    case EEXIST: return SR_CD_ALREADY_EXISTS;
+    case EISDIR: return SR_CD_IS_DIRECTORY;
+    case ENOTDIR: return SR_CD_NOT_A_DIRECTORY;
+    case ENOTEMPTY: return SR_CD_NOT_EMPTY;
+    case EINVAL: return SR_CD_INVALID_PATH;
+    default: return SR_CD_IO_ERROR;
+    }
+}
+
+static inline sr_cd_status sr_cd__fat_inspect(const char *path, struct stat *info) {
+#ifdef SR_CD_TEST_FAT
+    if (lstat(path, info) != 0) return sr_cd__fat_errno();
+#else
+    if (stat(path, info) != 0) return sr_cd__fat_errno();
+#endif
+    if (!S_ISDIR(info->st_mode) && !S_ISREG(info->st_mode)) return SR_CD_NOT_CONTAINED;
+    return SR_CD_OK;
+}
+
+static inline sr_cd_status sr_cd__fat_path(const sr_cd_root *root, const char *rel,
+                                          char path[SR_CD_HOST_PATH_MAX]) {
+    if (!root || !root->path[0]) return SR_CD_NOT_CONTAINED;
+    if (!rel || (*rel && !sr_cd_rel_is_acceptable(rel))) return SR_CD_INVALID_PATH;
+    int n = snprintf(path, SR_CD_HOST_PATH_MAX, "%s%s%s", root->path, *rel ? "/" : "", rel);
+    if (n < 0 || n >= SR_CD_HOST_PATH_MAX) return SR_CD_INVALID_PATH;
+#ifdef SR_CD_TEST_FAT
+    for (char *p = path + strlen(root->path); *p; ++p) {
+        if (*p != '/') continue;
+        struct stat info;
+        *p = '\0';
+        sr_cd_status st = sr_cd__fat_inspect(path, &info);
+        *p = '/';
+        if (st != SR_CD_OK) return st;
+        if (!S_ISDIR(info.st_mode)) return SR_CD_NOT_A_DIRECTORY;
+    }
+#endif
+    return SR_CD_OK;
+}
+
+static inline sr_cd_status sr_cd__fat_mkdir(const char *path) {
+    if (mkdir(path, 0777) == 0) return SR_CD_OK;
+    if (errno != EEXIST) return sr_cd__fat_errno();
+    struct stat info;
+    sr_cd_status st = sr_cd__fat_inspect(path, &info);
+    if (st != SR_CD_OK) return st;
+    return S_ISDIR(info.st_mode) ? SR_CD_ALREADY_EXISTS : SR_CD_NOT_A_DIRECTORY;
+}
+
+/* Make the title's Memory Stick folder, and any folder above it, when the card
+ * has none yet: the PC creates its Memory Stick folder before the first Memory
+ * Stick operation, and a fresh SD card must answer the same way. On the console
+ * only the configured sdmc: root is accepted. The PC fixture creates the
+ * missing components of its stand-in root. */
+static inline sr_cd_status sr_cd_fat_ensure_root(const char *path) {
+    if (!path || !*path || strlen(path) >= SR_CD_HOST_PATH_MAX) return SR_CD_INVALID_PATH;
+#ifndef SR_CD_TEST_FAT
+    if (strcmp(path, sr_ms0_root()) != 0 || !sr_cd_rel_is_acceptable(path + sizeof("sdmc:/") - 1u))
+        return SR_CD_INVALID_PATH;
+    const size_t first = sizeof("sdmc:/") - 1u;
+#else
+    const size_t first = path[0] == '/' ? 1u : 0u;
+#endif
+    struct stat info;
+    sr_cd_status st = sr_cd__fat_inspect(path, &info);
+    if (st == SR_CD_NOT_FOUND) {
+        char directory[SR_CD_HOST_PATH_MAX];
+        strcpy(directory, path);
+        for (char *p = directory + first; ; ++p) {
+            if (*p != '/' && *p != '\0') continue;
+            char end = *p;
+            *p = '\0';
+            if (mkdir(directory, 0777) != 0 && errno != EEXIST) return sr_cd__fat_errno();
+            *p = end;
+            if (!end) break;
+        }
+        st = sr_cd__fat_inspect(path, &info);
+    }
+    if (st != SR_CD_OK) return st;
+    return S_ISDIR(info.st_mode) ? SR_CD_OK : SR_CD_NOT_A_DIRECTORY;
+}
+
+static inline sr_cd_status sr_cd_root_open(const char *path, sr_cd_root *out) {
+    if (!out) return SR_CD_INVALID_PATH;
+    out->path[0] = '\0';
+    if (!path || !*path || strlen(path) >= sizeof(out->path)) return SR_CD_INVALID_PATH;
+    sr_cd_status st = sr_cd_fat_ensure_root(path);
+    if (st != SR_CD_OK) return st;
+    strcpy(out->path, path);
+    return SR_CD_OK;
+}
+
+static inline void sr_cd_root_close(sr_cd_root *root) { if (root) root->path[0] = '\0'; }
+
+static inline sr_cd_status sr_cd_fat_stat(const sr_cd_root *root, const char *rel, struct stat *info) {
+    char path[SR_CD_HOST_PATH_MAX];
+    sr_cd_status st = sr_cd__fat_path(root, rel, path);
+    return st == SR_CD_OK ? sr_cd__fat_inspect(path, info) : st;
+}
+
+static inline sr_cd_status sr_cd_dir_is_contained(const sr_cd_root *root, const char *rel) {
+    struct stat info;
+    sr_cd_status st = sr_cd_fat_stat(root, rel, &info);
+    if (st != SR_CD_OK) return st;
+    return S_ISDIR(info.st_mode) ? SR_CD_OK : SR_CD_NOT_A_DIRECTORY;
+}
+
+static inline sr_cd_status sr_cd_fat_opendir(const sr_cd_root *root, const char *rel, DIR **out) {
+    *out = NULL;
+    char path[SR_CD_HOST_PATH_MAX];
+    sr_cd_status st = sr_cd__fat_path(root, rel, path);
+    if (st != SR_CD_OK) return st;
+#ifdef SR_CD_TEST_FAT
+    st = sr_cd_dir_is_contained(root, rel);
+    if (st != SR_CD_OK) return st;
+#endif
+    *out = opendir(path);
+    return *out ? SR_CD_OK : sr_cd__fat_errno();
+}
+
+static inline sr_cd_status sr_cd_fat_space(const sr_cd_root *root, struct statvfs *info) {
+    if (!root || !root->path[0]) return SR_CD_NOT_CONTAINED;
+    return statvfs(root->path, info) == 0 ? SR_CD_OK : sr_cd__fat_errno();
+}
+
+static inline sr_cd_status sr_cd_mkdir_leaf(const sr_cd_root *root, const char *rel) {
+    if (!rel || !*rel) return SR_CD_INVALID_PATH;
+    char path[SR_CD_HOST_PATH_MAX];
+    sr_cd_status st = sr_cd__fat_path(root, rel, path);
+    return st == SR_CD_OK ? sr_cd__fat_mkdir(path) : st;
+}
+
+static inline sr_cd_status sr_cd_mkdirs(const sr_cd_root *root, const char *rel) {
+    if (!sr_cd_rel_is_acceptable(rel)) return SR_CD_INVALID_PATH;
+    char part[SR_CD_REL_MAX];
+    strcpy(part, rel);
+    for (char *p = part; ; ++p) {
+        if (*p != '/' && *p != '\0') continue;
+        char end = *p;
+        *p = '\0';
+        sr_cd_status st = sr_cd_mkdir_leaf(root, part);
+        *p = end;
+        if (st != SR_CD_OK && st != SR_CD_ALREADY_EXISTS) return st;
+        if (!end) return SR_CD_OK;
+    }
+}
+
+static inline sr_cd_status sr_cd__fat_leaf_rel(const char *parent, const char *leaf,
+                                              char rel[SR_CD_REL_MAX]) {
+    if (!parent || !leaf || !sr_cd_name_is_acceptable(leaf, strlen(leaf)) ||
+        (*parent && !sr_cd_rel_is_acceptable(parent))) return SR_CD_INVALID_PATH;
+    int n = snprintf(rel, SR_CD_REL_MAX, "%s%s%s", parent, *parent ? "/" : "", leaf);
+    return n > 0 && n < SR_CD_REL_MAX ? SR_CD_OK : SR_CD_INVALID_PATH;
+}
+
+static inline sr_cd_status sr_cd_open_file(const sr_cd_root *root, const char *parent,
+                                         const char *leaf, sr_cd_file_mode mode, FILE **out) {
+    if (!out) return SR_CD_INVALID_PATH;
+    *out = NULL;
+    char rel[SR_CD_REL_MAX], path[SR_CD_HOST_PATH_MAX];
+    sr_cd_status st = sr_cd__fat_leaf_rel(parent, leaf, rel);
+    if (st != SR_CD_OK) return st;
+    sr_cd__hook_fire(SR_CD_HOOK_BEFORE_FILE_OPEN);
+    st = sr_cd__fat_path(root, rel, path);
+    if (st != SR_CD_OK) return st;
+
+    const char *stdio_mode;
+    int flags;
+    switch (mode) {
+    case SR_CD_FILE_READ: flags = O_RDONLY; stdio_mode = "rb"; break;
+    case SR_CD_FILE_READ_WRITE: flags = O_RDWR; stdio_mode = "r+b"; break;
+    case SR_CD_FILE_WRITE_TRUNCATE: flags = O_WRONLY | O_CREAT; stdio_mode = "wb"; break;
+    case SR_CD_FILE_READ_WRITE_TRUNCATE: flags = O_RDWR | O_CREAT; stdio_mode = "w+b"; break;
+    case SR_CD_FILE_READ_WRITE_APPEND: flags = O_RDWR | O_CREAT | O_APPEND; stdio_mode = "a+b"; break;
+    case SR_CD_FILE_READ_WRITE_EXISTING_TRUNCATE: flags = O_RDWR; stdio_mode = "w+b"; break;
+    case SR_CD_FILE_READ_WRITE_EXISTING_APPEND: flags = O_RDWR | O_APPEND; stdio_mode = "a+b"; break;
+    case SR_CD_FILE_READ_WRITE_NEW: flags = O_RDWR | O_CREAT | O_EXCL; stdio_mode = "w+b"; break;
+    case SR_CD_FILE_READ_WRITE_NEW_APPEND: flags = O_RDWR | O_CREAT | O_EXCL | O_APPEND; stdio_mode = "a+b"; break;
+    default: return SR_CD_INVALID_PATH;
+    }
+#ifdef SR_CD_TEST_FAT
+    flags |= O_NOFOLLOW | O_NONBLOCK;
+#endif
+    int fd = open(path, flags, 0666);
+    if (fd < 0) {
+        if (errno == ELOOP) return SR_CD_NOT_CONTAINED;
+        sr_cd_status failure = sr_cd__fat_errno();
+        /* The SD archive can return an unclassified error for an exclusive
+         * create collision. Probe only after refusal and never open or
+         * truncate the existing path to classify it. */
+        if ((flags & O_EXCL) && failure == SR_CD_IO_ERROR) {
+            struct stat existing;
+            if (sr_cd__fat_inspect(path, &existing) == SR_CD_OK) return SR_CD_ALREADY_EXISTS;
+        }
+        return failure;
+    }
+    struct stat info;
+    if (fstat(fd, &info) != 0) st = sr_cd__fat_errno();
+    else if (S_ISDIR(info.st_mode)) st = SR_CD_IS_DIRECTORY;
+    else if (!S_ISREG(info.st_mode) || (mode != SR_CD_FILE_READ && info.st_nlink != 1))
+        st = SR_CD_NOT_CONTAINED;
+    else if ((mode == SR_CD_FILE_WRITE_TRUNCATE || mode == SR_CD_FILE_READ_WRITE_TRUNCATE ||
+              mode == SR_CD_FILE_READ_WRITE_EXISTING_TRUNCATE) && ftruncate(fd, 0) != 0)
+        st = sr_cd__fat_errno();
+    else if (!(*out = fdopen(fd, stdio_mode))) st = sr_cd__fat_errno();
+    if (st != SR_CD_OK) close(fd);
+    return st;
+}
+
+static inline sr_cd_status sr_cd_delete_file(const sr_cd_root *root, const char *rel) {
+    if (!rel || !*rel) return SR_CD_INVALID_PATH;
+    char path[SR_CD_HOST_PATH_MAX];
+    sr_cd_status st = sr_cd__fat_path(root, rel, path);
+    if (st != SR_CD_OK) return st;
+    struct stat info;
+    st = sr_cd__fat_inspect(path, &info);
+    if (st != SR_CD_OK) return st;
+    if (S_ISDIR(info.st_mode)) return SR_CD_IS_DIRECTORY;
+    return unlink(path) == 0 ? SR_CD_OK : sr_cd__fat_errno();
+}
+
+static inline sr_cd_status sr_cd_delete_leaf(const sr_cd_root *root, const char *rel_dir,
+                                             const char *leaf) {
+    if (!sr_cd_rel_is_acceptable(rel_dir)) return SR_CD_INVALID_PATH;
+    char rel[SR_CD_REL_MAX];
+    sr_cd_status st = sr_cd__fat_leaf_rel(rel_dir, leaf, rel);
+    return st == SR_CD_OK ? sr_cd_delete_file(root, rel) : st;
+}
+
+static inline sr_cd_status sr_cd_remove_dir_empty(const sr_cd_root *root, const char *rel) {
+    if (!rel || !*rel) return SR_CD_INVALID_PATH;
+    char path[SR_CD_HOST_PATH_MAX];
+    sr_cd_status st = sr_cd__fat_path(root, rel, path);
+    if (st != SR_CD_OK) return st;
+    if (rmdir(path) == 0) return SR_CD_OK;
+    st = sr_cd__fat_errno();
+    if (st != SR_CD_NOT_FOUND && st != SR_CD_IO_ERROR) return st;
+    /* FS can map a nonempty-directory refusal to ENOENT. Classify an
+     * observable child only after refusal, without deleting anything here. */
+    DIR *dir = NULL;
+    sr_cd_status open = sr_cd_fat_opendir(root, rel, &dir);
+    if (open != SR_CD_OK) return open == SR_CD_NOT_A_DIRECTORY ? open : st;
+    sr_cd_status observed = SR_CD_IO_ERROR;
+    for (struct dirent *entry; (entry = readdir(dir)) != NULL;) {
+        if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..")) {
+            observed = SR_CD_NOT_EMPTY;
+            break;
+        }
+    }
+    closedir(dir);
+    return observed;
+}
+
+static inline sr_cd_status sr_cd_rename_file_ex(const sr_cd_root *root, const char *from,
+                                               const char *to, int replace) {
+    if (!from || !*from || !to || !*to) return SR_CD_INVALID_PATH;
+    char src[SR_CD_HOST_PATH_MAX], dst[SR_CD_HOST_PATH_MAX];
+    sr_cd_status st = sr_cd__fat_path(root, from, src);
+    if (st != SR_CD_OK) return st;
+    st = sr_cd__fat_path(root, to, dst);
+    if (st != SR_CD_OK) return st;
+    struct stat info;
+    st = sr_cd__fat_inspect(src, &info);
+    if (st != SR_CD_OK) return st;
+    if (S_ISDIR(info.st_mode)) return SR_CD_IS_DIRECTORY;
+    if (info.st_nlink != 1) return SR_CD_NOT_CONTAINED;
+    if (!strcmp(src, dst)) return SR_CD_OK;
+    st = sr_cd__fat_inspect(dst, &info);
+    if (st == SR_CD_OK) {
+        if (!replace) return SR_CD_ALREADY_EXISTS;
+        if (S_ISDIR(info.st_mode)) return SR_CD_IS_DIRECTORY;
+        if (info.st_nlink != 1) return SR_CD_NOT_CONTAINED;
+        /* FAT has no atomic replacing rename. The destination is removed and
+         * then `from` is renamed. A stop between the two leaves `from` whole
+         * at its own name and nothing at `to`: only the content the caller
+         * asked to replace is gone, never the content moving there. */
+        if (unlink(dst) != 0) return sr_cd__fat_errno();
+    } else if (st != SR_CD_NOT_FOUND) {
+        return st;
+    }
+#ifdef SR_CD_TEST_FAT
+    return rename(src, dst) == 0 ? SR_CD_OK : sr_cd__fat_errno();
+#else
+    uint16_t src16[SR_CD_HOST_PATH_MAX], dst16[SR_CD_HOST_PATH_MAX];
+    ssize_t sn = utf8_to_utf16(src16, (const uint8_t *)src + 5, SR_CD_HOST_PATH_MAX - 1u);
+    ssize_t dn = utf8_to_utf16(dst16, (const uint8_t *)dst + 5, SR_CD_HOST_PATH_MAX - 1u);
+    if (sn < 0 || dn < 0 || sn >= SR_CD_HOST_PATH_MAX || dn >= SR_CD_HOST_PATH_MAX)
+        return SR_CD_INVALID_PATH;
+    src16[sn] = dst16[dn] = 0;
+    FS_Archive sd;
+    if (R_FAILED(FSUSER_OpenArchive(&sd, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, "")))) return SR_CD_IO_ERROR;
+    Result rc = FSUSER_RenameFile(sd, fsMakePath(PATH_UTF16, src16), sd, fsMakePath(PATH_UTF16, dst16));
+    FSUSER_CloseArchive(sd);
+    if (R_SUCCEEDED(rc)) return SR_CD_OK;
+    return R_DESCRIPTION(rc) == RD_ALREADY_EXISTS ? SR_CD_ALREADY_EXISTS : SR_CD_IO_ERROR;
+#endif
+}
+
+static inline sr_cd_status sr_cd_rename_file(const sr_cd_root *root, const char *src, const char *dst) {
+    return sr_cd_rename_file_ex(root, src, dst, 0);
+}
+
+static inline sr_cd_status sr_cd_delete_dir_shallow(const sr_cd_root *root, const char *rel) {
+    if (!rel || !*rel) return SR_CD_INVALID_PATH;
+    DIR *dir = NULL;
+    sr_cd_status st = sr_cd_fat_opendir(root, rel, &dir);
+    if (st != SR_CD_OK) return st;
+    char (*names)[SR_CD_NAME_MAX] = NULL;
+    size_t count = 0, capacity = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) { if (errno) st = sr_cd__fat_errno(); break; }
+        const size_t len = strlen(entry->d_name);
+        if (!sr_cd_entry_name_is_acceptable(entry->d_name, len)) continue;
+        if (count == capacity) {
+            if (capacity > SIZE_MAX / sizeof(*names) / 2u) { st = SR_CD_IO_ERROR; break; }
+            capacity = capacity ? capacity * 2u : SR_CD_BATCH;
+            void *grown = realloc(names, capacity * sizeof(*names));
+            if (!grown) { st = SR_CD_IO_ERROR; break; }
+            names = grown;
+        }
+        memcpy(names[count++], entry->d_name, len + 1u);
+    }
+    if (closedir(dir) != 0) st = SR_CD_IO_ERROR;
+    int nested = 0;
+    for (size_t i = 0; st == SR_CD_OK && i < count; ++i) {
+        sr_cd_status leaf = sr_cd_delete_leaf(root, rel, names[i]);
+        if (leaf == SR_CD_IS_DIRECTORY) nested = 1;
+        else if (leaf != SR_CD_OK && leaf != SR_CD_NOT_FOUND) st = leaf;
+    }
+    free(names);
+    if (st != SR_CD_OK) return st;
+    return nested ? SR_CD_IS_DIRECTORY : sr_cd_remove_dir_empty(root, rel);
+}
+
+static inline sr_cd_status sr_cd_set_mode(const sr_cd_root *root, const char *rel,
+                                         uint32_t mode) {
+    (void)root; (void)rel; (void)mode;
+    return SR_CD_UNSUPPORTED_HOST;
+}
 /* ======================================================================== */
 /* Fail-closed backend for hosts with no containment implementation yet.    */
 /* Deliberately destroys nothing rather than offering a pathname fallback.  */

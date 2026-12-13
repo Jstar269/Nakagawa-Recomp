@@ -898,6 +898,12 @@ int nk_container_decrypt_disc_member_file(NkPspCtx *ctx, const char *iso_path,
     if (ctx == NULL || iso_path == NULL) return NK_PSP_ERR_INTERNAL;
     rc = disc_path_admit(ctx, member_path, &path); /* before the image is opened */
     if (rc != NK_PSP_OK) return rc;
+    /* A path that names a Windows device is refused by name before it is opened (#3631). */
+    if (nk_shared_path_is_device(iso_path)) {
+        return nk_psp_fail(ctx, NK_PSP_ERR_INPUT, NULL,
+                           "DISC_PATH_IS_DEVICE: the disc image path names a Windows device, "
+                           "not a file");
+    }
     rc = nk_psar_source_open_file(ctx, iso_path, &file, &disc);
     if (rc != NK_PSP_OK) return rc;
     rc = nk_container_decrypt_disc_member(ctx, &disc, member_path, out, out_size);

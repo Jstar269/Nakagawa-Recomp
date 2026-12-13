@@ -124,6 +124,25 @@ class PosixHeadlessSwitchTests(unittest.TestCase):
                     self.assertIn(f"{target} needs NK_HEADLESS_SDL3=1", result.stderr)
                     self.assertNotIn("sdl3_headless.c", result.stdout)
 
+    def test_core_only_selftests_link_neither_sdl3_nor_vulkan(self) -> None:
+        # #3603: these selftests use no SDL3 and no Vulkan, so a host without either builds them
+        # without the switch; where discovery found SDL3, their link lines still leave it out.
+        binaries = {"heap-selftest": "heap_selftest.exe", "profiler-selftest": "profiler_selftest.exe",
+                    "vfpu-tables-selftest": "vfpu_tables_selftest.exe",
+                    "vfpu-interp-selftest": "vfpu_interp_selftest.exe",
+                    "watchpoints-file-selftest": "watchpoints_file_selftest.exe",
+                    "dispatch-isolation-selftest-one": "dispatch_isolation_selftest_generic.exe"}
+        for discovery in (SDL3_FOUND, SDL3_ABSENT):
+            for target, binary in binaries.items():
+                with self.subTest(discovery=discovery[0], target=target):
+                    result = self.make(*discovery, "-n", target)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    links = [line for line in result.stdout.replace("\\\n", " ").splitlines()
+                             if "-o " in line and f"/{binary}" in line]
+                    self.assertEqual(len(links), 1, result.stdout)
+                    self.assertNotIn("-lSDL3", links[0])
+                    self.assertNotIn("-lvulkan", links[0])
+
     def test_the_stand_in_selftest_builds_and_passes(self) -> None:
         result = self.make("NK_HEADLESS_SDL3=1", *SDL3_ABSENT, "sdl3-headless-selftest", timeout=600)
         output = result.stdout + result.stderr

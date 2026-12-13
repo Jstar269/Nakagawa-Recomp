@@ -101,20 +101,21 @@ static int g_failures = 0;
  * invokes on the cases below; the tested path uses only the real code. */
 uint32_t g_sr_debug = 0;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count = 0;
+int g_sr_mem_watch_count_storage = 0;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_metadata_watch = 0;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
 unsigned g_sr_mem_watch_context_count = 0;
 int g_sr_mem_watch_context_fpr = -1;
 uint32_t g_sr_mem_watch_context_fpr_value = 0;
-uint32_t g_sr_store_context_pc = 0;
+uint32_t g_sr_store_context_pc_storage = 0;
 unsigned g_sr_store_context_count = 0;
 unsigned g_sr_store_context_limit = 0;
 int g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset = 0;
 unsigned g_sr_store_context_mem_words = 0;
-int g_sr_last_writer_enabled = 0;
+int g_sr_last_writer_enabled_storage = 0;
 static struct { uint32_t address, width, value, pc; } memory_writes[16];
 static unsigned memory_write_count;
 
@@ -323,7 +324,7 @@ static int check_generated_vfpu_memory(void) {
 
         sr_cpu_lle_set_enabled(lane != 0);
         memory_write_count = 0;
-        g_sr_last_writer_enabled = 1;
+        sr_set_last_writer_enabled(1);
         if (lane == 0) {
             generated_vfpu_memory_default(&s);
         } else if (lane == 1) {
@@ -337,7 +338,7 @@ static int check_generated_vfpu_memory(void) {
                 CHECKB(bad, (unsigned)sr_vfpu_interp(&s, word) == kind, "VFPU memory operation executes");
             }
         }
-        g_sr_last_writer_enabled = 0;
+        sr_set_last_writer_enabled(0);
         sr_cpu_lle_set_enabled(0);
 
         const unsigned count = sizeof expected / sizeof expected[0];
@@ -381,9 +382,9 @@ static int check_generated_svq_alignment(void) {
         for (unsigned i = 0; i < 6; i++) MEM_W32(base + 4u * i, 0xdead0000u + i);
         for (unsigned i = 0; i < 4; i++) s.vi[20u + i] = 0xface0000u + i;
         memory_write_count = 0;
-        g_sr_last_writer_enabled = 1;
+        sr_set_last_writer_enabled(1);
         generated_vfpu_svq_guard(&s);
-        g_sr_last_writer_enabled = 0;
+        sr_set_last_writer_enabled(0);
         if (skew) {
             CHECKB(bad, s.flow_kind == SR_FLOW_EXCEPTION && s.flow_target == vector &&
                    ((s.cop0[SR_CP0_CAUSE] >> 2) & 31u) == SR_EXC_ADES &&

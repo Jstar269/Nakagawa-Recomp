@@ -38,7 +38,10 @@ records the identity of every executable and DLL in the folder: its size, its
 SHA-256 and the non-system DLLs it imports. Writing it fails closed when an
 import resolves to no file in the folder, and ``--verify-runtime-manifest``
 re-checks a staged or extracted folder against it, so a release cannot ship a
-changed, missing, extra or unlisted runtime library unnoticed.
+changed, missing, extra or unlisted runtime library unnoticed. With
+``--require-identical NAME=SOURCE`` the same run also proves that a staged file
+has the bytes of a named source, which is how the release job ties the staged
+``SDL3.dll`` to the locked toolchain install (#4120).
 
 The Linux install (``tools/stage_install.py``, #306) stages the same roots as ELF
 shared libraries, ``libSDL3.so.0`` and ``libSDL3_ttf.so.0``
@@ -113,6 +116,27 @@ LINUX_LIBRARY_CONTENT_RELEASE: Mapping[str, tuple[re.Pattern[bytes], str]] = {
     "libSDL3.so.0": (
         re.compile(rb"(?<![0-9A-Za-z])SDL-([0-9]{1,4})\.([0-9]{1,4})\.([0-9]{1,4})(?=[-\0 ])"),
         "the SDL_GetRevision string, SDL-<major>.<minor>.<micro>",
+    ),
+}
+
+#: What a release's ``libSDL3.so.0`` must be able to open on a user's desktop (#4055), as
+#: ``(what it is for, the library SDL3 opens for it)``. SDL3 picks its video, audio and input
+#: backends when it is built, from the development packages present then, and opens each
+#: one's library at run time by name, so none is a ``DT_NEEDED`` entry and the runtime
+#: manifest cannot show which exist: an SDL3 built on a machine without them stages and
+#: audits like any other and then opens no window or plays no sound. The name SDL3 would
+#: open is compiled into its data, and a backend linked directly is a ``DT_NEEDED`` string
+#: instead; either way the NUL-terminated name is in the file. The bytes are only read.
+LINUX_DESKTOP_BACKENDS: Mapping[str, tuple[tuple[str, str], ...]] = {
+    "libSDL3.so.0": (
+        ("X11 video", "libX11.so.6"),
+        ("Wayland video", "libwayland-client.so.0"),
+        ("Wayland window decorations", "libdecor-0.so.0"),
+        ("PipeWire audio", "libpipewire-0.3.so.0"),
+        ("PulseAudio audio", "libpulse.so.0"),
+        ("ALSA audio", "libasound.so.2"),
+        ("udev device discovery (controllers)", "libudev.so.1"),
+        ("D-Bus desktop services", "libdbus-1.so.3"),
     ),
 }
 
@@ -811,6 +835,59 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def parse_identical_requirement(text: str) -> tuple[str, Path]:
+    """Split one ``--require-identical`` value, ``NAME=SOURCE``, at its first ``=``.
+
+    ``NAME`` is a file name in the target folder, never a path, and ``SOURCE`` is the file it
+    must equal. An empty half is refused: a shell substitution that failed leaves one.
+    """
+    name, separator, source = text.partition("=")
+    if not separator or not name or not source.strip():
+        raise StageError(f"STAGED_FILE_REQUIREMENT_INVALID: expected NAME=SOURCE, got {text!r}")
+    if Path(name).name != name or name in (".", ".."):
+        raise StageError(
+            f"STAGED_FILE_REQUIREMENT_INVALID: {name!r} must be a file name in the target folder, not a path"
+        )
+    return name, Path(source)
+
+
+def verify_staged_identical(target_dir: Path, name: str, source: Path) -> str:
+    """Check that ``target_dir/name`` has the bytes of ``source``; return their SHA-256.
+
+    The release job uses it to prove that the staged ``SDL3.dll`` is the one the locked
+    toolchain install holds (#4120). Both files are read by this interpreter, so the answer
+    does not depend on which ``cmp`` a runner's ``PATH`` reaches or on how that program maps
+    a POSIX path. A file that cannot be read is ``STAGED_FILE_UNREADABLE``, never a
+    difference and never a match; different bytes are ``STAGED_FILE_MISMATCH``.
+    """
+    staged = target_dir / name
+    identities: list[tuple[int, str]] = []
+    for role, path in (("the staged file", staged), ("its required source", source)):
+        try:
+            if not path.is_file():
+                raise FileNotFoundError("not an existing file")
+            # The size is the count of the bytes hashed, so one read decides both.
+            size = 0
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    size += len(chunk)
+                    digest.update(chunk)
+        except OSError as exc:
+            raise StageError(
+                f"STAGED_FILE_UNREADABLE: {role} {path} could not be read ({type(exc).__name__}: {exc}); "
+                f"{staged} was not compared with {source}"
+            ) from exc
+        identities.append((size, digest.hexdigest()))
+    (staged_size, staged_sha256), (source_size, source_sha256) = identities
+    if (staged_size, staged_sha256) != (source_size, source_sha256):
+        raise StageError(
+            f"STAGED_FILE_MISMATCH: {staged} ({staged_size} bytes, SHA-256 {staged_sha256}) must have the "
+            f"bytes of {source} ({source_size} bytes, SHA-256 {source_sha256})"
+        )
+    return staged_sha256
+
+
 def _is_host_import(name: str, host: frozenset[str]) -> bool:
     """A library the host provides: a recorded host-resolved DLL, or a Linux host library
     (``native.host_library_patterns``: the C library family, the GCC runtime, the Vulkan loader)."""
@@ -1040,6 +1117,36 @@ def verify_runtime_manifest(
     return manifest
 
 
+def missing_desktop_backends(library: Path, backends: Sequence[tuple[str, str]]) -> list[str]:
+    """The entries of ``backends`` whose library name ``library``'s bytes do not carry."""
+    data = library.read_bytes()
+    return [f"{purpose} ({name})" for purpose, name in backends
+            if b"\0" + name.encode("ascii") + b"\0" not in data]
+
+
+def verify_desktop_backends(target_dir: Path) -> list[str]:
+    """Refuse a staged library that lacks a backend a desktop needs; return the names checked.
+
+    For each library of :data:`LINUX_DESKTOP_BACKENDS` in ``target_dir``: a missing file is
+    ``RUNTIME_FILE_MISSING``, a backend its bytes do not name ``RUNTIME_LIBRARY_BACKEND_MISSING``.
+    A release stage runs this; a development install may carry a console build of SDL3.
+    """
+    checked = []
+    for soname, backends in LINUX_DESKTOP_BACKENDS.items():
+        library = target_dir / soname
+        if not library.is_file():
+            raise StageError(f"RUNTIME_FILE_MISSING: {soname} is not in {target_dir}")
+        missing = missing_desktop_backends(library, backends)
+        if missing:
+            raise StageError(
+                f"RUNTIME_LIBRARY_BACKEND_MISSING: {library} was built without {', '.join(missing)}; "
+                "a release needs every one of them, so build it where their development packages "
+                "are installed (docs/PREVIEW_RELEASE.md, \"Linux archive\")"
+            )
+        checked.append(soname)
+    return checked
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -1086,7 +1193,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help=f"stage nothing; check the target against its {RUNTIME_MANIFEST_NAME}",
     )
+    manifest_mode.add_argument(
+        "--verify-desktop-backends",
+        action="store_true",
+        help="stage nothing; check that the target's libSDL3.so.0 was built with the video, audio and "
+             "controller backends a Linux desktop needs (a release stage)",
+    )
+    parser.add_argument(
+        "--require-identical",
+        action="append",
+        default=[],
+        metavar="NAME=SOURCE",
+        help="with --verify-runtime-manifest: also fail unless the target's file NAME has the same "
+             "bytes as the file SOURCE (repeatable); a file that cannot be read fails too",
+    )
     args = parser.parse_args(argv)
+    if args.require_identical and not args.verify_runtime_manifest:
+        parser.error("--require-identical is a check of --verify-runtime-manifest; it stages nothing")
+
+    if args.verify_desktop_backends:
+        try:
+            checked = verify_desktop_backends(args.target)
+        except (StageError, OSError) as exc:
+            print(f"stage_runtime_dlls: FAIL: {exc}", file=sys.stderr)
+            return 1
+        print(f"stage_runtime_dlls: desktop backends present in {', '.join(checked)} in {args.target}")
+        return 0
 
     if args.verify_runtime_manifest or args.write_runtime_manifest_only:
         try:
@@ -1101,6 +1233,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         print(f"stage_runtime_dlls: {verb} {RUNTIME_MANIFEST_NAME} for "
               f"{len(manifest['files'])} file(s) in {args.target}")
+        try:
+            for requirement in args.require_identical:
+                name, source = parse_identical_requirement(requirement)
+                sha256 = verify_staged_identical(args.target, name, source)
+                print(f"stage_runtime_dlls: {name} in {args.target} has the bytes of {source} (SHA-256 {sha256})")
+        except StageError as exc:
+            print(f"stage_runtime_dlls: FAIL: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     if os.name != "nt":

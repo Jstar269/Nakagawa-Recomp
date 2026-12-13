@@ -37,6 +37,9 @@
 #include "ge_scene.h"
 #include "nid_names.h"   /* sr_nid_name(): names unknown NIDs in the trap below */
 #include "nk_nickname.h" /* the owner_name default: SR_NICKNAME or the neutral one */
+#ifdef __3DS__
+#include "../core/nk_platform.h"
+#endif
 #define SR_EVIDENCE_NO_VFPU /* this file reads the NID table only */
 #include "hle_evidence.h" /* generated: NIDs with no recorded evidence (docs/HLE_COVERAGE.md) */
 int sr_thread_has_pending_callbacks(uint32_t thread_uid);
@@ -1828,9 +1831,11 @@ static int console_profile_apply(const NkJsonNode *console, char *why, size_t wh
     return 1;
 }
 
-/* The host's random source: rand_s() (RtlGenRandom) on Windows, /dev/urandom elsewhere. */
+/* Use the host's random source for the guest's generated identity. */
 static int console_random_bytes(uint8_t *out, size_t n) {
-#ifdef _WIN32
+#if defined(__3DS__)
+    return nk_platform_random_bytes(out, n);
+#elif defined(_WIN32)
     for (size_t i = 0; i < n; i++) {
         unsigned int r = 0;
         if (rand_s(&r) != 0) return 0;
@@ -2339,6 +2344,19 @@ void sr_hle_test_sysreg_reset(void) {
 
 static void hle_record_unsupported_import_stop(uint32_t, const char *);
 
+/* The open issue a stop at an import cites, in its UNSUPPORTED_IMPORT line and its boot event
+ * (#4317): the ad hoc stack's design (#1139) for sceNetAdhoc, the offline infrastructure calls
+ * (#4323) for the rest of sceNet, sceHttp and sceSsl, and the path from a disc to Play (#308) for
+ * everything else. The native player's known causes (src/player/player_state.c) match it. */
+unsigned hle_import_stop_issue(const char *import_name) {
+    if (!import_name) return 308u;
+    if (strncmp(import_name, "sceNetAdhoc", 11) == 0) return 1139u;
+    if (strncmp(import_name, "sceNet", 6) == 0 || strncmp(import_name, "sceHttp", 7) == 0 ||
+        strncmp(import_name, "sceSsl", 6) == 0)
+        return 4323u;
+    return 308u;
+}
+
 /* A handler that meets an argument shape this runtime does not model stops the run by name,
  * exactly as an import with no handler does: one UNSUPPORTED_IMPORT line, the player's
  * "unsupported-import-<name>" stop card, and exit 7. Returning an invented error code would
@@ -2356,7 +2374,8 @@ uint32_t hle_unmodelled_stop(const char *import_name, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(detail, sizeof(detail), fmt, ap);
     va_end(ap);
-    fprintf(stderr, "UNSUPPORTED_IMPORT: %s %s; the run stops here (#308)\n", import_name, detail);
+    fprintf(stderr, "UNSUPPORTED_IMPORT: %s %s; the run stops here (#%u)\n", import_name, detail,
+            hle_import_stop_issue(import_name));
 #ifdef SR_HLE_THREAD_SELFTEST
     s_hle_unmodelled_stops++;
     return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
@@ -2954,6 +2973,10 @@ FILE *sr_fopen_utf8(const char *path, const wchar_t *mode) {
 #endif /* _WIN32 */
 
 void flash0_font_sources(Flash0Sources *out) {
+#ifdef SR_LITE_TITLE_DISC_ID
+    out->user_data_dir[0] = '\0';
+    flash0_copy_root(out->project_dir, sizeof(out->project_dir), "sdmc:/3ds/nakagawa-lite/fonts");
+#else
     flash0_user_data_root(out->user_data_dir, sizeof(out->user_data_dir));
 
     wchar_t *configured = NULL;
@@ -2975,6 +2998,7 @@ void flash0_font_sources(Flash0Sources *out) {
         out->project_dir[0] = '\0';
     free(utf8);
     free(root);
+#endif
 }
 
 /* HLE-to-guest call replay (defined later; used to invoke the game's allocFunc with the PSP
@@ -4037,6 +4061,10 @@ static uint64_t ge_timing_next_deadline_us(void) {
 /* Scheduler hook, after each owed VBLANK episode: every waiting finish callback (the ones that
  * episode's handlers raised, and any a thread raised under the mask before the batch). */
 static void ge_finish_deliver_waiting(void) {
+#ifdef __3DS__
+    /* A finish callback that runs now can change the frame: the batch's scanout is not reused. */
+    if (ge_finish_masked_pending()) sched_scanout_invalidate();
+#endif
     ge_finish_deliver_masked(s_cpu);
 }
 
@@ -4751,7 +4779,7 @@ static void hle_record_unsupported_import_stop(uint32_t nid, const char *name) {
     if (!events) return;
     fprintf(events,
             "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
-            boundary, 308u);
+            boundary, hle_import_stop_issue(name && name[0] ? name : NULL));
     fclose(events);
 }
 

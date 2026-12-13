@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
 import os
 from pathlib import Path
@@ -1029,6 +1031,92 @@ class GuestModuleBaseTests(unittest.TestCase):
         manifest["modules"] = modules(title_manifest.MAX_TITLE_MODULES + 1)
         with self.assertRaises(title_manifest.TitleManifestError):
             title_manifest.validate_manifest(manifest)
+
+
+class Lite3dsLayoutTests(unittest.TestCase):
+    """The 3DS title build's layout header (#4000)."""
+
+    def disc_manifest(self, base: int, entry: int) -> dict[str, Any]:
+        manifest = title_manifest.load_manifest(ROOT / "assets" / "titles" / "pspdev-phase5.json")
+        manifest["runtime_bindings"] = {"schema_version": 1, "fallback_entry": entry}
+        manifest["kind"] = "retail"
+        manifest["disc"] = {"id": "TEST01234", "region": "NA", "revision_policy": "exact-disc-id"}
+        manifest["executable"].update(base=base, entry=entry)
+        validated: dict[str, Any] = title_manifest.validate_manifest(manifest)
+        return validated
+
+    def test_disc_block_required(self) -> None:
+        manifest = title_manifest.validate_manifest(
+            title_manifest.load_manifest(ROOT / "assets" / "titles" / "pspdev-phase5.json"))
+        with self.assertRaisesRegex(title_manifest.TitleManifestError, "LITE_TITLE_DISC_REQUIRED"):
+            title_manifest.render_lite_3ds_layout(manifest, 4096)
+
+    def test_zero_based_image_owns_the_scratchpad_window(self) -> None:
+        layout = title_manifest.render_lite_3ds_layout(self.disc_manifest(0, 0x100), 0x10001)
+        self.assertIn('#define SR_LITE_TITLE_DISC_ID "TEST01234"', layout)
+        self.assertIn('#define SR_LITE_TITLE_BASE "0x00000000"', layout)
+        self.assertIn('#define SR_LITE_TITLE_ENTRY "0x00000100"', layout)
+        self.assertIn("#define SR_LITE_TITLE_IMAGE_BYTES 65537", layout)
+        # Page-rounded to 0x11000, then widened to the end of the scratchpad window.
+        self.assertIn("#define SR_LITE_FLAT_IMAGE_BYTES 81920", layout)
+        small = title_manifest.render_lite_3ds_layout(self.disc_manifest(0, 0x100), 0x2001)
+        self.assertIn("#define SR_LITE_FLAT_IMAGE_BYTES 12288", small)
+
+    def test_user_memory_image_needs_no_low_backing(self) -> None:
+        layout = title_manifest.render_lite_3ds_layout(self.disc_manifest(0x08804000, 0x08804100), 0x2000)
+        self.assertIn("#define SR_LITE_FLAT_IMAGE_BYTES 0", layout)
+        self.assertIn('#define SR_LITE_TITLE_BASE "0x08804000"', layout)
+
+    def test_layout_refusals_are_named(self) -> None:
+        cases = (
+            (0, 0x100, 0x100, "LITE_TITLE_IMAGE_LAYOUT_INVALID"),        # entry past the image
+            (0, 0x100, 0x04000001, "LITE_TITLE_IMAGE_LAYOUT_INVALID"),   # past the zero-based window
+            (0x08804000, 0x08804000, 0x0C000000 - 0x08804000 + 4, "LITE_TITLE_IMAGE_LAYOUT_INVALID"),
+        )
+        for base, entry, size, code in cases:
+            with self.subTest(base=base, entry=entry, size=size):
+                with self.assertRaisesRegex(title_manifest.TitleManifestError, code):
+                    title_manifest.render_lite_3ds_layout(self.disc_manifest(base, entry), size)
+        # The renderer keeps its own checks for a manifest it did not validate itself.
+        outside = self.disc_manifest(0x08804000, 0x08804100)
+        outside["executable"]["base"] = 0x04000000
+        outside["runtime_bindings"]["fallback_entry"] = 0x04000100
+        with self.assertRaisesRegex(title_manifest.TitleManifestError,
+                                    "LITE_TITLE_IMAGE_BASE_UNSUPPORTED: base 0x04000000"):
+            title_manifest.render_lite_3ds_layout(outside, 0x2000)
+        misaligned = self.disc_manifest(0, 0x100)
+        misaligned["runtime_bindings"]["fallback_entry"] = 0x102
+        with self.assertRaisesRegex(title_manifest.TitleManifestError,
+                                    "LITE_TITLE_IMAGE_LAYOUT_INVALID: base 0x00000000 entry 0x00000102"):
+            title_manifest.render_lite_3ds_layout(misaligned, 0x2000)
+
+    def test_compatible_revisions_are_refused_by_name(self) -> None:
+        manifest = self.disc_manifest(0, 0x100)
+        manifest["disc"].update(revision_policy="explicit-compatible-revisions",
+                                compatible_revisions=["TEST01235"])
+        with self.assertRaisesRegex(title_manifest.TitleManifestError,
+                                    "LITE_TITLE_REVISIONS_UNSUPPORTED: .* TEST01234 lists "
+                                    "compatible revisions TEST01235"):
+            title_manifest.render_lite_3ds_layout(manifest, 0x2000)
+
+    def test_cli_writes_the_header_only_when_it_changes(self) -> None:
+        manifest = self.disc_manifest(0, 0x100)
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "title.json").write_text(json.dumps(manifest), encoding="utf-8")
+            (root / "image.bin").write_bytes(bytes(0x200))
+            header = root / "out" / "layout.h"
+            argv = [str(root / "title.json"), "--lite-3ds-layout", str(root / "image.bin"),
+                    "--output", str(header)]
+            self.assertEqual(title_manifest.main(argv), 0)
+            first = header.stat().st_mtime_ns
+            self.assertIn("SR_LITE_TITLE_IMAGE_BYTES 512", header.read_text(encoding="ascii"))
+            os.utime(header, ns=(first - 10_000_000_000, first - 10_000_000_000))
+            older = header.stat().st_mtime_ns
+            self.assertEqual(title_manifest.main(argv), 0)
+            self.assertEqual(header.stat().st_mtime_ns, older)
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                title_manifest.main([str(root / "title.json"), "--output", str(header)])
 
 
 if __name__ == "__main__":

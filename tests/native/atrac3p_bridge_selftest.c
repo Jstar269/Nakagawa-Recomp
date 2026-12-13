@@ -505,6 +505,90 @@ static size_t title_riff(uint8_t *out, size_t cap, uint16_t channels, uint32_t r
     return total;
 }
 
+/* at3-synth (#3703), the same text in tests/native/atrac3p_bridge_selftest.c and
+ * tests/fixtures/psp_oracle/probe.c (tools/test_psp_oracle.py compares them): one channel's sound
+ * unit of a plain (not joint-stereo) ATRAC3 frame that decodes to a non-silent, project-authored
+ * signal. Bits, most significant first: unit id 0x28 (6); coded QMF bands minus one, 0 (2); band
+ * 0's gain points, 0 (3); tonal components, 0 (5); coded subbands minus one, 0 (5); coding mode 1,
+ * constant-length codes (1); subband 0's selector 7, 6-bit signed mantissas (3); its scale-factor
+ * index AT3_SYNTH_SF (6); the mantissas of spectral lines 0 to 7, 6 bits each. Every later bit is
+ * 0. `tag` picks the lines: line tag % 8 holds 12 + tag % 19, negated when tag / 8 is odd, and line
+ * (tag % 8) ^ 4 holds 6, so neighbouring tags give different signals. */
+#define AT3_SYNTH_SF 51u
+static void at3_synth_put(uint8_t *unit, uint32_t *bit, uint32_t value, uint32_t width)
+{
+    for (uint32_t i = 0; i < width; i++) {
+        if ((value >> (width - 1u - i)) & 1u) {
+            unit[*bit >> 3] |= (uint8_t)(0x80u >> (*bit & 7u));
+        }
+        (*bit)++;
+    }
+}
+
+static void at3_synth_unit(uint8_t *unit, uint32_t bytes, uint32_t tag)
+{
+    int32_t m[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int32_t amp = (int32_t)(12u + tag % 19u);
+    m[tag % 8u] = ((tag / 8u) & 1u) ? -amp : amp;
+    m[(tag % 8u) ^ 4u] = 6;
+    uint32_t bit = 0;
+    memset(unit, 0, bytes);
+    at3_synth_put(unit, &bit, 0x28u, 6u);
+    at3_synth_put(unit, &bit, 0u, 2u);
+    at3_synth_put(unit, &bit, 0u, 3u);
+    at3_synth_put(unit, &bit, 0u, 5u);
+    at3_synth_put(unit, &bit, 0u, 5u);
+    at3_synth_put(unit, &bit, 1u, 1u);
+    at3_synth_put(unit, &bit, 7u, 3u);
+    at3_synth_put(unit, &bit, AT3_SYNTH_SF, 6u);
+    for (uint32_t i = 0; i < 8u; i++) {
+        at3_synth_put(unit, &bit, (uint32_t)m[i] & 0x3fu, 6u);
+    }
+}
+/* at3-synth end */
+
+/* #3703: the synthetic frames the at3-synth-sweep oracle case builds decode, through the vendored
+ * ATRAC3 decoder, to a non-silent signal that changes from frame to frame and between the two
+ * channels, so a PSP's output samples can be traced to the frame and position they came from. A
+ * plain stereo 304-byte frame holds one 152-byte unit per channel: tags 3f + 1 (left) and 3f + 2
+ * (right), as the probe builds them. */
+static void test_atrac3_synth_frames(void)
+{
+    uint8_t ext[14], frame[304];
+    static int16_t pcm[8][2 * ATRAC3_FRAME_SAMPLES];
+    Atrac3Bridge *b = NULL;
+    at3_extradata(ext, 0, 1);
+    CHECK(atrac3_bridge_create(2, 304, ext, &b) == 0 && b != NULL,
+          "at3-synth: create a plain stereo 304-byte bridge");
+    if (!b) return;
+    int decoded = 1, loud = 1, distinct = 1, stereo = 1;
+    for (uint32_t f = 0; f < 8u; f++) {
+        int samples = -1;
+        at3_synth_unit(frame, 152u, 3u * f + 1u);
+        at3_synth_unit(frame + 152, 152u, 3u * f + 2u);
+        if (atrac3_bridge_decode(b, frame, (int)sizeof(frame), pcm[f], &samples) != 0 ||
+            samples != ATRAC3_FRAME_SAMPLES)
+            decoded = 0;
+        int peak = 0;
+        long long frame_diff = 0, channel_diff = 0;
+        for (int i = 0; i < 2 * ATRAC3_FRAME_SAMPLES; i++) {
+            const int v = pcm[f][i] < 0 ? -pcm[f][i] : pcm[f][i];
+            if (v > peak) peak = v;
+            if (f > 0u) frame_diff += llabs((long long)pcm[f][i] - pcm[f - 1u][i]);
+        }
+        for (int i = 0; i < ATRAC3_FRAME_SAMPLES; i++)
+            channel_diff += llabs((long long)pcm[f][2 * i] - pcm[f][2 * i + 1]);
+        if (peak < 1000 || peak > 30000) loud = 0;
+        if (f > 0u && frame_diff < 100000) distinct = 0;
+        if (channel_diff < 100000) stereo = 0;
+    }
+    CHECK(decoded, "at3-synth: every synthetic frame decodes to 1024 samples");
+    CHECK(loud, "at3-synth: every frame's output peaks between 1000 and 30000");
+    CHECK(distinct, "at3-synth: each frame's output differs from the one before");
+    CHECK(stereo, "at3-synth: the two channels differ in every frame");
+    atrac3_bridge_destroy(b);
+}
+
 static void test_title_accept_refusals(void)
 {
     uint8_t buf[256];
@@ -589,6 +673,7 @@ int main(void)
     test_imdct_path_decode();
     test_invalid_gain_frame_refuses_once();
     test_atrac3_bridge();
+    test_atrac3_synth_frames();
     test_title_accept_refusals();
     test_av_size_mult();
 
