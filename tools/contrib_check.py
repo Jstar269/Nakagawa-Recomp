@@ -1985,7 +1985,7 @@ def hosted_tree_readers(paths: list[str], modules: list[str]) -> list[str]:
     return sorted(set(TREE_READER_HOSTED_ONLY) - set(modules))
 
 
-def _run(label: str, command: list[str], *, timeout: int) -> Gate:
+def _run(label: str, command: list[str], *, timeout: int, expected_banner: str = "") -> Gate:
     try:
         result = subprocess.run(
             command, cwd=ROOT, capture_output=True, text=True, timeout=timeout,
@@ -1995,6 +1995,9 @@ def _run(label: str, command: list[str], *, timeout: int) -> Gate:
     except subprocess.TimeoutExpired:
         return Gate(label, FAIL, f"timed out after {timeout}s: {' '.join(command)}")
     if result.returncode == 0:
+        if expected_banner and not result.stdout.startswith(expected_banner + " "):
+            first = result.stdout.partition("\n")[0] or "no version reported"
+            return Gate(label, FAIL, f"expected {expected_banner}, got {first}")
         return Gate(label, PASS)
     text = (result.stdout + result.stderr).strip()
     output = text.splitlines()
@@ -2575,11 +2578,23 @@ def markdown_gate(paths: list[str]) -> Gate:
     npx = find_tool("npx")
     if npx is None:
         return Gate("markdownlint", SKIP, "npx is not installed")
-    return _run(
+    # Share the hosted pin without running workflow text or fetching a missing package.
+    try:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        return Gate("markdownlint", FAIL, f"cannot read ci.yml: {exc}")
+    pins = re.findall(r"^[ \t]+run: npx --yes (markdownlint-cli2@[0-9]+\.[0-9]+\.[0-9]+)[ \t]*$",
+                      workflow, re.MULTILINE)
+    if len(pins) != 1:
+        return Gate("markdownlint", FAIL, "expected one exact markdownlint-cli2 pin in ci.yml")
+    gate = _run(
         "markdownlint",
-        [npx, "--no-install", "markdownlint-cli2", "--no-globs", *markdown],
-        timeout=600,
+        [npx, "--offline", "--no-install", pins[0], "--no-globs", *markdown],
+        timeout=600, expected_banner=pins[0].replace("@", " v"),
     )
+    if gate.status == FAIL and "ENOTCACHED" in gate.output:
+        gate.detail = f"run npx --yes {pins[0]} once to populate the offline cache. {gate.detail}"
+    return gate
 
 
 def build_locations() -> dict[str, str]:

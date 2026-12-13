@@ -329,6 +329,10 @@ line. It finishes in minutes, and a documentation
 change usually takes seconds. It is a *subset*: `make check` and `make readiness` remain the
 authoritative gates, and CI still runs the hosted matrix.
 
+For Markdown, `contrib-check` runs the version of `markdownlint-cli2` pinned in the hosted workflow.
+It uses `npx` offline and installs nothing. If npm reports `ENOTCACHED`, run the
+[documentation check](#the-full-gates) once with network access to cache that version, then retry.
+
 Each Python test module runs in a `unittest` process of its own, one after another. Its time limit
 is six times its measured seconds in `tools/ci_test_weights.json`, never less than 30 minutes, and
 counts from that module's own start, so slow modules before it, or a machine busy with other
