@@ -345,12 +345,18 @@ int __wrap_futimens(int fd, const struct timespec times[2]) {
 #define SR_HLE_THREAD_SELFTEST 1
 #endif
 #if defined(LOAD_LOOKUP_FAULT) && !defined(_WIN32)
-/* One failed descriptor lookup of an existing save, independent of the runner's uid. */
+/* Fail SLOT00 directory lookups regardless of uid. LISTSAVE needs only the first
+ * lookup at confirmation to fail so the subsequent SAVE can proceed. */
 static int g_load_lookup_fault;
+static int g_confirm_lookup_fault, g_confirm_faults;
 int __real_openat(int dirfd, const char *path, int flags, ...);
 int __wrap_openat(int dirfd, const char *path, int flags, ...) {
-    if (g_load_lookup_fault && (flags & O_DIRECTORY) &&
+    if ((g_load_lookup_fault || g_confirm_lookup_fault) && (flags & O_DIRECTORY) &&
         !strcmp(path, "ULUS99999SLOT00")) {
+        if (g_confirm_lookup_fault) {
+            g_confirm_lookup_fault = 0;
+            g_confirm_faults++;
+        }
         errno = EACCES;
         return -1;
     }
@@ -1350,6 +1356,49 @@ static void check_edge_cases(const char *base) {
 #endif
 }
 
+/* A save appears while the in-window list is open. The person chose an empty
+ * row and never confirmed replacing that save, even if the recheck fails. */
+static void check_listsave_recheck(const char *root) {
+#if defined(LOAD_LOOKUP_FAULT) && defined(SR_CD_BACKEND_POSIX_AT)
+    char slot[600], held[600];
+    snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/ULUS99999SLOT00", root);
+    snprintf(held, sizeof(held), "%s/held", root);
+    unsetenv("SR_SAVEDATA_LIST_SELECT");
+    CHECK(run_save(root, "DATA.BIN", "ORIGINAL") == 0, "create the intervening save");
+    CHECK(rename(slot, held) == 0, "leave SLOT00 empty until the list opens");
+    set_save_request(root, SD_SAVE, "DATA.BIN");
+    set_guest_string(PARAM + SDP_saveName, "SLOT01");
+    sr_w32(PARAM + SDP_dataSize, sizeof("SECOND") - 1u);
+    set_guest_string(DATA, "SECOND");
+    CHECK(sr_savedata_execute(PARAM) == 0, "save the other row SLOT01");
+
+    set_save_request(root, SD_LISTSAVE, "DATA.BIN");
+    sr_w32(PARAM + SDP_dataSize, sizeof("NEWDATA") - 1u);
+    set_guest_string(DATA, "NEWDATA");
+    sr_w32(PARAM + SDP_saveNameList, LIST_NAMES);
+    set_guest_string(LIST_NAMES, "SLOT00");
+    set_guest_string(LIST_NAMES + SAVEDATA_LIST_ENTRY, "SLOT01");
+    SaveListEntry rows[2];
+    uint32_t mode = 0;
+    int focus = -1;
+    int count = sr_savedata_list_rows(PARAM, 0x600u, &mode, rows, 2, &focus);
+    CHECK(mode == SD_LISTSAVE && count == 2 &&
+              !strcmp(rows[0].name, "SLOT00") && !rows[0].exists &&
+              !strcmp(rows[1].name, "SLOT01") && rows[1].exists,
+          "LISTSAVE must show SLOT00 empty and SLOT01 occupied (%d rows)", count);
+    CHECK(rename(held, slot) == 0, "restore SLOT00 while the list is open");
+    g_confirm_faults = 0;
+    g_confirm_lookup_fault = 1;
+    uint32_t result = sr_savedata_execute_list_choice(PARAM, 0x600u, "SLOT00");
+    g_confirm_lookup_fault = 0;
+    CHECK(g_confirm_faults == 1, "expected one failed SLOT00 recheck, got %d", g_confirm_faults);
+    CHECK(result == 0, "LISTSAVE must publish the new save (0x%08x)", result);
+#else
+    (void)root;
+    printf("SKIP: LISTSAVE recheck requires the POSIX descriptor backend\n");
+#endif
+}
+
 static void check_load_lookup_cases(const char *base) {
 #if defined(LOAD_LOOKUP_FAULT) && defined(SR_CD_BACKEND_POSIX_AT)
     static const uint32_t modes[] = { SD_LOAD, SD_AUTOLOAD, SD_LISTLOAD, SD_READDATA };
@@ -1868,6 +1917,7 @@ int main(int argc, char **argv) {
     else
 #endif
     if (!strcmp(argv[1], "open") && argc == 3) check_open_cases(argv[2]);
+    else if (!strcmp(argv[1], "listsave-recheck") && argc == 3) check_listsave_recheck(argv[2]);
     else if (!strcmp(argv[1], "order") && argc == 3) check_write_order_cases(argv[2]);
     else if (!strcmp(argv[1], "atomic") && argc == 3) check_atomic_cases(argv[2]);
     else if (!strcmp(argv[1], "preempt") && argc == 3) check_preempt_cases(argv[2]);
@@ -2537,6 +2587,24 @@ class TestSavedataSecurityProduction(unittest.TestCase):
                     self.assertIsNotNone(result, case + " timed out")
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr[-4000:])
                     self.assertIn("security_selftest: OK", result.stdout)
+
+    @unittest.skipIf(os.name == "nt", "the one-shot openat fault runs in the WSL POSIX lane")
+    def test_listsave_keeps_the_intervening_save_when_confirmation_lookup_fails(self):
+        with scratch_dir.TemporaryDirectory(prefix="savedata_listsave_") as tmp:
+            exe = _build(tmp, load_lookup=True)
+            root = Path(tmp) / "stick"
+            run = _run(exe, "listsave-recheck", str(root))
+            self.assertIsNotNone(run, "LISTSAVE recheck timed out")
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertNotIn("SKIP", run.stdout)
+            saves = root / "PSP" / "SAVEDATA"
+            slot = saves / "ULUS99999SLOT00"
+            kept = ".nakagawa-kept-replaced-DATA.BIN"
+            self.assertEqual((slot / "DATA.BIN").read_bytes(), b"NEWDATA")
+            self.assertEqual((saves / "ULUS99999SLOT01" / "DATA.BIN").read_bytes(), b"SECOND")
+            self.assertTrue((slot / kept).is_file(), "LISTSAVE lost the intervening save")
+            self.assertEqual((slot / kept).read_bytes(), b"ORIGINAL")
+            self.assertIn(f"as {kept} (the version an automatic list overwrite replaced)", run.stderr)
 
     @unittest.skipIf(os.name == "nt", "POSIX descriptor cases run in the WSL POSIX lane")
     def test_posix_open_and_symlink_regressions(self):
