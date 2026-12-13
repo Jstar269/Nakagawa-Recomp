@@ -456,6 +456,7 @@ def synthetic_ready_package(
     disc_id: str = "TEST00006",
     title_id: str = "display-smoke-v1",
     built_by: str | None = None,
+    ace: bool = False,
 ) -> None:
     """Write a source-owned package accepted by the real native validator.
 
@@ -463,7 +464,8 @@ def synthetic_ready_package(
     ``"current"`` for this checkout, ``"v0.0.1"`` for the same checkout with
     v0.0.1's runtime sources, and None for no build identity at all (all-zero
     tool digests and no planner digest), which the player does not judge."""
-    package = runtime_root / "packages" / disc_id
+    variant = f"{disc_id}-enhanced-fixture-60hz" if ace else disc_id
+    package = runtime_root / "packages" / variant
     package.mkdir(parents=True)
     executable_name = f"{title_id}.exe"
     image_name = f"{title_id}_image.bin"
@@ -500,7 +502,7 @@ def synthetic_ready_package(
     identity_text = json.dumps(identity, separators=(",", ":")) + "\n"
     identity_digest = canonical_hash(identity)
     identity_path = runtime_root / "title-input-identities" / disc_id / "title-input-identity.json"
-    identity_path.parent.mkdir(parents=True)
+    identity_path.parent.mkdir(parents=True, exist_ok=True)
     identity_path.write_text(identity_text, encoding="utf-8")
 
     builder: dict[str, str | None] = {
@@ -517,6 +519,16 @@ def synthetic_ready_package(
         {} if builder["planner_sha256"] is None
         else {"planner_sha256": builder["planner_sha256"]}
     )
+    if ace:
+        path = runtime_root / "enhancements" / f"{disc_id.lower()}-60hz.json"
+        declaration = json.loads(path.read_text(encoding="utf-8"))
+        codegen_options.update({
+            "enhancement_declaration_sha256_v1":
+                package_cache.enhancement_declaration_fingerprint(declaration),
+            "enhancement_package_epoch": "aot-enhancement-package-v1",
+            "enhancement_package_id": declaration["id"],
+            "enhancement_package_sha256": zero_hash,
+        })
     aot_components = {
         "analyzer_codegen_epoch": "analyzer-codegen-v1",
         "analyzer_sha256": builder["analyzer_sha256"],
@@ -2115,6 +2127,7 @@ class NativePlayerUiTests(unittest.TestCase):
         build_ready_test: bool = False,
         experimental_build_ready: bool = False,
         post_build_ready: bool = False,
+        ace_ready: bool | None = None,
         downloaded_tool_payload: bool = False,
         data_root_present: bool = True,
         profile_refusal: bool = False,
@@ -2269,20 +2282,23 @@ class NativePlayerUiTests(unittest.TestCase):
                 )
             elif post_build_ready or incompatible_package:
                 source_executable = (
-                    build_plain_mips_elf() if incompatible_package
+                    build_plain_mips_elf() if incompatible_package or ace_ready is not None
                     else b"synthetic input executable\n"
                 )
                 ready_source_iso = scratch / "ready-source.iso"
-                if incompatible_package:
+                if incompatible_package or ace_ready is not None:
                     create_test_iso_with_executables(
                         ready_source_iso, source_executable, disc_id="TEST00006",
-                        title="Synthetic Incompatible Package",
+                        title="Synthetic Incompatible Package" if incompatible_package else "Synthetic Package",
                     )
                     synthetic_ready_package(
                         runtime_root, source_executable,
-                        disc_id="TEST00006", title_id="experimental-test00006",
+                        disc_id="TEST00006",
+                        title_id="experimental-test00006" if incompatible_package else "display-smoke-v1",
                         data_root_present=data_root_present,
                     )
+                    if ace_ready:
+                        synthetic_ready_package(runtime_root, source_executable, ace=True)
                 else:
                     synthetic_art_iso(
                         ready_source_iso, source_executable=source_executable,
@@ -2404,7 +2420,7 @@ class NativePlayerUiTests(unittest.TestCase):
             env.pop("NK_INSTALL_ROOT", None)
             if env_extra:
                 env.update(env_extra)
-            if incompatible_package:
+            if incompatible_package or ace_ready is not None:
                 env["NK_UI_TEST_BIND_EBOOT"] = "1"
             if build_ready_test:
                 view = "build-ready"
@@ -4902,10 +4918,11 @@ class NativePlayerUiTests(unittest.TestCase):
     TO_ONLINE_PAGE = ("WAIT_MS=100", *(("KEY_TAB", "WAIT_MS=40") * 19), "KEY_RETURN",
                       "WAIT_MS=100", "WAIT_LAID_OUT=5000")
     OPEN_TITLE = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300")
-    # A game's page declares SAVES, CHEATS (a user's own game, #2639) and BACK before the
-    # ENHANCEMENTS card, and Tab goes by that declared order at every text size: four stops
-    # from where the page opens to the card's Play mode. One more is Enhanced options.
+    # Tab follows declaration order at every text size. Before an Ace package is found,
+    # SAVES, CHEATS and BACK precede Play mode. With Ace, those three come between Play
+    # mode and Enhanced options on a ready title.
     TITLE_TO_PLAY_MODE = ("KEY_TAB", "WAIT_MS=80") * 4
+    ACE_TO_OPTIONS = ("KEY_TAB", "WAIT_MS=80") * 4
     # The packaged TEST00006's page with Ace chosen on it, so its 60 FPS game-logic package is
     # what it would launch: Play mode steps Authentic, Enhanced, Ace (as the Enhanced walks do).
     OPEN_TITLE_ACE = (*OPEN_TITLE, *TITLE_TO_PLAY_MODE,
@@ -5848,8 +5865,9 @@ class NativePlayerUiTests(unittest.TestCase):
         title_open = (*self.OPEN_FIRST, *to_play_mode, *to_play_options,
                       "KEY_RETURN", "WAIT_MS=250")
         ace_open = (
-            "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *to_play_mode,
-            *(('KEY_RETURN', 'WAIT_MS=120') * 3), *to_play_options,
+            # With Ace available, Play mode is next to PLAY, before Saves, Cheats and Back.
+            *self.OPEN_TITLE, "KEY_TAB", "WAIT_MS=80",
+            *(('KEY_RETURN', 'WAIT_MS=120') * 3), *self.ACE_TO_OPTIONS,
             "KEY_RETURN", "WAIT_MS=250",
         )
         walks: tuple[tuple[str, str, tuple[str, ...], dict[str, object], dict[str, object],
@@ -5858,7 +5876,7 @@ class NativePlayerUiTests(unittest.TestCase):
             ("title", "library", title_open, title_settings,
              {"wait_background": True}, {"TEST00005": "enhanced"}),
             ("Ace", "ready", ace_open, library_settings,
-             {"post_build_ready": True, "wait_background": True,
+             {"post_build_ready": True, "ace_ready": True, "wait_background": True,
               "enhancement_packages": {"TEST00006": "display-smoke-v1"}},
              {"TEST00006": "ace"}),
         )
@@ -6024,15 +6042,15 @@ class NativePlayerUiTests(unittest.TestCase):
         title_open = (*self.OPEN_FIRST, *self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS,
                       "KEY_RETURN", "WAIT_MS=250")
         ace_open = (
-            "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_TO_PLAY_MODE,
-            *(('KEY_RETURN', 'WAIT_MS=120') * 3), *self.TO_PLAY_OPTIONS,
+            *self.OPEN_TITLE, "KEY_TAB", "WAIT_MS=80",
+            *(('KEY_RETURN', 'WAIT_MS=120') * 3), *self.ACE_TO_OPTIONS,
             "KEY_RETURN", "WAIT_MS=250",
         )
         pages: dict[str, tuple[str, tuple[str, ...], dict[str, object], str]] = {
             "library": ("settings", self.OPEN_ENHANCED, {}, "library"),
             "title": ("library", title_open, {"wait_background": True}, "TEST00005"),
             "ace": ("ready", ace_open,
-                    {"post_build_ready": True, "wait_background": True,
+                    {"post_build_ready": True, "ace_ready": True, "wait_background": True,
                      "enhancement_packages": {"TEST00006": "display-smoke-v1"}}, "TEST00006"),
         }
         for name, page, tab, width, height, text_size in self.ENHANCED_SCREENSHOTS:
@@ -9564,6 +9582,103 @@ class NativePlayerUiTests(unittest.TestCase):
         title_play = settings.get("title_play", {})
         assert isinstance(title_play, dict)
         return title_play
+
+    def test_next_ui_ace_offer_follows_only_a_successful_play(self) -> None:
+        """#4263: the game that just ended gets one offer. Not now survives a fresh player,
+        leaves the play mode alone and never queues a build."""
+        def finish(disc: str = "TEST00006", code: int = 0, available: bool = True,
+                   saved: dict[str, object] | None = None,
+                   dismiss: bool = False) -> dict[str, object]:
+            return self.next_ui_run(
+                "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800", f"GAME_EXIT={code}",
+                          "WAIT_MS=300", *(("KEY_UP", "WAIT_MS=150", "KEY_RIGHT",
+                                           "WAIT_MS=150", "KEY_RETURN", "WAIT_MS=250",
+                                           "KEY_UP", "WAIT_MS=100")
+                                          if dismiss else ())),
+                post_build_ready=True, wait_background=True,
+                settings=saved or {"fps_cap": -1},
+                enhancement_packages={"TEST00006": "display-smoke-v1"} if available else {},
+                env_extra={"NK_UI_TEST_GAME_RUNNING": disc})
+
+        # Another game's choice survives, and must never suppress this game's offer.
+        other = {"TEST00005": {"mode": "enhanced", "ace_offer": "shown"}}
+        first = finish(saved={"fps_cap": -1, "title_play": other}, dismiss=True)
+        self.assertIn("game_exit code=0 result=PASS", first["stdout"])
+        self.assertIn(str(0x2012), self.focus_trail(first), "Not now must be reachable")
+        self.assertNotIn(self.focus_trail(first)[-1], (str(0x2011), str(0x2012)),
+                         "Not now removes the offer immediately")
+        self.assertEqual(self.title_play(first), {
+            **other, "TEST00006": {"mode": "library", "ace_offer": "shown"},
+        })
+        self.assertEqual({view for view, _ in self.screens(first)}, {"ready_library"})
+        self.assertIn("next_ui_ace_offer disc=TEST00006", first["stdout"])
+        saved = first["settings"]
+        assert isinstance(saved, dict)
+        self.assertNotIn("next_ui_ace_offer", finish(saved=saved)["stdout"])
+        already_ace = finish(saved={"title_play": {"TEST00006": {"mode": "ace"}}})
+        self.assertNotIn("next_ui_ace_offer", already_ace["stdout"])
+        for trial in (finish(available=False), finish(code=7), finish("starting:TEST00006")):
+            self.assertNotIn("next_ui_ace_offer", trial["stdout"])
+            self.assertEqual(self.title_play(trial), {})
+
+    def test_next_ui_ace_offer_waits_for_its_title_page(self) -> None:
+        """Returning to the library during play must not consume the unseen offer."""
+        package = {"TEST00006": "display-smoke-v1"}
+        run = self.next_ui_run(
+            "ready", ("WAIT_MS=1100", "GAME_EXIT=0", "WAIT_MS=250"),
+            post_build_ready=True, wait_background=True, settings={"fps_cap": -1},
+            enhancement_packages=package, env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006"})
+        self.assertNotIn("next_ui_ace_offer", run["stdout"])
+        self.assertEqual(self.title_play(run)["TEST00006"],
+                         {"mode": "library", "ace_offer": "pending"})
+        saved = run["settings"]
+        assert isinstance(saved, dict)
+        opened = self.next_ui_run(
+            "ready", (*self.OPEN_TITLE, "KEY_UP", "WAIT_MS=150", "KEY_RIGHT",
+                      "WAIT_MS=150", "KEY_RETURN", "WAIT_MS=250"),
+            post_build_ready=True, ace_ready=False, wait_background=True, settings=saved,
+            enhancement_packages=package)
+        self.assertIn(str(0x2012), self.focus_trail(opened))
+        self.assertEqual(self.title_play(opened)["TEST00006"],
+                         {"mode": "library", "ace_offer": "shown"})
+
+    def test_next_ui_ace_offer_builds_only_the_requested_missing_variant(self) -> None:
+        """An explicit Turn on Ace checks its own variant. A ready build is reused."""
+        with tempfile.TemporaryDirectory(prefix=".ace-offer-", dir=ROOT) as tmp:
+            install = Path(tmp)
+            (install / "tools").mkdir()
+            witness = install / "args.json"
+            (install / "tools" / "nk_cli.py").write_text(
+                "import json, os, pathlib, sys\n"
+                "pathlib.Path(os.environ['NK_UI_TEST_BUILD_WITNESS']).write_text("
+                "json.dumps(sys.argv), encoding='utf-8')\n"
+                "sys.exit(1)\n", encoding="utf-8")
+            for ready in (True, False):
+                with self.subTest(ready=ready):
+                    run = self.next_ui_run(
+                        "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800", "GAME_EXIT=0",
+                                  "WAIT_MS=300", "KEY_UP", "WAIT_MS=100", "KEY_RETURN",
+                                  "WAIT_MS=1500"),
+                        post_build_ready=True, ace_ready=ready, wait_background=True,
+                        enhancement_packages={"TEST00006": "display-smoke-v1"},
+                        env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006",
+                                   "NK_INSTALL_ROOT": str(install),
+                                   "NK_UI_TEST_BUILD_WITNESS": str(witness)})
+                    self.assertIn(str(0x2011), self.focus_trail(run))
+                    self.assertEqual(self.title_play(run)["TEST00006"],
+                                     {"mode": "ace", "ace_offer": "shown"})
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    last = frames[-1]
+                    if ready:
+                        self.assertFalse(witness.exists(), run["stdout"])
+                        self.assertEqual(last["next_primary_label"], "PLAY", run["stdout"])
+                    elif last["view"] == "prereq_consent" or last["error"] == "BUILD_TOOLCHAIN_MISSING":
+                        self.skipTest("the host lacks the build tools")
+                    else:
+                        self.assertTrue(witness.exists(), run["stdout"])
+                        self.assertIn("--experimental-60hz",
+                                      json.loads(witness.read_text(encoding="utf-8")))
 
     def test_next_ui_title_play_mode_button_steps_its_modes(self) -> None:
         """#2055: the title page's Play mode button steps Library default, Authentic, Enhanced

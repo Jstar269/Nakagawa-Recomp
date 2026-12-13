@@ -1406,7 +1406,9 @@ its FONTS card, [`docs/SETUP.md`](SETUP.md#verification-and-player-status)), at 
 member that is not a disc ID is skipped.
 
 A title's `mode` is `library`, `authentic`, `enhanced` or `ace`; a part it does not name follows the library; its
-`"logic_60": "off"` turns Ace's 60 FPS game logic off. An entry that follows the library everywhere is not written.
+`"logic_60": "off"` turns Ace's 60 FPS game logic off. After the first successful play with an available Ace package,
+`"ace_offer": "pending"` keeps the offer until the game's page can show it. The value then changes to
+`"shown"`. A title that follows the library everywhere and has no offer record needs no entry.
 Reading never makes a choice more permissive: in an `"enhanced"` block, a part it does not name or a word this build
 does not know is off, and a default other than `enhanced` is Authentic; a title's unknown mode follows the library,
 and an unknown part value is off. A file with no `"enhanced"` block starts from the fresh defaults: Authentic, with

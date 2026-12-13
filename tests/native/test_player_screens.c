@@ -420,6 +420,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                /* Mouse aiming (#1791): its settings off and at their defaults, on with the
                   widest value every row can show, and the keyboard keys with aiming on. */
                FLOW_CONTROLLER_AIM, FLOW_CONTROLLER_AIM_ON, FLOW_CONTROLLER_KEYS_AIM_ON,
+               FLOW_PAGE_ACE_OFFER,
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
                FLOW_PAGE_LOVE_ALL,
 #endif
@@ -1215,6 +1216,22 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         title.logical_height = g_flow_height;
         return player_ui_screen_title(ui, &title);
     }
+    if (which == FLOW_PAGE_ACE_OFFER) {
+        static PlayerUiTitle fixture;
+        fixture = k_titles[6];
+        fixture.ace_enabled = fixture.ace_shown = true;
+        fixture.ace_label = "Play mode: Authentic (library default)";
+        fixture.options_enabled = fixture.options_shown = true;
+        PlayerUiTitleModel title = {0};
+        title.title = &fixture;
+        title.title_index = 6u;
+        title.logical_width = g_flow_width;
+        title.logical_height = g_flow_height;
+        title.mode_by_play = true;
+        title.offer_ace = true;
+        title.font_note_text = PLAYER_FONT_NOTE_TEXT;
+        return player_ui_screen_title(ui, &title);
+    }
     if (which == FLOW_PAGE_TITLE_ACE) {
         /* The ENHANCEMENTS card at its fullest: Ace with its line and last session, Enhanced
            options, and Ace's 60 FPS switch beside them. */
@@ -1233,6 +1250,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.enhancement_shown = true;
         fixture.enhancement_enabled = true;
         memset(&title, 0, sizeof(title));
+        title.mode_by_play = true;
         title.title = &fixture;
         title.title_index = 6u;
         title.logical_width = g_flow_width;
@@ -5280,14 +5298,44 @@ static void test_settings_pages(void) {
               activate_flow_button(PLAYER_UI_ID_WIZARD_ONLINE, FLOW_WIZ_OPTIONS).kind ==
                   PLAYER_UI_ACTION_NONE,
           "the options step shows one plain line instead of an inert online switch");
+    CHECK(flow_case_fits(FLOW_PAGE_ACE_OFFER, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "\"TURN ON ACE\"") && strstr(dump, "\"NOT NOW\"") &&
+              !strstr(dump, "stand-in fonts"),
+          "the Ace offer fits the small window in place of the font note");
+    CHECK(activate_flow_button(PLAYER_UI_ID_TITLE_TURN_ON_ACE, FLOW_PAGE_ACE_OFFER).kind ==
+              PLAYER_UI_ACTION_TURN_ON_ACE &&
+          activate_flow_button(PLAYER_UI_ID_TITLE_ACE_NOT_NOW, FLOW_PAGE_ACE_OFFER).kind ==
+              PLAYER_UI_ACTION_ACE_NOT_NOW,
+          "the two Ace offer buttons select distinct actions");
+    for (int narrow = 0; narrow <= 1; ++narrow) {
+        NkUi *ui = NULL;
+        int text_size = g_flow_text_size_pct;
+        g_flow_text_size_pct = narrow ? 150 : 100;
+        const NkUiDrawList *draw = flow_case_layout(FLOW_PAGE_ACE_OFFER,
+                                                    narrow ? 960 : 1280, narrow ? 540 : 720, &ui);
+        g_flow_text_size_pct = text_size;
+        const NkUiDrawCmd *play = NULL, *mode = NULL;
+        for (uint32_t i = 0; draw && i < draw->ncmd; ++i) {
+            const NkUiDrawCmd *cmd = &draw->cmd[i];
+            if (cmd->kind != NK_UI_DRAW_TEXT || !command_shows(cmd)) continue;
+            if (cmd->element_id == PLAYER_UI_ID_TITLE_PRIMARY) play = cmd;
+            if (cmd->element_id == PLAYER_UI_ID_TITLE_ACE) mode = cmd;
+        }
+        CHECK(ui && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY &&
+                  play && mode && play->bounds[2] < mode->bounds[0] &&
+                  play->bounds[1] == mode->bounds[1] && mode->clip[3] == mode->bounds[3],
+              narrow ? "Play mode stays beside PLAY at 960 x 540 with 150% text"
+                     : "PLAY stays focused with Play mode visible beside it at 1280 x 720");
+        if (ui) nk_ui_destroy(ui);
+    }
     CHECK(flow_case_fits(FLOW_PAGE_TITLE_ACE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"PLAY MODE: ACE\"") != NULL &&
               strstr(dump, "\"ENHANCED OPTIONS\"") != NULL &&
               strstr(dump, "the game ran at 30 Hz.") != NULL &&
               strstr(dump, "\"60 FPS GAME LOGIC: OFF\"") != NULL &&
               strstr(dump, "Ace Mode") == NULL,
-          "the title page's ENHANCEMENTS card shows the play mode, Enhanced options, the "
-          "last session and Ace's 60 FPS switch");
+          "the title page shows Play mode, Enhanced options, the last session and "
+          "Ace's 60 FPS switch");
     CHECK(activate_flow_button(PLAYER_UI_ID_TITLE_ACE, FLOW_PAGE_TITLE_ACE).kind ==
               PLAYER_UI_ACTION_CYCLE_PLAY_MODE,
           "the title page's play mode button steps library default, Authentic, Enhanced, Ace");

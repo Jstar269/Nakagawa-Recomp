@@ -247,6 +247,9 @@ struct PlayerUiNk {
        focus went meanwhile. */
     bool title_primary_refocus;
     NkUiId title_primary_fallback;
+    /* The requested Ace variant while its own package check runs. */
+    GameRecord ace_build;
+    char ace_offer_disc[MAX_DISC_ID_LEN]; /* visible on this visit to the title */
     NkUiPromptImages prompt_images;  /* Kenney glyphs; empty ones keep the geometry */
     PlayerUiArt *art;                /* disc ICON0 / PIC1, decoded at run time */
     PlayerUiSounds *sounds;          /* optional launcher sounds (ui_sounds) */
@@ -5021,6 +5024,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             route = nk_ui_router_current(player->router);
         }
     }
+    if (route != PLAYER_UI_ROUTE_TITLE || player_ui_nk_flow_view(app->active_view)) {
+        player->ace_offer_disc[0] = '\0';
+        player->ace_build.disc_id[0] = '\0';
+    }
     /* RetroAchievements' sign-in form (#1316) keeps what was typed only while its page or one of
        its fields is open: any other page wipes it. */
     if (app->active_view != VIEW_ACHIEVEMENTS_SIGN_IN && !player->nickname_is_ra_user &&
@@ -5489,6 +5496,20 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             (void)player_app_render_notice(app, app->games[index].disc_id,
                                            &model.render_notice_heading,
                                            &model.render_notice_text);
+            model.mode_by_play = app->title_enhancements[index].available;
+            if (model.mode_by_play && model.title->ace_enabled && !app->build_session.is_building) {
+                if (player_app_take_ace_offer(app, index)) {
+                    snprintf(player->ace_offer_disc, sizeof(player->ace_offer_disc), "%s",
+                             game->disc_id);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+                    printf("[PLAYER_UI_TEST] next_ui_ace_offer disc=%s\n", game->disc_id);
+#endif
+                }
+                model.offer_ace = player->ace_offer_disc[0] &&
+                    strcmp(player->ace_offer_disc, game->disc_id) == 0 &&
+                    player_app_title_play_mode(app, index) != PLAYER_PLAY_ACE;
+            }
+            if (!model.offer_ace) player->ace_offer_disc[0] = '\0';
             /* The font note is about the next start, so a running game's page leaves it out. */
             if (!app->is_game_running) {
                 if (app->wizard.font_slot_detail[0][0] == '\0') {
@@ -5540,7 +5561,41 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 }
             }
             action = player_ui_screen_title(player->ui, &model);
-            if (action.kind == PLAYER_UI_ACTION_BACK) {
+            /* The package worker checks the newly selected variant. Never build
+               on an empty cache, a failed check, a different card or a later visit. */
+            if (player->ace_build.disc_id[0]) {
+                const PlayerRuntimePackageCacheEntry *entry = &app->runtime_package_cache[index];
+                if (action.kind != PLAYER_UI_ACTION_NONE ||
+                    app->launch_pending || app->is_game_running || app->build_session.is_building ||
+                    !player_game_same_package(&player->ace_build, game) ||
+                    strcmp(player->ace_build.iso_path, game->iso_path) != 0 ||
+                    player_app_runtime_package_check_failed(app, game)) {
+                    player->ace_build.disc_id[0] = '\0';
+                } else if (player_runtime_package_cache_entry_is_for(entry, game) &&
+                           entry->status_valid && !entry->validation_pending) {
+                    player->ace_build.disc_id[0] = '\0';
+                    if (entry->status == NK_RUNTIME_PACKAGE_MISSING ||
+                        entry->status == NK_RUNTIME_PACKAGE_STALE ||
+                        entry->status == NK_RUNTIME_PACKAGE_INCOMPATIBLE) {
+                        action.kind = PLAYER_UI_ACTION_PRIMARY;
+                        action.primary = entry->status == NK_RUNTIME_PACKAGE_INCOMPATIBLE
+                            ? PLAYER_UI_PRIMARY_REBUILD : PLAYER_UI_PRIMARY_BUILD;
+                        action.title_index = (size_t)index;
+                    }
+                }
+            }
+            if (action.kind == PLAYER_UI_ACTION_TURN_ON_ACE ||
+                action.kind == PLAYER_UI_ACTION_ACE_NOT_NOW) {
+                if (model.offer_ace) {
+                    player->ace_offer_disc[0] = '\0';
+                    nk_ui_focus(player->ui, PLAYER_UI_ID_TITLE_PRIMARY);
+                    if (action.kind == PLAYER_UI_ACTION_TURN_ON_ACE) {
+                        player_app_set_title_60hz(app, index, true);
+                        if (player_game_has_timing_package(game)) player->ace_build = *game;
+                    }
+                }
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_BACK) {
                 nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
                 (void)nk_ui_router_pop(player->router);
                 action.kind = PLAYER_UI_ACTION_NONE;

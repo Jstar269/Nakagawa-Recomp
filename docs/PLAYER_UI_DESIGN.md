@@ -521,8 +521,16 @@ that fallback's notice for the rest of the session; then, when the game starts i
 fonts. For the original look, get the fonts from your PSP.") and two 44 px secondary buttons, never the default focus: GET
 FONTS FROM MY PSP opens **Settings > PSP fonts** and looks for a connected PSP there (Back returns to the game's
 page), and Hide hides the card for that game for good (`settings.json` `"font_note_hidden"`). It never blocks PLAY,
-and Enhanced and Ace pages have no such card; then one action row on the column's left edge with every button 52 px (the primary action, PLAY when
-the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, then SAVES (the
+and Enhanced and Ace pages have no such card.
+
+After a game with a usable Ace package shows a frame and exits normally for the first time, its page offers Ace
+in place of the font note. PLAY keeps the default focus. TURN ON ACE selects Ace, checks its package and requests
+a build only if needed. NOT NOW leaves the mode alone. The offer is remembered per disc across restarts. A game
+already played in Ace needs no offer.
+
+One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
+the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
+for a game with Ace, then SAVES (the
 [Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK), and the WHAT TO EXPECT card. Its eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
 and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a title no one has tried). Below it come
 one or two plain sentences on what to expect on this PC in `BODY_S` `paper`, then the known issues in `muted`
@@ -832,10 +840,11 @@ the choice it had for when SMOOTH MOTION is off. The list shows as many whole ro
 1280 x 720, a whole tab at 1920 x 1080), the same number on every tab so that changing tabs moves nothing. A longer
 tab scrolls inside the list, with a thin thumb at the list's right edge, and the panel and BACK stay on screen. At a
 larger text size the panel narrows so that the six tabs stay whole, and a page taller than the window scrolls as a
-whole, as every page does. The title page's ENHANCEMENTS card
-shows PLAY MODE for every game (LIBRARY DEFAULT, AUTHENTIC, ENHANCED, and ACE only for a game with a usable package;
-`PRIMARY` while Enhanced or Ace is in effect, never the default focus), ENHANCED OPTIONS, which opens the same tabs
-for that game alone, and, while Ace is in effect, Ace's 60 FPS switch in the same row. Under the buttons come what is
+whole, as every page does. On the title page, PLAY MODE cycles through LIBRARY DEFAULT, AUTHENTIC, ENHANCED
+and, for games with a usable package, ACE. It sits beside PLAY when Ace is available and in the ENHANCEMENTS
+card otherwise. It uses `PRIMARY` while Enhanced or Ace is in effect and never takes the default focus.
+The card also holds ENHANCED OPTIONS, which opens the same tabs for that game alone, and, while Ace is in effect,
+Ace's 60 FPS switch in the same row. Under the buttons come what is
 on and, as its own `BODY_S` `muted` paragraph, the last session. Both sentences wrap whole, however many parts are
 on: the page body scrolls, so the card grows instead of ending either one in an ellipsis. A library card where
 Enhanced or Ace is in effect carries an `ENHANCED` or `ACE` badge at the art's top right. In game, the pause menu's
