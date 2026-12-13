@@ -1415,6 +1415,7 @@ def _check_record_path(record: Path, zip_path: Path, stage: Path, *verification_
 _VERSION = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?"
 _PLAYER_ZIP = re.compile(rf"nakagawa-recomp-({_VERSION})-(windows-x64)\.zip")
 _PLAYER_TAR = re.compile(rf"nakagawa-recomp-({_VERSION})-(linux-x64)\.tar\.gz")
+_PLAYER_APK = re.compile(rf"nakagawa-recomp-({_VERSION})-(android-arm64)\.apk")
 _SOURCE_ZIP = re.compile(rf"nakagawa-recomp-({_VERSION})-prerequisite-sources\.zip")
 # The Windows installer (#2208): a second file for the platform that sits beside the ZIP, never in place of it.
 _SETUP_EXE = re.compile(rf"nakagawa-recomp-({_VERSION})-(windows-x64)-setup\.exe")
@@ -1436,7 +1437,8 @@ def check_release_assets(names) -> list[str]:
     """Return the problems with a release's file names; empty when the contract holds (#1876).
 
     One ``nakagawa-recomp-<version>-windows-x64.zip`` and optionally one
-    ``nakagawa-recomp-<version>-linux-x64.tar.gz``, each with its ``.sha256`` (and optionally that
+    ``nakagawa-recomp-<version>-linux-x64.tar.gz`` and one ``nakagawa-recomp-<version>-android-arm64.apk``,
+    each with its ``.sha256`` (and optionally that
     file's ``.minisig`` and post-quantum ``.minisig2``); the prerequisite source archive with its
     ``.sha256``; optionally the platform's installer ``nakagawa-recomp-<version>-windows-x64-setup.exe``
     with its ``.sha256`` (and optionally ``.minisig``), only beside that platform's ZIP; one version
@@ -1446,13 +1448,22 @@ def check_release_assets(names) -> list[str]:
     puts a ZIP ahead of an ``.exe`` (Quiver Launcher's ``FORMATS``: ``.zip`` first, ``.exe`` near the
     end), so the ZIP stays the one candidate and the installer is for people on the release page.
     """
-    names = sorted(set(names))
+    # Two explicit paths can supply different APKs with the same basename.
+    # Keep each APK for the platform count, preserving desktop name deduplication.
+    apks: list[str] = []
+    others: set[str] = set()
+    for name in names:
+        if _PLAYER_APK.fullmatch(name):
+            apks.append(name)
+        else:
+            others.add(name)
+    names = sorted([*others, *apks])
     problems: list[str] = []
     players: dict[str, list[str]] = {}
     setups: list[re.Match[str]] = []
     versions: set[str] = set()
     for name in names:
-        player = _PLAYER_ZIP.fullmatch(name) or _PLAYER_TAR.fullmatch(name)
+        player = _PLAYER_ZIP.fullmatch(name) or _PLAYER_TAR.fullmatch(name) or _PLAYER_APK.fullmatch(name)
         source = _SOURCE_ZIP.fullmatch(name)
         setup = _SETUP_EXE.fullmatch(name)
         if player:
@@ -1463,9 +1474,9 @@ def check_release_assets(names) -> list[str]:
         if matched:
             versions.add(matched[1])
             continue
-        checked = re.fullmatch(r"(nakagawa-recomp-.+\.(?:zip|exe|tar\.gz))\.sha256(\.minisig2?)?", name)
+        checked = re.fullmatch(r"(nakagawa-recomp-.+\.(?:zip|exe|tar\.gz|apk))\.sha256(\.minisig2?)?", name)
         if checked and any(pattern.fullmatch(checked[1]) for pattern in
-                           (_PLAYER_ZIP, _PLAYER_TAR, _SOURCE_ZIP, _SETUP_EXE)):
+                           (_PLAYER_ZIP, _PLAYER_TAR, _PLAYER_APK, _SOURCE_ZIP, _SETUP_EXE)):
             # A signature signs the checksum file, so it needs the checksum and the archive both.
             needed = [checked[1]] + ([f"{checked[1]}.sha256"] if checked[2] else [])
             problems += [f"ASSET_ORPHAN: {name} has no {other}" for other in needed if other not in names]
@@ -1502,7 +1513,9 @@ def check_release_assets(names) -> list[str]:
         problems.append(f"ASSET_VERSION_MIXED: {', '.join(sorted(versions))}")
     kept = [name for name in names if not is_auxiliary_asset(name) and name.lower().endswith(_ARCHIVE_SUFFIXES)
             and not _SETUP_EXE.fullmatch(name)]
-    if sorted(kept) != sorted(n for found in players.values() for n in found):
+    # The desktop catalogue ranks archives. Obtainium selects the APK separately.
+    desktop = [n for platform, found in players.items() if platform != "android-arm64" for n in found]
+    if sorted(kept) != sorted(desktop):
         problems.append("ASSET_FILTER_MISMATCH: a name filter that drops checksum, signature, source and debug "
                         f"files would leave {kept}, not the player archives")
     return problems

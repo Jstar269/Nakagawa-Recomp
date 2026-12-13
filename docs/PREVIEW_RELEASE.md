@@ -637,6 +637,9 @@ name, and refuses a file whose checksum changed after it first recorded it. The 
   `nakagawa-recomp-<version>-linux-x64.tar.gz` is optional and preserves Linux executable permissions.
   Each archive requires its own `.sha256`. The Windows installer below is the only extra download
   allowed for the same platform.
+- **One Android APK when shipping Android.** Use `nakagawa-recomp-<version>-android-arm64.apk`
+  and its `.sha256`. Obtainium selects the APK separately from the desktop archives. Leave debug and
+  showcase APKs out of the release. Follow the [Android signing steps](RELEASE_SIGNING.md) before publishing.
 - **The installer, optional, beside the ZIP and never alone**:
   `nakagawa-recomp-<version>-windows-x64-setup.exe` with its `.sha256` (and optional `.minisig`). It is not a name
   a filter drops, so the contract relies on how a launcher ranks files: Quiver Launcher ranks a ZIP ahead of an
@@ -669,8 +672,11 @@ With the installer, add `$SetupExe` and `"$SetupExe.sha256"` to that list. If th
 the Linux archive, add its `.tar.gz` and `.tar.gz.sha256` files as well (see
 [the Linux asset-name starter task](https://github.com/Jstar269/Nakagawa-Recomp/issues/2648)).
 
-Run it before the signatures exist, and again with `"$Zip.sha256.minisig"` and `"$Zip.sha256.minisig2"`
-added, before anything is attached to a release. `tools/test_stage_install.py` keeps the rule from drifting.
+For Android, add `$Apk` and `"$Apk.sha256"`, where `$Apk` names the signed Android package.
+Check the list before signing the checksums. Check it again with `"$Zip.sha256.minisig"` and
+`"$Zip.sha256.minisig2"` and, for Android, `"$Apk.sha256.minisig"` and `"$Apk.sha256.minisig2"`.
+Do both checks before attaching files to a release. The check validates names only.
+`tools/test_stage_install.py` keeps the rule from drifting.
 
 Wine and Proton: the Windows ZIP is the build used there. The smoke run and its known limits are in
 [`SETUP.md`](SETUP.md#wine-and-proton).
