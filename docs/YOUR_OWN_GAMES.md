@@ -505,6 +505,10 @@ a black screen.
   ([#299](https://github.com/Jstar269/nakagawa-recomp/issues/299)). The
   project's open-font converter is finished
   ([#313](https://github.com/Jstar269/nakagawa-recomp/issues/313)).
+- **If the game stops at `sceFontGetCharGlyphImage_Clip`**, it needs its own
+  translated `libfont.prx` to draw clipped characters. Nakagawa's built-in
+  font fallback lacks this function. Importing font files won't supply it
+  ([#3960](https://github.com/Jstar269/nakagawa-recomp/issues/3960)).
 
 [`COMPATIBILITY.md`](COMPATIBILITY.md) has the full breakdown for every game and
 every part of the PSP, with the issues that track them.
