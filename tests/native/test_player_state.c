@@ -9645,6 +9645,57 @@ static void write_bundle_state_file(const char *base, const char *relative, cons
     write_text_file(path, text);
 }
 
+/* #4447: a queued build runs behind Settings. Confirming removal must
+   recheck the live session before touching the downloaded tools. */
+static void test_remove_tools_waits_for_package_build(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    char sep = nk_platform_path_separator();
+    char cache[NK_MAX_PATH], marker[NK_MAX_PATH];
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache)));
+    int n = snprintf(app->runtime_root, sizeof(app->runtime_root), "%s%ctool-removal", cache, sep);
+    assert(n > 0 && (size_t)n < sizeof(app->runtime_root));
+    n = snprintf(marker, sizeof(marker), "%s%cprerequisites%cinstalled.json",
+                 app->runtime_root, sep, sep);
+    assert(n > 0 && (size_t)n < sizeof(marker));
+    write_bundle_state_file(app->runtime_root, "prerequisites/installed.json", "{}");
+    app->prerequisites.items.count = app->prerequisites.item_count = 1;
+    app->prerequisites.items.items[0].installed = true;
+
+    app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
+    app->build_session.is_building = true;
+    player_app_remove_prerequisites(app);
+    assert(nk_platform_file_exists(marker));
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "TOOLS_IN_USE") == 0);
+    assert(app->last_error.return_view == VIEW_SETTINGS);
+    assert(strstr(app->last_error.message, "package") != NULL);
+    assert(app->build_session.is_building);
+    assert(app->prerequisites.item_count == 1 && app->prerequisites.items.items[0].installed);
+
+    app->build_session.is_building = false;
+    for (int install = 0; install < 2; ++install) {
+        app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
+        app->prerequisites.phase = install ? PLAYER_PREREQ_BOOTSTRAP : PLAYER_PREREQ_DOWNLOAD;
+        player_app_remove_prerequisites(app);
+        assert(app->active_view == VIEW_ERROR);
+        assert(strcmp(app->last_error.error_code, "TOOLS_IN_USE") == 0);
+        assert(strstr(app->last_error.message, "downloaded or installed") != NULL);
+    }
+    char *contents = read_text_file(marker);
+    assert(contents && strcmp(contents, "{}") == 0);
+    free(contents);
+
+    app->prerequisites.phase = PLAYER_PREREQ_IDLE;
+    app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
+    player_app_remove_prerequisites(app);
+    assert(app->active_view == VIEW_SETTINGS);
+    assert(!nk_platform_file_exists(marker));
+    assert(!app->prerequisites.item_count && !app->prerequisites.items.items[0].installed);
+    assert(native_test_remove_tree(app->runtime_root));
+    free(app);
+}
+
 static void test_bundled_prerequisite_build(const char *self_executable) {
     printf("[PLAYER_STATE_TEST] bundled prerequisites: BUILD PACKAGE without consent or download\n");
     fflush(stdout);
@@ -21990,6 +22041,7 @@ int main(int argc, char **argv) {
     test_build_identity_matches_the_python_digest();
     test_git_snapshot_sees_a_second_change();
     test_package_build_lifecycle(self_executable);
+    test_remove_tools_waits_for_package_build();
     test_bundled_prerequisite_build(self_executable);
     test_release_install_build_starts_no_outside_python(self_executable);
     test_error_cards_are_plain();
