@@ -2303,13 +2303,15 @@ static uint32_t ms0_rename_nt_status(LONG status) {
  * guest path component already passes (sr_vfs_is_safe_component: not empty, "." or "..", no
  * separator, colon, wildcard, redirect or control character, no trailing dot or space, no
  * reserved device name). The guest path was checked already; this repeats it on the exact
- * name the kernel will see. */
+ * name the kernel will see. Returns 1 for a name the policy accepts, 0 for one it refuses (an
+ * unconvertible name included) and -1 when the host could not allocate the check's scratch
+ * buffer, which says nothing about the name. */
 static int ms0_rename_leaf_ok(const wchar_t *leaf) {
     if (!leaf || !leaf[0]) return 0;
     int need = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, leaf, -1, NULL, 0, NULL, NULL);
     if (need <= 1) return 0;
     char *utf8 = (char *)malloc((size_t)need);
-    if (!utf8) return 0;
+    if (!utf8) return -1;
     int ok = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, leaf, -1, utf8, need, NULL, NULL) == need &&
              sr_vfs_is_safe_component(utf8, (size_t)need - 1u);
     free(utf8);
@@ -2320,18 +2322,38 @@ int sr_hle_test_rename_leaf_ok(const wchar_t *leaf) { return ms0_rename_leaf_ok(
 #endif
 
 /* Where an open handle's final path lies: 1 inside the root, 0 outside, -1 when it cannot be
- * told (the query failed or the name does not fit), which is not "outside". The compare is
- * sr_vfs_handle_is_contained's: the canonical root ends in '\\', so a prefix match aligns on a
- * component boundary, and the root itself is its name without that separator. */
+ * told (the query failed, the host could not allocate, or the name changed length between the
+ * two queries), which is not "outside". The compare is sr_vfs_handle_is_contained's: the
+ * canonical root ends in '\\', so a prefix match aligns on a component boundary, and the root
+ * itself is its name without that separator.
+ *
+ * The buffer is sized from the length the API reports: a legal name inside an extended-length
+ * root can resolve past MAX_PATH * 2 units (a 250-byte leaf under a long root does), and a
+ * fixed buffer refused such a source although MoveFileExW moved it. The bound is the longest
+ * NT path, 32767 units plus the terminator. */
+#define MS0_RENAME_FINAL_PATH_MAX 32768u
 static int ms0_rename_handle_where(HANDLE h, const wchar_t *canonical_root) {
-    wchar_t final_path[MAX_PATH * 2];
-    const DWORD cap = (DWORD)(sizeof(final_path) / sizeof(final_path[0]));
-    DWORD len = GetFinalPathNameByHandleW(h, final_path, cap, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    const DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
     size_t root_len = canonical_root ? wcslen(canonical_root) : 0u;
-    if (len == 0 || len >= cap || root_len == 0 || canonical_root[root_len - 1u] != L'\\') return -1;
-    if (len == root_len - 1u) return _wcsnicmp(final_path, canonical_root, len) == 0;
-    if (len < root_len) return 0;
-    return _wcsnicmp(final_path, canonical_root, root_len) == 0;
+    if (root_len == 0 || canonical_root[root_len - 1u] != L'\\') return -1;
+    wchar_t probe[1];
+    /* Too small for any name: the call answers the needed size, terminator included. */
+    const DWORD need = GetFinalPathNameByHandleW(h, probe, 1u, flags);
+    if (need <= 1u || need > MS0_RENAME_FINAL_PATH_MAX) return -1;
+    wchar_t *final_path = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+    if (!final_path) return -1;
+    const DWORD len = GetFinalPathNameByHandleW(h, final_path, need, flags);
+    int where;
+    if (len == 0 || len >= need)
+        where = -1; /* failed, or the name grew between the two queries */
+    else if (len == root_len - 1u)
+        where = _wcsnicmp(final_path, canonical_root, len) == 0;
+    else if (len < root_len)
+        where = 0;
+    else
+        where = _wcsnicmp(final_path, canonical_root, root_len) == 0;
+    free(final_path);
+    return where;
 }
 
 static uint32_t ms0_rename_where_error(int where) {
@@ -2391,10 +2413,12 @@ static uint32_t ms0_rename_by_handle(const wchar_t *w_old, const wchar_t *w_new,
         free(dst_name);
         return 0x80010005u;
     }
-    if (!ms0_rename_leaf_ok(dst_name)) {
+    const int leaf_ok = ms0_rename_leaf_ok(dst_name);
+    if (leaf_ok != 1) {
         free(dst_dir);
         free(dst_name);
-        return 0x80010016u;
+        /* A refused name is the guest's illegal path; a host allocation failure is not. */
+        return leaf_ok < 0 ? 0x80010005u : 0x80010016u;
     }
     size_t dir_len = wcslen(dst_dir);
     if (dir_len > 1u && dst_dir[dir_len - 1u] == L'\\' && dst_dir[dir_len - 2u] != L':')

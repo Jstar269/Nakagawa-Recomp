@@ -9023,6 +9023,59 @@ static int ms0rn_gone_guest(const char *guest) {
     return nk_platform_path_missing(host);
 }
 
+/* A narrow test path as a wide one with backslashes; the caller frees it. */
+static wchar_t *ms0rn_wide(const char *utf8) {
+    int need = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+    wchar_t *w = need > 0 ? (wchar_t *)malloc((size_t)need * sizeof(wchar_t)) : NULL;
+    if (!w) return NULL;
+    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w, need);
+    for (wchar_t *p = w; *p; p++) if (*p == L'/') *p = L'\\';
+    return w;
+}
+
+/* 1 when the folder holds an entry spelled exactly `name` (a case-sensitive compare of what the
+ * directory stores, not a lookup that folds case). */
+static int ms0rn_stored(const char *dir_utf8, const wchar_t *name) {
+    wchar_t *dir = ms0rn_wide(dir_utf8);
+    if (!dir) return 0;
+    size_t n = wcslen(dir);
+    wchar_t *pattern = (wchar_t *)malloc((n + 3u) * sizeof(wchar_t));
+    int found = 0;
+    if (pattern) {
+        memcpy(pattern, dir, n * sizeof(wchar_t));
+        wcscpy(pattern + n, L"\\*");
+        WIN32_FIND_DATAW fd;
+        HANDLE f = FindFirstFileW(pattern, &fd);
+        if (f != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(fd.cFileName, name) == 0) found = 1;
+            } while (!found && FindNextFileW(f, &fd));
+            FindClose(f);
+        }
+        free(pattern);
+    }
+    free(dir);
+    return found;
+}
+
+static void ms0rn_wput(const wchar_t *path, const char *bytes) {
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD wrote = 0;
+    WriteFile(f, bytes, (DWORD)strlen(bytes), &wrote, NULL);
+    CloseHandle(f);
+}
+
+static int ms0rn_whas(const wchar_t *path, const char *bytes) {
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    char got[64];
+    DWORD n = 0;
+    BOOL ok = ReadFile(f, got, sizeof got, &n, NULL);
+    CloseHandle(f);
+    return ok && n == strlen(bytes) && memcmp(got, bytes, n) == 0;
+}
+
 static void ms0rn_mkdir_guest(const char *guest) {
     char host[512];
     fd_host_path(host, sizeof host, guest);
@@ -9114,6 +9167,55 @@ static void test_ms0_rename_open_handle(void) {
         expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/RS.BIN", "rs") && ms0rn_gone_guest("ms0:/RS2.BIN"),
                "#3743 sceIoRename of a source held without delete sharing returns 0x80010005 and "
                "changes nothing");
+    }
+    /* Replacing a destination the guest still holds open is refused with 0x80010005 (the
+     * MoveFileExW route answered ERROR_ACCESS_DENIED too) and both files keep their bytes. */
+    {
+        CpuState cpu;
+        ms0rn_put_guest("ms0:/OPENDST.BIN", "dst");
+        ms0rn_put_guest("ms0:/OPENSRC.BIN", "src");
+        fd_set_path(&cpu, 0x09031400u, "ms0:/OPENDST.BIN");
+        cpu.r[5] = 1u; /* PSP_O_RDONLY */
+        uint32_t fd = sr_hle_test_io_open(&cpu);
+        expect(fd >= 3u && fd < 64u, "#3743 the open-destination fixture opens");
+        uint32_t rc = ms0rn_rename("ms0:/OPENSRC.BIN", "ms0:/OPENDST.BIN");
+        expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/OPENSRC.BIN", "src") &&
+                   ms0rn_has_guest("ms0:/OPENDST.BIN", "dst"),
+               "#3743 sceIoRename onto a file the guest holds open returns 0x80010005 and keeps both");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        if (fd < 64u) (void)sr_hle_test_io_close(&cpu);
+    }
+    /* Interior spaces and non-ASCII names (a BMP letter, a CJK character and a surrogate pair)
+     * rename to exactly the stored spelling, and back as a source. */
+    {
+        ms0rn_put_guest("ms0:/SPACES.BIN", "sp");
+        expect(ms0rn_rename("ms0:/SPACES.BIN", "ms0:/A B  C.BIN") == 0u &&
+                   ms0rn_stored(ms_root, L"A B  C.BIN") && ms0rn_has_guest("ms0:/A B  C.BIN", "sp") &&
+                   ms0rn_gone_guest("ms0:/SPACES.BIN"),
+               "#3743 sceIoRename to a name with interior spaces stores that name");
+        ms0rn_put_guest("ms0:/UNI.BIN", "uni");
+        static const char uni_guest[] = "ms0:/caf\xC3\xA9 \xE6\x97\xA5\xF0\x9F\x98\x80.BIN";
+        static const wchar_t uni_name[] = L"caf\x00E9 \x65E5\xD83D\xDE00.BIN";
+        char uni_host_utf8[600];
+        snprintf(uni_host_utf8, sizeof uni_host_utf8, "%s/%s", ms_root, uni_guest + 5);
+        wchar_t *uni_host = ms0rn_wide(uni_host_utf8);
+        expect(ms0rn_rename("ms0:/UNI.BIN", uni_guest) == 0u && ms0rn_stored(ms_root, uni_name) &&
+                   uni_host && ms0rn_whas(uni_host, "uni") && ms0rn_gone_guest("ms0:/UNI.BIN"),
+               "#3743 sceIoRename to a non-ASCII name stores that name with the bytes");
+        expect(ms0rn_rename(uni_guest, "ms0:/UNI2.BIN") == 0u && ms0rn_has_guest("ms0:/UNI2.BIN", "uni") &&
+                   !ms0rn_stored(ms_root, uni_name),
+               "#3743 sceIoRename of a non-ASCII source moves it");
+        free(uni_host);
+    }
+    /* A case-only rename changes the spelling the directory stores (checked by enumeration,
+     * which a case-insensitive lookup could not tell apart). */
+    {
+        ms0rn_put_guest("ms0:/CASEONE.BIN", "case");
+        expect(ms0rn_rename("ms0:/CASEONE.BIN", "ms0:/caseone.bin") == 0u &&
+                   ms0rn_stored(ms_root, L"caseone.bin") && !ms0rn_stored(ms_root, L"CASEONE.BIN") &&
+                   ms0rn_has_guest("ms0:/caseone.bin", "case"),
+               "#3743 a case-only sceIoRename stores the new spelling and keeps the bytes");
     }
     /* Destination names the guest-path policy refuses never reach the rename: 0x80010016, the
      * source stays. */
@@ -9210,6 +9312,80 @@ static void test_ms0_rename_open_handle(void) {
 
     ms0rn_rmtree(ms_root);
     ms0rn_rmtree(outside);
+    hle_test_setenv("SR_MEMSTICK", save_ms);
+    free(save_ms);
+}
+
+/* #3743 review: a legal long name must rename as a SOURCE too. With an extended-length Memory
+ * Stick root of over 300 characters and a 250-byte guest leaf, the source's resolved name is
+ * longer than 520 UTF-16 units; a fixed 520-unit final-path buffer refused that rename with
+ * 0x80010005, where MoveFileExW moved the file. */
+static void test_ms0_rename_long_source(void) {
+    const char *old_ms = getenv("SR_MEMSTICK");
+    char *save_ms = old_ms ? (char *)malloc(strlen(old_ms) + 1u) : NULL;
+    if (save_ms) memcpy(save_ms, old_ms, strlen(old_ms) + 1u);
+
+    wchar_t *build = ms0rn_wide(HLE_BUILD_ROOT);
+    wchar_t full[700], root[700];
+    DWORD n = build ? GetFullPathNameW(build, 700, full, NULL) : 0;
+    free(build);
+    if (n == 0 || n >= 300) {
+        fprintf(stderr, "SKIP: #3743 long-source rename: the build folder path is unusable here\n");
+        free(save_ms);
+        return;
+    }
+    nk_platform_mkdir_p(HLE_BUILD_ROOT);
+    wcscpy(root, wcsncmp(full, L"\\\\?\\", 4) == 0 ? L"" : L"\\\\?\\");
+    wcscat(root, full);
+    wcscat(root, L"\\hle_ms0_rename_long");
+    const size_t base_len = wcslen(root);
+    CreateDirectoryW(root, NULL);
+    while (wcslen(root) < 320u) {
+        wcscat(root, L"\\LONGROOT_COMPONENT_0123456789_ABCDEFGHIJ");
+        CreateDirectoryW(root, NULL);
+    }
+    char root_utf8[1400];
+    WideCharToMultiByte(CP_UTF8, 0, root, -1, root_utf8, (int)sizeof root_utf8, NULL, NULL);
+    hle_test_setenv("SR_MEMSTICK", root_utf8);
+    sr_hle_init();
+
+    char leaf[251];
+    memset(leaf, 'L', 246);
+    memcpy(leaf + 246, ".BIN", 5);
+    char long_guest[260];
+    snprintf(long_guest, sizeof long_guest, "ms0:/%s", leaf);
+    wchar_t short_host[800], long_host[1100];
+    wcscpy(short_host, root);
+    wcscat(short_host, L"\\SHORT.BIN");
+    wcscpy(long_host, root);
+    wcscat(long_host, L"\\");
+    {
+        size_t at = wcslen(long_host);
+        for (size_t i = 0; leaf[i]; i++) long_host[at++] = (wchar_t)(unsigned char)leaf[i];
+        long_host[at] = L'\0';
+    }
+    ms0rn_wput(short_host, "long");
+
+    uint32_t rc = ms0rn_rename("ms0:/SHORT.BIN", long_guest);
+    expect(rc == 0u && ms0rn_whas(long_host, "long") &&
+               GetFileAttributesW(short_host) == INVALID_FILE_ATTRIBUTES,
+           "#3743 sceIoRename to a 250-byte leaf under a long root succeeds");
+    rc = ms0rn_rename(long_guest, "ms0:/SHORT.BIN");
+    fprintf(stderr, "  #3743 rename of a %u-unit resolved source answered 0x%08x\n",
+            (unsigned)(wcslen(long_host)), (unsigned)rc);
+    expect(rc == 0u && ms0rn_whas(short_host, "long") &&
+               GetFileAttributesW(long_host) == INVALID_FILE_ATTRIBUTES,
+           "#3743 sceIoRename of a source whose resolved name passes 520 units succeeds");
+
+    DeleteFileW(short_host);
+    DeleteFileW(long_host);
+    while (wcslen(root) > base_len) {
+        RemoveDirectoryW(root);
+        wchar_t *sep = wcsrchr(root, L'\\');
+        if (!sep) break;
+        *sep = L'\0';
+    }
+    RemoveDirectoryW(root);
     hle_test_setenv("SR_MEMSTICK", save_ms);
     free(save_ms);
 }
@@ -81149,6 +81325,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ms0_unified_namespace();
 #ifdef _WIN32
     test_ms0_rename_open_handle();
+    test_ms0_rename_long_source();
 #endif
 #ifndef _WIN32
     test_posix_host_path_components();
