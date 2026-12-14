@@ -2564,6 +2564,42 @@ static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
                                                    message, sizeof(message)));
     assert(nk_platform_path_missing(prerequisites_root));
     assert(nk_platform_file_exists(lock_path));
+
+    /* A build lock that cannot be opened may be held: the removal says the check failed
+       and removes nothing. Failing before: such a lock counted as not held. */
+    assert(nk_platform_mkdir_p(prerequisites_root));
+    assert(touch_path(marker));
+    bool probe_blocked = false;
+#if defined(_WIN32) || defined(_WIN64)
+    wchar_t wide_lock[NK_MAX_PATH];
+    assert(MultiByteToWideChar(CP_UTF8, 0, lock_path, -1, wide_lock, NK_MAX_PATH));
+    assert(_wchmod(wide_lock, _S_IREAD) == 0);
+    probe_blocked = true;
+#else
+    assert(chmod(lock_path, 0) == 0);
+    /* Permission bits do not stop root. */
+    probe_blocked = geteuid() != 0;
+#endif
+    if (probe_blocked) {
+        assert(!package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                        message, sizeof(message)));
+        assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
+        assert(strstr(message, "could not check whether a package build is running") != NULL);
+        assert(strstr(message, "No files were removed.") != NULL);
+        assert(nk_platform_file_exists(marker));
+    } else {
+        printf("[PACKAGE_BUILDER_TEST] an unreadable build lock refuses the removal SKIP "
+               "(permission bits do not stop this user)\n");
+        s_not_run_checks++;
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    assert(_wchmod(wide_lock, _S_IREAD | _S_IWRITE) == 0);
+#else
+    assert(chmod(lock_path, S_IRUSR | S_IWUSR) == 0);
+#endif
+    assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                   message, sizeof(message)));
+    assert(nk_platform_path_missing(prerequisites_root));
     assert(native_test_remove_tree(data_root));
     (void)remove(ready);
     (void)remove(release);

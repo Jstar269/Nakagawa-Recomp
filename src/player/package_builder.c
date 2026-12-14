@@ -1565,8 +1565,13 @@ static bool package_build_lock_visit(const char *name, void *ctx) {
         nk_platform_file_lock_release(&lock);
         return true;
     }
-    /* A file that cannot be opened at all cannot be held by a build either. */
-    if (lock.failure != NK_FILE_LOCK_HELD) return true;
+    /* A lock that cannot be opened or probed may still be held by a build: say the check
+       failed and refuse, never guess that nobody holds it. (A lock file removed since the
+       listing is not this case: the probe creates it again and takes it.) */
+    if (lock.failure != NK_FILE_LOCK_HELD) {
+        scan->unreadable = true;
+        return false;
+    }
     scan->held = true;
     size_t id_len = len - pre - suf;
     bool plain = id_len < sizeof(scan->disc_id);
@@ -1633,8 +1638,8 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
         if (error_code && error_code_size) snprintf(error_code, error_code_size, "TOOLS_REMOVE_FAILED");
         if (error_message && error_message_size) snprintf(error_message, error_message_size,
             "Nakagawa could not check whether a package build is running, because the "
-            "locks folder in its app-data folder could not be read. Check that folder's "
-            "permissions, then try again. No files were removed.");
+            "locks folder in its app-data folder, or a build lock in it, could not be "
+            "read. Check that folder's permissions, then try again. No files were removed.");
         return false;
     }
     if (!bootstrap_remove_tree(path)) {
