@@ -20,12 +20,14 @@ unchanged PC export has not yet been verified on a physical Android device.
    **Player**, or enter one and choose **Done**. The library opens with no games until you add one.
 2. **Add your disc on both copies.** Keep the same disc image on your PC and a copy your handheld can read.
    On an empty library, choose **Choose a disc image**; on a populated library, use **Choose an .iso file**
-   on **Add a disc image you own**. Pick your image, check the title and disc ID on **Game found**, choose
-   **Add to library**, and let any copying finish. A matching title or disc ID is not evidence that two
-   different revisions of the image match.
-3. **Build on the PC.** Open the game's page and choose **Build for Android (Experimental)**. Choose
-   **Choose APK**, select the same APK you installed on the handheld and choose **Build** (or **Build again**
-   if you already exported it). If **Android NDK needed** appears, follow that card and choose **Check again**;
+   on **Add a disc image you own**. Pick the image and wait for the disc check. Check the title and disc ID,
+   then choose **Add to library** if offered, and let any copying finish. A recognized disc shows
+   **Game found**; an untested disc can show **Not tested yet** and still offer **Add to library**. A matching
+   title or disc ID is not evidence that two different revisions of the image match.
+3. **Build on the PC.** On a desktop Nakagawa build that offers Android export, open the game's page and choose
+   **Build for Android (Experimental)** if it is offered. Choose **Choose APK**, select the same APK you
+   installed on the handheld, then choose **Build**, or **Build again** if the dialog shows a ready export for
+   this image. If **Android NDK needed** appears, follow that card and choose **Check again**;
    Nakagawa does not download the NDK. If it asks for its Windows build tools, **Download** approves that
    separate download and **Cancel** stops it. This makes the stock Android package, not the PC package or an
    Enhanced or Ace build. On **Android package ready**, choose **Open folder**.
@@ -38,13 +40,16 @@ unchanged PC export has not yet been verified on a physical Android device.
    If your transfer method cannot write there, see the [PC transfer example](#build-the-package-on-the-pc-experimental).
 5. **Start the game.** Open the matching disc's page. Wait if it says **Checking package**. Choose
    **Import and play** if it appears; if the installed package is ready, choose **Play**. Import does not
-   replace a package already installed. If the button is missing, check the two inbox paths and that this is the
-   same disc image. If **Game not ready** appears, use **Copy details** for the package check's reason.
+   replace a package already installed. If neither launch button is available, finish or retry the package
+   check if the page offers that action, then check the two inbox paths and the disc image. An existing but
+   unusable package can also block import; recopying the inbox does not replace it. If **Game not ready**
+   appears, use **Copy details** for the package check's reason.
    **Game data missing** means the title still needs its own data files. Don't remove the app or its saves to
    make a different package install.
 6. **Play and pause.** In the game, use the on-screen pad: L and R at the top, D-pad and stick on the left,
-   face buttons on the right, and Select and Start below. A gamepad recognized by the runtime takes over and
-   the touch pad hides while it is in use. Use the handheld's Android **Back** action during normal play to
+   face buttons on the right, and Select and Start below. A gamepad recognized by the runtime takes over.
+   The touch pad hides as long as a game controller recognized by the runtime is connected, even when you are
+   not pressing its buttons. Use the handheld's Android **Back** action during normal play to
    open the pause menu; if the in-game keyboard has the input, close it first. A controller's **Back** button
    sends PSP Select by default. Choose **Resume** to continue. Save in the game before choosing **Quit to library** and confirming when asked.
 7. **Bring a save from a folder.** Stop the game, open its **Saves** page, and choose **Add a save**.
@@ -533,8 +538,9 @@ package check finishes, for a stock library disc without an installed package an
 in the inbox. If the matching package is already ready, the button is **Play** instead; import does not replace
 an installed package. The launcher copies the listed files into private staging and checks them against the
 completion manifest and registered disc. If accepted, the launcher installs the package and attempts to start
-the game through the normal Play path. A different existing identity record is not replaced. The disc and any
-required staged data must already be in the library; import does not add them.
+the game through the normal Play path. A different existing identity record is not replaced. Register the matching
+disc before importing. Import installs the package without adding the disc or staging its game data; if required
+data is missing, the subsequent launch can still stop.
 
 A build on the phone also needs a C compiler, GNU Make and CPython in the APK. Android lets an
 app run only the programs it ships in its native library folder, so those would ship there as

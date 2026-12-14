@@ -230,9 +230,11 @@ the detection as a possible false positive to your antivirus vendor.
 library, saves and settings in your per-user data folder, and **Rebuild all** queues games built by an older
 version. A portable copy (one with `portable.txt` beside `nakagawa_player.exe`) keeps them in its own `bin\data`
 folder instead. A new folder does not find them: follow [portable mode](docs/SETUP.md#portable-mode-portabletxt)
-before you start the new version. Keep the old folder until the new player shows your games and saves. To look for
-a newer release, open **Settings**. On the **Updates** row, choose **Check for updates**. On the **Updates** card,
-choose **Check for updates** to ask GitHub, or **Check again** if you already checked.
+before you start the new version. Keep the old folder and a separate backup until the new player can start your
+games without the old folder and load the saves you expect. To look for a newer release, open **Settings**. On the
+**Updates** row, choose **Check for updates** to open the Updates card and ask GitHub whether a newer release is
+available. Wait for the result. If the card says you have the newest version or the check failed, choose
+**Check again** to retry.
 
 You need:
 

@@ -347,15 +347,20 @@ copy is on the stick and where the other is kept, and the game's Saves page list
 
 **Start without these saves.** When old folders cannot be read, or change while the move is being
 planned or copied, the game does not start, and the card (`SAVES_NOT_MOVED`) names the folders.
-**Start without these saves** moves the rest and leaves those folders as they are. You can bring their saves
+**Start without these saves** moves the rest and leaves the originals as they are. It tries to leave out the
+listed folders, but a folder that becomes readable or no longer blocks the copy can still be copied. You can bring
+their saves
 in later with **Bring in** on the game's Saves page, which copies a save from the game's old folder
 and never overwrites one: when the stick already has a different version, the stick's stays and the
 old folder's goes to `Kept copies`.
 
 **Before you go back to an older player.** An older player (v0.0.4 or earlier) does not know the
 shared stick and reads only the per-game folders, which hold your saves as they were before the
-move. To carry on from a newer save there, close Nakagawa and copy that game's save folders from
-`saves/Memory Stick/PSP/SAVEDATA` into the game's own folder, `saves/<DISC_ID>/PSP/SAVEDATA`. When
+move. To carry on from a newer save there, close both players, back up the whole `saves` folder, and copy only
+the whole save folders you can identify as belonging to that game from `saves/Memory Stick/PSP/SAVEDATA` into the
+game's own folder, `saves/<DISC_ID>/PSP/SAVEDATA`. If a folder of the same name is already there, move it to a
+separate place and keep it, then copy the newer folder into the now-vacant name; do not merge the contents. Keep
+that backup and the folder you moved aside, and load a checkpoint you recognize before saving new progress. When
 you come back, **Bring in** offers what the older player saved since.
 
 **`SR_MEMSTICK` still wins.** A Memory Stick folder named with `SR_MEMSTICK` in the environment
@@ -1773,9 +1778,9 @@ component and received/total bytes. **Cancel** stops this request and returns to
 installer stops. The installer cleans up an unfinished download or extraction, but verified archives and tools
 already installed can remain. A later build asks again if it needs tools and can reuse verified downloads.
 A successful install resumes the requested build. **Rebuild all** continues in the background instead of
-opening the standalone build screen. If a queued build can't start while the setup wizard is open, setup stays
-visible and the error appears when you return to the library. Named error cards explain offline, redirect,
-size, hash, and disk errors and offer a retry.
+opening the standalone build screen. If a queued build would open a start-error card while the setup wizard is
+open, the queue pauses, setup stays on screen, and the error appears when you return to the library. Named error
+cards explain offline, redirect, size, hash, and disk errors and offer a retry.
 
 The pinned candidate download set is recorded in
 [`assets/prereq_manifest.json`](../assets/prereq_manifest.json): CPython 3.15.2

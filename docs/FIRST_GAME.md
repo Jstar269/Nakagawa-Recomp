@@ -137,8 +137,8 @@ The build starts after **Installing build tools** finishes. If you expected bund
 the whole ZIP first. If preparation or the build stops, keep the stage name and the error text.
 
 **On `main`,** after the tools install, **Rebuild all** continues in the background. A standalone build can still
-open its build card. If a queued build can't start while the setup wizard is open, setup stays on screen and the
-error appears when you return to the library.
+open its build card. If a queued build would open a start-error card while the setup wizard is open, the queue
+pauses, setup stays on screen, and the error appears when you return to the library.
 
 The default controls the game receives follow the PSP's buttons:
 

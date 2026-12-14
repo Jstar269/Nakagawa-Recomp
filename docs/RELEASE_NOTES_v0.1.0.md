@@ -14,8 +14,9 @@ The APK includes only the launcher, with no games or demos. You need an ARM64 de
 and Vulkan 1.1. To try a PSP game you own, build it on a PC with the Android Native Development Kit (NDK).
 
 1. Install the APK on your phone and open Nakagawa.
-2. On your PC, add your disc image to Nakagawa. On the game's page, choose **Build for Android (Experimental)**.
-   Select **Choose APK**, pick the same APK you installed on your phone, then select **Build**.
+2. On your PC, add your disc image to Nakagawa. On the game's page in the desktop version for this release, choose
+   **Build for Android (Experimental)** if it is offered. Choose **Choose APK**, pick the same APK you installed on
+   your phone, then select **Build** or **Build again**, whichever is shown.
 3. Follow the transfer instructions on the PC to copy both exported folders to your phone.
 4. Add the same disc image on your phone and open the game's page. Once the package check finishes, choose
    **Import and play** if offered. An already installed, ready package shows **Play** instead.
@@ -37,14 +38,16 @@ On desktop, games run from a built package share one Memory Stick by default. Th
 per-game saves to `saves/Memory Stick` and leaves the originals in place. Standard saves go in `PSP/SAVEDATA` there.
 When the first copy finds different versions of the same save, one is active and the other goes into
 `saves/Kept copies`; the library shows a summary. Cancel pauses the copy. The next launch that uses the shared
-Memory Stick can resume it. If the player offers to start without particular folders and you choose that option,
-those originals stay in place but are not copied onto the shared stick.
+Memory Stick can resume it. If the player offers **Start without these saves**, choosing it retries the copy and
+keeps the originals in place. It tries to leave out the listed folders, but a folder that becomes readable or no
+longer blocks the copy can still be copied.
 
 **Before going back to v0.0.4 or earlier**, close Nakagawa and back up your entire `saves` folder. The older
-player reads the old per-game folders, so it won't see progress made on the shared stick. To keep playing
-from a newer standard save, copy just that game's folders from `saves/Memory Stick/PSP/SAVEDATA` into
-`saves/<DISC_ID>/PSP/SAVEDATA` for that game. Keep a separate copy of any folder with the same name before
-replacing it.
+player reads the old per-game folders, so it won't see progress made on the shared stick. To use a newer standard
+save in v0.0.4, close both players and copy only the whole save folders you can identify as belonging to that game
+from `saves/Memory Stick/PSP/SAVEDATA` into that player's `saves/<DISC_ID>/PSP/SAVEDATA`. If a folder of the same
+name is already there, move it to a separate place and keep it, then copy the newer folder into the now-vacant
+name; do not merge the contents. Keep both backups and load a checkpoint you recognize before saving new progress.
 
 If you saved progress in the older player, stop the game and check its **Saves** page after returning to v0.1.0.
 Choose **Bring in** for the older save if the player offers it, and read the confirmation. If a different version
@@ -73,8 +76,8 @@ folder. A portable copy has its own data folder; follow the [portable update ste
   is building instead, wait for the build to finish.
 - After the build tools install, **Rebuild all** continues in the background instead of opening a standalone
   build screen.
-- If a queued build can't start while you're adding another game, setup stays on screen. The queue pauses and the
-  error appears when you return to the library.
+- If a queued build would open a start-error card while the setup wizard is open, the queue pauses, setup stays on
+  screen, and the error appears when you return to the library.
 
 ## Launching and troubleshooting
 
@@ -85,8 +88,8 @@ folder. A portable copy has its own data folder; follow the [portable update ste
 
 - Controller settings can name an Xbox Elite Series 2 when SDL doesn't provide a specific name and the
   controller reports matching IDs.
-- If the game can't use FSR 1 and the player doesn't recognize the reason, graphics settings still show a notice
-  instead of implying it worked. Your selected preset stays selected.
+- If the runtime reports an FSR 1 refusal with a reason the player doesn't recognize, graphics settings show a
+  generic refusal notice for the affected FSR 1 preset. Your selected preset stays selected.
 
 ## Player stability policy
 
