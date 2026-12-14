@@ -119,7 +119,7 @@
     "issue_numbers": {
       "type": "array",
       "uniqueItems": true,
-      "items": { "type": "integer", "enum": [118, 280, 308, 313] }
+      "items": { "type": "integer", "enum": [118, 280, 308, 313, 1139, 4323] }
     },
     "unsupported_imports": {
       "type": "array",
