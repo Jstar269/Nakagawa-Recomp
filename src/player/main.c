@@ -8337,6 +8337,13 @@ static int player_capture_screenshot(PlayerRun *run) {
             fprintf(stderr, "[PLAYER] Failed creating the %dx%d screenshot target: %s\n",
                     run->capture_pixel_width, run->capture_pixel_height, SDL_GetError());
         } else {
+            /* A library capture exits before player_loop_start. Queue the same
+               checks for its first frame, without starting a worker that could
+               finish between draws and change the captured badges. */
+            if (app->active_view == VIEW_LIBRARY) {
+                player_package_status_queue_all(app, run->package_status_requested,
+                                                run->package_status_force_requested);
+            }
             player_ui_test_delay_screenshot();
             player_render_active_ui(run, run->next_ui, app, run->renderer, run->window);
             saved = player_host_save_screenshot(run->renderer, run->screenshot_path);
