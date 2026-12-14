@@ -9617,10 +9617,22 @@ void player_app_remove_prerequisites(PlayerApp *app) {
             app->prerequisites.items.items[i].installed = false;
         app->prerequisites.item_count = 0;
         app->prerequisites.phase = PLAYER_PREREQ_IDLE;
+        /* Only a build that would download says so: tools that came with Nakagawa (a
+           release's prereqs folder) build without the download, and a damaged one is
+           refused by name instead. A queued game whose package exists builds nothing. */
+        bool asks_download = false;
+        if (queue_pending && package_builder_toolchain_download_available()) {
+            char cli_path[NK_MAX_PATH];
+            PackageBundledTools bundled;
+            asks_download =
+                package_builder_find_cli(app->install_root, cli_path, sizeof(cli_path)) &&
+                package_builder_resolve_bundled_tools(app->install_root, cli_path, &bundled) ==
+                    PACKAGE_BUNDLE_ABSENT;
+        }
         snprintf(app->settings_notice, sizeof(app->settings_notice), "%s",
-                 queue_pending && package_builder_toolchain_download_available()
-                     ? "The downloaded build tools were removed. The build queue will ask to "
-                       "download them again when it goes on."
+                 asks_download
+                     ? "The downloaded build tools were removed. When the build queue builds "
+                       "its next game, it will ask to download them again first."
                      : "The downloaded build tools were removed.");
         player_app_set_view(app, VIEW_SETTINGS);
         return;

@@ -6586,8 +6586,8 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
         "remove the build tools.";
 #if defined(_WIN32) || defined(_WIN64)
     static const char *const paused_notice =
-        "The downloaded build tools were removed. The build queue will ask to download them "
-        "again when it goes on.";
+        "The downloaded build tools were removed. When the build queue builds its next game, "
+        "it will ask to download them again first.";
 #else
     static const char *const paused_notice = "The downloaded build tools were removed.";
 #endif
@@ -10328,6 +10328,27 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
     assert(app->build_session.is_complete);
     snprintf(path, sizeof(path), "%s%cprerequisites", user_root, sep);
     assert(!nk_platform_dir_exists(path));
+
+    /* A paused queue with a game still to build, and downloaded tools beside the bundle:
+       removing them leaves the bundle, which the next build uses without a download, so
+       the notice promises none. Failing before: it said the queue would ask to download. */
+    assert(nk_platform_mkdir_p(path));
+    write_bundle_state_file(user_root, "prerequisites/installed.json", "{}");
+    PlayerRebuildQueue saved_queue = app->rebuild_queue;
+    memset(&app->rebuild_queue, 0, sizeof(app->rebuild_queue));
+    app->rebuild_queue.active = true;
+    app->rebuild_queue.paused = true;
+    app->rebuild_queue.count = 1;
+    snprintf(app->rebuild_queue.entries[0].disc_id, sizeof(app->rebuild_queue.entries[0].disc_id),
+             "%s", app->games[0].disc_id);
+    app->rebuild_queue.entries[0].state = PLAYER_REBUILD_PENDING;
+    app->settings_notice[0] = '\0';
+    player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
+    player_app_remove_prerequisites(app);
+    assert(app->active_view == VIEW_SETTINGS);
+    assert(strcmp(app->settings_notice, "The downloaded build tools were removed.") == 0);
+    assert(!nk_platform_dir_exists(path));
+    app->rebuild_queue = saved_queue;
 
     /* About & Licenses lists the bundle and opens its notices. */
     assert(player_app_open_prerequisite_about(app));
