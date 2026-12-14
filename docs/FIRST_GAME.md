@@ -199,11 +199,13 @@ and loaded the save you expect. A normal profile uses the same data folders as b
 
 **On `main`,** the first start of a built game copies the saves of older per-game folders, v0.0.4's included, onto the
 shared Memory Stick and leaves the old folders as they are. If a card about your saves stops the game from starting,
-choose **Back to library**. Keep the save folders and your backup in place. Use **Copy details** if
-you need help. Do not choose **Start without these saves** if you need those saves now. After a successful upgrade,
-the game saves on the shared Memory Stick, and that progress is not
-copied back into the old folders. A v0.0.4 player starts its games from the old folders only, so going back to v0.0.4 shows the saves
-as they were before the update. The progress made on `main` is not lost: it stays on the shared Memory Stick
+choose **Back to library**. Keep the save folders and your backup in place. The card's title says what stopped
+it, for example **Not enough space for your saves** or **Saves from a newer Nakagawa**, and
+[Failure codes](FAILURE_CODES.md#run) says what helps for each. Use **Copy details** if you need help. Do not
+choose **Start without these saves** if you need those saves now. After a successful upgrade, the game saves on
+the shared Memory Stick, and that progress is not copied back into the old folders. A v0.0.4 player starts its
+games from the old folders only, so going back to v0.0.4 shows the saves as they were before the update. The
+progress made on `main` is not lost: it stays on the shared Memory Stick
 ([before you go back](SETUP.md#your-saves-the-shared-memory-stick)).
 
 **Portable mode.** Before you start the new copy, copy both `portable.txt` and the whole `data` folder from the old

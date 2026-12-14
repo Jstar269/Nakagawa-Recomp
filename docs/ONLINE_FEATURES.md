@@ -290,8 +290,9 @@ Built for v0.0.2: browser links, with no network call from the player.
 - **See existing reports** opens the same category searched for the disc ID.
 - **Known causes.** When the named boundary is in the player's table of known causes (`k_known_causes` in
   `src/player/player_state.c`), the card says "This is a known issue", links that issue, and shows Report as a
-  smaller button. Only open issues are listed. For a recognized network stop from an older package, the reason
-  and the known-issue link use the same issue number. The original event in the log can still show the old number.
+  smaller button. Only open issues are listed. When an older package reports a recognized network stop
+  under issue #308, the reason and the known-issue link both use the issue number that stop maps to. The original
+  event in the log can still show the old number.
 - **Copy details** puts a longer report on the clipboard: the boundary, the last boot events, the renderer and
   the package check. The profile folder is shown as `~` and the user name as `<user>`.
 - If a `.github/DISCUSSION_TEMPLATE/compatibility-reports.yml` form is added later, its fields are filled by

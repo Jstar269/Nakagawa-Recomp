@@ -578,7 +578,8 @@ What the player does (it suggests a rebuild and never forces one):
   so, and Add to queue or Rebuild all add games without resuming it. The queue
   also pauses by itself, with Resume, when a build could not start for a reason
   outside its game. If you are adding another game when a queued build cannot start, setup stays on screen.
-  The build error appears when you return to the Library. The build card says how many games follow.
+  If that build would have opened an error card, the card appears when you return to the Library. The build
+  card says how many games follow.
 * The queue survives a restart in `rebuild-queue.json` beside `settings.json`:
   `{"format": "nakagawa-rebuild-queue", "schema_version": 2, "titles":
   [{"disc_id": "...", "kind": "build" | "rebuild", "state": "pending" |
