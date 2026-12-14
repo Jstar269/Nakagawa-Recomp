@@ -202,7 +202,7 @@ shared Memory Stick and leaves the old folders as they are. If it shows **Your s
 (`SAVES_NOT_MOVED`), stop and keep your backup and the message. Do not choose **Start without these saves** if you
 want to carry on from the old save. From then on the game saves on the shared Memory Stick, and that progress is not
 copied back into the old folders. A v0.0.4 player reads only the old folders, so going back to v0.0.4 shows the saves
-as they were before the update, not the progress made on `main`
+as they were before the update. The progress made on `main` is not lost: it stays on the shared Memory Stick
 ([before you go back](SETUP.md#your-saves-the-shared-memory-stick)).
 
 **Portable mode.** Before you start the new copy, copy both `portable.txt` and the whole `data` folder from the old
