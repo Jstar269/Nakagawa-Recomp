@@ -2197,6 +2197,11 @@ static int run_failed_build(int argc, char *argv[]) {
         }
         if (fclose(progress) != 0) return 2;
         printf("build-tool --input %0600d --command-tail\n", 1);
+        if (strcmp(argv[1], "--disk-full-build") == 0) {
+            fputs("No space left on device\n", stdout);
+        } else if (strcmp(argv[1], "--errno-28-build") == 0) {
+            fputs("[Errno 28] No space left on device\n", stdout);
+        }
         return -1;
     }
     return 2;
@@ -2204,8 +2209,9 @@ static int run_failed_build(int argc, char *argv[]) {
 
 static void test_failed_build_reason(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest: failed helper keeps the command in the log\n");
-    const char *modes[] = { "--interrupted-build", "--reported-failure" };
-    for (int i = 0; i < 2; ++i) {
+    const char *modes[] = { "--interrupted-build", "--reported-failure",
+                            "--disk-full-build", "--errno-28-build" };
+    for (int i = 0; i < 4; ++i) {
         PackageBuildSession session;
         package_builder_init_session(&session, "TEST80009", "Interrupted Build");
         assert(package_builder_start(&session, s_self_executable, modes[i], native_test_get_root(),
@@ -2235,8 +2241,11 @@ static void test_failed_build_reason(void) {
                      "The build helper ended unexpectedly during compile (exit %d). "
                      "Run setup again to continue.", session.exit_code);
             assert(strcmp(session.failure_boundary, expected) == 0);
-        } else {
+        } else if (i == 1) {
             assert(strcmp(session.failure_boundary, "Compiler missing.") == 0);
+        } else {
+            assert(strstr(session.failure_boundary, "No space left on device") != NULL);
+            assert(strstr(session.failure_boundary, "--command-tail") == NULL);
         }
         nk_remove_utf8(session.progress_file_path);
         nk_remove_utf8(session.log_file_path);
@@ -2886,7 +2895,9 @@ int main(int argc, char *argv[]) {
     if (argc == 2 && strcmp(argv[1], "--child-exit-zero") == 0) return 0;
     if (argc == 2 && strcmp(argv[1], "--child-exit-three") == 0) return 3;
     if (argc > 2 && (strcmp(argv[1], "--interrupted-build") == 0 ||
-                     strcmp(argv[1], "--reported-failure") == 0)) {
+                     strcmp(argv[1], "--reported-failure") == 0 ||
+                     strcmp(argv[1], "--disk-full-build") == 0 ||
+                     strcmp(argv[1], "--errno-28-build") == 0)) {
         return run_failed_build(argc, argv);
     }
     if (argc > 2 && strcmp(argv[1], "--build-speed-probe") == 0) {

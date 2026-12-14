@@ -3181,6 +3181,32 @@ static void read_new_progress_lines(PackageBuildSession *session) {
     fclose(f);
 }
 
+/* A failed helper can end with no reason of its own. The card still needs the
+   disk-full advice when the log's last bytes name the condition, but the log can
+   hold a command line, so only these two markers are read and only the marker is
+   copied into the reason. */
+static bool build_log_tail_has_disk_full(const char *path) {
+    if (!path || !path[0]) return false;
+    FILE *f = nk_fopen_utf8(path, "rb");
+    if (!f) return false;
+    bool found = false;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long end = ftell(f);
+        if (end > 0) {
+            long start = end > 4096 ? end - 4096 : 0;
+            if (fseek(f, start, SEEK_SET) == 0) {
+                char tail[4097];
+                size_t got = fread(tail, 1, sizeof(tail) - 1, f);
+                tail[got] = '\0';
+                found = strstr(tail, "No space left on device") != NULL ||
+                        strstr(tail, "[Errno 28]") != NULL;
+            }
+        }
+    }
+    fclose(f);
+    return found;
+}
+
 void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms) {
     if (!session || !session->is_building) return;
 
@@ -3224,13 +3250,21 @@ void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms
                 session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
             }
             if (!session->failure_boundary[0]) {
-                /* The log can end mid-command. Only a progress event gives a reason. */
+                /* The log can end mid-command. Only a progress event gives a reason,
+                   but a disk-full marker at the end is still a reason the card knows. */
                 const char *stage = session->current_stage_name;
-                snprintf(session->failure_boundary, sizeof(session->failure_boundary),
-                         "The build helper ended unexpectedly during %s (exit %d). "
-                         "Run setup again to continue.",
-                         stage[0] && strcmp(stage, "idle") != 0 ? stage : "the build",
-                         session->exit_code);
+                const char *stage_name = stage[0] && strcmp(stage, "idle") != 0 ? stage : "the build";
+                if (build_log_tail_has_disk_full(session->log_file_path)) {
+                    snprintf(session->failure_boundary, sizeof(session->failure_boundary),
+                             "The build helper ended unexpectedly during %s (exit %d): "
+                             "No space left on device. Free space, then try again.",
+                             stage_name, session->exit_code);
+                } else {
+                    snprintf(session->failure_boundary, sizeof(session->failure_boundary),
+                             "The build helper ended unexpectedly during %s (exit %d). "
+                             "Run setup again to continue.",
+                             stage_name, session->exit_code);
+                }
             }
         } else if (!session->is_complete && !session->prerequisite_install_complete &&
                    !session->is_failed) {
