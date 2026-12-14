@@ -9664,9 +9664,10 @@ class NativePlayerUiTests(unittest.TestCase):
         """#4268. A move right after Enter on Play mode wins over the reveal that the step asks
         for: the mode steps once, focus stays on Enhanced options, and the next Enter opens
         them instead of stepping the mode again."""
-        # The harness cannot put Enter and Right before one redraw: it sends one scripted step
-        # per main-loop pass (player_ui_test_step_script) and draws every pass of a scripted
-        # run. Right in the very next frame, with no wait, is the closest it comes.
+        # Right in the very next frame, with no wait: the harness sends one scripted step per
+        # main-loop pass (player_ui_test_step_script) and draws every pass, so a key and the
+        # next one meet in one frame only when nk_ui holds input for a new layout (the
+        # held-release case, test_next_ui_play_mode_step_in_a_frame_with_a_later_move).
         settings = {"text_size": 125,
                     "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
         events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300",
@@ -9687,6 +9688,48 @@ class NativePlayerUiTests(unittest.TestCase):
                  if page.get("title") == "TEST00006"]
         self.assertTrue(modes and all(str(mode).startswith("Library") for mode in modes),
                         f"Enter on Enhanced options opens them in the new mode: {modes}")
+
+    def test_next_ui_play_mode_step_in_a_frame_with_a_later_move(self) -> None:
+        """#4268. A click on Play mode and a move away taken in the same frame: the mode
+        steps, focus stays where the move took it, and the next Enter opens Enhanced
+        options instead of stepping the mode again."""
+        # Enter steps Ace to Library default, which brings the Fonts card the frame after. A
+        # press on Play mode in that frame registers the card's buttons before their first
+        # layout, so nk_ui_begin holds the release one frame and takes it with the Down
+        # that follows: release and move share a frame. At 150 % text Play mode overlaps
+        # (700, 616) in both layouts, and Enhanced options sits below it; Right finds
+        # nothing beside Play mode while its label reads Library default.
+        settings = {"text_size": 150,
+                    "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
+        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300",
+                  "MOUSE_MOVE=700,616", "WAIT_MS=100", "KEY_RETURN", "MOUSE_DOWN", "MOUSE_UP",
+                  "KEY_DOWN", "WAIT_MS=350", "KEY_RETURN", "WAIT_MS=350")
+        run = self.next_ui_run(
+            "ready", events, width=1280, height=720, post_build_ready=True,
+            wait_background=True, settings=settings,
+            enhancement_packages={"TEST00006": "display-smoke-v1"})
+        self.assertEqual([mode for _, mode in self.play_badges(run, "TEST00006")],
+                         ["Ace", "Library default", "Authentic"],
+                         "Enter and the click each stepped the mode; the last Enter did not")
+        # The badge shows a step in the frame after it. The click's step must show after the
+        # Down's frame, so the release was held and taken with the Down.
+        step = 0
+        down = events.index("MOUSE_UP") + 2  # script_step counts steps from 1
+        for line in str(run["stdout"]).splitlines():
+            frame = re.search(r"\] frame=\d+ .* script_step=(\d+) ", line)
+            if frame:
+                step = int(frame.group(1))
+            elif "disc=TEST00006 badge=none chosen=Authentic" in line:
+                break
+        self.assertEqual(step, down, "the click's release and the Down share one frame")
+        trail = self.focus_trail(run)
+        self.assertIn(self.TITLE_PLAY_OPTIONS, trail, trail)
+        moved = trail.index(self.TITLE_PLAY_OPTIONS)
+        self.assertEqual(trail[moved - 1], self.TITLE_PLAY_MODE, trail)
+        self.assertNotIn(self.TITLE_PLAY_MODE, trail[moved:], "focus went back to Play mode")
+        self.assertEqual([page.get("mode") for page in self.enhanced_pages(run)
+                          if page.get("title") == "TEST00006"], ["Authentic"],
+                         "Enter on Enhanced options opens them in the mode the click chose")
 
     def test_next_ui_enhanced_page_mode_cycles_without_unavailable_ace(self) -> None:
         """Review #2644 D3: on the page of a game with no package of its own, the Play mode row
