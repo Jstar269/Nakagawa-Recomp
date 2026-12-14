@@ -9226,6 +9226,56 @@ static void test_saves_on_a_ready_shared_stick(void) {
            "the title's units, and a held stick lock refuses each write\n");
 }
 
+/* #3511: another game's own save stays even when there are no shared or unclaimed
+   saves to report. Use a separate title for each case so its backups start empty. */
+static void test_remove_stick_notice(const char *disc, bool shared, bool unclaimed) {
+    StickFixture s;
+    PlayerSaveUnit units[2];
+    PlayerSaveUnitSummary summary;
+    char path[NK_MAX_PATH * 3], error[NK_MAX_PATH * 2 + 512], own_data[64];
+    StickTestFind backup = {.text = "-before-remove"};
+    stick_fixture_make(&s, disc);
+    snprintf(own_data, sizeof(own_data), "%s/DATA.BIN", s.own);
+    stick_test_file(s.paths.stick, own_data, "own new");
+    if (!shared) {
+        stick_test_path(path, sizeof(path), s.paths.stick, "PSP/SAVEDATA/SHARED01");
+        assert(nk_platform_remove_tree(path, NULL));
+    }
+    if (!unclaimed) {
+        stick_test_path(path, sizeof(path), s.paths.stick, "PSP/SAVEDATA/STRAY00001");
+        assert(nk_platform_remove_tree(path, NULL));
+    }
+    assert(player_app_list_save_units(s.app, 0, units, 2u, &summary) == (shared ? 2u : 1u));
+    assert(summary.place == PLAYER_SAVES_SHARED_STICK && !summary.problem[0] &&
+           summary.shared_count == (size_t)shared && summary.unclaimed_count == (size_t)unclaimed);
+    assert(player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                           sizeof(error)));
+    assert(s.app->game_count == 1 && stick_test_missing(s.paths.stick, s.own));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    if (shared)
+        assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SHARED01/DATA.BIN", "shared"));
+    if (unclaimed)
+        assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/STRAY00001/DATA.BIN", "nobody's"));
+    assert(stick_test_has_text(s.f.saves, own_data, "own old"));
+    assert(nk_platform_list_dir(s.backups, stick_test_find_named, &backup) && backup.found <= 4u);
+    bool backed_up = false;
+    for (size_t i = 0; i < backup.found; ++i) {
+        removal_test_path(path, sizeof(path), s.backups, backup.names[i], NULL, NULL);
+        if (stick_test_zip_text(path, own_data, "own new")) backed_up = true;
+    }
+    assert(backed_up);
+    assert(error[0] && strcmp(s.app->library_notice, error) == 0);
+    if (shared || unclaimed) {
+        char expected[sizeof(s.app->library_notice)];
+        snprintf(expected, sizeof(expected), NK_UI_STR(REMOVE_SAVES_STICK_STAYED),
+                 (unsigned long)shared, (unsigned long)unclaimed);
+        assert(strcmp(error, expected) == 0);
+    } else {
+        assert(strcmp(error, NK_UI_STR(REMOVE_SAVES_STICK_DONE)) == 0);
+    }
+    stick_fixture_free(&s);
+}
+
 /* #2744: while the saves are being moved (MOVING), Back up and Open save folder still use the
    old folder, and Restore, Add a save and Remove with saves refuse by name; a damaged record
    refuses every action by its code. */
@@ -22484,6 +22534,9 @@ int main(int argc, char **argv) {
     test_saves_change_nothing_without_a_whole_backup();
 #endif
     test_saves_on_a_ready_shared_stick();
+    test_remove_stick_notice("SVS03511", true, false);
+    test_remove_stick_notice("SVU03511", false, true);
+    test_remove_stick_notice("SVZ03511", false, false);
     test_saves_refuse_while_the_stick_is_moving();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_ready_stick_restore_stops_part_way();
