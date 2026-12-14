@@ -321,7 +321,9 @@ NK_PLAYER_IDENTITY_DEFS := $(if $(NK_PLAYER_BUILD_EPOCH),-DNK_PLAYER_BUILD_EPOCH
 # The player and its UI test compile those defines in, so a stamp named after them makes both
 # relink when the commit or the date changes, as FLIGHT_IDENTITY_STAMP does for the recorder.
 PLAYER_IDENTITY_STAMP := $(BUILD_ROOT)/.player-identity-$(or $(subst $() ,_,$(strip $(NK_PLAYER_BUILD_COMMIT))),none)-$(or $(NK_PLAYER_BUILD_EPOCH),none)
-$(PLAYER_IDENTITY_STAMP):
+# With global .SECONDARY, Make can skip a missing stamp when the player already
+# exists. Force only a missing identity so a repeat build leaves the stamp alone.
+$(PLAYER_IDENTITY_STAMP): $(if $(wildcard $(PLAYER_IDENTITY_STAMP)),,FORCE)
 	@"$(PYTHON)" -c "from pathlib import Path; p = Path(r'$@'); p.parent.mkdir(parents=True, exist_ok=True); [s.unlink() for s in p.parent.glob('.player-identity-*') if s != p]; p.touch()"
 # The application identity (APP_NAME and APP_ID, #3395) the player, its UI test and the
 # version resources compile in. Each scope owns one stamp file holding the validated pair's

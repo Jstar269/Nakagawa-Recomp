@@ -331,10 +331,11 @@ default. The page also shows the random console ID with **New console ID** (refu
 game keeps the ID it started with), and the advanced **Port offset** (`online_play_port_offset`, 0 to 65535,
 default 10000).
 
-- **Ad hoc multiplayer through a relay.** Most PSP multiplayer is local wireless ad hoc play. Nakagawa carries it
-  through an ad hoc relay server, the way PPSSPP does. Nakagawa speaks the protocol of
-  [aemu_postoffice](https://github.com/Kethen/aemu_postoffice) at commit `02abf18f`, the version PPSSPP pins, so
-  Nakagawa players can play with PPSSPP players, and with PSPs running the aemu plugin, on the same servers.
+- **Ad hoc multiplayer through a relay.** Nakagawa uses the
+  [aemu_postoffice](https://github.com/Kethen/aemu_postoffice) protocol at `02abf18f`, the revision pinned by
+  PPSSPP at `3bc60270`. PPSSPP 2.0 pins `5605688f` and offers an optional UDP relay mode via ENet.
+  Nakagawa uses only plain TCP. Live cross-play with PPSSPP 2.0 or a PSP running the aemu plugin
+  remains unverified.
 - **Servers.** The player ships five servers: `socom.cc` (PPSSPP's default, selected at first) and the four
   ArenaAnywhere relays `relay.arenaanywhere.site` (Europe), `relay-usa.arenaanywhere.site` (US),
   `relay-sa.arenaanywhere.site` (South Africa) and `relay-asia.arenaanywhere.site` (Singapore), the hosts the
