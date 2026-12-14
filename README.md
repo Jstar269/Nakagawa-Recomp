@@ -113,8 +113,8 @@ Like PPSSPP, Nakagawa is free software. Nakagawa is GPL-3.0-or-later; PPSSPP's R
 under the GPL 2.0 (and later), and its files carry their own notices. It works offline by default, with no telemetry
 ([network use](docs/SETUP.md#network-use)).
 
-**When PPSSPP is the better choice:** to play most of the PSP library today, on PCs, phones and handhelds, with save
-states. Nakagawa is an experimental pre-release with one playable retail game.
+For general PSP play on a PC, phone or handheld, especially if you want save states, **use PPSSPP.**
+Nakagawa is an experimental pre-release with one playable retail game.
 
 ## Start here
 
@@ -184,7 +184,7 @@ game from your own disc: Nakagawa includes no games, game data, firmware or syst
 | :--- | :--- | :--- | :--- |
 | **Nakagawa Recomp** | Its code is translated into C on your PC, ahead of time, and compiled into a native program. | The same steps for every disc: import, build, play. Most games are untested or stop early, usually naming what is missing. One retail game is playable so far. | **Authentic** play as released, **Enhanced** options for any game (supersampling, texture packs, Widescreen and more), and **Ace** packages for one game at a time. |
 | Recompiled port of one game | Also translated ahead of time, in a project made for that one game. | One game per project. | Whatever its authors build, including deep changes to the game. |
-| Emulator such as PPSSPP | The game's code is translated or interpreted while it runs (as of PPSSPP 2.0, every JIT is IR-based). | Most of the PSP library, on PCs, phones and handhelds. | Save states, online and ad hoc play, upscaling, texture packs and more. As of PPSSPP 2.0, it can also run a firmware its user installs: the XMB, PS1 games through the firmware's emulator, and UMD Video and UMD Music discs. |
+| Emulator such as PPSSPP | The game's code is translated or interpreted while it runs (as of PPSSPP 2.0, every JIT is IR-based). | Compatibility varies by game. Check [PPSSPP's compatibility reports](https://report.ppsspp.org/games). | Save states, online and ad hoc play, upscaling, texture packs and more. As of PPSSPP 2.0, it can also run a firmware its user installs: the XMB, PS1 games through the firmware's emulator, and UMD Video and UMD Music discs. |
 
 [Why Nakagawa, when PPSSPP exists?](#why-nakagawa-when-ppsspp-exists) says when each one is the better choice.
 
@@ -210,8 +210,9 @@ Windows 11, 64-bit. It includes the build tools, so there is nothing else to ins
 and trying a demo to adding your disc and finding your saves.
 
 1. Extract the ZIP and start `bin\nakagawa_player.exe`.
-2. Drag your game's disc image or `EBOOT.PBP` into the player window, or choose **START SETUP WIZARD**. Nakagawa decrypts your own disc
-   on your PC, the way PPSSPP does, and for now refuses firmware ([how](docs/SETUP.md#encrypted-executables)).
+2. Drag your game's disc image or `EBOOT.PBP` into the player window, or choose **START SETUP WIZARD**.
+   Nakagawa decrypts your game on your PC. The current player does not import
+   [PSP system firmware](docs/SETUP.md#encrypted-executables).
 3. Press **BUILD PACKAGE**, then **PLAY**. A first build takes several minutes.
 
 The ZIP isn't code-signed, so Windows may warn you the first time. The
