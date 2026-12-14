@@ -1000,12 +1000,15 @@ class NarrowableModule:
 
     ``document_drop`` is the same review for a change to prose documents only
     (``is_prose_document``): each class that may be left out of one, when its code names no
-    changed document, with its run-time reads and why none of them can see a prose document.
-    Every class it does not list runs for a document change, and a module with none runs whole."""
+    changed document, with its run-time reads and why they cannot see the reviewed pages.
+    Every class it does not list runs for a document change, and a module with none runs whole.
+    If the review covers just one page, set ``sole_document``. The review then applies only
+    when that page is the entire change, including files the module never names."""
 
     keep: dict[str, str]
     drop: dict[str, tuple[tuple[str, ...], str]]
     document_drop: Mapping[str, tuple[tuple[str, ...], str]] | None = None
+    sole_document: str | None = None
 
 
 #: The ``src/`` files a parse of the Makefile reads: ``CPU_STATE_ABI_HEADER``, whose bytes the
@@ -1024,9 +1027,9 @@ PROSE_ROOT_DOCUMENTS = frozenset({"AGENTS.md", "CONTRIBUTING.md", "README.md"})
 
 
 def is_prose_document(path: str) -> bool:
-    """True for a prose document (``PROSE_ROOT_DOCUMENTS`` or ``docs/*.md``): a page people read
-    that no build step, package step or Makefile parse reads.  ``TestNarrowableModuleReviews``
-    checks that the Makefile names none of them outside an error message, and that no package
+    """True for a prose document (``PROSE_ROOT_DOCUMENTS`` or ``docs/*.md``). The class reviews
+    account for indirect reads by tools such as the HLE manifest builder.
+    ``TestNarrowableModuleReviews`` checks that no Makefile input names one and that no package
     notice and no third-party file ``assets/third_party_components.json`` lists is one.  A
     ``document_drop`` class can be left out only of a change to these."""
     path = _normalise_repo_path(path)
@@ -1074,11 +1077,106 @@ _BUILD_TRUTH_DROP: dict[str, tuple[tuple[str, ...], str]] = {
         "a -n probe of the H.264 wrapper's compile commands; " + _MAKE_PROBES),
 }
 
+# A real package or bring-up run builds an HLE manifest, which reads the hardware
+# evidence page. These reviews cover only the setup guide, never that page.
+_SMOKE_PACKAGE_READS = (
+    ("enumerate", "imported:analyze", "imported:enhancement_package", "imported:test_build_truth",
+     "imported:test_import_name_safety", "imported:test_iso_parity", "imported:title_codegen_plan",
+     "parse", "process"),
+    "builds synthetic packages from the runtime, notices and HLE metadata; the setup guide "
+    "is mentioned in a docstring only, and Git status contributes only a dirty flag")
+_SMOKE_BRINGUP_READS = (
+    ("enumerate", "imported:hle_sources", "imported:import_fixtures", "imported:nk_cli",
+     "imported:test_import_name_safety", "imported:test_iso_parity", "imported:title_codegen_plan", "parse"),
+    "runs the analyzer and planner on synthetic discs and lists scratch outputs; the planner "
+    "reads HLE evidence, not setup instructions")
+_MANIFEST_READS = (
+    ("imported:hle_manifest", "imported:hle_registry_meta"),
+    "builds the live manifest from runtime sources, handler metadata and hardware evidence")
+_MANIFEST_PROOF_READS = (
+    ("imported:hle_manifest", "imported:hle_registry_meta", "imported:nid_name_proof", "parse"),
+    "checks the live registrations, NID corpus and hardware evidence against the runtime; "
+    "the reference to the agent rules is a comment")
+
+
 #: The only test modules whose classes are narrowed; every other module runs whole when
 #: selected.  Listing a module is a review of every class in it (``NarrowableModule``);
 #: ``TestNarrowableModuleReviews`` fails when a listed module gains a class or a dropped
 #: class gains a run-time read the review did not cover.
 NARROWABLE_MODULES: dict[str, NarrowableModule] = {
+    # Only the two comment-only edits reviewed in #4174. Keep every class for source changes.
+    "tools.test_production_smoke": NarrowableModule(
+        keep=dict.fromkeys((
+            "TestProductionSmoke", "TestStagedRunFailClosed", "TestProductionSmokePackage",
+            "TestCodegenStageReuse", "TestSharedObjectCache", "TestFlightSmokeProjection",
+            "TestPresenterContract", "TestSanitizedBringup", "TestBringupCaptureRounds",
+            "TestBringupReportOpcodeNames", "TestProductStatusCopy", "DisplaySmokeFirstFrameSidecarTests",
+            "DisplaySmokeRecordingTests", "DisplaySmokeVramdumpCaptureTests",
+        ), "source changes run the complete production smoke module"),
+        drop={},
+        sole_document="docs/SETUP.md",
+        document_drop={
+            "TestProductionSmoke": (
+                ("enumerate", "imported:analyze", "imported:imports", "imported:makefile_text",
+                 "imported:prxload", "imported:test_import_name_safety", "parse", "process"),
+                "generates synthetic binaries, lists scratch chunks and checks Make and workflow files"),
+            "TestStagedRunFailClosed": (("process",), "stages synthetic executables and adjacent libraries"),
+            "TestProductionSmokePackage": _SMOKE_PACKAGE_READS,
+            "TestCodegenStageReuse": _SMOKE_PACKAGE_READS,
+            "TestSharedObjectCache": (
+                ("imported:title_codegen_plan", "process"), "preprocesses scratch C and header files"),
+            "TestFlightSmokeProjection": ((), "checks synthetic events, pixels and display generator code"),
+            "TestPresenterContract": (
+                ("enumerate", "imported:enhancement_package", "imported:makefile_text",
+                 "imported:test_flight_diff", "parse"),
+                "reads renderer sources, Make fragments, temporary logs and timing fixtures"),
+            "TestSanitizedBringup": _SMOKE_BRINGUP_READS,
+            "TestBringupCaptureRounds": _SMOKE_BRINGUP_READS,
+            "TestBringupReportOpcodeNames": (
+                ("imported:analyze", "imported:nk_cli", "parse"), "uses synthetic opcode and report data"),
+            "DisplaySmokeFirstFrameSidecarTests": (("parse",), "reads synthetic image sidecars"),
+            "DisplaySmokeRecordingTests": (("parse",), "uses temporary frames and a fake encoder"),
+            "DisplaySmokeVramdumpCaptureTests": (("parse",), "checks a mock capture and the runtime header"),
+        },
+    ),
+    "tools.test_hle_manifest": NarrowableModule(
+        keep=dict.fromkeys((
+            "LiveMemo", "LiveMemoTests", "ExtractionTests", "RegisteredNidTests", "SubsystemOwnershipTests",
+            "PowerRegistrationOwnershipTests", "RegistrationOwnerFileTests", "RegistrationSubsystemTests",
+            "LiveManifestTests", "FindingRuleTests", "MechanicalStubTests", "ControlledRefusalDiagnosticTests",
+            "MpegDirtyNotificationContractTests", "RegistrationScopeTests", "ConformanceJoinTests",
+            "EvidenceTierTests", "LiveEvidenceChainTests", "ProfileZeroImportGateTests", "ModuleBucketTests",
+            "TriageTests", "LiveTriageTests", "CensusTests", "_AnchorScanGuard", "EvidenceAnchorScanTests",
+        ), "source changes run the complete HLE manifest module"),
+        drop={},
+        sole_document="AGENTS.md",
+        # Keep all classes that resolve arbitrary evidence citations from the oracle manifest.
+        document_drop={
+            "LiveMemoTests": (
+                ("imported:hle_manifest", "imported:hle_registry_meta", "imported:hle_sources", "parse"),
+                "keys the memo on runtime C, hardware evidence, oracle JSON and module globals"),
+            "ExtractionTests": (("imported:hle_manifest",), "extracts registrations from supplied text"),
+            "RegisteredNidTests": (("imported:hle_manifest",), "extracts NIDs from the fixed C source list"),
+            "SubsystemOwnershipTests": _MANIFEST_READS,
+            "PowerRegistrationOwnershipTests": (("imported:hle_manifest",), "checks power handlers in C"),
+            "RegistrationOwnerFileTests": (
+                ("imported:hle_manifest", "process"), "checks C ownership and temporary Git fixtures"),
+            "RegistrationSubsystemTests": _MANIFEST_READS,
+            "LiveManifestTests": _MANIFEST_PROOF_READS,
+            "FindingRuleTests": _MANIFEST_READS,
+            "MechanicalStubTests": _MANIFEST_PROOF_READS,
+            "ControlledRefusalDiagnosticTests": (("imported:hle_manifest",), "checks joined runtime C"),
+            "MpegDirtyNotificationContractTests": ((), "reads the decoder sources and runtime header"),
+            "RegistrationScopeTests": (("imported:hle_manifest",), "resolves synthetic registration strings"),
+            "ConformanceJoinTests": (("imported:hle_manifest",), "joins synthetic text and HLE selftest C"),
+            "ModuleBucketTests": (("imported:hle_manifest",), "groups literal module names"),
+            "TriageTests": (("imported:hle_manifest",), "scores synthetic entries without resolving citations"),
+            "CensusTests": (
+                ("imported:hle_manifest", "imported:hle_registry_meta", "parse"),
+                "compares generated census data with the HLE inventory page and temporary outputs"),
+            "EvidenceAnchorScanTests": (("imported:hle_manifest",), "scans only scratch Python and Make files"),
+        },
+    ),
     # Reviewed against the per-class times of one local run of the whole module (1114 s): the
     # eight dropped classes took 769 s of it.
     "tools.test_build_truth": NarrowableModule(
@@ -1843,6 +1941,7 @@ def _document_test_classes(paths: list[str], root: Path | None = None) -> dict[s
     (``is_prose_document``) and its review lists classes under ``document_drop``
     (``_narrowed_classes`` over the names its code spells, ``_module_document_scopes``).  The
     selection of modules itself is unchanged: the file name anywhere in the module's text.
+    A ``sole_document`` review also requires that no other file changed.
 
     A page never widens what a source change may leave out: when the change also touches a file
     under ``SOURCE_TEST_ROOTS``, a ``document_drop`` class is left out only if the source review
@@ -1868,6 +1967,13 @@ def _document_test_classes(paths: list[str], root: Path | None = None) -> dict[s
         if not named:
             continue
         if not all(is_prose_document(path) for path in documents if PurePosixPath(path).name in named):
+            modules[module_name] = None
+            continue
+        # An imported helper can open a second file never named here. Compare the entire
+        # change, not just the pages found in this module (#4174).
+        review = NARROWABLE_MODULES.get(module_name)
+        if review and review.sole_document is not None and any(
+                _normalise_repo_path(path) != review.sole_document for path in paths):
             modules[module_name] = None
             continue
         droppable = _document_droppable_classes(module_name, module_path, text)
