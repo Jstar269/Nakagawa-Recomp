@@ -122,7 +122,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ERROR_SAVES_CONFLICT_TITLE "The save move stopped"
 #define NK_UI_EN_ERROR_SAVES_CONFLICT_MESSAGE "The game was not started. Nakagawa could not verify the destination for your " "saves. Leave the original folders and any files already copied in place. " "Choose Copy details when you ask for help."
 #define NK_UI_EN_ERROR_SAVES_PATH_TOO_LONG_TITLE "The saves folder path is too long"
-#define NK_UI_EN_ERROR_SAVES_PATH_TOO_LONG_MESSAGE "The game was not started. The folder that holds Nakagawa's data is so deep " "that a path the move to the shared Memory Stick needs is longer than the system " "allows. Your saves were not changed. Close Nakagawa, move that folder to a " "shorter path, then start the game again. Settings shows where it is: Open data " "folder."
+#define NK_UI_EN_ERROR_SAVES_PATH_TOO_LONG_MESSAGE "The game was not started. Nakagawa keeps its files in a folder so deep that a " "path the move to the shared Memory Stick needs is longer than the system " "allows. Your saves were not changed. Nakagawa's folder has to move to a shorter " "path: docs/FAILURE_CODES.md, MIGRATION_PATH_TOO_LONG, has the steps."
 #define NK_UI_EN_FLOW_INPUT_GUIDE_LEAD "Nakagawa couldn't decrypt some of this game's program files from your disc. It can " "use decrypted copies you make from your own disc: put these files in the folder " "below, then choose Check again."
 #define NK_UI_EN_FLOW_INPUT_FILES_HEADING "Files to add"
 #define NK_UI_EN_FLOW_INPUT_FILE_REPLACE "REPLACE"
