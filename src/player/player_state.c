@@ -6431,6 +6431,8 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
     player_report_append(raw, sizeof(raw), &used, "Stage: ", error->failed_stage);
     player_report_append(raw, sizeof(raw), &used, "Reason: ", error->boundary_text);
     player_report_append(raw, sizeof(raw), &used, "Details: ", error->details);
+    /* The launch card summarizes long lists. Copy the same stock IDs the retry would use. */
+    player_report_append(raw, sizeof(raw), &used, "Save folders: ", error->leave_out_saves);
     player_report_append(raw, sizeof(raw), &used, "Log file: ", error->log_file_path);
     /* The last few boot events say how far the game got. They come from this
        error's own run log (logs/game-<disc>-last.txt, #1303), never from the
@@ -7605,6 +7607,18 @@ static bool player_launch_code_is(const char *reason, const char *code) {
     return strncmp(reason, code, length) == 0 && (reason[length] == '\0' || reason[length] == ':');
 }
 
+/* True when one of a stick refusal's codes ("SAVES_NOT_MOVED: MIGRATION_NO_SPACE", reduced to
+   its codes by the launch) is exactly code: a longer code that begins with it does not match. */
+static bool player_stick_reason_names(const char *reason, const char *code) {
+    for (const char *at = reason; *at;) {
+        if (player_launch_code_is(at, code)) return true;
+        const char *next = strstr(at, ": ");
+        if (!next) break;
+        at = next + 2;
+    }
+    return false;
+}
+
 /* The shared stick's refusals of a start (#2744), each on its own card, with the code and the
    named reason in the details. None names a path: saves paths stay out of the card, stdout
    and stderr. Cancel of the first move goes back to the library with no card. */
@@ -7645,27 +7659,58 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
     const char *folders = app->launch_session.stick_move_folders;
     char message[1536];
     if (folders[0]) {
-        char named[sizeof(app->launch_session.stick_move_folders) * 2u];
+        /* Do not let a long list push the consequences of Start without off the card.
+           Show whole names or a count, never a subset of the folders the retry will skip. */
+        char named[64] = "";
         size_t used = 0u;
-        for (const char *line = folders; *line && used + 1u < sizeof(named);) {
+        unsigned count = 0u;
+        for (const char *line = folders; *line;) {
             size_t span = strcspn(line, "\n");
-            int n = snprintf(named + used, sizeof(named) - used, "%s%.*s", used ? ", " : "",
-                             (int)span, line);
-            if (n < 0 || (size_t)n >= sizeof(named) - used) break;
-            used += (size_t)n;
+            ++count;
+            if (used < sizeof(named)) {
+                int n = snprintf(named + used, sizeof(named) - used, "%s%.*s",
+                                 used ? ", " : "", (int)span, line);
+                used = n < 0 ? sizeof(named) : used + (size_t)n;
+            }
             line += span;
             if (*line) ++line;
         }
-        named[used] = '\0';
+        if (used >= sizeof(named))
+            snprintf(named, sizeof(named), NK_UI_STR(ERROR_SAVES_FOLDER_COUNT_FORMAT), count);
         snprintf(message, sizeof(message),
-                 strstr(reason, "MIGRATION_SOURCE_CHANGING")
+                 player_stick_reason_names(reason, "MIGRATION_SOURCE_CHANGING")
                      ? NK_UI_STR(ERROR_SAVES_CHANGING_FORMAT)
                      : NK_UI_STR(ERROR_SAVES_UNREADABLE_FORMAT), named);
-    } else {
-        snprintf(message, sizeof(message), "%s", NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE));
     }
-    player_app_set_error(app, "SAVES_NOT_MOVED", NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE), message,
-                         "Back to library", VIEW_LIBRARY);
+    /* With no folder to name, the card follows the reason's codes, matched whole: a newer or
+       damaged record, too little space, a damaged journal or a taken destination each name what
+       helps; any other code gets the generic card, which promises nothing about what changed. */
+    const char *title = NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE);
+    if (!folders[0]) {
+        const char *text = NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE);
+        if (player_stick_reason_names(reason, "SAVES_LAYOUT_NEWER")) {
+            title = NK_UI_STR(ERROR_SAVES_LAYOUT_NEWER_TITLE);
+            text = NK_UI_STR(ERROR_SAVES_LAYOUT_NEWER_MESSAGE);
+        } else if (player_stick_reason_names(reason, "SAVES_LAYOUT_DAMAGED")) {
+            title = NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_TITLE);
+            text = NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_MESSAGE);
+        } else if (player_stick_reason_names(reason, "MIGRATION_NO_SPACE")) {
+            title = NK_UI_STR(ERROR_SAVES_NO_SPACE_TITLE);
+            text = NK_UI_STR(ERROR_SAVES_NO_SPACE_MESSAGE);
+        } else if (player_stick_reason_names(reason, "MIGRATION_JOURNAL_DAMAGED")) {
+            title = NK_UI_STR(ERROR_SAVES_JOURNAL_DAMAGED_TITLE);
+            text = NK_UI_STR(ERROR_SAVES_JOURNAL_DAMAGED_MESSAGE);
+        } else if (player_stick_reason_names(reason, "MIGRATION_DESTINATION_CONFLICT")) {
+            title = NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE);
+            text = NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE);
+        } else if (!player_launch_code_is(reason, "SAVES_NOT_MOVED")) {
+            /* A layout or move code of its own, not named with SAVES_NOT_MOVED: the saves
+               were not being moved, so the title does not say so. */
+            title = NK_UI_STR(ERROR_SAVES_NOT_READY_TITLE);
+        }
+        snprintf(message, sizeof(message), "%s", text);
+    }
+    player_app_set_error(app, "SAVES_NOT_MOVED", title, message, "Back to library", VIEW_LIBRARY);
     player_set_boundary_text(app, reason);
     app->last_error.about_launch = true;
     char key[PLAYER_DISC_ID_KEY_LEN];
