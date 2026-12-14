@@ -800,8 +800,11 @@ static void player_take_save_folder_pick(PlayerApp *app) {
         fprintf(stderr, "[PLAYER] The folder picker could not open: %s\n", s_save_pick.error);
         player_app_set_error_with_details(
             app, "SAVES_PICKER_FAILED", "The folder picker didn't open",
-            "Nakagawa couldn't show a folder picker, so no save was added. Copy the save's "
-            "folder into PSP/SAVEDATA in the save folder yourself: Open save folder shows it.",
+            nk_platform_host_kind() == NK_HOST_ANDROID
+                ? "No save was added. Choose Back to return to your saves. If you report "
+                  "the problem, use Copy details to include the picker error."
+                : "Nakagawa couldn't show a folder picker, so no save was added. Copy the save's "
+                  "folder into PSP/SAVEDATA in the save folder yourself: Open save folder shows it.",
             s_save_pick.error, "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
                                                                      : app->active_view);
     } else if (state == 4) {
