@@ -23,11 +23,12 @@ Playing a retail game from an unchanged PC export has yet to be verified on a ph
 
 ## Your saves on desktop
 
-Built games now share one Memory Stick by default. The first time you launch a built game, Nakagawa copies
-the contents of the old per-game Memory Sticks to `saves/Memory Stick` and leaves the originals in place.
-Standard saves go in `PSP/SAVEDATA` there. If two folders hold different versions of the same save,
-the library tells you which one is active. The other goes into
-`saves/Kept copies`. If you cancel the copy, the next launch resumes it.
+On desktop, games run from a built package share one Memory Stick by default. The first such launch copies old
+per-game saves to `saves/Memory Stick` and leaves the originals in place. Standard saves go in `PSP/SAVEDATA` there.
+When the first copy finds different versions of the same save, one is active and the other goes into
+`saves/Kept copies`; the library shows a summary. Cancel pauses the copy. The next launch that uses the shared
+Memory Stick can resume it. If the player offers to start without particular folders and you choose that option,
+those originals stay in place but are not copied onto the shared stick.
 
 **Before going back to v0.0.4 or earlier**, close Nakagawa and back up your entire `saves` folder. The older
 player reads the old per-game folders, so it won't see progress made on the shared stick. To keep playing
@@ -35,8 +36,10 @@ from a newer standard save, copy just that game's folders from `saves/Memory Sti
 `saves/<DISC_ID>/PSP/SAVEDATA` for that game. Keep a separate copy of any folder with the same name before
 replacing it.
 
-If you saved progress in the older player, use **Bring in** on the game's **Saves** page when you return to
-v0.1.0. If the two versions differ, the shared save stays active and the imported one goes into `Kept copies`.
+If you saved progress in the older player, stop the game and check its **Saves** page after returning to v0.1.0.
+Choose **Bring in** for the older save if the player offers it, and read the confirmation. If a different version
+of that save is active on the shared stick, it stays active and the imported one goes into `Kept copies`.
+If the option isn't offered, keep the old folder and your backup.
 
 Android still uses per-game folders. A custom `SR_MEMSTICK` skips the move. See
 [Your saves and the shared Memory Stick](SETUP.md#your-saves-the-shared-memory-stick) for folder locations
