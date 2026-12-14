@@ -39,6 +39,7 @@ import enhancement_package  # noqa: E402
 import hle_manifest  # noqa: E402
 import hle_sources  # noqa: E402
 import imports as imports_tool  # noqa: E402
+import library_sweep  # noqa: E402
 import nk_cli  # noqa: E402
 import prxload  # noqa: E402
 import title_codegen_plan  # noqa: E402
@@ -4955,6 +4956,64 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertNotRegex(summary, r"#[0-9]+")
         self.assertNotIn("#71", summary)
         nk_cli.validate_bringup_report(report)
+
+    def test_saved_import_issues_follow_public_names_and_nids(self):
+        http_nid = int.from_bytes(hashlib.sha1(b"sceHttpInitCache").digest()[:4], "little")
+        http_imports = [("sceHttp", [http_nid])]
+        other_imports = [("sceSynthetic", [0x12345678])]
+        missing_http = f"HLE: unimplemented nid 0x{http_nid:08x} (unknown) (thread uid 0x1)\n"
+        missing_other = "HLE: unimplemented nid 0x12345678 (unknown) (thread uid 0x1)\n"
+
+        def refusal(name, cited_issue):
+            return (f"UNSUPPORTED_IMPORT: {name} detail at 0x08800000; "
+                    f"the run stops here (#{cited_issue})\n")
+
+        cases = (
+            ("named-stop", [], refusal("sceNetInetInit", 4323), "sceNetInetInit", [4323], "#4323"),
+            ("known-nid", [], missing_http, None, [4323], "#4323"),
+            ("adhoc", [], refusal("sceNetAdhocctlInit", 1139), "sceNetAdhocctlInit", [1139], "#1139"),
+            ("unrelated", [], refusal("sceKernelAllocMemoryBlock", 4323),
+             "sceKernelAllocMemoryBlock", [308], "#308"),
+            ("network-analysis", http_imports, refusal("sceSslInit", 308), "sceSslInit", [4323], "#4323"),
+            ("mixed-analysis", http_imports + other_imports, refusal("sceNetAdhocctlInit", 9999),
+             "sceNetAdhocctlInit", [308, 1139, 4323], "#308, #1139, #4323"),
+            ("mixed-runtime", [], missing_http * 2 + missing_other + refusal("sceNetAdhocctlInit", 4323),
+             "sceNetAdhocctlInit", [308, 1139, 4323], "#308, #1139, #4323"),
+            ("legacy-nid", [], "HLE: unknown nid\n", None, [308], "#308"),
+            ("legacy-import", [], "HLE: unimplemented import\n", None, [308], "#308"),
+        )
+        for case, imports, output, boundary, issues, tracking in cases:
+            with self.subTest(case=case):
+                # Keep an import stub in the fixture even when analysis should find no gap.
+                fixture_imports = imports or [("sceNetInet", [0x17943399])]
+                create_test_iso_with_executables(
+                    self.iso, build_module_elf([SYSLIB_EXPORT], imports=fixture_imports),
+                    disc_id="ULUS99998", title="Synthetic Bring-up",
+                )
+                status, report = self._run_case(case, launch_code=7, launch_output=output)
+                self.assertEqual(status, 1, report)
+                self.assertEqual(report["stages"]["launch"]["status"], "FAIL", report["failure_class"])
+                self.assertEqual(report["failure_class"], "UNSUPPORTED_IMPORT")
+                self.assertEqual(report["runtime_boundary"], boundary)
+                self.assertIn({"code": "EXPERIMENTAL", "status": "IN_PROGRESS", "issue_numbers": [308]},
+                              report["preflight_checks"])
+                self.assertEqual(
+                    report["unsupported_imports"],
+                    ([{"library": "sceHttp", "nid_name": "sceHttpInitCache"}] if imports else [])
+                    + ([{"library": "sceSynthetic", "nid_name": None}] if case == "mixed-analysis" else []),
+                )
+                self.assertNotIn("08800000", json.dumps(report))
+                nk_cli.validate_bringup_report(report)
+                self.assertEqual(report["issue_numbers"], issues)
+                aggregate = library_sweep._public_aggregate([{
+                    "source_key": "synthetic",
+                    "run_status": "COMPLETED",
+                    "furthest_stage": "launch",
+                    "boundary_code": report["failure_class"],
+                    "issue_numbers": library_sweep._issue_numbers(report),
+                }], "a" * 40, "b" * 64, 60, 1)
+                library_sweep._validate_public_aggregate(aggregate)
+                self.assertEqual(aggregate["top_blocker_classes"][0]["tracking"], tracking)
 
     def test_missing_runtime_entry_is_named_without_reporting_address(self):
         status, report = self._run_case(
