@@ -6892,9 +6892,12 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                      "Stopped at %s: a jump outside the code Nakagawa found before the run "
                      "started. Tracked in issue %u.", where, issue != 0 ? issue : 308u);
         } else if (issue != 0) {
+            /* An older package gave every import stop issue=308 (#4442); the issue its
+               boundary maps to now is the one Copy details names as the known issue. */
+            unsigned int known = player_known_issue_for_boundary(boundary);
             snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
                      "Stopped at %s (not supported yet). A known gap, tracked in issue %u.",
-                     where, issue);
+                     where, issue == 308u && known != 0u ? known : issue);
         } else {
             snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
                      "Stopped at %s (not supported yet).", where);

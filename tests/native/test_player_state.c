@@ -2326,6 +2326,20 @@ static int repeat_launch_child_mode(void) {
                    "boundary=host-fiber-stack-exhausted\n", events) >= 0;
         if (fclose(events) != 0) ok = 0;
         if (!ok) return 6;
+    } else if (stop_reason && strcmp(stop_reason, "stop-events") == 0 &&
+               boot_event_path && *boot_event_path) {
+        /* #4442: the given event lines, '|' between them, written as they are. */
+        const char *list = getenv("NK_REPEAT_LAUNCH_STOP_EVENTS");
+        FILE *events = list ? fopen(boot_event_path, "ab") : NULL;
+        if (!events) return 6;
+        for (const char *p = list; ok && *p;) {
+            size_t n = strcspn(p, "|");
+            ok = fwrite(p, 1, n, events) == n && fputc('\n', events) != EOF;
+            p += n;
+            if (*p == '|') p++;
+        }
+        if (fclose(events) != 0) ok = 0;
+        if (!ok) return 6;
     }
     if (marker[0]) {
         FILE *save = fopen(marker, "ab");
@@ -29253,6 +29267,76 @@ int main(int argc, char **argv) {
         assert(strchr(rep->last_error.boundary_text, '#') == NULL);
         assert(strstr(rep->last_error.message, "a processor feature") != NULL);
         if (stop_event_path[0]) remove(stop_event_path);
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
+
+        /* #4442: an older package's network stop said issue=308. The card's reason and the
+           copied report's known issue both name the issue the boundary maps to; an unmapped
+           stop keeps its own number, the last stop event is the one shown, and the run log and
+           the report's event lines keep the event's bytes. */
+#define NK4442_STOP "BOOT_EVENT phase=stop reason=semantic-boundary boundary="
+        static const struct {
+            const char *events; /* '|' between lines */
+            const char *boundary;
+            unsigned int known;
+            unsigned int shown;
+        } stop_cases[] = {
+            {NK4442_STOP "unsupported-import-scenetinetinit issue=308",
+             "unsupported-import-scenetinetinit", 4323u, 4323u},
+            {NK4442_STOP "unsupported-import-scenetadhocinit issue=308",
+             "unsupported-import-scenetadhocinit", 1139u, 1139u},
+            {NK4442_STOP "unsupported-import-scenetinetinit issue=4323",
+             "unsupported-import-scenetinetinit", 4323u, 4323u},
+            {NK4442_STOP "synthetic-new-boundary issue=9001", "synthetic-new-boundary", 0u, 9001u},
+            {NK4442_STOP "synthetic-new-boundary issue=9001|"
+             NK4442_STOP "unsupported-import-scenetadhocinit issue=308",
+             "unsupported-import-scenetadhocinit", 1139u, 1139u},
+        };
+#undef NK4442_STOP
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "stop-events");
+        for (size_t c = 0; c < sizeof(stop_cases) / sizeof(stop_cases[0]); c++) {
+            set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS", stop_cases[c].events);
+            assert(player_app_launch_game(rep, 0));
+            rep->launch_time_ms = 18000;
+            assert(nk_launch_wait(&rep->launch_session, 10000) == 9);
+            assert(player_app_monitor_game_session(rep, 19000));
+            assert(strcmp(rep->last_error.error_code, "RUNTIME_SEMANTIC_BOUNDARY") == 0);
+            assert(strcmp(rep->last_error.stop_boundary, stop_cases[c].boundary) == 0);
+            assert(player_error_known_issue(&rep->last_error) == stop_cases[c].known);
+            char expect[512];
+            snprintf(expect, sizeof(expect),
+                     "Stopped at %s (not supported yet). A known gap, tracked in issue %u.",
+                     stop_cases[c].boundary, stop_cases[c].shown);
+            assert(strcmp(rep->last_error.boundary_text, expect) == 0);
+            char report_text[PLAYER_ERROR_DETAILS_MAX + 4096];
+            assert(player_app_format_error_report(rep, "test", report_text,
+                                                  sizeof(report_text)) > 0);
+            char line[640];
+            snprintf(line, sizeof(line), "\nReason: %s\n", expect);
+            assert(strstr(report_text, line) != NULL);
+            if (stop_cases[c].known != 0) {
+                snprintf(line, sizeof(line), "\nKnown issue: #%u\n", stop_cases[c].known);
+                assert(strstr(report_text, line) != NULL);
+            } else {
+                assert(strstr(report_text, "Known issue:") == NULL);
+            }
+            /* The kept log holds the events in order, and the report lists each verbatim. */
+            char joined[512];
+            size_t n = 0;
+            for (const char *p = stop_cases[c].events; *p && n + 2u < sizeof(joined); p++) {
+                joined[n++] = *p == '|' ? '\n' : *p;
+            }
+            joined[n++] = '\n';
+            joined[n] = '\0';
+            assert(run_log_contains(run_log_last, joined));
+            for (const char *p = stop_cases[c].events; *p;) {
+                size_t len = strcspn(p, "|");
+                snprintf(line, sizeof(line), "\n  %.*s\n", (int)len, p);
+                assert(strstr(report_text, line) != NULL);
+                p += len;
+                if (*p == '|') p++;
+            }
+        }
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS", "");
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
 
         /* #1290: a child that is running but never writes a boot event never
