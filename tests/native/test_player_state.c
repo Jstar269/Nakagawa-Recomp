@@ -21545,7 +21545,8 @@ static void test_memstick_refusal_cards(const char *self) {
         assert(strstr(card->message, "The game was not started."));
         assert(strstr(card->message, "longer than the system allows"));
         assert(strstr(card->message, "Your saves were not changed."));
-        assert(strstr(card->message, "shorter data folder"));
+        assert(strstr(card->message, "move that folder to a shorter path"));
+        assert(strstr(card->message, "Open data folder"));
         assert(!strstr(card->message, "could not resume"));
     }
 
@@ -21620,7 +21621,13 @@ static void test_memstick_refusal_cards(const char *self) {
 
     /* Live: a saves folder deep enough that the move's longest path does not fit is refused
        before any record is written. Lengths are tried upward from where a start still fits;
-       the first refusal must be this card, with nothing written and the old save as it was. */
+       the first refusal must be this card, with nothing written and the old save as it was.
+       POSIX only: the case places the saves folder through XDG_DATA_HOME, which the Windows
+       data folder does not read. The table rows above cover the card's mapping on Windows. */
+#if defined(_WIN32) || defined(_WIN64)
+    puts("[PLAYER_STATE_TEST] a too-long saves folder is refused before any record SKIP "
+         "(the case sets the saves folder through XDG_DATA_HOME)");
+#else
     {
         char was[NK_MAX_PATH], base[NK_MAX_PATH];
         snprintf(was, sizeof(was), "%s", getenv("XDG_DATA_HOME"));
@@ -21673,6 +21680,7 @@ static void test_memstick_refusal_cards(const char *self) {
         assert(refused);
         native_test_set_env("XDG_DATA_HOME", was);
     }
+#endif
     free(work);
     free(app);
     native_test_assert_real_config_untouched();
