@@ -8945,6 +8945,7 @@ static void test_ms0_unified_namespace(void) {
  * after the by-name checks (the test-only seam), is refused with 0x80010016 and moves nothing.
  * A host that cannot make a junction reports the link cases as a named SKIP. */
 extern void sr_hle_test_set_rename_after_check(void (*hook)(void *), void *ctx);
+extern int sr_hle_test_rename_leaf_ok(const wchar_t *leaf);
 
 typedef struct {
     char real[512], moved[512], outside[512];
@@ -8968,7 +8969,7 @@ static int ms0rn_junction(const char *link, const char *target) {
 }
 
 static void ms0rn_rmtree(const char *dir) {
-    char d[512], cmd[700];
+    char d[512], cmd[1200];
     snprintf(d, sizeof d, "%s", dir);
     ms0rn_backslashes(d);
     snprintf(cmd, sizeof cmd, "cmd /c if exist \"%s\" rmdir /s /q \"%s\" >nul 2>&1", d, d);
@@ -9085,6 +9086,61 @@ static void test_ms0_rename_open_handle(void) {
         memset(&cpu, 0, sizeof cpu);
         cpu.r[4] = fd;
         if (fd < 64u) (void)sr_hle_test_io_close(&cpu);
+    }
+    /* A read-only destination is refused with 0x80010005 (MoveFileExW answered
+     * ERROR_ACCESS_DENIED here too) and both files keep their bytes. */
+    {
+        char ro_host[512];
+        ms0rn_put_guest("ms0:/RS.BIN", "rs");
+        ms0rn_put_guest("ms0:/RO.BIN", "ro");
+        fd_host_path(ro_host, sizeof ro_host, "ms0:/RO.BIN");
+        expect(SetFileAttributesA(ro_host, FILE_ATTRIBUTE_READONLY) != 0, "#3743 read-only fixture");
+        uint32_t rc = ms0rn_rename("ms0:/RS.BIN", "ms0:/RO.BIN");
+        expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/RS.BIN", "rs") && ms0rn_has(ro_host, "ro"),
+               "#3743 sceIoRename onto a read-only file returns 0x80010005 and changes nothing");
+        SetFileAttributesA(ro_host, FILE_ATTRIBUTE_NORMAL);
+    }
+    /* A source another handle holds without delete sharing cannot be opened for the rename:
+     * 0x80010005 (a sharing violation), nothing changes. */
+    {
+        char rs_host[512];
+        fd_host_path(rs_host, sizeof rs_host, "ms0:/RS.BIN");
+        HANDLE hold = CreateFileA(rs_host, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                  OPEN_EXISTING, 0, NULL);
+        expect(hold != INVALID_HANDLE_VALUE, "#3743 deny-delete holder opens the source");
+        uint32_t rc = ms0rn_rename("ms0:/RS.BIN", "ms0:/RS2.BIN");
+        if (hold != INVALID_HANDLE_VALUE) CloseHandle(hold);
+        fprintf(stderr, "  #3743 rename of a deny-delete-held source answered 0x%08x\n", (unsigned)rc);
+        expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/RS.BIN", "rs") && ms0rn_gone_guest("ms0:/RS2.BIN"),
+               "#3743 sceIoRename of a source held without delete sharing returns 0x80010005 and "
+               "changes nothing");
+    }
+    /* Destination names the guest-path policy refuses never reach the rename: 0x80010016, the
+     * source stays. */
+    {
+        static const char *const bad_dsts[] = {"ms0:/A:B.BIN", "ms0:/CON", "ms0:/NUL.TXT",
+                                               "ms0:/X\x01Y.BIN", "ms0:/..", "ms0:/X*.BIN"};
+        for (size_t i = 0; i < sizeof bad_dsts / sizeof bad_dsts[0]; i++) {
+            uint32_t rc = ms0rn_rename("ms0:/RS.BIN", bad_dsts[i]);
+            if (rc != 0x80010016u)
+                fprintf(stderr, "  #3743 rename to bad name %u answered 0x%08x\n", (unsigned)i, (unsigned)rc);
+            expect(rc == 0x80010016u && ms0rn_has_guest("ms0:/RS.BIN", "rs"),
+                   "#3743 sceIoRename to a name the path policy refuses returns 0x80010016");
+        }
+    }
+    /* The leaf the native rename receives passes the same component policy, rule by rule. */
+    {
+        static const struct { const wchar_t *leaf; int ok; } leaves[] = {
+            {L"SAVE.BIN", 1}, {L"DATA", 1}, {L"", 0},       {L".", 0},       {L"..", 0},
+            {L"A\\B", 0},     {L"A/B", 0},  {L"A:B", 0},    {L"A.", 0},      {L"A ", 0},
+            {L"A\x01" L"B", 0}, {L"CON", 0}, {L"nul.txt", 0}, {L"COM1", 0},  {L"A*B", 0},
+        };
+        for (size_t i = 0; i < sizeof leaves / sizeof leaves[0]; i++) {
+            int got = sr_hle_test_rename_leaf_ok(leaves[i].leaf);
+            if (got != leaves[i].ok)
+                fprintf(stderr, "  #3743 leaf %u judged %d, wanted %d\n", (unsigned)i, got, leaves[i].ok);
+            expect(got == leaves[i].ok, "#3743 the rename leaf check applies the component policy");
+        }
     }
 
     /* Folder links leading outside the Memory Stick. */

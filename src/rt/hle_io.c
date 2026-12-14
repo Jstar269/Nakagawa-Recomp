@@ -2255,7 +2255,13 @@ static uint32_t ms0_parent_contained_check(const char *hp, const wchar_t *canoni
  * (class FileRenameInformation), resolved at run time. Without it the rename is refused with
  * 0x80010005 and a note; there is no fallback to a rename by path. The structures below are the
  * documented FILE_RENAME_INFORMATION and IO_STATUS_BLOCK layouts, declared here so no driver kit
- * header is needed. */
+ * header is needed; only the native class number 10 is ever passed, never a Win32
+ * FILE_INFO_BY_HANDLE_CLASS value.
+ *
+ * The guarantee above is the Windows kernel's. Under a Windows API layer on another system
+ * (Wine) the same calls run with that layer's semantics; nothing here detects or refuses it,
+ * because the handle route there is no weaker than the by-name rename it replaces, and this code
+ * claims no handle guarantee for it. */
 typedef struct Ms0NtIoStatusBlock {
     union {
         LONG Status;
@@ -2269,8 +2275,18 @@ typedef struct Ms0NtRenameInformation {
     ULONG FileNameLength; /* bytes, without a terminator */
     WCHAR FileName[1];
 } Ms0NtRenameInformation;
+#if defined(_WIN64)
+_Static_assert(offsetof(Ms0NtRenameInformation, RootDirectory) == 8 &&
+                   offsetof(Ms0NtRenameInformation, FileNameLength) == 16 &&
+                   offsetof(Ms0NtRenameInformation, FileName) == 20 &&
+                   sizeof(Ms0NtRenameInformation) == 24,
+               "FILE_RENAME_INFORMATION x64 layout");
+_Static_assert(sizeof(Ms0NtIoStatusBlock) == 16, "IO_STATUS_BLOCK x64 layout");
+#endif
 typedef LONG(NTAPI *Ms0NtSetInformationFileFn)(HANDLE, Ms0NtIoStatusBlock *, PVOID, ULONG, int);
 #define MS0_NT_FILE_RENAME_INFORMATION 10
+#define MS0_NT_STATUS_PENDING ((LONG)0x00000103L)
+#define MS0_NT_STATUS_NO_SUCH_FILE ((LONG)0xC000000FL)
 #define MS0_NT_STATUS_OBJECT_NAME_NOT_FOUND ((LONG)0xC0000034L)
 #define MS0_NT_STATUS_OBJECT_PATH_NOT_FOUND ((LONG)0xC000003AL)
 
@@ -2279,15 +2295,47 @@ static uint32_t ms0_rename_win32_error(DWORD err) {
 }
 
 static uint32_t ms0_rename_nt_status(LONG status) {
-    return (status == MS0_NT_STATUS_OBJECT_NAME_NOT_FOUND ||
+    return (status == MS0_NT_STATUS_NO_SUCH_FILE || status == MS0_NT_STATUS_OBJECT_NAME_NOT_FOUND ||
             status == MS0_NT_STATUS_OBJECT_PATH_NOT_FOUND) ? 0x80010002u : 0x80010005u;
 }
 
-/* A bare leaf: non-empty, no separator, no stream colon, not "." or "..". */
+/* The leaf handed to the native call must be one plain component under the same policy every
+ * guest path component already passes (sr_vfs_is_safe_component: not empty, "." or "..", no
+ * separator, colon, wildcard, redirect or control character, no trailing dot or space, no
+ * reserved device name). The guest path was checked already; this repeats it on the exact
+ * name the kernel will see. */
 static int ms0_rename_leaf_ok(const wchar_t *leaf) {
     if (!leaf || !leaf[0]) return 0;
-    if (wcscmp(leaf, L".") == 0 || wcscmp(leaf, L"..") == 0) return 0;
-    return wcspbrk(leaf, L"\\/:") == NULL;
+    int need = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, leaf, -1, NULL, 0, NULL, NULL);
+    if (need <= 1) return 0;
+    char *utf8 = (char *)malloc((size_t)need);
+    if (!utf8) return 0;
+    int ok = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, leaf, -1, utf8, need, NULL, NULL) == need &&
+             sr_vfs_is_safe_component(utf8, (size_t)need - 1u);
+    free(utf8);
+    return ok;
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+int sr_hle_test_rename_leaf_ok(const wchar_t *leaf) { return ms0_rename_leaf_ok(leaf); }
+#endif
+
+/* Where an open handle's final path lies: 1 inside the root, 0 outside, -1 when it cannot be
+ * told (the query failed or the name does not fit), which is not "outside". The compare is
+ * sr_vfs_handle_is_contained's: the canonical root ends in '\\', so a prefix match aligns on a
+ * component boundary, and the root itself is its name without that separator. */
+static int ms0_rename_handle_where(HANDLE h, const wchar_t *canonical_root) {
+    wchar_t final_path[MAX_PATH * 2];
+    const DWORD cap = (DWORD)(sizeof(final_path) / sizeof(final_path[0]));
+    DWORD len = GetFinalPathNameByHandleW(h, final_path, cap, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    size_t root_len = canonical_root ? wcslen(canonical_root) : 0u;
+    if (len == 0 || len >= cap || root_len == 0 || canonical_root[root_len - 1u] != L'\\') return -1;
+    if (len == root_len - 1u) return _wcsnicmp(final_path, canonical_root, len) == 0;
+    if (len < root_len) return 0;
+    return _wcsnicmp(final_path, canonical_root, root_len) == 0;
+}
+
+static uint32_t ms0_rename_where_error(int where) {
+    return where < 0 ? 0x80010005u : 0x80010016u;
 }
 
 /* Renames the source handle to `leaf` inside the folder handle `dir`. */
@@ -2314,9 +2362,23 @@ static uint32_t ms0_rename_nt(HANDLE src, HANDLE dir, const wchar_t *leaf) {
     ri->RootDirectory = dir;
     ri->FileNameLength = (ULONG)name_bytes;
     memcpy(ri->FileName, leaf, name_bytes);
-    Ms0NtIoStatusBlock iosb;
-    memset(&iosb, 0, sizeof iosb);
-    const LONG status = set_info(src, &iosb, ri, (ULONG)total, MS0_NT_FILE_RENAME_INFORMATION);
+    Ms0NtIoStatusBlock *iosb = (Ms0NtIoStatusBlock *)calloc(1, sizeof(*iosb));
+    if (!iosb) {
+        free(ri);
+        return 0x80010005u;
+    }
+    LONG status = set_info(src, iosb, ri, (ULONG)total, MS0_NT_FILE_RENAME_INFORMATION);
+    if (status == MS0_NT_STATUS_PENDING) {
+        /* The source handle is synchronous, so this is not expected; if the call still pends,
+         * it has not finished: wait on the handle and take the status block's result. */
+        status = WaitForSingleObject(src, INFINITE) == WAIT_OBJECT_0 ? iosb->u.Status
+                                                                     : MS0_NT_STATUS_PENDING;
+        /* A wait that failed leaves the kernel possibly still holding the buffer and the
+         * status block, so neither is released or trusted (both stay allocated): the rename
+         * reports a host error. */
+        if (status == MS0_NT_STATUS_PENDING) return 0x80010005u;
+    }
+    free(iosb);
     free(ri);
     return status >= 0 ? 0u : ms0_rename_nt_status(status);
 }
@@ -2343,19 +2405,27 @@ static uint32_t ms0_rename_by_handle(const wchar_t *w_old, const wchar_t *w_new,
                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                              OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
                              NULL);
+    /* The source keeps full sharing, as MoveFileExW's own open did: a guest descriptor or any
+     * other handle the runtime holds on the file stays usable, and the rename succeeds for a
+     * file the guest holds open. The handle pins the object, so a concurrent rename of it by
+     * someone else cannot redirect this one. */
+    int where = 1;
     if (src == INVALID_HANDLE_VALUE) {
         rc = ms0_rename_win32_error(GetLastError());
-    } else if (!sr_vfs_handle_is_contained(src, canonical)) {
-        rc = 0x80010016u;
+    } else if ((where = ms0_rename_handle_where(src, canonical)) != 1) {
+        rc = ms0_rename_where_error(where);
     } else {
-        dir = CreateFileW(dst_dir, FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        /* The folder handle needs no DELETE (the kernel's own open of the target folder could
+         * then conflict with it) and withholds delete sharing, so the folder cannot be renamed
+         * or removed while it is the rename's root; it stays open until the call completes. */
+        dir = CreateFileW(dst_dir, FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
         BY_HANDLE_FILE_INFORMATION info;
         if (dir == INVALID_HANDLE_VALUE)
             rc = ms0_rename_win32_error(GetLastError());
-        else if (!sr_vfs_handle_is_contained(dir, canonical))
-            rc = 0x80010016u;
+        else if ((where = ms0_rename_handle_where(dir, canonical)) != 1)
+            rc = ms0_rename_where_error(where);
         else if (!GetFileInformationByHandle(dir, &info))
             rc = 0x80010005u;
         else if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
