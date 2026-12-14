@@ -136,10 +136,10 @@ enum {
  *
  * LIMITATION (#1387): the *SECURE modes store and read the same unencrypted files as their
  * ordinary twins, and PARAM.SFO's SAVEDATA_PARAMS stays zero, which marks the save as not
- * encrypted. The game's key (offset 0x5dc) is not applied: savedata encryption needs keys only
- * the PSP's firmware holds, which this project never carries. So a save written here loads here
- * and in PPSSPP but not on a PSP, and a save a PSP (or PPSSPP, with a key) encrypted is refused
- * rather than handed back as ciphertext (savedata_encrypted). */
+ * encrypted. This project does not implement save encryption, so it does not use the game's
+ * key at offset 0x5dc. If the save is encrypted, savedata_encrypted refuses the operation
+ * and leaves the save unchanged.
+ */
 enum { SD_AUTOLOAD=0, SD_AUTOSAVE=1, SD_LOAD=2, SD_SAVE=3, SD_LISTLOAD=4, SD_LISTSAVE=5,
        SD_LISTDELETE=6, SD_LISTALLDELETE=7, SD_SIZES=8, SD_AUTODELETE=9, SD_DELETE=10,
        SD_LIST=11, SD_FILES=12, SD_MAKEDATASECURE=13, SD_MAKEDATA=14, SD_READDATASECURE=15,
@@ -2165,8 +2165,8 @@ static int savedata_encrypted(const char *dir, const char *what) {
     }
     if (!mode) return SD_CRYPT_PLAIN;
     fprintf(stderr, "savedata: %s refused: %s is an encrypted save (SAVEDATA_PARAMS mode 0x%02x); "
-            "decrypting it needs keys only the PSP's firmware holds, which this runtime does not "
-            "carry, so it is left exactly as it is\n", what, dir, (unsigned)mode);
+            "this project does not implement save encryption, so the save is "
+            "left unchanged\n", what, dir, (unsigned)mode);
     return SD_CRYPT_REFUSED;
 }
 
