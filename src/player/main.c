@@ -8382,6 +8382,14 @@ static int player_capture_screenshot(PlayerRun *run) {
     return PLAYER_RUN_CONTINUE;
 }
 
+static void player_controller_connected(PlayerSettings *settings, SDL_Gamepad *gamepad) {
+    const char *name = input_settings_controller_name(SDL_GetGamepadName(gamepad),
+                                                      SDL_GetGamepadVendor(gamepad),
+                                                      SDL_GetGamepadProduct(gamepad));
+    snprintf(settings->controller_name, sizeof(settings->controller_name), "%s", name);
+    settings->controller_connected = true;
+}
+
 /* Opens the first controller, starts the background jobs and draws the first frame. */
 static void player_loop_start(PlayerRun *run) {
     PlayerApp *app = &run->app;
@@ -8399,10 +8407,7 @@ static void player_loop_start(PlayerRun *run) {
         if (ids && npads > 0) {
             run->gamepad = SDL_OpenGamepad(ids[0]);
             if (run->gamepad) {
-                const char *pad_name = SDL_GetGamepadName(run->gamepad);
-                snprintf(app->settings.controller_name, sizeof(app->settings.controller_name),
-                         "%s", pad_name ? pad_name : "Controller");
-                app->settings.controller_connected = true;
+                player_controller_connected(&app->settings, run->gamepad);
                 /* A pad present at start switches the prompt glyphs to it. */
                 player_ui_nk_note_gamepad(run->next_ui, ids[0], true);
             }
@@ -8599,11 +8604,10 @@ static void player_frame_events(PlayerRun *run) {
                 if (!run->gamepad) {
                     run->gamepad = SDL_OpenGamepad(event.gdevice.which);
                     if (run->gamepad) {
-                        const char *pad_name = SDL_GetGamepadName(run->gamepad);
-                        snprintf(app->settings.controller_name, sizeof(app->settings.controller_name),
-                                 "%s", pad_name ? pad_name : "Controller");
-                        app->settings.controller_connected = true;
-                        printf("[PLAYER] Gamepad connected: %s\n", app->settings.controller_name);
+                        player_controller_connected(&app->settings, run->gamepad);
+                        printf("[PLAYER] Gamepad connected%s%s\n",
+                               app->settings.controller_name[0] ? ": " : "",
+                               app->settings.controller_name);
                     }
                 }
                 if (run->gamepad && event.gdevice.which == SDL_GetGamepadID(run->gamepad)) {

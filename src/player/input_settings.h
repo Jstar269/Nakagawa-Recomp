@@ -263,6 +263,10 @@ NkResult input_settings_write_disc_profile(
  */
 void input_settings_reset_to_defaults(InputSettingsState *state);
 
+/* Returns the supplied name or a static label. Zero means an unavailable ID.
+   An empty result lets the UI choose its localized fallback. */
+const char *input_settings_controller_name(const char *name, uint16_t vendor, uint16_t product);
+
 /**
  * @brief Get human-readable display name for a control index (InputControlIndex).
  */
