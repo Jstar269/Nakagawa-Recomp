@@ -28988,15 +28988,26 @@ int main(int argc, char **argv) {
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
 
         /* Audit 2026-11-17: Stop game deleted the cache file even when its copy to the
-           logs folder failed, losing the run's only output. A folder where the copy is
-           written makes the keep fail here; the cache file stays and the developer log
-           says so. */
+           logs folder failed, losing the run's only output. A folder that is not empty at
+           the -last name the copy must replace makes the keep fail here (the earlier -last
+           waits aside meanwhile); the cache file stays and the developer log says so. */
         {
             static const char not_kept[] = "game output could not be kept in the logs folder";
-            char part_blocker[NK_MAX_PATH + 80];
+            char last_blocker[NK_MAX_PATH + 80];
+            char last_aside[NK_MAX_PATH + 80];
+            char blocker_content[NK_MAX_PATH + 96];
             size_t not_kept_before = dev_log_count(rep, not_kept);
-            snprintf(part_blocker, sizeof(part_blocker), "%s.part", run_log_last);
-            assert(nk_platform_mkdir_p(part_blocker));
+            snprintf(last_blocker, sizeof(last_blocker), "%s", run_log_last);
+            snprintf(last_aside, sizeof(last_aside), "%s.aside", run_log_last);
+            snprintf(blocker_content, sizeof(blocker_content), "%s%cinside", last_blocker, sep);
+            bool had_last = nk_platform_file_exists(run_log_last);
+            if (had_last) assert(nk_rename_utf8(run_log_last, last_aside) == 0);
+            assert(nk_platform_mkdir_p(last_blocker));
+            {
+                FILE *inside = nk_fopen_utf8(blocker_content, "wb");
+                assert(inside != NULL);
+                assert(fclose(inside) == 0);
+            }
             assert(player_app_launch_game(rep, 0));
             assert(rep->is_game_running);
             snprintf(hold_event_path, sizeof(hold_event_path), "%s", rep->boot_event_file_path);
@@ -29005,7 +29016,8 @@ int main(int argc, char **argv) {
             assert_session_released(&rep->launch_session);
             assert(nk_platform_file_exists(hold_event_path));
             assert(dev_log_count(rep, not_kept) == not_kept_before + 1u);
-            assert(nk_platform_remove_tree(part_blocker, NULL));
+            assert(nk_platform_remove_tree(last_blocker, NULL));
+            if (had_last) assert(nk_rename_utf8(last_aside, run_log_last) == 0);
             (void)nk_remove_utf8(hold_event_path);
         }
 

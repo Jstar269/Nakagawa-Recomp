@@ -3178,6 +3178,133 @@ static void test_keep_run_log(const char *base, char sep) {
     test_rmdir(log_dir);
 }
 
+#if defined(NK_LAUNCH_TEST_SEAMS)
+typedef struct {
+    NkLaunchRunLogPoint point;  /* where the checkpoint acts */
+    const char *taken_to;       /* PUBLISHING: where the staging file is moved away to */
+    const char *other_events;   /* STAGED: the overlapping run's events file */
+    const char *log_dir;
+    bool other_kept;            /* the overlapping run kept its log */
+    int calls;
+} RunLogSeam;
+
+static void run_log_seam(NkLaunchRunLogPoint point, const char *staged_path, void *ctx) {
+    RunLogSeam *seam = (RunLogSeam *)ctx;
+    if (point != seam->point) return;
+    seam->calls++;
+    /* Act once: the overlapping run below passes this checkpoint too. */
+    nk_launch_test_set_run_log_checkpoint(NULL, NULL);
+    if (point == NK_LAUNCH_RUN_LOG_PUBLISHING) {
+        /* Something takes the staging file away, so the move to -last is refused. */
+        assert(nk_rename_utf8(staged_path, seam->taken_to) == 0);
+    } else {
+        /* A second run of the same disc ends while this one is about to publish. */
+        char kept[800];
+        seam->other_kept = nk_launch_keep_run_log_in(seam->other_events, seam->log_dir,
+                                                     "TEST00001", 1024u, kept, sizeof(kept));
+    }
+}
+#endif
+
+/* 22b. Publishing a run's log never loses an earlier one, and two runs of one disc that end
+ * together each keep their own bytes (#4450). */
+static void test_keep_run_log_publish_safety(const char *base, char sep) {
+    printf("[LAUNCH_TEST] Subtest 22b: a failed or overlapping publish keeps every run log\n");
+    fflush(stdout);
+#if defined(NK_LAUNCH_TEST_SEAMS)
+    char events[700];
+    char other_events[700];
+    char log_dir[700];
+    char last[800];
+    char prev[800];
+    char taken[800];
+    char legacy_part[800];
+    char kept[800];
+    char text[4096];
+    snprintf(events, sizeof(events), "%s%crun-log-safety.events", base, sep);
+    snprintf(other_events, sizeof(other_events), "%s%crun-log-safety-other.events", base, sep);
+    snprintf(log_dir, sizeof(log_dir), "%s%crun-logs-safety", base, sep);
+    snprintf(last, sizeof(last), "%s%cgame-TEST00001-last.txt", log_dir, sep);
+    snprintf(prev, sizeof(prev), "%s%cgame-TEST00001-prev.txt", log_dir, sep);
+    snprintf(taken, sizeof(taken), "%s%ctaken-staging-file", base, sep);
+    snprintf(legacy_part, sizeof(legacy_part), "%s%cgame-TEST00001-last.txt.part", log_dir, sep);
+    assert(nk_platform_mkdir_p(log_dir));
+
+    /* 1. The publish fails after the earlier -last was moved aside: both earlier logs are
+       back under their own names with their bytes, the call fails, and nothing is left. */
+    static const char older_log[] = "older run line\n";
+    static const char earlier_log[] = "earlier run line\n";
+    write_file(prev, older_log);
+    write_file(last, earlier_log);
+    write_file(events, "failed publish run line\n");
+    RunLogSeam fail_seam = { NK_LAUNCH_RUN_LOG_PUBLISHING, taken, NULL, log_dir, false, 0 };
+    nk_launch_test_set_run_log_checkpoint(run_log_seam, &fail_seam);
+    bool published = nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 1024u,
+                                               kept, sizeof(kept));
+    nk_launch_test_set_run_log_checkpoint(NULL, NULL);
+    assert(fail_seam.calls == 1);
+    assert(!published);
+    assert(kept[0] == '\0');
+    assert(read_small_file(last, text, sizeof(text)) == (long)strlen(earlier_log));
+    assert(strcmp(text, earlier_log) == 0);
+    assert(read_small_file(prev, text, sizeof(text)) == (long)strlen(older_log));
+    assert(strcmp(text, older_log) == 0);
+    assert(nk_remove_utf8(taken) == 0);
+    assert(nk_remove_utf8(last) == 0);
+    assert(nk_remove_utf8(prev) == 0);
+    assert(test_rmdir(log_dir) == 0);  /* no staging or set-aside file is left */
+
+    /* 2. Two runs of one disc end together: the second publishes while the first is about
+       to. Each kept log holds its own run's bytes, the first's as -last. A staging file a
+       dead run left under the old shared name is neither published nor changed. */
+    static const char first_log[] = "first overlapping run line\n";
+    static const char second_log[] = "second overlapping run line\n";
+    static const char dead_log[] = "dead run line\n";
+    assert(nk_platform_mkdir_p(log_dir));
+    write_file(legacy_part, dead_log);
+    write_file(events, first_log);
+    write_file(other_events, second_log);
+    RunLogSeam overlap_seam = { NK_LAUNCH_RUN_LOG_STAGED, NULL, other_events, log_dir, false, 0 };
+    nk_launch_test_set_run_log_checkpoint(run_log_seam, &overlap_seam);
+    published = nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 1024u,
+                                          kept, sizeof(kept));
+    nk_launch_test_set_run_log_checkpoint(NULL, NULL);
+    assert(overlap_seam.calls == 1);
+    assert(overlap_seam.other_kept);
+    assert(published);
+    assert(strcmp(kept, last) == 0);
+    assert(read_small_file(last, text, sizeof(text)) == (long)strlen(first_log));
+    assert(strcmp(text, first_log) == 0);
+    assert(read_small_file(prev, text, sizeof(text)) == (long)strlen(second_log));
+    assert(strcmp(text, second_log) == 0);
+    assert(read_small_file(legacy_part, text, sizeof(text)) == (long)strlen(dead_log));
+    assert(strcmp(text, dead_log) == 0);
+#if !defined(_WIN32) && !defined(_WIN64)
+    {
+        /* The kept log has the permissions any log made in the folder has (the umask's). */
+        struct stat kept_st;
+        struct stat plain_st;
+        char plain[800];
+        snprintf(plain, sizeof(plain), "%s%cplain-file", log_dir, sep);
+        write_file(plain, "plain\n");
+        assert(stat(last, &kept_st) == 0 && stat(plain, &plain_st) == 0);
+        assert((kept_st.st_mode & 0777) == (plain_st.st_mode & 0777));
+        assert(nk_remove_utf8(plain) == 0);
+    }
+#endif
+    assert(nk_remove_utf8(legacy_part) == 0);
+    assert(nk_remove_utf8(last) == 0);
+    assert(nk_remove_utf8(prev) == 0);
+    assert(test_rmdir(log_dir) == 0);  /* no staging or set-aside file is left */
+    remove(events);
+    remove(other_events);
+#else
+    (void)base;
+    (void)sep;
+    printf("[LAUNCH_TEST] Subtest 22b: NOT_RUN (built without NK_LAUNCH_TEST_SEAMS)\n");
+#endif
+}
+
 /* 23. The runtime opens its window on its own display that contains the centre of
  * SR_LAUNCHER_DISPLAY_BOUNDS (sr_parse_display_bounds, sr_pick_display in recomp.h).
  * -1 is the primary display: a missing, malformed or off-screen value lands there. */
@@ -8939,6 +9066,7 @@ int main(int argc, char **argv) {
 #endif
 
     test_keep_run_log(base, sep);
+    test_keep_run_log_publish_safety(base, sep);
 
     test_launcher_display_choice();
     test_build_identity_run_entry(base, sep);

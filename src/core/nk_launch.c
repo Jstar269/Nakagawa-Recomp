@@ -22,6 +22,7 @@
 #include "../rt/prx_loader.h"
 #include "generated/nk_title_catalog.h"
 #include "../rt/recomp.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3332,6 +3333,61 @@ static bool launch_run_log_disc_id_ok(const char *disc_id) {
     return true;
 }
 
+#if defined(NK_LAUNCH_TEST_SEAMS)
+static NkLaunchRunLogCheckpointFn s_run_log_checkpoint = NULL;
+static void *s_run_log_checkpoint_ctx = NULL;
+
+void nk_launch_test_set_run_log_checkpoint(NkLaunchRunLogCheckpointFn fn, void *ctx) {
+    s_run_log_checkpoint = fn;
+    s_run_log_checkpoint_ctx = ctx;
+}
+
+static void launch_run_log_checkpoint(NkLaunchRunLogPoint point, const char *staged_path) {
+    if (s_run_log_checkpoint) s_run_log_checkpoint(point, staged_path, s_run_log_checkpoint_ctx);
+}
+#define LAUNCH_RUN_LOG_CHECKPOINT(point, staged_path) launch_run_log_checkpoint(point, staged_path)
+#else
+#define LAUNCH_RUN_LOG_CHECKPOINT(point, staged_path) ((void)0)
+#endif
+
+/* Claim this run's own names for keeping a log: the staging file
+   <last>.<process id>-<n>.part and <prev>.<process id>-<n>.held, where the earlier -prev
+   waits while the new log is published. The claim is the held name, created empty and only
+   where nothing has that name yet; a number whose staging name is already taken is passed
+   over too. So a run of the same disc that overlaps this one never gets the same names, and
+   a file a run that died left behind is never written, published or removed by this run.
+   Neither name is one a reader takes for a kept log. The staging file itself is then made
+   as any other log is, so the kept log gets the permissions it always had. Returns false,
+   with nothing claimed, when no claim can be made. */
+static unsigned s_run_log_serial;
+
+static bool launch_run_log_claim_names(const char *last, const char *prev, char *part,
+                                       char *held, size_t path_size) {
+    unsigned long process_id = nk_platform_process_id();
+    for (;;) {
+        /* A name already taken moves on to the next number; any other error ends the
+           attempt. Each pass takes a number no earlier pass took. */
+        unsigned serial = s_run_log_serial++;
+        int w_part = snprintf(part, path_size, "%s.%lu-%u.part", last, process_id, serial);
+        int w_held = snprintf(held, path_size, "%s.%lu-%u.held", prev, process_id, serial);
+        if (w_part <= 0 || (size_t)w_part >= path_size ||
+            w_held <= 0 || (size_t)w_held >= path_size) return false;
+        errno = 0;
+        FILE *claim = nk_platform_fopen_private(held, "wbx");
+        if (!claim) {
+            if (errno == EEXIST) continue;
+            return false;
+        }
+        if (fclose(claim) != 0) {
+            nk_remove_utf8(held);
+            return false;
+        }
+        if (nk_platform_path_missing(part)) return true;
+        /* A staging file a run that died left under this number stays as it is. */
+        if (nk_remove_utf8(held) != 0) return false;
+    }
+}
+
 bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
                                const char *disc_id, uint64_t max_bytes,
                                char *out_path, size_t out_size) {
@@ -3343,13 +3399,12 @@ bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
     char last[NK_MAX_PATH];
     char prev[NK_MAX_PATH];
     char part[NK_MAX_PATH];
+    char held[NK_MAX_PATH];
     char sep = nk_platform_path_separator();
     int w_last = snprintf(last, sizeof(last), "%s%cgame-%s-last.txt", log_dir, sep, disc_id);
     int w_prev = snprintf(prev, sizeof(prev), "%s%cgame-%s-prev.txt", log_dir, sep, disc_id);
-    int w_part = snprintf(part, sizeof(part), "%s%cgame-%s-last.txt.part", log_dir, sep, disc_id);
     if (w_last <= 0 || (size_t)w_last >= sizeof(last) || (size_t)w_last >= out_size ||
-        w_prev <= 0 || (size_t)w_prev >= sizeof(prev) ||
-        w_part <= 0 || (size_t)w_part >= sizeof(part)) return false;
+        w_prev <= 0 || (size_t)w_prev >= sizeof(prev)) return false;
     if (!nk_platform_mkdir_p(log_dir)) return false;
 
     FILE *in = nk_fopen_utf8(events_path, "rb");
@@ -3370,7 +3425,8 @@ bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
             if (ch == '\n') break;
         }
     }
-    FILE *out = nk_fopen_utf8(part, "wb");
+    bool claimed = launch_run_log_claim_names(last, prev, part, held, sizeof(part));
+    FILE *out = claimed ? nk_fopen_utf8(part, "wb") : NULL;
     bool ok = out != NULL;
     if (ok && cut > 0) {
         ok = fprintf(out, "[nakagawa] the first %llu bytes of this run were cut; "
@@ -3385,11 +3441,52 @@ bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
     if (ferror(in)) ok = false;
     fclose(in);
     if (out && fclose(out) != 0) ok = false;
-    if (ok && nk_platform_file_exists(last) && nk_rename_utf8(last, prev) != 0) ok = false;
+    if (!ok) {
+        /* Only names this run claimed are removed. */
+        if (out) nk_remove_utf8(part);
+        if (claimed) nk_remove_utf8(held);
+        return false;
+    }
+    LAUNCH_RUN_LOG_CHECKPOINT(NK_LAUNCH_RUN_LOG_STAGED, part);
+
+    /* Publish. The earlier -prev is first set aside under this run's own name (it replaces
+       the empty claim there), so that until the staging file is -last every step can be
+       undone and a failure leaves both earlier logs under their own names (#4450). */
+    bool prev_held = false;  /* the earlier -prev is at held; else held is the empty claim */
+    bool last_moved = false; /* the earlier -last is at prev */
+    if (nk_platform_file_exists(last)) {
+        if (nk_platform_file_exists(prev)) {
+            prev_held = nk_rename_utf8(prev, held) == 0;
+            ok = prev_held;
+        }
+        if (ok) {
+            last_moved = nk_rename_utf8(last, prev) == 0;
+            ok = last_moved;
+        }
+    }
+    if (ok) LAUNCH_RUN_LOG_CHECKPOINT(NK_LAUNCH_RUN_LOG_PUBLISHING, part);
     if (ok && nk_rename_utf8(part, last) != 0) ok = false;
     if (!ok) {
         nk_remove_utf8(part);
+        /* Put the earlier logs back, -last first; -prev is put back only once it no longer
+           holds the earlier -last. */
+        bool last_back = !last_moved || nk_rename_utf8(prev, last) == 0;
+        bool prev_back = last_back && (!prev_held || nk_rename_utf8(held, prev) == 0);
+        if (!prev_held) nk_remove_utf8(held);
+        if (!last_back) {
+            fprintf(stderr, "[nakagawa] RUN_LOG_NOT_RESTORED: the earlier -last log could not "
+                            "be put back and is at %.600s\n", prev);
+        }
+        if (prev_held && !prev_back) {
+            fprintf(stderr, "[nakagawa] RUN_LOG_NOT_RESTORED: the earlier -prev log could not "
+                            "be put back and is at %.600s\n", held);
+        }
         return false;
+    }
+    if (nk_remove_utf8(held) != 0) {
+        /* The new log is kept; the claim, or the log from before the previous run, stays
+           under this run's own name, which no reader takes for a kept log. */
+        fprintf(stderr, "[nakagawa] RUN_LOG_OLDEST_LEFT: %.600s could not be removed\n", held);
     }
     snprintf(out_path, out_size, "%s", last);
     return true;

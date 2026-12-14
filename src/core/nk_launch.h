@@ -509,6 +509,22 @@ bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
 bool nk_launch_keep_run_log(const char *events_path, const char *disc_id,
                             char *out_path, size_t out_size);
 
+#if defined(NK_LAUNCH_TEST_SEAMS)
+/* Test seam (launch test build only; production builds carry no seam): fn is called with
+ * the run's staging file at two points of nk_launch_keep_run_log_in. STAGED: the staging
+ * file is written and closed and nothing is published yet, where a test starts an
+ * overlapping run. PUBLISHING: the earlier logs are moved aside and the staging file is
+ * about to become -last, where a test takes the staging file away so the publish fails as a
+ * refused rename would. NULL turns it off. */
+typedef enum {
+    NK_LAUNCH_RUN_LOG_STAGED,
+    NK_LAUNCH_RUN_LOG_PUBLISHING
+} NkLaunchRunLogPoint;
+typedef void (*NkLaunchRunLogCheckpointFn)(NkLaunchRunLogPoint point, const char *staged_path,
+                                           void *ctx);
+void nk_launch_test_set_run_log_checkpoint(NkLaunchRunLogCheckpointFn fn, void *ctx);
+#endif
+
 /* The card for a program the OS refused to start because a security product or
  * policy blocked it, built from the OS error the spawn reported
  * (NkProcessHandle.spawn_error). `program` names it in a sentence ("the game")
