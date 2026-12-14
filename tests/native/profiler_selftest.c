@@ -2,6 +2,7 @@
 // Copyright (C) 2026 the Nakagawa Recomp authors
 
 #define _POSIX_C_SOURCE 200809L
+#define SR_PERF_HUD_CLIENT 1
 
 #include "recomp.h"
 #include "debug.h"
@@ -789,10 +790,35 @@ static void test_files_only_counters(void) {
     CHECK(csv_rows() == rows + 1, "files-only counters wrote a CSV row (%d -> %d)", rows, csv_rows());
 
     set_env("SR_PERF", "0");
+    s_fake_wall_ns = 10000000000ull;
+    sr_perf_test_set_clocks(fake_wall, NULL);
     sr_perf_test_reinit();
     CHECK(!sr_perf_enabled, "SR_PERF=0 keeps the counters off with SR_PERF_CSV set");
+    char updates[64];
+    CHECK(!sr_perf_hud_updates_text(updates, sizeof updates), "no timing package at run start");
+    s_fake_wall_ns += 2000000000ull;
+    sr_perf_hud_publish_updates(1, 1234u);
+    s_fake_wall_ns += 3456000000ull;
     sr_perf_enable_counters();                   /* the HUD toggled on still collects */
     CHECK(sr_perf_enabled, "the HUD toggle turns the counters on under SR_PERF=0");
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 1234  5.456 s"), "elapsed starts before registration and F3");
+    s_fake_wall_ns += 2500000000ull;
+    sr_perf_enable_counters();                   /* F3 on again, no updates in between */
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 1234  7.956 s"), "host time advances without an update");
+    sr_perf_hud_publish_updates(1, UINT32_MAX);
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 4294967295  7.956 s"), "all counter bits, same host time");
+    sr_perf_hud_publish_updates(1, 0u);
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 0  7.956 s"), "real wrap does not restart host time");
+    s_fake_wall_ns = 9999999999ull;
+    CHECK(!sr_perf_hud_updates_text(updates, sizeof updates), "clock before run start cannot underflow");
+    s_fake_wall_ns = 19000000000ull;
+    sr_perf_hud_publish_updates(0, 0u);
+    CHECK(!sr_perf_hud_updates_text(updates, sizeof updates), "unregistration hides the last count");
+    sr_perf_test_set_clocks(NULL, NULL);
 
     /* The attribution lines' text is what tools/vblank_ledger.py parses: a late latch inside a
      * syscall carries its sampled thread, PC and NID, and a collapse drops owed episodes. */

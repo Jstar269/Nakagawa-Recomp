@@ -964,6 +964,15 @@ uint32_t mpeg_delete(uint32_t mpegAddr) {
     return 0;
 }
 int sr_perf_enabled;
+#ifdef SR_SDL3VK
+/* Observe what the guest thread publishes to the presenter, with profiling off. */
+static int hud_updates_active;
+static uint32_t hud_updates_begun;
+void sr_perf_hud_publish_updates(int active, uint32_t count) {
+    hud_updates_active = active;
+    hud_updates_begun = count;
+}
+#endif
 int sr_perf_windows_enabled;
 static unsigned s_perf_route_edges, s_perf_route_done;
 static uint32_t s_perf_route_observable;
@@ -1053,6 +1062,7 @@ void sr_perf_vulkan_readback(uint32_t bytes) { (void)bytes; }
 void sr_perf_texture_cache(int hit) { (void)hit; }
 #ifdef SR_GUI_DIALOG_RENDER_SELFTEST
 /* The renderer fixture exercises dialog draws with the optional performance HUD off. */
+int sr_perf_hud_updates_text(char *out, size_t cap) { (void)out; (void)cap; return 0; }
 void sr_perf_enable_counters(void) {}
 int sr_perf_gpu_timestamps_requested(void) { return 0; }
 void sr_perf_gpu_present_time(uint64_t ns) { (void)ns; }
@@ -4656,9 +4666,31 @@ static void test_timing_package_activation(void) {
     remove(output);
     sr_flight_test_disable();
 
+#ifdef SR_SDL3VK
+    volatile uint32_t updates = 41u;
+    sr_enhancement_register_updates(&updates);
+    sr_enhancement_update_begin();
+    expect(!hud_updates_active, "F3: registration without a timing package stays hidden");
+    sr_enhancement_register_updates(NULL);
+#endif
     hle_test_setenv("SR_BOOT_EVENT_FILE", events_path);
     sr_timing_package_activate("synth.timing.60hz");
     hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
+#ifdef SR_SDL3VK
+    expect(!hud_updates_active, "F3: timing without a registered counter stays hidden");
+    sr_enhancement_register_updates(&updates);
+    expect(hud_updates_active && hud_updates_begun == 41u, "F3: publish initial registered count");
+    updates++;
+    sr_enhancement_update_begin();
+    expect(hud_updates_active && hud_updates_begun == 42u, "F3: publish at update start without a wait");
+    sr_enhancement_register_updates(&updates);
+    expect(hud_updates_begun == 42u, "F3: re-registration does not invent a reset");
+    updates = 0u;
+    sr_enhancement_register_updates(&updates);
+    expect(hud_updates_active && hud_updates_begun == 0u, "F3: actual zero is visible");
+    sr_enhancement_register_updates(NULL);
+    expect(!hud_updates_active, "F3: unregister removes the sample");
+#endif
     expect(g_timing_package_on == 1, "timing package: activation sets the run's timing switch");
     expect(timing_selftest_read(events_path, text, sizeof(text)) &&
                strstr(text, "BOOT_EVENT phase=timing_active package=synth.timing.60hz") == text,

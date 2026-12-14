@@ -2080,6 +2080,10 @@ static int pad_refresh_live(void) {
 }
 
 void sr_enhancement_update_begin(void) {
+#ifdef SR_SDL3VK
+    /* Generated code just incremented the registered counter, even without late pad sampling. */
+    if (g_timing_package_on && s_enh_updates) sr_perf_hud_publish_updates(1, *s_enh_updates);
+#endif
     if (!ace_pad_requested()) return;
     AcePadPlan *plan = ace_pad_plan();
     const int late = ace_effective()->pad != 0;
@@ -2130,6 +2134,9 @@ void sr_enhancement_update_waits(void) {
 void sr_enhancement_register_updates(const volatile uint32_t *counter) {
     s_enh_updates = counter;
     s_enh_updates_last = counter ? *counter : 0u;
+#ifdef SR_SDL3VK
+    sr_perf_hud_publish_updates(g_timing_package_on && counter, s_enh_updates_last);
+#endif
     s_enh_vblank_mark = s_vcount;
     s_enh_slow_seconds = 0u;
     atomic_store(&s_enh_slow_rate, 0u);

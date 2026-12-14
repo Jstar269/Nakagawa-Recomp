@@ -3253,6 +3253,18 @@ static int test_ui_pass(const Sdl3VkUiPass *p) {
     return 1;
 }
 
+/* The cyan update line on the actual HUD surface, from the label through the time. */
+static int cap_test_update_ink(int x0, int x1, int top) {
+    for (int y = top; y < top + 8; y++) {
+        for (int x = x0; x < x1; x++) {
+            Uint8 r, g, b, a;
+            if (SDL_ReadSurfacePixel(s_hud_surf, x, y, &r, &g, &b, &a) &&
+                r == 120 && g == 220 && b == 255) return 1;
+        }
+    }
+    return 0;
+}
+
 /* The slowed-logic notice's route: a pass that records nothing, answers `s_test_logic_drew`, and
  * keeps what the presenter asked of it. */
 static int s_test_logic_drew, s_test_logic_asked, s_test_logic_calls;
@@ -4110,6 +4122,7 @@ static int sdl3vk_capture_selftest_body(void) {
                 ok = 0;
             }
         }
+        sr_perf_hud_publish_updates(1, UINT32_MAX);
         hud_set_mode(SDL3VK_HUD_OFF);
         {
             const unsigned before = s_hud_last.copies;
@@ -4117,6 +4130,21 @@ static int sdl3vk_capture_selftest_body(void) {
                 fprintf(stderr, "hud: with the HUD off a present still copied a HUD\n");
                 ok = 0;
             }
+        }
+        for (int m = 0; m < 2; m++) {
+            const int y = m ? 158 : 90;
+            hud_set_mode(sdl3vk_hud_next_mode(s_hud_enabled, s_developer));
+            if (sdl3vk_present_rgba(px) != 1 || s_hud_last.w != want_w[m] ||
+                s_hud_last.h != want_h[m] || !cap_test_update_ink(4, 64, y) ||
+                !cap_test_update_ink(220, want_w[m] - 1, y)) {
+                fprintf(stderr, "hud: timing sample missing or outside mode %d bounds\n", modes[m]);
+                ok = 0;
+            }
+        }
+        sr_perf_hud_publish_updates(0, 0);
+        if (sdl3vk_present_rgba(px) != 1 || cap_test_update_ink(4, 64, 158)) {
+            fprintf(stderr, "hud: stale updates after timing package removal\n");
+            ok = 0;
         }
         /* A swapchain that is not 8-bit RGBA or BGRA (a 10-bit or a half-float surface, which
          * create_swapchain takes when the surface offers no B8G8R8A8_UNORM) gets no HUD: the

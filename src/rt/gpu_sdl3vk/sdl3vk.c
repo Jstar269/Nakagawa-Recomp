@@ -21,6 +21,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#define SR_PERF_HUD_CLIENT 1   /* request the timing HUD declarations even in a standalone compile */
 #include "../ace.h"   /* Ace Mode: texture filtering asks for samplerAnisotropy */
 #include "sdl3vk.h"
 #include "nk_platform.h"
@@ -3451,9 +3452,12 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
     SDL_SetRenderDrawColor(s_hud_ren, 70, 90, 130, 255);
     SDL_RenderRect(s_hud_ren, &bg);
 
+    char updates[64];
+    const int show_updates = with_hud && sr_perf_hud_updates_text(updates, sizeof(updates));
     if (profile) {
         draw_profile_hud(s_hud_ren, hud_w, hud_h, game_fps, per_frame, vblank_hz);
     } else {
+        const float step = show_updates ? 16.0f : 20.0f;
         /* -1: no backend query registered, so the status is unknown. */
         int audio_active = s_audio_active_cb ? (s_audio_active_cb() ? 1 : 0) : -1;
         char line[64];
@@ -3465,13 +3469,13 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
             snprintf(line, sizeof(line), "Per frame: %.1f VBlanks", per_frame);
         else
             snprintf(line, sizeof(line), "Per frame: -");
-        SDL_RenderDebugText(s_hud_ren, 12, 30, line);
+        SDL_RenderDebugText(s_hud_ren, 12, 10 + step, line);
 
         snprintf(line, sizeof(line), "Presents:  %.1f/s", presents);
-        SDL_RenderDebugText(s_hud_ren, 12, 50, line);
+        SDL_RenderDebugText(s_hud_ren, 12, 10 + 2 * step, line);
 
         snprintf(line, sizeof(line), "VBlank:    %.1f Hz", vblank_hz);
-        SDL_RenderDebugText(s_hud_ren, 12, 70, line);
+        SDL_RenderDebugText(s_hud_ren, 12, 10 + 3 * step, line);
 
         if (audio_active > 0) {
             SDL_SetRenderDrawColor(s_hud_ren, 80, 240, 120, 255);
@@ -3480,7 +3484,18 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
         }
         snprintf(line, sizeof(line), "Audio:     %s",
                  audio_active > 0 ? "Active" : (audio_active == 0 ? "Inactive" : "Unknown"));
-        SDL_RenderDebugText(s_hud_ren, 12, 90, line);
+        SDL_RenderDebugText(s_hud_ren, 12, 10 + 4 * step, line);
+    }
+    if (show_updates) {
+        /* Leave the graph and the separate slowdown notice clear. Long runs can outgrow
+         * the 29 full-width glyphs that fit inside the performance HUD's border. */
+        const float width = (float)strlen(updates) * SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE;
+        const float scale = width > hud_w - 8 ? (hud_w - 8) / width : 1.0f;
+        const float x = width <= hud_w - 24 ? 12.0f : 4.0f;
+        SDL_SetRenderDrawColor(s_hud_ren, 120, 220, 255, 255);
+        SDL_SetRenderScale(s_hud_ren, scale, 1.0f);
+        SDL_RenderDebugText(s_hud_ren, x / scale, profile ? 158 : 90, updates);
+        SDL_SetRenderScale(s_hud_ren, 1.0f, 1.0f);
     }
     if (slowed) {
         char notice[64];

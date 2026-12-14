@@ -13,6 +13,7 @@
 
 #include <inttypes.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1655,8 +1656,35 @@ static void perf_exit(void) {
     sr_perf_shutdown();
 }
 
+#if defined(SR_SDL3VK) || defined(SR_PROFILER_SELFTEST)
+/* Registration follows sr_perf_init. Publish validity and all 32 counter bits together,
+ * including a genuine zero. The presenter never follows the guest thread's pointer. */
+static atomic_uint_fast64_t s_hud_updates;
+static uint64_t s_hud_start_ns;
+
+void sr_perf_hud_publish_updates(int active, uint32_t count) {
+    atomic_store(&s_hud_updates, active ? (1ull << 32) | count : 0);
+}
+
+int sr_perf_hud_updates_text(char *out, size_t cap) {
+    const uint64_t sample = atomic_load(&s_hud_updates);
+    if (!sample || !s_hud_start_ns) return 0;
+    const uint64_t now = monotonic_now_ns();
+    if (now < s_hud_start_ns) return 0;
+    const uint64_t elapsed_ms = (now - s_hud_start_ns) / 1000000u;
+    int n = snprintf(out, cap, "Updates begun %" PRIu32 "  %" PRIu64 ".%03u s",
+                     (uint32_t)sample, elapsed_ms / 1000u, (unsigned)(elapsed_ms % 1000u));
+    return n > 0 && (size_t)n < cap;
+}
+#endif
+
 void sr_perf_init(void) {
     if (s_perf.initialized) return;
+#if defined(SR_SDL3VK) || defined(SR_PROFILER_SELFTEST)
+    /* The run starts even with the profiler and F3 off. Never use the CPU-time fallback. */
+    sr_perf_hud_publish_updates(0, 0);
+    s_hud_start_ns = monotonic_now_ns();
+#endif
     memset(&s_perf, 0, sizeof(s_perf));
     memset(&s_aot_vfpu, 0, sizeof(s_aot_vfpu));
     memset(&s_windows, 0, sizeof(s_windows));
