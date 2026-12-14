@@ -585,7 +585,8 @@ SAVES on the title page opens a flow card, 640 px wide, over it (#1883). The eye
 `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line: "Its saves and game data take
 *size*. Backups are copies kept on this PC.", or, with nothing saved yet, "No saves yet. Add a save copies one in
 from a folder you pick." One row of buttons follows, wrapping at a larger text size: BACK UP SAVES (`PRIMARY`, off
-with no saves), ADD A SAVE, OPEN SAVE FOLDER (the folder the old title-page button opened) and BACK. A `BODY_S` line
+with no saves), ADD A SAVE, OPEN SAVE FOLDER on desktop and BACK. Android keeps saves in app-private
+storage, so it omits OPEN SAVE FOLDER. Pressing Right from ADD A SAVE goes straight to BACK. A `BODY_S` line
 under them says what the last action did, in `ready` when it worked. A `LABEL_S` `muted` line counts the backups
 ("BACKUPS 1-4 OF 9, NEWEST FIRST", or NO BACKUPS YET), then a box lists four at a time, each row its date and time in
 `paper`, what made it (Backed up, Before a restore, Before adding a save, Before a removal, Before play) and its size in `DATA`
@@ -632,11 +633,11 @@ another game uses them or they are shared. ADD A SAVE puts the save in the stick
 start with this game's ID, so it may be another game's save. Add it to the shared Memory
 Stick anyway?" with CANCEL (first focus) and ADD ANYWAY (`PRIMARY`), another game's save
 or a shared one of that name is refused by name, and a save of the game's that it
-replaces goes to Kept copies. OPEN SAVE FOLDER opens the stick's `PSP/SAVEDATA`. Remove
+replaces goes to Kept copies. On desktop, OPEN SAVE FOLDER opens the stick's `PSP/SAVEDATA`. Remove
 with saves deletes only the title's own units and says how many shared and unclaimed
 saves stayed. Each of these writes holds the stick lock and stops at once with
 `STICK_IN_USE` while a game or another Nakagawa holds it. While the saves are being moved
-(`MOVING`), BACK UP SAVES and OPEN SAVE FOLDER use the old folder and the rest stop with
+(`MOVING`), BACK UP SAVES and the desktop OPEN SAVE FOLDER use the old folder and the rest stop with
 `SAVES_NOT_MOVED`; a layout record Nakagawa cannot read stops every action by its code.
 
 ### Add to Steam (built)

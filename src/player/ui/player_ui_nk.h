@@ -1723,6 +1723,7 @@ typedef enum {
 typedef struct {
     const char *title;
     size_t title_index;
+    NkHostKind host;
     bool has_saves;             /* false: Back up saves is off */
     uint64_t saves_bytes;
     const PlayerUiSavesRow *rows;   /* this page of backups, newest first */

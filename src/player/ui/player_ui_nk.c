@@ -3304,7 +3304,8 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
         app->saves_pick_index = index;
         app->request_save_folder_picker = true;
         player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL,
-                               NK_UI_STR(ADAPTER_SAVES_PICK_FOLDER));
+                               nk_platform_host_kind() == NK_HOST_ANDROID
+                                   ? "" : NK_UI_STR(ADAPTER_SAVES_PICK_FOLDER));
     } else if (op == PLAYER_UI_SAVES_BRING_IN && !blocked && player->saves_bring_in.name[0]) {
         player->saves_ask = PLAYER_UI_SAVES_ASK_BRING_IN;
         player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
@@ -5740,6 +5741,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             memset(&model, 0, sizeof(model));
             model.title = app->games[index].title_name;
             model.title_index = (size_t)index;
+            model.host = nk_platform_host_kind();
             model.has_saves = player->saves_has;
             model.saves_bytes = player->saves_bytes;
             model.rows = player->saves_rows;
