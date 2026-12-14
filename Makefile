@@ -244,6 +244,9 @@ BUILD_ROOT_RUN := $(if $(filter /%,$(BUILD_ROOT))$(findstring :,$(BUILD_ROOT)),$
 # same Make variables used by compiler/profile hashing; info-only and clean goals
 # retain their existing lightweight SDL behavior.
 SDL3_DIR ?=
+# A failed explicit lookup clears SDL3_DIR in the generated fragment. Remember the request
+# so native-core-tests cannot treat a bad path as an optional missing dependency.
+SDL3_EXPLICIT_REQUEST := $(if $(strip $(SDL3_DIR) $(SDL3_PATH)),yes)
 SDL3_MAKE_FRAGMENT := $(BUILD_ROOT)/.sdl3-discovery.mk
 ifeq ($(NK_TARGET_OS),android)
 # An Android title links the APK's own libSDL3.so, so nothing is discovered on the host:
