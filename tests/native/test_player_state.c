@@ -21343,6 +21343,249 @@ static void test_memstick_stock_restart(const char *self) {
     puts("[PLAYER_STATE_TEST] STOCK SHARED STICK RESTART PASSED");
 }
 
+/* #3511 item 1: each shared-stick refusal of a start has a card that names what happened and
+   what helps, says the game did not start, and promises nothing the refusal cannot keep. The
+   card's code stays SAVES_NOT_MOVED and the raw codes stay in the details. */
+static void memstick_refusal_card_is(const PlayerApp *app, const char *raw, const char *title,
+                                     const char *message) {
+    const ErrorState *card = &app->last_error;
+    const size_t raw_length = strlen(raw);
+    const bool details_named = strncmp(card->boundary_text, raw, raw_length) == 0 &&
+                               (card->boundary_text[raw_length] == '\0' ||
+                                card->boundary_text[raw_length] == ':');
+    if (strcmp(card->title, title) != 0 || strcmp(card->message, message) != 0 || !details_named)
+        fprintf(stderr, "refusal %s: title \"%s\" message \"%s\" details \"%s\"\n", raw,
+                card->title, card->message, card->boundary_text);
+    assert(strcmp(card->error_code, "SAVES_NOT_MOVED") == 0);
+    assert(strcmp(card->title, title) == 0 && strcmp(card->message, message) == 0);
+    /* The raw reason leads the details (the launch may keep a later code after it). */
+    assert(details_named);
+    assert(strcmp(card->recovery_action_label, "Back to library") == 0);
+    assert(card->return_view == VIEW_LIBRARY);
+    assert(card->retry == PLAYER_ERROR_RETRY_NONE && !card->leave_out_saves[0]);
+    assert(player_error_retry_label(card) == NULL);
+    assert(strstr(card->message, "was not started") != NULL);
+    assert(!strstr(card->message, "Nothing was lost or changed"));
+    assert(!app->is_game_running);
+}
+
+static void test_memstick_refusal_cards(const char *self) {
+    native_test_create_root("memstick-refusal-cards");
+    native_test_isolate_user_data_roots();
+    const char *root = native_test_get_root();
+    const char sep = nk_platform_path_separator();
+    char data[NK_MAX_PATH], saves[NK_MAX_PATH];
+    snprintf(data, sizeof(data), "%s%ctests%cfixtures%cprofile_zero", root, sep, sep, sep);
+    assert(nk_platform_mkdir_p(data));
+    NkGameEntry game;
+    memstick_stock_game(root, &game);
+    write_iso_with_fixture_eboot(game.iso_path, NULL, 0u, 0u);
+    char media[256];
+    snprintf(media, sizeof(media), "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\","
+             "\"sha256\":\"%s\"},\"modules\":[]}", FIXTURE_SHA256);
+    write_runtime_package_fixture_with_source_media(
+        root, game.disc_id, game.title_id, SR_CPUSTATE_ABI_VERSION,
+        "synthetic-allegrex-v1.exe", FIXTURE_SHA256, self, media);
+    assert(nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)));
+    assert(native_test_path_within(saves, root));
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    native_test_set_env("SR_MEMSTICK", "");
+
+    PlayerApp *app = calloc(1u, sizeof(*app));
+    assert(app);
+    nk_library_init(&app->library);
+    assert(nk_library_add_or_update(&app->library, &game) == NK_OK);
+    player_app_sync_library(app);
+    player_app_set_runtime_root(app, root);
+    snprintf(app->player_version, sizeof(app->player_version), "test-player");
+
+    /* Through the launch: a record from a newer version, then a damaged one, each with and
+       without an old save folder. The record and the old save stay byte for byte. */
+    static const struct {
+        const char *record, *raw, *title, *message;
+    } layouts[] = {
+        {"{\"schema_version\":2}\n", "SAVES_LAYOUT_NEWER", NK_UI_STR(ERROR_SAVES_LAYOUT_NEWER_TITLE),
+         NK_UI_STR(ERROR_SAVES_LAYOUT_NEWER_MESSAGE)},
+        {"this is not a layout record\n", "SAVES_LAYOUT_DAMAGED",
+         NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_TITLE), NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_MESSAGE)},
+    };
+    char own[NK_MAX_PATH + 32];
+    snprintf(own, sizeof(own), "%s%c%s", saves, sep, game.disc_id);
+    for (int with_old = 0; with_old < 2; ++with_old) {
+        MemstickOldFile old[1];
+        if (with_old) memstick_old_file(&old[0], own, "PSP/SAVEDATA/CARDSAVE01/DATA.BIN", "kept");
+        for (size_t i = 0; i < sizeof(layouts) / sizeof(layouts[0]); ++i) {
+            write_text_file(paths.record, layouts[i].record);
+            assert(!player_app_launch_game(app, 0));
+            memstick_refusal_card_is(app, layouts[i].raw, layouts[i].title, layouts[i].message);
+            assert(!strstr(app->last_error.boundary_text, saves) &&
+                   !strstr(app->last_error.message, saves));
+            char *kept = read_text_file(paths.record);
+            assert(kept && strcmp(kept, layouts[i].record) == 0);
+            free(kept);
+            assert(nk_platform_path_missing(paths.stick) &&
+                   nk_platform_path_missing(paths.migration));
+            assert(!app->launch_session.shared_stick_lock.held);
+            if (with_old) memstick_old_files_unchanged(old, 1u);
+        }
+    }
+    assert(nk_remove_utf8(paths.record) == 0);
+
+    /* The record is intact, but the shared folder itself is absent. */
+    NkMemstickLayout ready;
+    assert(nk_memstick_layout_init(&ready, NK_MEMSTICK_STATE_READY, "test"));
+    assert(nk_memstick_layout_write(saves, &ready, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    nk_memstick_layout_free(&ready);
+    char *before = read_text_file(paths.record);
+    assert(before && nk_platform_path_missing(paths.stick));
+    assert(!player_app_launch_game(app, 0));
+    memstick_refusal_card_is(app, "SAVES_LAYOUT_DAMAGED", NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_TITLE),
+                            NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_MESSAGE));
+    char *after = read_text_file(paths.record);
+    assert(after && strcmp(before, after) == 0 && !app->launch_session.shared_stick_lock.held);
+    free(before);
+    free(after);
+    assert(!strstr(app->last_error.title, "record is damaged"));
+    assert(!strstr(app->last_error.message, "is damaged"));
+
+    /* An interrupted copy can lose a staged file without leaving a second copy. */
+    char retired[sizeof(own)], staged[NK_MAX_PATH + 32];
+    MemstickOldFile untouched[3];
+    memstick_restart_fresh(saves, &game, own, retired, sizeof(own), untouched);
+    memstick_restart_cancel(&game, root, &paths);
+    memstick_join(staged, sizeof(staged), paths.staging, "LOOSE.BIN");
+    assert(nk_remove_utf8(staged) == 0);
+    assert(!player_app_launch_game(app, 0));
+    memstick_refusal_card_is(app, "SAVES_NOT_MOVED: MIGRATION_DESTINATION_CONFLICT",
+                             NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE), NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE));
+    assert(!app->launch_session.shared_stick_lock.held);
+    assert(nk_platform_path_missing(staged) && nk_platform_path_missing(paths.stick));
+    assert(nk_platform_dir_exists(paths.migration));
+    memstick_old_files_unchanged(untouched, 3u);
+    assert(!strstr(app->last_error.title, "Two different copies"));
+    assert(!strstr(app->last_error.message, "Keep both"));
+    assert(strstr(app->last_error.message, "any files already copied"));
+
+
+    /* Through the finish of a start the stick refused, as the launch reduces its reasons: a
+       direct code, or one named with SAVES_NOT_MOVED. Codes are matched whole, so a longer or
+       unknown code takes the generic card, which promises nothing. */
+    static const struct {
+        const char *raw, *title, *message;
+    } refusals[] = {
+        {"MIGRATION_NO_SPACE", NK_UI_STR(ERROR_SAVES_NO_SPACE_TITLE),
+         NK_UI_STR(ERROR_SAVES_NO_SPACE_MESSAGE)},
+        {"SAVES_NOT_MOVED: MIGRATION_NO_SPACE", NK_UI_STR(ERROR_SAVES_NO_SPACE_TITLE),
+         NK_UI_STR(ERROR_SAVES_NO_SPACE_MESSAGE)},
+        {"MIGRATION_JOURNAL_DAMAGED", NK_UI_STR(ERROR_SAVES_JOURNAL_DAMAGED_TITLE),
+         NK_UI_STR(ERROR_SAVES_JOURNAL_DAMAGED_MESSAGE)},
+        {"SAVES_NOT_MOVED: MIGRATION_JOURNAL_DAMAGED", NK_UI_STR(ERROR_SAVES_JOURNAL_DAMAGED_TITLE),
+         NK_UI_STR(ERROR_SAVES_JOURNAL_DAMAGED_MESSAGE)},
+        {"MIGRATION_DESTINATION_CONFLICT", NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE),
+         NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE)},
+        {"SAVES_NOT_MOVED: MIGRATION_DESTINATION_CONFLICT", NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE),
+         NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE)},
+        {"SAVES_NOT_MOVED", NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE),
+         NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE)},
+        {"SAVES_NOT_MOVED: MIGRATION_PLAN_IO", NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE),
+         NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE)},
+        {"SAVES_NOT_MOVED: MIGRATION_NO_SPACE_LEFT", NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE),
+         NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE)},
+        {"SAVES_LAYOUT_IO", NK_UI_STR(ERROR_SAVES_NOT_READY_TITLE),
+         NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE)},
+        {"SAVES_LAYOUT_NEWER_THAN_KNOWN", NK_UI_STR(ERROR_SAVES_NOT_READY_TITLE),
+         NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE)},
+        {"MIGRATION_FUTURE_REFUSAL", NK_UI_STR(ERROR_SAVES_NOT_READY_TITLE),
+         NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE)},
+    };
+    PlayerLaunchWork *work = calloc(1u, sizeof(*work));
+    assert(work);
+    for (size_t i = 0; i < sizeof(refusals) / sizeof(refusals[0]); ++i) {
+        memset(work, 0, sizeof(*work));
+        work->game_index = 0;
+        work->game = app->games[0];
+        work->failed_step = PLAYER_LAUNCH_STEP_START;
+        work->result = NK_ERROR_PROCESS_SPAWN;
+        work->session.stick_move_folders[0] = '\0';
+        snprintf(work->session.last_error, sizeof(work->session.last_error), "%s",
+                 refusals[i].raw);
+        assert(!player_app_launch_finish(app, work));
+        memstick_refusal_card_is(app, refusals[i].raw, refusals[i].title, refusals[i].message);
+        assert(strcmp(app->last_error.boundary_text, refusals[i].raw) == 0);
+    }
+
+    /* The folder-specific cards keep their route: the named folder and Start without. */
+    static const struct {
+        const char *raw, *format;
+    } named[] = {
+        {"SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE", NK_UI_STR(ERROR_SAVES_UNREADABLE_FORMAT)},
+        {"SAVES_NOT_MOVED: MIGRATION_SOURCE_CHANGING", NK_UI_STR(ERROR_SAVES_CHANGING_FORMAT)},
+    };
+    for (size_t i = 0; i < sizeof(named) / sizeof(named[0]); ++i) {
+        memset(work, 0, sizeof(*work));
+        work->game_index = 0;
+        work->game = app->games[0];
+        work->failed_step = PLAYER_LAUNCH_STEP_START;
+        work->result = NK_ERROR_PROCESS_SPAWN;
+        snprintf(work->session.stick_move_folders,
+                 sizeof(work->session.stick_move_folders), "TEST01234\nTEST05555");
+        snprintf(work->session.last_error, sizeof(work->session.last_error), "%s",
+                 named[i].raw);
+        assert(!player_app_launch_finish(app, work));
+        char expected[1536];
+        snprintf(expected, sizeof(expected), named[i].format, "TEST01234, TEST05555");
+        const ErrorState *card = &app->last_error;
+        assert(strcmp(card->error_code, "SAVES_NOT_MOVED") == 0);
+        assert(strcmp(card->title, NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE)) == 0);
+        assert(strcmp(card->message, expected) == 0);
+        assert(strcmp(card->boundary_text, named[i].raw) == 0);
+        assert(card->retry == PLAYER_ERROR_RETRY_WITHOUT_SAVES);
+        assert(strcmp(card->leave_out_saves, "TEST01234\nTEST05555") == 0);
+        /* Leaving out a retired game's folder is persistent. A later import is not guaranteed. */
+        assert(strstr(card->message, "Back to library") != NULL);
+        assert(strstr(card->message, "keeps the originals") != NULL);
+        assert(strstr(card->message, "if offered") != NULL);
+
+        /* More names than fit on the card must not hide the decision or any copied IDs. */
+        memset(work, 0, sizeof(*work));
+        work->game_index = 0;
+        work->game = app->games[0];
+        work->failed_step = PLAYER_LAUNCH_STEP_START;
+        work->result = NK_ERROR_PROCESS_SPAWN;
+        char many[1024] = "";
+        for (unsigned j = 0; j < 64; ++j) {
+            size_t used = strlen(many);
+            snprintf(many + used, sizeof(many) - used, "%sTEST%05u", j ? "\n" : "", j);
+        }
+        snprintf(work->session.stick_move_folders, sizeof(work->session.stick_move_folders),
+                 "%s", many);
+        snprintf(work->session.last_error, sizeof(work->session.last_error), "%s", named[i].raw);
+        assert(!player_app_launch_finish(app, work));
+        assert(strstr(card->message, "Back to library") != NULL);
+        assert(strstr(card->message, "if offered") != NULL);
+        assert(strstr(card->message, "64") && strstr(card->message, "Copy details"));
+        assert(card->retry == PLAYER_ERROR_RETRY_WITHOUT_SAVES);
+        assert(strcmp(card->leave_out_saves, many) == 0);
+        char report[PLAYER_ERROR_DETAILS_MAX + 4096];
+        assert(player_app_format_error_report_for(app, "test", "", "", report, sizeof(report)));
+        assert(strstr(report, many) != NULL);
+        /* Copy details is a shareable report. Keep its account-name redaction even
+           when a stock ID matches the name. The local retry still uses the actual ID. */
+        assert(player_app_format_error_report_for(app, "test", "", "TEST00063",
+                                                  report, sizeof(report)));
+        assert(strstr(report, "TEST00063") == NULL);
+        assert(strstr(report, "TEST00062\n<user>") != NULL);
+        assert(strcmp(card->leave_out_saves, many) == 0);
+        assert(strcmp(player_error_retry_label(card), NK_UI_STR(ERROR_SAVES_START_WITHOUT)) == 0);
+    }
+    work->session.stick_move_folders[0] = '\0';
+    free(work);
+    free(app);
+    native_test_assert_real_config_untouched();
+    puts("[PLAYER_STATE_TEST] SHARED STICK REFUSAL CARDS PASSED");
+}
+
 static void run_memstick_child(const char *self, const char *flag, const char *pass) {
     const char sep = nk_platform_path_separator();
     char cache_dir[NK_MAX_PATH], log[NK_MAX_PATH + 64];
@@ -21892,6 +22135,12 @@ int main(int argc, char **argv) {
         char self[NK_MAX_PATH];
         assert(nk_platform_get_executable_path(self, sizeof(self)));
         test_memstick_stock_entry(self);
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--memstick-refusal-cards") == 0) {
+        char self[NK_MAX_PATH];
+        assert(nk_platform_get_executable_path(self, sizeof(self)));
+        test_memstick_refusal_cards(self);
         return 0;
     }
     if (argc > 1 && strcmp(argv[1], "--image") == 0) {
@@ -28397,6 +28646,10 @@ int main(int argc, char **argv) {
         printf("[PLAYER_STATE_TEST] an interrupted first move starts again from the old "
                "folders, a change during the copy offers Start without, and the saves the move "
                "kept are named PASS\n");
+        run_memstick_child(self_path, "--memstick-refusal-cards",
+                           "SHARED STICK REFUSAL CARDS PASSED");
+        printf("[PLAYER_STATE_TEST] each shared stick refusal of a start names its own help "
+               "and says the game was not started PASS\n");
 
         /* A package launch uses the shared stick (#2744). The game's old per-disc folder is
            made here, inside this run's temporary root, as the pre-existing state the repeat
