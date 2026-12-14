@@ -9662,6 +9662,9 @@ static void test_remove_tools_waits_for_package_build(void) {
     app->prerequisites.items.count = app->prerequisites.item_count = 1;
     app->prerequisites.items.items[0].installed = true;
 
+    /* A package build runs in a session of its own, newer than the download's. */
+    app->prerequisite_session_generation = 7;
+    app->build_session.session_generation = 8;
     app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
     app->build_session.is_building = true;
     player_app_remove_prerequisites(app);
@@ -9671,21 +9674,40 @@ static void test_remove_tools_waits_for_package_build(void) {
     assert(app->last_error.return_view == VIEW_SETTINGS);
     assert(strstr(app->last_error.message, "package") != NULL);
     assert(app->build_session.is_building);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_IDLE && !app->settings_notice[0]);
     assert(app->prerequisites.item_count == 1 && app->prerequisites.items.items[0].installed);
 
-    app->build_session.is_building = false;
+    /* #4457: the download runs in the build session, so is_building is set with
+       the fetch; installing Python runs beside it with no session. Either way
+       the card names the download and the refusal changes no phase. */
+    app->build_session.session_generation = 7;
     for (int install = 0; install < 2; ++install) {
+        PlayerPrerequisitePhase phase = install ? PLAYER_PREREQ_BOOTSTRAP : PLAYER_PREREQ_DOWNLOAD;
+        app->build_session.is_building = !install;
+        app->prerequisite_fetcher_started = !install;
+        app->prerequisite_job_started = install;
+        app->prerequisites.phase = phase;
         app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
-        app->prerequisites.phase = install ? PLAYER_PREREQ_BOOTSTRAP : PLAYER_PREREQ_DOWNLOAD;
         player_app_remove_prerequisites(app);
         assert(app->active_view == VIEW_ERROR);
         assert(strcmp(app->last_error.error_code, "TOOLS_IN_USE") == 0);
-        assert(strstr(app->last_error.message, "downloaded or installed") != NULL);
+        assert(strcmp(app->last_error.message,
+                      "The build tools are being downloaded or installed. Wait for that to "
+                      "finish, or cancel it, then remove them.") == 0);
+        assert(app->last_error.return_view == VIEW_SETTINGS);
+        assert(!app->settings_notice[0]);
+        assert(app->prerequisites.phase == phase);
+        assert(app->build_session.is_building == !install);
+        assert(app->prerequisite_fetcher_started == !install);
+        assert(app->prerequisite_job_started == (install != 0));
     }
     char *contents = read_text_file(marker);
     assert(contents && strcmp(contents, "{}") == 0);
     free(contents);
 
+    app->build_session.is_building = false;
+    app->prerequisite_job_started = false;
+    app->prerequisite_fetcher_started = false;
     app->prerequisites.phase = PLAYER_PREREQ_IDLE;
     app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
     player_app_remove_prerequisites(app);
