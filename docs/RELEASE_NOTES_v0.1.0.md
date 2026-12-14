@@ -17,9 +17,19 @@ and Vulkan 1.1. To try a PSP game you own, build it on a PC with the Android Nat
 2. On your PC, add your disc image to Nakagawa. On the game's page, choose **Build for Android (Experimental)**.
    Select **Choose APK**, pick the same APK you installed on your phone, then select **Build**.
 3. Follow the transfer instructions on the PC to copy both exported folders to your phone.
-4. Add the same disc image on your phone, open the game's page and choose **Import and play**.
+4. Add the same disc image on your phone and open the game's page. Once the package check finishes, choose
+   **Import and play** if offered. An already installed, ready package shows **Play** instead.
 
 Playing a retail game from an unchanged PC export has yet to be verified on a physical Android device.
+
+The Experimental Android game runtime adds an on-screen pad with matching touch zones. The pad is hidden while
+the runtime recognizes a game controller. This does not add games to the launcher APK.
+
+In the Experimental Android app, if the save-folder picker can't open, choose **Back** and try **Add a save**
+again. The **Saves** page does not offer a desktop save-folder button.
+
+In the Experimental Android app, **Saves > Add a save** can ask Android's folder picker for one save folder.
+Choose the folder that contains the save's PARAM.SFO, not the whole SAVEDATA folder.
 
 ## Your saves on desktop
 
@@ -44,6 +54,39 @@ If the option isn't offered, keep the old folder and your backup.
 Android still uses per-game folders. A custom `SR_MEMSTICK` skips the move. See
 [Your saves and the shared Memory Stick](SETUP.md#your-saves-the-shared-memory-stick) for folder locations
 and recovery steps ([#2744](https://github.com/Jstar269/Nakagawa-Recomp/issues/2744)).
+
+If the first copy stops, the player gives more specific advice for common causes, such as not enough space or
+a save record it can't read. If a folder list is too long for the card, **Copy details** includes the list.
+
+On Windows, the usual profile is shared between versions even if you extract the new ZIP into a separate program
+folder. A portable copy has its own data folder; follow the [portable update steps](FIRST_GAME.md#8-update-without-leaving-your-data-behind).
+
+- After removing a game with its saves, the library leaves out the shared and unclaimed save counts if both
+  are zero.
+- If a path is too long for the first save copy, the player names that problem and points to the recovery steps.
+  **Start without these saves**, when offered, tries to leave those folders out of the copy and keeps the originals.
+- When the game refuses an encrypted PSP save, its log explains why. Nakagawa does not convert or change the save.
+
+## Setup and building
+
+- If build tools are downloading, **Remove build tools** tells you to wait or cancel the download. If a package
+  is building instead, wait for the build to finish.
+- After the build tools install, **Rebuild all** continues in the background instead of opening a standalone
+  build screen.
+- If a queued build can't start while you're adding another game, setup stays on screen. The queue pauses and the
+  error appears when you return to the library.
+
+## Launching and troubleshooting
+
+- For recognized network stops reported by older game packages, the error card and its known-issue link name the
+  same issue. This doesn't add online play.
+
+## Controls and graphics
+
+- Controller settings can name an Xbox Elite Series 2 when SDL doesn't provide a specific name and the
+  controller reports matching IDs.
+- If the game can't use FSR 1 and the player doesn't recognize the reason, graphics settings still show a notice
+  instead of implying it worked. Your selected preset stays selected.
 
 ## Player stability policy
 

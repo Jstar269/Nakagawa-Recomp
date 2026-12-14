@@ -1,8 +1,8 @@
 # Android development
 
-Status: the launcher and the source-owned showcase demos build into one APK for arm64-v8a and
-x86_64 and run in the Android emulator. Retail games and the on-device document picker round
-trip are unverified. A supported-device list is unavailable ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)).
+Status: the launcher builds for arm64-v8a and x86_64. A local APK can include the source-owned demos on
+arm64-v8a only; the demos have run in the emulator under ARM translation. Retail play from an unchanged PC
+export and the on-device document picker round trip are unverified. A supported-device list is unavailable ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)).
 
 This page covers building and running the Android app from source. The plan it belongs to is in
 [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md#3-android).
@@ -448,7 +448,7 @@ of the Windows runtime DLLs a PC package does. `CC`, `ANDROID_SDL3_INCLUDE` and
 `ANDROID_SDL3_LIBDIR` set in the environment (the developer route above) are used when the
 command names no NDK or APK.
 
-The route is Experimental and unmeasured on a device: a source-owned test title builds through
+The unchanged export route is Experimental and unverified on a physical device: a source-owned test title builds through
 it on Windows, and its library passes the same ELF, dependency and symbol check as the CI
 showcase libraries; no retail title has been played from an unchanged export on a device yet. The one
 device run recorded so far came before [#4100](https://github.com/Jstar269/Nakagawa-Recomp/pull/4100)
@@ -476,13 +476,13 @@ adb push "<pc-data>/exports/android/<disc-id>/title-input-identities/<disc-id>" 
 `<pc-data>` is the PC's Nakagawa data folder. Both folders come from the export, not from the PC's own
 `packages/` and `title-input-identities/` folders beside it.
 
-Open the matching disc's title card and tap **Import and play**. The launcher
-copies the listed files into private staging and checks them against the
-completion manifest and the disc already registered in the library. A valid
-arm64 package is installed and started through the normal Play path. The import
-preserves an existing package or different identity record. The disc and any
-required staged data must already be in the library. Importing a package leaves
-disc picking and staging to the ordinary disc setup route.
+Open the matching disc's title card. Choose **Import and play** if it appears. It is offered only once the
+package check finishes, for a stock library disc without an installed package and with a completion manifest
+in the inbox. If the matching package is already ready, the button is **Play** instead; import does not replace
+an installed package. The launcher copies the listed files into private staging and checks them against the
+completion manifest and registered disc. If accepted, the launcher installs the package and attempts to start
+the game through the normal Play path. A different existing identity record is not replaced. The disc and any
+required staged data must already be in the library; import does not add them.
 
 A build on the phone also needs a C compiler, GNU Make and CPython in the APK. Android lets an
 app run only the programs it ships in its native library folder, so those would ship there as
@@ -941,8 +941,9 @@ translation, with no "isn't responding" dialog; on a device it is not yet measur
 
 The system document picker can supply a display name independently of its document ID. The
 launcher uses that name and checks the provider's declared length when one is available,
-including for a non-seekable stream. The disc wizard and the library's **Add Disc** action show
-the same copy and local write-check progress.
+including for a non-seekable stream. The disc wizard and the library's disc picker show the same copy and
+local write-check progress. In the library, use **Choose a disc image** when it is empty or **Choose an .iso file**
+on the **Add a disc image you own** card when it already lists games.
 
 **Choose font files** takes several documents in one pick, at most 64; a larger pick is refused
 whole, by its count, before anything is copied. Each picked PGF is copied to the launcher's own
@@ -1022,6 +1023,6 @@ holding the import lock can refuse another disc import until its call returns or
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. Pausing the guest, its audio and its clock in the background is not done. |
 | Input | SDL gamepads reach the runtime's ordinary input path. Without a controller the game window draws an on-screen touch pad (#4211): L and R in the top corners, the D-pad and the stick on the left, the face buttons on the right, Select and Start at the bottom, kept out of a display cutout and the system's gesture strips (SDL's safe area). The drawn zones are the zones fingers press, from one table (`nk_touch_zones` in `src/core/nk_input_profile.h`). While a game controller is open the pad hides and touches on it press nothing (a finger held as the controller connects lets go; touch works again as soon as the last controller disconnects). A keyboard with arrow keys or a TV remote, which SDL opens on Android as a gamepad, does not count: the runtime counts a gamepad as a game controller only when it has a stick (two axes) or a hat, SDL's own test for a device that is a controller, so with one the pad stays; it also hides while the pause overlay or the game's on-screen keyboard has the input; `SR_TOUCH_PAD=0` turns it off, touch and drawing both. Checked by host selftests and drawn by the in-game UI's selftest on a headless device; no device has run it. |
 | Video | The FFmpeg H.264 subset builds for Android; it has not been run on a device. |
-| Devices | The APK has run only in the emulator. The native test set has run on one physical arm64 device, an Android 16 handheld with a Snapdragon 7 Gen 4-class SoC ([Native tests on a device](#native-tests-on-a-device)). Memory and API floors have not been measured. |
+| Devices | The showcase APK results above are from the emulator. The earlier physical-device retail test required replacing the game's profile by hand; an unchanged PC export is still unverified. The native test set has run on one physical arm64 Android 16 handheld ([Native tests on a device](#native-tests-on-a-device)). Memory and API floors have not been measured. |
 
 <!-- issue-links: #360 -->
