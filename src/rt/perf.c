@@ -1381,7 +1381,9 @@ static void report_if_due(uint64_t now) {
 
 #ifdef SR_PROFILER_SELFTEST
 void sr_perf_test_set_report_sink(SrPerfReportSink sink) { s_report_sink = sink; }
+#endif
 
+#if defined(SR_PROFILER_SELFTEST) || defined(SR_VIDEOREC_SELFTEST)
 /* Make the current interval due and report it, so a selftest need not wait a second. */
 void sr_perf_test_force_report(void) {
     uint64_t now = raw_now_ns();

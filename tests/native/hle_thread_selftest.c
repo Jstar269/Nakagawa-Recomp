@@ -4667,7 +4667,7 @@ static void test_timing_package_activation(void) {
     sr_flight_test_disable();
 
 #ifdef SR_SDL3VK
-    volatile uint32_t updates = 41u;
+    volatile uint32_t updates = 0u;
     sr_enhancement_register_updates(&updates);
     sr_enhancement_update_begin();
     expect(!hud_updates_active, "F3: registration without a timing package stays hidden");
@@ -4678,18 +4678,25 @@ static void test_timing_package_activation(void) {
     hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
 #ifdef SR_SDL3VK
     expect(!hud_updates_active, "F3: timing without a registered counter stays hidden");
+    /* Data-only timing packages activate and register a zero but never begin an update. */
     sr_enhancement_register_updates(&updates);
-    expect(hud_updates_active && hud_updates_begun == 41u, "F3: publish initial registered count");
+    expect(!hud_updates_active, "F3: data-only timing has no updates to display");
+    updates = 41u;
+    sr_enhancement_register_updates(&updates);
+    expect(!hud_updates_active, "F3: registration alone is not an observed update");
     updates++;
     sr_enhancement_update_begin();
     expect(hud_updates_active && hud_updates_begun == 42u, "F3: publish at update start without a wait");
     sr_enhancement_register_updates(&updates);
-    expect(hud_updates_begun == 42u, "F3: re-registration does not invent a reset");
+    expect(hud_updates_active && hud_updates_begun == 42u, "F3: re-registration does not invent a reset");
     updates = 0u;
     sr_enhancement_register_updates(&updates);
     expect(hud_updates_active && hud_updates_begun == 0u, "F3: actual zero is visible");
     sr_enhancement_register_updates(NULL);
     expect(!hud_updates_active, "F3: unregister removes the sample");
+    sr_enhancement_register_updates(&updates);
+    expect(!hud_updates_active, "F3: a fresh registration cannot inherit an observed boundary");
+    sr_enhancement_register_updates(NULL);
 #endif
     expect(g_timing_package_on == 1, "timing package: activation sets the run's timing switch");
     expect(timing_selftest_read(events_path, text, sizeof(text)) &&

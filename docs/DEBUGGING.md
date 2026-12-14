@@ -2669,8 +2669,10 @@ The Vulkan runtime (`src/rt/gpu_sdl3vk/`) includes an opt-in in-game performance
   - **VBlank Rate**: Cadence of the scheduler's VBlank ticks in Hertz.
   - **Audio Status**: Whether the host audio stream is actively producing output (`Active` vs. `Inactive`).
   - **Updates begun** (active Ace timing package): `Updates begun 1234  20.567 s` pairs the cumulative number of
-    logic updates started at the package's update boundary with elapsed host seconds since the run began. The clock
-    keeps running through pauses and loads. Toggling F3 resets neither value. To measure updates per real second
+    logic updates started at the package's update boundary with elapsed host seconds since the run began. The line
+    appears only after the first observed update start. Data-only packages without an update boundary never show it.
+    A real reset to zero after counting starts stays visible. The clock keeps running through pauses and loads.
+    Toggling F3 resets neither value. To measure updates per real second
     in a clip, subtract the first count from the second and divide by the difference in seconds. Use two samples
     from the same run without a counter reset or wrap between them. A load alone does not reset the displayed count.
   - **60 FPS logic** (enhancement builds only): when a 60 Hz logic package runs below 57 updates per second for

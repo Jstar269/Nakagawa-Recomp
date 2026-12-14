@@ -3401,6 +3401,17 @@ static void draw_profile_hud(SDL_Renderer *ren, int w, int h, double game_fps, d
 
 static int overlay_format_order(VkFormat fmt, int *rgba);
 
+static void draw_hud_updates(int hud_w, float y, const char *updates) {
+    /* Long runs can outgrow the 29 full-width glyphs inside the performance HUD's border. */
+    const float width = (float)strlen(updates) * SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE;
+    const float scale = width > hud_w - 8 ? (hud_w - 8) / width : 1.0f;
+    const float x = width <= hud_w - 24 ? 12.0f : 4.0f;
+    SDL_SetRenderDrawColor(s_hud_ren, 120, 220, 255, 255);
+    SDL_SetRenderScale(s_hud_ren, scale, 1.0f);
+    SDL_RenderDebugText(s_hud_ren, x / scale, y, updates);
+    SDL_SetRenderScale(s_hud_ren, 1.0f, 1.0f);
+}
+
 /* With `with_hud` the HUD, else the slowed-logic notice alone in a box of its own (`slowed`,
  * at `slow_rate` updates/s), copied at the top left. Its surface is 8-bit RGBA or BGRA, so a
  * swapchain in any other format (10-bit, half float) gets no HUD, as it gets no pause overlay.
@@ -3455,7 +3466,8 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
     char updates[64];
     const int show_updates = with_hud && sr_perf_hud_updates_text(updates, sizeof(updates));
     if (profile) {
-        draw_profile_hud(s_hud_ren, hud_w, hud_h, game_fps, per_frame, vblank_hz);
+        /* The graph ends inside the profile panel, above any slowdown notice. */
+        draw_profile_hud(s_hud_ren, hud_w, PROFILE_HUD_H, game_fps, per_frame, vblank_hz);
     } else {
         const float step = show_updates ? 16.0f : 20.0f;
         /* -1: no backend query registered, so the status is unknown. */
@@ -3486,17 +3498,7 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
                  audio_active > 0 ? "Active" : (audio_active == 0 ? "Inactive" : "Unknown"));
         SDL_RenderDebugText(s_hud_ren, 12, 10 + 4 * step, line);
     }
-    if (show_updates) {
-        /* Leave the graph and the separate slowdown notice clear. Long runs can outgrow
-         * the 29 full-width glyphs that fit inside the performance HUD's border. */
-        const float width = (float)strlen(updates) * SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE;
-        const float scale = width > hud_w - 8 ? (hud_w - 8) / width : 1.0f;
-        const float x = width <= hud_w - 24 ? 12.0f : 4.0f;
-        SDL_SetRenderDrawColor(s_hud_ren, 120, 220, 255, 255);
-        SDL_SetRenderScale(s_hud_ren, scale, 1.0f);
-        SDL_RenderDebugText(s_hud_ren, x / scale, profile ? 158 : 90, updates);
-        SDL_SetRenderScale(s_hud_ren, 1.0f, 1.0f);
-    }
+    if (show_updates) draw_hud_updates(hud_w, profile ? 158 : 90, updates);
     if (slowed) {
         char notice[64];
         sdl3vk_logic_notice_text(notice, sizeof(notice), slow_rate);
