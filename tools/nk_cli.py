@@ -5292,7 +5292,7 @@ _new_bringup_report = new_bringup_report
 
 
 def _update_issues(report: dict, values) -> None:
-    allowed = {118, 280, 308, 313}
+    allowed = {118, 280, 308, 313, 1139, 4323}
     report["issue_numbers"] = sorted(
         set(report["issue_numbers"]) | {value for value in values if value in allowed}
     )
@@ -6132,7 +6132,7 @@ def _runtime_import_rows(output: str, imports: list[dict]) -> list[dict]:
 
 # The runtime's named stops (src/rt). The dispatcher, GE and I/O boundaries print
 # "SEMANTIC_BOUNDARY: <code>; ..." (a few "<code>: ..."); an import the runtime cannot serve
-# as called prints "UNSUPPORTED_IMPORT: <import> <detail>; the run stops here (#308)"; other
+# as called prints "UNSUPPORTED_IMPORT: <import> <detail>; the run stops here (#N)"; other
 # refusals print "<TAG>: ..." ending "the run stops here (#N)" or "stops at <boundary>".
 _RUNTIME_SEMANTIC_BOUNDARY = re.compile(r"^SEMANTIC_BOUNDARY: ([A-Za-z][A-Za-z0-9_-]{0,95})[;:] ")
 _RUNTIME_IMPORT_STOP = re.compile(
@@ -6162,6 +6162,30 @@ def runtime_stop(output: str) -> tuple[str, str] | None:
         elif match := _RUNTIME_NAMED_STOP.fullmatch(line):
             stop = ("BOUNDARY", match.group(1))
     return stop
+
+
+def _import_stop_issue(name: str | None) -> int:
+    # Match hle_import_stop_issue in src/rt/hle.c, regardless of the number a log cites.
+    if name:
+        if name.startswith("sceNetAdhoc"):
+            return 1139
+        if name.startswith(("sceNet", "sceHttp", "sceSsl")):
+            return 4323
+    return 308
+
+
+def _runtime_import_issues(rows: list[dict], stop: tuple[str, str] | None) -> list[int]:
+    issues = []
+    for row in rows:
+        name = row["nid_name"]
+        if name is None:
+            # Use the same public NID corpus as the analyzer when stderr only gives the NID.
+            from import_audit import _corpus_nid_names
+            name = _corpus_nid_names().get(int(row["nid"], 16))
+        issues.append(_import_stop_issue(name))
+    if stop and stop[0] == "IMPORT":
+        issues.append(_import_stop_issue(stop[1]))
+    return issues or [308]  # Legacy unstructured import diagnostics have no public identifier.
 
 
 def runtime_output_kind(output: str, runtime_imports: list[dict]) -> str:
@@ -7281,7 +7305,6 @@ def _bringup_prepare_import(st):
             report["counts"]["encrypted_modules"] = sum(
                 candidate["kind"] == "encrypted-prx" for candidate in module_candidates
             )
-            _update_issues(report, [308])
             # Every candidate must resolve to a plain module; the shared intake
             # (_declare_experimental_disc_modules) is the player's build route's too.
             try:
@@ -7370,8 +7393,6 @@ def _bringup_prepare_import(st):
         print(_bringup_human_summary(report))
         return 1
     set_stage(report, "prepare_import", "PASS", int((time.perf_counter() - started) * 1000))
-    if not metadata.matched_profile:
-        _update_issues(report, [308])
     st.manifest = manifest
     st.module_dir = module_dir
     st.selected_elf = selected_elf
@@ -7444,7 +7465,7 @@ def _bringup_analyze(st):
         print(_bringup_human_summary(report))
         return 1
     set_stage(report, "analyze", "PASS", int((time.perf_counter() - started) * 1000))
-    _update_issues(report, [308] if report["unsupported_imports"] else [])
+    _update_issues(report, (_import_stop_issue(row["nid_name"]) for row in report["unsupported_imports"]))
     st.sources = sources
     st.unsupported_imports = unsupported_imports
 
@@ -7816,8 +7837,9 @@ def _bringup_launch(st):
                 if (report["runtime_imports"] or "unknown nid" in folded
                       or "unimplemented import" in folded
                       or (report["runtime_output_kind"] == "SEMANTIC_BOUNDARY"
-                          and stop[0] == "IMPORT")):
-                    failure, issues = "UNSUPPORTED_IMPORT", [308]
+                          and stop and stop[0] == "IMPORT")):
+                    failure = "UNSUPPORTED_IMPORT"
+                    issues = _runtime_import_issues(report["runtime_imports"], stop)
                 elif (report["runtime_output_kind"] == "UNSUPPORTED_INSTRUCTION"
                       or "unsupported instruction" in folded or "aot-gap" in folded):
                     failure, issues = "UNSUPPORTED_INSTRUCTION", [118]
@@ -7889,6 +7911,10 @@ def _bringup_launch(st):
 def _bringup_finish(st: Any) -> int:
     """Write the report and return the exit code."""
     report, report_path = st.report, st.report_path
+    # Experimental intake has its own preflight check. For an import stop, the top-level
+    # issues already describe the import evidence; intake alone is not another blocker.
+    if not st.metadata.matched_profile and report["failure_class"] != "UNSUPPORTED_IMPORT":
+        _update_issues(report, [308])
     report_written = _write_bringup_report(report, report_path)
     print(_bringup_human_summary(report))
     if not report_written:
