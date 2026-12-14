@@ -21731,6 +21731,18 @@ static void test_memstick_refusal_cards(const char *self) {
          NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE)},
         {"SAVES_NOT_MOVED: MIGRATION_DESTINATION_CONFLICT", NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE),
          NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE)},
+        {"MIGRATION_PATH_TOO_LONG", NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_TITLE),
+         NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_MESSAGE)},
+        {"SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG", NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_TITLE),
+         NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_MESSAGE)},
+        {"SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG_X", NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE),
+         NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE)},
+        /* A folder-specific reason that names no folder has nothing to leave out, so it takes
+           the plain card and never offers Start without. */
+        {"SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE", NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE),
+         NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE)},
+        {"SAVES_NOT_MOVED: MIGRATION_SOURCE_CHANGING", NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE),
+         NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE)},
         {"SAVES_NOT_MOVED", NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE),
          NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE)},
         {"SAVES_NOT_MOVED: MIGRATION_PLAN_IO", NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE),
@@ -21758,6 +21770,29 @@ static void test_memstick_refusal_cards(const char *self) {
         assert(!player_app_launch_finish(app, work));
         memstick_refusal_card_is(app, refusals[i].raw, refusals[i].title, refusals[i].message);
         assert(strcmp(app->last_error.boundary_text, refusals[i].raw) == 0);
+        assert(app->last_error.leave_out_saves[0] == '\0');
+        assert(!strstr(app->last_error.message, "Start without"));
+    }
+
+    /* The words of the path card, not only which macro it takes: it says what happened, that
+       nothing was changed, and what to do, as docs/FAILURE_CODES.md does. */
+    {
+        memset(work, 0, sizeof(*work));
+        work->game_index = 0;
+        work->game = app->games[0];
+        work->failed_step = PLAYER_LAUNCH_STEP_START;
+        work->result = NK_ERROR_PROCESS_SPAWN;
+        snprintf(work->session.last_error, sizeof(work->session.last_error), "%s",
+                 "SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG");
+        assert(!player_app_launch_finish(app, work));
+        const ErrorState *card = &app->last_error;
+        assert(strcmp(card->title, "The saves folder path is too long") == 0);
+        assert(strstr(card->message, "The game was not started."));
+        assert(strstr(card->message, "longer than the system allows"));
+        assert(strstr(card->message, "Your saves were not changed."));
+        assert(strstr(card->message, "has to move to a shorter path"));
+        assert(strstr(card->message, "docs/FAILURE_CODES.md, MIGRATION_PATH_TOO_LONG"));
+        assert(!strstr(card->message, "could not resume"));
     }
 
     /* The folder-specific cards keep their route: the named folder and Start without. */
@@ -21790,6 +21825,9 @@ static void test_memstick_refusal_cards(const char *self) {
         /* Leaving out a retired game's folder is persistent. A later import is not guaranteed. */
         assert(strstr(card->message, "Back to library") != NULL);
         assert(strstr(card->message, "keeps the originals") != NULL);
+        /* True after the move has finished too: a listed folder is left out for good. */
+        assert(strstr(card->message, "leaves the listed folders out of the move") != NULL);
+        assert(strstr(card->message, "unless they change") == NULL);
         assert(strstr(card->message, "if offered") != NULL);
 
         /* More names than fit on the card must not hide the decision or any copied IDs. */
@@ -21825,6 +21863,70 @@ static void test_memstick_refusal_cards(const char *self) {
         assert(strcmp(player_error_retry_label(card), NK_UI_STR(ERROR_SAVES_START_WITHOUT)) == 0);
     }
     work->session.stick_move_folders[0] = '\0';
+
+    /* Live: a saves folder deep enough that the move's longest path does not fit is refused
+       before any record is written. Lengths are tried upward from where a start still fits;
+       the first refusal must be this card, with nothing written and the old save as it was.
+       Linux only: the case places the saves folder through XDG_DATA_HOME, which the Windows,
+       macOS and Android data folders do not read. The table rows above cover the card's
+       mapping there. */
+#if !defined(__linux__) || defined(__ANDROID__)
+    puts("[PLAYER_STATE_TEST] a too-long saves folder is refused before any record SKIP "
+         "(the case sets the saves folder through XDG_DATA_HOME)");
+#else
+    {
+        char was[NK_MAX_PATH], base[NK_MAX_PATH];
+        snprintf(was, sizeof(was), "%s", getenv("XDG_DATA_HOME"));
+        native_test_set_env("XDG_DATA_HOME", root);
+        assert(nk_platform_get_path(NK_PATH_SAVES, base, sizeof(base)));
+        const size_t suffix = strlen(base) - strlen(root);
+        bool refused = false;
+        for (size_t want = NK_MAX_PATH - 70u; want < NK_MAX_PATH && !refused; ++want) {
+            char deep[NK_MAX_PATH + 64], deep_saves[NK_MAX_PATH];
+            size_t used = (size_t)snprintf(deep, sizeof(deep), "%s%cd%u", root, sep,
+                                           (unsigned)want);
+            const size_t target = want - suffix;
+            if (used + 2u > target) continue;
+            while (target - used > 61u) {
+                deep[used++] = sep;
+                memset(deep + used, 'p', 50u);
+                used += 50u;
+            }
+            deep[used++] = sep;
+            memset(deep + used, 'q', target - used);
+            deep[target] = '\0';
+            native_test_set_env("XDG_DATA_HOME", deep);
+            assert(nk_platform_get_path(NK_PATH_SAVES, deep_saves, sizeof(deep_saves)));
+            assert(strlen(deep_saves) == want);
+            assert(nk_platform_mkdir_p(deep_saves));
+            char deep_owner[NK_MAX_PATH + 32];
+            snprintf(deep_owner, sizeof(deep_owner), "%s%c%s", deep_saves, sep, game.disc_id);
+            MemstickOldFile old[1];
+            memstick_old_file(&old[0], deep_owner, "PSP/SAVEDATA/CARDSAVE01/DATA.BIN", "kept");
+            memset(&app->last_error, 0, sizeof(app->last_error));
+            if (player_app_launch_game(app, 0)) {
+                nk_launch_wait(&app->launch_session, 10000);
+                nk_launch_stop(&app->launch_session);
+                app->is_game_running = false;
+                continue;
+            }
+            refused = true;
+            memstick_refusal_card_is(app, "SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG",
+                                     NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_TITLE),
+                                     NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_MESSAGE));
+            assert(!app->launch_session.shared_stick_lock.held);
+            NkMemstickPaths deep_paths;
+            assert(nk_memstick_layout_paths(deep_saves, &deep_paths));
+            assert(nk_platform_path_missing(deep_paths.record));
+            assert(nk_platform_path_missing(deep_paths.migration));
+            assert(nk_platform_path_missing(deep_paths.staging));
+            assert(nk_platform_path_missing(deep_paths.stick));
+            memstick_old_files_unchanged(old, 1u);
+        }
+        assert(refused);
+        native_test_set_env("XDG_DATA_HOME", was);
+    }
+#endif
     free(work);
     free(app);
     native_test_assert_real_config_untouched();

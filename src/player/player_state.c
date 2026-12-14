@@ -7700,8 +7700,9 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
                      : NK_UI_STR(ERROR_SAVES_UNREADABLE_FORMAT), named);
     }
     /* With no folder to name, the card follows the reason's codes, matched whole: a newer or
-       damaged record, too little space, a damaged journal or a taken destination each name what
-       helps; any other code gets the generic card, which promises nothing about what changed. */
+       damaged record, too little space, a damaged journal, a taken destination or a saves folder
+       too deep for the move each name what helps; any other code gets the generic card, which
+       promises nothing about what changed. */
     const char *title = NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE);
     if (!folders[0]) {
         const char *text = NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE);
@@ -7720,6 +7721,11 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
         } else if (player_stick_reason_names(reason, "MIGRATION_DESTINATION_CONFLICT")) {
             title = NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE);
             text = NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE);
+        } else if (player_stick_reason_names(reason, "MIGRATION_PATH_TOO_LONG")) {
+            /* Every route that names it writes only Nakagawa's own records and copies, never an
+               old save folder; the first check runs before any record is written. */
+            title = NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_TITLE);
+            text = NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_MESSAGE);
         } else if (!player_launch_code_is(reason, "SAVES_NOT_MOVED")) {
             /* A layout or move code of its own, not named with SAVES_NOT_MOVED: the saves
                were not being moved, so the title does not say so. */
