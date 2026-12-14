@@ -333,27 +333,31 @@ another copy of Nakagawa that uses the same data folder, stops with `STICK_IN_US
 that is running: close it, then start the other. While a game runs, the Saves page does not change
 the stick either.
 
-**The first start moves your saves.** The first time a built game starts, Nakagawa copies the saves
+**The first start copies your saves.** The first time a built game starts, Nakagawa copies the saves
 from the old per-game folders onto the shared stick before the game starts. The start screen shows
 "Moving your saves to the shared Memory Stick" and how many saves are copied. **Cancel** stops
 after the save being copied and goes back to the library; the next start carries on from there,
 and so does the next start after a crash. The old folders are only read, and they stay your saves
-until the move finishes, so when one changed in between (an older player saved into it, say), the
-next start sets the unfinished copy aside in `saves/.nakagawa-migration/set-aside-<date>` and moves
+until the copy finishes, so when one changed in between (an older player saved into it, say), the
+next start sets the unfinished copy aside in `saves/.nakagawa-migration/set-aside-<date>` and copies
 the saves again from the old folders as they are now (`MIGRATION_RESTARTED` in the log). When the
 move finishes, the game starts, and from then on each game's Saves page works on its saves on the
 shared stick. When two old folders held different versions of one save, the library says once which
 copy is on the stick and where the other is kept, and the game's Saves page lists its kept copies.
 
-**Start without these saves.** When old folders cannot be read, or change while the move is being
-planned or copied, the game does not start, and the card (`SAVES_NOT_MOVED`) names the folders.
-**Start without these saves** moves the rest and leaves those folders as they are. You can bring their saves
-in later with **Bring in** on the game's Saves page, which copies a save from the game's old folder
-and never overwrites one: when the stick already has a different version, the stick's stays and the
-old folder's goes to `Kept copies`.
+**Start without these saves.** If the first copy stops because old folders cannot be read or have changed,
+the game does not start. If Nakagawa knows which folders to skip, it lists them or shows a count.
+Choose **Copy details** for the list. If you need those saves now, choose **Back to library** and leave the
+save folders and any copies in place.
 
-**Before you go back to an older player.** An older player (v0.0.4 or earlier) does not know the
-shared stick and reads only the per-game folders, which hold your saves as they were before the
+If offered, **Start without these saves** retries the launch without copying those folders. It leaves the
+originals in place. Once the shared stick is ready, a skipped folder is not brought in automatically.
+When the folder is readable, use **Bring in** on the matching game's **Saves** page if the action is
+available. If the stick already holds a different version, it stays active and the imported copy goes to
+`Kept copies`.
+
+**Before you go back to an older player.** An older player (v0.0.4 or earlier) starts its games from
+the per-game folders only, which hold your saves as they were before the
 move. To carry on from a newer save there, close Nakagawa and copy that game's save folders from
 `saves/Memory Stick/PSP/SAVEDATA` into the game's own folder, `saves/<DISC_ID>/PSP/SAVEDATA`. When
 you come back, **Bring in** offers what the older player saved since.

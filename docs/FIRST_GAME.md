@@ -198,10 +198,11 @@ and loaded the save you expect. A normal profile uses the same data folders as b
 ([updating](SETUP.md#install-update-and-uninstall-windows)).
 
 **On `main`,** the first start of a built game copies the saves of older per-game folders, v0.0.4's included, onto the
-shared Memory Stick and leaves the old folders as they are. If it shows **Your saves could not be moved**
-(`SAVES_NOT_MOVED`), stop and keep your backup and the message. Do not choose **Start without these saves** if you
-want to carry on from the old save. From then on the game saves on the shared Memory Stick, and that progress is not
-copied back into the old folders. A v0.0.4 player reads only the old folders, so going back to v0.0.4 shows the saves
+shared Memory Stick and leaves the old folders as they are. If a card about your saves stops the game from starting,
+choose **Back to library**. Keep the save folders and your backup in place. Use **Copy details** if
+you need help. Do not choose **Start without these saves** if you need those saves now. After a successful upgrade,
+the game saves on the shared Memory Stick, and that progress is not
+copied back into the old folders. A v0.0.4 player starts its games from the old folders only, so going back to v0.0.4 shows the saves
 as they were before the update. The progress made on `main` is not lost: it stays on the shared Memory Stick
 ([before you go back](SETUP.md#your-saves-the-shared-memory-stick)).
 
