@@ -5406,8 +5406,12 @@ compare to learn *that* something diverged; single-step to learn *where*.
 
 ### Loop A — VFPU differential fuzz (highest value)
 
-VFPU is under-documented, `assets/vfpu/` tables are PPSSPP-derived, and PPSSPP approximates parts
-of it. Generate random (opcode, prefix, register state) → execute on hardware → compare against
+The VFPU is under-documented and the tables in `assets/vfpu/` come from PPSSPP. The PPSSPP 2.0
+release notes report bit-exact agreement with the PSP across all CPU backends for dot products
+and special functions such as sine, cosine and exponentiation. We still need PSP measurements
+for the operations and inputs we test here.
+
+Generate random (opcode, prefix, register state) → execute on hardware → compare against
 `sr_vfpu_interp` → minimize → regression test. Fully mechanical, no game content, serves #36.
 Target prefixes, NaN propagation, rounding modes, `vrot`, divide-by-zero, denormals.
 Bulk fuzz is still unbuilt; the measured Group-A/Group-B fixture cells indexed
@@ -5442,22 +5446,26 @@ Adrenaline and ARK-4 do not reimplement the PSP kernel — they modify PspEmu to
 | --- | --- | --- |
 | PSP | real silicon | real Sony firmware |
 | Vita ePSP | emulated on ARM | **real Sony firmware** |
-| PPSSPP | reimplemented | reimplemented |
+| PPSSPP 2.0 | emulated | Reimplemented kernel and a mix of HLE and PSP library code |
 | This project | reimplemented | reimplemented |
 
-That split makes the disagreement pattern diagnostic:
+PPSSPP 2.0 can run the disc's `sceFont` module with fonts from installed firmware. It can load
+`sceMpeg` from the disc or firmware. Running the PSP implementation of `sceMp4` requires both
+firmware modules, `mp4msv.prx` and `libmp4.prx`.
 
-| Pattern | Conclusion |
+Before interpreting a disagreement, compare the inputs, firmware versions, loaded modules and
+settings. Use the pattern to choose what to investigate next.
+
+| Pattern | Next check |
 | --- | --- |
-| PSP = Vita, PPSSPP differs | PPSSPP bug |
-| PSP = PPSSPP, Vita differs | ePSP emulation artifact; discount the Vita for that class |
-| PSP differs from both | Real silicon behaviour both emulators approximate — highest value |
-| PSP ≠ Vita on kernel behaviour | Implicates the CPU-emulation layer or a firmware version gap |
+| PSP = Vita, PPSSPP differs | Check which PPSSPP backend or library ran the probe. |
+| PSP = PPSSPP, Vita differs | Repeat the probe on ePSP before using the Vita as a proxy for this class. |
+| PSP differs from both | Minimize the case and confirm the result on PSP hardware. |
+| PSP ≠ Vita on kernel behaviour | Check for firmware differences and isolate the effect of CPU emulation. |
 
-**Calibrate before trusting.** Run the same microtest corpus on both devices. Where they agree, the
-Vita is an empirically validated proxy *for that class*; where they diverge, the ePSP approximation
-boundary is mapped. This replaces assumption with measurement, and the calibration corpus itself
-becomes a committable regression asset.
+**Calibrate before trusting.** Run the same microtest corpus on both devices. Treat the Vita as
+a proxy only for the cases where its results agree with the PSP. Record discrepancies in the
+regression corpus and leave the cause open until a probe isolates it.
 
 **Do not use the Vita for instruction semantics.** Recording an emulation layer's approximations as
 hardware truth would produce something that looks like tier-1 evidence and is not.
