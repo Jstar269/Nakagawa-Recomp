@@ -9560,10 +9560,22 @@ void player_app_remove_prerequisites(PlayerApp *app) {
                              "Back to settings", VIEW_SETTINGS);
         return;
     }
-    /* Rebuild all can be running behind the confirmation card. */
+    /* The build queue goes on: it starts its next game once the one that builds has ended
+       and been checked, and that game would find the tools gone (#4457). A paused or held
+       queue starts nothing by itself, so its games alone do not hold the tools (#4449); the
+       notice below says what Resume will need then. */
+    static const char queue_goes_on_text[] =
+        "The build queue is still building games. Wait for it to finish, or pause it, then "
+        "remove the build tools.";
+    bool queue_goes_on = player_app_build_queue_has_waiting(app) &&
+                         !app->rebuild_queue.paused && !player_app_build_queue_held(app);
+    /* A build can be running behind the confirmation card. When it is one of the queue's
+       games, waiting for it alone is not enough. */
     if (app->build_session.is_building) {
         player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
-                             "Wait for the package build to finish, then remove the build tools.",
+                             queue_goes_on ? queue_goes_on_text
+                                           : "Wait for the package build to finish, then "
+                                             "remove the build tools.",
                              "Back to settings", VIEW_SETTINGS);
         return;
     }
@@ -9581,6 +9593,17 @@ void player_app_remove_prerequisites(PlayerApp *app) {
                              "Back to settings", VIEW_SETTINGS);
         return;
     }
+    /* Between two queued builds is_building is false: the one that ended waits for its
+       package check, and then the next waits for the queue's next step. */
+    if (queue_goes_on) {
+        player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use", queue_goes_on_text,
+                             "Back to settings", VIEW_SETTINGS);
+        return;
+    }
+    bool queue_pending = false;
+    for (int i = 0; app->rebuild_queue.active && i < app->rebuild_queue.count; i++) {
+        if (app->rebuild_queue.entries[i].state == PLAYER_REBUILD_PENDING) queue_pending = true;
+    }
     char data_root[NK_MAX_PATH];
     char code[48];
     char message[512];
@@ -9594,8 +9617,11 @@ void player_app_remove_prerequisites(PlayerApp *app) {
             app->prerequisites.items.items[i].installed = false;
         app->prerequisites.item_count = 0;
         app->prerequisites.phase = PLAYER_PREREQ_IDLE;
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
-                 "The downloaded build tools were removed.");
+        snprintf(app->settings_notice, sizeof(app->settings_notice), "%s",
+                 queue_pending && package_builder_toolchain_download_available()
+                     ? "The downloaded build tools were removed. The build queue will ask to "
+                       "download them again when it goes on."
+                     : "The downloaded build tools were removed.");
         player_app_set_view(app, VIEW_SETTINGS);
         return;
     }
