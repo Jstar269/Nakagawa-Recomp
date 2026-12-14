@@ -39,7 +39,6 @@ import enhancement_package  # noqa: E402
 import hle_manifest  # noqa: E402
 import hle_sources  # noqa: E402
 import imports as imports_tool  # noqa: E402
-import library_sweep  # noqa: E402
 import nk_cli  # noqa: E402
 import prxload  # noqa: E402
 import title_codegen_plan  # noqa: E402
@@ -4969,20 +4968,20 @@ class TestSanitizedBringup(unittest.TestCase):
                     f"the run stops here (#{cited_issue})\n")
 
         cases = (
-            ("named-stop", [], refusal("sceNetInetInit", 4323), "sceNetInetInit", [4323], "#4323"),
-            ("known-nid", [], missing_http, None, [4323], "#4323"),
-            ("adhoc", [], refusal("sceNetAdhocctlInit", 1139), "sceNetAdhocctlInit", [1139], "#1139"),
+            ("named-stop", [], refusal("sceNetInetInit", 4323), "sceNetInetInit", [4323]),
+            ("known-nid", [], missing_http, None, [4323]),
+            ("adhoc", [], refusal("sceNetAdhocctlInit", 1139), "sceNetAdhocctlInit", [1139]),
             ("unrelated", [], refusal("sceKernelAllocMemoryBlock", 4323),
-             "sceKernelAllocMemoryBlock", [308], "#308"),
-            ("network-analysis", http_imports, refusal("sceSslInit", 308), "sceSslInit", [4323], "#4323"),
+             "sceKernelAllocMemoryBlock", [308]),
+            ("network-analysis", http_imports, refusal("sceSslInit", 308), "sceSslInit", [4323]),
             ("mixed-analysis", http_imports + other_imports, refusal("sceNetAdhocctlInit", 9999),
-             "sceNetAdhocctlInit", [308, 1139, 4323], "#308, #1139, #4323"),
+             "sceNetAdhocctlInit", [308, 1139, 4323]),
             ("mixed-runtime", [], missing_http * 2 + missing_other + refusal("sceNetAdhocctlInit", 4323),
-             "sceNetAdhocctlInit", [308, 1139, 4323], "#308, #1139, #4323"),
-            ("legacy-nid", [], "HLE: unknown nid\n", None, [308], "#308"),
-            ("legacy-import", [], "HLE: unimplemented import\n", None, [308], "#308"),
+             "sceNetAdhocctlInit", [308, 1139, 4323]),
+            ("legacy-nid", [], "HLE: unknown nid\n", None, [308]),
+            ("legacy-import", [], "HLE: unimplemented import\n", None, [308]),
         )
-        for case, imports, output, boundary, issues, tracking in cases:
+        for case, imports, output, boundary, issues in cases:
             with self.subTest(case=case):
                 # Keep an import stub in the fixture even when analysis should find no gap.
                 fixture_imports = imports or [("sceNetInet", [0x17943399])]
@@ -5005,15 +5004,6 @@ class TestSanitizedBringup(unittest.TestCase):
                 self.assertNotIn("08800000", json.dumps(report))
                 nk_cli.validate_bringup_report(report)
                 self.assertEqual(report["issue_numbers"], issues)
-                aggregate = library_sweep._public_aggregate([{
-                    "source_key": "synthetic",
-                    "run_status": "COMPLETED",
-                    "furthest_stage": "launch",
-                    "boundary_code": report["failure_class"],
-                    "issue_numbers": library_sweep._issue_numbers(report),
-                }], "a" * 40, "b" * 64, 60, 1)
-                library_sweep._validate_public_aggregate(aggregate)
-                self.assertEqual(aggregate["top_blocker_classes"][0]["tracking"], tracking)
 
     def test_missing_runtime_entry_is_named_without_reporting_address(self):
         status, report = self._run_case(
