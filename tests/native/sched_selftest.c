@@ -167,10 +167,20 @@ int sr_aot_return_boundary_scope_end(CpuState *s,
 static int g_test_gui_on;
 static unsigned g_test_pumps;
 static uint64_t g_test_pump_last_ns, g_test_pump_max_gap_ns;
+/* The held-pump seam (#4335): the next pump "blocks" for g_test_pump_block_ns of host time, as
+ * Windows' move/size loop holds the pumping thread, once. With g_test_pump_block_held the window
+ * system also reports the hold from inside the pump, as SDL's live-resize expose does. */
+static uint64_t g_test_pump_block_ns;
+static int g_test_pump_block_held;
 int gui_on(void) { return g_test_gui_on; }
 void gui_pump(void) {
     uint64_t gap = g_test_host_ns - g_test_pump_last_ns;
     if (gap > g_test_pump_max_gap_ns) g_test_pump_max_gap_ns = gap;
+    if (g_test_pump_block_ns) {
+        if (g_test_pump_block_held) sched_host_pump_held();
+        g_test_host_ns += g_test_pump_block_ns;
+        g_test_pump_block_ns = 0;
+    }
     g_test_pump_last_ns = g_test_host_ns;
     g_test_pumps++;
 }
@@ -516,6 +526,24 @@ static void pause_test_audio_leave(void) {
     g_test_host_ns += g_pause_test_audio_leave_ns;
 }
 
+/* A synthetic audio device for held pumps (#4335): its play position is the host time it spent
+ * running, and audio_hold/audio_release stop and restart it. */
+static unsigned g_hold_test_audio_holds, g_hold_test_audio_releases;
+static uint64_t g_hold_test_audio_stopped_at, g_hold_test_audio_stopped_ns;
+static int g_hold_test_audio_stopped;
+
+static void hold_test_audio_hold(void) {
+    g_hold_test_audio_holds++;
+    g_hold_test_audio_stopped = 1;
+    g_hold_test_audio_stopped_at = g_test_host_ns;
+}
+
+static void hold_test_audio_release(void) {
+    g_hold_test_audio_releases++;
+    if (g_hold_test_audio_stopped) g_hold_test_audio_stopped_ns += g_test_host_ns - g_hold_test_audio_stopped_at;
+    g_hold_test_audio_stopped = 0;
+}
+
 static int pause_test_busy_reason(void) { return g_pause_test_busy_reason; }
 
 static void pause_test_enter(void) { g_pause_test_enters++; }
@@ -543,6 +571,8 @@ static const SrPauseHost s_pause_test_host = {
     .enter = pause_test_enter,
     .frame = pause_test_frame,
     .leave = pause_test_leave,
+    .audio_hold = hold_test_audio_hold,
+    .audio_release = hold_test_audio_release,
 };
 
 static const SrPauseHost s_pause_test_forbidden_time_host = {
@@ -6588,6 +6618,178 @@ static void test_pause_s6_entry_and_exit_work_are_excluded(void) {
            "S6 the 40 milliseconds spent in audio entry and exit work are excluded");
 }
 
+/* ---- a pump the window system held (#4335) ------------------------------------------------
+ * The held-pump seam (gui_pump above) stands in for Windows' move/size loop: the scheduler's own
+ * pump call, sched_pump_host_window, returns only after the hold. */
+static void hold_test_reset(void) {
+    pause_test_reset(1, 2000u);
+    s_clock_epoch_ns = 1000000u;
+    s_vbl_next_ns = 18000000u;
+    s_vbl_latch_ns = 2000000u;
+    s_vtime_us = 1000u;
+    s_vbl_next_us = s_vtime_us + 16683u;
+    s_vbl_event_period_rem = 0;
+    s_vblank_q_us = 0x7fffffff;
+    s_host_pump_depth = 0u;
+    s_host_pump_audio_held = 0;
+    s_host_block_count = 0u;
+    s_host_pump_valid = 0;
+    g_test_gui_on = 1;
+    g_test_pump_block_ns = 0u;
+    g_test_pump_block_held = 0;
+    g_hold_test_audio_holds = g_hold_test_audio_releases = 0u;
+    g_hold_test_audio_stopped_at = g_hold_test_audio_stopped_ns = 0u;
+    g_hold_test_audio_stopped = 0;
+}
+
+static void hold_test_done(void) {
+    g_test_gui_on = 0;
+    g_test_pump_block_ns = 0u;
+    g_test_pump_block_held = 0;
+    s_cur = -1;
+}
+
+static void test_hold_h1_time_display_waits_and_timers(void) {
+    hold_test_reset();
+    int waiter = mk(0x1181u, TH_WAIT_OBJ, 20);
+    s_tcb[waiter].wait_obj = VBLANK_WAIT_OBJ;
+    s_tcb[waiter].wake = SCHED_WAIT_FOREVER;
+    int sleeper = mk(0x1182u, TH_WAIT_DELAY, 20);
+    s_tcb[sleeper].wake = s_vtime_us + 5000u;
+    s_alarms[0].uid = 0x78u;
+    s_alarms[0].handler = 0x6600u;
+    s_alarms[0].deadline = s_vtime_us + 8000u;
+    s_alarms[0].seq = 1u;
+    s_alarm_live = 1;
+    s_alarm_seq = 1u;
+    g_test_body = pause_test_alarm_body;
+    g_test_pump_block_ns = 2000000000ull;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    vtime_refresh();
+    sched_promote_expired_waits();
+    scheduler_service_pending();
+    expect(s_vtime_us == 1000u && host_us() == 1000u,
+           "H1 guest time stands where it stood before a two-second hold of the pump");
+    expect(g_test_vblank_delivered == 0 && s_vbl_count == 0 && g_test_vcount == 0 &&
+               s_pending_vblanks == 0 && s_tcb[waiter].state == TH_WAIT_OBJ,
+           "H1 no display period and no VBLANK episode is owed for the hold");
+    expect(s_tcb[sleeper].state == TH_WAIT_DELAY && g_pause_test_alarm_calls == 0,
+           "H1 neither a delay nor an alarm expires across the hold");
+    expect(sched_host_block_count() == 1u, "H1 the hold is counted once");
+    g_test_host_ns += 5000000u;
+    vtime_refresh();
+    sched_promote_expired_waits();
+    scheduler_service_pending();
+    expect(s_tcb[sleeper].state == TH_READY && g_pause_test_alarm_calls == 0,
+           "H1 the sleeper wakes after exactly its five millisecond remainder");
+    g_test_host_ns += 3000000u;
+    vtime_refresh();
+    scheduler_service_pending();
+    expect(g_pause_test_alarm_calls == 1,
+           "H1 the alarm runs once at its original eight millisecond remainder");
+    g_test_host_ns += 8700000u;
+    scheduler_progress_time();
+    scheduler_service_pending();
+    expect(g_test_vblank_delivered == 1 && s_vbl_count == 1 && g_test_vcount == 1 &&
+               s_tcb[waiter].state == TH_READY,
+           "H1 the first display period after the hold gives exactly one edge and wakes its waiter");
+    sched_alarm_reset();
+    hold_test_done();
+}
+
+static void test_hold_h2_audio_stops_with_the_guest(void) {
+    hold_test_reset();
+    const uint64_t host0 = g_test_host_ns;
+    const uint64_t vtime0 = s_vtime_us;
+    g_test_pump_block_ns = 2000000000ull;
+    g_test_pump_block_held = 1;
+    sched_host_pump_enter();   /* a present's pump around the scheduler's: measured once */
+    sched_pump_host_window();
+    sched_host_pump_leave();
+    g_test_host_ns += 10000000u;
+    vtime_refresh();
+    expect(g_hold_test_audio_holds == 1u && g_hold_test_audio_releases == 1u &&
+               !g_hold_test_audio_stopped,
+           "H2 the audio device stops once inside the held pump and restarts once after it");
+    const uint64_t played_us = (g_test_host_ns - host0 - g_hold_test_audio_stopped_ns) / 1000u;
+    expect(g_hold_test_audio_stopped_ns == 2000000000ull && played_us == s_vtime_us - vtime0,
+           "H2 the device stands still for the whole hold and plays exactly the guest time that "
+           "passed: no drain and no drift");
+    expect(sched_host_block_count() == 1u, "H2 a pump nested in another is measured once");
+    hold_test_done();
+}
+
+static void test_hold_h3_repeated_holds_accumulate_nothing(void) {
+    hold_test_reset();
+    const uint64_t total0 = s_pause_total_ns;
+    for (int i = 0; i < 5; i++) {
+        g_test_pump_block_ns = 1000000000ull;   /* no expose report: the duration alone counts */
+        sched_pump_host_window();
+        g_test_host_ns += 1000000u;
+        vtime_refresh();
+        sched_promote_expired_waits();
+        scheduler_service_pending();
+    }
+    expect(s_vtime_us == 6000u,
+           "H3 five one-second holds leave only the five milliseconds played between them");
+    expect(g_test_vblank_delivered == 0 && g_test_vcount == 0 && s_pending_vblanks == 0,
+           "H3 no display period is owed for any of them");
+    expect(sched_host_block_count() == 5u && s_pause_total_ns - total0 == 5000000000ull,
+           "H3 each hold is counted and accounted as paused time once");
+    hold_test_done();
+}
+
+static void test_hold_h4_ordinary_pump_is_ordinary_time(void) {
+    hold_test_reset();
+    g_test_pump_block_ns = 10000000u;   /* a slow pump, not a hold */
+    sched_pump_host_window();
+    vtime_refresh();
+    expect(s_vtime_us == 11000u && sched_host_block_count() == 0u,
+           "H4 a ten millisecond pump stays guest time, as before");
+    hold_test_done();
+}
+
+static void test_hold_h5_inflight_save_completes_once(void) {
+    hold_test_reset();
+    s_vbl_next_us = UINT64_MAX;
+    /* A synthetic save in flight: its writer sleeps the 30 ms of guest time the write has left. */
+    int saver = mk(0x1185u, TH_WAIT_DELAY, 20);
+    s_tcb[saver].wake = s_vtime_us + 30000u;
+    g_test_pump_block_ns = 2000000000ull;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    vtime_refresh();
+    sched_promote_expired_waits();
+    expect(s_tcb[saver].state == TH_WAIT_DELAY, "H5 the in-flight save does not complete inside the hold");
+    g_test_host_ns += 29000000u;
+    vtime_refresh();
+    sched_promote_expired_waits();
+    expect(s_tcb[saver].state == TH_WAIT_DELAY, "H5 nor before its own remaining time");
+    g_test_host_ns += 1000000u;
+    vtime_refresh();
+    sched_promote_expired_waits();
+    expect(s_tcb[saver].state == TH_READY, "H5 it completes at its remaining 30 ms");
+    s_tcb[saver].state = TH_RUNNING;   /* it ran and finished; nothing wakes it a second time */
+    g_test_host_ns += 20000000u;
+    vtime_refresh();
+    sched_promote_expired_waits();
+    expect(s_tcb[saver].state == TH_RUNNING, "H5 the save completes exactly once");
+    hold_test_done();
+}
+
+static void test_hold_h6_open_pause_is_not_counted_twice(void) {
+    hold_test_reset();
+    const uint64_t epoch0 = s_clock_epoch_ns;
+    s_pause_active = 1;   /* the pause's own frame pumps; the pause accounts for its time */
+    g_test_pump_block_ns = 1000000000ull;
+    sched_pump_host_window();
+    s_pause_active = 0;
+    expect(s_clock_epoch_ns == epoch0 && sched_host_block_count() == 0u,
+           "H6 a hold inside an open pause is the pause's time, not shifted twice");
+    hold_test_done();
+}
+
 static void pause_force_switch_body(CpuState *s) {
     s->r[16] = 0x11770016u;
     (void)sched_pause_request(SR_PAUSE_SRC_SCRIPT);
@@ -7788,6 +7990,12 @@ int main(int argc, char **argv) {
     test_pause_s4_turbo_quantum_is_shifted();
     test_pause_s5_waits_and_alarms_keep_remaining_time();
     test_pause_s6_entry_and_exit_work_are_excluded();
+    test_hold_h1_time_display_waits_and_timers();
+    test_hold_h2_audio_stops_with_the_guest();
+    test_hold_h3_repeated_holds_accumulate_nothing();
+    test_hold_h4_ordinary_pump_is_ordinary_time();
+    test_hold_h5_inflight_save_completes_once();
+    test_hold_h6_open_pause_is_not_counted_twice();
     test_pause_s7_forces_lone_busy_thread_switch();
     test_pause_s8_defers_illegal_switch_windows();
     test_pause_s9_loop_does_no_guest_work();

@@ -222,6 +222,11 @@ int  sdl3vk_hud_mode(void);
  * in developer mode, then off again. */
 int  sdl3vk_hud_next_mode(int mode, int developer);
 void sdl3vk_set_audio_active_cb(int (*cb)(void));
+/* Every call that pumps the window's events (an input poll, a present's poll, a wait) is
+ * bracketed by enter and leave (#4335). held is called at most once per pump, from inside it,
+ * when the window system reports that it holds the thread (Windows' move/size loop, seen as
+ * SDL's live-resize expose); it must only set state and stop the audio device. Any may be NULL. */
+void sdl3vk_set_pump_observer(void (*enter)(void), void (*held)(void), void (*leave)(void));
 /* Whether an enhancement build's 60 FPS logic has fallen behind, and its rate in updates/s
  * (sr_enhancement_logic_slowed in the runtime). With a query that answers yes the presenter
  * shows a notice whether or not the HUD is on: in the HUD while it shows, else through the UI

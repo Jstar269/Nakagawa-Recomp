@@ -1200,6 +1200,28 @@ static void sr_audio_push_frames(int ch, const int16_t *lr, const int32_t *wide,
     }
 }
 
+/* A host pump the window system holds (#4335, SrPauseHost.audio_hold). The guest is not running,
+ * so nothing refills the queues: the device stops where it is, and the queued audio plays on
+ * from the same frame once the pump returns, with the same depth it had, so nothing drains into
+ * silence and nothing bursts. Called on the pumping thread from inside SDL's event watch: it takes
+ * only the device's own lock, which the device thread holds while it pulls, and the pull callback
+ * (sr_audio_pull_callback) takes no lock of the runtime's. A device already paused (the pause's
+ * fallback, a test) is left as it is and not resumed here. */
+static int s_host_hold_paused;
+
+void sr_audio_host_hold(void) {
+    if (s_audio_state != AUDIO_STATE_ACTIVE || s_host_hold_paused || SDL_AudioDevicePaused(s_device_id))
+        return;
+    if (SDL_PauseAudioDevice(s_device_id)) s_host_hold_paused = 1;
+}
+
+void sr_audio_host_release(void) {
+    if (!s_host_hold_paused) return;
+    s_host_hold_paused = 0;
+    if (s_audio_state == AUDIO_STATE_ACTIVE && !SDL_ResumeAudioDevice(s_device_id))
+        fprintf(stderr, "audio: the output could not restart after the window was held: %s\n", SDL_GetError());
+}
+
 static void sr_audio_pause_unlock(const int locked[SR_AUDIO_CHANNELS]) {
     for (int i = SR_AUDIO_CHANNELS - 1; i >= 0; i--)
         if (locked[i]) SDL_UnlockAudioStream(s_streams[i]);
