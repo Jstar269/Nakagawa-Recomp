@@ -136,8 +136,9 @@ copy without bundled tools, review the download and choose **Download** to proce
 The build starts after **Installing build tools** finishes. If you expected bundled tools, check that you extracted
 the whole ZIP first. If preparation or the build stops, keep the stage name and the error text.
 
-**On `main`,** if you queued games with **Rebuild all**, installing the tools returns you to the library and
-lets you follow the remaining builds from there. A standalone build can still open its build card.
+**On `main`,** after the tools install, **Rebuild all** continues in the background. A standalone build can still
+open its build card. If a queued build can't start while the setup wizard is open, setup stays on screen and the
+error appears when you return to the library.
 
 The default controls the game receives follow the PSP's buttons:
 

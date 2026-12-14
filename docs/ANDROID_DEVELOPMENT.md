@@ -7,6 +7,57 @@ export and the on-device document picker round trip are unverified. A supported-
 This page covers building and running the Android app from source. The plan it belongs to is in
 [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md#3-android).
 
+## Play on an Android handheld (Experimental)
+
+This is the player route for a 64-bit ARM handheld with Android 10 or later and Vulkan 1.1. The launcher APK
+does not include games, demos or a compiler. You build your own game on a PC first. A retail game from an
+unchanged PC export has not yet been verified on a physical Android device.
+
+1. **Install and open Nakagawa.** Use the signed ARM64 player APK from the release you intend to use, once it is
+   available. Check the download against that release's checksum. Don't use the unsigned build or substitute a
+   development APK. If Android won't update an existing install, don't uninstall it to get past the error: you
+   can lose the library and saves. On a new profile, if **Choose a nickname** appears, choose **Skip** to keep
+   **Player**, or enter one and choose **Done**. The library opens with no games until you add one.
+2. **Add your disc on both copies.** Keep the same disc image on your PC and a copy your handheld can read.
+   On an empty library, choose **Choose a disc image**; on a populated library, use **Choose an .iso file**
+   on **Add a disc image you own**. Pick your image, check the title and disc ID on **Game found**, choose
+   **Add to library**, and let any copying finish. A matching title or disc ID is not evidence that two
+   different revisions of the image match.
+3. **Build on the PC.** Open the game's page and choose **Build for Android (Experimental)**. Choose
+   **Choose APK**, select the same APK you installed on the handheld and choose **Build** (or **Build again**
+   if you already exported it). If **Android NDK needed** appears, follow that card and choose **Check again**;
+   Nakagawa does not download the NDK. If it asks for its Windows build tools, **Download** approves that
+   separate download and **Cancel** stops it. This makes the stock Android package, not the PC package or an
+   Enhanced or Ace build. On **Android package ready**, choose **Open folder**.
+4. **Copy both exported folders.** From the export folder (`exports/android/<DISC_ID>/` in the PC's Nakagawa
+   data folder), copy `packages` and `title-input-identities`, with their contents and names intact, into
+   `Android/data/io.github.jstar269.nakagawa/files/package-import/` on the handheld's primary Android profile.
+   For example, the result should contain `package-import/packages/<DISC_ID>/completion-manifest.json` and
+   `package-import/title-input-identities/<DISC_ID>/title-input-identity.json`. Don't copy the whole
+   `<DISC_ID>` export folder as another layer, and don't substitute files from the PC's normal package folder.
+   If your transfer method cannot write there, see the [PC transfer example](#build-the-package-on-the-pc-experimental).
+5. **Start the game.** Open the matching disc's page. Wait if it says **Checking package**. Choose
+   **Import and play** if it appears; if the installed package is ready, choose **Play**. Import does not
+   replace a package already installed. If the button is missing, check the two inbox paths and that this is the
+   same disc image. If **Game not ready** appears, use **Copy details** for the package check's reason.
+   **Game data missing** means the title still needs its own data files. Don't remove the app or its saves to
+   make a different package install.
+6. **Play and pause.** In the game, use the on-screen pad: L and R at the top, D-pad and stick on the left,
+   face buttons on the right, and Select and Start below. A gamepad recognized by the runtime takes over and
+   the touch pad hides while it is in use. Use Android **Back** in the game to open the pause menu; choose
+   **Resume** to continue. Save in the game before choosing **Quit to library** and confirming when asked.
+7. **Bring a save from a folder.** Stop the game, open its **Saves** page, and choose **Add a save**.
+   In Android's folder picker, choose one save folder containing `PARAM.SFO`, not the whole
+   `SAVEDATA` folder. Cancelling the picker leaves the save alone. If Nakagawa asks whether to replace a
+   same-name save, choose **Cancel** unless you want the replacement; it backs up the current saves before
+   replacing. Keep the original folder and confirm in the game that it loads the progress you expect.
+   Android keeps each game's saves privately and does not offer **Open save folder**.
+   - **The folder picker didn't open:** choose **Back** and try **Add a save** again. No save was added.
+   - **Save not added:** choose **Back**, pick one accessible folder containing `PARAM.SFO`, and check
+     that there is space to copy its files.
+   - **The save was not added:** the folder was selected but the copy or validation failed. Read the message
+     and keep the original. If it mentions a backup or a copy left aside, keep that too before trying again.
+
 ## What runs where
 
 - **The launcher** is the player (`src/player/`), built as `libmain.so` and started by

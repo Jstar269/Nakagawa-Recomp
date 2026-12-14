@@ -1759,7 +1759,7 @@ its recorded size. A folder that fails the check is refused with
 downloaded in its place: extract the release zip again into a short folder path. The player
 does not hash the bundled files, about 7,600 files and 700 MB, because that would hold BUILD
 PACKAGE for seconds; packaging verifies them. **Settings → Third-party notices** then lists the
-bundled components and opens `prereqs/notices`, and **Remove Downloaded Build Tools** never
+bundled components; **Open licence texts** opens `prereqs/notices`. **Remove build tools** never
 touches `prereqs/`.
 
 When a pinned Windows prerequisite is missing, BUILD PACKAGE opens one consent
@@ -1769,10 +1769,13 @@ the answer applies only to that build. If CPython is missing, the native player
 first downloads the pinned embeddable archive and checks its HTTPS host, exact
 size, and SHA-256 before extracting it. The verified runtime then runs the
 Python fetcher for the remaining packages. A progress card shows the current
-component and received/total bytes. **CANCEL** removes partial downloads and
-staged extraction data. A successful install resumes BUILD PACKAGE
-automatically. Named error cards explain offline, redirect, size, hash, and disk
-errors and offer a retry.
+component and received/total bytes. **Cancel** stops this request and returns to the library when the
+installer stops. The installer cleans up an unfinished download or extraction, but verified archives and tools
+already installed can remain. A later build asks again if it needs tools and can reuse verified downloads.
+A successful install resumes the requested build. **Rebuild all** continues in the background instead of
+opening the standalone build screen. If a queued build can't start while the setup wizard is open, setup stays
+visible and the error appears when you return to the library. Named error cards explain offline, redirect,
+size, hash, and disk errors and offer a retry.
 
 The pinned candidate download set is recorded in
 [`assets/prereq_manifest.json`](../assets/prereq_manifest.json): CPython 3.15.2
@@ -1813,12 +1816,14 @@ folder, and a link with another member's name or with a member inside it (also
 where the path already exists, as a Windows 8.3 alias can make it). A device or FIFO stops it with `ARCHIVE_SPECIAL_FILE_REJECTED`. Nothing is
 kept from a refused archive.
 
-Downloaded tools, verified archives, and extracted licence texts live under the
-current user's Nakagawa data folder in `prerequisites/`. **Settings → About &
-Licenses** lists installed components, versions, and licence identifiers and
-opens the notice folder. **Settings → Remove Downloaded Build Tools** removes
-that prerequisites folder after confirmation; it does not remove the game
-library, ISO files, saves, or built packages. Every pinned entry carries a resolved
+Downloaded tools, verified archives and extracted licence texts live under the active Nakagawa data folder
+in `prerequisites/`. **Settings > Third-party notices** lists components, versions and licences;
+**Open licence texts** opens the notice folder when tools are listed. To remove downloaded tools, open
+**Settings > Build tools and cache > Remove build tools**, then choose **Remove tools** on the confirmation
+card. If a download or install is running, wait for it to finish or cancel it first. If a package is building,
+wait for the build to finish. Removal does not touch bundled tools, the library, disc images, saves or built
+packages. You don't need to rebuild just because you removed the tools: a package that is still usable can be
+played, and a later build asks for tools if it needs them. Every pinned entry carries a resolved
 SPDX licence expression ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)): the
 public-domain tzdata and windows-default-manifest packages use `LicenseRef-` identifiers, and
 their `notice_location` names the notice. `test_every_pinned_license_is_a_resolved_spdx_expression`
