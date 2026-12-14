@@ -545,6 +545,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_STICK_KEPT_NOTICE_LEAD "Your saves are on the shared Memory Stick. Two old save " "folders had different copies of these saves, so one copy is on the stick and the other " "is kept:"
 #define NK_UI_EN_STICK_KEPT_NOTICE_LINE_FORMAT "%s: the copy from %s is on the stick, and the copy " "from %s is in Kept copies/%s/%s."
 #define NK_UI_EN_STICK_KEPT_NOTICE_MORE_FORMAT "And %lu more, in Kept copies."
+#define NK_UI_EN_REMOVE_SAVES_STICK_DONE "Removed."
 #define NK_UI_EN_REMOVE_SAVES_STICK_STAYED "Removed. On the shared Memory Stick, %lu of this game's " "saves that another game shares and %lu saves that belong to no game stayed."
 #define NK_UI_EN_REMOVE_STEAM_ADD "Add to Steam"
 #define NK_UI_EN_REMOVE_STEAM_ADD_NOTE "Adds a shortcut to your Steam library that starts this game directly, for " "Steam Input and Big Picture. Nakagawa changes only Steam's list of non-Steam " "games and shortcut artwork on this PC, after saving a copy of it, and " "downloads nothing."

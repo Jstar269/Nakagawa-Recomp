@@ -1421,6 +1421,43 @@ static void test_no_iso_child_environment(const char *test_executable,
         snprintf(hb_file, sizeof(hb_file), "%s%cDATA.TXT.nkcopy", hb_stick_folder, sep);
         write_file(hb_file, "the program's own");
         copy_field(session.iso_path, sizeof(session.iso_path), hb_iso);
+        /* #3511: on the shared stick another program's EBOOT must stop the launch
+           before even missing files from the import are copied into its folder. */
+        {
+            NkMemstickPaths shared;
+            NkMemstickLayout ready;
+            char saves[NK_MAX_PATH], boot[NK_MAX_PATH], data[NK_MAX_PATH];
+            launch_join_path(saves, sizeof(saves), root, sep, "hb-saves");
+            assert(nk_memstick_layout_paths(saves, &shared));
+            assert(nk_memstick_layout_init(&ready, NK_MEMSTICK_STATE_READY, "test"));
+            assert(nk_platform_mkdir_p(shared.stick));
+            assert(nk_memstick_layout_write(saves, &ready, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+            nk_memstick_layout_free(&ready);
+            snprintf(hb_file, sizeof(hb_file), "%s%cPSP%cGAME%cMYHB", shared.stick, sep, sep, sep);
+            assert(nk_platform_mkdir_p(hb_file));
+            launch_join_path(boot, sizeof(boot), hb_file, sep, "EBOOT.PBP");
+            launch_join_path(data, sizeof(data), hb_file, sep, "DATA.TXT");
+            write_file(boot, "another program");
+            assert(nk_pbp_homebrew_stick_owner(hb_iso, "MYHB", shared.stick) ==
+                   NK_PBP_HB_STICK_OTHER_PROGRAM);
+            copy_field(session.shared_stick_saves, sizeof(session.shared_stick_saves), saves);
+            copy_field(session.memstick_root, sizeof(session.memstick_root), shared.stick);
+            assert(remove(report_path) == 0);
+            assert(nk_launch_start(&session) == NK_ERROR_ALREADY_EXISTS);
+            assert(strcmp(session.last_error, "HOMEBREW_FOLDER_TAKEN: PSP/GAME/MYHB") == 0);
+            assert(!session.is_running && !session.shared_stick_lock.held);
+            assert(nk_platform_path_missing(report_path));
+            assert_file_text(boot, "another program");
+            assert(nk_platform_path_missing(data));
+
+            /* The same launch with the folder free seeds it and starts the child. */
+            assert(remove(boot) == 0);
+            run_probe(&session, report_path, observed, sizeof(observed));
+            assert(strstr(observed, "SR_BOOT_PATH=ms0:/PSP/GAME/MYHB/EBOOT.PBP\n") != NULL);
+            assert_file_text(boot, "PBP program");
+            assert_file_text(data, "shipped with the program");
+            session.shared_stick_saves[0] = '\0';
+        }
         copy_field(session.memstick_root, sizeof(session.memstick_root), hb_stick);
 
         run_probe(&session, report_path, observed, sizeof(observed));
