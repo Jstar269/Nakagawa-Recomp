@@ -390,7 +390,7 @@ for another commit or an unfinished build; pass `--allow-player-source-mismatch`
 warning (executables without a stamp warn and still stage).
 
 **Add to Steam** ([#2152](https://github.com/Jstar269/nakagawa-recomp/issues/2152)), on Windows and Linux; the
-player does not offer it on Android or macOS, where it cannot find Steam. To start a game from Steam
+player does not offer the shortcut on Android or macOS. To start a game from Steam
 (for Steam Input, Big Picture or a handheld), exit Steam, open the game's page in the player, and choose
 **Add to Steam**. Choose the Steam account if more than one has signed in on this system, then **Add to Steam**
 again. The shortcut starts the player executable with `--launch-title=<disc ID>` from the player's own folder, which
@@ -2248,10 +2248,10 @@ outside the published repository.
 ### Local problem report (`nk_cli.py report`)
 
 `python tools/nk_cli.py report --title <DISC_ID>` writes one ZIP you can attach to an issue yourself. It
-is made on your PC and **nothing is uploaded**: the code uses no network library, and a test fails if it
-opens a connection. The ZIP goes to `<user data>\reports\<UTC time>-<title>.zip`; `--preview` lists the
-files without writing it, `--json` prints the list for a tool, and `--no-doctor` leaves out the toolchain
-check (the one slow step).
+is made on your PC and **nothing is uploaded by this command**. By default, it goes into the active data root's
+`reports/` folder, with a UTC timestamp and a title or launcher label in the filename. `--preview` lists the
+files without writing the ZIP, `--json` prints the list for a tool, and `--no-doctor` skips the toolchain check.
+Review the ZIP before deciding what, if anything, to share in a public issue.
 
 | File in the ZIP | What it is |
 | --- | --- |
@@ -2262,7 +2262,8 @@ check (the one slow step).
 | `flight-recorder-summary.json` | The newest `flight-recorder*.json`'s scalar fields and the size of each list; never its events or memory |
 | `nk_doctor.txt` | `tools/nk_doctor.py --json` |
 
-Only those files are ever opened, so nothing is "everything except a few exclusions". Each is also
+Only those kinds of entries are included; the command does not archive a whole profile. It can read local
+toolchain and system information to build those entries. A candidate file is
 refused by rule when it is a game file or disc image, a decrypted module, a save, a frame or memory dump,
 a trace, a key or a console-bound value, or when it is not plain text, and long logs keep their last 2 MiB
 from a whole line. Every line is redacted: your home folder (backslash or slash, the doubled slashes of
@@ -2270,8 +2271,8 @@ JSON, the `\\?\` and `file:///` prefixes, the `/mnt/c` mount, and the Windows, L
 folders, found both by the account this PC names and by their shape) becomes `~`, your account name becomes `<user>` and this PC's name `<host>`. A path on another drive (a drive letter, a colon and either slash, or a `/mnt/<letter>` mount), or a UNC share (two backslashes, a server name, then a share name), becomes `<path>`, and the rest of its line goes with it, so a diagnostic line keeps its words but not its path. The path ends early at a quote, `<`, `>`, `|`, `*`, `?`, `;`, `,` or `:`, so a folder name with one of those can leave its last part visible. Not covered: other absolute paths such as `/opt/...` or `/Volumes/...`, and a name that appears with no path around it, other than the account and machine names this PC knows. Read the ZIP before you
 attach it.
 
-In the launcher, **Settings > Problem report** does the same: it lists every file with its size, **Create the
-report** writes the ZIP, and **Open folder** shows it. The launcher runs the command above with the
+In the launcher, **Settings > Problem report** previews the entries and their sizes, with a count for entries
+that do not fit on the card. **Create the report** writes the ZIP; **Open folder** opens its containing folder. The launcher runs the command above with the
 Python of its build tools: the release ZIP's own, or the one the player downloaded. A copy from the release ZIP uses no
 other Python, even one on `PATH`; a player built from source also tries `PYTHON` and `PATH`. With none it shows the
 command to run yourself instead of failing quietly. Creating

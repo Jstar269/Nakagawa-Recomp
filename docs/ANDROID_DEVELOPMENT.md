@@ -44,8 +44,9 @@ unchanged PC export has not yet been verified on a physical Android device.
    make a different package install.
 6. **Play and pause.** In the game, use the on-screen pad: L and R at the top, D-pad and stick on the left,
    face buttons on the right, and Select and Start below. A gamepad recognized by the runtime takes over and
-   the touch pad hides while it is in use. Use Android **Back** in the game to open the pause menu; choose
-   **Resume** to continue. Save in the game before choosing **Quit to library** and confirming when asked.
+   the touch pad hides while it is in use. Use the handheld's Android **Back** action during normal play to
+   open the pause menu; if the in-game keyboard has the input, close it first. A controller's **Back** button
+   sends PSP Select by default. Choose **Resume** to continue. Save in the game before choosing **Quit to library** and confirming when asked.
 7. **Bring a save from a folder.** Stop the game, open its **Saves** page, and choose **Add a save**.
    In Android's folder picker, choose one save folder containing `PARAM.SFO`, not the whole
    `SAVEDATA` folder. Cancelling the picker leaves the save alone. If Nakagawa asks whether to replace a
@@ -603,7 +604,7 @@ A physical arm64 phone (Android 10 or later) can run the debug APK. Two routes:
 | Route | Needs | Gives |
 | --- | --- | --- |
 | A. Install the CI build on the phone | A GitHub sign-in on the phone | The launcher only |
-| B. Install from the PC with `adb` | A USB cable, and the PC build above for the showcase demos | The launcher, the showcase demos, and a log to attach |
+| B. Install from the PC with `adb` | A USB cable, and the PC build above for the showcase demos | The launcher, the showcase demos, and a log to review locally |
 
 **Keep the old app if it holds a save or setup you want.** Android will not install an
 update signed with a different key over it. Debug builds from separate machines or CI runs
@@ -848,8 +849,9 @@ the launcher's. The launcher's own log file has them all; a debug build lets `ad
 adb exec-out run-as io.github.jstar269.nakagawa cat files/Nakagawa/logs/player-output.txt > player-output.txt
 ```
 
-The run before is in `player-output.1.txt`. Read it before you attach it: it lists the
-app's own folders and the titles you added.
+The run before is in `player-output.1.txt`. These are raw logs, not the launcher’s redacted report. They list
+the app's folders and the titles you added. Keep them local and share only relevant lines after removing
+names, private paths, credentials and game-derived details. Do not attach app data, saves or full logs.
 
 ## Native tests on a device
 

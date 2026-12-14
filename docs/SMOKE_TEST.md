@@ -122,13 +122,15 @@ moves or deletes it.
 
 **Expected result:** Pass if the process exits cleanly with return code 0, all its threads stop straight away, no stray processes are left behind, and any temporary locks are released.
 
-### Step 13: Log and report locations to attach
+### Step 13: Check logs and choose safe excerpts
 
 1. Open the player's logs folder, `%LOCALAPPDATA%\Nakagawa\logs` (or **Settings > Open logs**).
 2. If you started a build, collect:
    - the build progress log, `build_<DISC_ID>_progress.jsonl`;
    - the detailed build log, `build_<DISC_ID>.log`.
 3. If you played a game, collect `game-<DISC_ID>-last.txt` from the same folder: the output of the last game session, kept after the game exits.
-4. If you started the player from PowerShell, copy its console output too.
+4. If you started the player from PowerShell, review its console output locally if it helps explain the failure.
 
-**Expected result:** Pass if the build logs exist for any build you started. Before you attach them, check that they contain nothing private: no disc images, no game files, and no personal paths you don't want to share.
+**Expected result:** Pass if the build logs exist for any build you started. Keep complete logs and console output
+local. For the public smoke-test form, paste only the few relevant lines after removing names, private paths,
+credentials and game-derived data. Do not attach disc images, game files, saves, keys or raw captures.

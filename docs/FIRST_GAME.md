@@ -158,8 +158,10 @@ The arrow keys are the D-pad; **I/K/J/L** are the analog stick. Open **Settings*
 pause menu's **Controls** page lists what the running game uses. The game's prompts follow the PSP's button names,
 so use the table to find the key.
 
-Press **Esc**, **F1** or the controller's **Guide** button to pause. Choose **Resume** to continue. Use the game's
-own save feature before choosing **Quit to library**. If a confirmation opens, choose **Quit to library** again.
+During normal play, press **Esc**, **F1** or a controller's **Guide** button to pause. If the in-game keyboard
+has the input, finish or close it first. The controller's **Back** button is PSP Select by default, not the
+pause button. Choose **Resume** to continue. Use the game's own save feature before choosing **Quit to library**.
+If a confirmation opens, choose **Quit to library** again.
 If the game window stays black, return to the player window, open the running game's page and choose **Stop game**.
 
 ### Turn on Ace mode
