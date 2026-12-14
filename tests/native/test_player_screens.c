@@ -3631,6 +3631,35 @@ static bool dump_says(const char *dump, const char *sentence) {
     return false;
 }
 
+/* The text runs of `id` in `draw`, joined in order as the person reads them: the line
+   breaks nk_ui_text_break inserted are left out, and as are the spaces, which a wrap at
+   a space keeps in neither line and a line break stands in for. `wanted` is compared the
+   same way, so every character that is not a space must be there. */
+static bool draw_text_says(const NkUiDrawList *draw, NkUiId id, const char *wanted) {
+    static char joined[CASE_DUMP_CAP];
+    static char compact[CASE_DUMP_CAP];
+    size_t used = 0u;
+    size_t kept = 0u;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != id || run == NULL) continue;
+        for (size_t c = 0u; c < run->length && used + 1u < sizeof(joined); ++c) {
+            if (run->text[c] != '\n') joined[used++] = run->text[c];
+        }
+    }
+    for (size_t i = 0u; i < used && kept + 1u < sizeof(compact); ++i) {
+        if (joined[i] != ' ') compact[kept++] = joined[i];
+    }
+    compact[kept] = '\0';
+    kept = 0u;
+    for (const char *c = wanted; *c != '\0' && kept + 1u < sizeof(joined); ++c) {
+        if (*c != ' ') joined[kept++] = *c;
+    }
+    joined[kept] = '\0';
+    return kept > 0u && strstr(compact, joined) != NULL;
+}
+
 /* Whether a text run containing `needle` shows in this draw list: drawn, and
    not clipped away by a scroll container. */
 static bool draw_shows(const NkUiDrawList *draw, const char *needle) {
@@ -3655,6 +3684,17 @@ static bool flow_case_shows(FlowCase which, int width, int height, const char *n
     bool shows = draw_shows(flow_case_layout(which, width, height, &ui), needle);
     nk_ui_destroy(ui);
     return shows;
+}
+
+/* Whether `which` shows `wanted` in element `id`'s text, its inserted line
+   breaks left out, at width x height in the current text size. */
+static bool flow_case_text_says(FlowCase which, int width, int height, NkUiId id,
+                                const char *wanted) {
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw = flow_case_layout(which, width, height, &ui);
+    bool says = draw_text_says(draw, id, wanted);
+    if (ui != NULL) nk_ui_destroy(ui);
+    return says;
 }
 
 /* Whether `needle` is a whole text run in `draw`: on screen, unclipped, inside the window. */
@@ -11635,8 +11675,10 @@ static void test_build_for_android_dialog(void) {
               /* The dump escapes each backslash. */
               strstr(dump, "C:\\\\Nakagawa data\\\\exports\\\\android\\\\TEST00005") != NULL,
           "the result card says the package is ready and where it is");
-    /* Wrapped text is dumped a line at a time. */
-    CHECK(strstr(dump, "Android/data/io.github.jstar269.nakagawa/files/package-import/") != NULL &&
+    /* Wrapped text is dumped a line at a time, so the phone folder is read from
+       the card's runs, joined as the person reads it. */
+    CHECK(flow_case_text_says(FLOW_PAGE_ANDROID_READY, 1280, 800, FLOW_ID_DETAILS + 3u,
+                              "Android/data/io.github.jstar269.nakagawa/files/package-import/") &&
               strstr(dump, "choose Import and") != NULL,
           "the result card says where it goes on the phone and what to choose there");
     CHECK(strstr(dump, "BUILD AGAIN") != NULL, "a built game offers Build again");
@@ -11699,7 +11741,8 @@ static void test_build_for_android_dialog(void) {
             CHECK(flow_case_fits(cases[i], 960, 540, dump, sizeof(dump)),
                   "Build for Android, its dialog and its results fit the 960 x 540 minimum window");
         }
-        CHECK(flow_case_shows(FLOW_PAGE_ANDROID_READY, 960, 540, "package-import") &&
+        CHECK(flow_case_text_says(FLOW_PAGE_ANDROID_READY, 960, 540, FLOW_ID_DETAILS + 3u,
+                                  "package-import") &&
                   flow_case_shows(FLOW_PAGE_ANDROID_NDK, 960, 540, "CHECK AGAIN"),
               "at 960 x 540 the copy steps and Check again are on screen");
     }
@@ -11722,6 +11765,21 @@ static void test_build_for_android_dialog(void) {
                           flow_case_shows(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h,
                                           "OPEN FOLDER"),
                       message);
+                /* #4224: the phone folder, the export's folder and the APK name read in
+                   full, character for character, however the card breaks them. */
+                CHECK(flow_case_text_says(
+                          FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h, FLOW_ID_DETAILS + 3u,
+                          "Android/data/io.github.jstar269.nakagawa/files/package-import/"),
+                      "the result card shows the phone folder in full");
+                CHECK(flow_case_text_says(
+                          FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h, FLOW_ID_DETAILS + 2u,
+                          "D:\\Games\\Nakagawa portable copy\\Nakagawa data\\exports\\android"
+                          "\\TEST00005"),
+                      "the result card shows the export folder in full");
+                CHECK(flow_case_text_says(
+                          FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h, FLOW_ID_ITEMS + 1u,
+                          "nakagawa-android-arm64-synthetic-build-with-a-long-name.apk"),
+                      "the result card shows the APK name in full");
             }
         }
         g_flow_text_size_pct = saved;

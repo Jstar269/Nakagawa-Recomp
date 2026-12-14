@@ -586,21 +586,32 @@ NkUiId player_ui_android_focus_for(PlayerUiAndroidStage stage) {
     }
 }
 
-/* The result card once built: where the export is, the steps to the phone, Open folder. */
+/* The result card once built: where the export is, the steps to the phone, Open folder.
+   The folder and the steps' phone path are long runs with no spaces, so the card breaks
+   them after their separators (nk_ui_text_break) at the room the card has, and the runs
+   wrap, so no part of either is drawn past the card. `width` is the dialog card's inner
+   width; the card's own 14 px padding leaves `width - 28` for its text. */
 static void android_ready_card(NkUi *ui, const NkUiTheme *theme, const PlayerUiAndroidModel *model,
-                               PlayerUiAction *result) {
-    NkUiLayout card = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 6.0f);
+                               PlayerUiAction *result, float width) {
+    NkUiLayout card = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(width), sizing_fit(), 6.0f);
     NkUiStyle style = scr_flow_box_style(theme, theme->surface);
+    NkUiTextStyle folder = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
+    NkUiTextStyle steps = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+    float text_width = width - 2.0f * 14.0f;
+    if (text_width < 120.0f) text_width = 120.0f;
+    folder.wrap = true;
     card.padding_top = card.padding_bottom = 10.0f;
     card.padding_left = card.padding_right = 14.0f;
     if (nk_ui_begin_container(ui, FLOW_ID_DETAILS, &card, &style)) {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         nk_ui_text_role(ui, FLOW_ID_DETAILS + 1u, nk_ui_caps(ui, NK_UI_STR(REMOVE_ANDROID_READY)),
                         NK_UI_TYPE_LABEL_S, note_rgba(theme, PLAYER_UI_NOTE_DONE));
-        nk_ui_text_role(ui, FLOW_ID_DETAILS + 2u, safe_text(model->folder, ""), NK_UI_TYPE_DATA,
-                        theme->paper);
-        nk_ui_text_role(ui, FLOW_ID_DETAILS + 3u, NK_UI_STR(REMOVE_ANDROID_STEPS),
-                        NK_UI_TYPE_BODY_S, theme->paper);
+        nk_ui_text(ui, FLOW_ID_DETAILS + 2u,
+                   nk_ui_text_break(ui, safe_text(model->folder, ""), &folder, text_width),
+                   &folder);
+        nk_ui_text(ui, FLOW_ID_DETAILS + 3u,
+                   nk_ui_text_break(ui, NK_UI_STR(REMOVE_ANDROID_STEPS), &steps, text_width),
+                   &steps);
         if (nk_ui_begin_container(ui, FLOW_ID_DETAILS + 4u, &row, NULL)) {
             if (nk_ui_button(ui, PLAYER_UI_ID_ANDROID_OPEN_FOLDER,
                              NK_UI_STR(REMOVE_ANDROID_OPEN_FOLDER), NK_UI_BUTTON_SMALL)) {
@@ -682,23 +693,28 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
     if (model->stage == PLAYER_UI_ANDROID_READY) {
         /* Once built, the result card leads, so its copy steps are on screen at the largest
            text size too; what Build does is no longer the news. */
-        android_ready_card(ui, theme, model, &result);
+        android_ready_card(ui, theme, model, &result, inner);
     } else {
         nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(REMOVE_ANDROID_NOTE), NK_UI_TYPE_BODY_S,
                         theme->muted);
     }
     {
-        /* The APK the game is built for: its file name, or how to choose one. */
-        NkUiLayout rows = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 4.0f);
+        /* The APK the game is built for: its file name, or how to choose one. A long file
+           name breaks after its separators at the card's own width, and wraps. */
+        NkUiLayout rows = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(inner), sizing_fit(), 4.0f);
         NkUiStyle style = scr_flow_box_style(theme, theme->surface);
+        NkUiTextStyle apk = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
+        float text_width = inner - 2.0f * 14.0f;
+        if (text_width < 120.0f) text_width = 120.0f;
+        apk.wrap = true;
         rows.padding_top = rows.padding_bottom = 8.0f;
         rows.padding_left = rows.padding_right = 14.0f;
         if (nk_ui_begin_container(ui, FLOW_ID_ROWS, &rows, &style)) {
             nk_ui_text_role(ui, FLOW_ID_ITEMS, nk_ui_caps(ui, NK_UI_STR(REMOVE_ANDROID_APK)),
                             NK_UI_TYPE_LABEL_S, theme->muted);
             if (has_apk) {
-                nk_ui_text_role(ui, FLOW_ID_ITEMS + 1u, model->apk_name, NK_UI_TYPE_DATA,
-                                theme->paper);
+                nk_ui_text(ui, FLOW_ID_ITEMS + 1u,
+                           nk_ui_text_break(ui, model->apk_name, &apk, text_width), &apk);
             } else {
                 nk_ui_text_role(ui, FLOW_ID_ITEMS + 1u, NK_UI_STR(REMOVE_ANDROID_APK_NONE),
                                 NK_UI_TYPE_BODY_S, theme->paper);
