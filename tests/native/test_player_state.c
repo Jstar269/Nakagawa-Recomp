@@ -6764,6 +6764,56 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
     app->active_view = VIEW_LIBRARY;
     app->last_error.error_code[0] = '\0';
     memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+
+    /* #4456 review: the queue's first game is cancelled and its process outlives the
+       terminate wait (stop_pending, as test_package_builder.c drives with a real child).
+       The queue waits for it, then starts the next game by itself: no card, no Resume.
+       Failing before: the step tried the next game at once, the start guard refused it
+       ("start the build again"), and the queue paused until Resume. */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    for (size_t i = 0; i < sizeof(discs) / sizeof(discs[0]); i++) {
+        snprintf(path, sizeof(path), "%s%cpackages%c%s", user_root, sep, sep, discs[i]);
+        if (nk_platform_dir_exists(path)) assert(test_remove_tree(path));
+    }
+    player_app_runtime_package_cache_invalidate(app);
+    assert(player_app_build_queue_add(app, 0));
+    assert(player_app_build_queue_add(app, 3));
+    player_app_rebuild_queue_step(app);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(strcmp(app->build_session.disc_id, "ULUS99998") == 0);
+    player_app_cancel_package_build(app);
+    assert(!app->build_session.is_building && app->build_session.is_cancelled);
+    app->build_session.stop_pending = true;
+    (void)player_app_apply_build_outcome(app); /* as the main loop does next */
+    assert(queue->entries[0].state != PLAYER_REBUILD_ACTIVE &&
+           queue->entries[0].state != PLAYER_REBUILD_PENDING);
+    for (int frame = 0; frame < 2; frame++) {
+        player_app_rebuild_queue_step(app);
+        assert(!app->build_session.is_building && app->build_session.stop_pending);
+        assert(queue->active && !queue->paused && !queue->held);
+        assert(queue->entries[1].state == PLAYER_REBUILD_PENDING);
+        assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
+    }
+    /* package_builder_poll reaps the stopped process and clears the flag. */
+    app->build_session.stop_pending = false;
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    player_app_rebuild_queue_step(app);
+    assert(queue->entries[1].state == PLAYER_REBUILD_ACTIVE && !queue->paused);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(strcmp(app->build_session.disc_id, "ULUS99995") == 0);
+    assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    player_app_runtime_package_cache_invalidate(app);
+    player_app_rebuild_queue_build_checked(
+        app, player_app_validate_runtime_package(app, second, NULL, reason, sizeof(reason)) ==
+                 NK_RUNTIME_PACKAGE_OK);
+    assert(!queue->active && !nk_platform_file_exists(queue_path));
+    printf("[PLAYER_STATE_TEST] the build queue waits for a cancelled build to stop, then "
+           "goes on by itself PASS\n");
+    app->active_view = VIEW_LIBRARY;
+    app->last_error.error_code[0] = '\0';
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
     assert(nk_remove_utf8(marker) == 0);
     assert(test_remove_tree(scratch));
     assert(nk_remove_utf8(second_iso) == 0);

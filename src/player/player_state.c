@@ -17257,8 +17257,12 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         queue->deferred_start_error.error_code[0] = '\0';
     }
     /* Paused: the person's Pause, or a build that could not start. A build
-       that ran when Pause came was followed above; no next one starts. */
+       that ran when Pause came was followed above; no next one starts. A
+       cancelled build whose process has not ended yet still owns the session,
+       and a start now would be refused and pause the queue: wait, and the
+       next game starts by itself once package_builder_poll has reaped it. */
     if (queue->paused || queue->held || app->build_session.is_building ||
+        app->build_session.stop_pending ||
         app->launch_pending || player_prerequisite_flow_active(app)) return;
     /* First, every waiting game the queue has nothing to build for leaves the
        run, wherever it stands: gone from the library, or built some other way
