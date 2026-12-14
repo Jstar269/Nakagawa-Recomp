@@ -9647,6 +9647,47 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertTrue(any(y + 53 in strokes for y in strokes),
                                     f"Missing full PLAY MODE ring above {divider}: {sorted(bands)}")
 
+        # The step above must bring the Fonts card (player_app_font_note), the layout change
+        # this test is about: two Ups from Play mode pass PLAY and land on one of its buttons.
+        fonts = {str(0x200E), str(0x200F)}  # PLAYER_UI_ID_TITLE_FONT_NOTE_GET / _HIDE
+        run = self.next_ui_run(
+            "ready", down + ("KEY_RETURN", "WAIT_MS=300", "KEY_UP", "WAIT_MS=120", "KEY_UP",
+                             "WAIT_MS=300"),
+            width=1280, height=720, post_build_ready=True, wait_background=True,
+            settings=settings, enhancement_packages={"TEST00006": "display-smoke-v1"})
+        trail = self.focus_trail(run)
+        self.assertEqual(self.play_badges(run, "TEST00006"),
+                         [("Ace", "Ace"), ("none", "Library default")])
+        self.assertIn(trail[-1], fonts, f"no Fonts card above PLAY: {trail}")
+
+    def test_next_ui_play_mode_step_keeps_a_later_move(self) -> None:
+        """#4268. A move right after Enter on Play mode wins over the reveal that the step asks
+        for: the mode steps once, focus stays on Enhanced options, and the next Enter opens
+        them instead of stepping the mode again."""
+        # The harness cannot put Enter and Right before one redraw: it sends one scripted step
+        # per main-loop pass (player_ui_test_step_script) and draws every pass of a scripted
+        # run. Right in the very next frame, with no wait, is the closest it comes.
+        settings = {"text_size": 125,
+                    "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
+        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300",
+                  "KEY_RETURN", "KEY_RIGHT", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=500")
+        run = self.next_ui_run(
+            "ready", events, width=1280, height=720, post_build_ready=True,
+            wait_background=True, settings=settings,
+            enhancement_packages={"TEST00006": "display-smoke-v1"})
+        trail = self.focus_trail(run)
+        self.assertEqual(self.play_badges(run, "TEST00006"),
+                         [("Ace", "Ace"), ("none", "Library default")],
+                         "Enter stepped the mode once; the second Enter did not step it again")
+        self.assertIn(self.TITLE_PLAY_OPTIONS, trail, trail)
+        moved = trail.index(self.TITLE_PLAY_OPTIONS)
+        self.assertEqual(trail[moved - 1], self.TITLE_PLAY_MODE, trail)
+        self.assertNotIn(self.TITLE_PLAY_MODE, trail[moved:], "focus went back to Play mode")
+        modes = [page.get("mode") for page in self.enhanced_pages(run)
+                 if page.get("title") == "TEST00006"]
+        self.assertTrue(modes and all(str(mode).startswith("Library") for mode in modes),
+                        f"Enter on Enhanced options opens them in the new mode: {modes}")
+
     def test_next_ui_enhanced_page_mode_cycles_without_unavailable_ace(self) -> None:
         """Review #2644 D3: on the page of a game with no package of its own, the Play mode row
         steps Library default, Authentic and Enhanced and never stops at Ace, which that game
