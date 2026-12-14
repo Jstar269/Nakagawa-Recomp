@@ -5996,6 +5996,22 @@ static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
            download, start);
 }
 
+#if !defined(_WIN32) && !defined(_WIN64)
+/* Off Windows there is no tool download, so stand in for its end: the tools are installed
+   for game 0 and main.c's resume is due, from the fetch session as on Windows. */
+static void linux_tools_just_installed(PlayerApp *app) {
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+    snprintf(app->prerequisites.disc_id, sizeof(app->prerequisites.disc_id), "%s",
+             app->games[0].disc_id);
+    snprintf(app->prerequisites.iso_path, sizeof(app->prerequisites.iso_path), "%s",
+             app->games[0].iso_path);
+    app->prerequisites.phase = PLAYER_PREREQ_INSTALLED;
+    app->prerequisites.resume_build_pending = true;
+    app->prerequisite_session_generation = app->build_session.session_generation;
+    app->active_view = VIEW_LIBRARY;
+}
+#endif
+
 /* #4309: a queued build that first has to download the build tools. The download runs in
  * the build session the queue's start made, and the queue took it for the build: the build
  * that followed was never the queue's, so the queue paused after that one game, and a
@@ -6061,6 +6077,24 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     assert(queue->entries[0].state == PLAYER_REBUILD_PENDING);
     app->active_view = VIEW_LIBRARY;
     app->last_error.error_code[0] = '\0';
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* #4405 on Linux: BUILD PACKAGE for the paused queue's waiting game keeps its own card. */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    linux_tools_just_installed(app);
+    assert(player_app_prereq_take_resume(app));
+    assert(player_app_prereq_resume_build(app));
+    /* The person's build: the queue takes no claim on it, not even a latent one. */
+    assert(queue->build_generation == 0);
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_BUILDING_PACKAGE && app->build_session.is_building);
+    assert(!player_app_rebuild_queue_owns_build(app) && queue->build_generation == 0);
+    player_app_cancel_package_build(app);
+    assert(app->build_session.is_cancelled && player_app_apply_build_outcome(app));
+    assert(app->active_view == VIEW_LIBRARY && queue->paused);
+    assert(queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    printf("[PLAYER_STATE_TEST] LINUX HARNESS: a page build after the tools keeps its card PASS\n");
+#endif
     assert(player_app_build_queue_resume(app));
     printf("[PLAYER_STATE_TEST] a queued build that cannot start pauses the queue PASS\n");
 
@@ -6129,7 +6163,59 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     assert(player_app_prereq_resume_build(app));
     assert(!player_app_build_session_is_prerequisite_fetch(app));
 #else
-    player_app_rebuild_queue_step(app);
+    /* #4452 N1: the queue's build, started after the tools, can end before the queue's next
+       step. It is still the queue's: a failure is noted on the game's card with no error card
+       and no pause, and a success is checked as the queue's (main.c's order: the outcome,
+       then the check, then the step). */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "failure");
+    queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
+    queue->build_generation = 0;
+    linux_tools_just_installed(app);
+    assert(player_app_prereq_take_resume(app));
+    assert(player_app_prereq_resume_build(app));
+    assert(app->active_view == VIEW_LIBRARY);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_failed);
+    assert(player_app_rebuild_queue_owns_build(app));
+    assert(!player_app_apply_build_outcome(app));
+    assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
+    assert(queue->active && !queue->paused);
+    assert(queue->entries[0].state == PLAYER_REBUILD_FAILED &&
+           queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    printf("[PLAYER_STATE_TEST] a queued build that fails before the queue's step stays the "
+           "queue's PASS\n");
+
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
+    queue->build_generation = 0;
+    linux_tools_just_installed(app);
+    assert(player_app_prereq_take_resume(app));
+    assert(player_app_prereq_resume_build(app));
+    assert(app->active_view == VIEW_LIBRARY);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    assert(!player_app_apply_build_outcome(app));
+    assert(player_app_rebuild_queue_owns_build(app));
+    player_app_runtime_package_cache_invalidate(app);
+    bool early_ok = player_app_validate_runtime_package(app, &app->games[0], NULL, reason,
+                                                        sizeof(reason)) == NK_RUNTIME_PACKAGE_OK;
+    assert(early_ok);
+    player_app_rebuild_queue_build_checked(app, early_ok);
+    assert(queue->active && !queue->paused);
+    assert(queue->entries[0].state == PLAYER_REBUILD_DONE &&
+           queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
+    printf("[PLAYER_STATE_TEST] a queued build that succeeds before the queue's step stays the "
+           "queue's PASS\n");
+
+    /* The queue's own start of game 0 met the missing tools: its entry is active with no
+       build yet, and the tools have just installed. */
+    queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
+    queue->build_generation = 0;
+    linux_tools_just_installed(app);
+    assert(player_app_prereq_take_resume(app));
+    assert(player_app_prereq_resume_build(app));
+    printf("[PLAYER_STATE_TEST] LINUX HARNESS: a queued build after the tools stays in the background\n");
 #endif
     assert(app->build_session.is_building);
     assert(strcmp(app->build_session.disc_id, "ULUS99998") == 0);
