@@ -950,9 +950,15 @@ static size_t player_ui_font_lines(const PlayerApp *app, const char **lines, siz
     return count;
 }
 
-/* The setup wizard's model, from the player's wizard state. */
+static const char *player_ui_controller_label(const PlayerSettings *settings) {
+    if (!settings->controller_connected) return NK_UI_STR(ADAPTER_KEYBOARD_AND_MOUSE);
+    return settings->controller_name[0] ? settings->controller_name
+                                        : NK_UI_STR(ADAPTER_CONTROLLER_CONNECTED);
+}
+
 static bool player_ui_unrecorded_experimental(const GameRecord *game);
 
+/* The setup wizard's model, from the player's wizard state. */
 static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app,
                                               NkUiScale scale) {
     const NkUiTheme *theme = nk_ui_theme(player->ui);
@@ -1026,8 +1032,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
                      player_ui_resolution_word(app->settings.resolution_scale));
             snprintf(player->wizard_controller, sizeof(player->wizard_controller),
                      NK_UI_STR(ADAPTER_DISC_CONTROLLER),
-                     app->settings.controller_connected ? app->settings.controller_name
-                                                        : NK_UI_STR(ADAPTER_KEYBOARD_AND_MOUSE));
+                     player_ui_controller_label(&app->settings));
             model.resolution_line = player->wizard_resolution;
             model.controller_line = player->wizard_controller;
             model.font_line_count = player_ui_font_lines(
@@ -1573,10 +1578,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.system_reduced_motion = app->system_reduced_motion;
     model.launcher_theme = player_ui_launcher_theme_name(app);
     snprintf(player->settings_controller, sizeof(player->settings_controller), "%s",
-             app->settings.controller_connected
-                 ? (app->settings.controller_name[0] != '\0' ? app->settings.controller_name
-                                                             : NK_UI_STR(ADAPTER_CONTROLLER_CONNECTED))
-                 : NK_UI_STR(ADAPTER_KEYBOARD_AND_MOUSE));
+             player_ui_controller_label(&app->settings));
     model.controller_line = player->settings_controller;
     /* nk_platform_get_path creates the folder, and it cannot change while the
        player runs, so it is looked up once. */

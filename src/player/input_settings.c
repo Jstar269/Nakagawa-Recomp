@@ -31,6 +31,22 @@ static const char *kControlDisplayNames[INPUT_CONTROL_TOTAL_COUNT] = {
     "Stick Right"
 };
 
+const char *input_settings_controller_name(const char *name, uint16_t vendor, uint16_t product) {
+    /* Some SDL gamepad mappings name only the family, including the
+       Bluetooth Elite mapping in SDL 3.4.22's SDL_gamepad_db.h. */
+    if (name && name[0] && strcmp(name, "Xbox One Controller") != 0 &&
+        strcmp(name, "Xbox Elite Wireless Controller") != 0) {
+        return name;
+    }
+
+    /* SDL 3.4.22 controller_list.h identifies these Microsoft products as
+       Elite Series 2 (USB, Bluetooth and BLE). The IDs do not distinguish Core. */
+    if (vendor == 0x045e && (product == 0x0b00 || product == 0x0b05 || product == 0x0b22)) {
+        return "Xbox Elite Series 2";
+    }
+    return name ? name : "";
+}
+
 const char *input_settings_control_name(int control_idx) {
     if (control_idx >= 0 && control_idx < INPUT_CONTROL_TOTAL_COUNT) {
         return kControlDisplayNames[control_idx];
