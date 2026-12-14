@@ -9939,6 +9939,28 @@ static void test_remove_tools_waits_for_package_build(void) {
     app->prerequisite_job_started = false;
     app->prerequisite_fetcher_started = false;
     app->prerequisites.phase = PLAYER_PREREQ_IDLE;
+
+    /* #4456: a cancelled build whose process had not ended. is_building is false, but the
+       process may still be writing with the tools; the card names it and says what to do
+       if it never stops. (test_package_builder.c drives the real child.) */
+    app->build_session.stop_pending = true;
+    app->build_session.process.process_id = 4242;
+    app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
+    player_app_remove_prerequisites(app);
+    assert(nk_platform_file_exists(marker));
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "TOOLS_IN_USE") == 0);
+    assert(strcmp(app->last_error.message,
+                  "A package build you cancelled has not stopped yet, so it may still be "
+                  "using the build tools. Wait a moment, then try again. If it does not "
+                  "stop, end process 4242 in your system's task manager or restart the "
+                  "computer, then remove the build tools.") == 0);
+    assert(app->last_error.return_view == VIEW_SETTINGS);
+    assert(!app->settings_notice[0]);
+    assert(app->build_session.stop_pending);
+    app->build_session.stop_pending = false;
+    app->build_session.process.process_id = 0;
+
     app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
     player_app_remove_prerequisites(app);
     assert(app->active_view == VIEW_SETTINGS);

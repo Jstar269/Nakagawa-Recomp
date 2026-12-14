@@ -1532,6 +1532,55 @@ static bool bootstrap_remove_tree(const char *path) {
 }
 #endif
 
+/* A build in another process (#4456): nk_cli.py build-package holds
+   <data>/locks/build-package-<DISC>.lock while it builds (flock on POSIX, a lock on
+   byte 0 on Windows: the same locks nk_platform_file_lock_acquire takes). */
+typedef struct {
+    const char *locks_dir;
+    bool held;
+    bool unreadable;
+    char disc_id[16];
+} PackageBuildLockScan;
+
+static bool package_build_lock_visit(const char *name, void *ctx) {
+    PackageBuildLockScan *scan = (PackageBuildLockScan *)ctx;
+    static const char prefix[] = "build-package-";
+    static const char suffix[] = ".lock";
+    const size_t pre = sizeof(prefix) - 1u;
+    const size_t suf = sizeof(suffix) - 1u;
+    size_t len = strlen(name);
+    if (len <= pre + suf || strncmp(name, prefix, pre) != 0 ||
+        strcmp(name + len - suf, suffix) != 0) return true;
+    char path[NK_MAX_PATH];
+    int n = snprintf(path, sizeof(path), "%s%c%s", scan->locks_dir,
+                     nk_platform_path_separator(), name);
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        scan->unreadable = true;
+        return false;
+    }
+    NkFileLock lock;
+    if (nk_platform_file_lock_acquire(&lock, path, 0u)) {
+        /* Nobody holds it: a finished or crashed build left the file, and the OS
+           released its lock with its process. */
+        nk_platform_file_lock_release(&lock);
+        return true;
+    }
+    /* A file that cannot be opened at all cannot be held by a build either. */
+    if (lock.failure != NK_FILE_LOCK_HELD) return true;
+    scan->held = true;
+    size_t id_len = len - pre - suf;
+    bool plain = id_len < sizeof(scan->disc_id);
+    for (size_t i = 0; plain && i < id_len; i++) {
+        char ch = name[pre + i];
+        plain = (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
+    }
+    if (plain) {
+        memcpy(scan->disc_id, name + pre, id_len);
+        scan->disc_id[id_len] = '\0';
+    }
+    return false;
+}
+
 bool package_builder_remove_downloaded_tools(const char *data_root,
                                             char *error_code, size_t error_code_size,
                                             char *error_message, size_t error_message_size) {
@@ -1550,6 +1599,42 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
         if (error_code && error_code_size) snprintf(error_code, error_code_size, "PATH_TOO_LONG");
         if (error_message && error_message_size) snprintf(error_message, error_message_size,
             "The downloaded build-tools path is too long. No files were removed.");
+        return false;
+    }
+    char locks_dir[NK_MAX_PATH];
+    n = snprintf(locks_dir, sizeof(locks_dir), "%s%clocks", data_root, sep);
+    PackageBuildLockScan scan;
+    memset(&scan, 0, sizeof(scan));
+    scan.locks_dir = locks_dir;
+    if (n < 0 || (size_t)n >= sizeof(locks_dir) ||
+        (!nk_platform_list_files(locks_dir, package_build_lock_visit, &scan) &&
+         !nk_platform_path_missing(locks_dir))) {
+        scan.unreadable = true;
+    }
+    if (scan.held) {
+        if (error_code && error_code_size) snprintf(error_code, error_code_size, "TOOLS_IN_USE");
+        if (error_message && error_message_size) {
+            if (scan.disc_id[0]) {
+                snprintf(error_message, error_message_size,
+                    "A package build for %s is running in another Nakagawa window or "
+                    "command, so the build tools are in use. Wait for that build to "
+                    "finish, then remove the build tools. No files were removed.",
+                    scan.disc_id);
+            } else {
+                snprintf(error_message, error_message_size,
+                    "A package build is running in another Nakagawa window or command, so "
+                    "the build tools are in use. Wait for that build to finish, then remove "
+                    "the build tools. No files were removed.");
+            }
+        }
+        return false;
+    }
+    if (scan.unreadable) {
+        if (error_code && error_code_size) snprintf(error_code, error_code_size, "TOOLS_REMOVE_FAILED");
+        if (error_message && error_message_size) snprintf(error_message, error_message_size,
+            "Nakagawa could not check whether a package build is running, because the "
+            "locks folder in its app-data folder could not be read. Check that folder's "
+            "permissions, then try again. No files were removed.");
         return false;
     }
     if (!bootstrap_remove_tree(path)) {
@@ -1685,7 +1770,7 @@ NkResult package_builder_start_prerequisite_fetch(
     if (!session || !python_path || !cli_path || !data_root || !data_root[0]) return NK_ERROR_GENERIC;
     /* The session owns its child and progress files, as in package_builder_start: a
      * start on a running session would orphan that child. */
-    if (session->is_building) return NK_ERROR_ALREADY_EXISTS;
+    if (session->is_building || session->stop_pending) return NK_ERROR_ALREADY_EXISTS;
     (void)bootstrapped_python;
     session->current_stage = PACKAGE_BUILD_STAGE_IDLE;
     session->current_stage_name[0] = '\0';
@@ -2928,8 +3013,9 @@ NkResult package_builder_start(
         return NK_ERROR_GENERIC;
     }
     /* A running session owns its process handle and progress files. Refuse
-       before reset_run_state or path setup can replace that live state. */
-    if (session->is_building) return NK_ERROR_ALREADY_EXISTS;
+       before reset_run_state or path setup can replace that live state; a
+       cancelled build that has not ended still owns its handle. */
+    if (session->is_building || session->stop_pending) return NK_ERROR_ALREADY_EXISTS;
     if (!python_path || !cli_path || !session->disc_id[0]) return NK_ERROR_GENERIC;
 
     /* Reset before anything can fail, so a reused session never reports the
@@ -3181,8 +3267,22 @@ static void read_new_progress_lines(PackageBuildSession *session) {
     fclose(f);
 }
 
+/* A cancelled build that had not ended: reap it once it has, without waiting. */
+static void package_builder_reap_stopped(PackageBuildSession *session) {
+    if (nk_platform_is_process_running(&session->process)) return;
+    (void)nk_platform_wait_process(&session->process, 0);
+    nk_platform_close_process(&session->process);
+    session->stop_pending = false;
+    package_builder_add_output_line(session, "[build] CANCEL: the stopped build process has ended");
+}
+
 void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms) {
-    if (!session || !session->is_building) return;
+    if (!session) return;
+    if (session->stop_pending) {
+        package_builder_reap_stopped(session);
+        return;
+    }
+    if (!session->is_building) return;
 
     /* The clock starts at the first poll of a running build: the start routines
      * reset start_time_ms to 0 and nothing else set it, so Elapsed stayed 0.0 s. */
@@ -3277,8 +3377,12 @@ void package_builder_cancel(PackageBuildSession *session) {
                             "stopped; it may still be writing\n");
             package_builder_add_output_line(
                 session, "[build] CANCEL: the build process had not ended after it was stopped");
+            /* Keep the handle: package_builder_poll reaps it once it ends, and the
+               build tools stay in use until then (#4456). */
+            session->stop_pending = true;
+        } else {
+            nk_platform_close_process(&session->process);
         }
-        nk_platform_close_process(&session->process);
         session->is_building = false;
         session->is_cancelled = true;
         session->current_stage = PACKAGE_BUILD_STAGE_CANCELLED;

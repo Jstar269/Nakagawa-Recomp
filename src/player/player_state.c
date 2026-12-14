@@ -8885,6 +8885,16 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
             "Back to build", VIEW_BUILDING_PACKAGE);
         return false;
     }
+    /* Starting here would reset the session and drop the handle of a cancelled build
+       that has not ended (#4456). */
+    if (app->build_session.stop_pending) {
+        player_app_set_error(
+            app, "PACKAGE_BUILD_IN_PROGRESS", "Package build still stopping",
+            "A package build you cancelled has not stopped yet. Wait a moment, then start "
+            "the build again.",
+            "Back to library", VIEW_LIBRARY);
+        return false;
+    }
     if (game_index < 0 || game_index >= app->game_count) return false;
     /* A build for Android is the stock package, so the entry's enhancement has no say. */
     if (!android_apk && player_app_title_60hz_blocked(app, game_index)) {
@@ -9554,6 +9564,20 @@ void player_app_remove_prerequisites(PlayerApp *app) {
     if (app->build_session.is_building) {
         player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
                              "Wait for the package build to finish, then remove the build tools.",
+                             "Back to settings", VIEW_SETTINGS);
+        return;
+    }
+    /* A cancelled build that had not ended keeps running until the build poll reaps
+       it (#4456). Name the process, so a build that never ends can be ended by hand. */
+    if (app->build_session.stop_pending) {
+        char why[400];
+        snprintf(why, sizeof(why),
+                 "A package build you cancelled has not stopped yet, so it may still be "
+                 "using the build tools. Wait a moment, then try again. If it does not "
+                 "stop, end process %d in your system's task manager or restart the "
+                 "computer, then remove the build tools.",
+                 app->build_session.process.process_id);
+        player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use", why,
                              "Back to settings", VIEW_SETTINGS);
         return;
     }

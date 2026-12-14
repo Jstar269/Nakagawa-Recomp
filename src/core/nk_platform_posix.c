@@ -1570,7 +1570,10 @@ static void posix_child_terminate(NkProcessHandle *process) {
             posix_child_wait(process, NK_KILL_GRACE_MS);
         }
     }
-    process->is_active = false;
+    /* is_active stays as the waits left it: true when the child was not reaped, as on
+       Win32. Clearing it here reported a child that outlived the kill (one that left its
+       process group, or is stuck in the kernel) as ended, and its caller dropped the
+       handle while it ran on (#4456). */
 }
 
 static void posix_child_close(NkProcessHandle *process) {

@@ -179,6 +179,11 @@ typedef struct {
     bool is_complete;
     bool is_failed;
     bool is_cancelled;
+    /* A cancelled build whose process had not ended after the terminate wait: the
+       session keeps its process handle, package_builder_poll reaps it once it ends,
+       and until then no build starts in this session and the build tools stay in
+       use (#4456). is_building is false meanwhile. */
+    bool stop_pending;
     int exit_code;
 
     /* Circular buffer of last output lines */
