@@ -8937,6 +8937,228 @@ static void test_ms0_unified_namespace(void) {
     free(save_fs);
 }
 
+#ifdef _WIN32
+/* #3743: the Windows sceIoRename renames through the source's own handle, opened without
+ * following a link at the name, relative to a handle on the destination's folder, after each
+ * handle's final path is checked to be inside the Memory Stick. Ordinary renames keep their
+ * guest results; a folder link leading outside, whether present before the call or swapped in
+ * after the by-name checks (the test-only seam), is refused with 0x80010016 and moves nothing.
+ * A host that cannot make a junction reports the link cases as a named SKIP. */
+extern void sr_hle_test_set_rename_after_check(void (*hook)(void *), void *ctx);
+
+typedef struct {
+    char real[512], moved[512], outside[512];
+    int made;
+} Ms0RenameSwap;
+
+static void ms0rn_backslashes(char *p) {
+    for (; *p; p++) if (*p == '/') *p = '\\';
+}
+
+static int ms0rn_junction(const char *link, const char *target) {
+    char l[512], t[512], cmd[1200];
+    snprintf(l, sizeof l, "%s", link);
+    snprintf(t, sizeof t, "%s", target);
+    ms0rn_backslashes(l);
+    ms0rn_backslashes(t);
+    snprintf(cmd, sizeof cmd, "cmd /c mklink /J \"%s\" \"%s\" >nul 2>&1", l, t);
+    if (system(cmd) != 0) return 0;
+    DWORD attrs = GetFileAttributesA(l);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+static void ms0rn_rmtree(const char *dir) {
+    char d[512], cmd[700];
+    snprintf(d, sizeof d, "%s", dir);
+    ms0rn_backslashes(d);
+    snprintf(cmd, sizeof cmd, "cmd /c if exist \"%s\" rmdir /s /q \"%s\" >nul 2>&1", d, d);
+    (void)system(cmd);
+}
+
+/* Runs inside sceIoRename between its checks and the rename: the folder becomes a link to
+ * the outside folder. */
+static void ms0rn_swap_hook(void *ctx) {
+    Ms0RenameSwap *sw = (Ms0RenameSwap *)ctx;
+    sw->made = MoveFileA(sw->real, sw->moved) && ms0rn_junction(sw->real, sw->outside);
+}
+
+static uint32_t ms0rn_rename(const char *from, const char *to) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    fd_guest_copy(0x09031000u, from, strlen(from) + 1u);
+    fd_guest_copy(0x09031200u, to, strlen(to) + 1u);
+    cpu.r[4] = 0x09031000u;
+    cpu.r[5] = 0x09031200u;
+    return sr_hle_test_io_rename(&cpu);
+}
+
+static void ms0rn_put(const char *host, const char *bytes) {
+    FILE *f = fopen(host, "wb");
+    if (f) {
+        fwrite(bytes, 1, strlen(bytes), f);
+        fclose(f);
+    }
+}
+
+static void ms0rn_put_guest(const char *guest, const char *bytes) {
+    char host[512];
+    fd_host_path(host, sizeof host, guest);
+    ms0rn_put(host, bytes);
+}
+
+static int ms0rn_has(const char *host, const char *bytes) {
+    return fd_host_bytes_equal(host, (const uint8_t *)bytes, strlen(bytes));
+}
+
+static int ms0rn_has_guest(const char *guest, const char *bytes) {
+    char host[512];
+    fd_host_path(host, sizeof host, guest);
+    return ms0rn_has(host, bytes);
+}
+
+static int ms0rn_gone_guest(const char *guest) {
+    char host[512];
+    fd_host_path(host, sizeof host, guest);
+    return nk_platform_path_missing(host);
+}
+
+static void ms0rn_mkdir_guest(const char *guest) {
+    char host[512];
+    fd_host_path(host, sizeof host, guest);
+    nk_platform_mkdir_p(host);
+}
+
+static void test_ms0_rename_open_handle(void) {
+    static const char ms_root[] = HLE_BUILD_ROOT "/hle_ms0_rename_handle";
+    static const char outside[] = HLE_BUILD_ROOT "/hle_ms0_rename_outside";
+    const char *old_ms = getenv("SR_MEMSTICK");
+    char *save_ms = old_ms ? (char *)malloc(strlen(old_ms) + 1u) : NULL;
+    if (save_ms) memcpy(save_ms, old_ms, strlen(old_ms) + 1u);
+    char host[512];
+
+    nk_platform_mkdir_p(HLE_BUILD_ROOT);
+    ms0rn_rmtree(ms_root);
+    ms0rn_rmtree(outside);
+    nk_platform_mkdir_p(ms_root);
+    nk_platform_mkdir_p(outside);
+    hle_test_setenv("SR_MEMSTICK", ms_root);
+    sr_hle_init();
+
+    /* Ordinary renames keep their results. */
+    expect(ms0rn_rename("ms0:/NOPE.BIN", "ms0:/X.BIN") == 0x80010002u && ms0rn_gone_guest("ms0:/X.BIN"),
+           "#3743 sceIoRename of a missing source returns 0x80010002");
+    ms0rn_put_guest("ms0:/A.BIN", "new");
+    ms0rn_put_guest("ms0:/B.BIN", "old");
+    expect(ms0rn_rename("ms0:/A.BIN", "ms0:/B.BIN") == 0u && ms0rn_gone_guest("ms0:/A.BIN") &&
+               ms0rn_has_guest("ms0:/B.BIN", "new"),
+           "#3743 sceIoRename onto an existing file replaces it");
+    ms0rn_mkdir_guest("ms0:/DDIR");
+    expect(ms0rn_rename("ms0:/B.BIN", "ms0:/DDIR") == 0x80010015u && ms0rn_has_guest("ms0:/B.BIN", "new"),
+           "#3743 sceIoRename onto an existing folder returns 0x80010015 and keeps the source");
+    ms0rn_mkdir_guest("ms0:/F1");
+    ms0rn_mkdir_guest("ms0:/F2");
+    ms0rn_put_guest("ms0:/F1/M.BIN", "across");
+    expect(ms0rn_rename("ms0:/F1/M.BIN", "ms0:/F2/N.BIN") == 0u && ms0rn_gone_guest("ms0:/F1/M.BIN") &&
+               ms0rn_has_guest("ms0:/F2/N.BIN", "across"),
+           "#3743 sceIoRename across folders moves the file");
+    ms0rn_put_guest("ms0:/F1/K.BIN", "inside");
+    expect(ms0rn_rename("ms0:/F1", "ms0:/F3") == 0u && ms0rn_gone_guest("ms0:/F1") &&
+               ms0rn_has_guest("ms0:/F3/K.BIN", "inside"),
+           "#3743 sceIoRename of a folder moves the folder and its contents");
+    ms0rn_mkdir_guest("ms0:/PSP/SAVEDATA/NKRN00000");
+    ms0rn_put_guest("ms0:/PSP/SAVEDATA/NKRN00000/DATA.BIN", "save");
+    expect(ms0rn_rename("ms0:/PSP/SAVEDATA/NKRN00000", "ms0:/PSP/SAVEDATA/NKRN00001") == 0u &&
+               ms0rn_gone_guest("ms0:/PSP/SAVEDATA/NKRN00000") &&
+               ms0rn_has_guest("ms0:/PSP/SAVEDATA/NKRN00001/DATA.BIN", "save"),
+           "#3743 sceIoRename of a save folder moves it with its data");
+    {
+        CpuState cpu;
+        ms0rn_put_guest("ms0:/OPEN.BIN", "open");
+        fd_set_path(&cpu, 0x09031400u, "ms0:/OPEN.BIN");
+        cpu.r[5] = 1u; /* PSP_O_RDONLY */
+        uint32_t fd = sr_hle_test_io_open(&cpu);
+        expect(fd >= 3u && fd < 64u, "#3743 the open-file fixture opens");
+        uint32_t rc = ms0rn_rename("ms0:/OPEN.BIN", "ms0:/OPEN2.BIN");
+        fprintf(stderr, "  #3743 rename of an open file answered 0x%08x\n", (unsigned)rc);
+        expect(rc == 0u && ms0rn_gone_guest("ms0:/OPEN.BIN") && ms0rn_has_guest("ms0:/OPEN2.BIN", "open"),
+               "#3743 sceIoRename of a file the guest holds open renames it");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        if (fd < 64u) (void)sr_hle_test_io_close(&cpu);
+    }
+
+    /* Folder links leading outside the Memory Stick. */
+    char probe[512];
+    snprintf(probe, sizeof probe, "%s/JPROBE", ms_root);
+    if (!ms0rn_junction(probe, outside)) {
+        fprintf(stderr, "SKIP: #3743 sceIoRename folder-link cases need mklink /J (NTFS); 4 case(s) not run\n");
+    } else {
+        RemoveDirectoryA(probe);
+        char out_secret[600], out_in[600];
+        snprintf(out_secret, sizeof out_secret, "%s/SECRET.BIN", outside);
+        snprintf(out_in, sizeof out_in, "%s/IN.BIN", outside);
+        ms0rn_put(out_secret, "secret");
+        fd_host_path(host, sizeof host, "ms0:/JSRC");
+        expect(ms0rn_junction(host, outside), "#3743 a folder link planted inside the Memory Stick");
+        expect(ms0rn_rename("ms0:/JSRC/SECRET.BIN", "ms0:/STOLEN.BIN") == 0x80010016u &&
+                   ms0rn_has(out_secret, "secret") && ms0rn_gone_guest("ms0:/STOLEN.BIN"),
+               "#3743 sceIoRename out of a folder link leading outside returns 0x80010016");
+        ms0rn_put_guest("ms0:/IN.BIN", "in");
+        expect(ms0rn_rename("ms0:/IN.BIN", "ms0:/JSRC/IN.BIN") == 0x80010016u &&
+                   ms0rn_has_guest("ms0:/IN.BIN", "in") && nk_platform_path_missing(out_in),
+               "#3743 sceIoRename into a folder link leading outside returns 0x80010016");
+        RemoveDirectoryA(host);
+
+        /* The source's folder becomes a link after the checks. */
+        Ms0RenameSwap sw;
+        memset(&sw, 0, sizeof sw);
+        fd_host_path(sw.real, sizeof sw.real, "ms0:/RACE");
+        fd_host_path(sw.moved, sizeof sw.moved, "ms0:/RACE_OLD");
+        snprintf(sw.outside, sizeof sw.outside, "%s", outside);
+        ms0rn_mkdir_guest("ms0:/RACE");
+        ms0rn_put_guest("ms0:/RACE/SECRET.BIN", "inside");
+        sr_hle_test_set_rename_after_check(ms0rn_swap_hook, &sw);
+        uint32_t rc = ms0rn_rename("ms0:/RACE/SECRET.BIN", "ms0:/STOLEN.BIN");
+        sr_hle_test_set_rename_after_check(NULL, NULL);
+        if (!sw.made) {
+            fprintf(stderr, "SKIP: #3743 swapped source-folder link case: the swap could not be made\n");
+        } else {
+            fprintf(stderr, "  #3743 rename through a swapped source folder answered 0x%08x\n", (unsigned)rc);
+            expect(rc == 0x80010016u && ms0rn_has(out_secret, "secret") &&
+                       ms0rn_gone_guest("ms0:/STOLEN.BIN"),
+                   "#3743 a source folder swapped for an outside link after the checks is refused "
+                   "with 0x80010016 and nothing outside moves");
+        }
+        RemoveDirectoryA(sw.real);
+
+        /* The destination's folder becomes a link after the checks. */
+        memset(&sw, 0, sizeof sw);
+        fd_host_path(sw.real, sizeof sw.real, "ms0:/RACE2");
+        fd_host_path(sw.moved, sizeof sw.moved, "ms0:/RACE2_OLD");
+        snprintf(sw.outside, sizeof sw.outside, "%s", outside);
+        ms0rn_mkdir_guest("ms0:/RACE2");
+        sr_hle_test_set_rename_after_check(ms0rn_swap_hook, &sw);
+        rc = ms0rn_rename("ms0:/IN.BIN", "ms0:/RACE2/IN.BIN");
+        sr_hle_test_set_rename_after_check(NULL, NULL);
+        if (!sw.made) {
+            fprintf(stderr, "SKIP: #3743 swapped destination-folder link case: the swap could not be made\n");
+        } else {
+            fprintf(stderr, "  #3743 rename into a swapped destination folder answered 0x%08x\n", (unsigned)rc);
+            expect(rc == 0x80010016u && ms0rn_has_guest("ms0:/IN.BIN", "in") &&
+                       nk_platform_path_missing(out_in),
+                   "#3743 a destination folder swapped for an outside link after the checks is "
+                   "refused with 0x80010016 and nothing leaves the Memory Stick");
+        }
+        RemoveDirectoryA(sw.real);
+    }
+
+    ms0rn_rmtree(ms_root);
+    ms0rn_rmtree(outside);
+    hle_test_setenv("SR_MEMSTICK", save_ms);
+    free(save_ms);
+}
+#endif
+
 /* The watchdog's thread dump names the kernel object an object wait is on: its class, name and
  * the count or pattern that decides whether the wait can end. A uid no object holds is 0, so
  * the dump says so instead of guessing. */
@@ -80869,6 +81091,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_main_function_exports_link_from_boot();
     test_umd_io_console_model();
     test_ms0_unified_namespace();
+#ifdef _WIN32
+    test_ms0_rename_open_handle();
+#endif
 #ifndef _WIN32
     test_posix_host_path_components();
 #endif

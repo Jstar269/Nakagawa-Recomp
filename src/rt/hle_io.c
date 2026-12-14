@@ -13,6 +13,7 @@
 #include "hle_internal.h"
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "../core/nk_shared_helpers.h"
+#include <stddef.h> /* offsetof (FILE_RENAME_INFO, #3743) */
 
 typedef struct HleDevctlRefusal {
     struct HleDevctlRefusal *next;
@@ -2236,14 +2237,156 @@ static uint32_t ms0_parent_contained_check(const char *hp, const wchar_t *canoni
     if (!sr_vfs_dir_is_contained(parent, canonical)) return 0x80010016u;
     return 0;
 }
+
+/* The Windows rename itself (#3743), done after the by-name checks in h_IoRename, which only
+ * classify the guest error. Two objects are pinned by open handles whose final paths must lie
+ * inside the Memory Stick root:
+ *   - the source, opened without following a link at its own name (a link there is renamed as
+ *     itself, as MoveFileExW did); the folders above it are walked once, at this open;
+ *   - the destination's folder, opened through links like every folder above the source (a link
+ *     inside the root that stays inside it keeps working; where it really lands is checked).
+ * The rename then goes through the source handle to a bare leaf name relative to the folder
+ * handle, so no folder of either path is resolved by name after its handle is checked. Only the
+ * leaf itself is looked up, inside the pinned folder; an existing file there is replaced
+ * (ReplaceIfExists), and a link planted at the leaf is the object replaced, never its target.
+ *
+ * Win32 SetFileInformationByHandle rewrites a rename's name into a full path and refuses a
+ * RootDirectory with ERROR_INVALID_PARAMETER, so the rename calls ntdll's NtSetInformationFile
+ * (class FileRenameInformation), resolved at run time. Without it the rename is refused with
+ * 0x80010005 and a note; there is no fallback to a rename by path. The structures below are the
+ * documented FILE_RENAME_INFORMATION and IO_STATUS_BLOCK layouts, declared here so no driver kit
+ * header is needed. */
+typedef struct Ms0NtIoStatusBlock {
+    union {
+        LONG Status;
+        PVOID Pointer;
+    } u;
+    ULONG_PTR Information;
+} Ms0NtIoStatusBlock;
+typedef struct Ms0NtRenameInformation {
+    BOOLEAN ReplaceIfExists;
+    HANDLE RootDirectory;
+    ULONG FileNameLength; /* bytes, without a terminator */
+    WCHAR FileName[1];
+} Ms0NtRenameInformation;
+typedef LONG(NTAPI *Ms0NtSetInformationFileFn)(HANDLE, Ms0NtIoStatusBlock *, PVOID, ULONG, int);
+#define MS0_NT_FILE_RENAME_INFORMATION 10
+#define MS0_NT_STATUS_OBJECT_NAME_NOT_FOUND ((LONG)0xC0000034L)
+#define MS0_NT_STATUS_OBJECT_PATH_NOT_FOUND ((LONG)0xC000003AL)
+
+static uint32_t ms0_rename_win32_error(DWORD err) {
+    return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0x80010002u : 0x80010005u;
+}
+
+static uint32_t ms0_rename_nt_status(LONG status) {
+    return (status == MS0_NT_STATUS_OBJECT_NAME_NOT_FOUND ||
+            status == MS0_NT_STATUS_OBJECT_PATH_NOT_FOUND) ? 0x80010002u : 0x80010005u;
+}
+
+/* A bare leaf: non-empty, no separator, no stream colon, not "." or "..". */
+static int ms0_rename_leaf_ok(const wchar_t *leaf) {
+    if (!leaf || !leaf[0]) return 0;
+    if (wcscmp(leaf, L".") == 0 || wcscmp(leaf, L"..") == 0) return 0;
+    return wcspbrk(leaf, L"\\/:") == NULL;
+}
+
+/* Renames the source handle to `leaf` inside the folder handle `dir`. */
+static uint32_t ms0_rename_nt(HANDLE src, HANDLE dir, const wchar_t *leaf) {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    Ms0NtSetInformationFileFn set_info =
+        ntdll ? (Ms0NtSetInformationFileFn)(void (*)(void))GetProcAddress(ntdll, "NtSetInformationFile")
+              : NULL;
+    if (!set_info) {
+        fprintf(stderr, "sceIoRename: ntdll NtSetInformationFile is unavailable; the rename is "
+                        "refused (0x80010005), never done by path\n");
+        return 0x80010005u;
+    }
+    const size_t name_chars = wcslen(leaf);
+    const size_t head = offsetof(Ms0NtRenameInformation, FileName);
+    if (name_chars == 0 || name_chars > ((size_t)ULONG_MAX - head) / sizeof(WCHAR) - 1u)
+        return 0x80010005u;
+    const size_t name_bytes = name_chars * sizeof(WCHAR);
+    const size_t total = head + name_bytes + sizeof(WCHAR);
+    if (total < sizeof(Ms0NtRenameInformation)) return 0x80010005u;
+    Ms0NtRenameInformation *ri = (Ms0NtRenameInformation *)calloc(1, total);
+    if (!ri) return 0x80010005u;
+    ri->ReplaceIfExists = TRUE;
+    ri->RootDirectory = dir;
+    ri->FileNameLength = (ULONG)name_bytes;
+    memcpy(ri->FileName, leaf, name_bytes);
+    Ms0NtIoStatusBlock iosb;
+    memset(&iosb, 0, sizeof iosb);
+    const LONG status = set_info(src, &iosb, ri, (ULONG)total, MS0_NT_FILE_RENAME_INFORMATION);
+    free(ri);
+    return status >= 0 ? 0u : ms0_rename_nt_status(status);
+}
+
+static uint32_t ms0_rename_by_handle(const wchar_t *w_old, const wchar_t *w_new,
+                                     const wchar_t *canonical) {
+    wchar_t *dst_dir = NULL, *dst_name = NULL;
+    if (!sr_wide_parent_alloc(w_new, &dst_dir) || !sr_wide_basename_alloc(w_new, &dst_name)) {
+        free(dst_dir);
+        free(dst_name);
+        return 0x80010005u;
+    }
+    if (!ms0_rename_leaf_ok(dst_name)) {
+        free(dst_dir);
+        free(dst_name);
+        return 0x80010016u;
+    }
+    size_t dir_len = wcslen(dst_dir);
+    if (dir_len > 1u && dst_dir[dir_len - 1u] == L'\\' && dst_dir[dir_len - 2u] != L':')
+        dst_dir[dir_len - 1u] = L'\0';
+    uint32_t rc = 0;
+    HANDLE dir = INVALID_HANDLE_VALUE;
+    HANDLE src = CreateFileW(w_old, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                             OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                             NULL);
+    if (src == INVALID_HANDLE_VALUE) {
+        rc = ms0_rename_win32_error(GetLastError());
+    } else if (!sr_vfs_handle_is_contained(src, canonical)) {
+        rc = 0x80010016u;
+    } else {
+        dir = CreateFileW(dst_dir, FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                          OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        BY_HANDLE_FILE_INFORMATION info;
+        if (dir == INVALID_HANDLE_VALUE)
+            rc = ms0_rename_win32_error(GetLastError());
+        else if (!sr_vfs_handle_is_contained(dir, canonical))
+            rc = 0x80010016u;
+        else if (!GetFileInformationByHandle(dir, &info))
+            rc = 0x80010005u;
+        else if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            rc = 0x80010015u;
+    }
+    if (rc == 0) rc = ms0_rename_nt(src, dir, dst_name);
+    if (dir != INVALID_HANDLE_VALUE) CloseHandle(dir);
+    if (src != INVALID_HANDLE_VALUE) CloseHandle(src);
+    free(dst_dir);
+    free(dst_name);
+    return rc;
+}
 #endif /* _WIN32 */
 
 /* sceIoRename(oldname, newname). Both names resolve beneath the unified
  * Memory Stick root, never the disc. POSIX uses the descriptor-relative
  * renameat extension in vfs_contained.h; Windows keeps its verified-root
- * checks and MoveFileEx route below. Foreign devices and traversal fail closed
+ * by-name checks, then renames the pinned source into the pinned destination
+ * folder (ms0_rename_by_handle). Foreign devices and traversal fail closed
  * with EINVAL (0x80010016). */
 #ifdef _WIN32
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Test-only seam (#3743): runs once the by-name checks have passed and before the rename
+ * touches the file system, so a test can swap a folder for a link in that window. */
+static void (*s_test_rename_after_check)(void *);
+static void *s_test_rename_after_check_ctx;
+void sr_hle_test_set_rename_after_check(void (*hook)(void *), void *ctx) {
+    s_test_rename_after_check = hook;
+    s_test_rename_after_check_ctx = ctx;
+}
+#endif
 static uint32_t h_IoRename(CpuState *s) {
     sr_savestate_user_write("sceIoRename");
     char oldpath[256], newpath[256];
@@ -2292,25 +2435,19 @@ static uint32_t h_IoRename(CpuState *s) {
         free(new_hp);
         return 0x80010015u;
     }
-    /* An existing destination file is replaced in the move itself, never deleted first: a
-     * case-only rename (save.bin to SAVE.BIN names the source on NTFS), a rename onto itself,
-     * a missing source or a sharing violation then fails or succeeds with the destination
-     * intact. The replace renames over the destination's own name, so a link planted there is
-     * the object replaced, never its target. Both parents are verified inside the one Memory
-     * Stick root, so no copy fallback is allowed: like the POSIX renameat leg, the move is a
-     * rename or nothing. */
-    BOOL ok = MoveFileExW(w_old, w_new, MOVEFILE_REPLACE_EXISTING);
-    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    /* The checks above classify the guest error. ms0_rename_by_handle then pins the source and
+     * the destination's folder by handle and checks where each really is, so a folder swapped
+     * for a link after these checks is refused (0x80010016), never followed. There is no copy
+     * fallback: like the POSIX renameat leg, the move is a rename or nothing. */
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_test_rename_after_check) s_test_rename_after_check(s_test_rename_after_check_ctx);
+#endif
+    uint32_t moved = ms0_rename_by_handle(w_old, w_new, canonical);
     free(w_old);
     free(w_new);
     free(old_hp);
     free(new_hp);
-    if (!ok) {
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
-            return 0x80010002u;
-        return 0x80010005u;
-    }
-    return 0;
+    return moved;
 }
 #endif /* _WIN32 */
 
