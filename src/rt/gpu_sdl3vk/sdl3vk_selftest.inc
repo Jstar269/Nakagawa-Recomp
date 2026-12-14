@@ -1832,6 +1832,126 @@ static int sdl3vk_text_keys_selftest(void) {
 }
 #undef TKEY_CHECK
 
+/* ---- input across a held pump (#4335); no Vulkan needed ---------------------------------
+ * Drives the real poll (poll_input) through a pump the window system holds: the inside seam
+ * reports the hold from inside the pump, as SDL's live-resize expose does, and changes what the
+ * system and SDL report "during" it. A key or click released during the hold is not held
+ * afterwards, one still down across it is still held, and an ordinary pump leaves a click to
+ * its own release event. The SDL leg (Windows' real move/size loop) is not driven here. */
+#define HOLD_CHECK(cond, ...) do { if (!(cond)) { \
+    fprintf(stderr, "held_pump_input_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
+
+static SDL_MouseButtonFlags s_hold_test_system_buttons;
+static SDL_Scancode s_hold_test_release_key = SDL_SCANCODE_UNKNOWN;
+
+static SDL_MouseButtonFlags hold_test_system_buttons(void) { return s_hold_test_system_buttons; }
+
+static void hold_test_inside_held_pump(void) {
+    pump_note_held();
+    /* SDL saw this key's release while the system held the thread. */
+    if (s_hold_test_release_key != SDL_SCANCODE_UNKNOWN) s_tkey_state[s_hold_test_release_key] = false;
+}
+
+/* One poll whose pump the window system holds, then one game sample. */
+static uint32_t hold_test_held_sample(uint8_t *lx, uint8_t *ly) {
+    s_pump_test_inside_fn = hold_test_inside_held_pump;
+    const uint32_t seen = mbtn_test_sample(lx, ly);
+    s_pump_test_inside_fn = NULL;
+    return seen;
+}
+
+static int sdl3vk_held_pump_input_selftest(void) {
+    int ok = 1;
+    if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) {
+        fprintf(stderr, "held_pump_input_selftest: SDL events unavailable: %s\n", SDL_GetError());
+        return 0;
+    }
+    const char *tmp_profile = "selftest_held_pump_profile.json";
+    char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN] = {0};
+    const uint32_t cross = NK_PSP_BTN_CROSS_BIT;
+    uint8_t lx, ly;
+    uint32_t seen;
+    NkInputProfile custom;
+    memset(s_tkey_state, 0, sizeof s_tkey_state);
+    s_key_state_fn = tkey_state;
+    s_mouse_buttons_fn = hold_test_system_buttons;
+    s_aim_relative_mode = aim_test_grab;
+    s_mouse_held = 0;
+    /* The default keys (x is Cross), and the right button bound to R. */
+    nk_input_profile_init_default(&custom);
+    custom.psp_keys[NK_PSP_BTN_RTRIGGER].secondary = NK_HOST_KEY_MOUSE_RIGHT;
+    HOLD_CHECK(nk_input_profile_save(&custom, tmp_profile, diag, sizeof(diag)) == NK_OK,
+               "profile save failed: %s", diag);
+    profile_test_setenv("NK_INPUT_PROFILE", tmp_profile);
+    sdl3vk_reset_input_profile();
+    sdl3vk_init_input_profile();
+    (void)mbtn_test_sample(&lx, &ly);
+    const uint32_t rbit = NK_PSP_BTN_RTRIGGER_BIT;
+
+    /* A key held as the hold begins and released during it. */
+    tkey_set(SDL_SCANCODE_X, true);
+    (void)mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(mbtn_test_sample(&lx, &ly) & cross, "x held before the hold is not Cross");
+    s_hold_test_release_key = SDL_SCANCODE_X;
+    (void)hold_test_held_sample(&lx, &ly);
+    s_hold_test_release_key = SDL_SCANCODE_UNKNOWN;
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(!(seen & cross), "x released during the hold is still Cross (0x%x)", seen);
+
+    /* A key held across the whole hold. */
+    tkey_set(SDL_SCANCODE_X, true);
+    (void)mbtn_test_sample(&lx, &ly);
+    (void)hold_test_held_sample(&lx, &ly);
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(seen & cross, "x held across the hold is no longer Cross (0x%x)", seen);
+    tkey_set(SDL_SCANCODE_X, false);
+    (void)mbtn_test_sample(&lx, &ly);
+
+    /* A click held as the hold begins whose release the system's loop took for itself. */
+    mbtn_test_button(SDL_BUTTON_RIGHT, true);
+    (void)mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(mbtn_test_sample(&lx, &ly) & rbit, "right held before the hold is not R");
+    s_hold_test_system_buttons = 0;
+    (void)hold_test_held_sample(&lx, &ly);
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(!(seen & rbit), "right released during the hold is still R (0x%x)", seen);
+
+    /* A click held across the whole hold. */
+    mbtn_test_button(SDL_BUTTON_RIGHT, true);
+    (void)mbtn_test_sample(&lx, &ly);
+    s_hold_test_system_buttons = SDL_BUTTON_RMASK;
+    (void)hold_test_held_sample(&lx, &ly);
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(seen & rbit, "right held across the hold is no longer R (0x%x)", seen);
+
+    /* An ordinary pump does not ask the system: the click waits for its own release event. */
+    s_hold_test_system_buttons = 0;
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(seen & rbit, "an ordinary pump let go of a held click (0x%x)", seen);
+    mbtn_test_button(SDL_BUTTON_RIGHT, false);
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(!(seen & rbit), "right released is still R (0x%x)", seen);
+
+    profile_test_setenv("NK_INPUT_PROFILE", NULL);
+    profile_test_use_defaults();
+    remove(tmp_profile);
+    s_key_state_fn = NULL;
+    s_mouse_buttons_fn = NULL;
+    s_pump_test_inside_fn = NULL;
+    sdl3vk_reset_input_profile();
+    s_aim_relative_mode = aim_relative_mode_default;
+    s_mouse_captured = false;
+    s_mouse_held = 0;
+    nk_input_gate_init(&s_gate);
+    s_button_pulse = s_pad_pulse = 0;
+    s_buttons = 0;
+    s_lx = s_ly = 128;
+    SDL_QuitSubSystem(SDL_INIT_EVENTS);
+    if (ok) printf("held_pump_input_selftest: OK\n");
+    return ok;
+}
+#undef HOLD_CHECK
+
 /* ---- touch controls selftest (#3444 stage 5, #360); no Vulkan needed --------------------
  * Drives the real event path (poll_input) with pushed finger events. A desktop build routes no
  * finger to the touch controls, so a tap on the Cross zone presses nothing. With the routing
@@ -4074,6 +4194,12 @@ static int sdl3vk_capture_selftest_body(void) {
     /* ---- the on-screen keyboard's keys; no Vulkan needed ----------------------------- */
     if (!sdl3vk_text_keys_selftest()) {
         fprintf(stderr, "gpu capture selftest: text keys selftest failed\n");
+        return 1;
+    }
+
+    /* ---- input across a held window pump (#4335); no Vulkan needed --------------- */
+    if (!sdl3vk_held_pump_input_selftest()) {
+        fprintf(stderr, "gpu capture selftest: held pump input selftest failed\n");
         return 1;
     }
 

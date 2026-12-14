@@ -6747,6 +6747,24 @@ static void test_hold_h4_ordinary_pump_is_ordinary_time(void) {
     vtime_refresh();
     expect(s_vtime_us == 11000u && sched_host_block_count() == 0u,
            "H4 a ten millisecond pump stays guest time, as before");
+    /* The threshold itself: a pump of exactly SCHED_HOST_BLOCK_NS is ordinary time, one
+     * nanosecond more is a hold. */
+    const uint64_t total0 = s_pause_total_ns;
+    g_test_pump_block_ns = SCHED_HOST_BLOCK_NS;
+    s_host_pump_valid = 0;
+    sched_pump_host_window();
+    vtime_refresh();
+    expect(s_vtime_us == 11000u + SCHED_HOST_BLOCK_NS / 1000u && sched_host_block_count() == 0u &&
+               s_pause_total_ns == total0,
+           "H4 a pump of exactly SCHED_HOST_BLOCK_NS stays guest time and is no pause");
+    const uint64_t vtime1 = s_vtime_us;
+    g_test_pump_block_ns = SCHED_HOST_BLOCK_NS + 1u;
+    s_host_pump_valid = 0;
+    sched_pump_host_window();
+    vtime_refresh();
+    expect(s_vtime_us == vtime1 && sched_host_block_count() == 1u &&
+               s_pause_total_ns - total0 == SCHED_HOST_BLOCK_NS + 1u,
+           "H4 one nanosecond past SCHED_HOST_BLOCK_NS is a hold");
     hold_test_done();
 }
 
@@ -6787,6 +6805,63 @@ static void test_hold_h6_open_pause_is_not_counted_twice(void) {
     s_pause_active = 0;
     expect(s_clock_epoch_ns == epoch0 && sched_host_block_count() == 0u,
            "H6 a hold inside an open pause is the pause's time, not shifted twice");
+    hold_test_done();
+}
+
+/* The two SrPauseHost members are optional: an initializer that names neither leaves both NULL,
+ * and a held pump with them NULL, or with no pause host at all, still pauses the guest. */
+static void test_hold_h7_audio_members_are_optional(void) {
+    static const SrPauseHost frame_only = { .frame = pause_test_frame };
+    expect(s_pause_test_forbidden_time_host.audio_hold == NULL &&
+               s_pause_test_forbidden_time_host.audio_release == NULL &&
+               frame_only.audio_hold == NULL && frame_only.audio_release == NULL,
+           "H7 an initializer that does not name the audio hold members leaves them NULL");
+    const SrPauseHost *hosts[2] = { &frame_only, NULL };
+    for (int i = 0; i < 2; i++) {
+        hold_test_reset();
+        sr_sched_pause_host = hosts[i];
+        g_test_pump_block_ns = 2000000000ull;
+        g_test_pump_block_held = 1;
+        sched_pump_host_window();
+        vtime_refresh();
+        expect(s_vtime_us == 1000u && sched_host_block_count() == 1u && !s_host_pump_audio_held &&
+                   g_hold_test_audio_holds == 0u && g_hold_test_audio_releases == 0u,
+               i == 0 ? "H7 NULL audio members are skipped and the hold still pauses the guest"
+                      : "H7 with no pause host the hold still pauses the guest");
+        hold_test_done();
+    }
+    sr_sched_pause_host = &s_pause_test_host;
+}
+
+/* The pause overlay's own pump is held while the pause is open: the pause accounts for that time
+ * once, and the hold adds nothing. */
+static SrPauseFrame hold_test_held_pause_frame(void) {
+    sched_host_pump_enter();
+    sched_host_pump_held();
+    g_test_host_ns += 1000000000ull;
+    sched_host_pump_leave();
+    return SR_PAUSE_FRAME_RESUME;
+}
+
+static void test_hold_h8_hold_inside_open_pause_counts_once(void) {
+    static const SrPauseHost held_pause_host = {
+        .frame = hold_test_held_pause_frame,
+        .audio_hold = hold_test_audio_hold,
+        .audio_release = hold_test_audio_release,
+    };
+    hold_test_reset();
+    sr_sched_pause_host = &held_pause_host;
+    const uint64_t epoch0 = s_clock_epoch_ns;
+    const uint64_t total0 = s_pause_total_ns;
+    const uint64_t count0 = s_pause_count;
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED,
+           "H8 the scripted pause is accepted");
+    expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "H8 the pause resumes");
+    expect(s_pause_total_ns - total0 == 1000000000ull && s_clock_epoch_ns - epoch0 == 1000000000ull &&
+               s_pause_count - count0 == 1u && sched_host_block_count() == 0u,
+           "H8 a hold inside an open pause is counted once, as the pause's own time");
+    expect(s_vtime_us == 1000u && host_us() == 1000u, "H8 guest time resumes where it stood");
+    sr_sched_pause_host = &s_pause_test_host;
     hold_test_done();
 }
 
@@ -7996,6 +8071,8 @@ int main(int argc, char **argv) {
     test_hold_h4_ordinary_pump_is_ordinary_time();
     test_hold_h5_inflight_save_completes_once();
     test_hold_h6_open_pause_is_not_counted_twice();
+    test_hold_h7_audio_members_are_optional();
+    test_hold_h8_hold_inside_open_pause_counts_once();
     test_pause_s7_forces_lone_busy_thread_switch();
     test_pause_s8_defers_illegal_switch_windows();
     test_pause_s9_loop_does_no_guest_work();

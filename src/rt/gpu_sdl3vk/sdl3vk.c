@@ -2369,22 +2369,41 @@ static void pump_end(void) {
     if (s_pump_depth) s_pump_depth--;
 }
 
-/* After a held pump the window was not the game's for the hold: as on a focus loss, the aim and
- * the touch controls start over and no click stays held, and every key SDL still reports down is
- * the game's again only once it is released or pressed anew (the s_text_keys rule), since the
- * system's move/size loop can take a key's release for itself. */
-static void pump_held_release_input(const bool *keys) {
+/* Selftest seams for a held pump, NULL in production; only sdl3vk_selftest.inc, included below,
+ * sets them. s_pump_test_inside_fn runs inside every poll's pump, where SDL's live-resize expose
+ * would come; s_mouse_buttons_fn stands in the system's own button state. */
+static void (*s_pump_test_inside_fn)(void) = NULL;
+static SDL_MouseButtonFlags (*s_mouse_buttons_fn)(void) = NULL;
+
+/* The clicks still held after a hold: of `held` (s_mouse_held), the buttons the system reports
+ * down now. The system's move/size loop can take a button's release for itself, so the release
+ * event that clears s_mouse_held may never come; a button still down stays held. */
+static uint32_t pump_held_mouse_buttons(uint32_t held, SDL_MouseButtonFlags down) {
+    for (Uint8 b = SDL_BUTTON_LEFT; b <= SDL_BUTTON_X2; b++) {
+        const int key = mouse_button_key(b);
+        if (key != NK_HOST_KEY_NONE && !(down & SDL_BUTTON_MASK(b)))
+            held &= ~(1u << (key - NK_HOST_KEY_MOUSE_FIRST));
+    }
+    return held;
+}
+
+/* After a held pump: the aim's accumulated motion starts over, and the clicks are what the system
+ * reports down now (SDL_GetGlobalMouseState asks the system, not SDL's event-fed state), so a
+ * click released during the hold is not held afterwards and one still down is. Keys and gamepad
+ * buttons are read from SDL's own state after every pump, so they need nothing here: a release SDL
+ * saw during the hold is a release, and a key still down is still down. */
+static void pump_held_release_input(void) {
     aim_reset();
-    nk_touch_controls_init(&s_touch);
-    s_mouse_held = 0;
-    for (int i = 0; i < NK_HOST_KEY_MOUSE_FIRST; i++)
-        if (keys[i]) s_text_keys[i] = true;
+    const SDL_MouseButtonFlags down =
+        s_mouse_buttons_fn ? s_mouse_buttons_fn() : SDL_GetGlobalMouseState(NULL, NULL);
+    s_mouse_held = pump_held_mouse_buttons(s_mouse_held, down);
 }
 
 static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
     SDL_Event ev;
     pump_begin();
+    if (s_pump_test_inside_fn) s_pump_test_inside_fn();
     sdl3vk_refresh_cutout();
     while (SDL_PollEvent(&ev)) {
         back_key_as_escape(&ev);
@@ -2543,11 +2562,7 @@ static void poll_input_on_this_stack(void *arg) {
      * (gui.c read_keys); SR_PADSCRIPT keeps the defaults, as it does for the gamepad. */
     const NkInputProfile *key_prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
     bool keys[NK_HOST_KEY_LIMIT];
-    if (pump_held) {
-        bool held_keys[NK_HOST_KEY_LIMIT];
-        host_key_state(k, key_count, 0u, held_keys);
-        pump_held_release_input(held_keys);
-    }
+    if (pump_held) pump_held_release_input();
     host_key_state(k, key_count, s_mouse_held, keys);
     /* The on-screen keyboard's keys are its own (s_text_keys): neither its buttons nor its
      * stick keys reach the game while it is open, nor a key still held as it closes. */
