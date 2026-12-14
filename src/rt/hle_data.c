@@ -1621,6 +1621,49 @@ char *data_loose_path_alloc(const char *root_utf8, const char *key) {
 }
 
 #ifdef _WIN32
+/* The handle's final path, links and junctions resolved (malloc'd), or NULL. The size is asked
+ * first, so a long path is read whole, never judged on a truncated prefix. */
+static wchar_t *data_handle_final_path_alloc(HANDLE h) {
+    const DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    DWORD need = GetFinalPathNameByHandleW(h, NULL, 0, flags);
+    if (need == 0 || need > (DWORD)(SIZE_MAX / sizeof(wchar_t)) - 1u) return NULL;
+    wchar_t *out = (wchar_t *)malloc(((size_t)need + 1u) * sizeof(*out));
+    if (!out) return NULL;
+    DWORD got = GetFinalPathNameByHandleW(h, out, need + 1u, flags);
+    if (got == 0 || got > need) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+/* The data root's final path, without a trailing separator (a drive root's own '\'). The root
+ * may itself be reached through a link: its resolved target is the root a file must lie in. */
+static wchar_t *data_root_final_path_alloc(const char *root_utf8) {
+    wchar_t *wide = NULL;
+    if (!sr_wide_path_alloc(root_utf8, &wide)) return NULL;
+    HANDLE h = CreateFileW(wide, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(wide);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    wchar_t *root = data_handle_final_path_alloc(h);
+    CloseHandle(h);
+    if (!root) return NULL;
+    size_t n = wcslen(root);
+    while (n > 0 && root[n - 1u] == L'\\') root[--n] = L'\0';
+    return root;
+}
+
+/* Strictly below the root, on a component boundary, compared as NTFS names compare (ordinal,
+ * case-insensitive). Both sides come from GetFinalPathNameByHandleW, so both carry the same
+ * \\?\ or \\?\UNC\ form. */
+static int data_final_path_inside(const wchar_t *root, const wchar_t *final) {
+    size_t n = wcslen(root);
+    if (n == 0 || n > INT_MAX || wcslen(final) <= n + 1u) return 0;
+    return CompareStringOrdinal(final, (int)n, root, (int)n, TRUE) == CSTR_EQUAL &&
+           final[n] == L'\\';
+}
+
 static int data_loose_file_open_at(const char *root_utf8, const char *key,
                                    FILE **file_out, uint32_t *size_out) {
     if (file_out) *file_out = NULL;
@@ -1633,22 +1676,51 @@ static int data_loose_file_open_at(const char *root_utf8, const char *key,
         free(path);
         return -1;
     }
+    free(path);
     WIN32_FILE_ATTRIBUTE_DATA attributes;
     if (!GetFileAttributesExW(wide, GetFileExInfoStandard, &attributes)) {
         free(wide);
-        free(path);
         return 0;
     }
     if ((attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
         (attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
         free(wide);
-        free(path);
         return -1;
     }
-    FILE *file = sr_fopen_utf8(path, L"rb");
+    /* The name check above sees only the last part. A link in a middle folder is judged on the
+     * opened handle: its final path must lie inside the root's final path (#3744). */
+    HANDLE h = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                           NULL);
     free(wide);
-    free(path);
-    if (!file) return -1;
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    BY_HANDLE_FILE_INFORMATION info;
+    wchar_t *root = NULL, *final = NULL;
+    int inside = GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, &info) &&
+                 !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                 (root = data_root_final_path_alloc(root_utf8)) != NULL &&
+                 (final = data_handle_final_path_alloc(h)) != NULL &&
+                 data_final_path_inside(root, final);
+    free(root);
+    free(final);
+    if (!inside) {
+        fputs("host_data: LOOSE_DATA_OUTSIDE_ROOT: a loose file is not a disk file whose final path "
+              "lies inside its data root; refused\n", stderr);
+        CloseHandle(h);
+        return -1;
+    }
+    /* The handle checked is the one read: no second open by name. */
+    int fd = _open_osfhandle((intptr_t)h, _O_RDONLY | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(h);
+        return -1;
+    }
+    FILE *file = _fdopen(fd, "rb");
+    if (!file) {
+        _close(fd);
+        return -1;
+    }
     uint32_t size = 0;
     if (!sr_stream_size_u32(file, &size)) {
         fclose(file);

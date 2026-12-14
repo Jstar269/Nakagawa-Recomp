@@ -28055,6 +28055,106 @@ static void test_direct_xb_read_precedence_and_listing(void) {
     hle_archive_fixture_remove(root);
 }
 
+/* #3744: a loose read on Windows judges the opened handle's final path, not only the last part of
+ * the name. A junction planted in a middle folder of the loose data root after the index is built
+ * leads to a file outside the root; the read is refused on the loose-override error path
+ * (0x80010005) and the outside bytes never reach the guest, while an ordinary nested loose file
+ * still reads. A data root that is itself reached through a junction keeps working. The POSIX
+ * leg is unchanged by this fix, so the case is Windows-only and reports a named skip elsewhere. */
+#ifdef _WIN32
+static int hle_loose_junction(const char *link, const char *target) {
+    char l[MAX_PATH], t[MAX_PATH], cmd[3 * MAX_PATH];
+    snprintf(l, sizeof(l), "%s", link);
+    snprintf(t, sizeof(t), "%s", target);
+    for (char *p = l; *p; p++) if (*p == '/') *p = '\\';
+    for (char *p = t; *p; p++) if (*p == '/') *p = '\\';
+    snprintf(cmd, sizeof(cmd), "cmd /c mklink /J \"%s\" \"%s\" >nul 2>&1", l, t);
+    return system(cmd) == 0 && !nk_platform_path_missing(link);
+}
+
+static int hle_loose_write(const char *path, const char *text) {
+    FILE *file = fopen(path, "wb");
+    if (!file) return 0;
+    int ok = fputs(text, file) >= 0;
+    return fclose(file) == 0 && ok;
+}
+
+static uint32_t hle_loose_read(CpuState *cpu, const char *guest, char *out, size_t capacity) {
+    static const uint32_t data_addr = 0x09106000u;
+    uint32_t fd = disc_route_open(cpu, guest);
+    if (fd < 3u || fd >= 64u) return fd;
+    memset(cpu, 0, sizeof(*cpu)); cpu->r[4] = fd; cpu->r[5] = data_addr; cpu->r[6] = 64u;
+    uint32_t got = sr_hle_test_io_read(cpu);
+    size_t n = got < 64u && got < capacity ? got : 0u;
+    memcpy(out, SR_HOST_LINEAR(data_addr), n);
+    out[n] = '\0';
+    memset(cpu, 0, sizeof(*cpu)); cpu->r[4] = fd;
+    sr_hle_test_io_close(cpu);
+    return fd;
+}
+#endif
+
+static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
+#ifdef _WIN32
+    CpuState cpu;
+    char root[MAX_PATH], scratch[MAX_PATH], outside[MAX_PATH], alias[MAX_PATH];
+    char link[MAX_PATH], sound[MAX_PATH], outside_file[MAX_PATH], got[80];
+    reset_fixture();
+    sr_hle_init();
+    expect(hle_archive_fixture_make(root, sizeof(root)) && hle_scratch_root(scratch, sizeof(scratch)),
+           "the mid-root junction fixture was created");
+    snprintf(outside, sizeof(outside), "%s/archive_vfs_outside_%lu", scratch, (unsigned long)getpid());
+    snprintf(alias, sizeof(alias), "%s/archive_vfs_alias_%lu", scratch, (unsigned long)getpid());
+    snprintf(link, sizeof(link), "%s/data/menu/nested", root);
+    snprintf(sound, sizeof(sound), "%s/data/sound/theme.bin", root);
+    snprintf(outside_file, sizeof(outside_file), "%s/child.bin", outside);
+    expect(hle_make_directory(outside) && hle_loose_write(outside_file, "outside-bytes") &&
+               hle_loose_write(sound, "loose-sound"),
+           "the outside folder and the nested loose file were written");
+    static const char *const roots_used[2] = { "the data root", "a data root reached through a junction" };
+    for (int pass = 0; pass < 2; pass++) {
+        const char *data_root = root;
+        if (pass == 1) {
+            if (!hle_loose_junction(alias, root)) {
+                fprintf(stderr, "SKIP: LOOSE_DATA_ROOT_JUNCTION: this host cannot make a junction (mklink /J)\n");
+                break;
+            }
+            data_root = alias;
+        }
+        hle_test_setenv("SR_DATAROOT", data_root);
+        sr_hle_test_data_reset(0);
+        expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY,
+               "the archive route with a loose root reaches READY");
+        uint32_t fd = hle_loose_read(&cpu, "disc0:/PSP_GAME/USRDIR/data/sound/theme.bin", got, sizeof(got));
+        expect(fd >= 3u && fd < 64u && strcmp(got, "loose-sound") == 0,
+               roots_used[pass]);
+        /* Planted after READY: the walk refuses a reparse point, the read must as well. */
+        if (!hle_loose_junction(link, outside)) {
+            fprintf(stderr, "SKIP: LOOSE_DATA_MID_JUNCTION: this host cannot make a junction (mklink /J)\n");
+        } else {
+            got[0] = '\0';
+            fd = hle_loose_read(&cpu, "disc0:/PSP_GAME/USRDIR/data/menu/nested/child.bin", got, sizeof(got));
+            expect(fd == 0x80010005u, "a loose read through a mid-root junction is refused");
+            expect(strstr(got, "outside") == NULL, "no outside byte reaches the guest");
+            rmdir(link);
+        }
+        expect(!nk_platform_path_missing(outside_file), "the outside file is left in place");
+        fd = hle_loose_read(&cpu, "disc0:/PSP_GAME/USRDIR/data/sound/theme.bin", got, sizeof(got));
+        expect(fd >= 3u && fd < 64u && strcmp(got, "loose-sound") == 0,
+               "the nested loose file still reads after the refusal");
+        hle_test_setenv("SR_DATAROOT", NULL);
+        sr_hle_test_data_reset(0);
+    }
+    rmdir(alias);
+    nk_remove_utf8(outside_file);
+    rmdir(outside);
+    nk_remove_utf8(sound);
+    hle_archive_fixture_remove(root);
+#else
+    fprintf(stderr, "SKIP: LOOSE_DATA_MID_JUNCTION: Windows final-path check (#3744); POSIX leg unchanged\n");
+#endif
+}
+
 static void test_direct_xb_malformed_archive_fails_closed(void) {
     char root[MAX_PATH];
     char scratch[MAX_PATH];
@@ -81185,6 +81285,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_archive_discovery_walks_past_a_vanished_directory();
     test_primary_extracted_archive_duplicates_match_main();
     test_direct_xb_read_precedence_and_listing();
+    test_direct_xb_loose_read_refuses_mid_root_junction();
     test_direct_xb_malformed_archive_fails_closed();
     test_direct_xb_many_members_skip_loose_walk();
     test_host_data_scan_scaling();
