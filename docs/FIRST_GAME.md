@@ -163,9 +163,10 @@ During normal play, press **Esc**, **F1** or a controller's **Guide** button to 
 has the input, finish or close it first. The controller's **Back** button is PSP Select by default, not the
 pause button. Choose **Resume** to continue. Use the game's own save feature before choosing **Quit to library**.
 If a confirmation opens, choose **Quit to library** again.
-If the game stays on a black screen, return to the player window, open the running game's page and choose
-**Stop game**. If asked to confirm, choose **Stop game** again only if you are ready to lose progress since the last
-save.
+If the game stays on a black screen, return to the player window and open the running game's page. Choose
+**Stop game** only if you are ready to lose progress since the last save. The black-screen notice's **Stop game**
+button stops the game immediately. If the player opens a confirmation instead, choose **Stop game** again to
+confirm.
 
 ### Turn on Ace mode
 
@@ -217,10 +218,11 @@ stays active, the older version goes into `Kept copies`. It does not replace you
 missing, keep the folder and your backup. Do not copy files over the active save to try to make the action appear.
 
 If **Kept copies from the move to the shared Memory Stick** appears in **Saves**, those are the copies set aside
-during the first copy. They are not the active saves. **Open save folder** opens the normal profile's save location,
-not `Kept copies`. If you launched with a custom `SR_MEMSTICK`, use that custom location to find the saves from that
-run. Look for `Kept copies` beside `Memory Stick` in the `saves` folder. Keep a separate backup before
-changing anything. The heading is a list, not a button for switching between copies.
+during the first copy. They are not the active saves. **Open save folder** opens the save location for the
+player profile you are using, including a portable profile. On a ready shared Memory Stick it opens
+`PSP/SAVEDATA`, not `Kept copies`. If the game ran with a custom `SR_MEMSTICK`, look in that custom Memory Stick
+folder for saves from that run. Look for `Kept copies` beside `Memory Stick` in the `saves` folder. Keep a
+separate backup before changing anything. The heading is a list, not a button for switching between copies.
 
 ## 8. Update without leaving your data behind
 

@@ -2269,8 +2269,9 @@ title or launcher label. `--preview` lists the entries without writing a ZIP; `-
 | `nk_doctor.txt` | `tools/nk_doctor.py --json` |
 
 The ZIP collects selected diagnostic entries, not the whole profile. The tool can read local system, package and
-toolchain information to make those entries. It filters candidate log and settings files by name and type and keeps
-at most the last 2 MiB of a long log, starting at a whole line. The tool masks known profile, account and computer
+toolchain information to make those entries. It filters candidate log and settings files by name and type. For a long
+log, it retains at most the last 2 MiB of source bytes before redaction and starts at the next whole line if it
+finds a newline in that tail. The tool masks known profile, account and computer
 names and common Windows, WSL and UNC path shapes. It also masks values under recognized sensitive keys in settings
 JSON. Unrecognized names, paths such as `/opt/...` or `/Volumes/...`, path fragments after punctuation,
 credentials in free text, and game-derived details can remain. Keep the ZIP and complete logs local. Share only the
