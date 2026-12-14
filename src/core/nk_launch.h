@@ -498,8 +498,11 @@ void nk_launch_stop(NkLaunchSession *session);
  * A run longer than max_bytes keeps its tail from the first whole line, after
  * one line saying how many bytes were cut. The disc ID must be 1-32 letters,
  * digits, '-' or '_'. Returns true and writes the kept path to out_path; on
- * failure out_path is empty and no partial copy is left. The events file
- * itself is never changed. */
+ * failure out_path is empty and both earlier logs keep their names. One keep of
+ * a disc's logs runs at a time, across processes (the lock file -last.txt.lock);
+ * one that waits too long fails (RUN_LOG_BUSY on stderr). A partial copy the
+ * system will not let it remove is named on stderr (RUN_LOG_PART_LEFT) and the
+ * next keep of that disc replaces it. The events file itself is never changed. */
 #define NK_LAUNCH_RUN_LOG_MAX_BYTES (16u * 1024u * 1024u)
 bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
                                const char *disc_id, uint64_t max_bytes,
@@ -511,18 +514,19 @@ bool nk_launch_keep_run_log(const char *events_path, const char *disc_id,
 
 #if defined(NK_LAUNCH_TEST_SEAMS)
 /* Test seam (launch test build only; production builds carry no seam): fn is called with
- * the run's staging file at two points of nk_launch_keep_run_log_in. STAGED: the staging
- * file is written and closed and nothing is published yet, where a test starts an
- * overlapping run. PUBLISHING: the earlier logs are moved aside and the staging file is
- * about to become -last, where a test takes the staging file away so the publish fails as a
- * refused rename would. NULL turns it off. */
+ * the staging file's path at two points of nk_launch_keep_run_log_in. NAMED: every name the
+ * keep uses fits, before anything on disk is touched. PUBLISHING: the game's log lock is
+ * held, the earlier logs are moved aside and the staging file is about to become -last,
+ * where a test fails the publish or starts an overlapping keep. NULL turns it off. */
 typedef enum {
-    NK_LAUNCH_RUN_LOG_STAGED,
+    NK_LAUNCH_RUN_LOG_NAMED,
     NK_LAUNCH_RUN_LOG_PUBLISHING
 } NkLaunchRunLogPoint;
 typedef void (*NkLaunchRunLogCheckpointFn)(NkLaunchRunLogPoint point, const char *staged_path,
                                            void *ctx);
 void nk_launch_test_set_run_log_checkpoint(NkLaunchRunLogCheckpointFn fn, void *ctx);
+/* How long a keep waits for the game's log lock (production: 10 s). */
+void nk_launch_test_set_run_log_lock_wait(unsigned timeout_ms);
 #endif
 
 /* The card for a program the OS refused to start because a security product or
