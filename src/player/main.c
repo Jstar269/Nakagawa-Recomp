@@ -5060,20 +5060,24 @@ static void player_report_acceptance_runtime_unavailable(const PlayerApp *app) {
  * logs/game-<disc>-last.txt, as the launcher's stop paths do (#1303, #4201).
  * Called once, after the wait has reaped the child; a stopped child goes through
  * player_app_stop_game, which keeps it there. The cache file goes only once the
- * log is kept: when it cannot be, it stays as the run's only output. */
-static void player_keep_command_line_run_log(PlayerApp *app) {
-    if (!app->boot_event_file_path[0]) return;
+ * log is kept: when it cannot be, it stays as the run's only output. Returns
+ * false when the log was not kept; a run with no output file to keep is true. */
+static bool player_keep_command_line_run_log(PlayerApp *app) {
+    if (!app->boot_event_file_path[0]) return true;
     char kept_log[NK_MAX_PATH];
     if (nk_launch_keep_run_log(app->boot_event_file_path, app->launch_session.disc_id,
                                kept_log, sizeof(kept_log))) {
         printf("[PLAYER] Game output kept in %s\n", kept_log);
         (void)nk_remove_utf8(app->boot_event_file_path);
-    } else if (nk_platform_file_exists(app->boot_event_file_path)) {
+        return true;
+    }
+    if (nk_platform_file_exists(app->boot_event_file_path)) {
         fprintf(stderr, "[PLAYER] Game output could not be kept in the logs folder; "
                         "it stays in %s\n", app->boot_event_file_path);
     } else {
         fprintf(stderr, "[PLAYER] Game output could not be kept: the run left no output file.\n");
     }
+    return false;
 }
 
 /* Stop owns the one rotation. Cache cleanup is best-effort and cannot tell
@@ -5093,10 +5097,13 @@ static void player_stop_command_line_game(PlayerApp *app) {
 
 /* PLAY for one library entry from the command line, shared by --launch-index
  * and `--launch-now --headless-launch`: the launcher's own player_app_launch_game,
- * then a wait for the child. A headless run is bounded by the timeout above. */
+ * then a wait for the child. A headless run is bounded by the timeout above.
+ * *log_not_kept reports a windowed run whose output stayed out of the logs folder. */
 static int player_run_command_line_launch(PlayerApp *app, int game_index,
-                                          const char *route, bool *started) {
+                                          const char *route, bool *started,
+                                          bool *log_not_kept) {
     if (started) *started = false;
+    if (log_not_kept) *log_not_kept = false;
     if (!player_app_launch_game(app, game_index)) {
         const char *reason = app->launch_session.last_error[0]
             ? app->launch_session.last_error
@@ -5176,7 +5183,8 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
     }
     int child_code = nk_launch_wait(&app->launch_session, -1);
     app->is_game_running = false;
-    player_keep_command_line_run_log(app);
+    bool kept = player_keep_command_line_run_log(app);
+    if (log_not_kept) *log_not_kept = !kept;
     printf("[PLAYER] %s child exited with code %d.\n", route, child_code);
     return child_code < 0 ? 6 : child_code;
 }
@@ -7339,6 +7347,27 @@ static void player_launch_title_refused(const PlayerRun *run, const char *messag
                                         NULL);
 }
 
+/* A windowed --launch-title run whose output could not be kept in the logs folder (#4201).
+   Without a console, stderr is that folder's player-output.txt, which may be just as
+   unusable, so the warning is also shown in a box, under the same rules as a refusal. */
+static void player_launch_title_log_not_kept(const PlayerRun *run) {
+    if (run->app.launch_headless || player_ui_test_active(&run->ui_test)) return;
+    const char *cache_path = run->app.boot_event_file_path;
+    char message[NK_MAX_PATH + 128];
+    if (cache_path[0] && nk_platform_file_exists(cache_path)) {
+        (void)snprintf(message, sizeof(message),
+                       "The game's output could not be saved in the logs folder. It is still "
+                       "in %s", cache_path);
+    } else {
+        (void)snprintf(message, sizeof(message),
+                       "The game's output could not be saved in the logs folder, and the run "
+                       "left no other copy.");
+    }
+    player_host_show_simple_message_box(SDL_MESSAGEBOX_WARNING,
+                                        "Nakagawa Recomp could not keep the game's log", message,
+                                        NULL);
+}
+
 static int player_claim_single_instance(PlayerRun *run) {
     char data_root[NK_MAX_PATH];
     if (run->screenshot_path || run->test_view || run->stage_only || run->app.launch_headless ||
@@ -7681,7 +7710,7 @@ static int player_load_library(PlayerRun *run) {
                            same launch function and the same bounded wait as
                            --launch-index. */
                         return player_run_command_line_launch(app, game_idx, "--launch-now",
-                                                              NULL);
+                                                              NULL, NULL);
                     } else if (player_app_launch_game(app, game_idx)) {
                         app->launch_time_ms = SDL_GetTicks();
                         /* The disc is in the library now, so the card's
@@ -8104,7 +8133,10 @@ static int player_command_line_launch(PlayerRun *run) {
                    app->games[run->launch_index].title_name);
         }
         bool started = false;
-        int code = player_run_command_line_launch(app, run->launch_index, route, &started);
+        bool log_not_kept = false;
+        int code = player_run_command_line_launch(app, run->launch_index, route, &started,
+                                                  &log_not_kept);
+        if (run->launch_title && log_not_kept) player_launch_title_log_not_kept(run);
         if (run->launch_title && !started) {
             /* The game did not start: say why where the user looks. Once it started, its
                own exit code is the result, not a launcher failure. */

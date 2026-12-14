@@ -10886,54 +10886,73 @@ int main(int argc, char **argv) {
 }
 """
 
+    def command_line_fixture(self, scratch: Path) -> tuple[Path, Path]:
+        """Library entry TEST00006 whose runtime is the synthetic child, and a last log holding
+        an earlier run. Returns (user data root, runtime layout folder)."""
+        compiler = shutil.which("gcc") or shutil.which("cc")
+        if compiler is None:
+            self.skipTest("no C compiler for the synthetic runtime child")
+        create_test_iso_with_executables(scratch / "display.iso", build_plain_mips_elf(),
+                                         disc_id="TEST00006",
+                                         title="Synthetic Display Smoke")
+        user_root = scratch / "user data"
+        user_root.mkdir()
+        (user_root / "library.json").write_text(json.dumps({"schema_version": 1, "games": [
+            {"disc_id": "TEST00006", "title_name": "Synthetic Display Smoke",
+             "iso_path": str(scratch / "display.iso"), "title_id": "display-smoke-v1"},
+        ]}), encoding="utf-8")
+        runtime_root = scratch / "runtime"
+        layout = runtime_root / "build" / "display-smoke-v1"
+        layout.mkdir(parents=True)
+        (runtime_root / "tests" / "fixtures" / "display_smoke").mkdir(parents=True)
+        (layout / "display-smoke-v1_image.bin").write_bytes(b"")
+        source = scratch / "child.c"
+        source.write_text(self.COMMAND_LINE_CHILD_SOURCE, encoding="utf-8")
+        child = layout / "display-smoke-v1.exe"
+        built = subprocess.run([compiler, "-O1", "-o", str(child), str(source)],
+                               capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        # The developer layout's two names (nk_launch.c): the same child under both.
+        shutil.copy2(child, layout / "display-smoke-v1")
+        (user_root / "logs").mkdir()
+        (user_root / "logs" / "game-TEST00006-last.txt").write_bytes(b"EARLIER RUN BYTES\n")
+        return user_root, layout
+
+    def command_line_args(self, scratch: Path, user_root: Path, layout: Path, token: str,
+                          code: int, sleep_ms: int, route: Sequence[str],
+                          headless: bool) -> tuple[list[str], dict[str, str]]:
+        """The player's command line and environment for one run of the synthetic child. Boxes
+        are hidden (SR_WINDOW_HIDDEN), so a box the player asks for is a stderr line."""
+        (layout / "child-say.txt").write_text(f"{token} {code} {sleep_ms}\n", encoding="utf-8")
+        env = self.scratch_env(scratch)
+        env["SR_WINDOW_HIDDEN"] = "1"
+        args = [str(PLAYER_EXE), f"--user-data-root={user_root}",
+                *(["--headless-launch"] if headless else []), *route,
+                f"--runtime-root={scratch / 'runtime'}"]
+        return args, env
+
     def test_command_line_launch_keeps_its_output_as_the_last_log(self) -> None:
         """#4201: a game started from the command line (a Steam shortcut's --launch-title, or
         --launch-index) keeps its output as logs/game-<disc>-last.txt once it ends, the
         earlier run moves to -prev.txt, and the cache file goes. Each run rotates once. When
         the log cannot be written, the cache file stays as the run's only output and the exit
-        status is the child's. Failing before: the route only waited for the child, so the
-        last log kept an earlier run and every start left a player-boot-*.events file."""
-        compiler = shutil.which("gcc") or shutil.which("cc")
-        if compiler is None:
-            self.skipTest("no C compiler for the synthetic runtime child")
+        status is the child's; a windowed --launch-title also shows the warning in a box.
+        Failing before: the route only waited for the child, so the last log kept an earlier
+        run and every start left a player-boot-*.events file."""
         with tempfile.TemporaryDirectory(prefix=".cli-run-log-", dir=ROOT) as tmp:
             scratch = Path(tmp)
-            create_test_iso_with_executables(scratch / "display.iso", build_plain_mips_elf(),
-                                             disc_id="TEST00006",
-                                             title="Synthetic Display Smoke")
-            user_root = scratch / "user data"
-            user_root.mkdir()
-            (user_root / "library.json").write_text(json.dumps({"schema_version": 1, "games": [
-                {"disc_id": "TEST00006", "title_name": "Synthetic Display Smoke",
-                 "iso_path": str(scratch / "display.iso"), "title_id": "display-smoke-v1"},
-            ]}), encoding="utf-8")
-            runtime_root = scratch / "runtime"
-            layout = runtime_root / "build" / "display-smoke-v1"
-            layout.mkdir(parents=True)
-            (runtime_root / "tests" / "fixtures" / "display_smoke").mkdir(parents=True)
-            (layout / "display-smoke-v1_image.bin").write_bytes(b"")
-            source = scratch / "child.c"
-            source.write_text(self.COMMAND_LINE_CHILD_SOURCE, encoding="utf-8")
-            child = layout / "display-smoke-v1.exe"
-            built = subprocess.run([compiler, "-O1", "-o", str(child), str(source)],
-                                   capture_output=True, text=True, timeout=120, check=False)
-            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
-            # The developer layout's two names (nk_launch.c): the same child under both.
-            shutil.copy2(child, layout / "display-smoke-v1")
-
+            user_root, layout = self.command_line_fixture(scratch)
             logs = user_root / "logs"
             cache = user_root / "cache"
             last = logs / "game-TEST00006-last.txt"
             prev = logs / "game-TEST00006-prev.txt"
-            logs.mkdir()
-            last.write_bytes(b"EARLIER RUN BYTES\n")
 
-            def run(token: str, code: int, sleep_ms: int,
-                    route: Sequence[str]) -> subprocess.CompletedProcess:
-                (layout / "child-say.txt").write_text(f"{token} {code} {sleep_ms}\n",
-                                                      encoding="utf-8")
-                return self.run_route(scratch, [f"--user-data-root={user_root}",
-                                                "--headless-launch", *route])
+            def run(token: str, code: int, sleep_ms: int, route: Sequence[str],
+                    headless: bool = True) -> subprocess.CompletedProcess:
+                args, env = self.command_line_args(scratch, user_root, layout, token, code,
+                                                   sleep_ms, route, headless)
+                return subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True,
+                                      timeout=120, check=False)
 
             def boot_files() -> list[Path]:
                 return sorted(cache.glob("player-boot-*.events"))
@@ -10960,6 +10979,20 @@ int main(int argc, char **argv) {
             self.assertNotIn("RUN-TWO", prev.read_text(encoding="utf-8"))
             self.assertEqual(boot_files(), [], output)
 
+            # 2b. The Steam shortcut itself: a windowed --launch-title. The child's own nonzero
+            #     status is the result, the new run is the last log, RUN-TWO moves to the
+            #     previous one exactly once, the cache file goes and no box opens.
+            shortcut = run("RUN-SHORTCUT", 11, 0, ["--launch-title=TEST00006"], headless=False)
+            output = shortcut.stdout + shortcut.stderr
+            self.assertEqual(shortcut.returncode, 11, output)
+            self.assertIn("[PLAYER] Launch argv contains --gui: yes", shortcut.stdout)
+            self.assertIn("[PLAYER] --launch-title child exited with code 11.", shortcut.stdout)
+            self.assertIn("CHILD_STDOUT RUN-SHORTCUT", last.read_text(encoding="utf-8"), output)
+            self.assertIn("CHILD_STDOUT RUN-TWO", prev.read_text(encoding="utf-8"), output)
+            self.assertNotIn("RUN-SHORTCUT", prev.read_text(encoding="utf-8"))
+            self.assertEqual(boot_files(), [], output)
+            self.assertNotIn("DIALOG_HIDDEN", shortcut.stderr)
+
             # 3. A frame checkpoint the child reports reached (exit 42, NK_LAUNCH_EXIT_ACCEPTANCE_REACHED).
             third = run("RUN-THREE", 42, 0,
                         ["--launch-index=0", "--headless-accept-presented-frames=1"])
@@ -10968,7 +11001,7 @@ int main(int argc, char **argv) {
             self.assertIn("HEADLESS_ACCEPTANCE status=PASS presented_frames=1 child_exit=42",
                           third.stdout)
             self.assertIn("CHILD_STDOUT RUN-THREE", last.read_text(encoding="utf-8"))
-            self.assertIn("CHILD_STDOUT RUN-TWO", prev.read_text(encoding="utf-8"))
+            self.assertIn("CHILD_STDOUT RUN-SHORTCUT", prev.read_text(encoding="utf-8"))
             self.assertEqual(boot_files(), [], output)
 
             # 4. A checkpoint that times out: the player stops the child and keeps its output once.
@@ -10993,6 +11026,7 @@ int main(int argc, char **argv) {
             self.assertEqual(fifth.returncode, 3, output)
             self.assertIn("[PLAYER] Headless launch child exited with code 3.", fifth.stdout)
             self.assertIn("could not be kept in the logs folder", fifth.stderr)
+            self.assertNotIn("DIALOG_HIDDEN", fifth.stderr)  # a headless run opens no box
             self.assertIn("CHILD_STDOUT RUN-FOUR", last.read_text(encoding="utf-8"))
             self.assertIn("CHILD_STDOUT RUN-THREE", prev.read_text(encoding="utf-8"))
             left = boot_files()
@@ -11013,6 +11047,90 @@ int main(int argc, char **argv) {
             self.assertIn(saved.name, sixth.stderr)
             self.assertIn("CHILD_STDOUT RUN-SIX", saved.read_text(encoding="utf-8"))
             self.assertEqual((last.read_bytes(), prev.read_bytes()), before)
+
+            # 7. The same failure on a windowed --launch-title, a shortcut with no console:
+            #    stderr may be the unusable logs folder itself, so a box names the cache file.
+            boxed = run("RUN-BOXED", 12, 0, ["--launch-title=TEST00006"], headless=False)
+            output = boxed.stdout + boxed.stderr
+            self.assertEqual(boxed.returncode, 12, output)
+            self.assertIn("could not be kept in the logs folder", boxed.stderr)
+            fresh = set(boot_files()) - set(left) - {saved}
+            self.assertEqual(len(fresh), 1, output)
+            boxed_file = fresh.pop()
+            self.assertIn("CHILD_STDOUT RUN-BOXED", boxed_file.read_text(encoding="utf-8"))
+            dialog = [line for line in boxed.stderr.splitlines() if "DIALOG_HIDDEN" in line]
+            self.assertEqual(len(dialog), 1, boxed.stderr)
+            self.assertIn("Nakagawa Recomp could not keep the game's log: ", dialog[0])
+            self.assertIn(boxed_file.name, dialog[0])
+            self.assertEqual((last.read_bytes(), prev.read_bytes()), before)
+
+    def test_command_line_headless_timeout_names_where_its_output_went(self) -> None:
+        """#4201: a --headless-launch run without a frame checkpoint that has not ended inside
+        the player's fixed 120 s bound is stopped and exits 7, and the player names where the
+        run's output went: the kept last log, or, when the log cannot be written, the cache
+        file that still holds it. The two runs use separate data folders and run side by
+        side, so the test waits out the bound once."""
+        with tempfile.TemporaryDirectory(prefix=".cli-timeout-kept-", dir=ROOT) as kept_tmp, \
+                tempfile.TemporaryDirectory(prefix=".cli-timeout-blocked-", dir=ROOT) as blocked_tmp:
+            folders = {"kept": Path(kept_tmp), "blocked": Path(blocked_tmp)}
+            roots: dict[str, Path] = {}
+            procs: dict[str, subprocess.Popen] = {}
+            results: dict[str, tuple[int, str, str]] = {}
+            try:
+                for name, scratch in folders.items():
+                    user_root, layout = self.command_line_fixture(scratch)
+                    roots[name] = user_root
+                    if name == "blocked":
+                        # The log's temporary name is taken by a folder, so it cannot be kept.
+                        (user_root / "logs" / "game-TEST00006-last.txt.part").mkdir()
+                    # The child outlives the bound; the player ends it.
+                    args, env = self.command_line_args(scratch, user_root, layout,
+                                                       f"RUN-{name.upper()}", 0, 180000,
+                                                       ["--launch-title=TEST00006"], True)
+                    procs[name] = subprocess.Popen(args, cwd=ROOT, env=env, text=True,
+                                                   stdout=subprocess.PIPE,
+                                                   stderr=subprocess.PIPE)
+                for name, proc in procs.items():
+                    out, err = proc.communicate(timeout=300)
+                    results[name] = (proc.returncode, out, err)
+            finally:
+                for proc in procs.values():
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate()
+
+            for name, (code, out, err) in results.items():
+                with self.subTest(run=name):
+                    self.assertEqual(code, 7, out + err)
+                    self.assertIn("[PLAYER] Headless launch did not finish within 120000 ms; "
+                                  "stopping the child.", err)
+
+            code, out, err = results["kept"]
+            logs = roots["kept"] / "logs"
+            kept_lines = [line for line in out.splitlines()
+                          if line.startswith("[PLAYER] Game output kept in ")]
+            self.assertEqual(len(kept_lines), 1, out + err)
+            self.assertTrue(kept_lines[0].endswith("game-TEST00006-last.txt"), kept_lines[0])
+            self.assertNotIn("could not be kept", err)
+            self.assertIn("CHILD_STDOUT RUN-KEPT",
+                          (logs / "game-TEST00006-last.txt").read_text(encoding="utf-8"))
+            self.assertEqual((logs / "game-TEST00006-prev.txt").read_bytes(),
+                             b"EARLIER RUN BYTES\n")
+            self.assertEqual(sorted((roots["kept"] / "cache").glob("player-boot-*.events")), [])
+
+            code, out, err = results["blocked"]
+            logs = roots["blocked"] / "logs"
+            left = sorted((roots["blocked"] / "cache").glob("player-boot-*.events"))
+            self.assertEqual(len(left), 1, out + err)
+            self.assertIn("CHILD_STDOUT RUN-BLOCKED", left[0].read_text(encoding="utf-8"))
+            warning = [line for line in err.splitlines()
+                       if "Game output could not be kept in the logs folder; it stays in " in line]
+            self.assertEqual(len(warning), 1, out + err)
+            self.assertTrue(warning[0].endswith(left[0].name), warning[0])
+            self.assertNotIn("Game output kept in ", out)
+            self.assertEqual((logs / "game-TEST00006-last.txt").read_bytes(),
+                             b"EARLIER RUN BYTES\n")
+            self.assertFalse((logs / "game-TEST00006-prev.txt").exists())
 
     def test_hidden_window_keeps_the_launch_title_box_off_the_desktop(self) -> None:
         """SR_WINDOW_HIDDEN (set for every test and agent run) opens no message box. A refused
