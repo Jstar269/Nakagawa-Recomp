@@ -4189,6 +4189,16 @@ static int sdl3vk_capture_selftest_body(void) {
             fprintf(stderr, "hud: stale updates after timing package removal\n");
             ok = 0;
         }
+        /* A replacement can retire the old counter while F3 is off as well. */
+        hud_set_mode(SDL3VK_HUD_OFF);
+        sr_perf_hud_publish_updates(1, 17u);
+        sr_perf_hud_publish_updates(0, 0);
+        hud_set_mode(sdl3vk_hud_next_mode(s_hud_enabled, s_developer));
+        if (sdl3vk_present_rgba(px) != 1 || s_hud_last.w != HUD_W || s_hud_last.h != HUD_H ||
+            cap_test_update_ink(4, 64, 90)) {
+            fprintf(stderr, "hud: opening F3 after program replacement revived the old count\n");
+            ok = 0;
+        }
         /* A swapchain that is not 8-bit RGBA or BGRA (a 10-bit or a half-float surface, which
          * create_swapchain takes when the surface offers no B8G8R8A8_UNORM) gets no HUD: the
          * HUD's 4-byte texels would show the wrong colours there, or be too few for the copy.

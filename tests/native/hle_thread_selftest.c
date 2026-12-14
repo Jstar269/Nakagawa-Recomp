@@ -3677,8 +3677,33 @@ static void test_runtime_placed_modules(void) {
             extern void sr_hle_test_loadexec_program_reset(void);
             extern uint32_t s_loadexec_boot_uid;
             uint32_t exec_entry = 0u, exec_gp = 0u;
+#ifdef SR_SDL3VK
+            extern void sr_hle_test_enhancement_speed_vblank(uint32_t vcount);
+            volatile uint32_t updates = 16u;
+            sr_timing_package_activate("synth.loadexec.timing");
+            sr_enhancement_register_updates(&updates);
+            updates++;
+            sr_enhancement_update_begin();
+            sr_hle_test_enhancement_speed_vblank(sr_display_vcount() + 60u);
+            sr_hle_test_enhancement_speed_vblank(sr_display_vcount() + 120u);
+            expect(hud_updates_active && hud_updates_begun == 17u,
+                   "F3: a quiet interval in the same program retains its update count");
+#endif
+            sr_hle_loadexec_reset_guest_state();
             int booted = sr_hle_loadexec_boot_module(alpha_guest, &exec_entry, &exec_gp);
             uint32_t exec_uid = s_loadexec_boot_uid;
+#ifdef SR_SDL3VK
+            RecompFn entry = booted ? sr_lookup(exec_entry) : NULL;
+            CpuState root = {0};
+            root.r[28] = exec_gp;
+            if (entry) entry(&root);
+            expect(entry == rt_alpha_start && MEM_R32(s_rt_alpha_base + RT_BSS_MARK) == RT_START_MARK &&
+                       !hud_updates_active && updates == 17u && g_timing_package_on,
+                   "F3: LoadExec replacement has no sample from the retired program");
+            sr_enhancement_register_updates(NULL);
+            sr_flight_set_timing_package(NULL);
+            g_timing_package_on = 0;
+#endif
             uid = rt_load(undeclared_guest, 0u);
             expect(booted && exec_entry != 0u && uid != 0u && (uid & 0x80000000u) == 0u &&
                        rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
