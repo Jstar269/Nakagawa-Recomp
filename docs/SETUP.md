@@ -350,9 +350,9 @@ the game does not start. If Nakagawa knows which folders to skip, it lists them 
 Choose **Copy details** for the list. If you need those saves now, choose **Back to library** and leave the
 save folders and any copies in place.
 
-If offered, **Start without these saves** retries the launch and leaves the listed folders out of the copy. If
-one of them changes or becomes readable while the shared stick is still being set up, a new copy can include
-it. The originals stay in place. Once the shared stick is ready, a skipped folder is not brought in automatically.
+If offered, **Start without these saves** retries the launch and tries to skip the listed folders. If one of
+them changes or becomes readable while the shared stick is still being set up, a new copy can include it. The
+originals stay in place. Once the shared stick is ready, a skipped folder is not brought in automatically.
 When the folder is readable, use **Bring in** on the matching game's **Saves** page if the action is
 available. If the stick already holds a different version, it stays active and the imported copy goes to
 `Kept copies`.
