@@ -15868,18 +15868,22 @@ static void test_graphics_preset_fsr1_refusal(void) {
         "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=queue_no_compute t_ns=90\n";
     const char *supported = "BOOT_EVENT phase=present_upscale mode=fsr1 t_ns=90\n";
 #if NK_UI_ALTERNATE_CATALOG
-    char queue_note[192], startup_note[192];
+    char queue_note[192], startup_note[192], unknown_note[192];
     const int queue_len = snprintf(queue_note, sizeof(queue_note),
                                    NK_UI_STR(SETTINGS_PRESET_FSR1_QUEUE_REFUSED), "Medium");
     const int startup_len = snprintf(startup_note, sizeof(startup_note),
                                      NK_UI_STR(SETTINGS_PRESET_FSR1_STARTUP_REFUSED), "Medium");
     assert(queue_len > 0 && (size_t)queue_len < sizeof(queue_note));
     assert(startup_len > 0 && (size_t)startup_len < sizeof(startup_note));
+    const int unknown_len = snprintf(unknown_note, sizeof(unknown_note),
+                                     NK_UI_STR(SETTINGS_PRESET_FSR1_UNKNOWN_REFUSED), "Medium");
+    assert(unknown_len > 0 && (size_t)unknown_len < sizeof(unknown_note));
 #else
     const char *queue_note = "Medium stays selected. The graphics queue has no compute for FSR 1."
                              " This session uses normal scaling.";
     const char *startup_note = "Medium stays selected. FSR 1 could not start."
                                " This session uses normal scaling.";
+    const char *unknown_note = "Medium stays selected. FSR 1 could not be used.";
 #endif
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
     PlayerApp *loaded = (PlayerApp *)calloc(1, sizeof(*loaded));
@@ -15928,6 +15932,16 @@ static void test_graphics_preset_fsr1_refusal(void) {
         graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED, frame_failures[i].event);
         assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strcmp(note, expected) == 0);
     }
+    graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED,
+        "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=new_reason t_ns=90\n");
+    if (!player_app_graphics_preset_note(app, note, sizeof(note)) ||
+        strcmp(note, unknown_note) != 0) {
+        fprintf(stderr, "[PLAYER_STATE_TEST] an unknown FSR 1 refusal did not reach the preset note\n");
+        exit(1);
+    }
+    assert(player_app_graphics_preset(app) == PLAYER_PRESET_MEDIUM);
+    player_app_consume_render_path_line(app, refusal);
+    assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strcmp(note, unknown_note) == 0);
     player_app_apply_graphics_preset(app, PLAYER_PRESET_ULTRA);
     assert(player_app_graphics_preset_note(app, note, sizeof(note)) &&
            strstr(note, "Ultra is used") && !strstr(note, "normal scaling"));
