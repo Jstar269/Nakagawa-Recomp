@@ -5774,9 +5774,9 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
     printf("[PLAYER_STATE_TEST] a newer build queue file stays untouched PASS\n");
 }
 
-/* One queue step on a PC with no build tools: none on PATH and, on Windows, none in the
-   data root. PATH comes back before any child starts. */
-static void queue_step_without_build_tools(PlayerApp *app, const char *user_root) {
+/* Start the first game from its page or the queue with no build tools on PATH or, on
+   Windows, in the data root. PATH comes back before any child starts. */
+static void start_without_build_tools(PlayerApp *app, const char *user_root, bool standalone) {
     bool had_path = false;
     char *saved_path = capture_environment_value("PATH", &had_path);
 #if defined(_WIN32) || defined(_WIN64)
@@ -5792,7 +5792,11 @@ static void queue_step_without_build_tools(PlayerApp *app, const char *user_root
     (void)user_root;
 #endif
     nk_ps_set_env("PATH", "");
-    player_app_rebuild_queue_step(app);
+    if (standalone) {
+        assert(player_app_start_package_build(app, 0));
+    } else {
+        player_app_rebuild_queue_step(app);
+    }
     restore_environment_value("PATH", saved_path, had_path);
     free(saved_path);
 }
@@ -5888,7 +5892,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
 
     /* No tools, and none to be had: the fixture tree lists no download, and off Windows
        there is none. The card says why, and the queue waits for Resume. */
-    queue_step_without_build_tools(app, user_root);
+    start_without_build_tools(app, user_root, false);
     assert(!app->build_session.is_building && app->active_view == VIEW_ERROR);
 #if defined(_WIN32) || defined(_WIN64)
     assert(strcmp(app->last_error.error_code, "PREREQUISITE_MANIFEST_INVALID") == 0);
@@ -5916,7 +5920,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
         "  \"filename\": \"synthetic.zip\", \"size_bytes\": 100,\n"
         "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
         "  \"license\": \"PSF-2.0\", \"status\": \"ready\"}]}\n");
-    queue_step_without_build_tools(app, user_root);
+    start_without_build_tools(app, user_root, false);
     assert(app->prerequisites.phase == PLAYER_PREREQ_CONSENT);
     assert(app->active_view == VIEW_PREREQ_CONSENT);
     assert(strcmp(app->prerequisites.disc_id, "ULUS99998") == 0);
@@ -5935,7 +5939,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     assert(player_app_build_queue_resume(app));
 
     /* CANCEL while it downloads: the same. */
-    queue_step_without_build_tools(app, user_root);
+    start_without_build_tools(app, user_root, false);
     assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
     queue_run_tool_download(app, user_root, true);
     assert(app->prerequisites.phase == PLAYER_PREREQ_CANCELLED);
@@ -5944,11 +5948,27 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     assert(queue->active && queue->paused && !app->build_session.is_building);
     assert(queue->entries[0].state == PLAYER_REBUILD_PENDING &&
            queue->entries[1].state == PLAYER_REBUILD_PENDING);
-    assert(player_app_build_queue_resume(app));
     printf("[PLAYER_STATE_TEST] a cancelled tool download pauses the build queue PASS\n");
 
+    /* #4405: BUILD PACKAGE for the same waiting game still opens its own card.
+       Cancelling that build leaves the paused queue alone. */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    start_without_build_tools(app, user_root, true);
+    queue_run_tool_download(app, user_root, false);
+    assert(player_app_prereq_take_resume(app));
+    assert(player_app_prereq_resume_build(app));
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_BUILDING_PACKAGE && app->build_session.is_building);
+    assert(!player_app_rebuild_queue_owns_build(app));
+    player_app_cancel_package_build(app);
+    assert(app->build_session.is_cancelled && player_app_apply_build_outcome(app));
+    assert(app->active_view == VIEW_LIBRARY && queue->paused);
+    assert(queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    assert(player_app_build_queue_resume(app));
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+
     /* DOWNLOAD: the tools install, and main.c starts the build the card was for. */
-    queue_step_without_build_tools(app, user_root);
+    start_without_build_tools(app, user_root, false);
     assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
     queue_run_tool_download(app, user_root, false);
     assert(player_app_prereq_take_resume(app));
@@ -5959,8 +5979,10 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
 #endif
     assert(app->build_session.is_building);
     assert(strcmp(app->build_session.disc_id, "ULUS99998") == 0);
+    assert(app->active_view == VIEW_LIBRARY);
     assert(!player_app_apply_build_outcome(app));
     player_app_rebuild_queue_step(app);                            /* one build at a time */
+    assert(player_app_rebuild_queue_owns_build(app));
     assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE &&
            queue->entries[1].state == PLAYER_REBUILD_PENDING && !queue->paused);
     poll_player_package_build_to_terminal(app);
@@ -5976,7 +5998,6 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     }
     /* The second game starts by itself. */
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
-    app->active_view = VIEW_LIBRARY;
     player_app_rebuild_queue_step(app);
     assert(queue->active && !queue->paused);
     assert(queue->entries[0].state == PLAYER_REBUILD_DONE);
