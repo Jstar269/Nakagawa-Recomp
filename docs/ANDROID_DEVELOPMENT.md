@@ -21,9 +21,10 @@ unchanged PC export has not yet been verified on a physical Android device.
 2. **Add your disc on both copies.** Keep the same disc image on your PC and a copy your handheld can read.
    On an empty library, choose **Choose a disc image**; on a populated library, use **Choose an .iso file**
    on **Add a disc image you own**. Pick the image and wait for the disc check. Check the title and disc ID,
-   then choose **Add to library** if offered, and let any copying finish. A recognized disc shows
-   **Game found**; an untested disc can show **Not tested yet** and still offer **Add to library**. A matching
-   title or disc ID is not evidence that two different revisions of the image match.
+   then choose **Add to library** if offered, and let any copying finish. A supported disc that is ready to
+   add shows **Game found**. An untested disc can show **Not tested yet** and still offer **Add to library**.
+   If the disc needs files, follow the instructions on its card before continuing. A matching title or disc ID
+   is not evidence that two different revisions of the image match.
 3. **Build on the PC.** On a desktop Nakagawa build that offers Android export, open the game's page and choose
    **Build for Android (Experimental)** if it is offered. Choose **Choose APK**, select the same APK you
    installed on the handheld, then choose **Build**, or **Build again** if the dialog shows a ready export for
@@ -855,8 +856,9 @@ the launcher's. The launcher's own log file has them all; a debug build lets `ad
 adb exec-out run-as io.github.jstar269.nakagawa cat files/Nakagawa/logs/player-output.txt > player-output.txt
 ```
 
-The run before is in `player-output.1.txt`. These are raw logs, not the launcher’s redacted report. They list
-the app's folders and the titles you added. Keep them local and share only relevant lines after removing
+`player-output.1.txt`, if present, is the previous rotated log file and can include output from the same run.
+These are raw logs, not the launcher’s redacted report. They can include app paths and titles you added. Keep them
+local and share only relevant lines after removing
 names, private paths, credentials and game-derived details. Do not attach app data, saves or full logs.
 
 ## Native tests on a device

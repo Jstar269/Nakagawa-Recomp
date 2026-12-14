@@ -118,6 +118,8 @@ Nakagawa is an experimental pre-release with one playable retail game.
 
 ## Start here
 
+This page writes player labels in mixed case; on screen, buttons and some headings appear in capitals.
+
 **Try it without a game:** start with [Your first game on Windows](docs/FIRST_GAME.md). It checks the
 [download](#download) and walks you through the two demos in the library's **Test this PC** row, a rotating 3D cube
 and a small Breakout game that the project wrote and that need no game files.
@@ -211,9 +213,11 @@ and trying a demo to adding your disc and finding your saves.
 
 1. Extract the ZIP and start `bin\nakagawa_player.exe`.
 2. If **Choose a nickname** opens, choose **Skip** to keep the default, or enter a name and choose **Done**.
-3. Drag your disc image or `EBOOT.PBP` into the library and choose **Add to library** on the disc's page.
-   On an empty library, you can choose **Start setup wizard** instead and follow the first-game guide.
-4. Open the game's card. Choose **Build package**, then choose **Play** when it is available.
+3. Drag your disc image or supported `EBOOT.PBP` into the library. Check the disc's page and choose
+   **Add to library** if offered; if the page asks for files, follow its instructions. On an empty library, you
+   can choose **Start setup wizard** instead and follow the first-game guide.
+4. Open the game's card. If it says **Checking package**, wait. Choose **Build package** or **Rebuild package** if
+   offered, then choose **Play** when available.
 
 Nakagawa decrypts your game on your PC. This release does not import
 [PSP system firmware](docs/SETUP.md#encrypted-executables).

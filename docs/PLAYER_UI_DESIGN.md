@@ -1097,8 +1097,9 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
 - Input: Esc and the pad's east face button go back a page and resume from the menu; F1 and the pad's Start
   resume from any page. Guide resumes from anywhere. The back action on the controller dialog goes to the menu,
   never into the game. The east face button here is not the controller's physical Back/View button.
-- Without SDL3_ttf or the bundled fonts the runtime shows the frozen frame under the scrim alone (C9b's overlay),
-  and says why once on stderr; Esc, F1, Guide and the pad's east face button resume.
+- Without SDL3_ttf or the bundled fonts, the runtime shows the frozen frame under the scrim (C9b's overlay) and
+  displays a fallback notice if it fits. It logs why the menu is unavailable. Esc, F1, Guide and the pad's east
+  face button resume.
 
 ## States
 
@@ -1136,9 +1137,10 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
 5. Details (`DATA`, `muted`, wrapped in a ground-filled box): paths, the boundary, the log file.
 6. Buttons: the recovery action first and primary (default "Back to library"), then a retry when the failure can
    be retried, then COPY DETAILS.
-7. A game failure adds a report row: "This is a known issue (#N)." with VIEW ISSUE #N ON GITHUB when the cause is known, REPORT
-   THIS GAME and SEE EXISTING REPORTS. COPY DETAILS writes text to the clipboard; review it before sharing because
-   it can still show local paths outside the profile. REPORT THIS GAME opens a GitHub discussion draft, with game,
+7. A reportable game-stop error with a disc ID adds REPORT THIS GAME and SEE EXISTING REPORTS. When the stop maps
+   to a known issue, the row also says "This is a known issue (#N)." and offers VIEW ISSUE #N ON GITHUB.
+   COPY DETAILS writes text to the clipboard; review it before sharing because it can still show local paths
+   outside the profile. REPORT THIS GAME opens a GitHub discussion draft, with game,
    version, platform and problem facts in the browser URL. Opening it does not submit the draft or upload logs.
 
 **The problem report** (Settings > Problem report, `settings_problem_report` in `scr_settings.c`) says before it

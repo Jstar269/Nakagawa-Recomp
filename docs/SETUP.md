@@ -347,10 +347,9 @@ copy is on the stick and where the other is kept, and the game's Saves page list
 
 **Start without these saves.** When old folders cannot be read, or change while the move is being
 planned or copied, the game does not start, and the card (`SAVES_NOT_MOVED`) names the folders.
-**Start without these saves** moves the rest and leaves the originals as they are. It tries to leave out the
-listed folders, but a folder that becomes readable or no longer blocks the copy can still be copied. You can bring
-their saves
-in later with **Bring in** on the game's Saves page, which copies a save from the game's old folder
+**Start without these saves**, when offered, retries the copy and keeps the originals in place. It tries to leave
+out the listed folders, but a folder that becomes readable or no longer blocks the copy can still be copied. You can
+bring their saves in later with **Bring in** on the game's Saves page, which copies a save from the game's old folder
 and never overwrites one: when the stick already has a different version, the stick's stays and the
 old folder's goes to `Kept copies`.
 
@@ -361,7 +360,8 @@ the whole save folders you can identify as belonging to that game from `saves/Me
 game's own folder, `saves/<DISC_ID>/PSP/SAVEDATA`. If a folder of the same name is already there, move it to a
 separate place and keep it, then copy the newer folder into the now-vacant name; do not merge the contents. Keep
 that backup and the folder you moved aside, and load a checkpoint you recognize before saving new progress. When
-you come back, **Bring in** offers what the older player saved since.
+you come back, close the game and check **Saves** for a **Bring in** offer. If it is not offered for the save you
+want, keep the older folder and your backup.
 
 **`SR_MEMSTICK` still wins.** A Memory Stick folder named with `SR_MEMSTICK` in the environment
 Nakagawa starts with is used as it is: no
@@ -2252,11 +2252,12 @@ outside the published repository.
 
 ### Local problem report (`nk_cli.py report`)
 
-`python tools/nk_cli.py report --title <DISC_ID>` writes one ZIP you can attach to an issue yourself. It
-is made on your PC and **nothing is uploaded by this command**. By default, it goes into the active data root's
-`reports/` folder, with a UTC timestamp and a title or launcher label in the filename. `--preview` lists the
-files without writing the ZIP, `--json` prints the list for a tool, and `--no-doctor` skips the toolchain check.
-Review the ZIP before deciding what, if anything, to share in a public issue.
+`python tools/nk_cli.py report --title <DISC_ID>` writes a local diagnostic ZIP. The bare command uses the default
+data root. For the profile the player is actually using, open **Settings > Problem report**, or pass its data root
+with `--user-data-root` and specify `--logs-dir` and `--config-dir` if those folders are separate. The CLI writes to
+`reports/` under the selected data root unless you give `--output-dir`. The filename includes a UTC timestamp and a
+title or launcher label. `--preview` lists the entries without writing a ZIP; `--json` prints the result as JSON;
+`--no-doctor` skips the toolchain check. The command does not upload the report.
 
 | File in the ZIP | What it is |
 | --- | --- |
@@ -2267,14 +2268,13 @@ Review the ZIP before deciding what, if anything, to share in a public issue.
 | `flight-recorder-summary.json` | The newest `flight-recorder*.json`'s scalar fields and the size of each list; never its events or memory |
 | `nk_doctor.txt` | `tools/nk_doctor.py --json` |
 
-Only those kinds of entries are included; the command does not archive a whole profile. It can read local
-toolchain and system information to build those entries. A candidate file is
-refused by rule when it is a game file or disc image, a decrypted module, a save, a frame or memory dump,
-a trace, a key or a console-bound value, or when it is not plain text, and long logs keep their last 2 MiB
-from a whole line. Every line is redacted: your home folder (backslash or slash, the doubled slashes of
-JSON, the `\\?\` and `file:///` prefixes, the `/mnt/c` mount, and the Windows, Linux and macOS profile
-folders, found both by the account this PC names and by their shape) becomes `~`, your account name becomes `<user>` and this PC's name `<host>`. A path on another drive (a drive letter, a colon and either slash, or a `/mnt/<letter>` mount), or a UNC share (two backslashes, a server name, then a share name), becomes `<path>`, and the rest of its line goes with it, so a diagnostic line keeps its words but not its path. The path ends early at a quote, `<`, `>`, `|`, `*`, `?`, `;`, `,` or `:`, so a folder name with one of those can leave its last part visible. Not covered: other absolute paths such as `/opt/...` or `/Volumes/...`, and a name that appears with no path around it, other than the account and machine names this PC knows. Read the ZIP before you
-attach it.
+The ZIP collects selected diagnostic entries, not the whole profile. The tool can read local system, package and
+toolchain information to make those entries. It filters candidate log and settings files by name and type and keeps
+at most the last 2 MiB of a long log, starting at a whole line. The tool masks known profile, account and computer
+names and common Windows, WSL and UNC path shapes. It also masks values under recognized sensitive keys in settings
+JSON. Unrecognized names, paths such as `/opt/...` or `/Volumes/...`, path fragments after punctuation,
+credentials in free text, and game-derived details can remain. Keep the ZIP and complete logs local. Share only the
+relevant lines after reviewing them and removing private details.
 
 In the launcher, **Settings > Problem report** previews the entries and their sizes, with a count for entries
 that do not fit on the card. **Create the report** writes the ZIP; **Open folder** opens its containing folder. The launcher runs the command above with the

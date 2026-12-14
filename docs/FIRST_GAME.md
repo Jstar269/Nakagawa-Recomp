@@ -81,8 +81,8 @@ one. **About** shows the data folder in use and says when it is the portable one
 
 ## 4. Try a demo before you add a disc
 
-The player shows its buttons and headings in capital letters; this guide writes
-them as the player's text has them, so **Test this PC** appears as TEST THIS PC.
+This guide writes player labels in mixed case. Buttons and some headings appear in capitals, so **Test this PC**
+appears as **TEST THIS PC**.
 For example, **Choose an .iso file** appears as CHOOSE AN .ISO FILE on the populated library.
 The library opens after the nickname prompt, if it appeared. In **Test this PC**, open **Nakagawa 3D Showcase**
 or **Nakagawa Breakout Showcase**. Choose **Play** on the demo's page. The Windows release ZIP includes both demos
@@ -92,8 +92,8 @@ on its first page.
 - **Nakagawa 3D Showcase:** **I/J/K/L** or the controller's left stick turn the cube. **X** or the controller's bottom
   face button plays a tone. **Enter** or the controller's Start button ends the demo.
 - **Nakagawa Breakout Showcase:** use the left and right arrow keys, **J/L**, or the controller's D-pad or left
-  stick to move the paddle. **X** plays a tone and restarts the game after you lose. **Enter** saves the high score
-  and exits.
+  stick to move the paddle. **X** plays a tone during play if audio is available, or restarts the game after you
+  lose. **Enter** requests a high-score save and exits.
 
 You should see the picture, hear the tone and be able to steer. If a demo does not start, shows no usable picture or
 ignores your input, stop and note what happened. A working demo checks the basics on your PC. It does not show that
@@ -128,8 +128,9 @@ ZIP checksum in section 2.
 ## 6. Build, play and use the controls
 
 1. Open the game's card. If the button reads **Checking package**, wait for the check to finish.
-2. Choose **Build package**. If you already built this game and see **Rebuild package**, choose that to update it.
-3. Wait for the build to finish. On the game's page, choose **Play** when it is available.
+2. Choose **Build package** or **Rebuild package**, whichever the game's page offers. If it already offers **Play**,
+   skip the build.
+3. If you started a build, wait for it to finish. Choose **Play** when available.
 
 The v0.0.4 Windows ZIP includes the build tools. If **Download the build tools this game needs?** appears on a
 copy without bundled tools, review the download and choose **Download** to proceed, or **Cancel** to stop.
@@ -162,7 +163,9 @@ During normal play, press **Esc**, **F1** or a controller's **Guide** button to 
 has the input, finish or close it first. The controller's **Back** button is PSP Select by default, not the
 pause button. Choose **Resume** to continue. Use the game's own save feature before choosing **Quit to library**.
 If a confirmation opens, choose **Quit to library** again.
-If the game window stays black, return to the player window, open the running game's page and choose **Stop game**.
+If the game stays on a black screen, return to the player window, open the running game's page and choose
+**Stop game**. If asked to confirm, choose **Stop game** again only if you are ready to lose progress since the last
+save.
 
 ### Turn on Ace mode
 
@@ -214,8 +217,9 @@ stays active, the older version goes into `Kept copies`. It does not replace you
 missing, keep the folder and your backup. Do not copy files over the active save to try to make the action appear.
 
 If **Kept copies from the move to the shared Memory Stick** appears in **Saves**, those are the copies set aside
-during the first copy. They are not the active saves. **Open save folder** opens the live save folder, not
-`Kept copies`. Look for `Kept copies` beside `Memory Stick` in the `saves` folder. Keep a separate backup before
+during the first copy. They are not the active saves. **Open save folder** opens the normal profile's save location,
+not `Kept copies`. If you launched with a custom `SR_MEMSTICK`, use that custom location to find the saves from that
+run. Look for `Kept copies` beside `Memory Stick` in the `saves` folder. Keep a separate backup before
 changing anything. The heading is a list, not a button for switching between copies.
 
 ## 8. Update without leaving your data behind

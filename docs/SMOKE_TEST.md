@@ -125,12 +125,15 @@ moves or deletes it.
 ### Step 13: Check logs and choose safe excerpts
 
 1. Open the player's logs folder, `%LOCALAPPDATA%\Nakagawa\logs` (or **Settings > Open logs**).
-2. If you started a build, collect:
+2. If a desktop package build started, check for the build progress and detailed logs below. Android export uses
+   `build_<DISC_ID>_android_progress.jsonl` and `build_<DISC_ID>_android.log` instead.
    - the build progress log, `build_<DISC_ID>_progress.jsonl`;
    - the detailed build log, `build_<DISC_ID>.log`.
 3. If you played a game, collect `game-<DISC_ID>-last.txt` from the same folder: the output of the last game session, kept after the game exits.
 4. If you started the player from PowerShell, review its console output locally if it helps explain the failure.
 
-**Expected result:** Pass if the build logs exist for any build you started. Keep complete logs and console output
-local. For the public smoke-test form, paste only the few relevant lines after removing names, private paths,
+**Expected result:** For a package build that started, check for its progress and detailed logs. If preflight
+refused to start the build, record the refusal instead. Confirm that any last-session runtime log is from the run
+you are reporting. Keep complete logs and console output local. For the public smoke-test form, paste only the few
+relevant lines after removing names, private paths,
 credentials and game-derived data. Do not attach disc images, game files, saves, keys or raw captures.

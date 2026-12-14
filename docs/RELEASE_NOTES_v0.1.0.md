@@ -89,7 +89,8 @@ folder. A portable copy has its own data folder; follow the [portable update ste
 - Controller settings can name an Xbox Elite Series 2 when SDL doesn't provide a specific name and the
   controller reports matching IDs.
 - If the runtime reports an FSR 1 refusal with a reason the player doesn't recognize, graphics settings show a
-  generic refusal notice for the affected FSR 1 preset. Your selected preset stays selected.
+  generic refusal notice while the affected FSR 1 preset remains selected. The refusal does not change your
+  selection.
 
 ## Player stability policy
 
