@@ -35,6 +35,7 @@
 #include <inttypes.h>
 #include <string.h>
 #include "recomp.h"
+#include "../core/nk_shared_helpers.h" /* the output relay (#3750) */
 #include "cpu_lle.h"   /* sr_guest_lane_hold (#2201) */
 #include "nested_frames.h"
 #include "dispatch_table.h"   /* guest code-address table + primitives (issue #45) */
@@ -2167,6 +2168,16 @@ static void dispatch_record_semantic_stop_issue(const char *boundary, unsigned i
     const char *path = getenv("SR_BOOT_EVENT_FILE");
     if (!path || !path[0] || !boundary || !boundary[0]) return;
     boundary = dispatch_validated_boundary_name(boundary);
+    if (nk_shared_output_relayed_env()) {
+        /* The launcher relays this process's output (#3750): the line goes to stderr, in
+           order with the rest, and the launcher writes the file. It starts a line of its own
+           (nk_shared_relayed_event_begin). */
+        nk_shared_relayed_event_begin(stderr);
+        fprintf(stderr, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
+                boundary, issue);
+        fflush(stderr);
+        return;
+    }
     FILE *events = fopen(path, "ab");
     if (!events) return;
     fprintf(events,

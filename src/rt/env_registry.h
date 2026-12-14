@@ -206,6 +206,7 @@
     X("SR_OORLOG", "flag-presence", "off", "debug.h,recomp.c", "Logs out-of-range guest memory accesses to stderr and enables the memory debug category.") \
     X("SR_OSK_SCRIPT", "path", "unset", "hle_thread_selftest.c,hle_utility.c", "Path to a script of scripted answers for the on-screen keyboard dialog.") \
     X("SR_OSK_TEXT", "string", "unset: on-screen keyboard is answered by a person", "hle_thread_selftest.c,hle_utility.c", "Answers every on-screen keyboard field with this text; CANCEL cancels every field.") \
+    X("SR_OUTPUT_RELAY", "string", "unset (boot events also appended to SR_BOOT_EVENT_FILE)", "core/nk_shared_helpers.c", "Set by the player to nakagawa-output-relay-1 when it relays the game's output (#3750): boot events and named stops go to stderr only.") \
     X("SR_PAD", "list", "0x0008 (START)", "debug.h,hle_route.c", "Hex button mask for the automatic input pulse; also enables the input debug category.") \
     X("SR_PADPERIOD", "number", "240", "hle_route.c", "Period in frames of the automatic pad pulse; values of 0 or less use 240.") \
     X("SR_PADSCRIPT", "path", "unset", "core/nk_input_profile.c,hle_route.c,sched.c", "Path to a pad input script loaded by the route code; its presence also affects pause behavior.") \

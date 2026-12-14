@@ -872,6 +872,93 @@ void nk_platform_close_process(NkProcessHandle *process);
    window manager), so a false from the raise there is expected rather than a failure. */
 bool nk_platform_can_front_process_windows(void);
 
+/* ---- A game's output through its launcher (#3750) --------------------------------------
+ *
+ * A game's stdout and stderr go to a pipe that the launcher reads, instead of straight into a
+ * file, so the launcher sees every line and can keep the file it writes within a fixed size
+ * (nk_launch.h, NK_LAUNCH_RUN_LOG_MAX_BYTES). */
+
+/* Whether this host starts a game as a child whose output a pipe can carry: true on the
+   desktop. False on Android, where a title is an app process of its own that writes its run
+   log itself (NK_ANDROID_LOG_FILE), and on hosts that start no games. */
+bool nk_platform_can_relay_game_output(void);
+
+/* The read end of a relayed child's output pipe; opaque. */
+typedef struct NkOutputPipe NkOutputPipe;
+
+/* nk_platform_spawn_process (lock NULL) or nk_platform_spawn_locked_process (lock held), with
+   the child's stdout and stderr both sent to a new pipe whose read end is returned in
+   *out_pipe. Nothing else inherits the write end, so the read sees end of file once the child
+   and the processes it started have closed it. False, starting nothing and with *out_pipe
+   NULL, when the pipe or the process cannot be made (spawn_error says why, as for the
+   other spawns), or where nk_platform_can_relay_game_output() is false (ENOTSUP). */
+bool nk_platform_spawn_relayed_process(const char *executable_path,
+                                       const char *const *argv, const char *const *envp,
+                                       const char *working_directory, const NkFileLock *lock,
+                                       NkOutputPipe **out_pipe, NkProcessHandle *out_process);
+
+/* Read what the pipe holds, waiting up to timeout_ms for something to arrive. Returns the
+   number of bytes read (at most capacity), 0 at end of file (every writer has closed it),
+   NK_OUTPUT_PIPE_TIMEOUT when nothing came in time, or NK_OUTPUT_PIPE_ERROR with the OS
+   error in *os_error (when given). One thread reads a pipe at a time. */
+#define NK_OUTPUT_PIPE_TIMEOUT (-2L)
+#define NK_OUTPUT_PIPE_ERROR (-1L)
+long nk_platform_output_pipe_read(NkOutputPipe *pipe, void *buffer, size_t capacity,
+                                  unsigned timeout_ms, int *os_error);
+/* Close the read end and free the pipe; NULL is allowed. A writer still running then gets
+   EPIPE or ERROR_NO_DATA on its next write. A POSIX writer that has not ignored SIGPIPE is
+   ended by it instead; the runtime ignores it when relayed (nk_shared_output_relay_prepare),
+   so on POSIX a game whose launcher ends or stops reading goes on running (#2744). */
+void nk_platform_output_pipe_close(NkOutputPipe *pipe);
+
+/* A thread of this process, for the launcher's output relay; opaque. */
+typedef struct NkThread NkThread;
+/* Start fn(argument) on a new thread. False, starting nothing, when the OS refuses. */
+bool nk_platform_thread_start(NkThread **out_thread, void (*fn)(void *argument), void *argument);
+/* Wait for the thread to end and free it; NULL is allowed. */
+void nk_platform_thread_join(NkThread *thread);
+
+/* A mutex that is not recursive; opaque. */
+typedef struct NkMutex NkMutex;
+/* NULL when there is no memory for one. */
+NkMutex *nk_platform_mutex_create(void);
+void nk_platform_mutex_lock(NkMutex *mutex);
+void nk_platform_mutex_unlock(NkMutex *mutex);
+/* NULL is allowed. */
+void nk_platform_mutex_destroy(NkMutex *mutex);
+
+/* Sleep the calling thread for about ms milliseconds. */
+void nk_platform_sleep_ms(unsigned ms);
+
+/* Open the launcher's run file for reading and writing, creating it (owner-only on POSIX) when
+   it does not exist and keeping what it holds when it does, positioned at its start. While it
+   is open, nk_platform_remove_left_behind_file refuses it: on Win32 the handle does not share
+   delete access, and on POSIX it holds an exclusive flock. A path that is a symbolic link is
+   refused (POSIX O_NOFOLLOW; on Win32 a reparse point is refused after the open). NULL on
+   failure, with the OS error in nk_platform_last_os_error(). */
+FILE *nk_platform_run_file_open(const char *path);
+/* Cut an open file to `size` bytes, after flushing what the stream holds. */
+bool nk_platform_file_truncate(FILE *file, uint64_t size);
+
+/* Whether a process with this ID exists now. A process ID can be reused, so a true answer may
+   name another program; a caller that removes something on a false answer is then only too
+   careful. False for 0 and negative IDs. */
+bool nk_platform_process_id_running(int process_id);
+
+/* Remove a file that a launcher which ended left behind, and only such a file. */
+typedef enum {
+    NK_LEFT_BEHIND_REMOVED = 0,
+    NK_LEFT_BEHIND_HELD,       /* a live launcher still has it open (nk_platform_run_file_open) */
+    NK_LEFT_BEHIND_NOT_PLAIN,  /* a link, a folder or another kind of file: left alone */
+    NK_LEFT_BEHIND_GONE,       /* nothing there any more */
+    NK_LEFT_BEHIND_FAILED      /* the OS refused the removal; nk_platform_last_os_error() says why */
+} NkLeftBehindResult;
+/* Removes path when it is a plain file that no live launcher holds. A symbolic link or other
+   reparse point is never followed and never removed, and the file removed is the one checked:
+   Win32 deletes through the handle it checked, POSIX unlinks only when the name still names
+   the checked file. */
+NkLeftBehindResult nk_platform_remove_left_behind_file(const char *path);
+
 /* ---- Host seam ------------------------------------------------------------------------
  *
  * Code outside the nk_platform_*.c backends asks these instead of testing _WIN32,

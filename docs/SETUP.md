@@ -2251,7 +2251,7 @@ check (the one slow step).
 | File in the ZIP | What it is |
 | --- | --- |
 | `about.txt` | Nakagawa version and source commit, tools version, OS, CPU, GPU and driver, RAM, title id and region, package state, and every file here with its size |
-| `logs/game-<DISC_ID>-last.txt` and `-prev.txt` | The title's last two runtime logs (without `--title`, the two newest of any title). A run started from the command line with `--launch-title`, `--launch-index` or `--launch-now` that ends on its own does not keep its log there yet, so after one of those these files can hold an earlier run ([#4201](https://github.com/Jstar269/nakagawa-recomp/issues/4201)) |
+| `logs/game-<DISC_ID>-last.txt` and `-prev.txt` | The title's last two runtime logs (without `--title`, the two newest of any title). Before export, each local runtime log is capped at 16 MiB. For a longer run, the local log keeps the first and latest parts with one `[nakagawa] OUTPUT_CUT:` line between them ([the bound](RUNTIME_PACKAGING_ARCHITECTURE.md#a-games-output-and-its-bound)). A run started from the command line with `--launch-title`, `--launch-index` or `--launch-now` that ends on its own does not keep its log there yet, so after one of those these files can hold an earlier run ([#4201](https://github.com/Jstar269/nakagawa-recomp/issues/4201)) |
 | `logs/developer-log.txt`, `logs/player-output.txt` | The launcher's logs |
 | `settings/*.json` | The `.json` files directly in the player's settings folder; a value under a key named like a token, secret or password is replaced |
 | `flight-recorder-summary.json` | The newest `flight-recorder*.json`'s scalar fields and the size of each list; never its events or memory |
@@ -2259,8 +2259,10 @@ check (the one slow step).
 
 Only those files are ever opened, so nothing is "everything except a few exclusions". Each is also
 refused by rule when it is a game file or disc image, a decrypted module, a save, a frame or memory dump,
-a trace, a key or a console-bound value, or when it is not plain text, and long logs keep their last 2 MiB
-from a whole line. Every line is redacted: your home folder (backslash or slash, the doubled slashes of
+a trace, a key or a console-bound value, or when it is not plain text. For long logs, the ZIP includes
+up to the last 2 MiB of log text, starting at a line boundary when possible. It adds a notice when it
+leaves out earlier bytes.
+Every line is redacted: your home folder (backslash or slash, the doubled slashes of
 JSON, the `\\?\` and `file:///` prefixes, the `/mnt/c` mount, and the Windows, Linux and macOS profile
 folders, found both by the account this PC names and by their shape) becomes `~`, your account name becomes `<user>` and this PC's name `<host>`. A path on another drive (a drive letter, a colon and either slash, or a `/mnt/<letter>` mount), or a UNC share (two backslashes, a server name, then a share name), becomes `<path>`, and the rest of its line goes with it, so a diagnostic line keeps its words but not its path. The path ends early at a quote, `<`, `>`, `|`, `*`, `?`, `;`, `,` or `:`, so a folder name with one of those can leave its last part visible. Not covered: other absolute paths such as `/opt/...` or `/Volumes/...`, and a name that appears with no path around it, other than the account and machine names this PC knows. Read the ZIP before you
 attach it.
