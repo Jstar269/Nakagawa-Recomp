@@ -5056,6 +5056,41 @@ static void player_report_acceptance_runtime_unavailable(const PlayerApp *app) {
     }
 }
 
+/* A command-line run whose child ended on its own keeps its output as
+ * logs/game-<disc>-last.txt, as the launcher's stop paths do (#1303, #4201).
+ * Called once, after the wait has reaped the child; a stopped child goes through
+ * player_app_stop_game, which keeps it there. The cache file goes only once the
+ * log is kept: when it cannot be, it stays as the run's only output. */
+static void player_keep_command_line_run_log(PlayerApp *app) {
+    if (!app->boot_event_file_path[0]) return;
+    char kept_log[NK_MAX_PATH];
+    if (nk_launch_keep_run_log(app->boot_event_file_path, app->launch_session.disc_id,
+                               kept_log, sizeof(kept_log))) {
+        printf("[PLAYER] Game output kept in %s\n", kept_log);
+        (void)nk_remove_utf8(app->boot_event_file_path);
+    } else if (nk_platform_file_exists(app->boot_event_file_path)) {
+        fprintf(stderr, "[PLAYER] Game output could not be kept in the logs folder; "
+                        "it stays in %s\n", app->boot_event_file_path);
+    } else {
+        fprintf(stderr, "[PLAYER] Game output could not be kept: the run left no output file.\n");
+    }
+}
+
+/* Stop owns the one rotation. Cache cleanup is best-effort and cannot tell
+ * the caller whether keeping the log succeeded. */
+static void player_stop_command_line_game(PlayerApp *app) {
+    char kept_log[NK_MAX_PATH];
+    player_app_stop_game_with_log(app, kept_log, sizeof(kept_log));
+    if (kept_log[0]) {
+        printf("[PLAYER] Game output kept in %s\n", kept_log);
+    } else if (app->boot_event_file_path[0] && nk_platform_file_exists(app->boot_event_file_path)) {
+        fprintf(stderr, "[PLAYER] Game output could not be kept in the logs folder; "
+                        "it stays in %s\n", app->boot_event_file_path);
+    } else {
+        fprintf(stderr, "[PLAYER] No output file was found for the stopped game.\n");
+    }
+}
+
 /* PLAY for one library entry from the command line, shared by --launch-index
  * and `--launch-now --headless-launch`: the launcher's own player_app_launch_game,
  * then a wait for the child. A headless run is bounded by the timeout above. */
@@ -5097,10 +5132,11 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
             fprintf(stderr,
                     "[PLAYER] HEADLESS_ACCEPTANCE status=FAIL reason=timeout timeout_ms=%u\n",
                     timeout_ms);
-            player_app_stop_game(app);
+            player_stop_command_line_game(app);
             return 7;
         }
         app->is_game_running = false;
+        player_keep_command_line_run_log(app);
         if (child_code == NK_LAUNCH_EXIT_ACCEPTANCE_REACHED) {
             printf("[PLAYER] HEADLESS_ACCEPTANCE status=PASS presented_frames=%u child_exit=%d\n",
                    app->headless_accept_presented_frames, child_code);
@@ -5130,15 +5166,17 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
             fprintf(stderr,
                     "[PLAYER] Headless launch did not finish within %d ms; stopping the child.\n",
                     NK_HEADLESS_LAUNCH_TIMEOUT_MS);
-            player_app_stop_game(app);
+            player_stop_command_line_game(app);
             return 7;
         }
         app->is_game_running = false;
+        player_keep_command_line_run_log(app);
         printf("[PLAYER] Headless launch child exited with code %d.\n", headless_code);
         return headless_code;
     }
     int child_code = nk_launch_wait(&app->launch_session, -1);
     app->is_game_running = false;
+    player_keep_command_line_run_log(app);
     printf("[PLAYER] %s child exited with code %d.\n", route, child_code);
     return child_code < 0 ? 6 : child_code;
 }

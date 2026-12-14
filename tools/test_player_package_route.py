@@ -1972,6 +1972,21 @@ class TestPlayerPackageRoute(unittest.TestCase):
         cache = self.local_appdata / "Nakagawa" / "cache"
         return set(cache.glob("player-boot-*.events"))
 
+    def player_run_evidence(self) -> tuple[set[Path], bytes | None]:
+        """A launch's traces: the cache files a run left, and the title's last log, which a
+        run that ended keeps (#4201). A launch stopped before the guest ran changes neither."""
+        last_log = self.local_appdata / "Nakagawa" / "logs" / f"game-{DISC_ID}-last.txt"
+        return (self.player_boot_event_files(),
+                last_log.read_bytes() if last_log.is_file() else None)
+
+    def kept_run_log(self, player_data: Path) -> str:
+        """The last run's output: kept as the title's last log, its cache file gone (#4201)."""
+        self.assertEqual(sorted((player_data / "cache").glob("player-boot-*.events")), [],
+                         "the player left the run's cache file behind")
+        last_log = player_data / "logs" / f"game-{DISC_ID}-last.txt"
+        self.assertTrue(last_log.is_file(), "the player did not keep the child's boot evidence")
+        return last_log.read_text(encoding="utf-8", errors="replace")
+
     def test_release_package_layout_finds_public_cli(self):
         self.skip_if_toolchain_unavailable()
         package = self.root / "release-package"
@@ -2875,11 +2890,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
                 self.fail(str(exc))
         self.assertGreater(len(frames_seen), 1, f"the guest's frames never advanced: {frames_seen}")
         self.assertIn(FRAMES - 1, frames_seen, f"the guest's last frame was not presented: {frames_seen}")
-        # With --user-data-root, the player's cache folder is that root's cache
+        # With --user-data-root, the player's cache and logs folders are that root's
         # (nk_platform_win32.c resolve_override_path).
-        boot_logs = list((user_root / "cache").glob("player-boot-*.events"))
-        self.assertEqual(len(boot_logs), 1, "the player did not retain the child's boot evidence")
-        events = boot_logs[0].read_text(encoding="utf-8", errors="replace")
+        events = self.kept_run_log(user_root)
         self.assertIn(
             f"BOOT_EVENT phase=guest_start mode=scheduler entry=0x{LOW_FIXED_ADDRESS_BASE:08x}",
             events)
@@ -3254,10 +3267,10 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertIn("main executable changed", same_disc_stale.stdout)
         self.assertIn("rebuild the package from the current inputs", same_disc_stale.stdout)
         self.assertNotIn("#315", same_disc_stale.stdout)
-        second_boot_events = self.player_boot_event_files()
+        second_boot_events = self.player_run_evidence()
         second_launch = self.run_launch(self.sandbox / "second-input-perf.csv")
         self.assertNotEqual(second_launch.returncode, 0)
-        self.assertEqual(self.player_boot_event_files(), second_boot_events,
+        self.assertEqual(self.player_run_evidence(), second_boot_events,
                          "a same-DISC_ID executable mismatch must stop before guest execution")
         package_cache.write_local_title_input_identity(self.user_root, original_identity)
 
@@ -3273,12 +3286,12 @@ class TestPlayerPackageRoute(unittest.TestCase):
             usrdir_modules={"fixture.prx": self.module_bytes},
             disc_id=DISC_ID,
         )
-        boot_events_before_changed_iso = self.player_boot_event_files()
+        boot_events_before_changed_iso = self.player_run_evidence()
         changed_iso_launch = self.run_launch(self.sandbox / "changed-iso-perf.csv")
         self.assertNotEqual(changed_iso_launch.returncode, 0,
                             changed_iso_launch.stdout + changed_iso_launch.stderr)
         self.assertEqual(
-            self.player_boot_event_files(), boot_events_before_changed_iso,
+            self.player_run_evidence(), boot_events_before_changed_iso,
             "a same-ID, same-version source ISO with changed executable bytes must stop before guest execution",
         )
         create_test_iso_with_modules(
@@ -3298,14 +3311,14 @@ class TestPlayerPackageRoute(unittest.TestCase):
             usrdir_modules={"fixture.prx": bytes(changed_iso_module)},
             disc_id=DISC_ID,
         )
-        boot_events_before_changed_module = self.player_boot_event_files()
+        boot_events_before_changed_module = self.player_run_evidence()
         changed_iso_module_launch = self.run_launch(
             self.sandbox / "changed-iso-module-perf.csv"
         )
         self.assertNotEqual(changed_iso_module_launch.returncode, 0,
                             changed_iso_module_launch.stdout + changed_iso_module_launch.stderr)
         self.assertEqual(
-            self.player_boot_event_files(), boot_events_before_changed_module,
+            self.player_run_evidence(), boot_events_before_changed_module,
             "a same-ID, same-version source ISO with changed required module bytes must stop before guest execution",
         )
         create_test_iso_with_modules(
@@ -3333,11 +3346,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertIn("child_exit=42", launched.stdout)
         self.assertIn("[PLAYER] Launch argv contains --gui: yes", launched.stdout)
 
-        # 4. Guest-visible startup state, from the player-owned child event file.
-        boot_logs = self.player_boot_event_files()
-        self.assertEqual(len(boot_logs), 1,
-                         "the player did not retain the child's boot evidence")
-        events = next(iter(boot_logs)).read_text(encoding="utf-8", errors="replace")
+        # 4. Guest-visible startup state, from the player-owned child event file the
+        #    player keeps as the title's last log.
+        events = self.kept_run_log(self.local_appdata / "Nakagawa")
         for milestone in (
             "BOOT_EVENT phase=init public_safe=1",
             "BOOT_EVENT phase=image_loaded",
@@ -3384,7 +3395,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
             "[PLAYER] HEADLESS_ACCEPTANCE status=FAIL reason=checkpoint_not_reached "
             f"child_exit=44 requested_presented_frames={requested_frames}\n",
             short.stderr)
-        events = "\n".join(path.read_text(encoding="utf-8") for path in self.player_boot_event_files())
+        events = self.kept_run_log(self.local_appdata / "Nakagawa")
         actual = re.search(r"^BOOT_EVENT phase=headless_acceptance status=FAIL "
                            r"reason=checkpoint_not_reached presented_frames=(\d+)\b", events, re.MULTILINE)
         self.assertIsNotNone(actual, "expected the short run's actual present count")
@@ -3416,11 +3427,11 @@ class TestPlayerPackageRoute(unittest.TestCase):
         stale = self.run_validator()
         self.assertEqual(stale.returncode, 0, stale.stdout + stale.stderr)
         self.assertIn("PACKAGE_STATUS=STALE", stale.stdout)
-        boot_logs_before_refusal = self.player_boot_event_files()
+        boot_logs_before_refusal = self.player_run_evidence()
         refused = self.run_launch(self.sandbox / "refused-perf.csv")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("PLAY NOW is unavailable", refused.stdout + refused.stderr)
-        self.assertEqual(self.player_boot_event_files(), boot_logs_before_refusal,
+        self.assertEqual(self.player_run_evidence(), boot_logs_before_refusal,
                          "a stale package must not create guest boot evidence")
         self.assertEqual(tracked_status(), before)
 

@@ -2251,7 +2251,7 @@ check (the one slow step).
 | File in the ZIP | What it is |
 | --- | --- |
 | `about.txt` | Nakagawa version and source commit, tools version, OS, CPU, GPU and driver, RAM, title id and region, package state, and every file here with its size |
-| `logs/game-<DISC_ID>-last.txt` and `-prev.txt` | The title's last two runtime logs (without `--title`, the two newest of any title). A run started from the command line with `--launch-title`, `--launch-index` or `--launch-now` that ends on its own does not keep its log there yet, so after one of those these files can hold an earlier run ([#4201](https://github.com/Jstar269/nakagawa-recomp/issues/4201)) |
+| `logs/game-<DISC_ID>-last.txt` and `-prev.txt` | The title's last two runtime logs (without `--title`, the two newest of any title). A run started from the command line with `--launch-title`, `--launch-index` or `--launch-now` keeps its log there too once it ends. When the log cannot be written, the player says so and the run's output stays in its `cache/player-boot-*.events` file ([#4201](https://github.com/Jstar269/nakagawa-recomp/issues/4201)) |
 | `logs/developer-log.txt`, `logs/player-output.txt` | The launcher's logs |
 | `settings/*.json` | The `.json` files directly in the player's settings folder; a value under a key named like a token, secret or password is replaced |
 | `flight-recorder-summary.json` | The newest `flight-recorder*.json`'s scalar fields and the size of each list; never its events or memory |
