@@ -1316,6 +1316,19 @@ static void test_build_vulkan_selection(void) {
 #endif
     check_build_vulkan(NULL, data_root, log_dir, bin, pin, sdk);
     check_build_vulkan(NULL, data_root, log_dir, bin, pin, NULL);
+#if defined(_WIN32) || defined(_WIN64)
+    /* #4205: a download path with the PATH separator cannot be one PATH entry.
+       It is not selected; the developer's gcc and both inherited SDK variables stay. */
+    char semi_data_root[NK_MAX_PATH / 2], semi_prefix[NK_MAX_PATH], semi_bin[NK_MAX_PATH + 8];
+    snprintf(semi_data_root, sizeof(semi_data_root), "%s%csemi;colon%cdata", root, sep, sep);
+    snprintf(semi_prefix, sizeof(semi_prefix), "%s%cprerequisites%cmsys64%cucrt64",
+             semi_data_root, sep, sep, sep);
+    snprintf(semi_bin, sizeof(semi_bin), "%s%cbin", semi_prefix, sep);
+    toolchain_path_touch(semi_bin, "gcc.exe");
+    assert(nk_platform_mkdir_p(semi_data_root));
+    check_build_vulkan(NULL, semi_data_root, log_dir, dev_bin, NULL, sdk);
+    check_build_vulkan(NULL, semi_data_root, log_dir, dev_bin, NULL, NULL);
+#endif
     assert(strcmp(getenv("PATH"), dev_bin) == 0);
     restore_env_value("PATH", saved_path);
     free(saved_path);

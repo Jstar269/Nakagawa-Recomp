@@ -2835,8 +2835,10 @@ static bool builder_resolve_toolchain_bin(const char *prerequisites_root,
                                           const char *path_env,
                                           const char *msys_hint,
                                           const char *msys_default_prefix,
-                                          char *out, size_t out_size, bool *downloaded) {
+                                          char *out, size_t out_size, bool *downloaded,
+                                          bool *download_path_not_one_entry) {
     if (downloaded) *downloaded = false;
+    if (download_path_not_one_entry) *download_path_not_one_entry = false;
     if (!out || out_size == 0) return false;
     out[0] = '\0';
 
@@ -2854,6 +2856,12 @@ static bool builder_resolve_toolchain_bin(const char *prerequisites_root,
             int n = snprintf(bin, sizeof(bin), "%s%cprerequisites%cmsys64%cucrt64%cbin",
                              data_root, sep, sep, sep, sep);
             found = n > 0 && (size_t)n < sizeof(bin) && builder_root_bin_has_gcc(bin);
+            if (found && strchr(bin, nk_platform_path_list_separator()) != NULL) {
+                /* A path with the list separator cannot be one PATH entry: the child
+                   would get two entries and could mix this toolchain with another. */
+                found = false;
+                if (download_path_not_one_entry) *download_path_not_one_entry = true;
+            }
             if (downloaded) *downloaded = found;
         }
         /* A system MSYS2 UCRT64 install: a UCRT64 gcc already on PATH, then an
@@ -2898,7 +2906,7 @@ bool package_builder_resolve_toolchain_bin(const char *prerequisites_root,
                                            const char *msys_default_prefix,
                                            char *out, size_t out_size) {
     return builder_resolve_toolchain_bin(prerequisites_root, data_root, path_env, msys_hint,
-                                         msys_default_prefix, out, out_size, NULL);
+                                         msys_default_prefix, out, out_size, NULL, NULL);
 }
 
 bool package_builder_compose_build_path(const char *toolchain_bin, const char *path_env,
@@ -3034,10 +3042,12 @@ NkResult package_builder_start(
 #endif
     const char *old_path = getenv("PATH");
     bool downloaded;
+    bool download_path_not_one_entry = false;
     char download_prefix[NK_MAX_PATH] = "";
     if (builder_resolve_toolchain_bin(session->prerequisites_root, user_data_root,
                                       old_path, msys_hint, msys_default,
-                                      toolchain_bin, sizeof(toolchain_bin), &downloaded) &&
+                                      toolchain_bin, sizeof(toolchain_bin), &downloaded,
+                                      &download_path_not_one_entry) &&
         package_builder_compose_build_path(toolchain_bin, old_path, path_override,
                                            sizeof(path_override))) {
         int written = snprintf(path_environment, sizeof(path_environment), "PATH=%s",
@@ -3049,6 +3059,12 @@ NkResult package_builder_start(
                 builder_parent_dir(toolchain_bin, download_prefix, sizeof(download_prefix));
             }
         }
+    }
+    if (download_path_not_one_entry) {
+        package_builder_add_output_line(session,
+            "[build] NOTE: the downloaded build tools' folder path contains a semicolon, "
+            "so it cannot be one PATH entry; using the developer's tools and keeping the "
+            "inherited Vulkan settings.");
     }
 
     /* A verified bundle (#4199) or the Windows download put first on PATH (#4205)
