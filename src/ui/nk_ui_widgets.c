@@ -563,7 +563,7 @@ static void nk_ui_art_content(NkUi *ui, NkUiId id, NkUiArtKind art, const NkUiIm
         float h = area_h * scale;
         float w = h * picture->view_w / picture->view_h;
         nk_ui_shapes(ui, nk_ui_child_id(id, 1u), nk_ui_fixed(w), nk_ui_fixed(h), picture);
-    } else {
+    } else if (placeholder != NULL && placeholder[0] != '\0') {
         NkUiLayout box = nk_ui_row(nk_ui_fit(), nk_ui_fixed(54.0f), 0.0f);
         NkUiStyle style = nk_ui_fill(0u, theme->placeholder, 6.0f);
         nk_ui_pad(&box, 0.0f, 14.0f, 0.0f, 14.0f);
@@ -572,6 +572,20 @@ static void nk_ui_art_content(NkUi *ui, NkUiId id, NkUiArtKind art, const NkUiIm
                             theme->dim);
             nk_ui_end_container(ui);
         }
+    } else {
+        static NkUiShape silhouette[3] = {
+            {NK_UI_SHAPE_CIRCLE, 0u, 0.0f, 0u, {32.0f, 32.0f, 22.0f}},
+            {NK_UI_SHAPE_CIRCLE, 0u, 0.0f, 0u, {32.0f, 32.0f, 18.0f}},
+            {NK_UI_SHAPE_CIRCLE, 0u, 0.0f, 0u, {32.0f, 32.0f, 5.5f}}
+        };
+        static const NkUiShapeArt disc_art = {0.0f, 0.0f, 64.0f, 64.0f, silhouette, 3u};
+        float side = area_h * 0.52f;
+        silhouette[0].rgba = theme->line;
+        silhouette[1].rgba = theme->surface;
+        silhouette[2].rgba = theme->line;
+        if (side > 56.0f) side = 56.0f;
+        if (side < 24.0f) side = 24.0f;
+        nk_ui_shapes(ui, nk_ui_child_id(id, 2u), nk_ui_fixed(side), nk_ui_fixed(side), &disc_art);
     }
     nk_ui_end_container(ui);
 }
@@ -658,7 +672,7 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
                           art_h - NK_UI_SPACE_2 * 2.0f -
                               nk_ui_chip_height(ui, NK_UI_BADGE_HEIGHT, NK_UI_TYPE_MICRO),
                           0.82f,
-                          NK_UI_STR(SHARED_DISC_ART_BADGE));
+                          NULL);
         nk_ui_end_container(ui);
     }
 
@@ -760,27 +774,33 @@ void nk_ui_hero(NkUi *ui, NkUiId id, NkUiArtKind art, const char *art_key,
                 float width, const char *caption, const char *size_note) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     float height = (float)(int)(width * NK_UI_HERO_ASPECT + 0.5f);
-    float caption_h = nk_ui_chip_height(ui, NK_UI_BADGE_HEIGHT, NK_UI_TYPE_MICRO);
-    NkUiLayout layout = nk_ui_column(nk_ui_fixed(width), nk_ui_fixed(height), NK_UI_SPACE_2);
+    bool has_caption = caption != NULL && caption[0] != '\0';
+    bool has_size = size_note != NULL && size_note[0] != '\0';
+    bool has_footer = has_caption || has_size;
+    float caption_h = has_footer ? nk_ui_chip_height(ui, NK_UI_BADGE_HEIGHT, NK_UI_TYPE_MICRO) : 0.0f;
+    NkUiLayout layout = nk_ui_column(nk_ui_fixed(width), nk_ui_fixed(height),
+                                     has_footer ? NK_UI_SPACE_2 : 0.0f);
     NkUiStyle style = nk_ui_fill(nk_ui_art_fill(art, art_key), 0u, NK_UI_RADIUS_TILE);
     nk_ui_pad(&layout, NK_UI_SPACE_3, NK_UI_SPACE_3, NK_UI_SPACE_3, NK_UI_SPACE_3);
     if (!nk_ui_begin_container(ui, id, &layout, &style)) {
         return;
     }
     nk_ui_art_content(ui, nk_ui_child_id(id, 1u), art, icon, picture,
-                      height - NK_UI_SPACE_3 * 2.0f - caption_h - NK_UI_SPACE_2,
-                      0.78f, NK_UI_STR(SHARED_DISC_ART_PLACEHOLDER));
-    layout = nk_ui_row(nk_ui_grow(), nk_ui_fixed(caption_h), NK_UI_SPACE_2);
-    if (nk_ui_begin_container(ui, nk_ui_child_id(id, 2u), &layout, NULL)) {
-        if (caption != NULL && caption[0] != '\0') {
-            nk_ui_badge(ui, nk_ui_child_id(id, 3u), caption);
+                      height - NK_UI_SPACE_3 * 2.0f - (has_footer ? caption_h + NK_UI_SPACE_2 : 0.0f),
+                      0.78f, NULL);
+    if (has_footer) {
+        layout = nk_ui_row(nk_ui_grow(), nk_ui_fixed(caption_h), NK_UI_SPACE_2);
+        if (nk_ui_begin_container(ui, nk_ui_child_id(id, 2u), &layout, NULL)) {
+            if (has_caption) {
+                nk_ui_badge(ui, nk_ui_child_id(id, 3u), caption);
+            }
+            nk_ui_spacer(ui, nk_ui_child_id(id, 4u), nk_ui_grow(), nk_ui_fixed(1.0f));
+            if (has_size) {
+                nk_ui_text_role(ui, nk_ui_child_id(id, 5u), size_note, NK_UI_TYPE_MICRO,
+                                theme->art_label);
+            }
+            nk_ui_end_container(ui);
         }
-        nk_ui_spacer(ui, nk_ui_child_id(id, 4u), nk_ui_grow(), nk_ui_fixed(1.0f));
-        if (size_note != NULL && size_note[0] != '\0') {
-            nk_ui_text_role(ui, nk_ui_child_id(id, 5u), size_note, NK_UI_TYPE_MICRO,
-                            theme->art_label);
-        }
-        nk_ui_end_container(ui);
     }
     nk_ui_end_container(ui);
 }

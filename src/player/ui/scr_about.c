@@ -30,7 +30,7 @@
 #define ABOUT_ID_LINK ABOUT_ID(0x00002Cu)
 #define ABOUT_ID_BUILD ABOUT_ID(0x00002Du)
 #define ABOUT_ID_FOOT ABOUT_ID(0x00002Eu)
-#define ABOUT_ID_DATA_ROOT ABOUT_ID(0x00002Fu)
+#define ABOUT_ID_SOURCE_TAG ABOUT_ID(0x000030u)
 #define ABOUT_ID_PROMPTS ABOUT_ID(0x000040u)
 #define ABOUT_ID_WAVES ABOUT_ID(0x000050u)
 
@@ -52,10 +52,12 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
     float width;
     float height;
+    bool narrow;
     if (ui == NULL || model == NULL) return result;
     theme = nk_ui_theme(ui);
     width = model->logical_width > 80.0f ? model->logical_width : 1280.0f;
     height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
+    narrow = width < 1000.0f;
 
     (void)nk_ui_waves_element(ui, ABOUT_ID_WAVES, (NkUiRect){0.0f, 0.0f, width, height}, 0u);
     layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0.0f);
@@ -68,22 +70,25 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
     }
     layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_grow(), 0.0f);
     layout.align_x = NK_UI_ALIGN_CENTER;
-    layout.padding_top = NK_UI_SPACE_8;
-    layout.padding_left = layout.padding_right = NK_UI_GUTTER;
+    layout.padding_top = NK_UI_SPACE_6;
+    layout.padding_bottom = NK_UI_SPACE_6;
+    layout.padding_left = layout.padding_right = width < NK_UI_NARROW_WIDTH
+        ? NK_UI_GUTTER_NARROW : NK_UI_GUTTER;
     layout.scroll = SCR_PAGE_BODY_SCROLLS;
     if (nk_ui_begin_container(ui, ABOUT_ID_BODY, &layout, NULL)) {
-        float column = width - 2.0f * NK_UI_GUTTER;
+        float gutter = width < NK_UI_NARROW_WIDTH ? NK_UI_GUTTER_NARROW : NK_UI_GUTTER;
+        float column = width - 2.0f * gutter;
         if (column > 880.0f) column = 880.0f;
         layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(column), sizing_fit(),
-                             NK_UI_SPACE_6);
+                             NK_UI_SPACE_5);
         if (nk_ui_begin_container(ui, ABOUT_ID_COLUMN, &layout, NULL)) {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
-                                         NK_UI_SPACE_6);
+                                         NK_UI_SPACE_5);
             row.align_y = NK_UI_ALIGN_CENTER;
             if (nk_ui_begin_container(ui, ABOUT_ID_HEAD, &row, NULL)) {
                 NkUiLayout names = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(),
-                                               sizing_fit(), NK_UI_SPACE_2);
-                nk_ui_shapes(ui, ABOUT_ID_MARK, sizing_fixed(72.0f), sizing_fixed(72.0f),
+                                               sizing_fit(), NK_UI_SPACE_1);
+                nk_ui_shapes(ui, ABOUT_ID_MARK, sizing_fixed(56.0f), sizing_fixed(56.0f),
                              nk_ui_art_n1_mark());
                 if (nk_ui_begin_container(ui, ABOUT_ID_NAMES, &names, NULL)) {
                     nk_ui_text_role(ui, ABOUT_ID_NAME, NK_UI_STR(ABOUT_TITLE), NK_UI_TYPE_DISPLAY_XL,
@@ -98,13 +103,16 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
             nk_ui_text_role(ui, ABOUT_ID_LEAD,
                             NK_UI_STR(ABOUT_INTRO),
                             NK_UI_TYPE_BODY_L, theme->muted);
-            row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_4);
+            row = layout_make(narrow ? NK_UI_LAYOUT_COLUMN : NK_UI_LAYOUT_ROW,
+                              sizing_grow(), sizing_fit(), NK_UI_SPACE_4);
             if (nk_ui_begin_container(ui, ABOUT_ID_CARDS, &row, NULL)) {
-                /* 300 px, or wide enough for its button at a larger text size. */
+                /* 300 px wide beside Credits, or full column when stacked below 1000 px. */
                 float licence = nk_ui_button_width(ui, NK_UI_STR(ABOUT_NOTICES), 0u) +
                                 2.0f * NK_UI_SPACE_5;
                 if (licence < 300.0f) licence = 300.0f;
-                if (nk_ui_card_begin(ui, ABOUT_ID_LICENSE, sizing_fixed(licence), sizing_grow(),
+                if (nk_ui_card_begin(ui, ABOUT_ID_LICENSE,
+                                     narrow ? sizing_grow() : sizing_fixed(licence),
+                                     narrow ? sizing_fit() : sizing_grow(),
                                      NK_UI_SPACE_3)) {
                     nk_ui_eyebrow(ui, 0x50000200u, NK_UI_STR(ABOUT_LICENCE_HEADING));
                     nk_ui_text_role(ui, 0x50000201u, NK_UI_STR(ABOUT_LICENCE_VERSION),
@@ -122,7 +130,8 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
                     }
                     nk_ui_end_container(ui);
                 }
-                if (nk_ui_card_begin(ui, ABOUT_ID_CREDITS, sizing_grow(), sizing_grow(),
+                if (nk_ui_card_begin(ui, ABOUT_ID_CREDITS, sizing_grow(),
+                                     narrow ? sizing_fit() : sizing_grow(),
                                      NK_UI_SPACE_2)) {
                     nk_ui_eyebrow(ui, 0x50000300u, NK_UI_STR(ABOUT_CREDITS_HEADING));
                     about_lines(ui, 0x50000310u, credits,
@@ -135,28 +144,37 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
                 }
                 nk_ui_end_container(ui);
             }
-            nk_ui_text_role(ui, ABOUT_ID_NOTICE,
-                            NK_UI_STR(ABOUT_TRADEMARK_NOTICE),
-                            NK_UI_TYPE_CAPTION, theme->muted);
-            /* The project link and the source commit share one line, so the
-               page fits the 1280 x 720 design size. */
-            row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_6);
-            row.align_y = NK_UI_ALIGN_CENTER;
-            if (nk_ui_begin_container(ui, ABOUT_ID_FOOT, &row, NULL)) {
-                nk_ui_text_role(ui, ABOUT_ID_LINK, "github.com/Jstar269/nakagawa-recomp",
-                                NK_UI_TYPE_DATA, theme->paper);
-                if (model->build_commit != NULL && model->build_commit[0] != '\0') {
-                    char build[64];
-                    (void)snprintf(build, sizeof(build), NK_UI_STR(ABOUT_SOURCE_COMMIT_FORMAT),
-                                   model->build_commit);
-                    nk_ui_text_role(ui, ABOUT_ID_BUILD, build, NK_UI_TYPE_FOOTNOTE, theme->dim);
+            {
+                NkUiFlowRow foot_flow;
+                row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+                row.align_y = NK_UI_ALIGN_CENTER;
+                if (nk_ui_flow_begin(ui, &foot_flow, ABOUT_ID_FOOT, &row, column)) {
+                    NkUiTextStyle tag_s = nk_ui_type(NK_UI_TYPE_EYEBROW, theme->dim);
+                    NkUiTextStyle link_s = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
+                    tag_s.wrap = false;
+                    link_s.wrap = false;
+                    nk_ui_flow_item(ui, &foot_flow,
+                                    nk_ui_text_width(ui, NK_UI_STR(ABOUT_SOURCE_LABEL), &tag_s));
+                    nk_ui_text(ui, ABOUT_ID_SOURCE_TAG, NK_UI_STR(ABOUT_SOURCE_LABEL), &tag_s);
+                    nk_ui_flow_item(ui, &foot_flow,
+                                    nk_ui_text_width(ui, "github.com/Jstar269/nakagawa-recomp",
+                                                     &link_s));
+                    nk_ui_text(ui, ABOUT_ID_LINK, "github.com/Jstar269/nakagawa-recomp", &link_s);
+                    if (model->build_commit != NULL && model->build_commit[0] != '\0') {
+                        char build[64];
+                        NkUiTextStyle build_s = nk_ui_type(NK_UI_TYPE_FOOTNOTE, theme->dim);
+                        build_s.wrap = false;
+                        (void)snprintf(build, sizeof(build), NK_UI_STR(ABOUT_SOURCE_COMMIT_FORMAT),
+                                       model->build_commit);
+                        nk_ui_flow_item(ui, &foot_flow, nk_ui_text_width(ui, build, &build_s));
+                        nk_ui_text(ui, ABOUT_ID_BUILD, nk_ui_frame_text(ui, build), &build_s);
+                    }
+                    nk_ui_flow_end(ui, &foot_flow);
                 }
-                nk_ui_end_container(ui);
             }
-            if (model->data_root_line != NULL && model->data_root_line[0] != '\0') {
-                nk_ui_text_role(ui, ABOUT_ID_DATA_ROOT, model->data_root_line,
-                                NK_UI_TYPE_FOOTNOTE, theme->dim);
-            }
+            nk_ui_text_role(ui, ABOUT_ID_NOTICE,
+                            NK_UI_STR(SHARED_TRADEMARK_NOTICE),
+                            NK_UI_TYPE_CAPTION, theme->muted);
             nk_ui_end_container(ui);
         }
         nk_ui_end_container(ui);

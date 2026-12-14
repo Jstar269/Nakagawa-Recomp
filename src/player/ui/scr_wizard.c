@@ -297,7 +297,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
         }
         wizard_text(ui, 0u, model->converting_package ? NK_UI_STR(WIZARD_DISC_CONVERTING_TITLE)
                             : (model->extracting ? NK_UI_STR(WIZARD_DISC_COPYING_TITLE)
-                                                 : NK_UI_STR(WIZARD_VERIFY_TITLE)),
+                                                 : NK_UI_STR(WIZARD_DISC_CHECKED_TITLE)),
                     NK_UI_TYPE_TITLE_XL, theme->paper);
         if (scr_wizard_box_begin(ui, tone)) {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),

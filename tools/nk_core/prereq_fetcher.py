@@ -26,6 +26,7 @@ class PrerequisiteFetchError(RuntimeError):
 
 
 ProgressCallback = Callable[[str, int, int], None]
+PhaseCallback = Callable[[str, str], None]
 CancelCheck = Callable[[], bool]
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 CHUNK_SIZE = 64 * 1024
@@ -244,6 +245,7 @@ def download_verified_item(
     destination: Path,
     *,
     progress: ProgressCallback | None = None,
+    on_phase: PhaseCallback | None = None,
     retries: int = 3,
     allow_http: bool = False,
 ) -> Path:
@@ -257,6 +259,8 @@ def download_verified_item(
     host = urlsplit(url).hostname or "unknown host"
 
     if destination.is_file():
+        if on_phase:
+            on_phase(item["id"], "checking")
         if destination.stat().st_size == expected_size and _sha256_file(destination) == expected_hash:
             if progress:
                 progress(item["id"], expected_size, expected_size)
@@ -273,6 +277,8 @@ def download_verified_item(
         partial.unlink(missing_ok=True)
         digest = hashlib.sha256()
         received = 0
+        if on_phase:
+            on_phase(item["id"], "downloading")
         request = Request(url, headers={"Accept-Encoding": "identity", "User-Agent": "NakagawaRecomp/PrerequisiteFetcher"})
         try:
             with opener.open(request, timeout=30) as response:
@@ -324,6 +330,8 @@ def download_verified_item(
                         raise _install_write_error(exc) from exc
             if received != expected_size:
                 raise ConnectionError(f"interrupted after {received} of {expected_size} bytes")
+            if on_phase:
+                on_phase(item["id"], "checking")
             if digest.hexdigest() != expected_hash:
                 raise PrerequisiteFetchError(f"HASH_MISMATCH: SHA-256 verification failed for {item['id']}.")
             try:
@@ -699,6 +707,7 @@ def install_items(
     data_root: Path,
     *,
     progress: ProgressCallback | None = None,
+    on_phase: PhaseCallback | None = None,
     retries: int = 3,
     allow_http: bool = False,
     cancelled: CancelCheck | None = None,
@@ -709,7 +718,7 @@ def install_items(
     install_root = _outside_repository(data_root, "prerequisites") / "prerequisites"
     return _install_artifacts(
         manifest, install_root, install_root / "downloads",
-        progress=progress, retries=retries, allow_http=allow_http, cancelled=cancelled,
+        progress=progress, on_phase=on_phase, retries=retries, allow_http=allow_http, cancelled=cancelled,
         record_each=True,
     )
 
@@ -767,6 +776,7 @@ def _install_artifacts(
     downloads_root: Path,
     *,
     progress: ProgressCallback | None,
+    on_phase: PhaseCallback | None = None,
     retries: int,
     allow_http: bool,
     cancelled: CancelCheck | None,
@@ -800,8 +810,11 @@ def _install_artifacts(
         archive = download_verified_item(
             item, downloads_root / item["id"] / filename,
             progress=report_progress if progress or cancelled else None,
+            on_phase=on_phase,
             retries=retries, allow_http=allow_http,
         )
+        if on_phase:
+            on_phase(item["id"], "installing")
         format_name = item.get("archive_format", "none")
         install_subdir = item.get("install_subdir", "msys64")
         target_root = python_root if install_subdir == "python" else binary_root
@@ -1608,6 +1621,12 @@ def main(argv: list[str] | None = None) -> int:
         }) + "\n")
         progress_stream.flush()
 
+    def report_phase(item_id: str, phase: str) -> None:
+        progress_stream.write(json.dumps({
+            "event": "prereq-phase", "phase": phase, "item_id": item_id,
+        }) + "\n")
+        progress_stream.flush()
+
     def cancelled() -> bool:
         return bool(args.cancel_file and args.cancel_file.exists())
 
@@ -1616,7 +1635,7 @@ def main(argv: list[str] | None = None) -> int:
         if total_bytes is None:
             total_bytes = manifest.get("total_download_bytes")
         data_root = args.data_root or default_data_root()
-        records = install_items(manifest, data_root, progress=report, cancelled=cancelled)
+        records = install_items(manifest, data_root, progress=report, on_phase=report_phase, cancelled=cancelled)
         progress_stream.write(json.dumps({
             "event": "install-complete", "installed": sorted(records),
             "total_received_bytes": args.progress_base + sum(received_by_item.values()),

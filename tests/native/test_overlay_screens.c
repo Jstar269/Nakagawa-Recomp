@@ -315,7 +315,7 @@ static void test_ace(void) {
           "an authentic run has no texture dump row");
     model.texdump = 1;
     CHECK(frame_has_text(ui, &state, &model, "Dump textures") &&
-              frame_has_text(ui, &state, &model, "Saves the textures the game draws"),
+              frame_has_text(ui, &state, &model, "Saves drawn textures to your data folder"),
           "an Enhanced run offers the texture dump");
     (void)settle(ui, &state, &model);
     (void)frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_DOWN);
@@ -330,17 +330,17 @@ static void test_ace(void) {
     model.texdump = 1;
     model.texdump_note = "Not started: the dump folder could not be made.";
     CHECK(frame_has_text(ui, &state, &model, "Not started: the dump folder could not be made.") &&
-              !frame_has_text(ui, &state, &model, "Saves the textures the game draws"),
+              !frame_has_text(ui, &state, &model, "Saves drawn textures to your data folder"),
           "a refused start says why on the row");
     /* On: the files saved; a stop of the whole dump (budget, file limit, a failed write) says why;
        addresses that change every frame are counted. Off again, the plain description. */
     model.texdump_note = NULL;
     model.texdump = 2;
     model.texdump_saved = 540u;
-    CHECK(frame_has_text(ui, &state, &model, "On: 540 files saved to your user data folder."),
+    CHECK(frame_has_text(ui, &state, &model, "On \xC2\xB7 540 files saved to your data folder."),
           "the row counts the files saved while the dump is on");
     model.texdump_saved = 1u;
-    CHECK(frame_has_text(ui, &state, &model, "On: 1 file saved"), "one file is a file");
+    CHECK(frame_has_text(ui, &state, &model, "On \xC2\xB7 1 file saved"), "one file is a file");
     model.texdump_saved = 540u;
     model.texdump_changing = 2u;
     CHECK(frame_has_text(ui, &state, &model, "540 files saved. Stopped for 2 textures that change every frame."),
@@ -357,7 +357,7 @@ static void test_ace(void) {
         }
     }
     model.texdump = 1;
-    CHECK(frame_has_text(ui, &state, &model, "Saves the textures the game draws") &&
+    CHECK(frame_has_text(ui, &state, &model, "Saves drawn textures to your data folder") &&
               !frame_has_text(ui, &state, &model, "Stopped:"),
           "off, the row shows its plain description");
     nk_ui_destroy(ui);
@@ -700,7 +700,7 @@ static void test_quit(void) {
     nk_overlay_go(&state, NK_OVERLAY_SCREEN_QUIT, 0u);
     CHECK(!frame_has(ui, &state, &model, NK_OVERLAY_ID_QUIT_CONFIRM),
           "no quit button while the game is saving");
-    CHECK(frame_has_text(ui, &state, &model, "The game is saving"), "the saving dialog says why");
+    CHECK(frame_has_text(ui, &state, &model, "Game is saving"), "the saving dialog says why");
     CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_RESUME, "the saving dialog starts on RESUME");
     action = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
     CHECK(action.kind == NK_OVERLAY_ACT_RESUME, "RESUME lets the save finish");
@@ -723,11 +723,11 @@ static void test_pad_lost(void) {
     model.pad_connected = false;
     nk_overlay_open(&state, NK_OVERLAY_OPEN_PAD_LOST);
     CHECK(state.screen == NK_OVERLAY_SCREEN_PAD_LOST, "a lost controller opens its dialog");
-    CHECK(frame_has_text(ui, &state, &model, "CONTROLLER DISCONNECTED"),
+    CHECK(frame_has_text(ui, &state, &model, "Controller disconnected"),
           "the dialog says the controller went away");
     CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_PAD_RESUME, "the dialog starts on RESUME");
     model.pad_connected = true;
-    CHECK(frame_has_text(ui, &state, &model, "CONTROLLER CONNECTED"),
+    CHECK(frame_has_text(ui, &state, &model, "Controller connected"),
           "a reconnected controller changes the dialog");
     action = frame_with(ui, &state, &model, NK_UI_EV_BACK, NK_UI_DIR_NONE);
     CHECK(action.kind == NK_OVERLAY_ACT_NONE && state.screen == NK_OVERLAY_SCREEN_MENU,
@@ -1321,7 +1321,7 @@ static void test_developer_gate(void) {
     }
     model.profile = NULL;
     nk_overlay_go(&state, NK_OVERLAY_SCREEN_PROFILE, 0u);
-    CHECK(frame_has_text(ui, &state, &model, "No interval has closed yet."),
+    CHECK(frame_has_text(ui, &state, &model, "No frame timing data yet."),
           "profile: no counters yet says so");
     nk_ui_destroy(ui);
 }
@@ -1392,7 +1392,7 @@ static void test_vram_page(void) {
     CHECK(state.vram.source == NK_OVERLAY_VRAM_DISPLAY,
           "vram: SOURCE from a moved window goes back to the display framebuffer");
     model.vram = NULL;
-    CHECK(frame_has_text(ui, &state, &model, "Nothing to show"),
+    CHECK(frame_has_text(ui, &state, &model, "No image for this source."),
           "vram: no host data shows an empty picture, not a stale one");
     {
         /* Design pass (#314): the empty picture's words sit in the middle of the box, and the
@@ -1457,7 +1457,7 @@ static void test_vram_captures(void) {
     CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_VRAM_CAPTURE,
           "capture: the Capture row comes first when captures exist");
     CHECK(frame_has_text(ui, &state, &model, "Live") &&
-              frame_has_text(ui, &state, &model, "as the guest would read it"),
+              frame_has_text(ui, &state, &model, "Read-only view of paused guest memory"),
           "capture: VRAM now reads Live, with the live footnote");
     action = frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_RIGHT);
     CHECK(action.kind == NK_OVERLAY_ACT_VRAM_VIEW && state.vram.capture == 1 &&
@@ -1465,7 +1465,7 @@ static void test_vram_captures(void) {
               state.vram.view.addr == 0x04000000u,
           "capture: right on CAPTURE moves to the first capture, on the same source");
     CHECK(frame_has_text(ui, &state, &model, "VBLANK 120") &&
-              frame_has_text(ui, &state, &model, "captured at that VBLANK"),
+              frame_has_text(ui, &state, &model, "Read-only view of the VBlank capture"),
           "capture: the row names the capture's VBLANK, and the footnote says it is captured");
     action = frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_RIGHT);
     CHECK(action.kind == NK_OVERLAY_ACT_VRAM_VIEW && state.vram.capture == 2 &&
