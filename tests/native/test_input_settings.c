@@ -573,8 +573,13 @@ static void test_mouse_aim_page(void) {
     assert(input_settings_set_aim_mouse(&state, true));
     assert(input_settings_toggle_aim_invert(&state, NK_PSP_AXIS_ANALOG_X));
     assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_START, left_stick));
+    /* The Android touch pad (#4239) is no device's mapping: neither reset turns it back on. */
+    input_settings_toggle_touch_pad(&state);
+    assert(state.profile.touch_pad_off);
     input_settings_set_device(&state, INPUT_DEVICE_CONTROLLER);
     input_settings_reset_device_to_defaults(&state);
+    assert(state.profile.touch_pad_off && state.file.global.touch_pad_off &&
+           "resetting the controller turned the touch pad back on");
     assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_START].primary.index == NK_HOST_BUTTON_START);
     assert(state.profile.aim.mouse && state.profile.aim.sensitivity == 150 &&
            state.profile.aim.smoothing == 40 && state.profile.aim.invert_x &&
@@ -584,6 +589,8 @@ static void test_mouse_aim_page(void) {
     input_settings_reset_device_to_defaults(&state);
     assert(!state.profile.aim.mouse && state.profile.aim.sensitivity == NK_AIM_SENSITIVITY_DEFAULT &&
            state.profile.aim.smoothing == 0 && !state.profile.aim.invert_x);
+    assert(state.profile.touch_pad_off && "resetting the keyboard turned the touch pad back on");
+    input_settings_toggle_touch_pad(&state);
     assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_START].primary.index ==
            NK_HOST_BUTTON_LEFT_STICK);
 

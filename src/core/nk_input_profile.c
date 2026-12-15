@@ -1738,8 +1738,16 @@ static bool parse_mapping_node(
         }
     }
 
+    /* The Android touch pad (schema 7, #4239). Absent: the pad stays on. */
     JsonNode *touch_pad = obj_get(node, "touch_pad");
     if (touch_pad) {
+        if (doc_version < NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION) {
+            diag_set(diag_buf, diag_buf_sz,
+                     "schema_version %d cannot carry touch_pad (introduced in %d)",
+                     doc_version, NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION);
+            nk_input_profile_init_default(out);
+            return false;
+        }
         if (touch_pad->type != JSON_BOOL) {
             diag_set(diag_buf, diag_buf_sz, "touch_pad must be a boolean");
             nk_input_profile_init_default(out);

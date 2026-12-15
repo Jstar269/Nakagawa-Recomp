@@ -1932,6 +1932,21 @@ static int sdl3vk_touch_controls_selftest(void) {
             touch_test_finger(SDL_EVENT_FINGER_UP, screen, 15, cross_x, cross_y);
             (void)mbtn_test_sample(&lx, &ly);
             if (!on) {
+                /* The mouse SDL makes of a finger stays out of mouse aiming with the pad Off
+                 * too: Off stops the pad, it does not turn fingers into a mouse. */
+                SDL_Event motion;
+                SDL_zero(motion);
+                motion.type = SDL_EVENT_MOUSE_MOTION;
+                motion.motion.which = SDL_TOUCH_MOUSEID;
+                motion.motion.xrel = 40.0f;
+                motion.motion.yrel = -25.0f;
+                s_mouse_fx = s_mouse_fy = 0.0f;
+                const bool queued = SDL_PushEvent(&motion);
+                int quit = 0;
+                poll_input(&quit);
+                TOUCH_CHECK(queued && s_mouse_fx == 0.0f && s_mouse_fy == 0.0f,
+                            "touch-made mouse motion was not ignored with the pad Off "
+                            "(queued=%d, %.1f, %.1f)", queued, s_mouse_fx, s_mouse_fy);
                 pause_test_back(false);
                 (void)mbtn_test_sample(&lx, &ly);
                 TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_USER,

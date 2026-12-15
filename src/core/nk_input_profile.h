@@ -32,8 +32,12 @@ extern "C" {
  * NK_HOST_KEY_MOUSE_*), so a keyboard-and-mouse mapping can press a PSP control
  * with a click (#1791). A schema 1 to 5 file still loads unchanged and cannot name
  * a mouse button: a build that knows no mouse buttons refuses the name, and the
- * newer schema_version keeps it from saving over the file. */
-#define NK_INPUT_PROFILE_SCHEMA_VERSION 6
+ * newer schema_version keeps it from saving over the file.
+ * Schema 7 adds the optional "touch_pad" member to every mapping: false turns the Android
+ * on-screen touch pad off (#4239). A schema 1 to 6 file still loads with the pad on, and
+ * cannot carry "touch_pad": an older build would ignore it silently, and the newer
+ * schema_version keeps that build from saving over the file and dropping the choice. */
+#define NK_INPUT_PROFILE_SCHEMA_VERSION 7
 #define NK_INPUT_PROFILE_MIN_SCHEMA_VERSION 1
 /* The schema that introduced each optional member. */
 #define NK_INPUT_PROFILE_PER_TITLE_SCHEMA_VERSION 2
@@ -41,6 +45,7 @@ extern "C" {
 #define NK_INPUT_PROFILE_STICK_KEYS_SCHEMA_VERSION 4 /* first version with stick keys */
 #define NK_INPUT_PROFILE_AIM_SCHEMA_VERSION 5 /* first version with the aim member */
 #define NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION 6 /* first version with mouse buttons */
+#define NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION 7 /* first version with the touch_pad member */
 /* The largest profile file the loader reads. A newer schema_version than this
  * build's is refused with NK_ERROR_NEWER_SCHEMA and the save path will not
  * replace it; an older file is kept as <file>.v<n>.bak by the first save. */
@@ -312,7 +317,7 @@ typedef struct {
     NkKeyBinding psp_keys[NK_PSP_BTN_COUNT]; /* host keyboard keys per PSP button (schema 3) */
     NkKeyBinding stick_keys[NK_PSP_STICK_DIR_COUNT]; /* host keys that push the analog stick (schema 4) */
     NkAimConfig aim; /* mouse aiming (schema 5) */
-    bool touch_pad_off; /* Optional Android choice; older mappings leave it on. */
+    bool touch_pad_off; /* the Android on-screen touch pad is off (schema 7; older files: on) */
 } NkInputProfile;
 
 /**

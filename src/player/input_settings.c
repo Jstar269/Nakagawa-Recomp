@@ -439,7 +439,9 @@ void input_settings_reset_device_to_defaults(InputSettingsState *state) {
         state->dirty = true;
         return;
     }
-    /* The controller's defaults leave the keyboard, mouse aiming and touch pad as set. */
+    /* The controller's defaults leave the keyboard keys and the mouse aiming settings as
+       the user set them, and the Android touch pad (#4239), which is no device's mapping:
+       the keyboard's reset above leaves it too. */
     NkKeyBinding keys[NK_PSP_BTN_COUNT];
     NkKeyBinding stick[NK_PSP_STICK_DIR_COUNT];
     NkAimConfig aim = state->profile.aim;

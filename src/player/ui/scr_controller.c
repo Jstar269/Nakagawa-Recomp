@@ -34,7 +34,6 @@
 #define PAD_ID_SPACER PAD_ID(0x000031u)
 #define PAD_ID_DEVICE PAD_ID(0x000032u)
 #define PAD_ID_DEVICE_BUTTONS PAD_ID(0x000033u)
-#define PAD_ID_TOUCH_PAD PAD_ID(0x000034u)
 #define PAD_ID_PROMPTS PAD_ID(0x000040u)
 #define PAD_ID_WAVES PAD_ID(0x000050u)
 #define PAD_ID_ROWS PAD_ID(0x000100u)         /* + control * 4, + 0-2: a binding row's parts */
@@ -272,7 +271,10 @@ static void controller_keyboard_card(NkUi *ui, const PlayerUiControllerModel *mo
 static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model, float width,
                                float height, PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
-    bool tall = height >= 680.0f;
+    /* The Android row can also have a recovery hint. Use the compact layout at
+       the launcher's 720 px design height to leave room for both it and the footer. */
+    bool tall = model->offer_touch_pad ? height > 720.0f : height >= 680.0f;
+    bool show_touch_pad_hint = model->offer_touch_pad && !model->touch_pad_on;
     float column = width - 2.0f * (width < NK_UI_NARROW_WIDTH ? NK_UI_GUTTER_NARROW
                                                               : NK_UI_GUTTER);
     float stick_card;
@@ -309,15 +311,33 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model, f
                                 theme->paper);
             }
             if (nk_ui_begin_container(ui, PAD_ID_DEVICE, &row, NULL)) {
+                float status_width = column - controller_device_width(ui) - NK_UI_SPACE_3;
                 controller_device(ui, model, result);
+                /* Keep the touch pad with the device choices so it does not crowd out the
+                   mapping actions at large text sizes (#4239). */
+                if (model->offer_touch_pad) {
+                    const char *label = model->touch_pad_on ? NK_UI_STR(CONTROLLER_TOUCH_PAD_ON)
+                                                           : NK_UI_STR(CONTROLLER_TOUCH_PAD_OFF);
+                    status_width -= nk_ui_button_width(ui, label, NK_UI_BUTTON_ROW) + NK_UI_SPACE_3;
+                    if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_TOUCH_PAD, label, NK_UI_BUTTON_ROW)) {
+                        *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD, 0u);
+                    }
+                }
                 nk_ui_text(ui, PAD_ID_TEXT + 1u,
                            nk_ui_text_clamp(ui, safe_text(model->status,
-                                                          NK_UI_STR(CONTROLLER_REMAP_INSTRUCTIONS)),
-                                            &text,
-                                            column - controller_device_width(ui) - NK_UI_SPACE_3,
-                                            1),
+                                                           NK_UI_STR(CONTROLLER_REMAP_INSTRUCTIONS)),
+                                            &text, status_width, 1),
                            &text);
                 nk_ui_end_container(ui);
+            }
+            /* With the Android touch pad off, how to turn it back on from a game (#4239): the
+               pause menu has no switch for it. */
+            if (show_touch_pad_hint) {
+                NkUiTextStyle hint = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
+                nk_ui_text(ui, PAD_ID_TEXT + 2u,
+                           nk_ui_text_clamp(ui, NK_UI_STR(CONTROLLER_TOUCH_PAD_OFF_HINT), &hint,
+                                            column, 2),
+                           &hint);
             }
             nk_ui_end_container(ui);
         }
@@ -399,13 +419,6 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model, f
             *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_SCOPE, 0u);
         }
         nk_ui_spacer(ui, PAD_ID_SPACER, sizing_grow(), sizing_fixed(1.0f));
-        if (model->offer_touch_pad &&
-            nk_ui_button(ui, PAD_ID_TOUCH_PAD,
-                         model->touch_pad_on ? NK_UI_STR(CONTROLLER_TOUCH_PAD_ON)
-                                             : NK_UI_STR(CONTROLLER_TOUCH_PAD_OFF),
-                         NK_UI_BUTTON_ROW)) {
-            *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD, 0u);
-        }
         /* Mouse aiming (#1791) is the keyboard and mouse's: under the stick card, whose stick
            it moves, its button says whether it is on and opens its settings. The card itself
            has no room for it at the largest text size. */
