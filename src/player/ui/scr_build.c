@@ -10,23 +10,31 @@
 #include "scr_shared.h"
 #include "package_builder.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
+/* Output line i's row: a container around its text, so the card can find where the line
+   is (a text run has no layout rect of its own). */
+#define BUILD_LOG_ROW(i) ((NkUiId)(FLOW_ID_LOG + 9u + (NkUiId)(i)))
+
 /* package_builder_apply_event writes "[stage] STATUS: message". Only the
-   display borrows the sentence. Leave unfamiliar output and the ring alone. */
+   display borrows the sentence, and only for a stage the builder knows
+   (package_builder_stage_named, the parser's own table): any other line, an
+   unknown stage's included, is shown as it is. The ring is left alone. */
 static const char *build_display_line(const char *raw, char marked[PACKAGE_BUILD_LINE_LEN],
                                       NkUiTextStyle *text, const NkUiTheme *theme) {
     if (raw[0] != '[') return raw;
     size_t end = 1u;
     /* A progress event holds at most 31 bytes of stage name. */
-    while (end < sizeof(((PackageProgressEvent *)0)->stage) && raw[end] != ']') {
-        unsigned char c = (unsigned char)raw[end];
-        if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
-            !(c >= '0' && c <= '9') && c != '_' && c != '-') return raw;
+    while (end < sizeof(((PackageProgressEvent *)0)->stage) && raw[end] != '\0' &&
+           raw[end] != ']') {
         ++end;
     }
-    if (end == 1u || raw[end] != ']') return raw;
+    if (raw[end] != ']' ||
+        package_builder_stage_named(raw + 1, end - 1u) == PACKAGE_BUILD_STAGE_IDLE) {
+        return raw;
+    }
     const char *message = raw + end + 1u;
     const char *mark;
     bool failed = false;
@@ -50,6 +58,71 @@ static const char *build_display_line(const char *raw, char marked[PACKAGE_BUILD
     return marked;
 }
 
+/* The log grows with long lines, and at a small window or a large text size the card
+   scrolls. The card keeps the newest line in view, whole when it fits, else from its
+   start, as new output comes in; scrolled away from it by the player (Page Up or Down,
+   the pad's triggers, the wheel, a drag or a focus move), it stays where it was put
+   until the newest line is in view again. Page Up and Page Down move it a view less
+   one line, with no control to focus first. Called before the card opens, so a scroll
+   shows this frame; the rects are the last layout's, so a new line's own room is
+   followed a frame later, as the developer log does. */
+static void build_card_scroll(NkUi *ui, PlayerUiBuildScroll *keep, size_t line_count) {
+    PlayerUiBuildScroll none = {0.0f, false, false};
+    PlayerUiBuildScroll *s = keep != NULL ? keep : &none;
+    NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, 0u);
+    const float margin = 10.0f; /* the log box's padding, so its edge shows too */
+    NkUiScrollState state;
+    NkUiRect view;
+    NkUiRect row;
+    NkUiNavDir page;
+    /* The newest line's row (BUILD_LOG_ROW), or the box while it waits for output. */
+    NkUiId newest = line_count == 0u ? FLOW_ID_LOG
+                  : BUILD_LOG_ROW((line_count < 4u ? line_count : 4u) - 1u);
+    float offset;
+    float line;
+    bool moved;
+    data.line_height = 20.0f;
+    line = nk_ui_line_height(ui, &data);
+    if (!nk_ui_scroll_state(ui, FLOW_ID_CARD, &state)) {
+        /* Not laid out yet: nothing to scroll, and nothing the player moved. */
+        while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page)) {
+        }
+        s->known = false;
+        s->held = false;
+        return;
+    }
+    /* The wheel, a drag or a focus move took the card elsewhere since the last frame. */
+    moved = s->known && fabsf(state.offset - s->offset) >= 0.5f;
+    offset = state.offset;
+    while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page)) {
+        float step = state.viewport > 2.0f * line ? state.viewport - line : line;
+        offset += page == NK_UI_DIR_RIGHT ? step : -step;
+        moved = true;
+    }
+    if (offset > state.max_offset) offset = state.max_offset;
+    if (offset < 0.0f) offset = 0.0f;
+    if (nk_ui_element_rect(ui, newest, &row) && nk_ui_element_rect(ui, FLOW_ID_CARD, &view)) {
+        /* Where the newest line is with the card at `offset`: the rects were laid out
+           at state.offset. lowest shows its foot at the card's foot, highest its head
+           at the card's head; between them it is in view (whole, or filling the card). */
+        float top = row.y - (offset - state.offset);
+        float lowest = offset + (top + row.h) - (view.y + view.h - margin);
+        float highest = offset + top - (view.y + margin);
+        float low = lowest < highest ? lowest : highest;
+        float high = lowest < highest ? highest : lowest;
+        bool shown = offset >= low - 0.5f && offset <= high + 0.5f;
+        if (moved) s->held = !shown;
+        if (!s->held && !shown) offset = offset < low ? low : high;
+    }
+    if (offset > state.max_offset) offset = state.max_offset;
+    if (offset < 0.0f) offset = 0.0f;
+    if (fabsf(offset - state.offset) >= 0.5f) nk_ui_scroll_to(ui, FLOW_ID_CARD, offset);
+    /* Where Clay put the card, which a scroll past the last layout's content clamps. */
+    if (nk_ui_scroll_state(ui, FLOW_ID_CARD, &state)) offset = state.offset;
+    s->offset = offset;
+    s->known = true;
+}
+
 PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model) {
     static const char *const stages[4] = {NK_UI_STR(BUILD_PREFLIGHT), NK_UI_STR(BUILD_EXTRACT), NK_UI_STR(BUILD_COMPILE), NK_UI_STR(BUILD_PACKAGE)};
     static const NkUiPromptItem prompts_running[] = {
@@ -64,6 +137,7 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
     char elapsed[48];
     if (ui == NULL || model == NULL) return result;
     theme = nk_ui_theme(ui);
+    build_card_scroll(ui, model->scroll, model->line_count);
     inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 720.0f);
     if (inner <= 0.0f) return result;
@@ -160,10 +234,14 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
                 char marked[PACKAGE_BUILD_LINE_LEN];
                 NkUiTextStyle row = text;
                 row.wrap = true;
+                NkUiLayout cell = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                              0.0f);
                 const char *line = build_display_line(safe_text(model->lines[i], " "), marked,
                                                       &row, theme);
+                if (!nk_ui_begin_container(ui, BUILD_LOG_ROW(i), &cell, NULL)) continue;
                 nk_ui_text(ui, (NkUiId)(FLOW_ID_LOG + 1u + (NkUiId)i),
                            nk_ui_text_break(ui, line, &row, inner - 28.0f), &row);
+                nk_ui_end_container(ui);
             }
             if (model->line_count == 0u) {
                 nk_ui_text(ui, FLOW_ID_LOG + 8u, NK_UI_STR(BUILD_WAITING_FOR_OUTPUT), &text);

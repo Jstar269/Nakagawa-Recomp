@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,6 +25,30 @@ typedef enum {
     PACKAGE_BUILD_STAGE_FAILED,
     PACKAGE_BUILD_STAGE_CANCELLED
 } PackageBuildStage;
+
+/* The stage a progress event's stage name (name[0..len), not NUL-terminated) is one of:
+ * Preflight, Extract, Compile (also "codegen") or Package (also "build_package"); IDLE for a
+ * name the builder does not know. The progress parser and the Build screen's marks both go
+ * by it, so a line the parser does not count as a stage is never shown as one. In the header
+ * so the screen's own tests, which do not link the builder, use the same table. */
+static inline PackageBuildStage package_builder_stage_named(const char *name, size_t len) {
+    static const struct {
+        const char *name;
+        PackageBuildStage stage;
+    } stages[] = {
+        {"preflight", PACKAGE_BUILD_STAGE_PREFLIGHT}, {"extract", PACKAGE_BUILD_STAGE_EXTRACT},
+        {"codegen", PACKAGE_BUILD_STAGE_COMPILE},     {"compile", PACKAGE_BUILD_STAGE_COMPILE},
+        {"package", PACKAGE_BUILD_STAGE_PACKAGE},     {"build_package", PACKAGE_BUILD_STAGE_PACKAGE},
+    };
+    size_t i;
+    if (name == NULL) return PACKAGE_BUILD_STAGE_IDLE;
+    for (i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i) {
+        if (strlen(stages[i].name) == len && memcmp(stages[i].name, name, len) == 0) {
+            return stages[i].stage;
+        }
+    }
+    return PACKAGE_BUILD_STAGE_IDLE;
+}
 
 /* Settings > Build speed: how much of the PC a package build takes. Balanced, the
  * default, is zero so a zeroed session or settings block starts there. */
@@ -109,7 +134,10 @@ typedef struct {
 } PackagePrerequisiteList;
 
 #define PACKAGE_BUILD_MAX_OUTPUT_LINES 8
-#define PACKAGE_BUILD_LINE_LEN 256
+/* An output line holds a whole progress event as package_builder_apply_event writes it,
+ * "[<stage>] <status>: <message>": 1 + 31 + 2 + 31 + 2 + 511 bytes and the NUL (579), so the
+ * Build screen shows a failure's reason as whole as Copy details does. */
+#define PACKAGE_BUILD_LINE_LEN 640
 
 typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];

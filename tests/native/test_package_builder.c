@@ -341,6 +341,63 @@ static void test_output_line_circular_buffer(void) {
     assert(strcmp(package_builder_get_output_line(&session, 8), "") == 0);
 }
 
+/* The review of #4530's build lines: the ring cut an event's message at 180 bytes, so the
+ * Build screen lost the end of a long failure reason that Copy details kept, and could split a
+ * character at the cut. A reason as long as an event carries (511 bytes) reaches the ring
+ * whole, through the parser and package_builder_apply_event. The parser's stage names (the
+ * table the Build screen's marks now share) are unchanged. */
+static void test_output_line_keeps_whole_event(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest 3b: an output line keeps the whole event\n");
+    char message[512];
+    size_t used = 0;
+    while (used + 8u <= 179u) {
+        memcpy(message + used, "reason, ", 8u);
+        used += 8u;
+    }
+    while (used < 179u) message[used++] = 'r';
+    memcpy(message + used, "\xC3\xA9", 2u); /* an e-acute across the old 180-byte cut */
+    used += 2u;
+    while (used + 8u <= 507u) {
+        memcpy(message + used, " detail.", 8u);
+        used += 8u;
+    }
+    while (used < 507u) message[used++] = 'd';
+    memcpy(message + used, "TAIL", 5u);
+    assert(strlen(message) == sizeof(message) - 1u);
+
+    char json[1024];
+    int n = snprintf(json, sizeof(json),
+                     "{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"%s\"}", message);
+    assert(n > 0 && (size_t)n < sizeof(json));
+    PackageProgressEvent event;
+    assert(package_builder_parse_progress_line(json, (size_t)n, &event));
+    assert(strcmp(event.message, message) == 0);
+
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST00001", "Whole Line Test");
+    package_builder_apply_event(&session, &event);
+    char want[16u + sizeof(message)];
+    snprintf(want, sizeof(want), "[compile] FAIL: %s", message);
+    assert(session.output_line_count == 1);
+    assert(strcmp(package_builder_get_output_line(&session, 0), want) == 0);
+    assert(strcmp(session.failure_boundary, message) == 0);
+
+    static const struct { const char *name; PackageBuildStage stage; } names[] = {
+        {"preflight", PACKAGE_BUILD_STAGE_PREFLIGHT}, {"extract", PACKAGE_BUILD_STAGE_EXTRACT},
+        {"codegen", PACKAGE_BUILD_STAGE_COMPILE}, {"compile", PACKAGE_BUILD_STAGE_COMPILE},
+        {"package", PACKAGE_BUILD_STAGE_PACKAGE}, {"build_package", PACKAGE_BUILD_STAGE_PACKAGE},
+        {"future", PACKAGE_BUILD_STAGE_IDLE}, {"build", PACKAGE_BUILD_STAGE_IDLE},
+        {"Compile", PACKAGE_BUILD_STAGE_IDLE}, {"compiles", PACKAGE_BUILD_STAGE_IDLE},
+        {"", PACKAGE_BUILD_STAGE_IDLE},
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        n = snprintf(json, sizeof(json), "{\"stage\":\"%s\",\"status\":\"PASS\",\"message\":\"m\"}",
+                     names[i].name);
+        assert(package_builder_parse_progress_line(json, (size_t)n, &event));
+        assert(event.stage_enum == names[i].stage);
+    }
+}
+
 static void test_python_and_cli_discovery(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest 4: toolchain discovery\n");
     char python_path[NK_MAX_PATH];
@@ -2881,6 +2938,7 @@ int main(int argc, char *argv[]) {
     test_build_speed_reaches_the_child();
     test_android_export_reaches_the_child();
     test_output_line_circular_buffer();
+    test_output_line_keeps_whole_event();
     test_python_candidate_validation();
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
     test_python_versioned_names();

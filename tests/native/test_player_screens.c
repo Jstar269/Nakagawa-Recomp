@@ -9513,6 +9513,13 @@ static void test_build_output_lines(void) {
         {"[compile] START: ", NULL}, {"[compile] FAIL:", NULL},
         {"[unreasonably_long_stage_name_over_31] PASS: Keep", NULL},
         {"[compile] PASS:  ", NULL}, {"[café] PASS: Raw", NULL}, {"[compile] PASS:No space", NULL},
+        /* Only a stage the builder knows gets a mark: the parser counts no other as a
+           stage, so an unknown one passing is no step done (review of 938f7794b). */
+        {"[future] PASS: Needs attention", NULL}, {"[future] FAIL: Unknown stage", NULL},
+        {"[build] START: Building package for TEST00007", NULL},
+        {"[codegen] PASS: Code translated", "✓ Code translated"},
+        {"[build_package] START: Packing the game", "◆ Packing the game"},
+        {"[Compile] PASS: Case counts", NULL},
         {"[compile] FAIL: A very long reason must wrap and still show its final words "
          "including the file name that tells the player exactly what went wrong. LAST_FILE",
          "× A very long reason must wrap and still show its final words "
@@ -9563,6 +9570,182 @@ static void test_build_output_lines(void) {
                 CHECK(find_command(draw, FLOW_ID_LOG + 1u, NK_UI_DRAW_TEXT, nk_ui_theme(ui)->muted),
                       "ordinary progress and unknown lines keep the normal log colour");
             }
+        }
+        {
+            /* The longest line the ring holds: a failure whose reason is the 511 bytes an event
+               carries (package_builder_apply_event). It shows whole, to its last word. */
+            static char dump[CASE_DUMP_CAP];
+            char raw[16u + 512u], want[16u + 512u + 4u];
+            char shown[sizeof(want)];
+            size_t used = (size_t)snprintf(raw, sizeof(raw), "[compile] FAIL: ");
+            const size_t head = used;
+            while (used - head + 7u <= 507u) {
+                memcpy(raw + used, "detail ", 7u);
+                used += 7u;
+            }
+            while (used - head < 507u) raw[used++] = 'x';
+            memcpy(raw + used, "TAIL", 5u);
+            CHECK(strlen(raw) == 16u + 511u, "the longest event line is built");
+            snprintf(want, sizeof(want), "\"" FLOW_MARK_CROSS " %s\"", raw + head);
+            model.lines[0] = raw;
+            model.line_count = 1;
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_build(ui, &model);
+            const NkUiDrawList *draw = end_frame(ui);
+            CHECK(draw_text_of(draw, FLOW_ID_LOG + 1u, shown, sizeof(shown)) &&
+                      strstr(shown, "TAIL") != NULL &&
+                      dump_frame(ui, dump, sizeof(dump)) < sizeof(dump) && dump_says(dump, want),
+                  "a 511-byte failure reason shows whole on the build card");
+        }
+        nk_ui_destroy(ui);
+    }
+}
+
+/* Whether every run the text `id` draws is drawn whole: some of it is drawn, and nothing of
+   it is cut by the card's scroll clip or lies outside it. */
+static bool build_text_whole(const NkUiDrawList *draw, NkUiId id) {
+    bool any = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != id) continue;
+        if (!command_shows(cmd) || cmd->clip[0] != cmd->bounds[0] ||
+            cmd->clip[1] != cmd->bounds[1] || cmd->clip[2] != cmd->bounds[2] ||
+            cmd->clip[3] != cmd->bounds[3]) {
+            return false;
+        }
+        any = true;
+    }
+    return any;
+}
+
+/* Lays the build card out over a few frames (a new line's room is laid out a frame before the
+   card can follow it) and returns the last frame. */
+static const NkUiDrawList *build_frames(NkUi *ui, const PlayerUiBuildModel *model,
+                                        double *clock_s) {
+    const NkUiDrawList *draw = NULL;
+    for (int frame = 0; frame < 3; ++frame) {
+        *clock_s += 1.0 / 60.0;
+        nk_ui_begin(ui, *clock_s);
+        (void)player_ui_screen_build(ui, model);
+        draw = end_frame(ui);
+    }
+    return draw;
+}
+
+/* The review of #4530's build lines: at 960x540 and 640x480 with 150 % text the card scrolls,
+   and the newest line, a failure among them, fell below it as the log grew. The newest line
+   stays whole in view as each of four long lines arrives; Page Up and Page Down (the pad's
+   triggers) scroll the card both ways with nothing focused; paged away from the newest line,
+   the card stays where it was put while a line comes in, and paged back it follows again. */
+static void test_build_log_follows_newest_line(void) {
+    static const struct { int w, h, pct; } sizes[] = {{1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
+    static const char *const output[] = {
+        "[preflight] PASS: The game and its title file are in order, the build tools on this PC "
+        "are ready to use, and there is room on the drive for the package and its build files.",
+        "[extract] PASS: The game's program files are ready, every module the title manifest "
+        "names was found on the disc, and each one matched the size and checksum it lists.",
+        "[compile] START: Compiling the translated code for this PC, which takes a few minutes "
+        "the first time a game is built and much less when only a few parts have changed.",
+        "[compile] FAIL: The compiler stopped on a part of the translated code, so the package "
+        "was not written; Copy details has the whole report to send with an issue. FIRST_FAILURE",
+        "[package] FAIL: A line that comes in while the card is scrolled away from the newest "
+        "line keeps it where the player put it. HELD_LINE",
+        "[package] FAIL: Paged back to the newest line, the card follows each new line again "
+        "as it comes in. FOLLOWED_LINE",
+    };
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        NkUiViewport vp = launcher_viewport(sizes[i].w, sizes[i].h, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&vp);
+        NkUiTextBackend text = screen_test_text_backend();
+        NkUiConfig config = {0};
+        PlayerUiBuildModel model = {0};
+        PlayerUiBuildScroll keep = {0.0f, false, false};
+        NkUiScrollState state;
+        const NkUiDrawList *draw = NULL;
+        const bool scrolls = sizes[i].pct > 100;
+        double clock_s = 0.0;
+        char what[160];
+        text.measure = screen_test_wide_measure;
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create the growing build log UI");
+        if (!ui) continue;
+        vp.text_size_pct = sizes[i].pct;
+        nk_ui_set_viewport(ui, &vp);
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        model.title_line = "Synthetic Showcase Scene (TEST00007)";
+        model.stage = 2;
+        model.fraction = -1.0f;
+        model.message = "Compiling the translated game for this PC.";
+        model.speed_line = "Build speed: Balanced. 6 parts at a time, as many as the free "
+                           "memory allows (14.2 GB free).";
+        model.queue_line = "Then 2 more games from the build queue.";
+        model.notice = "Building uses most of your PC's power for a few minutes, so other apps "
+                       "may feel slower until it finishes.";
+        model.scroll = &keep;
+        for (size_t n = 1u; n <= 4u; ++n) {
+            model.lines[n - 1u] = output[n - 1u];
+            model.line_count = n;
+            draw = build_frames(ui, &model, &clock_s);
+            snprintf(what, sizeof(what), "%dx%d at %d %%: line %zu of a growing log is whole "
+                     "in view", sizes[i].w, sizes[i].h, sizes[i].pct, n);
+            CHECK(build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + n)), what);
+        }
+        CHECK(nk_ui_scroll_state(ui, FLOW_ID_CARD, &state), "the build card is laid out");
+        snprintf(what, sizeof(what), "%dx%d at %d %%: the card scrolls, so following the newest "
+                 "line is tested", sizes[i].w, sizes[i].h, sizes[i].pct);
+        CHECK(!scrolls || state.max_offset > 0.5f, what);
+        snprintf(what, sizeof(what), "%dx%d at %d %%: the card scrolled to follow the newest "
+                 "line (offset %.1f of %.1f)", sizes[i].w, sizes[i].h, sizes[i].pct,
+                 (double)state.offset, (double)state.max_offset);
+        CHECK(!scrolls || state.offset > 0.5f, what);
+        if (scrolls && state.offset > 0.5f) {
+            const NkUiId focus = nk_ui_focused(ui);
+            const float followed = state.offset;
+            NkUiEvent page;
+            CHECK(focus != PLAYER_UI_ID_BUILD_ACTION, "nothing has Cancel Build focused yet");
+            memset(&page, 0, sizeof(page));
+            page.type = NK_UI_EV_PAGE;
+            page.down = true;
+            page.dir = NK_UI_DIR_LEFT;
+            nk_ui_push_event(ui, &page);
+            draw = build_frames(ui, &model, &clock_s);
+            CHECK(nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) && state.offset < followed - 0.5f,
+                  "Page Up (the left trigger) scrolls the build card up");
+            CHECK(!build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)),
+                  "a page up takes the newest line out of view");
+            CHECK(nk_ui_focused(ui) == focus, "paging the build card moves no focus");
+            {
+                const float paged = state.offset;
+                model.lines[0] = output[1];
+                model.lines[1] = output[2];
+                model.lines[2] = output[3];
+                model.lines[3] = output[4];
+                draw = build_frames(ui, &model, &clock_s);
+                CHECK(nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) &&
+                          fabsf(state.offset - paged) < 0.5f,
+                      "a new line leaves the card where the player paged it");
+                page.dir = NK_UI_DIR_RIGHT;
+                for (int press = 0; press < 8 && !build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u));
+                     ++press) {
+                    nk_ui_push_event(ui, &page);
+                    draw = build_frames(ui, &model, &clock_s);
+                }
+                CHECK(nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) && state.offset > paged + 0.5f,
+                      "Page Down (the right trigger) scrolls the build card down");
+                CHECK(build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)),
+                      "Page Down brings the newest line back into view");
+                CHECK(nk_ui_focused(ui) == focus, "paging the build card moves no focus");
+            }
+            model.lines[0] = output[2];
+            model.lines[1] = output[3];
+            model.lines[2] = output[4];
+            model.lines[3] = output[5];
+            draw = build_frames(ui, &model, &clock_s);
+            CHECK(build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)),
+                  "paged back to the newest line, the card follows a new line again");
         }
         nk_ui_destroy(ui);
     }
@@ -14129,6 +14312,7 @@ int main(int argc, char **argv) {
     test_safe_area_pixel_rect();
     test_library_touch_prompts();
     test_build_output_lines();
+    test_build_log_follows_newest_line();
     test_build_bar_shows_compiled_parts();
     test_library_demos();
     test_library_render_notices();

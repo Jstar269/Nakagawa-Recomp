@@ -344,25 +344,38 @@ class BundleTests(unittest.TestCase):
         path = rb.write_bundle(plan, self.base / "reports", now=NOW)
         return zipfile.ZipFile(path)
 
-    def test_build_lines_stay_raw_in_logs_and_problem_reports(self) -> None:
-        from nk_cli import _BuildProgressReporter  # noqa: PLC0415
-
-        log = self.fx.logs / "build_TEST00001.log"
-        reporter = _BuildProgressReporter(None, log)
-        try:
-            reporter.report("preflight", "PASS", "Files ready")
-            reporter.report("compile", "START", "Compiling")
-            reporter.report("compile", "FAIL", "Missing part: end")
-        finally:
-            reporter.close()
-        expected = os.linesep.join(("[preflight] PASS: Files ready", "[compile] START: Compiling",
-                                    "[compile] FAIL: Missing part: end", "")).encode()
-        self.assertEqual(log.read_bytes(), expected)
-        # The report takes player output, never standalone build logs.
-        (self.fx.logs / "player-output.txt").write_bytes(log.read_bytes())
+    def test_build_log_keeps_raw_lines_and_report_routing_is_unchanged(self) -> None:
+        """#4530 item 3: the Build screen's marked sentences change no log. The build runs as
+        BUILD PACKAGE starts it (the command line test_package_builder.c pins: --progress-json
+        and --log-file in the logs folder), and its log keeps every progress event as the raw
+        "[stage] STATUS: message" line. The problem report collects that logs folder as it
+        always has: the runtime logs, player output and the developer log, not build logs, so
+        nothing here copies the build log into another file to make it appear there."""
+        logs = self.fx.logs
+        progress = logs / "build_TEST00001_progress.jsonl"
+        log = logs / "build_TEST00001.log"
+        cli_root = self.base / "cli-user-data"  # no library: the build stops in preflight
+        cli_root.mkdir()
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "build-package", "TEST00001",
+             "--build-speed", "balanced", "--progress-json", str(progress), "--log-file", str(log),
+             "--user-data-root", str(cli_root)],
+            cwd=ROOT, capture_output=True, text=True, timeout=120, check=False)
+        self.assertNotEqual(proc.returncode, 0, proc.stderr)
+        events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()
+                  if line.strip()]
+        self.assertTrue(events, proc.stderr)
+        self.assertEqual(events[-1]["status"], "FAIL")
+        raw = [f"[{e['stage']}] {e['status']}: {e['message']}" for e in events]
+        logged = [line for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("[")]
+        self.assertEqual(logged, raw)
         with self.written(build(self.fx.inputs())) as archive:
-            self.assertNotIn("logs/" + log.name, archive.namelist())
-            self.assertEqual(archive.read("logs/player-output.txt"), expected)
+            names = archive.namelist()
+            self.assertNotIn("logs/" + log.name, names)
+            self.assertNotIn("logs/" + progress.name, names)
+            self.assertIn("logs/player-output.txt", names)
+            for name in names:
+                self.assertNotIn(raw[-1].encode("utf-8"), archive.read(name), name)
 
     def test_expected_files_are_present(self) -> None:
         plan = build(self.fx.inputs())

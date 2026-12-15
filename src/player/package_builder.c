@@ -1943,19 +1943,8 @@ bool package_builder_parse_progress_line(
     nk_json_free(root);
 
     /* Map stage string to enum */
-    if (strcmp(out_event->stage, "preflight") == 0) {
-        out_event->stage_enum = PACKAGE_BUILD_STAGE_PREFLIGHT;
-    } else if (strcmp(out_event->stage, "extract") == 0) {
-        out_event->stage_enum = PACKAGE_BUILD_STAGE_EXTRACT;
-    } else if (strcmp(out_event->stage, "codegen") == 0 ||
-               strcmp(out_event->stage, "compile") == 0) {
-        out_event->stage_enum = PACKAGE_BUILD_STAGE_COMPILE;
-    } else if (strcmp(out_event->stage, "package") == 0 ||
-               strcmp(out_event->stage, "build_package") == 0) {
-        out_event->stage_enum = PACKAGE_BUILD_STAGE_PACKAGE;
-    } else {
-        out_event->stage_enum = PACKAGE_BUILD_STAGE_IDLE;
-    }
+    out_event->stage_enum = package_builder_stage_named(out_event->stage,
+                                                        strlen(out_event->stage));
 
     /* Map status string to enum */
     if (strcmp(out_event->status, "START") == 0) {
@@ -2080,6 +2069,13 @@ const char *package_builder_compile_notice(const PackageBuildSession *session) {
     return session->compile_notice;
 }
 
+/* An output line has room for "[", the stage, "] ", the status, ": ", the message and the NUL
+   (each field's size counts its own NUL): fails to compile if an event field outgrows it. */
+typedef char package_build_line_holds_an_event[
+    PACKAGE_BUILD_LINE_LEN >= sizeof(((PackageProgressEvent *)0)->stage) +
+                              sizeof(((PackageProgressEvent *)0)->status) +
+                              sizeof(((PackageProgressEvent *)0)->message) + 3u ? 1 : -1];
+
 void package_builder_apply_event(
     PackageBuildSession *session,
     const PackageProgressEvent *event
@@ -2118,8 +2114,10 @@ void package_builder_apply_event(
     /* A part count arrives once per finished object; the card's bar and message
        show it, so it would only push the meaningful lines out of the log. */
     if (event->parts_total == 0) {
+        /* The whole event: PACKAGE_BUILD_LINE_LEN holds the longest message an event
+           carries, so no reason is cut here (nor split inside a character). */
         char line_buf[PACKAGE_BUILD_LINE_LEN];
-        snprintf(line_buf, sizeof(line_buf), "[%.31s] %.31s: %.180s",
+        snprintf(line_buf, sizeof(line_buf), "[%.31s] %.31s: %.511s",
                  event->stage, event->status, event->message);
         package_builder_add_output_line(session, line_buf);
     }

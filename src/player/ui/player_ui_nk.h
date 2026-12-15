@@ -1199,6 +1199,15 @@ typedef struct {
     float logical_height;
 } PlayerUiDeveloperLogModel;
 
+/* The build card's scrolling from one frame to the next (player_ui_screen_build): the card
+   keeps the newest output line in view until the player scrolls it away. The host keeps one
+   for each build and zeroes it when a new build starts. */
+typedef struct {
+    float offset;                  /* where the last frame left the card */
+    bool known;                    /* offset is the last frame's */
+    bool held;                     /* the player scrolled the newest line out of view */
+} PlayerUiBuildScroll;
+
 /* Package build progress (VIEW_BUILDING_PACKAGE). stage is 0-3 for Preflight,
    Extract, Compile and Package, 4 when every stage is done. */
 typedef struct {
@@ -1215,6 +1224,7 @@ typedef struct {
     size_t line_count;
     double now_s;                  /* drives the running bar (0 holds it still) */
     const char *queue_line;        /* "2 more games wait in the build queue.", or NULL */
+    PlayerUiBuildScroll *scroll;   /* the host's, kept between frames; NULL follows always */
     float logical_width;
     float logical_height;
 } PlayerUiBuildModel;
