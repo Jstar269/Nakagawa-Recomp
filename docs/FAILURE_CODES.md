@@ -192,7 +192,6 @@ the native player's separate staging transaction.
 matching copy. If the error repeats with a verified copy, report the code and the relevant lines from **Copy details** or the build log, whichever contains it. Review those lines before sharing.
 Do not rename, remove or rewrite modules in the original image.
 
-
 ## analyze
 
 | Code | Where | Meaning |
@@ -279,7 +278,6 @@ Do not rename, remove or rewrite modules in the original image.
 | `TITLE_PROFILE_DATA_ROOT_UNAVAILABLE` | player | The build check could not resolve the per-user data folder. Check the selected root in About and that the drive is available; do not start a blank profile in place of your old one. |
 | `TITLE_PROFILE_IDENTITY_MISMATCH` | player | The image matches the entry's disc identity, but the current built-in title lookup returned no title or a different title ID. Verify the image and report the reviewed **Copy details** if the mismatch persists. Do not edit the image or the library identity. |
 | `TITLE_PROFILE_IDENTITY_MISSING` | player | The library entry does not identify a title and disc for the build. Keep the entry and its saves; add the correct original disc image again. |
-
 
 ## run
 
@@ -497,7 +495,6 @@ Do not rename, remove or rewrite modules in the original image.
 | `PACKAGE_METADATA_MISMATCH` | player | A tool package's unpacked name or version did not match the pinned entry. Keep the archive unchanged and report the expected and actual values from the reviewed details. Do not override the pin. |
 | `PREREQUISITE_MANIFEST_NOT_FOUND` | player | Nakagawa could not locate or read the pinned build-tools manifest. Check that the whole release was extracted and is readable. Extract into a separate folder if needed; keep the old installation and its data. |
 | `REMOVE_PLAN_FAILED` | player | The player could not prepare a safe removal plan. No removal was run from this card. Keep the game, disc and saves in place; read the reason before trying again. |
-
 
 ## Stop boundaries
 
