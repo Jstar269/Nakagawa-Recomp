@@ -13521,6 +13521,84 @@ static void test_nickname_keyboard(void) {
           "at the design text size the whole keyboard fits the smallest window");
 }
 
+/* #4542: pasted text goes through the field's own rules, as typed text does. ui_keyboard_paste
+   keeps the filter and the cap, never cuts a UTF-8 character in half, and says whether all,
+   part or none of it was typed; the editor's PASTE key asks the caller to paste (the keyboard
+   never reads the clipboard), and the editor says when a paste left something out.
+   Failing-before: there was no paste and no PASTE key. */
+static void test_keyboard_paste(void) {
+    const NkUiId key = PLAYER_UI_ID_NICKNAME_KEY_BASE;
+    char password[PLAYER_UI_RA_PASSWORD_MAX + 1u] = "";
+    char nickname[NK_NICKNAME_MAX_BYTES + 1u] = "";
+    char long_text[300];
+    UiKeyboard keyboard;
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUi *ui;
+    PlayerUiNicknameModel model;
+    PlayerUiAction action;
+
+    ui_keyboard_init(&keyboard, password, PLAYER_UI_RA_PASSWORD_MAX, player_ui_ra_password_accepts,
+                     NULL);
+    CHECK(ui_keyboard_paste(&keyboard, "s3cret pass") == UI_KEYBOARD_PASTE_WHOLE &&
+              strcmp(password, "s3cret pass") == 0,
+          "a password that fits is pasted whole, its space too");
+    password[0] = '\0';
+    memset(long_text, 'p', 254u);
+    memcpy(long_text + 254u, "\xC3\xA9z", 4u); /* e-acute ends at byte 256, then z */
+    CHECK(ui_keyboard_paste(&keyboard, long_text) == UI_KEYBOARD_PASTE_PART &&
+              strlen(password) == 254u && password[253] == 'p',
+          "an over-long password stops before the character that does not fit, whole");
+    CHECK(ui_keyboard_paste(&keyboard, "z") == UI_KEYBOARD_PASTE_WHOLE && strlen(password) == 255u &&
+              ui_keyboard_paste(&keyboard, "z") == UI_KEYBOARD_PASTE_NOTHING &&
+              strlen(password) == 255u,
+          "a full field takes one more byte, then nothing");
+    password[0] = '\0';
+    CHECK(ui_keyboard_paste(&keyboard, "ab\r\ncd") == UI_KEYBOARD_PASTE_PART &&
+              strcmp(password, "abcd") == 0,
+          "a control character the filter refuses is left out, and the paste says so");
+    password[0] = '\0';
+    CHECK(ui_keyboard_paste(&keyboard, "") == UI_KEYBOARD_PASTE_NOTHING &&
+              ui_keyboard_paste(&keyboard, "\n\t") == UI_KEYBOARD_PASTE_NOTHING &&
+              ui_keyboard_paste(&keyboard, "\xC3") == UI_KEYBOARD_PASTE_NOTHING &&
+              password[0] == '\0',
+          "nothing pasted: no text, only refused characters, or a cut-off character");
+    ui_keyboard_init(&keyboard, nickname, NK_NICKNAME_MAX_BYTES, player_ui_nickname_accepts, NULL);
+    memset(long_text, 'n', 31u);
+    memcpy(long_text + 31u, "\xC3\xA9", 3u);
+    CHECK(ui_keyboard_paste(&keyboard, long_text) == UI_KEYBOARD_PASTE_PART &&
+              strlen(nickname) == 31u,
+          "a nickname keeps its 32-byte cap: the 2-byte character that would end at byte 33 "
+          "is left out whole");
+
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create a context for the PASTE key");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 720);
+    nickname[0] = '\0';
+    memset(&model, 0, sizeof(model));
+    model.keyboard = &keyboard;
+    model.current = "Old name";
+    model.logical_width = 1280.0f;
+    model.logical_height = 720.0f;
+    CHECK(nickname_dump_has(ui, &model, "\"PASTE\"") &&
+              !nickname_dump_has(ui, &model, "Some of the pasted text was left out"),
+          "the keyboard shows PASTE, and no note before a paste");
+    action = nickname_press(ui, &model, key + UI_KEYBOARD_KEY_PASTE);
+    CHECK(nickname_op(action, PLAYER_UI_NICKNAME_PASTE) && nickname[0] == '\0',
+          "PASTE asks the editor to paste, and types nothing itself");
+    model.paste = UI_KEYBOARD_PASTE_PART;
+    CHECK(nickname_dump_has(ui, &model, "Some of the pasted text was left out"),
+          "a paste that left something out is said under the field");
+    model.paste = UI_KEYBOARD_PASTE_NOTHING;
+    CHECK(nickname_dump_has(ui, &model, "Nothing was pasted"),
+          "a paste that typed nothing is said too");
+    nk_ui_destroy(ui);
+}
+
 /* Audit 2026-11-17: a keyboard whose key block cannot open (here, the container
    nesting is full) still takes the pad's shortcuts, so none reaches the screen drawn
    under it, and still answers Back. */
@@ -14072,6 +14150,7 @@ int main(int argc, char **argv) {
     test_library_find_box_fits();
     test_library_find_filter_and_cap();
     test_nickname_keyboard();
+    test_keyboard_paste();
     test_keyboard_takes_the_pad_when_its_block_cannot_open();
     test_flow_bytes_unit_boundaries();
     test_texture_scaling_rows();

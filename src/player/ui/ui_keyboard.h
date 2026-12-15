@@ -19,8 +19,9 @@
        a s d f g h j k l '
        z x c v b n m , . -
        ! ? @ # & * ( ) _ +
-       SHIFT  SPACE  DELETE  <cancel>  <done>
-   Shift turns the letters over between lower and upper case. Every key is one focus
+       SHIFT  SPACE  DELETE  PASTE  <cancel>  <done>
+   PASTE asks the caller to paste the clipboard's text (UI_KEYBOARD_PASTE); the keyboard
+   itself never reads the clipboard. Shift turns the letters over between lower and upper case. Every key is one focus
    stop; left and right stay in a key's row and stop at its ends, as the find box's
    keys do, and up and down move between rows. A press is one key however long it is
    held: the nk_ui buttons take only the first press, never its repeats.
@@ -52,6 +53,7 @@ enum {
     UI_KEYBOARD_KEY_SHIFT = UI_KEYBOARD_CHAR_KEYS,
     UI_KEYBOARD_KEY_SPACE,
     UI_KEYBOARD_KEY_DELETE,
+    UI_KEYBOARD_KEY_PASTE,
     UI_KEYBOARD_KEY_COUNT
 };
 /* The key a keyboard opens on: q, the first letter. */
@@ -99,8 +101,16 @@ typedef enum {
     UI_KEYBOARD_NONE = 0, /* nothing pressed, or a key that could not type */
     UI_KEYBOARD_EDITED,   /* the text or the letter case changed */
     UI_KEYBOARD_DONE,     /* Done, or the pad's Start */
-    UI_KEYBOARD_CANCEL    /* Cancel, or Back (the pad's B, Esc) */
+    UI_KEYBOARD_CANCEL,   /* Cancel, or Back (the pad's B, Esc) */
+    UI_KEYBOARD_PASTE     /* PASTE: the caller pastes the clipboard (ui_keyboard_paste) */
 } UiKeyboardResult;
+
+/* What a paste typed (ui_keyboard_paste). */
+typedef enum {
+    UI_KEYBOARD_PASTE_WHOLE = 0, /* all of it */
+    UI_KEYBOARD_PASTE_PART,      /* some: the rest did not fit, or the filter refused it */
+    UI_KEYBOARD_PASTE_NOTHING    /* none: no text, or none of it could be typed */
+} UiKeyboardPaste;
 
 /* Points `keyboard` at `text` (cap + 1 bytes, NUL-terminated) with `accept`. */
 void ui_keyboard_init(UiKeyboard *keyboard, char *text, size_t cap, UiKeyboardFilter accept,
@@ -112,6 +122,10 @@ bool ui_keyboard_can_type(const UiKeyboard *keyboard, uint32_t codepoint);
    is not well-formed UTF-8, is left out; typing stops at the first character that does
    not fit. True when anything was typed. */
 bool ui_keyboard_type(UiKeyboard *keyboard, const char *utf8);
+/* Types pasted text `utf8` exactly as ui_keyboard_type does (the filter, the cap, never
+   half a character), and says whether all of it, part of it or none of it was typed. It
+   keeps nothing of `utf8`: the caller wipes its own copy. */
+UiKeyboardPaste ui_keyboard_paste(UiKeyboard *keyboard, const char *utf8);
 /* Removes the last character, all of its bytes. True when there was one. */
 bool ui_keyboard_delete(UiKeyboard *keyboard);
 /* "12 / 32 bytes": how much of the cap the text uses. Returns what snprintf does. */

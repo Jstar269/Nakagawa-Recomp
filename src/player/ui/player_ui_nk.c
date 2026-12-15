@@ -146,6 +146,7 @@ struct PlayerUiNk {
     bool find_open;
     char find_query[64];
     UiKeyboard find_keyboard;  /* edits find_query (#2206) */
+    UiKeyboardPaste find_paste; /* the last paste, said under the box until the next edit */
     bool find_text_input;
     /* The control the box focuses, on the first frame that lays it out. */
     NkUiId find_focus;
@@ -160,6 +161,7 @@ struct PlayerUiNk {
     bool nickname_is_ra_user;   /* RetroAchievements' sign-in form: its username (#1316) */
     bool nickname_is_ra_password; /* its password, shown as stars */
     bool nickname_refused;
+    UiKeyboardPaste nickname_paste; /* the last paste, said until the next edit (#4542) */
     NkUiId nickname_focus;
     NkUiId nickname_return_focus;
     char nickname_text[PLAYER_UI_RA_PASSWORD_MAX + 1u];
@@ -2624,6 +2626,19 @@ unsigned player_ui_nk_test_focus(const PlayerUiNk *player) {
     return player != NULL && player->ui != NULL ? (unsigned)nk_ui_focused(player->ui) : 0u;
 }
 
+const char *player_ui_nk_test_paste(const PlayerUiNk *player) {
+    UiKeyboardPaste paste;
+    if (player != NULL && player->nickname_open) {
+        paste = player->nickname_paste;
+    } else if (player_ui_nk_find_open(player)) {
+        paste = player->find_paste;
+    } else {
+        return NULL;
+    }
+    return paste == UI_KEYBOARD_PASTE_PART ? "part"
+         : paste == UI_KEYBOARD_PASTE_NOTHING ? "nothing" : "none";
+}
+
 const char *player_ui_nk_test_find(const PlayerUiNk *player) {
     return player_ui_nk_find_open(player) ? player->find_query : NULL;
 }
@@ -3423,6 +3438,7 @@ static void player_ui_find_open(PlayerUiNk *player, bool from_keyboard) {
     player->find_query[0] = '\0';
     ui_keyboard_init(&player->find_keyboard, player->find_query,
                      sizeof(player->find_query) - 1u, player_ui_find_accepts, NULL);
+    player->find_paste = UI_KEYBOARD_PASTE_WHOLE;
     player->library_page = 0u;
     player->find_focus = from_keyboard
         ? PLAYER_UI_ID_LIBRARY_FIND_DONE
@@ -3433,14 +3449,51 @@ static void player_ui_find_open(PlayerUiNk *player, bool from_keyboard) {
 static void player_ui_find_close(PlayerUiNk *player) {
     player->find_open = false;
     player->find_query[0] = '\0';
+    player->find_paste = UI_KEYBOARD_PASTE_WHOLE;
     player->library_page = 0u;
     player->find_focus = PLAYER_UI_ID_LIBRARY_FIND;
+}
+
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+/* The harness's clipboard (player_ui_test.c, CLIPBOARD=): a UI regression run never reads
+   or changes the clipboard of the person running it. */
+char *player_ui_test_clipboard_text(void);
+#endif
+
+/* Pastes the clipboard's text into `keyboard` through its filter and cap (#4542). Reading
+   the clipboard is local: SDL asks the system's clipboard on this machine, nothing more.
+   SDL's copy is wiped before it is freed, since it may be a password; the text is never
+   logged, and only what the field took stays, in the field. */
+static UiKeyboardPaste player_ui_paste_clipboard(UiKeyboard *keyboard) {
+    UiKeyboardPaste pasted = UI_KEYBOARD_PASTE_NOTHING;
+    char *text;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    text = player_ui_test_clipboard_text();
+#else
+    text = SDL_HasClipboardText() ? SDL_GetClipboardText() : NULL;
+#endif
+    if (text == NULL) return pasted;
+    pasted = ui_keyboard_paste(keyboard, text);
+    {
+        volatile char *bytes = text;
+        for (size_t i = 0u; bytes[i] != '\0'; ++i) bytes[i] = '\0';
+    }
+    SDL_free(text);
+    return pasted;
+}
+
+/* Ctrl+V (Cmd+V on a Mac) or the on-screen keyboard's PASTE in the find box. */
+static void player_ui_find_paste(PlayerUiNk *player) {
+    player->find_paste = player_ui_paste_clipboard(&player->find_keyboard);
+    if (player->find_paste != UI_KEYBOARD_PASTE_NOTHING) player->library_page = 0u;
+    player->find_focus = PLAYER_UI_ID_LIBRARY_FIND_DONE;
 }
 
 /* A hardware keyboard's text (SDL's UTF-8), typed through the on-screen keyboard's
    filter and cap (player_ui_find_accepts): control characters and bytes that are not
    a whole UTF-8 character are left out. */
 static void player_ui_find_type(PlayerUiNk *player, const char *text) {
+    player->find_paste = UI_KEYBOARD_PASTE_WHOLE;
     if (ui_keyboard_type(&player->find_keyboard, text)) player->library_page = 0u;
     /* As in a box opened from the keyboard: Enter after typing moves on to the
        matches, never types the on-screen key that had focus. */
@@ -3449,6 +3502,7 @@ static void player_ui_find_type(PlayerUiNk *player, const char *text) {
 
 /* Removes the last character, all of its UTF-8 bytes. */
 static void player_ui_find_delete(PlayerUiNk *player) {
+    player->find_paste = UI_KEYBOARD_PASTE_WHOLE;
     if (ui_keyboard_delete(&player->find_keyboard)) player->library_page = 0u;
     player->find_focus = PLAYER_UI_ID_LIBRARY_FIND_DONE;
 }
@@ -3464,6 +3518,7 @@ static void player_ui_nickname_open(PlayerUiNk *player, bool first_launch, bool 
     player->nickname_is_ra_user = false;
     player->nickname_is_ra_password = false;
     player->nickname_refused = false;
+    player->nickname_paste = UI_KEYBOARD_PASTE_WHOLE;
     player->nickname_focus = PLAYER_UI_ID_NICKNAME_KEY_BASE + UI_KEYBOARD_KEY_DEFAULT;
     player->nickname_text[0] = '\0';
     ui_keyboard_init(&player->nickname_keyboard, player->nickname_text,
@@ -3515,6 +3570,7 @@ static void player_ui_nickname_close(PlayerUiNk *player) {
     player->nickname_is_ra_user = false;
     player->nickname_is_ra_password = false;
     player->nickname_refused = false;
+    player->nickname_paste = UI_KEYBOARD_PASTE_WHOLE;
     /* The whole buffer: it may have held a password. */
     for (size_t i = 0u; i < sizeof(player->nickname_text); ++i) text[i] = '\0';
 }
@@ -3526,11 +3582,21 @@ static void player_ui_nickname_type(PlayerUiNk *player, const char *text) {
     (void)ui_keyboard_type(&player->nickname_keyboard, text);
     player->nickname_focus = PLAYER_UI_ID_NICKNAME_SAVE;
     player->nickname_refused = false;
+    player->nickname_paste = UI_KEYBOARD_PASTE_WHOLE;
 }
 
 /* Removes the last character, all of its UTF-8 bytes. */
 static void player_ui_nickname_delete(PlayerUiNk *player) {
     (void)ui_keyboard_delete(&player->nickname_keyboard);
+    player->nickname_focus = PLAYER_UI_ID_NICKNAME_SAVE;
+    player->nickname_refused = false;
+    player->nickname_paste = UI_KEYBOARD_PASTE_WHOLE;
+}
+
+/* Ctrl+V or PASTE in the editor (#4542): the clipboard's text, through the same filter and
+   cap as typing (a password up to 255 bytes, a nickname 32), and focus to Done. */
+static void player_ui_nickname_paste(PlayerUiNk *player) {
+    player->nickname_paste = player_ui_paste_clipboard(&player->nickname_keyboard);
     player->nickname_focus = PLAYER_UI_ID_NICKNAME_SAVE;
     player->nickname_refused = false;
 }
@@ -3551,11 +3617,13 @@ bool player_ui_nk_find_open(const PlayerUiNk *player) {
 }
 
 /* A text box (the find box, the nickname editor) takes what is typed: SDL's text
-   input brings the characters, Backspace deletes one, and a printable key is not
-   also a shortcut (D, Q, E). Returns true when the event was the box's. */
+   input brings the characters, Backspace deletes one, Ctrl+V (Cmd+V on a Mac) pastes
+   the clipboard's text (#4542), and a printable key is not also a shortcut (D, Q, E).
+   Returns true when the event was the box's. */
 static bool player_ui_take_typing(PlayerUiNk *player, const SDL_Event *event,
                                   void (*type)(PlayerUiNk *, const char *),
-                                  void (*erase)(PlayerUiNk *)) {
+                                  void (*erase)(PlayerUiNk *),
+                                  void (*paste)(PlayerUiNk *)) {
     if (event->type == SDL_EVENT_TEXT_INPUT && event->text.text != NULL) {
         type(player, event->text.text);
         return true;
@@ -3564,6 +3632,12 @@ static bool player_ui_take_typing(PlayerUiNk *player, const SDL_Event *event,
         bool control = (event->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) != 0;
         if (event->key.key == SDLK_BACKSPACE) {
             if (event->type == SDL_EVENT_KEY_DOWN) erase(player);
+            return true;
+        }
+        if (event->key.key == SDLK_V && (event->key.mod & SDL_KMOD_ALT) == 0 &&
+            (event->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0) {
+            /* One paste for each press: a held key's repeats paste nothing more. */
+            if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat) paste(player);
             return true;
         }
         if (!control && event->key.key >= 0x20u && event->key.key < 0x7Fu) return true;
@@ -3671,12 +3745,13 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
         /* The nickname editor takes what is typed as the find box does; Esc or the
            pad's B is its Skip or Cancel, below. */
         if (player_ui_take_typing(player, event, player_ui_nickname_type,
-                                  player_ui_nickname_delete)) {
+                                  player_ui_nickname_delete, player_ui_nickname_paste)) {
             return true;
         }
     } else if (player_ui_nk_find_open(player)) {
         /* Esc or the pad's B clears and closes the find box, below. */
-        if (player_ui_take_typing(player, event, player_ui_find_type, player_ui_find_delete)) {
+        if (player_ui_take_typing(player, event, player_ui_find_type, player_ui_find_delete,
+                                  player_ui_find_paste)) {
             return true;
         }
     } else if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat &&
@@ -5091,12 +5166,20 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.refused_reason = nk_adhoc_relay_server_problem(
                 player_ui_nickname_trimmed(player->nickname_text, typed, sizeof(typed)));
         }
+        model.paste = player->nickname_paste;
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;
         action = player_ui_screen_nickname(player->ui, &model);
         if (action.kind == PLAYER_UI_ACTION_NICKNAME &&
             (unsigned)action.primary == PLAYER_UI_NICKNAME_EDITED) {
             player->nickname_refused = false;
+            player->nickname_paste = UI_KEYBOARD_PASTE_WHOLE;
+            action.kind = PLAYER_UI_ACTION_NONE;
+        } else if (action.kind == PLAYER_UI_ACTION_NICKNAME &&
+                   (unsigned)action.primary == PLAYER_UI_NICKNAME_PASTE) {
+            /* PASTE keeps the focus on itself, so a controller can press it again. */
+            player_ui_nickname_paste(player);
+            player->nickname_focus = 0u;
             action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_NICKNAME &&
                    (player->nickname_is_ra_user || player->nickname_is_ra_password)) {
@@ -5297,6 +5380,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         model.find_open = player->find_open;
         model.find_query = player->find_query;
         model.find_keyboard = player->find_open ? &player->find_keyboard : NULL;
+        model.find_paste = player->find_open ? player->find_paste : UI_KEYBOARD_PASTE_WHOLE;
         model.game_total = player->library_game_total;
         model.page_index = player->library_page;
         model.page_size = page_size;
@@ -5370,8 +5454,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                             : PLAYER_UI_ID_LIBRARY_FIND_DONE);
             } else if (action.title_index == PLAYER_UI_FIND_CANCEL) {
                 player_ui_find_close(player);
+            } else if (action.title_index == PLAYER_UI_FIND_PASTE) {
+                /* PASTE (#4542); the focus stays on it. */
+                player->find_paste = player_ui_paste_clipboard(&player->find_keyboard);
+                if (player->find_paste != UI_KEYBOARD_PASTE_NOTHING) player->library_page = 0u;
             } else {
                 /* A key edited the text (or the letter case): the matches start over. */
+                player->find_paste = UI_KEYBOARD_PASTE_WHOLE;
                 player->library_page = 0u;
             }
             action.kind = PLAYER_UI_ACTION_NONE;
