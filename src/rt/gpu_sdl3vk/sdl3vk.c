@@ -2079,64 +2079,42 @@ static uint32_t osk_key_echo(const SDL_KeyboardEvent *key) {
 /* Modifiers under which a key types or edits instead of acting (paste, AltGr, menu keys). */
 #define OSK_TYPING_MODS (SDL_KMOD_CTRL | SDL_KMOD_GUI | SDL_KMOD_ALT | SDL_KMOD_MODE)
 
-/* A bound key that types a character, while the on-screen keyboard is open (#4234). What
- * follows its key-down tells a key a person pressed from one SDL made up for a soft keyboard's
- * character: SDL sends the made-up key's key-up before the text (SDL_SendKeyboardUnicodeKey,
- * then nativeCommitText), and a pressed key's text with its key-down (WM_CHAR,
- * X11_HandleKeyEvent) and its key-up later. A pressed key acts and its text is not typed;
- * a made-up key only types. */
+/* A bound key while the on-screen keyboard is open (#4234). A key a person pressed carries its
+ * platform key code in raw (a Windows scan code, an X11 keycode, an Android keycode); a key SDL
+ * makes up for a soft keyboard's character carries raw 0 (SDL_SendKeyboardUnicodeKey), and only
+ * types. A pressed key acts on its key-down, and the character it types is dropped: every SDL
+ * path sends that text before the key's key-up (WM_CHAR, X11_HandleKeyEvent,
+ * SDLActivity.handleKeyEvent's commitText), however many polls later. So the drop waits for the
+ * first text event, and ends at the key's key-up, the next key-down, a focus loss or a claim
+ * change; a different character is never dropped. */
 static struct {
-    bool         pending;
+    bool         armed;
     SDL_Scancode scancode;
-    uint32_t     buttons;
-    bool         repeat;
     char         text[5];
     SDL_WindowID window;
-    int          polls;           /* poll ends passed since the key-down */
-} s_osk_key;
-static bool s_osk_soft_text;      /* the next text is a made-up key's: it types */
+} s_osk_drop;
 
 static void osk_key_reset(void) {
-    s_osk_key.pending = false;
-    s_osk_soft_text = false;
+    s_osk_drop.armed = false;
     s_text_composing = false;
 }
 
-static void osk_key_act(void) {
-    s_osk_key.pending = false;
-    queue_osk_buttons(s_osk_key.buttons, s_osk_key.repeat);
-}
-
-/* A bound key-down. text_from >= 0 when the event just before it queued `text` from the
- * queue's count text_from: a key whose text came first (Android's hardware keyboard), whose
- * text is taken back off the queue. */
-static void osk_bound_key(const SDL_KeyboardEvent *key, uint32_t buttons, int text_from,
-                          const char *text) {
-    char echo[5] = {0};
+static void osk_bound_key(const SDL_KeyboardEvent *key, uint32_t buttons) {
     const uint32_t ch = osk_key_echo(key);
-    if (s_osk_key.pending) osk_key_act();   /* an earlier key left undecided was pressed */
-    if (ch) *SDL_UCS4ToUTF8(ch, echo) = '\0';
-    if (!ch || (text_from >= 0 && strcmp(text, echo) == 0)) {
-        if (ch) s_key_count = text_from;
-        queue_osk_buttons(buttons, key->repeat);
-        return;
-    }
-    s_osk_key.pending = true;
-    s_osk_key.scancode = key->scancode;
-    s_osk_key.buttons = buttons;
-    s_osk_key.repeat = key->repeat;
-    memcpy(s_osk_key.text, echo, sizeof echo);
-    s_osk_key.window = key->windowID;
-    s_osk_key.polls = 0;
+    queue_osk_buttons(buttons, key->repeat);
+    s_osk_drop.armed = ch != 0;
+    if (!ch) return;
+    *SDL_UCS4ToUTF8(ch, s_osk_drop.text) = '\0';
+    s_osk_drop.scancode = key->scancode;
+    s_osk_drop.window = key->windowID;
 }
 
-/* A text event while a bound key waits: its own text, from its window, is the pressed key's
- * and is not typed. Returns 1 when it was. */
+/* The first text after a pressed bound key: its own character is dropped, anything else types.
+ * Returns 1 when the text was dropped. */
 static int osk_key_text(const SDL_TextInputEvent *t) {
-    if (!s_osk_key.pending || s_osk_key.window != t->windowID || strcmp(s_osk_key.text, t->text) != 0)
-        return 0;
-    osk_key_act();
-    return 1;
+    if (!s_osk_drop.armed) return 0;
+    s_osk_drop.armed = false;
+    return s_osk_drop.window == t->windowID && strcmp(s_osk_drop.text, t->text) == 0;
 }
 
 static uint32_t gamepad_button(Uint8 button) {
@@ -2414,15 +2392,9 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
 static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
     SDL_Event ev;
-    /* The text the previous event queued, while it is still the queue's tail (osk_bound_key). */
-    int last_text_from = -1;
-    char last_text[5] = {0};
-    SDL_WindowID last_text_window = 0;
     sdl3vk_refresh_cutout();
     while (SDL_PollEvent(&ev)) {
         back_key_as_escape(&ev);
-        const int text_from = last_text_from;
-        last_text_from = -1;
         if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) osk_key_reset();
         /* Device bookkeeping and quit are the window's own, claimed or not. */
         switch (ev.type) {
@@ -2495,15 +2467,16 @@ static void poll_input_on_this_stack(void *arg) {
         }
         switch (ev.type) {
         case SDL_EVENT_KEY_DOWN:
-            /* While an input method composes, every key is the composition's. */
-            if (s_text_claim == SDL3VK_TEXT_OSK && !s_text_composing) {
+            s_osk_drop.armed = false;
+            /* While an input method composes, every key is the composition's. A made-up key
+             * (raw 0) types, or edits as its key does. */
+            if (s_text_claim == SDL3VK_TEXT_OSK && !s_text_composing && ev.key.raw != 0) {
                 const bool soft_enter = (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) &&
                                         screen_keyboard_shown();
                 if (!soft_enter && !(ev.key.mod & OSK_TYPING_MODS)) {
                     const uint32_t buttons = keyboard_button(ev.key.scancode);
                     if (buttons) {
-                        osk_bound_key(&ev.key, buttons,
-                                      last_text_window == ev.key.windowID ? text_from : -1, last_text);
+                        osk_bound_key(&ev.key, buttons);
                         break;
                     }
                 }
@@ -2542,26 +2515,14 @@ static void poll_input_on_this_stack(void *arg) {
             }
             break;
         case SDL_EVENT_KEY_UP:
-            /* Its key-up before its text: a soft keyboard's made-up key, which only types. */
-            if (s_osk_key.pending && ev.key.scancode == s_osk_key.scancode) {
-                s_osk_key.pending = false;
-                s_osk_soft_text = true;
-            }
+            /* The key's text would have come by now: a later one is not its. */
+            if (s_osk_drop.armed && ev.key.scancode == s_osk_drop.scancode) s_osk_drop.armed = false;
             break;
         case SDL_EVENT_TEXT_EDITING:
             if (s_text_claim == SDL3VK_TEXT_OSK) s_text_composing = ev.edit.text && *ev.edit.text;
             break;
         case SDL_EVENT_TEXT_INPUT:
-            if (s_text_claim && !osk_key_text(&ev.text)) {
-                const int from = s_key_count;
-                queue_text_utf8(ev.text.text);
-                if (!s_osk_soft_text && s_key_count > from && strlen(ev.text.text) < sizeof last_text) {
-                    last_text_from = from;
-                    strcpy(last_text, ev.text.text);
-                    last_text_window = ev.text.windowID;
-                }
-            }
-            s_osk_soft_text = false;
+            if (s_text_claim && !osk_key_text(&ev.text)) queue_text_utf8(ev.text.text);
             s_text_composing = false;
             break;
         case SDL_EVENT_MOUSE_MOTION:
@@ -2603,10 +2564,6 @@ static void poll_input_on_this_stack(void *arg) {
         default: break;
         }
     }
-    /* A key's text or key-up is pushed with it by one SDL call, so at most one poll boundary
-     * (Android pushes from its UI thread while this thread polls) falls between them. A key
-     * still undecided at the end of the next poll was pressed. */
-    if (s_osk_key.pending && s_osk_key.polls++ > 0) osk_key_act();
 
     int key_count = 0;
     const bool *k = s_key_state_fn ? s_key_state_fn(&key_count) : SDL_GetKeyboardState(&key_count);
