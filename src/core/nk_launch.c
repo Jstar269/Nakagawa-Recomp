@@ -2197,90 +2197,75 @@ static void launch_stick_changed(const NkMemstickSavePlan *before, const NkMemst
                 continue;
             bool changed = !peer || peer->status != source->status ||
                            !launch_stick_slot_units_same(one, other, source->slot);
-            if (changed && !launch_stick_list_has(list, source->slot))
-                (void)launch_stick_list_add(list, size, source->slot);
+            if (changed && !launch_stick_list_has(list, source->slot) &&
+                !launch_stick_list_add(list, size, source->slot)) {
+                /* Unreadable folders surface again on the next plan. A change may not,
+                   so refuse without offering a partial choice in that case. */
+                if (!unreadable) list[0] = '\0';
+                return;
+            }
         }
     }
 }
 
-/* A refusal of named folders. The ones the user already chose to start without are recorded
-   as left-by-choice, and true asks the caller to plan again. Otherwise the refusal names the
-   others, for the card that offers to start without them. */
-static bool launch_stick_leave_out(NkLaunchSession *session, const NkMemstickPaths *paths,
-                                   const char *folders, const char *code) {
-    const char *slots[64];
-    char copy[sizeof(session->stick_move_folders)];
-    char others[sizeof(session->stick_move_folders)] = "";
+/* Record the card's entire selection before planning, even if a listed folder is readable
+   again. Each nonempty name takes at least two bytes including its newline or final NUL. */
+static bool launch_stick_leave_out(NkLaunchSession *session, const NkMemstickPaths *paths) {
+    char copy[sizeof(session->stick_leave_out)];
+    const char *slots[sizeof(copy) / 2u];
     size_t count = 0u;
-    snprintf(copy, sizeof(copy), "%s", folders);
+    snprintf(copy, sizeof(copy), "%s", session->stick_leave_out);
+    session->stick_leave_out[0] = '\0';
     for (char *line = copy; *line;) {
         size_t span = strcspn(line, "\n");
         char *next = line + span + (line[span] ? 1u : 0u);
         line[span] = '\0';
-        if (count < sizeof(slots) / sizeof(slots[0]) &&
-            launch_stick_list_has(session->stick_leave_out, line)) {
-            slots[count++] = line;
-        } else {
-            (void)launch_stick_list_add(others, sizeof(others), line);
-        }
+        if (*line) slots[count++] = line;
         line = next;
     }
-    if (count) {
-        /* Recorded once: the next plan of this start leaves them out. */
-        session->stick_leave_out[0] = '\0';
-        return nk_memstick_leave_out_sources(
-                   paths->saves, slots, count, code,
-                   launch_stick_written_by(session),
-                   session->last_error, sizeof(session->last_error)) == NK_MEMSTICK_LAYOUT_OK;
-    }
-    snprintf(session->stick_move_folders, sizeof(session->stick_move_folders), "%s", others);
-    snprintf(session->last_error, sizeof(session->last_error), "SAVES_NOT_MOVED: %s", code);
-    return false;
+    const char *reason = session->stick_leave_out_unreadable ? "MIGRATION_SOURCE_UNREADABLE"
+                                                             : "MIGRATION_SOURCE_CHANGING";
+    return nk_memstick_leave_out_sources(paths->saves, slots, count, reason,
+                                         launch_stick_written_by(session), session->last_error,
+                                         sizeof(session->last_error)) == NK_MEMSTICK_LAYOUT_OK;
 }
 
 /* No frozen plan yet: plan the first move and freeze it. */
 static NkMemstickSharedResult launch_stick_begin(NkLaunchSession *session,
                                                  const NkMemstickPaths *paths) {
-    const char *written_by = launch_stick_written_by(session);
+    if (session->stick_leave_out[0] && !launch_stick_leave_out(session, paths))
+        return NK_MEMSTICK_SHARED_REFUSED;
+
     char *err = session->last_error;
     const size_t err_size = sizeof(session->last_error);
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        NkMemstickSavePlan plan;
-        if (!launch_stick_plan(session, paths, &plan)) {
-            snprintf(err, err_size, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE");
-            return NK_MEMSTICK_SHARED_REFUSED;
-        }
-        char folders[sizeof(session->stick_move_folders)] = "";
-        for (size_t i = 0; i < plan.source_count; ++i) {
-            if (plan.sources[i].status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE)
-                (void)launch_stick_list_add(folders, sizeof(folders), plan.sources[i].slot);
-        }
-        if (folders[0]) {
-            nk_memstick_save_plan_free(&plan);
-            if (!launch_stick_leave_out(session, paths, folders, "MIGRATION_SOURCE_UNREADABLE"))
-                return NK_MEMSTICK_SHARED_REFUSED;
-            continue;
-        }
-        NkMemstickSharedResult result = nk_memstick_open_shared(paths->saves, &plan, written_by,
-                                                                 err, err_size);
-        if (result == NK_MEMSTICK_SHARED_REFUSED && strstr(err, "MIGRATION_SOURCE_CHANGING")) {
-            NkMemstickSavePlan again;
-            if (launch_stick_plan(session, paths, &again)) {
-                launch_stick_changed(&plan, &again, false, folders, sizeof(folders));
-                nk_memstick_save_plan_free(&again);
-            }
-            if (folders[0]) {
-                nk_memstick_save_plan_free(&plan);
-                if (!launch_stick_leave_out(session, paths, folders, "MIGRATION_SOURCE_CHANGING"))
-                    return NK_MEMSTICK_SHARED_REFUSED;
-                continue;
-            }
-        }
-        nk_memstick_save_plan_free(&plan);
-        return result;
+    NkMemstickSavePlan plan;
+    if (!launch_stick_plan(session, paths, &plan)) {
+        snprintf(err, err_size, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE");
+        return NK_MEMSTICK_SHARED_REFUSED;
     }
-    snprintf(err, err_size, "SAVES_NOT_MOVED: MIGRATION_SOURCE_CHANGING");
-    return NK_MEMSTICK_SHARED_REFUSED;
+    /* Offer only whole names. Any remaining unreadable folders get the next card. */
+    char *folders = session->stick_move_folders;
+    const size_t size = sizeof(session->stick_move_folders);
+    for (size_t i = 0; i < plan.source_count; ++i) {
+        if (plan.sources[i].status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE &&
+            !launch_stick_list_add(folders, size, plan.sources[i].slot)) break;
+    }
+    if (folders[0]) {
+        nk_memstick_save_plan_free(&plan);
+        snprintf(err, err_size, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE");
+        return NK_MEMSTICK_SHARED_REFUSED;
+    }
+    NkMemstickSharedResult result = nk_memstick_open_shared(
+        paths->saves, &plan, launch_stick_written_by(session), err, err_size);
+    if (result == NK_MEMSTICK_SHARED_REFUSED && strstr(err, "MIGRATION_SOURCE_CHANGING")) {
+        NkMemstickSavePlan again;
+        if (launch_stick_plan(session, paths, &again)) {
+            launch_stick_changed(&plan, &again, false, folders, size);
+            nk_memstick_save_plan_free(&again);
+        }
+    }
+    nk_memstick_save_plan_free(&plan);
+    return result;
 }
 
 static const char *launch_stick_copy_code(NkMemstickCollisionResult result) {
@@ -2380,37 +2365,6 @@ static NkMemstickSharedResult launch_stick_set_aside(NkLaunchSession *session,
     /* One named note, with no path. */
     fprintf(stderr, "[nakagawa] MIGRATION_RESTARTED: the old save folders no longer match the "
             "unfinished first move, so it was set aside and the move planned again from them\n");
-    return NK_MEMSTICK_SHARED_NEEDS_PLAN;
-}
-
-/* "Start without these saves" after a refusal during the copy: the frozen plan still lists the
-   folders, so the attempt is set aside and they are recorded as left by choice before the move
-   is planned again. */
-static NkMemstickSharedResult launch_stick_leave_out_frozen(NkLaunchSession *session,
-                                                            const NkMemstickPaths *paths) {
-    NkMemstickSharedResult ready = launch_stick_set_aside(session, paths);
-    if (ready != NK_MEMSTICK_SHARED_NEEDS_PLAN) return ready;
-    const char *slots[64];
-    char copy[sizeof(session->stick_leave_out)];
-    size_t count = 0u;
-    snprintf(copy, sizeof(copy), "%s", session->stick_leave_out);
-    session->stick_leave_out[0] = '\0';
-    for (char *line = copy; *line && count < sizeof(slots) / sizeof(slots[0]);) {
-        size_t span = strcspn(line, "\n");
-        char *next = line + span + (line[span] ? 1u : 0u);
-        line[span] = '\0';
-        if (*line) slots[count++] = line;
-        line = next;
-    }
-    if (count && nk_memstick_leave_out_sources(paths->saves, slots, count,
-                                               session->stick_leave_out_unreadable
-                                                   ? "MIGRATION_SOURCE_UNREADABLE"
-                                                   : "MIGRATION_SOURCE_CHANGING",
-                                               launch_stick_written_by(session),
-                                               session->last_error,
-                                               sizeof(session->last_error)) !=
-                     NK_MEMSTICK_LAYOUT_OK)
-        return NK_MEMSTICK_SHARED_REFUSED;
     return NK_MEMSTICK_SHARED_NEEDS_PLAN;
 }
 
@@ -2525,7 +2479,7 @@ static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths
                                       sizeof(session->last_error));
     /* "Start without these saves" after a refusal during the copy. */
     if (ready == NK_MEMSTICK_SHARED_MOVING && session->stick_leave_out[0])
-        ready = launch_stick_leave_out_frozen(session, paths);
+        ready = launch_stick_set_aside(session, paths);
     if (ready == NK_MEMSTICK_SHARED_NEEDS_PLAN) ready = launch_stick_begin(session, paths);
     if (ready == NK_MEMSTICK_SHARED_MOVING) {
         /* One restart a start at most: an attempt whose frozen plan no longer matches the old

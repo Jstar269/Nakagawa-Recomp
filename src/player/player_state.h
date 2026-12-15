@@ -751,7 +751,7 @@ typedef struct {
     char launch_runtime_source[192];  /* as PlayerRuntimePackageCacheEntry.runtime_source */
     /* The old save folders a SAVES_NOT_MOVED card names, one per line, for its "Start without
        these saves"; "" for any other card. Folder names only, never a path. */
-    char leave_out_saves[1024];
+    char leave_out_saves[NK_LAUNCH_STICK_FOLDERS_CAPACITY];
     bool leave_out_unreadable;
 } ErrorState;
 
@@ -1304,7 +1304,7 @@ struct PlayerApp {
        request_launch and taken by that launch alone, like launch_without_pack: the game's key
        and the old folders the user chose to leave out of the first move, one per line. */
     char launch_leave_out_key[PLAYER_DISC_ID_KEY_LEN];
-    char launch_leave_out_saves[1024];
+    char launch_leave_out_saves[NK_LAUNCH_STICK_FOLDERS_CAPACITY];
     bool launch_leave_out_unreadable;
     /* The player's version, recorded in the shared stick's layout record when a launch writes
        it first (set by the event loop at start). */
@@ -2717,7 +2717,7 @@ typedef struct {
        folders "Start without these saves" leaves out, and the step the worker calls between
        groups (progress, and false to cancel). Copied into the session before it starts. */
     char stick_written_by[64];
-    char stick_leave_out[1024];
+    char stick_leave_out[NK_LAUNCH_STICK_FOLDERS_CAPACITY];
     bool stick_leave_out_unreadable;
     bool (*stick_move_step)(void *context, size_t groups_done, size_t groups_total);
     void *stick_move_context;

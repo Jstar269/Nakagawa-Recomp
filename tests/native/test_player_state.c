@@ -20982,6 +20982,38 @@ static void test_memstick_stock_entry(const char *self) {
                NK_MEMSTICK_COLLISION_COPIED);
         assert(!strcmp(offer.name, "LEFT00001") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
     }
+
+    /* Before the first plan freezes, the listed folder recovers while the card is open.
+       Leave the save out as promised, then bring it in from the matching game's Saves page. */
+    assert(nk_platform_remove_tree(saves, NULL) && nk_platform_mkdir_p(saves));
+    write_text_file(own, "not a folder");
+    assert(!player_app_launch_game(app, 0));
+    assert(!strcmp(app->last_error.leave_out_saves, game.disc_id));
+    assert(nk_platform_path_missing(paths.record) && nk_remove_utf8(own) == 0);
+    MemstickOldFile recovered;
+    memstick_old_file(&recovered, own, "PSP/SAVEDATA/RECOVER01/DATA.BIN", "now readable");
+    assert(player_app_retry_from_error(app));
+    app->request_launch = false;
+    assert(player_app_launch_game(app, 0));
+    assert(nk_launch_wait(&app->launch_session, 10000) == 0);
+    nk_launch_stop(&app->launch_session);
+    app->is_game_running = false;
+    char active[NK_MAX_PATH + 64];
+    snprintf(active, sizeof(active), "%s%cPSP%cSAVEDATA%cRECOVER01%cDATA.BIN",
+             paths.stick, sep, sep, sep, sep);
+    assert(nk_platform_path_missing(active));
+    assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    source = nk_memstick_layout_find_source(&layout, game.disc_id);
+    assert(source && source->status == NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE);
+    assert(!strcmp(source->reason, "MIGRATION_SOURCE_UNREADABLE"));
+    nk_memstick_layout_free(&layout);
+    memstick_old_files_unchanged(&recovered, 1u);
+    NkMemstickPlanUnit offer;
+    assert(player_app_bring_in_offer(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, "RECOVER01") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
+    assert(player_app_bring_in(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(run_log_contains(active, "now readable"));
+    memstick_old_files_unchanged(&recovered, 1u);
     free(app);
     native_test_assert_real_config_untouched();
     puts("[PLAYER_STATE_TEST] STOCK SHARED STICK ENTRY PASSED");
@@ -21338,6 +21370,25 @@ static void memstick_stopped_set_aside(const NkGameEntry *game, const char *root
 }
 #endif
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static const char *s_batch_saves;
+
+static bool memstick_batch_step(void *context, size_t done, size_t total) {
+    (void)context;
+    (void)total;
+    if (done == 1u) {
+        for (unsigned i = 0; i < 65u; ++i) {
+            char path[NK_MAX_PATH + 32];
+            snprintf(path, sizeof(path), "%s%cTEST%05u", s_batch_saves,
+                     nk_platform_path_separator(), 80000u + i);
+            assert(nk_platform_remove_empty_dir(path));
+            write_text_file(path, "no longer a folder");
+        }
+    }
+    return true;
+}
+#endif
+
 static void test_memstick_stock_restart(const char *self) {
     native_test_create_root("memstick-stock-restart");
     native_test_isolate_user_data_roots();
@@ -21537,6 +21588,70 @@ static void test_memstick_stock_restart(const char *self) {
        tools/test_native_host_backends.py) cannot make that change, so it skips this case and says
        so; the Makefile's player-state test build, which has the seams, runs it. */
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* All 65 folders were in the frozen plan. Restore only the last one on the card.
+       Its save must stay out too, and every confirmed name must reach the record. */
+    for (unsigned i = 0; i < 65u; ++i) {
+        snprintf(file, sizeof(file), "%s%cTEST%05u", saves, sep, 80000u + i);
+        assert(nk_platform_mkdir_p(file));
+    }
+    s_batch_saves = saves;
+    g_player_state_test_stick_move_step = memstick_batch_step;
+    assert(!player_app_launch_game(app, 0));
+    g_player_state_test_stick_move_step = NULL;
+    s_batch_saves = NULL;
+    assert(app->last_error.leave_out_unreadable && strstr(app->last_error.message, "65 ("));
+    const char *list = app->last_error.leave_out_saves;
+    assert(strlen(list) == 65u * 10u - 1u);
+    const char *last = strrchr(list, '\n');
+    assert(last && strlen(last + 1) == 9u);
+    memstick_join(file, sizeof(file), saves, last + 1);
+    assert(nk_remove_utf8(file) == 0);
+    memstick_old_file(&added, file, "PSP/SAVEDATA/RECOVER01/DATA.BIN", "last recovered");
+    assert(player_app_retry_from_error(app));
+    app->request_launch = false;
+    assert(player_app_launch_game(app, 0));
+    memstick_restart_end(&app->launch_session, &paths);
+    app->is_game_running = false;
+    memstick_join(file, sizeof(file), paths.stick, "PSP/SAVEDATA/RECOVER01/DATA.BIN");
+    assert(nk_platform_path_missing(file));
+    memstick_old_files_unchanged(&added, 1u);
+    memstick_old_files_unchanged(old, 3u);
+    NkMemstickLayout batch;
+    assert(nk_memstick_layout_read(saves, &batch, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    for (unsigned i = 0; i < 65u; ++i) {
+        char slot[16];
+        snprintf(slot, sizeof(slot), "TEST%05u", 80000u + i);
+        const NkMemstickSource *source = nk_memstick_layout_find_source(&batch, slot);
+        assert(source && source->status == NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE);
+        assert(!strcmp(source->reason, "MIGRATION_SOURCE_UNREADABLE"));
+    }
+    nk_memstick_layout_free(&batch);
+
+    /* Initial planning: 102 nine-character names fit. Only the remaining folder needs
+       another decision, and the first batch must already be recorded in full. */
+    memstick_restart_fresh(saves, &game, own, retired, sizeof(own), old);
+    for (unsigned i = 0; i < 103u; ++i) {
+        snprintf(file, sizeof(file), "%s%cTEST%05u", saves, sep, 80000u + i);
+        write_text_file(file, "not a folder");
+    }
+    assert(!player_app_launch_game(app, 0));
+    assert(strstr(app->last_error.message, "102 ("));
+    assert(strlen(app->last_error.leave_out_saves) == 102u * 10u - 1u);
+    assert(player_app_retry_from_error(app));
+    app->request_launch = false;
+    assert(!player_app_launch_game(app, 0));
+    assert(!strcmp(app->last_error.leave_out_saves, "TEST80102"));
+    assert(nk_memstick_layout_read(saves, &batch, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    assert(batch.source_count == 102u && !nk_memstick_layout_find_source(&batch, "TEST80102"));
+    nk_memstick_layout_free(&batch);
+    assert(player_app_retry_from_error(app));
+    app->request_launch = false;
+    assert(player_app_launch_game(app, 0));
+    memstick_restart_end(&app->launch_session, &paths);
+    app->is_game_running = false;
+    memstick_old_files_unchanged(old, 3u);
+
+    memstick_restart_fresh(saves, &game, own, retired, sizeof(own), old);
     /* One folder changes while another becomes unreadable. Only the latter belongs on
        this card, and only that folder may be omitted by accepting it. */
     char unreadable[NK_MAX_PATH + 32];
