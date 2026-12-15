@@ -1702,6 +1702,27 @@ static void tkey_text(const char *text) {
     SDL_PushEvent(&ev);
 }
 
+static void tkey_mod_event(SDL_Scancode sc, SDL_Keycode key, SDL_Keymod mod, bool down) {
+    tkey_event(sc, key, mod, down, false);
+}
+
+/* What the keyboard queued since the last take, against `want` (a key, and for TEXT its
+ * character). Prints the sequence by name on a difference. */
+typedef struct { int key; uint32_t cp; } TkeyWant;
+static int tkey_queued(const char *seq, const TkeyWant *want, int n_want) {
+    Sdl3VkKeyEvent kev[16];
+    const int n = sdl3vk_take_key_events(kev, 16);
+    int same = n == n_want;
+    for (int i = 0; same && i < n; i++)
+        same = kev[i].key == want[i].key && (want[i].key != SDL3VK_KEY_TEXT || kev[i].codepoint == want[i].cp);
+    if (!same) {
+        fprintf(stderr, "text_keys_selftest: %s: queued", seq);
+        for (int i = 0; i < n; i++) fprintf(stderr, " %d/U+%04X", kev[i].key, (unsigned)kev[i].codepoint);
+        fprintf(stderr, " (want %d event(s))\n", n_want);
+    }
+    return same;
+}
+
 static int sdl3vk_text_keys_selftest(void) {
     int ok = 1;
     if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) {
@@ -1832,6 +1853,106 @@ static int sdl3vk_text_keys_selftest(void) {
             TKEY_CHECK(kev[i].key == SDL3VK_KEY_TEXT && kev[i].codepoint == want[i],
                        "free text %d: got key %d, U+%04X; wanted U+%04X",
                        i, kev[i].key, (unsigned)kev[i].codepoint, (unsigned)want[i]);
+    }
+
+    /* The event orders SDL 3.4.22 delivers for one character, default profile (X Cross, Z
+     * Circle, Q L). Each case is named for the SDL path that makes its order. */
+    nk_input_profile_init_default(&s_input_profile);
+    {
+        const SDL_Keymod sh = SDL_KMOD_LSHIFT;
+        /* Android soft keyboard: SDLInputConnection.updateText calls
+         * SDL_SendKeyboardUnicodeKey per character (key-down, key-up; Shift around a capital),
+         * then nativeCommitText once. "Zx", then "X", then "xx" in one commit: all type. */
+        s_screen_keyboard_shown = 1;
+        tkey_set(SDL_SCANCODE_Z, true); tkey_set(SDL_SCANCODE_Z, false);
+        tkey_set(SDL_SCANCODE_X, true); tkey_set(SDL_SCANCODE_X, false);
+        tkey_text("zx");
+        tkey_mod_event(SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, sh, true);
+        tkey_mod_event(SDL_SCANCODE_X, SDLK_X, sh, true); tkey_mod_event(SDL_SCANCODE_X, SDLK_X, sh, false);
+        tkey_mod_event(SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL_KMOD_NONE, false);
+        tkey_text("X");
+        for (int i = 0; i < 2; i++) {
+            tkey_set(SDL_SCANCODE_X, true); tkey_set(SDL_SCANCODE_X, false);
+            tkey_text("x");
+        }
+        seen = mbtn_test_sample(&lx, &ly);
+        const TkeyWant soft[] = { { SDL3VK_KEY_TEXT, 'z' }, { SDL3VK_KEY_TEXT, 'x' }, { SDL3VK_KEY_TEXT, 'X' },
+                                  { SDL3VK_KEY_TEXT, 'x' }, { SDL3VK_KEY_TEXT, 'x' } };
+        TKEY_CHECK(tkey_queued("android soft keyboard (key-down, key-up, text)", soft, 5) && seen == 0,
+                   "android soft keyboard: the made-up keys acted (guest 0x%x)", seen);
+        /* The same with a poll falling between the made-up key and its key-up and text (the
+         * UI thread pushes while this thread polls). */
+        tkey_set(SDL_SCANCODE_Z, true);
+        (void)mbtn_test_sample(&lx, &ly);
+        tkey_set(SDL_SCANCODE_Z, false);
+        tkey_text("z");
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant soft_split[] = { { SDL3VK_KEY_TEXT, 'z' } };
+        TKEY_CHECK(tkey_queued("android soft keyboard split by a poll", soft_split, 1), "see above");
+        s_screen_keyboard_shown = 0;
+
+        /* Windows (WM_KEYDOWN, then the WM_CHAR TranslateMessage posts, then WM_KEYUP) and X11
+         * without an input method (X11_HandleKeyEvent: key-down and text together): select. */
+        tkey_set(SDL_SCANCODE_X, true); tkey_text("x"); tkey_set(SDL_SCANCODE_X, false);
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant select[] = { { SDL3VK_KEY_ENTER, 0 } };
+        TKEY_CHECK(tkey_queued("windows / x11 (key-down, text, key-up)", select, 1), "see above");
+
+        /* Android hardware keyboard with the text first: the text comes off the queue. */
+        tkey_text("x"); tkey_set(SDL_SCANCODE_X, true); tkey_set(SDL_SCANCODE_X, false);
+        (void)mbtn_test_sample(&lx, &ly);
+        TKEY_CHECK(tkey_queued("android hardware keyboard (text, key-down, key-up)", select, 1), "see above");
+
+        /* Android hardware keyboard with the key-down first and a poll before its text. */
+        tkey_set(SDL_SCANCODE_X, true);
+        (void)mbtn_test_sample(&lx, &ly);
+        tkey_text("x"); tkey_set(SDL_SCANCODE_X, false);
+        (void)mbtn_test_sample(&lx, &ly);
+        TKEY_CHECK(tkey_queued("android hardware keyboard split by a poll (key-down | text, key-up)",
+                               select, 1), "see above");
+
+        /* A key whose text never comes acts one poll later, and a text after that types. */
+        tkey_set(SDL_SCANCODE_X, true);
+        (void)mbtn_test_sample(&lx, &ly);
+        (void)mbtn_test_sample(&lx, &ly);
+        tkey_text("x");
+        (void)mbtn_test_sample(&lx, &ly);
+        tkey_set(SDL_SCANCODE_X, false);
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant stale[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, 'x' } };
+        TKEY_CHECK(tkey_queued("bounded echo (key-down, two polls, then a later text)", stale, 2), "see above");
+
+        /* An input method composing (Windows IME, X11 XIM): the editing keys still edit and
+         * a bound key does not act. */
+        SDL_Event edit = { .edit = { .type = SDL_EVENT_TEXT_EDITING, .text = "k" } };
+        SDL_PushEvent(&edit);
+        tkey_mod_event(SDL_SCANCODE_BACKSPACE, SDLK_BACKSPACE, SDL_KMOD_NONE, true);
+        tkey_mod_event(SDL_SCANCODE_BACKSPACE, SDLK_BACKSPACE, SDL_KMOD_NONE, false);
+        tkey_set(SDL_SCANCODE_X, true); tkey_set(SDL_SCANCODE_X, false);
+        tkey_mod_event(SDL_SCANCODE_ESCAPE, SDLK_ESCAPE, SDL_KMOD_NONE, true);
+        tkey_mod_event(SDL_SCANCODE_ESCAPE, SDLK_ESCAPE, SDL_KMOD_NONE, false);
+        edit.edit.text = "";
+        SDL_PushEvent(&edit);
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant composing[] = { { SDL3VK_KEY_BACKSPACE, 0 }, { SDL3VK_KEY_ESCAPE, 0 } };
+        TKEY_CHECK(tkey_queued("ime composing (editing keys during a composition)", composing, 2), "see above");
+
+        /* X11 AltGr (SDL_KMOD_MODE), as Windows' Ctrl+Alt: the AltGr character types. */
+        tkey_mod_event(SDL_SCANCODE_Q, SDLK_Q, SDL_KMOD_MODE, true);
+        tkey_text("@");
+        tkey_mod_event(SDL_SCANCODE_Q, SDLK_Q, SDL_KMOD_NONE, false);
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant altgr[] = { { SDL3VK_KEY_TEXT, '@' } };
+        TKEY_CHECK(tkey_queued("x11 altgr (key-down with MODE, text)", altgr, 1), "see above");
+
+        /* A dialog handing the claim straight to the keyboard keeps what is queued. */
+        sdl3vk_set_text_claim(SDL3VK_TEXT_DIALOG);
+        tkey_mod_event(SDL_SCANCODE_UP, SDLK_UP, SDL_KMOD_NONE, true);
+        tkey_mod_event(SDL_SCANCODE_UP, SDLK_UP, SDL_KMOD_NONE, false);
+        (void)mbtn_test_sample(&lx, &ly);
+        sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+        const TkeyWant handed[] = { { SDL3VK_KEY_UP, 0 } };
+        TKEY_CHECK(tkey_queued("dialog to keyboard claim", handed, 1), "see above");
     }
     sdl3vk_set_text_claim(0);
     nk_input_profile_init_default(&s_input_profile);

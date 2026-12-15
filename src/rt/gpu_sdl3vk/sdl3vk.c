@@ -2070,12 +2070,73 @@ static void queue_osk_buttons(uint32_t buttons, bool repeat) {
     }
 }
 
-/* SDL's text event has no scancode or origin. Match only the immediate, identical single
- * character from this window, using the current keyboard layout and modifiers. Never arm
- * a match during composition or for clipboard shortcuts. */
+/* The character a bound key types under the current layout and modifiers, or 0. */
 static uint32_t osk_key_echo(const SDL_KeyboardEvent *key) {
     const SDL_Keycode ch = SDL_GetKeyFromScancode(key->scancode, key->mod, false);
     return ch >= 0x20 && ch != 0x7F && ch <= 0x10FFFF ? ch : 0;
+}
+
+/* Modifiers under which a key types or edits instead of acting (paste, AltGr, menu keys). */
+#define OSK_TYPING_MODS (SDL_KMOD_CTRL | SDL_KMOD_GUI | SDL_KMOD_ALT | SDL_KMOD_MODE)
+
+/* A bound key that types a character, while the on-screen keyboard is open (#4234). What
+ * follows its key-down tells a key a person pressed from one SDL made up for a soft keyboard's
+ * character: SDL sends the made-up key's key-up before the text (SDL_SendKeyboardUnicodeKey,
+ * then nativeCommitText), and a pressed key's text with its key-down (WM_CHAR,
+ * X11_HandleKeyEvent) and its key-up later. A pressed key acts and its text is not typed;
+ * a made-up key only types. */
+static struct {
+    bool         pending;
+    SDL_Scancode scancode;
+    uint32_t     buttons;
+    bool         repeat;
+    char         text[5];
+    SDL_WindowID window;
+    int          polls;           /* poll ends passed since the key-down */
+} s_osk_key;
+static bool s_osk_soft_text;      /* the next text is a made-up key's: it types */
+
+static void osk_key_reset(void) {
+    s_osk_key.pending = false;
+    s_osk_soft_text = false;
+    s_text_composing = false;
+}
+
+static void osk_key_act(void) {
+    s_osk_key.pending = false;
+    queue_osk_buttons(s_osk_key.buttons, s_osk_key.repeat);
+}
+
+/* A bound key-down. text_from >= 0 when the event just before it queued `text` from the
+ * queue's count text_from: a key whose text came first (Android's hardware keyboard), whose
+ * text is taken back off the queue. */
+static void osk_bound_key(const SDL_KeyboardEvent *key, uint32_t buttons, int text_from,
+                          const char *text) {
+    char echo[5] = {0};
+    const uint32_t ch = osk_key_echo(key);
+    if (s_osk_key.pending) osk_key_act();   /* an earlier key left undecided was pressed */
+    if (ch) *SDL_UCS4ToUTF8(ch, echo) = '\0';
+    if (!ch || (text_from >= 0 && strcmp(text, echo) == 0)) {
+        if (ch) s_key_count = text_from;
+        queue_osk_buttons(buttons, key->repeat);
+        return;
+    }
+    s_osk_key.pending = true;
+    s_osk_key.scancode = key->scancode;
+    s_osk_key.buttons = buttons;
+    s_osk_key.repeat = key->repeat;
+    memcpy(s_osk_key.text, echo, sizeof echo);
+    s_osk_key.window = key->windowID;
+    s_osk_key.polls = 0;
+}
+
+/* A text event while a bound key waits: its own text, from its window, is the pressed key's
+ * and is not typed. Returns 1 when it was. */
+static int osk_key_text(const SDL_TextInputEvent *t) {
+    if (!s_osk_key.pending || s_osk_key.window != t->windowID || strcmp(s_osk_key.text, t->text) != 0)
+        return 0;
+    osk_key_act();
+    return 1;
 }
 
 static uint32_t gamepad_button(Uint8 button) {
@@ -2353,13 +2414,16 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
 static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
     SDL_Event ev;
-    char key_echo[5] = {0};
-    SDL_WindowID echo_window = 0;
+    /* The text the previous event queued, while it is still the queue's tail (osk_bound_key). */
+    int last_text_from = -1;
+    char last_text[5] = {0};
+    SDL_WindowID last_text_window = 0;
     sdl3vk_refresh_cutout();
     while (SDL_PollEvent(&ev)) {
         back_key_as_escape(&ev);
-        if (ev.type != SDL_EVENT_TEXT_INPUT) key_echo[0] = '\0';
-        if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) s_text_composing = false;
+        const int text_from = last_text_from;
+        last_text_from = -1;
+        if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) osk_key_reset();
         /* Device bookkeeping and quit are the window's own, claimed or not. */
         switch (ev.type) {
         case SDL_EVENT_QUIT: s_quit_requested = 1; break;
@@ -2431,19 +2495,15 @@ static void poll_input_on_this_stack(void *arg) {
         }
         switch (ev.type) {
         case SDL_EVENT_KEY_DOWN:
-            if (s_text_claim == SDL3VK_TEXT_OSK) {
-                if (s_text_composing) break;
+            /* While an input method composes, every key is the composition's. */
+            if (s_text_claim == SDL3VK_TEXT_OSK && !s_text_composing) {
                 const bool soft_enter = (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) &&
                                         screen_keyboard_shown();
-                if (!soft_enter && !(ev.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI))) {
+                if (!soft_enter && !(ev.key.mod & OSK_TYPING_MODS)) {
                     const uint32_t buttons = keyboard_button(ev.key.scancode);
                     if (buttons) {
-                        queue_osk_buttons(buttons, ev.key.repeat);
-                        const uint32_t echo = osk_key_echo(&ev.key);
-                        if (echo) {
-                            *SDL_UCS4ToUTF8(echo, key_echo) = '\0';
-                            echo_window = ev.key.windowID;
-                        }
+                        osk_bound_key(&ev.key, buttons,
+                                      last_text_window == ev.key.windowID ? text_from : -1, last_text);
                         break;
                     }
                 }
@@ -2481,14 +2541,27 @@ static void poll_input_on_this_stack(void *arg) {
                     key_queue_push(key, 0);
             }
             break;
+        case SDL_EVENT_KEY_UP:
+            /* Its key-up before its text: a soft keyboard's made-up key, which only types. */
+            if (s_osk_key.pending && ev.key.scancode == s_osk_key.scancode) {
+                s_osk_key.pending = false;
+                s_osk_soft_text = true;
+            }
+            break;
         case SDL_EVENT_TEXT_EDITING:
             if (s_text_claim == SDL3VK_TEXT_OSK) s_text_composing = ev.edit.text && *ev.edit.text;
             break;
         case SDL_EVENT_TEXT_INPUT:
-            if (s_text_claim && (!key_echo[0] || echo_window != ev.text.windowID ||
-                                 strcmp(key_echo, ev.text.text) != 0))
+            if (s_text_claim && !osk_key_text(&ev.text)) {
+                const int from = s_key_count;
                 queue_text_utf8(ev.text.text);
-            key_echo[0] = '\0';
+                if (!s_osk_soft_text && s_key_count > from && strlen(ev.text.text) < sizeof last_text) {
+                    last_text_from = from;
+                    strcpy(last_text, ev.text.text);
+                    last_text_window = ev.text.windowID;
+                }
+            }
+            s_osk_soft_text = false;
             s_text_composing = false;
             break;
         case SDL_EVENT_MOUSE_MOTION:
@@ -2530,6 +2603,10 @@ static void poll_input_on_this_stack(void *arg) {
         default: break;
         }
     }
+    /* A key's text or key-up is pushed with it by one SDL call, so at most one poll boundary
+     * (Android pushes from its UI thread while this thread polls) falls between them. A key
+     * still undecided at the end of the next poll was pressed. */
+    if (s_osk_key.pending && s_osk_key.polls++ > 0) osk_key_act();
 
     int key_count = 0;
     const bool *k = s_key_state_fn ? s_key_state_fn(&key_count) : SDL_GetKeyboardState(&key_count);
@@ -2866,9 +2943,11 @@ static void set_text_input_on_this_stack(void *arg) {
  * keys, so a keyboard opened now does not act on keys pressed before it. */
 void sdl3vk_set_text_claim(int mode) {
     if (mode == s_text_claim) return;
+    const int was_on = s_text_claim != SDL3VK_TEXT_NONE;
     int on = mode != SDL3VK_TEXT_NONE;
     s_text_claim = mode;
-    s_text_composing = false;
+    osk_key_reset();
+    if (on == was_on) return;     /* a dialog handing over to the keyboard keeps the claim */
     if (on) {
         s_key_head = 0;
         s_key_count = 0;
