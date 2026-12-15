@@ -66,7 +66,7 @@ body:
         - label: "Step 10: Error card wording"
         - label: "Step 11: F3 overlay and pause in a running package"
         - label: "Step 12: Quit (clean exit with return code 0)"
-        - label: "Step 13: Log and report locations to attach"
+        - label: "Step 13: Check logs and choose safe excerpts"
 
   - type: textarea
     id: notes
@@ -81,5 +81,5 @@ body:
     id: logs
     attributes:
       label: Sanitized log excerpt
-      description: Optional. Relevant lines from build or player logs (omit private paths).
+      description: Optional. Paste only relevant reviewed lines. Leave out private paths, names, credentials and game-derived data. Do not upload full logs, saves or raw captures.
       render: text

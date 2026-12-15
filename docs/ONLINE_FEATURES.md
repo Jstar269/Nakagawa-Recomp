@@ -117,7 +117,7 @@ RetroAchievements permits recompilations and decompilations to use existing sets
 without prior approval. Its policy for Hardcore support is still under development and has no announced
 release date. [RetroAchievements announcement, December 6, 2026](https://retroachievements.org/forums/topic/38675?comment=453458).
 
-- **Settings > Online and developer options** has an **Achievements** switch, off by default. Turning it on shows a consent
+- **Settings > Online and developer** has an **Achievements** switch, off by default. Turning it on shows a consent
   screen that names `retroachievements.org` and `media.retroachievements.org` and lists every data
   field. The player's requests go to `https://retroachievements.org/dorequest.php` over the existing
   player HTTPS transport; the achievement badge pictures come from `media.retroachievements.org`, and
