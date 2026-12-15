@@ -1322,6 +1322,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         row->tag = player_ui_enhanced_tag(p);
         row->value = player_enhanced_part_label(p, library);
         row->on = library != 0;
+        row->stored_on = row->on;
         if (title < 0 && preset && preset->part[p] >= 0) {
             snprintf(player->enhanced_values[p], sizeof(player->enhanced_values[p]),
                      NK_UI_STR(ADAPTER_PART_VALUE_WITH_PRESET),

@@ -33,7 +33,8 @@ typedef struct {
 typedef enum {
     NK_UI_CUSTOM_SLOT_PROMPT = 1,
     NK_UI_CUSTOM_SLOT_SHAPES = 2,
-    NK_UI_CUSTOM_SLOT_IMAGE = 3
+    NK_UI_CUSTOM_SLOT_IMAGE = 3,
+    NK_UI_CUSTOM_SLOT_TOGGLE = 4
 } NkUiCustomSlotKind;
 
 typedef struct {
@@ -42,6 +43,8 @@ typedef struct {
     NkUiShapeArt art;
     NkUiImageArt image;
     float image_alpha;      /* how far the image has faded in, 0..1 */
+    bool toggle_on;
+    bool toggle_disabled;
 } NkUiCustomSlot;
 
 /* A picture's fade: art that reaches a place already on screen eases in over
@@ -884,9 +887,6 @@ void nk_ui_button_configuration(const NkUi *ui, uint32_t flags,
     } else if (primary) {
         style->fill_rgba = ui->theme.accent_dark;
         style->border_rgba = ui->theme.accent_dark;
-    } else if ((flags & NK_UI_BUTTON_ON) != 0u) {
-        style->fill_rgba = ui->theme.surface_high;
-        style->border_rgba = ui->theme.accent_dark;
     } else {
         style->fill_rgba = 0x00000000u;
         style->border_rgba = ui->theme.line_strong;
@@ -905,9 +905,6 @@ uint32_t nk_ui_button_text_rgba(const NkUi *ui, uint32_t flags) {
     }
     if ((flags & NK_UI_BUTTON_DANGER) != 0u) {
         return ui->theme.error;
-    }
-    if ((flags & NK_UI_BUTTON_ON) != 0u) {
-        return ui->theme.accent_dark;
     }
     return ui->theme.paper;
 }
@@ -1060,6 +1057,10 @@ static float nk_ui_measure_logical(const NkUi *ui, const NkUiTextStyle *style,
 
 float nk_ui_text_scale(const NkUi *ui) {
     return ui != NULL ? ui->text_scale : 1.0f;
+}
+
+float nk_ui_density(const NkUi *ui) {
+    return ui != NULL ? ui->scale.density : 1.0f;
 }
 
 float nk_ui_layout_width(const NkUi *ui) {
@@ -1672,6 +1673,61 @@ bool nk_ui_prompt_glyph_in(NkUi *ui, NkUiId id, NkUiPromptStyle style, NkUiPromp
     return true;
 }
 
+/* Round the track once. Insetting a second Clay box can move just one
+   edge a pixel at fractional density, and a Clay border is in logical units. */
+#define NK_UI_TOGGLE_HEIGHT 26.0f
+#define NK_UI_TOGGLE_KNOB 20.0f
+
+void nk_ui_toggle_content(NkUi *ui, NkUiId id, const char *label, bool on, bool disabled) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiLayout group = {0};
+    NkUiLayout track = {0};
+    NkUiCustomSlot *slot = nk_ui_custom_slot(ui);
+    if (slot == NULL) return;
+    slot->kind = NK_UI_CUSTOM_SLOT_TOGGLE;
+    slot->toggle_on = on;
+    slot->toggle_disabled = disabled;
+    group.direction = NK_UI_LAYOUT_ROW;
+    group.width.kind = group.height.kind = NK_UI_SIZE_FIT;
+    group.align_y = NK_UI_ALIGN_CENTER;
+    group.gap = NK_UI_SPACE_2;
+    track.width = (NkUiSizing){NK_UI_SIZE_FIXED, NK_UI_TOGGLE_WIDTH, 0.0f, 0.0f};
+    track.height = (NkUiSizing){NK_UI_SIZE_FIXED, NK_UI_TOGGLE_HEIGHT, 0.0f, 0.0f};
+    if (!nk_ui_begin_container(ui, nk_ui_child_id(id, 6u), &group, NULL)) return;
+    nk_ui_text_role(ui, id, label ? nk_ui_caps(ui, label)
+                                  : on ? NK_UI_STR(OVERLAY_SETTINGS_TOGGLE_ON)
+                                       : NK_UI_STR(OVERLAY_SETTINGS_TOGGLE_OFF),
+                    NK_UI_TYPE_LABEL_S, disabled ? theme->dim : on ? theme->paper : theme->muted);
+    if (nk_ui_clay_open_element(ui->clay, nk_ui_child_id(id, 4u), &track, NULL, slot)) {
+        nk_ui_clay_close_container(ui->clay);
+    } else {
+        ui->frame_ok = false;
+    }
+    nk_ui_end_container(ui);
+}
+
+static bool nk_ui_paint_toggle(NkUi *ui, NkUiId id, NkUiRect rect, float density,
+                               bool on, bool disabled) {
+    const NkUiTheme *theme = &ui->theme;
+    const int w = nk_ui_round_edge(NK_UI_TOGGLE_WIDTH, density);
+    const int h = nk_ui_round_edge(NK_UI_TOGGLE_HEIGHT, density);
+    const int d = nk_ui_round_edge(NK_UI_TOGGLE_KNOB, density);
+    const int pad = (h - d) / 2;
+    NkUiRect track = {(float)nk_ui_round_edge(rect.x, density),
+                      (float)nk_ui_round_edge(rect.y, density), (float)w, (float)h};
+    NkUiRect knob = {track.x + (on ? w - pad - d : pad), track.y + pad, (float)d, (float)d};
+    uint32_t fill = on && !disabled ? theme->accent_dark : theme->line_strong;
+    uint32_t dot = disabled ? theme->dim : on ? theme->ink : theme->muted;
+    if (!nk_ui_draw_add_rect(&ui->draw, track, 1.0f, NK_UI_RADIUS_PILL, fill, id)) return false;
+    if (!on || disabled) {
+        float radii[4] = {NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL};
+        uint32_t edge = disabled ? theme->selected_neutral_edge_dimmed : theme->selected_neutral_edge;
+        if (!nk_ui_draw_add_border_corners(&ui->draw, track, 1.0f, NK_UI_BORDER_HAIRLINE,
+                                            radii, edge, id)) return false;
+    }
+    return nk_ui_draw_add_rect(&ui->draw, knob, 1.0f, NK_UI_RADIUS_PILL, dot, nk_ui_child_id(id, 1u));
+}
+
 bool nk_ui_shapes(NkUi *ui, NkUiId id, NkUiSizing width, NkUiSizing height,
                   const NkUiShapeArt *art) {
     NkUiCustomSlot *slot;
@@ -1888,6 +1944,9 @@ static bool nk_ui_paint_custom(void *user, void *data, NkUiRect rect, float dens
     const NkUiCustomSlot *slot = (const NkUiCustomSlot *)data;
     if (ui == NULL || slot == NULL) {
         return true;
+    }
+    if (slot->kind == NK_UI_CUSTOM_SLOT_TOGGLE) {
+        return nk_ui_paint_toggle(ui, element_id, rect, density, slot->toggle_on, slot->toggle_disabled);
     }
     if (slot->kind == NK_UI_CUSTOM_SLOT_PROMPT) {
         return nk_ui_prompt_draw(&ui->draw, &slot->prompt, rect, density, element_id);

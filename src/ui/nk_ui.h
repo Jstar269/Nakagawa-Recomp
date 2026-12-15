@@ -382,10 +382,7 @@ enum {
     /* A pointer target inside a control that takes the keys (one choice in a row of
        choices): it can be hovered and clicked, and no directional move, Tab or first
        focus lands on it. The screen moves focus back to the owning control. */
-    NK_UI_BUTTON_POINTER_ONLY = 1u << 9,
-    /* A setting in effect (a switch that is On): outlined and lettered in the accent on a
-       raised ground, so it never reads as the focused control or the primary action. */
-    NK_UI_BUTTON_ON = 1u << 10
+    NK_UI_BUTTON_POINTER_ONLY = 1u << 9
 };
 
 /* Device scale and edge rounding are shared helpers for hosts and tests. The
@@ -482,6 +479,8 @@ int nk_ui_list_line_count(const NkUi *ui, const char *list, const NkUiTextStyle 
    it: only type grows, so a screen that reserves room for a run of text in
    logical px reserves it from the text's own measurements, not a constant. */
 float nk_ui_text_scale(const NkUi *ui);
+/* Device pixels per layout unit, including the small-window fit. */
+float nk_ui_density(const NkUi *ui);
 /* The width the layout has (NkUiScale.logical_w for the last viewport set). */
 float nk_ui_layout_width(const NkUi *ui);
 /* How wide `text` lays out in `style` on one line, in layout units, at the

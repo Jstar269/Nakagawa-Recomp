@@ -868,12 +868,16 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
     theme = nk_ui_theme(ui);
     shown = model->rows != NULL ? model->row_count : 0u;
     if (shown > PLAYER_UI_CHEATS_ROW_CAP) shown = PLAYER_UI_CHEATS_ROW_CAP;
+    /* In small windows allow room for the explanation beside a full-height
+       switch. Keep the original line length for the file's diagnostics. */
+    bool wide = nk_ui_density(ui) < 1.0f && model->logical_width >= 1120.0f;
     inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                            model->logical_height > 80.0f ? model->logical_height : 800.0f,
-                           720.0f);
+                           wide ? 1120.0f : 720.0f);
     if (inner <= 0.0f) return result;
     body = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
-    text_width = inner - 2.0f * 14.0f;
+    text_width = (wide ? 720.0f - NK_UI_DIALOG_PAD_LEFT - NK_UI_DIALOG_PAD_RIGHT : inner) -
+                 2.0f * 14.0f;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(REMOVE_CHEATS_HEADING), theme->accent_dark);
     nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title, NK_UI_STR(REMOVE_SAVES_GAME_FALLBACK)),
                     NK_UI_TYPE_TITLE, theme->paper);
@@ -889,13 +893,16 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
         nk_ui_text_role(ui, FLOW_ID_MESSAGE, nk_ui_text_break(ui, model->note, &body, inner), NK_UI_TYPE_BODY_S,
                         note_rgba(theme, model->note_kind));
     }
+    NkUiLayout actions = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_4);
+    actions.align_y = NK_UI_ALIGN_CENTER;
+    bool beside = wide && nk_ui_begin_container(ui, nk_ui_child_id(FLOW_ID_ACTIONS, 0u), &actions, NULL);
     {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         NkUiFlowRow flow;
         const char *label = model->switch_on ? NK_UI_STR(REMOVE_CHEATS_SWITCH_ON) : NK_UI_STR(REMOVE_CHEATS_SWITCH_OFF);
         if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
-            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, 0u));
-            if (nk_ui_button(ui, PLAYER_UI_ID_CHEATS_SWITCH, label, 0u)) {
+            nk_ui_flow_item(ui, &flow, nk_ui_toggle_width(ui, label));
+            if (nk_ui_toggle(ui, PLAYER_UI_ID_CHEATS_SWITCH, label, model->switch_on, 0u)) {
                 result = action(PLAYER_UI_ACTION_CHEATS, model->title_index,
                                 (PlayerUiPrimaryAction)PLAYER_UI_CHEATS_SWITCH);
             }
@@ -907,9 +914,11 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
         }
     }
     if (model->status != NULL && model->status[0] != '\0') {
-        nk_ui_text_role(ui, FLOW_ID_STATUS, nk_ui_text_break(ui, model->status, &body, inner), NK_UI_TYPE_BODY_S,
-                        note_rgba(theme, model->status_kind));
+        float room = beside ? text_width : inner;
+        nk_ui_text_role(ui, FLOW_ID_STATUS, nk_ui_text_break(ui, model->status, &body, room),
+                        NK_UI_TYPE_BODY_S, note_rgba(theme, model->status_kind));
     }
+    if (beside) nk_ui_end_container(ui);
     if (model->total > 0u && shown > 0u) {
         /* The count, with PREVIOUS and NEXT beside it, above the list: paging stays on screen
            however long the rows' reasons are. */
@@ -946,27 +955,37 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
                 const PlayerUiCheatsRow *cheat = &model->rows[i];
                 NkUiLayout line = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
                 const bool cannot_run = cheat->reason != NULL && cheat->reason[0] != '\0';
-                const char *label = cheat->on ? NK_UI_STR(REMOVE_CHEATS_TURN_OFF)
-                                              : NK_UI_STR(REMOVE_CHEATS_TURN_ON);
                 uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT |
                                  (!cheat->on && !cheat->can_turn_on ? NK_UI_BUTTON_DISABLED : 0u);
-                line.align_y = NK_UI_ALIGN_CENTER;
+                line.align_y = wide && cannot_run ? NK_UI_ALIGN_START : NK_UI_ALIGN_CENTER;
                 if (nk_ui_begin_container(ui, (NkUiId)(FLOW_ID_ITEMS + (NkUiId)i), &line, NULL)) {
+                    NkUiLayout words = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(text_width),
+                                                   sizing_fit(), NK_UI_SPACE_1);
+                    bool group = cannot_run && wide &&
+                                 nk_ui_begin_container(ui, nk_ui_child_id(FLOW_ID_ITEMS, (uint32_t)i),
+                                                       &words, NULL);
                     nk_ui_text_role(ui, (NkUiId)(FLOW_ID_ITEMS + 0x10u + (NkUiId)i),
                                     safe_text(cheat->name, ""), NK_UI_TYPE_BODY_S, theme->paper);
+                    if (group) {
+                        nk_ui_text_role(ui, (NkUiId)(FLOW_ID_ITEMS + 0x38u + (NkUiId)i),
+                                        nk_ui_text_break(ui, cheat->reason, &body, text_width),
+                                        NK_UI_TYPE_BODY_S, theme->warning);
+                        nk_ui_end_container(ui);
+                    }
                     nk_ui_spacer(ui, (NkUiId)(FLOW_ID_ITEMS + 0x20u + (NkUiId)i), sizing_grow(),
                                  sizing_fixed(1.0f));
-                    /* The state in a word beside the switch, never by colour alone. */
-                    nk_ui_text_role(ui, (NkUiId)(FLOW_ID_ITEMS + 0x30u + (NkUiId)i),
-                                    safe_text(cheat->state, ""), NK_UI_TYPE_DATA,
-                                    cannot_run ? theme->warning : theme->muted);
-                    if (nk_ui_button(ui, (NkUiId)(PLAYER_UI_ID_CHEATS_ROW_BASE + (NkUiId)i), label, flags)) {
+                    if (cannot_run) {
+                        nk_ui_text_role(ui, (NkUiId)(FLOW_ID_ITEMS + 0x30u + (NkUiId)i),
+                                        safe_text(cheat->state, ""), NK_UI_TYPE_DATA, theme->warning);
+                    }
+                    if (nk_ui_toggle(ui, (NkUiId)(PLAYER_UI_ID_CHEATS_ROW_BASE + (NkUiId)i),
+                                     NULL, cheat->on, flags)) {
                         result = action(PLAYER_UI_ACTION_CHEATS, model->title_index,
                                         (PlayerUiPrimaryAction)(PLAYER_UI_CHEATS_ROW_BASE + (int)i));
                     }
                     nk_ui_end_container(ui);
                 }
-                if (cannot_run) {
+                if (cannot_run && !wide) {
                     nk_ui_text_role(ui, (NkUiId)(FLOW_ID_ITEMS + 0x38u + (NkUiId)i),
                                     nk_ui_text_break(ui, cheat->reason, &body, text_width),
                                     NK_UI_TYPE_BODY_S, theme->warning);

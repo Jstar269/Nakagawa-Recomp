@@ -1076,10 +1076,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                             }
                         }
                         if (title->enhancement_shown) {
-                            nk_ui_flow_item(ui, &buttons, nk_ui_button_width(ui, label, 0u));
-                            if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_60FPS, label,
+                            nk_ui_flow_item(ui, &buttons, nk_ui_toggle_width(ui, label));
+                            if (nk_ui_toggle(ui, PLAYER_UI_ID_TITLE_60FPS, label, title->enhancement_on,
                                              NK_UI_BUTTON_NOT_DEFAULT |
-                                             (title->enhancement_on ? NK_UI_BUTTON_PRIMARY : 0u) |
                                              (title->enhancement_enabled ? 0u
                                                                          : NK_UI_BUTTON_DISABLED))) {
                                 result = action(PLAYER_UI_ACTION_TOGGLE_60FPS, model->title_index,

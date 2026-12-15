@@ -35,9 +35,6 @@
 #define QUICK_CARD_WIDTH_COMPACT 880.0f
 #define QUICK_SEGMENT_HEIGHT 30.0f
 #define QUICK_TRACK_RADIUS 9.0f
-#define QUICK_TOGGLE_W 46.0f
-#define QUICK_TOGGLE_H 26.0f
-#define QUICK_KNOB 20.0f
 
 static NkUiId part_id(unsigned row, unsigned k) {
     return (NkUiId)(QUICK_ID_PART + row * 0x40u + k);
@@ -76,6 +73,7 @@ static bool row_begin(NkUi *ui, NkUiId id, unsigned row, const char *label,
                                           NK_UI_SPACE_4);
     NkUiLayout text = nk_overlay_layout(NK_UI_LAYOUT_COLUMN, nk_overlay_grow(),
                                         nk_overlay_fit(), 2.0f);
+    if (layout.height.value < nk_ui_toggle_height(ui)) layout.height.value = nk_ui_toggle_height(ui);
     layout.align_y = NK_UI_ALIGN_CENTER;
     layout.padding_left = layout.padding_right = NK_UI_SPACE_4;
     layout.padding_top = layout.padding_bottom = compact ? NK_UI_SPACE_1 : NK_UI_SPACE_2;
@@ -141,41 +139,6 @@ static void segmented(NkUi *ui, unsigned row, NkUiId first_option, const char *c
     nk_ui_end_container(ui);
 }
 
-/* The toggle: ON or OFF, then a pill track with its knob at the matching end. */
-static void toggle(NkUi *ui, unsigned row, bool on) {
-    const NkUiTheme *theme = nk_ui_theme(ui);
-    NkUiLayout group = nk_overlay_layout(NK_UI_LAYOUT_ROW, nk_overlay_fit(), nk_overlay_fit(),
-                                         NK_UI_SPACE_2);
-    NkUiLayout track = nk_overlay_layout(NK_UI_LAYOUT_ROW, nk_overlay_fixed(QUICK_TOGGLE_W),
-                                         nk_overlay_fixed(QUICK_TOGGLE_H), 0.0f);
-    NkUiLayout knob = nk_overlay_layout(NK_UI_LAYOUT_ROW, nk_overlay_fixed(QUICK_KNOB),
-                                        nk_overlay_fixed(QUICK_KNOB), 0.0f);
-    NkUiStyle track_style;
-    NkUiStyle knob_style;
-    group.align_y = NK_UI_ALIGN_CENTER;
-    track.align_y = NK_UI_ALIGN_CENTER;
-    track.align_x = on ? NK_UI_ALIGN_END : NK_UI_ALIGN_START;
-    track.padding_left = track.padding_right = 3.0f;
-    memset(&track_style, 0, sizeof(track_style));
-    track_style.fill_rgba = on ? theme->accent_dark : theme->line_strong;
-    track_style.corner_radius = NK_UI_RADIUS_PILL;
-    memset(&knob_style, 0, sizeof(knob_style));
-    knob_style.fill_rgba = on ? theme->ink : theme->muted;
-    knob_style.corner_radius = NK_UI_RADIUS_PILL;
-    if (!nk_ui_begin_container(ui, part_id(row, 3u), &group, NULL)) return;
-    nk_ui_text_role(ui, part_id(row, 4u),
-                    on ? NK_UI_STR(OVERLAY_SETTINGS_TOGGLE_ON) : NK_UI_STR(OVERLAY_SETTINGS_TOGGLE_OFF),
-                    NK_UI_TYPE_LABEL_S,
-                    on ? theme->paper : theme->muted);
-    if (nk_ui_begin_container(ui, part_id(row, 5u), &track, &track_style)) {
-        if (nk_ui_begin_container(ui, part_id(row, 6u), &knob, &knob_style)) {
-            nk_ui_end_container(ui);
-        }
-        nk_ui_end_container(ui);
-    }
-    nk_ui_end_container(ui);
-}
-
 /* A toggle row: Confirm flips it; right turns it on and left off, and a direction that
    matches the value changes nothing. The action carries 1 for on, 0 for off. */
 static void toggle_row(NkUi *ui, NkUiId id, unsigned row, const char *label,
@@ -184,7 +147,7 @@ static void toggle_row(NkUi *ui, NkUiId id, unsigned row, const char *label,
     bool focused = nk_ui_button_focused(ui, id);
     NkUiNavDir dir = NK_UI_DIR_NONE;
     if (row_begin(ui, id, row, label, description, text_width, compact)) {
-        toggle(ui, row, on);
+        nk_ui_toggle_content(ui, id, NULL, on, false);
         nk_ui_end_container(ui);
     }
     switch (nk_overlay_row_input(ui, id, focused, &dir)) {

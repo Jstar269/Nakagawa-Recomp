@@ -658,6 +658,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             /* Smooth motion off for a game's 60 FPS game logic runs Off, whatever it reads. */
             settings.enhanced_rows[i].on = strcmp(value, "Off") != 0 &&
                                            strcmp(value, k_enhanced_smooth_at_60) != 0;
+            settings.enhanced_rows[i].stored_on = settings.enhanced_rows[i].on;
             settings.enhanced_rows[i].inherited = title && g_enhanced_value[part] == NULL;
             settings.enhanced_rows[i].disabled = !settings.enhanced_on;
             settings.enhanced_rows[i].disabled_reason =
@@ -4384,6 +4385,9 @@ static bool enhanced_row_shows(FlowCase which, NkUiId row, int part, const char 
     const NkUiTheme *theme = nk_ui_theme_n1();
     NkUi *ui = NULL;
     const NkUiDrawList *draw = flow_case_layout(which, 1280, 1600, &ui);
+    const bool toggle = part >= 0 && which != FLOW_SETTINGS_ACE_TITLE &&
+                        k_enhanced_words[part].labels == k_enhanced_switch_labels;
+    if (toggle) value = strcmp(value, "On") == 0 ? "ON" : "OFF";
     char got_name[96] = "";
     char got_value[96] = "";
     int marked = 0;
@@ -4391,7 +4395,7 @@ static bool enhanced_row_shows(FlowCase which, NkUiId row, int part, const char 
     for (int box = -2; draw != NULL && box < (part >= 0 ? 8 : 0); ++box) {
         /* -2: the row's name; -1: its "< value >" box; 0 and up: a value box of the part. */
         const NkUiId text_id = box == -2 ? nk_ui_child_id(row, 2u)
-                               : box == -1 ? nk_ui_child_id(row, 8u)
+                               : box == -1 ? (toggle ? row : nk_ui_child_id(row, 8u))
                                : nk_ui_child_id(ENHANCED_TEST_CHOICE_ID(part, box), 1u);
         const NkUiTextRun *text = NULL;
         bool raised = box < 0;
@@ -4892,15 +4896,17 @@ static void test_settings_pages(void) {
                   part.choice_index == (marked + words - 1) % words,
               "Left on a part's row sets the value before the marked one");
         for (int word = 0; word < words; ++word) {
-            part = enhanced_send(FLOW_SETTINGS_ACE, ENHANCED_TEST_CHOICE_ID(i, word),
-                                 NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
-            (void)snprintf(message, sizeof(message),
-                           "a click on %s's %s sets that value (got op %d, part %d, value %d)",
-                           k_enhanced_parts[i].name, k_enhanced_words[i].labels[word],
-                           (int)part.primary, (int)part.title_index, part.choice_index);
-            CHECK(settings_op_is(part, PLAYER_UI_SETTINGS_SET_ENHANCED_PART) &&
-                      part.title_index == (size_t)i && part.choice_index == word,
-                  message);
+            if (k_enhanced_words[i].labels != k_enhanced_switch_labels) {
+                part = enhanced_send(FLOW_SETTINGS_ACE, ENHANCED_TEST_CHOICE_ID(i, word),
+                                     NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+                (void)snprintf(message, sizeof(message),
+                               "a click on %s's %s sets that value (got op %d, part %d, value %d)",
+                               k_enhanced_parts[i].name, k_enhanced_words[i].labels[word],
+                               (int)part.primary, (int)part.title_index, part.choice_index);
+                CHECK(settings_op_is(part, PLAYER_UI_SETTINGS_SET_ENHANCED_PART) &&
+                          part.title_index == (size_t)i && part.choice_index == word,
+                      message);
+            }
             part = enhanced_send(FLOW_SETTINGS_ACE_TITLE, ENHANCED_TEST_CHOICE_ID(i, word + 1),
                                  NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
             if (enhanced_part_is_ace_only(i) || (i == PLAYER_PART_LOAD && word == ACE_WAITS_CHOICE)) {
@@ -6230,7 +6236,8 @@ static EnhancedRowPlaces enhanced_row_places(FlowCase which) {
 /* Review of #2644, D5: the controls of Settings > Enhanced keep the design system's target
    sizes. On every tab of the library's page and of a game's, at every text size, a row (the
    focus stop) is at least NK_UI_CONTROL_HEIGHT high and each of its value boxes at least
-   NK_UI_CONTROL_HEIGHT_SMALL. The window is the design width, where a layout unit is a pixel.
+   NK_UI_CONTROL_HEIGHT_SMALL. Switches use a 26 px track inside the full row target.
+   The window is the design width, where a layout unit is a pixel.
    A row draws its own box only while it has focus, so each row is measured focused. */
 static void test_enhanced_target_sizes(void) {
     static const FlowCase pages[] = {FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_TITLE};
@@ -6251,6 +6258,10 @@ static void test_enhanced_target_sizes(void) {
                 const NkUiDrawList *draw;
                 int row_height = -1;
                 int box_height = -1;
+                bool toggle = pages[g] == FLOW_SETTINGS_ACE && row >= 2 &&
+                              row < ENHANCED_PLACE_ROWS - 1 &&
+                              k_enhanced_words[row - 2].labels == k_enhanced_switch_labels;
+                int min_box = toggle ? 26 : (int)NK_UI_CONTROL_HEIGHT_SMALL;
                 char message[200];
                 g_enhanced_tab = row < 2 ? 0
                                  : row == ENHANCED_PLACE_ROWS - 1 ? PLAYER_UI_ENHANCED_GROUP_MOTION
@@ -6278,9 +6289,8 @@ static void test_enhanced_target_sizes(void) {
                                "its smallest value box %d px (at least %d)",
                                (int)g, text_sizes[t], name, row_height,
                                (int)NK_UI_CONTROL_HEIGHT, box_height,
-                               (int)NK_UI_CONTROL_HEIGHT_SMALL);
-                CHECK(row_height >= (int)NK_UI_CONTROL_HEIGHT &&
-                          box_height >= (int)NK_UI_CONTROL_HEIGHT_SMALL,
+                               min_box);
+                CHECK(row_height >= (int)NK_UI_CONTROL_HEIGHT && box_height >= min_box,
                       message);
             }
         }
@@ -7234,6 +7244,19 @@ static void test_enhanced_selected_value_styles(void) {
                 g_enhanced_value[part] = word;
                 g_enhanced_tab = enhanced_tab_of(part);
                 draw = flow_case_layout(pages[g], 1280, 1600, &ui);
+                if (!title && k_enhanced_words[part].labels == k_enhanced_switch_labels) {
+                    NkUiId id = PLAYER_UI_ID_ENHANCED_PART(part);
+                    bool found = false;
+                    for (uint32_t i = 0; draw && i < draw->ncmd; ++i) {
+                        const NkUiDrawCmd *cmd = &draw->cmd[i];
+                        if (cmd->element_id == nk_ui_child_id(id, 4u) &&
+                            cmd->kind == NK_UI_DRAW_RECTANGLE &&
+                            cmd->rgba_pm == (off ? theme->line_strong : theme->accent_dark)) found = true;
+                    }
+                    CHECK(found, "each library On/Off part has a switch track in its stored state");
+                    nk_ui_destroy(ui);
+                    continue;
+                }
                 for (int box = 0; box < boxes; ++box) {
                     const bool dimmed = dimmed_row ||
                         (title && part == PLAYER_PART_LOAD && box == ACE_WAITS_CHOICE + 1);
@@ -8686,7 +8709,7 @@ static const NkUiDrawCmd *draw_run_starting(const NkUiDrawList *draw, const char
    list downloaded and its shipped copy. The list is scrolled so the three show; the gaps are
    read from what is drawn, in the window's pixels. */
 /* Settings > Online and developer after the RetroAchievements merge (owner look notes of
-   2026-11-20): a switch that is on is outlined in the accent, never filled like the focused
+   2026-11-20): a switch uses its own track, never the fill of the focused
    primary action; Online play's button names its server in parentheses, and a host too wide
    for the button goes whole into the row's sentence (no ellipsis); RetroAchievements'
    "stays off" warning shows only while it is off. */
@@ -8760,15 +8783,16 @@ static void test_online_page_on_state_and_lead(void) {
         }
         {
             const uint32_t accent = nk_ui_theme(ui)->accent_dark;
-            bool filled = false, outlined = false;
+            bool filled = false, outlined = false, track = false;
             for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
                 const NkUiDrawCmd *cmd = &draw->cmd[i];
+                if (cmd->element_id == nk_ui_child_id(PLAYER_UI_ID_SETTINGS_COVER_ART, 4u) &&
+                    cmd->kind == NK_UI_DRAW_RECTANGLE && cmd->rgba_pm == accent) track = true;
                 if (cmd->element_id != PLAYER_UI_ID_SETTINGS_COVER_ART) continue;
                 if (cmd->kind == NK_UI_DRAW_RECTANGLE && cmd->rgba_pm == accent) filled = true;
                 if (cmd->kind == NK_UI_DRAW_BORDER && cmd->rgba_pm == accent) outlined = true;
             }
-            CHECK(!filled && outlined,
-                  "a switch that is on is outlined in the accent, not filled like the focus");
+            CHECK(track && !filled && !outlined, "only the cover art track gets the accent");
         }
         nk_ui_destroy(ui);
     }
@@ -9521,19 +9545,35 @@ static void test_library_status(void) {
     }
 }
 
-/* The focus ring shares its ID (and normally its colour) with an On edge.
-   Look outside the fill for the ring and inside it for the edge. */
-static bool switch_border(const NkUiDrawList *draw, NkUiId id, uint32_t color, bool outside) {
-    const NkUiDrawCmd *fill = find_command(draw, id, NK_UI_DRAW_RECTANGLE, 0u);
-    if (!fill) return false;
-    for (uint32_t i = 0; i < draw->ncmd; ++i) {
-        const NkUiDrawCmd *cmd = &draw->cmd[i];
-        if (cmd->kind != NK_UI_DRAW_BORDER || cmd->element_id != id || cmd->rgba_pm != color) continue;
-        bool outer = cmd->bounds[0] < fill->bounds[0] || cmd->bounds[1] < fill->bounds[1] ||
-                     cmd->bounds[2] > fill->bounds[2] || cmd->bounds[3] > fill->bounds[3];
-        if (outer == outside) return true;
-    }
-    return false;
+static void check_switch(const NkUiDrawList *draw, NkUiId id, bool on, bool disabled, float density) {
+    const NkUiTheme *theme = nk_ui_theme_n1();
+    const NkUiId track_id = nk_ui_child_id(id, 4u);
+    const NkUiDrawCmd *track = find_command(draw, track_id, NK_UI_DRAW_RECTANGLE,
+        !disabled && on ? theme->accent_dark : theme->line_strong);
+    const NkUiDrawCmd *edge = find_command(draw, track_id, NK_UI_DRAW_BORDER,
+        disabled ? theme->selected_neutral_edge_dimmed : theme->selected_neutral_edge);
+    const NkUiDrawCmd *knob = find_command(draw, nk_ui_child_id(track_id, 1u), NK_UI_DRAW_RECTANGLE,
+        disabled ? theme->dim : on ? theme->ink : theme->muted);
+    const NkUiDrawCmd *word = find_command(draw, id, NK_UI_DRAW_TEXT,
+        disabled ? theme->dim : on ? theme->paper : theme->muted);
+    char label[96];
+    CHECK(word && draw_text_of(draw, id, label, sizeof(label)) &&
+              (id == PLAYER_UI_ID_TITLE_60FPS ? strstr(label, ": ON") != NULL
+                                                : strcmp(label, on ? "ON" : "OFF") == 0),
+          "switch word reports the stored state in the matching tone");
+    CHECK(track && knob && word && word->bounds[2] <= track->bounds[0] &&
+              track->bounds[2] - track->bounds[0] == nk_ui_round_edge(46, density) &&
+              track->bounds[3] - track->bounds[1] == nk_ui_round_edge(26, density) &&
+              knob->bounds[2] - knob->bounds[0] == nk_ui_round_edge(20, density) &&
+              knob->bounds[3] - knob->bounds[1] == nk_ui_round_edge(20, density),
+          "switch has a density-sized track after the word and a round knob with equal width and height");
+    CHECK(track && knob && (on ? knob->bounds[0] + knob->bounds[2] > track->bounds[0] + track->bounds[2]
+                               : knob->bounds[0] + knob->bounds[2] < track->bounds[0] + track->bounds[2]),
+          "switch knob is right for ON and left for OFF, even when disabled");
+    CHECK(track && (on && !disabled ? edge == NULL : edge && edge->bounds[3] - edge->bounds[1] == 1) &&
+              !find_command(draw, id, NK_UI_DRAW_RECTANGLE, theme->accent_dark) &&
+              !find_command(draw, id, NK_UI_DRAW_BORDER, theme->line_strong),
+          "switch uses a track with an OFF edge instead of a filled or outlined button");
 }
 
 static void test_settings_switch_focus(int w, int h, int pct, bool contrast) {
@@ -9543,6 +9583,7 @@ static void test_settings_switch_focus(int w, int h, int pct, bool contrast) {
     const NkUiId mode = PLAYER_UI_ID_SETTINGS_ACE_OPEN;
     NkUiViewport vp = launcher_viewport(w, h, 1.0f);
     vp.text_size_pct = pct;
+    if (w == 1920) vp.ui_scale_pct = 150;
     NkUiScale scale = nk_ui_scale_for_viewport(&vp);
     NkUiTextBackend text = screen_test_text_backend();
     NkUiConfig config = {0};
@@ -9572,33 +9613,64 @@ static void test_settings_switch_focus(int w, int h, int pct, bool contrast) {
             (void)player_ui_screen_settings(ui, &model);
             draw = end_frame(ui);
         }
-        CHECK(nk_ui_focused(ui) == id &&
-                  switch_border(draw, id, contrast ? 0xFFFFFFFFu : theme->focus, true) &&
-                  (!contrast || switch_border(draw, id, 0x000000FFu, true)),
-              "focused Settings switches have an outer ring in both focus styles");
-        CHECK(draw_text_of(draw, id, label, sizeof(label)) &&
-                  strcmp(label, id == mode ? "ENHANCED: OPTIONS" : id == on ? "ON" : "OFF") == 0 &&
-                  find_command(draw, id, NK_UI_DRAW_TEXT, id == off ? theme->paper : theme->accent_dark) &&
-                  switch_border(draw, id, theme->accent_dark, false) == (id != off),
-              id == mode ? "Enhanced Play mode has accent text and edge" :
-              id == on ? "focused On keeps its accent text and inner edge" :
-                         "focused Off has plain text and no accent edge inside the ring");
+        if (id == mode) {
+            CHECK(draw_text_of(draw, id, label, sizeof(label)) && strcmp(label, "ENHANCED: OPTIONS") == 0 &&
+                      find_command(draw, id, NK_UI_DRAW_BORDER, theme->line_strong) &&
+                      !find_command(draw, nk_ui_child_id(id, 4u), NK_UI_DRAW_RECTANGLE, 0u),
+                  "Play mode remains a plain options button");
+            continue;
+        }
+        check_switch(draw, id, id == on, false, scale.density);
+        const NkUiDrawCmd *word = find_command(draw, id, NK_UI_DRAW_TEXT, 0u);
+        const NkUiTextRun *run = word ? word->custom : NULL;
+        NkUiTextStyle small = nk_ui_type(NK_UI_TYPE_LABEL_S, 0u);
+        const NkUiDrawCmd *track = find_command(draw, nk_ui_child_id(id, 4u), NK_UI_DRAW_RECTANGLE, 0u);
+        CHECK(run && track && word->bounds[2] < track->bounds[0] && run->font == small.font &&
+                  run->size_px == (int)floorf(small.size_px * scale.density * pct / 100.0f + 0.5f),
+              "the switch word follows LABEL_S and Text size");
+        NkUiRect rect = {0};
+        const bool located = nk_ui_element_rect(ui, id, &rect);
+        NkUiPixelRect box = nk_ui_round_rect(rect, scale.density);
+        CHECK(located && track && box.y1 - box.y0 >= 44,
+              "switch target is at least 44 device pixels high");
+        /* A rounded border is several straight strips and corners. */
+        bool left = false, right = false, top = false, bottom = false;
+        for (uint32_t k = 0; draw && k < draw->ncmd; ++k) {
+            const NkUiDrawCmd *ring = &draw->cmd[k];
+            if (ring->kind != NK_UI_DRAW_BORDER || ring->element_id != id ||
+                ring->rgba_pm != (contrast ? 0xFFFFFFFFu : theme->focus)) continue;
+            left |= ring->bounds[0] < box.x0;
+            right |= ring->bounds[2] > box.x1;
+            top |= ring->bounds[1] < box.y0;
+            bottom |= ring->bounds[3] > box.y1;
+        }
+        CHECK(nk_ui_focused(ui) == id && word && track &&
+                  word->bounds[0] >= box.x0 && track->bounds[2] <= box.x1 &&
+                  left && right && top && bottom &&
+                  (!contrast || find_command(draw, id, NK_UI_DRAW_BORDER, 0x000000FFu)),
+              "switch focus ring encloses the whole target, including blank space and word");
+        for (int corner = 0; corner < 4; ++corner) {
+            NkUiEvent press = {0};
+            prefs.touch = corner >= 2;
+            nk_ui_set_prefs(ui, &prefs);
+            press.type = NK_UI_EV_POINTER;
+            press.x = rect.x + ((corner & 1) ? rect.w - 2 : 2);
+            press.y = rect.y + ((corner & 2) ? rect.h - 2 : 2);
+            press.down = true;
+            nk_ui_push_event(ui, &press);
+            press.down = false;
+            nk_ui_push_event(ui, &press);
+            nk_ui_begin(ui, 0.0);
+            PlayerUiAction result = player_ui_screen_settings(ui, &model);
+            draw = end_frame(ui);
+            CHECK(settings_op_is(result, id == on ? PLAYER_UI_SETTINGS_TOGGLE_VSYNC
+                                                  : PLAYER_UI_SETTINGS_TOGGLE_FULLSCREEN) &&
+                      find_command(draw, nk_ui_child_id(id, 4u), NK_UI_DRAW_RECTANGLE, 0u),
+                  "click or tap in each corner of the switch target toggles the row");
+        }
+        prefs.touch = false;
+        nk_ui_set_prefs(ui, &prefs);
     }
-    NkUiRect rect = {0};
-    CHECK(nk_ui_element_rect(ui, on, &rect), "locate VSync for a pointer press");
-    NkUiEvent press = {0};
-    press.type = NK_UI_EV_POINTER;
-    press.x = rect.x + rect.w * 0.5f;
-    press.y = rect.y + rect.h * 0.5f;
-    press.down = true;
-    nk_ui_push_event(ui, &press);
-    nk_ui_begin(ui, 0.0);
-    (void)player_ui_screen_settings(ui, &model);
-    const NkUiDrawList *draw = end_frame(ui);
-    CHECK(find_command(draw, on, NK_UI_DRAW_RECTANGLE, theme->pressed) &&
-              find_command(draw, on, NK_UI_DRAW_TEXT, theme->accent_dark) &&
-              switch_border(draw, on, theme->accent_dark, false),
-          "pressed On keeps accent text and edge on the pressed ground");
     nk_ui_destroy(ui);
 }
 
@@ -9606,30 +9678,29 @@ static void test_settings_and_untested_tones(void) {
     static const struct { int w, h, pct; } sizes[] = {{1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
     const NkUiTheme *theme = nk_ui_theme_n1();
     const NkUiId pill = NK_UI_ID(NK_UI_ID_SCREEN_DISC, 2u);
+    test_settings_switch_focus(1920, 1080, 100, false);
+    test_settings_switch_focus(1280, 720, 150, false);
     const int saved = g_flow_text_size_pct;
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
         NkUi *ui = NULL;
         test_settings_switch_focus(sizes[i].w, sizes[i].h, sizes[i].pct, false);
         test_settings_switch_focus(sizes[i].w, sizes[i].h, sizes[i].pct, true);
         g_flow_text_size_pct = sizes[i].pct;
-        const NkUiDrawList *draw = flow_case_layout(FLOW_SETTINGS, sizes[i].w, sizes[i].h, &ui);
-        const NkUiId on = PLAYER_UI_ID_SETTINGS_VSYNC;
-        CHECK(find_command(draw, on, NK_UI_DRAW_RECTANGLE, theme->surface_high) &&
-                  find_command(draw, on, NK_UI_DRAW_BORDER, theme->accent_dark) &&
-                  find_command(draw, on, NK_UI_DRAW_TEXT, theme->accent_dark),
-              "VSync On has a raised ground with accent edge and lettering");
-        CHECK(draw_shows(draw, "ON") && draw_shows(draw, "OFF") &&
-                  find_command(draw, PLAYER_UI_ID_SETTINGS_FULLSCREEN, NK_UI_DRAW_TEXT, theme->paper),
-              "On and Off keep their words and Off keeps its ordinary lettering");
-        CHECK(!find_command(draw, PLAYER_UI_ID_SETTINGS_FULLSCREEN, NK_UI_DRAW_BORDER, theme->accent_dark),
-              "an unfocused Off switch has no accent edge");
+        NkUiViewport vp = launcher_viewport(sizes[i].w, sizes[i].h, 1.0f);
+        const NkUiDrawList *draw = flow_case_layout(FLOW_CONTROLLER_AIM_ON, sizes[i].w, sizes[i].h, &ui);
+        check_switch(draw, PLAYER_UI_ID_CONTROLLER_AIM_TOGGLE, true, false,
+                     nk_ui_scale_for_viewport(&vp).density);
         nk_ui_destroy(ui);
-        draw = flow_case_layout(FLOW_CONTROLLER_AIM_ON, sizes[i].w, sizes[i].h, &ui);
-        const NkUiId aim = PLAYER_UI_ID_CONTROLLER_AIM_TOGGLE;
-        CHECK(find_command(draw, aim, NK_UI_DRAW_TEXT, theme->accent_dark) &&
-                  switch_border(draw, aim, theme->accent_dark, false),
-              "Mouse aiming On has accent text and an outline");
+        const int tab = g_enhanced_tab;
+        const char *wide = g_enhanced_value[PLAYER_PART_WIDE];
+        g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
+        g_enhanced_value[PLAYER_PART_WIDE] = "On";
+        draw = flow_case_layout(FLOW_SETTINGS_ACE_OFF, sizes[i].w, sizes[i].h, &ui);
+        check_switch(draw, PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_WIDE), true, true,
+                     nk_ui_scale_for_viewport(&vp).density);
         nk_ui_destroy(ui);
+        g_enhanced_value[PLAYER_PART_WIDE] = wide;
+        g_enhanced_tab = tab;
         draw = flow_case_layout(FLOW_DISC_UNTESTED, sizes[i].w, sizes[i].h, &ui);
         CHECK(find_command(draw, nk_ui_child_id(pill, 1u), NK_UI_DRAW_TEXT, theme->muted) &&
                   find_command(draw, nk_ui_child_id(pill, 2u), NK_UI_DRAW_TEXT, theme->muted),
@@ -10739,7 +10810,7 @@ static void test_title_enhancement_card(void) {
     title.primary_action = PLAYER_UI_PRIMARY_NONE;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_title(ui, &model);
-    (void)end_frame(ui);
+    check_switch(end_frame(ui), PLAYER_UI_ID_TITLE_60FPS, true, true, 1.0f);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Its enhancement package is missing. Turn it off") != NULL,
           "a saved switch without its package says why and how to get the original game");
@@ -11995,7 +12066,7 @@ static void test_cheats_panel(void) {
               strstr(dump, "TEST00001.ini") != NULL,
           "the panel names the game, the file and the Cheats setting");
     CHECK(strstr(dump, "Synthetic counter stays full") != NULL && strstr(dump, "Synthetic timer stops") != NULL &&
-              strstr(dump, "TURN OFF") != NULL && strstr(dump, "TURN ON") != NULL &&
+              strstr(dump, "\"OFF\"") != NULL && strstr(dump, "\"ON\"") != NULL &&
               strstr(dump, "CHEATS 1-4 OF 4") != NULL,
           "the panel lists each cheat with a switch for it");
     CHECK(strstr(dump, "Cannot run") != NULL && strstr(dump, "On, cannot run") != NULL &&

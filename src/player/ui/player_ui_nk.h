@@ -833,6 +833,7 @@ typedef struct {
     const char *value;          /* "16x", "Off", "Library (On)" on a title's page */
     const char *sentence;
     bool on;                    /* the value that runs is other than Off: its box takes the accent */
+    bool stored_on;             /* the library switch, even when another option overrides it */
     bool inherited;             /* this title follows the library value */
     bool disabled;              /* shown, dimmed and inert: it cannot apply as the page stands */
     const char *disabled_reason;
@@ -1831,7 +1832,7 @@ typedef struct {
     const char *name;           /* the cheat's name, as its file gives it */
     const char *state;          /* "On", "Off", "Cannot run" or "On, cannot run" */
     const char *reason;         /* why it cannot run, with the file's line; NULL when it can */
-    bool on;                    /* its button reads Turn off */
+    bool on;                    /* an enabled cheat can always be turned off */
     bool can_turn_on;           /* false: it cannot run, so Turn on is off */
 } PlayerUiCheatsRow;
 

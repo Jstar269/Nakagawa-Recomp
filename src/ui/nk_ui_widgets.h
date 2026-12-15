@@ -59,6 +59,14 @@ void nk_ui_button_configuration(const NkUi *ui, uint32_t flags,
    screen that gives buttons a fixed column sizes the column from it. */
 float nk_ui_button_width(NkUi *ui, const char *label, uint32_t flags);
 
+/* The label ends in the state word. Pass NULL for just ON or OFF. Rows that
+   already own focus and activation add only the contents, never a second stop. */
+#define NK_UI_TOGGLE_WIDTH 46.0f
+float nk_ui_toggle_height(const NkUi *ui);
+float nk_ui_toggle_width(NkUi *ui, const char *label);
+void nk_ui_toggle_content(NkUi *ui, NkUiId id, const char *label, bool on, bool disabled);
+bool nk_ui_toggle(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flags);
+
 /* A stable child id for the k-th part of component `id`. */
 NkUiId nk_ui_child_id(NkUiId id, uint32_t k);
 

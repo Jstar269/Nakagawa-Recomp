@@ -423,7 +423,7 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model, f
 #define PAD_AIM_ROW(k) ((NkUiId)(PAD_ID_AIM_ROWS + (uint32_t)(k) * 4u))
 #define PAD_AIM_CELL_WIDTH 112.0f
 static float controller_aim_cell_width(NkUi *ui) {
-    float word = nk_ui_button_width(ui, NK_UI_STR(CONTROLLER_OFF), 0u);
+    float word = nk_ui_toggle_width(ui, NULL);
     float steps = 2.0f * nk_ui_button_width(ui, NK_UI_STR(CONTROLLER_INCREASE), 0u) + NK_UI_SPACE_2;
     float cell = PAD_AIM_CELL_WIDTH;
     if (word > cell) cell = word;
@@ -459,13 +459,12 @@ static void controller_aim_row_end(NkUi *ui, uint32_t k, const char *words, floa
     nk_ui_end_container(ui);
 }
 
-/* A switch: On or Off on the button that changes it, outlined while it is on. */
+/* The whole control cell changes the switch. */
 static void controller_aim_switch(NkUi *ui, uint32_t k, const char *name, bool on, NkUiId id,
                                   PlayerUiControllerOp op, float cell_width, float width,
                                   PlayerUiAction *result) {
     if (!controller_aim_row_begin(ui, k, cell_width)) return;
-    if (nk_ui_button(ui, id, on ? NK_UI_STR(CONTROLLER_ON) : NK_UI_STR(CONTROLLER_OFF),
-                     NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW | (on ? NK_UI_BUTTON_ON : 0u))) {
+    if (nk_ui_toggle(ui, id, NULL, on, NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW)) {
         *result = controller_op(op, 0u);
     }
     controller_aim_row_end(ui, k, name, width - cell_width - NK_UI_SPACE_3);
@@ -493,9 +492,12 @@ static void controller_aim(NkUi *ui, const PlayerUiControllerModel *model, float
     float card = width - 2.0f * NK_UI_GUTTER_NARROW;
     float inner;
     NkUiLayout row;
-    if (card > 720.0f) card = 720.0f;
+    float limit = nk_ui_density(ui) < 1.0f && nk_ui_text_scale(ui) > 1.0f ? 1120.0f : 720.0f;
+    if (card > limit) card = limit;
     inner = card - 56.0f;
-    if (!nk_ui_dialog_begin(ui, FLOW_ID_CARD, card)) return;
+    float room = model->logical_height - NK_UI_TOP_BAR_HEIGHT - NK_UI_PROMPT_BAR_HEIGHT -
+                 2.0f * NK_UI_SPACE_1;
+    if (!nk_ui_dialog_begin_scroll(ui, FLOW_ID_CARD, card, room)) return;
     (void)snprintf(eyebrow, sizeof(eyebrow), NK_UI_STR(CONTROLLER_MOUSE_AIM_SCOPE_FORMAT),
                    safe_text(model->scope, NK_UI_STR(CONTROLLER_GLOBAL_MAPPING)));
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, eyebrow,
@@ -647,7 +649,7 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
     layout.align_x = NK_UI_ALIGN_CENTER;
     if (calibrating || aiming) {
         layout.align_y = NK_UI_ALIGN_CENTER;
-        layout.padding_top = layout.padding_bottom = NK_UI_SPACE_4;
+        layout.padding_top = layout.padding_bottom = aiming ? NK_UI_SPACE_1 : NK_UI_SPACE_4;
     } else {
         layout.padding_top = height >= 680.0f ? NK_UI_SPACE_7 : NK_UI_SPACE_4;
     }
