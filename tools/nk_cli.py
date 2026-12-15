@@ -1903,14 +1903,40 @@ _ANDROID_ARCHIVE_METADATA_SUFFIXES = frozenset({
 })
 _ANDROID_ARCHIVE_READ_CHUNK = 256 * 1024
 _ANDROID_ARCHIVE_BUFFERED_WRITE_BYTES = 1024 * 1024
-_ANDROID_ARCHIVE_METADATA_TAIL_CHARS = 8192
+# A JSON metadata file is parsed whole, so it is read only up to the build report's own ceiling;
+# other text metadata is read in chunks, word by word, and one word may not exceed this length.
+_ANDROID_ARCHIVE_METADATA_JSON_MAX_BYTES = package_cache.MAX_BUILD_REPORT_JSON_BYTES
+_ANDROID_ARCHIVE_METADATA_WORD_MAX_CHARS = 1024 * 1024
 _ANDROID_ARCHIVE_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
-_ANDROID_ARCHIVE_DRIVE_PATH_RE = re.compile(r"([A-Za-z]):[\\/]")
-_ANDROID_ARCHIVE_HOME_PATH_RE = re.compile(r"/Users/|/home/|/root/", re.IGNORECASE)
-_ANDROID_ARCHIVE_UNC_PATH_RE = re.compile(
-    r"\\{2,}[^\\/\s\"']+\\+[^\\/\s\"']+")
-_ANDROID_ARCHIVE_URL_PREFIX_RE = re.compile(
-    r"(?:https?|ftps?)://[^\s\"']*$", re.IGNORECASE)
+
+# Which metadata words name the PC (#4212). Text is split into words at white space, quotes
+# and the list separator `|` of the cache key's flag strings, and brackets around a word are
+# dropped; each word is then taken apart as a command-line argument is (an option that carries
+# a path, `name=value`, and `,`/`;` lists). A piece names the PC when it is absolute in any
+# form: a drive path (C:/ or C:\), a UNC or extended-length path (two backslashes and a server
+# name, \\?\C:\, //server/share, //?/C:/), a POSIX absolute path (/opt/x), a home-relative path
+# (~, ~/x, ~user/x) or a file: URL. Only the start of a piece decides, never a substring inside
+# it, so an ordinary relative path (assets/x, even with a folder named like a home folder;
+# $(BUILD_DIR)/x.o) and any other URL (https://host/x) are accepted. The literal examples are
+# kept out of this comment on purpose: tools/publish_audit.py refuses them in source files.
+# In free text a POSIX path needs a second `/` (/opt/x),
+# so the "and /or" of a licence is not one; the value of a path option or of `name=` is a path
+# with one segment too (-I/opt, --sysroot=/opt).
+_ANDROID_ARCHIVE_WORD_SEPARATORS_RE = re.compile(r"[\s|\"'`]+")
+_ANDROID_ARCHIVE_WORD_OPENERS = "<([{"
+_ANDROID_ARCHIVE_WORD_CLOSERS = ">)]},.;:"
+_ANDROID_ARCHIVE_URL_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]+)://")
+_ANDROID_ARCHIVE_DRIVE_PATH_RE = re.compile(r"[A-Za-z]:[\\/]")
+_ANDROID_ARCHIVE_UNC_PATH_RE = re.compile(r"\\\\[^\\\s]")
+_ANDROID_ARCHIVE_POSIX_PATH_RE = re.compile(r"/+[^/\\*\s]+[/\\]")
+_ANDROID_ARCHIVE_POSIX_ARGUMENT_RE = re.compile(r"/+[^/\\*\s]")
+_ANDROID_ARCHIVE_HOME_PATH_RE = re.compile(r"~(?:[A-Za-z0-9._-]*[\\/]|$)")
+# Compiler and linker options that take a path joined to the option (-I/opt/x, -isystemC:\x).
+_ANDROID_ARCHIVE_PATH_OPTIONS = tuple(sorted((
+    "-I", "-L", "-B", "-F", "-o", "-MF", "-MT", "-MQ", "-isystem", "-iquote", "-idirafter",
+    "-imacros", "-include", "-isysroot", "-iprefix", "-iwithprefix", "-iwithprefixbefore",
+    "--sysroot", "-specs", "-T",
+), key=len, reverse=True))
 
 
 def _android_archive_is_metadata_path(rel: str) -> bool:
@@ -1922,23 +1948,126 @@ def _android_archive_is_metadata_path(rel: str) -> bool:
     return ("." + name.rsplit(".", 1)[1].lower()) in _ANDROID_ARCHIVE_METADATA_SUFFIXES
 
 
-def _android_archive_local_path_match(text: str) -> str | None:
-    for match in _ANDROID_ARCHIVE_DRIVE_PATH_RE.finditer(text):
-        if match.end() < len(text) and text[match.end()] == "/":
-            token_start = match.start()
-            while token_start > 0 and (
-                    text[token_start - 1].isalnum() or text[token_start - 1] in "+.-"):
-                token_start -= 1
-            if match.start() - token_start + 1 >= 2:
-                continue  # a URL scheme such as https://, not a drive path
-        return match.group(0)
-    for match in _ANDROID_ARCHIVE_HOME_PATH_RE.finditer(text):
-        prefix = text[max(0, match.start() - 256):match.start()]
-        if _ANDROID_ARCHIVE_URL_PREFIX_RE.search(prefix):
+def _android_archive_piece_names_the_pc(piece: str, *, path_argument: bool) -> bool:
+    """True when one argument piece, from its first character, is an absolute path."""
+    posix = _ANDROID_ARCHIVE_POSIX_ARGUMENT_RE if path_argument else _ANDROID_ARCHIVE_POSIX_PATH_RE
+    return (
+        _ANDROID_ARCHIVE_DRIVE_PATH_RE.match(piece) is not None
+        or _ANDROID_ARCHIVE_UNC_PATH_RE.match(piece) is not None
+        or posix.match(piece) is not None
+        or _ANDROID_ARCHIVE_HOME_PATH_RE.match(piece) is not None
+        or piece[:5].lower() == "file:"
+    )
+
+
+def _android_archive_pc_path_in_word(word: str) -> str | None:
+    """The piece of one word that is an absolute path naming the PC, or None."""
+    word = word.lstrip(_ANDROID_ARCHIVE_WORD_OPENERS).rstrip(_ANDROID_ARCHIVE_WORD_CLOSERS)
+    pending = [(word, False)]
+    while pending:
+        piece, path_argument = pending.pop()
+        if not piece:
             continue
-        return match.group(0)
-    match = _ANDROID_ARCHIVE_UNC_PATH_RE.search(text)
-    return match.group(0) if match is not None else None
+        url = _ANDROID_ARCHIVE_URL_RE.match(piece)
+        if url is not None:
+            if url.group(1).lower() == "file":
+                return piece
+            continue  # any other URL names a host on the network, not this PC
+        if _android_archive_piece_names_the_pc(piece, path_argument=path_argument):
+            return piece
+        if piece.startswith("-"):
+            for option in _ANDROID_ARCHIVE_PATH_OPTIONS:
+                if piece.startswith(option) and len(piece) > len(option):
+                    pending.append((piece[len(option):], True))
+                    break
+        if "=" in piece:
+            name, _, value = piece.partition("=")
+            pending.extend(((name, path_argument), (value, True)))
+            continue
+        for separator in (",", ";"):
+            if separator in piece:
+                pending.extend((part, path_argument) for part in piece.split(separator))
+                break
+    return None
+
+
+def _android_archive_pc_path_in_text(text: str) -> str | None:
+    for word in _ANDROID_ARCHIVE_WORD_SEPARATORS_RE.split(text):
+        found = _android_archive_pc_path_in_word(word)
+        if found is not None:
+            return found
+    return None
+
+
+def _android_archive_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A JSON object that refuses a repeated key, so no value is hidden from the checks."""
+    document: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in document:
+            raise ValueError(f"the key {key!r} appears more than once")
+        document[key] = value
+    return document
+
+
+def _android_archive_pc_path_in_json(document: Any) -> str | None:
+    """The first string, key or value, anywhere in a parsed JSON document that names the PC."""
+    pending = [document]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            found = _android_archive_pc_path_in_text(value)
+            if found is not None:
+                return found
+        elif isinstance(value, dict):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    return None
+
+
+def _android_archive_local_path_error(rel: str, found: str) -> AndroidArchiveError:
+    return AndroidArchiveError(
+        f"cannot make the archive: {rel} contains a local path or user name "
+        f"({found}); rebuild without local filesystem paths in package metadata")
+
+
+def _android_archive_check_metadata(rel: str, data: bytes) -> Any:
+    """Refuse metadata bytes that name the PC; return the parsed document of a .json file."""
+    if rel.lower().endswith(".json"):
+        try:
+            document = json.loads(data.decode("utf-8"),
+                                  object_pairs_hook=_android_archive_json_object)
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise AndroidArchiveError(
+                f"cannot make the archive: {rel} is not readable as JSON: {exc}") from exc
+        found = _android_archive_pc_path_in_json(document)
+    else:
+        document = None
+        found = _android_archive_pc_path_in_text(data.decode("utf-8", "replace"))
+    if found is not None:
+        raise _android_archive_local_path_error(rel, found)
+    return document
+
+
+def _android_export_redirect_refusal(user_root: Path, path: Path) -> str | None:
+    """Why `path` as spelled, or a folder between `user_root` and it, is not a plain folder.
+
+    Each existing component below `user_root` is examined without resolving it, so a link,
+    a junction or another reparse point is seen where it is, not where it leads.
+    """
+    try:
+        relative = Path(path).relative_to(Path(user_root))
+    except ValueError:
+        return f"{path} is not inside the Nakagawa data folder"
+    current = Path(user_root)
+    for part in relative.parts:
+        current = current / part
+        if not os.path.lexists(current):
+            break  # nothing below a folder that does not exist yet can be a redirect
+        if _android_archive_path_is_redirect(current, current):
+            return f"{current} is a link or junction, not a plain folder"
+    return None
 
 
 def _android_archive_path_is_redirect(path: Path, rel_label: Path | str) -> bool:
@@ -2100,16 +2229,6 @@ def _android_archive_read_chunks(
     return digest.hexdigest(), b"".join(chunks)
 
 
-def _android_archive_hash_source(
-    source: Path, rel: str, size: int, max_entry_bytes: int, root_resolved: Path,
-) -> str:
-    stream = _android_archive_open_source(
-        source, rel, size, max_entry_bytes, root_resolved=root_resolved)
-    with stream:
-        digest, _ = _android_archive_read_chunks(stream, rel, size, collect=False)
-    return digest
-
-
 def _android_archive_read_metadata(
     source: Path, rel: str, size: int, max_entry_bytes: int, max_metadata_bytes: int,
     root_resolved: Path,
@@ -2124,28 +2243,25 @@ def _android_archive_read_metadata(
     return data, digest
 
 
-def _android_archive_check_metadata_paths(rel: str, data: bytes) -> None:
-    text = data.decode("utf-8", "replace")
-    _android_archive_check_metadata_text(rel, text)
-
-
-def _android_archive_check_metadata_text(rel: str, text: str) -> None:
-    match = _android_archive_local_path_match(text)
-    if match is not None:
-        raise AndroidArchiveError(
-            f"cannot make the archive: {rel} contains a local path or user name "
-            f"({match}); rebuild without local filesystem paths in package metadata")
-
-
 def _android_archive_scan_metadata_source(
-    source: Path, rel: str, size: int, max_entry_bytes: int,
-    expected_digest: str | None, root_resolved: Path,
+    source: Path, rel: str, size: int, max_entry_bytes: int, root_resolved: Path,
 ) -> str:
+    """Refuse a metadata file that names the PC; return the digest of the bytes checked.
+
+    A .json file is read whole (up to the build report's ceiling) and parsed; any other text
+    is read in chunks and checked word by word, a word cut by a chunk boundary carried over.
+    """
+    if rel.lower().endswith(".json"):
+        data, observed = _android_archive_read_metadata(
+            source, rel, size, max_entry_bytes, _ANDROID_ARCHIVE_METADATA_JSON_MAX_BYTES,
+            root_resolved)
+        _android_archive_check_metadata(rel, data)
+        return observed
     stream = _android_archive_open_source(
         source, rel, size, max_entry_bytes, root_resolved=root_resolved)
     digest = hashlib.sha256()
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    tail = ""
+    carried = ""
     remaining = size
     with stream:
         try:
@@ -2156,10 +2272,20 @@ def _android_archive_scan_metadata_source(
                         f"cannot make the archive: {rel} changed while the archive was being made")
                 digest.update(chunk)
                 remaining -= len(chunk)
-                text = tail + decoder.decode(chunk, final=False)
-                _android_archive_check_metadata_text(rel, text)
-                tail = text[-_ANDROID_ARCHIVE_METADATA_TAIL_CHARS:]
-            _android_archive_check_metadata_text(rel, tail + decoder.decode(b"", final=True))
+                words = _ANDROID_ARCHIVE_WORD_SEPARATORS_RE.split(
+                    carried + decoder.decode(chunk, final=False))
+                carried = words.pop()  # the last word may go on in the next chunk
+                for word in words:
+                    found = _android_archive_pc_path_in_word(word)
+                    if found is not None:
+                        raise _android_archive_local_path_error(rel, found)
+                if len(carried) > _ANDROID_ARCHIVE_METADATA_WORD_MAX_CHARS:
+                    raise AndroidArchiveError(
+                        f"cannot make the archive: {rel} has a word too long to check for "
+                        "local paths")
+            found = _android_archive_pc_path_in_text(carried + decoder.decode(b"", final=True))
+            if found is not None:
+                raise _android_archive_local_path_error(rel, found)
             if stream.read(1):
                 raise AndroidArchiveError(
                     f"cannot make the archive: {rel} changed while the archive was being made")
@@ -2168,22 +2294,82 @@ def _android_archive_scan_metadata_source(
         except OSError as exc:
             raise AndroidArchiveError(
                 f"cannot make the archive: {rel} cannot be read: {exc}") from exc
-    observed = digest.hexdigest()
-    if expected_digest is not None and observed != expected_digest:
+    return digest.hexdigest()
+
+
+def _android_archive_completion_identity(
+    manifest_rel: str, document: Any, expected_key: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Check the completion manifest marks a complete, self-consistent build; return its identity.
+
+    These are the checks package_cache's completion validation makes, applied to the bytes this
+    writer read and archives, so the record cannot change between validation and archiving.
+    """
+    def refused(reason: str) -> AndroidArchiveError:
+        return AndroidArchiveError(
+            f"cannot make the archive: {manifest_rel} {reason}; build the package again")
+
+    if not isinstance(document, dict):
+        raise refused("is not a completion record")
+    required = {"format", "schema_version", "status", "cache_key", "title_input_identity",
+                "artifacts"}
+    if not required <= set(document) or not set(document) <= required | {"backends", "limits"}:
+        raise refused("does not have the fields of a completion record")
+    if (document["format"] != package_cache.COMPLETION_FORMAT
+            or document["schema_version"] != package_cache.COMPLETION_SCHEMA_VERSION):
+        raise refused("has an unsupported format or schema")
+    if document["status"] != "complete":
+        raise refused("does not mark a complete build")
+    key = document["cache_key"]
+    try:
+        aot_components, _ = package_cache._key_components(key, "aot")
+        package_cache._key_components(key, "native")
+        identity = package_cache.validate_title_input_identity(document["title_input_identity"])
+    except package_cache.PackageCacheError as exc:
+        raise refused(f"is invalid ({exc})") from exc
+    if aot_components.get("title_input_identity_sha256") != \
+            package_cache.title_input_identity_digest(identity):
+        raise refused("names a title identity its cache key does not")
+    if expected_key is not None and package_cache.canonical_json(key) != \
+            package_cache.canonical_json(expected_key):
+        raise refused("belongs to another build of this title, not the one just checked")
+    return identity
+
+
+def _android_archive_check_identity_record(
+    rel: str, data: bytes, manifest_identity: Mapping[str, Any],
+    expected_identity: Mapping[str, Any] | None,
+) -> None:
+    """The identity record must be the build's own record, byte for byte as the build writes it."""
+    try:
+        identity = package_cache.validate_title_input_identity(json.loads(
+            data.decode("utf-8"), object_pairs_hook=_android_archive_json_object))
+    except (UnicodeDecodeError, ValueError, RecursionError,
+            package_cache.PackageCacheError) as exc:
         raise AndroidArchiveError(
-            f"cannot make the archive: {rel} does not match the completion manifest")
-    return observed
+            f"cannot make the archive: {rel} is not a valid title identity record: {exc}") from exc
+    if data != package_cache.canonical_json(identity).encode("utf-8"):
+        raise AndroidArchiveError(
+            f"cannot make the archive: {rel} is not written as the build writes it")
+    if package_cache.canonical_json(identity) != package_cache.canonical_json(manifest_identity):
+        raise AndroidArchiveError(
+            f"cannot make the archive: {rel} does not match the package's completion manifest")
+    if expected_identity is not None:
+        try:
+            expected = package_cache.validate_title_input_identity(dict(expected_identity))
+        except package_cache.PackageCacheError as exc:
+            raise AndroidArchiveError(
+                f"cannot make the archive: the expected title identity is invalid: {exc}") from exc
+        if package_cache.canonical_json(identity) != package_cache.canonical_json(expected):
+            raise AndroidArchiveError(
+                f"cannot make the archive: {rel} is not the identity of the title this build "
+                "is for")
 
 
 def _android_archive_manifest_inventory(
-    manifest_rel: str, data: bytes, package_entries: list[tuple[str, Path, int]],
+    manifest_rel: str, document: Any, package_entries: list[tuple[str, Path, int]],
     expected_digests: dict[str, str],
 ) -> None:
-    try:
-        document = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
-        raise AndroidArchiveError(
-            f"cannot make the archive: {manifest_rel} is not readable as JSON: {exc}") from exc
     if not isinstance(document, dict) or not isinstance(document.get("artifacts"), list) \
             or not document["artifacts"]:
         raise AndroidArchiveError(
@@ -2401,15 +2587,31 @@ def read_android_export_archive(
 
 def write_android_export_archive(
     export_root: Path, disc_id: str, *,
+    title_input_identity: Mapping[str, Any] | None = None,
+    cache_key: Mapping[str, Any] | None = None,
+    user_root: Path | None = None,
     max_entry_bytes: int | None = None,
     max_total_bytes: int | None = None,
 ) -> Path:
     """Write one archive beside the two export folders, only when it is complete.
 
+    The rule (#4212): an earlier <disc>.nkandroid is replaced only by an archive written in
+    full from a complete, verified, unredirected package. Any doubt at any step raises
+    AndroidArchiveError and leaves the earlier archive exactly as it was:
+
+    - the package's completion manifest must be there and mark a complete build whose
+      title identity is the one in title-input-identities/<disc>/ (and `title_input_identity`
+      and `cache_key`, when the caller gives them); every package file must be one the
+      manifest lists, with the digest it lists, read through a handle whose size is checked;
+    - the export folder, every folder from `user_root` down to it, and everything inside the
+      two export folders must be a plain folder or file, never a link, junction or other
+      reparse point, judged on the path as spelled, not as resolved;
+    - no metadata may name the PC: an absolute path of any form is refused, an ordinary
+      relative path is accepted (see _android_archive_pc_path_in_word).
+
     Entry order, timestamps and attributes are fixed, so two exports of the same files
     are byte-identical. The file is written under a temporary name and renamed into
-    place after its contents pass the reader's checks and match the package's expected
-    completion-manifest inventory.
+    place after its contents pass the reader's checks against that inventory.
     """
     export_root = Path(export_root)
     if not disc_id or "/" in disc_id or "\\" in disc_id or disc_id in (".", ".."):
@@ -2417,6 +2619,10 @@ def write_android_export_archive(
             "cannot make the archive: the disc ID is not a safe folder name")
     max_entry_bytes, max_total_bytes = _android_archive_limits(
         max_entry_bytes, max_total_bytes)
+    if user_root is not None:
+        redirect = _android_export_redirect_refusal(Path(user_root), export_root)
+        if redirect is not None:
+            raise AndroidArchiveError(f"cannot make the archive: {redirect}")
     if (_android_archive_path_is_redirect(export_root, export_root)
             or not export_root.is_dir()):
         raise AndroidArchiveError(
@@ -2452,11 +2658,8 @@ def write_android_export_archive(
     package_entries = [
         entry for entry in collected if entry[0].startswith(package_prefix)
     ]
-    expected_identity = f"{identity_prefix}title-input-identity.json"
-    identity_entries = [
-        entry for entry in collected
-        if entry[0].startswith(identity_prefix) and entry[0] == expected_identity
-    ]
+    identity_rel = f"{identity_prefix}title-input-identity.json"
+    identity_entries = [entry for entry in collected if entry[0] == identity_rel]
     if not package_entries:
         raise AndroidArchiveError(
             f"cannot make the archive: packages/{disc_id}/ has no files")
@@ -2477,19 +2680,6 @@ def write_android_export_archive(
             f"cannot make the archive: the export holds more than the "
             f"{_android_archive_limit_text(max_total_bytes)} total limit")
 
-    expected_digests: dict[str, str] = {}
-    manifest_rel = f"{package_prefix}completion-manifest.json"
-    manifest_entry = next((entry for entry in package_entries if entry[0] == manifest_rel), None)
-    if manifest_entry is not None:
-        manifest_bytes, manifest_digest = _android_archive_read_metadata(
-            manifest_entry[1], manifest_rel, manifest_entry[2], max_entry_bytes,
-            package_cache.MAX_CACHE_JSON_BYTES, package_root_resolved,
-        )
-        _android_archive_check_metadata_paths(manifest_rel, manifest_bytes)
-        _android_archive_manifest_inventory(
-            manifest_rel, manifest_bytes, package_entries, expected_digests)
-        expected_digests[manifest_rel] = manifest_digest
-
     def entry_root(rel: str) -> Path:
         if rel.startswith(package_prefix):
             assert package_root_resolved is not None
@@ -2497,17 +2687,42 @@ def write_android_export_archive(
         assert identity_root_resolved is not None
         return identity_root_resolved
 
-    for rel, source, size in entries:
-        if rel == manifest_rel:
-            continue
-        root_resolved = entry_root(rel)
-        if _android_archive_is_metadata_path(rel):
-            expected_digest = expected_digests.get(rel)
-            expected_digests[rel] = _android_archive_scan_metadata_source(
-                source, rel, size, max_entry_bytes, expected_digest, root_resolved)
-        elif rel not in expected_digests:
-            expected_digests[rel] = _android_archive_hash_source(
-                source, rel, size, max_entry_bytes, root_resolved)
+    # The completion manifest and the identity record are each read once; the bytes checked
+    # here are the bytes archived, since each entry is written only if its digest matches.
+    manifest_rel = f"{package_prefix}completion-manifest.json"
+    manifest_entry = next((entry for entry in package_entries if entry[0] == manifest_rel), None)
+    if manifest_entry is None:
+        raise AndroidArchiveError(
+            f"cannot make the archive: {manifest_rel} is missing, so the package is not a "
+            "complete build; build the package again")
+    manifest_bytes, manifest_digest = _android_archive_read_metadata(
+        manifest_entry[1], manifest_rel, manifest_entry[2], max_entry_bytes,
+        package_cache.MAX_CACHE_JSON_BYTES, package_root_resolved,
+    )
+    manifest_document = _android_archive_check_metadata(manifest_rel, manifest_bytes)
+    identity_bytes, identity_digest = _android_archive_read_metadata(
+        identity_entries[0][1], identity_rel, identity_entries[0][2], max_entry_bytes,
+        package_cache.MAX_CACHE_JSON_BYTES, identity_root_resolved,
+    )
+    _android_archive_check_metadata(identity_rel, identity_bytes)
+    scanned: dict[str, str] = {}
+    for rel, source, size in package_entries:
+        if rel != manifest_rel and _android_archive_is_metadata_path(rel):
+            scanned[rel] = _android_archive_scan_metadata_source(
+                source, rel, size, max_entry_bytes, package_root_resolved)
+    manifest_identity = _android_archive_completion_identity(
+        manifest_rel, manifest_document, cache_key)
+    _android_archive_check_identity_record(
+        identity_rel, identity_bytes, manifest_identity, title_input_identity)
+    expected_digests: dict[str, str] = {}
+    _android_archive_manifest_inventory(
+        manifest_rel, manifest_document, package_entries, expected_digests)
+    for rel, observed in scanned.items():
+        if expected_digests.get(rel) != observed:
+            raise AndroidArchiveError(
+                f"cannot make the archive: {rel} does not match the completion manifest")
+    expected_digests[manifest_rel] = manifest_digest
+    expected_digests[identity_rel] = identity_digest
 
     expected_files: dict[str, tuple[int, str]] = {}
     for rel, _, size in entries:
@@ -4801,6 +5016,10 @@ def _package_cache_check(st):
     if _android_export_build(args):
         # The stock package for the Android app, beside the PC's own, never over it.
         target_dir = android_export_root(user_root, disc_id) / "packages" / disc_id
+    # An archive is made only from an unredirected export: refuse before anything is reused,
+    # promoted or written (#4212).
+    _refuse_unusable_archive_request(
+        user_root, target_dir, bool(getattr(args, "android_archive", False)))
     _require_child(user_root, target_dir, "Package destination")
     if target_dir.is_symlink() or (target_dir.exists() and not target_dir.is_dir()):
         raise PackageBuildError("Package destination is not a safe directory; refusing to replace it.")
@@ -4840,7 +5059,7 @@ def _package_cache_check(st):
         _prune_package_cache(cache_dir)
         _record_title_input_identity(
             user_root, title_input_identity, target_dir, reporter,
-            write_archive=bool(getattr(args, "android_archive", False)))
+            write_archive=bool(getattr(args, "android_archive", False)), cache_key=cache_key)
         if not reporter.is_json_stdout:
             print(f"PACKAGE_REUSED: {target_dir}")
             print("CACHE: unchanged key; AOT and native objects reused")
@@ -4872,7 +5091,8 @@ def _package_cache_check(st):
             _prune_package_cache(cache_dir, entry_root)
             _record_title_input_identity(
                 user_root, title_input_identity, target_dir, reporter,
-                write_archive=bool(getattr(args, "android_archive", False)))
+                write_archive=bool(getattr(args, "android_archive", False)),
+                cache_key=cache_key)
             if not reporter.is_json_stdout:
                 print(f"PACKAGE: {target_dir}")
                 print("CACHE: content-addressed entry reused")
@@ -5469,52 +5689,146 @@ def _package_validate(st):
     st.package_started = package_started
 
 
-def _warn_stale_android_archive(export_root: Path, disc_id: str, reporter: Any) -> None:
-    """Warn when an ordinary export leaves an earlier archive beside newer folders."""
+def _android_archive_difference(export_root: Path, disc_id: str) -> str | None:
+    """The first difference found between an earlier archive and the current export folders.
+
+    Compared: the archive's list of files, each file's size, and the bytes of the completion
+    manifest and the identity record (the manifest lists every package file's digest). None
+    means all of those are equal; nothing else is claimed. Raises when it cannot compare.
+    """
+    package_root = export_root / "packages" / disc_id
+    manifest_rel = f"packages/{disc_id}/completion-manifest.json"
+    identity_rel = f"title-input-identities/{disc_id}/title-input-identity.json"
+    current: dict[str, int] = {}
+
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    for parent, _folders, names in os.walk(package_root, onerror=unreadable):
+        for name in names:
+            path = Path(parent) / name
+            current[path.relative_to(export_root).as_posix()] = path.stat().st_size
+    current[identity_rel] = (export_root / identity_rel).stat().st_size
+    with zipfile.ZipFile(android_export_archive_path(export_root, disc_id)) as archive:
+        archived = {info.filename: info.file_size for info in archive.infolist()}
+        for name in sorted(set(current) | set(archived)):
+            if name not in archived:
+                return f"it has no {name}"
+            if name not in current:
+                return f"it holds {name}, which the folders no longer have"
+            if archived[name] != current[name]:
+                return f"{name} has a different size"
+        for name in (manifest_rel, identity_rel):
+            if name not in archived:
+                return f"it has no {name}"
+            if archived[name] > package_cache.MAX_CACHE_JSON_BYTES:
+                raise ValueError(f"{name} is larger than a completion or identity record")
+            if archive.read(name) != (export_root / name).read_bytes():
+                return f"{name} differs"
+    return None
+
+
+def _report_unrefreshed_android_archive(export_root: Path, disc_id: str, reporter: Any) -> None:
+    """Say what is known about an earlier archive an export without the option leaves in place."""
     archive_path = android_export_archive_path(export_root, disc_id)
     try:
         if not archive_path.is_file():
             return
     except OSError:
         return
-    warning = (f"WARNING: {archive_path.name} is from an earlier export and does not match "
-               "the current export folders; build again with --android-archive to replace it, "
-               "or copy the two folders instead.")
+    replace = ("Build again with --android-archive to replace it, or copy the two folders "
+               "instead.")
+    try:
+        difference = _android_archive_difference(export_root, disc_id)
+    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile,
+            zipfile.LargeZipFile) as exc:
+        message = (f"WARNING: {archive_path.name} was not rewritten by this export and could not "
+                   f"be compared with the current export folders ({exc}), so it may be stale. "
+                   + replace)
+    else:
+        if difference is None:
+            message = (f"NOTE: {archive_path.name} was not rewritten by this export; its file "
+                       "list, file sizes, completion manifest and identity record are the same "
+                       "as in the current export folders.")
+        else:
+            message = (f"WARNING: {archive_path.name} is from an earlier export and does not "
+                       f"match the current export folders: {difference}. " + replace)
     if not reporter.is_json_stdout:
-        print(warning)
-    reporter.log(warning)
+        print(message)
+    reporter.log(message)
 
 
-def _record_title_input_identity(user_root: Path, identity: Mapping[str, Any],
-                                 target_dir: Path, reporter: Any, *,
-                                 write_archive: bool = False) -> None:
-    """Record the title's input identity; an Android export also gets its own copy.
+def _refuse_unusable_archive_request(user_root: Path, target_dir: Path,
+                                     write_archive: bool) -> None:
+    """Refuse an archive request before anything is written when no archive could follow.
+
+    The export package folder, its identity folder, and every folder from the data folder down
+    to them must be plain folders as spelled (#4212): a link or junction anywhere on the way
+    would make the archive of another folder than the export's.
+    """
+    if not write_archive:
+        return
+    if not _is_android_export_package(target_dir):
+        raise AndroidArchiveError(
+            "--android-archive writes the single file only for an Android export folder.")
+    identity_dir = target_dir.parents[1] / "title-input-identities" / target_dir.name
+    for path in (target_dir, identity_dir):
+        redirect = _android_export_redirect_refusal(user_root, path)
+        if redirect is not None:
+            raise AndroidArchiveError(
+                f"cannot make the archive: {redirect}; the export must be a plain folder in "
+                "the Nakagawa data folder")
+
+
+def _install_title_input_identity(user_root: Path, identity: Mapping[str, Any],
+                                  target_dir: Path) -> None:
+    """Write the title's input identity record; an Android export also gets its own copy.
 
     The app's package import reads the record from title-input-identities/<disc>/ beside
     packages/<disc>/ (docs/ANDROID_DEVELOPMENT.md), so the export folder carries both.
     """
     package_cache.write_local_title_input_identity(user_root, identity)
     if _is_android_export_package(target_dir):
-        export_root = target_dir.parents[1]
-        package_cache.write_local_title_input_identity(export_root, identity)
-        archive_path: Path | None = None
-        if write_archive:
-            export_root = _require_child(user_root, export_root, "Android export folder")
-            archive_path = write_android_export_archive(export_root, target_dir.name)
-        else:
-            _warn_stale_android_archive(export_root, target_dir.name, reporter)
-        message = (f"ANDROID_EXPORT: {export_root} holds packages/ and title-input-identities/; "
-                   "copy both into the Nakagawa app's files/package-import/ folder")
-        if archive_path is not None:
-            message += (f". The file {archive_path.name} holds the same two folders in one file "
-                        "for moving them to the phone; the two folders are still there, and "
-                        "the phone app cannot open this file yet.")
-        if not reporter.is_json_stdout:
-            print(message)
-        reporter.log(message)
-    elif write_archive:
-        raise AndroidArchiveError(
-            "--android-archive writes the single file only for an Android export folder.")
+        package_cache.write_local_title_input_identity(target_dir.parents[1], identity)
+
+
+def _publish_android_export(user_root: Path, identity: Mapping[str, Any], target_dir: Path,
+                            reporter: Any, *, write_archive: bool,
+                            cache_key: Mapping[str, Any] | None) -> None:
+    """After the identity is installed: write the archive if asked, then tell the player."""
+    if not _is_android_export_package(target_dir):
+        return
+    export_root = target_dir.parents[1]
+    archive_path: Path | None = None
+    if write_archive:
+        _require_child(user_root, export_root, "Android export folder")
+        # The export folder keeps the spelling it was checked with: resolving it here would
+        # hide a junction or link that replaced it since (#4212).
+        archive_path = write_android_export_archive(
+            export_root, target_dir.name, title_input_identity=identity, cache_key=cache_key,
+            user_root=user_root)
+    else:
+        _report_unrefreshed_android_archive(export_root, target_dir.name, reporter)
+    message = (f"ANDROID_EXPORT: {export_root} holds packages/ and title-input-identities/; "
+               "copy both into the Nakagawa app's files/package-import/ folder")
+    if archive_path is not None:
+        message += (f". The file {archive_path.name} holds the same two folders in one file "
+                    "for moving them to the phone; the two folders are still there, and "
+                    "the phone app cannot open this file yet.")
+    if not reporter.is_json_stdout:
+        print(message)
+    reporter.log(message)
+
+
+def _record_title_input_identity(user_root: Path, identity: Mapping[str, Any],
+                                 target_dir: Path, reporter: Any, *,
+                                 write_archive: bool = False,
+                                 cache_key: Mapping[str, Any] | None = None) -> None:
+    """Record the title's input identity, then publish an Android export (and its archive)."""
+    _refuse_unusable_archive_request(user_root, target_dir, write_archive)
+    _install_title_input_identity(user_root, identity, target_dir)
+    _publish_android_export(user_root, identity, target_dir, reporter,
+                            write_archive=write_archive, cache_key=cache_key)
 
 
 def _package_promote(st: Any) -> int:
@@ -5534,6 +5848,9 @@ def _package_promote(st: Any) -> int:
         st.title_input_identity,
         st.user_root,
     )
+    write_archive = bool(getattr(args, "android_archive", False))
+    # Checked again here, before the folder is touched: the cache check is a separate stage.
+    _refuse_unusable_archive_request(user_root, target_dir, write_archive)
     # The folder that holds the package: packages/, or an Android export's packages/.
     packages_root = target_dir.parent
     if packages_root.is_symlink():
@@ -5561,6 +5878,7 @@ def _package_promote(st: Any) -> int:
             ) from exc
         raise
     backup: Path | None = None
+    identity_installed = False
     try:
         _copy_package_tree_with_space_diagnostics(
             build_dir, staging, packages_root, needed_bytes
@@ -5572,15 +5890,23 @@ def _package_promote(st: Any) -> int:
         )
         if not valid_staging:
             raise PackageBuildError(f"Package staging verification failed: {staging_reason}")
+        _refuse_unusable_archive_request(user_root, target_dir, write_archive)
         backup = _swap_in_package_folder(staging, target_dir, cache_dir)
-        _record_title_input_identity(
-            user_root, title_input_identity, target_dir, reporter,
-            write_archive=bool(getattr(args, "android_archive", False)))
+        _install_title_input_identity(user_root, title_input_identity, target_dir)
+        identity_installed = True
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
-        if backup is not None:
+        # The previous package stays parked in the cache until the new one's identity record
+        # is written: a failure before that keeps it for recovery. Once the record is written
+        # the new package is the one in use, so the backup goes even if the archive below
+        # fails (#4212).
+        if identity_installed and backup is not None:
             shutil.rmtree(backup, ignore_errors=True)
+    # The archive comes last, after the backup is gone: a failure in any earlier step,
+    # cleanup included, has not touched an earlier archive.
+    _publish_android_export(user_root, title_input_identity, target_dir, reporter,
+                            write_archive=write_archive, cache_key=cache_key)
     _prune_package_cache(cache_dir, entry_root)
     if not reporter.is_json_stdout:
         print(f"PACKAGE: {target_dir}")

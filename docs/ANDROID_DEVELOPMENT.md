@@ -502,12 +502,21 @@ two folders. The file is a ZIP archive that holds the same two folders and regul
 moving the package to the phone as one file. The two folders are still there, and the copy steps
 above are unchanged. Opening the file on the handheld is not in the player yet.
 
-The archive is a snapshot of the two folders at the moment it is written. A later export without
-`--android-archive` leaves an existing `<disc-id>.nkandroid` file in place and warns that it no
-longer matches the folders; build again with `--android-archive` to replace it, or delete the file
-if you do not need it. If writing a new archive fails, the build stops and an earlier archive, if
-present, is kept unchanged. A failed fresh promotion removes the previous package backup it parked
-in the cache instead of leaving a `previous-android-*` folder behind.
+The archive is a snapshot of the two folders at the moment it is written, and it is written only
+from a complete package: the package's completion manifest must be there and name the title being
+built, every file must be one the manifest lists with the content it lists, the export folder and
+every folder on the way to it must be a plain folder (not a link or junction), and no package
+metadata may hold an absolute path of the PC (a drive, network share, `/`-rooted or `~` path);
+relative paths are fine. If any of this fails, or writing the new archive fails, the build stops
+with the reason and an earlier archive, if present, is kept unchanged.
+
+A later export without `--android-archive` leaves an existing `<disc-id>.nkandroid` file in place
+and compares it with the folders: their file list, file sizes, completion manifest and identity
+record. It warns when they differ, and when it cannot compare them says that the file may be
+stale; build again with `--android-archive` to replace it, or delete the file if you do not need
+it. When a new package is promoted, the previous one stays parked in the cache until the new
+package's identity record is written, so a failure before that keeps it; after that it is removed,
+even if the archive step then fails.
 
 The PC player runs the same build from a game's page: **Build for Android (Experimental)** opens
 a dialog where **Choose APK** picks the APK and **Build** starts it. The build runs in the

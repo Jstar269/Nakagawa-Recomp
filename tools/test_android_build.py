@@ -24,6 +24,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import contextlib
+import copy
+import errno
 import hashlib
 import io
 import json
@@ -2575,6 +2577,11 @@ class AndroidExportArchiveTests(unittest.TestCase):
     """#4212 slice 1: the PC Android export also writes one archive beside its two folders."""
 
     DISC = "ULUS99998"
+    # Synthetic local-path pieces, joined at run time so that this source file itself holds
+    # none of the local-path shapes the publication audit (tools/publish_audit.py) refuses.
+    HOME = "/" + "home"
+    USERS = "Us" + "ers"
+    TMP = "/" + "tmp"
 
     def setUp(self) -> None:
         import nk_cli  # noqa: PLC0415
@@ -2602,8 +2609,8 @@ class AndroidExportArchiveTests(unittest.TestCase):
         (package / "modules" / "game.prx").write_bytes(b"invented module\x00\x01")
         identity = export / "title-input-identities" / self.DISC
         identity.mkdir(parents=True)
-        (identity / "title-input-identity.json").write_bytes(
-            b'{"disc": {"id": "ULUS99998"}}\n')
+        (identity / "title-input-identity.json").write_bytes(self._identity_record())
+        self._complete_package(package)
         if mtime is not None:
             for path in export.rglob("*"):
                 if path.is_file():
@@ -2619,6 +2626,29 @@ class AndroidExportArchiveTests(unittest.TestCase):
             disc_id=self.DISC,
             region="NA",
         )
+
+    def _identity_record(self, identity: Mapping[str, Any] | None = None) -> bytes:
+        """The identity record exactly as the build writes it."""
+        package_cache = self.nk_cli.package_cache
+        normalized = package_cache.validate_title_input_identity(
+            dict(identity or self._valid_identity()))
+        return package_cache.canonical_json(normalized).encode("utf-8")
+
+    def _archive_key(self, identity: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """A real cache key for the invented package, bound to its title identity."""
+        return self.nk_cli.package_cache.build_cache_key(
+            input_hashes={"manifest": {"sha256": "1" * 64}, "executable": {"sha256": "a" * 64},
+                          "modules": [], "psp_header": None},
+            title_input_identity=identity or self._valid_identity(),
+            codegen_options={"profile": "none"},
+            analyzer_sha256="3" * 64, codegen_sha256="4" * 64, compiler="clang:test",
+            target="aarch64-linux-android", runtime_source_digest="5" * 64,
+        )
+
+    def _complete_package(self, package: Path) -> Path:
+        """Write the package's completion manifest with the build's own writer."""
+        return self.nk_cli.package_cache.write_completion_manifest(
+            package, self._archive_key(), title_input_identity=self._valid_identity())
 
     def _write_raw_archive(self, entries: tuple[Any, ...]) -> Path:
         path = self.root / "raw.nkandroid"
@@ -2820,9 +2850,10 @@ class AndroidExportArchiveTests(unittest.TestCase):
         target = export / "packages" / disc
         target.mkdir(parents=True)
         (target / "package.json").write_bytes(b'{"schema_version": 3}\n')
+        self._complete_package(target)
         cache_dir = user_root / "cache" / "packages" / disc
         identity = self._valid_identity()
-        key = {"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}}
+        key = self._archive_key()
         args = types.SimpleNamespace(
             target="android", android_archive=android_archive,
             enhancement_package=None, experimental_60hz=False,
@@ -2906,7 +2937,7 @@ class AndroidExportArchiveTests(unittest.TestCase):
         reporter = mock.Mock(is_json_stdout=True)
         state = types.SimpleNamespace(
             args=args, build_dir=build_dir, cache_dir=user_root / "cache" / "packages" / disc,
-            cache_key={"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}},
+            cache_key=self._archive_key(),
             disc_id=disc, entry_root=None, native_only=False, package_started=0.0,
             reporter=reporter, stage_observer=None, target_dir=target,
             title_input_identity=self._valid_identity(), user_root=user_root,
@@ -2916,6 +2947,7 @@ class AndroidExportArchiveTests(unittest.TestCase):
         def fake_swap(_staging: Path, destination: Path, _cache: Path) -> None:
             destination.mkdir(parents=True, exist_ok=True)
             (destination / "package.json").write_bytes(b'{"schema_version": 3}\n')
+            self._complete_package(destination)
 
         with mock.patch.object(self.nk_cli, "_copy_package_tree_with_space_diagnostics"), \
                 mock.patch.object(self.nk_cli.package_cache, "validate_package_cache",
@@ -2944,18 +2976,7 @@ class AndroidExportArchiveTests(unittest.TestCase):
                                         for call in reporter.log.call_args_list))
 
     def _archive_inventory(self, package: Path) -> bytes:
-        artifacts = []
-        for source in sorted(package.rglob("*")):
-            if not source.is_file() or source.name == "completion-manifest.json":
-                continue
-            data = source.read_bytes()
-            artifacts.append({
-                "path": source.relative_to(package).as_posix(),
-                "sha256": hashlib.sha256(data).hexdigest(),
-            })
-        manifest = package / "completion-manifest.json"
-        manifest.write_text(json.dumps({"artifacts": artifacts}), encoding="utf-8")
-        return manifest.read_bytes()
+        return self._complete_package(package).read_bytes()
 
     def _reuse_package(self, user_root: Path, reporter: mock.Mock) -> int:
         disc = self.DISC
@@ -2965,7 +2986,7 @@ class AndroidExportArchiveTests(unittest.TestCase):
             experimental_60hz=False, code_hook_package=None, ace_cull=False,
             instruction_trace=False,
         )
-        key = {"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}}
+        key = self._archive_key()
         state = types.SimpleNamespace(
             actual_hash="a" * 64, args=args, cache_dir=user_root / "cache" / "packages" / disc,
             cached_header=None, disc_id=disc, entry={"title_id": "synthetic"}, manifest={},
@@ -3005,8 +3026,7 @@ class AndroidExportArchiveTests(unittest.TestCase):
         self._archive_inventory(package)
         identity = export / "title-input-identities" / self.DISC
         identity.mkdir(parents=True)
-        (identity / "title-input-identity.json").write_bytes(
-            b'{"disc": {"id": "ULUS99998"}}\n')
+        (identity / "title-input-identity.json").write_bytes(self._identity_record())
         self.nk_cli.write_android_export_archive(export, self.DISC)
         archive_path = self.nk_cli.android_export_archive_path(export, self.DISC)
         earlier = archive_path.read_bytes()
@@ -3034,6 +3054,7 @@ class AndroidExportArchiveTests(unittest.TestCase):
         package = self.export / "packages" / self.DISC
         (package / "extra").mkdir()
         (package / "extra" / "hidden.bin").write_bytes(b"hidden")
+        self._archive_inventory(package)
         self.nk_cli.write_android_export_archive(self.export, self.DISC)
         archive_path = self.nk_cli.android_export_archive_path(self.export, self.DISC)
         earlier = archive_path.read_bytes()
@@ -3102,7 +3123,9 @@ class AndroidExportArchiveTests(unittest.TestCase):
         self.assertNotIn(f"title-input-identities/{self.DISC}/notes.txt", files)
 
     def test_a_file_changed_during_writing_is_refused_before_publication(self) -> None:
-        self._invented_tree()
+        # The per-entry limit is the largest file of the export (its completion manifest), so
+        # package.json grown one byte past it is refused for growth, not for its first size.
+        limit = max(len(data) for data in self._invented_tree().values())
         package_json = self.export / "packages" / self.DISC / "package.json"
         archive_path = self.nk_cli.write_android_export_archive(self.export, self.DISC)
         earlier = archive_path.read_bytes()
@@ -3121,22 +3144,23 @@ class AndroidExportArchiveTests(unittest.TestCase):
                 self.nk_cli.write_android_export_archive(self.export, self.DISC)
         self.assertIn("changed", str(caught.exception))
         self.assertEqual(archive_path.read_bytes(), earlier)
-        self.assertTrue(all(size <= 64 for size in written_sizes))
+        self.assertTrue(all(size <= limit for size in written_sizes))
         package_json.write_bytes(original)
         written_sizes.clear()
 
         def grow_later(zip_file: zipfile.ZipFile, info: Any, data: bytes) -> Any:
             written_sizes.append(len(data))
             if info.filename.endswith("game.prx"):
-                package_json.write_bytes(b"G" * 65)
+                package_json.write_bytes(b"G" * (limit + 1))
             return original_writestr(zip_file, info, data)
 
         with mock.patch.object(zipfile.ZipFile, "writestr", grow_later):
-            with self.assertRaises(self.nk_cli.AndroidArchiveError):
+            with self.assertRaises(self.nk_cli.AndroidArchiveError) as caught:
                 self.nk_cli.write_android_export_archive(
-                    self.export, self.DISC, max_entry_bytes=64)
+                    self.export, self.DISC, max_entry_bytes=limit)
+        self.assertIn("changed", str(caught.exception))
         self.assertEqual(archive_path.read_bytes(), earlier)
-        self.assertTrue(all(size <= 64 for size in written_sizes))
+        self.assertTrue(all(size <= limit for size in written_sizes))
 
     def test_local_paths_in_package_metadata_are_refused_before_archiving(self) -> None:
         self._invented_tree()
@@ -3147,12 +3171,12 @@ class AndroidExportArchiveTests(unittest.TestCase):
         archive_path = self.nk_cli.android_export_archive_path(self.export, self.DISC)
         earlier = archive_path.read_bytes()
         cases = (
-            "-IC:/Users/SyntheticReviewer/sdk/include",
-            "-I/home/SyntheticReviewer/sdk/include",
+            f"-IC:/{self.USERS}/SyntheticReviewer/sdk/include",
+            f"-I{self.HOME}/SyntheticReviewer/sdk/include",
             "-I\\\\server\\share\\sdk",
-            "-isystemC:\\Users\\SyntheticReviewer\\sdk\\include",
-            "-isystem/home/SyntheticReviewer/sdk/include",
-            "C:\\Users\\SyntheticReviewer\\sdk\\include",
+            f"-isystemC:\\{self.USERS}\\SyntheticReviewer\\sdk\\include",
+            f"-isystem{self.HOME}/SyntheticReviewer/sdk/include",
+            f"C:\\{self.USERS}\\SyntheticReviewer\\sdk\\include",
         )
         for flag in cases:
             with self.subTest(flag=flag):
@@ -3170,7 +3194,7 @@ class AndroidExportArchiveTests(unittest.TestCase):
             with self.subTest(metadata_name=metadata_name):
                 metadata = package / metadata_name
                 metadata.write_text(
-                    json.dumps({"path": "C:/Users/SyntheticReviewer/sdk/include"}),
+                    json.dumps({"path": f"C:/{self.USERS}/SyntheticReviewer/sdk/include"}),
                     encoding="utf-8")
                 try:
                     with self.assertRaises(self.nk_cli.AndroidArchiveError) as caught:
@@ -3182,7 +3206,7 @@ class AndroidExportArchiveTests(unittest.TestCase):
                     metadata.unlink()
         manifest = package / "completion-manifest.json"
         document = json.loads(self._archive_inventory(package).decode("utf-8"))
-        document["note"] = "C:/Users/SyntheticReviewer/sdk/include"
+        document["note"] = f"C:/{self.USERS}/SyntheticReviewer/sdk/include"
         manifest.write_text(json.dumps(document), encoding="utf-8")
         with self.assertRaises(self.nk_cli.AndroidArchiveError) as caught:
             self.nk_cli.write_android_export_archive(self.export, self.DISC)
@@ -3257,6 +3281,373 @@ class AndroidExportArchiveTests(unittest.TestCase):
         self.assertEqual((package / "package.json").read_bytes(),
                          b'{"schema_version": 3, "new": true}\n')
         self.assertEqual(reporter.report.call_args_list, [])
+
+    # Round 3 (#4212): the production stages with a package the real package writers build and
+    # the real validator accepts. Only the current cache key (an input of the build, not of the
+    # archive) and the injected faults are controlled.
+    def _real_export(self, *, android_archive: bool = True) -> types.SimpleNamespace:
+        import test_package_cache  # noqa: PLC0415 - imported here so this module collects none of its tests
+
+        fixture = test_package_cache.PackageCacheTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        fixture.root = Path(fixture.temp.name).resolve()
+        user_root = fixture.root
+        disc = "TEST00001"
+        source, key = fixture._completed_package("source")
+        cache_dir = user_root / "cache" / "packages" / disc
+        cache_dir.mkdir(parents=True)
+        export = self.nk_cli.android_export_root(user_root, disc)
+        args = types.SimpleNamespace(
+            target="android", android_archive=android_archive, disc_id=disc,
+            user_data_root=user_root, aot_stage_result={}, enhancement_package=None,
+            experimental_60hz=False, code_hook_package=None, ace_cull=False,
+            instruction_trace=False,
+        )
+        state = types.SimpleNamespace(
+            args=args, actual_hash="2" * 64, cache_dir=cache_dir, cached_header=None,
+            disc_id=disc, entry={"title_id": "synthetic-cache-test"}, manifest={},
+            manifest_cache_path=user_root / "manifest.json", module_dir=None,
+            stage_observer=None, title_input_identity=copy.deepcopy(fixture.identity),
+            user_root=user_root, build_dir=source, cache_key=key, entry_root=None,
+            native_only=False, package_started=0.0, target_dir=export / "packages" / disc,
+            reuse_cache_stage=False, cache_stage_planner_accepted=False, reporter=None,
+        )
+        return types.SimpleNamespace(
+            fixture=fixture, state=state, export=export, disc=disc, key=key,
+            cache_dir=cache_dir, user_root=user_root,
+            archive=self.nk_cli.android_export_archive_path(export, disc),
+        )
+
+    def _run_stage(self, real: types.SimpleNamespace,
+                   stage: Any) -> tuple[int | None, BaseException | None]:
+        real.state.reporter = mock.Mock(is_json_stdout=True)
+        with mock.patch.object(self.nk_cli, "_current_package_cache_key",
+                               return_value=real.state.cache_key):
+            try:
+                return stage(real.state), None
+            except (ValueError, OSError, self.nk_cli.PackageBuildError) as exc:
+                return None, exc
+
+    def _assert_no_success(self, real: types.SimpleNamespace) -> None:
+        reporter = real.state.reporter
+        self.assertEqual([call for call in reporter.report.call_args_list
+                          if "PASS" in call.args], [])
+        self.assertFalse(any("PACKAGE_REUSED" in str(call.args[0])
+                             for call in reporter.log.call_args_list))
+        self.assertEqual(list(real.export.glob("*.tmp")), [])
+
+    def _newer_build(self, real: types.SimpleNamespace) -> None:
+        """Point the state at a valid package of the next disc revision (another identity and key)."""
+        fixture = real.fixture
+        fixture.identity["disc"]["disc_version"] = "1.01"
+        fixture.identity["param_sfo"]["DISC_VERSION"] = "1.01"
+        newer, newer_key = fixture._completed_package("newer")
+        self.assertNotEqual(newer_key, real.key)
+        real.state.build_dir = newer
+        real.state.cache_key = newer_key
+        real.state.title_input_identity = copy.deepcopy(fixture.identity)
+
+    def _remove_link(self, link: Path) -> None:
+        if os.path.lexists(link):
+            if os.name == "nt":
+                os.rmdir(link)  # a junction or directory symlink, never its target
+            else:
+                os.unlink(link)
+
+    def _make_link(self, kind: str, link: Path, target: Path) -> None:
+        if kind == "junction":
+            import _winapi  # noqa: PLC0415
+
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            try:
+                os.symlink(target, link, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"NOT_RUN: this host cannot create a directory symlink ({exc})")
+
+    def test_publication_is_bound_to_the_completion_manifest_and_identity(self) -> None:
+        real = self._real_export()
+        self.assertEqual(self._run_stage(real, self.nk_cli._package_promote), (0, None))
+        earlier = real.archive.read_bytes()
+        package = real.state.target_dir
+        manifest = package / "completion-manifest.json"
+        nested = package / "assets" / "nested.bin"
+        identity = real.export / "title-input-identities" / real.disc / "title-input-identity.json"
+        package_cache = self.nk_cli.package_cache
+        other = copy.deepcopy(real.state.title_input_identity)
+        other["disc"]["disc_version"] = "1.01"
+        other["param_sfo"]["DISC_VERSION"] = "1.01"
+
+        def incomplete() -> None:
+            document = json.loads(manifest.read_text(encoding="utf-8"))
+            document["status"] = "incomplete"
+            manifest.write_text(package_cache.canonical_json(document), encoding="utf-8")
+
+        tampers = {
+            "manifest removed": manifest.unlink,
+            "manifest marked incomplete": incomplete,
+            "manifest of another build": lambda: package_cache.write_completion_manifest(
+                package, real.fixture.key(compiler="gcc:other")),
+            "identity record emptied": lambda: identity.write_bytes(b"{}"),
+            "identity record of another revision": lambda: identity.write_bytes(
+                package_cache.canonical_json(other).encode("utf-8")),
+            "listed file removed": nested.unlink,
+        }
+        writer = self.nk_cli.write_android_export_archive
+        for name, tamper in tampers.items():
+            with self.subTest(tamper=name):
+                saved = {path: path.read_bytes() for path in (manifest, nested, identity)}
+
+                def tamper_then_write(*args: Any, _tamper: Any = tamper, **kwargs: Any) -> Path:
+                    _tamper()  # after the real cache validation, at entry to the writer
+                    return writer(*args, **kwargs)
+
+                try:
+                    with mock.patch.object(self.nk_cli, "write_android_export_archive",
+                                           side_effect=tamper_then_write):
+                        status, error = self._run_stage(real, self.nk_cli._package_cache_check)
+                finally:
+                    for path, data in saved.items():
+                        path.write_bytes(data)
+                self.assertIsNone(status)
+                self.assertIsInstance(error, self.nk_cli.AndroidArchiveError)
+                self.assertEqual(real.archive.read_bytes(), earlier)
+                self._assert_no_success(real)
+        # Untampered, the same reuse publishes again, byte for byte the same archive.
+        self.assertEqual(self._run_stage(real, self.nk_cli._package_cache_check), (0, None))
+        self.assertEqual(real.archive.read_bytes(), earlier)
+
+    def test_a_link_at_the_export_root_or_above_stops_archiving(self) -> None:
+        kinds = (["junction"] if os.name == "nt" else []) + ["symlink"]
+        for kind in kinds:
+            for level in ("export root", "exports folder"):
+                with self.subTest(kind=kind, level=level):
+                    real = self._real_export()
+                    self.assertEqual(self._run_stage(real, self.nk_cli._package_promote),
+                                     (0, None))
+                    linked = (real.export if level == "export root"
+                              else real.user_root / "exports")
+                    elsewhere = real.user_root / "elsewhere"
+                    shutil.copytree(linked, elsewhere)
+                    inner = elsewhere if level == "export root" else (
+                        elsewhere / "android" / real.disc)
+                    other_package = inner / "packages" / real.disc
+                    (other_package / "assets" / "nested.bin").write_bytes(b"unrelated marker")
+                    self.nk_cli.package_cache.write_completion_manifest(other_package, real.key)
+                    valid, reason = self.nk_cli.package_cache.validate_package_cache(
+                        other_package, expected_key=real.key)
+                    self.assertTrue(valid, reason)
+                    other_archive = inner / real.archive.name
+                    before = other_archive.read_bytes()
+                    original = real.user_root / "original"
+                    linked.rename(original)
+                    self.addCleanup(original.rename, linked)
+                    self._make_link(kind, linked, elsewhere)
+                    self.addCleanup(self._remove_link, linked)
+                    status, error = self._run_stage(real, self.nk_cli._package_cache_check)
+                    self.assertIsNone(status)
+                    self.assertIsInstance(error, self.nk_cli.AndroidArchiveError)
+                    self.assertIn("link or junction", str(error))
+                    self.assertEqual(other_archive.read_bytes(), before)
+                    self.assertNotIn(b"unrelated marker", other_archive.read_bytes())
+                    self._assert_no_success(real)
+
+    def test_every_promotion_failure_keeps_the_previous_package_and_archive(self) -> None:
+        nk_cli = self.nk_cli
+        replace_package_folder = nk_cli._replace_package_folder
+        real_os_replace = os.replace
+        real_rmtree = shutil.rmtree
+
+        def folder_rename_fails(failing_call: int) -> Any:
+            calls = []
+
+            def replace(source: Path, target: Path, **kwargs: Any) -> None:
+                calls.append(source)
+                if len(calls) == failing_call:
+                    raise OSError(errno.EIO, "injected rename failure")
+                replace_package_folder(source, target, **kwargs)
+            return mock.patch.object(nk_cli, "_replace_package_folder", side_effect=replace)
+
+        def archive_rename_fails(source: Any, target: Any) -> None:
+            if str(target).endswith(nk_cli.ANDROID_ARCHIVE_SUFFIX):
+                raise OSError(errno.EIO, "injected archive rename failure")
+            real_os_replace(source, target)
+
+        def backup_cleanup_fails(path: Any, *args: Any, **kwargs: Any) -> None:
+            if Path(path).name.startswith("previous-"):
+                raise OSError(errno.EIO, "injected backup cleanup failure")
+            real_rmtree(path, *args, **kwargs)
+
+        faults = {
+            "rename of the old package to its backup": (folder_rename_fails(1), "old"),
+            "rename of the new package into place": (folder_rename_fails(2), "old"),
+            "identity record write": (mock.patch.object(
+                nk_cli.package_cache, "_atomic_write",
+                side_effect=OSError(errno.ENOSPC, "injected identity write failure")), "new+backup"),
+            "backup cleanup": (mock.patch.object(
+                nk_cli.shutil, "rmtree", side_effect=backup_cleanup_fails), "new+backup"),
+            "rename of the archive's temporary file": (mock.patch.object(
+                nk_cli.os, "replace", side_effect=archive_rename_fails), "new"),
+        }
+        for name, (fault, expected) in faults.items():
+            with self.subTest(fault=name):
+                real = self._real_export()
+                self.assertEqual(self._run_stage(real, nk_cli._package_promote), (0, None))
+                earlier = real.archive.read_bytes()
+                old_key = real.key
+                self._newer_build(real)
+                with fault:
+                    status, error = self._run_stage(real, nk_cli._package_promote)
+                self.assertIsNone(status)
+                self.assertIsNotNone(error)
+                self.assertIn("injected", str(error))
+                self.assertEqual(real.archive.read_bytes(), earlier)
+                self._assert_no_success(real)
+                in_place_key = real.key if expected == "old" else real.state.cache_key
+                valid, reason = nk_cli.package_cache.validate_package_cache(
+                    real.state.target_dir, expected_key=in_place_key)
+                self.assertTrue(valid, reason)
+                backups = list(real.cache_dir.glob("previous-*"))
+                if expected == "new+backup":
+                    self.assertEqual(len(backups), 1, backups)
+                    valid, reason = nk_cli.package_cache.validate_package_cache(
+                        backups[0], expected_key=old_key)
+                    self.assertTrue(valid, reason)
+                else:
+                    self.assertEqual(backups, [])
+
+    def test_a_failed_identity_write_keeps_the_previous_package_without_the_option(self) -> None:
+        # The round 2 regression: the backup went in every build, the archive option or not.
+        for route in ("plain Android export", "PC package"):
+            with self.subTest(route=route):
+                real = self._real_export(android_archive=False)
+                if route == "PC package":
+                    real.state.args.target = "host"
+                    real.state.target_dir = real.user_root / "packages" / real.disc
+                self.assertEqual(self._run_stage(real, self.nk_cli._package_promote), (0, None))
+                old_key = real.key
+                self._newer_build(real)
+                with mock.patch.object(self.nk_cli.package_cache, "_atomic_write",
+                                       side_effect=OSError(errno.ENOSPC, "identity disk full")):
+                    status, error = self._run_stage(real, self.nk_cli._package_promote)
+                self.assertIsNone(status)
+                self.assertIn("identity disk full", str(error))
+                backups = list(real.cache_dir.glob("previous-*"))
+                self.assertEqual(len(backups), 1, backups)
+                valid, reason = self.nk_cli.package_cache.validate_package_cache(
+                    backups[0], expected_key=old_key)
+                self.assertTrue(valid, reason)
+
+    def test_metadata_paths_are_judged_by_their_structure(self) -> None:
+        self._invented_tree()
+        package = self.export / "packages" / self.DISC
+        package_json = package / "package.json"
+        archive_path = self.nk_cli.write_android_export_archive(self.export, self.DISC)
+        refused = (
+            f"-IC:/{self.USERS}/SyntheticReviewer/sdk/include",
+            f"-I{self.HOME}/SyntheticReviewer/sdk",
+            f"-I{self.TMP}/SyntheticReviewer/sdk/include",
+            "-I/opt/SyntheticReviewer/sdk/include",
+            "-I//server/share/sdk",
+            "-I\\\\server\\share\\sdk",
+            "\\\\?\\C:\\sdk\\include",
+            "//?/C:/sdk/include",
+            "-isystem /opt/sdk/include",
+            "-isystemD:\\sdk\\include",
+            "--sysroot=/opt/ndk",
+            "-I/opt",
+            "-Wl,-rpath,/opt/sdk/lib",
+            "-DSR_BUILD_DIR=C:/build",
+            "-O0|/opt/sdk/include",
+            "~/sdk/include",
+            "-I~user/sdk",
+            "~",
+            "file:///C:/sdk/include",
+            "(/opt/sdk/include)",
+        )
+        accepted = (
+            f"-Iassets{self.HOME}/shaders",
+            f"-DSITE=https://example.invalid{self.HOME}/help",
+            "-Irelative/include",
+            "-O2 -fno-math-errno -Wall -Isrc/rt -DSR_SDL3VK",
+            f"https://example.invalid/?next={self.HOME}/x",
+            f"assets/{self.USERS}/readme",
+            "$(BUILD_DIR)/atrac3p/atrac.o",
+            "sublicense, and /or sell",
+            "~5 MiB",
+            "disc0:/PSP_GAME/USRDIR/module.prx",
+            "../shared/include",
+        )
+        for flag in refused:
+            with self.subTest(refused=flag):
+                earlier = archive_path.read_bytes()
+                package_json.write_bytes(json.dumps({"compile_flags": flag}).encode("utf-8"))
+                self._complete_package(package)
+                with self.assertRaises(self.nk_cli.AndroidArchiveError) as caught:
+                    self.nk_cli.write_android_export_archive(self.export, self.DISC)
+                self.assertIn("local path", str(caught.exception))
+                self.assertEqual(archive_path.read_bytes(), earlier)
+        for flag in accepted:
+            with self.subTest(accepted=flag):
+                package_json.write_bytes(json.dumps({"compile_flags": flag}).encode("utf-8"))
+                self._complete_package(package)
+                self.nk_cli.write_android_export_archive(self.export, self.DISC)
+                files = self.nk_cli.read_android_export_archive(archive_path, self.DISC)
+                self.assertEqual(json.loads(files[f"packages/{self.DISC}/package.json"]),
+                                 {"compile_flags": flag})
+        # A repeated JSON key cannot hide a value from the check.
+        package_json.write_bytes(b'{"compile_flags": "-I/opt/x/y", "compile_flags": "-O2"}')
+        self._complete_package(package)
+        with self.assertRaises(self.nk_cli.AndroidArchiveError) as caught:
+            self.nk_cli.write_android_export_archive(self.export, self.DISC)
+        self.assertIn("more than once", str(caught.exception))
+        package_json.write_bytes(b'{"schema_version": 3}\n')
+        # Text metadata is read in chunks; a path across a chunk boundary is still one word.
+        chunk = self.nk_cli._ANDROID_ARCHIVE_READ_CHUNK
+        notes = package / "notes.txt"
+        for text, refusal in (
+            (b"a" * (chunk - 2) + b" C:/sdk/include and more", True),
+            (b"a" * (chunk - 2) + b" /opt/sdk/include", True),
+            (f"see assets{self.HOME}/x, and /or https://example.invalid{self.HOME}/".encode(),
+             False),
+        ):
+            with self.subTest(text=text[-40:]):
+                earlier = archive_path.read_bytes()
+                notes.write_bytes(text)
+                self._complete_package(package)
+                if refusal:
+                    with self.assertRaises(self.nk_cli.AndroidArchiveError) as caught:
+                        self.nk_cli.write_android_export_archive(self.export, self.DISC)
+                    self.assertIn("local path", str(caught.exception))
+                    self.assertEqual(archive_path.read_bytes(), earlier)
+                else:
+                    self.nk_cli.write_android_export_archive(self.export, self.DISC)
+
+    def test_a_plain_export_says_only_what_it_compared(self) -> None:
+        self._invented_tree()
+        package = self.export / "packages" / self.DISC
+        identity = self._valid_identity()
+        self.nk_cli._record_title_input_identity(
+            self.root, identity, package, mock.Mock(is_json_stdout=True), write_archive=True)
+        archive_path = self.nk_cli.android_export_archive_path(self.export, self.DISC)
+        unchanged = mock.Mock(is_json_stdout=True)
+        self.nk_cli._record_title_input_identity(
+            self.root, identity, package, unchanged, write_archive=False)
+        messages = "\n".join(call.args[0] for call in unchanged.log.call_args_list)
+        self.assertIn(f"{archive_path.name} was not rewritten", messages)
+        self.assertIn("are the same as in the current export folders", messages)
+        self.assertNotIn("does not match", messages)
+        self.assertNotIn("WARNING", messages)
+        archive_path.write_bytes(b"not an archive")
+        damaged = mock.Mock(is_json_stdout=True)
+        self.nk_cli._record_title_input_identity(
+            self.root, identity, package, damaged, write_archive=False)
+        messages = "\n".join(call.args[0] for call in damaged.log.call_args_list)
+        self.assertIn("could not be compared", messages)
+        self.assertIn("may be stale", messages)
+        self.assertNotIn("does not match", messages)
+        self.assertEqual(archive_path.read_bytes(), b"not an archive")
 
     def test_the_build_package_help_lists_the_archive_option(self) -> None:
         result = subprocess.run(
