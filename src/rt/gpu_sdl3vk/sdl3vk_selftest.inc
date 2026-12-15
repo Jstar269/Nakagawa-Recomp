@@ -1994,11 +1994,21 @@ static void watch_test_push_expose(SDL_WindowID id, Sint32 data1) {
     (void)SDL_PushEvent(&ev);
 }
 
+static int SDLCALL watch_test_push_elsewhere(void *data) {
+    watch_test_push_expose(*(const SDL_WindowID *)data, 1);
+    return 0;
+}
+
 static void watch_test_inside(void) {
-    const SDL_WindowID id = SDL_GetWindowID(s_win);
+    SDL_WindowID id = SDL_GetWindowID(s_win);
     watch_test_push_expose(id, 0);        /* an ordinary expose */
     watch_test_push_expose(id + 1000u, 1); /* another window's live resize */
-    s_watch_test_ignored_ok = !s_pump_held && s_watch_test_n == 1;
+    /* This window's live resize, pushed by another thread: SDL runs the watch on that thread,
+     * which is not the pumping one, so it must change nothing. */
+    SDL_Thread *const other = SDL_CreateThread(watch_test_push_elsewhere, "hold watch pusher", &id);
+    if (other) SDL_WaitThread(other, NULL);
+    else fprintf(stderr, "held_pump_watch_selftest: could not start the pushing thread: %s\n", SDL_GetError());
+    s_watch_test_ignored_ok = other && !s_pump_held && s_watch_test_n == 1;
     watch_test_push_expose(id, 1);        /* this window's live resize */
 }
 
@@ -2098,7 +2108,8 @@ static int sdl3vk_held_pump_watch_selftest(void) {
     s_pump_test_inside_fn = NULL;
     sdl3vk_set_pump_observer(NULL, NULL, NULL);
     if (!s_watch_test_ignored_ok) {
-        fprintf(stderr, "held_pump_watch_selftest: an ordinary expose or another window's marked the pump held\n");
+        fprintf(stderr, "held_pump_watch_selftest: an ordinary expose, another window's, or one another "
+                        "thread pushed marked the pump held\n");
         ok = 0;
     }
     if (strcmp(s_watch_test_order, "EHL") != 0 || !s_watch_test_held_at_leave) {

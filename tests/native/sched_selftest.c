@@ -6708,7 +6708,7 @@ static void test_hold_h1_time_display_waits_and_timers(void) {
            "H1 no display period and no VBLANK episode is owed for the hold");
     expect(s_tcb[sleeper].state == TH_WAIT_DELAY && g_pause_test_alarm_calls == 0,
            "H1 neither a delay nor an alarm expires across the hold");
-    expect(sched_host_block_count() == 1u, "H1 the hold is counted once");
+    expect(s_host_block_count == 1u, "H1 the hold is counted once");
     expect(sched_pause_count() == pauses0 + 1u,
            "H1 the hold counts as a pause for what plans around pauses (Ace pad=late)");
     g_test_host_ns += 5000000u;
@@ -6750,7 +6750,7 @@ static void test_hold_h2_audio_stops_with_the_guest(void) {
     expect(g_hold_test_audio_stopped_ns == 2000000000ull && played_us == s_vtime_us - vtime0,
            "H2 the device stands still for the whole hold and plays exactly the guest time that "
            "passed: no drain and no drift");
-    expect(sched_host_block_count() == 1u, "H2 a pump nested in another is measured once");
+    expect(s_host_block_count == 1u, "H2 a pump nested in another is measured once");
     hold_test_done();
 }
 
@@ -6770,7 +6770,7 @@ static void test_hold_h3_repeated_holds_accumulate_nothing(void) {
            "H3 five one-second holds leave only the five milliseconds played between them");
     expect(g_test_vblank_delivered == 0 && g_test_vcount == 0 && s_pending_vblanks == 0,
            "H3 no display period is owed for any of them");
-    expect(sched_host_block_count() == 5u && s_pause_total_ns - total0 == 5000000000ull,
+    expect(s_host_block_count == 5u && s_pause_total_ns - total0 == 5000000000ull,
            "H3 each hold is counted and accounted as paused time once");
     hold_test_done();
 }
@@ -6780,7 +6780,7 @@ static void test_hold_h4_ordinary_pump_is_ordinary_time(void) {
     g_test_pump_block_ns = 10000000u;   /* a slow pump, not a hold */
     sched_pump_host_window();
     vtime_refresh();
-    expect(s_vtime_us == 11000u && sched_host_block_count() == 0u,
+    expect(s_vtime_us == 11000u && s_host_block_count == 0u,
            "H4 a ten millisecond pump stays guest time, as before");
     /* A slow pump the window system did not report (a 60 ms driver stall, a fullscreen sync)
      * is guest time too, as on main: no pause, no audio stop. */
@@ -6790,7 +6790,7 @@ static void test_hold_h4_ordinary_pump_is_ordinary_time(void) {
     s_host_pump_valid = 0;
     sched_pump_host_window();
     vtime_refresh();
-    expect(s_vtime_us == 71000u && sched_host_block_count() == 0u && s_pause_total_ns == total0 &&
+    expect(s_vtime_us == 71000u && s_host_block_count == 0u && s_pause_total_ns == total0 &&
                sched_pause_count() == pauses0 && g_hold_test_audio_holds == 0u,
            "H4 a 60 ms pump with no reported hold stays guest time and stops no audio");
     /* A reported hold shorter than that is a pause, and the audio stands still for exactly the
@@ -6801,7 +6801,7 @@ static void test_hold_h4_ordinary_pump_is_ordinary_time(void) {
     s_host_pump_valid = 0;
     sched_pump_host_window();
     vtime_refresh();
-    expect(s_vtime_us == 71000u && sched_host_block_count() == 1u &&
+    expect(s_vtime_us == 71000u && s_host_block_count == 1u &&
                s_pause_total_ns - total0 == 10000000u && sched_pause_count() == pauses0 + 1u,
            "H4 a reported 10 ms hold is a pause counted once, however short");
     expect(g_hold_test_audio_holds == 1u && g_hold_test_audio_releases == 1u &&
@@ -6873,7 +6873,7 @@ static void test_hold_h6_open_pause_is_not_counted_twice(void) {
     g_test_pump_block_held = 1;
     sched_pump_host_window();
     s_pause_active = 0;
-    expect(s_clock_epoch_ns == epoch0 && sched_host_block_count() == 0u,
+    expect(s_clock_epoch_ns == epoch0 && s_host_block_count == 0u,
            "H6 a hold inside an open pause is the pause's time, not shifted twice");
     hold_test_done();
 }
@@ -6959,7 +6959,7 @@ static void test_hold_h7_audio_members_are_optional(void) {
         g_test_pump_block_held = 1;
         sched_pump_host_window();
         vtime_refresh();
-        expect(s_vtime_us == 1000u && sched_host_block_count() == 1u && !s_host_pump_audio_held &&
+        expect(s_vtime_us == 1000u && s_host_block_count == 1u && !s_host_pump_audio_held &&
                    g_hold_test_audio_holds == 0u && g_hold_test_audio_releases == 0u,
                i == 0 ? "H7 NULL audio members are skipped and the hold still pauses the guest"
                       : "H7 with no pause host the hold still pauses the guest");
@@ -7004,7 +7004,7 @@ static void test_hold_h8_hold_inside_open_pause_counts_once(void) {
            "H8 the scripted pause is accepted");
     expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "H8 the pause resumes");
     expect(s_pause_total_ns - total0 == 1000000000ull && s_clock_epoch_ns - epoch0 == 1000000000ull &&
-               s_pause_count - count0 == 1u && sched_host_block_count() == 0u,
+               s_pause_count - count0 == 1u && s_host_block_count == 0u,
            "H8 a hold inside an open pause is counted once, as the pause's own time");
     expect(s_vtime_us == 1000u && host_us() == 1000u, "H8 guest time resumes where it stood");
     sr_sched_pause_host = &s_pause_test_host;

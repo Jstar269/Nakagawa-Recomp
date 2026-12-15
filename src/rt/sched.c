@@ -6602,7 +6602,6 @@ void sched_host_pump_leave(void) {
             s_host_pump_audio_stopped ? "stopped" : "not stopped");
     fflush(stderr);
 }
-uint64_t sched_host_block_count(void) { return s_host_block_count; }
 
 static SrPauseFrame sched_pause_script_frame(uint64_t deadline_ns) {
     const uint64_t now = host_now_ns();

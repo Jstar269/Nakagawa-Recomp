@@ -2745,12 +2745,10 @@ uint64_t sched_pause_count(void);                  /* pauses that have ended, wi
 /* Host event pumps (#4335): every call that pumps the window's events is bracketed by enter and
  * leave. held is called from inside a pump when the window system reports it holds the thread.
  * Guest pause accounting then runs from the outermost pump's entry to its return; audio can only
- * stop when the report arrives (SrPauseHost.audio_hold). A pump with no report is guest time.
- * sched_host_block_count counts the holds. */
+ * stop when the report arrives (SrPauseHost.audio_hold). A pump with no report is guest time. */
 void     sched_host_pump_enter(void);
 void     sched_host_pump_held(void);
 void     sched_host_pump_leave(void);
-uint64_t sched_host_block_count(void);
 uint32_t sr_display_vcount(void);
 
 typedef uint32_t (*HleFn)(CpuState *s);

@@ -2361,8 +2361,15 @@ static bool SDLCALL pump_hold_message(void *userdata, MSG *msg) {
 }
 #endif
 
+/* The thread that pumps the window's events, the runtime thread, recorded before the watch is
+ * added. SDL calls a watch on whichever thread pushes an event, so the watch acts only on this
+ * one: there it runs inside a pump, where no guest thread runs (the runtime host-thread audit,
+ * docs/ARCHITECTURE.md). An event another thread pushes is left alone, whatever it is. */
+static SDL_ThreadID s_pump_thread;
+
 static bool SDLCALL pump_hold_watch(void *userdata, SDL_Event *ev) {
     (void)userdata;
+    if (SDL_GetCurrentThreadID() != s_pump_thread) return true;
     if (ev->type == SDL_EVENT_WINDOW_EXPOSED && ev->window.data1 == 1 && s_win &&
         ev->window.windowID == SDL_GetWindowID(s_win))
         pump_note_held();
@@ -2400,6 +2407,7 @@ static void pump_begin(void) {
     }
 #endif
     if (!s_pump_watch_added && s_win) {
+        s_pump_thread = SDL_GetCurrentThreadID();   /* before the watch can run */
         s_pump_watch_added = SDL_AddEventWatch(pump_hold_watch, NULL) ? 1 : 0;
         static int watch_failure_reported;
         if (!s_pump_watch_added && !watch_failure_reported) {
