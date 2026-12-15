@@ -50,7 +50,9 @@ unchanged PC export has not yet been verified on a physical Android device.
 6. **Play and pause.** In the game, use the on-screen pad: L and R at the top, D-pad and stick on the left,
    face buttons on the right, and Select and Start below. A gamepad recognized by the runtime takes over.
    The touch pad hides as long as a game controller recognized by the runtime is connected, even when you are
-   not pressing its buttons. Use the handheld's Android **Back** action during normal play to
+   not pressing its buttons. In **Settings → Controls**, set **On-screen touch pad** to **Off** to hide it
+   and stop its buttons from responding to touch, for all games or just the game whose mapping you're editing.
+   Use the handheld's Android **Back** action during normal play to
    open the pause menu; if the in-game keyboard has the input, close it first. A controller's **Back** button
    sends PSP Select by default. Choose **Resume** to continue. Save in the game before choosing **Quit to library** and confirming when asked.
 7. **Bring a save from a folder.** Stop the game, open its **Saves** page, and choose **Add a save**.

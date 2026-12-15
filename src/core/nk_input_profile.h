@@ -312,6 +312,7 @@ typedef struct {
     NkKeyBinding psp_keys[NK_PSP_BTN_COUNT]; /* host keyboard keys per PSP button (schema 3) */
     NkKeyBinding stick_keys[NK_PSP_STICK_DIR_COUNT]; /* host keys that push the analog stick (schema 4) */
     NkAimConfig aim; /* mouse aiming (schema 5) */
+    bool touch_pad_off; /* Optional Android choice; older mappings leave it on. */
 } NkInputProfile;
 
 /**

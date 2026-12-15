@@ -34,6 +34,7 @@
 #define PAD_ID_SPACER PAD_ID(0x000031u)
 #define PAD_ID_DEVICE PAD_ID(0x000032u)
 #define PAD_ID_DEVICE_BUTTONS PAD_ID(0x000033u)
+#define PAD_ID_TOUCH_PAD PAD_ID(0x000034u)
 #define PAD_ID_PROMPTS PAD_ID(0x000040u)
 #define PAD_ID_WAVES PAD_ID(0x000050u)
 #define PAD_ID_ROWS PAD_ID(0x000100u)         /* + control * 4, + 0-2: a binding row's parts */
@@ -398,6 +399,13 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model, f
             *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_SCOPE, 0u);
         }
         nk_ui_spacer(ui, PAD_ID_SPACER, sizing_grow(), sizing_fixed(1.0f));
+        if (model->offer_touch_pad &&
+            nk_ui_button(ui, PAD_ID_TOUCH_PAD,
+                         model->touch_pad_on ? NK_UI_STR(CONTROLLER_TOUCH_PAD_ON)
+                                             : NK_UI_STR(CONTROLLER_TOUCH_PAD_OFF),
+                         NK_UI_BUTTON_ROW)) {
+            *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD, 0u);
+        }
         /* Mouse aiming (#1791) is the keyboard and mouse's: under the stick card, whose stick
            it moves, its button says whether it is on and opens its settings. The card itself
            has no room for it at the largest text size. */

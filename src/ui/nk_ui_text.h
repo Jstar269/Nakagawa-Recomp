@@ -936,6 +936,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_CONTROLLER_SELECT "Select"
 #define NK_UI_EN_CONTROLLER_STICK_AND_TRIGGERS "Stick and triggers"
 #define NK_UI_EN_CONTROLLER_TITLE "CONTROLS"
+#define NK_UI_EN_CONTROLLER_TOUCH_PAD_OFF "On-screen touch pad: Off"
+#define NK_UI_EN_CONTROLLER_TOUCH_PAD_ON "On-screen touch pad: On"
 #define NK_UI_EN_CONTROLLER_UP "Up"
 #define NK_UI_EN_CONTROLLER_USE_THE_GLOBAL_MAPPING "Use the global mapping"
 #define NK_UI_EN_CONTROLLER_USE_THIS_GAMES_OWN_MAPPING "Use this game's own mapping"

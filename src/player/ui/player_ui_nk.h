@@ -1118,7 +1118,8 @@ typedef enum {
     PLAYER_UI_CONTROLLER_AIM_SMOOTHING_DOWN,
     PLAYER_UI_CONTROLLER_AIM_SMOOTHING_UP,
     PLAYER_UI_CONTROLLER_AIM_INVERT_X,       /* left and right swap */
-    PLAYER_UI_CONTROLLER_AIM_INVERT_Y        /* up and down swap */
+    PLAYER_UI_CONTROLLER_AIM_INVERT_Y,       /* up and down swap */
+    PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD
 } PlayerUiControllerOp;
 
 #define PLAYER_UI_CONTROLLER_BUTTONS 14u   /* INPUT_CONTROL_DIGITAL_COUNT */
@@ -1158,6 +1159,8 @@ typedef struct {
     const char *scope;              /* "global mapping", "TEST00005 only" */
     bool scope_title;               /* editing one game's own mapping */
     bool offer_scope;               /* a game is selected, so the choice is offered */
+    bool offer_touch_pad;           /* the host has an on-screen pad */
+    bool touch_pad_on;
     const char *status;             /* a binding's note, a load or save problem, or the pad */
     bool status_error;              /* status is something to fix */
     const char *deadzone;           /* "Dead zone 9%" */

@@ -1738,6 +1738,16 @@ static bool parse_mapping_node(
         }
     }
 
+    JsonNode *touch_pad = obj_get(node, "touch_pad");
+    if (touch_pad) {
+        if (touch_pad->type != JSON_BOOL) {
+            diag_set(diag_buf, diag_buf_sz, "touch_pad must be a boolean");
+            nk_input_profile_init_default(out);
+            return false;
+        }
+        out->touch_pad_off = !touch_pad->u.bool_val;
+    }
+
     /* Final validation pass (checks range, deadzone sum, and conflicting bindings) */
     if (nk_input_profile_validate(out, diag_buf, diag_buf_sz) != NK_OK) {
         nk_input_profile_init_default(out);
@@ -2210,6 +2220,8 @@ static void write_mapping_body(FILE *f, const NkInputProfile *profile, int inden
         fprintf(f, "%s}%s\n", pad2, (i < NK_KEY_CONTROL_COUNT - 1) ? "," : "");
     }
     fprintf(f, "%s],\n", pad);
+
+    if (profile->touch_pad_off) fprintf(f, "%s\"touch_pad\": false,\n", pad);
 
     /* Mouse aiming (schema 5). */
     fprintf(f, "%s\"aim\": {\n", pad);

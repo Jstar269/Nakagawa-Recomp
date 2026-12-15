@@ -1011,6 +1011,11 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     } else if (which == FLOW_CALIBRATE_RESULT) {
         pad.live_count = 3u;
     }
+#ifdef NK_UI_PSEUDO_LAYOUT_TEST
+    /* Exercise both Android button labels, including the widest row with mouse aim. */
+    pad.offer_touch_pad = which == FLOW_CONTROLLER_GAME || which == FLOW_CONTROLLER_KEYS;
+    pad.touch_pad_on = which == FLOW_CONTROLLER_GAME;
+#endif
     pad.logical_width = g_flow_width;
     pad.logical_height = g_flow_height;
     return player_ui_screen_controller(ui, &pad);
