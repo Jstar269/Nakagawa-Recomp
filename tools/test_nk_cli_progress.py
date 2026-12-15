@@ -694,7 +694,7 @@ class NkCliProgressTests(unittest.TestCase):
                 compiler_error,
             ),
         )
-        real_tempdir = tempfile.TemporaryDirectory
+        real_tempdir: Any = tempfile.TemporaryDirectory
         for label, folder_name, emit_compiler_error, expected_diag in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)

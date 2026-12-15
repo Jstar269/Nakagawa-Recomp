@@ -748,7 +748,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
                     load: dict[str, object],
                     _marker: Path = failed_marker,
                 ) -> OSError | None:
-                    exc = real_write(progress_file, completed, total, load)
+                    exc: OSError | None = real_write(progress_file, completed, total, load)
                     if exc is not None and not _marker.exists():
                         _marker.write_text("failed", encoding="utf-8")
                     return exc
