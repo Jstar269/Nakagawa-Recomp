@@ -4,17 +4,23 @@
 """The download checks in the v0.1.0 release notes, run as a player would run them (#4539).
 
 Each PowerShell block of **Checking your download** in ``docs/RELEASE_NOTES_v0.1.0.md`` is run unchanged (only the
-commit placeholder is filled in) in Windows PowerShell 5.1 and in PowerShell 7, whichever are installed, against a
-synthetic package whose ``SHA256SUMS.txt`` comes from the production writer ``stage_install.write_sha256sums``. Each
-block must end with one line that starts with ``PASSED`` only when every listed file was found and matched, and with
-``FAILED`` otherwise: a missing file, an empty or missing list, a changed file, or any one failed attestation among
-later successes. ``gh`` is a stand-in on ``PATH`` that accepts a file only when its SHA-256 is one it was told was
-attested, so no network or GitHub sign-in is used. A shell that is not installed is reported SKIP, never a pass.
+commit placeholder is filled in) against a synthetic package whose ``SHA256SUMS.txt`` comes from the production writer
+``stage_install.write_sha256sums``. The package holds a file with a non-ASCII name, which the writer lists in UTF-8
+without a byte order mark. Each block must end with one line that starts with ``PASSED`` only when every listed file
+was found and matched and the folder holds nothing else, and with ``FAILED`` otherwise: a missing file, an empty or
+missing list, a changed file, an extra file (hidden or not), a folder that cannot be fully listed, or any one failed
+attestation among later successes. ``gh`` is a stand-in on ``PATH`` that accepts a file only when its SHA-256 is one it
+was told was attested, so no network or GitHub sign-in is used.
+
+Windows PowerShell 5.1 and PowerShell 7 each have their own three tests, so a shell that is not installed shows as
+three skipped tests, never as a pass. On Linux and macOS each shell starts with ``HOME`` and the XDG
+folders inside the test's temporary folder, so its startup cache stays there. Windows has no such switch: PowerShell
+keeps its startup cache in the user's local application data, as it does for any PowerShell window.
 """
 
 from __future__ import annotations
 
-from functools import partial
+from functools import cache
 import hashlib
 import json
 import os
@@ -44,8 +50,10 @@ PACKAGE = {
     "bin/nakagawa_player.exe": b"synthetic player bytes",
     "bin/SDL3.dll": b"synthetic SDL3 bytes",
     "bin/demos/demo one/demo.exe": b"synthetic demo bytes",
+    "bin/licences/\u00e9chantillon.txt": b"synthetic non-ASCII name",
     "README.txt": b"synthetic readme",
 }
+EXTRA = b"synthetic extra file"
 
 # The stand-in for the GitHub CLI: it checks the exact arguments the notes pass and accepts a file only when its
 # SHA-256 is listed as attested in the state file, logging every call.
@@ -86,14 +94,18 @@ def notes_blocks() -> list[str]:
     return blocks
 
 
-def installed_shells() -> list[str]:
-    """Windows PowerShell 5.1 and PowerShell 7, whichever this machine has."""
-    found = []
-    for name in ("powershell", "pwsh"):
-        path = shutil.which(name)
-        if path:
-            found.append(path)
-    return found
+@cache
+def find_shell(command: str, edition: str) -> tuple[str | None, str]:
+    """The path of ``command`` when it is PowerShell of ``edition``, else ``None`` and the reason."""
+    path = shutil.which(command)
+    if path is None:
+        return None, f"{command} is not on PATH"
+    done = subprocess.run([path, "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSEdition"],
+                          capture_output=True, text=True, timeout=120)
+    found = done.stdout.strip()
+    if found != edition:
+        return None, f"{path} reports PowerShell edition {found!r}, not {edition!r}"
+    return path, ""
 
 
 def make_package(folder: Path) -> Path:
@@ -107,31 +119,102 @@ def make_package(folder: Path) -> Path:
     return stage
 
 
+def add_hidden_file(folder: Path) -> str:
+    """Add a file that PowerShell lists only with ``-Force``; return its name."""
+    path = folder / ".hidden.dll"
+    path.write_bytes(EXTRA)
+    if os.name == "nt":
+        import ctypes
+
+        hidden = 0x2  # FILE_ATTRIBUTE_HIDDEN
+        if not ctypes.windll.kernel32.SetFileAttributesW(str(path), hidden):  # type: ignore[attr-defined]
+            raise OSError(f"cannot hide {path}")
+    return path.name
+
+
+def deny_listing(folder: Path) -> tuple[bool, str]:
+    """Make ``folder`` unlistable for this user, undone at cleanup; False and why when that is not possible."""
+    if os.name == "nt":
+        user = subprocess.run(["whoami"], capture_output=True, text=True, check=True).stdout.strip()
+        subprocess.run(["icacls", str(folder), "/deny", f"{user}:(RD)"], capture_output=True, check=True)
+        return True, user
+    if os.geteuid() == 0:
+        return False, "root can list any folder"
+    folder.chmod(0)
+    return True, ""
+
+
+def allow_listing(folder: Path, user: str) -> None:
+    if os.name == "nt":
+        subprocess.run(["icacls", str(folder), "/remove:d", user], capture_output=True, check=True)
+    else:
+        folder.chmod(0o755)
+
+
 def last_line(output: str) -> str:
     lines = [line for line in output.splitlines() if line.strip()]
     return lines[-1] if lines else ""
 
 
+# The two shells a player may open: the command, the edition it must report, and the tests' name for it.
+WINDOWS_POWERSHELL = ("powershell", "Desktop")
+POWERSHELL_7 = ("pwsh", "Core")
+
+
 class DownloadChecksTest(unittest.TestCase):
-    """Every block ends with an unambiguous PASSED or FAILED line."""
+    """Every block ends with an unambiguous PASSED or FAILED line, in each shell on its own."""
 
     def setUp(self) -> None:
-        self.shells = installed_shells()
-        if not self.shells:
-            self.skipTest("neither Windows PowerShell nor PowerShell 7 is installed")
         self.blocks = notes_blocks()
         self.assertEqual(len(self.blocks), 3, "the section has the ZIP, list and attestation blocks")
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.temp = Path(temp.name)
 
-    def run_block(self, shell: str, block: str, cwd: Path, env: dict | None = None) -> subprocess.CompletedProcess:
+    def use_shell(self, shell: tuple[str, str]) -> None:
+        """Run the blocks in ``shell``, or skip this test, visibly, when it is not installed."""
+        path, reason = find_shell(*shell)
+        if path is None:
+            self.skipTest(reason)
+        self.shell = path
+
+    def test_zip_check_windows_powershell(self) -> None:
+        self.use_shell(WINDOWS_POWERSHELL)
+        self.zip_check()
+
+    def test_zip_check_powershell_7(self) -> None:
+        self.use_shell(POWERSHELL_7)
+        self.zip_check()
+
+    def test_listed_files_check_windows_powershell(self) -> None:
+        self.use_shell(WINDOWS_POWERSHELL)
+        self.listed_files_check()
+
+    def test_listed_files_check_powershell_7(self) -> None:
+        self.use_shell(POWERSHELL_7)
+        self.listed_files_check()
+
+    def test_attestation_check_windows_powershell(self) -> None:
+        self.use_shell(WINDOWS_POWERSHELL)
+        self.attestation_check()
+
+    def test_attestation_check_powershell_7(self) -> None:
+        self.use_shell(POWERSHELL_7)
+        self.attestation_check()
+
+    def run_block(self, block: str, cwd: Path, env: dict | None = None) -> subprocess.CompletedProcess:
         # A player opens a new PowerShell window. Without PSModulePath each shell builds its own default, as a new
         # window does; one inherited from PowerShell 7 would make Windows PowerShell 5.1 load 7's modules.
         child = {key: value for key, value in (os.environ if env is None else env).items()
                  if key.casefold() != "psmodulepath"}
-        return subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", block], cwd=cwd, env=child,
-                              capture_output=True, text=True, timeout=300)
+        if os.name != "nt":
+            home = self.temp / "home"
+            for key, sub in (("HOME", ""), ("XDG_CACHE_HOME", ".cache"), ("XDG_DATA_HOME", ".local/share"),
+                             ("XDG_CONFIG_HOME", ".config")):
+                (home / sub).mkdir(parents=True, exist_ok=True)
+                child[key] = str(home / sub)
+        return subprocess.run([self.shell, "-NoProfile", "-NonInteractive", "-Command", block], cwd=cwd, env=child,
+                              capture_output=True, encoding="utf-8", errors="replace", timeout=300)
 
     def assert_result(self, done: subprocess.CompletedProcess, verdict: str, *fragments: str) -> None:
         detail = f"stdout:\n{done.stdout}\nstderr:\n{done.stderr}"
@@ -149,13 +232,13 @@ class DownloadChecksTest(unittest.TestCase):
             (folder / f"{ZIP_NAME}.sha256").write_bytes(sums.encode("utf-8"))
         return folder
 
-    def test_zip_check(self) -> None:
+    def zip_check(self) -> None:
         package = make_package(self.temp / "pkg")
         archive = self.temp / ZIP_NAME
         with zipfile.ZipFile(archive, "w") as out:
             for path in sorted(package.rglob("*")):
                 if path.is_file():
-                    out.write(path, path.relative_to(package.parent).as_posix())
+                    out.write(path, path.relative_to(package).as_posix())
         data = archive.read_bytes()
         # The release recipe writes "<hash>  <name>" and a newline with Set-Content (CRLF on Windows).
         sums = f"{hashlib.sha256(data).hexdigest()}  {ZIP_NAME}\r\n"
@@ -167,54 +250,73 @@ class DownloadChecksTest(unittest.TestCase):
             "no-zip": ("FAILED", None, sums),
             "nothing": ("FAILED", None, None),
         }
-        for shell in self.shells:
-            for case, (verdict, zip_bytes, sums_text) in cases.items():
-                with self.subTest(shell=shell, case=case):
-                    folder = self.zip_folder(f"{Path(shell).stem}-{case}", zip_bytes=zip_bytes, sums=sums_text)
-                    self.assert_result(self.run_block(shell, self.blocks[0], folder), verdict)
+        for case, (verdict, zip_bytes, sums_text) in cases.items():
+            with self.subTest(case=case):
+                folder = self.zip_folder(case, zip_bytes=zip_bytes, sums=sums_text)
+                self.assert_result(self.run_block(self.blocks[0], folder), verdict)
 
-    def fresh_package(self, tag: str, case: str) -> Path:
-        return make_package(self.temp / "list" / f"{tag}-{case}")
+    def fresh_package(self, case: str) -> Path:
+        return make_package(self.temp / "list" / case)
 
-    def test_listed_files_check(self) -> None:
-        for shell in self.shells:
-            tag = Path(shell).stem
-            fresh = partial(self.fresh_package, tag)
+    def listed_files_check(self) -> None:
+        block = self.blocks[1]
+        with self.subTest(case="good"):
+            # The good package holds bin/licences/échantillon.txt, listed in UTF-8 without a byte order mark.
+            done = self.run_block(block, self.fresh_package("good"))
+            self.assert_result(done, "PASSED",
+                               f"all {len(PACKAGE)} listed files were found and match, and there are no other files")
 
-            with self.subTest(shell=shell, case="good"):
-                done = self.run_block(shell, self.blocks[1], fresh("good"))
-                self.assert_result(done, "PASSED", f"all {len(PACKAGE)} listed files were found and match")
+        with self.subTest(case="changed"):
+            stage = self.fresh_package("changed")
+            (stage / "bin/SDL3.dll").write_bytes(b"changed")
+            self.assert_result(self.run_block(block, stage), "FAILED", "does not match: bin/SDL3.dll")
 
-            with self.subTest(shell=shell, case="changed"):
-                stage = fresh("changed")
-                (stage / "bin/SDL3.dll").write_bytes(b"changed")
-                self.assert_result(self.run_block(shell, self.blocks[1], stage), "FAILED",
-                                   "does not match: bin/SDL3.dll")
+        with self.subTest(case="changed-non-ascii"):
+            stage = self.fresh_package("changed-non-ascii")
+            (stage / "bin/licences/\u00e9chantillon.txt").write_bytes(b"changed")
+            self.assert_result(self.run_block(block, stage), "FAILED", "1 problem(s)")
 
-            with self.subTest(shell=shell, case="missing-file"):
-                stage = fresh("missing")
-                (stage / "bin/demos/demo one/demo.exe").unlink()
-                self.assert_result(self.run_block(shell, self.blocks[1], stage), "FAILED",
-                                   "missing: bin/demos/demo one/demo.exe")
+        with self.subTest(case="missing-file"):
+            stage = self.fresh_package("missing")
+            (stage / "bin/demos/demo one/demo.exe").unlink()
+            self.assert_result(self.run_block(block, stage), "FAILED", "missing: bin/demos/demo one/demo.exe")
 
-            with self.subTest(shell=shell, case="empty-list"):
-                stage = fresh("empty")
-                (stage / stage_install.SUMS_NAME).write_bytes(b"")
-                self.assert_result(self.run_block(shell, self.blocks[1], stage), "FAILED",
-                                   "SHA256SUMS.txt lists no files")
+        with self.subTest(case="empty-list"):
+            stage = self.fresh_package("empty")
+            (stage / stage_install.SUMS_NAME).write_bytes(b"")
+            self.assert_result(self.run_block(block, stage), "FAILED", "SHA256SUMS.txt lists no files")
 
-            with self.subTest(shell=shell, case="no-list"):
-                stage = fresh("nolist")
-                (stage / stage_install.SUMS_NAME).unlink()
-                self.assert_result(self.run_block(shell, self.blocks[1], stage), "FAILED",
-                                   "SHA256SUMS.txt is missing or cannot be read", "SHA256SUMS.txt lists no files")
+        with self.subTest(case="no-list"):
+            stage = self.fresh_package("nolist")
+            (stage / stage_install.SUMS_NAME).unlink()
+            self.assert_result(self.run_block(block, stage), "FAILED",
+                               "SHA256SUMS.txt is missing or cannot be read", "SHA256SUMS.txt lists no files")
 
-            with self.subTest(shell=shell, case="unreadable-line"):
-                stage = fresh("badline")
-                sums = stage / stage_install.SUMS_NAME
-                sums.write_bytes(sums.read_bytes() + b"not a checksum line\n")
-                self.assert_result(self.run_block(shell, self.blocks[1], stage), "FAILED",
-                                   "unreadable line in SHA256SUMS.txt: not a checksum line")
+        with self.subTest(case="unreadable-line"):
+            stage = self.fresh_package("badline")
+            sums = stage / stage_install.SUMS_NAME
+            sums.write_bytes(sums.read_bytes() + b"not a checksum line\n")
+            self.assert_result(self.run_block(block, stage), "FAILED",
+                               "unreadable line in SHA256SUMS.txt: not a checksum line")
+
+        with self.subTest(case="extra-file"):
+            stage = self.fresh_package("extra")
+            (stage / "bin/extra.dll").write_bytes(EXTRA)
+            self.assert_result(self.run_block(block, stage), "FAILED", "not on the list: bin/extra.dll")
+
+        with self.subTest(case="extra-hidden-file"):
+            stage = self.fresh_package("hidden")
+            name = add_hidden_file(stage / "bin")
+            self.assert_result(self.run_block(block, stage), "FAILED", f"not on the list: bin/{name}")
+
+        with self.subTest(case="folder-cannot-be-listed"):
+            stage = self.fresh_package("denied")
+            denied = stage / "bin" / "demos"
+            denied_ok, user = deny_listing(denied)
+            if not denied_ok:
+                self.skipTest(user)
+            self.addCleanup(allow_listing, denied, user)
+            self.assert_result(self.run_block(block, stage), "FAILED", "the folder cannot be fully read")
 
     def gh_env(self, folder: Path, attested: set[str], *, with_gh: bool = True) -> tuple[dict, Path]:
         """An environment whose PATH starts with the ``gh`` stand-in, or holds no ``gh`` at all."""
@@ -245,55 +347,76 @@ class DownloadChecksTest(unittest.TestCase):
             env["PATH"] = os.pathsep.join([str(empty), *system])
         return env, log
 
-    def test_attestation_check(self) -> None:
+    def calls(self, log: Path) -> int:
+        return len(log.read_text(encoding="utf-8").splitlines())
+
+    def attestation_check(self) -> None:
         block = self.blocks[2]
         self.assertEqual(block.count(COMMIT_PLACEHOLDER), 1, "the commit placeholder appears once")
         filled = block.replace(COMMIT_PLACEHOLDER, COMMIT)
         digests = {name: hashlib.sha256(data).hexdigest() for name, data in PACKAGE.items() if name.startswith("bin/")}
-        for shell in self.shells:
-            tag = Path(shell).stem
-            with self.subTest(shell=shell, case="good"):
-                folder = self.temp / "gh" / f"{tag}-good"
-                stage = make_package(folder)
-                env, log = self.gh_env(folder, set(digests.values()))
-                self.assert_result(self.run_block(shell, filled, stage, env), "PASSED",
-                                   f"all {len(digests)} files under bin verified")
-                self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), len(digests))
+        with self.subTest(case="good"):
+            folder = self.temp / "gh" / "good"
+            stage = make_package(folder)
+            env, log = self.gh_env(folder, set(digests.values()))
+            self.assert_result(self.run_block(filled, stage, env), "PASSED",
+                               f"all {len(digests)} files under bin verified")
+            self.assertEqual(self.calls(log), len(digests))
 
-            # Each file in turn is the one that fails, so one case fails first and is followed by successes.
-            for number, failing in enumerate(sorted(digests)):
-                with self.subTest(shell=shell, case=f"one-fails-{failing}"):
-                    folder = self.temp / "gh" / f"{tag}-fail-{number}"
-                    stage = make_package(folder)
-                    env, log = self.gh_env(folder, {d for n, d in digests.items() if n != failing})
-                    done = self.run_block(shell, filled, stage, env)
-                    self.assert_result(done, "FAILED", str(Path(failing)))
-                    self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), len(digests))
-
-            with self.subTest(shell=shell, case="empty-bin"):
-                folder = self.temp / "gh" / f"{tag}-empty"
+        # Each file in turn is the one that fails, so one case fails first and is followed by successes.
+        for number, failing in enumerate(sorted(digests)):
+            with self.subTest(case=f"one-fails-{number}"):
+                folder = self.temp / "gh" / f"fail-{number}"
                 stage = make_package(folder)
-                shutil.rmtree(stage / "bin")
-                (stage / "bin").mkdir()
-                env, log = self.gh_env(folder, set(digests.values()))
-                self.assert_result(self.run_block(shell, filled, stage, env), "FAILED",
-                                   "there are no files under bin")
-                self.assertEqual(log.read_text(encoding="utf-8"), "")
+                env, log = self.gh_env(folder, {d for n, d in digests.items() if n != failing})
+                done = self.run_block(filled, stage, env)
+                # Windows PowerShell 5.1 prints in the console code page, so name a non-ASCII file by its ASCII tail.
+                self.assert_result(done, "FAILED", str(Path(failing)) if failing.isascii() else "chantillon.txt")
+                self.assertEqual(self.calls(log), len(digests))
 
-            with self.subTest(shell=shell, case="placeholder-left"):
-                folder = self.temp / "gh" / f"{tag}-placeholder"
-                stage = make_package(folder)
-                env, log = self.gh_env(folder, set(digests.values()))
-                self.assert_result(self.run_block(shell, block, stage, env), "FAILED",
-                                   "Commit is not a full 40-character commit")
-                self.assertEqual(log.read_text(encoding="utf-8"), "")
+        with self.subTest(case="hidden-unattested-file"):
+            folder = self.temp / "gh" / "hidden"
+            stage = make_package(folder)
+            name = add_hidden_file(stage / "bin")
+            env, log = self.gh_env(folder, set(digests.values()))
+            self.assert_result(self.run_block(filled, stage, env), "FAILED", name)
+            self.assertEqual(self.calls(log), len(digests) + 1)
 
-            with self.subTest(shell=shell, case="no-gh"):
-                folder = self.temp / "gh" / f"{tag}-nogh"
-                stage = make_package(folder)
-                env, _ = self.gh_env(folder, set(digests.values()), with_gh=False)
-                self.assert_result(self.run_block(shell, filled, stage, env), "FAILED",
-                                   "the GitHub CLI (gh) is not installed")
+        with self.subTest(case="bin-cannot-be-listed"):
+            folder = self.temp / "gh" / "denied"
+            stage = make_package(folder)
+            denied = stage / "bin" / "demos"
+            denied_ok, user = deny_listing(denied)
+            if not denied_ok:
+                self.skipTest(user)
+            self.addCleanup(allow_listing, denied, user)
+            env, log = self.gh_env(folder, set(digests.values()))
+            self.assert_result(self.run_block(filled, stage, env), "FAILED",
+                               "the files under bin cannot all be listed")
+            self.assertEqual(self.calls(log), 0)
+
+        with self.subTest(case="empty-bin"):
+            folder = self.temp / "gh" / "empty"
+            stage = make_package(folder)
+            shutil.rmtree(stage / "bin")
+            (stage / "bin").mkdir()
+            env, log = self.gh_env(folder, set(digests.values()))
+            self.assert_result(self.run_block(filled, stage, env), "FAILED", "there are no files under bin")
+            self.assertEqual(self.calls(log), 0)
+
+        with self.subTest(case="placeholder-left"):
+            folder = self.temp / "gh" / "placeholder"
+            stage = make_package(folder)
+            env, log = self.gh_env(folder, set(digests.values()))
+            self.assert_result(self.run_block(block, stage, env), "FAILED",
+                               "Commit is not a full 40-character commit")
+            self.assertEqual(self.calls(log), 0)
+
+        with self.subTest(case="no-gh"):
+            folder = self.temp / "gh" / "nogh"
+            stage = make_package(folder)
+            env, _ = self.gh_env(folder, set(digests.values()), with_gh=False)
+            self.assert_result(self.run_block(filled, stage, env), "FAILED", "the GitHub CLI (gh) is not installed")
 
 
 if __name__ == "__main__":

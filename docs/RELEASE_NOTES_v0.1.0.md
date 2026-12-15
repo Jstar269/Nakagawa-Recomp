@@ -14,7 +14,8 @@ These steps are for the Windows ZIP, `nakagawa-recomp-0.1.0-windows-x64.zip`.
 
 <!-- Release day (owner): these steps describe an unsigned Windows build, which is what the project can make today.
 If the v0.1.0 binaries are Authenticode-signed, the build attestations no longer match the signed files
-(RELEASE_SIGNING.md, "What the attestations cover"): rewrite the SmartScreen paragraph and step 3 before publishing. -->
+(RELEASE_SIGNING.md, "What the attestations cover"): rewrite the SmartScreen paragraph and step 3 before publishing.
+Delete this comment before the notes are packaged or published. -->
 
 The project has no Windows code-signing certificate today
 ([#1284](https://github.com/Jstar269/Nakagawa-Recomp/issues/1284)), so unless that changes before the release,
@@ -45,30 +46,41 @@ then **Run anyway** only when every check below ends with `PASSED` and no antivi
    } catch { "FAILED: $($_.Exception.Message)" }
    ```
 
-2. After extracting, open PowerShell in the extracted folder (the one with `bin\` in it).
-   `SHA256SUMS.txt` there lists the SHA-256 of every other file in the package. This checks each one, prints each
-   file that is missing, can't be read or does not match, and counts each line of the list it can't read. Its last
-   line starts with `PASSED` only when the list names at least one file and every listed file was found and
-   matched; otherwise it starts with `FAILED`:
+2. Extract the ZIP into a new, empty folder. Before you run anything from it, open PowerShell in that folder (the
+   one with `bin\` in it). `SHA256SUMS.txt` there lists every other file in the package with its SHA-256. The list
+   comes from inside the ZIP, so trust it only if step 1 passed. This checks every file on the list, and also
+   looks for files in the folder that are not on the list, hidden files included. It prints each problem it finds.
+   Its last line starts with `PASSED` only when the list names at least one file, every listed file is there and
+   matches, and the folder holds no other file. Otherwise it starts with `FAILED`. If the only problems are files
+   that are not on the list, extract the ZIP again into a new, empty folder and run this again there:
 
    ```powershell
    $Listed = 0
    $Problems = @()
-   try { $Lines = @(Get-Content -LiteralPath .\SHA256SUMS.txt -ErrorAction Stop) }
+   $Known = @{}
+   $Root = (Get-Location).ProviderPath
+   try { $Lines = @(Get-Content -LiteralPath .\SHA256SUMS.txt -Encoding UTF8 -ErrorAction Stop) }
    catch { $Lines = @(); $Problems += 'SHA256SUMS.txt is missing or cannot be read' }
    foreach ($Line in $Lines) {
        if ($Line -notmatch '^([0-9a-f]{64})  (.+)$') { $Problems += "unreadable line in SHA256SUMS.txt: $Line"; continue }
        $Hash = $Matches[1]
        $Name = $Matches[2]
        $Listed++
+       $Known[$Name] = $true
        if (-not (Test-Path -LiteralPath $Name -PathType Leaf)) { $Problems += "missing: $Name"; continue }
        try { $Actual = (Get-FileHash -LiteralPath $Name -Algorithm SHA256 -ErrorAction Stop).Hash }
        catch { $Problems += "cannot be read: $Name"; continue }
        if ($Actual -ne $Hash) { $Problems += "does not match: $Name" }
    }
    if ($Listed -eq 0) { $Problems += 'SHA256SUMS.txt lists no files' }
+   try {
+       foreach ($File in @(Get-ChildItem -LiteralPath $Root -Recurse -File -Force -ErrorAction Stop)) {
+           $Name = $File.FullName.Substring($Root.Length).TrimStart('\', '/').Replace('\', '/')
+           if ($Name -ne 'SHA256SUMS.txt' -and -not $Known.ContainsKey($Name)) { $Problems += "not on the list: $Name" }
+       }
+   } catch { $Problems += "the folder cannot be fully read: $($_.Exception.Message)" }
    $Problems
-   if ($Problems.Count -eq 0) { "PASSED: all $Listed listed files were found and match" }
+   if ($Problems.Count -eq 0) { "PASSED: all $Listed listed files were found and match, and there are no other files" }
    else { "FAILED: $($Problems.Count) problem(s), listed above" }
    ```
 
@@ -78,20 +90,24 @@ then **Run anyway** only when every check below ends with `PASSED` and no antivi
    **Full source commit** in the [v0.1.0 release evidence](RELEASE_EVIDENCE_v0.1.0.md#the-files-tested). The
    `v0.1.0` tag on GitHub should point to the same commit. Don't use the newest commit on `main`. If you can't find
    a full 40-character commit there, or the tag points to a different one, stop here. Then run this. It checks
-   every file under `bin\` and its last line starts with `PASSED` only when there is at least one file and every
-   one of them verified; otherwise it starts with `FAILED` and names each file that did not verify:
+   every file under `bin\`, hidden files included. Its last line starts with `PASSED` only when it could list
+   every file there, there is at least one, and every one of them verified. Otherwise it starts with `FAILED` and
+   says why, naming each file that did not verify:
 
    <!-- Release day (owner): fill the release evidence's "Full source commit" row and check that the v0.1.0 tag points to
-   the same commit before publishing; nothing else guarantees that the release names it. -->
+   the same commit before publishing; nothing else guarantees that the release names it. Delete this comment before
+   the notes are packaged or published. -->
 
    ```powershell
    $Commit = '<the full 40-character commit>'
    $Failed = @()
-   $Files = @(Get-ChildItem -LiteralPath .\bin -Recurse -File -ErrorAction SilentlyContinue)
+   $Files = @()
    if ($Commit -notmatch '^[0-9a-f]{40}$') { $Failed += 'Commit is not a full 40-character commit' }
    elseif (-not (Get-Command gh -ErrorAction SilentlyContinue)) { $Failed += 'the GitHub CLI (gh) is not installed' }
-   elseif ($Files.Count -eq 0) { $Failed += 'there are no files under bin' }
    else {
+       try { $Files = @(Get-ChildItem -LiteralPath .\bin -Recurse -File -Force -ErrorAction Stop) }
+       catch { $Failed += "the files under bin cannot all be listed: $($_.Exception.Message)" }
+       if ($Failed.Count -eq 0 -and $Files.Count -eq 0) { $Failed += 'there are no files under bin' }
        foreach ($File in $Files) {
            gh attestation verify $File.FullName --repo Jstar269/Nakagawa-Recomp `
                --signer-workflow Jstar269/Nakagawa-Recomp/.github/workflows/provenance-attestation.yml `
