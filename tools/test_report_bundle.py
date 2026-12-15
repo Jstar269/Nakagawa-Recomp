@@ -10,6 +10,7 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -236,6 +237,61 @@ class OutsideProfilePathTests(unittest.TestCase):
         for text in keep:
             with self.subTest(text=text):
                 self.assertEqual(rb.redact_text(text, IDENTITY), text)
+
+
+_C_STRING = r'"(?:[^"\\\n]|\\.)*"'
+_C_ESCAPES = {"\\": "\\", '"': '"', "'": "'", "n": "\n", "r": "\r", "t": "\t", "?": "?"}
+
+
+def _c_strings(text: str) -> str:
+    """The value of adjacent C string literals, as the compiler joins them."""
+    value = []
+    for literal in re.findall(_C_STRING, text):
+        body = literal[1:-1]
+        i = 0
+        while i < len(body):
+            if body[i] == "\\":
+                value.append(_C_ESCAPES[body[i + 1]])
+                i += 2
+            else:
+                value.append(body[i])
+                i += 1
+    return "".join(value)
+
+
+class CopyDetailsParityTests(unittest.TestCase):
+    """Copy details (src/player/player_state.c player_report_redact_text) and the ZIP share one
+    text rule (#4489): the native test's vector block is read here and every row must come out
+    of redact_text exactly as the native sanitizer must produce it."""
+
+    SOURCE = ROOT / "tests" / "native" / "test_player_state.c"
+
+    def _block(self) -> str:
+        text = self.SOURCE.read_text(encoding="utf-8")
+        start = text.index("/* BEGIN report redaction parity vectors")
+        end = text.index("/* END report redaction parity vectors */", start)
+        return text[start:end]
+
+    def _list(self, block: str, name: str) -> tuple[str, ...]:
+        body = re.search(r"\b" + name + r"\[\] = \{(.*?)\n\};", block, re.S)
+        self.assertIsNotNone(body, name)
+        entries = [line.strip().rstrip(",") for line in body.group(1).splitlines() if line.strip()]
+        return tuple(_c_strings(entry) for entry in entries)
+
+    def test_native_vectors_match_the_zip_rule(self) -> None:
+        block = self._block()
+        identity = rb.Identity(home_dirs=self._list(block, "k_redaction_parity_homes"),
+                               user_names=self._list(block, "k_redaction_parity_users"),
+                               host_names=self._list(block, "k_redaction_parity_hosts"))
+        self.assertEqual(len(identity.home_dirs), 3)
+        rows = re.findall(r"^\s*\{((?:\s*" + _C_STRING + r")+)\s*,((?:\s*" + _C_STRING + r")+)\s*\},\s*$",
+                          block, re.M)
+        self.assertGreaterEqual(len(rows), 20)
+        self.assertEqual(len(rows), block.count("\n    {"), "every vector row must be parsed")
+        for raw_in, raw_out in rows:
+            text, expected = _c_strings(raw_in), _c_strings(raw_out)
+            with self.subTest(text=text):
+                self.assertEqual(rb.redact_text(text, identity), expected)
 
 
 class ExclusionTests(unittest.TestCase):

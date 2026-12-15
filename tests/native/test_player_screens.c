@@ -3123,8 +3123,9 @@ static void test_plain_cards(void) {
           "the stopped game's card offers Restart game and Copy details");
     CHECK(strstr(dump, "CONTINUE") == NULL && strstr(dump, "ontinue") == NULL,
           "the stopped game's card never offers to continue");
-    CHECK(strstr(dump, "Nothing is sent anywhere") != NULL,
-          "the card says the report stays on this computer");
+    CHECK(strstr(dump, "Nothing is sent anywhere") == NULL &&
+              strstr(dump, "in your browser without posting.") != NULL,
+          "the card says Report opens a prefilled page and posts nothing, not that nothing is sent");
     /* Report this game: a known cause says so and links its issue, and the
        report steps back to a small button; an unknown one leads with it. */
     CHECK(strstr(dump, "This is a known issue (#308).") != NULL &&

@@ -1922,14 +1922,51 @@ const char *player_error_retry_label(const ErrorState *error);
 bool player_app_retry_from_error(PlayerApp *app);
 /* The report Copy details puts on the clipboard: version, problem, code, game,
    disc ID and version, stage, details, log file, the system, the renderer,
-   the package check and the last runtime boot events. The user's profile
-   folder is shown as "~" and the user name as "<user>". Only
-   the clipboard sees it; nothing is sent anywhere. Returns its length. */
+   the package check and the last runtime boot events. Each value is redacted
+   with the problem-report ZIP's text rules (player_report_redact_text) for
+   this machine's identity (player_report_environment_identity) before it is
+   added, so the truncation to `out_size` only cuts redacted text. Only the
+   clipboard sees it. Returns its length. */
 size_t player_app_format_error_report(const PlayerApp *app, const char *version,
                                       char *out, size_t out_size);
-/* The same report with the profile folder given explicitly: it is shown as
-   "~" (player_display_text_with_home) and the user name, wherever else it
-   appears, as "<user>" (player_dev_log_redact). */
+/* The strings a report must not show (#4489), as tools/nk_core/report_bundle.py
+   Identity holds them: home folders, account names and machine names. */
+typedef struct {
+    const char *const *home_dirs;
+    size_t home_count;
+    const char *const *user_names;
+    size_t user_count;
+    const char *const *host_names;
+    size_t host_count;
+} PlayerReportIdentity;
+/* Storage for player_report_environment_identity. */
+typedef struct {
+    char homes[3][MAX_PATH_LEN];
+    char users[3][256];
+    char hosts[3][256];
+    const char *home_ptrs[3];
+    const char *user_ptrs[3];
+    const char *host_ptrs[3];
+} PlayerReportEnvironment;
+/* This machine's identity, read as Identity.from_environment reads it:
+   USERPROFILE, HOME and HOMEDRIVE+HOMEPATH; USERNAME, USER and LOGNAME;
+   COMPUTERNAME, HOSTNAME and the host's own name (nk_platform_host_name). */
+void player_report_environment_identity(PlayerReportEnvironment *env,
+                                        PlayerReportIdentity *out);
+/* `in` with report_bundle.redact_text's rules: a home folder of `identity` in
+   any spelling and any profile or home folder by shape as "~" (a generic one
+   such as Public stays), a path on a drive, a WSL mount or a UNC share as
+   "<path>" up to a quote, < > | * ? ; , : or the end of its line, then the
+   account and machine names, as whole words, as "<user>" and "<host>".
+   Letters compare without case in ASCII only. A new string the caller frees,
+   or NULL when memory runs out: never the raw text. */
+char *player_report_redact_text(const char *in, const PlayerReportIdentity *identity);
+/* The report for an explicit identity: what the tests use. */
+size_t player_app_format_error_report_with(const PlayerApp *app, const char *version,
+                                           const PlayerReportIdentity *identity,
+                                           char *out, size_t out_size);
+/* The same report with one profile folder and one user name given explicitly
+   and no machine name. */
 size_t player_app_format_error_report_for(const PlayerApp *app, const char *version,
                                           const char *profile, const char *user,
                                           char *out, size_t out_size);
@@ -1962,8 +1999,9 @@ bool player_url_encode_append(const char *in, char *out, size_t out_size, size_t
                               size_t limit);
 /* The new-discussion link in Compatibility reports, title and body filled in
    (at most PLAYER_REPORT_URL_MAX characters). The text passes through the
-   same redaction as Copy details, with this profile folder and user name,
-   before it is encoded. Returns false when out is too small. */
+   profile-folder and user-name rewrite (player_report_redact in
+   player_state.c), with this profile folder and user name, before it is
+   encoded; Copy details uses the wider player_report_redact_text. Returns false when out is too small. */
 bool player_report_discussion_url(const PlayerReportFacts *facts, const char *profile,
                                   const char *user, char *out, size_t out_size);
 /* The Compatibility reports search for a disc ID. */

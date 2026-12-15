@@ -4540,6 +4540,78 @@ static void test_platform_cards_name_this_platform(void) {
     printf("[PLAYER_STATE_TEST] platform cards name this platform's fix PASS\n");
 }
 
+/* BEGIN report redaction parity vectors (#4489). tools/test_report_bundle.py reads the three
+   identity lists and every row of this block and runs them through report_bundle.redact_text,
+   so Copy details and the problem-report ZIP keep one text rule. Invented names and paths only;
+   profile folder names are spelled in pieces for the publication audit. */
+static const char *const k_redaction_parity_homes[] = {
+    "C:\\Us" "ers\\astervale",
+    "/ho" "me/astervale",
+    "E:\\Profiles\\astervale",
+};
+static const char *const k_redaction_parity_users[] = {
+    "astervale",
+    "av",
+};
+static const char *const k_redaction_parity_hosts[] = {
+    "ORBIT-PC7",
+};
+static const struct {
+    const char *in;
+    const char *out;
+} k_redaction_parity_vectors[] = {
+    {"C:\\Us" "ers\\astervale\\AppData\\Local\\Nakagawa", "~\\AppData\\Local\\Nakagawa"},
+    {"c:/us" "ers/ASTERVALE/x", "~/x"},
+    {"\\\\?\\C:\\Us" "ers\\astervale\\x", "~\\x"},
+    {"file:///C:/Us" "ers/astervale/x", "~/x"},
+    {"/mnt/c/Us" "ers/astervale/x", "~/x"},
+    {"E:\\Profiles\\astervale\\games", "~\\games"},
+    {"/ho" "me/astervale/.local/share/nakagawa", "~/.local/share/nakagawa"},
+    {"/var/ho" "me/otheruser/x and /Us" "ers/otheruser/y", "~/x and ~/y"},
+    {"file:///Us" "ers/otheruser/Library", "~/Library"},
+    {"C:\\Documents and Settings\\otheruser\\x", "~\\x"},
+    {"C:\\Us" "ers\\Unlisted Profile\nnext D:\\x", "~\nnext <path>"},
+    {"C:\\Us" "ers\\Public\\Documents\\x", "C:\\Us" "ers\\Public\\Documents\\x"},
+    {"D:\\Invented discs\\Blue Comet.iso", "<path>"},
+    {"Opened 'D:\\Invented discs\\Blue.iso': not found", "Opened '<path>': not found"},
+    {"root E:/Orbit data/logs/game-SYNTH0001-last.txt, then stop", "root <path>, then stop"},
+    {"\\\\NASBOX7\\share\\games\\x.iso", "<path>"},
+    {"\\\\\\\\NASBOX7\\\\share", "<path>"},
+    {"\\\\.\\D:\\x", "<path>"},
+    {"file:///D:/Games/x", "<path>"},
+    {"/mnt/d/Games/x", "<path>"},
+    {"error:\\nD:\\Games\\x", "error:\\n<path>"},
+    {"C:\\Program Files (x86)\\Nakagawa", "<path>"},
+    {"path=D:\\Invented discs\\Blue.iso size=12", "path=<path>"},
+    {"user astervale on ORBIT-PC7 and orbit-pc7.", "user <user> on <host> and <host>."},
+    {"astervale_run and astervales", "astervale_run and astervales"},
+    {"av-x av_y bav", "<user>-x <user>_y bav"},
+    {"disc ULUS10591 region NA, 2.5/3 frames at 60 fps", "disc ULUS10591 region NA, 2.5/3 frames at 60 fps"},
+    {"src/player/main.c:2389 and https://example.invalid/page", "src/player/main.c:2389 and https://example.invalid/page"},
+    {"time 12:30:44, a/b and /usr/lib/x", "time 12:30:44, a/b and /usr/lib/x"},
+};
+/* END report redaction parity vectors */
+
+static void test_report_redaction_parity_vectors(void) {
+    const PlayerReportIdentity identity = {
+        k_redaction_parity_homes, sizeof(k_redaction_parity_homes) / sizeof(k_redaction_parity_homes[0]),
+        k_redaction_parity_users, sizeof(k_redaction_parity_users) / sizeof(k_redaction_parity_users[0]),
+        k_redaction_parity_hosts, sizeof(k_redaction_parity_hosts) / sizeof(k_redaction_parity_hosts[0]),
+    };
+    size_t failures = 0;
+    for (size_t i = 0; i < sizeof(k_redaction_parity_vectors) / sizeof(k_redaction_parity_vectors[0]); ++i) {
+        char *out = player_report_redact_text(k_redaction_parity_vectors[i].in, &identity);
+        assert(out != NULL);
+        if (strcmp(out, k_redaction_parity_vectors[i].out) != 0) {
+            fprintf(stderr, "redaction vector %lu: got \"%s\", want \"%s\"\n", (unsigned long)i, out,
+                    k_redaction_parity_vectors[i].out);
+            ++failures;
+        }
+        free(out);
+    }
+    assert(failures == 0);
+}
+
 static void test_error_cards_are_plain(void) {
     /* The reason table, one place for every stop boundary. */
     assert(strcmp(player_runtime_stop_feature("unsupported-import-scenetadhocinit"),
@@ -4620,29 +4692,27 @@ static void test_error_cards_are_plain(void) {
     assert(strstr(report, "Disc ID: TEST00042\n") != NULL);
     assert(strstr(report, "Reason: Stopped at unsupported-import-scenetadhocinit") != NULL);
     {
-        /* The real run log is the one place this fixture can show a drive path. */
-        const bool windows = nk_platform_host_kind() == NK_HOST_WINDOWS;
-        char profile[MAX_PATH_LEN];
-        char user[256];
-        char shown_home[NATIVE_TEST_PATH_MAX + 128];
-        char shown[NATIVE_TEST_PATH_MAX + 128];
+        /* The real run log is the one place this fixture can show a drive path. It is
+           redacted with this machine's identity, as the clipboard text is (#4489). */
+        PlayerReportEnvironment env;
+        PlayerReportIdentity identity;
+        player_report_environment_identity(&env, &identity);
+        char *shown = player_report_redact_text(report_run_log, &identity);
         char expected[NATIVE_TEST_PATH_MAX + 160];
-        if (nk_platform_env_utf8(windows ? "USERPROFILE" : "HOME", profile, sizeof(profile)) != 1)
-            profile[0] = '\0';
-        if (nk_platform_env_utf8(windows ? "USERNAME" : "USER", user, sizeof(user)) != 1)
-            user[0] = '\0';
-        (void)player_display_text_with_home(report_run_log, profile, shown_home,
-                                            sizeof(shown_home));
-        assert(player_dev_log_redact(shown_home, NULL, user, shown, sizeof(shown)));
+        assert(shown != NULL);
         snprintf(expected, sizeof(expected), "Log file: %s\n", shown);
+        if (report_run_log[0] != '\0' && report_run_log[1] == ':')
+            assert(strcmp(shown, "<path>") == 0);   /* a drive path: the build root's */
+        free(shown);
         char *log_line = strstr(report, "\nLog file: ");
         assert(log_line != NULL);
         assert(strncmp(log_line + 1, expected, strlen(expected)) == 0);
         /* Start at the checked line's trailing newline to include the next line. */
         const char *log_end = log_line + strlen(expected);
         assert(strstr(log_end, "\nLog file: ") == NULL);
-        assert(strstr(log_line, "/player_state_report_TEST00042-last.txt\n") != NULL);
-        if (strlen(profile) > 3u) assert(strstr(report, profile) == NULL);
+        for (size_t i = 0; i < identity.home_count; ++i) {
+            if (strlen(identity.home_dirs[i]) > 3u) assert(strstr(report, identity.home_dirs[i]) == NULL);
+        }
 
         /* Keep rejecting unrelated Windows paths before and after the checked line. */
         *log_line = '\0';
@@ -4666,6 +4736,58 @@ static void test_error_cards_are_plain(void) {
         assert(strstr(report, "Details: Opened ~/cache for <user>\n") != NULL);
         assert(strstr(report, profile) == NULL);
         assert(strstr(report, user) == NULL);
+    }
+    {
+        /* Copy details uses the ZIP's text rules (#4489): a path outside the profile, the
+           account and the machine name never reach the clipboard, and the facts beside them
+           stay. All names and paths are invented; no UNC path is opened. */
+        static const char *const homes[] = {"C:\\Us" "ers\\astervale"};
+        static const char *const users[] = {"astervale"};
+        static const char *const hosts[] = {"ORBIT-PC7"};
+        const PlayerReportIdentity identity = {homes, 1u, users, 1u, hosts, 1u};
+        char saved_reason[sizeof(app->last_error.boundary_text)];
+        memcpy(saved_reason, app->last_error.boundary_text, sizeof(saved_reason));
+        write_text_file(report_run_log,
+                        "BOOT_EVENT phase=open reason=disc path=D:\\Invented discs\\Blue.iso\n"
+                        "BOOT_EVENT phase=net reason=offline host=ORBIT-PC7 user=astervale\n"
+                        "BOOT_EVENT phase=stop reason=semantic-boundary issue=308\n");
+        snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
+                 "Stopped at unsupported-import-scenetadhocinit on ORBIT-PC7");
+        snprintf(app->last_error.details, sizeof(app->last_error.details),
+                 "Couldn't read 'E:\\Orbit data\\games\\Blue Comet.iso': not found\n"
+                 "Mirror at \\\\NASBOX7\\share\\psp, retried 2 times\n"
+                 "Opened C:\\Us" "ers\\astervale\\Documents\\notes.txt for astervale");
+        assert(player_app_format_error_report_with(app, "v0.0.1", &identity,
+                                                   report, sizeof(report)) > 0);
+        assert(strstr(report, "Reason: Stopped at unsupported-import-scenetadhocinit on <host>\n"));
+        assert(strstr(report, "Details: Couldn't read '<path>': not found\n"
+                              "Mirror at <path>, retried 2 times\n"
+                              "Opened ~\\Documents\\notes.txt for <user>\n") != NULL);
+        assert(strstr(report, "Last boot events:\n"
+                              "  BOOT_EVENT phase=open reason=disc path=<path>\n"
+                              "  BOOT_EVENT phase=net reason=offline host=<host> user=<user>\n"
+                              "  BOOT_EVENT phase=stop reason=semantic-boundary issue=308\n"));
+        assert(strstr(report, "Code: RUNTIME_SEMANTIC_BOUNDARY\n") != NULL);
+        assert(strstr(report, "Disc ID: TEST00042\n") != NULL);
+        assert(strstr(report, "Game: Plain Card Fixture\n") != NULL);
+        static const char *const leaks[] = {"astervale", "ORBIT", "Orbit data", "NASBOX7",
+                                            "Invented discs", "Blue Comet"};
+        for (size_t i = 0; i < sizeof(leaks) / sizeof(leaks[0]); ++i)
+            assert(strstr(report, leaks[i]) == NULL);
+
+        /* A log file outside the profile shows as a placeholder (a WSL mount spelling,
+           which no host here has, so opening it reads nothing). */
+        char saved_log[sizeof(app->last_error.log_file_path)];
+        memcpy(saved_log, app->last_error.log_file_path, sizeof(saved_log));
+        snprintf(app->last_error.log_file_path, sizeof(app->last_error.log_file_path),
+                 "/mnt/q/Orbit data/logs/game-TEST00042-last.txt");
+        assert(player_app_format_error_report_with(app, "v0.0.1", &identity,
+                                                   report, sizeof(report)) > 0);
+        assert(strstr(report, "\nLog file: <path>\n") != NULL);
+        assert(strstr(report, "Orbit") == NULL);
+        memcpy(app->last_error.log_file_path, saved_log, sizeof(saved_log));
+        memcpy(app->last_error.boundary_text, saved_reason, sizeof(saved_reason));
+        app->last_error.details[0] = '\0';
     }
     remove(report_run_log);
 
@@ -22664,6 +22786,7 @@ int main(int argc, char **argv) {
     test_remove_tools_waits_for_package_build();
     test_bundled_prerequisite_build(self_executable);
     test_release_install_build_starts_no_outside_python(self_executable);
+    test_report_redaction_parity_vectors();
     test_error_cards_are_plain();
     test_every_error_code_has_a_friendly_card();
     test_link_and_library_failures_are_cards();
@@ -29581,9 +29704,16 @@ int main(int argc, char **argv) {
                                                   sizeof(report_text)) > 0);
             const char *log_line = strstr(report_text, "Log file: ");
             assert(log_line != NULL);
-            const char *log_end = strchr(log_line, '\n');
-            const char *name = strstr(log_line, run_log_name);
-            assert(name != NULL && (!log_end || name < log_end));
+            /* The line is the kept run log as Copy details shows any path: with the ZIP's
+               redaction, so a log outside the profile is "<path>" (#4489). */
+            PlayerReportEnvironment env;
+            PlayerReportIdentity identity;
+            player_report_environment_identity(&env, &identity);
+            char *shown = player_report_redact_text(run_log_last, &identity);
+            assert(shown != NULL);
+            assert(strncmp(log_line + strlen("Log file: "), shown, strlen(shown)) == 0);
+            assert(log_line[strlen("Log file: ") + strlen(shown)] == '\n');
+            free(shown);
         }
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
 

@@ -1133,12 +1133,12 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
 6. Buttons: the recovery action first and primary (default "Back to library"), then a retry when the failure can
    be retried, then COPY DETAILS.
 7. A game failure adds a report row: "This is a known issue (#N)." with VIEW ISSUE #N ON GITHUB when the cause is known, REPORT
-   THIS GAME and SEE EXISTING REPORTS; the prompt-bar hint says "Copy details uses the clipboard and Report opens
-   your browser. Nothing is sent anywhere."
+   THIS GAME and SEE EXISTING REPORTS; the prompt-bar hint says "Copy details puts the text on your clipboard.
+   Review it before sharing. Report opens a prefilled page in your browser without posting."
 
 **The problem report** (Settings > Problem report, `settings_problem_report` in `scr_settings.c`) says before it
-starts what the ZIP holds and what it leaves out ("Your user name and folders are replaced, and game files, saves
-and keys are left out. Nothing is uploaded."), lists the files it would hold, and when it is written reminds the
+starts what the ZIP holds and what it leaves out ("It masks some personal details and leaves out game files, saves
+and keys. Review it before sharing. Nothing is uploaded."), lists the files it would hold, and when it is written reminds the
 user that GitHub issues are public. Its result line is `ready` when the report is written and `warning` when it
 could not be written or Python is missing, and the warning names what to run instead.
 

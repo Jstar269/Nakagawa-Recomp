@@ -494,6 +494,19 @@ bool nk_platform_os_description(char *out, size_t out_size) {
     return true;
 }
 
+bool nk_platform_host_name(char *out, size_t out_size) {
+    if (!out || out_size == 0u) return false;
+    out[0] = '\0';
+    struct utsname name;
+    if (uname(&name) != 0 || !name.nodename[0]) return false;
+    const int written = snprintf(out, out_size, "%s", name.nodename);
+    if (written <= 0 || (size_t)written >= out_size) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
 bool nk_platform_credential_store_available(void) {
     return false;
 }

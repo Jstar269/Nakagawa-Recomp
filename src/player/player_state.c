@@ -6347,8 +6347,8 @@ static void player_report_append(char *out, size_t out_size, size_t *used,
     *used += (size_t)written < room ? (size_t)written : room;
 }
 
-/* Copy details and the report link share one redaction: the profile folder as
-   "~" (the display rewrite the Settings paths use), then the user name, as a
+/* The report link's redaction (Copy details uses player_report_redact_text): the
+   profile folder as "~" (the display rewrite the Settings paths use), then the user name, as a
    whole word anywhere else, as "<user>" (the developer log's rewrite). */
 static void player_report_redact(const char *in, const char *profile, const char *user,
                                  char *out, size_t out_size) {
@@ -6360,6 +6360,488 @@ static void player_report_redact(const char *in, const char *profile, const char
     (void)player_display_text_with_home(in, profile, homed, out_size);
     (void)player_dev_log_redact(homed, NULL, user, out, out_size);
     free(homed);
+}
+
+/* ---- Copy details redaction (#4489) -------------------------------------------
+   The text rules of the problem-report ZIP (tools/nk_core/report_bundle.py redact_text), in
+   the same order: each known home folder in any spelling as "~"; a Windows, WSL or file-URL
+   profile folder of any account, and a Linux or macOS home of any account, as "~" (a generic
+   profile such as Public keeps its name); a path on a drive, a WSL /mnt mount or a UNC share
+   as "<path>" up to a quote, < > | * ? ; , : or the end of its line; then the account names as
+   "<user>" and the machine names as "<host>", as whole words. Letters compare without case in
+   ASCII only. tools/test_report_bundle.py runs the shared vectors in
+   tests/native/test_player_state.c against both, so the two cannot drift. */
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+    bool failed;
+} PlayerRedactBuf;
+
+static void player_redact_put(PlayerRedactBuf *b, const char *s, size_t n) {
+    if (b->failed) return;
+    if (n > (size_t)-1 - b->len - 1u) {
+        b->failed = true;
+        return;
+    }
+    size_t need = b->len + n + 1u;
+    if (need > b->cap) {
+        size_t cap = b->cap ? b->cap : 64u;
+        while (cap < need) cap = cap > (size_t)-1 / 2u ? need : cap * 2u;
+        char *grown = realloc(b->data, cap);
+        if (!grown) {
+            b->failed = true;
+            return;
+        }
+        b->data = grown;
+        b->cap = cap;
+    }
+    if (n) memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+}
+
+static bool player_redact_sep(char c) { return c == '\\' || c == '/'; }
+static bool player_redact_alpha(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+static bool player_redact_alnum(char c) { return player_redact_alpha(c) || (c >= '0' && c <= '9'); }
+static char player_redact_lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c; }
+
+static size_t player_redact_seps(const char *s) {
+    size_t n = 0;
+    while (player_redact_sep(s[n])) ++n;
+    return n;
+}
+
+/* The length of `word` at s, compared with or without ASCII case; 0 when it is not there. */
+static size_t player_redact_lit(const char *s, const char *word, size_t n, bool icase) {
+    for (size_t i = 0; i < n; ++i) {
+        if (s[i] == '\0') return 0;
+        if (icase ? player_redact_lower(s[i]) != player_redact_lower(word[i]) : s[i] != word[i])
+            return 0;
+    }
+    return n;
+}
+
+/* The lengths the optional `\\?\`, `\\.\` or `file:/+` prefix (and `/` when `slash`) can take
+   at s, in the order the ZIP's pattern tries them; the last is 0. Taking every slash of
+   `file:/+` or all but one covers every other count: what follows is a separator run either
+   way, or `/mnt/`, which needs exactly one slash left. */
+static size_t player_redact_prefixes(const char *s, bool icase, bool slash, size_t lens[6]) {
+    size_t count = 0;
+    if (s[0] == '\\' && s[1] == '\\' && (s[2] == '?' || s[2] == '.') && s[3] == '\\')
+        lens[count++] = 4;
+    if (player_redact_lit(s, "file:", 5, icase)) {
+        size_t n = 0;
+        while (s[5 + n] == '/') ++n;
+        if (n >= 1) lens[count++] = 5 + n;
+        if (n >= 2) lens[count++] = 5 + n - 1;
+    }
+    if (slash && s[0] == '/') lens[count++] = 1;
+    lens[count++] = 0;
+    return count;
+}
+
+static bool player_redact_name_char(char c, bool backslash_ends) {
+    return c != '\0' && c != '/' && !(backslash_ends && c == '\\') &&
+           strchr("\"'<>|:*?,;(){}[]\r\n\t", c) == NULL;
+}
+
+static bool player_redact_generic_profile(const char *name, size_t n) {
+    static const char *const generic[] = {"public", "default", "default user", "all users",
+                                          "shared", "defaultuser0", "guest"};
+    for (size_t i = 0; i < sizeof(generic) / sizeof(generic[0]); ++i) {
+        if (strlen(generic[i]) == n && player_redact_lit(name, generic[i], n, true)) return true;
+    }
+    return false;
+}
+
+/* _USERS_DIR at t+i: a Windows, WSL or file-URL profile folder. */
+static bool player_redact_users_dir(const char *t, size_t i, size_t *end, bool *generic) {
+    size_t prefixes[6];
+    size_t prefix_count = player_redact_prefixes(t + i, true, false, prefixes);
+    for (size_t p = 0; p < prefix_count; ++p) {
+        const char *s = t + i + prefixes[p];
+        size_t drives[3];
+        size_t drive_count = 0;
+        if (player_redact_lit(s, "/mnt/", 5, true) && player_redact_alpha(s[5])) drives[drive_count++] = 6;
+        if (player_redact_alpha(s[0]) && s[1] == ':') drives[drive_count++] = 2;
+        drives[drive_count++] = 0;
+        for (size_t d = 0; d < drive_count; ++d) {
+            const char *q = s + drives[d];
+            size_t seps = player_redact_seps(q);
+            if (seps == 0) continue;
+            q += seps;
+            size_t word = player_redact_lit(q, "Users", 5, true);
+            if (!word) word = player_redact_lit(q, "Documents and Settings", 22, true);
+            if (!word) continue;
+            q += word;
+            seps = player_redact_seps(q);
+            if (seps == 0) continue;
+            q += seps;
+            size_t name = 0;
+            while (player_redact_name_char(q[name], true)) ++name;
+            if (name == 0) continue;
+            *generic = player_redact_generic_profile(q, name);
+            *end = (size_t)(q + name - t);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool player_redact_word_before(const char *t, size_t i) {
+    return i > 0 && (player_redact_alnum(t[i - 1]) || t[i - 1] == '_' || t[i - 1] == '.' ||
+                     t[i - 1] == '-');
+}
+
+/* _POSIX_HOME at t+i: a Linux or macOS home folder of any account. */
+static bool player_redact_posix_home(const char *t, size_t i, size_t *end, bool *generic) {
+    if (player_redact_word_before(t, i)) return false;
+    for (int with_var = 1; with_var >= 0; --with_var) {
+        const char *q = t + i;
+        if (with_var) {
+            if (strncmp(q, "/var", 4) != 0) continue;
+            q += 4;
+        }
+        if (q[0] != '/') continue;
+        ++q;
+        size_t word = strncmp(q, "home", 4) == 0 ? 4u : strncmp(q, "Users", 5) == 0 ? 5u : 0u;
+        if (!word || q[word] != '/') continue;
+        q += word + 1u;
+        size_t name = 0;
+        while (player_redact_name_char(q[name], false)) ++name;
+        if (name == 0) continue;
+        *generic = player_redact_generic_profile(q, name);
+        *end = (size_t)(q + name - t);
+        return true;
+    }
+    return false;
+}
+
+/* _OUTSIDE_PATH_START at t+i: a drive (bare or behind a prefix), a /mnt mount or a UNC share,
+   with the separators after it. */
+static bool player_redact_outside_start(const char *t, size_t i, size_t *end) {
+    bool boundary = i == 0 ||
+        !(player_redact_alnum(t[i - 1]) || strchr("_.\\-", t[i - 1]) != NULL) ||
+        (i >= 2 && t[i - 2] == '\\' && (t[i - 1] == 'n' || t[i - 1] == 'r' || t[i - 1] == 't'));
+    if (!boundary) return false;
+    const char *s = t + i;
+    size_t prefixes[6];
+    size_t prefix_count = player_redact_prefixes(s, false, false, prefixes);
+    for (size_t p = 0; p < prefix_count; ++p) {
+        const char *q = s + prefixes[p];
+        if (player_redact_alpha(q[0]) && q[1] == ':' && player_redact_seps(q + 2)) {
+            *end = (size_t)(q + 2 + player_redact_seps(q + 2) - t);
+            return true;
+        }
+    }
+    if (strncmp(s, "/mnt/", 5) == 0 && player_redact_alpha(s[5]) && player_redact_seps(s + 6)) {
+        *end = (size_t)(s + 6 + player_redact_seps(s + 6) - t);
+        return true;
+    }
+    for (size_t slashes = 4; slashes >= 2; slashes -= 2) {
+        size_t n = 0;
+        while (n < slashes && s[n] == '\\') ++n;
+        if (n != slashes) continue;
+        const char *q = s + slashes;
+        if (!(player_redact_alnum(q[0]) || q[0] == '_' || q[0] == '$')) continue;
+        size_t server = 1;
+        while (player_redact_alnum(q[server]) || strchr("._$-", q[server]) != NULL) {
+            if (q[server] == '\0') break;
+            ++server;
+        }
+        if (!player_redact_seps(q + server)) continue;
+        *end = (size_t)(q + server + player_redact_seps(q + server) - t);
+        return true;
+    }
+    return false;
+}
+
+/* A known home folder (_path_regex), split into the components the pattern joins. */
+typedef struct {
+    const char *text;   /* trimmed; `len` bytes */
+    size_t len;
+    bool drive;
+} PlayerRedactHome;
+
+static bool player_redact_home_prepare(const char *home, PlayerRedactHome *out) {
+    const char *s = home;
+    size_t n = strlen(home);
+    while (n > 0 && isspace((unsigned char)s[0])) { ++s; --n; }
+    while (n > 0 && isspace((unsigned char)s[n - 1])) --n;
+    while (n > 0 && player_redact_sep(s[n - 1])) --n;
+    if (n < 3) return false;
+    out->text = s;
+    out->len = n;
+    out->drive = player_redact_alpha(s[0]) && s[1] == ':';
+    size_t from = out->drive ? 2u : 0u;
+    for (size_t k = from; k < n; ++k) {
+        if (!player_redact_sep(s[k])) return true;   /* it has a component */
+    }
+    return false;
+}
+
+/* Components of h from `at` matched at q, joined by separator runs, then not a word letter. */
+static bool player_redact_home_rest(const PlayerRedactHome *h, size_t at, const char *q,
+                                    bool icase, bool lead_sep, const char **out_end) {
+    bool first = true;
+    while (at < h->len) {
+        while (at < h->len && player_redact_sep(h->text[at])) ++at;
+        if (at >= h->len) break;
+        size_t part = 0;
+        while (at + part < h->len && !player_redact_sep(h->text[at + part])) ++part;
+        if (!first || lead_sep) {
+            size_t seps = player_redact_seps(q);
+            if (seps == 0) return false;
+            q += seps;
+        }
+        if (!player_redact_lit(q, h->text + at, part, icase)) return false;
+        q += part;
+        at += part;
+        first = false;
+    }
+    if (player_redact_alnum(*q) || *q == '_' || *q == '-') return false;
+    *out_end = q;
+    return true;
+}
+
+static bool player_redact_home_at(const char *t, size_t i, const PlayerRedactHome *h, size_t *end) {
+    const char *q_end = NULL;
+    if (h->drive) {
+        size_t prefixes[6];
+        size_t prefix_count = player_redact_prefixes(t + i, true, true, prefixes);
+        for (size_t p = 0; p < prefix_count; ++p) {
+            for (int mnt = 1; mnt >= 0; --mnt) {
+                const char *q = t + i + prefixes[p];
+                if (mnt) {
+                    if (!player_redact_lit(q, "/mnt/", 5, true)) continue;
+                    q += 5;
+                }
+                if (player_redact_lower(q[0]) != player_redact_lower(h->text[0]) || q[1] != ':')
+                    continue;
+                if (player_redact_home_rest(h, 2, q + 2, true, true, &q_end)) {
+                    *end = (size_t)(q_end - t);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if (player_redact_word_before(t, i)) return false;
+    if (!player_redact_home_rest(h, 0, t + i, false, player_redact_sep(h->text[0]), &q_end))
+        return false;
+    *end = (size_t)(q_end - t);
+    return true;
+}
+
+/* A name (_name_regex) at t+i: a whole word, without ASCII case. */
+static bool player_redact_name_at(const char *t, size_t i, const char *name, size_t n,
+                                  bool short_name, size_t *end) {
+    if (i > 0 && (player_redact_alnum(t[i - 1]) || (!short_name && t[i - 1] == '_'))) return false;
+    if (!player_redact_lit(t + i, name, n, true)) return false;
+    char next = t[i + n];
+    if (player_redact_alnum(next) || (!short_name && next == '_')) return false;
+    *end = i + n;
+    return true;
+}
+
+static size_t player_redact_code_points(const char *s, size_t n) {
+    size_t count = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (((unsigned char)s[i] & 0xC0u) != 0x80u) ++count;
+    }
+    return count;
+}
+
+/* The values of one list, longest first (code points, as Python's len), ties in list order. */
+static void player_redact_order(const char *const *values, size_t count, size_t *order) {
+    for (size_t i = 0; i < count; ++i) {
+        size_t len = player_redact_code_points(values[i], strlen(values[i]));
+        size_t j = i;
+        while (j > 0 && player_redact_code_points(values[order[j - 1]], strlen(values[order[j - 1]])) < len) {
+            order[j] = order[j - 1];
+            --j;
+        }
+        order[j] = i;
+    }
+}
+
+enum { PLAYER_REDACT_HOME, PLAYER_REDACT_USERS_DIR, PLAYER_REDACT_POSIX_HOME,
+       PLAYER_REDACT_OUTSIDE, PLAYER_REDACT_NAME };
+
+typedef struct {
+    int kind;
+    const PlayerRedactHome *home;
+    const char *name;
+    size_t name_len;
+    bool short_name;
+    const char *put;
+} PlayerRedactPass;
+
+/* One substitution over `in`, as re.sub: left to right, resuming after each match. */
+static char *player_redact_pass(const char *in, const PlayerRedactPass *pass) {
+    PlayerRedactBuf b = {0};
+    size_t len = strlen(in);
+    size_t i = 0;
+    size_t copied = 0;
+    player_redact_put(&b, "", 0);
+    while (i < len) {
+        size_t end = 0;
+        bool generic = false;
+        bool hit = false;
+        switch (pass->kind) {
+            case PLAYER_REDACT_HOME: hit = player_redact_home_at(in, i, pass->home, &end); break;
+            case PLAYER_REDACT_USERS_DIR: hit = player_redact_users_dir(in, i, &end, &generic); break;
+            case PLAYER_REDACT_POSIX_HOME: hit = player_redact_posix_home(in, i, &end, &generic); break;
+            case PLAYER_REDACT_OUTSIDE:
+                hit = player_redact_outside_start(in, i, &end);
+                if (hit) {
+                    size_t shape_end = 0;
+                    if (player_redact_users_dir(in, i, &shape_end, &generic) && generic) {
+                        end = shape_end;    /* a generic profile folder keeps its name */
+                    } else {
+                        generic = false;
+                        end += strcspn(in + end, "\r\n\t\"'<>|:*?,;");
+                    }
+                }
+                break;
+            default:
+                hit = player_redact_name_at(in, i, pass->name, pass->name_len, pass->short_name, &end);
+                break;
+        }
+        if (!hit) {
+            ++i;
+            continue;
+        }
+        if (!generic) {
+            player_redact_put(&b, in + copied, i - copied);
+            player_redact_put(&b, pass->put, strlen(pass->put));
+            copied = end;
+        }
+        i = end > i ? end : i + 1u;
+    }
+    player_redact_put(&b, in + copied, len - copied);
+    if (b.failed) {
+        free(b.data);
+        return NULL;
+    }
+    return b.data;
+}
+
+char *player_report_redact_text(const char *in, const PlayerReportIdentity *identity) {
+    static const PlayerReportIdentity none = {0};
+    const PlayerReportIdentity *id = identity ? identity : &none;
+    size_t most = id->home_count;
+    if (id->user_count > most) most = id->user_count;
+    if (id->host_count > most) most = id->host_count;
+    size_t *order = malloc((most ? most : 1u) * sizeof(*order));
+    char *text = order ? malloc(strlen(in ? in : "") + 1u) : NULL;
+    if (!text) {
+        free(order);
+        return NULL;
+    }
+    strcpy(text, in ? in : "");
+    PlayerRedactPass pass = {0};
+    /* Swap in each pass's output; a failed allocation drops the whole text. */
+#define PLAYER_REDACT_RUN()                                  \
+    do {                                                     \
+        char *next = text ? player_redact_pass(text, &pass) : NULL; \
+        free(text);                                          \
+        text = next;                                         \
+    } while (0)
+    player_redact_order(id->home_dirs, id->home_count, order);
+    for (size_t k = 0; k < id->home_count; ++k) {
+        PlayerRedactHome home;
+        if (!player_redact_home_prepare(id->home_dirs[order[k]], &home)) continue;
+        pass = (PlayerRedactPass){PLAYER_REDACT_HOME, &home, NULL, 0, false, "~"};
+        PLAYER_REDACT_RUN();
+    }
+    pass = (PlayerRedactPass){PLAYER_REDACT_USERS_DIR, NULL, NULL, 0, false, "~"};
+    PLAYER_REDACT_RUN();
+    pass = (PlayerRedactPass){PLAYER_REDACT_POSIX_HOME, NULL, NULL, 0, false, "~"};
+    PLAYER_REDACT_RUN();
+    pass = (PlayerRedactPass){PLAYER_REDACT_OUTSIDE, NULL, NULL, 0, false, "<path>"};
+    PLAYER_REDACT_RUN();
+    for (int list = 0; list < 2; ++list) {
+        const char *const *names = list == 0 ? id->user_names : id->host_names;
+        size_t count = list == 0 ? id->user_count : id->host_count;
+        player_redact_order(names, count, order);
+        for (size_t k = 0; k < count; ++k) {
+            const char *name = names[order[k]];
+            size_t n = strlen(name);
+            while (n > 0 && isspace((unsigned char)name[0])) { ++name; --n; }
+            while (n > 0 && isspace((unsigned char)name[n - 1])) --n;
+            if (n == 0) continue;
+            pass = (PlayerRedactPass){PLAYER_REDACT_NAME, NULL, name, n,
+                                      player_redact_code_points(name, n) < 3u,
+                                      list == 0 ? "<user>" : "<host>"};
+            PLAYER_REDACT_RUN();
+        }
+    }
+#undef PLAYER_REDACT_RUN
+    free(order);
+    return text;
+}
+
+/* The ZIP's Identity.from_environment, from the environment and the host's own name. */
+void player_report_environment_identity(PlayerReportEnvironment *env, PlayerReportIdentity *out) {
+    static const char *const home_vars[] = {"USERPROFILE", "HOME"};
+    static const char *const user_vars[] = {"USERNAME", "USER", "LOGNAME"};
+    static const char *const host_vars[] = {"COMPUTERNAME", "HOSTNAME"};
+    memset(env, 0, sizeof(*env));
+    memset(out, 0, sizeof(*out));
+    size_t homes = 0, users = 0, hosts = 0;
+    for (size_t i = 0; i < 2; ++i) {
+        if (nk_platform_env_utf8(home_vars[i], env->homes[homes], sizeof(env->homes[0])) == 1 &&
+            env->homes[homes][0])
+            ++homes;
+    }
+    {
+        char drive[16];
+        char path[MAX_PATH_LEN];
+        if (nk_platform_env_utf8("HOMEDRIVE", drive, sizeof(drive)) == 1 && drive[0] &&
+            nk_platform_env_utf8("HOMEPATH", path, sizeof(path)) == 1 && path[0]) {
+            int written = snprintf(env->homes[homes], sizeof(env->homes[0]), "%s%s", drive, path);
+            if (written > 0 && (size_t)written < sizeof(env->homes[0])) ++homes;
+            else env->homes[homes][0] = '\0';
+        }
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        if (nk_platform_env_utf8(user_vars[i], env->users[users], sizeof(env->users[0])) == 1 &&
+            env->users[users][0])
+            ++users;
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        if (nk_platform_env_utf8(host_vars[i], env->hosts[hosts], sizeof(env->hosts[0])) == 1 &&
+            env->hosts[hosts][0])
+            ++hosts;
+    }
+    if (nk_platform_host_name(env->hosts[hosts], sizeof(env->hosts[0])) && env->hosts[hosts][0])
+        ++hosts;
+    for (size_t i = 0; i < homes; ++i) env->home_ptrs[i] = env->homes[i];
+    for (size_t i = 0; i < users; ++i) env->user_ptrs[i] = env->users[i];
+    for (size_t i = 0; i < hosts; ++i) env->host_ptrs[i] = env->hosts[i];
+    out->home_dirs = env->home_ptrs;
+    out->home_count = homes;
+    out->user_names = env->user_ptrs;
+    out->user_count = users;
+    out->host_names = env->host_ptrs;
+    out->host_count = hosts;
+}
+
+/* A report line with its value redacted first, so the line's own truncation can only cut
+   text that is already safe; a value that cannot be redacted is left out, visibly. */
+static void player_report_append_redacted(char *out, size_t out_size, size_t *used,
+                                          const char *label, const char *value,
+                                          const PlayerReportIdentity *identity) {
+    if (!value || !value[0]) return;
+    char *safe = player_report_redact_text(value, identity);
+    player_report_append(out, out_size, used, label,
+                         safe ? safe : "[left out: it could not be redacted]");
+    free(safe);
 }
 
 static const char *player_package_status_word(NkRuntimePackageStatus status) {
@@ -6382,16 +6864,25 @@ static void player_package_report_line(NkRuntimePackageStatus status, const char
 
 size_t player_app_format_error_report(const PlayerApp *app, const char *version,
                                       char *out, size_t out_size) {
-    const char *profile = NULL;
-    const char *user = NULL;
-    PlayerUserIdentity identity;
-    player_dev_log_identity(&identity, &profile, &user);
-    return player_app_format_error_report_for(app, version, profile, user, out, out_size);
+    PlayerReportEnvironment env;
+    PlayerReportIdentity identity;
+    player_report_environment_identity(&env, &identity);
+    return player_app_format_error_report_with(app, version, &identity, out, out_size);
 }
 
 size_t player_app_format_error_report_for(const PlayerApp *app, const char *version,
                                           const char *profile, const char *user,
                                           char *out, size_t out_size) {
+    const char *homes[1] = {profile};
+    const char *users[1] = {user};
+    PlayerReportIdentity identity = {homes, profile && profile[0] ? 1u : 0u,
+                                     users, user && user[0] ? 1u : 0u, NULL, 0u};
+    return player_app_format_error_report_with(app, version, &identity, out, out_size);
+}
+
+size_t player_app_format_error_report_with(const PlayerApp *app, const char *version,
+                                           const PlayerReportIdentity *identity,
+                                           char *out, size_t out_size) {
     if (!out || out_size == 0) return 0;
     out[0] = '\0';
     if (!app) return 0;
@@ -6400,27 +6891,31 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
     size_t used = 0;
     raw[0] = '\0';
     player_report_append(raw, sizeof(raw), &used, "", "Nakagawa Recomp problem report");
-    player_report_append(raw, sizeof(raw), &used, "Nakagawa Recomp ",
-                         version && version[0] ? version : "(unknown version)");
-    player_report_append(raw, sizeof(raw), &used, "System: ", player_platform_name());
-    player_report_append(raw, sizeof(raw), &used, "Problem: ", error->title);
-    player_report_append(raw, sizeof(raw), &used, "Code: ", error->error_code);
+    player_report_append_redacted(raw, sizeof(raw), &used, "Nakagawa Recomp ",
+                                  version && version[0] ? version : "(unknown version)", identity);
+    player_report_append_redacted(raw, sizeof(raw), &used, "System: ",
+                                  player_platform_name(), identity);
+    player_report_append_redacted(raw, sizeof(raw), &used, "Problem: ", error->title, identity);
+    player_report_append_redacted(raw, sizeof(raw), &used, "Code: ", error->error_code, identity);
     int index = player_app_error_subject_index(app, error);
     if (index >= 0) {
-        player_report_append(raw, sizeof(raw), &used, "Game: ", app->games[index].title_name);
+        player_report_append_redacted(raw, sizeof(raw), &used, "Game: ",
+                                      app->games[index].title_name, identity);
     }
-    player_report_append(raw, sizeof(raw), &used, "Disc ID: ", error->subject_disc_id);
+    player_report_append_redacted(raw, sizeof(raw), &used, "Disc ID: ",
+                                  error->subject_disc_id, identity);
     if (index >= 0) {
-        player_report_append(raw, sizeof(raw), &used, "Disc version: ",
-                             app->games[index].disc_version);
+        player_report_append_redacted(raw, sizeof(raw), &used, "Disc version: ",
+                                      app->games[index].disc_version, identity);
     }
     /* Beside the player's own commit on the version line (#2875). A card about a
        launch names the package that launch spawned, as it recorded it then (#2998);
        the library's stored status may be another build's by now. */
     if (error->about_launch) {
-        player_report_append(raw, sizeof(raw), &used, "Package: ", error->launch_package);
-        player_report_append(raw, sizeof(raw), &used, "Runtime source: ",
-                             error->launch_runtime_source);
+        player_report_append_redacted(raw, sizeof(raw), &used, "Package: ",
+                                      error->launch_package, identity);
+        player_report_append_redacted(raw, sizeof(raw), &used, "Runtime source: ",
+                                      error->launch_runtime_source, identity);
     } else if (index >= 0) {
         const PlayerRuntimePackageCacheEntry *package =
             player_runtime_cache_for_game(app, &app->games[index]);
@@ -6428,12 +6923,13 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
             char line[128];
             player_package_report_line(package->status, package->package_identity, line,
                                        sizeof(line));
-            player_report_append(raw, sizeof(raw), &used, "Package: ", line);
-            player_report_append(raw, sizeof(raw), &used, "Runtime source: ",
-                                 package->runtime_source);
+            player_report_append_redacted(raw, sizeof(raw), &used, "Package: ", line, identity);
+            player_report_append_redacted(raw, sizeof(raw), &used, "Runtime source: ",
+                                          package->runtime_source, identity);
         }
     }
-    player_report_append(raw, sizeof(raw), &used, "Boundary: ", error->stop_boundary);
+    player_report_append_redacted(raw, sizeof(raw), &used, "Boundary: ",
+                                  error->stop_boundary, identity);
     {
         unsigned int issue = player_error_known_issue(error);
         if (issue != 0) {
@@ -6442,12 +6938,16 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
             player_report_append(raw, sizeof(raw), &used, "Known issue: ", line);
         }
     }
-    player_report_append(raw, sizeof(raw), &used, "Stage: ", error->failed_stage);
-    player_report_append(raw, sizeof(raw), &used, "Reason: ", error->boundary_text);
-    player_report_append(raw, sizeof(raw), &used, "Details: ", error->details);
+    player_report_append_redacted(raw, sizeof(raw), &used, "Stage: ",
+                                  error->failed_stage, identity);
+    player_report_append_redacted(raw, sizeof(raw), &used, "Reason: ",
+                                  error->boundary_text, identity);
+    player_report_append_redacted(raw, sizeof(raw), &used, "Details: ", error->details, identity);
     /* The launch card summarizes long lists. Copy the same stock IDs the retry would use. */
-    player_report_append(raw, sizeof(raw), &used, "Save folders: ", error->leave_out_saves);
-    player_report_append(raw, sizeof(raw), &used, "Log file: ", error->log_file_path);
+    player_report_append_redacted(raw, sizeof(raw), &used, "Save folders: ",
+                                  error->leave_out_saves, identity);
+    player_report_append_redacted(raw, sizeof(raw), &used, "Log file: ",
+                                  error->log_file_path, identity);
     /* The last few boot events say how far the game got. They come from this
        error's own run log (logs/game-<disc>-last.txt, #1303), never from the
        developer log: that log spans every launch of the session and holds only
@@ -6505,15 +7005,18 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
     }
     if (native_crash_reported)
         player_report_append(raw, sizeof(raw), &used, "Runtime: ", "reported a native crash");
-    player_report_append(raw, sizeof(raw), &used, "Renderer: ", renderer);
+    player_report_append_redacted(raw, sizeof(raw), &used, "Renderer: ", renderer, identity);
     if (event_count > 0) {
         player_report_append(raw, sizeof(raw), &used, "", "Last boot events:");
         for (size_t i = 0; i < event_count; ++i) {
-            player_report_append(raw, sizeof(raw), &used, "  ",
-                                 events[(event_next + 8u - event_count + i) % 8u]);
+            player_report_append_redacted(raw, sizeof(raw), &used, "  ",
+                                          events[(event_next + 8u - event_count + i) % 8u],
+                                          identity);
         }
     }
-    player_report_redact(raw, profile, user, out, out_size);
+    /* Every value was redacted before it was appended; cutting the finished text to the
+       caller's buffer can only shorten text that is already safe. */
+    snprintf(out, out_size, "%s", raw);
     return strlen(out);
 }
 

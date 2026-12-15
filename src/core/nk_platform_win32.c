@@ -674,6 +674,15 @@ bool nk_platform_os_description(char *out, size_t out_size) {
     return true;
 }
 
+bool nk_platform_host_name(char *out, size_t out_size) {
+    if (!out || out_size == 0u) return false;
+    out[0] = '\0';
+    WCHAR name[256];
+    DWORD length = (DWORD)(sizeof(name) / sizeof(name[0]));
+    if (!GetComputerNameExW(ComputerNameDnsHostname, name, &length) || length == 0) return false;
+    return wide_to_utf8(name, out, out_size);
+}
+
 bool nk_platform_credential_store_available(void) {
     return true;
 }

@@ -190,6 +190,10 @@ FILE *nk_platform_fopen_private(const char *path, const char *mode);
  * "Windows 10.0.26100" or "Linux 6.8.0-45-generic": printable ASCII without parentheses. False,
  * with out empty, when neither can be read or out is too small. */
 bool nk_platform_os_description(char *out, size_t out_size);
+/* This machine's own name in UTF-8 (the DNS host name on Win32, uname's node name on POSIX),
+ * so text meant for a public report can leave it out (#4489). False, with out empty, when the
+ * host gives none or it does not fit. */
+bool nk_platform_host_name(char *out, size_t out_size);
 
 /* Per-user OS credential storage. Secrets are never written to a settings or other plain file.
  * Unsupported platforms return false and do not provide a file fallback. */
