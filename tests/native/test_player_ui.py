@@ -8863,7 +8863,96 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["running"], "0")
 
-    # The next UI draws the setup wizard too, with the existing wizard's handlers.
+        # #4503: O adds a disc only where Add is offered. The next UI's
+        # router depth is 1 only at the library root; a settings page (view
+        # "settings") already covers it, and the build-tools consent is not
+        # a library view at all. Both must leave the screen and picker alone.
+        over_settings = self.run_player("library", ("KEY_S", "WAIT_MS=100", "KEY_O", "WAIT_MS=100"))
+        frames = over_settings["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["view"], "settings", over_settings["stdout"])
+        self.assertEqual(frames[-1]["picker"], "0",
+                         "O over Settings must not open the disc picker")
+        # In the find box a real O key press is typed text, never the
+        # picker shortcut. TEXT=o alone would pass even if the picker
+        # branch ran first, because text input bypasses key dispatch;
+        # KEY_O is the press SDL reports beside the text event.
+        find_run = self.run_player(
+            "library",
+            ("WAIT_MS=1000", "KEY_SLASH", "WAIT_MS=100", "KEY_O", "TEXT=o",
+             "WAIT_MS=100"),
+            library_titles=4, timeout=120.0,
+        )
+        self.assert_next_ui_active(find_run["stdout"])
+        frames = find_run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["picker"], "0", "O in find is text")
+        self.assertEqual(self.find_states(find_run)[-1], "o")
+
+    def test_o_over_build_tools_consent_leaves_question_open(self) -> None:
+        """#4503: O over the build-tools download question must not open the
+        disc picker over it. Consent is reached through the real Build path
+        (a title needing a rebuild, a release-shaped install root whose
+        pinned bundle is absent, and no host tools), never by forcing the view."""
+        if os.name != "nt":
+            self.skipTest("the build-tools download consent exists only on Windows")
+        with tempfile.TemporaryDirectory(
+            prefix=".consent-fixture-", dir=ROOT, ignore_cleanup_errors=True
+        ) as tmp:
+            install_root = Path(tmp) / "source"  # release layout: this folder is the source/ beside the player folder/
+            (Path(tmp) / "empty-bin").mkdir()
+            (install_root / "tools").mkdir(parents=True)
+            (install_root / "tools" / "nk_cli.py").write_text("# synthetic CLI\n")
+            (install_root / "assets").mkdir()
+            # One synthetic ready artifact: valid pinned metadata, no network.
+            fixture = {
+                "total_download_bytes": 123,
+                "artifacts": [{
+                    "id": "synthetic-tool",
+                    "name": "Synthetic Tool",
+                    "version": "1.0",
+                    "url": "https://example.invalid/synthetic-tool.zip",
+                    "allowed_hosts": ["example.invalid"],
+                    "filename": "synthetic-tool.zip",
+                    "size_bytes": 123,
+                    "sha256": "0" * 64,
+                    "license": "MIT",
+                    "status": "ready",
+                }],
+            }
+            (install_root / "assets" / "prereq_manifest.json").write_text(json.dumps(fixture))
+            # The release-install shape makes the player refuse host Python
+            # (package_builder_release_install, #3749), and a tools-free PATH
+            # removes host gcc/make, so the real Build path reaches the
+            # consent question instead of starting a build with host tools.
+            env_extra = {
+                "NK_INSTALL_ROOT": str(install_root),
+                "NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON": "1",
+                "PATH": str(Path(tmp) / "empty-bin"),
+            }
+            script = (
+                "WAIT_PACKAGE_STATUS=INCOMPATIBLE,10000", "KEY_RETURN",
+                "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=500",
+            )
+            runs = []
+            for extra in ((), ("KEY_O", "WAIT_MS=200"),
+                          ("KEY_O", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=300")):
+                runs.append(self.next_ui_run(
+                    "ready", script + extra, incompatible_package=True,
+                    wait_background=True, env_extra=env_extra,
+                ))
+            consent, picked, escaped = [
+                run["frames"] for run in runs
+            ]
+            assert isinstance(consent, list) and isinstance(picked, list)                 and isinstance(escaped, list)
+            self.assertEqual(consent[-1]["view"], "prereq_consent", runs[0]["stdout"])
+            self.assertEqual(consent[-1]["picker"], "0")
+            self.assertEqual(picked[-1]["view"], "prereq_consent", runs[1]["stdout"])
+            self.assertEqual(picked[-1]["picker"], "0",
+                             "O over the consent question opened the disc picker")
+            self.assertNotEqual(escaped[-1]["view"], "prereq_consent",
+                                runs[2]["stdout"])
+            self.assertEqual(escaped[-1]["picker"], "0")
     def test_next_ui_wizard_options_step_switches_and_skip(self) -> None:
         # The one switch sits above the buttons: Up from Continue reaches Developer
         # mode. Online mode has no switch until the feature exists (#2007).
