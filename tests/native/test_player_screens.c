@@ -742,6 +742,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.discord_presence = which == FLOW_SETTINGS_ONLINE_DISCORD_ON;
     settings.download_cover_art = false;
     settings.cheats = false;
+    settings.shared_cache_size = "42.5 MB";
+    settings.tools_size = "12.3 GB";
     settings.cover_art_cache_size = "1.4 MB";
     settings.developer_mode = true;
     settings.online_play = which == FLOW_SETTINGS_ONLINE_PLAY_SERVERS && !g_online_play_picker_off;
@@ -5405,6 +5407,18 @@ static void test_settings_pages(void) {
     CHECK(flow_case_fits(FLOW_SETTINGS_BUILD_CACHE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"BUILD SPEED: BACKGROUND\"") != NULL,
           "build tools and cache shows the build speed at 960 x 540");
+    {
+        int saved = g_flow_text_size_pct;
+        g_flow_text_size_pct = 150;
+        static const char *const sizes[] = {
+            "Shared library cache: 42.5 MB", "Downloaded tools: 12.3 GB", "Cover art cache: 1.4 MB"
+        };
+        CHECK(flow_case_fits(FLOW_SETTINGS_BUILD_CACHE, 960, 540, NULL, 0u) &&
+                  flow_case_text_whole(FLOW_SETTINGS_BUILD_CACHE, 960, 540, FLOW_ID_CARD,
+                                       sizes, sizeof(sizes) / sizeof(sizes[0])),
+              "all three storage sizes fit at 960 x 540 with 150% text");
+        g_flow_text_size_pct = saved;
+    }
     CHECK(flow_row_sentence_is_beside_button(FLOW_SETTINGS_BUILD_CACHE,
                                              PLAYER_UI_ID_SETTINGS_BUILD_SPEED,
                                              "Up to two parts at a time"),

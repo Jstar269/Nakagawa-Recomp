@@ -969,6 +969,8 @@ typedef struct {
     /* Opt-in cover art (#2632): off by default, plus formatted cache size shown
        under Settings > Build tools and cache. */
     bool download_cover_art;
+    const char *shared_cache_size;
+    const char *tools_size;
     const char *cover_art_cache_size;
     /* Cheats (#2639): the stored switch, off by default. */
     bool cheats;

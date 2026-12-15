@@ -4284,6 +4284,134 @@ static void destroy_disc_check_job(PlayerDiscCheckJob **job_slot) {
     *job_slot = NULL;
 }
 
+/* Size labels are snapshots, never work for a draw or an expose. Each tree
+   gets its own budget so a large tools folder cannot hide the other sizes. */
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancel;
+    char runtime_root[NK_MAX_PATH];
+    bool build, covers;
+    char shared_size[32], tools_size[32], cover_size[32];
+} PlayerStorageJob;
+
+typedef struct {
+    char path[NK_MAX_PATH];
+    uint64_t bytes, deadline;
+    unsigned depth, remaining;
+    bool incomplete;
+    SDL_AtomicInt *cancel;
+} PlayerStorageWalk;
+
+static bool player_storage_skipped(const char *name, void *context) {
+    PlayerStorageWalk *walk = context;
+    (void)name;
+    walk->incomplete = true;
+    return false;
+}
+
+static bool player_storage_entry(const char *name, bool directory, void *context) {
+    PlayerStorageWalk *walk = context;
+    size_t len = strlen(walk->path);
+    if (!walk->remaining || SDL_GetAtomicInt(walk->cancel) || SDL_GetTicks() >= walk->deadline) {
+        walk->incomplete = true;
+        return false;
+    }
+    walk->remaining--;
+    int n = snprintf(walk->path + len, sizeof(walk->path) - len, "%c%s",
+                     nk_platform_path_separator(), name);
+    if (n < 0 || (size_t)n >= sizeof(walk->path) - len) {
+        walk->incomplete = true;
+    } else if (directory) {
+        walk->depth++;
+        if (walk->depth > 32 ||
+            !nk_platform_list_dir_report_skipped(walk->path, player_storage_entry,
+                                                  player_storage_skipped, walk))
+            walk->incomplete = true;
+        walk->depth--;
+    } else {
+        int64_t size = nk_platform_get_file_size(walk->path);
+        if (size < 0 || (uint64_t)size > UINT64_MAX - walk->bytes) walk->incomplete = true;
+        else walk->bytes += (uint64_t)size;
+    }
+    walk->path[len] = '\0';
+    return !walk->incomplete;
+}
+
+/* An absent cache is empty. A redirected root or an incomplete listing has
+   no reliable total. The strict listing also refuses links below the root. */
+static void player_storage_measure(PlayerStorageJob *job, const char *root, const char *folder,
+                                   char label[32]) {
+    PlayerStorageWalk walk = {0};
+    char resolved[NK_MAX_PATH];
+    if (!root[0] || SDL_GetAtomicInt(&job->cancel)) return;
+    int n = snprintf(walk.path, sizeof(walk.path), "%s%c%s", root,
+                     nk_platform_path_separator(), folder);
+    if (n < 0 || (size_t)n >= sizeof(walk.path)) return;
+    if (!nk_platform_path_missing(walk.path)) {
+        if (!nk_platform_dir_exists(walk.path) ||
+            !nk_platform_real_path(walk.path, resolved, sizeof(resolved)) ||
+            strlen(resolved) != (size_t)n) return;
+        for (int i = 0; i < n; ++i)
+            if (!nk_platform_path_chars_equal(walk.path[i], resolved[i])) return;
+        /* Stop on the first exhausted budget and discard the subtotal. The
+           deadline is checked between filesystem calls, not inside one. */
+        walk.remaining = 100000;
+        walk.deadline = SDL_GetTicks() + 5000;
+        walk.cancel = &job->cancel;
+        if (!nk_platform_list_dir_report_skipped(walk.path, player_storage_entry,
+                                                 player_storage_skipped, &walk) ||
+            walk.incomplete) return;
+    }
+    nk_cover_art_format_size(walk.bytes, label, 32);
+}
+
+static int SDLCALL player_storage_worker(void *context) {
+    PlayerStorageJob *job = context;
+    char data[NK_MAX_PATH], root[NK_MAX_PATH];
+    bool have_data = nk_platform_resolve_app_data_dir(data, sizeof(data)) &&
+                     nk_platform_real_path(data, root, sizeof(root));
+    if (job->covers && have_data)
+        player_storage_measure(job, root, "cache/cover-art", job->cover_size);
+    /* Clear and remove honour the runtime root. Covers always use the data folder. */
+    if (job->build && job->runtime_root[0])
+        have_data = nk_platform_real_path(job->runtime_root, root, sizeof(root));
+    if (job->build && have_data) {
+        player_storage_measure(job, root, "cache/shared-libraries", job->shared_size);
+        player_storage_measure(job, root, "prerequisites", job->tools_size);
+    }
+    SDL_SetAtomicInt(&job->done, 1);
+    return 0;
+}
+
+/* One worker, with requests coalesced separately for cover downloads and
+   builds. A new request invalidates that part of an in-flight measurement. */
+static void player_storage_tick(PlayerApp *app, PlayerStorageJob *job) {
+    if (job->thread) {
+        if (!SDL_GetAtomicInt(&job->done)) return;
+        SDL_WaitThread(job->thread, NULL);
+        job->thread = NULL;
+        if (job->build && !app->measure_build_storage) {
+            memcpy(app->shared_cache_size_label, job->shared_size, sizeof(job->shared_size));
+            memcpy(app->tools_size_label, job->tools_size, sizeof(job->tools_size));
+        }
+        if (job->covers && !app->measure_cover_storage)
+            memcpy(app->cover_art_cache_size_label, job->cover_size, sizeof(job->cover_size));
+    }
+    if (app->active_view != VIEW_BUILD_CACHE ||
+        (!app->measure_build_storage && !app->measure_cover_storage)) return;
+    memset(job, 0, sizeof(*job));
+    job->build = app->measure_build_storage;
+    job->covers = app->measure_cover_storage;
+    app->measure_build_storage = app->measure_cover_storage = false;
+    memcpy(job->runtime_root, app->runtime_root, sizeof(job->runtime_root));
+    job->thread = SDL_CreateThread(player_storage_worker, "nakagawa-storage", job);
+    if (!job->thread) {
+        if (job->build) app->shared_cache_size_label[0] = app->tools_size_label[0] = '\0';
+        if (job->covers) app->cover_art_cache_size_label[0] = '\0';
+    }
+}
+
 /* ---- Opt-in cover art worker (cover_art.h, #2632) --------------------------
    Fetches missing Redump-matched box art off the UI thread so network latency
    or failures never stall the launcher or disc ICON0/PIC1 reads. */
@@ -4483,9 +4611,9 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
                     }
                 }
             }
-            if (downloaded_any &&
-                (app->active_view == VIEW_BUILD_CACHE || app->cover_art_cache_size_known)) {
-                player_app_refresh_cover_art_cache_size(app);
+            if (downloaded_any) {
+                app->measure_cover_storage = true;
+                app->cover_art_cache_size_label[0] = '\0';
             }
         }
         free(job);
@@ -5720,7 +5848,7 @@ static void player_update_prerequisite_operation(PlayerApp *app) {
                 app->build_session.cancel_file_path);
             app->prerequisite_cancel_sent = true;
         }
-        package_builder_poll(&app->build_session, SDL_GetTicks());
+        player_app_poll_package_build(app, SDL_GetTicks());
         player_app_prereq_update_progress(app,
             player_prerequisite_display_name(app, app->build_session.current_item_id),
             app->build_session.item_received_bytes, app->build_session.item_total_bytes,
@@ -5897,6 +6025,7 @@ struct PlayerRun {
     PlayerPsnJob *psn_job;
     PlayerDiscCheckJob *disc_check_job;
     PlayerCoverArt cover_art;
+    PlayerStorageJob storage;
     PlayerPackageStatusJob *package_status_job;
     PlayerOutdatedScanJob *outdated_scan_job;
     bool package_status_requested[MAX_LIBRARY_GAMES];
@@ -8975,6 +9104,7 @@ static void player_frame_requests(PlayerRun *run) {
        visible. Completion is keyed to the build session's disc, not the
        current library selection. */
     player_app_poll_package_build(app, SDL_GetTicks());
+    player_storage_tick(app, &run->storage);
     /* nk_cli.py reports the package PASS before it has finished writing, so the
        build counts as done only once its child has exited cleanly. A finished
        tools download leaves the session complete too; that is the prerequisite
@@ -9289,6 +9419,10 @@ static int player_shutdown(PlayerRun *run) {
     player_release_save_folder();
     player_app_finish_content_import(app, false);
     destroy_disc_check_job(&run->disc_check_job);
+    if (run->storage.thread) {
+        SDL_SetAtomicInt(&run->storage.cancel, 1);
+        SDL_WaitThread(run->storage.thread, NULL);
+    }
     player_cover_art_shutdown(&run->cover_art);
     if (run->package_status_job) {
         if (run->package_status_job->thread) {
