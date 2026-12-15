@@ -459,13 +459,13 @@ static void controller_aim_row_end(NkUi *ui, uint32_t k, const char *words, floa
     nk_ui_end_container(ui);
 }
 
-/* A switch: On or Off on the button that changes it, filled while it is on. */
+/* A switch: On or Off on the button that changes it, outlined while it is on. */
 static void controller_aim_switch(NkUi *ui, uint32_t k, const char *name, bool on, NkUiId id,
                                   PlayerUiControllerOp op, float cell_width, float width,
                                   PlayerUiAction *result) {
     if (!controller_aim_row_begin(ui, k, cell_width)) return;
     if (nk_ui_button(ui, id, on ? NK_UI_STR(CONTROLLER_ON) : NK_UI_STR(CONTROLLER_OFF),
-                     NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW | (on ? NK_UI_BUTTON_PRIMARY : 0u))) {
+                     NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW | (on ? NK_UI_BUTTON_ON : 0u))) {
         *result = controller_op(op, 0u);
     }
     controller_aim_row_end(ui, k, name, width - cell_width - NK_UI_SPACE_3);

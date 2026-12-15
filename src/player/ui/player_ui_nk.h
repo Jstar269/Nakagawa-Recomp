@@ -1643,6 +1643,10 @@ size_t player_ui_library_grid_position(const PlayerUiLibraryModel *model, size_t
    layout (nk_ui_element_rect), whichever reaches furthest; false before one was laid out. */
 bool player_ui_library_right_edge(const NkUi *ui, float *right);
 
+/* Base status before launch, package check and rebuild notices take precedence. */
+void player_ui_library_status(PlayerUiTitle *title, const NkUiTheme *theme, bool package_ready,
+                              bool unrecorded, bool seen_boot);
+
 PlayerUiAction player_ui_screen_library(NkUi *ui,
                                         const PlayerUiLibraryModel *model);
 PlayerUiAction player_ui_screen_title(NkUi *ui,

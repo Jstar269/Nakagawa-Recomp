@@ -263,7 +263,7 @@ static const PlayerUiTitle k_titles[] = {
      NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Untested Fixture", "TEST00005", "Untested", "",
      "No compatibility record exists.", "", NULL, "", "", "",
-     "BUILD PACKAGE", "?", 0xC29AF4FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
+     "BUILD PACKAGE", "?", 0x9AA4B2FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
@@ -9501,6 +9501,107 @@ static const NkUiDrawCmd *find_command(const NkUiDrawList *list, NkUiId id, int 
     return NULL;
 }
 
+static void test_library_status(void) {
+    /* The same four titles also feed the screen goldens and captures. */
+    static const struct { bool ready, unrecorded, booted; const char *why; } cases[] = {
+        {true, true, true, "Ready takes precedence and keeps its teal dot"},
+        {false, false, false, "Needs setup keeps its gold triangle"},
+        {false, true, true, "a seen boot keeps the violet Experimental diamond"},
+        {false, true, false, "Untested uses a quiet question mark before a seen boot"}
+    };
+    const NkUiTheme *theme = nk_ui_theme_n1();
+    const uint32_t colors[] = {theme->ready, theme->warning, theme->info, theme->muted};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        PlayerUiTitle actual = {0};
+        player_ui_library_status(&actual, theme, cases[i].ready, cases[i].unrecorded, cases[i].booted);
+        CHECK(actual.status_rgba == colors[i] && k_titles[i].status_rgba == colors[i] &&
+                  actual.status_marker && actual.library_status &&
+                  strcmp(actual.status_marker, k_titles[i].status_marker) == 0 &&
+                  strcmp(actual.library_status, k_titles[i].library_status) == 0, cases[i].why);
+    }
+}
+
+/* The focus ring shares its ID (and normally its colour) with an On edge.
+   Look outside the fill for the ring and inside it for the edge. */
+static bool switch_border(const NkUiDrawList *draw, NkUiId id, uint32_t color, bool outside) {
+    const NkUiDrawCmd *fill = find_command(draw, id, NK_UI_DRAW_RECTANGLE, 0u);
+    if (!fill) return false;
+    for (uint32_t i = 0; i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_BORDER || cmd->element_id != id || cmd->rgba_pm != color) continue;
+        bool outer = cmd->bounds[0] < fill->bounds[0] || cmd->bounds[1] < fill->bounds[1] ||
+                     cmd->bounds[2] > fill->bounds[2] || cmd->bounds[3] > fill->bounds[3];
+        if (outer == outside) return true;
+    }
+    return false;
+}
+
+static void test_settings_switch_focus(int w, int h, int pct, bool contrast) {
+    const NkUiTheme *theme = nk_ui_theme_n1();
+    const NkUiId on = PLAYER_UI_ID_SETTINGS_VSYNC;
+    const NkUiId off = PLAYER_UI_ID_SETTINGS_FULLSCREEN;
+    const NkUiId mode = PLAYER_UI_ID_SETTINGS_ACE_OPEN;
+    NkUiViewport vp = launcher_viewport(w, h, 1.0f);
+    vp.text_size_pct = pct;
+    NkUiScale scale = nk_ui_scale_for_viewport(&vp);
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    NkUiPrefs prefs = {0};
+    PlayerUiSettingsModel model = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create Settings switch UI");
+    if (!ui) return;
+    nk_ui_set_viewport(ui, &vp);
+    prefs.reduce_motion = true;
+    prefs.high_contrast_focus = contrast;
+    nk_ui_set_prefs(ui, &prefs);
+    model.logical_width = scale.logical_w;
+    model.logical_height = scale.logical_h;
+    model.vsync = true;
+    model.enhanced_library_on = true;
+    const NkUiId focus[] = {mode, off, on};
+    for (size_t i = 0; i < sizeof(focus) / sizeof(focus[0]); ++i) {
+        const NkUiId id = focus[i];
+        const NkUiDrawList *draw = NULL;
+        char label[48];
+        for (int frame = 0; frame < 3; ++frame) {
+            nk_ui_focus(ui, id);
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_settings(ui, &model);
+            draw = end_frame(ui);
+        }
+        CHECK(nk_ui_focused(ui) == id &&
+                  switch_border(draw, id, contrast ? 0xFFFFFFFFu : theme->focus, true) &&
+                  (!contrast || switch_border(draw, id, 0x000000FFu, true)),
+              "focused Settings switches have an outer ring in both focus styles");
+        CHECK(draw_text_of(draw, id, label, sizeof(label)) &&
+                  strcmp(label, id == mode ? "ENHANCED: OPTIONS" : id == on ? "ON" : "OFF") == 0 &&
+                  find_command(draw, id, NK_UI_DRAW_TEXT, id == off ? theme->paper : theme->accent_dark) &&
+                  switch_border(draw, id, theme->accent_dark, false) == (id != off),
+              id == mode ? "Enhanced Play mode has accent text and edge" :
+              id == on ? "focused On keeps its accent text and inner edge" :
+                         "focused Off has plain text and no accent edge inside the ring");
+    }
+    NkUiRect rect = {0};
+    CHECK(nk_ui_element_rect(ui, on, &rect), "locate VSync for a pointer press");
+    NkUiEvent press = {0};
+    press.type = NK_UI_EV_POINTER;
+    press.x = rect.x + rect.w * 0.5f;
+    press.y = rect.y + rect.h * 0.5f;
+    press.down = true;
+    nk_ui_push_event(ui, &press);
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_settings(ui, &model);
+    const NkUiDrawList *draw = end_frame(ui);
+    CHECK(find_command(draw, on, NK_UI_DRAW_RECTANGLE, theme->pressed) &&
+              find_command(draw, on, NK_UI_DRAW_TEXT, theme->accent_dark) &&
+              switch_border(draw, on, theme->accent_dark, false),
+          "pressed On keeps accent text and edge on the pressed ground");
+    nk_ui_destroy(ui);
+}
+
 static void test_settings_and_untested_tones(void) {
     static const struct { int w, h, pct; } sizes[] = {{1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
     const NkUiTheme *theme = nk_ui_theme_n1();
@@ -9508,6 +9609,8 @@ static void test_settings_and_untested_tones(void) {
     const int saved = g_flow_text_size_pct;
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
         NkUi *ui = NULL;
+        test_settings_switch_focus(sizes[i].w, sizes[i].h, sizes[i].pct, false);
+        test_settings_switch_focus(sizes[i].w, sizes[i].h, sizes[i].pct, true);
         g_flow_text_size_pct = sizes[i].pct;
         const NkUiDrawList *draw = flow_case_layout(FLOW_SETTINGS, sizes[i].w, sizes[i].h, &ui);
         const NkUiId on = PLAYER_UI_ID_SETTINGS_VSYNC;
@@ -9518,6 +9621,14 @@ static void test_settings_and_untested_tones(void) {
         CHECK(draw_shows(draw, "ON") && draw_shows(draw, "OFF") &&
                   find_command(draw, PLAYER_UI_ID_SETTINGS_FULLSCREEN, NK_UI_DRAW_TEXT, theme->paper),
               "On and Off keep their words and Off keeps its ordinary lettering");
+        CHECK(!find_command(draw, PLAYER_UI_ID_SETTINGS_FULLSCREEN, NK_UI_DRAW_BORDER, theme->accent_dark),
+              "an unfocused Off switch has no accent edge");
+        nk_ui_destroy(ui);
+        draw = flow_case_layout(FLOW_CONTROLLER_AIM_ON, sizes[i].w, sizes[i].h, &ui);
+        const NkUiId aim = PLAYER_UI_ID_CONTROLLER_AIM_TOGGLE;
+        CHECK(find_command(draw, aim, NK_UI_DRAW_TEXT, theme->accent_dark) &&
+                  switch_border(draw, aim, theme->accent_dark, false),
+              "Mouse aiming On has accent text and an outline");
         nk_ui_destroy(ui);
         draw = flow_case_layout(FLOW_DISC_UNTESTED, sizes[i].w, sizes[i].h, &ui);
         CHECK(find_command(draw, nk_ui_child_id(pill, 1u), NK_UI_DRAW_TEXT, theme->muted) &&
@@ -14060,6 +14171,7 @@ int main(int argc, char **argv) {
     test_controller_mouse_aim();
     test_controller_binding_glyphs();
     test_version_line();
+    test_library_status();
     test_settings_and_untested_tones();
     test_design_system_layout();
     test_title_with_a_running_game();

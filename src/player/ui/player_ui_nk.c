@@ -3970,42 +3970,12 @@ static bool player_ui_unrecorded_experimental(const GameRecord *game) {
     return record_tier == PLAYER_UI_TIER_NONE;
 }
 
-/* `unrecorded`: the title is an experimental entry nobody has recorded a result for
-   (player_ui_unrecorded_experimental), looked up once per title. */
-static const char *player_ui_library_status_word(const GameRecord *game,
-                                                 bool package_ready, bool unrecorded) {
-    if (package_ready) return NK_UI_STR(ADAPTER_LIBRARY_READY);
-    if (unrecorded) {
-        return player_ui_has_seen_boot(game)
-            ? NK_UI_STR(ADAPTER_COMPAT_EXPERIMENTAL) : NK_UI_STR(ADAPTER_COMPAT_UNTESTED);
-    }
-    return NK_UI_STR(ADAPTER_LIBRARY_NEEDS_SETUP);
-}
-
-/* Ready stays teal and needs setup gold. An unrecorded title starts
-   quiet (untested) and becomes violet (experimental) after a seen boot. */
-static uint32_t player_ui_library_status_color(const NkUiTheme *theme, const GameRecord *game,
-                                              bool package_ready, bool unrecorded) {
-    if (package_ready) return PLAYER_UI_READY;
-    if (unrecorded) return player_ui_has_seen_boot(game) ? PLAYER_UI_INFO : theme->muted;
-    return PLAYER_UI_WARNING;
-}
-
 /* The project's own showcase demos carry project-drawn pictures. */
 static unsigned player_ui_art_kind(const GameRecord *game) {
     if (game == NULL) return NK_UI_ART_NONE;
     if (strcmp(game->title_id, "showcase-scene-v1") == 0) return NK_UI_ART_SHOWCASE_SCENE;
     if (strcmp(game->title_id, "showcase-breakout-v1") == 0) return NK_UI_ART_SHOWCASE_BREAKOUT;
     return NK_UI_ART_NONE;
-}
-
-static const char *player_ui_library_status_marker(const GameRecord *game,
-                                                   bool package_ready, bool unrecorded) {
-    if (package_ready) return "●";
-    if (unrecorded) {
-        return player_ui_has_seen_boot(game) ? "◆" : "?";
-    }
-    return "▲";
 }
 
 /* The play mode on a title (#2055; src/rt/ace.h): the library card's badge, and for the open
@@ -4178,7 +4148,8 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     out->title = game->title_name;
     out->disc_id = game->disc_id;
     out->render_notice = player_app_render_card_notice(app, game->disc_id);
-    out->library_status = player_ui_library_status_word(game, package_ready, unrecorded);
+    player_ui_library_status(out, nk_ui_theme(player->ui), package_ready, unrecorded,
+                             player_ui_has_seen_boot(game));
     out->library_status_detail = package_ready || checking
         ? "" : player->status_text[index];
     /* The package card's text follows the package, not the primary action
@@ -4231,9 +4202,6 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         game->executable_selection == NK_ISO_EXEC_SELECTION_NONE
             ? NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY)
             : "";
-    out->status_rgba = player_ui_library_status_color(nk_ui_theme(player->ui), game,
-                                                     package_ready, unrecorded);
-    out->status_marker = player_ui_library_status_marker(game, package_ready, unrecorded);
     if (starting) {
         out->library_status = NK_UI_STR(ADAPTER_LIBRARY_STARTING);
         out->status_rgba = PLAYER_UI_INFO;
