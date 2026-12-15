@@ -422,6 +422,15 @@ public class LauncherActivity extends SDLActivity {
                 // No rollback from here, even if the delete threw after taking effect,
                 // confirmation fails, or the activity stops waiting for the result.
                 checkTree(target, false);
+                // A private receipt beside the snapshot, so a start after an abrupt stop can
+                // tell a committed copy from an interrupted one. Best effort: no receipt only
+                // means the next start says the copy may have been interrupted.
+                try {
+                    Files.write(new File(snapshot.getParentFile(), snapshot.getName() + ".committed").toPath(),
+                            new byte[0]);
+                } catch (IOException | RuntimeException ignored) {
+                    // The copy itself is confirmed; only the receipt is missing.
+                }
                 finish("done\t" + files + "\t" + where);
             } catch (IOException | RuntimeException e) {
                 if (committing || e instanceof Unconfirmed || marker == null) {

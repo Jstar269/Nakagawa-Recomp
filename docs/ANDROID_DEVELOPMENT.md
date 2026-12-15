@@ -951,8 +951,13 @@ transfer (see **Backup** below), and there is no **Open save folder** on Android
   takes the same current data as **Back up saves**: the whole per-game save folder, or this game's
   own and shared data on a shared Memory Stick. It checks the snapshot against its source before
   opening the picker. In the folder you picked, it asks for a new folder named for the disc ID,
-  date, time and a unique suffix. `Saves/` holds the save data from when you started the copy.
-  If you make more progress, copy your saves out again before switching devices.
+  date, time and a unique suffix. `Saves/` holds the saves as they were when the copy started; the
+  Saves page shows that local time while it copies and when it is done. Progress saved after that
+  is not in the copy. You can still start a game while a copy runs. If you start this game, or
+  restore or add one of its saves, after the copy started, the result says the copy is out of date:
+  copy saves out again before you uninstall. Keep Nakagawa open while it copies: the copy stops if
+  the app is closed. Only one copy runs at a time; another game's Saves page says which game's
+  copy is running.
 - On another Android install, add the same game, then choose **Saves > Add a save**. Pick one of
   the exported folders in `Saves/PSP/SAVEDATA`, the one that contains `PARAM.SFO`. Load a save
   you recognize before deleting the old app or its data. `Backups/` contains the existing ZIPs;
@@ -968,7 +973,11 @@ transfer (see **Backup** below), and there is no **Open save folder** on Android
   and no destination is written. If the copy fails, retry in a writable folder with room.
 - An interrupted attempt can leave a folder behind. Nakagawa writes an `INCOMPLETE.txt` marker
   before it writes save data and removes it after verification. A missing marker alone does not
-  confirm a copy. Keep the app and its data until the **Saves** page confirms the copy.
+  confirm a copy. Keep the app and its data until the **Saves** page confirms the copy. If
+  Nakagawa closed during a copy, the next start names that copy's folder on the game's **Saves**
+  page (and once in the library): marked INCOMPLETE if it was interrupted, or copied and checked
+  if it had already finished. Nakagawa never deletes a folder, and never deletes a file this
+  attempt did not write.
 
 Developer note: the worker checks each file's size and SHA-256 after read-back, then rechecks size
 and any last-modified value the provider supplies. The copy and check are host-tested

@@ -897,9 +897,13 @@ static void player_report_save_export(PlayerApp *app, const char *answer) {
         report.outcome = PLAYER_SAVE_EXPORT_UNKNOWN;
     }
     snprintf(report.requested, sizeof(report.requested), "%s", s_export_name);
+    snprintf(report.started, sizeof(report.started), "%s", app->save_export_started);
+    report.stale = app->save_export_stale;
     kind = player_save_export_message(&report, text, sizeof(text));
     player_end_save_export();
     app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
+    app->save_export_started[0] = '\0';
+    app->save_export_stale = false;
     if (text[0]) fprintf(stderr, "SAVES_EXPORT %s: %s\n", s_export_disc, text);
     player_app_save_export_notice(app, s_export_disc, kind, text);
 }
@@ -935,6 +939,9 @@ static void player_poll_save_export(PlayerApp *app) {
             return;
         }
         app->save_export_phase = PLAYER_SAVE_EXPORT_PICKING;
+        (void)player_save_export_stamp_text(stamp, app->save_export_started,
+                                            sizeof(app->save_export_started));
+        app->save_export_stale = false;
         s_export_request = ++s_save_sequence;
         if (player_host_save_export(s_export_request, PLAYER_SAVE_OPEN, s_export_snapshot,
                                     s_export_name, answer, sizeof(answer))) {
@@ -8838,6 +8845,7 @@ static void player_frame_requests(PlayerRun *run) {
     if (!run->running || app->should_quit) {
         player_end_save_export();
         app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
+        app->save_export_started[0] = '\0';
     } else if (app->save_export_phase != PLAYER_SAVE_EXPORT_IDLE) {
         /* Only Android has a host export; elsewhere the Saves page offers Open save folder. */
         if (nk_platform_host_kind() == NK_HOST_ANDROID && !player_ui_test_active(&run->ui_test)) {

@@ -555,6 +555,11 @@ _SAVE_EXPORT_PROBE = r"""
             export.run(snapshot, target, name);
             String answer = export.poll();
             File out = new File(picked, name);
+            File receipt = new File(args[0], "snapshot.committed");
+            boolean committed = receipt.isFile();
+            receipt.delete();
+            // Only a confirmed commit leaves the private receipt a later start reads.
+            assert committed == (mode.equals("ok") || mode.equals("cancel-at-delete")) : mode;
             if (mode.equals("ok") || mode.equals("cancel-at-delete")) {
                 assert ("done\t5\t" + name).equals(answer) : answer;
                 assert text(out, "ULUS00001SAVE00/PARAM.SFO").equals("PSF one");

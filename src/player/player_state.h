@@ -1329,6 +1329,10 @@ struct PlayerApp {
         PLAYER_SAVE_EXPORT_COPYING
     } save_export_phase;
     char save_export_disc[NK_MAX_DISC_ID_LEN];
+    /* When the running export's private snapshot was taken ("YYYY-MM-DD HH:MM", local), and
+       whether that game was started or its saves were changed by Nakagawa since then. */
+    char save_export_started[24];
+    bool save_export_stale;
     /* One pending result per disc, until that game's Saves page shows it. */
     struct PlayerSaveExportNotice *save_export_notices;
     bool saves_pick_ready;
@@ -1878,6 +1882,20 @@ PlayerSavesResult player_app_save_export_prepare(PlayerApp *app, int game_index,
 bool player_app_save_export_discard(const char *snapshot);
 /* Once at process startup, before there can be a live export. */
 void player_app_recover_save_exports(PlayerApp *app);
+/* "YYYY-MM-DD HH:MM" from a save stamp ("YYYYMMDD-HHMMSS"); false for any other stamp. */
+bool player_save_export_stamp_text(const char *stamp, char *out, size_t size);
+/* Records that the game with disc_id was started or its saves were changed by Nakagawa: an
+   export of that game whose snapshot is already taken no longer holds its newest saves. */
+void player_app_note_save_change(PlayerApp *app, const char *disc_id);
+/* The running export's status for the Saves page of disc_id (in out), or NULL when no export
+   of that game runs. Copying names the snapshot's time and that later progress is not in it. */
+const char *player_app_save_export_status(const PlayerApp *app, const char *disc_id, char *out,
+                                          size_t size);
+/* True, with the words, when an export of another game runs, so this page cannot start one. */
+bool player_app_save_export_other(const PlayerApp *app, const char *disc_id, char *out,
+                                  size_t size);
+/* That game's Saves page closed: an export still only waiting to show "Preparing" is dropped. */
+void player_app_save_export_page_closed(PlayerApp *app, const char *disc_id);
 
 typedef enum {
     PLAYER_SAVE_EXPORT_DONE = 0,     /* every file copied, read back and matched */
@@ -1907,6 +1925,8 @@ typedef struct {
     char item[256];       /* FAILED: the path in the copy that failed, or "" */
     /* Filled by the caller from player_app_save_export_prepare: */
     char requested[96];   /* the folder name the export asked for */
+    char started[24];     /* when the snapshot was taken, "YYYY-MM-DD HH:MM" */
+    bool stale;           /* the game was started or its saves changed since then */
 } PlayerSaveExportReport;
 
 /* The host's answer, tab-separated, with names free of controls and shorter than 256 bytes:

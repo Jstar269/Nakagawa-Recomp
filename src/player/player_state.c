@@ -7242,7 +7242,10 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     memset(work, 0, sizeof(*work));
     app->close_confirmation_pending = false;
     /* An Android export worker reads only its staged snapshot. If Play wins before staging,
-       player_app_save_export_prepare checks launch_pending/is_game_running before any read. */
+       player_app_save_export_prepare checks launch_pending/is_game_running before any read.
+       Play stays allowed (a stuck provider must not block it), so the copy's words say it is
+       older than this game's newest progress. */
+    player_app_note_save_change(app, game->disc_id);
     /* "Play without the pack" covers this launch only, so it is taken now, whatever follows. */
     char game_key[PLAYER_DISC_ID_KEY_LEN];
     const bool have_key = player_disc_id_key(game->disc_id, game_key);
@@ -12189,6 +12192,7 @@ PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
     PlayerSavesResult result = player_saves_restore_held(app, game_index, backup_path, stamp,
                                                          kept, kept_size, error, error_size);
     if (held) nk_platform_file_lock_release(&lock);
+    if (result == PLAYER_SAVES_DONE) player_app_note_save_change(app, app->games[game_index].disc_id);
     return result;
 }
 
@@ -12206,10 +12210,68 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
                                                      other_name, stamp, added, added_size, error,
                                                      error_size);
     if (held) nk_platform_file_lock_release(&lock);
+    if (result == PLAYER_SAVES_DONE) player_app_note_save_change(app, app->games[game_index].disc_id);
     return result;
 }
 
 /* ---- Copy saves out (#4495; player_state.h, player_app_save_export_prepare) ---- */
+
+void player_app_note_save_change(PlayerApp *app, const char *disc_id) {
+    if (!app || !disc_id || !disc_id[0] || !app->save_export_started[0] ||
+        nk_ascii_casecmp(app->save_export_disc, disc_id) != 0) {
+        return;
+    }
+    app->save_export_stale = true;
+}
+
+const char *player_app_save_export_status(const PlayerApp *app, const char *disc_id, char *out,
+                                          size_t size) {
+    if (!app || !disc_id || !out || size == 0u || app->save_export_phase == PLAYER_SAVE_EXPORT_IDLE ||
+        nk_ascii_casecmp(app->save_export_disc, disc_id) != 0) {
+        return NULL;
+    }
+    if (app->save_export_phase == PLAYER_SAVE_EXPORT_PICKING) {
+        snprintf(out, size, "%s", NK_UI_STR(ADAPTER_SAVES_EXPORT_PICKING));
+    } else if (app->save_export_phase == PLAYER_SAVE_EXPORT_COPYING) {
+        snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_EXPORT_COPYING_FORMAT),
+                 app->save_export_started[0] ? app->save_export_started : "the start of the copy");
+    } else {
+        snprintf(out, size, "%s", NK_UI_STR(ADAPTER_SAVES_EXPORT_PREPARING));
+    }
+    return out;
+}
+
+bool player_app_save_export_other(const PlayerApp *app, const char *disc_id, char *out,
+                                  size_t size) {
+    if (out && size) out[0] = '\0';
+    if (!app || !disc_id || !out || size == 0u || app->save_export_phase == PLAYER_SAVE_EXPORT_IDLE ||
+        nk_ascii_casecmp(app->save_export_disc, disc_id) == 0) {
+        return false;
+    }
+    int other = player_app_find_game_by_disc_id(app, app->save_export_disc);
+    snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_EXPORT_OTHER_FORMAT),
+             other >= 0 && app->games[other].title_name[0] ? app->games[other].title_name
+                                                           : app->save_export_disc);
+    return true;
+}
+
+void player_app_save_export_page_closed(PlayerApp *app, const char *disc_id) {
+    /* Only an export that has not started its snapshot can be dropped here; one that is
+       picking or copying is the host's and ends with its own result. */
+    if (app && disc_id && app->save_export_phase == PLAYER_SAVE_EXPORT_PREPARING &&
+        nk_ascii_casecmp(app->save_export_disc, disc_id) == 0) {
+        app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
+    }
+}
+
+bool player_save_export_stamp_text(const char *stamp, char *out, size_t size) {
+    if (!out || size == 0u) return false;
+    out[0] = '\0';
+    if (!player_saves_stamp_ok(stamp)) return false;
+    int n = snprintf(out, size, "%.4s-%.2s-%.2s %.2s:%.2s", stamp, stamp + 4, stamp + 6,
+                     stamp + 9, stamp + 11);
+    return n > 0 && (size_t)n < size;
+}
 
 #if defined(NK_SAVES_TEST_SEAMS)
 static void (*s_save_export_test_hook)(void *ctx);
@@ -12595,7 +12657,15 @@ bool player_app_save_export_discard(const char *snapshot) {
                          ? nk_platform_open_regular_file(reservation) : NULL;
     if (!reserved) return false;
     fclose(reserved);
-    return nk_platform_remove_tree(snapshot, NULL) && nk_remove_utf8(reservation) == 0;
+    if (!nk_platform_remove_tree(snapshot, NULL)) return false;
+    /* The host's commit receipt beside the snapshot, when it wrote one. */
+    char committed[NK_MAX_PATH + 16];
+    n = snprintf(committed, sizeof(committed), "%s.committed", snapshot);
+    if (n > 0 && (size_t)n < sizeof(committed) && nk_platform_file_exists(committed) &&
+        nk_remove_utf8(committed) != 0) {
+        return false;
+    }
+    return nk_remove_utf8(reservation) == 0;
 }
 
 typedef struct PlayerSaveExportNotice {
@@ -12691,11 +12761,28 @@ static bool player_save_export_recover_one(const char *name, bool folder, void *
     if (!empty) return true;
 
     ++recovery->attempts;
+    /* The export folder's own name: "<disc> saves <stamp>-<hex>" (player_app_save_export_prepare). */
+    char export_folder[96], committed[NK_MAX_PATH + 16], note[512];
+    snprintf(export_folder, sizeof(export_folder), "%s saves %.*s", disc, 32, name + disc_len + 1u);
+    int c = snprintf(committed, sizeof(committed), "%s.committed", snapshot);
+    /* The host writes this only after the marker was removed and the final listing checked. */
+    bool was_committed = c > 0 && (size_t)c < sizeof(committed) &&
+                         nk_platform_file_exists(committed);
     bool cleared = nk_platform_path_missing(snapshot) ? nk_remove_utf8(reservation) == 0
                                                       : player_app_save_export_discard(snapshot);
+    if (was_committed && !nk_platform_path_missing(committed)) (void)nk_remove_utf8(committed);
     if (!cleared) fprintf(stderr, "SAVES_EXPORT: interrupted snapshot could not be removed for %s\n", disc);
-    player_app_save_export_notice(recovery->app, disc, PLAYER_SAVE_EXPORT_NOTE_WARNING,
-                                  NK_UI_STR(ADAPTER_SAVES_EXPORT_INTERRUPTED));
+    snprintf(note, sizeof(note),
+             was_committed ? NK_UI_STR(ADAPTER_SAVES_EXPORT_COMMITTED_FORMAT)
+                           : NK_UI_STR(ADAPTER_SAVES_EXPORT_INTERRUPTED_FORMAT), export_folder);
+    player_app_save_export_notice(recovery->app, disc,
+                                  was_committed ? PLAYER_SAVE_EXPORT_NOTE_DONE
+                                                : PLAYER_SAVE_EXPORT_NOTE_WARNING, note);
+    /* Once in the library too, through its existing notice line, if that line is free. */
+    if (!recovery->app->library_notice[0]) {
+        snprintf(recovery->app->library_notice, sizeof(recovery->app->library_notice),
+                 NK_UI_STR(ADAPTER_SAVES_EXPORT_LIBRARY_FORMAT), disc);
+    }
     return true;
 }
 
@@ -12796,8 +12883,13 @@ PlayerSaveExportNote player_save_export_message(const PlayerSaveExportReport *re
     if (!report) return PLAYER_SAVE_EXPORT_NOTE_NONE;
     switch (report->outcome) {
     case PLAYER_SAVE_EXPORT_DONE:
-        snprintf(text, size, "Copied and checked %u file%s in \"%s\". Your original saves are "
-                 "still in Nakagawa.", report->files, report->files == 1u ? "" : "s", report->where);
+        snprintf(text, size, "Copied and checked %u file%s in \"%s\". The copy holds this game's "
+                 "saves as they were at %s; progress saved after that is not in it. Your original "
+                 "saves are still in Nakagawa.%s", report->files, report->files == 1u ? "" : "s",
+                 report->where, report->started[0] ? report->started : "the start of the copy",
+                 report->stale ? " This game was started or its saves changed after that, so "
+                                 "this copy is out of date: copy saves out again before you "
+                                 "uninstall." : "");
         return PLAYER_SAVE_EXPORT_NOTE_DONE;
     case PLAYER_SAVE_EXPORT_CANCELLED:
         return PLAYER_SAVE_EXPORT_NOTE_NONE;

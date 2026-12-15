@@ -11127,6 +11127,93 @@ static void check_saves_folder(NkUi *ui, PlayerUiSavesModel saves) {
     }
 }
 
+/* #4495 round 4: each Copy saves out text is read whole on the Android Saves page at 960x540
+   with 150% text: every run on screen and nothing painted over, first and last words shown. */
+static bool saves_status_reads(const char *status, const char *first, const char *last) {
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiViewport viewport = launcher_viewport(960, 540, 1.0f);
+    NkUiScale scale;
+    PlayerUiSavesModel saves;
+    const NkUiDrawList *draw = NULL;
+    static char dump[CASE_DUMP_CAP];
+    bool fits;
+    NkUi *ui;
+    viewport.text_size_pct = 150;
+    scale = nk_ui_scale_for_viewport(&viewport);
+    text.measure = screen_test_wide_measure;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    if (ui == NULL) return false;
+    nk_ui_set_viewport(ui, &viewport);
+    memset(&saves, 0, sizeof(saves));
+    saves.title = "Synthetic Untested Fixture";
+    saves.host = NK_HOST_ANDROID;
+    saves.has_saves = true;
+    saves.saves_bytes = 2048u;
+    saves.status = status;
+    saves.status_kind = PLAYER_UI_NOTE_WARNING;
+    saves.logical_width = scale.logical_w;
+    saves.logical_height = scale.logical_h;
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        draw = end_frame(ui);
+    }
+    fits = draw != NULL;
+    for (uint32_t i = 0u; fits && i < draw->ncmd; ++i) {
+        const int *shown = draw->cmd[i].clip;
+        if (!command_shows(&draw->cmd[i])) continue;
+        if (shown[0] < 0 || shown[1] < 0 || shown[2] > 960 || shown[3] > 540) {
+            report_misfit("off the window", &draw->cmd[i]);
+            fits = false;
+        }
+        if (draw->cmd[i].kind != NK_UI_DRAW_TEXT) continue;
+        for (uint32_t j = i + 1u; fits && j < draw->ncmd; ++j) {
+            const NkUiDrawCmd *other = &draw->cmd[j];
+            const int *over = other->clip;
+            if ((other->kind == NK_UI_DRAW_TEXT || other->kind == NK_UI_DRAW_RECTANGLE) &&
+                command_shows(other) && shown[0] < over[2] && over[0] < shown[2] &&
+                shown[1] < over[3] && over[1] < shown[3]) {
+                report_misfit("text", &draw->cmd[i]);
+                report_misfit("painted over by", other);
+                fits = false;
+            }
+        }
+    }
+    fits = fits && nk_ui_dump(ui, dump, sizeof(dump)) < sizeof(dump) &&
+           strstr(dump, first) != NULL && strstr(dump, last) != NULL;
+    nk_ui_destroy(ui);
+    return fits;
+}
+
+static void check_saves_export_words_fit(void) {
+    char text[640];
+    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_COPYING_FORMAT),
+                   "2026-12-14 10:01");
+    CHECK(saves_status_reads(text, "Still copying", "closed."),
+          "the copying text reads whole at 960x540 and 150% text");
+    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_OTHER_FORMAT),
+                   "Synthetic Untested Fixture With A Long Name");
+    CHECK(saves_status_reads(text, "A copy for", "out."),
+          "the other-game text reads whole at 960x540 and 150% text");
+    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_INTERRUPTED_FORMAT),
+                   "SVX04495 saves 20261214-100200-0123456789abcdef");
+    CHECK(saves_status_reads(text, "Nakagawa closed", "again."),
+          "the interrupted text reads whole at 960x540 and 150% text");
+    /* The longest success text (player_save_export_message, stale, a 47-byte folder name). */
+    CHECK(saves_status_reads("Copied and checked 1234 files in \"SVX04495 saves "
+                             "20261214-100200-0123456789abcdef\". The copy holds this game's "
+                             "saves as they were at 2026-12-14 10:01; progress saved after that "
+                             "is not in it. Your original saves are still in Nakagawa. This game "
+                             "was started or its saves changed after that, so this copy is out "
+                             "of date: copy saves out again before you uninstall.",
+                             "Copied and", "uninstall."),
+          "the out-of-date success text reads whole at 960x540 and 150% text");
+}
+
 /* #1883: the Saves dialog's controls say what they ask for, Restore and a
    replacing Add ask first, and a running game keeps every change off. */
 static void test_saves_dialog(void) {
@@ -11314,6 +11401,7 @@ static void test_saves_dialog(void) {
     action = activate_saves_button(PLAYER_UI_ID_SAVES_EXPORT, &saves);
     CHECK(saves_op(action) == PLAYER_UI_SAVES_EXPORT, "a backup alone can be copied out on Android");
     nk_ui_destroy(ui);
+    check_saves_export_words_fit();
 }
 
 static PlayerUiAction activate_steam_button(NkUiId id, const PlayerUiSteamModel *model) {

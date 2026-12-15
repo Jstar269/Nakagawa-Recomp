@@ -9443,10 +9443,30 @@ static void test_save_export_startup_recovery(void) {
            PLAYER_SAVE_EXPORT_NOTE_NONE);
     assert(player_app_take_save_export_notice(app, "SVX04496", note, sizeof(note)) ==
            PLAYER_SAVE_EXPORT_NOTE_WARNING);
-    assert(strstr(note, "interrupted last time") && strstr(note, "marked INCOMPLETE"));
+    /* F3: the notice names the export folder, and the library shows it once too. */
+    assert(strstr(note, "Nakagawa closed during the last Copy saves out") &&
+           strstr(note, "\"SVX04496 saves 20261214-100") && strstr(note, "marked INCOMPLETE"));
+    assert(strstr(app->library_notice, "Copy saves out for SVX04496"));
     player_app_recover_save_exports(app);
     assert(player_app_take_save_export_notice(app, "SVX04496", note, sizeof(note)) ==
            PLAYER_SAVE_EXPORT_NOTE_NONE);
+    /* A copy that had already committed (the host's receipt) is not called interrupted. */
+    {
+        char committed[NK_MAX_PATH * 3];
+        app->library_notice[0] = '\0';
+        stick_test_file(snapshot, "Saves/DATA.BIN", "private staging");
+        write_text_file(reserve, "");
+        snprintf(committed, sizeof(committed), "%s.committed", snapshot);
+        write_text_file(committed, "");
+        player_app_recover_save_exports(app);
+        assert(nk_platform_path_missing(snapshot) && nk_platform_path_missing(reserve) &&
+               nk_platform_path_missing(committed));
+        assert(player_app_take_save_export_notice(app, "SVX04496", note, sizeof(note)) ==
+               PLAYER_SAVE_EXPORT_NOTE_DONE);
+        assert(strstr(note, "finished before Nakagawa closed") &&
+               strstr(note, "\"SVX04496 saves 20261214-100200-0123456789abcdef\"") &&
+               !strstr(note, "INCOMPLETE"));
+    }
     assert(nk_remove_utf8(unrelated) == 0);
     free(app);
     printf("PASS: startup retires stale save exports and leaves one notice for their disc\n");
@@ -9493,7 +9513,54 @@ static void test_saves_export_results(void) {
     assert(strcmp(text, "Something named \"Exact name\" is already there. Pick another folder.") == 0);
     assert(player_save_export_parse("done\t2\tExact folder", &report) && report.files == 2u);
     assert(player_save_export_message(&report, text, sizeof(text)) == PLAYER_SAVE_EXPORT_NOTE_DONE);
-    assert(strcmp(text, "Copied and checked 2 files in \"Exact folder\". Your original saves are still in Nakagawa.") == 0);
+    snprintf(report.started, sizeof(report.started), "2026-12-14 10:01");
+    assert(player_save_export_message(&report, text, sizeof(text)) == PLAYER_SAVE_EXPORT_NOTE_DONE);
+    assert(strstr(text, "Copied and checked 2 files in \"Exact folder\".") &&
+           strstr(text, "as they were at 2026-12-14 10:01; progress saved after that is not in it") &&
+           strstr(text, "Your original saves are still in Nakagawa.") && !strstr(text, "out of date"));
+    {
+        /* F1: the copy's age. Play stays allowed; starting the game (or a restore or add)
+           after the snapshot makes the success text say the copy is out of date. */
+        char stamp_text[24], status[512];
+        assert(player_save_export_stamp_text("20261214-100142", stamp_text, sizeof(stamp_text)) &&
+               strcmp(stamp_text, "2026-12-14 10:01") == 0);
+        assert(!player_save_export_stamp_text("2026-12-14", stamp_text, sizeof(stamp_text)));
+        snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "SVX04495");
+        snprintf(app->games[0].title_name, sizeof(app->games[0].title_name), "Synthetic Game");
+        snprintf(app->games[1].disc_id, sizeof(app->games[1].disc_id), "OTH04495");
+        app->game_count = 2;
+        snprintf(app->save_export_disc, sizeof(app->save_export_disc), "SVX04495");
+        snprintf(app->save_export_started, sizeof(app->save_export_started), "2026-12-14 10:01");
+        app->save_export_phase = PLAYER_SAVE_EXPORT_COPYING;
+        assert(player_app_save_export_status(app, "SVX04495", status, sizeof(status)) &&
+               strstr(status, "as they were at 2026-12-14 10:01") &&
+               strstr(status, "Progress saved after that is not in this copy") &&
+               strstr(status, "the copy stops if the app is closed"));
+        assert(!player_app_save_export_status(app, "OTH04495", status, sizeof(status)));
+        player_app_note_save_change(app, "OTH04495");
+        assert(!app->save_export_stale);
+        player_app_note_save_change(app, "svx04495");
+        assert(app->save_export_stale);
+        report.stale = app->save_export_stale;
+        assert(player_save_export_message(&report, text, sizeof(text)) == PLAYER_SAVE_EXPORT_NOTE_DONE);
+        assert(strstr(text, "started or its saves changed after that") &&
+               strstr(text, "copy saves out again before you uninstall"));
+        /* F2: another game's page says whose copy runs; this game's page does not. */
+        assert(player_app_save_export_other(app, "OTH04495", status, sizeof(status)) &&
+               strcmp(status, "A copy for Synthetic Game is running. Wait for it to finish, "
+                              "then copy this game's saves out.") == 0);
+        assert(!player_app_save_export_other(app, "SVX04495", status, sizeof(status)));
+        /* F2: a page that closes resets only an export still waiting to show "Preparing". */
+        player_app_save_export_page_closed(app, "SVX04495");
+        assert(app->save_export_phase == PLAYER_SAVE_EXPORT_COPYING);
+        app->save_export_phase = PLAYER_SAVE_EXPORT_PREPARING;
+        player_app_save_export_page_closed(app, "OTH04495");
+        assert(app->save_export_phase == PLAYER_SAVE_EXPORT_PREPARING);
+        player_app_save_export_page_closed(app, "SVX04495");
+        assert(app->save_export_phase == PLAYER_SAVE_EXPORT_IDLE);
+        app->save_export_stale = false;
+        app->game_count = 0;
+    }
     assert(player_save_export_parse("cancelled", &report));
     assert(player_save_export_message(&report, text, sizeof(text)) == PLAYER_SAVE_EXPORT_NOTE_NONE && !text[0]);
     player_app_clear_save_export_notices(app);
@@ -16115,8 +16182,14 @@ static void graphics_preset_boot_fixture(PlayerApp *app, PlayerLaunchWork *work,
     /* Play is allowed while Android's provider reads its private snapshot. */
     app->save_export_phase = PLAYER_SAVE_EXPORT_COPYING;
     snprintf(app->save_export_disc, sizeof(app->save_export_disc), "%s", app->games[0].disc_id);
+    snprintf(app->save_export_started, sizeof(app->save_export_started), "2026-12-14 10:01");
+    app->save_export_stale = false;
     assert(player_app_launch_begin(app, 0, work));
+    /* F1: the launch itself marks the running copy as older than this game's progress. */
+    assert(app->save_export_stale);
     app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
+    app->save_export_started[0] = '\0';
+    app->save_export_stale = false;
     graphics_preset_session(&work->settings, &work->session.config, &play, line, sizeof(line));
     work->play_mode = play.mode;
     assert(player_app_launch_finish(app, work));

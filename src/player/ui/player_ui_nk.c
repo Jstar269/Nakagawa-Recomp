@@ -3343,6 +3343,10 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
             app->save_export_phase = PLAYER_SAVE_EXPORT_PREPARING;
             player->saves_focus = PLAYER_UI_ID_SAVES_EXPORT;
             player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
+        } else if (player_app_save_export_other(app, app->games[index].disc_id, text,
+                                                sizeof(text))) {
+            /* One export at a time: say whose copy is running, never do nothing. */
+            player_ui_saves_status(player, PLAYER_UI_NOTE_WARNING, text);
         }
     } else if (op == PLAYER_UI_SAVES_BRING_IN && !blocked && player->saves_bring_in.name[0]) {
         player->saves_ask = PLAYER_UI_SAVES_ASK_BRING_IN;
@@ -5758,6 +5762,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             strcmp(app->games[index].disc_id, player->saves_disc) != 0) {
             player->saves_waiting_pick = false;
             app->saves_pick_ready = false;
+            player_app_save_export_page_closed(app, player->saves_disc);
             (void)nk_ui_router_pop(player->router);
         } else {
             PlayerUiSavesModel model;
@@ -5813,14 +5818,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.status_kind = player->saves_status_kind;
             if (app->save_export_phase != PLAYER_SAVE_EXPORT_IDLE &&
                 strcmp(app->save_export_disc, player->saves_disc) == 0) {
-                model.status_kind = PLAYER_UI_NOTE_NEUTRAL;
-                if (app->save_export_phase == PLAYER_SAVE_EXPORT_PICKING) {
-                    model.status = NK_UI_STR(ADAPTER_SAVES_EXPORT_PICKING);
-                } else if (app->save_export_phase == PLAYER_SAVE_EXPORT_COPYING) {
-                    model.status = NK_UI_STR(ADAPTER_SAVES_EXPORT_COPYING);
-                } else if (!player->saves_waiting_pick && model.ask == PLAYER_UI_SAVES_ASK_NONE) {
-                    model.status = NK_UI_STR(ADAPTER_SAVES_EXPORT_PREPARING);
-                    save_export_preparing_drawn = app->save_export_phase == PLAYER_SAVE_EXPORT_PREPARING;
+                static char export_status[512];
+                bool preparing = app->save_export_phase != PLAYER_SAVE_EXPORT_PICKING &&
+                                 app->save_export_phase != PLAYER_SAVE_EXPORT_COPYING;
+                if (!preparing ||
+                    (!player->saves_waiting_pick && model.ask == PLAYER_UI_SAVES_ASK_NONE)) {
+                    model.status_kind = PLAYER_UI_NOTE_NEUTRAL;
+                    model.status = player_app_save_export_status(app, player->saves_disc,
+                                                                 export_status,
+                                                                 sizeof(export_status));
+                    save_export_preparing_drawn =
+                        app->save_export_phase == PLAYER_SAVE_EXPORT_PREPARING;
                 }
             }
             model.blocked = blocked;
@@ -5836,10 +5844,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                     /* Back answers the question with Cancel first. */
                     player_ui_saves_op(player, app, index, PLAYER_UI_SAVES_CANCEL, NULL);
                 } else {
-                    if (app->save_export_phase == PLAYER_SAVE_EXPORT_PREPARING &&
-                        strcmp(app->save_export_disc, player->saves_disc) == 0) {
-                        app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
-                    }
+                    player_app_save_export_page_closed(app, player->saves_disc);
                     player_ui_nk_cancel_save_pick(player, app);
                     (void)nk_ui_router_pop(player->router);
                 }
