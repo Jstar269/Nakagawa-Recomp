@@ -501,11 +501,11 @@ void nk_launch_stop(NkLaunchSession *session);
  * failure out_path is empty and both earlier logs keep their names. One keep of
  * a disc's logs runs at a time, across processes (the lock file -last.txt.lock,
  * tried once, never waited for): a keep that finds it taken fails at once
- * (RUN_LOG_BUSY on stderr). The copy is staged as -last.txt.next; it is not
- * published when another file was put in its place, or when its file number
- * cannot be read to tell. A partial copy the system will not let it remove is
- * named on stderr (RUN_LOG_PART_LEFT) and the next keep of that disc replaces
- * it. The events file itself is never changed.
+ * (RUN_LOG_BUSY on stderr). The copy is staged as -last.txt.next; publishing
+ * is refused if the two identity reads detect a different file, or either
+ * read cannot supply a file number. A partial copy the system will not let
+ * it remove is named on stderr (RUN_LOG_PART_LEFT) and the next keep of that
+ * disc replaces it. The events file itself is never changed.
  * Limit: a player from before #4450 does not take the lock. When it and a newer
  * player end a run of the same game at the same moment in the same logs folder,
  * one of the two runs' logs can be lost although both report it kept. */
