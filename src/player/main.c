@@ -3115,6 +3115,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_ERROR_RECOVER) {
+        player_app_discard_launch_request(app);
         if (app->last_error.return_view == VIEW_PREREQ_CONSENT &&
             app->prerequisites.phase == PLAYER_PREREQ_FAILED) {
             player_app_prereq_retry(app);
@@ -3131,6 +3132,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_CANCEL_SAVES_MOVE) {
+        player_app_discard_launch_request(app);
         /* The launch worker stops after the save it copies and goes back to the library. */
         if (app->launch_pending && app->stick_move_active) app->stick_move_cancel_requested = true;
         return;
@@ -3169,6 +3171,8 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     }
     if (action->title_index >= (size_t)app->game_count) return;
     index = (int)action->title_index;
+    if (app->request_launch && app->request_launch_index != index)
+        player_app_discard_launch_request(app);
     app->selected_game_index = index;
     if (action->kind == PLAYER_UI_ACTION_OPEN_SAVE_FOLDER) {
         player_ui_open_save_folder(app, action->title_index);
@@ -5022,10 +5026,6 @@ static void player_launch_job_spawn(PlayerLaunchJob *job, bool launcher_audio_cl
    device. */
 static PlayerLaunchJob *player_launch_job_start(PlayerApp *app, int game_index,
                                                 bool launcher_audio_closed, PlayerRun *run) {
-    if (!app || app->launch_pending || app->is_game_running ||
-        game_index < 0 || game_index >= app->game_count) {
-        return NULL;
-    }
     PlayerLaunchJob *job = (PlayerLaunchJob *)calloc(1, sizeof(*job));
     if (!job) {
         (void)player_app_launch_game(app, game_index);
@@ -5103,12 +5103,54 @@ static void player_report_acceptance_runtime_unavailable(const PlayerApp *app) {
     }
 }
 
+/* A command-line run whose child ended on its own keeps its output as
+ * logs/game-<disc>-last.txt, as the launcher's stop paths do (#1303, #4201).
+ * Called once, after the wait has reaped the child; a stopped child goes through
+ * player_app_stop_game, which keeps it there. The cache file goes only once the
+ * log is kept: when it cannot be, it stays as the run's only output. Returns
+ * false when the log was not kept; a run with no output file to keep is true. */
+static bool player_keep_command_line_run_log(PlayerApp *app) {
+    if (!app->boot_event_file_path[0]) return true;
+    char kept_log[NK_MAX_PATH];
+    if (nk_launch_keep_run_log(app->boot_event_file_path, app->launch_session.disc_id,
+                               kept_log, sizeof(kept_log))) {
+        printf("[PLAYER] Game output kept in %s\n", kept_log);
+        (void)nk_remove_utf8(app->boot_event_file_path);
+        return true;
+    }
+    if (nk_platform_file_exists(app->boot_event_file_path)) {
+        fprintf(stderr, "[PLAYER] Game output could not be kept in the logs folder; "
+                        "it stays in %s\n", app->boot_event_file_path);
+    } else {
+        fprintf(stderr, "[PLAYER] Game output could not be kept: the run left no output file.\n");
+    }
+    return false;
+}
+
+/* Stop owns the one rotation. Cache cleanup is best-effort and cannot tell
+ * the caller whether keeping the log succeeded. */
+static void player_stop_command_line_game(PlayerApp *app) {
+    char kept_log[NK_MAX_PATH];
+    player_app_stop_game_with_log(app, kept_log, sizeof(kept_log));
+    if (kept_log[0]) {
+        printf("[PLAYER] Game output kept in %s\n", kept_log);
+    } else if (app->boot_event_file_path[0] && nk_platform_file_exists(app->boot_event_file_path)) {
+        fprintf(stderr, "[PLAYER] Game output could not be kept in the logs folder; "
+                        "it stays in %s\n", app->boot_event_file_path);
+    } else {
+        fprintf(stderr, "[PLAYER] No output file was found for the stopped game.\n");
+    }
+}
+
 /* PLAY for one library entry from the command line, shared by --launch-index
  * and `--launch-now --headless-launch`: the launcher's own player_app_launch_game,
- * then a wait for the child. A headless run is bounded by the timeout above. */
+ * then a wait for the child. A headless run is bounded by the timeout above.
+ * *log_not_kept reports a windowed run whose output stayed out of the logs folder. */
 static int player_run_command_line_launch(PlayerApp *app, int game_index,
-                                          const char *route, bool *started) {
+                                          const char *route, bool *started,
+                                          bool *log_not_kept) {
     if (started) *started = false;
+    if (log_not_kept) *log_not_kept = false;
     if (!player_app_launch_game(app, game_index)) {
         const char *reason = app->launch_session.last_error[0]
             ? app->launch_session.last_error
@@ -5144,10 +5186,11 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
             fprintf(stderr,
                     "[PLAYER] HEADLESS_ACCEPTANCE status=FAIL reason=timeout timeout_ms=%u\n",
                     timeout_ms);
-            player_app_stop_game(app);
+            player_stop_command_line_game(app);
             return 7;
         }
         app->is_game_running = false;
+        player_keep_command_line_run_log(app);
         if (child_code == NK_LAUNCH_EXIT_ACCEPTANCE_REACHED) {
             printf("[PLAYER] HEADLESS_ACCEPTANCE status=PASS presented_frames=%u child_exit=%d\n",
                    app->headless_accept_presented_frames, child_code);
@@ -5177,15 +5220,18 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
             fprintf(stderr,
                     "[PLAYER] Headless launch did not finish within %d ms; stopping the child.\n",
                     NK_HEADLESS_LAUNCH_TIMEOUT_MS);
-            player_app_stop_game(app);
+            player_stop_command_line_game(app);
             return 7;
         }
         app->is_game_running = false;
+        player_keep_command_line_run_log(app);
         printf("[PLAYER] Headless launch child exited with code %d.\n", headless_code);
         return headless_code;
     }
     int child_code = nk_launch_wait(&app->launch_session, -1);
     app->is_game_running = false;
+    bool kept = player_keep_command_line_run_log(app);
+    if (log_not_kept) *log_not_kept = !kept;
     printf("[PLAYER] %s child exited with code %d.\n", route, child_code);
     return child_code < 0 ? 6 : child_code;
 }
@@ -7348,6 +7394,27 @@ static void player_launch_title_refused(const PlayerRun *run, const char *messag
                                         NULL);
 }
 
+/* A windowed --launch-title run whose output could not be kept in the logs folder (#4201).
+   Without a console, stderr is that folder's player-output.txt, which may be just as
+   unusable, so the warning is also shown in a box, under the same rules as a refusal. */
+static void player_launch_title_log_not_kept(const PlayerRun *run) {
+    if (run->app.launch_headless || player_ui_test_active(&run->ui_test)) return;
+    const char *cache_path = run->app.boot_event_file_path;
+    char message[NK_MAX_PATH + 128];
+    if (cache_path[0] && nk_platform_file_exists(cache_path)) {
+        (void)snprintf(message, sizeof(message),
+                       "The game's output could not be saved in the logs folder. It is still "
+                       "in %s", cache_path);
+    } else {
+        (void)snprintf(message, sizeof(message),
+                       "The game's output could not be saved in the logs folder, and the run "
+                       "left no other copy.");
+    }
+    player_host_show_simple_message_box(SDL_MESSAGEBOX_WARNING,
+                                        "Nakagawa Recomp could not keep the game's log", message,
+                                        NULL);
+}
+
 static int player_claim_single_instance(PlayerRun *run) {
     char data_root[NK_MAX_PATH];
     if (run->screenshot_path || run->test_view || run->stage_only || run->app.launch_headless ||
@@ -7690,7 +7757,7 @@ static int player_load_library(PlayerRun *run) {
                            same launch function and the same bounded wait as
                            --launch-index. */
                         return player_run_command_line_launch(app, game_idx, "--launch-now",
-                                                              NULL);
+                                                              NULL, NULL);
                     } else if (player_app_launch_game(app, game_idx)) {
                         app->launch_time_ms = SDL_GetTicks();
                         /* The disc is in the library now, so the card's
@@ -8113,7 +8180,10 @@ static int player_command_line_launch(PlayerRun *run) {
                    app->games[run->launch_index].title_name);
         }
         bool started = false;
-        int code = player_run_command_line_launch(app, run->launch_index, route, &started);
+        bool log_not_kept = false;
+        int code = player_run_command_line_launch(app, run->launch_index, route, &started,
+                                                  &log_not_kept);
+        if (run->launch_title && log_not_kept) player_launch_title_log_not_kept(run);
         if (run->launch_title && !started) {
             /* The game did not start: say why where the user looks. Once it started, its
                own exit code is the result, not a launcher failure. */
@@ -9096,18 +9166,13 @@ static void player_frame_render(PlayerRun *run) {
     /* Consume renderer requests in the same frame that created them. A
        later event batch may change the selected title before the next
        loop iteration, which must not redirect this retry. */
-    if (app->request_launch) {
-        app->request_launch = false;
-        if (!run->launch_job) {
-            player_note_launcher_display(app, run->window);
-            run->launch_job = player_launch_job_start(
-                app, app->request_launch_index,
-                player_ui_nk_launcher_audio_closed(run->next_ui), run);
-        }
-        /* A request dropped here (a launch already running, or one refused before
-           player_app_launch_begin) must not leave its "Play without the pack" for a later launch;
-           a launch that began has already taken it. */
-        app->launch_without_pack[0] = '\0';
+    int launch_index = player_app_take_launch_request(app, run->launch_job != NULL);
+    if (launch_index >= 0) {
+        player_note_launcher_display(app, run->window);
+        run->launch_job = player_launch_job_start(
+            app, launch_index, player_ui_nk_launcher_audio_closed(run->next_ui), run);
+        /* The inline fallback can fail before launch_begin takes the choices. */
+        player_app_discard_launch_request(app);
     }
     if (app->request_factory_reset) {
         app->request_factory_reset = false;
@@ -9156,6 +9221,7 @@ static void player_frame_render(PlayerRun *run) {
 /* Stops the jobs and the game, saves, and tears the window down; the exit code. */
 static int player_shutdown(PlayerRun *run) {
     PlayerApp *app = &run->app;
+    player_app_discard_launch_request(app);
     SDL_RemoveEventWatch(player_window_expose_watch, run);
     /* A binding made in the same moment as the quit is written before closing; a
        write that fails now has nowhere left to be shown, so it goes to the log. */

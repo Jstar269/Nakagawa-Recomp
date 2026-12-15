@@ -618,7 +618,7 @@ With a ready shared Memory Stick (#2744), the title's Saves card offers BRING IN
 new or changed save found in that title's legacy folder. The question names the whole
 save folder and focuses CANCEL first. If the shared stick already holds a different
 save of that name, its progress stays active and the older version goes to Kept copies.
-An interrupted copy can be confirmed again. Bring In leaves the older player's folder
+An interrupted copy can be confirmed again. BRING IN leaves the older player's folder
 in place. This action requires a ready stick. First migration and the switch to shared
 storage for ordinary launches are separate.
 
