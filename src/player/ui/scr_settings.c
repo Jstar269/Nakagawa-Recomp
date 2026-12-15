@@ -70,7 +70,7 @@ static bool settings_row(NkUi *ui, uint32_t k, NkUiId button, const char *name,
        LAUNCHER AND SOUND row beside it (Controls among them), not the top bar. */
     pressed = nk_ui_button(ui, button, value,
                            NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW |
-                               (on ? NK_UI_BUTTON_PRIMARY : 0u));
+                               (on ? NK_UI_BUTTON_ON : 0u));
     nk_ui_end_container(ui);
     return pressed;
 }

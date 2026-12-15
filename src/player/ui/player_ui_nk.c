@@ -3982,11 +3982,12 @@ static const char *player_ui_library_status_word(const GameRecord *game,
     return NK_UI_STR(ADAPTER_LIBRARY_NEEDS_SETUP);
 }
 
-/* Status colours follow the design system: Ready teal, experimental and
-   untested info blue (with their own shapes), needs setup warning gold. */
-static uint32_t player_ui_library_status_color(bool package_ready, bool unrecorded) {
+/* Ready stays teal and needs setup gold. An unrecorded title starts
+   quiet (untested) and becomes violet (experimental) after a seen boot. */
+static uint32_t player_ui_library_status_color(const NkUiTheme *theme, const GameRecord *game,
+                                              bool package_ready, bool unrecorded) {
     if (package_ready) return PLAYER_UI_READY;
-    if (unrecorded) return PLAYER_UI_INFO;
+    if (unrecorded) return player_ui_has_seen_boot(game) ? PLAYER_UI_INFO : theme->muted;
     return PLAYER_UI_WARNING;
 }
 
@@ -4230,7 +4231,8 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         game->executable_selection == NK_ISO_EXEC_SELECTION_NONE
             ? NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY)
             : "";
-    out->status_rgba = player_ui_library_status_color(package_ready, unrecorded);
+    out->status_rgba = player_ui_library_status_color(nk_ui_theme(player->ui), game,
+                                                     package_ready, unrecorded);
     out->status_marker = player_ui_library_status_marker(game, package_ready, unrecorded);
     if (starting) {
         out->library_status = NK_UI_STR(ADAPTER_LIBRARY_STARTING);

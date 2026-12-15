@@ -9501,6 +9501,33 @@ static const NkUiDrawCmd *find_command(const NkUiDrawList *list, NkUiId id, int 
     return NULL;
 }
 
+static void test_settings_and_untested_tones(void) {
+    static const struct { int w, h, pct; } sizes[] = {{1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
+    const NkUiTheme *theme = nk_ui_theme_n1();
+    const NkUiId pill = NK_UI_ID(NK_UI_ID_SCREEN_DISC, 2u);
+    const int saved = g_flow_text_size_pct;
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        NkUi *ui = NULL;
+        g_flow_text_size_pct = sizes[i].pct;
+        const NkUiDrawList *draw = flow_case_layout(FLOW_SETTINGS, sizes[i].w, sizes[i].h, &ui);
+        const NkUiId on = PLAYER_UI_ID_SETTINGS_VSYNC;
+        CHECK(find_command(draw, on, NK_UI_DRAW_RECTANGLE, theme->surface_high) &&
+                  find_command(draw, on, NK_UI_DRAW_BORDER, theme->accent_dark) &&
+                  find_command(draw, on, NK_UI_DRAW_TEXT, theme->accent_dark),
+              "VSync On has a raised ground with accent edge and lettering");
+        CHECK(draw_shows(draw, "ON") && draw_shows(draw, "OFF") &&
+                  find_command(draw, PLAYER_UI_ID_SETTINGS_FULLSCREEN, NK_UI_DRAW_TEXT, theme->paper),
+              "On and Off keep their words and Off keeps its ordinary lettering");
+        nk_ui_destroy(ui);
+        draw = flow_case_layout(FLOW_DISC_UNTESTED, sizes[i].w, sizes[i].h, &ui);
+        CHECK(find_command(draw, nk_ui_child_id(pill, 1u), NK_UI_DRAW_TEXT, theme->muted) &&
+                  find_command(draw, nk_ui_child_id(pill, 2u), NK_UI_DRAW_TEXT, theme->muted),
+              "the untested disc's question mark and words both use quiet text");
+        nk_ui_destroy(ui);
+    }
+    g_flow_text_size_pct = saved;
+}
+
 static void test_wizard_summary_fits_the_card(void) {
     static const int widths[] = {960, 1280};
     static const int text_sizes[] = {90, 100, 125, 150};
@@ -14033,6 +14060,7 @@ int main(int argc, char **argv) {
     test_controller_mouse_aim();
     test_controller_binding_glyphs();
     test_version_line();
+    test_settings_and_untested_tones();
     test_design_system_layout();
     test_title_with_a_running_game();
     test_title_enhancement_card();

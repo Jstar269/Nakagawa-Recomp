@@ -29,7 +29,9 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 - **Controller first.** Every action is reachable with a D-pad and two buttons, focus is always visible, and the
   prompt bar names the buttons that work on this screen. Nothing needs a pointer or hover.
 - **Status is a word and a shape, then a colour:** `●` Ready, `▲` needs setup, `◆` experimental, `?` untested,
-  `✕` unsupported. Colour never carries meaning alone.
+  `✕` unsupported. Colour never carries meaning alone. Without a record or a seen boot, the question mark and
+  words use `muted` on library tiles, the game page and the add-disc card. On the tile's `surface_raised`, this
+  gives 7.07:1 contrast. The disc ID's `dim` gives only 3.86:1. A seen boot keeps the violet experimental diamond.
 - **Honest copy.** Words describe what the build does today. Compatibility words come from data
   (`docs/COMPATIBILITY.md`), never from layout code.
 - **Bring your own game.** No game data, art, music or fonts ship with the player; placeholders say where the
@@ -70,7 +72,7 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 | `pressed` / `pressed_danger` | `#222C39` / `#2A1A1C` | pressed secondary or row / danger button |
 | `ready` | `#2DD4BF` | Ready; never the accent |
 | `warning` | `#DBB024` | needs setup |
-| `info` | `#C29AF4` | experimental, untested, informational notes: violet, 50 degrees of hue from the blue accent (8.4:1 on the ground, 7.2:1 on `surface_high`) |
+| `info` | `#C29AF4` | experimental, informational notes: violet, 50 degrees of hue from the blue accent (8.4:1 on the ground, 7.2:1 on `surface_high`) |
 | `error` | `#FF7B72` | unsupported, failed, remove |
 | `scrim` | ground at 78% | over the frozen game frame behind the in-game overlay (`src/rt/gui.c`); the launcher's dialogs draw no scrim (see [Loose ends](#loose-ends-in-the-code)) |
 | `art_scrim` | ground at 72% | under a badge on title art |
@@ -746,7 +748,7 @@ MM-DD-YYYY; without either the line reads `(dev build)`. No tag or release is im
 
 The card a disc gets when it is added from the Library ([#1302](https://github.com/Jstar269/nakagawa-recomp/issues/1302)),
 in the dialog card the wizard and error screens use, 820 px wide. A status pill (GAME FOUND `ready`, NOT TESTED YET
-`info`, CAN'T PLAY YET or NOT ON THE LIST YET `error`) with the disc ID and YOUR DISC (or BETA / UNOFFICIAL) tags; the game's name in
+`muted`, CAN'T PLAY YET or NOT ON THE LIST YET `error`) with the disc ID and YOUR DISC (or BETA / UNOFFICIAL) tags; the game's name in
 `TITLE` ("PSP game" when the disc has none); one `BODY` lead saying what Nakagawa can do with it; then the checks in an
 inset box, one row each: the status word in its colour (132 px), what was checked (124 px), and the sentence in
 `muted`, two lines of it from a 680 px tall window and one below that. Every row is a player sentence from
@@ -770,6 +772,9 @@ step shows the same box, with CHECK AGAIN, OPEN FOLDER, CHOOSE A DIFFERENT ONE a
 it under the action row while BUILD PACKAGE waits for the files, with CHECK AGAIN and OPEN FOLDER.
 
 ### Settings (C6)
+
+Switches keep the words ON and OFF. An enabled On switch uses `NK_UI_BUTTON_ON`, with accent lettering and
+outline on `surface_high`. Disabled switches keep their dim lettering. The main action keeps its accent fill.
 
 Built now (#1302): one page under the top bar with SETTINGS active, two cards of named rows: GAME (resolution, VSync,
 fullscreen, scaling, Play mode and Auto save backups with - and + for Off or 1–20 backups per game)
@@ -1340,7 +1345,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"name": "accent_pressed", "value": "#4F86DC", "role": "pressed primary button or lit option"},
     {"name": "ready", "value": "#2DD4BF", "role": "Ready, done steps, a written report"},
     {"name": "warning", "value": "#DBB024", "role": "needs setup, failed stage, developer mode"},
-    {"name": "info", "value": "#C29AF4", "role": "experimental, untested, informational notes"},
+    {"name": "info", "value": "#C29AF4", "role": "experimental, informational notes"},
     {"name": "error", "value": "#FF7B72", "role": "unsupported, failed, remove; danger button text"},
     {"name": "muted", "value": "#9AA4B2", "role": "secondary text"},
     {"name": "focus", "value": "#6B9FF0", "role": "the focus ring"},
@@ -1520,19 +1525,19 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"text": "error", "on": "wave_limit", "kind": "text", "roles": ["LABEL"], "where": "danger button labels over the waves"},
     {"text": "info", "on": "ground", "kind": "text", "roles": ["CAPTION"], "where": "the title page's tier note in its ground box (scr_title.c)"},
     {"text": "paper", "on": "panel", "kind": "text", "roles": ["TITLE", "HEADING", "TILE_TITLE", "BODY", "BODY_S", "DATA", "LABEL"], "where": "cards, dialogs, flow cards, the prompt bar's labels and glyphs, the in-game overlay's card"},
-    {"text": "muted", "on": "panel", "kind": "text", "roles": ["BODY", "BODY_S", "CAPTION", "EYEBROW", "DATA", "LABEL_S"], "where": "dialog messages (scr_error.c), card captions, the prompt bar's hint, the input chip, eyebrows in cards"},
+    {"text": "muted", "on": "panel", "kind": "text", "roles": ["BODY", "BODY_S", "CAPTION", "EYEBROW", "DATA", "LABEL_S"], "where": "dialog messages (scr_error.c), card captions, the prompt bar's hint, the input chip, eyebrows in cards, untested tile status"},
     {"text": "dim", "on": "panel", "kind": "text", "roles": ["FOOTNOTE", "CAPTION", "DATA", "LABEL_S"], "where": "a game card's disc ID (nk_ui_tile); the empty library's note (scr_library.c); the developer line and credits note in cards (scr_title.c, scr_about.c); overlay footnotes (overlay_pause.c, overlay_quick.c, overlay_dev.c); the download's per-item line (scr_prereq.c); disabled buttons on a card"},
     {"text": "accent_dark", "on": "panel", "kind": "text", "roles": ["EYEBROW", "LABEL_L", "BODY_S"], "where": "flow-card eyebrows (scr_flow_eyebrow callers); About's version line (scr_about.c); the building row (scr_build.c); the noted control (scr_controller.c)"},
     {"text": "ready", "on": "panel", "kind": "text", "roles": ["EYEBROW", "BODY_S", "LABEL_S"], "where": "a game card's Ready word (nk_ui_tile); a written problem report (scr_settings.c); the overlay's controller-connected eyebrow"},
     {"text": "warning", "on": "panel", "kind": "text", "roles": ["EYEBROW", "BODY_S", "CAPTION", "LABEL_S"], "where": "developer mode (scr_devlog.c); a report that failed (scr_settings.c); the overlay's quit and controller eyebrows; a card's needs-setup word"},
-    {"text": "info", "on": "panel", "kind": "text", "roles": ["EYEBROW", "LABEL_S"], "where": "flow eyebrows (scr_prereq.c, scr_rebuild.c, scr_form.c); a card's experimental or untested word"},
+    {"text": "info", "on": "panel", "kind": "text", "roles": ["EYEBROW", "LABEL_S"], "where": "flow eyebrows (scr_prereq.c, scr_rebuild.c, scr_form.c); a card's experimental word"},
     {"text": "error", "on": "panel", "kind": "text", "roles": ["EYEBROW", "BODY_S", "LABEL"], "where": "the error card's eyebrow (scr_error.c); a conflicting control (scr_controller.c); danger buttons in cards"},
     {"text": "paper", "on": "control", "kind": "text", "roles": ["BODY", "LABEL", "LABEL_S"], "where": "focused or hovered secondary buttons (nk_ui_button_between), rows, tabs and selected chips"},
-    {"text": "muted", "on": "control", "kind": "text", "roles": ["BODY", "LABEL", "LABEL_S"], "where": "tags (nk_ui_tag); a dimmed row's name and selected chip; steps not reached (scr_wizard.c, scr_build.c)"},
+    {"text": "muted", "on": "control", "kind": "text", "roles": ["BODY", "LABEL", "LABEL_S"], "where": "untested pills; tags (nk_ui_tag); a dimmed row's name and selected chip; steps not reached (scr_wizard.c, scr_build.c)"},
     {"text": "dim", "on": "control", "kind": "text", "roles": ["LABEL", "LABEL_S"], "where": "a disabled primary button (nk_ui_button_configuration); a hovered or focused game card's disc ID"},
     {"text": "ready", "on": "control", "kind": "text", "roles": ["LABEL_S"], "where": "Ready pills (nk_ui_status_pill); done steps (scr_wizard.c, scr_build.c)"},
     {"text": "warning", "on": "control", "kind": "text", "roles": ["LABEL_S"], "where": "needs-setup pills; the error card's failed-stage pill (scr_error.c)"},
-    {"text": "info", "on": "control", "kind": "text", "roles": ["LABEL_S"], "where": "experimental and untested pills"},
+    {"text": "info", "on": "control", "kind": "text", "roles": ["LABEL_S"], "where": "experimental pills"},
     {"text": "error", "on": "control", "kind": "text", "roles": ["LABEL", "LABEL_S"], "where": "unsupported pills; a hovered or focused danger button"},
     {"text": "accent_dark", "on": "control", "kind": "text", "roles": ["LABEL"], "where": "a focused item on the overlay's developer pages (overlay_dev.c)"},
     {"text": "paper", "on": "pressed", "kind": "text", "roles": ["LABEL", "TILE_TITLE"], "where": "a pressed secondary button, tab, row or game card"},

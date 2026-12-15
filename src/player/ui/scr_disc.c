@@ -120,7 +120,7 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
         case PLAYER_UI_DISC_UNTESTED:
             marker = "?";
             badge = NK_UI_STR(DISC_UNTESTED_BADGE);
-            tone = theme->info;
+            tone = theme->muted;
             lead = NK_UI_STR(DISC_UNTESTED_DETAILS);
             break;
         case PLAYER_UI_DISC_BLOCKED:
