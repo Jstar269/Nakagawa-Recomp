@@ -6289,8 +6289,9 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
         uint64_t owned = queue->build_generation;
         saved_prereq = app->prerequisites;
         memset(&app->prerequisites, 0, sizeof(app->prerequisites));
-        snprintf(app->prerequisites.disc_id, sizeof(app->prerequisites.disc_id), "%s",
-                 second->disc_id);
+        /* The length is given, so an optimizing build does not report a possible cut. */
+        snprintf(app->prerequisites.disc_id, sizeof(app->prerequisites.disc_id), "%.*s",
+                 (int)sizeof(app->prerequisites.disc_id) - 1, second->disc_id);
         snprintf(app->prerequisites.iso_path, sizeof(app->prerequisites.iso_path), "%s",
                  second->iso_path);
         app->prerequisites.phase = PLAYER_PREREQ_FAILED;
