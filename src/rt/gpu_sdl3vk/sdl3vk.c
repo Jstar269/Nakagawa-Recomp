@@ -2070,9 +2070,24 @@ static void queue_osk_buttons(uint32_t buttons, bool repeat) {
     }
 }
 
-/* The character a bound key types under the current layout and modifiers, or 0. */
+/* The character a bound key types under the current layout and modifiers, or 0 when it types
+ * none or its text is not known. The keypad keys have keycodes of their own: its operators
+ * type their sign; its digits and point type only with NumLock on, and with Shift held as well
+ * the platform may turn them into the navigation keys, so their text is not known then. The
+ * point is armed as '.', so a layout whose keypad point types ',' still types it. */
 static uint32_t osk_key_echo(const SDL_KeyboardEvent *key) {
     const SDL_Keycode ch = SDL_GetKeyFromScancode(key->scancode, key->mod, false);
+    switch (ch) {
+    case SDLK_KP_DIVIDE:   return '/';
+    case SDLK_KP_MULTIPLY: return '*';
+    case SDLK_KP_MINUS:    return '-';
+    case SDLK_KP_PLUS:     return '+';
+    default: break;
+    }
+    if (ch >= SDLK_KP_1 && ch <= SDLK_KP_PERIOD) {
+        if ((key->mod & (SDL_KMOD_NUM | SDL_KMOD_SHIFT)) != SDL_KMOD_NUM) return 0;
+        return ch == SDLK_KP_PERIOD ? '.' : ch == SDLK_KP_0 ? '0' : '1' + (uint32_t)(ch - SDLK_KP_1);
+    }
     return ch >= 0x20 && ch != 0x7F && ch <= 0x10FFFF ? ch : 0;
 }
 

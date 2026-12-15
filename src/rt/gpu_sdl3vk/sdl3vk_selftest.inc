@@ -1987,6 +1987,48 @@ static int sdl3vk_text_keys_selftest(void) {
         (void)mbtn_test_sample(&lx, &ly);
         const TkeyWant dead[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, 0xE8u } };
         TKEY_CHECK(tkey_queued("dead key bound (key-down, key-up, no text)", dead, 2), "see above");
+        /* The same dead key held while the next key composes the accent alone (space): that
+         * key's key-down ends the drop, so its "`" types. */
+        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, true, false, 0x29);
+        tkey_raw_event(SDL_SCANCODE_SPACE, SDLK_SPACE, SDL_KMOD_NONE, true, false, 0x39);
+        tkey_text("`");
+        tkey_raw_event(SDL_SCANCODE_SPACE, SDLK_SPACE, SDL_KMOD_NONE, false, false, 0x39);
+        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, false, false, 0x29);
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant dead_held[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, '`' } };
+        TKEY_CHECK(tkey_queued("dead key bound and held (key-down, next key's key-down, text)", dead_held, 2),
+                   "see above");
+        nk_input_profile_init_default(&s_input_profile);
+
+        /* A profile binding keypad 2 as Cross (raw: the Windows scan code 0x50). With NumLock on
+         * the platform types "2" (WM_CHAR, XLookupString, commitText), 0, 1 or 3 polls after the
+         * key-down: it selects and the 2 is not typed. */
+        s_input_profile.psp_keys[NK_PSP_BTN_CROSS].secondary = SDL_SCANCODE_KP_2;
+        for (int gap = 0; gap <= 3; gap += gap ? 2 : 1) {
+            char seq[80];
+            snprintf(seq, sizeof seq, "keypad 2 bound, NumLock on, %d poll end(s) before its text", gap);
+            tkey_raw_event(SDL_SCANCODE_KP_2, SDLK_KP_2, SDL_KMOD_NUM, true, false, 0x50);
+            for (int i = 0; i < gap; i++) (void)mbtn_test_sample(&lx, &ly);
+            tkey_text("2");
+            tkey_raw_event(SDL_SCANCODE_KP_2, SDLK_KP_2, SDL_KMOD_NUM, false, false, 0x50);
+            (void)mbtn_test_sample(&lx, &ly);
+            TKEY_CHECK(tkey_queued(seq, select, 1), "see above");
+        }
+        /* NumLock off: keypad 2 is Down and types nothing, so nothing is armed, and a 2 that
+         * then arrives (an input method's commit, before the key is let go) types. */
+        tkey_raw_event(SDL_SCANCODE_KP_2, SDLK_KP_2, SDL_KMOD_NONE, true, false, 0x50);
+        tkey_text("2");
+        tkey_raw_event(SDL_SCANCODE_KP_2, SDLK_KP_2, SDL_KMOD_NONE, false, false, 0x50);
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant kp_off[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, '2' } };
+        TKEY_CHECK(tkey_queued("keypad 2 bound, NumLock off (acts, a later 2 types)", kp_off, 2), "see above");
+        /* An unbound keypad digit still types. */
+        tkey_raw_event(SDL_SCANCODE_KP_5, SDLK_KP_5, SDL_KMOD_NUM, true, false, 0x4C);
+        tkey_text("5");
+        tkey_raw_event(SDL_SCANCODE_KP_5, SDLK_KP_5, SDL_KMOD_NUM, false, false, 0x4C);
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant kp_unbound[] = { { SDL3VK_KEY_TEXT, '5' } };
+        TKEY_CHECK(tkey_queued("keypad 5 unbound, NumLock on (types)", kp_unbound, 1), "see above");
         nk_input_profile_init_default(&s_input_profile);
 
         /* A Windows input method composing: the editing keys still edit and a bound key does
