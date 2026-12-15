@@ -1860,6 +1860,14 @@ static void touch_test_finger(SDL_EventType type, SDL_TouchID touch, SDL_FingerI
     SDL_PushEvent(&ev);
 }
 
+static int touch_test_menu_tap(SDL_TouchID screen, float x, float y) {
+    uint8_t lx, ly;
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 26, x, y);
+    touch_test_finger(SDL_EVENT_FINGER_UP, screen, 26, x, y);
+    (void)mbtn_test_sample(&lx, &ly);
+    return sdl3vk_take_pause_request();
+}
+
 static void touch_test_app_event(SDL_EventType type) {
     SDL_Event ev;
     SDL_zero(ev);
@@ -2106,28 +2114,64 @@ static int sdl3vk_touch_controls_selftest(void) {
         touch_test_finger(SDL_EVENT_FINGER_UP, screen, 23, 0.0f, 0.0f);
         (void)mbtn_test_sample(&lx, &ly);
 
+        /* Pause is midway between the shoulders. Probe the safe area's centre and rim
+         * independently of the zone table, including the cutout offset. Only a fresh
+         * press asks for the menu, and its finger never becomes a PSP control. */
+        const float px = (safe.x + 0.5f * safe.w) / 2400.0f, py = z[NK_TOUCH_ZONE_L].cy / 1080.0f;
+        const float rim = 0.065f * safe.h;
+        (void)sdl3vk_take_pause_request();
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 24, px, py);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_USER,
+                    "Pause tap did not request the menu");
+        TOUCH_CHECK(!seen && lx == 128 && ly == 128, "Pause reached the game (0x%x %u,%u)", seen, lx, ly);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 24, c->cx / 2400.0f, c->cy / 1080.0f);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(!seen && sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                    "dragging from Pause pressed Cross or repeated Pause (0x%x)", seen);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 24, px, py);
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 25, px + (rim + 0.5f) / 2400.0f, py);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 25, px, py);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 25, px, py);
+        (void)mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                    "a drag into Pause requested the menu");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px + (rim - 0.5f) / 2400.0f, py) ==
+                    SDL3VK_PAUSE_REQUEST_USER,
+                    "a quick tap inside the Pause rim missed the menu");
+
         /* Where the pad hides. */
         memset(&view, 0, sizeof view);
         view.pressed = 0xA5A5u;
         sdl3vk_set_text_claim(1);
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0 && view.pressed == 0xA5A5u,
                     "the pad shows while the on-screen keyboard has the input");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
+                    "hidden Pause requested the menu while the on-screen keyboard has the input");
         sdl3vk_set_text_claim(0);
         sdl3vk_set_input_claim(pause_test_sink, &sink);
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
                     "the pad shows while the overlay has the input");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
+                    "hidden Pause requested the menu while the overlay has the input");
         sdl3vk_set_input_claim(NULL, NULL);
         s_app_background = 1;
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0, "the pad shows in the background");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
+                    "hidden Pause requested the menu in the background");
         s_app_background = 0;
         /* An open game controller (the virtual ones below take the real path). */
         s_touch_pad_yields = 1;
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
                     "the pad shows with a controller open");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
+                    "hidden Pause requested the menu with a controller open");
         s_touch_pad_yields = 0;
         s_touch_routed = 0;
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
                     "the pad shows with the touch routing off");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
+                    "hidden Pause requested the menu with the touch routing off");
         s_touch_routed = 1;
         TOUCH_CHECK(sdl3vk_touch_pad_view(0, 1080, &view) == 0 &&
                     sdl3vk_touch_pad_view(2400, 1080, NULL) == 0,

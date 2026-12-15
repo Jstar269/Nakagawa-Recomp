@@ -938,6 +938,13 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
         pad_arrow(&s, (p & NK_PSP_BTN_LEFT_BIT) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_INK, q, -1.0f, 0.0f);
         pad_arrow(&s, (p & NK_PSP_BTN_RIGHT_BIT) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_INK, q, 1.0f, 0.0f);
     }
+    /* Pause opens the host menu on touch-down, so it has no held state. */
+    {
+        const NkTouchZone *q = &z[NK_TOUCH_ZONE_PAUSE];
+        const float bar = 0.25f * q->r;
+        pad_rect(&s, TOUCH_PAD_INK, q->cx - 1.5f * bar, q->cy - 2 * bar, bar, 4 * bar);
+        pad_rect(&s, TOUCH_PAD_INK, q->cx + 0.5f * bar, q->cy - 2 * bar, bar, 4 * bar);
+    }
     /* The stick's knob, moved as far as the stick is: a full deflection puts its edge on the
      * zone's rim. */
     {
