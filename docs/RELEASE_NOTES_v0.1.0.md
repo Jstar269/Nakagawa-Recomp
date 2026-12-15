@@ -13,7 +13,11 @@ The evidence the release must publish has its own unfilled form, the [v0.1.0 rel
 The APK includes only the launcher, with no games or demos. You need an ARM64 device with Android 10 or later
 and Vulkan 1.1. To try a PSP game you own, build it on a PC with the Android Native Development Kit (NDK).
 
-1. Install the APK on your phone and open Nakagawa.
+1. Install the signed ARM64 APK from this release's assets if it is available. Check its SHA-256 against
+   the adjacent checksum first. Do not uninstall an existing copy to get around an update error.
+   A newer APK with the same app ID and signing certificate keeps your saves and local backups when installed as
+   an update. An APK signed with a different key cannot update that installation. Keep the old app and its data
+   if Android refuses the update.
 2. On your PC, add your disc image to Nakagawa. On the game's page in the desktop version for this release, choose
    **Build for Android (Experimental)** if it is offered. Choose **Choose APK**, pick the same APK you installed on
    your phone, then select **Build** or **Build again**, whichever is shown.
@@ -31,27 +35,54 @@ again. The **Saves** page does not offer a desktop save-folder button.
 
 In the Experimental Android app, **Saves > Add a save** can ask Android's folder picker for one save folder.
 Choose the folder that contains the save's PARAM.SFO, not the whole SAVEDATA folder.
+Local backups stay inside the app: there is no in-app export to a PC. The
+[Android handheld walkthrough](ANDROID_DEVELOPMENT.md#play-on-an-android-handheld-experimental) covers the two
+transfer folders, controller and touch controls, how to quit, and what to keep before changing installs.
+
+## Linux x64 archive (if published)
+
+1. If the release includes `nakagawa-recomp-<version>-linux-x64.tar.gz`, check it against its `.sha256`.
+   Extract it to a new folder on a Linux filesystem. In a desktop session, run `bin/nakagawa_player`
+   from that folder. Use the player archive, not GitHub's source archive or a workflow bundle.
+2. This route needs x86_64 Linux, glibc 2.39 or newer and a working Vulkan 1.1-capable driver and loader.
+   The archive includes SDL3 and SDL3_ttf. To build a game, you also need the host's CPython 3.14 or 3.15,
+   GCC and Make; the player does not download them on Linux. See the
+   [Linux player notes](LINUX_DEVELOPMENT.md#the-player-on-linux).
+3. Add your own disc, choose **BUILD PACKAGE**, then **PLAY** when the package is ready. If the game opens
+   behind the launcher, switch to the game window in your desktop session. If the controller sends
+   **Guide** to the game, it opens the pause menu; the Android on-screen game pad is not available on Linux.
+   Save in the game before quitting to the library. For existing saves, keep a separate copy first and see
+   [where your data lives](SETUP.md#switching-to-the-new-data-folder).
+
+A Linux x64 archive does not cover ARM Linux or establish that any specific handheld can play a game.
 
 ## Your saves on desktop
 
 On desktop, games run from a built package share one Memory Stick by default. The first such launch copies old
 per-game saves to `saves/Memory Stick` and leaves the originals in place. Standard saves go in `PSP/SAVEDATA` there.
-When the first copy finds different versions of the same save, one is active and the other goes into
-`saves/Kept copies`; the library shows a summary. Cancel pauses the copy. The next launch that uses the shared
-Memory Stick can resume it. If the player offers **Start without these saves**, choosing it retries the copy and
-keeps the originals in place. It tries to leave out the listed folders, but a folder that becomes readable or no
-longer blocks the copy can still be copied.
+When old folders contain different versions of the same save, the library summarizes which versions stayed
+active and which were kept. It names up to three conflicts and shows a count for the rest if there is room.
+The game's Saves page lists its kept copies.
+**Cancel** stops the launch and returns to the library. The next launch using the same shared Memory Stick
+can resume from a verified checkpoint or plan the copy again if the old saves changed. If you need the old
+saves, choose **Back to library** on the error card instead of starting without them.
+If you choose **Start without these saves**, Nakagawa retries the copy and keeps the originals in place.
+It tries to skip the listed folders, but a folder that becomes readable or no longer blocks the copy can
+still be copied.
 
-**Before going back to v0.0.4 or earlier**, close Nakagawa and back up your entire `saves` folder. The older
-player reads the old per-game folders, so it won't see progress made on the shared stick. To use a newer standard
-save in v0.0.4, close both players and copy only the whole save folders you can identify as belonging to that game
-from `saves/Memory Stick/PSP/SAVEDATA` into that player's `saves/<DISC_ID>/PSP/SAVEDATA`. If a folder of the same
-name is already there, move it to a separate place and keep it, then copy the newer folder into the now-vacant
-name; do not merge the contents. Keep both backups and load a checkpoint you recognize before saving new progress.
+**Before going back to v0.0.4 or earlier**, close both players and back up your entire `saves` folder.
+The older player normally reads its per-game folders; it will not pick up new progress from the shared stick.
+Use a [separate copy of the older profile](SETUP.md#your-saves-the-shared-memory-stick) and check **About**
+before opening the game. To try a newer standard save there, close both players again. Copy only the complete
+save folders you can identify as belonging to that game into the rollback copy. Keep any same-named
+destination separately before copying into the vacant name; do not merge the contents. Keep both backups
+and load a known checkpoint before saving.
 
-If you saved progress in the older player, stop the game and check its **Saves** page after returning to v0.1.0.
-Choose **Bring in** for the older save if the player offers it, and read the confirmation. If a different version
-of that save is active on the shared stick, it stays active and the imported one goes into `Kept copies`.
+If the older per-game folder still belongs to the profile in use in v0.1.0, stop the game and check its **Saves** page.
+Choose **Bring in** for the older save if offered, and read the confirmation. If you instead played in a separate
+profile, keep that copy; this button does not look in another profile. If the shared stick already has a
+different version of that same save, a successful import keeps the active version and puts the offered
+version in `Kept copies`.
 If the option isn't offered, keep the old folder and your backup.
 
 Android still uses per-game folders. A custom `SR_MEMSTICK` skips the move. See
