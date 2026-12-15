@@ -6124,6 +6124,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     assert(queue->active && queue->paused && !app->build_session.is_building);
     assert(queue->entries[0].state == PLAYER_REBUILD_PENDING &&
            queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    assert(!app->prerequisites.queue_retry);           /* a cancel is no failed download */
     assert(player_app_build_queue_resume(app));
 
     /* CANCEL while it downloads: the same. */
@@ -6136,6 +6137,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     assert(queue->active && queue->paused && !app->build_session.is_building);
     assert(queue->entries[0].state == PLAYER_REBUILD_PENDING &&
            queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    assert(!app->prerequisites.queue_retry);
     printf("[PLAYER_STATE_TEST] a cancelled tool download pauses the build queue PASS\n");
 
     /* #4405: BUILD PACKAGE for the same waiting game still opens its own card.
@@ -6277,6 +6279,38 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     poll_player_package_build_to_terminal(app);
     assert(app->build_session.is_complete && !app->build_session.is_failed);
     assert(!player_app_apply_build_outcome(app));
+    {
+        /* #4470, at the state API boundary: the waiting game has a failed tools download of
+           its own to retry while game 0's exited build awaits its check. Retry download
+           leaves the queue on the build it waits for. */
+        static PlayerPrerequisiteState saved_prereq;
+        ErrorState saved_error = app->last_error;
+        PlayerView saved_view = app->active_view;
+        uint64_t owned = queue->build_generation;
+        saved_prereq = app->prerequisites;
+        memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+        snprintf(app->prerequisites.disc_id, sizeof(app->prerequisites.disc_id), "%s",
+                 second->disc_id);
+        snprintf(app->prerequisites.iso_path, sizeof(app->prerequisites.iso_path), "%s",
+                 second->iso_path);
+        app->prerequisites.phase = PLAYER_PREREQ_FAILED;
+        app->prerequisites.queue_retry = true;
+        app->last_error.return_view = VIEW_PREREQ_CONSENT;
+        player_app_prereq_retry(app);
+        assert(app->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+        assert(queue->entries[1].state == PLAYER_REBUILD_PENDING);
+        int active_entries = 0;
+        for (int i = 0; i < queue->count; i++) {
+            if (queue->entries[i].state == PLAYER_REBUILD_ACTIVE) active_entries++;
+        }
+        assert(active_entries == 1 && queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+        assert(queue->build_generation == owned && player_app_rebuild_queue_owns_build(app));
+        app->prerequisites = saved_prereq;
+        app->last_error = saved_error;
+        app->active_view = saved_view;
+        printf("[PLAYER_STATE_TEST] a tools retry for a waiting game leaves the queue's "
+               "unchecked build its own PASS\n");
+    }
     /* The check main.c runs after a build; its outcome reaches the queue for the queue's
        own build only. */
     player_app_runtime_package_cache_invalidate(app);
