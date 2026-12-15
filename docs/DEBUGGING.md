@@ -2671,17 +2671,23 @@ The Vulkan runtime (`src/rt/gpu_sdl3vk/`) includes an opt-in in-game performance
   - **Updates begun** (active Ace timing package): `Updates begun 1234  20.567 s` pairs the cumulative number of
     logic updates started at the package's update boundary with elapsed host seconds since the run began. The line
     appears only after the first observed update start. Data-only packages without an update boundary never show it.
-    A real reset to zero after counting starts stays visible. The clock keeps running through pauses and loads.
-    Toggling F3 resets neither value. To measure updates per real second
-    in a clip, subtract the first count from the second and divide by the difference in seconds. Use two samples
-    from the same run without a counter reset or wrap between them. A load alone does not reset the displayed count.
+    The count never decreases within one program: it is kept wider than the package's 32-bit counter, so the
+    counter's wrap after 4294967295 updates adds one like any other update. A real reset to zero after counting
+    starts stays visible. The clock keeps running through pauses and loads. Toggling F3 resets neither value. To
+    measure updates per real second in a clip, subtract the first count from the second and divide by the difference
+    in seconds. Use two samples from the same run without a counter reset between them. A load alone does not reset
+    the displayed count.
   - **60 FPS logic** (enhancement builds only): when a 60 Hz logic package runs below 57 updates per second for
     three seconds, a red `60 FPS logic: <n>/s - SLOWED` line appears, also with the HUD off: then as a chip under
     Ace Mode's speed readout when the in-game UI is up, or in a box of its own at the top left without it
     ([ENHANCEMENT_CONTRACT.md section 9.5](ENHANCEMENT_CONTRACT.md#95-update-boundary-gating-counts-logic-updates)).
 - **Timing and Performance Guarantees**:
   - Reuses the low-overhead counters already tracked by `SR_PERF`; no parallel measurement system or polling thread is introduced.
-  - When disabled, overhead is a single branch check (`if (s_hud_enabled && ...)`), executing zero extra Vulkan commands and performing zero extra GPU work.
+  - When disabled, the presenter's overhead is a single branch check (`if (s_hud_enabled && ...)`), executing zero extra Vulkan commands and performing zero extra GPU work.
+  - The update count is published continuously, also while the HUD is off, so it is current the moment F3 opens:
+    with an active timing package that has an update boundary, every update start costs one comparison, one
+    increment and one atomic 64-bit store on the guest thread, F3 on or off. Its share of a real game frame is
+    unmeasured. Without such a package an update start publishes nothing.
   - When enabled, host-side drawing renders text onto an SDL3 surface after the guest frame is composed and copies it directly into the swapchain staging buffer, guaranteeing zero impact on guest-visible timing or emulation clocks.
   - Snapshot captures (`SR_FBSNAP` / visual evidence capture) capture the pristine guest framebuffer before the presentation blit, keeping automated tests and snapshots free of HUD artifacts.
 

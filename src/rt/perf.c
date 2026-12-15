@@ -1659,13 +1659,15 @@ static void perf_exit(void) {
 }
 
 #if defined(SR_SDL3VK) || defined(SR_PROFILER_SELFTEST)
-/* Registration follows sr_perf_init. Publish validity and all 32 counter bits together,
- * including a genuine zero. The presenter never follows the guest thread's pointer. */
+/* Registration follows sr_perf_init. Publish validity and the whole cumulative count together
+ * as count + 1, so a genuine zero is shown and 0 means no sample. The presenter never follows
+ * the guest thread's pointer. A 64-bit count cannot reach UINT64_MAX in any run (about 9.7
+ * billion years at 60 updates per second). */
 static atomic_uint_fast64_t s_hud_updates;
 static uint64_t s_hud_start_ns;
 
-void sr_perf_hud_publish_updates(int active, uint32_t count) {
-    atomic_store(&s_hud_updates, active ? (1ull << 32) | count : 0);
+void sr_perf_hud_publish_updates(int active, uint64_t count) {
+    atomic_store(&s_hud_updates, active ? count + 1u : 0u);
 }
 
 int sr_perf_hud_updates_text(char *out, size_t cap) {
@@ -1674,8 +1676,8 @@ int sr_perf_hud_updates_text(char *out, size_t cap) {
     const uint64_t now = monotonic_now_ns();
     if (now < s_hud_start_ns) return 0;
     const uint64_t elapsed_ms = (now - s_hud_start_ns) / 1000000u;
-    int n = snprintf(out, cap, "Updates begun %" PRIu32 "  %" PRIu64 ".%03u s",
-                     (uint32_t)sample, elapsed_ms / 1000u, (unsigned)(elapsed_ms % 1000u));
+    int n = snprintf(out, cap, "Updates begun %" PRIu64 "  %" PRIu64 ".%03u s",
+                     sample - 1u, elapsed_ms / 1000u, (unsigned)(elapsed_ms % 1000u));
     return n > 0 && (size_t)n < cap;
 }
 #endif

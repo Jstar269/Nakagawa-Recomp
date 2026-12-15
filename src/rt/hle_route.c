@@ -2019,6 +2019,11 @@ static const volatile uint32_t *s_enh_updates;
 /* Guest thread only. Data-only timing packages register a counter too, but never begin
  * an update. Only the generated boundary proves that this counter measures updates. */
 static int s_enh_boundary_seen;
+/* The HUD's count is wider than the generated 32-bit counter, so it never falls back to zero
+ * when the counter wraps within one program. s_enh_hud_last is the counter at the last
+ * observation; the generator adds exactly one right before each boundary call. */
+static uint64_t s_enh_hud_total;
+static uint32_t s_enh_hud_last;
 #endif
 static uint32_t s_enh_updates_last;
 static uint32_t s_enh_vblank_mark;
@@ -2088,8 +2093,14 @@ void sr_enhancement_update_begin(void) {
 #ifdef SR_SDL3VK
     /* Generated code just incremented the registered counter, even without late pad sampling. */
     if (g_timing_package_on && s_enh_updates) {
+        const uint32_t now = *s_enh_updates;
+        /* One step, UINT32_MAX -> 0 included, is one more update. Any other change was written
+         * outside the boundary, a genuine reset, and is shown as it is. */
+        if (s_enh_boundary_seen && now == s_enh_hud_last + 1u) s_enh_hud_total++;
+        else if (!s_enh_boundary_seen || now != s_enh_hud_last) s_enh_hud_total = now;
+        s_enh_hud_last = now;
         s_enh_boundary_seen = 1;
-        sr_perf_hud_publish_updates(1, *s_enh_updates);
+        sr_perf_hud_publish_updates(1, s_enh_hud_total);
     }
 #endif
     if (!ace_pad_requested()) return;
@@ -2147,7 +2158,13 @@ void sr_enhancement_register_updates(const volatile uint32_t *counter) {
     s_enh_updates = counter;
     s_enh_updates_last = counter ? *counter : 0u;
 #ifdef SR_SDL3VK
-    sr_perf_hud_publish_updates(s_enh_boundary_seen, s_enh_updates_last);
+    /* Registration counts no update: an unchanged counter keeps the wider total (also after a
+     * wrap), and a changed one is a genuine reset. */
+    if (s_enh_boundary_seen && s_enh_updates_last != s_enh_hud_last) {
+        s_enh_hud_total = s_enh_updates_last;
+        s_enh_hud_last = s_enh_updates_last;
+    }
+    sr_perf_hud_publish_updates(s_enh_boundary_seen, s_enh_boundary_seen ? s_enh_hud_total : 0u);
 #endif
     s_enh_vblank_mark = s_vcount;
     s_enh_slow_seconds = 0u;

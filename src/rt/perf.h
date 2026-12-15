@@ -408,8 +408,9 @@ void     sr_perf_get_hud_metrics(double *out_fps, double *out_frame_ms, double *
  * new frames were seen); out_fps above counts every present, re-presents included. */
 void     sr_perf_get_hud_frames(double *out_game_fps, double *out_vblanks_per_frame);
 #if defined(SR_SDL3VK) || defined(SR_PROFILER_SELFTEST) || defined(SR_PERF_HUD_CLIENT)
-/* Guest thread publishes the timing package's counter; the HUD samples it with host time. */
-void     sr_perf_hud_publish_updates(int active, uint32_t count);
+/* Guest thread publishes the timing package's cumulative count, kept wider than its 32-bit
+ * counter; the HUD samples it with host time. */
+void     sr_perf_hud_publish_updates(int active, uint64_t count);
 int      sr_perf_hud_updates_text(char *out, size_t cap);
 #endif
 

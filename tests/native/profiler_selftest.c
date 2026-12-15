@@ -813,6 +813,9 @@ static void test_files_only_counters(void) {
     sr_perf_hud_publish_updates(1, 0u);
     CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
           !strcmp(updates, "Updates begun 0  7.956 s"), "real wrap does not restart host time");
+    sr_perf_hud_publish_updates(1, (uint64_t)UINT32_MAX + 1u);   /* the guest's wider count */
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 4294967296  7.956 s"), "a count past 32 bits keeps every bit");
     s_fake_wall_ns = 9999999999ull;
     CHECK(!sr_perf_hud_updates_text(updates, sizeof updates), "clock before run start cannot underflow");
     s_fake_wall_ns = 19000000000ull;

@@ -967,8 +967,8 @@ int sr_perf_enabled;
 #ifdef SR_SDL3VK
 /* Observe what the guest thread publishes to the presenter, with profiling off. */
 static int hud_updates_active;
-static uint32_t hud_updates_begun;
-void sr_perf_hud_publish_updates(int active, uint32_t count) {
+static uint64_t hud_updates_begun;
+void sr_perf_hud_publish_updates(int active, uint64_t count) {
     hud_updates_active = active;
     hud_updates_begun = count;
 }
@@ -4721,6 +4721,32 @@ static void test_timing_package_activation(void) {
     expect(!hud_updates_active, "F3: unregister removes the sample");
     sr_enhancement_register_updates(&updates);
     expect(!hud_updates_active, "F3: a fresh registration cannot inherit an observed boundary");
+    /* The displayed count never decreases within one program: one update across the generated
+     * counter's UINT32_MAX -> 0 adds one, and re-registration keeps the wider count. */
+    updates = UINT32_MAX - 1u;
+    sr_enhancement_register_updates(&updates);
+    updates++;
+    sr_enhancement_update_begin();
+    expect(hud_updates_active && hud_updates_begun == UINT32_MAX, "F3: the count reaches the counter's top");
+    updates++;
+    sr_enhancement_update_begin();
+    expect(hud_updates_active && hud_updates_begun == (uint64_t)UINT32_MAX + 1u,
+           "F3: the count keeps rising across the counter's wrap");
+    updates++;
+    sr_enhancement_update_begin();
+    sr_enhancement_register_updates(&updates);
+    expect(hud_updates_active && hud_updates_begun == (uint64_t)UINT32_MAX + 2u,
+           "F3: re-registration after the wrap keeps the wider count");
+    sr_enhancement_update_begin();   /* a boundary call without an increment begins no update */
+    expect(hud_updates_active && hud_updates_begun == (uint64_t)UINT32_MAX + 2u,
+           "F3: an unchanged counter adds nothing after the wrap");
+    updates = 0u;
+    sr_enhancement_register_updates(&updates);
+    expect(hud_updates_active && hud_updates_begun == 0u, "F3: a genuine reset after the wrap is shown");
+    updates = 7u;                    /* written outside the boundary, then one update */
+    updates++;
+    sr_enhancement_update_begin();
+    expect(hud_updates_active && hud_updates_begun == 8u, "F3: a write outside the boundary is a reset");
     sr_enhancement_register_updates(NULL);
 #endif
     expect(g_timing_package_on == 1, "timing package: activation sets the run's timing switch");
