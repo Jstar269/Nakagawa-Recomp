@@ -5996,6 +5996,22 @@ static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
            download, start);
 }
 
+#if !defined(_WIN32) && !defined(_WIN64)
+/* Off Windows there is no tool download, so stand in for its end: the tools are installed
+   for game 0 and main.c's resume is due, from the fetch session as on Windows. */
+static void linux_tools_just_installed(PlayerApp *app) {
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+    snprintf(app->prerequisites.disc_id, sizeof(app->prerequisites.disc_id), "%s",
+             app->games[0].disc_id);
+    snprintf(app->prerequisites.iso_path, sizeof(app->prerequisites.iso_path), "%s",
+             app->games[0].iso_path);
+    app->prerequisites.phase = PLAYER_PREREQ_INSTALLED;
+    app->prerequisites.resume_build_pending = true;
+    app->prerequisite_session_generation = app->build_session.session_generation;
+    app->active_view = VIEW_LIBRARY;
+}
+#endif
+
 /* #4309: a queued build that first has to download the build tools. The download runs in
  * the build session the queue's start made, and the queue took it for the build: the build
  * that followed was never the queue's, so the queue paused after that one game, and a
@@ -6061,6 +6077,24 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     assert(queue->entries[0].state == PLAYER_REBUILD_PENDING);
     app->active_view = VIEW_LIBRARY;
     app->last_error.error_code[0] = '\0';
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* #4405 on Linux: BUILD PACKAGE for the paused queue's waiting game keeps its own card. */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    linux_tools_just_installed(app);
+    assert(player_app_prereq_take_resume(app));
+    assert(player_app_prereq_resume_build(app));
+    /* The person's build: the queue takes no claim on it, not even a latent one. */
+    assert(queue->build_generation == 0);
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_BUILDING_PACKAGE && app->build_session.is_building);
+    assert(!player_app_rebuild_queue_owns_build(app) && queue->build_generation == 0);
+    player_app_cancel_package_build(app);
+    assert(app->build_session.is_cancelled && player_app_apply_build_outcome(app));
+    assert(app->active_view == VIEW_LIBRARY && queue->paused);
+    assert(queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    printf("[PLAYER_STATE_TEST] LINUX HARNESS: a page build after the tools keeps its card PASS\n");
+#endif
     assert(player_app_build_queue_resume(app));
     printf("[PLAYER_STATE_TEST] a queued build that cannot start pauses the queue PASS\n");
 
@@ -6090,6 +6124,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     assert(queue->active && queue->paused && !app->build_session.is_building);
     assert(queue->entries[0].state == PLAYER_REBUILD_PENDING &&
            queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    assert(!app->prerequisites.queue_retry);           /* a cancel is no failed download */
     assert(player_app_build_queue_resume(app));
 
     /* CANCEL while it downloads: the same. */
@@ -6102,18 +6137,30 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     assert(queue->active && queue->paused && !app->build_session.is_building);
     assert(queue->entries[0].state == PLAYER_REBUILD_PENDING &&
            queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    assert(!app->prerequisites.queue_retry);
     printf("[PLAYER_STATE_TEST] a cancelled tool download pauses the build queue PASS\n");
 
     /* #4405: BUILD PACKAGE for the same waiting game still opens its own card.
        Cancelling that build leaves the paused queue alone. */
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
     start_without_build_tools(app, user_root, true);
+    /* Its download fails first: Retry download on that card is the person's too, and the
+       queue stays paused with the game waiting (#4470). */
+    player_app_prereq_accept(app, app->prerequisites.bootstrap_python);
+    player_app_prereq_fail(app, "PREREQUISITE_FETCH_START_FAILED", NULL);
+    player_app_rebuild_queue_step(app);
+    player_app_prereq_retry(app);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+    assert(queue->paused && queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    app->last_error.error_code[0] = '\0';                    /* the card the retry closed */
     queue_run_tool_download(app, user_root, false);
     assert(player_app_prereq_take_resume(app));
     assert(player_app_prereq_resume_build(app));
+    /* The person's build: the queue takes no claim on it, not even a latent one. */
+    assert(queue->build_generation == 0);
     player_app_rebuild_queue_step(app);
     assert(app->active_view == VIEW_BUILDING_PACKAGE && app->build_session.is_building);
-    assert(!player_app_rebuild_queue_owns_build(app));
+    assert(!player_app_rebuild_queue_owns_build(app) && queue->build_generation == 0);
     player_app_cancel_package_build(app);
     assert(app->build_session.is_cancelled && player_app_apply_build_outcome(app));
     assert(app->active_view == VIEW_LIBRARY && queue->paused);
@@ -6121,35 +6168,157 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     assert(player_app_build_queue_resume(app));
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
 
-    /* DOWNLOAD: the tools install, and main.c starts the build the card was for. */
+    /* DOWNLOAD: the tools install, and main.c starts the build the card was for. It is the
+       queue's from its start (#4470): one that fails before the queue's next step is noted
+       on the game's card, with no error card and no pause. */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "failure");
     start_without_build_tools(app, user_root, false);
     assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
     queue_run_tool_download(app, user_root, false);
     assert(player_app_prereq_take_resume(app));
     assert(player_app_prereq_resume_build(app));
+    assert(app->build_session.is_building && app->active_view == VIEW_LIBRARY);
+    assert(player_app_rebuild_queue_owns_build(app));
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_failed);
+    assert(!player_app_apply_build_outcome(app));
+    assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
+    assert(queue->active && !queue->paused);
+    assert(queue->entries[0].state == PLAYER_REBUILD_FAILED &&
+           queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    printf("[PLAYER_STATE_TEST] a queued build that fails before the queue's step after a tool "
+           "download stays the queue's PASS\n");
+
+    /* #4470: this time the download fails. The queue pauses with its game waiting, and
+       Retry download on that card goes on with the queue's build: after the install it
+       builds behind the library, the queue's from its start. Game 0 waits again first. */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    queue->entries[0].state = PLAYER_REBUILD_PENDING;
+    start_without_build_tools(app, user_root, false);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+    assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+    player_app_prereq_accept(app, app->prerequisites.bootstrap_python);
+    player_app_prereq_fail(app, "PREREQUISITE_FETCH_START_FAILED", NULL);
+    assert(app->active_view == VIEW_ERROR);
+    player_app_rebuild_queue_step(app);
+    assert(queue->paused && queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    player_app_prereq_retry(app);
+    assert(app->active_view == VIEW_PREREQ_CONSENT);
+    assert(!queue->paused && queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+    app->last_error.error_code[0] = '\0';                    /* the card the retry closed */
+    player_app_rebuild_queue_step(app);                          /* it waits behind the card */
+    assert(!queue->paused && queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+    queue_run_tool_download(app, user_root, false);
+    assert(player_app_prereq_take_resume(app));
+    assert(player_app_prereq_resume_build(app));
     assert(!player_app_build_session_is_prerequisite_fetch(app));
 #else
-    player_app_rebuild_queue_step(app);
+    /* #4452 N1: the queue's build, started after the tools, can end before the queue's next
+       step. It is still the queue's: a failure is noted on the game's card with no error card
+       and no pause, and a success is checked as the queue's (main.c's order: the outcome,
+       then the check, then the step). */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "failure");
+    queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
+    queue->build_generation = 0;
+    linux_tools_just_installed(app);
+    assert(player_app_prereq_take_resume(app));
+    assert(player_app_prereq_resume_build(app));
+    assert(app->active_view == VIEW_LIBRARY);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_failed);
+    assert(player_app_rebuild_queue_owns_build(app));
+    assert(!player_app_apply_build_outcome(app));
+    assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
+    assert(queue->active && !queue->paused);
+    assert(queue->entries[0].state == PLAYER_REBUILD_FAILED &&
+           queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    printf("[PLAYER_STATE_TEST] a queued build that fails before the queue's step stays the "
+           "queue's PASS\n");
+
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
+    queue->build_generation = 0;
+    linux_tools_just_installed(app);
+    assert(player_app_prereq_take_resume(app));
+    assert(player_app_prereq_resume_build(app));
+    assert(app->active_view == VIEW_LIBRARY);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    assert(!player_app_apply_build_outcome(app));
+    assert(player_app_rebuild_queue_owns_build(app));
+    player_app_runtime_package_cache_invalidate(app);
+    bool early_ok = player_app_validate_runtime_package(app, &app->games[0], NULL, reason,
+                                                        sizeof(reason)) == NK_RUNTIME_PACKAGE_OK;
+    assert(early_ok);
+    player_app_rebuild_queue_build_checked(app, early_ok);
+    assert(queue->active && !queue->paused);
+    assert(queue->entries[0].state == PLAYER_REBUILD_DONE &&
+           queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
+    printf("[PLAYER_STATE_TEST] a queued build that succeeds before the queue's step stays the "
+           "queue's PASS\n");
+
+    /* The queue's own start of game 0 met the missing tools: its entry is active with no
+       build yet, and the tools have just installed. */
+    queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
+    queue->build_generation = 0;
+    linux_tools_just_installed(app);
+    assert(player_app_prereq_take_resume(app));
+    assert(player_app_prereq_resume_build(app));
+    printf("[PLAYER_STATE_TEST] LINUX HARNESS: a queued build after the tools stays in the background\n");
 #endif
     assert(app->build_session.is_building);
     assert(strcmp(app->build_session.disc_id, "ULUS99998") == 0);
     assert(app->active_view == VIEW_LIBRARY);
-    assert(!player_app_apply_build_outcome(app));
-    player_app_rebuild_queue_step(app);                            /* one build at a time */
+    /* The queue's from its start (#4470), before any step of the queue: it ends before the
+       next step, and its check still reaches the queue (main.c's order: the outcome, then
+       the check, then the step). */
     assert(player_app_rebuild_queue_owns_build(app));
     assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE &&
            queue->entries[1].state == PLAYER_REBUILD_PENDING && !queue->paused);
     poll_player_package_build_to_terminal(app);
     assert(app->build_session.is_complete && !app->build_session.is_failed);
+    assert(!player_app_apply_build_outcome(app));
+    {
+        /* #4470, at the state API boundary: the waiting game has a failed tools download of
+           its own to retry while game 0's exited build awaits its check. Retry download
+           leaves the queue on the build it waits for. */
+        static PlayerPrerequisiteState saved_prereq;
+        ErrorState saved_error = app->last_error;
+        PlayerView saved_view = app->active_view;
+        uint64_t owned = queue->build_generation;
+        saved_prereq = app->prerequisites;
+        memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+        snprintf(app->prerequisites.disc_id, sizeof(app->prerequisites.disc_id), "%s",
+                 second->disc_id);
+        snprintf(app->prerequisites.iso_path, sizeof(app->prerequisites.iso_path), "%s",
+                 second->iso_path);
+        app->prerequisites.phase = PLAYER_PREREQ_FAILED;
+        app->prerequisites.queue_retry = true;
+        app->last_error.return_view = VIEW_PREREQ_CONSENT;
+        player_app_prereq_retry(app);
+        assert(app->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+        assert(queue->entries[1].state == PLAYER_REBUILD_PENDING);
+        int active_entries = 0;
+        for (int i = 0; i < queue->count; i++) {
+            if (queue->entries[i].state == PLAYER_REBUILD_ACTIVE) active_entries++;
+        }
+        assert(active_entries == 1 && queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+        assert(queue->build_generation == owned && player_app_rebuild_queue_owns_build(app));
+        app->prerequisites = saved_prereq;
+        app->last_error = saved_error;
+        app->active_view = saved_view;
+        printf("[PLAYER_STATE_TEST] a tools retry for a waiting game leaves the queue's "
+               "unchecked build its own PASS\n");
+    }
     /* The check main.c runs after a build; its outcome reaches the queue for the queue's
        own build only. */
     player_app_runtime_package_cache_invalidate(app);
     bool first_ok = player_app_validate_runtime_package(app, &app->games[0], NULL, reason,
                                                         sizeof(reason)) == NK_RUNTIME_PACKAGE_OK;
     assert(first_ok);
-    if (player_app_rebuild_queue_owns_build(app)) {
-        player_app_rebuild_queue_build_checked(app, first_ok);
-    }
+    assert(player_app_rebuild_queue_owns_build(app));
+    player_app_rebuild_queue_build_checked(app, first_ok);
     /* The second game starts by itself. */
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
     player_app_rebuild_queue_step(app);
