@@ -555,6 +555,7 @@ player-ui-pseudo-smoke: $(PLAYER_UI_PSEUDO_EXE)
 PLAYER_UI_SHARDS := 0 1 2 3
 .PHONY: player-ui-regressions player-ui-regressions-shard-0 player-ui-regressions-shard-1 player-ui-regressions-shard-2 player-ui-regressions-shard-3
 player-ui-regressions: $(PLAYER_UI_TEST_EXE)
+	"$(PYTHON)" tools/stage_runtime_dlls.py --target $(patsubst %/,%,$(dir $(PLAYER_UI_TEST_EXE))) --include-ui-fonts --refresh
 	$(MAKE) --no-print-directory -j$(words $(PLAYER_UI_SHARDS)) --output-sync=target $(addprefix player-ui-regressions-shard-,$(PLAYER_UI_SHARDS))
 
 # Target-specific export puts the variables into the recipe's child process

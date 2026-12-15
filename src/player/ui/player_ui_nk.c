@@ -3407,6 +3407,18 @@ bool player_ui_nk_at_library_root(const PlayerUiNk *player) {
            nk_ui_router_depth(player->router) == 1u;
 }
 
+/* The router's own questions (#4503 review): the Remove confirmation, a Saves
+ * replace/other-name ask, and the Rebuild modal. While one is up the next UI
+ * is asking, so nothing may open over or behind it (player_question_open). */
+bool player_ui_nk_asking(const PlayerUiNk *player) {
+    if (player == NULL || !player->ready) return false;
+    PlayerUiRoute route = nk_ui_router_current(player->router);
+    return route == PLAYER_UI_ROUTE_REMOVE || route == PLAYER_UI_ROUTE_REBUILD ||
+           (route == PLAYER_UI_ROUTE_SAVES &&
+            (player->saves_ask == PLAYER_UI_SAVES_ASK_REPLACE ||
+             player->saves_ask == PLAYER_UI_SAVES_ASK_OTHER_NAME));
+}
+
 size_t player_ui_nk_shown_titles(const PlayerUiNk *player, int *out, size_t cap) {
     size_t count;
     if (player == NULL || out == NULL) return 0u;
@@ -3675,16 +3687,24 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
             return true;
         }
     } else if (player_ui_nk_find_open(player)) {
-        /* Esc or the pad's B clears and closes the find box, below. */
-        if (player_ui_take_typing(player, event, player_ui_find_type, player_ui_find_delete)) {
+        /* Esc or the pad's B clears and closes the find box, below. Text is
+           taken only while the box is drawn at the library root; a flag left
+           set behind another screen takes nothing (#4503 review). */
+        if (nk_ui_router_depth(player->router) == 1u &&
+            player->last_view == VIEW_LIBRARY &&
+            player_ui_take_typing(player, event, player_ui_find_type, player_ui_find_delete)) {
             return true;
         }
     } else if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat &&
                nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY &&
+               nk_ui_router_depth(player->router) == 1u &&
+               player->last_view == VIEW_LIBRARY &&
                player->library_game_total > 0u &&
                (event->key.key == SDLK_SLASH ||
                 (event->key.key == SDLK_F && (event->key.mod & SDL_KMOD_CTRL) != 0))) {
-        /* "/" or Ctrl+F opens the box from a hardware keyboard. */
+        /* "/" or Ctrl+F opens the box from a hardware keyboard, at the library
+           root only: never behind another screen (#4503 review). The find box
+           must not feed on typed text while another screen is up. */
         player_ui_find_open(player, true);
         return true;
     }
@@ -5209,8 +5229,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         if (count > PLAYER_UI_TITLE_CAP) count = PLAYER_UI_TITLE_CAP;
         player_ui_fill_titles(player, app, count);
         if (!player->find_open && nk_ui_take_event(player->ui, NK_UI_EV_OPTIONS, NULL) &&
+            app->active_view == VIEW_LIBRARY &&
+            nk_ui_router_depth(player->router) == 1u &&
             player_ui_library_demo_count(player->titles, count) < count) {
-            /* The library's Options action (the pad's west button, Space) is Find. */
+            /* The library's Options action (the pad's west button, Space) is Find,
+               at the library root only (#4503 review). */
             player_ui_find_open(player, false);
         }
         if (player->find_focus != 0u) {
@@ -5358,7 +5381,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             }
             action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_FIND_OPEN) {
-            player_ui_find_open(player, false);
+            /* Find opens only at the library root on the library view. */
+            if (app->active_view == VIEW_LIBRARY &&
+                nk_ui_router_depth(player->router) == 1u)
+                player_ui_find_open(player, false);
             action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_FIND_KEY) {
             if (action.title_index == PLAYER_UI_FIND_DONE) {

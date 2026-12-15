@@ -8984,6 +8984,244 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertNotEqual(escaped[-1]["view"], "prereq_consent",
                                 runs[2]["stdout"])
             self.assertEqual(escaped[-1]["picker"], "0")
+    # --- Round 7 (#4503 review): one rule, every entry point. -------------------------
+    # While a question that needs the player's answer is on screen, nothing else may
+    # open over it or behind it, whatever the input source (key, pad, drop, late reply):
+    # no picker, no Settings, no developer log, no find box. The tests below each drive
+    # the production event path; none forces a view.
+
+    def test_dropped_disc_over_consent_leaves_the_question_open(self) -> None:
+        """#4503 review HIGH: dropping a disc over the download question must not
+        inspect it (no unsupported card, no pick taken) and must not bury the
+        question. The drop waits queued behind the question, like a late pick."""
+        if os.name != "nt":
+            self.skipTest("the build-tools download consent exists only on Windows")
+        with tempfile.TemporaryDirectory(
+            prefix=".consent-fixture-", dir=ROOT, ignore_cleanup_errors=True
+        ) as tmp:
+            install_root = Path(tmp) / "source"
+            (Path(tmp) / "empty-bin").mkdir()
+            (install_root / "tools").mkdir(parents=True)
+            (install_root / "tools" / "nk_cli.py").write_text("# synthetic CLI\n")
+            (install_root / "assets").mkdir()
+            fixture = {
+                "total_download_bytes": 123,
+                "artifacts": [{
+                    "id": "synthetic-tool", "name": "Synthetic Tool", "version": "1.0",
+                    "url": "https://example.invalid/synthetic-tool.zip",
+                    "allowed_hosts": ["example.invalid"],
+                    "filename": "synthetic-tool.zip", "size_bytes": 123,
+                    "sha256": "0" * 64, "license": "MIT", "status": "ready",
+                }],
+            }
+            (install_root / "assets" / "prereq_manifest.json").write_text(json.dumps(fixture))
+            env_extra = {
+                "NK_INSTALL_ROOT": str(install_root),
+                "NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON": "1",
+                "PATH": str(Path(tmp) / "empty-bin"),
+            }
+            script = ("WAIT_PACKAGE_STATUS=INCOMPATIBLE,10000", "KEY_RETURN",
+                      "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=500")
+            dropped = Path(tmp) / "dropped.iso"
+            dropped.write_bytes(b"synthetic dropped disc\n")
+            runs = [self.next_ui_run(
+                "ready", script, incompatible_package=True,
+                wait_background=True, env_extra=env_extra)]
+            frames = runs[0]["frames"]
+            assert isinstance(frames, list)
+            self.assertEqual(frames[-1]["view"], "prereq_consent", runs[0]["stdout"])
+            run = self.next_ui_run(
+                "ready", script + (f"DROP_FILE={dropped}", "WAIT_MS=500",
+                                   "ASSERT_VIEW=prereq_consent"),
+                incompatible_package=True, wait_background=True, env_extra=env_extra)
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            self.assertEqual(frames[-1]["view"], "prereq_consent", run["stdout"])
+            self.assertIn("[PLAYER_UI_TEST] assert_view result=PASS actual=prereq_consent",
+                          run["stdout"])
+            self.assertNotIn("pick_taken", run["stdout"],
+                             "a dropped disc over consent was taken")
+            self.assertNotIn("unsupported", [frame["view"] for frame in frames],
+                             "the drop buried the question under a disc card")
+
+    def test_late_picker_answer_over_consent_leaves_the_question_open(self) -> None:
+        """#4503 review HIGH: a picker opened at the library, answered after the
+        question appears, is refused like a drop: the question stays, no card."""
+        if os.name != "nt":
+            self.skipTest("the build-tools download consent exists only on Windows")
+        with tempfile.TemporaryDirectory(
+            prefix=".consent-fixture-", dir=ROOT, ignore_cleanup_errors=True
+        ) as tmp:
+            install_root = Path(tmp) / "source"
+            (Path(tmp) / "empty-bin").mkdir()
+            (install_root / "tools").mkdir(parents=True)
+            (install_root / "tools" / "nk_cli.py").write_text("# synthetic CLI\n")
+            (install_root / "assets").mkdir()
+            fixture = {
+                "total_download_bytes": 123,
+                "artifacts": [{
+                    "id": "synthetic-tool", "name": "Synthetic Tool", "version": "1.0",
+                    "url": "https://example.invalid/synthetic-tool.zip",
+                    "allowed_hosts": ["example.invalid"],
+                    "filename": "synthetic-tool.zip", "size_bytes": 123,
+                    "sha256": "0" * 64, "license": "MIT", "status": "ready",
+                }],
+            }
+            (install_root / "assets" / "prereq_manifest.json").write_text(json.dumps(fixture))
+            env_extra = {
+                "NK_INSTALL_ROOT": str(install_root),
+                "NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON": "1",
+                "PATH": str(Path(tmp) / "empty-bin"),
+            }
+            picked = Path(tmp) / "picked.iso"
+            picked.write_bytes(b"synthetic picked disc\n")
+            base = ("WAIT_PACKAGE_STATUS=INCOMPATIBLE,10000", "KEY_RETURN",
+                    "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=500")
+            base_run = self.next_ui_run(
+                "ready", base, incompatible_package=True,
+                wait_background=True, env_extra=env_extra)
+            base_frames = base_run["frames"]
+            assert isinstance(base_frames, list)
+            self.assertEqual(base_frames[-1]["view"], "prereq_consent",
+                             base_run["stdout"])
+            script = ("KEY_O", "WAIT_MS=100", "WAIT_PACKAGE_STATUS=INCOMPATIBLE,10000",
+                      "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=500",
+                      f"PICK_FILE={picked}", "WAIT_MS=500", "ASSERT_VIEW=prereq_consent")
+            run = self.next_ui_run(
+                "ready", script, incompatible_package=True,
+                wait_background=True, env_extra=env_extra)
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            self.assertEqual(frames[-1]["view"], "prereq_consent", run["stdout"])
+            self.assertIn("[PLAYER_UI_TEST] assert_view result=PASS actual=prereq_consent",
+                          run["stdout"])
+            self.assertNotIn("pick_taken", run["stdout"],
+                             "a late picker answer over consent was taken")
+            self.assertNotIn("unsupported", [frame["view"] for frame in frames],
+                             "the late answer buried the question under a disc card")
+
+    def test_s_and_start_over_remove_confirmation_leave_the_dialog_open(self) -> None:
+        """#4503 review MEDIUM: S and controller Start must not open Settings over
+        the unanswered Remove confirmation (router route 4). F1 also must not."""
+        for key in ("KEY_S", "PAD_START", "KEY_F1"):
+            with self.subTest(key=key):
+                open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP",
+                              "WAIT_MS=300")
+                frames = self.remove_run(
+                    (*open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                     key, "WAIT_MS=300"))
+                last = frames[-1]
+                self.assertEqual(last["view"], "library", str(frames))
+                self.assertEqual(last["next_route"], self.ROUTE_REMOVE,
+                                 "Settings opened over the Remove confirmation")
+                self.assertEqual(last["next_focus"], self.REMOVE_CANCEL,
+                                 "the dialog lost its Cancel focus")
+
+    def test_f12_over_questions_leaves_the_question_open(self) -> None:
+        """#4503 review LOW: F12 (developer mode) must not open the developer log
+        over an unanswered question: the error card and the download consent."""
+        with self.subTest(screen="error"):
+            bad = Path(tempfile.mkdtemp()) / "bad.iso"
+            bad.write_bytes(b"synthetic invalid disc\n")
+            run = self.run_player(
+                "library",
+                (f"DROP_FILE={bad}", "WAIT_MS=500", "KEY_F12", "WAIT_MS=300"),
+                settings={"developer_mode": True},
+            )
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            self.assertEqual(frames[-1]["view"], "error", run["stdout"])
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory(
+                prefix=".consent-fixture-", dir=ROOT, ignore_cleanup_errors=True
+            ) as tmp:
+                install_root = Path(tmp) / "source"
+                (Path(tmp) / "empty-bin").mkdir()
+                (install_root / "tools").mkdir(parents=True)
+                (install_root / "tools" / "nk_cli.py").write_text("# synthetic CLI\n")
+                (install_root / "assets").mkdir()
+                fixture = {
+                    "total_download_bytes": 123,
+                    "artifacts": [{
+                        "id": "synthetic-tool", "name": "Synthetic Tool", "version": "1.0",
+                        "url": "https://example.invalid/synthetic-tool.zip",
+                        "allowed_hosts": ["example.invalid"],
+                        "filename": "synthetic-tool.zip", "size_bytes": 123,
+                        "sha256": "0" * 64, "license": "MIT", "status": "ready",
+                    }],
+                }
+                (install_root / "assets" / "prereq_manifest.json").write_text(json.dumps(fixture))
+                env_extra = {
+                    "NK_INSTALL_ROOT": str(install_root),
+                    "NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON": "1",
+                    "PATH": str(Path(tmp) / "empty-bin"),
+                }
+                script = ("WAIT_PACKAGE_STATUS=INCOMPATIBLE,10000", "KEY_RETURN",
+                          "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=500", "KEY_F12",
+                          "WAIT_MS=300", "ASSERT_VIEW=prereq_consent")
+                run = self.next_ui_run(
+                    "ready", script, incompatible_package=True,
+                    wait_background=True, env_extra=env_extra,
+                    settings={"developer_mode": True})
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["view"], "prereq_consent", run["stdout"])
+                self.assertIn(
+                    "[PLAYER_UI_TEST] assert_view result=PASS actual=prereq_consent",
+                    run["stdout"])
+
+    def test_find_does_not_open_behind_settings_or_an_error_card(self) -> None:
+        """#4503 review LOW: '/' and Ctrl+F must not open the find box behind
+        Settings or an error card; typed text must not reach a hidden box."""
+        with self.subTest(screen="settings"):
+            run = self.run_player(
+                "library",
+                ("WAIT_MS=100", "KEY_S", "WAIT_MS=300", "KEY_SLASH", "WAIT_MS=100",
+                 "TEXT=o", "WAIT_MS=100"),
+                library_titles=4, timeout=120.0,
+            )
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            self.assertEqual(frames[-1]["view"], "settings", run["stdout"])
+            self.assertEqual(frames[-1]["picker"], "0")
+            self.assertEqual(self.find_states(run), [],
+                             "text reached a find box behind Settings")
+        with self.subTest(screen="error"):
+            bad = Path(tempfile.mkdtemp()) / "bad2.iso"
+            bad.write_bytes(b"synthetic invalid disc\n")
+            run = self.run_player(
+                "library",
+                (f"DROP_FILE={bad}", "WAIT_MS=500", "KEY_SLASH", "TEXT=o", "WAIT_MS=100"),
+                library_titles=4, timeout=120.0,
+            )
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            self.assertEqual(frames[-1]["view"], "error", run["stdout"])
+            self.assertEqual(self.find_states(run), [],
+                             "text reached a find box behind the error card")
+
+    def test_o_on_the_game_page_does_not_open_the_picker(self) -> None:
+        """#4503 review MEDIUM (mutant M3): removing the router guard survived
+        every test; this one kills it. Open a game page (view=library,
+        next_route=2, next_at_root=0), press O, assert the page stays and
+        picker=0."""
+        open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP",
+                      "WAIT_MS=300")
+        run = self.next_ui_run(
+            "library", (*open_first, "KEY_O", "WAIT_MS=300"), wait_background=True)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        page = [frame for frame in frames if frame["next_route"] == "2"]
+        self.assertTrue(page, run["stdout"])
+        self.assertEqual(page[-1]["view"], "library")
+        self.assertEqual(page[-1]["next_at_root"], "0")
+        last = frames[-1]
+        self.assertEqual(last["view"], "library", run["stdout"])
+        self.assertEqual(last["next_route"], "2",
+                         "O left the game page (or opened over it)")
+        self.assertEqual(last["picker"], "0",
+                         "O on the game page requested the picker")
+
     def test_next_ui_wizard_options_step_switches_and_skip(self) -> None:
         # The one switch sits above the buttons: Up from Continue reaches Developer
         # mode. Online mode has no switch until the feature exists (#2007).

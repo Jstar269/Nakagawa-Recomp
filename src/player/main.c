@@ -80,6 +80,49 @@ static bool player_view_is_library(PlayerView view) {
     return view == VIEW_LIBRARY || view == PLAYER_VIEW_READY_LIBRARY;
 }
 
+/* The one rule (#4503 review): while a question that needs the player's answer
+ * is on screen, nothing else may open over it or behind it, whatever the input
+ * source (key, pad, drop, late reply) -- no disc picker, no Settings, no
+ * developer log, no find box. The views that ask are the build-tools consent
+ * and its download, the error card, the three confirmation cards, the online
+ * play and achievements consent and sign-in cards, the factory-reset
+ * confirmation and the cheat-database confirm; Escape/Back still answers or
+ * leaves them, and the router's own questions (Remove, Saves replace, Rebuild
+ * modal) are reported by the next UI (player_ui_nk_asking). Everything that
+ * opens something else checks this first: the O/S/F12 shortcuts, controller
+ * Start and Select+R, dropped files, a late picker answer and late content
+ * imports. A disc is received only where one is asked for: the library root
+ * (its Add card), the wizard game step, a disc card's Choose Another, and
+ * the error card's recovery (Choose another disc). */
+static bool player_view_is_asking(PlayerView view) {
+    return view == VIEW_PREREQ_CONSENT || view == VIEW_PREREQ_PROGRESS ||
+           view == VIEW_ERROR || view == VIEW_CONFIRM_REMOVE_TOOLS ||
+           view == VIEW_CONFIRM_FACTORY_RESET || view == VIEW_ONLINE_PLAY_CARD ||
+           view == VIEW_ACHIEVEMENTS_CARD || view == VIEW_ACHIEVEMENTS_SIGN_IN ||
+           view == VIEW_CHEAT_DB_CONFIRM;
+}
+
+static bool player_question_open(PlayerApp *app, const PlayerUiNk *next_ui) {
+    return player_view_is_asking(app->active_view) ||
+           player_ui_nk_asking(next_ui);
+}
+
+/* A disc taken (picked, dropped or answered late) opens nothing unless a view
+ * that asks for one is showing. Drops queue behind a question instead of
+ * vanishing, and are refused only once a non-asking view that takes no disc
+ * (Settings, a game page) is showing. */
+static bool player_take_disc_here(PlayerApp *app, const PlayerUiNk *next_ui) {
+    if (app->active_view == VIEW_SETUP_WIZARD)
+        return app->wizard.step == WIZARD_STEP_SELECT_GAME;
+    if (app->active_view == VIEW_ERROR) return true;
+    if (app->active_view == VIEW_SUPPORTED_TITLE ||
+        app->active_view == VIEW_EXPERIMENTAL_TITLE ||
+        app->active_view == VIEW_UNSUPPORTED_TITLE)
+        return true;
+    if (!player_view_is_library(app->active_view)) return false;
+    return player_ui_nk_at_library_root(next_ui);
+}
+
 static bool player_populate_inspected_game(PlayerApp *app, const char *iso_path,
                                            const char *source_image_path,
                                            const IsoInspectResult *result,
@@ -515,15 +558,17 @@ static void player_inspect_picked_file(PlayerApp *app, const char *selected_path
     player_take_picked_disc(app, selected_path);
 }
 
-static void player_take_picked_file(PlayerApp *app, const char *selected_path) {
+static void player_take_disc_pick(PlayerApp *app, const PlayerUiNk *next_ui);
+
+static void player_take_picked_file(PlayerApp *app, const PlayerUiNk *next_ui,
+                                    const char *selected_path) {
     if (app->wizard.is_extracting || app->psn_conversion_active || s_content_import) return;
     /* The pick is taken only while a view that accepts a disc is showing (#4503
-     * review): the library, or the wizard's game step, which asks for the picker
-     * itself. A pick answered after the asking view left is refused, never inspected
-     * over another screen. Dropped files already wait for the library. */
-    if (!player_view_is_library(app->active_view) &&
-        !(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SELECT_GAME))
-        return;
+     * review): a question on screen refuses it for every entry point (picker
+     * key, Choose buttons, drop, late answer), and a pick answered after its
+     * asking view left is refused, never inspected over another screen. A
+     * dropped disc instead waits queued (player_finish_drop). */
+    if (!player_take_disc_here(app, next_ui)) return;
     player_app_finish_content_import(app, false);
     if (player_stage_is_content_uri(selected_path)) {
         content_import_start(app, selected_path, NULL);
@@ -532,7 +577,7 @@ static void player_take_picked_file(PlayerApp *app, const char *selected_path) {
     player_inspect_picked_file(app, selected_path);
 }
 
-static void content_import_poll(PlayerApp *app) {
+static void content_import_poll(PlayerApp *app, const PlayerUiNk *next_ui) {
     PlayerContentImport *job = s_content_import;
     if (!job) return;
     bool current = player_app_content_flow_current(app, job->origin, job->wizard_step,
@@ -555,12 +600,19 @@ static void content_import_poll(PlayerApp *app) {
             (void)player_app_note_font_import(app, job->ok ? &job->font_result : NULL, job->error);
         } else if (!app->wizard.is_extracting && !app->psn_conversion_active) {
             if (job->ok) {
-                app->pending_content_import = job->lease;
-                job->lease = NULL;
-                snprintf(app->pending_content_path, sizeof(app->pending_content_path), "%s", job->path);
-                memset(&app->inspecting_game, 0, sizeof(app->inspecting_game));
-                player_inspect_picked_file(app, job->path);
-                player_app_content_import_inspected(app);
+                /* A question on screen refuses the completion (#4503 review). */
+                if (player_question_open(app, next_ui) ||
+                    !player_take_disc_here(app, next_ui)) {
+                    content_import_refused(app, false,
+                        "The game was not added. Answer the question on screen first, then add it again.");
+                } else {
+                    app->pending_content_import = job->lease;
+                    job->lease = NULL;
+                    snprintf(app->pending_content_path, sizeof(app->pending_content_path), "%s", job->path);
+                    memset(&app->inspecting_game, 0, sizeof(app->inspecting_game));
+                    player_inspect_picked_file(app, job->path);
+                    player_app_content_import_inspected(app);
+                }
             } else {
                 content_import_refused(app, false, job->error);
             }
@@ -593,7 +645,7 @@ static void SDLCALL on_file_dialog_callback(void *userdata, const char * const *
     }
 }
 
-static void player_take_disc_pick(PlayerApp *app) {
+static void player_take_disc_pick(PlayerApp *app, const PlayerUiNk *next_ui) {
     if (s_content_import) return;
     char *path = (char *)SDL_SetAtomicPointer(&s_disc_pick, NULL);
     if (!path) return;
@@ -601,9 +653,11 @@ static void player_take_disc_pick(PlayerApp *app) {
         content_import_refused(app, false, "Out of memory retaining the picked file.");
         return;
     }
+    /* A question on screen refuses even the refusal card (#4503 review). */
     if (player_stage_is_content_uri(path) || strlen(path) < NK_MAX_PATH) {
-        player_take_picked_file(app, path);
-    } else if (!app->wizard.is_extracting && !app->psn_conversion_active) {
+        player_take_picked_file(app, next_ui, path);
+    } else if (!app->wizard.is_extracting && !app->psn_conversion_active &&
+               !player_question_open(app, next_ui)) {
         player_show_picked_refusal(
             app, "DISC_PATH_TOO_LONG", "Disc not added",
             "The file you picked is too deep in other folders for Nakagawa to read, so it "
@@ -615,23 +669,31 @@ static void player_take_disc_pick(PlayerApp *app) {
 /* Opens the next dropped disc image the way the picker's choice opens, when the player
    can take one: not while a worker owns the staging or conversion. Later images of a
    drop wait for the library (player_frame_requests), so each is added in turn. */
-static void player_open_next_dropped_disc(PlayerApp *app) {
+static void player_open_next_dropped_disc(PlayerApp *app, const PlayerUiNk *next_ui) {
     char path[NK_MAX_PATH];
     if (app->wizard.is_extracting || app->psn_conversion_active || s_content_import) return;
+    if (!player_take_disc_here(app, next_ui)) return;
     if (!player_app_drop_take(app, path, sizeof(path))) return;
-    player_take_picked_file(app, path);
+    player_take_picked_file(app, next_ui, path);
 }
 
 /* The end of a drop, whether SDL bracketed it with begin and complete or sent a lone file: a
    worker that owns the current game's files ignores it, as a dropped file always was then
    (nothing waits to open later); otherwise the first disc image opens now. */
-static void player_finish_drop(PlayerApp *app) {
+static void player_finish_drop(PlayerApp *app, const PlayerUiNk *next_ui) {
     player_app_drop_finish(app);
-    if (app->wizard.is_extracting || app->psn_conversion_active) {
-        player_app_drop_discard(app, "a game is being set up");
-        return;
+    if (app->wizard.is_extracting || app->psn_conversion_active ||
+        player_question_open(app, next_ui)) {
+        /* A worker or an unanswered question owns the screen: the images stay
+           queued behind the question, never inspected over it (#4503 review).
+           The error card is the exception: it is the card this first image
+           raised, so the batch still opens its first disc (and no more). */
+        if (app->wizard.is_extracting || app->psn_conversion_active)
+            player_app_drop_discard(app, "a game is being set up");
+        else if (app->active_view != VIEW_ERROR)
+            return;
     }
-    player_open_next_dropped_disc(app);
+    player_open_next_dropped_disc(app, next_ui);
 }
 
 /* Where a picker opens (player_app_picker_start_folder). SDL keeps reading
@@ -665,8 +727,10 @@ static void on_font_files_dialog_callback(void *userdata, const char *const *fil
     }
 }
 
-static void player_take_font_pick(PlayerApp *app) {
+static void player_take_font_pick(PlayerApp *app, const PlayerUiNk *next_ui) {
     if (s_content_import) return;
+    /* A question on screen refuses a late font answer too (#4503 review). */
+    if (player_question_open(app, next_ui)) return;
     void *taken = SDL_SetAtomicPointer(&s_font_pick, NULL);
     if (!taken) return;
     if (taken == &s_pick_allocation_failed) {
@@ -745,9 +809,11 @@ static void trigger_texpack_folder_picker(SDL_Window *window, PlayerApp *app) {
     trigger_folder_picker(PLAYER_HOST_PICK_TEXPACK, &s_texpack_pick, window, app);
 }
 
-static void player_take_texpack_folder_pick(PlayerApp *app) {
+static void player_take_texpack_folder_pick(PlayerApp *app, const PlayerUiNk *next_ui) {
     int state = SDL_GetAtomicInt(&s_texpack_pick.state);
     if (state == 0) return;
+    /* A question on screen refuses a late texpack answer (#4503 review). */
+    if (player_question_open(app, next_ui)) return;
     SDL_SetAtomicInt(&s_texpack_pick.state, 0);
     if (state != 1) player_app_cancel_texpack_pick(app);
     if (state == 1) {
@@ -843,6 +909,8 @@ static void player_take_save_folder_pick(PlayerUiNk *ui, PlayerApp *app) {
     if (state == 0) return;
     SDL_SetAtomicInt(&s_save_pick.state, 0);
     if (!player_ui_nk_holds_save_pick(ui, app)) return;
+    /* A question on screen refuses a late save answer (#4503 review). */
+    if (player_question_open(app, ui)) return;
     if (state != 1) player_ui_nk_cancel_save_pick(ui, app);
     if (state == 1) {
         (void)snprintf(app->saves_picked, sizeof(app->saves_picked), "%s", s_save_pick.path);
@@ -1255,8 +1323,11 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             return true;
         }
         if (!event->key.repeat && event->key.key == SDLK_F12 &&
-            app->settings.developer_mode) {
-            /* The developer log panel, from any launcher view. */
+            app->settings.developer_mode &&
+            !player_question_open(app, next_ui)) {
+            /* The developer log panel, from any launcher view -- but never over
+               an unanswered question (#4503 review). Closing it from inside
+               the log stays open: the log itself is no question. */
             if (app->active_view == VIEW_DEVELOPER_LOG) {
                 player_app_close_developer_log(app);
             } else {
@@ -1284,7 +1355,9 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
                Esc at the library asks to quit. */
             app->request_file_picker = true;
         } else if (use_next_ui && !event->key.repeat && event->key.key == SDLK_S &&
-                   player_view_is_library(app->active_view)) {
+                   player_view_is_library(app->active_view) &&
+                   player_ui_nk_at_library_root(next_ui) &&
+                   !player_question_open(app, next_ui)) {
             player_app_set_view(app, VIEW_SETTINGS);
         } else if (use_next_ui && !event->key.repeat && event->key.key == SDLK_ESCAPE &&
                    player_view_is_library(app->active_view) &&
@@ -1327,8 +1400,9 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         if (event->gbutton.button == SDL_GAMEPAD_BUTTON_BACK) {
             s_pad_select_held = true;
         } else if (event->gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER &&
-                   s_pad_select_held && app->settings.developer_mode) {
-            /* Select + R: the developer log panel. */
+                   s_pad_select_held && app->settings.developer_mode &&
+                   !player_question_open(app, next_ui)) {
+            /* Select + R: the developer log panel, never over a question. */
             if (app->active_view == VIEW_DEVELOPER_LOG) {
                 player_app_close_developer_log(app);
             } else {
@@ -1345,7 +1419,9 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         /* Start opens Settings from the library, except while the find box is
            open: its keyboard takes Start as Done (#2206). */
         if (use_next_ui && event->gbutton.button == SDL_GAMEPAD_BUTTON_START &&
-            player_view_is_library(app->active_view) && !player_ui_nk_find_open(next_ui)) {
+            player_view_is_library(app->active_view) &&
+            player_ui_nk_at_library_root(next_ui) &&
+            !player_question_open(app, next_ui) && !player_ui_nk_find_open(next_ui)) {
             player_app_set_view(app, VIEW_SETTINGS);
             return true;
         }
@@ -1394,11 +1470,11 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             /* A host that sends no begin and complete delivers a lone file. */
             const bool in_batch = app->drop_active;
             if (event->drop.data) player_app_drop_add(app, event->drop.data);
-            if (!in_batch) player_finish_drop(app);
+            if (!in_batch) player_finish_drop(app, next_ui);
         }
         return true;
     case SDL_EVENT_DROP_COMPLETE:
-        player_finish_drop(app);
+        player_finish_drop(app, next_ui);
         return true;
     case SDL_EVENT_RENDER_DEVICE_RESET:
         /* Every texture is lost: the next UI's backend drops its own, whichever view
@@ -8708,15 +8784,19 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     if (!app->wizard.is_extracting && !app->psn_conversion_active &&
-        (player_view_is_library(app->active_view) ||
-         (app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SELECT_GAME))) {
+        player_take_disc_here(app, run->next_ui)) {
         player_app_finish_content_import(app, false);
     }
-    content_import_poll(app);
-    player_take_disc_pick(app);
-    /* The rest of a drop, one disc image whenever the library is showing again. */
-    if (app->active_view == VIEW_LIBRARY && app->drop_next < app->drop_count) {
-        player_open_next_dropped_disc(app);
+    content_import_poll(app, run->next_ui);
+    player_take_disc_pick(app, run->next_ui);
+    /* The rest of a drop, one disc image whenever a disc may be taken again
+       at the library root: a card the first image raised (error, disc card)
+       waits for the player to leave it (#4503 review). */
+    if (player_view_is_library(app->active_view) &&
+        !player_question_open(app, run->next_ui) &&
+        player_take_disc_here(app, run->next_ui) &&
+        app->drop_next < app->drop_count) {
+        player_open_next_dropped_disc(app, run->next_ui);
     }
     if (app->request_font_folder_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
@@ -8726,7 +8806,7 @@ static void player_frame_requests(PlayerRun *run) {
             app->request_font_folder_picker = false;
         }
     }
-    player_take_font_pick(app);
+    player_take_font_pick(app, run->next_ui);
     if (app->request_cheat_db_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_cheat_db_picker = false;
@@ -8770,7 +8850,7 @@ static void player_frame_requests(PlayerRun *run) {
             trigger_texpack_folder_picker(run->window, app);
         }
     }
-    player_take_texpack_folder_pick(app);
+    player_take_texpack_folder_pick(app, run->next_ui);
     if (app->request_open_folder) {
         app->request_open_folder = false;
         if (app->requested_open_path[0] &&

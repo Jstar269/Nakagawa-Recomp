@@ -2025,6 +2025,10 @@ bool player_ui_nk_nickname_open(const PlayerUiNk *player);
 /* True when the next UI shows the Library at the bottom of its stack (Esc
    there asks to quit, as in the existing UI). */
 bool player_ui_nk_at_library_root(const PlayerUiNk *player);
+
+/* The next UI is showing a router question (Remove confirmation, a Saves
+   replace ask, the Rebuild modal): nothing may open over or behind it. */
+bool player_ui_nk_asking(const PlayerUiNk *player);
 /* The most titles one frame shows: a library page's cards and its demos. */
 #define PLAYER_UI_SHOWN_TITLES_MAX 256u
 /* The library indices of the titles the last frame showed (the cards of the
