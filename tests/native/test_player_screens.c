@@ -11225,6 +11225,50 @@ static void check_saves_export_words_fit(void) {
           "the out-of-date success text reads whole at 960x540 and 150% text");
 }
 
+/* #4495 round 6: the last checked copy's texts, and the longest result each is added to, read
+   whole on the Android Saves page at 960x540 with 150% text. */
+static void check_saves_export_last_copy_words_fit(void) {
+    /* The export folder name at its longest (70 bytes), and a failed item as deep as a save's
+       file gets in its folder: Saves/PSP/SAVEDATA/<disc ID and save name>/<file>. */
+    static const char item[] = "Saves/PSP/SAVEDATA/ABCDEFGHIJKLMNOPQRSTUVWXYZ01234DATA00/DATA.BIN";
+    char folder[96];
+    char tail[256];
+    char text[2048];
+    (void)snprintf(folder, sizeof(folder), "%s saves 20261214-100200-0123456789abcdef",
+                   "ABCDEFGHIJKLMNOPQRSTUVWXYZ01234");
+    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_LAST_FORMAT), folder,
+                   "2026-12-14 10:01");
+    CHECK(saves_status_reads(text, "Your last checked", "not in it."),
+          "the last-copy text reads whole at 960x540 and 150% text");
+    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_LAST_STALE_FORMAT), folder,
+                   "2026-12-14 10:01");
+    CHECK(saves_status_reads(text, "Your last checked", "uninstall."),
+          "the out-of-date last-copy text reads whole at 960x540 and 150% text");
+    /* A failed copy, then the out-of-date last copy. */
+    (void)snprintf(tail, sizeof(tail), NK_UI_STR(ADAPTER_SAVES_EXPORT_LAST_SHORT_STALE_FORMAT),
+                   "2026-12-14 10:01");
+    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_FAILED_FORMAT), folder,
+                   " Last item: \"", item, "\".");
+    (void)snprintf(text + strlen(text), sizeof(text) - strlen(text), "%s", tail);
+    CHECK(saves_status_reads(text, "The copy did not", "is out of date."),
+          "a failed copy with the out-of-date last copy reads whole at 960x540 and 150% text");
+    /* An unconfirmed copy, then the last copy. */
+    (void)snprintf(tail, sizeof(tail), NK_UI_STR(ADAPTER_SAVES_EXPORT_LAST_SHORT_FORMAT),
+                   "2026-12-14 10:01");
+    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_UNKNOWN_FORMAT), folder,
+                   NK_UI_STR(ADAPTER_SAVES_EXPORT_UNCHANGED));
+    (void)snprintf(text + strlen(text), sizeof(text) - strlen(text), "%s", tail);
+    CHECK(saves_status_reads(text, "Nakagawa could not", "10:01."),
+          "an unconfirmed copy with the last copy reads whole at 960x540 and 150% text");
+    /* A confirmed copy Nakagawa could not keep a note of (only an up-to-date one says so). */
+    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_DONE_FORMAT), 999999u, "s",
+                   folder, "2026-12-14 10:01", NK_UI_STR(ADAPTER_SAVES_EXPORT_DONE_FRESH));
+    (void)snprintf(text + strlen(text), sizeof(text) - strlen(text), "%s",
+                   NK_UI_STR(ADAPTER_SAVES_EXPORT_NOT_RECORDED));
+    CHECK(saves_status_reads(text, "Copied and", "goes out of date."),
+          "an unrecorded success reads whole at 960x540 and 150% text");
+}
+
 /* #1883: the Saves dialog's controls say what they ask for, Restore and a
    replacing Add ask first, and a running game keeps every change off. */
 static void test_saves_dialog(void) {
@@ -11413,6 +11457,7 @@ static void test_saves_dialog(void) {
     CHECK(saves_op(action) == PLAYER_UI_SAVES_EXPORT, "a backup alone can be copied out on Android");
     nk_ui_destroy(ui);
     check_saves_export_words_fit();
+    check_saves_export_last_copy_words_fit();
 }
 
 static PlayerUiAction activate_steam_button(NkUiId id, const PlayerUiSteamModel *model) {

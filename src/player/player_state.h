@@ -1337,6 +1337,10 @@ struct PlayerApp {
     bool save_export_shared;
     /* The running copy's private snapshot, for its "<snapshot>.stale" mark. */
     char save_export_snapshot[NK_MAX_PATH];
+    /* A launch that passed its refusals marked the running copy out of date (the snapshot it
+       marked); player_app_save_export_launch_settled keeps or takes back that mark. */
+    bool save_export_launch_marked;
+    char save_export_launch_snapshot[NK_MAX_PATH];
     /* One pending result per disc, until that game's Saves page shows it. */
     struct PlayerSaveExportNotice *save_export_notices;
     bool saves_pick_ready;
@@ -1889,14 +1893,22 @@ bool player_app_save_export_discard(const char *snapshot);
 void player_app_recover_save_exports(PlayerApp *app);
 /* "YYYY-MM-DD HH:MM" from a save stamp ("YYYYMMDD-HHMMSS"); false for any other stamp. */
 bool player_save_export_stamp_text(const char *stamp, char *out, size_t size);
-/* Records that the game with disc_id was started or its saves were changed by Nakagawa: an
-   export of that game whose snapshot is already taken no longer holds its newest saves. */
+/* Records that Nakagawa changed or removed the saves of the game with disc_id (called where
+   the change takes effect, also when the operation then fails): the running copy of that game,
+   and its last confirmed copy, no longer hold its newest saves. */
 void player_app_note_save_change(PlayerApp *app, const char *disc_id);
-/* A game was started: the copy is out of date when it is that game, or when the copy holds
-   shared saves of the shared Memory Stick (which any game there may change). */
+/* A game was started: a copy is out of date when it is that game's, or when it holds shared
+   saves that game also claims (listed while its snapshot was taken under the stick lock; a
+   list that cannot be read counts every game). Marks the running copy and the last confirmed
+   copies. */
 void player_app_note_game_started(PlayerApp *app, const char *disc_id);
+/* A launch that player_app_launch_begin accepted ended: started, it is a game start
+   (player_app_note_game_started); not started, the mark the launch put on the running copy is
+   taken back. player_app_launch_finish calls it; so does a launch dropped before its worker
+   ran. */
+void player_app_save_export_launch_settled(PlayerApp *app, const char *disc_id, bool started);
 /* Bring in finished for games[game_index]: the copy is out of date when the brought-in save
-   became the active one. */
+   became the active one, also when Bring In failed after putting it on the stick. */
 void player_app_note_bring_in(PlayerApp *app, int game_index, NkMemstickCollisionResult result,
                               const NkMemstickPlanUnit *unit);
 /* The running export's status for the Saves page of disc_id (in out), or NULL when no export
@@ -1959,6 +1971,19 @@ void player_app_save_export_notice(PlayerApp *app, const char *disc_id,
 PlayerSaveExportNote player_app_take_save_export_notice(PlayerApp *app, const char *disc_id,
                                                         char *text, size_t size);
 void player_app_clear_save_export_notices(PlayerApp *app);
+/* The end of a request for disc_id with the host's result (requested and started filled in;
+   stale is taken from the app). DONE makes the running copy disc_id's last confirmed copy,
+   recorded privately under <data>/save-export/copies until a newer copy is confirmed; any
+   other result leaves that record as it is. Then the result waits for that game's Saves page
+   (player_app_take_save_export_notice), worded as the record says when it is shown, with the
+   last confirmed copy after a failed, cancelled or unknown attempt. Clears the running copy's
+   state in app (main.c then discards the snapshot). */
+void player_app_save_export_finish(PlayerApp *app, const char *disc_id,
+                                   const PlayerSaveExportReport *result);
+/* The last confirmed copy of disc_id for its Saves page: its folder, its time and whether it is
+   out of date (WARNING) or not (NEUTRAL); NONE with "" when there is none. */
+PlayerSaveExportNote player_app_save_export_last_text(const PlayerApp *app, const char *disc_id,
+                                                      char *out, size_t size);
 #if defined(NK_SAVES_TEST_SEAMS)
 /* Test seam: hook(ctx) runs after each item of an export snapshot is copied and before it is
  * compared with its source; NULL turns it off. */

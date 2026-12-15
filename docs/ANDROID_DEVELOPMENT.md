@@ -954,12 +954,23 @@ transfer (see **Backup** below), and there is no **Open save folder** on Android
   date, time and a unique suffix. `Saves/` holds the saves as they were when the copy started; the
   Saves page shows that local time while it copies and when it is done. Progress saved after that
   is not in the copy. You can still start a game while a copy runs. If you start this game, or
-  restore, add or bring in one of its saves, after the copy started, the result says the copy is out
-  of date: copy saves out again before you uninstall. On a shared Memory Stick, when the copy holds
-  saves this game shares with other games, starting any game marks the copy out of date, because
-  Nakagawa does not check which games share them while the copy runs. Keep Nakagawa open while it copies: the copy stops if
-  the app is closed. Only one copy runs at a time; another game's Saves page says which game's
-  copy is running.
+  restore, add, bring in or remove one of its saves, or remove the game, after the copy started,
+  the result says the copy is out of date: copy saves out again before you uninstall. A restore,
+  add or Bring In counts as soon as it changes a save, also when it then stops part way or fails.
+  A launch Nakagawa refused, or one that stopped before the game started, does not count. On a
+  shared Memory Stick, when the copy holds saves this game shares with other games, Nakagawa lists
+  those games when it takes the copy, and starting one of them (or changing one of the shared
+  saves from its Saves page) marks the copy out of date; starting a game that shares none of them
+  does not. If that list cannot be made or read, starting any game marks the copy. Keep Nakagawa
+  open while it copies: the copy stops if the app is closed. Only one copy runs at a time; another
+  game's Saves page says which game's copy is running.
+- The game's **Saves** page names your last checked copy: its folder, the time its saves are
+  from, and whether it is out of date. Nakagawa keeps that note privately (in its own files folder,
+  never in the folder you picked) until a newer copy is checked, so a later failed, cancelled or
+  unconfirmed attempt, reading the result, or restarting Nakagawa does not lose it, and the
+  starts and save changes above keep marking it out of date. If Nakagawa cannot keep the note of
+  a copy that is up to date, the result says it cannot warn you later. After a failed or
+  unconfirmed attempt the result names the last checked copy by its time.
 - On another Android install, add the same game, then choose **Saves > Add a save**. Pick one of
   the exported folders in `Saves/PSP/SAVEDATA`, the one that contains `PARAM.SFO`. Load a save
   you recognize before deleting the old app or its data. `Backups/` contains the existing ZIPs;
@@ -976,13 +987,17 @@ transfer (see **Backup** below), and there is no **Open save folder** on Android
 - An interrupted attempt can leave a folder behind. Nakagawa writes an `INCOMPLETE.txt` marker
   before it writes save data and removes it after verification. A missing marker alone does not
   confirm a copy. Keep the app and its data until the **Saves** page confirms the copy. If
-  Nakagawa closed during a copy, the next start names that copy's folder on the game's **Saves**
-  page (and once in the library): marked INCOMPLETE if it was interrupted, or copied and checked
-  if it had already finished. A finished copy's notice gives the date and time the copy started and
-  says anything played after that time is not in it; if Nakagawa knew a game was started or the
-  saves changed during the copy, it says the copy is out of date. Either way, copy saves out again
-  before you uninstall if you played since then. Nakagawa never deletes a folder, and never deletes a file this
-  attempt did not write.
+  Nakagawa closed during a copy and the private reservation it keeps for that copy is still
+  there, the next start names that copy's folder on the game's **Saves** page (and once in the
+  library): marked INCOMPLETE if it was interrupted, or copied and checked if it had already
+  finished. Without that reservation (for example after the app's data was cleared, or when it
+  could not be read) the next start says nothing about that attempt; look in the folder you
+  picked for an `INCOMPLETE.txt` marker. A finished copy's notice gives the date and time the copy
+  started and says anything played after that time is not in it; if Nakagawa knew a game was
+  started or the saves changed during the copy, or after it but before the notice was shown, it
+  says the copy is out of date. Either way, copy saves out again before you uninstall if you
+  played since then. Nakagawa never deletes a folder, and never deletes a file this attempt did
+  not write.
 
 Developer note: the worker checks each file's size and SHA-256 after read-back, then rechecks size
 and any last-modified value the provider supplies. The copy and check are host-tested

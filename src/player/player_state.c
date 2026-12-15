@@ -5765,7 +5765,14 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
     /* Saves first when they go, so a kept Memory Stick folder never holds up
        the extracted files around it. On the shared stick only the game's own units go. */
     size_t deleted = 0;
+    /* Copy saves out (#4495): from here the saves are being deleted, so a copy of them made
+       before is out of date, even if a later step fails and the card stays. */
+    char removed_disc[sizeof(app->games[0].disc_id)];
+    snprintf(removed_disc, sizeof(removed_disc), "%s", app->games[game_index].disc_id);
+    bool noted = false;
     if (stick) {
+        player_app_note_save_change(app, removed_disc);
+        noted = true;
         bool gone = player_saves_remove_stick_delete(app, stick, &deleted, &stayed_shared,
                                                      &stayed_unclaimed, error, error_size);
         player_saves_remove_stick_close(stick);
@@ -5782,6 +5789,11 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
             if (entry->saves && !delete_saves) continue;
             if (entry->disc_copy && !delete_disc_copy) continue;
             const char *keep = entry->keep_child[0] && !delete_saves ? entry->keep_child : NULL;
+            /* A saves folder, or a folder whose saves child goes with it. */
+            if ((entry->saves || (entry->keep_child[0] && delete_saves)) && !noted) {
+                player_app_note_save_change(app, removed_disc);
+                noted = true;
+            }
             if (!nk_platform_remove_tree(entry->path, keep)) {
                 if (error && error_size) {
                     snprintf(error, error_size, "%s could not be deleted. Close any program "
@@ -7234,6 +7246,8 @@ void player_app_select_launch_game(const PlayerApp *app, const GameRecord *game,
    shared-stick code below. */
 static struct PlayerStickLibraryGame *player_stick_library_copy(const PlayerApp *app,
                                                                 size_t *count);
+/* Copy saves out (#4495), defined with its code below: a launch that passed its refusals. */
+static void player_save_export_launch_begin(PlayerApp *app, const char *disc_id);
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work) {
     if (!app || !work || game_index < 0 || game_index >= app->game_count) return false;
@@ -7244,8 +7258,8 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     /* An Android export worker reads only its staged snapshot. If Play wins before staging,
        player_app_save_export_prepare checks launch_pending/is_game_running before any read.
        Play stays allowed (a stuck provider must not block it), so the copy's words say it is
-       older than this game's newest progress. */
-    player_app_note_game_started(app, game->disc_id);
+       older than this game's newest progress: marked only once no refusal below stops the
+       launch (player_save_export_launch_begin, at the end). */
     /* "Play without the pack" covers this launch only, so it is taken now, whatever follows. */
     char game_key[PLAYER_DISC_ID_KEY_LEN];
     const bool have_key = player_disc_id_key(game->disc_id, game_key);
@@ -7367,6 +7381,10 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
         work->save_backup_library =
             player_stick_library_copy(app, &work->save_backup_library_count);
     }
+    /* Every refusal above is past: the running copy is marked out of date now, before the game
+       can write, and the mark is taken back if the start then fails
+       (player_app_save_export_launch_settled, from player_app_launch_finish). */
+    player_save_export_launch_begin(app, game->disc_id);
     return true;
 }
 
@@ -7754,8 +7772,17 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
     return true;
 }
 
+static bool player_app_launch_finish_steps(PlayerApp *app, PlayerLaunchWork *work);
+
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     if (!app || !work) return false;
+    bool started = player_app_launch_finish_steps(app, work);
+    /* Copy saves out (#4495): only a game that started can have changed a copy's saves. */
+    player_app_save_export_launch_settled(app, work->game.disc_id, started);
+    return started;
+}
+
+static bool player_app_launch_finish_steps(PlayerApp *app, PlayerLaunchWork *work) {
     player_launch_work_release(work);
     if (work->installed_android_package) player_app_runtime_package_cache_invalidate(app);
     int game_index = work->game_index;
@@ -10648,6 +10675,8 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
                                "The restored saves could not be put in place%s%s. Your saves "
                                "are as they were.", reason[0] ? ": " : "", reason);
         } else {
+            /* The save folder is gone from its place: the active saves changed (#4495). */
+            player_app_note_save_change(app, game->disc_id);
             player_saves_error(error, error_size,
                                "The restored saves could not be put in place%s%s, and your "
                                "saves could not be moved back: they are in %s.",
@@ -10657,6 +10686,8 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
                            back ? "put back" : "left aside");
         return PLAYER_SAVES_FAILED;
     }
+    /* The restored saves are the active ones now; a copy made before is out of date (#4495). */
+    player_app_note_save_change(app, game->disc_id);
     /* The restored files are on the disk (nk_zip_reader_extract); so is the swap. A swap that
        cannot be confirmed is still done (the saves are restored, and the old ones kept aside),
        and the user is told. */
@@ -10920,12 +10951,20 @@ typedef struct PlayerStick {
     NkMemstickGameUnits units;
     NkFileLock lock;
     bool locked;
+    /* The disc IDs of the other library games that also claim one of the title's units, one
+       per line ("ABCD12345\n"), or NULL when there are none or one of them has no disc ID
+       that can be written down (sharers_known false). */
+    char *sharers;
+    bool sharers_known;
 } PlayerStick;
 
 static void player_stick_close(PlayerStick *stick) {
     if (stick->locked) nk_platform_file_lock_release(&stick->lock);
     stick->locked = false;
     nk_memstick_game_units_free(&stick->units);
+    free(stick->sharers);
+    stick->sharers = NULL;
+    stick->sharers_known = false;
 }
 
 /* The stick lock, tried once (no wait): false while a game or another Nakagawa holds it. A lock
@@ -11025,6 +11064,31 @@ static NkMemstickOwnershipResult player_stick_read_units(const PlayerStickLibrar
     }
     result = nk_memstick_read_game_units(stick->paths.saves, games, used, queried, &stick->units,
                                          detail, detail_size);
+    /* Copy saves out (#4495): which other games share the title's units, by disc ID, read now
+       under the stick lock so a later start of one of them (and only of them) can mark a copy
+       of these saves out of date. */
+    stick->sharers_known = result == NK_MEMSTICK_OWNERSHIP_OK &&
+                           stick->units.sharing_count == used;
+    for (size_t j = 0; stick->sharers_known && j < used; ++j) {
+        if (j == queried || !stick->units.sharing[j]) continue;
+        const char *disc = owners[j].record->disc_id;
+        size_t have = stick->sharers ? strlen(stick->sharers) : 0u;
+        size_t length = strlen(disc);
+        char *grown = player_disc_id_text_ok(disc, length)
+                          ? (char *)realloc(stick->sharers, have + length + 2u) : NULL;
+        if (!grown) {
+            stick->sharers_known = false;
+            break;
+        }
+        memcpy(grown + have, disc, length);
+        grown[have + length] = '\n';
+        grown[have + length + 1u] = '\0';
+        stick->sharers = grown;
+    }
+    if (!stick->sharers_known) {
+        free(stick->sharers);
+        stick->sharers = NULL;
+    }
     free(games);
     free(owners);
     return result;
@@ -11603,6 +11667,13 @@ static void player_saves_name_note_end(char *note, size_t note_size, size_t name
     }
 }
 
+/* Copy saves out (#4495): a unit the title claims on the shared stick changed. Another game may
+   claim that unit too, so this reaches the copies a start of the title would (the title's
+   own, and each copy whose listed sharers include it). */
+static void player_saves_note_stick_change(PlayerApp *app, const char *disc_id) {
+    player_app_note_game_started(app, disc_id);
+}
+
 /* Restore on a READY stick (player_state.h). Takes the verified reader and closes it. */
 static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_index,
                                                     NkZipReader *reader, const char *name,
@@ -11811,6 +11882,8 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
                                    "backup.", unit->stick_path, reason[0] ? ": " : "", reason,
                                    (unsigned long)written, (unsigned long)to_write);
             } else {
+                /* That unit is gone from the stick: the active saves changed (#4495). */
+                player_saves_note_stick_change(app, game->disc_id);
                 player_saves_error(error, error_size,
                                    "The save %s could not be put in place%s%s, and the save it "
                                    "replaces could not be moved back: it is in %s, and in the "
@@ -11823,6 +11896,9 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
             break;
         }
         ++written;
+        /* Each unit in place changed the active saves, whatever the units after it do: a
+           copy made before is out of date even when this restore stops part way (#4495). */
+        if (written == 1u) player_saves_note_stick_change(app, game->disc_id);
         if (!player_path_parent_folder(to, parent, sizeof(parent)) ||
             !player_saves_sync_dir(parent)) {
             sync_failed = true;
@@ -11851,6 +11927,23 @@ done:
     free(units);
     player_stick_close(&stick);
     return result;
+}
+
+/* Copy saves out (#4495): a save put on the stick by Add changed the title's saves, and the
+   saves of each other library game whose disc ID begins its name (that is that game's save by
+   the stick's rule b, whichever game's Saves page added it). */
+static void player_saves_note_added(PlayerApp *app, int game_index, const char *name) {
+    player_saves_note_stick_change(app, app->games[game_index].disc_id);
+    for (int i = 0; i < app->game_count; ++i) {
+        const char *disc = app->games[i].disc_id;
+        size_t length = strlen(disc);
+        if (i == game_index || length == 0u || strlen(name) < length) continue;
+        bool prefix = true;
+        for (size_t j = 0; prefix && j < length; ++j) {
+            prefix = tolower((unsigned char)name[j]) == tolower((unsigned char)disc[j]);
+        }
+        if (prefix) player_app_note_save_change(app, disc);
+    }
 }
 
 /* Add a save on a READY stick (player_state.h). picked is the folder, name its last part. */
@@ -11968,6 +12061,8 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
         (void)nk_platform_describe_os_error(nk_platform_last_os_error(), reason, sizeof(reason));
         back = !exists || player_saves_rename(aside, target) == 0;
         (void)nk_platform_remove_tree(temp, NULL);
+        /* A save that could not go back left the active saves changed (#4495). */
+        if (!back) player_saves_note_added(app, game_index, name);
         player_saves_error(error, error_size,
                            back ? "\"%s\" could not be put in place%s%s. Nothing was changed."
                                 : "\"%s\" could not be put in place%s%s, and the save there "
@@ -11975,6 +12070,7 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
                            name, reason[0] ? ": " : "", reason, aside);
         goto done;
     }
+    player_saves_note_added(app, game_index, name);
     if (!player_saves_sync_dir(savedata) ||
         (exists && (!player_path_parent_folder(aside, parent, sizeof(parent)) ||
                     !player_saves_sync_dir(parent)))) {
@@ -12124,6 +12220,8 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
         (void)nk_platform_describe_os_error(nk_platform_last_os_error(), reason, sizeof(reason));
         back = !exists || player_saves_rename(old, target) == 0;
         (void)nk_platform_remove_tree(temp, NULL);
+        /* A save that could not go back left the active saves changed (#4495). */
+        if (!back) player_app_note_save_change(app, game->disc_id);
         player_saves_error(error, error_size,
                            back ? "\"%s\" could not be put in place%s%s. Nothing was changed."
                                 : "\"%s\" could not be put in place%s%s, and the save there "
@@ -12131,6 +12229,7 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
                            name, reason[0] ? ": " : "", reason, old);
         return PLAYER_SAVES_FAILED;
     }
+    player_app_note_save_change(app, game->disc_id);
     /* The swap on the disk before the copy it replaced goes. */
     if (exists && !player_saves_sync_dir(savedata)) {
         player_saves_error(error, error_size,
@@ -12192,7 +12291,8 @@ PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
     PlayerSavesResult result = player_saves_restore_held(app, game_index, backup_path, stamp,
                                                          kept, kept_size, error, error_size);
     if (held) nk_platform_file_lock_release(&lock);
-    if (result == PLAYER_SAVES_DONE) player_app_note_save_change(app, app->games[game_index].disc_id);
+    /* Copy saves out (#4495): each step that changed the active saves noted it as it took
+       effect, including a restore that stopped part way (player_saves_restore_*). */
     return result;
 }
 
@@ -12210,7 +12310,7 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
                                                      other_name, stamp, added, added_size, error,
                                                      error_size);
     if (held) nk_platform_file_lock_release(&lock);
-    if (result == PLAYER_SAVES_DONE) player_app_note_save_change(app, app->games[game_index].disc_id);
+    /* Copy saves out (#4495): noted where the save went in (player_saves_add_*). */
     return result;
 }
 
@@ -12230,23 +12330,376 @@ static void player_save_export_mark_stale(PlayerApp *app) {
     }
 }
 
-void player_app_note_save_change(PlayerApp *app, const char *disc_id) {
-    if (!app || !disc_id || !disc_id[0] || !app->save_export_started[0] ||
-        nk_ascii_casecmp(app->save_export_disc, disc_id) != 0) {
-        return;
+static bool player_save_export_root(char *out, size_t out_size, bool make);
+
+/* A copy's snapshot name, "<disc>-<YYYYMMDD-HHMMSS>-<16 lowercase hex>"
+   (player_app_save_export_prepare): its disc ID and stamp, or false for any other name. */
+static bool player_save_export_base_parse(const char *base, char *disc, size_t disc_size,
+                                          char stamp[16]) {
+    const size_t tail = 1u + 15u + 1u + 16u;
+    size_t n = base ? strlen(base) : 0u;
+    if (n <= tail || n - tail >= disc_size) return false;
+    size_t d = n - tail;
+    memcpy(disc, base, d);
+    disc[d] = '\0';
+    memcpy(stamp, base + d + 1u, 15u);
+    stamp[15] = '\0';
+    if (base[d] != '-' || base[d + 16u] != '-' || !player_removal_disc_id_ok(disc) ||
+        !player_saves_stamp_ok(stamp)) {
+        return false;
     }
-    player_save_export_mark_stale(app);
+    for (size_t i = d + 17u; i < n; ++i) {
+        if (!((base[i] >= '0' && base[i] <= '9') || (base[i] >= 'a' && base[i] <= 'f')))
+            return false;
+    }
+    return true;
+}
+
+/* Which games' starts can change a copy (N2): only its own game's, or also those of the other
+   games that claim one of its shared saves, listed while the snapshot was taken under the
+   stick lock. A list that could not be made or read counts every game. */
+typedef enum {
+    PLAYER_SAVE_EXPORT_SHARE_OWN = 0,
+    PLAYER_SAVE_EXPORT_SHARE_LISTED,
+    PLAYER_SAVE_EXPORT_SHARE_UNKNOWN
+} PlayerSaveExportShare;
+
+/* The last copy of a game's saves the host confirmed, one per disc, kept in the app's private
+   <data>/save-export/copies/<disc>.last until a newer copy is confirmed (never by a failed,
+   cancelled or unknown attempt), so its time and whether it is out of date outlive the
+   request, its notice and a restart. */
+typedef struct {
+    char base[NK_MAX_DISC_ID_LEN + 40];
+    bool stale;
+    PlayerSaveExportShare share;
+    char *sharers;  /* LISTED: "DISC\n" for each other game */
+} PlayerSaveExportCopy;
+
+#define PLAYER_SAVE_EXPORT_RECORD_MAX 65536u
+#define PLAYER_SAVE_EXPORT_SHARERS_MAX 4096u
+static const char s_save_export_record_header[] = "nakagawa-save-export-copy 1\n";
+
+/* A small private file whole, or NULL (missing, larger than max, unreadable, or a NUL). */
+static char *player_save_export_read_small(const char *path, size_t max) {
+    FILE *file = nk_platform_open_regular_file(path);
+    if (!file) return NULL;
+    char *text = (char *)malloc(max + 1u);
+    size_t n = text ? fread(text, 1u, max + 1u, file) : 0u;
+    bool ok = text && !ferror(file) && n <= max;
+    fclose(file);
+    if (ok) {
+        text[n] = '\0';
+        ok = strlen(text) == n;
+    }
+    if (!ok) {
+        free(text);
+        return NULL;
+    }
+    return text;
+}
+
+/* "own\n", "shared-unknown\n", or "shared\n" and one disc ID line per other game. */
+static bool player_save_export_share_parse(const char *text, PlayerSaveExportCopy *copy) {
+    copy->sharers = NULL;
+    if (strcmp(text, "own\n") == 0) {
+        copy->share = PLAYER_SAVE_EXPORT_SHARE_OWN;
+        return true;
+    }
+    if (strcmp(text, "shared-unknown\n") == 0) {
+        copy->share = PLAYER_SAVE_EXPORT_SHARE_UNKNOWN;
+        return true;
+    }
+    if (strncmp(text, "shared\n", 7u) != 0 || !text[7]) return false;
+    size_t lines = 0u;
+    for (const char *at = text + 7u; *at;) {
+        const char *end = strchr(at, '\n');
+        if (!end || !player_disc_id_text_ok(at, (size_t)(end - at)) ||
+            ++lines > PLAYER_SAVE_EXPORT_SHARERS_MAX) {
+            return false;
+        }
+        at = end + 1;
+    }
+    size_t length = strlen(text + 7u);
+    copy->sharers = (char *)malloc(length + 1u);
+    if (!copy->sharers) return false;
+    memcpy(copy->sharers, text + 7u, length + 1u);
+    copy->share = PLAYER_SAVE_EXPORT_SHARE_LISTED;
+    return true;
+}
+
+static bool player_save_export_share_write(FILE *file, PlayerSaveExportShare share,
+                                           const char *sharers) {
+    if (share == PLAYER_SAVE_EXPORT_SHARE_OWN) return fputs("own\n", file) >= 0;
+    if (share == PLAYER_SAVE_EXPORT_SHARE_LISTED && sharers && sharers[0]) {
+        return fputs("shared\n", file) >= 0 && fputs(sharers, file) >= 0;
+    }
+    return fputs("shared-unknown\n", file) >= 0;
+}
+
+static bool player_save_export_listed(const char *sharers, const char *disc_id) {
+    for (const char *at = sharers; at && *at;) {
+        const char *end = strchr(at, '\n');
+        char line[NK_MAX_DISC_ID_LEN];
+        if (!end) return false;
+        if ((size_t)(end - at) < sizeof(line)) {
+            memcpy(line, at, (size_t)(end - at));
+            line[end - at] = '\0';
+            if (nk_ascii_casecmp(line, disc_id) == 0) return true;
+        }
+        at = end + 1;
+    }
+    return false;
+}
+
+/* Whether a start of disc_id can change the copy, besides a start of its own game. */
+static bool player_save_export_shares(const PlayerSaveExportCopy *copy, const char *disc_id) {
+    return copy->share == PLAYER_SAVE_EXPORT_SHARE_UNKNOWN ||
+           (copy->share == PLAYER_SAVE_EXPORT_SHARE_LISTED &&
+            player_save_export_listed(copy->sharers, disc_id));
+}
+
+/* The "<snapshot>.sharers" list player_app_save_export_prepare wrote beside a snapshot of
+   shared saves: false when there is none or it cannot be read. */
+static bool player_save_export_sharers_read(const char *snapshot, PlayerSaveExportCopy *copy) {
+    char path[NK_MAX_PATH + 16];
+    memset(copy, 0, sizeof(*copy));
+    int n = snapshot && snapshot[0] ? snprintf(path, sizeof(path), "%s.sharers", snapshot) : -1;
+    if (n <= 0 || (size_t)n >= sizeof(path)) return false;
+    char *text = player_save_export_read_small(path, PLAYER_SAVE_EXPORT_RECORD_MAX);
+    bool ok = text && player_save_export_share_parse(text, copy);
+    free(text);
+    return ok;
+}
+
+static bool player_save_export_copies_folder(bool make, char *out, size_t size) {
+    char root[NK_MAX_PATH];
+    if (!player_save_export_root(root, sizeof(root), make)) return false;
+    int n = snprintf(out, size, "%s%ccopies", root, nk_platform_path_separator());
+    if (n <= 0 || (size_t)n >= size) return false;
+    return make ? nk_platform_mkdir_p_private(out) : nk_platform_dir_exists(out);
+}
+
+static bool player_save_export_record_path(const char *disc_id, bool make, char *out,
+                                           size_t size) {
+    char copies[NK_MAX_PATH + 16];
+    if (!player_removal_disc_id_ok(disc_id) ||
+        !player_save_export_copies_folder(make, copies, sizeof(copies))) {
+        return false;
+    }
+    int n = snprintf(out, size, "%s%c%s.last", copies, nk_platform_path_separator(), disc_id);
+    return n > 0 && (size_t)n < size;
+}
+
+/* The record of disc_id's last confirmed copy: false when there is none, or it is not exactly
+   a record this code writes for that disc (then it says nothing). */
+static bool player_save_export_record_read(const char *disc_id, PlayerSaveExportCopy *copy) {
+    char path[NK_MAX_PATH + 64];
+    char disc[NK_MAX_DISC_ID_LEN];
+    char stamp[16];
+    bool ok = false;
+    memset(copy, 0, sizeof(*copy));
+    if (!player_save_export_record_path(disc_id, false, path, sizeof(path))) return false;
+    char *text = player_save_export_read_small(path, PLAYER_SAVE_EXPORT_RECORD_MAX);
+    const size_t header = sizeof(s_save_export_record_header) - 1u;
+    if (text && strncmp(text, s_save_export_record_header, header) == 0) {
+        const char *at = text + header;
+        const char *end = strchr(at, '\n');
+        if (end && (size_t)(end - at) < sizeof(copy->base)) {
+            memcpy(copy->base, at, (size_t)(end - at));
+            copy->base[end - at] = '\0';
+            at = end + 1;
+            if (player_save_export_base_parse(copy->base, disc, sizeof(disc), stamp) &&
+                nk_ascii_casecmp(disc, disc_id) == 0 &&
+                (strncmp(at, "fresh\n", 6u) == 0 || strncmp(at, "stale\n", 6u) == 0)) {
+                copy->stale = at[0] == 's';
+                ok = player_save_export_share_parse(at + 6u, copy);
+            }
+        }
+    }
+    free(text);
+    if (!ok) memset(copy, 0, sizeof(*copy));
+    return ok;
+}
+
+/* Writes the record whole beside itself, then renames it over the old one. */
+static bool player_save_export_record_write(const char *disc_id, const PlayerSaveExportCopy *copy) {
+    char path[NK_MAX_PATH + 64];
+    char temporary[NK_MAX_PATH + 72];
+    if (!player_save_export_record_path(disc_id, true, path, sizeof(path))) return false;
+    snprintf(temporary, sizeof(temporary), "%s.tmp", path);
+    FILE *file = nk_platform_fopen_private(temporary, "wb");
+    if (!file) return false;
+    bool ok = fputs(s_save_export_record_header, file) >= 0 &&
+              fprintf(file, "%s\n%s\n", copy->base, copy->stale ? "stale" : "fresh") > 0 &&
+              player_save_export_share_write(file, copy->share, copy->sharers);
+    ok = fflush(file) == 0 && ok;
+    ok = fclose(file) == 0 && ok;
+    if (ok && nk_rename_utf8(temporary, path) == 0) return true;
+    (void)nk_remove_utf8(temporary);
+    return false;
+}
+
+/* Marks a record out of date. One that cannot say so is removed: no record claims nothing,
+   while a record left "fresh" would claim a copy that is not up to date. */
+static void player_save_export_record_mark(const char *disc_id, PlayerSaveExportCopy *copy) {
+    char path[NK_MAX_PATH + 64];
+    if (copy->stale) return;
+    copy->stale = true;
+    if (player_save_export_record_write(disc_id, copy)) return;
+    if (player_save_export_record_path(disc_id, false, path, sizeof(path)) &&
+        nk_remove_utf8(path) == 0) {
+        fprintf(stderr, "SAVES_EXPORT: the note of the last copy of %s could not be marked out of "
+                        "date, so it was removed\n", disc_id);
+    } else {
+        fprintf(stderr, "SAVES_EXPORT: the note of the last copy of %s could not be marked out of "
+                        "date or removed\n", disc_id);
+    }
+}
+
+typedef struct {
+    char (*names)[NK_MAX_DISC_ID_LEN];
+    size_t count, cap;
+} PlayerSaveExportRecords;
+
+static bool player_save_export_record_name(const char *name, bool folder, void *opaque) {
+    PlayerSaveExportRecords *records = opaque;
+    size_t n = strlen(name);
+    if (folder || n <= 5u || strcmp(name + n - 5u, ".last") != 0 ||
+        n - 5u >= sizeof(records->names[0])) {
+        return true;
+    }
+    if (records->count == records->cap) {
+        size_t cap = records->cap ? records->cap * 2u : 16u;
+        void *grown = cap > PLAYER_SAVE_EXPORT_SHARERS_MAX
+                          ? NULL : realloc(records->names, cap * sizeof(records->names[0]));
+        if (!grown) return false;
+        records->names = grown;
+        records->cap = cap;
+    }
+    memcpy(records->names[records->count], name, n - 5u);
+    records->names[records->count][n - 5u] = '\0';
+    ++records->count;
+    return true;
+}
+
+/* Marks out of date each last confirmed copy that a change of disc_id's saves (or, when
+   `started`, a start of that game) makes old: that game's own, and on a start also each copy
+   whose shared saves that game claims. */
+static void player_save_export_mark_copies(const char *disc_id, bool started) {
+    char copies[NK_MAX_PATH + 16];
+    PlayerSaveExportRecords records = {0};
+    if (!player_save_export_copies_folder(false, copies, sizeof(copies))) return;
+    if (!nk_platform_list_dir(copies, player_save_export_record_name, &records)) {
+        fprintf(stderr, "SAVES_EXPORT: the notes of earlier copies could not all be read, so "
+                        "they may not say they are out of date\n");
+    }
+    for (size_t i = 0; i < records.count; ++i) {
+        PlayerSaveExportCopy copy;
+        bool own = nk_ascii_casecmp(records.names[i], disc_id) == 0;
+        if (!own && !started) continue;
+        if (!player_save_export_record_read(records.names[i], &copy)) continue;
+        if (own || player_save_export_shares(&copy, disc_id)) {
+            player_save_export_record_mark(records.names[i], &copy);
+        }
+        free(copy.sharers);
+    }
+    free(records.names);
+}
+
+/* Whether a start of disc_id can change the running copy. */
+static bool player_save_export_running_shares(const PlayerApp *app, const char *disc_id) {
+    PlayerSaveExportCopy copy;
+    if (!app->save_export_started[0]) return false;
+    if (nk_ascii_casecmp(app->save_export_disc, disc_id) == 0) return true;
+    if (!app->save_export_shared) return false;
+    bool hit = !player_save_export_sharers_read(app->save_export_snapshot, &copy) ||
+               copy.share == PLAYER_SAVE_EXPORT_SHARE_OWN || player_save_export_shares(&copy, disc_id);
+    free(copy.sharers);
+    return hit;
+}
+
+void player_app_note_save_change(PlayerApp *app, const char *disc_id) {
+    if (!app || !disc_id || !disc_id[0]) return;
+    if (app->save_export_started[0] && nk_ascii_casecmp(app->save_export_disc, disc_id) == 0) {
+        player_save_export_mark_stale(app);
+    }
+    player_save_export_mark_copies(disc_id, false);
 }
 
 void player_app_note_game_started(PlayerApp *app, const char *disc_id) {
-    if (!app || !disc_id || !disc_id[0] || !app->save_export_started[0]) return;
-    /* N2: a copy holding shared saves on the shared Memory Stick can be changed by any game
-       that shares them. Which games those are is in the stick's claims record, read only
-       under the stick lock, so any game started on the shared stick counts; a copy with only
-       this game's own saves is out of date only when this game starts. */
-    if (app->save_export_shared || nk_ascii_casecmp(app->save_export_disc, disc_id) == 0) {
-        player_save_export_mark_stale(app);
+    if (!app || !disc_id || !disc_id[0]) return;
+    /* N2: a copy holding shared saves can be changed by a start of a game that claims one of
+       them; which games those are was listed with the snapshot, under the stick lock. */
+    if (player_save_export_running_shares(app, disc_id)) player_save_export_mark_stale(app);
+    player_save_export_mark_copies(disc_id, true);
+}
+
+static void player_save_export_launch_begin(PlayerApp *app, const char *disc_id) {
+    app->save_export_launch_marked = false;
+    app->save_export_launch_snapshot[0] = '\0';
+    if (!disc_id || !disc_id[0] || app->save_export_stale ||
+        !player_save_export_running_shares(app, disc_id)) {
+        return;
     }
+    player_save_export_mark_stale(app);
+    app->save_export_launch_marked = true;
+    snprintf(app->save_export_launch_snapshot, sizeof(app->save_export_launch_snapshot), "%s",
+             app->save_export_snapshot);
+}
+
+void player_app_save_export_launch_settled(PlayerApp *app, const char *disc_id, bool started) {
+    if (!app) return;
+    bool marked = app->save_export_launch_marked;
+    const char *snapshot = app->save_export_launch_snapshot;
+    app->save_export_launch_marked = false;
+    if (started) {
+        if (disc_id) player_app_note_game_started(app, disc_id);
+    } else if (marked && app->save_export_started[0] &&
+               strcmp(app->save_export_snapshot, snapshot) == 0) {
+        /* No game started: the mark this launch put on the running copy is taken back. Nothing
+           else can mark it meanwhile, since every save change waits for the launch. */
+        char mark[NK_MAX_PATH + 16];
+        int n = snapshot[0] ? snprintf(mark, sizeof(mark), "%s.stale", snapshot) : -1;
+        app->save_export_stale = false;
+        if (n > 0 && (size_t)n < sizeof(mark) && nk_platform_file_exists(mark) &&
+            nk_remove_utf8(mark) != 0) {
+            app->save_export_stale = true;  /* the private mark stays, so the copy stays marked */
+        }
+    } else if (marked && snapshot[0]) {
+        /* The copy was confirmed while the launch ran, and its record took the mark. */
+        const char *base = strrchr(snapshot, nk_platform_path_separator());
+        char disc[NK_MAX_DISC_ID_LEN];
+        char stamp[16];
+        PlayerSaveExportCopy copy;
+        base = base ? base + 1 : snapshot;
+        if (player_save_export_base_parse(base, disc, sizeof(disc), stamp) &&
+            player_save_export_record_read(disc, &copy)) {
+            if (copy.stale && strcmp(copy.base, base) == 0) {
+                copy.stale = false;
+                (void)player_save_export_record_write(disc, &copy);  /* else it stays marked */
+            }
+            free(copy.sharers);
+        }
+    }
+    app->save_export_launch_snapshot[0] = '\0';
+}
+
+/* Bring In wrote the save onto the active stick (PSP/SAVEDATA/<name>). */
+static bool player_bring_in_on_stick(const NkMemstickPlanUnit *unit) {
+    char saves[NK_MAX_PATH];
+    char real[NK_MAX_PATH];
+    char target[NK_MAX_PATH * 2];
+    NkMemstickPaths paths;
+    char sep = nk_platform_path_separator();
+    if (!memchr(unit->name, '\0', sizeof(unit->name)) || !unit->name[0] ||
+        strchr(unit->name, '/') || strchr(unit->name, '\\') || strcmp(unit->name, ".") == 0 ||
+        strcmp(unit->name, "..") == 0 || !nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) ||
+        !nk_platform_real_path(saves, real, sizeof(real)) || !nk_memstick_layout_paths(real, &paths)) {
+        return false;
+    }
+    int n = snprintf(target, sizeof(target), "%s%cPSP%cSAVEDATA%c%s", paths.stick, sep, sep, sep,
+                     unit->name);
+    return n > 0 && (size_t)n < sizeof(target) && !nk_platform_path_missing(target);
 }
 
 void player_app_note_bring_in(PlayerApp *app, int game_index, NkMemstickCollisionResult result,
@@ -12254,11 +12707,49 @@ void player_app_note_bring_in(PlayerApp *app, int game_index, NkMemstickCollisio
     /* N1: a brought-in save that became the active one changed this game's saves. A kept copy
        (Kept copies is not in the export) or an identical one changed nothing the copy holds. */
     if (!app || game_index < 0 || game_index >= app->game_count || !unit ||
-        result != NK_MEMSTICK_COLLISION_COPIED || unit->decision == NK_MEMSTICK_PLAN_KEEP ||
-        unit->decision == NK_MEMSTICK_PLAN_DEDUPLICATE) {
+        unit->decision == NK_MEMSTICK_PLAN_KEEP || unit->decision == NK_MEMSTICK_PLAN_DEDUPLICATE) {
         return;
     }
-    player_app_note_save_change(app, app->games[game_index].disc_id);
+    /* A Bring In that failed after it put the save in place (the folder sync or its receipt
+       could not be written: an I/O failure, nk_memstick_savedata_bring_in) still changed the
+       active saves. A refusal before that (a conflict, a stick in use, a changed source) put
+       nothing there, even when a save of that name is already on the stick. */
+    if (result != NK_MEMSTICK_COLLISION_COPIED &&
+        (result != NK_MEMSTICK_COLLISION_IO || !player_bring_in_on_stick(unit))) {
+        return;
+    }
+    player_saves_note_stick_change(app, app->games[game_index].disc_id);
+}
+
+/* The copy's folder name and time from its snapshot name. */
+static void player_save_export_copy_names(const char *base, char *folder, size_t folder_size,
+                                          char *when, size_t when_size) {
+    char disc[NK_MAX_DISC_ID_LEN];
+    char stamp[16];
+    if (!player_save_export_base_parse(base, disc, sizeof(disc), stamp)) {
+        snprintf(folder, folder_size, "%s", base);
+        snprintf(when, when_size, "the time of that copy");
+        return;
+    }
+    snprintf(folder, folder_size, "%s saves %s", disc, base + strlen(disc) + 1u);
+    if (!player_save_export_stamp_text(stamp, when, when_size)) snprintf(when, when_size, "%s", stamp);
+}
+
+PlayerSaveExportNote player_app_save_export_last_text(const PlayerApp *app, const char *disc_id,
+                                                      char *out, size_t size) {
+    PlayerSaveExportCopy copy;
+    char folder[96];
+    char when[24];
+    if (out && size) out[0] = '\0';
+    if (!app || !disc_id || !out || size == 0u || !player_save_export_record_read(disc_id, &copy)) {
+        return PLAYER_SAVE_EXPORT_NOTE_NONE;
+    }
+    free(copy.sharers);
+    player_save_export_copy_names(copy.base, folder, sizeof(folder), when, sizeof(when));
+    snprintf(out, size,
+             copy.stale ? NK_UI_STR(ADAPTER_SAVES_EXPORT_LAST_STALE_FORMAT)
+                        : NK_UI_STR(ADAPTER_SAVES_EXPORT_LAST_FORMAT), folder, when);
+    return copy.stale ? PLAYER_SAVE_EXPORT_NOTE_WARNING : PLAYER_SAVE_EXPORT_NOTE_NEUTRAL;
 }
 
 const char *player_app_save_export_status(const PlayerApp *app, const char *disc_id, char *out,
@@ -12415,7 +12906,8 @@ static bool player_save_export_copy(const char *from, const char *to, bool folde
 /* The title's units on the READY stick, exactly the ones Back up takes (player_saves_zip_stick),
    read under the stick lock, at their paths on the stick. */
 static int player_save_export_stick(PlayerApp *app, int game_index, const char *saves,
-                                    bool *shared, char *error, size_t error_size) {
+                                    bool *shared, char **sharers, bool *sharers_known,
+                                    char *error, size_t error_size) {
     PlayerStick stick;
     const char **paths;
     uint8_t before[32];
@@ -12464,6 +12956,12 @@ static int player_save_export_stick(PlayerApp *app, int game_index, const char *
         }
     }
     free(paths);
+    /* N2: the other games that claim one of these units, listed now under the stick lock. */
+    if (status > 0 && *shared) {
+        *sharers = stick.sharers_known ? stick.sharers : NULL;
+        if (stick.sharers_known) stick.sharers = NULL;
+        *sharers_known = stick.sharers_known && *sharers != NULL;
+    }
     player_stick_close(&stick);
     return status;
 }
@@ -12561,6 +13059,8 @@ PlayerSavesResult player_app_save_export_prepare(PlayerApp *app, int game_index,
     const GameRecord *game;
     unsigned backup_count = 0u;
     bool shared = false;
+    char *sharers = NULL;
+    bool sharers_known = false;
     unsigned char nonce[8];
     char suffix[sizeof(nonce) * 2u + 1u];
     int got_saves;
@@ -12615,7 +13115,8 @@ PlayerSavesResult player_app_save_export_prepare(PlayerApp *app, int game_index,
     snprintf(saves, sizeof(saves), "%s%cSaves", snapshot, sep);
     snprintf(backups, sizeof(backups), "%s%cBackups", snapshot, sep);
     if (place == PLAYER_SAVES_SHARED_STICK) {
-        got_saves = player_save_export_stick(app, game_index, saves, &shared, error, error_size);
+        got_saves = player_save_export_stick(app, game_index, saves, &shared, &sharers,
+                                             &sharers_known, error, error_size);
     } else {
         /* Back up takes the whole save folder (player_saves_zip); so does the copy. */
         char folder[NK_MAX_PATH];
@@ -12640,16 +13141,36 @@ PlayerSavesResult player_app_save_export_prepare(PlayerApp *app, int game_index,
                                                                  &backup_count, error,
                                                                  error_size);
     if (got_saves < 0 || got_backups < 0 || (got_saves == 0 && got_backups == 0)) {
+        free(sharers);
         (void)player_app_save_export_discard(snapshot);
         snapshot[0] = '\0';
         return got_saves < 0 || got_backups < 0 ? PLAYER_SAVES_FAILED : PLAYER_SAVES_NOTHING;
     }
+    /* N2: beside the snapshot (never in it: the host copies the snapshot's children), the
+       other games that claim one of its shared saves, so only their starts mark it. */
+    bool sharers_written = true;
+    if (got_saves > 0 && shared) {
+        char path[NK_MAX_PATH + 16];
+        int p = snprintf(path, sizeof(path), "%s.sharers", snapshot);
+        FILE *file = p > 0 && (size_t)p < sizeof(path) ? nk_platform_fopen_private(path, "wbx")
+                                                       : NULL;
+        sharers_written = file != NULL &&
+                          player_save_export_share_write(file, sharers_known
+                                                                   ? PLAYER_SAVE_EXPORT_SHARE_LISTED
+                                                                   : PLAYER_SAVE_EXPORT_SHARE_UNKNOWN,
+                                                         sharers);
+        if (file) sharers_written = fclose(file) == 0 && sharers_written;
+    }
+    free(sharers);
     n = snprintf(name, name_size, "%s saves %s-%s", game->disc_id, stamp, suffix);
-    if (n <= 0 || (size_t)n >= name_size) {
+    if (!sharers_written || n <= 0 || (size_t)n >= name_size) {
         (void)player_app_save_export_discard(snapshot);
         snapshot[0] = '\0';
         name[0] = '\0';
-        player_saves_error(error, error_size, "Nothing was copied out.");
+        player_saves_error(error, error_size,
+                           sharers_written ? "Nothing was copied out."
+                                           : "Couldn't make a temporary copy on this device. No "
+                                             "saves were exported.");
         return PLAYER_SAVES_FAILED;
     }
     if (counts) {
@@ -12710,14 +13231,38 @@ bool player_app_save_export_discard(const char *snapshot) {
         nk_remove_utf8(committed) != 0) {
         return false;
     }
+    n = snprintf(committed, sizeof(committed), "%s.sharers", snapshot);
+    if (n > 0 && (size_t)n < sizeof(committed) && nk_platform_file_exists(committed) &&
+        nk_remove_utf8(committed) != 0) {
+        return false;
+    }
     return nk_remove_utf8(reservation) == 0;
 }
+
+/* How a notice is worded when its game's Saves page shows it. A confirmed copy, and the last
+   one an attempt leaves in place, are described as their record says then, so a start or a
+   change after the result came in still shows (#4495 round 6). */
+typedef enum {
+    PLAYER_SAVE_EXPORT_NOTICE_TEXT = 0,  /* the text as it was given */
+    PLAYER_SAVE_EXPORT_NOTICE_RESULT,    /* an attempt's result, then the last checked copy */
+    PLAYER_SAVE_EXPORT_NOTICE_DONE,      /* this request's confirmed copy */
+    PLAYER_SAVE_EXPORT_NOTICE_RECOVERED  /* a copy confirmed before Nakagawa closed */
+} PlayerSaveExportNoticeForm;
 
 typedef struct PlayerSaveExportNotice {
     struct PlayerSaveExportNotice *next;
     char disc_id[NK_MAX_DISC_ID_LEN];
-    char text[1024];
+    char text[PLAYER_SAVE_EXPORT_REPLY_MAX + 512];
     PlayerSaveExportNote kind;
+    PlayerSaveExportNoticeForm form;
+    /* DONE and RECOVERED: the copy, whether its record was kept, and whether it was out of
+       date when the result came in. */
+    char base[NK_MAX_DISC_ID_LEN + 40];
+    bool recorded;
+    bool stale;
+    unsigned files;
+    char where[256];
+    char started[24];
 } PlayerSaveExportNotice;
 
 static PlayerSaveExportNotice **player_save_export_notice_slot(PlayerApp *app, const char *disc_id) {
@@ -12726,34 +13271,219 @@ static PlayerSaveExportNotice **player_save_export_notice_slot(PlayerApp *app, c
     return slot;
 }
 
-void player_app_save_export_notice(PlayerApp *app, const char *disc_id,
-                                   PlayerSaveExportNote kind, const char *text) {
-    if (!app || !disc_id || !disc_id[0] || !text || !text[0]) return;
+/* disc_id's notice, emptied (a later one for the same disc replaces it), or NULL. */
+static PlayerSaveExportNotice *player_save_export_notice_put(PlayerApp *app, const char *disc_id) {
     PlayerSaveExportNotice **slot = player_save_export_notice_slot(app, disc_id);
     if (!*slot) *slot = calloc(1u, sizeof(**slot));
     PlayerSaveExportNotice *notice = *slot;
+    if (!notice) return NULL;
+    PlayerSaveExportNotice *next = notice->next;
+    memset(notice, 0, sizeof(*notice));
+    notice->next = next;
+    snprintf(notice->disc_id, sizeof(notice->disc_id), "%s", disc_id);
+    return notice;
+}
+
+void player_app_save_export_notice(PlayerApp *app, const char *disc_id,
+                                   PlayerSaveExportNote kind, const char *text) {
+    if (!app || !disc_id || !disc_id[0] || !text || !text[0]) return;
+    PlayerSaveExportNotice *notice = player_save_export_notice_put(app, disc_id);
     if (!notice) {
         fprintf(stderr, "SAVES_EXPORT: could not keep the notice for %s: %s\n", disc_id, text);
         return;
     }
-    snprintf(notice->disc_id, sizeof(notice->disc_id), "%s", disc_id);
     snprintf(notice->text, sizeof(notice->text), "%s", text);
     notice->kind = kind;
+}
+
+/* Whether a confirmed copy is out of date now: as its record says. A copy whose record is gone
+   or was replaced (a record that could not take a mark is removed) counts as out of date; one
+   that was never recorded keeps what was known when its result came in. */
+static bool player_save_export_copy_stale(const PlayerSaveExportNotice *notice) {
+    PlayerSaveExportCopy copy;
+    if (!notice->recorded) return notice->stale;
+    if (!player_save_export_record_read(notice->disc_id, &copy)) return true;
+    bool stale = strcmp(copy.base, notice->base) != 0 || copy.stale;
+    free(copy.sharers);
+    return stale;
+}
+
+/* The notice's words now, in out (size bytes), and its kind. */
+static PlayerSaveExportNote player_save_export_notice_words(const PlayerSaveExportNotice *notice,
+                                                            char *out, size_t size) {
+    char folder[96];
+    char when[24];
+    PlayerSaveExportNote kind = notice->kind;
+    size_t used;
+    out[0] = '\0';
+    switch (notice->form) {
+    case PLAYER_SAVE_EXPORT_NOTICE_DONE: {
+        bool stale = player_save_export_copy_stale(notice);
+        snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_EXPORT_DONE_FORMAT), notice->files,
+                 notice->files == 1u ? "" : "s", notice->where,
+                 notice->started[0] ? notice->started : "the start of the copy",
+                 stale ? NK_UI_STR(ADAPTER_SAVES_EXPORT_DONE_STALE)
+                       : NK_UI_STR(ADAPTER_SAVES_EXPORT_DONE_FRESH));
+        kind = PLAYER_SAVE_EXPORT_NOTE_DONE;
+        /* A copy with no note cannot be marked later. Out of date already, its text says to
+           copy again; up to date, it says that no later warning will come. */
+        if (!notice->recorded && !stale) {
+            used = strlen(out);
+            if (used < size) {
+                snprintf(out + used, size - used, "%s",
+                         NK_UI_STR(ADAPTER_SAVES_EXPORT_NOT_RECORDED));
+            }
+            kind = PLAYER_SAVE_EXPORT_NOTE_WARNING;
+        }
+        return kind;
+    }
+    case PLAYER_SAVE_EXPORT_NOTICE_RECOVERED: {
+        bool stale = player_save_export_copy_stale(notice);
+        player_save_export_copy_names(notice->base, folder, sizeof(folder), when, sizeof(when));
+        snprintf(out, size,
+                 stale ? NK_UI_STR(ADAPTER_SAVES_EXPORT_COMMITTED_STALE_FORMAT)
+                       : NK_UI_STR(ADAPTER_SAVES_EXPORT_COMMITTED_FORMAT), folder, when);
+        /* Its text already says to copy again if anything was played since then. */
+        return stale ? PLAYER_SAVE_EXPORT_NOTE_WARNING : PLAYER_SAVE_EXPORT_NOTE_DONE;
+    }
+    case PLAYER_SAVE_EXPORT_NOTICE_RESULT: {
+        PlayerSaveExportCopy copy;
+        snprintf(out, size, "%s", notice->text);
+        if (!player_save_export_record_read(notice->disc_id, &copy)) {
+            return out[0] ? kind : PLAYER_SAVE_EXPORT_NOTE_NONE;
+        }
+        free(copy.sharers);
+        player_save_export_copy_names(copy.base, folder, sizeof(folder), when, sizeof(when));
+        used = strlen(out);
+        if (used == 0u) {
+            /* Cancelled: nothing but the copy the player already has. */
+            snprintf(out, size,
+                     copy.stale ? NK_UI_STR(ADAPTER_SAVES_EXPORT_LAST_STALE_FORMAT)
+                                : NK_UI_STR(ADAPTER_SAVES_EXPORT_LAST_FORMAT), folder, when);
+            kind = copy.stale ? PLAYER_SAVE_EXPORT_NOTE_WARNING : PLAYER_SAVE_EXPORT_NOTE_NEUTRAL;
+        } else if (used < size) {
+            /* After the attempt's own words, kept short: the copy by its time. */
+            snprintf(out + used, size - used,
+                     copy.stale ? NK_UI_STR(ADAPTER_SAVES_EXPORT_LAST_SHORT_STALE_FORMAT)
+                                : NK_UI_STR(ADAPTER_SAVES_EXPORT_LAST_SHORT_FORMAT), when);
+        }
+        return out[0] ? kind : PLAYER_SAVE_EXPORT_NOTE_NONE;
+    }
+    case PLAYER_SAVE_EXPORT_NOTICE_TEXT:
+    default:
+        break;
+    }
+    snprintf(out, size, "%s", notice->text);
+    return kind;
 }
 
 PlayerSaveExportNote player_app_take_save_export_notice(PlayerApp *app, const char *disc_id,
                                                         char *text, size_t size) {
     PlayerSaveExportNote kind;
+    char words[2048];
     if (text && size) text[0] = '\0';
     if (!app || !disc_id || !disc_id[0]) return PLAYER_SAVE_EXPORT_NOTE_NONE;
     PlayerSaveExportNotice **slot = player_save_export_notice_slot(app, disc_id);
     PlayerSaveExportNotice *notice = *slot;
     if (!notice) return PLAYER_SAVE_EXPORT_NOTE_NONE;
-    kind = notice->kind;
-    if (text && size) snprintf(text, size, "%s", notice->text);
+    kind = player_save_export_notice_words(notice, words, sizeof(words));
+    if (text && size) snprintf(text, size, "%s", words);
     *slot = notice->next;
     free(notice);
     return kind;
+}
+
+/* The running copy becomes disc_id's last confirmed copy. A copy that cannot be recorded
+   leaves no record behind: an older one would describe a copy that is no longer the last. */
+static bool player_save_export_promote(PlayerApp *app, const char *disc_id, char *base_out,
+                                       size_t base_size) {
+    PlayerSaveExportCopy copy;
+    PlayerSaveExportCopy listed;
+    char disc[NK_MAX_DISC_ID_LEN];
+    char stamp[16];
+    char path[NK_MAX_PATH + 64];
+    const char *snapshot = app->save_export_snapshot;
+    const char *base = strrchr(snapshot, nk_platform_path_separator());
+    bool ok = false;
+    base = base ? base + 1 : snapshot;
+    memset(&copy, 0, sizeof(copy));
+    if (base_size) base_out[0] = '\0';
+    if (strlen(base) < sizeof(copy.base) &&
+        player_save_export_base_parse(base, disc, sizeof(disc), stamp) &&
+        nk_ascii_casecmp(disc, disc_id) == 0) {
+        memcpy(copy.base, base, strlen(base) + 1u);
+        snprintf(base_out, base_size, "%s", copy.base);
+        copy.stale = app->save_export_stale;
+        copy.share = PLAYER_SAVE_EXPORT_SHARE_OWN;
+        if (app->save_export_shared) {
+            copy.share = PLAYER_SAVE_EXPORT_SHARE_UNKNOWN;
+            if (player_save_export_sharers_read(snapshot, &listed) &&
+                listed.share != PLAYER_SAVE_EXPORT_SHARE_OWN) {
+                copy.share = listed.share;
+                copy.sharers = listed.sharers;
+            } else {
+                free(listed.sharers);
+            }
+        }
+        ok = player_save_export_record_write(disc_id, &copy);
+        free(copy.sharers);
+    }
+    if (!ok && player_save_export_record_path(disc_id, false, path, sizeof(path)) &&
+        !nk_platform_path_missing(path) && nk_remove_utf8(path) != 0) {
+        fprintf(stderr, "SAVES_EXPORT: the note of an older copy of %s could not be removed\n",
+                disc_id);
+    }
+    return ok;
+}
+
+void player_app_save_export_finish(PlayerApp *app, const char *disc_id,
+                                   const PlayerSaveExportReport *result) {
+    PlayerSaveExportReport report;
+    PlayerSaveExportCopy copy;
+    PlayerSaveExportNotice *notice = NULL;
+    bool wanted = true;
+    char text[PLAYER_SAVE_EXPORT_REPLY_MAX + 512];
+    char words[2048];
+    if (!app || !disc_id || !disc_id[0] || !result) return;
+    report = *result;
+    report.stale = app->save_export_stale;
+    if (report.outcome == PLAYER_SAVE_EXPORT_DONE) {
+        char base[NK_MAX_DISC_ID_LEN + 40];
+        bool recorded = player_save_export_promote(app, disc_id, base, sizeof(base));
+        notice = player_save_export_notice_put(app, disc_id);
+        if (notice) {
+            notice->form = PLAYER_SAVE_EXPORT_NOTICE_DONE;
+            notice->kind = PLAYER_SAVE_EXPORT_NOTE_DONE;
+            snprintf(notice->base, sizeof(notice->base), "%s", base);
+            notice->recorded = recorded;
+            notice->stale = report.stale;
+            notice->files = report.files;
+            snprintf(notice->where, sizeof(notice->where), "%s", report.where);
+            snprintf(notice->started, sizeof(notice->started), "%s", report.started);
+        }
+    } else {
+        PlayerSaveExportNote kind = player_save_export_message(&report, text, sizeof(text));
+        bool last = player_save_export_record_read(disc_id, &copy);
+        free(copy.sharers);
+        /* A cancelled picker says nothing unless there is a last copy to describe. */
+        wanted = text[0] || last;
+        notice = wanted ? player_save_export_notice_put(app, disc_id) : NULL;
+        if (notice) {
+            notice->form = PLAYER_SAVE_EXPORT_NOTICE_RESULT;
+            notice->kind = kind;
+            snprintf(notice->text, sizeof(notice->text), "%s", text);
+        }
+    }
+    if (notice && player_save_export_notice_words(notice, words, sizeof(words)) !=
+                      PLAYER_SAVE_EXPORT_NOTE_NONE) {
+        fprintf(stderr, "SAVES_EXPORT %s: %s\n", disc_id, words);
+    } else if (!notice && wanted) {
+        fprintf(stderr, "SAVES_EXPORT: could not keep the result for %s\n", disc_id);
+    }
+    app->save_export_started[0] = '\0';
+    app->save_export_stale = false;
+    app->save_export_shared = false;
+    app->save_export_snapshot[0] = '\0';
 }
 
 void player_app_clear_save_export_notices(PlayerApp *app) {
@@ -12808,7 +13538,6 @@ static bool player_save_export_recover_one(const char *name, bool folder, void *
     ++recovery->attempts;
     /* The export folder's own name: "<disc> saves <stamp>-<hex>" (player_app_save_export_prepare). */
     char export_folder[96], committed[NK_MAX_PATH + 16], stale_mark[NK_MAX_PATH + 16], note[640];
-    char when[24];
     snprintf(export_folder, sizeof(export_folder), "%s saves %.*s", disc, 32, name + disc_len + 1u);
     int c = snprintf(committed, sizeof(committed), "%s.committed", snapshot);
     /* The host writes this only after the marker was removed and the final listing checked. */
@@ -12817,7 +13546,24 @@ static bool player_save_export_recover_one(const char *name, bool folder, void *
     /* N3: the out-of-date mark the player wrote while this copy ran, beside the receipt. */
     int s = snprintf(stale_mark, sizeof(stale_mark), "%s.stale", snapshot);
     bool was_stale = s > 0 && (size_t)s < sizeof(stale_mark) && nk_platform_file_exists(stale_mark);
-    if (!player_save_export_stamp_text(stamp, when, sizeof(when))) snprintf(when, sizeof(when), "%s", stamp);
+    /* A committed copy is a confirmed one: it becomes the disc's last copy, with its mark and
+       the list of games that share its saves, before the files beside it go. */
+    bool recorded = false;
+    if (was_committed) {
+        PlayerSaveExportCopy copy;
+        char sharers[NK_MAX_PATH + 16];
+        int l = snprintf(sharers, sizeof(sharers), "%s.sharers", snapshot);
+        memset(&copy, 0, sizeof(copy));
+        if (l > 0 && (size_t)l < sizeof(sharers) && nk_platform_path_missing(sharers)) {
+            copy.share = PLAYER_SAVE_EXPORT_SHARE_OWN;
+        } else if (!player_save_export_sharers_read(snapshot, &copy)) {
+            copy.share = PLAYER_SAVE_EXPORT_SHARE_UNKNOWN;
+        }
+        copy.stale = was_stale;
+        snprintf(copy.base, sizeof(copy.base), "%.*s", (int)(n - (sizeof(suffix) - 1u)), name);
+        recorded = player_save_export_record_write(disc, &copy);
+        free(copy.sharers);
+    }
     bool cleared = nk_platform_path_missing(snapshot) ? nk_remove_utf8(reservation) == 0
                                                       : player_app_save_export_discard(snapshot);
     if (was_committed && !nk_platform_path_missing(committed)) (void)nk_remove_utf8(committed);
@@ -12825,14 +13571,18 @@ static bool player_save_export_recover_one(const char *name, bool folder, void *
     if (!cleared) fprintf(stderr, "SAVES_EXPORT: interrupted snapshot could not be removed for %s\n", disc);
     if (!was_committed) {
         snprintf(note, sizeof(note), NK_UI_STR(ADAPTER_SAVES_EXPORT_INTERRUPTED_FORMAT), export_folder);
+        player_app_save_export_notice(recovery->app, disc, PLAYER_SAVE_EXPORT_NOTE_WARNING, note);
     } else {
-        snprintf(note, sizeof(note),
-                 was_stale ? NK_UI_STR(ADAPTER_SAVES_EXPORT_COMMITTED_STALE_FORMAT)
-                           : NK_UI_STR(ADAPTER_SAVES_EXPORT_COMMITTED_FORMAT), export_folder, when);
+        PlayerSaveExportNotice *notice = player_save_export_notice_put(recovery->app, disc);
+        if (notice) {
+            notice->form = PLAYER_SAVE_EXPORT_NOTICE_RECOVERED;
+            notice->kind = was_stale ? PLAYER_SAVE_EXPORT_NOTE_WARNING : PLAYER_SAVE_EXPORT_NOTE_DONE;
+            snprintf(notice->base, sizeof(notice->base), "%.*s",
+                     (int)(n - (sizeof(suffix) - 1u)), name);
+            notice->recorded = recorded;
+            notice->stale = was_stale;
+        }
     }
-    player_app_save_export_notice(recovery->app, disc,
-                                  was_committed && !was_stale ? PLAYER_SAVE_EXPORT_NOTE_DONE
-                                                              : PLAYER_SAVE_EXPORT_NOTE_WARNING, note);
     /* Once in the library too, through its existing notice line, if that line is free. */
     if (!recovery->app->library_notice[0]) {
         snprintf(recovery->app->library_notice, sizeof(recovery->app->library_notice),
@@ -12932,7 +13682,7 @@ bool player_save_export_parse(const char *answer, PlayerSaveExportReport *out) {
 
 PlayerSaveExportNote player_save_export_message(const PlayerSaveExportReport *report,
                                                 char *text, size_t size) {
-    static const char unchanged[] = "This copy did not change your saves in Nakagawa.";
+    const char *unchanged = NK_UI_STR(ADAPTER_SAVES_EXPORT_UNCHANGED);
     if (!text || size == 0u) return PLAYER_SAVE_EXPORT_NOTE_NONE;
     text[0] = '\0';
     if (!report) return PLAYER_SAVE_EXPORT_NOTE_NONE;
@@ -12941,7 +13691,8 @@ PlayerSaveExportNote player_save_export_message(const PlayerSaveExportReport *re
         snprintf(text, size, NK_UI_STR(ADAPTER_SAVES_EXPORT_DONE_FORMAT), report->files,
                  report->files == 1u ? "" : "s", report->where,
                  report->started[0] ? report->started : "the start of the copy",
-                 report->stale ? NK_UI_STR(ADAPTER_SAVES_EXPORT_DONE_STALE) : "");
+                 report->stale ? NK_UI_STR(ADAPTER_SAVES_EXPORT_DONE_STALE)
+                               : NK_UI_STR(ADAPTER_SAVES_EXPORT_DONE_FRESH));
         return PLAYER_SAVE_EXPORT_NOTE_DONE;
     case PLAYER_SAVE_EXPORT_CANCELLED:
         return PLAYER_SAVE_EXPORT_NOTE_NONE;
@@ -12950,21 +13701,15 @@ PlayerSaveExportNote player_save_export_message(const PlayerSaveExportReport *re
         return PLAYER_SAVE_EXPORT_NOTE_WARNING;
     case PLAYER_SAVE_EXPORT_NOT_NEW:
         if (report->where[0]) {
-            snprintf(text, size, "Nakagawa could not confirm a new folder named \"%s\" (Android gave "
-                     "\"%s\"), so Nakagawa copied nothing into it and deleted nothing. Try Copy "
-                     "saves out again, or pick another folder. %s", report->requested,
+            snprintf(text, size, NK_UI_STR(ADAPTER_SAVES_EXPORT_NOT_NEW_FORMAT), report->requested,
                      report->where, unchanged);
         } else {
-            snprintf(text, size, "Nakagawa could not confirm a new folder named \"%s\" (Android gave one "
-                     "whose name could not be shown), so Nakagawa copied nothing into it and "
-                     "deleted nothing. Try Copy saves out again, or pick another folder. %s",
+            snprintf(text, size, NK_UI_STR(ADAPTER_SAVES_EXPORT_NOT_NEW_UNNAMED_FORMAT),
                      report->requested, unchanged);
         }
         return PLAYER_SAVE_EXPORT_NOTE_WARNING;
     case PLAYER_SAVE_EXPORT_FAILED:
-        snprintf(text, size, "The copy did not finish. Check that the folder is writable and has "
-                 "room, or pick another folder. \"%s\" is marked INCOMPLETE. You can delete it if "
-                 "it only contains files from this attempt.%s%s%s", report->where,
+        snprintf(text, size, NK_UI_STR(ADAPTER_SAVES_EXPORT_FAILED_FORMAT), report->where,
                  report->item[0] ? " Last item: \"" : "", report->item,
                  report->item[0] ? "\"." : "");
         return PLAYER_SAVE_EXPORT_NOTE_WARNING;
@@ -12973,9 +13718,7 @@ PlayerSaveExportNote player_save_export_message(const PlayerSaveExportReport *re
         return PLAYER_SAVE_EXPORT_NOTE_WARNING;
     case PLAYER_SAVE_EXPORT_UNKNOWN:
     default:
-        snprintf(text, size, "Nakagawa could not confirm whether this copy finished. Look for "
-                 "\"%s\" in the folder you picked. Do not rely on this attempt. Choose Copy saves "
-                 "out again for a new, checked copy. %s", report->requested,
+        snprintf(text, size, NK_UI_STR(ADAPTER_SAVES_EXPORT_UNKNOWN_FORMAT), report->requested,
                  unchanged);
         return PLAYER_SAVE_EXPORT_NOTE_WARNING;
     }

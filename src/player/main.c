@@ -884,8 +884,6 @@ static void player_end_save_export(void) {
 
 static void player_report_save_export(PlayerApp *app, const char *answer) {
     PlayerSaveExportReport report;
-    char text[PLAYER_SAVE_EXPORT_REPLY_MAX + 512];
-    PlayerSaveExportNote kind;
     if (strcmp(answer, "picking") == 0 || strcmp(answer, "copying") == 0) {
         app->save_export_phase = strcmp(answer, "picking") == 0
                                      ? PLAYER_SAVE_EXPORT_PICKING : PLAYER_SAVE_EXPORT_COPYING;
@@ -898,16 +896,11 @@ static void player_report_save_export(PlayerApp *app, const char *answer) {
     }
     snprintf(report.requested, sizeof(report.requested), "%s", s_export_name);
     snprintf(report.started, sizeof(report.started), "%s", app->save_export_started);
-    report.stale = app->save_export_stale;
-    kind = player_save_export_message(&report, text, sizeof(text));
+    /* A confirmed copy becomes the disc's last copy before its snapshot (and the files beside
+       it) goes; any other result keeps the last copy as it was (#4495). */
+    player_app_save_export_finish(app, s_export_disc, &report);
     player_end_save_export();
     app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
-    app->save_export_started[0] = '\0';
-    app->save_export_stale = false;
-    app->save_export_shared = false;
-    app->save_export_snapshot[0] = '\0';
-    if (text[0]) fprintf(stderr, "SAVES_EXPORT %s: %s\n", s_export_disc, text);
-    player_app_save_export_notice(app, s_export_disc, kind, text);
 }
 
 /* Snapshot first, so the host reads a copy that a game started meanwhile cannot change, then
@@ -5172,6 +5165,7 @@ static PlayerLaunchJob *player_launch_job_poll(PlayerApp *app, PlayerLaunchJob *
                             "game started.\n", job->work.game.disc_id);
             app->launch_pending = false;
             app->launch_pending_disc_id[0] = '\0';
+            player_app_save_export_launch_settled(app, job->work.game.disc_id, false);
             player_achievements_stop_channel(run);
             player_launch_work_release(&job->work);
             free(job);

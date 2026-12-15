@@ -4277,6 +4277,7 @@ void nk_memstick_game_units_free(NkMemstickGameUnits *units) {
     if (!units) return;
     free(units->units);
     free(units->unclaimed);
+    free(units->sharing);
     claims_list_free(units->names, units->name_count);
     memset(units, 0, sizeof(*units));
 }
@@ -4417,17 +4418,23 @@ static NkMemstickOwnershipResult owner_classify(const NkMemstickSavePlan *plan,
                                                 NkMemstickGameUnits *out) {
     OwnerUnits mine = {0}, unclaimed = {0};
     NkMemstickPlanUnit key;
+    bool *sharing = calloc(game_count, sizeof(*sharing));
+    if (!sharing) return NK_MEMSTICK_OWNERSHIP_IO;
     for (size_t u = 0; u < units->count; ++u) {
         NkMemstickOwnedUnit unit = units->items[u];
         memset(&key, 0, sizeof(key));
         owner_split(unit.path, &key);
-        unsigned rules = 0u;
+        unsigned rules = owner_rules(plan, &games[game], present[game] ? &claims[game] : NULL,
+                                     &brought[game], &unit, &key);
         bool others = false;
         for (size_t g = 0; g < game_count; ++g) {
+            if (g == game) continue;
             unsigned found = owner_rules(plan, &games[g], present[g] ? &claims[g] : NULL,
                                          &brought[g], &unit, &key);
-            if (g == game) rules = found;
-            else if (found) others = true;
+            if (!found) continue;
+            others = true;
+            /* Which other games share the queried game's units (#4495). */
+            if (rules) sharing[g] = true;
         }
         bool ok = true;
         if (rules) {
@@ -4442,6 +4449,7 @@ static NkMemstickOwnershipResult owner_classify(const NkMemstickSavePlan *plan,
         if (!ok) {
             free(mine.items);
             free(unclaimed.items);
+            free(sharing);
             return NK_MEMSTICK_OWNERSHIP_IO;
         }
     }
@@ -4449,6 +4457,8 @@ static NkMemstickOwnershipResult owner_classify(const NkMemstickSavePlan *plan,
     out->unit_count = mine.count;
     out->unclaimed = unclaimed.items;
     out->unclaimed_count = unclaimed.count;
+    out->sharing = sharing;
+    out->sharing_count = game_count;
     const NkMemstickOwnerGame *queried = &games[game];
     bool named = !queried->disc_id || !queried->disc_id[0] || owner_add_name(out, queried->disc_id);
     for (size_t i = 0; named && present[game] && i < claims[game].game_name_count; ++i)

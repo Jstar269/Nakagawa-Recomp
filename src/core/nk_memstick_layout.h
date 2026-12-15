@@ -678,6 +678,10 @@ typedef struct {
        rule (b) or (c). */
     char **names;
     size_t name_count;
+    /* sharing[g] for each of the reader's `games` (sharing_count of them): whether games[g],
+       another game than the queried one, also claims one of `units`. */
+    bool *sharing;
+    size_t sharing_count;
 } NkMemstickGameUnits;
 
 typedef enum {

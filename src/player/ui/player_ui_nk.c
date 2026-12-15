@@ -307,7 +307,8 @@ struct PlayerUiNk {
     size_t saves_kept_more;
     NkMemstickPlanUnit saves_bring_in;
     char saves_bring_in_problem[160];
-    char saves_status[NK_MAX_PATH + 200];
+    /* Room for the longest Copy saves out result with the last checked copy after it (#4495). */
+    char saves_status[2048];
     PlayerUiNoteKind saves_status_kind;
     /* Cheats (#2639): the title the panel is for, its list (cheat_db.h), the page shown and
        why the last change was refused. The title page's button counts the cheats a launch
@@ -2995,6 +2996,12 @@ static void player_ui_open_saves(PlayerUiNk *player, const PlayerApp *app, int i
     player->saves_waiting_pick = false;
     player->saves_status[0] = '\0';
     player->saves_status_kind = PLAYER_UI_NOTE_NEUTRAL;
+    if (nk_platform_host_kind() == NK_HOST_ANDROID) {
+        /* Copy saves out (#4495): the last checked copy, and whether it is out of date now. */
+        PlayerSaveExportNote last = player_app_save_export_last_text(
+            app, player->saves_disc, player->saves_status, sizeof(player->saves_status));
+        if (last == PLAYER_SAVE_EXPORT_NOTE_WARNING) player->saves_status_kind = PLAYER_UI_NOTE_WARNING;
+    }
     player_ui_saves_reload(player, app, index);
     player->saves_focus = player_ui_saves_initial_focus(player);
 }

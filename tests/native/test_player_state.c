@@ -9700,6 +9700,335 @@ static void test_saves_export_from_a_ready_shared_stick(void) {
     printf("PASS: Copy saves out on a shared stick takes only the title's saves\n");
 }
 
+/* #4495 round 6 helpers. A running copy of `disc` as main.c starts one: its private snapshot
+   under <data>/save-export named `base` (the folder itself need not exist here). */
+static void export_test_running(PlayerApp *app, const char *disc, const char *base) {
+    char data[NK_MAX_PATH], root[NK_MAX_PATH], snapshot[NK_MAX_PATH];
+    char disc_text[NK_MAX_DISC_ID_LEN];
+    char stamp[16];
+    assert(nk_platform_get_path(NK_PATH_DATA, data, sizeof(data)));
+    stick_test_path(root, sizeof(root), data, "save-export");
+    assert(nk_platform_mkdir_p(root));
+    stick_test_path(snapshot, sizeof(snapshot), root, base);
+    snprintf(disc_text, sizeof(disc_text), "%s", disc);
+    memcpy(stamp, base + strlen(disc) + 1u, 15u);
+    stamp[15] = '\0';
+    snprintf(app->save_export_disc, sizeof(app->save_export_disc), "%s", disc_text);
+    assert(player_save_export_stamp_text(stamp, app->save_export_started,
+                                         sizeof(app->save_export_started)));
+    memcpy(app->save_export_snapshot, snapshot, strlen(snapshot) + 1u);
+    app->save_export_stale = false;
+    app->save_export_shared = false;
+    app->save_export_phase = PLAYER_SAVE_EXPORT_COPYING;
+}
+
+/* The host's answer for the running copy, as player_report_save_export takes it; the private
+   mark beside the snapshot goes with the snapshot (player_end_save_export). */
+static void export_test_end(PlayerApp *app, const char *answer) {
+    PlayerSaveExportReport report;
+    char mark[NK_MAX_PATH + 16];
+    char disc[NK_MAX_DISC_ID_LEN];
+    (void)player_save_export_parse(answer, &report);
+    snprintf(report.requested, sizeof(report.requested), "Requested folder");
+    snprintf(report.started, sizeof(report.started), "%s", app->save_export_started);
+    snprintf(mark, sizeof(mark), "%s.stale", app->save_export_snapshot);
+    snprintf(disc, sizeof(disc), "%s", app->save_export_disc);
+    player_app_save_export_finish(app, disc, &report);
+    assert(!app->save_export_started[0] && !app->save_export_snapshot[0] &&
+           !app->save_export_stale && !app->save_export_shared);
+    if (!nk_platform_path_missing(mark)) assert(nk_remove_utf8(mark) == 0);
+    app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
+}
+
+static void export_test_forget_copies(void) {
+    char data[NK_MAX_PATH], copies[NK_MAX_PATH + 32];
+    assert(nk_platform_get_path(NK_PATH_DATA, data, sizeof(data)));
+    stick_test_path(copies, sizeof(copies), data, "save-export/copies");
+    if (nk_platform_dir_exists(copies)) assert(nk_platform_remove_tree(copies, NULL));
+    else if (!nk_platform_path_missing(copies)) assert(nk_remove_utf8(copies) == 0);
+}
+
+/* #4495 round 6 (High 3): the last confirmed copy of a game outlives the request that made
+   it. A failed, cancelled or unconfirmed retry, reading the result, and a restart keep it,
+   with its time and folder; a later start or change of the game marks it out of date, also
+   after its notice was read; only a newer confirmed copy replaces it.
+
+   Failing before: the out-of-date state lived only in the running request (no record, no
+   last-copy text), so a start after the notice was read, or after a failed retry, said
+   nothing. */
+static void test_saves_export_last_copy_outlives_its_request(void) {
+    static const char first[] = "SVL04495-20261214-100200-0123456789abcdef";
+    static const char retry[] = "SVL04495-20261214-100300-fedcba9876543210";
+    static const char newer[] = "SVL04495-20261214-100500-00112233445566ff";
+    PlayerApp *app = calloc(1u, sizeof(*app));
+    char text[2048];
+    assert(app);
+    export_test_forget_copies();
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "SVL04495");
+    app->game_count = 1;
+    assert(player_app_save_export_last_text(app, "SVL04495", text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_NONE && !text[0]);
+
+    export_test_running(app, "SVL04495", first);
+    export_test_end(app, "done\t2\tPicked folder");
+    assert(player_app_take_save_export_notice(app, "SVL04495", text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_DONE);
+    assert(strstr(text, "Copied and checked 2 files in \"Picked folder\"") &&
+           strstr(text, "as they were at 2026-12-14 10:02") &&
+           strstr(text, "Your original saves are still in Nakagawa.") && !strstr(text, "out of date"));
+    assert(player_app_save_export_last_text(app, "SVL04495", text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_NEUTRAL);
+    assert(strstr(text, "\"SVL04495 saves 20261214-100200-0123456789abcdef\"") &&
+           strstr(text, "as they were at 2026-12-14 10:02") && !strstr(text, "out of date"));
+
+    /* A retry that fails, one the player cancels, and one that cannot be confirmed: each says
+       what happened, and the last checked copy is still the first one. */
+    export_test_running(app, "SVL04495", retry);
+    export_test_end(app, "failed\tSaves/PSP\tRetry folder");
+    assert(player_app_take_save_export_notice(app, "SVL04495", text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_WARNING);
+    assert(strstr(text, "The copy did not finish") &&
+           strstr(text, "Your last checked copy is still the one from 2026-12-14 10:02."));
+    export_test_running(app, "SVL04495", retry);
+    export_test_end(app, "cancelled");
+    assert(player_app_take_save_export_notice(app, "SVL04495", text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_NEUTRAL);
+    assert(strstr(text, "Your last checked copy is \"SVL04495 saves 20261214-100200-") &&
+           !strstr(text, "out of date"));
+    export_test_running(app, "SVL04495", retry);
+    export_test_end(app, "no answer the host gives");
+    assert(player_app_take_save_export_notice(app, "SVL04495", text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_WARNING);
+    assert(strstr(text, "could not confirm whether this copy finished") &&
+           strstr(text, "Your last checked copy is still the one from 2026-12-14 10:02."));
+
+    /* Its notice read and no copy running: a start of the game still marks it, and so it
+       stays after a restart (a new app reads the same private record). */
+    player_app_note_game_started(app, "SVL04495");
+    assert(player_app_save_export_last_text(app, "SVL04495", text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_WARNING);
+    assert(strstr(text, "\"SVL04495 saves 20261214-100200-0123456789abcdef\", is out of date") &&
+           strstr(text, "Copy saves out again before you uninstall"));
+    {
+        PlayerApp *restarted = calloc(1u, sizeof(*restarted));
+        assert(restarted);
+        assert(player_app_save_export_last_text(restarted, "SVL04495", text, sizeof(text)) ==
+               PLAYER_SAVE_EXPORT_NOTE_WARNING && strstr(text, "is out of date"));
+        export_test_running(restarted, "SVL04495", retry);
+        export_test_end(restarted, "failed\tSaves/PSP\tRetry folder");
+        assert(player_app_take_save_export_notice(restarted, "SVL04495", text, sizeof(text)) ==
+               PLAYER_SAVE_EXPORT_NOTE_WARNING);
+        assert(strstr(text, "The copy did not finish") &&
+               strstr(text, "Your last checked copy, from 2026-12-14 10:02, is out of date."));
+        player_app_clear_save_export_notices(restarted);
+        free(restarted);
+    }
+
+    /* A confirmed copy whose notice is still waiting: a change before it is shown makes it say
+       out of date, without "Your original saves are still in Nakagawa". */
+    export_test_running(app, "SVL04495", retry);
+    export_test_end(app, "done\t3\tRetry folder");
+    player_app_note_save_change(app, "svl04495");
+    assert(player_app_take_save_export_notice(app, "SVL04495", text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_DONE);
+    assert(strstr(text, "Copied and checked 3 files in \"Retry folder\"") &&
+           strstr(text, "so this copy is out of date") &&
+           !strstr(text, "Your original saves are still in Nakagawa"));
+
+    /* A newer confirmed copy replaces it, up to date. */
+    export_test_running(app, "SVL04495", newer);
+    export_test_end(app, "done\t1\tNewest folder");
+    assert(player_app_save_export_last_text(app, "SVL04495", text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_NEUTRAL);
+    assert(strstr(text, "\"SVL04495 saves 20261214-100500-00112233445566ff\"") &&
+           !strstr(text, "out of date"));
+    player_app_clear_save_export_notices(app);
+
+    /* A copy Nakagawa cannot keep a note of says so, and no older note stays to describe it. */
+    {
+        char data[NK_MAX_PATH], copies[NK_MAX_PATH + 32];
+        assert(nk_platform_get_path(NK_PATH_DATA, data, sizeof(data)));
+        stick_test_path(copies, sizeof(copies), data, "save-export/copies");
+        export_test_forget_copies();
+        write_text_file(copies, "not a folder");
+        export_test_running(app, "SVL04495", newer);
+        export_test_end(app, "done\t1\tNewest folder");
+        assert(player_app_take_save_export_notice(app, "SVL04495", text, sizeof(text)) ==
+               PLAYER_SAVE_EXPORT_NOTE_WARNING);
+        assert(strstr(text, "Copied and checked 1 file in") &&
+               strstr(text, "could not keep a note of this copy"));
+        assert(player_app_save_export_last_text(app, "SVL04495", text, sizeof(text)) ==
+               PLAYER_SAVE_EXPORT_NOTE_NONE);
+        export_test_forget_copies();
+    }
+
+    /* A copy the host committed before Nakagawa closed becomes the last checked copy at the
+       next start, and a later start of its game marks it. */
+    {
+        char data[NK_MAX_PATH], snapshot[NK_MAX_PATH + 64], reserve[NK_MAX_PATH + 80];
+        char committed[NK_MAX_PATH + 96];
+        assert(nk_platform_get_path(NK_PATH_DATA, data, sizeof(data)));
+        stick_test_path(snapshot, sizeof(snapshot), data, "save-export/" "SVL04495-20261214-100600-"
+                                                          "0123456789abcdef");
+        snprintf(reserve, sizeof(reserve), "%s.reserve", snapshot);
+        snprintf(committed, sizeof(committed), "%s.committed", snapshot);
+        stick_test_file(snapshot, "Saves/DATA.BIN", "private staging");
+        write_text_file(reserve, "");
+        write_text_file(committed, "");
+        player_app_recover_save_exports(app);
+        assert(nk_platform_path_missing(snapshot) && nk_platform_path_missing(reserve));
+        assert(player_app_save_export_last_text(app, "SVL04495", text, sizeof(text)) ==
+               PLAYER_SAVE_EXPORT_NOTE_NEUTRAL &&
+               strstr(text, "\"SVL04495 saves 20261214-100600-0123456789abcdef\""));
+        player_app_note_game_started(app, "SVL04495");
+        assert(player_app_take_save_export_notice(app, "SVL04495", text, sizeof(text)) ==
+               PLAYER_SAVE_EXPORT_NOTE_WARNING);
+        assert(strstr(text, "copied and checked, but it is out of date"));
+        app->library_notice[0] = '\0';
+    }
+    export_test_forget_copies();
+    player_app_clear_save_export_notices(app);
+    free(app);
+    printf("PASS: Copy saves out keeps the last checked copy through retries, notices and a "
+           "restart, and marks it out of date later\n");
+}
+
+/* #4495 round 6 (Medium 4 and 5): only a game that starts can change a copy. A launch the
+   player refuses, or one that fails before the game starts, leaves the running copy as it was;
+   on a shared stick only a game that claims one of the copy's saves marks it, listed under the
+   stick lock when the copy was taken.
+
+   Failing before: the launch marked the copy before its refusals, and on a shared stick any
+   game's start marked a copy of shared saves. */
+static void test_saves_export_only_a_started_sharer_marks(void) {
+    StickFixture s;
+    PlayerLaunchWork *work = calloc(1u, sizeof(*work));
+    char error[NK_MAX_PATH * 2 + 512];
+    char snapshot[NK_MAX_PATH];
+    char name[96];
+    char text[2048];
+    char sharers[NK_MAX_PATH + 16];
+    PlayerSaveExportCounts count;
+    assert(work);
+    export_test_forget_copies();
+    stick_fixture_make(&s, "SVHA04495");
+
+    /* Refused: 60 FPS game logic is on and its package is missing. */
+    export_test_running(s.app, "SVHA04495", "SVHA04495-20261214-100200-0123456789abcdef");
+    player_app_set_title_60hz(s.app, 0, true);
+    assert(player_app_title_60hz_blocked(s.app, 0));
+    assert(!player_app_launch_begin(s.app, 0, work));
+    assert(strcmp(s.app->last_error.error_code, "ENHANCEMENT_UNAVAILABLE") == 0);
+    assert(!s.app->save_export_stale);
+    player_app_set_title_60hz(s.app, 0, false);
+    assert(!player_app_title_60hz_blocked(s.app, 0));
+    /* Accepted, then the child could not be started: the mark the launch put on is taken
+       back, and its private file with it. */
+    {
+        char mark[NK_MAX_PATH + 16];
+        snprintf(mark, sizeof(mark), "%s.stale", s.app->save_export_snapshot);
+        assert(player_app_launch_begin(s.app, 0, work));
+        assert(s.app->save_export_stale && nk_platform_file_exists(mark));
+        work->failed_step = PLAYER_LAUNCH_STEP_START;
+        work->result = NK_ERROR_PROCESS_SPAWN;
+        work->session.process.spawn_error = 2;
+        assert(!player_app_launch_finish(s.app, work));
+        assert(!s.app->save_export_stale && nk_platform_path_missing(mark));
+    }
+    s.app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
+    s.app->save_export_started[0] = '\0';
+    s.app->save_export_snapshot[0] = '\0';
+    s.app->last_error.error_code[0] = '\0';
+
+    /* A copy of the title's own and shared saves lists RMV01305, which shares SHARED01. */
+    assert(saves_export_prepare(s.app, "20261214-100300", snapshot, sizeof(snapshot), name,
+                                sizeof(name), &count, error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(count.shared);
+    snprintf(sharers, sizeof(sharers), "%s.sharers", snapshot);
+    assert(saves_test_has_text(sharers, "shared\nRMV01305\n"));
+    snprintf(s.app->save_export_disc, sizeof(s.app->save_export_disc), "SVHA04495");
+    snprintf(s.app->save_export_started, sizeof(s.app->save_export_started), "2026-12-14 10:03");
+    memcpy(s.app->save_export_snapshot, snapshot, strlen(snapshot) + 1u);
+    s.app->save_export_shared = count.shared;
+    s.app->save_export_stale = false;
+    s.app->save_export_phase = PLAYER_SAVE_EXPORT_COPYING;
+    player_app_note_game_started(s.app, "UNR04495");
+    assert(!s.app->save_export_stale);
+    player_app_note_game_started(s.app, "rmv01305");
+    assert(s.app->save_export_stale);
+    s.app->save_export_stale = false;
+    {
+        char mark[NK_MAX_PATH + 16];
+        snprintf(mark, sizeof(mark), "%s.stale", snapshot);
+        assert(nk_remove_utf8(mark) == 0);
+    }
+    /* Confirmed, the copy keeps that list: the same starts mark its record, and no others. */
+    {
+        PlayerSaveExportReport report;
+        assert(player_save_export_parse("done\t3\tPicked folder", &report));
+        snprintf(report.started, sizeof(report.started), "2026-12-14 10:03");
+        player_app_save_export_finish(s.app, "SVHA04495", &report);
+    }
+    assert(player_app_take_save_export_notice(s.app, "SVHA04495", text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_DONE && !strstr(text, "out of date"));
+    player_app_note_game_started(s.app, "UNR04495");
+    assert(player_app_save_export_last_text(s.app, "SVHA04495", text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_NEUTRAL);
+    player_app_note_game_started(s.app, "RMV01305");
+    assert(player_app_save_export_last_text(s.app, "SVHA04495", text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_WARNING);
+    s.app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
+    assert(player_app_save_export_discard(snapshot));
+    assert(nk_platform_path_missing(snapshot) && nk_platform_path_missing(sharers));
+    export_test_forget_copies();
+    stick_fixture_free(&s);
+    free(work);
+    printf("PASS: Copy saves out: a refused or failed launch changes no copy; on a shared stick "
+           "only a game that shares the copy's saves marks it\n");
+}
+
+/* #4495 round 6 (High 2): Remove game and data with its saves takes away what a copy was made
+   from, so the copy is out of date, also when the library could not be updated afterwards, and
+   its result no longer says the original saves are still in Nakagawa.
+
+   Failing before: removal marked nothing, and the success text kept that sentence. */
+static void test_saves_export_removal_marks_the_copy(void) {
+    RemovalFixture f;
+    PlayerApp *app;
+    char error[NK_MAX_PATH * 2 + 512];
+    char blocker[NK_MAX_PATH + 16];
+    char text[2048];
+    export_test_forget_copies();
+    removal_fixture_make(&f, "SVD04495");
+    app = removal_test_app(&f, "SVD04495");
+    saves_test_make_save(f.saves, "saves to remove");
+    /* A confirmed copy, then the game and its saves removed while a second copy runs. */
+    export_test_running(app, "SVD04495", "SVD04495-20261214-100200-0123456789abcdef");
+    export_test_end(app, "done\t2\tPicked folder");
+    player_app_clear_save_export_notices(app);
+    export_test_running(app, "SVD04495", "SVD04495-20261214-100300-0123456789abcdef");
+    assert(nk_library_save(&app->library, app->library.library_path) == NK_OK);
+    snprintf(blocker, sizeof(blocker), "%s.tmp", app->library.library_path);
+    assert(nk_platform_mkdir_p(blocker));
+    assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                            sizeof(error)));
+    assert(strstr(error, "could not be taken out of the library") != NULL);
+    assert(!nk_platform_dir_exists(f.saves));
+    assert(app->save_export_stale);
+    assert(player_app_save_export_last_text(app, "SVD04495", text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_WARNING);
+    export_test_end(app, "done\t2\tSecond folder");
+    assert(player_app_take_save_export_notice(app, "SVD04495", text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_DONE);
+    assert(strstr(text, "changed or removed, after that, so this copy is out of date") &&
+           !strstr(text, "Your original saves are still in Nakagawa"));
+    assert(nk_platform_remove_tree(blocker, NULL));
+    export_test_forget_copies();
+    remove(app->library.library_path);
+    free(app);
+    printf("PASS: Copy saves out: removing the game's saves marks its copies out of date\n");
+}
+
 static void test_saves_refuse_while_the_stick_is_moving(void) {
     RemovalFixture f;
     PlayerApp *app;
@@ -9837,6 +10166,169 @@ static void test_saves_ready_stick_restore_stops_part_way(void) {
     stick_fixture_free(&s);
     printf("PASS: saves: a restore onto the shared stick that stops part way leaves each unit "
            "whole on the stick, or in Kept copies and the newest backup\n");
+}
+
+/* The running copy and the last confirmed copy of `disc` are both out of date (#4495). */
+static bool export_test_marked(PlayerApp *app, const char *disc) {
+    char text[2048];
+    return app->save_export_stale &&
+           player_app_save_export_last_text(app, disc, text, sizeof(text)) ==
+               PLAYER_SAVE_EXPORT_NOTE_WARNING;
+}
+
+/* A confirmed copy of `disc` (up to date), then a new running copy of it. */
+static void export_test_confirmed_then_running(PlayerApp *app, const char *disc) {
+    char base[64];
+    char text[2048];
+    snprintf(base, sizeof(base), "%s-20261214-100200-0123456789abcdef", disc);
+    export_test_running(app, disc, base);
+    export_test_end(app, "done\t2\tPicked folder");
+    player_app_clear_save_export_notices(app);
+    assert(player_app_save_export_last_text(app, disc, text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_NEUTRAL);
+    snprintf(base, sizeof(base), "%s-20261214-100300-0123456789abcdef", disc);
+    export_test_running(app, disc, base);
+}
+
+static void export_test_stop_running(PlayerApp *app) {
+    char mark[NK_MAX_PATH + 16];
+    snprintf(mark, sizeof(mark), "%s.stale", app->save_export_snapshot);
+    if (!nk_platform_path_missing(mark)) assert(nk_remove_utf8(mark) == 0);
+    app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
+    app->save_export_started[0] = '\0';
+    app->save_export_snapshot[0] = '\0';
+    app->save_export_stale = false;
+    app->save_export_shared = false;
+}
+
+/* #4495 round 6 (High 1): a restore, add or Bring In that changes a save and then fails still
+   changed the active saves: the running copy and the last confirmed copy are out of date. A
+   failure that changed nothing marks nothing.
+
+   Failing before: only a restore or add that returned DONE marked the copy, and a Bring In
+   whose receipt failed after it put the save in place marked nothing. */
+static void test_saves_export_failed_changes_mark_the_copy(void) {
+    StickFixture s;
+    RemovalFixture f;
+    PlayerApp *app;
+    char error[NK_MAX_PATH * 2 + 512];
+    char crafted[NK_MAX_PATH * 2];
+    char good[NK_MAX_PATH];
+    char kept[NK_MAX_PATH];
+    char added[72];
+    char source[NK_MAX_PATH * 2];
+    char pick[NK_MAX_PATH * 2];
+    char own_data[96];
+    char new_data[96];
+    export_test_forget_copies();
+
+    /* On a READY stick: a restore that stops after its first unit, and one whose unit could
+       not go back. */
+    stick_fixture_make(&s, "SVF04495");
+    snprintf(own_data, sizeof(own_data), "%s/DATA.BIN", s.own);
+    snprintf(new_data, sizeof(new_data), "%s/DATA.BIN", s.own_new);
+    removal_test_path(source, sizeof(source), native_test_get_root(), "stickf4495src", NULL,
+                      NULL);
+    stick_test_file(source, own_data, "restored own");
+    stick_test_file(source, new_data, "restored new");
+    {
+        const char *const parts[] = {s.own, s.own_new};
+        stick_test_backup(&s, source, parts, 2u, "20261214-090000", crafted, sizeof(crafted));
+    }
+    export_test_confirmed_then_running(s.app, "SVF04495");
+    player_saves_test_fail_rename(4u);
+    assert(player_app_restore_saves(s.app, 0, crafted, "20261214-110100", kept, sizeof(kept),
+                                    error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    player_saves_test_fail_rename(0u);
+    assert(strstr(error, "1 of the backup's 2 saves were restored") != NULL);
+    assert(export_test_marked(s.app, "SVF04495"));
+    export_test_stop_running(s.app);
+    export_test_confirmed_then_running(s.app, "SVF04495");
+    stick_test_file(s.paths.stick, own_data, "changed again");
+    player_saves_test_fail_renames_from(3u);
+    assert(player_app_restore_saves(s.app, 0, crafted, "20261214-110200", kept, sizeof(kept),
+                                    error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    player_saves_test_fail_rename(0u);
+    assert(strstr(error, "could not be moved back") != NULL);
+    assert(export_test_marked(s.app, "SVF04495"));
+    export_test_stop_running(s.app);
+
+    /* Bring In: an I/O failure with the save on the stick changed it; the same failure with
+       nothing there, or a refusal, did not. */
+    {
+        NkMemstickPlanUnit unit;
+        memset(&unit, 0, sizeof(unit));
+        unit.decision = NK_MEMSTICK_PLAN_STAGE;
+        snprintf(unit.name, sizeof(unit.name), "SVF04495NOTHERE");
+        export_test_confirmed_then_running(s.app, "SVF04495");
+        player_app_note_bring_in(s.app, 0, NK_MEMSTICK_COLLISION_IO, &unit);
+        snprintf(unit.name, sizeof(unit.name), "%s", "SHARED01");
+        player_app_note_bring_in(s.app, 0, NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT, &unit);
+        assert(!s.app->save_export_stale);
+        player_app_note_bring_in(s.app, 0, NK_MEMSTICK_COLLISION_IO, &unit);
+        assert(export_test_marked(s.app, "SVF04495"));
+        export_test_stop_running(s.app);
+    }
+    (void)nk_platform_remove_tree(source, NULL);
+    stick_fixture_free(&s);
+    export_test_forget_copies();
+
+    /* In the per-game folder: a restore and an Add-replace whose saves could not go back
+       (renames: the backup before, the saves aside, the new saves in, then the way back). */
+    removal_fixture_make(&f, "SVG04495");
+    app = removal_test_app(&f, "SVG04495");
+    (void)nk_platform_remove_tree(f.saves, NULL);
+    saves_test_make_save(f.saves, "folder bytes");
+    assert(player_app_back_up_saves(app, 0, "20261214-090100", PLAYER_SAVE_BACKUP_MANUAL, good,
+                                    sizeof(good), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    export_test_confirmed_then_running(app, "SVG04495");
+    player_saves_test_fail_rename(3u);
+    assert(player_app_restore_saves(app, 0, good, "20261214-090200", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_FAILED);
+    player_saves_test_fail_rename(0u);
+    assert(strstr(error, "Your saves are as they were") != NULL);
+    assert(!app->save_export_stale);
+    player_saves_test_fail_renames_from(3u);
+    assert(player_app_restore_saves(app, 0, good, "20261214-090300", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_FAILED);
+    player_saves_test_fail_rename(0u);
+    assert(strstr(error, "could not be moved back") != NULL);
+    assert(export_test_marked(app, "SVG04495"));
+    export_test_stop_running(app);
+    {
+        /* Put the saves back where Restore left them aside. */
+        char aside[NK_MAX_PATH];
+        const char *at = strstr(error, "they are in ");
+        assert(at != NULL);
+        snprintf(aside, sizeof(aside), "%s", at + strlen("they are in "));
+        if (aside[0] && aside[strlen(aside) - 1u] == '.') aside[strlen(aside) - 1u] = '\0';
+        assert(nk_platform_path_missing(f.saves) && nk_rename_utf8(aside, f.saves) == 0);
+    }
+    removal_test_path(pick, sizeof(pick), native_test_get_root(), "pickg4495", "SAVEDATA",
+                      "SVB01883DATA00");
+    stick_test_file(pick, "PARAM.SFO", "PSF picked save");
+    export_test_confirmed_then_running(app, "SVG04495");
+    player_saves_test_fail_renames_from(3u);
+    assert(player_app_add_save(app, 0, pick, true, false, "20261214-090400", added, sizeof(added),
+                               error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    player_saves_test_fail_rename(0u);
+    assert(strstr(error, "could not be put in place") != NULL &&
+           strstr(error, "Nothing was changed") == NULL);
+    assert(export_test_marked(app, "SVG04495"));
+    export_test_stop_running(app);
+    removal_test_path(pick, sizeof(pick), native_test_get_root(), "pickg4495", NULL, NULL);
+    (void)nk_platform_remove_tree(pick, NULL);
+    (void)nk_platform_remove_tree(f.saves, NULL);
+    {
+        char backups[NK_MAX_PATH];
+        assert(player_app_save_backup_folder(&app->games[0], backups, sizeof(backups)));
+        (void)nk_platform_remove_tree(backups, NULL);
+    }
+    remove(app->library.library_path);
+    free(app);
+    export_test_forget_copies();
+    printf("PASS: Copy saves out: a restore, add or Bring In that changed a save and then failed "
+           "marks the copy out of date\n");
 }
 #endif /* NK_SAVES_TEST_SEAMS */
 
@@ -23085,12 +23577,16 @@ int main(int argc, char **argv) {
     test_saves_export_from_a_ready_shared_stick();
     test_saves_export_results();
     test_save_export_startup_recovery();
+    test_saves_export_last_copy_outlives_its_request();
+    test_saves_export_only_a_started_sharer_marks();
+    test_saves_export_removal_marks_the_copy();
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);
     test_saves_refuse_while_the_stick_is_moving();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_ready_stick_restore_stops_part_way();
+    test_saves_export_failed_changes_mark_the_copy();
 #endif
     test_single_instance_per_data_folder();
     test_build_identity_matches_the_python_digest();
