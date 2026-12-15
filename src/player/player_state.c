@@ -9360,12 +9360,18 @@ void player_app_prereq_fail(PlayerApp *app, const char *code,
     }
 }
 
+static void player_rebuild_queue_retry_tools(PlayerApp *app);
+
 void player_app_prereq_retry(PlayerApp *app) {
     if (!app || app->prerequisites.phase != PLAYER_PREREQ_FAILED ||
         app->last_error.return_view != VIEW_PREREQ_CONSENT) return;
     app->prerequisites.phase = PLAYER_PREREQ_CONSENT;
     app->prerequisites.cancel_requested = false;
     app->prerequisite_cancel_sent = false;
+    if (app->prerequisites.queue_retry) {
+        app->prerequisites.queue_retry = false;
+        player_rebuild_queue_retry_tools(app);
+    }
     player_app_set_view(app, VIEW_PREREQ_CONSENT);
 }
 
@@ -9426,13 +9432,19 @@ bool player_app_prereq_resume_build(PlayerApp *app) {
         }
         return player_app_start_android_export(app, game_index);
     }
-    /* The queue adopts the build generation on its next step, after this fetch.
-       A pending entry for the same game can still be built from its own page. */
+    /* The queue's build when its entry waits on this fetch with no build yet. A pending
+       entry for the same game can still be built from its own page, and stays the person's. */
     const PlayerRebuildEntry *entry = player_app_rebuild_entry(app, &app->games[game_index]);
     bool queued = app->rebuild_queue.active && entry && entry->state == PLAYER_REBUILD_ACTIVE &&
                   app->rebuild_queue.build_generation == 0 &&
                   player_app_build_session_is_prerequisite_fetch(app);
-    return player_app_start_package_build_view(app, game_index, !queued, NULL);
+    bool started = player_app_start_package_build_view(app, game_index, !queued, NULL);
+    /* As the queue's own start does: the build is the queue's from here, so one that ends
+       before the queue's next step still reaches the queue, not an error card. */
+    if (started && queued && app->build_session.is_building) {
+        app->rebuild_queue.build_generation = app->build_session.session_generation;
+    }
+    return started;
 }
 
 bool player_app_build_session_is_prerequisite_fetch(const PlayerApp *app) {
@@ -17140,6 +17152,24 @@ void player_app_rebuild_queue_build_checked(PlayerApp *app, bool ok) {
     player_rebuild_queue_settle(app);
 }
 
+/* Retry download on the card of the tools download the queue's own start opened, which
+   paused the queue when it failed: its game is the queue's build again, so after the
+   install it builds behind the library and the queue goes on by itself, as after a first
+   install (#4470). A cancelled retry pauses the queue again in its next step. */
+static void player_rebuild_queue_retry_tools(PlayerApp *app) {
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    int index = player_rebuild_find(queue, app->prerequisites.disc_id);
+    if (!queue->active || index < 0 || player_rebuild_active_index(queue) >= 0 ||
+        queue->entries[index].state != PLAYER_REBUILD_PENDING ||
+        app->build_session.is_building) return;
+    queue->entries[index].state = PLAYER_REBUILD_ACTIVE;
+    queue->build_generation = 0;
+    queue->paused = false;
+    player_dev_log_add(app, "rebuild", "%s: the build tools download is retried; the queue "
+                       "goes on", queue->entries[index].disc_id);
+    (void)player_app_rebuild_queue_save(app);
+}
+
 static bool player_prerequisite_flow_active(const PlayerApp *app) {
     PlayerPrerequisitePhase phase = app->prerequisites.phase;
     return phase == PLAYER_PREREQ_CONSENT || phase == PLAYER_PREREQ_BOOTSTRAP ||
@@ -17189,6 +17219,9 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         entry->state = PLAYER_REBUILD_PENDING;
         queue->paused = true;
         queue->build_generation = 0;
+        /* Its build tools download failed: that card's Retry download goes on with it. */
+        app->prerequisites.queue_retry = app->prerequisites.phase == PLAYER_PREREQ_FAILED &&
+                                         strcmp(app->prerequisites.disc_id, entry->disc_id) == 0;
         player_dev_log_add(app, "rebuild", "%s: its build did not start; the queue waits",
                            entry->disc_id);
         (void)player_app_rebuild_queue_save(app);

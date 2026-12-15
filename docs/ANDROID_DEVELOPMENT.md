@@ -13,8 +13,9 @@ This is the player route for a 64-bit ARM handheld with Android 10 or later and 
 does not include games, demos or a compiler. You build your own game on a PC first. A retail game from an
 unchanged PC export has not yet been verified on a physical Android device.
 
-1. **Install and open Nakagawa.** Use the signed ARM64 player APK from the release you intend to use, once it is
-   available. Check the download against that release's checksum. Don't use the unsigned build or substitute a
+1. **Install and open Nakagawa.** In [Releases](https://github.com/Jstar269/Nakagawa-Recomp/releases), open the
+   version you want. If it ships Android, use the signed `nakagawa-recomp-<version>-android-arm64.apk` and
+   compare its SHA-256 with the adjacent `.apk.sha256`. Don't use the unsigned build or substitute a
    development APK. If Android won't update an existing install, don't uninstall it to get past the error: you
    can lose the library and saves. On a new profile, if **Choose a nickname** appears, choose **Skip** to keep
    **Player**, or enter one and choose **Done**. The library opens with no games until you add one.
@@ -47,18 +48,47 @@ unchanged PC export has not yet been verified on a physical Android device.
    appears, use **Copy details** for the package check's reason.
    **Game data missing** means the title still needs its own data files. Don't remove the app or its saves to
    make a different package install.
+
+   **If a package is already installed:** copying a newer package to the inbox does not replace it. The steps
+   below remove the old package before the new one is checked. Keep the same disc image somewhere you can
+   pick it again: removing the last library entry that uses Nakagawa's imported disc copy can delete that copy
+   even with both boxes unticked. If the library has two entries for the same disc ID, removing just one
+   keeps the shared package and **IMPORT AND PLAY** is still not offered.
+
+   1. If the game is running, save in the game, wait for the save to finish, then quit to the library. On the
+      game's **Saves** page, choose **Back up saves** and check that a new backup appears. If this is your only
+      copy and the backup does not succeed, stop here.
+   2. Choose **Remove from library**. Leave both boxes unticked if shown: **Also delete this game's saves**
+      must stay unticked, and leave **Also delete the decrypted files and disc copy** unticked too. Choose **Remove**.
+   3. Add the same disc image again. Open its game page and choose **IMPORT AND PLAY** when offered.
+
 6. **Play and pause.** In the game, use the on-screen pad: L and R at the top, D-pad and stick on the left,
    face buttons on the right, and Select and Start below. A gamepad recognized by the runtime takes over.
    The touch pad hides as long as a game controller recognized by the runtime is connected, even when you are
-   not pressing its buttons. Use the handheld's Android **Back** action during normal play to
-   open the pause menu; if the in-game keyboard has the input, close it first. A controller's **Back** button
-   sends PSP Select by default. Choose **Resume** to continue. Save in the game before choosing **Quit to library** and confirming when asked.
+   not pressing its buttons. During play, use Android’s **Back** button or gesture. If Android delivers it
+   to the game and the game’s keyboard is closed, it opens the pause menu. If Back dismisses a keyboard first,
+   use Back again after the keyboard closes. The touch pad has no Pause button. A controller's **Guide** button
+   also opens the menu if Android delivers it to the game. A controller's **Back** button is PSP Select by
+   default. Choose **Resume** to continue, or save in the game first and then choose **Quit to library**
+   and confirm. If you can return to the launcher that started the game, the game page offers **STOP GAME**.
+   It does not save for you. If the game is saving, let it finish before stopping.
+   Before leaving the PC behind, check that the game opens, the controls respond, and you can load a save.
 7. **Bring a save from a folder.** Stop the game, open its **Saves** page, and choose **Add a save**.
    In Android's folder picker, choose one save folder containing `PARAM.SFO`, not the whole
    `SAVEDATA` folder. Cancelling the picker leaves the save alone. If Nakagawa asks whether to replace a
    same-name save, choose **Cancel** unless you want the replacement; it backs up the current saves before
    replacing. Keep the original folder and confirm in the game that it loads the progress you expect.
-   Android keeps each game's saves privately and does not offer **Open save folder**.
+   On the PC, close the game and choose **Saves > Open save folder**. On a shared Memory Stick this opens
+   the common `PSP/SAVEDATA` folder; copy only the complete folder you can identify as this game’s current save.
+   If it opens the game’s Memory Stick folder instead, look in `PSP/SAVEDATA` inside it. Choose the folder
+   that directly contains `PARAM.SFO`, copy it to a location Android’s picker can read, and keep the PC copy.
+   If you use a custom `SR_MEMSTICK`, check that location instead.
+   Android normally keeps the active saves under `saves/<DISC_ID>/PSP/SAVEDATA` inside the app's private data,
+   not in `package-import`. **Back up saves** is a local backup inside the app, not a copy you can move to a PC.
+   There is no in-app save export, sync or **Open save folder** on Android. Do not clear app data or uninstall
+   to fix a package or update. Clearing app data erases the app’s saves and local backups; uninstalling can
+   erase them too. Keep the old installation if an update is refused. Android’s backup and device transfer
+   are configured to exclude these files.
    - **The folder picker didn't open:** choose **Back** and try **Add a save** again. No save was added.
    - **Save not added:** choose **Back**, pick one accessible folder containing `PARAM.SFO`, and check
      that there is space to copy its files.
