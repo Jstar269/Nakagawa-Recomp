@@ -517,6 +517,13 @@ static void player_inspect_picked_file(PlayerApp *app, const char *selected_path
 
 static void player_take_picked_file(PlayerApp *app, const char *selected_path) {
     if (app->wizard.is_extracting || app->psn_conversion_active || s_content_import) return;
+    /* The pick is taken only while a view that accepts a disc is showing (#4503
+     * review): the library, or the wizard's game step, which asks for the picker
+     * itself. A pick answered after the asking view left is refused, never inspected
+     * over another screen. Dropped files already wait for the library. */
+    if (!player_view_is_library(app->active_view) &&
+        !(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SELECT_GAME))
+        return;
     player_app_finish_content_import(app, false);
     if (player_stage_is_content_uri(selected_path)) {
         content_import_start(app, selected_path, NULL);
