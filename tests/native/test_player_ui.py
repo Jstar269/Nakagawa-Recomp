@@ -9740,6 +9740,73 @@ class NativePlayerUiTests(unittest.TestCase):
                         self.assertIn("--experimental-60hz",
                                       json.loads(witness.read_text(encoding="utf-8")))
 
+    def assert_focus_ring_clear_of_prompt_bar(self, shot: Path, label: str) -> None:
+        """The focused button's ring is whole above the prompt bar: both horizontal strokes,
+        each with a row of something else below it, in the page's right column."""
+        width, height, bits, pixels = read_bmp(shot)
+        step = bits // 8
+        stride = (width * step + 3) & ~3
+        rows = [pixels[i:i + width * step] for i in range(0, height * stride, stride)]
+        if struct.unpack_from("<i", shot.read_bytes(), 22)[0] > 0:
+            rows.reverse()  # positive BMP height stores the bottom row first
+        divider = next((y for y in range(height - 1, height // 2, -1)
+                        if rows[y].count(bytes.fromhex("2d231c")) > width * .95), None)
+        self.assertIsNotNone(divider, f"{label}: no prompt bar divider")
+        assert divider is not None
+        blue = bytes.fromhex("f09f6b")
+        bands = [y for y in range(height // 3, divider)
+                 if rows[y][width // 2 * step:].count(blue) >= 80]
+        runs: list[list[int]] = []
+        for y in bands:
+            if runs and y == runs[-1][-1] + 1:
+                runs[-1].append(y)
+            else:
+                runs.append([y])
+        self.assertGreaterEqual(len(runs), 2, f"{label}: ring cut by the bar at {divider}: {bands}")
+        self.assertGreaterEqual(runs[-1][0] - runs[0][-1], 30,
+                                f"{label}: no full button between the strokes: {bands}")
+        self.assertLess(runs[-1][-1] + 1, divider, f"{label}: lower stroke meets the bar")
+
+    def test_next_ui_ace_offer_keeps_play_mode_visible_and_reachable(self) -> None:
+        """#4263 with #4268: while the Try Ace card is up, stepping Play mode to Authentic keeps
+        the focused Play mode button whole above the prompt bar, and Up still reaches the
+        card's buttons. Stepping on through Ace removes the offer, and back at the library's
+        Authentic the Fonts card takes its place with Play mode still whole."""
+        play = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800", "GAME_EXIT=0", "WAIT_MS=400")
+        to_authentic = ("KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=600")
+        offer = {str(0x2011), str(0x2012)}  # PLAYER_UI_ID_TITLE_TURN_ON_ACE / _ACE_NOT_NOW
+        with tempfile.TemporaryDirectory(prefix=".ace-offer-mode-", dir=ROOT) as tmp:
+            for width, height, size, through_ace in ((1280, 720, 100, False),
+                                                     (960, 540, 150, False),
+                                                     (960, 540, 150, True)):
+                label = f"{width}x{height} {size}% through_ace={through_ace}"
+                with self.subTest(label):
+                    steps = to_authentic + (("KEY_RETURN", "WAIT_MS=300") * 3 if through_ace
+                                            else ())
+                    common = dict(width=width, height=height, post_build_ready=True,
+                                  wait_background=True,
+                                  settings={"fps_cap": -1, "text_size": size},
+                                  enhancement_packages={"TEST00006": "display-smoke-v1"},
+                                  env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006"})
+                    shot = Path(tmp) / f"{width}-{size}-{through_ace}.bmp"
+                    run = self.next_ui_run("ready", play + steps, screenshot_path=shot,
+                                           **common)  # type: ignore[arg-type]
+                    self.assertIn("next_ui_ace_offer disc=TEST00006", run["stdout"])
+                    self.assertEqual(self.focus_trail(run)[-2:],
+                                     [self.TITLE_PRIMARY, self.TITLE_PLAY_MODE], label)
+                    chosen = [mode for _, mode in self.play_badges(run, "TEST00006")]
+                    self.assertEqual(chosen, ["Library default", "Authentic"] + (
+                        ["Enhanced", "Ace", "Library default"] if through_ace else []), label)
+                    self.assert_focus_ring_clear_of_prompt_bar(shot, label)
+                    up = self.next_ui_run("ready", play + steps + ("KEY_UP", "WAIT_MS=300"),
+                                          **common)  # type: ignore[arg-type]
+                    trail = self.focus_trail(up)
+                    if through_ace:
+                        self.assertIn(trail[-1], {str(0x200E), str(0x200F)},
+                                      f"{label}: the Fonts card replaces the offer: {trail}")
+                    else:
+                        self.assertIn(trail[-1], offer, f"{label}: offer unreachable: {trail}")
+
     def test_next_ui_title_play_mode_button_steps_its_modes(self) -> None:
         """#2055: the title page's Play mode button steps Library default, Authentic, Enhanced
         and, only for a game with a package of its own, Ace; the choice is saved for that game
@@ -9778,6 +9845,9 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_next_ui_play_mode_stays_visible_after_ace_returns_to_authentic(self) -> None:
         """#4268. Switching to Authentic inserts the Fonts card above the same focus."""
+        # No package of its own: Play mode stays in the ENHANCEMENTS card below PLAY, where the
+        # Fonts card can push it under the prompt bar. With a package it sits beside PLAY
+        # (#4263; test_next_ui_ace_offer_keeps_play_mode_visible_and_reachable).
         # With 60 FPS off, PLAY starts enabled and one Down reaches Play mode.
         ace = {"mode": "ace", "logic_60": "off"}
         settings = {"text_size": 125, "title_play": {"TEST00006": ace}}
@@ -9789,8 +9859,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     events = down + (("KEY_RETURN", "WAIT_MS=4000") if activate else ())
                     run = self.next_ui_run(
                         "ready", events, width=1280, height=720, screenshot_path=shot,
-                        post_build_ready=True, wait_background=True, settings=settings,
-                        enhancement_packages={"TEST00006": "display-smoke-v1"})
+                        post_build_ready=True, wait_background=True, settings=settings)
                     self.assertEqual(self.focus_trail(run)[-2:],
                                      [self.TITLE_PRIMARY, self.TITLE_PLAY_MODE])
                     frames = run["frames"]
@@ -9829,7 +9898,7 @@ class NativePlayerUiTests(unittest.TestCase):
             "ready", down + ("KEY_RETURN", "WAIT_MS=300", "KEY_UP", "WAIT_MS=120", "KEY_UP",
                              "WAIT_MS=300"),
             width=1280, height=720, post_build_ready=True, wait_background=True,
-            settings=settings, enhancement_packages={"TEST00006": "display-smoke-v1"})
+            settings=settings)
         trail = self.focus_trail(run)
         self.assertEqual(self.play_badges(run, "TEST00006"),
                          [("Ace", "Ace"), ("none", "Library default")])
@@ -9873,7 +9942,8 @@ class NativePlayerUiTests(unittest.TestCase):
         # layout, so nk_ui_begin holds the release one frame and takes it with the Down
         # that follows: release and move share a frame. At 150 % text Play mode overlaps
         # (700, 616) in both layouts, and Enhanced options sits below it; Right finds
-        # nothing beside Play mode while its label reads Library default.
+        # nothing beside Play mode while its label reads Library default. No package of its
+        # own, so Play mode stays in the ENHANCEMENTS card (with one it sits beside PLAY).
         settings = {"text_size": 150,
                     "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
         events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300",
@@ -9881,8 +9951,7 @@ class NativePlayerUiTests(unittest.TestCase):
                   "KEY_DOWN", "WAIT_MS=350", "KEY_RETURN", "WAIT_MS=350")
         run = self.next_ui_run(
             "ready", events, width=1280, height=720, post_build_ready=True,
-            wait_background=True, settings=settings,
-            enhancement_packages={"TEST00006": "display-smoke-v1"})
+            wait_background=True, settings=settings)
         self.assertEqual([mode for _, mode in self.play_badges(run, "TEST00006")],
                          ["Ace", "Library default", "Authentic"],
                          "Enter and the click each stepped the mode; the last Enter did not")
