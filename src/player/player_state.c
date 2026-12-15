@@ -8081,6 +8081,11 @@ bool player_app_register_staged_game(PlayerApp *app) {
 }
 
 void player_app_stop_game(PlayerApp *app) {
+    player_app_stop_game_with_log(app, NULL, 0);
+}
+
+void player_app_stop_game_with_log(PlayerApp *app, char *path, size_t size) {
+    if (path && size) path[0] = '\0';
     if (!app) return;
     if (!app->is_game_running) {
         app->close_confirmation_pending = false;
@@ -8102,6 +8107,7 @@ void player_app_stop_game(PlayerApp *app) {
                                    kept_log, sizeof(kept_log))) {
             player_dev_log_add(app, "runtime", "game output kept in %s", kept_log);
             (void)nk_remove_utf8(app->boot_event_file_path);
+            if (path && size) snprintf(path, size, "%s", kept_log);
         } else {
             /* The cache file is then the run's only output: it stays, as on the
                other stop paths (audit 2026-11-17). */

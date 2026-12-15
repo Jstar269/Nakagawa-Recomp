@@ -2620,6 +2620,8 @@ void player_app_select_launch_game(const PlayerApp *app, const GameRecord *game,
                                    GameRecord *launch_game);
 bool player_app_launch_game(PlayerApp *app, int game_index);
 void player_app_stop_game(PlayerApp *app);
+/* Like Stop, returning the path actually kept for a command-line launch, or an empty string. */
+void player_app_stop_game_with_log(PlayerApp *app, char *path, size_t size);
 void player_app_stop_stalled_game(PlayerApp *app);
 void player_app_keep_waiting_for_stalled_game(PlayerApp *app);
 
