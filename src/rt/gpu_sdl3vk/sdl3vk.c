@@ -2337,12 +2337,23 @@ static void poll_input_on_this_stack(void *arg) {
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
         case SDL_EVENT_DID_ENTER_BACKGROUND:
             nk_touch_controls_init(&s_touch);
-            if (!s_app_background) pause_request_latch(SDL3VK_PAUSE_REQUEST_BACKGROUND);
+            if (!s_app_background) {
+                pause_request_latch(SDL3VK_PAUSE_REQUEST_BACKGROUND);
+                if (!s_claim_sink) nk_input_gate_claim(&s_gate);
+                s_mouse_held = 0;
+                aim_reset();
+            }
             s_app_background = 1;
             s_surface_lost = 1;
             s_surface_proven = 1;
             break;
-        case SDL_EVENT_DID_ENTER_FOREGROUND: s_app_background = 0; break;
+        case SDL_EVENT_DID_ENTER_FOREGROUND:
+            if (s_app_background && !s_claim_sink)
+                nk_input_gate_release(&s_gate, s_raw_buttons, s_raw_lx, s_raw_ly);
+            s_app_background = 0;
+            if (s_pause_request == SDL3VK_PAUSE_REQUEST_BACKGROUND)
+                s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
+            break;
         case SDL_EVENT_SCREEN_KEYBOARD_SHOWN: s_screen_keyboard_shown = 1; break;
         case SDL_EVENT_SCREEN_KEYBOARD_HIDDEN: s_screen_keyboard_shown = 0; break;
 #if defined(__ANDROID__)
@@ -2392,6 +2403,9 @@ static void poll_input_on_this_stack(void *arg) {
         }
         default: break;
         }
+        /* Keep pumping lifecycle and device events, but never queue background
+         * presses for the game, the keyboard or an open menu. */
+        if (s_app_background) continue;
         /* While the overlay has the input every event is its own; nothing reaches the game. */
         if (s_claim_sink) {
             s_claim_sink(&ev, s_claim_user);
@@ -2492,7 +2506,7 @@ static void poll_input_on_this_stack(void *arg) {
     uint32_t b = sdl3vk_map_keyboard(key_prof, keys, NK_HOST_KEY_LIMIT);
     /* Tab held is fast forward (ace.h), unless the profile binds Tab to a PSP button or the
      * on-screen keyboard has the keys. */
-    ace_ff_hold(!s_text_claim && SDL_SCANCODE_TAB < key_count && keys[SDL_SCANCODE_TAB] &&
+    ace_ff_hold(!s_app_background && !s_text_claim && SDL_SCANCODE_TAB < key_count && keys[SDL_SCANCODE_TAB] &&
                             sdl3vk_map_key(key_prof, (int)SDL_SCANCODE_TAB) == 0u);
 
     uint8_t lx = 128, ly = 128;
@@ -2683,6 +2697,8 @@ int sdl3vk_take_pause_request(void) {
     s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
     return request;
 }
+
+int sdl3vk_app_backgrounded(void) { return s_app_background; }
 
 void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
     if (sink) {

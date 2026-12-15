@@ -2707,6 +2707,10 @@ typedef struct SrPauseHost {
     void (*enter)(void);
     SrPauseFrame (*frame)(void);
     void (*leave)(void);
+    /* The app can be away with or without a menu. Drain events while away and
+     * once before releasing the menu's input claim, then recheck the state. */
+    int (*backgrounded)(void);
+    void (*drain)(void);
 } SrPauseHost;
 extern const SrPauseHost *sr_sched_pause_host;
 /* The window's pause presenter (src/rt/gui.c, C9b). gui_pause_presenter is 1 when the

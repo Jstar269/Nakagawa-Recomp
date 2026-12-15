@@ -1156,11 +1156,18 @@ int sdl3vk_pause_input_selftest(void) {
     (void)pause_test_sample();
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_BACKGROUND,
                 "entering background did not ask for a pause");
+    PAUSE_CHECK(sdl3vk_app_backgrounded(), "taking the request released the background hold");
     PAUSE_CHECK(sdl3vk_window_minimized() == 1,
                 "backgrounded app did not report window minimized");
+    sdl3vk_set_text_claim(1);
+    pause_test_key(SDLK_F1, false);
+    pause_test_back(false);
     bg.type = SDL_EVENT_DID_ENTER_BACKGROUND;
     SDL_PushEvent(&bg);
     (void)pause_test_sample();
+    Sdl3VkKeyEvent key;
+    PAUSE_CHECK(sdl3vk_take_key_events(&key, 1) == 0, "background Back cancelled text entry");
+    sdl3vk_set_text_claim(0);
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
                 "a second background event asked for a second pause");
     bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
@@ -1168,6 +1175,28 @@ int sdl3vk_pause_input_selftest(void) {
     (void)pause_test_sample();
     PAUSE_CHECK(sdl3vk_window_minimized() == 0,
                 "returning to foreground left window minimized");
+    PAUSE_CHECK(!sdl3vk_app_backgrounded(), "foreground left the background hold set");
+
+    /* Home under a menu has no request edge. Back while away must neither
+     * resume it nor reach the game, even during the return transition. */
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    const int escapes = sink.escapes;
+    bg.type = SDL_EVENT_DID_ENTER_BACKGROUND;
+    SDL_PushEvent(&bg);
+    bg.type = SDL_EVENT_WILL_ENTER_FOREGROUND;
+    SDL_PushEvent(&bg);
+    pause_test_back(false);
+    (void)pause_test_sample();
+    PAUSE_CHECK(sdl3vk_app_backgrounded() && sink.escapes == escapes &&
+                sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                "background Back reached the menu or requested a pause");
+    bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+    SDL_PushEvent(&bg);
+    pause_test_back(false);
+    (void)pause_test_sample();
+    PAUSE_CHECK(!sdl3vk_app_backgrounded() && sdl3vk_input_claimed() && sink.escapes == escapes + 1,
+                "the same menu did not get Back on return");
+    sdl3vk_set_input_claim(NULL, NULL);
 
     if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
     SDL_DetachVirtualJoystick(extra_id);

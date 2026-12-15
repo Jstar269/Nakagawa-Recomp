@@ -2569,6 +2569,13 @@ void gui_pump(void) {
     if (s_offscreen) return;
 #ifdef SR_SDL3VK
     if (s_sdl3) {
+        /* The scheduler also pumps while away and once after Resume, with
+         * the overlay still claiming input. Don't feed the game or its OSK. */
+        if (sdl3vk_app_backgrounded() || sdl3vk_input_claimed()) {
+            if (sdl3vk_app_backgrounded()) sdl3vk_wait_events(100u);
+            if (!sdl3vk_poll()) gui_quit_request();
+            return;
+        }
         if (!sdl3vk_poll()) gui_quit_request();
         sync_sdl_input();
         return;
@@ -3492,9 +3499,7 @@ SrPauseFrame gui_pause_frame(void) {
 void gui_pause_leave(void) {
 #ifdef SR_SDL3VK
     if (!s_sdl3 || !s_pause_open) return;
-    /* Events queued since the last frame are still the overlay's; the held state they leave
-     * is what the release mask hides. A window close among them is still a quit request. */
-    if (!sdl3vk_poll()) gui_quit_request();
+    /* The scheduler drained the last events before releasing either hold. */
     sdl3vk_set_input_claim(NULL, NULL);
     sdl3vk_overlay_release();
     nk_overlay_host_close(s_pause_host);

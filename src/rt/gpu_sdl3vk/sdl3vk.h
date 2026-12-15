@@ -490,6 +490,8 @@ enum {
     SDL3VK_PAUSE_REQUEST_BACKGROUND = 3 /* the app moved to the background */
 };
 int sdl3vk_take_pause_request(void);
+/* Unlike a pause request, this survives polling and an overlay's input claim. */
+int sdl3vk_app_backgrounded(void);
 
 /* Input claim. While a sink is set every input and window event goes to it (sdl_event is a
  * const SDL_Event *), and the game reads every button released with the stick centred.

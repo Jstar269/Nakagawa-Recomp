@@ -6827,7 +6827,7 @@ static void test_pause_s13_repeated_pauses_accumulate(void) {
  * request and, on a slow host, past the next VBLANK too (the TEST00008
  * showcase-smoke pause, PR #1259).
  *
- * MUTANT: drop the `s_pause_requested` check before the switch-in in sched_run
+ * MUTANT: drop the `sched_pause_pending()` check before the switch-in in sched_run
  *   -- the woken waiter resumes with s_pause_count == 0, and this fails. */
 static uint64_t g_pause_idle_count_at_resume;
 static uint64_t g_pause_idle_vcount_at_resume;
@@ -6905,6 +6905,115 @@ static void test_pause_s15_scripted_length_with_presenter_frame(void) {
     expect(sched_pause_total_ns() == 5000000u && !s_pause_script_timed,
            "S15 exactly the scripted length is excluded from guest time");
     sr_sched_stop_requested = NULL;
+}
+
+/* #4515: Home can arrive during a game dialog, in a menu frame, or in the
+ * last poll after Resume. Only the host callbacks move the app and clock. */
+static int g_app_away, g_home_on_drain;
+static unsigned g_away_polls;
+
+static int pause_test_backgrounded(void) { return g_app_away; }
+
+static void pause_test_drain(void) {
+    if (!g_app_away) {
+        if (g_home_on_drain) g_app_away = 1;
+        return;
+    }
+    expect(sched_pause_active() && g_pause_test_audio_enters == 1 &&
+           g_pause_test_audio_leaves == 0 && g_pause_test_leaves == 0,
+           "S16 audio and input ownership remain held before foreground");
+    expect(s_vtime_us == 1000u && !s_vbl_count && !g_pause_test_alarm_calls,
+           "S16 the clock, VBLANK and alarm stay frozen while away");
+    g_test_host_ns += 1000000000ull;
+    if (++g_away_polls == 2) g_app_away = 0;
+}
+
+static SrPauseFrame pause_test_home_in_menu(void) {
+    expect(!g_app_away, "S16 no menu input is processed in the background");
+    if (++g_pause_test_frame_calls == 1 && !g_home_on_drain) {
+        g_app_away = 1;
+        return SR_PAUSE_FRAME_CONTINUE;
+    }
+    return SR_PAUSE_FRAME_RESUME;
+}
+
+static void pause_test_home_in_play(CpuState *s) {
+    g_test_body = pause_test_alarm_body;   /* the next guest call is the alarm */
+    g_app_away = 1;   /* No request edge. The level alone must stop the lone runner. */
+    sr_yield(s);
+    expect(!g_app_away && g_away_polls == 2, "S16 the guest gets no slice before foreground");
+    g_pause_test_stop = 1;
+}
+
+static void test_pause_s16_background_ownership(void) {
+    enum { KEYBOARD, DIALOG, PLAYING, MENU, RESUMING };
+    for (int mode = KEYBOARD; mode <= RESUMING; mode++) {
+        pause_test_reset(1, 2000u);
+        SrPauseHost host = s_pause_test_host;
+        host.backgrounded = pause_test_backgrounded;
+        host.drain = pause_test_drain;
+        host.frame = pause_test_home_in_menu;
+        sr_sched_pause_host = &host;
+        g_test_gui_on = 1;
+        g_away_polls = 0;
+        g_app_away = mode == KEYBOARD || mode == DIALOG;
+        g_home_on_drain = mode == RESUMING;
+        s_clock_epoch_ns = 1000000u;
+        s_vtime_us = 1000u;
+        s_vbl_next_ns = 18000000u;
+        s_vbl_latch_ns = 2000000u;
+        s_vbl_next_us = s_vtime_us + 16683u;
+        s_alarms[0].uid = 0x77u;
+        s_alarms[0].handler = 0x6600u;
+        s_alarms[0].deadline = s_vtime_us + 8000u;
+        s_alarms[0].seq = 1u;
+        s_alarm_seq = 1u;
+        s_alarm_live = 1;
+        g_test_body = pause_test_alarm_body;
+        if (mode == KEYBOARD || mode == DIALOG) {
+            g_pause_test_busy_reason = mode == KEYBOARD ? SR_PAUSE_REFUSED_KEYBOARD
+                                                       : SR_PAUSE_REFUSED_DIALOG;
+            expect(sched_pause_request(SR_PAUSE_SRC_BACKGROUND) == SR_PAUSE_ACCEPTED,
+                   "S16 a busy screen cannot refuse the background hold");
+        } else if (mode >= MENU) {
+            expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_ACCEPTED,
+                   "S16 the player opens the menu");
+        }
+        if (mode == PLAYING) {
+            g_test_body = pause_test_home_in_play;
+            sr_sched_stop_requested = pause_test_stop_requested;
+            expect(sched_run(QP_ENTRY, 0u, 0u) == 0 && g_pause_test_stop,
+                   "S16 the lone runner finishes after the hold");
+            sr_sched_stop_requested = NULL;
+        } else {
+            expect(sched_pause_source() == (mode >= MENU ? SR_PAUSE_SRC_USER : SR_PAUSE_SRC_BACKGROUND),
+                   "S16 the pause source identifies the input owner");
+            expect(sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_RESUME,
+                   "S16 a pending hold runs at the scheduler boundary");
+        }
+        expect(!g_app_away && g_away_polls == 2 && !sched_pause_pending(),
+               mode == RESUMING ? "S16 Resume waits for foreground after the last drain"
+                                : "S16 only foreground releases the background hold");
+        expect(g_pause_test_enters == (unsigned)(mode >= MENU) &&
+               g_pause_test_leaves == g_pause_test_enters &&
+               g_pause_test_frame_calls == (mode == MENU ? 2u : mode == RESUMING ? 1u : 0u),
+               "S16 the original menu stays open until Resume and no other menu opens");
+        expect(g_pause_test_audio_enters == 1 && g_pause_test_audio_leaves == 1 &&
+               sched_pause_total_ns() == 2000000000ull && sched_pause_count() == 1,
+               "S16 one audio hold excludes exactly two host seconds");
+        scheduler_progress_time();
+        scheduler_service_pending();
+        expect(s_vtime_us == 1000u && !g_test_vblank_delivered && !s_vbl_count &&
+               !g_test_vcount && !s_pending_vblanks && !g_pause_test_alarm_calls,
+               "S16 no time, VBLANK or alarm catches up after foreground");
+        g_test_host_ns += 8000000u;
+        scheduler_progress_time();
+        scheduler_service_pending();
+        expect(g_pause_test_alarm_calls == 1 && !s_vbl_count,
+               "S16 the alarm still fires at its original remainder");
+        sr_sched_pause_host = NULL;
+        g_test_gui_on = 0;
+    }
 }
 
 #define LOAD_EXEC_RESET_PARENT_ENTRY 0x08ffde00u
@@ -7797,6 +7906,7 @@ int main(int argc, char **argv) {
     test_pause_s13_repeated_pauses_accumulate();
     test_pause_s14_idle_vblank_request_enters_before_guest_resumes();
     test_pause_s15_scripted_length_with_presenter_frame();
+    test_pause_s16_background_ownership();
     test_loadexec_retires_scheduler_world();
     test_paced_host_threads_ask_for_high_priority();   /* last: leaves a parked timer thread */
 

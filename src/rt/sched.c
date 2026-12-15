@@ -281,6 +281,11 @@ static int sched_flight_thread_source(uint32_t index, SrFlightThread *out);
 int (*sr_sched_stop_requested)(void) = NULL;
 const SrPauseHost *sr_sched_pause_host = NULL;
 
+static int sched_backgrounded(void) {
+    return sr_sched_pause_host && sr_sched_pause_host->backgrounded &&
+           sr_sched_pause_host->drain && sr_sched_pause_host->backgrounded();
+}
+
 typedef struct {
     uint32_t vcount;
     uint64_t host_ms;
@@ -4498,8 +4503,8 @@ void sr_yield(CpuState *s) {
     }
     s_tick++;
     t111_trace(s);
-    /* Pump messages if we are spinning/loading and not calling gui_present. */
-    sched_pump_host_window();
+    /* Once Home has arrived, the next poll belongs inside the timed hold. */
+    if (!sched_backgrounded()) sched_pump_host_window();
     /* The PSP VBLANK is an interrupt source: time crossing its deadline latches
      * the bit, and only the eligible-delivery phase runs the handler. */
     scheduler_latch_due_events();
@@ -4541,7 +4546,7 @@ void sr_yield(CpuState *s) {
     /* A pending player pause is a scheduler rendezvous even when this is the only
      * runnable guest. It uses the same legal switch path as an ordinary peer; the
      * interrupt, handler-context and dispatch-suspended gates above still defer it. */
-    if (s_pause_requested) other = 1;
+    if (sched_pause_pending()) other = 1;
     /* So is a stop request (the player quit, #1377): the scheduler loop sees it and returns
      * before resuming anyone, where a lone runner would otherwise keep the CPU. */
     const int stopping = sr_sched_stop_requested && sr_sched_stop_requested();
@@ -6220,7 +6225,7 @@ static SrPauseVerdict sched_pause_latch_request(SrPauseSource source,
                                                 int log_request) {
     if (s_pause_requested || s_pause_active) return SR_PAUSE_ALREADY;
     if (source != SR_PAUSE_SRC_USER && source != SR_PAUSE_SRC_PAD_LOST &&
-        source != SR_PAUSE_SRC_SCRIPT && source != SR_PAUSE_SRC_BACKGROUND) {
+        source != SR_PAUSE_SRC_SCRIPT) {
         sched_pause_log_refusal(source, SR_PAUSE_REFUSED_STOPPING);
         return SR_PAUSE_REFUSED_STOPPING;
     }
@@ -6244,12 +6249,22 @@ static SrPauseVerdict sched_pause_latch_request(SrPauseSource source,
 }
 
 SrPauseVerdict sched_pause_request(SrPauseSource source) {
+    /* The edge only shortens the current slice. The host state itself asks
+     * for the hold, even when a menu owns input and there was no edge. */
+    if (source == SR_PAUSE_SRC_BACKGROUND) {
+        if (!sched_backgrounded()) return SR_PAUSE_REFUSED_NO_PRESENTER;
+        atomic_store_explicit(&sr_timeslice, 1, memory_order_relaxed);
+        return SR_PAUSE_ACCEPTED;
+    }
     return sched_pause_latch_request(source, host_now_ns(), sr_display_vcount(), 1);
 }
 
 int sched_pause_active(void) { return s_pause_active; }
-SrPauseSource sched_pause_source(void) { return s_pause_source; }
-int sched_pause_pending(void) { return s_pause_requested || s_pause_active; }
+SrPauseSource sched_pause_source(void) {
+    return !s_pause_requested && !s_pause_active && sched_backgrounded()
+        ? SR_PAUSE_SRC_BACKGROUND : s_pause_source;
+}
+int sched_pause_pending(void) { return s_pause_requested || s_pause_active || sched_backgrounded(); }
 uint64_t sched_pause_total_ns(void) { return s_pause_total_ns; }
 uint64_t sched_pause_count(void) { return s_pause_count; }
 
@@ -6410,7 +6425,7 @@ static uint64_t sched_pause_begin(void) {
     sr_rt_phase = SR_RT_PHASE_HOST_WAIT;
     if (sr_sched_pause_host && sr_sched_pause_host->audio_enter)
         sr_sched_pause_host->audio_enter();
-    if (sr_sched_pause_host && sr_sched_pause_host->enter)
+    if (s_pause_requested && sr_sched_pause_host && sr_sched_pause_host->enter)
         sr_sched_pause_host->enter();
     const int saving = sr_savedata_pause_busy();
     fprintf(stderr, "SR_PAUSE: entered source=%s vcount=%u vbl=%llu vtime_us=%llu latency_us=%llu quit_allowed=%d reason=%s\n",
@@ -6433,7 +6448,7 @@ static void sched_pause_shift_anchor(uint64_t *anchor, uint64_t delta_ns,
 }
 
 static void sched_pause_end(uint64_t t0, int reason) {
-    if (sr_sched_pause_host && sr_sched_pause_host->leave)
+    if (s_pause_requested && sr_sched_pause_host && sr_sched_pause_host->leave)
         sr_sched_pause_host->leave();
     if (sr_sched_pause_host && sr_sched_pause_host->audio_leave)
         sr_sched_pause_host->audio_leave();
@@ -6485,8 +6500,8 @@ static SrPauseFrame sched_pause_script_frame(uint64_t deadline_ns) {
 }
 
 static int sched_pause_run(void) {
-    if (!s_pause_requested) return SR_PAUSE_EXIT_NONE;
-    const SrPauseVerdict verdict = sched_pause_check(s_pause_source);
+    const SrPauseVerdict verdict = s_pause_requested ? sched_pause_check(s_pause_source)
+                                                    : SR_PAUSE_ACCEPTED;
     if (verdict != SR_PAUSE_ACCEPTED) {
         sched_pause_log_refusal(s_pause_source, verdict);
         s_pause_requested = 0;
@@ -6495,17 +6510,31 @@ static int sched_pause_run(void) {
         atomic_store_explicit(&sr_timeslice, TIMESLICE, memory_order_relaxed);
         s_pause_exit_reason = verdict == SR_PAUSE_REFUSED_STOPPING
             ? SR_PAUSE_EXIT_STOP : SR_PAUSE_EXIT_NONE;
-        return s_pause_exit_reason;
+        if (s_pause_exit_reason == SR_PAUSE_EXIT_STOP) return s_pause_exit_reason;
+    }
+    if (!s_pause_requested) {
+        if (!sched_backgrounded()) return SR_PAUSE_EXIT_NONE;
+        s_pause_source = SR_PAUSE_SRC_BACKGROUND;
+        s_pause_request_ns = host_now_ns();
     }
 
     const uint64_t t0 = sched_pause_begin();
     const uint64_t duration_ns = s_pause_requested_duration_ms * 1000000u;
     const uint64_t deadline_ns = duration_ns > UINT64_MAX - t0 ? UINT64_MAX : t0 + duration_ns;
     int reason = SR_PAUSE_EXIT_RESUME;
+    int resume = !s_pause_requested;
     for (;;) {
+        const int away = sched_backgrounded();
+        if (resume && !away) break;
         if (sr_sched_stop_requested && sr_sched_stop_requested()) {
             reason = SR_PAUSE_EXIT_STOP;
             break;
+        }
+        /* Neither the menu nor the guest gets input while away. Keep the
+         * same audio hold and time interval even if Resume was just chosen. */
+        if (away) {
+            sr_sched_pause_host->drain();
+            continue;
         }
         SrPauseFrame frame = (sr_sched_pause_host && sr_sched_pause_host->frame)
             ? sr_sched_pause_host->frame()
@@ -6514,7 +6543,11 @@ static int sched_pause_run(void) {
          * when its pause ends. */
         if (frame != SR_PAUSE_FRAME_RESUME && s_pause_script_timed && host_now_ns() >= deadline_ns)
             frame = SR_PAUSE_FRAME_RESUME;
-        if (frame == SR_PAUSE_FRAME_RESUME) break;
+        if (frame == SR_PAUSE_FRAME_RESUME) {
+            resume = 1;
+            if (sr_sched_pause_host && sr_sched_pause_host->drain)
+                sr_sched_pause_host->drain();
+        }
     }
     sched_pause_end(t0, reason);
     return reason;
@@ -6569,8 +6602,9 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         /* An opt-in player acceptance run stops after its requested number of
          * successful window presentations. The guest is not resumed again. */
         if (sr_sched_stop_requested && sr_sched_stop_requested()) break;
-        if (s_pause_requested && sched_pause_run() == SR_PAUSE_EXIT_STOP) break;
+        if (sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_STOP) break;
         sched_pump_host_window();   /* every pass, so a guest that only waits still pumps */
+        if (sched_backgrounded()) continue;
         if (sched_dump && (++iters % 400000) == 0) {
             fprintf(stderr, "--- sched dump (tick=%llu) ---\n", (unsigned long long)s_tick);
             for (int i = 0; i < s_ntcb; i++)
@@ -6675,7 +6709,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
          * the same iteration. Rendezvous at the loop top before resuming anyone:
          * the switch-in below grants a fresh slice, which would let the woken
          * thread run a whole frame past the request boundary. */
-        if (s_pause_requested) continue;
+        if (sched_pause_pending()) continue;
         /* So is a stop raised in this pass (by the window pumped above, a pause that ended on
          * a quit, a GE capture finished in an idle VBLANK): no thread gets a fresh slice after
          * it (#1377). */
