@@ -248,6 +248,52 @@ PlayerSaveSelection player_host_save_folder(uint64_t request, PlayerSaveOperatio
 #endif
 }
 
+bool player_host_save_export(uint64_t request, PlayerSaveOperation operation,
+                             const char *snapshot, const char *name, char *answer,
+                             size_t capacity) {
+    if (!answer || capacity == 0u) return true;
+    (void)snprintf(answer, capacity, "unavailable");
+#if defined(__ANDROID__)
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    bool finished = true;
+    if (!env || (*env)->PushLocalFrame(env, 6) != JNI_OK) {
+        if (env) (*env)->ExceptionClear(env);
+        return true;
+    }
+    jobject activity = (jobject)SDL_GetAndroidActivity();
+    jclass cls = activity ? (*env)->GetObjectClass(env, activity) : NULL;
+    jmethodID method = cls ? (*env)->GetMethodID(env, cls, "saveExport",
+                                                 "(JILjava/lang/String;Ljava/lang/String;)"
+                                                 "Ljava/lang/String;") : NULL;
+    jstring from = method && snapshot ? (*env)->NewStringUTF(env, snapshot) : NULL;
+    jstring to = method && name ? (*env)->NewStringUTF(env, name) : NULL;
+    if (method && !(*env)->ExceptionCheck(env)) {
+        jstring reply = (jstring)(*env)->CallObjectMethod(env, activity, method, (jlong)request,
+                                                          (jint)operation, from, to);
+        if (!(*env)->ExceptionCheck(env)) {
+            if (!reply) {
+                finished = false;
+            } else {
+                const char *text = (*env)->GetStringUTFChars(env, reply, NULL);
+                if (text) {
+                    (void)snprintf(answer, capacity, "%s", text);
+                    (*env)->ReleaseStringUTFChars(env, reply, text);
+                }
+            }
+        }
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+    return finished;
+#else
+    (void)request;
+    (void)operation;
+    (void)snapshot;
+    (void)name;
+    return true;
+#endif
+}
+
 #if defined(__ANDROID__)
 static char *player_host_metadata_text(JNIEnv *env, jobjectArray metadata, jsize index) {
     jbyteArray bytes = (jbyteArray)(*env)->GetObjectArrayElement(env, metadata, index);

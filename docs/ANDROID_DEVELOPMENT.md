@@ -937,6 +937,33 @@ carries none, so an update to the launcher-only APK leaves no old demo listed. T
 the first start's main thread before the launcher shows: about 7.5 s in the emulator under ARM
 translation, with no "isn't responding" dialog; on a device it is not yet measured.
 
+### Saves (Experimental)
+
+A game's saves and the ZIPs **Back up saves** writes stay in the app's private files folder. The
+app's backup rules keep them out of cloud backup and device-to-device transfer
+([Backup](#what-the-device-and-the-stores-read)), and there is no **Open save folder** on Android.
+**Uninstalling the app or clearing its data erases every save and backup you have not copied out.**
+
+- **Add a save** copies one save folder (the one that holds `PARAM.SFO`) into the app through the
+  system folder picker. The native save writer checks it and backs up a save it replaces.
+- **Copy saves out** (#4495) copies this game's current saves to a folder you pick, such as
+  `Download` or an SD card. The game must not be running. The player first copies each of the
+  game's save folders that holds `PARAM.SFO` into a private snapshot. On a shared Memory Stick
+  that means only the game's own and shared saves, never another game's. The launcher then asks
+  the system folder picker for a folder with a one-time write grant. It adds no storage
+  permission, keeps no access afterwards and uploads nothing. In the picked folder it makes a new
+  folder named `<disc ID> saves <date>-<time>`, with one ordinary PSP save folder per save. Copy
+  those save folders into `PSP/SAVEDATA` on a PC, another handheld or a PSP. It never writes into a
+  folder that is already there: if the name is taken, nothing is copied. It reads every file back
+  through the provider and compares its size and SHA-256 with the snapshot. On any failure it
+  deletes the folder it made and names the save that failed. If the provider refuses that
+  delete, the message names the folder as incomplete. The Saves page says where the copy is, how
+  many saves it holds, and that your saves are still in the app. Nothing in the app is changed. A
+  closed picker changes nothing. The backup ZIPs are not copied out yet.
+
+The copy and check are host-tested (`tools.test_android_build`, `test_player_state`); on a device
+the picker, the provider and the copy are NOT_RUN.
+
 ### Picked discs and fonts
 
 The system document picker can supply a display name independently of its document ID. The

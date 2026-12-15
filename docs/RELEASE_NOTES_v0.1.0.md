@@ -21,6 +21,10 @@ and Vulkan 1.1. To try a PSP game you own, build it on a PC with the Android Nat
 
 Playing a retail game from an unchanged PC export has yet to be verified on a physical Android device.
 
+Saves stay inside the app, so uninstalling it or clearing its data erases them. Before that, use **Copy saves out**
+on the game's **Saves** page: it copies the game's saves to a folder you pick, checks every file and leaves the
+originals in the app (Experimental, not yet tried on a device).
+
 ## Your saves on desktop
 
 Built games now share one Memory Stick by default. The first time you launch a built game, Nakagawa copies

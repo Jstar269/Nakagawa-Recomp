@@ -1320,6 +1320,11 @@ struct PlayerApp {
     char texpack_page_path[NK_MAX_PATH];
     PlayerTexturePackInfo texpack_page_info;
     int saves_pick_index;
+    /* Saves > Copy saves out (#4495, Android): main.c makes the snapshot of
+       games[save_export_index] and runs the host export; save_export_busy while it runs. */
+    bool request_save_export;
+    bool save_export_busy;
+    int save_export_index;
     bool saves_pick_ready;
     char saves_picked[NK_MAX_PATH];
     /* The library card requests a package-status worker retry through this
@@ -1837,6 +1842,48 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
                                       bool replace, bool other_name, const char *stamp,
                                       char *added, size_t added_size, char *error,
                                       size_t error_size);
+
+/* Copy saves out (#4495, Android): the mirror of Add a save. The Saves page copies the title's
+ * saves into a private snapshot, <data>/save-export/<disc>-<stamp>/<save>/..., one folder per
+ * save that holds PARAM.SFO: on the old folder every such folder in its PSP/SAVEDATA, on a READY
+ * shared stick the title's units there as Back up takes them (never another game's or an
+ * unclaimed one), read under the stick lock. The host copies the snapshot into a new folder
+ * `name` ("<disc> saves <stamp>") under the folder the user picks, reads every file back and
+ * compares it, and the snapshot is discarded. Nothing in the app's saves is written. DONE with
+ * *count saves, NOTHING when the title has none, FAILED with a reason (a running game, a stick
+ * that is moving or in use, a save that cannot be read); FAILED and NOTHING leave no snapshot. */
+PlayerSavesResult player_app_save_export_prepare(PlayerApp *app, int game_index,
+                                                 const char *stamp, char *snapshot,
+                                                 size_t snapshot_size, char *name,
+                                                 size_t name_size, unsigned *count, char *error,
+                                                 size_t error_size);
+/* Removes a snapshot player_app_save_export_prepare made; false for any other path. */
+bool player_app_save_export_discard(const char *snapshot);
+
+typedef enum {
+    PLAYER_SAVE_EXPORT_DONE = 0,     /* every save copied and read back the same */
+    PLAYER_SAVE_EXPORT_CANCELLED,    /* the picker was closed: nothing was written */
+    PLAYER_SAVE_EXPORT_TAKEN,        /* the picked folder already holds that name: nothing written */
+    PLAYER_SAVE_EXPORT_FAILED,       /* a save did not copy or did not read back the same */
+    PLAYER_SAVE_EXPORT_UNAVAILABLE,  /* the folder picker could not open */
+    PLAYER_SAVE_EXPORT_UNREADABLE    /* the host's answer is none of these */
+} PlayerSaveExportOutcome;
+
+typedef struct {
+    PlayerSaveExportOutcome outcome;
+    unsigned count;      /* DONE: the saves copied */
+    bool removed;        /* FAILED: what the export wrote was deleted again */
+    char where[256];     /* the new folder as the provider names it */
+    char save[72];       /* FAILED: the save being copied, or "" */
+} PlayerSaveExportReport;
+
+/* The host's answer, tab-separated: "done" count where, "taken" where,
+ * "failed" save removed|kept where, "cancelled" or "unavailable". Anything else is UNREADABLE
+ * (false). */
+bool player_save_export_parse(const char *answer, PlayerSaveExportReport *out);
+/* What the Saves page tells the user; true for a finished copy, false for a failure (text says
+ * what to do) and for CANCELLED (text is ""). */
+bool player_save_export_message(const PlayerSaveExportReport *report, char *text, size_t size);
 
 void player_app_set_view(PlayerApp *app, PlayerView view);
 void player_app_set_error(PlayerApp *app, const char *code, const char *title, const char *msg, const char *recovery_label, PlayerView return_view);

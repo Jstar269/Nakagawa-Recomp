@@ -261,6 +261,7 @@ typedef enum {
     PLAYER_UI_SAVES_OLDER,           /* the list's next, older backups */
     PLAYER_UI_SAVES_NEWER,           /* the list's newer backups */
     PLAYER_UI_SAVES_BRING_IN,        /* bring in the offered legacy save */
+    PLAYER_UI_SAVES_EXPORT,          /* Copy saves out (Android): the host folder picker */
     PLAYER_UI_SAVES_RESTORE_BASE = 0x100 /* + the backup's row: Restore asks first */
 } PlayerUiSavesOp;
 
@@ -1387,6 +1388,7 @@ enum {
     PLAYER_UI_ID_SAVES_OLDER = 0x4427u,
     PLAYER_UI_ID_SAVES_NEWER = 0x4428u,
     PLAYER_UI_ID_SAVES_BRING_IN = 0x4429u,
+    PLAYER_UI_ID_SAVES_EXPORT = 0x442Au,
     PLAYER_UI_ID_SAVES_RESTORE_BASE = 0x4430u,      /* + the backup's row */
     PLAYER_UI_ID_STEAM_ADD = 0x4441u,
     PLAYER_UI_ID_STEAM_BACK = 0x4442u,
@@ -2016,6 +2018,11 @@ bool player_ui_nk_find_open(const PlayerUiNk *player);
 /* A pick belongs to the Saves card that opened it, through both Add questions. */
 bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app);
 void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app);
+/* Copy saves out (#4495): what the export of games[index] came to, from
+   player_save_export_message. The Saves page of that game shows it; elsewhere a failure is a
+   card. */
+void player_ui_nk_save_export_result(PlayerUiNk *player, PlayerApp *app, int index, bool done,
+                                     const char *text);
 /* RetroAchievements' SIGN IN (#1316): hands the sign-in form's username and password to the one
    sign-in request (player_ui_sign_in_take: the form's password is wiped whatever the result). */
 bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t username_cap,

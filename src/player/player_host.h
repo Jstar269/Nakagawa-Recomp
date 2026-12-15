@@ -53,6 +53,15 @@ typedef enum {
 PlayerSaveSelection player_host_save_folder(uint64_t request, PlayerSaveOperation operation,
                                              char *path, size_t capacity);
 
+/* Copy saves out (#4495). OPEN shows the host's folder picker for a request and copies the
+ * snapshot folder's saves into a new folder `name` under the folder picked; POLL asks again;
+ * RELEASE ends the request (a copy still running stops and deletes what it wrote). False while
+ * pending; true with the host's answer in `answer` (player_save_export_parse reads it). Only
+ * Android has one: elsewhere the answer is "unavailable". */
+bool player_host_save_export(uint64_t request, PlayerSaveOperation operation,
+                             const char *snapshot, const char *name, char *answer,
+                             size_t capacity);
+
 /* Ask the host's file manager to show the folder at path. False when it could
  * not be asked; SDL_GetError() then says why, when it knows. Windows hands the
  * folder to its shell, which reports its own failures; elsewhere SDL opens a

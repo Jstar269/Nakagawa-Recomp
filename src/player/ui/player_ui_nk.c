@@ -3201,6 +3201,23 @@ void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app) {
     player->saves_ask_other_name = false;
 }
 
+void player_ui_nk_save_export_result(PlayerUiNk *player, PlayerApp *app, int index, bool done,
+                                     const char *text) {
+    const char *said = text ? text : "";
+    if (said[0]) fprintf(stderr, "SAVES_EXPORT %s: %s\n", done ? "DONE" : "NOT_DONE", said);
+    if (player && nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES &&
+        player->saves_index == index) {
+        player_ui_saves_status(player, done ? PLAYER_UI_NOTE_DONE
+                                       : said[0] ? PLAYER_UI_NOTE_WARNING : PLAYER_UI_NOTE_NEUTRAL,
+                               said);
+        return;
+    }
+    if (!done && said[0]) {
+        player_app_set_error(app, "SAVES_EXPORT_FAILED", "Your saves were not copied out", said,
+                             NK_UI_STR(ADAPTER_RECOVERY_BACK), VIEW_LIBRARY);
+    }
+}
+
 static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
                                 const char *picked, bool replace, bool other_name) {
     char stamp[24];
@@ -3335,6 +3352,18 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
         player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL,
                                nk_platform_host_kind() == NK_HOST_ANDROID
                                    ? "" : NK_UI_STR(ADAPTER_SAVES_PICK_FOLDER));
+    } else if (op == PLAYER_UI_SAVES_EXPORT) {
+        /* main.c makes the snapshot and runs the host's picker and copy (#4495). */
+        if (app->request_save_export || app->save_export_busy) {
+            player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL,
+                                   NK_UI_STR(ADAPTER_SAVES_EXPORT_BUSY));
+        } else {
+            app->save_export_index = index;
+            app->request_save_export = true;
+            player->saves_focus = PLAYER_UI_ID_SAVES_EXPORT;
+            player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL,
+                                   NK_UI_STR(ADAPTER_SAVES_EXPORT_PICK));
+        }
     } else if (op == PLAYER_UI_SAVES_BRING_IN && !blocked && player->saves_bring_in.name[0]) {
         player->saves_ask = PLAYER_UI_SAVES_ASK_BRING_IN;
         player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;

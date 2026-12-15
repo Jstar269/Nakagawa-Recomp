@@ -12199,6 +12199,303 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
     return result;
 }
 
+/* ---- Copy saves out (#4495; player_state.h, player_app_save_export_prepare) ---- */
+
+static bool player_save_export_root(char *out, size_t out_size) {
+    char data[NK_MAX_PATH];
+    int n;
+    if (!nk_platform_get_path(NK_PATH_DATA, data, sizeof(data))) return false;
+    n = snprintf(out, out_size, "%s%csave-export", data, nk_platform_path_separator());
+    return n > 0 && (size_t)n < out_size;
+}
+
+/* One save folder into the snapshot: 1 copied, 0 not a save (a name a PSP save cannot have,
+   or no PARAM.SFO directly inside), -1 failed with error set. */
+static int player_save_export_one(const char *from, const char *name, const char *snapshot,
+                                  char *error, size_t error_size) {
+    char param[NK_MAX_PATH * 2 + 32];
+    char target[NK_MAX_PATH * 2 + 96];
+    char sep = nk_platform_path_separator();
+    PlayerSavesCopy copy;
+    int a = snprintf(param, sizeof(param), "%s%cPARAM.SFO", from, sep);
+    int b = snprintf(target, sizeof(target), "%s%c%s", snapshot, sep, name);
+    if (!player_saves_folder_name_ok(name)) return 0;
+    if (a <= 0 || (size_t)a >= sizeof(param) || b <= 0 || (size_t)b >= sizeof(target)) {
+        player_saves_error(error, error_size, "The path of \"%s\" is too long. Nothing was "
+                           "copied out.", name);
+        return -1;
+    }
+    if (!nk_platform_file_exists(param)) return 0;
+    memset(&copy, 0, sizeof(copy));
+    if (!nk_platform_mkdir_p(target) || !player_saves_copy_tree(from, target, 1u, &copy)) {
+        player_saves_error(error, error_size, "\"%s\" could not be read: %s Nothing was copied "
+                           "out, and your saves have not changed.", name,
+                           copy.problem[0] ? copy.problem : "its copy could not be made.");
+        return -1;
+    }
+    return 1;
+}
+
+/* Every save folder in <folder>/PSP/SAVEDATA, the title's old folder. */
+static int player_save_export_old_folder(const GameRecord *game, const char *snapshot,
+                                         unsigned *count, char *error, size_t error_size) {
+    char folder[NK_MAX_PATH];
+    char savedata[NK_MAX_PATH + 32];
+    char sep = nk_platform_path_separator();
+    PlayerSavesFolderList list;
+    size_t skipped = 0u;
+    int status = 0;
+    if (!player_app_save_folder(game, folder, sizeof(folder))) {
+        player_saves_error(error, error_size, "The save folder could not be found. Nothing was "
+                           "copied out.");
+        return -1;
+    }
+    snprintf(savedata, sizeof(savedata), "%s%cPSP%cSAVEDATA", folder, sep, sep);
+    if (!nk_platform_dir_exists(savedata)) return 0;
+    memset(&list, 0, sizeof(list));
+    if (!nk_platform_list_dir_counted(savedata, player_saves_list_add, &list, &skipped) ||
+        list.failed || skipped > 0u) {
+        player_saves_error(error, error_size, "%s could not be read whole. Nothing was copied "
+                           "out.", savedata);
+        status = -1;
+    }
+    for (size_t i = 0; status == 0 && i < list.count; ++i) {
+        char from[NK_MAX_PATH + 128];
+        int n = snprintf(from, sizeof(from), "%s%c%s", savedata, sep, list.items[i].name);
+        int one;
+        if (!list.items[i].folder) continue;
+        if (n <= 0 || (size_t)n >= sizeof(from)) {
+            player_saves_error(error, error_size, "A save's path is too long. Nothing was copied "
+                               "out.");
+            status = -1;
+            break;
+        }
+        one = player_save_export_one(from, list.items[i].name, snapshot, error, error_size);
+        if (one < 0) status = -1;
+        else if (one > 0) ++*count;
+    }
+    for (size_t i = 0; i < list.count; ++i) free(list.items[i].name);
+    free(list.items);
+    return status;
+}
+
+/* The title's units directly in the READY stick's PSP/SAVEDATA, read under the stick lock. */
+static int player_save_export_stick(PlayerApp *app, int game_index, const char *snapshot,
+                                    unsigned *count, char *error, size_t error_size) {
+    static const char prefix[] = "PSP/SAVEDATA/";
+    const size_t prefix_length = sizeof(prefix) - 1u;
+    PlayerStick stick;
+    int status = 0;
+    if (!player_stick_open(app, app, game_index, true, &stick, "Nothing was copied out.", NULL,
+                           error, error_size)) {
+        return -1;
+    }
+    for (size_t i = 0; status == 0 && i < stick.units.unit_count; ++i) {
+        const NkMemstickOwnedUnit *unit = &stick.units.units[i];
+        char host[NK_MAX_PATH * 2];
+        const char *name;
+        int one;
+        bool under = strlen(unit->path) > prefix_length;
+        for (size_t c = 0; under && c < prefix_length; ++c) {
+            under = nk_ascii_lower((unsigned char)unit->path[c]) ==
+                    nk_ascii_lower((unsigned char)prefix[c]);
+        }
+        if (!under || unit->kind != NK_MEMSTICK_UNIT_TREE) continue;
+        name = unit->path + prefix_length;
+        if (strchr(name, '/') != NULL) continue;
+        if (!player_stick_join(stick.paths.stick, unit->path, host, sizeof(host))) {
+            player_saves_error(error, error_size, "The path of \"%s\" is too long. Nothing was "
+                               "copied out.", name);
+            status = -1;
+            break;
+        }
+        one = player_save_export_one(host, name, snapshot, error, error_size);
+        if (one < 0) status = -1;
+        else if (one > 0) ++*count;
+    }
+    player_stick_close(&stick);
+    return status;
+}
+
+PlayerSavesResult player_app_save_export_prepare(PlayerApp *app, int game_index,
+                                                 const char *stamp, char *snapshot,
+                                                 size_t snapshot_size, char *name,
+                                                 size_t name_size, unsigned *count, char *error,
+                                                 size_t error_size) {
+    char root[NK_MAX_PATH];
+    const char *blocker = player_app_saves_blocker(app, game_index);
+    const char *code = NULL;
+    PlayerSavesPlace place;
+    const GameRecord *game;
+    unsigned copied = 0u;
+    int status;
+    int n;
+    if (error && error_size) error[0] = '\0';
+    if (snapshot && snapshot_size) snapshot[0] = '\0';
+    if (name && name_size) name[0] = '\0';
+    if (count) *count = 0u;
+    if (!snapshot || !snapshot_size || !name || !name_size) {
+        player_saves_error(error, error_size, "Nothing was copied out.");
+        return PLAYER_SAVES_FAILED;
+    }
+    if (blocker) {
+        player_saves_error(error, error_size, "%s Nothing was copied out.", blocker);
+        return PLAYER_SAVES_FAILED;
+    }
+    game = &app->games[game_index];
+    if (!player_saves_stamp_ok(stamp) || !player_save_export_root(root, sizeof(root))) {
+        player_saves_error(error, error_size, "Nothing was copied out.");
+        return PLAYER_SAVES_FAILED;
+    }
+    place = player_app_saves_place(&code);
+    if (place != PLAYER_SAVES_OLD_FOLDER && place != PLAYER_SAVES_SHARED_STICK) {
+        player_saves_place_refusal(place, code, "Nothing was copied out.", error, error_size);
+        return PLAYER_SAVES_FAILED;
+    }
+    /* Only one export runs at a time: an earlier snapshot is left over from one that ended. */
+    if (!nk_platform_path_missing(root) && !nk_platform_remove_tree(root, NULL)) {
+        player_saves_error(error, error_size, "An earlier copy in %s could not be cleared. Nothing "
+                           "was copied out.", root);
+        return PLAYER_SAVES_FAILED;
+    }
+    n = snprintf(snapshot, snapshot_size, "%s%c%s-%s", root, nk_platform_path_separator(),
+                 game->disc_id, stamp);
+    if (n <= 0 || (size_t)n >= snapshot_size || !nk_platform_mkdir_p(snapshot)) {
+        snapshot[0] = '\0';
+        player_saves_error(error, error_size, "A folder for the copy could not be made in %s. "
+                           "Nothing was copied out.", root);
+        return PLAYER_SAVES_FAILED;
+    }
+    status = place == PLAYER_SAVES_SHARED_STICK
+                 ? player_save_export_stick(app, game_index, snapshot, &copied, error, error_size)
+                 : player_save_export_old_folder(game, snapshot, &copied, error, error_size);
+    if (status < 0 || copied == 0u) {
+        (void)nk_platform_remove_tree(snapshot, NULL);
+        snapshot[0] = '\0';
+        return status < 0 ? PLAYER_SAVES_FAILED : PLAYER_SAVES_NOTHING;
+    }
+    n = snprintf(name, name_size, "%s saves %s", game->disc_id, stamp);
+    if (n <= 0 || (size_t)n >= name_size) {
+        (void)nk_platform_remove_tree(snapshot, NULL);
+        snapshot[0] = '\0';
+        name[0] = '\0';
+        player_saves_error(error, error_size, "Nothing was copied out.");
+        return PLAYER_SAVES_FAILED;
+    }
+    if (count) *count = copied;
+    player_dev_log_add(app, "saves", "copied %u saves into %s for an export", copied, snapshot);
+    return PLAYER_SAVES_DONE;
+}
+
+bool player_app_save_export_discard(const char *snapshot) {
+    char root[NK_MAX_PATH];
+    if (!snapshot || !snapshot[0] || !player_save_export_root(root, sizeof(root)) ||
+        strcmp(snapshot, root) == 0 || strstr(snapshot, "..") != NULL ||
+        !player_path_within(snapshot, root)) {
+        return false;
+    }
+    return nk_platform_remove_tree(snapshot, NULL);
+}
+
+/* The next tab-separated field of *at into out (truncated to fit), and *at past its tab. */
+static void player_save_export_field(const char **at, char *out, size_t out_size) {
+    size_t length = strcspn(*at, "\t");
+    size_t kept = length < out_size ? length : out_size - 1u;
+    memcpy(out, *at, kept);
+    out[kept] = '\0';
+    *at += length;
+    if (**at == '\t') ++*at;
+}
+
+bool player_save_export_parse(const char *answer, PlayerSaveExportReport *out) {
+    char word[16];
+    char number[16];
+    const char *at = answer;
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    out->outcome = PLAYER_SAVE_EXPORT_UNREADABLE;
+    if (!answer) return false;
+    player_save_export_field(&at, word, sizeof(word));
+    if (strcmp(word, "cancelled") == 0 && !*at) {
+        out->outcome = PLAYER_SAVE_EXPORT_CANCELLED;
+    } else if (strcmp(word, "unavailable") == 0 && !*at) {
+        out->outcome = PLAYER_SAVE_EXPORT_UNAVAILABLE;
+    } else if (strcmp(word, "taken") == 0) {
+        player_save_export_field(&at, out->where, sizeof(out->where));
+        if (out->where[0] && !*at) out->outcome = PLAYER_SAVE_EXPORT_TAKEN;
+    } else if (strcmp(word, "done") == 0) {
+        unsigned long value = 0u;
+        char *end = NULL;
+        player_save_export_field(&at, number, sizeof(number));
+        player_save_export_field(&at, out->where, sizeof(out->where));
+        if (number[0] >= '1' && number[0] <= '9') value = strtoul(number, &end, 10);
+        if (end && !*end && value <= 100000u && out->where[0] && !*at) {
+            out->count = (unsigned)value;
+            out->outcome = PLAYER_SAVE_EXPORT_DONE;
+        }
+    } else if (strcmp(word, "failed") == 0) {
+        char state[16];
+        player_save_export_field(&at, out->save, sizeof(out->save));
+        player_save_export_field(&at, state, sizeof(state));
+        player_save_export_field(&at, out->where, sizeof(out->where));
+        if ((strcmp(state, "removed") == 0 || strcmp(state, "kept") == 0) && out->where[0] &&
+            !*at) {
+            out->removed = strcmp(state, "removed") == 0;
+            out->outcome = PLAYER_SAVE_EXPORT_FAILED;
+        }
+    }
+    if (out->outcome == PLAYER_SAVE_EXPORT_UNREADABLE) {
+        memset(out, 0, sizeof(*out));
+        out->outcome = PLAYER_SAVE_EXPORT_UNREADABLE;
+        return false;
+    }
+    return true;
+}
+
+bool player_save_export_message(const PlayerSaveExportReport *report, char *text, size_t size) {
+    static const char unchanged[] = "Your saves in Nakagawa have not changed.";
+    if (!text || size == 0u) return false;
+    text[0] = '\0';
+    if (!report) return false;
+    switch (report->outcome) {
+    case PLAYER_SAVE_EXPORT_DONE:
+        snprintf(text, size, "Copied %u save%s to the folder \"%s\" and checked every file. Your "
+                 "saves are still in Nakagawa too.", report->count, report->count == 1u ? "" : "s",
+                 report->where);
+        return true;
+    case PLAYER_SAVE_EXPORT_CANCELLED:
+        return false;
+    case PLAYER_SAVE_EXPORT_TAKEN:
+        snprintf(text, size, "The folder you picked already has a \"%s\", so nothing was copied. "
+                 "%s Try Copy saves out again.", report->where, unchanged);
+        return false;
+    case PLAYER_SAVE_EXPORT_FAILED:
+        if (report->removed) {
+            snprintf(text, size, "%s%s%s did not copy correctly, so nothing was left in the folder "
+                     "you picked. %s Check that the folder has room, then try Copy saves out "
+                     "again.", report->save[0] ? "\"" : "", report->save[0] ? report->save
+                     : "A save", report->save[0] ? "\"" : "", unchanged);
+        } else {
+            snprintf(text, size, "%s%s%s did not copy correctly. The folder \"%s\" is incomplete: "
+                     "delete it and do not use it. %s Check that the folder has room, then try "
+                     "Copy saves out again.", report->save[0] ? "\"" : "",
+                     report->save[0] ? report->save : "A save", report->save[0] ? "\"" : "",
+                     report->where, unchanged);
+        }
+        return false;
+    case PLAYER_SAVE_EXPORT_UNAVAILABLE:
+        snprintf(text, size, "Android couldn't open the folder picker, so nothing was copied. %s "
+                 "Try Copy saves out again.", unchanged);
+        return false;
+    case PLAYER_SAVE_EXPORT_UNREADABLE:
+    default:
+        snprintf(text, size, "The copy did not report a result. %s Check the folder you picked "
+                 "for a folder named for this game; if it is there, delete it and try again.",
+                 unchanged);
+        return false;
+    }
+}
+
 void player_app_clear_shared_library_cache(PlayerApp *app) {
     if (!app) return;
     if (app->build_session.is_building) {

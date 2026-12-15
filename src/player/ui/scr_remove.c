@@ -311,8 +311,17 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                 result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
                                 (PlayerUiPrimaryAction)PLAYER_UI_SAVES_ADD);
             }
-            /* Android keeps saves in app-private storage. */
-            if (model->host != NK_HOST_ANDROID) {
+            /* Android keeps saves in app-private storage: Copy saves out (#4495) copies them to
+               a folder the user picks instead of opening a file manager. */
+            if (model->host == NK_HOST_ANDROID) {
+                const char *label = NK_UI_STR(REMOVE_SAVES_EXPORT);
+                uint32_t copy_out = model->has_saves && !blocked ? 0u : NK_UI_BUTTON_DISABLED;
+                nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, copy_out));
+                if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_EXPORT, label, copy_out)) {
+                    result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
+                                    (PlayerUiPrimaryAction)PLAYER_UI_SAVES_EXPORT);
+                }
+            } else {
                 const char *label = NK_UI_STR(REMOVE_SAVES_OPEN_FOLDER);
                 nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, 0u));
                 if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_OPEN_FOLDER, label, 0u)) {

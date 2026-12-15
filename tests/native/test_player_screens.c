@@ -11097,16 +11097,33 @@ static void check_saves_folder(NkUi *ui, PlayerUiSavesModel saves) {
         (void)dump_frame(ui, dump, sizeof(dump));
         CHECK((strstr(dump, "OPEN SAVE FOLDER") != NULL) == !android,
               "only desktop Saves cards show Open save folder");
+        /* #4495: Android offers Copy saves out in its place, on while there are saves. */
+        CHECK((strstr(dump, "COPY SAVES OUT") != NULL) == android,
+              "only Android Saves cards show Copy saves out");
+        /* A label measured for the first time settles on the next frame. */
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        (void)end_frame(ui);
         push_nav(ui, NK_UI_DIR_RIGHT);
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_saves(ui, &saves);
         (void)end_frame(ui);
-        CHECK(nk_ui_focused(ui) == (android ? PLAYER_UI_ID_SAVES_BACK
-                                            : PLAYER_UI_ID_SAVES_OPEN_FOLDER),
-              "Right from Add goes straight to Back on Android and to the folder on desktop");
+        CHECK(nk_ui_focused(ui) == (!android ? PLAYER_UI_ID_SAVES_OPEN_FOLDER
+                                    : saves.has_saves ? PLAYER_UI_ID_SAVES_EXPORT
+                                                      : PLAYER_UI_ID_SAVES_BACK),
+              "Right from Add reaches Copy saves out on Android and the folder on desktop");
         PlayerUiAction open = activate_saves_button(PLAYER_UI_ID_SAVES_OPEN_FOLDER, &saves);
         CHECK((saves_op(open) == PLAYER_UI_SAVES_OPEN_FOLDER) == !android,
               "only desktop Saves cards can request a file manager");
+        PlayerUiAction copy = activate_saves_button(PLAYER_UI_ID_SAVES_EXPORT, &saves);
+        CHECK((saves_op(copy) == PLAYER_UI_SAVES_EXPORT) == (android && saves.has_saves),
+              "Copy saves out asks for the export only on Android, and only with saves");
+        CHECK(copy.kind == PLAYER_UI_ACTION_NONE || copy.title_index == saves.title_index,
+              "Copy saves out names its title");
+        PlayerUiSavesModel running = saves;
+        running.blocked = "Stop the game first: it uses its save folder while it runs.";
+        copy = activate_saves_button(PLAYER_UI_ID_SAVES_EXPORT, &running);
+        CHECK(copy.kind == PLAYER_UI_ACTION_NONE, "a running game keeps Copy saves out off");
     }
 }
 

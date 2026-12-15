@@ -861,6 +861,74 @@ static void player_take_save_folder_pick(PlayerUiNk *ui, PlayerApp *app) {
     }
 }
 
+/* Saves > Copy saves out (#4495): the snapshot the host copies from, and its request. */
+static uint64_t s_export_request;
+static int s_export_index;
+static char s_export_snapshot[NK_MAX_PATH];
+
+static void player_end_save_export(void) {
+    char answer[16];
+    if (s_export_request) {
+        (void)player_host_save_export(s_export_request, PLAYER_SAVE_RELEASE, NULL, NULL, answer,
+                                      sizeof(answer));
+    }
+    s_export_request = 0;
+    if (s_export_snapshot[0] && !player_app_save_export_discard(s_export_snapshot)) {
+        fprintf(stderr, "[PLAYER] The save export's private copy could not be removed: %s\n",
+                s_export_snapshot);
+    }
+    s_export_snapshot[0] = '\0';
+}
+
+static void player_report_save_export(PlayerUiNk *ui, PlayerApp *app, const char *answer) {
+    PlayerSaveExportReport report;
+    char text[PLAYER_ERROR_DETAILS_MAX];
+    bool done;
+    (void)player_save_export_parse(answer, &report);
+    done = player_save_export_message(&report, text, sizeof(text));
+    player_end_save_export();
+    app->save_export_busy = false;
+    player_ui_nk_save_export_result(ui, app, s_export_index, done, text);
+}
+
+/* Snapshot first, so the host reads a copy that a game started meanwhile cannot change, then
+   the host's picker and copy; a cancelled picker or a failure leaves the app's saves as they
+   were. */
+static void player_poll_save_export(PlayerUiNk *ui, PlayerApp *app) {
+    char answer[512];
+    if (!s_export_request) {
+        char stamp[24];
+        char name[96];
+        char error[PLAYER_ERROR_DETAILS_MAX];
+        unsigned count = 0u;
+        PlayerSavesResult result;
+        app->request_save_export = false;
+        s_export_index = app->save_export_index;
+        player_app_save_stamp_now(stamp, sizeof(stamp));
+        result = player_app_save_export_prepare(app, s_export_index, stamp, s_export_snapshot,
+                                                sizeof(s_export_snapshot), name, sizeof(name),
+                                                &count, error, sizeof(error));
+        if (result != PLAYER_SAVES_DONE) {
+            s_export_snapshot[0] = '\0';
+            player_ui_nk_save_export_result(ui, app, s_export_index, false,
+                                            result == PLAYER_SAVES_NOTHING
+                                                ? NK_UI_STR(ADAPTER_SAVES_EXPORT_NONE) : error);
+            return;
+        }
+        app->save_export_busy = true;
+        s_export_request = ++s_save_sequence;
+        if (player_host_save_export(s_export_request, PLAYER_SAVE_OPEN, s_export_snapshot, name,
+                                    answer, sizeof(answer))) {
+            player_report_save_export(ui, app, answer);
+        }
+        return;
+    }
+    if (player_host_save_export(s_export_request, PLAYER_SAVE_POLL, NULL, NULL, answer,
+                                sizeof(answer))) {
+        player_report_save_export(ui, app, answer);
+    }
+}
+
 #define PLAYER_WINDOW_MIN_LOGICAL_WIDTH 960
 #define PLAYER_WINDOW_MIN_LOGICAL_HEIGHT 540
 
@@ -8743,6 +8811,18 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_take_save_folder_pick(run->next_ui, app);
+    if (!run->running || app->should_quit) {
+        player_end_save_export();
+        app->request_save_export = false;
+        app->save_export_busy = false;
+    } else if (s_export_request || app->request_save_export) {
+        /* Only Android has a host export; elsewhere the Saves page offers Open save folder. */
+        if (nk_platform_host_kind() == NK_HOST_ANDROID && !player_ui_test_active(&run->ui_test)) {
+            player_poll_save_export(run->next_ui, app);
+        } else {
+            app->request_save_export = false;
+        }
+    }
     if (app->android_export.request_apk_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->android_export.request_apk_picker = false;
@@ -9221,6 +9301,7 @@ static int player_shutdown(PlayerRun *run) {
     destroy_psn_job(&run->psn_job);
     content_import_shutdown();
     player_release_save_folder();
+    player_end_save_export();
     player_app_finish_content_import(app, false);
     destroy_disc_check_job(&run->disc_check_job);
     player_cover_art_shutdown(&run->cover_art);

@@ -405,6 +405,136 @@ _SAVE_TREE_PROBE = r"""
 """
 
 
+_SAVE_EXPORT_PROBE = r"""
+    /** A document target over a plain folder; ids are paths. */
+    static class Folder implements SaveExport.Target {
+        final File top;
+        final String mode;
+        final java.util.List<String> made = new java.util.ArrayList<>();
+        Folder(File top, String mode) { this.top = top; this.mode = mode; }
+        public String root() { return top.getPath(); }
+        public String find(String parent, String name) {
+            String[] names = new File(parent).list();
+            if (names != null) for (String n : names) if (n.equalsIgnoreCase(name)) return new File(parent, n).getPath();
+            return null;
+        }
+        public String create(String parent, String name, boolean folder) throws IOException {
+            String given = mode.equals("rename") && parent.equals(top.getPath()) ? name + " (1)" : name;
+            File f = new File(parent, given);
+            if (folder ? !f.mkdir() : !f.createNewFile()) throw new IOException("exists");
+            made.add(f.getPath());
+            return f.getPath();
+        }
+        public String name(String id) { return new File(id).getName(); }
+        public OutputStream write(String id) throws IOException {
+            if (mode.equals("full") && id.endsWith("DATA.BIN")) throw new IOException("no room");
+            return Files.newOutputStream(new File(id).toPath());
+        }
+        public InputStream read(String id) throws IOException {
+            if (mode.equals("corrupt") && id.contains("ULUS00001SAVE01") && id.endsWith("DATA.BIN")) {
+                return new java.io.ByteArrayInputStream("altered".getBytes(StandardCharsets.UTF_8));
+            }
+            return Files.newInputStream(new File(id).toPath());
+        }
+        public boolean delete(String id) {
+            if (mode.equals("stuck")) return false;
+            remove(new File(id));
+            return !new File(id).exists();
+        }
+    }
+
+    static void remove(File file) {
+        File[] children = file.listFiles();
+        if (children != null) for (File child : children) remove(child);
+        file.delete();
+    }
+
+    static void put(File root, String relative, String text) throws IOException {
+        File file = new File(root, relative);
+        file.getParentFile().mkdirs();
+        Files.write(file.toPath(), text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    static String text(File root, String relative) throws IOException {
+        return new String(Files.readAllBytes(new File(root, relative).toPath()), StandardCharsets.UTF_8);
+    }
+
+    static int count(File folder) {
+        File[] children = folder.listFiles();
+        int n = 0;
+        if (children != null) for (File child : children) n += 1 + count(child);
+        return n;
+    }
+
+    public static void main(String[] args) throws Exception {
+        File snapshot = new File(args[0], "snapshot");
+        put(snapshot, "ULUS00001SAVE00/PARAM.SFO", "PSF one");
+        put(snapshot, "ULUS00001SAVE00/DATA.BIN", "first save");
+        put(snapshot, "ULUS00001SAVE01/PARAM.SFO", "PSF two");
+        put(snapshot, "ULUS00001SAVE01/SUB/DATA.BIN", "second save");
+        new File(snapshot, "ULUS00001SAVE01/EMPTY.BIN").createNewFile();
+        int before = count(snapshot);
+        String name = "ULUS00001 saves 20261214-120000";
+        for (String mode : new String[]{"ok", "taken", "rename", "corrupt", "full", "stuck", "cancel"}) {
+            File picked = new File(args[0], "picked-" + mode);
+            put(picked, "Other/KEEP.TXT", "the user's own file");
+            if (mode.equals("taken")) put(picked, "ulus00001 SAVES 20261214-120000/KEEP.TXT", "theirs");
+            SaveExport export = new SaveExport();
+            Folder target = new Folder(picked, mode);
+            if (mode.equals("stuck")) target = new Folder(picked, "stuck") {
+                public InputStream read(String id) throws IOException {
+                    if (id.endsWith("PARAM.SFO")) return new java.io.ByteArrayInputStream(new byte[0]);
+                    return super.read(id);
+                }
+            };
+            if (mode.equals("cancel")) export.cancel();
+            export.run(snapshot, target, name);
+            String answer = export.poll();
+            File out = new File(picked, name);
+            if (mode.equals("ok")) {
+                assert ("done\t2\t" + name).equals(answer) : answer;
+                assert text(out, "ULUS00001SAVE00/PARAM.SFO").equals("PSF one");
+                assert text(out, "ULUS00001SAVE00/DATA.BIN").equals("first save");
+                assert text(out, "ULUS00001SAVE01/SUB/DATA.BIN").equals("second save");
+                assert new File(out, "ULUS00001SAVE01/EMPTY.BIN").length() == 0;
+                assert count(out) == before : count(out);
+            } else if (mode.equals("taken")) {
+                assert ("taken\t" + name).equals(answer) : answer;
+                assert target.made.isEmpty();
+                File theirs = new File(picked, "ulus00001 SAVES 20261214-120000");
+                assert count(theirs) == 1 && text(theirs, "KEEP.TXT").equals("theirs");
+            } else if (mode.equals("rename")) {
+                assert ("taken\t" + name).equals(answer) : answer;
+                assert !new File(picked, name + " (1)").exists() && !out.exists();
+            } else if (mode.equals("corrupt")) {
+                assert ("failed\tULUS00001SAVE01\tremoved\t" + name).equals(answer) : answer;
+                assert !out.exists();
+            } else if (mode.equals("full")) {
+                assert ("failed\tULUS00001SAVE00\tremoved\t" + name).equals(answer) : answer;
+                assert !out.exists();
+            } else if (mode.equals("stuck")) {
+                assert ("failed\tULUS00001SAVE00\tkept\t" + name).equals(answer) : answer;
+                assert out.isDirectory();
+            } else {
+                assert answer == null && !out.exists() && target.made.isEmpty() : answer;
+            }
+            assert text(picked, "Other/KEEP.TXT").equals("the user's own file") : mode;
+            assert count(snapshot) == before && text(snapshot, "ULUS00001SAVE01/SUB/DATA.BIN").equals("second save") : mode;
+        }
+        // A snapshot holding a folder that is not a save writes nothing.
+        put(snapshot, "NOTASAVE/DATA.BIN", "x");
+        File picked = new File(args[0], "picked-bad");
+        picked.mkdirs();
+        SaveExport export = new SaveExport();
+        Folder target = new Folder(picked, "ok");
+        export.run(snapshot, target, name);
+        assert ("failed\tNOTASAVE\tremoved\t" + name).equals(export.poll()) : export.poll();
+        assert target.made.isEmpty();
+    }
+}
+"""
+
+
 class AndroidAppContractTests(unittest.TestCase):
     # SDL calls that enter Java on Android (SDL3's src/core/android/SDL_android.c): event pumping
     # polls the input and haptic devices, a gamepad's open and close reach the HIDAPI device
@@ -814,6 +944,39 @@ class AndroidAppContractTests(unittest.TestCase):
             subprocess.run([javac, "-encoding", "UTF-8", str(source)], check=True, timeout=90)
             subprocess.run([java, "-ea", "-cp", directory, "SaveProbe", directory],
                            check=True, timeout=60)
+
+    def test_save_export_writes_a_new_verified_folder(self) -> None:
+        """Copy saves out (#4495): run the launcher's actual export worker against a folder-backed
+        document target. It writes one new folder, refuses a taken name, reads every file back,
+        and on a mismatch deletes only what it wrote; the snapshot is only read."""
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        if not javac:
+            self.skipTest("a JDK (javac) is required")
+        java = shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java")
+        assert java
+        launcher = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+                    ).read_text(encoding="utf-8")
+        imports = re.findall(r"^import java\..*?;", launcher, re.MULTILINE)
+        start = launcher.index("    static final class SaveExport {")
+        worker = launcher[start:launcher.index("\n    }\n", start) + 6]
+        probe = "\n".join(imports) + "\nclass ExportProbe {\n" + worker + _SAVE_EXPORT_PROBE
+        with tempfile.TemporaryDirectory(prefix="save-export-") as directory:
+            source = Path(directory) / "ExportProbe.java"
+            source.write_text(probe, encoding="utf-8")
+            subprocess.run([javac, "-encoding", "UTF-8", str(source)], check=True, timeout=90)
+            subprocess.run([java, "-ea", "-cp", directory, "ExportProbe", directory],
+                           check=True, timeout=60)
+        # The picker asks for a transient write grant; no storage permission is added.
+        self.assertIn("Intent.FLAG_GRANT_WRITE_URI_PERMISSION", launcher)
+        self.assertIn("DocumentsContract.createDocument(", launcher)
+        manifest = (ANDROID / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+        for permission in ("WRITE_EXTERNAL_STORAGE", "MANAGE_EXTERNAL_STORAGE",
+                           "READ_EXTERNAL_STORAGE"):
+            self.assertNotIn(permission, manifest)
+        host = (ROOT / "src/player/player_host.c").read_text(encoding="utf-8")
+        self.assertIn('"saveExport"', host)
+        self.assertIn('"(JILjava/lang/String;Ljava/lang/String;)"', host)
 
     def test_document_import_uses_the_provider_size_and_bounded_shutdown(self) -> None:
         java = (ROOT / "android/app/src/main/java/io/github/jstar269/nakagawa/"
