@@ -2919,7 +2919,8 @@ bool package_builder_resolve_toolchain_bin(const char *prerequisites_root,
    cannot be one PATH entry (#4205). The player's preflight refuses before the build
    starts when that download is the only toolchain and no developer one is on PATH. */
 bool package_builder_downloaded_tools_in_separator_path(const char *data_root) {
-#if defined(_WIN32) || defined(_WIN64)
+    /* Only a host with the per-user download (Windows) can have downloaded tools. */
+    if (!package_builder_toolchain_download_available()) return false;
     if (!data_root || !data_root[0]) return false;
     char bin[NK_MAX_PATH];
     const char sep = nk_platform_path_separator();
@@ -2928,10 +2929,6 @@ bool package_builder_downloaded_tools_in_separator_path(const char *data_root) {
     return n > 0 && (size_t)n < sizeof(bin) &&
            strchr(bin, nk_platform_path_list_separator()) != NULL &&
            builder_root_bin_has_gcc(bin);
-#else
-    (void)data_root;
-    return false;
-#endif
 }
 
 bool package_builder_compose_build_path(const char *toolchain_bin, const char *path_env,
