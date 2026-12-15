@@ -6253,6 +6253,259 @@ static void test_android_export_releases_queued_start(PlayerApp *app, const char
            "removable PASS\n");
 }
 
+/* #4507 round 3: five games in the build queue. Games 0 (ULUS99998) and 3 (ULUS99995) have
+   a disc and no package; 1 (ULUS99997) is test_build_queue's; two more, with no disc, are
+   added here for the run and taken out again. Returns the library's own count. */
+static int queue_five_games(PlayerApp *app) {
+    static const char *const extra[] = { "ULUS99994", "ULUS99993" };
+    int saved_count = app->game_count;
+    for (int i = 0; i < 2; i++) {
+        GameRecord *game = &app->games[saved_count + i];
+        memset(game, 0, sizeof(*game));
+        snprintf(game->disc_id, sizeof(game->disc_id), "%s", extra[i]);
+        snprintf(game->title_name, sizeof(game->title_name), "Queue fixture %d", i + 1);
+        snprintf(game->title_id, sizeof(game->title_id), "queue-fixture-%d", i + 1);
+    }
+    app->game_count = saved_count + 2;
+    assert(player_app_build_queue_add(app, 0));
+    assert(player_app_build_queue_add(app, 3));
+    assert(player_app_build_queue_add(app, 1));
+    assert(player_app_build_queue_add(app, saved_count));
+    assert(player_app_build_queue_add(app, saved_count + 1));
+    assert(app->rebuild_queue.active && app->rebuild_queue.count == 5);
+    return saved_count;
+}
+
+static void unqueue_five_games(PlayerApp *app, int saved_count) {
+    static const char *const discs[] = { "ULUS99995", "ULUS99997", "ULUS99994", "ULUS99993" };
+    for (size_t i = 0; i < sizeof(discs) / sizeof(discs[0]); i++) {
+        (void)player_app_build_queue_remove(app, discs[i]);
+    }
+    app->game_count = saved_count;
+}
+
+static void queue_banner(PlayerApp *app, char *text, size_t text_size) {
+    bool saved_dismissed = app->outdated.banner_dismissed;
+    app->outdated.banner_dismissed = true;
+    (void)player_app_rebuild_banner_text(app, text, text_size, NULL);
+    app->outdated.banner_dismissed = saved_dismissed;
+}
+
+static void use_android_fixture_apk(PlayerApp *app, const char *user_root) {
+    const char sep = nk_platform_path_separator();
+    memset(&app->android_export, 0, sizeof(app->android_export));
+    int n = snprintf(app->android_export.apk_path, sizeof(app->android_export.apk_path),
+                     "%s%cqueue-fixture.apk", user_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(app->android_export.apk_path));
+    write_text_file(app->android_export.apk_path, "fixture\n");
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK", app->android_export.apk_path);
+}
+
+static void drop_android_fixture_apk(PlayerApp *app) {
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK", NULL);
+    assert(nk_remove_utf8(app->android_export.apk_path) == 0);
+    memset(&app->android_export, 0, sizeof(app->android_export));
+}
+
+/* #4507 round 3 review P2: the queue's PC build of game 0 has exited and its package check
+   has not reported yet. Until it does, the build session is the queue's: neither a Build
+   for Android (of that game or another) nor BUILD PACKAGE on another game's page may start
+   in it, or the check finds no build to settle and the queue stalls. Once the check reaches
+   the queue (main.c's player_app_rebuild_queue_build_checked), the next game starts by
+   itself, or, with the queue paused by the person, the Build for Android may start and the
+   queue waits for Resume. */
+static void test_android_export_waits_for_queue_check(PlayerApp *app, const char *user_root,
+                                                      bool paused) {
+    const char sep = nk_platform_path_separator();
+    char path[NATIVE_TEST_PATH_MAX + 192];
+    char reason[2048];
+    char text[256];
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    assert(!queue->active);
+    snprintf(path, sizeof(path), "%s%cpackages%cULUS99998", user_root, sep, sep);
+    assert(test_remove_tree(path));
+    player_app_runtime_package_cache_invalidate(app);
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+    player_app_set_view(app, VIEW_LIBRARY);
+    app->last_error.error_code[0] = '\0';
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    int saved_count = queue_five_games(app);
+
+    player_app_rebuild_queue_step(app);
+    assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE && app->build_session.is_building);
+    assert(player_app_rebuild_queue_owns_build(app));
+    queue_banner(app, text, sizeof(text));
+    assert(strcmp(text, "Building 1 of 5") == 0);
+    if (paused) assert(player_app_build_queue_pause(app));
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    assert(!player_app_apply_build_outcome(app));
+    /* Built; its check has not reported. */
+    uint64_t queue_generation = app->build_session.session_generation;
+    assert(player_app_rebuild_queue_owns_build(app));
+
+    use_android_fixture_apk(app, user_root);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "android");
+    for (int game = 0; game <= 3; game += 3) {
+        assert(player_app_android_export_blocked(app, game));
+        assert(!player_app_start_android_export(app, game));
+        assert(player_app_android_export_state_for(app, game) == PLAYER_ANDROID_EXPORT_IDLE);
+        /* Refused in its own dialog, which says why: no PC build card opens over it. */
+        assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
+    }
+    /* BUILD PACKAGE on the next game's page: refused by a card that goes back to the
+       library, not to a build card that shows the queue's session. */
+    assert(!player_app_start_package_build(app, 3));
+    assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_IN_PROGRESS") == 0);
+    assert(app->last_error.return_view == VIEW_LIBRARY);
+    assert(app->build_session.session_generation == queue_generation);
+    assert(!app->build_session.is_building && !player_app_build_session_is_android_export(app));
+    assert(player_app_rebuild_queue_owns_build(app));
+    assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+    player_app_set_view(app, VIEW_LIBRARY);
+    app->last_error.error_code[0] = '\0';
+    player_app_rebuild_queue_step(app);
+    assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE && player_app_rebuild_queue_owns_build(app));
+
+    /* The check main.c runs after the build reaches the queue. */
+    player_app_runtime_package_cache_invalidate(app);
+    bool ok = player_app_validate_runtime_package(app, &app->games[0], NULL, reason,
+                                                  sizeof(reason)) == NK_RUNTIME_PACKAGE_OK;
+    assert(ok);
+    player_app_rebuild_queue_build_checked(app, ok);
+    assert(queue->entries[0].state == PLAYER_REBUILD_DONE && !player_app_rebuild_queue_owns_build(app));
+    if (paused) {
+        /* The person's Pause holds the queue; the Build for Android may start now, and the
+           queue still waits for Resume after it. */
+        player_app_rebuild_queue_step(app);
+        assert(!app->build_session.is_building && queue->held);
+        queue_banner(app, text, sizeof(text));
+        assert(strcmp(text, "The build queue is paused. 4 games are waiting.") == 0);
+        assert(!player_app_android_export_blocked(app, 3));
+        assert(player_app_start_android_export(app, 3));
+        player_app_rebuild_queue_step(app);
+        assert(queue->held && player_app_build_session_is_android_export(app));
+        assert(queue->entries[1].state == PLAYER_REBUILD_PENDING);
+        queue_banner(app, text, sizeof(text));
+        assert(strcmp(text, "The build queue is paused. 4 games are waiting.") == 0);
+        poll_player_package_build_to_terminal(app);
+        assert(player_app_apply_android_export_outcome(app));
+        assert(player_app_android_export_state_for(app, 3) == PLAYER_ANDROID_EXPORT_READY);
+        assert(player_app_build_queue_resume(app));
+    }
+    drop_android_fixture_apk(app);
+    /* The next game starts by itself: no Resume, beyond the person's own Pause. */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    player_app_rebuild_queue_step(app);
+    assert(queue->active && !queue->paused && !queue->held);
+    assert(queue->entries[1].state == PLAYER_REBUILD_ACTIVE);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(!player_app_build_session_is_android_export(app));
+    assert(strcmp(app->build_session.disc_id, "ULUS99995") == 0);
+    queue_banner(app, text, sizeof(text));
+    assert(strcmp(text, "Building 2 of 5") == 0);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    /* The reuse child writes no second package. */
+    player_app_rebuild_queue_build_checked(app, false);
+    assert(queue->entries[1].state == PLAYER_REBUILD_FAILED);
+    unqueue_five_games(app, saved_count);
+    assert(!queue->active);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    assert(app->active_view == VIEW_LIBRARY);
+    printf("[PLAYER_STATE_TEST] a Build for Android waits for the queue's package check%s PASS\n",
+           paused ? " (queue paused)" : "");
+}
+
+/* #4507 round 3 review P2 and P3: five games wait in the build queue and the fourth's
+   Build for Android runs. BUILD PACKAGE on that game's page is refused by a card whose
+   recovery goes back to the library, never to the PC build card, whose Back would stop
+   the export; the export runs on. The library line names the job that runs, not a
+   queued game, and the queue goes on by itself when the export ends. A person's own
+   PC build has the same line. */
+static void test_android_export_screen_and_banner(PlayerApp *app, const char *user_root) {
+    const char sep = nk_platform_path_separator();
+    char path[NATIVE_TEST_PATH_MAX + 192];
+    char text[256];
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    PlayerRebuildCard card;
+    assert(!queue->active);
+    snprintf(path, sizeof(path), "%s%cpackages%cULUS99998", user_root, sep, sep);
+    assert(test_remove_tree(path));
+    player_app_runtime_package_cache_invalidate(app);
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+    player_app_set_view(app, VIEW_LIBRARY);
+    app->last_error.error_code[0] = '\0';
+    int saved_count = queue_five_games(app);
+
+    use_android_fixture_apk(app, user_root);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "android");
+    assert(player_app_start_android_export(app, 3));
+    uint64_t export_generation = app->build_session.session_generation;
+    player_app_rebuild_queue_step(app);
+    assert(queue->active && !queue->paused && !queue->held && queue->build_generation == 0);
+    for (int i = 0; i < queue->count; i++) {
+        assert(queue->entries[i].state == PLAYER_REBUILD_PENDING);
+    }
+    queue_banner(app, text, sizeof(text));
+    assert(strcmp(text, "The build queue goes on when the Build for Android has finished. "
+                        "5 games are waiting.") == 0);
+    assert(player_app_rebuild_card(app, &app->games[0], &card));
+    assert(strcmp(card.word, "Queued") == 0 && !card.rebuilding && card.fraction < 0.0f);
+
+    /* BUILD PACKAGE on the exported game's page, then the card's recovery action
+       (main.c's PLAYER_UI_ACTION_ERROR_RECOVER opens its return view). */
+    assert(!player_app_start_package_build(app, 3));
+    assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_IN_PROGRESS") == 0);
+    assert(app->last_error.return_view == VIEW_LIBRARY);
+    assert(strcmp(app->last_error.recovery_action_label, "Back to library") == 0);
+    assert(strstr(app->last_error.message, "Build for Android") != NULL);
+    player_app_set_view(app, app->last_error.return_view);
+    assert(app->active_view == VIEW_LIBRARY);
+    app->last_error.error_code[0] = '\0';
+    assert(app->build_session.is_building && player_app_build_session_is_android_export(app));
+    assert(app->build_session.session_generation == export_generation);
+    assert(player_app_android_export_state_for(app, 3) == PLAYER_ANDROID_EXPORT_BUILDING);
+
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    assert(player_app_apply_android_export_outcome(app));
+    drop_android_fixture_apk(app);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    player_app_rebuild_queue_step(app);
+    assert(!queue->paused && queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(strcmp(app->build_session.disc_id, "ULUS99998") == 0);
+    queue_banner(app, text, sizeof(text));
+    assert(strcmp(text, "Building 1 of 5") == 0);
+    unqueue_five_games(app, saved_count);
+    player_app_cancel_package_build(app);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_cancelled && !player_app_apply_build_outcome(app));
+    assert(!queue->active);
+
+    /* A person's own PC build while games wait: the same line, for that build. */
+    assert(player_app_build_queue_add(app, 3));
+    assert(player_app_start_package_build(app, 0));
+    assert(app->active_view == VIEW_BUILDING_PACKAGE && app->build_session.is_building);
+    player_app_rebuild_queue_step(app);
+    assert(!player_app_rebuild_queue_owns_build(app));
+    assert(queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    queue_banner(app, text, sizeof(text));
+    assert(strcmp(text, "The build queue goes on when the build or download that is running "
+                        "ends. 1 game is waiting.") == 0);
+    player_app_cancel_package_build(app);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_cancelled && player_app_apply_build_outcome(app));
+    assert(player_app_build_queue_remove(app, "ULUS99995") && !queue->active);
+    assert(app->active_view == VIEW_LIBRARY);
+    /* As the earlier cases leave it: ULUS99998 without a package. */
+    assert(test_remove_tree(path));
+    player_app_runtime_package_cache_invalidate(app);
+    printf("[PLAYER_STATE_TEST] a Build for Android keeps its own screen and the queue's line "
+           "names it PASS\n");
+}
+
 /* #4309: a queued build that first has to download the build tools. The download runs in
  * the build session the queue's start made, and the queue took it for the build: the build
  * that followed was never the queue's, so the queue paused after that one game, and a
@@ -6602,6 +6855,9 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     test_android_export_with_build_queue(app, user_root, true);
     test_android_export_with_build_queue(app, user_root, false);
     test_android_export_releases_queued_start(app, user_root);
+    test_android_export_waits_for_queue_check(app, user_root, false);
+    test_android_export_waits_for_queue_check(app, user_root, true);
+    test_android_export_screen_and_banner(app, user_root);
 #if defined(_WIN32) || defined(_WIN64)
     snprintf(path, sizeof(path), "%s%cassets%cprereq_manifest.json", app->install_root, sep, sep);
     assert(nk_remove_utf8(path) == 0);

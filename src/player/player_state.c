@@ -8871,6 +8871,34 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     return true;
 }
 
+/* One job holds the build session at a time, and only its own screen shows or stops it
+   (#4507): a PC build (the person's, or the build queue's) is the build card's, and a
+   Build for Android is its dialog's. The build queue's PC build stays the queue's until
+   its outcome reaches the queue: after its child exits, its package check still has to
+   report, and a new session in between would leave that check with no build to settle.
+   A refused start names the job that holds the session and goes back only to a screen
+   that cannot stop it. */
+static void player_app_set_build_busy_error(PlayerApp *app) {
+    if (app->build_session.is_building && player_app_build_session_is_android_export(app)) {
+        player_app_set_error(
+            app, "PACKAGE_BUILD_IN_PROGRESS", "Build for Android running",
+            "A Build for Android is running. Its window, on that game's page, shows it. "
+            "Start this build when it has finished.",
+            "Back to library", VIEW_LIBRARY);
+    } else if (!app->build_session.is_building) {
+        player_app_set_error(
+            app, "PACKAGE_BUILD_IN_PROGRESS", "Package check running",
+            "The build queue is checking a game it has just built. Try again when the check "
+            "has finished.",
+            "Back to library", VIEW_LIBRARY);
+    } else {
+        player_app_set_error(
+            app, "PACKAGE_BUILD_IN_PROGRESS", "Package build already running",
+            "A package build is already running. Wait for it to finish before starting another.",
+            "Back to build", VIEW_BUILDING_PACKAGE);
+    }
+}
+
 /* BUILD PACKAGE shows the build card; a Rebuild all build (show_build_view
    false) runs behind whatever the user looks at. A build that needs the tool
    download still opens its consent card: only the user can agree to it. */
@@ -8878,11 +8906,8 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                 bool show_build_view,
                                                 const char *android_apk) {
     if (!app) return false;
-    if (app->build_session.is_building) {
-        player_app_set_error(
-            app, "PACKAGE_BUILD_IN_PROGRESS", "Package build already running",
-            "A package build is already running. Wait for it to finish before starting another.",
-            "Back to build", VIEW_BUILDING_PACKAGE);
+    if (app->build_session.is_building || player_app_rebuild_queue_owns_build(app)) {
+        player_app_set_build_busy_error(app);
         return false;
     }
     if (game_index < 0 || game_index >= app->game_count) return false;
@@ -9125,8 +9150,10 @@ bool player_app_android_export_replaces_other_image(const PlayerApp *app, int ga
            !player_android_export_is_for(app, game_index);
 }
 
+/* Another job holds the build session: a PC build, another game's Build for Android, or
+   the build queue's built game whose package check has not reported yet (#4507). */
 bool player_app_android_export_blocked(const PlayerApp *app, int game_index) {
-    return app && app->build_session.is_building &&
+    return app && (app->build_session.is_building || player_app_rebuild_queue_owns_build(app)) &&
            player_app_android_export_state_for(app, game_index) != PLAYER_ANDROID_EXPORT_BUILDING;
 }
 
@@ -9138,7 +9165,8 @@ void player_app_android_export_leave_ndk(PlayerApp *app) {
 
 bool player_app_start_android_export(PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count ||
-        !app->android_export.apk_path[0] || app->build_session.is_building ||
+        !app->android_export.apk_path[0] || player_app_android_export_blocked(app, game_index) ||
+        app->build_session.is_building ||
         !player_app_can_build_for_android(app, game_index)) {
         return false;
     }
@@ -16566,7 +16594,20 @@ size_t player_app_rebuild_banner_text(const PlayerApp *app, char *out, size_t ou
     out[0] = '\0';
     if (!app) return 0;
     int written;
-    if (player_rebuild_queue_running(app)) {
+    if (player_rebuild_queue_running(app) &&
+        player_rebuild_active_index(&app->rebuild_queue) < 0 && app->build_session.is_building) {
+        /* Nothing of the queue's builds: a job that is not the queue's holds the build
+           session, and the queue goes on by itself when it ends (#4507). The line names
+           that job, not one of the queue's games. */
+        int total = 0;
+        (void)player_app_build_queue_place(app, "", &total);
+        const char *job = player_app_build_session_is_android_export(app)
+            ? "The build queue goes on when the Build for Android has finished."
+            : "The build queue goes on when the build or download that is running ends.";
+        written = total == 1
+            ? snprintf(out, out_size, "%s 1 game is waiting.", job)
+            : snprintf(out, out_size, "%s %d games are waiting.", job, total);
+    } else if (player_rebuild_queue_running(app)) {
         bool first_builds = false;
         for (int i = 0; i < app->rebuild_queue.count; i++) {
             if (app->rebuild_queue.entries[i].kind == PLAYER_QUEUE_BUILD) first_builds = true;
