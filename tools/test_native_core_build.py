@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 import sys
 
@@ -185,6 +186,41 @@ class NativeCoreTestsContractTests(unittest.TestCase):
                         f"{target} is linked by native-core-tests and nothing after the link runs it",
                     )
         self.assertGreater(checked, 50, "the dry run names too few test-binary links to check")
+
+    @mock.patch.dict(os.environ, SDL3_DIR="", SDL3_PATH="")
+    def test_linux_without_sdl3_skips_only_the_focused_media_prerequisite(self) -> None:
+        # Override discovery so both routes run on the same host, including a Windows builder.
+        linux = ("OS=", "HOST_KIND=Linux", "NK_REQUIRE_SDL3=0", "native-core-tests")
+        absent = ("SDL3_PROVIDER=none", "SDL3_ERROR=missing")
+        full = _dry_run(*linux, "SDL3_PROVIDER=system", "SDL3_ERROR=")
+        subset = _dry_run(*linux, *absent)
+        skip = "SKIP psmf-media-focused-selftest"
+        self.assertTrue(any(skip in command for command in subset))
+        for source in ("src/rt/sched.c", "src/rt/audio_sdl3.c"):
+            self.assertFalse(any(source in command for command in subset), source)
+        media = "psmf_media_focused_selftest"
+        full_binaries = {name for name in _link_outputs(full) if not name.endswith(".o")}
+        self.assertIn(media, full_binaries)
+        self.assertEqual({name for name in _link_outputs(subset) if not name.endswith(".o")}, full_binaries - {media})
+        self.assertEqual(_test_runs(subset), [run for run in _test_runs(full) if media not in run])
+        for commands in (full, _dry_run(*linux, *absent, "NK_REQUIRE_SDL3=1"),
+                         _dry_run(*linux, *absent, "psmf-media-focused-selftest"),
+                         _dry_run(*linux, *absent, "HOST_KIND=Darwin")):
+            self.assert_full_media_run(commands)
+
+    @mock.patch.dict(os.environ, SDL3_DIR="", SDL3_PATH="")
+    def test_invalid_sdl3_overrides_do_not_select_the_subset(self) -> None:
+        linux = ("OS=", "HOST_KIND=Linux", "NK_REQUIRE_SDL3=0", "native-core-tests")
+        missing = f"{_SCRATCH}/missing-sdl3"
+        self.assert_full_media_run(_dry_run(*linux, f"SDL3_DIR={missing}"))
+        for name in ("SDL3_DIR", "SDL3_PATH"):
+            with self.subTest(name=name), mock.patch.dict(os.environ, {name: missing}):
+                self.assert_full_media_run(_dry_run(*linux))
+
+    def assert_full_media_run(self, commands: list[str]) -> None:
+        self.assertFalse(any("SKIP psmf-media-focused-selftest" in command for command in commands))
+        runs = [run for run in _test_runs(commands) if "psmf_media_focused_selftest" in run and "--fuzz-iters " in run]
+        self.assertEqual(len(runs), 1, runs)
 
     def test_nk_ui_core_is_compiled_and_run_by_native_core_tests(self) -> None:
         compile_commands = [command for command in self.commands

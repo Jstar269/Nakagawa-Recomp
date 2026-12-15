@@ -1,11 +1,69 @@
 # Android development
 
-Status: the launcher and the source-owned showcase demos build into one APK for arm64-v8a and
-x86_64 and run in the Android emulator. Retail games and the on-device document picker round
-trip are unverified. A supported-device list is unavailable ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)).
+Status: the launcher builds for arm64-v8a and x86_64. A local APK can include the source-owned demos on
+arm64-v8a only; the demos have run in the emulator under ARM translation. Retail play from an unchanged PC
+export and the on-device document picker round trip are unverified. A supported-device list is unavailable ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)).
 
 This page covers building and running the Android app from source. The plan it belongs to is in
 [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md#3-android).
+
+## Play on an Android handheld (Experimental)
+
+This is the player route for a 64-bit ARM handheld with Android 10 or later and Vulkan 1.1. The launcher APK
+does not include games, demos or a compiler. You build your own game on a PC first. A retail game from an
+unchanged PC export has not yet been verified on a physical Android device.
+
+1. **Install and open Nakagawa.** Use the signed ARM64 player APK from the release you intend to use, once it is
+   available. Check the download against that release's checksum. Don't use the unsigned build or substitute a
+   development APK. If Android won't update an existing install, don't uninstall it to get past the error: you
+   can lose the library and saves. On a new profile, if **Choose a nickname** appears, choose **Skip** to keep
+   **Player**, or enter one and choose **Done**. The library opens with no games until you add one.
+2. **Add your disc on both copies.** Keep the same disc image on your PC and a copy your handheld can read.
+   On an empty library, choose **Choose a disc image**; on a populated library, use **Choose an .iso file**
+   on **Add a disc image you own**. Pick the image and wait for the disc check. Check the title and disc ID,
+   then choose **Add to library** if offered, and let any copying finish. A supported disc that is ready to
+   add shows **Game found**. An untested disc can show **Not tested yet** and still offer **Add to library**.
+   If the disc needs files, follow the instructions on its card before continuing. A matching title or disc ID
+   is not evidence that two different revisions of the image match.
+3. **Build on the PC.** On a desktop Nakagawa build that offers Android export, open the game's page and choose
+   **Build for Android (Experimental)** if it is offered. Choose **Choose APK**, select the same APK you
+   installed on the handheld, then choose **Build**, or **Build again** if the dialog shows a ready export for
+   this image. If **Android NDK needed** appears, follow that card and choose **Check again**;
+   Nakagawa does not download the NDK. If it asks for its Windows build tools, **Download** approves that
+   separate download and **Cancel** stops it. This makes the stock Android package, not the PC package or an
+   Enhanced or Ace build. On **Android package ready**, choose **Open folder**.
+4. **Copy both exported folders.** From the export folder (`exports/android/<DISC_ID>/` in the PC's Nakagawa
+   data folder), copy `packages` and `title-input-identities`, with their contents and names intact, into
+   `Android/data/io.github.jstar269.nakagawa/files/package-import/` on the handheld's primary Android profile.
+   For example, the result should contain `package-import/packages/<DISC_ID>/completion-manifest.json` and
+   `package-import/title-input-identities/<DISC_ID>/title-input-identity.json`. Don't copy the whole
+   `<DISC_ID>` export folder as another layer, and don't substitute files from the PC's normal package folder.
+   If your transfer method cannot write there, see the [PC transfer example](#build-the-package-on-the-pc-experimental).
+5. **Start the game.** Open the matching disc's page. Wait if it says **Checking package**. Choose
+   **Import and play** if it appears; if the installed package is ready, choose **Play**. Import does not
+   replace a package already installed. If neither launch button is available, finish or retry the package
+   check if the page offers that action, then check the two inbox paths and the disc image. An existing but
+   unusable package can also block import; recopying the inbox does not replace it. If **Game not ready**
+   appears, use **Copy details** for the package check's reason.
+   **Game data missing** means the title still needs its own data files. Don't remove the app or its saves to
+   make a different package install.
+6. **Play and pause.** In the game, use the on-screen pad: L and R at the top, D-pad and stick on the left,
+   face buttons on the right, and Select and Start below. A gamepad recognized by the runtime takes over.
+   The touch pad hides as long as a game controller recognized by the runtime is connected, even when you are
+   not pressing its buttons. Use the handheld's Android **Back** action during normal play to
+   open the pause menu; if the in-game keyboard has the input, close it first. A controller's **Back** button
+   sends PSP Select by default. Choose **Resume** to continue. Save in the game before choosing **Quit to library** and confirming when asked.
+7. **Bring a save from a folder.** Stop the game, open its **Saves** page, and choose **Add a save**.
+   In Android's folder picker, choose one save folder containing `PARAM.SFO`, not the whole
+   `SAVEDATA` folder. Cancelling the picker leaves the save alone. If Nakagawa asks whether to replace a
+   same-name save, choose **Cancel** unless you want the replacement; it backs up the current saves before
+   replacing. Keep the original folder and confirm in the game that it loads the progress you expect.
+   Android keeps each game's saves privately and does not offer **Open save folder**.
+   - **The folder picker didn't open:** choose **Back** and try **Add a save** again. No save was added.
+   - **Save not added:** choose **Back**, pick one accessible folder containing `PARAM.SFO`, and check
+     that there is space to copy its files.
+   - **The save was not added:** the folder was selected but the copy or validation failed. Read the message
+     and keep the original. If it mentions a backup or a copy left aside, keep that too before trying again.
 
 ## What runs where
 
@@ -24,10 +82,15 @@ This page covers building and running the Android app from source. The plan it b
   immersive mode: the status bar and the navigation bar or gesture line are hidden (a swipe from
   an edge shows them for a moment, over the game), and the window covers the whole display, the
   bars' places and a display cutout included (`TitleActivity` asks for the cutout's short edges
-  on Android 10; SDL asks for every edge from Android 11). The picture is fitted to that whole
+  on Android 10; SDL asks for every edge from Android 11). The picture is fitted to that
   window by Settings > Scaling, as in a desktop's fullscreen: on a 1920x1080 screen, Sharp and
   Bilinear draw 1905x1080, leaving 7 pixels at each side because the PSP's 480x272 picture is
-  slightly narrower than 16:9, and Integer draws 1440x816. The
+  slightly narrower than 16:9, and Integer draws 1440x816. A cutout's strip stays clear of it
+  (#4038): `NakagawaHost.Surface` keeps the cutout's safe insets, and the presenter fits the
+  picture to the area beside them and centres it on the screen, moved only as far as it must be,
+  so an 80-pixel cutout at the left of that screen gives Sharp 1840x1042 at x = 80. A display
+  with no cutout draws as before; the gesture areas, which stay set while the bars are hidden,
+  are not counted. The
   launcher keeps the system bars, as other Android apps do; its own Fullscreen setting hides them.
 - **A title's runtime library** is the package's generated C compiled with the runtime for the
   device's ABI (`nk_add_title_runtime` in `CMakeLists.txt`). Packages are built on a PC by the
@@ -443,7 +506,7 @@ of the Windows runtime DLLs a PC package does. `CC`, `ANDROID_SDL3_INCLUDE` and
 `ANDROID_SDL3_LIBDIR` set in the environment (the developer route above) are used when the
 command names no NDK or APK.
 
-The route is Experimental and unmeasured on a device: a source-owned test title builds through
+The unchanged export route is Experimental and unverified on a physical device: a source-owned test title builds through
 it on Windows, and its library passes the same ELF, dependency and symbol check as the CI
 showcase libraries; no retail title has been played from an unchanged export on a device yet. The one
 device run recorded so far came before [#4100](https://github.com/Jstar269/Nakagawa-Recomp/pull/4100)
@@ -471,13 +534,14 @@ adb push "<pc-data>/exports/android/<disc-id>/title-input-identities/<disc-id>" 
 `<pc-data>` is the PC's Nakagawa data folder. Both folders come from the export, not from the PC's own
 `packages/` and `title-input-identities/` folders beside it.
 
-Open the matching disc's title card and tap **Import and play**. The launcher
-copies the listed files into private staging and checks them against the
-completion manifest and the disc already registered in the library. A valid
-arm64 package is installed and started through the normal Play path. The import
-preserves an existing package or different identity record. The disc and any
-required staged data must already be in the library. Importing a package leaves
-disc picking and staging to the ordinary disc setup route.
+Open the matching disc's title card. Choose **Import and play** if it appears. It is offered only once the
+package check finishes, for a stock library disc without an installed package and with a completion manifest
+in the inbox. If the matching package is already ready, the button is **Play** instead; import does not replace
+an installed package. The launcher copies the listed files into private staging and checks them against the
+completion manifest and registered disc. If accepted, the launcher installs the package and attempts to start
+the game through the normal Play path. A different existing identity record is not replaced. Register the matching
+disc before importing. Import installs the package without adding the disc or staging its game data; if required
+data is missing, the subsequent launch can still stop.
 
 A build on the phone also needs a C compiler, GNU Make and CPython in the APK. Android lets an
 app run only the programs it ships in its native library folder, so those would ship there as
@@ -547,7 +611,7 @@ A physical arm64 phone (Android 10 or later) can run the debug APK. Two routes:
 | Route | Needs | Gives |
 | --- | --- | --- |
 | A. Install the CI build on the phone | A GitHub sign-in on the phone | The launcher only |
-| B. Install from the PC with `adb` | A USB cable, and the PC build above for the showcase demos | The launcher, the showcase demos, and a log to attach |
+| B. Install from the PC with `adb` | A USB cable, and the PC build above for the showcase demos | The launcher, the showcase demos, and a log to review locally |
 
 **Keep the old app if it holds a save or setup you want.** Android will not install an
 update signed with a different key over it. Debug builds from separate machines or CI runs
@@ -792,8 +856,10 @@ the launcher's. The launcher's own log file has them all; a debug build lets `ad
 adb exec-out run-as io.github.jstar269.nakagawa cat files/Nakagawa/logs/player-output.txt > player-output.txt
 ```
 
-The run before is in `player-output.1.txt`. Read it before you attach it: it lists the
-app's own folders and the titles you added.
+`player-output.1.txt`, if present, is the previous rotated log file and can include output from the same run.
+These are raw logs, not the launcher’s redacted report. They can include app paths and titles you added. Keep them
+local and share only relevant lines after removing
+names, private paths, credentials and game-derived details. Do not attach app data, saves or full logs.
 
 ## Native tests on a device
 
@@ -936,8 +1002,9 @@ translation, with no "isn't responding" dialog; on a device it is not yet measur
 
 The system document picker can supply a display name independently of its document ID. The
 launcher uses that name and checks the provider's declared length when one is available,
-including for a non-seekable stream. The disc wizard and the library's **Add Disc** action show
-the same copy and local write-check progress.
+including for a non-seekable stream. The disc wizard and the library's disc picker show the same copy and
+local write-check progress. In the library, use **Choose a disc image** when it is empty or **Choose an .iso file**
+on the **Add a disc image you own** card when it already lists games.
 
 **Choose font files** takes several documents in one pick, at most 64; a larger pick is refused
 whole, by its count, before anything is copied. Each picked PGF is copied to the launcher's own
@@ -1015,8 +1082,8 @@ holding the import lock can refuse another disc import until its call returns or
 | Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the phone | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. Pausing the guest, its audio and its clock in the background is not done. |
-| Input | Touch controls are not built; SDL gamepads reach the runtime's ordinary input path. |
+| Input | SDL gamepads reach the runtime's ordinary input path. Without a controller the game window draws an on-screen touch pad (#4211): L and R in the top corners, the D-pad and the stick on the left, the face buttons on the right, Select and Start at the bottom, kept out of a display cutout and the system's gesture strips (SDL's safe area). The drawn zones are the zones fingers press, from one table (`nk_touch_zones` in `src/core/nk_input_profile.h`). While a game controller is open the pad hides and touches on it press nothing (a finger held as the controller connects lets go; touch works again as soon as the last controller disconnects). A keyboard with arrow keys or a TV remote, which SDL opens on Android as a gamepad, does not count: the runtime counts a gamepad as a game controller only when it has a stick (two axes) or a hat, SDL's own test for a device that is a controller, so with one the pad stays; it also hides while the pause overlay or the game's on-screen keyboard has the input; `SR_TOUCH_PAD=0` turns it off, touch and drawing both. Checked by host selftests and drawn by the in-game UI's selftest on a headless device; no device has run it. |
 | Video | The FFmpeg H.264 subset builds for Android; it has not been run on a device. |
-| Devices | The APK has run only in the emulator. The native test set has run on one physical arm64 device, an Android 16 handheld with a Snapdragon 7 Gen 4-class SoC ([Native tests on a device](#native-tests-on-a-device)). Memory and API floors have not been measured. |
+| Devices | The showcase APK results above are from the emulator. The earlier physical-device retail test required replacing the game's profile by hand; an unchanged PC export is still unverified. The native test set has run on one physical arm64 Android 16 handheld ([Native tests on a device](#native-tests-on-a-device)). Memory and API floors have not been measured. |
 
 <!-- issue-links: #360 -->

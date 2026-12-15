@@ -633,7 +633,12 @@ NkFsr1Refusal nk_fsr1_refusal_event_parse(const char *line) {
     if (event_value_is(reason, length, "startup_failed")) return NK_FSR1_REFUSAL_STARTUP;
     if (event_value_is(reason, length, "image_limit")) return NK_FSR1_REFUSAL_IMAGE_LIMIT;
     if (event_value_is(reason, length, "image_allocation")) return NK_FSR1_REFUSAL_IMAGE_ALLOCATION;
-    return NK_FSR1_REFUSAL_NONE;
+    if (!length) return NK_FSR1_REFUSAL_NONE;
+    for (size_t i = 0; i < length; ++i) {
+        if ((unsigned char)reason[i] <= ' ' || reason[i] == '=' || reason[i] == '\x7f')
+            return NK_FSR1_REFUSAL_NONE;
+    }
+    return NK_FSR1_REFUSAL_UNKNOWN;
 }
 #undef NK_FSR1_REFUSAL_PREFIX
 

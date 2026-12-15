@@ -1472,6 +1472,40 @@ class TestDocumentClassRouting(unittest.TestCase):
         self.assertNotIn("BuildArtifactLifecycleTests", agents)
         self.assertIn("MachinePortabilityTests", agents, "a class that reads every tracked file always runs")
 
+    def test_comment_only_pages_skip_only_reviewed_classes(self) -> None:
+        """#4174: keep the modules, but not the builds selected by a comment alone."""
+        smoke = "tools.test_production_smoke"
+        hle = "tools.test_hle_manifest"
+        # Avoid making this module a reader of an additional real document.
+        oracle = "docs/" + "_".join(("HARDWARE", "ORACLE.md"))
+        for page, module, kept, skipped in (
+            ("docs/SETUP.md", smoke, "TestProductStatusCopy", "TestSanitizedBringup"),
+            ("AGENTS.md", hle, "LiveEvidenceChainTests", "LiveManifestTests"),
+        ):
+            with self.subTest(page=page):
+                selection = contrib_check.python_test_selection([page])
+                self.assertEqual(sorted(selection), contrib_check.python_test_modules([page]))
+                classes = selection[module]
+                self.assertIsNotNone(classes)
+                self.assertIn(kept, classes)
+                self.assertNotIn(skipped, classes)
+                if module == smoke:
+                    self.assertNotIn("TestProductionSmokePackage", classes)
+                    self.assertNotIn("TestCodegenStageReuse", classes)
+                    self.assertNotIn("TestBringupCaptureRounds", classes)
+                else:
+                    self.assertIn("EvidenceTierTests", classes)
+                    self.assertIn("ProfileZeroImportGateTests", classes)
+                    self.assertIn("LiveTriageTests", classes)
+                    self.assertNotIn("CensusTests", classes)
+                # The second page need not be named by this module. A planner or manifest
+                # helper can still read it. A source may also be compiled indirectly.
+                for extra in (oracle, "docs/OTHER.md", "src/rt/ge.c"):
+                    self.assertIsNone(contrib_check.python_test_selection([page, extra])[module], extra)
+                with mock.patch.dict(os.environ, {contrib_check.WHOLE_MODULES_ENV: "1"}):
+                    self.assertIsNone(contrib_check.python_test_selection([page])[module])
+        self.assertIsNone(contrib_check.python_test_selection([oracle])[hle])
+
     def test_a_page_beside_a_source_never_drops_a_class_the_source_needs(self) -> None:
         """Review finding on #4170: README.md with a player source left the package-route build
         out, though the build compiles that source; the base ran the whole module for both."""

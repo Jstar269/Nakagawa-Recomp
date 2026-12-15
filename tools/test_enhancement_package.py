@@ -240,6 +240,9 @@ class TestEnhancementPackageSchema(unittest.TestCase):
 
         # Site descriptors: insn_offset is a byte offset the validator requires to be 4-aligned.
         site_props = schema["properties"]["sites"]["items"]["properties"]
+        words = site_props["word_count"]
+        self.assertEqual((words["type"], words["minimum"], words["maximum"], words["default"]),
+                         ("integer", 1, 2, 1))
         self.assertEqual(site_props["insn_offset"].get("multipleOf"), 4)
         self.assertIn("Byte offset", site_props["insn_offset"]["description"])
         self.assertEqual(set(site_props["transform"]["enum"]), SITE_TRANSFORMS)
@@ -1194,15 +1197,17 @@ class TestEnhancementPackageSchema(unittest.TestCase):
                 EnhancementPackageError,
                 re.escape("sites[1]: duplicate site target ('synth_fn_b', insn_offset=0)")):
             validate_package(pkg)
-        # The upper end of the accepted range is #4218 (validation accepts 3..16, the build refuses
-        # them), so only the clearly out-of-range values are pinned, and not the text of the range.
-        for wc_value in (0, 17, True, False, 1.0, "1", None):
+        for wc_value in (0, *range(3, 18), True, False, 1.0, "1", None):
             with self.subTest(word_count=wc_value):
                 pkg = self._timing_pkg_b()
                 pkg["sites"][0]["word_count"] = wc_value
                 with self.assertRaises(EnhancementPackageError) as ctx:
                     validate_package(pkg)
-                self.assertIn("sites[0].word_count: word_count must be an integer", str(ctx.exception))
+                self.assertIn("sites[0].word_count: word_count must be an integer in [1, 2]", str(ctx.exception))
+        for count in (1, 2):
+            pkg = self._timing_pkg_b()
+            pkg["sites"][0]["word_count"] = count
+            self.assertEqual(validate_package(pkg)["sites"][0]["word_count"], count)
         pkg = self._timing_pkg_b()
         pkg["sites"] = []
         pkg["rng_policy"] = {"mode": "unmodified", "reason": "Synthetic only."}
@@ -11374,7 +11379,9 @@ class TestFormatVersion2(unittest.TestCase):
             "reference role": (changed("M1", transform="gate_state_phase", step_site="D1",
                                        phase_time={"register": "s0", "offset": 8}),
                                "step_site 'D1' names a decay site; it must name a value_reference or step site"),
-            "word_count": (changed("S1", word_count=17), r"must be an integer in \[1, 16\]"),
+            "three words": (changed("S1", word_count=3), r"sites\[1\]\.word_count: .*integer in \[1, 2\]"),
+            "sixteen words": (changed("S1", word_count=16), r"must be an integer in \[1, 2\]"),
+            "word_count": (changed("S1", word_count=17), r"must be an integer in \[1, 2\]"),
             "duplicate id": (changed("S1", id="W1"), "duplicate site id 'W1'"),
         }
         for label, (pkg, message) in cases.items():

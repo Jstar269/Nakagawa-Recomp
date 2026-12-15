@@ -357,10 +357,10 @@ shards are (one lane per 300 measured seconds at most). The modules that change 
 file's `separate` groups) then run afterwards, one at a time. Parallel lanes share your checkout and
 memory, so use them only when nothing else is running.
 
-Narrowing is opt-in, module by module. A module on the list in `NARROWABLE_MODULES`
-(`tools/contrib_check.py`; today `tools/test_build_truth.py` and `tools/test_player_package_route.py`)
-records a review of each of its test classes. When such a module is selected only because it names a
-changed file under `src/` or `tests/native/`, a class the review lets it drop is left out unless its
+Narrowing is opt-in, module by module. Each entry in `NARROWABLE_MODULES` in
+`tools/contrib_check.py` records a review of the module's test classes. When a module on
+that list is selected only because it names a changed file under `src/` or `tests/native/`, a
+class the review lets it drop is left out unless its
 own body names that file, it subclasses a class that runs, or it names one. Every other class runs:
 the ones the review keeps (they list or compile sources at run time), any class added since the
 review, and any dropped class whose run-time reads (a directory listing, a started process, a parsed
@@ -371,9 +371,10 @@ class that starts make still runs when the change touches a file a parse of the 
 
 A change to prose documents is narrowed the same way, by a separate list in the review
 (`document_drop`). The prose documents are `AGENTS.md`, `CONTRIBUTING.md` and `README.md` at the top
-of the checkout and the pages directly in `docs/` (not `docs/cleanroom/` or any deeper folder): no
-build, package step or Makefile parse reads them, and `TestNarrowableModuleReviews` fails if a
-Makefile line other than an error message, a package notice or a listed third-party file becomes one.
+of the checkout and the pages directly in `docs/`. Deeper folders such as `docs/cleanroom/` are
+excluded. `TestNarrowableModuleReviews` checks direct Makefile inputs, package notices and listed
+third-party files. A class review also checks indirect reads by tools and subprocesses. For
+example, building an HLE manifest reads the hardware evidence page.
 A class on that list is left out unless a string in its code names the changed page, it subclasses a
 class that runs, or it names one; a page named only in a comment selects the module as before, but
 then only the classes not on that list run. The player package route's build class is the one on
@@ -381,6 +382,12 @@ that list there, so a change to `README.md` or a release page no longer rebuilds
 never widens what a source change may leave out: when the change also touches a file under `src/` or
 `tests/native/`, a class on the document list stays out only if the source review lets that change
 drop it too, so a page beside a player source still rebuilds the player.
+
+Some reviews cover just one page. When only `docs/SETUP.md` changes, the production smoke module
+runs its player text checks without building packages. When only `AGENTS.md` changes, the HLE
+manifest module keeps its evidence and triage checks that can follow citations. Both modules
+run in full when selected alongside any other changed file. A helper can read another page
+without the test naming it directly.
 
 Every module not on the list runs whole, and so does a listed module when it names the file outside
 a class, when it defines `load_tests`, when a module-level statement names a class that runs, when a

@@ -698,6 +698,11 @@ typedef struct {
 
 /* Saves > Add a save (#1883), handed to the Saves dialog. */
 static PlayerFolderPick s_save_pick;
+/* Only the player thread owns the request. A document provider may finish
+   after Back or after the same title's Saves card has been reopened. */
+static uint64_t s_save_sequence;
+static uint64_t s_save_request;
+static bool s_save_prepared;
 /* A title's Enhanced page > Texture pack folder. */
 static PlayerFolderPick s_texpack_pick;
 
@@ -789,10 +794,49 @@ static void player_take_apk_pick(PlayerApp *app) {
     }
 }
 
-static void player_take_save_folder_pick(PlayerApp *app) {
+static void player_release_save_folder(void) {
+    if (!s_save_request) return;
+    (void)player_host_save_folder(s_save_request, PLAYER_SAVE_RELEASE, NULL, 0);
+    s_save_request = 0;
+    s_save_prepared = false;
+}
+
+static void player_poll_save_tree(PlayerUiNk *ui, PlayerApp *app) {
+    PlayerSaveOperation operation = PLAYER_SAVE_POLL;
+    if (s_save_prepared) return;
+    if (!s_save_request) {
+        app->request_save_folder_picker = false;
+        s_save_request = ++s_save_sequence;
+        operation = PLAYER_SAVE_OPEN;
+    }
+    PlayerSaveSelection result = player_host_save_folder(
+        s_save_request, operation, app->saves_picked, sizeof(app->saves_picked));
+    if (result == PLAYER_SAVE_PENDING) return;
+    if (result == PLAYER_SAVE_PREPARED) {
+        app->saves_pick_ready = true;
+        s_save_prepared = true;
+        return;
+    }
+    player_release_save_folder();
+    player_ui_nk_cancel_save_pick(ui, app);
+    if (result == PLAYER_SAVE_UNAVAILABLE) {
+        player_app_set_error(app, "SAVES_PICKER_FAILED", "The folder picker didn't open",
+                             "Android couldn't open the folder picker. Choose Back and try "
+                             "Add a save again. No save was added.", "Back", app->active_view);
+    } else if (result == PLAYER_SAVE_UNREADABLE) {
+        player_app_set_error(app, "SAVES_ADD_FAILED", "Save not added",
+                             "Nakagawa couldn't read the whole save. Choose Back and pick one "
+                             "save folder that contains PARAM.SFO. Check that its files are "
+                             "available and that there's room to copy them.", "Back", app->active_view);
+    }
+}
+
+static void player_take_save_folder_pick(PlayerUiNk *ui, PlayerApp *app) {
     int state = SDL_GetAtomicInt(&s_save_pick.state);
     if (state == 0) return;
     SDL_SetAtomicInt(&s_save_pick.state, 0);
+    if (!player_ui_nk_holds_save_pick(ui, app)) return;
+    if (state != 1) player_ui_nk_cancel_save_pick(ui, app);
     if (state == 1) {
         (void)snprintf(app->saves_picked, sizeof(app->saves_picked), "%s", s_save_pick.path);
         app->saves_pick_ready = true;
@@ -800,8 +844,11 @@ static void player_take_save_folder_pick(PlayerApp *app) {
         fprintf(stderr, "[PLAYER] The folder picker could not open: %s\n", s_save_pick.error);
         player_app_set_error_with_details(
             app, "SAVES_PICKER_FAILED", "The folder picker didn't open",
-            "Nakagawa couldn't show a folder picker, so no save was added. Copy the save's "
-            "folder into PSP/SAVEDATA in the save folder yourself: Open save folder shows it.",
+            nk_platform_host_kind() == NK_HOST_ANDROID
+                ? "No save was added. Choose Back to return to your saves. If you report "
+                  "the problem, use Copy details to include the picker error."
+                : "Nakagawa couldn't show a folder picker, so no save was added. Copy the save's "
+                  "folder into PSP/SAVEDATA in the save folder yourself: Open save folder shows it.",
             s_save_pick.error, "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
                                                                      : app->active_view);
     } else if (state == 4) {
@@ -8290,6 +8337,13 @@ static int player_capture_screenshot(PlayerRun *run) {
             fprintf(stderr, "[PLAYER] Failed creating the %dx%d screenshot target: %s\n",
                     run->capture_pixel_width, run->capture_pixel_height, SDL_GetError());
         } else {
+            /* A library capture exits before player_loop_start. Queue the same
+               checks for its first frame, without starting a worker that could
+               finish between draws and change the captured badges. */
+            if (app->active_view == VIEW_LIBRARY) {
+                player_package_status_queue_all(app, run->package_status_requested,
+                                                run->package_status_force_requested);
+            }
             player_ui_test_delay_screenshot();
             player_render_active_ui(run, run->next_ui, app, run->renderer, run->window);
             saved = player_host_save_screenshot(run->renderer, run->screenshot_path);
@@ -8328,6 +8382,14 @@ static int player_capture_screenshot(PlayerRun *run) {
     return PLAYER_RUN_CONTINUE;
 }
 
+static void player_controller_connected(PlayerSettings *settings, SDL_Gamepad *gamepad) {
+    const char *name = input_settings_controller_name(SDL_GetGamepadName(gamepad),
+                                                      SDL_GetGamepadVendor(gamepad),
+                                                      SDL_GetGamepadProduct(gamepad));
+    snprintf(settings->controller_name, sizeof(settings->controller_name), "%s", name);
+    settings->controller_connected = true;
+}
+
 /* Opens the first controller, starts the background jobs and draws the first frame. */
 static void player_loop_start(PlayerRun *run) {
     PlayerApp *app = &run->app;
@@ -8345,10 +8407,7 @@ static void player_loop_start(PlayerRun *run) {
         if (ids && npads > 0) {
             run->gamepad = SDL_OpenGamepad(ids[0]);
             if (run->gamepad) {
-                const char *pad_name = SDL_GetGamepadName(run->gamepad);
-                snprintf(app->settings.controller_name, sizeof(app->settings.controller_name),
-                         "%s", pad_name ? pad_name : "Controller");
-                app->settings.controller_connected = true;
+                player_controller_connected(&app->settings, run->gamepad);
                 /* A pad present at start switches the prompt glyphs to it. */
                 player_ui_nk_note_gamepad(run->next_ui, ids[0], true);
             }
@@ -8545,11 +8604,10 @@ static void player_frame_events(PlayerRun *run) {
                 if (!run->gamepad) {
                     run->gamepad = SDL_OpenGamepad(event.gdevice.which);
                     if (run->gamepad) {
-                        const char *pad_name = SDL_GetGamepadName(run->gamepad);
-                        snprintf(app->settings.controller_name, sizeof(app->settings.controller_name),
-                                 "%s", pad_name ? pad_name : "Controller");
-                        app->settings.controller_connected = true;
-                        printf("[PLAYER] Gamepad connected: %s\n", app->settings.controller_name);
+                        player_controller_connected(&app->settings, run->gamepad);
+                        printf("[PLAYER] Gamepad connected%s%s\n",
+                               app->settings.controller_name[0] ? ": " : "",
+                               app->settings.controller_name);
                     }
                 }
                 if (run->gamepad && event.gdevice.which == SDL_GetGamepadID(run->gamepad)) {
@@ -8668,13 +8726,23 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_cheat_db_poll_picker(app);
-    if (app->request_save_folder_picker) {
+    if (!run->running || app->should_quit ||
+        ((app->request_save_folder_picker || s_save_request) &&
+         !player_ui_nk_holds_save_pick(run->next_ui, app))) {
+        player_release_save_folder();
+        player_ui_nk_cancel_save_pick(run->next_ui, app);
+    } else if (s_save_request || (app->request_save_folder_picker &&
+               nk_platform_host_kind() == NK_HOST_ANDROID && !player_ui_test_active(&run->ui_test))) {
+        player_poll_save_tree(run->next_ui, app);
+    } else if (app->request_save_folder_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_save_folder_picker = false;
             trigger_save_folder_picker(run->window, app);
+        } else if (player_ui_test_answer_picker(on_folder_pick_dialog_callback, &s_save_pick)) {
+            app->request_save_folder_picker = false;
         }
     }
-    player_take_save_folder_pick(app);
+    player_take_save_folder_pick(run->next_ui, app);
     if (app->android_export.request_apk_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->android_export.request_apk_picker = false;
@@ -9152,6 +9220,7 @@ static int player_shutdown(PlayerRun *run) {
     destroy_staging_job(&run->staging_job);
     destroy_psn_job(&run->psn_job);
     content_import_shutdown();
+    player_release_save_folder();
     player_app_finish_content_import(app, false);
     destroy_disc_check_job(&run->disc_check_job);
     player_cover_art_shutdown(&run->cover_art);
