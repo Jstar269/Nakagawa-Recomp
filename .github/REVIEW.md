@@ -72,7 +72,7 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
 - Fail-closed public stubs such as `iso_unavailable.c` and `pgd_unavailable.c`. Do not infer behavior from a filename: `src/rt/audio_sdl3.c` is the active public-safe SDL3 host-audio
   backend, not a stub.
 - Formatting-only differences already enforced by `.clang-format`, Ruff, or markdownlint.
-- Edits to generated `build/<game>/*_recomp_*.c`; those files are never committed. Flag
+- Edits to generated `build/<game>/*_recomp*.c`; those files are never committed. Flag
   a PR only if it actually adds one.
 
 ## Evidence expectations

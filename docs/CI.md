@@ -2010,7 +2010,10 @@ have their own route below.
 ## Merging regenerated files
 
 [`AGENTS.md` section 10](../AGENTS.md#10-pr-and-integration-authorization) sends anyone about to merge `main`, or to
-resolve a conflict in generated content, here; it holds the rules, and this section the mechanics. The integrator may
+resolve a conflict in generated content, here. These rules are part of that policy. Generated content is the three
+provenance controls (section 4 of `AGENTS.md`) and what `python tools/regen_all.py --list` names; the outputs it marks
+skipped stay the author's. A merge of `main` preserves newer-main behavior, regenerates only the controls it requires,
+reruns the affected gates and freezes the exact head. The rest of this section is the mechanics. The integrator may
 merge `main` into a handed-off pull request, resolve its generated-content conflicts and refresh its controls to
 produce a head hosted CI can test. It lands only a head, a landing batch's or the pull request's own, whose full
 required hosted CI is green. GitHub runs no CI on a conflicting pull request, so until then the evidence is the

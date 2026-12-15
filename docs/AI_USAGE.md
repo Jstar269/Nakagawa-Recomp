@@ -118,11 +118,23 @@ This rule dates from 2026-10-08 ([#758](https://github.com/Jstar269/Nakagawa-Rec
 
 ## How each tool reads these rules
 
-[`AGENTS.md`](../AGENTS.md) holds the rules. Codex, Cursor, Jules and most other agents read it on
-their own. Claude Code reaches it through `CLAUDE.md`, and Copilot through
-`.github/copilot-instructions.md`. Gemini CLI reads only `GEMINI.md` unless told otherwise: set
-`"context": {"fileName": ["AGENTS.md"]}` in your own `.gemini/settings.json`. With Aider, pass
-`--read AGENTS.md`.
+[`AGENTS.md`](../AGENTS.md) holds the rules. Codex, Cursor, Jules, Antigravity, OpenCode and most other agents read
+it on their own, and so do Copilot's coding agent, code review and command line. Claude Code reads `CLAUDE.md`, which
+imports it. Copilot Chat on github.com reads only `.github/copilot-instructions.md`, which points to it. Gemini CLI
+reads only `GEMINI.md` unless told otherwise: set `"context": {"fileName": ["AGENTS.md"]}` in your own
+`.gemini/settings.json`. With Aider, pass `--read AGENTS.md`.
+
+A tool loads the text of that file, not the pages it links to: an agent reads a linked section only when it follows
+the link. So a rule that must hold in every session is stated in `AGENTS.md` itself, and a rule for one kind of change
+sits behind a line there that says when to read it. A subagent may start without the file, as Claude Code's built-in
+Explore and Plan agents do: put the rules it needs in its prompt.
+
+Some tools cut a long file. Antigravity cuts a rules file after 24,000 bytes
+([its rules page](https://antigravity.google/docs/rules)), and Codex stops adding instruction files once the chain,
+which starts with the user's own global file, reaches 32 KiB
+([its guide](https://developers.openai.com/codex/guides/agents-md)). `AGENTS.md` therefore stays under 24,000 bytes,
+and `tools/test_dco_policy.py` checks it. When the file is full, move a rule that only one kind of change needs to the
+document that change already reads, and leave the line that says when to read it. Never delete a rule to make room.
 
 Repository-specific contribution and disclosure rules remain authoritative:
 [AGENTS.md](../AGENTS.md), [CONTRIBUTING.md](../CONTRIBUTING.md), [NOTICE.md](../NOTICE.md), and

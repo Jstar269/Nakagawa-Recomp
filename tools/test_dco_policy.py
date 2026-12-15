@@ -73,6 +73,14 @@ class TestGovernanceSurfaces(unittest.TestCase):
         self.assertNotRegex(content, r"(?m)^## Maintainer process")
         self.assertNotIn("Standing hardware authorization", content)
 
+    def test_agents_md_fits_the_tools_that_cut_a_long_file(self):
+        # Antigravity cuts a rules file after 24,000 bytes, so the sections past that point would
+        # not be read (docs/AI_USAGE.md, "How each tool reads these rules"). When this fails,
+        # move a rule that only one kind of change needs to the document that change already
+        # reads and leave the line that says when to read it. Never delete a rule to make room.
+        size = len((ROOT / "AGENTS.md").read_bytes().replace(b"\r\n", b"\n"))
+        self.assertLess(size, 24_000, f"AGENTS.md is {size} bytes; some tools cut it at 24,000")
+
     def test_setup_keeps_the_opt_in_checklist_agents_md_links(self):
         # AGENTS.md section 5 links this heading's anchor; the section must exist.
         _heading_section((ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8"), "#### Adding an opt-in host or feature")
