@@ -4,7 +4,9 @@ Nakagawa Recomp turns a PSP game into a native Windows program you play with the
 people with disabilities, and people who use assistive technology, to be able to set the player up, use it and
 contribute to it. This page says what is true today, including what is missing, and how to tell us about a barrier.
 
-It describes the `main` branch. The v0.0.4 release is older, so a change made since may not be in it.
+It describes the `main` branch. The current release, v0.0.4, is older, so a change made since may not be in it.
+The next release, v0.1.0, is not out yet; its [draft notes](docs/RELEASE_NOTES_v0.1.0.md) say what it is planned to
+include.
 The code and tests are the authority: where this page and the code disagree, the code is current, and a report that
 says so is welcome.
 
@@ -20,9 +22,16 @@ written design system, [`docs/PLAYER_UI_DESIGN.md`](docs/PLAYER_UI_DESIGN.md). I
   two buttons, focus is always visible, and nothing needs a pointer or hover.
 - **Colour never carries meaning alone.** A game's status is a word and a shape (`●` ready, `▲` needs setup,
   `◆` experimental, `?` untested), then a colour.
-- **Contrast.** Text is at least 4.5:1 against its background, except text marked disabled and fine print, which the
-  design reserves for non-essential use.
-- **Targets.** Buttons and rows are at least 44 pixels high.
+- **Contrast.** Text aims for at least 4.5:1 against its background. Some text falls short today, and not all of it
+  is disabled or fine print: the disc ID on a game card (3.86:1, 3.55:1 when the card is hovered or focused and 3.06:1
+  while it is pressed), the caption on the placeholder shown in place of a game's art (2.86:1 to 3.71:1, by its
+  tint) and the footnotes on the in-game overlay's pages (3.86:1). The design record's
+  [Known shortfalls](docs/PLAYER_UI_DESIGN.md#known-shortfalls) table lists every one.
+- **Targets.** Standard buttons are at least 44 pixels high. Small controls are 34 pixels high at 100% size: the
+  library's FIND, SORT and page buttons, the on-screen keyboard's keys, the value and `-` / `+` buttons on the rows
+  of Settings and Controller settings, some secondary buttons on other screens (such as the setup wizard's font
+  buttons), and the in-game menu's entries when the full-size menu does not fit. A larger *Interface size* makes
+  them larger.
 - **Nothing needs motion to be understood.**
 - **Plain words.** Messages say what happened and what to do, and the player names what it cannot do instead of
   pretending.
@@ -95,6 +104,10 @@ so we use its contrast and target-size values as a guide for the launcher only.
   or a controller like every other setting. The music fades out before a game starts and while the launcher window
   is in the background, and never plays during a game. Menu sounds are off by default as well. Neither carries
   information: everything they accompany is shown on screen.
+- **Game page music is on by default.** A game's page plays that game's own startup clip, the short track a PSP's
+  home menu plays for it, at the *Music volume*. *Settings > Game page music* turns it off. The library list stays
+  silent, the launcher music pauses while the clip plays, and the clip fades out before the game starts. Like the
+  launcher music, it carries no information.
 - **Status and errors are words first.** Every error screen has a plain-language title, a "what to do" sentence and
   a named recovery button. A disc the player cannot use is explained, not just refused.
 
@@ -129,7 +142,7 @@ We know about each of these. They are open work, not a promise of dates. Each is
 | --- | --- |
 | Windows 11 x64 with a Vulkan-capable GPU, SDL3 | Supported: this is where the player is built and used today. |
 | Linux (Ubuntu) | The runtime and the installed player are built and smoke-tested in hosted CI without a display. Interactive use of the launcher on Linux is not supported ([`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md)). |
-| Android | Not supported for play. A development build of the launcher and the showcase demos runs in the Android emulator ([`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md)). |
+| Android | In progress. The player and showcase demos are built for arm64 phones and handhelds, and for the x86_64 emulator as a development route ([`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md)). There is no Android player release yet; the [v0.1.0 draft notes](docs/RELEASE_NOTES_v0.1.0.md) describe an Experimental launcher-only APK. Playing a game exported unchanged from a PC has not yet been verified on a physical Android device. |
 | macOS and consoles | No player to download. Some are planned or in progress ([`docs/PLATFORMS.md`](docs/PLATFORMS.md)); none has been checked for accessibility. |
 | Input | Keyboard and mouse; SDL3 gamepads. Touch, eye tracking, switch and voice devices are untested. |
 | Assistive technology | None tested. A tool that works at the operating-system level (a magnifier, a key remapper, an on-screen keyboard) may help, but we have not verified any. |
@@ -143,7 +156,8 @@ If you change the launcher, please:
 2. Keep every action reachable with the D-pad and two buttons, keep focus visible, and register new controls with the
    focus system.
 3. Never use colour as the only signal: add a word or a shape.
-4. Keep targets at least 44 pixels high and text at least 4.5:1, except text the design marks disabled.
+4. Keep targets at least 44 pixels high, or 34 for a small control (`NK_UI_BUTTON_SMALL`), and text at least 4.5:1,
+   except text the design marks disabled.
 5. Make motion optional: honour *Reduce motion* and never require an animation to be understood.
 6. Run `mingw32-make nk-ui-player-screens-selftest`, and say in the pull request why any golden file changed.
 7. Look at the screen with the keyboard alone, then with a controller alone, before you ask for review.
