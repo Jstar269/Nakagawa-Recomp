@@ -6726,20 +6726,53 @@ static bool player_redact_outside_start(const char *t, size_t i, size_t *end) {
     return false;
 }
 
-/* Where an outside path that starts its separators at t+from ends (_outside_path_end): at a
-   quote, < > | * ? ; : or the end of its line, or where another outside path starts, without
-   the spaces before that one, so a second path on the line is replaced whole. A comma does not
-   end it: a folder name can hold one. */
-static size_t player_redact_outside_end(const char *t, size_t from) {
+/* Match only a terminal numeric error code, not arbitrary key=value text: a filename can
+   itself contain spaces, commas, equals signs or a field-looking directory component. */
+static bool player_redact_error_suffix(const char *t, size_t from, size_t at) {
+    const char *p = t + at;
+    if (*p == ',' || *p == ';') ++p;
+    else if (at > from && (p[-1] == ' ' || p[-1] == '\t')) return false;
+    if (*p != ' ' && *p != '\t') return false;
+    do { ++p; } while (*p == ' ' || *p == '\t');
+    static const char key[] = "error=";
+    for (size_t i = 0; i < sizeof(key) - 1u; ++i) {
+        if (player_redact_lower(*p++) != key[i]) return false;
+    }
+    size_t digits = strspn(p, "0123456789");
+    if (digits == 0) return false;
+    p += digits;
+    while (*p == ' ' || *p == '\t') ++p;
+    return strchr("\r\n", *p) != NULL;
+}
+
+/* Match the ZIP's outside-path scan. An opening double quote owns the rest of the path up
+   to its closing quote. A single quote can belong to the filename, so keep a closing one
+   only at a line end or before a colon with no further path separators; otherwise mask to
+   the end of the line. For unquoted paths keep the regular delimiters and next-path rule. */
+static size_t player_redact_outside_end(const char *t, size_t start, size_t from) {
+    char quote = start ? t[start - 1] : '\0';
+    if (quote == '"') return from + strcspn(t + from, "\"\r\n");
+    if (quote == '\'') {
+        size_t stop = from + strcspn(t + from, "\r\n");
+        for (size_t k = stop; k > from; --k) {
+            if (t[k - 1] != '\'') continue;
+            size_t tail = k + strspn(t + k, " \t");
+            if (tail == stop || (t[k] == ':' && k + strcspn(t + k, "\\/\r\n") == stop))
+                return k - 1;
+            break;
+        }
+        return stop;
+    }
     size_t k = from;
-    for (; !strchr("\r\n\t\"'<>|:*?;", t[k]); ++k) {
+    for (;; ++k) {
+        if (player_redact_error_suffix(t, from, k) || strchr("\r\n\t\"'<>|:*?;", t[k]))
+            return k;
         size_t next_end;
         if (player_redact_outside_start(t, k, &next_end)) {
             while (k > from && t[k - 1] == ' ') --k;
             return k;
         }
     }
-    return k;
 }
 
 /* str.strip() in the ZIP treats these Unicode characters as whitespace. */
@@ -6913,7 +6946,7 @@ static char *player_redact_pass(const char *in, const PlayerRedactPass *pass) {
                         end = shape_end;    /* a generic profile folder keeps its name */
                     } else {
                         generic = false;
-                        end = player_redact_outside_end(in, end);
+                        end = player_redact_outside_end(in, i, end);
                     }
                 }
                 break;
@@ -7088,7 +7121,7 @@ static void player_report_add(PlayerRedactBuf *report, const char *label, const 
 
 /* A report line with its value redacted first, so no cut can reach text that is not redacted
    yet; a value that cannot be redacted is left out, visibly. A diagnostic identifier (the
-   code, the disc ID and version, the package line) is redacted without the account and
+   code, the disc ID and validated version, the package line) is redacted without the account and
    machine names (#4489): an account named like a failure code or a host named like a disc ID
    must not erase the fact the report exists to carry. Free text gets every rule. */
 static void player_report_add_redacted(PlayerRedactBuf *report, const char *label,
@@ -7104,6 +7137,15 @@ static void player_report_add_redacted(PlayerRedactBuf *report, const char *labe
     char *safe = player_report_redact_text(value, names ? identity : &paths_only);
     player_report_add(report, label, safe ? safe : "[left out: it could not be redacted]");
     free(safe);
+}
+
+/* Match the DISC_VERSION token accepted by tools/enhancement_package.py. The ISO
+   reader also accepts arbitrary text; only the token may bypass name masking. */
+static bool player_report_disc_version_token(const char *version) {
+    static const char digits[] = "0123456789";
+    size_t major = strspn(version, digits);
+    return (major == 1u || major == 2u) && version[major] == '.' &&
+           strspn(version + major + 1u, digits) == 2u && version[major + 3u] == '\0';
 }
 
 /* A recorded runtime source starts with a validated 40-digit lowercase commit hash
@@ -7210,8 +7252,9 @@ size_t player_app_format_error_report_with(const PlayerApp *app, const char *ver
     }
     player_report_add_redacted(&report, "Disc ID: ", error->subject_disc_id, identity, false);
     if (index >= 0) {
-        player_report_add_redacted(&report, "Disc version: ", app->games[index].disc_version,
-                                   identity, false);
+        const char *disc_version = app->games[index].disc_version;
+        player_report_add_redacted(&report, "Disc version: ", disc_version, identity,
+                                   !player_report_disc_version_token(disc_version));
     }
     /* Beside the player's own commit on the version line (#2875). A card about a
        launch names the package that launch spawned, as it recorded it then (#2998);

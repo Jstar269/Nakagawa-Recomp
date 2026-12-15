@@ -97,11 +97,10 @@ _POSIX_HOME = re.compile(
     r"(?<![A-Za-z0-9_.\-])(?:/var)?/(?:home|Users)/(?P<name>[^/\"'<>|:*?,;(){}\[\]\r\n\t]+)"
 )
 # A path outside the profile folder (#4327): a drive (with a ``\\?\``, ``\\.\`` or ``file:///``
-# prefix, or a WSL ``/mnt/x`` mount) or a UNC share, in either slash, JSON-escaped or not. It runs
-# to the end of its line, to a quote, ``<``, ``>``, ``|``, ``*``, ``?``, ``;`` or ``:``, or to the start
-# of another such path (without the spaces before it), so a folder name with spaces, brackets or a
-# comma is replaced whole, a colon ends the path and a second path on the line is replaced whole
-# too (#4489). src/player/player_state.c applies the same rule to Copy details.
+# prefix, or a WSL ``/mnt/x`` mount) or a UNC share, JSON-escaped or not. Match quoted paths
+# through their closing quote. For unquoted paths, keep the legacy delimiters and stop before
+# another path or a terminal numeric error code. A comma alone does not end a path (#4489).
+# src/player/player_state.c applies the same rule to Copy details.
 _OUTSIDE_PATH_START = re.compile(
     # A serialized diagnostic can put a path after a JSON-escaped line break ("\\n", "\\r" or
     # "\\t"). Its last character is a letter, so the ordinary word boundary rejects the path.
@@ -109,7 +108,13 @@ _OUTSIDE_PATH_START = re.compile(
     r"(?:(?:\\\\\?\\|\\\\\.\\|file:/+)?[A-Za-z]:|/mnt/[A-Za-z]|(?:\\\\){1,2}[A-Za-z0-9_$][A-Za-z0-9._$-]*)"
     r"[\\/]+"
 )
-_OUTSIDE_PATH_END = re.compile(rf"(?P<following>{_OUTSIDE_PATH_START.pattern})|[\r\n\t\"'<>|:*?;]")
+_OUTSIDE_PATH_END = re.compile(
+    rf"(?P<following>{_OUTSIDE_PATH_START.pattern})"
+    r"|(?:[,;]|(?<![ \t]))[ \t]+(?ai:error)=[0-9]+[ \t]*(?=[\r\n]|\Z)"
+    r"|[\r\n\t\"'<>|:*?;]"
+)
+_DOUBLE_QUOTED_PATH_END = re.compile(r'["\r\n]')
+_LINE_END = re.compile(r"[\r\n]")
 
 
 @dataclass(frozen=True)
@@ -181,6 +186,30 @@ def _name_regex(name: str) -> re.Pattern[str] | None:
     return re.compile(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])", re.IGNORECASE)
 
 
+def _outside_path_end(text: str, start: re.Match[str]) -> int:
+    quote = text[start.start() - 1] if start.start() else ""
+    if quote == '"':
+        end = _DOUBLE_QUOTED_PATH_END.search(text, start.end())
+        return end.start() if end else len(text)
+    if quote == "'":
+        end = _LINE_END.search(text, start.end())
+        stop = end.start() if end else len(text)
+        # An apostrophe can belong to the filename. Keep a closing quote only at a
+        # line end or before a colon without a further separator; mask ambiguous tails.
+        close = text.rfind("'", start.end(), stop)
+        if close != -1:
+            tail = text[close + 1:stop]
+            if not tail.strip(" \t") or (tail.startswith(":") and not any(c in tail for c in "\\/")):
+                return close
+        return stop
+    end = _OUTSIDE_PATH_END.search(text, start.end())
+    stop = end.start() if end else len(text)
+    if end and end.group("following") is not None:
+        while stop > start.end() and text[stop - 1] == " ":
+            stop -= 1
+    return stop
+
+
 def _redact_outside_paths(text: str) -> str:
     """Replace outside paths with ``<path>`` and keep generic profile folders readable."""
     parts: list[str] = []
@@ -192,11 +221,7 @@ def _redact_outside_paths(text: str) -> str:
             # Resume inside the diagnostic so another path on this line can still be redacted.
             search_from = shape.end()
             continue
-        end = _OUTSIDE_PATH_END.search(text, start.end())
-        stop = end.start() if end is not None else len(text)
-        if end is not None and end.group("following") is not None:
-            while stop > start.end() and text[stop - 1] == " ":
-                stop -= 1
+        stop = _outside_path_end(text, start)
         parts.extend((text[copied:start.start()], "<path>"))
         copied = search_from = stop
     parts.append(text[copied:])

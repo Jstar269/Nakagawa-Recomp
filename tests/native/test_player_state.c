@@ -4577,12 +4577,19 @@ static const struct {
     {"C:\\Us" "ers\\Public\\Documents\\x", "C:\\Us" "ers\\Public\\Documents\\x"},
     {"D:\\Invented discs\\Blue Comet.iso", "<path>"},
     {"Opened 'D:\\Invented discs\\Blue.iso': not found", "Opened '<path>': not found"},
+    {"Open \"D:\\People\\O'Connor\\disc.iso\": not found", "Open \"<path>\": not found"},
+    {"Open '/mnt/d/Invented \"Orbits\"/Blue.iso': not found", "Open '<path>': not found"},
+    {"Open 'D:\\People\\O' Connor\\disc.iso': not found", "Open '<path>': not found"},
+    {"Open 'D:\\People\\O' Connor\\disc.iso\nretry 2", "Open '<path>\nretry 2"},
     {"root E:/Orbit data/logs/game-SYNTH0001-last.txt; then stop", "root <path>; then stop"},
     /* A comma belongs to a folder name; a second path on the line is replaced whole. */
     {"D:\\Case,Smith\\disc.iso", "<path>"},
     {"C:\\Us" "ers\\astervale,Smith\\disc.iso", "~\\disc.iso"},
     {"E:\\Profiles\\astervale,Smith\\disc.iso", "<path>"},
-    {"open D:\\a failed E:\\b ERROR=13", "open <path> <path>"},
+    {"open D:\\a failed E:\\b ERROR=13", "open <path> <path> ERROR=13"},
+    {"open D:\\a, error=13", "open <path>, error=13"},
+    /* A field-looking substring with a path suffix is not a terminal error code. */
+    {"open D:\\a, error=13\\folder\\disc.iso", "open <path>"},
     {"x D:\\a and C:\\Us" "ers\\Public\\y z", "x <path> C:\\Us" "ers\\Public\\y z"},
     {"\\\\NASBOX7\\share\\games\\x.iso", "<path>"},
     {"\\\\\\\\NASBOX7\\\\share", "<path>"},
@@ -4834,6 +4841,21 @@ static void test_error_cards_are_plain(void) {
                                             "Invented discs", "Blue Comet"};
         for (size_t i = 0; i < sizeof(leaks) / sizeof(leaks[0]); ++i)
             assert(strstr(report, leaks[i]) == NULL);
+
+        /* PARAM.SFO can supply arbitrary version text. Treat it as free text unless it
+           is a version token; the same account name is already masked in Details. */
+        char saved_disc_version[sizeof(app->games[0].disc_version)];
+        memcpy(saved_disc_version, app->games[0].disc_version, sizeof(saved_disc_version));
+        snprintf(app->games[0].disc_version, sizeof(saved_disc_version), "%s", users[0]);
+        assert(player_app_format_error_report_with(app, "v0.0.1", &identity,
+                                                   report, sizeof(report)) > 0);
+        assert(strstr(report, "Disc version: <user>\n") &&
+               strstr(report, "notes.txt for <user>\n") && !strstr(report, users[0]));
+        snprintf(app->games[0].disc_version, sizeof(saved_disc_version), "1.02");
+        assert(player_app_format_error_report_with(app, "v0.0.1", &identity,
+                                                   report, sizeof(report)) > 0);
+        assert(strstr(report, "Disc version: 1.02\n") != NULL);
+        memcpy(app->games[0].disc_version, saved_disc_version, sizeof(saved_disc_version));
 
         /* A log file on the invented WSL mount is outside the only supplied home (C:). */
         char saved_log[sizeof(app->last_error.log_file_path)];

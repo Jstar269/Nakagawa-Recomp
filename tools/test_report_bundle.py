@@ -215,7 +215,7 @@ class OutsideProfilePathTests(unittest.TestCase):
             "step 3 ok: D:\\Games\\x, then done": "step 3 ok: <path>",
             "D:\\Case,Smith\\disc.iso": "<path>",
             # A second path on the line is replaced whole, not left with its tail (#4489).
-            "open D:\\a failed E:\\b ERROR=13": "open <path> <path>",
+            "open D:\\a failed E:\\b ERROR=13": "open <path> <path> ERROR=13",
             "copy D:\\a to \\\\NASBOX\\x; done": "copy <path> <path>; done",
             "[Errno 2] No such file or directory: 'D:\\Games\\x.py'":
                 "[Errno 2] No such file or directory: '<path>'",
