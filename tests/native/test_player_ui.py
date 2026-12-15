@@ -9715,10 +9715,15 @@ class NativePlayerUiTests(unittest.TestCase):
                 "sys.exit(1)\n", encoding="utf-8")
             for ready in (True, False):
                 with self.subTest(ready=ready):
+                    # Waits on the outcome, not on time: a ready Ace package validated, or the
+                    # build's end (the stand-in CLI fails it, after writing its witness) or
+                    # the build tools' question on a host without them.
+                    settled = ("WAIT_PACKAGE_STATUS=OK,15000" if ready
+                               else "WAIT_VIEW=error|prereq_consent,30000")
                     run = self.next_ui_run(
                         "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800", "GAME_EXIT=0",
                                   "WAIT_MS=300", "KEY_UP", "WAIT_MS=100", "KEY_RETURN",
-                                  "WAIT_MS=1500"),
+                                  settled),
                         post_build_ready=True, ace_ready=ready, wait_background=True,
                         enhancement_packages={"TEST00006": "display-smoke-v1"},
                         env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006",
@@ -9899,6 +9904,167 @@ class NativePlayerUiTests(unittest.TestCase):
                         "the declaration arrived while the check ran")
         self.assertLess(strokes[True][0][0], strokes[False][0][0],
                         "Play mode moved up the page beside the primary action")
+
+    @staticmethod
+    def focus_rests(run: dict[str, object], route: str) -> list[tuple[str, str]]:
+        """Each (control, whole) focus rested on while `route` showed, in order: whether the last
+        frame before focus left it drew that control whole (player_ui_nk.c reports each change of
+        the focused control or of how much of it a frame drew)."""
+        rests: list[tuple[str, str]] = []
+        for focus, at, whole in re.findall(
+                r"next_ui_focus_drawn focus=(\d+) route=(\d+) drawn=\d whole=(\d)",
+                str(run["stdout"])):
+            if at != route:
+                continue
+            if rests and rests[-1][0] == focus:
+                rests[-1] = (focus, whole)
+            else:
+                rests.append((focus, whole))
+        return rests
+
+    def test_next_ui_offer_replacing_the_fonts_card_keeps_focus_in_view(self) -> None:
+        """#4505 review: GET FONTS FROM MY PSP is focused when a pending Ace offer replaces the
+        Fonts card, with no input: the disc check's library synchronization reads the game's
+        own declaration. Focus falls back to another control of the page, and the page scrolls
+        that control into view. Walked with a controller before, during and after the change,
+        every control focus rests on is drawn whole, and the offer is reachable. A two-line
+        title, at 640x480 and 960x540 with 150 % text and at 1280x720 with 100 %."""
+        fonts_get = str(0x200E)  # PLAYER_UI_ID_TITLE_FONT_NOTE_GET
+        offer = {str(0x2011), str(0x2012)}  # PLAYER_UI_ID_TITLE_TURN_ON_ACE / _ACE_NOT_NOW
+        name = "Synthetic Checked Disc Extended Edition"
+        with tempfile.TemporaryDirectory(prefix=".ace-offer-focus-", dir=ROOT) as tmp:
+            iso_path = Path(tmp) / "synthetic.iso"
+            create_test_iso_with_executables(iso_path, build_plain_mips_elf(),
+                                             disc_id="TEST00043", title=name)
+            iso = iso_path.read_bytes()
+        disc_list = ("<?xml version=\"1.0\"?>\n<datafile>\n<header><name>Synthetic</name>"
+                     f"<version>1</version></header>\n<game name=\"{name}\">"
+                     f"<rom name=\"synthetic.iso\" size=\"{len(iso)}\" "
+                     f"crc=\"{zlib.crc32(iso):08x}\" "
+                     f"sha1=\"{hashlib.sha1(iso).hexdigest()}\"/></game>\n</datafile>\n")
+        pause = "WAIT_MS=300"
+        # Add the disc, open its page (the library's third tile): BUILD PACKAGE has focus.
+        opened = ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
+                  "KEY_RETURN", "WAIT_MS=400", "KEY_RIGHT", "WAIT_MS=100", "KEY_RIGHT",
+                  "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400")
+        # Up to the Fonts card's GET FONTS FROM MY PSP, down to BUILD PACKAGE and up again.
+        before = ("PAD_DPAD_UP", pause, "PAD_DPAD_DOWN", pause, "PAD_DPAD_UP", pause)
+        # The declaration arrives; the held disc check reads it and the offer replaces the
+        # Fonts card while focus sits on GET FONTS. Then down the whole page and back up.
+        change = ("ENHANCEMENT_ARRIVES=TEST00043", "WAIT_MS=3000")
+        after = ("PAD_DPAD_DOWN", pause) * 8 + ("PAD_DPAD_UP", pause) * 12
+        for width, height, size in ((640, 480, 150), (960, 540, 150), (1280, 720, 100)):
+            label = f"{width}x{height} {size}%"
+            with self.subTest(label):
+                run = self.next_ui_run(
+                    "library", opened + before + change + after,
+                    drop_bytes=("synthetic.iso", iso), disc_list=disc_list,
+                    env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "arrival"},
+                    settings={"fps_cap": -1, "text_size": size,
+                              "title_play": {"TEST00043": {"ace_offer": "pending"}}},
+                    width=width, height=height)
+                stdout = str(run["stdout"])
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(re.findall(r"^\[PLAYER\] DISC_CHECK disc=(\S+) result=(\S+)",
+                                            stdout, re.M), [("TEST00043", "HASHED")], label)
+                self.assertEqual(
+                    re.findall(r"next_ui_enhancement_tag disc=TEST00043 tag=(\S+)", stdout),
+                    ["none", "Experimental"], f"{label}: the declaration was read")
+                # The script's step count on the first frame after the arrival.
+                arrived = re.search(r"enhancement_arrives disc=TEST00043 result=PASS\n"
+                                    r"(?:.*\n)*?\[PLAYER_UI_TEST\] frame=.* script_step=(\d+)",
+                                    stdout)
+                assert arrived is not None, label
+                arrives = int(arrived.group(1))
+                held = [frame["next_focus"] for frame in frames
+                        if int(frame["script_step"]) < arrives and frame["next_route"] == "2"]
+                self.assertEqual(held[-1:], [fonts_get],
+                                 f"{label}: GET FONTS had focus when the declaration arrived")
+                settled = [frame for frame in frames
+                           if int(frame["script_step"]) == arrives + 1]
+                self.assertTrue(settled, label)
+                self.assertNotIn(settled[-1]["next_focus"], (fonts_get, "0"),
+                                 f"{label}: focus left the Fonts card the offer replaced")
+                walked = [frame["next_focus"] for frame in frames
+                          if int(frame["script_step"]) > arrives + 1]
+                self.assertTrue(offer & set(walked), f"{label}: offer unreachable: {walked}")
+                rests = self.focus_rests(run, "2")
+                self.assertTrue(rests, label)
+                self.assertEqual([rest for rest in rests if rest[1] != "1"], [],
+                                 f"{label}: focus rested on a control the page did not show "
+                                 f"whole: {rests}")
+                self.assertEqual(frames[-1]["next_route"], "2", f"{label}: still on the page")
+
+    def test_next_ui_ace_offer_counts_only_once_seen(self) -> None:
+        """#4505 review: the one-time offer counts as shown only when a frame on the window drew
+        it whole inside the page's visible body, at rest. A page scrolled down to REPORT A
+        PROBLEM when the game ends (the card passes through the view for one frame before the
+        page scrolls back to the focus), the Saves dialog over the page, and a minimised window
+        all leave it pending; it is counted only once the player scrolls up to it, closes the
+        dialog or brings the window back."""
+        package = {"TEST00006": "display-smoke-v1"}
+        common = dict(post_build_ready=True, wait_background=True,
+                      enhancement_packages=package,
+                      env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006"})
+        opened = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800")
+        ended = ("GAME_EXIT=0", "WAIT_MS=600")
+
+        def counted_after(run: dict[str, object], step: int, label: str) -> None:
+            """The offer was counted once, in a frame after the script's step `step`, and
+            frames before that drew the page with the offer still pending."""
+            stdout = str(run["stdout"])
+            self.assertIn("game_exit code=0 result=PASS", stdout, label)
+            self.assertEqual(stdout.count("next_ui_ace_offer disc=TEST00006"), 1, label)
+            lines = stdout.splitlines()
+            at = next(i for i, line in enumerate(lines) if "next_ui_ace_offer disc=" in line)
+            exited = next(i for i, line in enumerate(lines) if "game_exit code=0" in line)
+            frame = next(parse_frames(line)[0] for line in lines[at:]
+                         if line.startswith("[PLAYER_UI_TEST] frame="))
+            self.assertGreaterEqual(int(frame["script_step"]), step,
+                                    f"{label}: the offer was counted before it was seen")
+            self.assertTrue(any(line.startswith("[PLAYER_UI_TEST] frame=")
+                                for line in lines[exited:at]),
+                            f"{label}: no frame drew the pending offer first")
+            self.assertEqual(self.title_play(run)["TEST00006"],
+                             {"mode": "library", "ace_offer": "shown"}, label)
+
+        # 960x540 at 150 %: six Tabs reach REPORT A PROBLEM, at the foot of the page's card
+        # column, and the game ends. The offer appears above the view; the wheel over that
+        # column scrolls back up to it.
+        deep = opened + ("KEY_TAB", "WAIT_MS=150") * 6 + ended
+        settings = {"fps_cap": -1, "text_size": 150, **self.LIBRARY_ENHANCED}
+        unseen = self.next_ui_run("ready", deep, width=960, height=540, settings=settings,
+                                  **common)  # type: ignore[arg-type]
+        self.assertIn("game_exit code=0 result=PASS", str(unseen["stdout"]))
+        self.assertNotIn("next_ui_ace_offer", str(unseen["stdout"]), "scrolled past is not seen")
+        self.assertEqual(self.title_play(unseen)["TEST00006"],
+                         {"mode": "library", "ace_offer": "pending"})
+        up = ("MOUSE_MOVE=660,330", "WAIT_MS=100", "MOUSE_WHEEL=8", "WAIT_MS=700")
+        walked = self.next_ui_run("ready", deep + up, width=960, height=540, settings=settings,
+                                  **common)  # type: ignore[arg-type]
+        counted_after(walked, len(deep) + 3, "scrolled up to the offer")
+
+        # The Saves dialog covers the page while the game ends; Back shows the offer.
+        settings = {"fps_cap": -1, **self.LIBRARY_ENHANCED}
+        # While the game runs, Tab goes from STOP GAME to SAVES.
+        to_saves = opened + ("KEY_TAB", "WAIT_MS=150", "KEY_RETURN", "WAIT_MS=300")
+        covered = to_saves + ended + ("KEY_ESCAPE", "WAIT_MS=400")
+        dialog = self.next_ui_run("ready", covered, settings=settings,
+                                  **common)  # type: ignore[arg-type]
+        frames = dialog["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(str(8), {frame["next_route"] for frame in frames},  # ROUTE_SAVES
+                      f"the Saves dialog opened: {self.focus_trail(dialog)}")
+        counted_after(dialog, len(covered) - 1, "the dialog closed")
+
+        # Minimised while the game ends: drawn, never seen; shown again, it counts.
+        away = opened + ("WINDOW_MINIMIZED", "WAIT_MS=100") + ended + (
+            "WINDOW_RESTORED", "WAIT_MS=400")
+        minimised = self.next_ui_run("ready", away, settings=settings,
+                                     **common)  # type: ignore[arg-type]
+        self.assertIn("window minimized=1", str(minimised["stdout"]))
+        counted_after(minimised, len(away) - 1, "the window came back")
 
     def test_next_ui_title_play_mode_button_steps_its_modes(self) -> None:
         """#2055: the title page's Play mode button steps Library default, Authentic, Enhanced

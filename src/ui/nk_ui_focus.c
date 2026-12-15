@@ -50,6 +50,7 @@ struct NkUiFocusGraph {
 
 static size_t nk_ui_focus_reveal(const NkUiFocusGraph *graph, NkUiId id,
                                  NkUiFocusScrollRequest *out, size_t cap);
+static void nk_ui_focus_commit(NkUiFocusGraph *graph, NkUiId id, int scope);
 
 static bool nk_ui_focus_rect_valid(NkUiRect r) {
     return isfinite(r.x) && isfinite(r.y) && isfinite(r.w) && isfinite(r.h) &&
@@ -543,7 +544,17 @@ void nk_ui_focus_end_frame(NkUiFocusGraph *graph) {
     cur = nk_ui_focus_find(graph->entries, graph->count, graph->focused);
     if (cur < 0 || !nk_ui_focus_enabled(&graph->entries[cur]) ||
         (int)graph->entries[cur].scope != top) {
-        graph->focused = nk_ui_focus_enter_scope(graph, top);
+        NkUiId lost = graph->focused;
+        NkUiId next = nk_ui_focus_enter_scope(graph, top);
+        /* The focused control left this scope's page, or turned off, with no input: a card
+           replaced or removed under it. Its stand-in is brought into view as a move would
+           bring it, or focus would sit on a control the page has scrolled out of view. A
+           scope entered afresh, or one a closed dialog hands back to, keeps its scroll. */
+        if (lost != 0u && lost == graph->memory[top] && next != 0u && next != lost) {
+            nk_ui_focus_commit(graph, next, top);
+        } else {
+            graph->focused = next;
+        }
     }
     graph->memory[top] = graph->focused;
 }
@@ -791,6 +802,10 @@ bool nk_ui_focus_take_scroll(NkUiFocusGraph *graph, NkUiFocusScrollRequest *requ
         graph->scroll[i] = graph->scroll[i + 1u];
     }
     return true;
+}
+
+bool nk_ui_focus_scroll_pending(const NkUiFocusGraph *graph) {
+    return graph != NULL && graph->scroll_count > 0u;
 }
 
 bool nk_ui_focus_accepts_pointer(const NkUiFocusGraph *graph, NkUiId id) {

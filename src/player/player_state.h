@@ -2493,7 +2493,10 @@ void player_app_cycle_enhanced_part(PlayerApp *app, int part);
  * off for as long as it is chosen. */
 void player_app_cycle_title_play_mode(PlayerApp *app, int game_index);
 PlayerPlayMode player_app_title_play_mode(const PlayerApp *app, int game_index);
-/* Returns true once, on the first eligible title page after a clean play. */
+/* Whether the title's Ace offer waits to be seen (a clean play recorded it, #4263). */
+bool player_app_ace_offer_pending(const PlayerApp *app, int game_index);
+/* Records the pending offer as shown, once the player has seen it
+   (player_ui_title_offer_seen); true when it was pending and the title is not in Ace. */
 bool player_app_take_ace_offer(PlayerApp *app, int game_index);
 /* A title's part: Library default, then each of the part's values, then Library default. */
 void player_app_cycle_title_part(PlayerApp *app, int game_index, int part);

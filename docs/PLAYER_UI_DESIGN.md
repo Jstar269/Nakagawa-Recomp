@@ -195,6 +195,9 @@ focus change bring the focused control into view again where they put it (`NK_UI
 page can still change shape under the focused control on its own (a card appears above it, or a library refresh
 moves the title page's Play mode beside PLAY): a focused control the screen showed whole that a layout moves out of
 view is scrolled back into view, focus unchanged, while one the user scrolled away from stays where they scrolled.
+When the focused control itself goes (a card replaced or removed under it) or turns off, focus falls back to the
+page's default control, else its first one that is not destructive, and that control is scrolled into view as a
+move would scroll it.
 The launcher draws at 60 Hz while a list, or anything else, still moves (`player_ui_nk_wait_ms`) and waits for input
 again once it settles. A wheel over anything else is
 the screen's own: the library turns its page with it. Only the lines a long list shows are laid out, with spacers
@@ -529,7 +532,10 @@ and Enhanced and Ace pages have no such card.
 After a game with a usable Ace package shows a frame and exits normally for the first time, its page offers Ace
 in place of the font note. PLAY keeps the default focus. TURN ON ACE selects Ace, checks its package and requests
 a build only if needed. NOT NOW leaves the mode alone. The offer is remembered per disc across restarts. A game
-already played in Ace needs no offer.
+already played in Ace needs no offer. The offer counts as shown only once a frame on a window the player can see
+draws the whole card inside the page's visible area, with the page at rest and nothing floating over it
+(`player_ui_title_offer_seen`): until then it stays pending, so a page scrolled past it, a card that passes through
+the view for one frame, a dialog over the page or a minimised window does not use it up.
 
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it

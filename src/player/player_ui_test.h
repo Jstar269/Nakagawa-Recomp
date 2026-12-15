@@ -65,7 +65,8 @@ enum {
     PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN = -20261204,
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE = -20261208,
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN = -20261211,
-    PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES = -20261215
+    PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES = -20261215,
+    PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED = -20261216
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -138,6 +139,7 @@ typedef struct PlayerUiTest {
     uint32_t wait_view_mask;
     bool fake_game_running;
     bool modal_expose_before_render;
+    bool window_minimized;   /* WINDOW_MINIMIZED until WINDOW_RESTORED */
     char *drop_data;         /* a scripted file drop's data, until its event is handled */
     SDL_Texture *render_target;
     uint64_t first_frame_started_ns;
@@ -164,6 +166,10 @@ static inline bool player_ui_test_active(const PlayerUiTest *t) { return t->mode
 static inline bool player_ui_test_failed(const PlayerUiTest *t) { return t->failed; }
 static inline bool player_ui_test_game_faked(const PlayerUiTest *t) {
     return t->mode && t->fake_game_running;
+}
+/* The flags the run's window would have: minimised while the script says so. */
+static inline SDL_WindowFlags player_ui_test_window_flags(const PlayerUiTest *t) {
+    return t->mode && t->window_minimized ? SDL_WINDOW_MINIMIZED : 0;
 }
 /* Puts a synthetic state onto a loaded app: card images, a fake running game, a
    synthetic error. */
@@ -252,6 +258,10 @@ static inline void player_ui_test_check_environment(PlayerUiTest *t) { (void)t; 
 static inline bool player_ui_test_active(const PlayerUiTest *t) { (void)t; return false; }
 static inline bool player_ui_test_failed(const PlayerUiTest *t) { (void)t; return false; }
 static inline bool player_ui_test_game_faked(const PlayerUiTest *t) { (void)t; return false; }
+static inline SDL_WindowFlags player_ui_test_window_flags(const PlayerUiTest *t) {
+    (void)t;
+    return 0;
+}
 static inline void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
     (void)t; (void)app;
 }

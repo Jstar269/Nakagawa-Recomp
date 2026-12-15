@@ -313,6 +313,14 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN;
         return 1;
     }
+    /* The launcher window minimised, or shown again, as the player reads its flags
+       (player_ui_test_window_flags): the run keeps drawing, as a hidden test window does. */
+    if (strcmp(token, "WINDOW_MINIMIZED") == 0 || strcmp(token, "WINDOW_RESTORED") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED;
+        event->user.windowID = strcmp(token, "WINDOW_MINIMIZED") == 0 ? 1u : 0u;
+        return 1;
+    }
     if (strcmp(token, "DISPLAY_SCALE_CHANGED") == 0) {
         event->type = SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
         return 1;
@@ -1978,6 +1986,10 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                 t->quit_queued = true;
                 *running = false;
             }
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED) {
+            t->window_minimized = scripted_event.user.windowID != 0u;
+            printf("[PLAYER_UI_TEST] window minimized=%d\n", t->window_minimized ? 1 : 0);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES) {
             bool wrote = player_ui_test_write_enhancement(app, s_ui_test_arrival_disc);

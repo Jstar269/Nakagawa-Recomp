@@ -112,7 +112,9 @@ void nk_ui_focus_place(NkUiFocusGraph *graph,
                        void *user);
 /* Resolves the active scope and repairs focus: remembers the focus of the scope that
    was active, enters the new one (its remembered id, else a DEFAULT entry, else its
-   first enabled entry), and drops focus that no longer exists or became disabled. */
+   first enabled entry), and drops focus that no longer exists or became disabled. A
+   focus dropped within the active scope moves to its stand-in as a move would, with the
+   scrolls that bring it into view (nk_ui_focus_take_scroll). */
 void nk_ui_focus_end_frame(NkUiFocusGraph *graph);
 /* Drops the focus and what the active scope remembers, so the next
    nk_ui_focus_end_frame enters that scope afresh: its DEFAULT entry, else its
@@ -142,6 +144,8 @@ NkUiId nk_ui_focus_cycle(NkUiFocusGraph *graph, bool reverse);
    container that has to scroll to show the focused entry whole, the entry's own container
    first, then the containers around it. */
 bool nk_ui_focus_take_scroll(NkUiFocusGraph *graph, NkUiFocusScrollRequest *request);
+/* Whether such a request waits to be taken: the next layout scrolls to show the focus. */
+bool nk_ui_focus_scroll_pending(const NkUiFocusGraph *graph);
 /* Computes the scroll request that brings id fully into its own container's viewport
    (minimal movement). Returns false when id has no scroller or is already visible. */
 bool nk_ui_focus_scroll_into_view(const NkUiFocusGraph *graph, NkUiId id,

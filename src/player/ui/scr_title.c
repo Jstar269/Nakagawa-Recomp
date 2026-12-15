@@ -573,6 +573,27 @@ void player_ui_title_report_achievement_rows(const NkUiDrawList *list, size_t co
 }
 #endif
 
+bool player_ui_title_offer_seen(const NkUi *ui, const NkUiDrawList *list, bool window_seen) {
+    bool drawn = false;
+    NkUiRect card;
+    if (!window_seen || ui == NULL || list == NULL ||
+        !nk_ui_scroll_settled(ui) || !nk_ui_element_rect(ui, TITLE_ID_OFFER_CARD, &card) ||
+        nk_ui_floating_over(ui, card)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < list->ncmd; i++) {
+        const NkUiDrawCmd *c = &list->cmd[i];
+        if (c->element_id != TITLE_ID_OFFER_CARD || c->kind != NK_UI_DRAW_RECTANGLE) continue;
+        if (c->bounds[2] <= c->bounds[0] || c->bounds[3] <= c->bounds[1] ||
+            c->clip[0] > c->bounds[0] || c->clip[1] > c->bounds[1] ||
+            c->clip[2] < c->bounds[2] || c->clip[3] < c->bounds[3]) {
+            return false;
+        }
+        drawn = true;
+    }
+    return drawn;
+}
+
 static bool title_mode_button(NkUi *ui, NkUiFlowRow *flow, const PlayerUiTitle *title,
                               uint32_t size) {
     const char *label = safe_text(title->ace_label, NK_UI_STR(TITLE_PLAY_MODE));

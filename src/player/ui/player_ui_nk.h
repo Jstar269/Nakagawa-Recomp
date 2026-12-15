@@ -1653,6 +1653,15 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                                         const PlayerUiLibraryModel *model);
 PlayerUiAction player_ui_screen_title(NkUi *ui,
                                       const PlayerUiTitleModel *model);
+/* Whether the player has seen the title page's Try Ace card (#4263), read after nk_ui_end
+   with the frame's draw list: the window is seen (not minimised, hidden or covered), the page
+   is at rest (nk_ui_scroll_settled: not passing the card on its way elsewhere), and this
+   frame drew the whole card inside the page's visible body with nothing floating over it. A
+   page just opened, before its first draw, a card scrolled partly or wholly out of view or
+   under a bar, one shown only for the frame before the page scrolls back to the focus, one
+   covered by a dialog or another page, and one drawn in a window no one can see are not
+   seen. */
+bool player_ui_title_offer_seen(const NkUi *ui, const NkUiDrawList *list, bool window_seen);
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
 /* After a frame of the title page, for a UI regression run: prints each drawn achievement row's
    state, whether it has its icon slot, and whether a part was clipped (scr_title.c). */
@@ -2106,6 +2115,9 @@ const char *player_ui_nk_snd0_state_name(const PlayerUiNk *player);
 /* The next frame is presented whatever it shows (player_launcher_present_due): an event
    reached the loop, or a pass drew nothing. NULL player is a no-op. */
 void player_ui_nk_request_present(PlayerUiNk *player);
+/* Whether the player can see the window the next frames are drawn in (not minimised, hidden
+   or covered), for what counts as seen (player_ui_title_offer_seen). Seen until set. */
+void player_ui_nk_set_window_seen(PlayerUiNk *player, bool seen);
 /* Whether the last frame player_ui_nk_render finished was presented; false when it showed
    the same as the frame already in the window and was not drawn again. */
 bool player_ui_nk_last_presented(const PlayerUiNk *player);

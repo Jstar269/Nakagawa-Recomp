@@ -185,6 +185,12 @@ struct NkUi {
     bool wave_palette_ok;
     NkUiCustomSlot custom[NK_UI_CUSTOM_SLOTS];
     size_t custom_count;
+    /* What this frame floated over its page (nk_ui_floating_over): whether it declared a
+       modal card, and the overlays it declared (overlays_lost: more than were kept). */
+    bool modal_declared;
+    bool overlays_lost;
+    size_t overlay_count;
+    NkUiId overlays[8];
     NkUiTextBlock *text_blocks;    /* the chain, first block first */
     NkUiTextBlock *text_block;     /* the block being filled this frame */
     size_t (*display_text)(const char *in, char *out, size_t out_size);
@@ -734,6 +740,9 @@ void nk_ui_begin(NkUi *ui, double now_s) {
     ui->frame_ok = true;
     memset(&ui->waves, 0, sizeof(ui->waves));
     ui->custom_count = 0u;
+    ui->modal_declared = false;
+    ui->overlays_lost = false;
+    ui->overlay_count = 0u;
     {
         NkUiTextBlock *block;
         for (block = ui->text_blocks; block != NULL; block = block->next) {
@@ -817,7 +826,11 @@ bool nk_ui_begin_modal(NkUi *ui, NkUiId id, const NkUiLayout *layout, const NkUi
     memset(&modal, 0, sizeof(modal));
     modal.z = NK_UI_Z_MODAL;
     modal.centered = true;
-    return nk_ui_open(ui, id, layout, style, &modal);
+    if (!nk_ui_open(ui, id, layout, style, &modal)) {
+        return false;
+    }
+    ui->modal_declared = true;
+    return true;
 }
 
 bool nk_ui_begin_overlay(NkUi *ui, NkUiId id, const NkUiLayout *layout, const NkUiStyle *style,
@@ -826,7 +839,15 @@ bool nk_ui_begin_overlay(NkUi *ui, NkUiId id, const NkUiLayout *layout, const Nk
     memset(&overlay, 0, sizeof(overlay));
     overlay.z = z > NK_UI_Z_RING ? z : (int16_t)(NK_UI_Z_RING + 1);
     overlay.passthrough = true;
-    return nk_ui_open(ui, id, layout, style, &overlay);
+    if (!nk_ui_open(ui, id, layout, style, &overlay)) {
+        return false;
+    }
+    if (ui->overlay_count < sizeof(ui->overlays) / sizeof(ui->overlays[0])) {
+        ui->overlays[ui->overlay_count++] = id;
+    } else {
+        ui->overlays_lost = true;
+    }
+    return true;
 }
 
 void nk_ui_end_container(NkUi *ui) {
@@ -2120,6 +2141,26 @@ double nk_ui_wait_s(const NkUi *ui, double now_s, double idle_s) {
 
 NkUiId nk_ui_focused(const NkUi *ui) {
     return ui != NULL ? ui->focused : 0u;
+}
+
+bool nk_ui_scroll_settled(const NkUi *ui) {
+    return ui != NULL && !ui->scroll_moving && !nk_ui_focus_scroll_pending(ui->focus_graph);
+}
+
+bool nk_ui_floating_over(const NkUi *ui, NkUiRect rect) {
+    size_t i;
+    if (ui == NULL || ui->modal_declared || ui->overlays_lost) {
+        return ui != NULL;
+    }
+    for (i = 0; i < ui->overlay_count; ++i) {
+        NkUiRect over;
+        if (nk_ui_clay_element_rect(ui->clay, ui->overlays[i], &over) &&
+            over.x < rect.x + rect.w && rect.x < over.x + over.w &&
+            over.y < rect.y + rect.h && rect.y < over.y + over.h) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void nk_ui_focus(NkUi *ui, NkUiId id) {

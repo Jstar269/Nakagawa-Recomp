@@ -7829,6 +7829,155 @@ static bool title_end_shows_after_scroll(FlowCase which, int width, int height,
     return shown;
 }
 
+/* Whether draw holds the Try Ace card's box, all of it inside its clip. */
+static bool offer_card_whole(const NkUiDrawList *draw) {
+    bool found = false;
+    for (uint32_t i = 0u; i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->element_id != NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00007Cu) ||
+            cmd->kind != NK_UI_DRAW_RECTANGLE) {
+            continue;
+        }
+        if (cmd->clip[0] > cmd->bounds[0] || cmd->clip[1] > cmd->bounds[1] ||
+            cmd->clip[2] < cmd->bounds[2] || cmd->clip[3] < cmd->bounds[3]) {
+            return false;
+        }
+        found = true;
+    }
+    return found;
+}
+
+/* Two more frames of `which` on ui, laid out for a width x height window, its page body
+   scrolled to `offset` first when that is not negative, and a dialog over it when `dialog`:
+   the second frame's draw list. */
+static const NkUiDrawList *offer_frames(NkUi *ui, FlowCase which, int width, int height,
+                                        float offset, bool dialog) {
+    const NkUiDrawList *draw = NULL;
+    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    NkUiScale scale;
+    viewport.text_size_pct = g_flow_text_size_pct;
+    scale = nk_ui_scale_for_viewport(&viewport);
+    g_flow_width = scale.logical_w;
+    g_flow_height = scale.logical_h;
+    if (offset >= 0.0f) nk_ui_scroll_to(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u), offset);
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        if (!dialog) {
+            (void)draw_flow_case(ui, which);
+        } else {
+            /* The page and, declared in the same container, a dialog floating over it. */
+            NkUiLayout both = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0.0f);
+            if (nk_ui_begin_container(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00F002u), &both,
+                                      NULL)) {
+                (void)draw_flow_case(ui, which);
+                if (nk_ui_dialog_begin(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00F000u), 400.0f)) {
+                    (void)nk_ui_button(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00F001u), "OK", 0u);
+                    nk_ui_end_container(ui);
+                }
+                nk_ui_end_container(ui);
+            }
+        }
+        draw = end_frame(ui);
+    }
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    return draw;
+}
+
+/* #4505 review: the one-time Try Ace card counts as seen (player_ui_title_offer_seen) only
+   when a frame drew all of it inside the page's visible body, with no dialog over it, in a
+   window the player can see: never for a frame of another page, a card scrolled partly or
+   wholly out of view, a dialog over the page, a frame the page scrolls on from, or a
+   minimised window. This page ends with the card: at 960 x 540 with 150% text it scrolls far
+   enough to take part of the card out of view, and the other sizes are checked for as much
+   as their page scrolls. A card wholly out of view is the player regression's
+   (test_next_ui_ace_offer_counts_only_once_seen), on a page longer than this one. */
+static void test_ace_offer_counts_only_when_seen(void) {
+    static const struct { int w; int h; int text; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
+    const int text_size = g_flow_text_size_pct;
+    for (size_t k = 0u; k < sizeof(sizes) / sizeof(sizes[0]); ++k) {
+        const int width = sizes[k].w;
+        const int height = sizes[k].h;
+        const bool scrolls = width == 960 && sizes[k].text == 150;
+        NkUi *ui = NULL;
+        NkUiRect card;
+        NkUiRect body;
+        NkUiScrollState state;
+        const NkUiDrawList *draw;
+        float top = 0.0f;
+        bool measured;
+        g_flow_text_size_pct = sizes[k].text;
+        draw = flow_case_layout(FLOW_PAGE_ACE_OFFER, width, height, &ui);
+        CHECK(ui != NULL && draw != NULL && player_ui_title_offer_seen(ui, draw, true),
+              "the offer drawn whole in a window the player sees is seen");
+        CHECK(ui != NULL && !player_ui_title_offer_seen(ui, draw, false),
+              "the same frame in a window no one can see (minimised) is not");
+        CHECK(!player_ui_title_offer_seen(ui, NULL, true), "a frame that was not drawn is not");
+        if (ui == NULL) continue;
+        measured = nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00007Cu), &card) &&
+                   nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u), &body) &&
+                   nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u), &state);
+        CHECK(measured, "the card and the page body are laid out");
+        if (measured) top = card.y - body.y;
+        if (scrolls && measured) {
+            CHECK(state.max_offset > top,
+                  "at 960 x 540 with 150% text the page scrolls part of the card out of view");
+        }
+        /* The page's end: the top of the card, or more, above the body's top. */
+        if (measured && state.max_offset > top) {
+            draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, width, height, state.max_offset, false);
+            CHECK(draw != NULL && !player_ui_title_offer_seen(ui, draw, true),
+                  "a card scrolled partly out of view is not seen");
+        }
+        /* All of it above. */
+        if (measured && state.max_offset >= top + card.h) {
+            draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, width, height, top + card.h, false);
+            CHECK(draw != NULL && !player_ui_title_offer_seen(ui, draw, true),
+                  "a card the page scrolled past is not seen");
+        }
+        draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, width, height, 0.0f, false);
+        CHECK(draw != NULL && player_ui_title_offer_seen(ui, draw, true),
+              "scrolled back, the card is seen");
+        draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, width, height, -1.0f, true);
+        CHECK(draw != NULL && !player_ui_title_offer_seen(ui, draw, true),
+              "a card with a dialog over it is not seen");
+        draw = offer_frames(ui, FLOW_PAGE_TITLE_ACE, width, height, 0.0f, false);
+        CHECK(draw != NULL && !player_ui_title_offer_seen(ui, draw, true),
+              "a frame of the page without the card is not, though the card was laid out before");
+        /* Back on the card page at its top, then focus sent to REPORT A PROBLEM below the
+           view: the frame of the move still draws the card whole, but the page scrolls away
+           from it from the next frame on. */
+        draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, width, height, 0.0f, false);
+        CHECK(draw != NULL && player_ui_title_offer_seen(ui, draw, true),
+              "back on the page, the card is seen");
+        if (measured && nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_REPORT, &card) &&
+            card.y + card.h > body.y + body.h) {
+            NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+            NkUiScale scale;
+            viewport.text_size_pct = g_flow_text_size_pct;
+            scale = nk_ui_scale_for_viewport(&viewport);
+            g_flow_width = scale.logical_w;
+            g_flow_height = scale.logical_h;
+            nk_ui_begin(ui, 0.0);
+            (void)draw_flow_case(ui, FLOW_PAGE_ACE_OFFER);
+            /* Set within the frame, as a key press would be: the scroll waits for the next. */
+            nk_ui_focus(ui, PLAYER_UI_ID_TITLE_REPORT);
+            draw = end_frame(ui);
+            g_flow_width = 1280.0f;
+            g_flow_height = 800.0f;
+            CHECK(draw != NULL && offer_card_whole(draw) && !nk_ui_scroll_settled(ui),
+                  "the frame of the move draws the card whole, with the page about to scroll");
+            CHECK(draw != NULL && !player_ui_title_offer_seen(ui, draw, true),
+                  "a card shown only on the frame before the page scrolls away is not seen");
+        } else {
+            CHECK(!scrolls, "at 960 x 540 with 150% text REPORT A PROBLEM starts below the view");
+        }
+        nk_ui_destroy(ui);
+    }
+    g_flow_text_size_pct = text_size;
+}
+
 /* #2245: every screen keeps its prompt bar whole at every window size the launcher
    supports and at every text size: a game's page in each play mode, with the fullest
    Enhancements card, included. What does not fit scrolls between the bars. */
@@ -14059,6 +14208,7 @@ int main(int argc, char **argv) {
     test_enhanced_page_fills_its_room();
     test_enhanced_row_with_nine_values();
     test_prompt_bar_stays_whole();
+    test_ace_offer_counts_only_when_seen();
     test_game_page_text_is_never_cut();
     test_online_play_text_is_never_cut();
     test_online_play_picker_rows();

@@ -8797,12 +8797,18 @@ static void player_offer_ace_after_play(PlayerApp *app) {
     if (player_app_title_play_store(app, &entry)) maybe_persist_settings(app);
 }
 
+bool player_app_ace_offer_pending(const PlayerApp *app, int game_index) {
+    PlayerTitlePlay entry;
+    return app && game_index >= 0 && game_index < app->game_count &&
+           app->title_enhancements[game_index].available &&
+           title_play_entry(app, game_index, &entry) &&
+           entry.ace_offer == PLAYER_ACE_OFFER_PENDING;
+}
+
 bool player_app_take_ace_offer(PlayerApp *app, int game_index) {
     PlayerTitlePlay entry;
-    if (!app || game_index < 0 || game_index >= app->game_count ||
-        !app->title_enhancements[game_index].available ||
-        !title_play_entry(app, game_index, &entry) ||
-        entry.ace_offer != PLAYER_ACE_OFFER_PENDING) return false;
+    if (!player_app_ace_offer_pending(app, game_index) ||
+        !title_play_entry(app, game_index, &entry)) return false;
     entry.ace_offer = PLAYER_ACE_OFFER_SHOWN;
     if (!player_app_title_play_store(app, &entry)) return false;
     maybe_persist_settings(app);

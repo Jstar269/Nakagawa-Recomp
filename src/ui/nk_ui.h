@@ -607,6 +607,14 @@ void nk_ui_set_layout_debug(NkUi *ui, bool enabled);
    this after nk_ui_end, so it does not turn the panel on again. */
 bool nk_ui_layout_debug(const NkUi *ui);
 NkUiId nk_ui_focused(const NkUi *ui);
+/* Whether something floats over rect (logical px) in the last frame: it declared a modal card
+   (nk_ui_begin_modal), or an overlay (nk_ui_begin_overlay) laid out over any part of rect.
+   Read after nk_ui_end. */
+bool nk_ui_floating_over(const NkUi *ui, NkUiRect rect);
+/* Whether the last frame showed its scroll containers at rest: none moved in it
+   (nk_ui_scroll_in_motion) and none waits for the next frame to bring the focus into view
+   (a move, or a layout that moved the focused control). Read after nk_ui_end. */
+bool nk_ui_scroll_settled(const NkUi *ui);
 /* Focuses control id. Id 0 drops the focus, and what the active scope
    remembers, so the frame ends on the scope's default control. */
 void nk_ui_focus(NkUi *ui, NkUiId id);

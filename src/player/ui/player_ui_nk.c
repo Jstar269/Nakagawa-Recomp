@@ -250,6 +250,11 @@ struct PlayerUiNk {
     /* The requested Ace variant while its own package check runs. */
     GameRecord ace_build;
     char ace_offer_disc[MAX_DISC_ID_LEN]; /* visible on this visit to the title */
+    /* The title whose pending offer this frame draws (-1: none), counted as seen at the
+       frame's end when player_ui_title_offer_seen says so; and whether the window is seen
+       (player_ui_nk_set_window_seen). */
+    int ace_offer_unseen;
+    bool window_seen;
     NkUiPromptImages prompt_images;  /* Kenney glyphs; empty ones keep the geometry */
     PlayerUiArt *art;                /* disc ICON0 / PIC1, decoded at run time */
     PlayerUiSounds *sounds;          /* optional launcher sounds (ui_sounds) */
@@ -658,6 +663,8 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
         window != NULL && (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) == 0;
     player->rest_index = SIZE_MAX;
     player->backdrop_index = SIZE_MAX;
+    player->ace_offer_unseen = -1;
+    player->window_seen = true;
     player->router =nk_ui_router_create();
     if (player->router == NULL) {
         player_ui_set_error(error, error_size,
@@ -4903,6 +4910,19 @@ static uint64_t player_ui_frame_key(uint64_t list_digest, int pixel_w, int pixel
     return key;
 }
 
+/* The pending Ace offer the frame now on the window showed whole (player_ui_title_offer_seen)
+   has been seen: it is recorded, and it stays up for the rest of this visit. */
+static void player_ui_nk_note_offer_seen(PlayerUiNk *player, PlayerApp *app) {
+    int index = player->ace_offer_unseen;
+    player->ace_offer_unseen = -1;
+    if (index < 0 || index >= app->game_count || !player_app_take_ace_offer(app, index)) return;
+    snprintf(player->ace_offer_disc, sizeof(player->ace_offer_disc), "%s",
+             app->games[index].disc_id);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    printf("[PLAYER_UI_TEST] next_ui_ace_offer disc=%s\n", app->games[index].disc_id);
+#endif
+}
+
 bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                          SDL_Renderer *renderer, SDL_Window *window,
                          PlayerUiAction *out_action) {
@@ -4933,6 +4953,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     }
     player->last_presented = false;
     player->build_built = -1;
+    player->ace_offer_unseen = -1;
     if (!SDL_GetRenderOutputSize(renderer, &pixel_w, &pixel_h) ||
         pixel_w <= 0 || pixel_h <= 0) {
         return false;
@@ -5527,17 +5548,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                            &model.render_notice_heading,
                                            &model.render_notice_text);
             model.mode_by_play = app->title_enhancements[index].available;
-            if (model.mode_by_play && model.title->ace_enabled && !app->build_session.is_building) {
-                if (player_app_take_ace_offer(app, index)) {
-                    snprintf(player->ace_offer_disc, sizeof(player->ace_offer_disc), "%s",
-                             game->disc_id);
-#ifdef NK_PLAYER_UI_REGRESSION_TEST
-                    printf("[PLAYER_UI_TEST] next_ui_ace_offer disc=%s\n", game->disc_id);
-#endif
-                }
-                model.offer_ace = player->ace_offer_disc[0] &&
-                    strcmp(player->ace_offer_disc, game->disc_id) == 0 &&
-                    player_app_title_play_mode(app, index) != PLAYER_PLAY_ACE;
+            if (model.mode_by_play && model.title->ace_enabled && !app->build_session.is_building &&
+                player_app_title_play_mode(app, index) != PLAYER_PLAY_ACE) {
+                /* A pending offer is drawn until the player has seen it (the frame's end,
+                   player_ui_title_offer_seen); one seen stays for the rest of this visit. */
+                bool kept = player->ace_offer_disc[0] &&
+                    strcmp(player->ace_offer_disc, game->disc_id) == 0;
+                model.offer_ace = kept || player_app_ace_offer_pending(app, index);
+                if (model.offer_ace && !kept) player->ace_offer_unseen = index;
             }
             if (!model.offer_ace) player->ace_offer_disc[0] = '\0';
             /* The font note is about the next start, so a running game's page leaves it out. */
@@ -5617,6 +5635,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             if (action.kind == PLAYER_UI_ACTION_TURN_ON_ACE ||
                 action.kind == PLAYER_UI_ACTION_ACE_NOT_NOW) {
                 if (model.offer_ace) {
+                    /* An answer is the player's own: the offer was seen. */
+                    (void)player_app_take_ace_offer(app, index);
+                    player->ace_offer_unseen = -1;
                     player->ace_offer_disc[0] = '\0';
                     nk_ui_focus(player->ui, PLAYER_UI_ID_TITLE_PRIMARY);
                     if (action.kind == PLAYER_UI_ACTION_TURN_ON_ACE) {
@@ -6115,7 +6136,41 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     }
 #endif
     if (draw_list == NULL) return false;
+    /* Counted once the frame is on the window, below. */
+    if (player->ace_offer_unseen >= 0 &&
+        !player_ui_title_offer_seen(player->ui, draw_list, player->window_seen)) {
+        player->ace_offer_unseen = -1;
+    }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
+    {
+        /* The focused control, and whether this frame drew it and drew it whole (no scroll or
+           bar cut any of its parts), each time one of them changes. */
+        static NkUiId reported_focus;
+        static int reported_whole = -1;
+        NkUiId focus = nk_ui_focused(player->ui);
+        int drawn = 0;
+        int whole = 1;
+        for (uint32_t i = 0; focus != 0u && i < draw_list->ncmd; ++i) {
+            const NkUiDrawCmd *c = &draw_list->cmd[i];
+            if (c->element_id != focus || c->kind == NK_UI_DRAW_SCISSOR_START ||
+                c->kind == NK_UI_DRAW_SCISSOR_END) {
+                continue;
+            }
+            drawn = 1;
+            if (c->clip[0] > c->bounds[0] || c->clip[1] > c->bounds[1] ||
+                c->clip[2] < c->bounds[2] || c->clip[3] < c->bounds[3] ||
+                c->clip[2] <= c->clip[0] || c->clip[3] <= c->clip[1]) {
+                whole = 0;
+            }
+        }
+        whole = drawn && whole;
+        if (focus != reported_focus || whole != reported_whole) {
+            reported_focus = focus;
+            reported_whole = whole;
+            printf("[PLAYER_UI_TEST] next_ui_focus_drawn focus=%u route=%d drawn=%d whole=%d\n",
+                   (unsigned)focus, (int)route, drawn, whole);
+        }
+    }
     player_ui_report_enhanced_panel(player, draw_list);
     /* The showcase cards draw their own status line (child 5). Observe its
        actual text and the package check behind it, including on --screenshot. */
@@ -6158,6 +6213,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     uint64_t now_ms = SDL_GetTicks();
     if (!player_launcher_present_due(&player->shown, player->present_requested, frame_key,
                                      now_ms)) {
+        /* The window already shows this very frame. */
+        player_ui_nk_note_offer_seen(player, app);
         return true;
     }
     (void)SDL_SetRenderDrawColor(renderer, (Uint8)(page >> 24), (Uint8)(page >> 16),
@@ -6179,7 +6236,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     player->present_requested = false;
     player->last_presented = true;
     player->presented_count++;
+    player_ui_nk_note_offer_seen(player, app);
     return true;
+}
+
+void player_ui_nk_set_window_seen(PlayerUiNk *player, bool seen) {
+    if (player != NULL) player->window_seen = seen;
 }
 
 void player_ui_nk_request_present(PlayerUiNk *player) {

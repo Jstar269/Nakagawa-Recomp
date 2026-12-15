@@ -3211,10 +3211,12 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
 
 /* nk_ui draws the frame at the window's real size, from the output's pixels. */
 static bool player_run_sign_in_pending(const PlayerRun *run);
+static bool player_run_window_seen(const PlayerRun *run);
 
 static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerApp *app,
                                     SDL_Renderer *renderer, SDL_Window *window) {
     PlayerUiAction action = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+    player_ui_nk_set_window_seen(next_ui, player_run_window_seen(run));
     /* The sign-in form's SIGN IN waits while a sign-in is on its way (#1316). */
     app->achievements_sign_in_pending = player_run_sign_in_pending(run);
     bool drawn = player_ui_nk_view_active(next_ui, app) &&
@@ -8524,13 +8526,22 @@ static void player_frame_begin(PlayerRun *run) {
     (void)input_settings_save_if_dirty(&app->input_settings);
 }
 
+/* Whether the player can see the launcher's window now: minimised, hidden or covered is not
+   seen. A run with no interactive window (a screenshot, a UI test) has a window no one looks
+   at, kept hidden: it counts as seen unless its script minimised it (WINDOW_MINIMIZED). */
+static bool player_run_window_seen(const PlayerRun *run) {
+    SDL_WindowFlags flags = run->interactive_window
+        ? (run->window ? SDL_GetWindowFlags(run->window) : 0)
+        : player_ui_test_window_flags(&run->ui_test);
+    return (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)) == 0;
+}
+
 /* This pass's pace (player_launcher_pace, #3740), from the window's state now: minimised,
    hidden or covered is not seen; input focus is focused. */
 static PlayerLauncherPace player_run_pace(PlayerRun *run, uint32_t ui_wait_ms) {
     SDL_WindowFlags flags = run->window ? SDL_GetWindowFlags(run->window) : 0;
-    bool seen = (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)) == 0;
     bool focused = (flags & SDL_WINDOW_INPUT_FOCUS) != 0;
-    return player_launcher_pace(run->interactive_window, seen, focused,
+    return player_launcher_pace(run->interactive_window, player_run_window_seen(run), focused,
                                 run->app.is_game_running, ui_wait_ms);
 }
 
@@ -8557,6 +8568,7 @@ static void player_redraw_from_expose(PlayerRun *run) {
     PlayerUiAction action = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
     player_ui_nk_request_present(run->next_ui);
     if (player_ui_nk_view_active(run->next_ui, app)) {
+        player_ui_nk_set_window_seen(run->next_ui, player_run_window_seen(run));
         (void)player_ui_nk_render(run->next_ui, app, run->renderer, run->window, &action);
     }
     /* Rendering can fail after the UI commits its action. */
