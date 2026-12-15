@@ -1080,6 +1080,31 @@ static const char *toolchain_child_log(const char *prerequisites_root, const cha
     return text;
 }
 
+/* The [build] NOTE line the player shows: the build view reads the session's output
+ * lines through package_builder_get_output_line (player_ui_nk.c). Empty when there is
+ * no note; otherwise the last note line, copied out before the session goes away. */
+static const char *toolchain_child_note(const char *data_root, const char *log_dir) {
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80010", "Synthetic Toolchain Path Fixture");
+    assert(package_builder_start(&session, s_self_executable, "--print-child-path", data_root,
+                                 log_dir) == NK_OK);
+    uint64_t deadline = route_now_ms() + 30000u;
+    while (session.is_building && route_now_ms() < deadline) {
+        package_builder_poll(&session, route_now_ms());
+        if (session.is_building) route_pause_ms(10);
+    }
+    assert(!session.is_building);
+    static char note[PACKAGE_BUILD_LINE_LEN];
+    note[0] = '\0';
+    for (int i = 0; i < session.output_line_count; i++) {
+        const char *line = package_builder_get_output_line(&session, i);
+        if (strstr(line, "[build] NOTE:") != NULL) {
+            snprintf(note, sizeof(note), "%s", line);
+        }
+    }
+    return note;
+}
+
 /* The value after `marker` on its line of a child log. */
 static void toolchain_child_value(const char *text, const char *marker, char *out,
                                   size_t out_size) {
@@ -1328,6 +1353,14 @@ static void test_build_vulkan_selection(void) {
     assert(nk_platform_mkdir_p(semi_data_root));
     check_build_vulkan(NULL, semi_data_root, log_dir, dev_bin, NULL, sdk);
     check_build_vulkan(NULL, semi_data_root, log_dir, dev_bin, NULL, NULL);
+    /* #4205: the fallback note the build view shows (the session's output lines, read
+       through package_builder_get_output_line as player_ui_nk.c does). It names the
+       cause and says how to make the downloaded tools usable again. */
+    const char *note = toolchain_child_note(semi_data_root, log_dir);
+    assert(strstr(note, "[build] NOTE: the data folder's path contains ';'") != NULL);
+    assert(strstr(note, "using the developer's tools") != NULL);
+    assert(strstr(note, "To use the download again, move the data folder to a path "
+                        "without ';' (or use portable mode), then build again.") != NULL);
 #endif
     assert(strcmp(getenv("PATH"), dev_bin) == 0);
     restore_env_value("PATH", saved_path);

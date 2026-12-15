@@ -2502,7 +2502,12 @@ bool package_builder_find_tool_in_root(const char *name, const char *data_root,
                          nk_platform_path_separator(), nk_platform_path_separator(),
                          nk_platform_path_separator(), nk_platform_path_separator(),
                          nk_platform_path_separator(), name);
-        if (n > 0 && (size_t)n < sizeof(executable) && nk_platform_file_exists(executable)) {
+        /* #4205: a data folder whose path has the PATH list separator (';') cannot
+           be one PATH entry, so the build resolver never selects its download and
+           the child cannot run it. Do not count its tools as available here; the
+           PATH lookup below still finds a developer toolchain to fall back on. */
+        if (n > 0 && (size_t)n < sizeof(executable) && nk_platform_file_exists(executable) &&
+            strchr(executable, nk_platform_path_list_separator()) == NULL) {
             if (nk_platform_absolute_path(executable, out_path, out_size)) return true;
             safe_str_copy(out_path, out_size, executable);
             return true;
@@ -2909,6 +2914,26 @@ bool package_builder_resolve_toolchain_bin(const char *prerequisites_root,
                                          msys_default_prefix, out, out_size, NULL, NULL);
 }
 
+/* Whether the per-user download has a gcc under data_root but the resolver must reject
+   that toolchain because its bin folder contains the PATH list separator (';') and so
+   cannot be one PATH entry (#4205). The player's preflight refuses before the build
+   starts when that download is the only toolchain and no developer one is on PATH. */
+bool package_builder_downloaded_tools_in_separator_path(const char *data_root) {
+#if defined(_WIN32) || defined(_WIN64)
+    if (!data_root || !data_root[0]) return false;
+    char bin[NK_MAX_PATH];
+    const char sep = nk_platform_path_separator();
+    int n = snprintf(bin, sizeof(bin), "%s%cprerequisites%cmsys64%cucrt64%cbin",
+                     data_root, sep, sep, sep, sep);
+    return n > 0 && (size_t)n < sizeof(bin) &&
+           strchr(bin, nk_platform_path_list_separator()) != NULL &&
+           builder_root_bin_has_gcc(bin);
+#else
+    (void)data_root;
+    return false;
+#endif
+}
+
 bool package_builder_compose_build_path(const char *toolchain_bin, const char *path_env,
                                         char *out, size_t out_size) {
     if (!out || out_size == 0) return false;
@@ -3043,6 +3068,7 @@ NkResult package_builder_start(
     const char *old_path = getenv("PATH");
     bool downloaded;
     bool download_path_not_one_entry = false;
+    bool toolchain_selected = false;
     char download_prefix[NK_MAX_PATH] = "";
     if (builder_resolve_toolchain_bin(session->prerequisites_root, user_data_root,
                                       old_path, msys_hint, msys_default,
@@ -3054,17 +3080,22 @@ NkResult package_builder_start(
                                path_override);
         if (written > 0 && (size_t)written < sizeof(path_environment)) {
             envp[envc++] = path_environment;
+            toolchain_selected = true;
             if (downloaded && package_builder_toolchain_download_available()) {
                 /* The selected bin ends in ucrt64/bin and fits in NK_MAX_PATH. */
                 builder_parent_dir(toolchain_bin, download_prefix, sizeof(download_prefix));
             }
         }
     }
-    if (download_path_not_one_entry) {
+    /* The fallback note only when another toolchain was selected: with nothing to fall
+       back on there is no developer toolchain in use, and the note must not say so.
+       It also says how to make the downloaded tools usable again (#4205). */
+    if (download_path_not_one_entry && toolchain_selected) {
         package_builder_add_output_line(session,
-            "[build] NOTE: the downloaded build tools' folder path contains a semicolon, "
-            "so it cannot be one PATH entry; using the developer's tools and keeping the "
-            "inherited Vulkan settings.");
+            "[build] NOTE: the data folder's path contains ';', so the downloaded build tools "
+            "cannot be one PATH entry; using the developer's tools. To use the download "
+            "again, move the data folder to a path without ';' (or use portable mode), then "
+            "build again.");
     }
 
     /* A verified bundle (#4199) or the Windows download put first on PATH (#4205)

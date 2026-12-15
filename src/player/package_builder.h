@@ -289,6 +289,10 @@ bool package_builder_find_tool(const char *name, char *out_path, size_t out_size
  * lookup is PATH only. */
 bool package_builder_find_tool_in_root(const char *name, const char *data_root,
                                        char *out_path, size_t out_size);
+/* Whether the per-user download has a gcc under data_root but its bin folder contains
+ * the PATH list separator (';'), so the resolver rejects it as not one PATH entry and
+ * the child cannot run it (#4205). Windows only; false elsewhere. */
+bool package_builder_downloaded_tools_in_separator_path(const char *data_root);
 
 /* Read the pinned prerequisites from assets/prereq_manifest.json adjacent to
  * the source tree containing cli_path. Only ready artifacts with an HTTPS URL,
