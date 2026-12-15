@@ -653,6 +653,129 @@ class NkCliProgressTests(unittest.TestCase):
                         elif temp_path.is_dir():
                             shutil.rmtree(temp_path)
 
+    def test_progress_warning_never_displaces_build_failure_diagnostic(self) -> None:
+        # When the progress folder disappears and Make exits non-zero, the path-free
+        # progress warning must never match the CLI, sweep, or compiler-compare failure
+        # scanners or trigger PACKAGE_UNSUPPORTED_PATH even if the temp folder name
+        # contains those tokens.
+        import compiler_compare
+        import library_sweep
+
+        planner_driver = (
+            "from pathlib import Path\n"
+            "import os, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import title_codegen_plan\n"
+            "root = Path(sys.argv[2])\n"
+            "make_path = sys.argv[3]\n"
+            "progress_file = Path(os.environ['NK_COMPILE_PROGRESS_FILE'])\n"
+            "objects = [root / 'part0.o', root / 'part1.o']\n"
+            "rc = title_codegen_plan._run_make_with_progress(\n"
+            "    [sys.executable, make_path, str(progress_file.parent), *map(str, objects)],\n"
+            "    cwd=root,\n"
+            "    env=os.environ.copy(),\n"
+            "    counter=title_codegen_plan.CompileProgressCounter(objects),\n"
+            "    progress_file=progress_file,\n"
+            "    jobs=2,\n"
+            "    cpus=8,\n"
+            "    poll_seconds=0.02,\n"
+            ")\n"
+            "sys.exit(rc)\n"
+        )
+        compiler_error = "part0.c:12:5: error: expected ';' before '}' token"
+        make_error = "mingw32-make: *** [Makefile:10: part0.o] Error 1"
+        cases = (
+            ("cannot_find_dir_compiler_and_make_error", "cannot find", True, compiler_error),
+            ("cannot_find_dir_make_error_only", "cannot find", False, None),
+            (
+                "unsupported_path_token_in_temp_dir",
+                "PACKAGE_UNSUPPORTED_PATH",
+                True,
+                compiler_error,
+            ),
+        )
+        real_tempdir = tempfile.TemporaryDirectory
+        for label, folder_name, emit_compiler_error, expected_diag in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                custom_temp = root / folder_name
+                custom_temp.mkdir()
+                work = root / "work"
+                work.mkdir()
+                log, progress = root / "build.log", root / "progress.jsonl"
+                child = root / "planner.py"
+                child.write_text(planner_driver, encoding="utf-8")
+                error_lines = ([compiler_error] if emit_compiler_error else []) + [make_error]
+                fake_make = root / "fake_make.py"
+                fake_make.write_text(
+                    "from pathlib import Path\n"
+                    "import shutil, sys, time\n"
+                    "progress_dir = Path(sys.argv[1])\n"
+                    "objects = [Path(p) for p in sys.argv[2:]]\n"
+                    "shutil.rmtree(progress_dir)\n"
+                    "objects[0].write_bytes(b'obj0')\n"
+                    "time.sleep(0.15)\n"
+                    f"for line in {error_lines!r}:\n"
+                    "    print(line, flush=True)\n"
+                    "sys.exit(7)\n",
+                    encoding="utf-8",
+                )
+                reporter = nk_cli._BuildProgressReporter(progress, log)
+                with (
+                    contextlib.closing(reporter),
+                    log.open("a", encoding="utf-8") as redirected,
+                    contextlib.redirect_stdout(redirected),
+                    contextlib.redirect_stderr(redirected),
+                    patch.object(
+                        nk_cli.tempfile,
+                        "TemporaryDirectory",
+                        side_effect=lambda *a, _dir=str(custom_temp), **kw: real_tempdir(
+                            *a, dir=_dir, **kw
+                        ),
+                    ),
+                ):
+                    st = nk_cli._PackageBuild(
+                        args=argparse.Namespace(), stage_observer=None, reporter=reporter,
+                        entry={}, entry_root=root, entry_package=root / "package", user_root=root,
+                    )
+                    nk_cli._package_codegen(st)
+                    st.command = [
+                        sys.executable, str(child), str(ROOT / "tools"), str(work), str(fake_make),
+                    ]
+                    result = nk_cli._package_compile(st)
+
+                self.assertEqual(result, 7)
+                events = [
+                    json.loads(line)
+                    for line in progress.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                fail_events = [
+                    ev for ev in events if ev.get("stage") == "compile" and ev.get("status") == "FAIL"
+                ]
+                self.assertEqual(len(fail_events), 1, events)
+                fail_message = fail_events[0]["message"]
+                self.assertNotIn("COMPILE_PROGRESS", fail_message)
+                self.assertNotIn(folder_name, fail_message)
+                if expected_diag is not None:
+                    self.assertIn(expected_diag, fail_message)
+                else:
+                    self.assertTrue(
+                        fail_message.startswith("PACKAGE_BUILD_FAILED: build exited with code 7"),
+                        fail_message,
+                    )
+
+                log_text = log.read_text(encoding="utf-8")
+                self.assertIn(
+                    "COMPILE_PROGRESS: progress updates stopped (FileNotFoundError).",
+                    log_text.splitlines(),
+                )
+                self.assertEqual(library_sweep._first_build_diagnostic(log), expected_diag)
+                self.assertEqual(
+                    compiler_compare._first_error(log_text),
+                    expected_diag or make_error,
+                )
+
     def test_progress_json_invalid_disc_id(self) -> None:
         """Verify --progress-json reports failure for an invalid disc ID format."""
         cmd = [

@@ -484,6 +484,12 @@ def _write_compile_progress(
     return None
 
 
+def _compile_progress_warning(exc: OSError) -> str:
+    """Fixed ASCII warning with no path and no compiler/linker diagnostic tokens."""
+    kind = type(exc).__name__.encode("ascii", "replace").decode("ascii")
+    return f"COMPILE_PROGRESS: progress updates stopped ({kind})."
+
+
 def _run_make_with_progress(
     command: list[str],
     *,
@@ -500,9 +506,10 @@ def _run_make_with_progress(
 
     Each line also carries the job count and the logical CPUs, and, from ``plan``, the
     build speed, what bound the job count (``limit``) and the free memory then, so the
-    player can say how much of the PC the build is using and why. A progress line that
-    cannot be written is dropped and reported once in the build log so the build keeps
-    running and Make is always waited for.
+    player can say how much of the PC the build is using and why. After the first
+    progress write fails, progress updates stop for the rest of the run, one fixed
+    path-free ASCII notice is written without letting stdout errors fail the build,
+    and Make is always waited for.
     """
     load: dict[str, Any] = {"jobs": jobs, "cpus": cpus}
     if plan is not None:
@@ -511,28 +518,41 @@ def _run_make_with_progress(
         if plan.available_bytes is not None:
             load["free_gb"] = round(plan.available_bytes / 1024**3, 1)
     last = 0
-    progress_warned = False
+    progress_disabled = False
 
     def record_progress(completed: int) -> None:
-        nonlocal progress_warned
+        nonlocal progress_disabled
+        if progress_disabled:
+            return
         exc = _write_compile_progress(progress_file, completed, counter.total, load)
-        if exc is not None and not progress_warned:
-            progress_warned = True
-            print(f"COMPILE_PROGRESS: progress could not be written: {exc}", flush=True)
+        if exc is not None:
+            progress_disabled = True
+            try:
+                print(_compile_progress_warning(exc), flush=True)
+            except (OSError, ValueError):
+                pass
 
     record_progress(0)
     process = subprocess.Popen(command, cwd=cwd, env=env)
-    while True:
-        try:
-            returncode = process.wait(timeout=poll_seconds)
-        except subprocess.TimeoutExpired:
-            returncode = None
-        completed = counter.completed()
-        if completed != last:
-            last = completed
-            record_progress(completed)
-        if returncode is not None:
-            return returncode
+    returncode: int | None = None
+    try:
+        while True:
+            if progress_disabled:
+                returncode = process.wait()
+                return returncode
+            try:
+                returncode = process.wait(timeout=poll_seconds)
+            except subprocess.TimeoutExpired:
+                returncode = None
+            completed = counter.completed()
+            if completed != last:
+                last = completed
+                record_progress(completed)
+            if returncode is not None:
+                return returncode
+    finally:
+        if returncode is None:
+            process.wait()
 
 
 def _object_path(text: str, cwd: Path) -> Path:
