@@ -8889,6 +8889,37 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["picker"], "0", "O in find is text")
         self.assertEqual(self.find_states(find_run)[-1], "o")
 
+    def test_picker_answer_taken_only_while_the_asking_view_shows(self) -> None:
+        """#4503 review: a disc pick is refused when the view that asked for it is no
+        longer showing. O at the library root opens the picker; leaving to Settings
+        before the answer arrives means the take is refused: the pick is never
+        inspected (no ISO Selected, no pick_taken), and Settings stays up. The same
+        answer taken at the library root still opens the error card."""
+        with tempfile.TemporaryDirectory(prefix=".pick-handoff-", dir=ROOT) as tmp:
+            picked = Path(tmp) / "picked.iso"
+            picked.write_bytes(b"synthetic invalid PSP disc image\n")
+            away = self.run_player(
+                "library",
+                ("KEY_O", "WAIT_MS=100", "KEY_S", "WAIT_MS=100",
+                 f"PICK_FILE={picked}", "WAIT_MS=300"))
+            stdout = str(away["stdout"])
+            frames = away["frames"]
+            assert isinstance(frames, list)
+            self.assertEqual(frames[-1]["view"], "settings", stdout)
+            self.assertNotIn("ISO Selected", stdout)
+            self.assertNotIn("pick_taken what=disc", stdout)
+            home = self.run_player(
+                "library",
+                ("KEY_O", "WAIT_MS=100", f"PICK_FILE={picked}", "WAIT_VIEW=error,5000",
+                 "WAIT_MS=100"))
+            stdout = str(home["stdout"])
+            self.assertIn("ISO Selected", stdout)
+            self.assertIn("pick_taken what=disc main_thread=1", stdout)
+            frames = home["frames"]
+            assert isinstance(frames, list)
+            self.assertEqual(frames[-1]["view"], "error", stdout)
+            self.assertEqual(frames[-1]["error"], "ISO_CORRUPT", stdout)
+
     def test_o_over_build_tools_consent_leaves_question_open(self) -> None:
         """#4503: O over the build-tools download question must not open the
         disc picker over it. Consent is reached through the real Build path
