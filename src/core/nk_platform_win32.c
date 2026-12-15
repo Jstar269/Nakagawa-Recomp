@@ -674,19 +674,21 @@ bool nk_platform_os_description(char *out, size_t out_size) {
     return true;
 }
 
-bool nk_platform_host_name(char *out, size_t out_size) {
-    if (!out || out_size == 0u) return false;
+int nk_platform_host_name(char *out, size_t out_size) {
+    if (!out || out_size == 0u) return -1;
     out[0] = '\0';
     WCHAR name[256];
     DWORD length = (DWORD)(sizeof(name) / sizeof(name[0]));
-    if (!GetComputerNameExW(ComputerNameDnsHostname, name, &length) || length == 0) return false;
-    return wide_to_utf8(name, out, out_size);
+    if (!GetComputerNameExW(ComputerNameDnsHostname, name, &length))
+        return GetLastError() == ERROR_MORE_DATA ? -1 : 0;
+    if (length == 0) return 0;
+    return wide_to_utf8(name, out, out_size) ? 1 : -1;
 }
 
-bool nk_platform_account_database(char *home, size_t home_size, char *user, size_t user_size) {
+int nk_platform_account_database(char *home, size_t home_size, char *user, size_t user_size) {
     if (home && home_size) home[0] = '\0';
     if (user && user_size) user[0] = '\0';
-    return false;
+    return 0;
 }
 
 bool nk_platform_credential_store_available(void) {

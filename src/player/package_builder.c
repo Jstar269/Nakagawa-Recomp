@@ -3228,10 +3228,17 @@ void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms
                 if (session->log_file_path[0]) {
                     FILE *lf = nk_fopen_utf8(session->log_file_path, "rb");
                     if (lf) {
-                        char last_line[512] = "";
-                        char cur_line[512];
+                        char last_line[sizeof(session->failure_boundary)] = "";
+                        char cur_line[sizeof(session->failure_boundary)];
+                        bool at_line_start = true;
                         while (fgets(cur_line, sizeof(cur_line), lf)) {
                             size_t l = strlen(cur_line);
+                            bool head = at_line_start;
+                            at_line_start = l > 0 && cur_line[l - 1] == '\n';
+                            /* A line longer than the buffer keeps its head, which then fills
+                               the reason, so Copy details sees it was cut (#4489); a later
+                               piece would start inside a word, even inside a name. */
+                            if (!head) continue;
                             while (l > 0 && (cur_line[l - 1] == '\r' || cur_line[l - 1] == '\n')) {
                                 cur_line[--l] = '\0';
                             }

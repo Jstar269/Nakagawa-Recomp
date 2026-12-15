@@ -331,6 +331,30 @@ class CopyDetailsParityTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(rb.redact_text(text, identity), expected)
 
+    def test_native_matrix_leaves_no_secret(self) -> None:
+        """The native test's redaction matrix (#4489): every identity form, in every position,
+        next to every neighbour, once and twice on a line, keeps no secret word here either."""
+        block = self._block()
+        identity = rb.Identity(home_dirs=self._list(block, "k_redaction_parity_homes"),
+                               user_names=self._list(block, "k_redaction_parity_users"),
+                               host_names=self._list(block, "k_redaction_parity_hosts"))
+        text = self.SOURCE.read_text(encoding="utf-8")
+        start = text.index("/* BEGIN report redaction matrix")
+        matrix = text[start:text.index("/* END report redaction matrix */", start)]
+        secrets, forms, before, after = (self._list(matrix, "k_redaction_matrix_" + name)
+                                         for name in ("secrets", "forms", "before", "after"))
+        self.assertGreater(len(forms) * len(before) * len(after), 5000)
+        leaks = []
+        for form in forms:
+            for head in before:
+                for tail in after:
+                    line = head + form + tail
+                    for case in (line, f"{line} {line}"):
+                        out = rb.redact_text(case, identity).lower()
+                        if any(secret in out for secret in secrets):
+                            leaks.append((case, out))
+        self.assertEqual(leaks[:5], [])
+
 
 class ExclusionTests(unittest.TestCase):
     def test_game_data_saves_dumps_traces_and_keys_are_refused(self) -> None:
@@ -728,6 +752,20 @@ class BundleTests(unittest.TestCase):
         self.assertIsNotNone(entry)
         assert entry is not None
         self.assertIn(tail.rstrip(), entry.data)
+
+    def test_zip_entry_masks_a_second_path_after_a_profile(self) -> None:
+        """The review's case through the ZIP's entry reader (#4489): a profile folder followed by
+        a second drive path, known and unknown profile, and a profile before an error code."""
+        log = self.fx.logs / "second-path-log.txt"
+        lines = [f"C:\\{USERS}\\exampleuser, D:\\Private\\Blue.iso",
+                 f"C:\\{USERS}\\otheruser, D:\\Private\\Blue.iso",
+                 f"C:\\{USERS}\\otheruser, error=13"]
+        log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        entry = rb._read_allowed(log, rb.MAX_LOG_BYTES, rb.BundlePlan("synthetic-report.zip"),
+                                 "logs/player-output.txt", IDENTITY)
+        assert entry is not None
+        self.assertEqual(entry.data.decode("utf-8").splitlines(),
+                         ["~, <path>", "~, <path>", "~, error=13"])
 
     def test_bad_title_id_is_refused(self) -> None:
         with self.assertRaises(rb.ReportError):

@@ -4617,8 +4617,113 @@ static const struct {
     /* A character that folds to an ASCII letter is part of the word; other letters are not. */
     {"\xE2\x84\xAA" "alex and \xC3\xA9" "alex and alex\xC3\xA9",
      "\xE2\x84\xAA" "alex and \xC3\xA9<user> and <user>\xC3\xA9"},
+    /* One rule ends every path component: a profile folder ends before a second path or a
+       terminal error code, an apostrophe between letters stays in the name or path. */
+    {"C:\\Us" "ers\\astervale, D:\\Private\\Blue.iso", "~, <path>"},
+    {"C:\\Us" "ers\\otheruser, D:\\Private\\Blue.iso", "~, <path>"},
+    {"C:\\Us" "ers\\otheruser, error=13", "~, error=13"},
+    {"/ho" "me/otheruser D:\\Private\\Blue.iso", "~ <path>"},
+    {"C:\\Us" "ers\\Public, D:\\Private\\Blue.iso", "C:\\Us" "ers\\Public, <path>"},
+    {"open D:\\People\\O'Connor\\disc.iso", "open <path>"},
+    {"open D:\\People\\O'Connor", "open <path>"},
+    {"\"C:\\Us" "ers\\O'Connor\\disc.iso\"", "\"~\\disc.iso\""},
+    {"C:\\Us" "ers\\Ann O'Tool", "~"},
+    {"C:\\Us" "ers\\otheruser (old)\\x", "~\\x"},
+    {"open D:\\a;b\\c.iso", "open <path>"},
+    /* A JSON-escaped line break ends the word before a name or a home folder. */
+    {"error:\\nastervale\\n/ho" "me/otheruser/x", "error:\\n<user>\\n~/x"},
 };
 /* END report redaction parity vectors */
+
+/* BEGIN report redaction matrix (#4489). Every form of an identity or private path, in every
+   position, next to every neighbour, once and twice on a line: no secret word may survive
+   player_report_redact_text, nor report_bundle.redact_text (tools/test_report_bundle.py reads
+   these lists), with the parity vectors' identity. Invented names and paths only. A name
+   followed by an underscore stays a different word (the parity vectors pin astervale_run). */
+static const char *const k_redaction_matrix_secrets[] = {
+    "astervale",
+    "otheruser",
+    "smith",
+    "tool",
+    "orbit",
+    "private",
+    "blue",
+    "nasbox",
+};
+static const char *const k_redaction_matrix_forms[] = {
+    "C:\\Us" "ers\\astervale",
+    "C:\\Us" "ers\\astervale\\Saves\\x.bin",
+    "c:/us" "ers/ASTERVALE/x",
+    "\\\\?\\C:\\Us" "ers\\astervale\\x",
+    "file:///C:/Us" "ers/astervale/x",
+    "/mnt/c/Us" "ers/astervale/x",
+    "E:\\Profiles\\astervale\\games",
+    "E:\\Profiles\\astervale",
+    "/ho" "me/astervale/x",
+    "/ho" "me/astervale",
+    "C:\\Us" "ers\\otheruser",
+    "C:\\Us" "ers\\otheruser\\x",
+    "C:\\Us" "ers\\otheruser,Smith\\x",
+    "C:\\Us" "ers\\Ann O'Tool",
+    "C:\\Us" "ers\\Ann O'Tool\\x",
+    "/Us" "ers/otheruser/Library",
+    "/var/ho" "me/otheruser/x",
+    "/ho" "me/otheruser",
+    "D:\\Private\\Blue.iso",
+    "D:\\Private Files\\Blue Comet.iso",
+    "D:\\People\\O'Tool\\x.iso",
+    "\\\\NASBOX7\\Private\\Blue.iso",
+    "\\\\\\\\NASBOX7\\\\Private",
+    "\\\\?\\D:\\Private\\Blue.iso",
+    "\\\\.\\D:\\Private",
+    "file:///D:/Private/Blue.iso",
+    "/mnt/d/Private/Blue.iso",
+    "astervale",
+    "ASTERVALE",
+    "ORBIT-PC7",
+    "orbit-pc7",
+};
+static const char *const k_redaction_matrix_before[] = {
+    "",
+    "at ",
+    "path=",
+    "x:",
+    "\"",
+    "'",
+    "(",
+    "[",
+    "<",
+    "error:\\n",
+    "a, ",
+    "a; ",
+    "\t",
+};
+static const char *const k_redaction_matrix_after[] = {
+    "",
+    " ok",
+    ", ok",
+    "; ok",
+    ": ok",
+    "\"",
+    "'",
+    ")",
+    "]",
+    ">",
+    ".log",
+    "-old",
+    "'s notes",
+    "\n next",
+    "\\n next",
+    " D:\\Private\\Blue.iso",
+    ", D:\\Private\\Blue.iso",
+    "; D:\\Private\\Blue.iso",
+    ",D:\\Private\\Blue.iso",
+    " C:\\Us" "ers\\otheruser\\x",
+    " \\\\NASBOX7\\Private\\x",
+    " /ho" "me/otheruser/x",
+    ", error=13",
+};
+/* END report redaction matrix */
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 static bool report_account_database_fixture(char *home, size_t home_size, char *user,
@@ -4687,6 +4792,159 @@ static void test_report_redaction_parity_vectors(void) {
         free(out);
     }
     assert(failures == 0);
+}
+
+/* ASCII case-insensitive strstr, for the matrix's secret words. */
+static bool report_contains_word(const char *text, const char *word) {
+    size_t n = strlen(word);
+    for (; *text; ++text) {
+        size_t k = 0;
+        while (k < n && text[k] && tolower((unsigned char)text[k]) == tolower((unsigned char)word[k])) ++k;
+        if (k == n) return true;
+    }
+    return false;
+}
+
+static void test_report_redaction_matrix(void) {
+    const PlayerReportIdentity identity = {
+        k_redaction_parity_homes, sizeof(k_redaction_parity_homes) / sizeof(k_redaction_parity_homes[0]),
+        k_redaction_parity_users, sizeof(k_redaction_parity_users) / sizeof(k_redaction_parity_users[0]),
+        k_redaction_parity_hosts, sizeof(k_redaction_parity_hosts) / sizeof(k_redaction_parity_hosts[0]),
+    };
+    size_t cases = 0, leaks = 0;
+    for (size_t f = 0; f < sizeof(k_redaction_matrix_forms) / sizeof(k_redaction_matrix_forms[0]); ++f) {
+        for (size_t b = 0; b < sizeof(k_redaction_matrix_before) / sizeof(k_redaction_matrix_before[0]); ++b) {
+            for (size_t a = 0; a < sizeof(k_redaction_matrix_after) / sizeof(k_redaction_matrix_after[0]); ++a) {
+                char line[512];
+                char twice[1100];
+                int n = snprintf(line, sizeof(line), "%s%s%s", k_redaction_matrix_before[b],
+                                 k_redaction_matrix_forms[f], k_redaction_matrix_after[a]);
+                assert(n > 0 && (size_t)n < sizeof(line));
+                n = snprintf(twice, sizeof(twice), "%s %s", line, line);
+                assert(n > 0 && (size_t)n < sizeof(twice));
+                const char *texts[2] = {line, twice};
+                for (size_t t = 0; t < 2; ++t) {
+                    char *out = player_report_redact_text(texts[t], &identity);
+                    assert(out != NULL);
+                    ++cases;
+                    for (size_t s = 0; s < sizeof(k_redaction_matrix_secrets) / sizeof(k_redaction_matrix_secrets[0]); ++s) {
+                        if (report_contains_word(out, k_redaction_matrix_secrets[s])) {
+                            if (leaks < 20)
+                                fprintf(stderr, "redaction matrix leak: \"%s\" -> \"%s\"\n", texts[t], out);
+                            ++leaks;
+                            break;
+                        }
+                    }
+                    free(out);
+                }
+            }
+        }
+    }
+    assert(cases > 10000u);
+    assert(leaks == 0);
+    printf("[PLAYER_STATE_TEST] report redaction matrix: %lu cases, no secret survives PASS\n",
+           (unsigned long)cases);
+}
+
+/* The oversized-identity case (#4489): a login name that does not fit its slot cannot be masked,
+   so Copy details withholds the report rather than copy it; one that fits is masked. */
+static void test_report_identity_overflow_withholds(void) {
+    static const char *const names[] = {"LOGNAME", "USER", "LNAME"};
+    enum { NAME_COUNT = sizeof(names) / sizeof(names[0]) };
+    char saved[NAME_COUNT][1024];
+    bool was_set[NAME_COUNT];
+    for (size_t i = 0; i < NAME_COUNT; ++i) {
+        const char *value = getenv(names[i]);
+        was_set[i] = value != NULL;
+        snprintf(saved[i], sizeof(saved[i]), "%s", value ? value : "");
+        set_environment_value(names[i], "");
+    }
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    char *report = malloc(PLAYER_ERROR_DETAILS_MAX + 4096);
+    assert(report != NULL);
+    for (size_t length = 255; length <= 256; ++length) {
+        char login[300];
+        memcpy(login, "nkfixturelogin", 14);
+        memset(login + 14, 'q', length - 14);
+        login[length] = '\0';
+        set_environment_value("LNAME", login);
+        player_app_set_error_with_details(app, "SOME_INTERNAL_CODE", "Something Went Wrong",
+                                          "Plain words.", login, "Back to library", VIEW_LIBRARY);
+        assert(player_app_format_error_report(app, "v0.0.1", report, PLAYER_ERROR_DETAILS_MAX + 4096) > 0);
+        assert(strstr(report, "nkfixturelogin") == NULL);
+        if (length == 255) {
+            assert(strstr(report, "Details: <user>\n") != NULL);
+        } else {
+            assert(strcmp(report, "Nakagawa Recomp problem report\n"
+                                  "[Report left out: a name or folder of this account is too long "
+                                  "to hide]\n") == 0);
+        }
+    }
+    for (size_t i = 0; i < NAME_COUNT; ++i) restore_environment_value(names[i], saved[i], was_set[i]);
+    free(report);
+    free(app);
+    printf("[PLAYER_STATE_TEST] an identity too long to collect withholds Copy details PASS\n");
+}
+
+/* A build's reason longer than the progress event's buffer is cut before Copy details sees it
+   (#4489). Through the real route (progress parser, session, build-outcome card, report) the
+   cut falls inside a host name, inside a name with a space and inside a share name: none of
+   the fragments may be copied, and the report says the rest was left out. */
+static void test_report_cut_build_reason(void) {
+    static const char *const homes[] = {"C:\\Us" "ers\\astervale"};
+    static const char *const users[] = {"astervale", "Nova Quill"};
+    static const char *const hosts[] = {"ORBIT-PC7"};
+    const PlayerReportIdentity identity = {homes, 1u, users, 2u, hosts, 1u};
+    static const struct {
+        const char *tail;
+        const char *leak;
+        size_t keep;   /* characters of the tail kept from the leak's start */
+    } cases[] = {
+        {" host=ORBIT-PC7 done", "ORBIT", 5u},
+        {" user Nova Quill done", "Nova", 7u},
+        {" mirror \\\\NASBOX7\\share\\x", "NASB", 4u},
+    };
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    nk_library_init(&app->library);
+    char *report = malloc(PLAYER_ERROR_DETAILS_MAX + 4096);
+    assert(report != NULL);
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+        PackageProgressEvent event;
+        memset(&event, 0, sizeof(event));
+        const size_t cut = sizeof(event.message) - 1u;
+        const size_t pos = (size_t)(strstr(cases[c].tail, cases[c].leak) - cases[c].tail);
+        const size_t pad = cut - pos - cases[c].keep;
+        char line[2048];
+        size_t n = (size_t)snprintf(line, sizeof(line),
+                                    "{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"");
+        memset(line + n, 'x', pad);
+        n += pad;
+        for (const char *p = cases[c].tail; *p; ++p) {
+            if (*p == '\\') line[n++] = '\\';
+            line[n++] = *p;
+        }
+        n += (size_t)snprintf(line + n, sizeof(line) - n, "\"}");
+        assert(n < sizeof(line));
+        package_builder_init_session(&app->build_session, "TEST00042", "Cut Reason Fixture");
+        assert(package_builder_parse_progress_line(line, n, &event));
+        assert(strlen(event.message) == cut);   /* the cut this test is about */
+        package_builder_apply_event(&app->build_session, &event);
+        assert(app->build_session.is_failed);
+        assert(player_app_apply_build_outcome(app));
+        assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") == 0);
+        assert(player_app_format_error_report_with(app, "v0.0.1", &identity, report,
+                                                   PLAYER_ERROR_DETAILS_MAX + 4096) > 0);
+        if (strstr(report, cases[c].leak) != NULL)
+            fprintf(stderr, "cut reason %lu copied a fragment:\n%s", (unsigned long)c, report);
+        assert(strstr(report, cases[c].leak) == NULL);
+        assert(strstr(report, "Reason: xxxxxxxx") != NULL);
+        assert(strstr(report, " [the rest was left out]\n") != NULL);
+    }
+    free(report);
+    free(app);
+    printf("[PLAYER_STATE_TEST] a build reason cut before Copy details copies no fragment PASS\n");
 }
 
 static void test_error_cards_are_plain(void) {
@@ -4865,6 +5123,11 @@ static void test_error_cards_are_plain(void) {
         assert(player_app_format_error_report_with(app, "v0.0.1", &identity,
                                                    report, sizeof(report)) > 0);
         assert(strstr(report, "Disc version: 1.02\n") != NULL);
+        /* A version-looking start does not make the rest of the field a version. */
+        snprintf(app->games[0].disc_version, sizeof(saved_disc_version), "1.02 %s", users[0]);
+        assert(player_app_format_error_report_with(app, "v0.0.1", &identity,
+                                                   report, sizeof(report)) > 0);
+        assert(strstr(report, "Disc version: 1.02 <user>\n") != NULL && !strstr(report, users[0]));
         memcpy(app->games[0].disc_version, saved_disc_version, sizeof(saved_disc_version));
 
         /* A log file on the invented WSL mount is outside the only supplied home (C:). */
@@ -22979,7 +23242,10 @@ int main(int argc, char **argv) {
     test_bundled_prerequisite_build(self_executable);
     test_release_install_build_starts_no_outside_python(self_executable);
     test_report_redaction_parity_vectors();
+    test_report_redaction_matrix();
     test_report_identity_account_database_fallback();
+    test_report_identity_overflow_withholds();
+    test_report_cut_build_reason();
     test_error_cards_are_plain();
     test_every_error_code_has_a_friendly_card();
     test_link_and_library_failures_are_cards();

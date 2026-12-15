@@ -1957,8 +1957,9 @@ typedef struct {
    when HOME is unset; USERNAME, USER and LOGNAME, the login name (which can
    be LNAME), and the account database's name when no login variable is set
    (nk_platform_account_database); COMPUTERNAME, HOSTNAME and the host's own
-   name (nk_platform_host_name). */
-void player_report_environment_identity(PlayerReportEnvironment *env,
+   name (nk_platform_host_name). False when a value that is set does not fit its slot or
+   cannot be read: the identity is then incomplete and a report must be withheld (#4489). */
+bool player_report_environment_identity(PlayerReportEnvironment *env,
                                         PlayerReportIdentity *out);
 /* `in` with report_bundle.redact_text's rules: a home folder of `identity` in
    any spelling and any profile or home folder by shape as "~" (a generic one

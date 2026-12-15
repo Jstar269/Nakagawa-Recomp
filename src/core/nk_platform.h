@@ -191,14 +191,16 @@ FILE *nk_platform_fopen_private(const char *path, const char *mode);
  * with out empty, when neither can be read or out is too small. */
 bool nk_platform_os_description(char *out, size_t out_size);
 /* This machine's own name in UTF-8 (the DNS host name on Win32, uname's node name on POSIX),
- * so text meant for a public report can leave it out (#4489). False, with out empty, when the
- * host gives none or it does not fit. */
-bool nk_platform_host_name(char *out, size_t out_size);
+ * so text meant for a public report can leave it out (#4489). Returns 1 with the name, 0 when the
+ * host gives none, and -1 when it does not fit `out_size` bytes or cannot be read as UTF-8 (out
+ * empty unless 1): a caller that must mask the name then knows it could not. */
+int nk_platform_host_name(char *out, size_t out_size);
 /* The current account's home folder and name from the account database (the password entry
  * of the real user ID on POSIX, as Python's Path.home() and getpass.getuser() fall back to it),
- * so text meant for a public report can leave them out (#4489). A value that is absent or
- * does not fit is empty; false when neither value is available. */
-bool nk_platform_account_database(char *home, size_t home_size, char *user, size_t user_size);
+ * so text meant for a public report can leave them out (#4489). Returns 1 when a value is there,
+ * 0 when neither is, and -1 when a value does not fit or the lookup ran out of memory; a value
+ * that is absent or does not fit is empty. */
+int nk_platform_account_database(char *home, size_t home_size, char *user, size_t user_size);
 
 /* Per-user OS credential storage. Secrets are never written to a settings or other plain file.
  * Unsupported platforms return false and do not provide a file fallback. */

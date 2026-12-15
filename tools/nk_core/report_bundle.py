@@ -86,21 +86,8 @@ class ReportError(Exception):
 _SEP = r"[\\/]+"
 _WORD_AFTER = r"(?![A-Za-z0-9_\-])"
 _DRIVE_HOME_AFTER = r"(?![A-Za-z0-9_,\-])"
-_USERS_DIR = re.compile(
-    r"(?:\\\\\?\\|\\\\\.\\|file:/+)?"
-    r"(?:(?:/mnt/[A-Za-z]|[A-Za-z]:))?"
-    r"[\\/]+(?:Users|Documents and Settings)[\\/]+"
-    # Spaces belong to a profile name; line breaks and tabs end it.
-    r"(?P<name>[^\\/\"'<>|:*?;(){}\[\]\r\n\t]+)",
-    re.IGNORECASE)
-_POSIX_HOME = re.compile(
-    r"(?<![A-Za-z0-9_.\-])(?:/var)?/(?:home|Users)/(?P<name>[^/\"'<>|:*?,;(){}\[\]\r\n\t]+)"
-)
 # A path outside the profile folder (#4327): a drive (with a ``\\?\``, ``\\.\`` or ``file:///``
-# prefix, or a WSL ``/mnt/x`` mount) or a UNC share, JSON-escaped or not. Match quoted paths
-# through their closing quote. For unquoted paths, keep the legacy delimiters and stop before
-# another path or a terminal numeric error code. A comma alone does not end a path (#4489).
-# src/player/player_state.c applies the same rule to Copy details.
+# prefix, or a WSL ``/mnt/x`` mount) or a UNC share, JSON-escaped or not.
 _OUTSIDE_PATH_START = re.compile(
     # A serialized diagnostic can put a path after a JSON-escaped line break ("\\n", "\\r" or
     # "\\t"). Its last character is a letter, so the ordinary word boundary rejects the path.
@@ -108,10 +95,52 @@ _OUTSIDE_PATH_START = re.compile(
     r"(?:(?:\\\\\?\\|\\\\\.\\|file:/+)?[A-Za-z]:|/mnt/[A-Za-z]|(?:\\\\){1,2}[A-Za-z0-9_$][A-Za-z0-9._$-]*)"
     r"[\\/]+"
 )
+# A terminal numeric error code after a path: kept, never read as part of the path.
+_ERROR_SUFFIX = r"(?:[,;]|(?<![ \t]))[ \t]+(?ai:error)=[0-9]+[ \t]*(?=[\r\n]|\Z)"
+# One rule ends every path component (#4489); src/player/player_state.c states it in C. A line
+# break, a tab or the end ends it (a separator ends a folder name). A delimiter ends it only
+# when no further separator follows in the same run of non-blank characters, or another path
+# starts right after it, and an apostrophe between two letters never does: so O'Connor\disc.iso,
+# O'Connor, a;b\c and (old)\x stay one path. A folder name ends where, after spaces, commas or
+# semicolons, another path or a terminal error code starts, and never ends in a space: so a
+# profile folder followed by ", D:\x" is two paths.
+_START = rf"(?-i:{_OUTSIDE_PATH_START.pattern})"
+_LETTER = r"[A-Za-z0-9\x80-\U0010ffff]"
+_DELIMITER_KEPT = (rf"(?:(?-i:(?<={_LETTER}')(?={_LETTER}))"
+                   rf"|(?=[^ \t\r\n\\/]*[\\/])(?!{_START}))")
+_NAME_STOP = rf"(?![ ,;]*{_START}|{_ERROR_SUFFIX})"
+
+
+def _folder_name(hard: str, soft: str) -> str:
+    """The pattern of a profile or home folder name under the rule above: `hard` characters
+    always end it, `soft` ones (a character class body) only as a delimiter."""
+    char = rf"{_NAME_STOP}(?:[^{hard}{soft}]|[{soft}]{_DELIMITER_KEPT})"
+    last = rf"{_NAME_STOP}(?:[^{hard}{soft} ]|[{soft}]{_DELIMITER_KEPT})"
+    return rf"(?P<name>(?:{char})*{last})"
+
+
+_NAME_DELIMITERS = r"\"'<>|:*?;(){}\[\]"
+_USERS_DIR = re.compile(
+    r"(?:\\\\\?\\|\\\\\.\\|file:/+)?"
+    r"(?:(?:/mnt/[A-Za-z]|[A-Za-z]:))?"
+    r"[\\/]+(?:Users|Documents and Settings)[\\/]+"
+    # Spaces belong to a profile name; line breaks and tabs end it.
+    + _folder_name(r"\\/\r\n\t", _NAME_DELIMITERS),
+    re.IGNORECASE)
+# A JSON-escaped line break or tab ("\\n" as two characters) before a path or a name does not
+# join the word after it (#4489).
+_ESCAPED_BREAK = r"(?-i:(?<=\\[nrt]))"
+_POSIX_HOME = re.compile(
+    rf"(?:(?<![A-Za-z0-9_.\-])|{_ESCAPED_BREAK})(?:/var)?/(?:home|Users)/"
+    + _folder_name(r"/\r\n\t", _NAME_DELIMITERS + ",")
+)
+# Match quoted paths through their closing quote. An unquoted path ends by the rule above, before
+# another path or a terminal numeric error code; a comma alone does not end it.
 _OUTSIDE_PATH_END = re.compile(
     rf"(?P<following>{_OUTSIDE_PATH_START.pattern})"
-    r"|(?:[,;]|(?<![ \t]))[ \t]+(?ai:error)=[0-9]+[ \t]*(?=[\r\n]|\Z)"
-    r"|[\r\n\t\"'<>|:*?;]"
+    rf"|{_ERROR_SUFFIX}"
+    r"|[\r\n\t]"
+    rf"|[\"'<>|:*?;](?!{_DELIMITER_KEPT})"
 )
 _DOUBLE_QUOTED_PATH_END = re.compile(r'["\r\n]')
 _LINE_END = re.compile(r"[\r\n]")
@@ -170,7 +199,7 @@ def _path_regex(path: str) -> re.Pattern[str] | None:
         flags = re.IGNORECASE
     else:
         parts = [p for p in re.split(r"[\\/]+", text) if p]
-        head = r"(?<![A-Za-z0-9_.\-])" + (_SEP if text[0] in "\\/" else "")
+        head = rf"(?:(?<![A-Za-z0-9_.\-])|{_ESCAPED_BREAK})" + (_SEP if text[0] in "\\/" else "")
     if not parts:
         return None
     body = _SEP.join(re.escape(p) for p in parts)
@@ -182,8 +211,10 @@ def _name_regex(name: str) -> re.Pattern[str] | None:
     if not name:
         return None
     if len(name) < 3:
-        return re.compile(r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])", re.IGNORECASE)
-    return re.compile(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])", re.IGNORECASE)
+        return re.compile(rf"(?:(?<![A-Za-z0-9])|{_ESCAPED_BREAK})" + re.escape(name) +
+                          r"(?![A-Za-z0-9])", re.IGNORECASE)
+    return re.compile(rf"(?:(?<![A-Za-z0-9_])|{_ESCAPED_BREAK})" + re.escape(name) +
+                      r"(?![A-Za-z0-9_])", re.IGNORECASE)
 
 
 def _outside_path_end(text: str, start: re.Match[str]) -> int:

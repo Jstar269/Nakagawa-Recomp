@@ -495,21 +495,21 @@ bool nk_platform_os_description(char *out, size_t out_size) {
     return true;
 }
 
-bool nk_platform_host_name(char *out, size_t out_size) {
-    if (!out || out_size == 0u) return false;
+int nk_platform_host_name(char *out, size_t out_size) {
+    if (!out || out_size == 0u) return -1;
     out[0] = '\0';
     struct utsname name;
-    if (uname(&name) != 0 || !name.nodename[0]) return false;
+    if (uname(&name) != 0 || !name.nodename[0]) return 0;
     const int written = snprintf(out, out_size, "%s", name.nodename);
     if (written <= 0 || (size_t)written >= out_size) {
         out[0] = '\0';
-        return false;
+        return -1;
     }
-    return true;
+    return 1;
 }
 
-bool nk_platform_account_database(char *home, size_t home_size, char *user, size_t user_size) {
-    if (!home || home_size == 0u || !user || user_size == 0u) return false;
+int nk_platform_account_database(char *home, size_t home_size, char *user, size_t user_size) {
+    if (!home || home_size == 0u || !user || user_size == 0u) return -1;
     home[0] = '\0';
     user[0] = '\0';
     long size = sysconf(_SC_GETPW_R_SIZE_MAX);
@@ -522,21 +522,27 @@ bool nk_platform_account_database(char *home, size_t home_size, char *user, size
         char *grown = realloc(buffer, buffer_size);
         if (!grown) {
             free(buffer);
-            return false;
+            return -1;
         }
         buffer = grown;
         status = getpwuid_r(getuid(), &entry, buffer, buffer_size, &found);
         if (status != ERANGE || buffer_size > (size_t)-1 / 2u) break;
         buffer_size *= 2u;
     }
+    bool overflow = status == ERANGE;
     if (status == 0 && found) {
         if (found->pw_dir && strlen(found->pw_dir) < home_size)
             memcpy(home, found->pw_dir, strlen(found->pw_dir) + 1u);
+        else if (found->pw_dir && found->pw_dir[0])
+            overflow = true;
         if (found->pw_name && strlen(found->pw_name) < user_size)
             memcpy(user, found->pw_name, strlen(found->pw_name) + 1u);
+        else if (found->pw_name && found->pw_name[0])
+            overflow = true;
     }
     free(buffer);
-    return home[0] || user[0];
+    if (overflow) return -1;
+    return home[0] || user[0] ? 1 : 0;
 }
 
 bool nk_platform_credential_store_available(void) {
