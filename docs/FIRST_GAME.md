@@ -236,10 +236,16 @@ and loaded the save you expect. Check **About** before starting a game. By defau
 or copy the whole root into a separate empty folder and point the new player at the copy. See
 [updating](SETUP.md#install-update-and-uninstall-windows).
 
-**On `main`,** the first launch that uses the shared Memory Stick copies eligible old saves and
-leaves the original folders in place. If a save error stops the launch, choose **Back to library**
-and keep the backup. Do not choose **Start without these saves** if you need the named saves.
-Once the game starts, load a save you recognize before writing new progress.
+**On `main`,** the first start of a built game copies the saves of older per-game folders, v0.0.4's included, onto the
+shared Memory Stick and leaves the old folders as they are. If a card about your saves stops the game from starting,
+choose **Back to library**. Keep the save folders and your backup in place. Some cards name the problem in
+the title, such as **Not enough space for your saves** or **Saves from a newer Nakagawa**; use the reason code
+from **Copy details** to find what to do in [Failure codes](FAILURE_CODES.md#run). Do not choose
+**Start without these saves** if you need those saves now. After a successful upgrade, the game saves on
+the shared Memory Stick, and that progress is not copied back into the old folders. A v0.0.4 player starts its
+games from the old folders only, so going back to v0.0.4 shows the saves as they were before the update. The
+progress made on `main` is not lost: it stays on the shared Memory Stick
+([before you go back](SETUP.md#your-saves-the-shared-memory-stick)).
 
 **Going back does not undo the move.** v0.0.4 doesn't read the shared Memory Stick by default.
 It sees whatever is in its own per-game folder; new progress and any kept copies stay with the

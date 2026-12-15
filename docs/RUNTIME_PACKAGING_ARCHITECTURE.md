@@ -555,7 +555,8 @@ What the player does (it suggests a rebuild and never forces one):
   session (Rebuild now or Play anyway); Play anyway launches as before.
 * Rebuild all queues the outdated games in the build queue, which builds one
   game at a time, behind whatever the user is doing, through the same package
-  builder as BUILD PACKAGE. The library line counts ("Rebuilding 2 of 5", or
+  builder as BUILD PACKAGE. On Windows, after the tools finish installing, a queued build stays in the background.
+  A build you started on its own still opens the build card. The library line counts ("Rebuilding 2 of 5", or
   "Building 2 of 5" once the queue holds a first build) and each card shows
   its state, its place in the queue and its compile progress. The line and
   the cards count the same games: the ones this run of the queue builds, with
@@ -576,7 +577,9 @@ What the player does (it suggests a rebuild and never forces one):
   then no next game starts until Resume; the screen's title, lead and hint say
   so, and Add to queue or Rebuild all add games without resuming it. The queue
   also pauses by itself, with Resume, when a build could not start for a reason
-  outside its game. The build card says how many games follow.
+  outside its game. If you are adding another game when a queued build cannot start, setup stays on screen.
+  If that build would have opened an error card, the card appears when you return to the Library. The build
+  card says how many games follow.
 * The queue survives a restart in `rebuild-queue.json` beside `settings.json`:
   `{"format": "nakagawa-rebuild-queue", "schema_version": 2, "titles":
   [{"disc_id": "...", "kind": "build" | "rebuild", "state": "pending" |

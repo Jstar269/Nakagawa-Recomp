@@ -312,27 +312,29 @@ another copy of Nakagawa that uses the same data folder, stops with `STICK_IN_US
 that is running when it can: close it, then start the other. While a game holds the stick, the Saves page does not
 change it either.
 
-**The first start moves your saves.** The first time a built game starts, Nakagawa copies the saves
+**The first start copies your saves.** The first time a built game starts, Nakagawa copies the saves
 from the old per-game folders onto the shared stick before the game starts. The start screen shows
 "Moving your saves to the shared Memory Stick" and how many saves are copied. **Cancel** stops
-at a copy checkpoint and goes back to the library. The next launch can resume a verified unfinished
-copy, including after an interruption. If an old folder changed, the next launch can set the
-unfinished copy aside in `saves/.nakagawa-migration/set-aside-<date>` and plan the copy again
-(`MIGRATION_RESTARTED` in the log). If the move cannot be verified or completed, it stops; keep
-the old folders, the records and any copies. Once ready, the shared stick becomes the packaged
-game's save location. When old folders contain different versions of the same save, the library summarizes
-which versions stayed active and which were kept. It names up to three conflicts and shows a count for the rest
-if there is room. The game's Saves page lists its kept copies.
+after the save being copied and goes back to the library; the next start carries on from there,
+and so does the next start after a crash. The old folders are only read, and they stay your saves
+until the copy finishes, so when one changed in between (an older player saved into it, say), the
+next start sets the unfinished copy aside in `saves/.nakagawa-migration/set-aside-<date>` and copies
+the saves again from the old folders as they are now (`MIGRATION_RESTARTED` in the log). When the
+move finishes, the game starts, and from then on each game's Saves page works on its saves on the
+shared stick. When two old folders held different versions of one save, the library says once which
+copy is on the stick and where the other is kept, and the game's Saves page lists its kept copies.
 
-**Start without these saves.** If an unreadable or changing old folder prevents the copy from completing,
-the game does not start, and the `SAVES_NOT_MOVED` card can name the affected folders.
-If you need those saves, choose **Back to library** and leave the originals in place.
-If you choose **Start without these saves**, Nakagawa retries the copy and keeps the originals in place.
-It tries to skip the listed folders, but a folder that becomes readable or no longer blocks the copy can
-still be copied.
-Once the stick is ready, use **Bring in** on the matching game's Saves page if it is offered for that save.
-If the shared stick already has a different version of that same save, a successful import keeps the active
-version and puts the offered version in `Kept copies`.
+**Start without these saves.** If the first copy stops because old folders cannot be read or have changed,
+the game does not start. If Nakagawa knows which folders to skip, it lists them or shows a count.
+Choose **Copy details** for the list. If you need those saves now, choose **Back to library** and leave the
+save folders and any copies in place.
+
+If offered, **Start without these saves** retries the launch and tries to skip the listed folders. If one of
+them changes or becomes readable while the shared stick is still being set up, a new copy can include it. The
+originals stay in place. Once the shared stick is ready, a skipped folder is not brought in automatically.
+When the folder is readable, use **Bring in** on the matching game's **Saves** page if the action is
+available. If the stick already holds a different version, it stays active and the imported copy goes to
+`Kept copies`.
 
 **Before you go back to an older player.** Close both players and their games. Back up the entire active
 `saves` folder, including the shared stick, the old per-game folders and `Kept copies`. An older player
