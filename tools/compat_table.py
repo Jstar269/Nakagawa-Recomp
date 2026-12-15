@@ -278,7 +278,8 @@ def render_markdown(summary: dict[str, Any], date: str) -> str:
         f"{'disc image' if summary['counted'] == 1 else 'disc images'} counted. "
         + _settings_sentence(summary["settings"]),
         "The library build only tries to start a game once its package is ready. "
-        "The startup check runs without a game window or button presses.",
+        "The startup check runs without a game window, and nobody presses buttons. "
+        "The runtime can still send the game an automatic START press.",
         "",
     ]
     datafile = summary["datafile"]

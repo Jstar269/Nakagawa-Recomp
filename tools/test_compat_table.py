@@ -165,7 +165,8 @@ class TierRuleTests(unittest.TestCase):
         self.assertIn("| Does not build | 0 | 0 | 1 | 1 | 2 |", block)
         self.assertIn(
             "The library build only tries to start a game once its package is ready. "
-            "The startup check runs without a game window or button presses.",
+            "The startup check runs without a game window, and nobody presses buttons. "
+            "The runtime can still send the game an automatic START press.",
             block,
         )
         self.assertNotIn("gives each disc one hidden first launch", block)
