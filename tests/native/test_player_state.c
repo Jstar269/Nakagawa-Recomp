@@ -6582,8 +6582,8 @@ static void remove_tools_from_queue_case(PlayerApp *app, const char *data_root,
 
 static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *user_root) {
     static const char *const refused =
-        "The build queue is still building games. Wait for it to finish, or pause it, then "
-        "remove the build tools.";
+        "There are games in the build queue. Pause the queue before removing the build "
+        "tools.";
 #if defined(_WIN32) || defined(_WIN64)
     static const char *const paused_notice =
         "The downloaded build tools were removed. The queue's next build looks for tools "

@@ -9565,8 +9565,8 @@ void player_app_remove_prerequisites(PlayerApp *app) {
        queue starts nothing by itself, so its games alone do not hold the tools (#4449); the
        notice below says what Resume will need then. */
     static const char queue_goes_on_text[] =
-        "The build queue is still building games. Wait for it to finish, or pause it, then "
-        "remove the build tools.";
+        "There are games in the build queue. Pause the queue before removing the build "
+        "tools.";
     bool queue_goes_on = player_app_build_queue_has_waiting(app) &&
                          !app->rebuild_queue.paused && !player_app_build_queue_held(app);
     /* A build can be running behind the confirmation card. When it is one of the queue's
