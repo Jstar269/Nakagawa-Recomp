@@ -2176,6 +2176,8 @@ static int sdl3vk_touch_controls_selftest(void) {
      * virtual gamepad: a finger held on Cross as it connects lets go; while it is connected a
      * tap presses nothing and a finger that stays down holds nothing, and the pad is not drawn;
      * once it disconnects, that finger still holds nothing and a new tap presses at once. */
+    s_pad_filter_on = 1;
+    s_pad_filter_count = 0;
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
         TOUCH_CHECK(0, "SDL gamepad subsystem unavailable: %s", SDL_GetError());
     } else {
@@ -2196,6 +2198,7 @@ static int sdl3vk_touch_controls_selftest(void) {
                     seen);
         const SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
         TOUCH_CHECK(id != 0, "the virtual gamepad is unavailable: %s", SDL_GetError());
+        if (id) pause_test_allow_pad(id);
         (void)mbtn_test_sample(&lx, &ly);
         TOUCH_CHECK(s_pad != NULL, "the virtual gamepad was not opened");
         for (int i = 0; i < 2; i++) {
@@ -2254,8 +2257,10 @@ static int sdl3vk_touch_controls_selftest(void) {
             (void)mbtn_test_sample(&lx, &ly);
             const SDL_JoystickID rid = SDL_AttachVirtualJoystick(&remote);
             TOUCH_CHECK(rid != 0, "the virtual remote is unavailable: %s", SDL_GetError());
+            if (rid) pause_test_allow_pad(rid);
             (void)mbtn_test_sample(&lx, &ly);
-            TOUCH_CHECK(s_pad != NULL, "the virtual remote was not opened as a gamepad");
+            TOUCH_CHECK(s_pad && SDL_GetGamepadID(s_pad) == rid,
+                        "the virtual remote was not opened as a gamepad");
             seen = mbtn_test_sample(&lx, &ly);
             TOUCH_CHECK(seen & cross, "a finger held on Cross as a remote connected was let go "
                         "(0x%x)", seen);
@@ -2266,11 +2271,16 @@ static int sdl3vk_touch_controls_selftest(void) {
                         seen);
             TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == 1,
                         "the pad hides with a remote connected");
+            /* Removing the only open pad, a remote, neither pauses nor interrupts touch. */
+            if (rid) SDL_DetachVirtualJoystick(rid);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                        "removing the selected remote requested a controller-lost pause");
+            TOUCH_CHECK(!s_pad && (seen & cross) && sdl3vk_touch_pad_view(960, 544, &view) == 1,
+                        "removing the remote did not leave touch visible and holding Cross (0x%x)",
+                        seen);
             touch_test_finger(SDL_EVENT_FINGER_UP, screen, 40, cross_x, cross_y);
             (void)mbtn_test_sample(&lx, &ly);
-            if (rid) SDL_DetachVirtualJoystick(rid);
-            (void)mbtn_test_sample(&lx, &ly);
-            (void)sdl3vk_take_pause_request();
 
             SDL_VirtualJoystickDesc hat_pad = remote;
             hat_pad.nhats = 1;
@@ -2279,6 +2289,7 @@ static int sdl3vk_touch_controls_selftest(void) {
             (void)mbtn_test_sample(&lx, &ly);
             const SDL_JoystickID hid = SDL_AttachVirtualJoystick(&hat_pad);
             TOUCH_CHECK(hid != 0, "the virtual hat pad is unavailable: %s", SDL_GetError());
+            if (hid) pause_test_allow_pad(hid);
             (void)mbtn_test_sample(&lx, &ly);
             seen = mbtn_test_sample(&lx, &ly);
             TOUCH_CHECK(s_pad != NULL && (seen & cross) == 0 &&
@@ -2291,6 +2302,7 @@ static int sdl3vk_touch_controls_selftest(void) {
 
             /* With the remote's buttons and no hat, one axis leaves touch on and two axes
              * make a stick that takes over. Check both sides of the boundary. */
+            s_pad_filter_count = 0;   /* The previous virtual devices have all detached. */
             for (int axes = 1; axes <= 2; axes++) {
                 const bool touch_expected = axes == 1;
                 SDL_VirtualJoystickDesc axis_pad = remote;
@@ -2309,6 +2321,7 @@ static int sdl3vk_touch_controls_selftest(void) {
                 TOUCH_CHECK(seen & cross, "Cross was not held before the %d-axis pad connected", axes);
                 const SDL_JoystickID aid = SDL_AttachVirtualJoystick(&axis_pad);
                 TOUCH_CHECK(aid != 0, "the virtual %d-axis pad is unavailable: %s", axes, SDL_GetError());
+                if (aid) pause_test_allow_pad(aid);
                 (void)mbtn_test_sample(&lx, &ly);
                 TOUCH_CHECK(s_pad && SDL_GetGamepadID(s_pad) == aid,
                             "the active gamepad is not the virtual %d-axis pad", axes);
@@ -2345,6 +2358,7 @@ static int sdl3vk_touch_controls_selftest(void) {
             }
             const SDL_JoystickID kept = SDL_AttachVirtualJoystick(&remote);
             TOUCH_CHECK(kept != 0, "the virtual remote is unavailable: %s", SDL_GetError());
+            if (kept) pause_test_allow_pad(kept);
             (void)mbtn_test_sample(&lx, &ly);
             TOUCH_CHECK(kept && s_pad && SDL_GetGamepadID(s_pad) == kept,
                         "a remote alone was not opened");
@@ -2356,6 +2370,7 @@ static int sdl3vk_touch_controls_selftest(void) {
             after_remote.name = "Nakagawa touch selftest controller after a remote";
             const SDL_JoystickID ctl = SDL_AttachVirtualJoystick(&after_remote);
             TOUCH_CHECK(ctl != 0, "the virtual controller is unavailable: %s", SDL_GetError());
+            if (ctl) pause_test_allow_pad(ctl);
             (void)mbtn_test_sample(&lx, &ly);
             seen = mbtn_test_sample(&lx, &ly);
             TOUCH_CHECK(ctl && s_pad && SDL_GetGamepadID(s_pad) == ctl,
@@ -2387,6 +2402,8 @@ static int sdl3vk_touch_controls_selftest(void) {
         }
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     }
+    s_pad_filter_on = 0;
+    s_pad_filter_count = 0;
 
     s_touch_routed = SDL3VK_TOUCH_ROUTED_DEFAULT;
     nk_touch_controls_init(&s_touch);
@@ -2511,7 +2528,88 @@ static int sdl3vk_display_awake_selftest(void) {
  * validation error (with validation on, vkDestroyDevice and vkDestroyInstance report any child
  * the unwind missed). Returns 0, 77 when Vulkan is unavailable, or 1. */
 static int sdl3vk_lifecycle_selftest(void) {
-    if (!sdl3vk_init("Nakagawa GPU lifecycle selftest")) return cap_test_init_failed();
+    /* Use the first real init to check a controller already attached at startup (#4458).
+     * Hold our own SDL reference across init, and let only the virtual device be opened. */
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        fprintf(stderr, "touch startup selftest: SDL gamepad unavailable: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = 2;
+    desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_LEFTX) | (1u << SDL_GAMEPAD_AXIS_LEFTY);
+    desc.name = "Nakagawa startup touch selftest controller";
+    const SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
+    if (!id) {
+        fprintf(stderr, "touch startup selftest: cannot attach virtual controller: %s\n", SDL_GetError());
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+        return 1;
+    }
+    const int saved_touch = s_touch_routed;
+    const char *touch_setting = getenv("SR_TOUCH_PAD");
+    /* Only an explicit off would override the desktop fixture's touch routing. */
+    char off_setting[4] = {0};
+    if (!sdl3vk_touch_pad_setting(touch_setting)) {
+        snprintf(off_setting, sizeof off_setting, "%s", touch_setting);
+        if (!cap_test_setenv("SR_TOUCH_PAD", "1")) {
+            fprintf(stderr, "touch startup selftest: cannot enable SR_TOUCH_PAD\n");
+            SDL_DetachVirtualJoystick(id);
+            SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+            return 1;
+        }
+    }
+    s_touch_routed = 1;
+    s_pad_filter_on = 1;
+    s_pad_filter_count = 0;
+    pause_test_allow_pad(id);
+    const int started = sdl3vk_init("Nakagawa GPU lifecycle selftest");
+    int startup_ok = 1;
+    if (started) {
+        if (!s_pad || SDL_GetGamepadID(s_pad) != id || !sdl3vk_touch_routed()) {
+            fprintf(stderr, "touch startup selftest: init did not select the virtual controller with touch enabled\n");
+            startup_ok = 0;
+        }
+        NkTouchPadView view;
+        if (sdl3vk_touch_pad_view(960, 544, &view) != 0) {
+            fprintf(stderr, "touch startup selftest: touch pad visible before the first input poll\n");
+            startup_ok = 0;
+        }
+        /* Route a finger directly: polling SDL would let the queued ADDED refresh touch
+         * and mask a missing refresh in init. Place the finger in the Cross zone. */
+        float w, h;
+        NkTouchArea area;
+        touch_window_area(&w, &h, &area);
+        SDL_TouchFingerEvent finger = { .type = SDL_EVENT_FINGER_DOWN, .touchID = 1, .fingerID = 1,
+            .x = (area.x + area.w - 0.26f * area.h) / w, .y = (area.y + 0.71f * area.h) / h };
+        touch_route(&finger);
+        uint32_t held;
+        nk_touch_controls_sample(&s_touch, &held, NULL, NULL);
+        if ((held | s_button_pulse) & NK_PSP_BTN_CROSS_BIT) {
+            fprintf(stderr, "touch startup selftest: touch pressed Cross before the first input poll\n");
+            startup_ok = 0;
+        }
+        finger.type = SDL_EVENT_FINGER_UP;
+        touch_route(&finger);
+    }
+    s_touch_routed = saved_touch;
+    if (off_setting[0] && !cap_test_setenv("SR_TOUCH_PAD", off_setting)) {
+        fprintf(stderr, "touch startup selftest: cannot restore SR_TOUCH_PAD\n");
+        startup_ok = 0;
+    }
+    if (!SDL_DetachVirtualJoystick(id)) {
+        fprintf(stderr, "touch startup selftest: cannot detach virtual controller: %s\n", SDL_GetError());
+        startup_ok = 0;
+    }
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    s_pad_filter_on = 0;
+    s_pad_filter_count = 0;
+    if (!startup_ok) {
+        if (started) sdl3vk_shutdown();
+        return 1;
+    }
+    if (!started) return cap_test_init_failed();
+    printf("touch startup selftest: OK\n");
     const int steps = s_init_steps;
     const int errors = sdl3vk_validation_error_count();
     int ok = 1;

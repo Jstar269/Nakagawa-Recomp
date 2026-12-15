@@ -2395,14 +2395,13 @@ static void poll_input_on_this_stack(void *arg) {
             break;
         case SDL_EVENT_GAMEPAD_REMOVED:
             if (s_pad && SDL_GetGamepadID(s_pad) == ev.gdevice.which) {
+                /* Remember whether this was a controller while it was still attached. The
+                 * touch flag records that classification even when touch is disabled. */
+                const bool lost_controller = s_touch_pad_yields;
                 SDL_CloseGamepad(s_pad); s_pad = NULL;
-                /* A gamepad still connected takes over, a controller before a remote, so the
-                 * player can answer the pause with it; the touch pad follows the final choice,
-                 * returning when none or only a remote is left. */
                 pad_rescan(ev.gdevice.which);
                 touch_pad_follow_pad();
-                /* The controller in use went away mid-game either way: the game pauses. */
-                pause_request_latch(SDL3VK_PAUSE_REQUEST_PAD_LOST);
+                if (lost_controller) pause_request_latch(SDL3VK_PAUSE_REQUEST_PAD_LOST);
             }
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
