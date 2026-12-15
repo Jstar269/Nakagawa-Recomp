@@ -3230,40 +3230,141 @@ bool package_builder_text_names_disk_full(const char *text) {
     return false;
 }
 
+/* How many bytes of the log's end the fallback reads (build_log_tail_has_disk_full). */
+enum { BUILD_LOG_TAIL_BYTES = 4096 };
+
 static bool build_log_is_blank(char c) { return c == ' ' || c == '\t'; }
 
-/* Whether the marker at line[at..at+m) is the reason the line ends with: it starts the
-   line or follows a blank or ':', and only the reason's own words (letters and blanks,
-   any language), an optional full stop, then nothing, a final "(...)" note, or
-   ": 'quoted file name'" with nothing after the closing quote may follow it. */
-static bool build_log_marker_ends_line(const char *line, size_t n, size_t at, size_t m) {
-    if (at > 0u && !build_log_is_blank(line[at - 1u]) && line[at - 1u] != ':') return false;
-    size_t k = at + m;
-    while (k < n && (isalpha((unsigned char)line[k]) || (unsigned char)line[k] >= 0x80u ||
-                     build_log_is_blank(line[k]))) ++k;
+/* Whether line[at..n) starts with `lit`; its length goes to *len. */
+static bool build_log_starts_with(const char *line, size_t n, size_t at, const char *lit,
+                                  size_t *len) {
+    size_t m = strlen(lit);
+    if (at > n || n - at < m || memcmp(line + at, lit, m) != 0) return false;
+    *len = m;
+    return true;
+}
+
+/* Part 2 of the rule (build_log_ends_with_disk_full): whether line[at..n) is exactly the
+   operating system's disk-full error, then Python's file-name part, and nothing else.
+   The error is the numeric code "[Errno 28]" (ENOSPC) or "[WinError 112]"
+   (ERROR_DISK_FULL), alone or followed by the system's own explanation in any language
+   (letters, blanks and apostrophes), or the whole English system text "No space left on
+   device" or "There is not enough space on the disk", with no word after it. An optional
+   full stop may follow; then nothing, or ": 'name'" or ": 'name' -> 'name'" as Python
+   prints an OSError's file names, with nothing after the last closing quote. No other
+   note, such as "(ignored)", may follow. */
+static bool build_log_reason_ends_line(const char *line, size_t n, size_t at) {
+    static const char *const kCodes[] = { "[Errno 28]", "[WinError 112]" };
+    static const char *const kTexts[] = {
+        "No space left on device", "There is not enough space on the disk",
+    };
+    size_t k = 0u, m = 0u;
+    for (size_t i = 0u; i < sizeof(kCodes) / sizeof(kCodes[0]) && k == 0u; ++i) {
+        if (!build_log_starts_with(line, n, at, kCodes[i], &m)) continue;
+        k = at + m;
+        if (k < n && !build_log_is_blank(line[k])) return false;
+        while (k < n && (isalpha((unsigned char)line[k]) || (unsigned char)line[k] >= 0x80u ||
+                         build_log_is_blank(line[k]) || line[k] == '\'')) ++k;
+    }
+    for (size_t i = 0u; i < sizeof(kTexts) / sizeof(kTexts[0]) && k == 0u; ++i) {
+        if (build_log_starts_with(line, n, at, kTexts[i], &m)) k = at + m;
+    }
+    if (k == 0u) return false;
     if (k < n && line[k] == '.') ++k;
     while (k < n && build_log_is_blank(line[k])) ++k;
     if (k >= n) return true;
-    if (line[k] == '(') return memchr(line + k, ')', n - k) == line + n - 1u;
-    if (line[k] != ':') return false;
-    ++k;
-    while (k < n && build_log_is_blank(line[k])) ++k;
-    if (k >= n || (line[k] != '\'' && line[k] != '"')) return false;
-    char quote = line[k++];
-    while (k < n && line[k] != quote) k += (line[k] == '\\' && k + 1u < n) ? 2u : 1u;
-    if (k >= n) return false;
-    for (++k; k < n; ++k) {
-        if (!build_log_is_blank(line[k])) return false;
+    if (line[k++] != ':') return false;
+    for (int name = 0; name < 2; ++name) {
+        while (k < n && build_log_is_blank(line[k])) ++k;
+        if (k >= n || (line[k] != '\'' && line[k] != '"')) return false;
+        char quote = line[k++];
+        while (k < n && line[k] != quote) k += (line[k] == '\\' && k + 1u < n) ? 2u : 1u;
+        if (k >= n) return false;
+        ++k;
+        while (k < n && build_log_is_blank(line[k])) ++k;
+        if (k >= n) return true;
+        if (name > 0 || n - k < 2u || line[k] != '-' || line[k + 1u] != '>') return false;
+        k += 2u;
+    }
+    return false;
+}
+
+/* Whether s[0..n) is `word`, ASCII case-insensitive (ends_only: s ends with it). */
+static bool build_log_word_is(const char *s, size_t n, const char *word, bool ends_only) {
+    size_t m = strlen(word);
+    if (n < m || (!ends_only && n != m)) return false;
+    for (size_t i = 0u; i < m; ++i) {
+        if (tolower((unsigned char)s[n - m + i]) != tolower((unsigned char)word[i])) return false;
     }
     return true;
 }
 
-static bool build_log_line_ends_disk_full(const char *line, size_t n) {
-    for (size_t w = 0u; w < sizeof(kDiskFullMarkers) / sizeof(kDiskFullMarkers[0]); ++w) {
-        size_t m = strlen(kDiskFullMarkers[w]);
-        for (size_t i = 0u; i + m <= n; ++i) {
-            if (memcmp(line + i, kDiskFullMarkers[w], m) == 0 &&
-                build_log_marker_ends_line(line, n, i, m)) return true;
+/* Part 3 of the rule: whether the labels before the reason make the line an error
+   report. `top` is the line with every quoted span masked, so a quoted name never counts;
+   the labels are top[0..c), split at ": ". A bare reason (no labels) is one, as Python
+   prints an OSError. Otherwise no label may name a warning or a note (its first or last
+   word is "warning" or "note", or its last word ends in "warning", as Python's
+   UserWarning), and a label must name the failure: the whole word "error", "fatal",
+   "failed", "cannot" or "can't", or a Python exception class such as "OSError". A label
+   in another language names neither, so the line keeps the generic text. */
+static bool build_log_labels_report_error(const char *top, size_t c) {
+    if (c == 0u) return true;
+    for (size_t s = 0u; s < c;) {
+        size_t e = s;
+        while (e < c && !(top[e] == ':' && e + 1u < c && build_log_is_blank(top[e + 1u]))) ++e;
+        size_t fa = s;
+        while (fa < e && !isalpha((unsigned char)top[fa])) ++fa;
+        size_t fb = fa;
+        while (fb < e && isalpha((unsigned char)top[fb])) ++fb;
+        size_t lb = e;
+        while (lb > s && !isalpha((unsigned char)top[lb - 1u])) --lb;
+        size_t la = lb;
+        while (la > s && isalpha((unsigned char)top[la - 1u])) --la;
+        if (build_log_word_is(top + fa, fb - fa, "warning", false) ||
+            build_log_word_is(top + fa, fb - fa, "note", false) ||
+            build_log_word_is(top + la, lb - la, "note", false) ||
+            build_log_word_is(top + la, lb - la, "warning", true)) return false;
+        s = e + 1u;
+    }
+    static const char *const kFailureWords[] = { "error", "fatal", "failed", "cannot", "can't" };
+    for (size_t i = 0u; i < sizeof(kFailureWords) / sizeof(kFailureWords[0]); ++i) {
+        if (build_log_has_word(top, c, kFailureWords[i])) return true;
+    }
+    for (size_t i = 1u; i + 5u <= c; ++i) {
+        if (memcmp(top + i, "Error", 5u) == 0 && isalpha((unsigned char)top[i - 1u]) &&
+            (i + 5u == c || !isalnum((unsigned char)top[i + 5u]))) return true;
+    }
+    return false;
+}
+
+/* Parts 2 and 3 of the rule for the line that ended the build. Reading left to right,
+   a double-quoted span, or a single-quoted one opened at the start of a word, is masked:
+   a reason inside a quote, even one a cut-off command never closed, is a name, not a
+   reason. The reason must start the line or follow a ": " outside any quote. */
+static bool build_log_line_reports_disk_full(const char *line, size_t n) {
+    char top[BUILD_LOG_TAIL_BYTES];
+    if (n > sizeof(top)) return false;
+    char quote = 0;
+    for (size_t i = 0u; i < n; ++i) {
+        if (!quote) {
+            size_t c = i;
+            while (c > 0u && build_log_is_blank(top[c - 1u])) --c;
+            bool reason_may_start = i == 0u || (c < i && c > 0u && top[c - 1u] == ':');
+            if (reason_may_start && build_log_reason_ends_line(line, n, i)) {
+                return build_log_labels_report_error(top, i == 0u ? 0u : c - 1u);
+            }
+        }
+        char ch = line[i];
+        if (quote) {
+            if (ch == quote) quote = 0;
+            top[i] = '\x01';
+        } else if (ch == '"' ||
+                   (ch == '\'' && (i == 0u || build_log_is_blank(line[i - 1u]) ||
+                                   line[i - 1u] == '=' || line[i - 1u] == '('))) {
+            quote = ch;
+            top[i] = '\x01';
+        } else {
+            top[i] = ch;
         }
     }
     return false;
@@ -3286,21 +3387,18 @@ static bool build_log_line_is_trailer(const char *line, size_t n) {
            memcmp(line, "compilation terminated.", n) == 0;
 }
 
-/* Whether the line is a warning or a note: neither is the error that ended the
-   build, even when its text quotes an error word and a disk-full marker. */
-static bool build_log_line_is_warning(const char *line, size_t n) {
-    if (build_log_has_word(line, n, "warning")) return true;
-    if (build_log_has_word(line, n, "note") && build_log_contains(line, n, ":")) return true;
-    return false;
-}
-
-/* The rule: the last real line of the log's tail decides, and nothing before it.
-   When the tail starts mid-file its cut-off first line is dropped. Walking back from
-   the end, blank lines and the known trailers (build_log_line_is_trailer) are skipped;
-   the first other line, make's "*** ... Stop." included, is the line that ended the
-   build. It names disk-full only when it is not a warning or note and a disk-full
-   marker is the reason it ends with (build_log_marker_ends_line); otherwise the
-   build gets the generic text. */
+/* The rule, as a whole. The fallback says disk full only when the line that ended the
+   build is itself an error report whose reason is the operating system's disk-full
+   error; any doubt keeps the generic text, which is always true.
+   1. Which line: the last real line of the log's tail, and nothing before it. When the
+      tail starts mid-file its cut-off first line is dropped. Walking back from the end,
+      blank lines and the known trailers (build_log_line_is_trailer) are skipped; the
+      first other line, make's "*** ... Stop." included, ended the build.
+   2. Its reason: the line ends with the system's disk-full error in a fixed form, at the
+      line's start or after a ": " outside any quote (build_log_reason_ends_line,
+      build_log_line_reports_disk_full).
+   3. Its kind: the labels before the reason name a failure and no warning or note
+      (build_log_labels_report_error). */
 static bool build_log_ends_with_disk_full(const char *tail, size_t len, bool cut) {
     size_t begin = 0u;
     if (cut) {
@@ -3316,8 +3414,7 @@ static bool build_log_ends_with_disk_full(const char *tail, size_t len, bool cut
         while (b > a && (tail[b - 1u] == '\r' || build_log_is_blank(tail[b - 1u]))) --b;
         while (a < b && build_log_is_blank(tail[a])) ++a;
         if (b > a && !build_log_line_is_trailer(tail + a, b - a)) {
-            return !build_log_line_is_warning(tail + a, b - a) &&
-                   build_log_line_ends_disk_full(tail + a, b - a);
+            return build_log_line_reports_disk_full(tail + a, b - a);
         }
         if (start == begin) break;
         end = start - 1u;
@@ -3329,8 +3426,6 @@ static bool build_log_ends_with_disk_full(const char *tail, size_t len, bool cut
    disk-full advice when the line that ended the build names the condition (the
    rule is at build_log_ends_with_disk_full), and only the fixed disk-full words go
    into the reason, never a command line or a path from the log. */
-enum { BUILD_LOG_TAIL_BYTES = 4096 };
-
 static bool build_log_tail_has_disk_full(const char *path) {
     if (!path || !path[0]) return false;
     FILE *f = nk_fopen_utf8(path, "rb");

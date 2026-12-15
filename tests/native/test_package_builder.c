@@ -2192,7 +2192,12 @@ static int run_build_speed_probe(int argc, char *argv[]) {
  * ending with the phrase, a command's output file name, and an error line whose
  * output path ends with the phrase. The round-3 modes end with Windows' disk-full
  * OSError (disk full), or end with a different error after an earlier disk-full line,
- * with text after the quoted name, or with a tail cut exactly at a marker (generic). */
+ * with text after the quoted name, or with a tail cut exactly at a marker (generic).
+ * The round-4 modes: the bare Windows code, a quoted name that says "warning", a
+ * localized explanation with an apostrophe and Python's two-name OSError (disk full);
+ * a "#error" whose text starts like the phrase, the phrase with a word or a note after
+ * it, a localized warning label, and a cut-off command whose open quote holds the
+ * phrase (generic). */
 static int run_failed_build(int argc, char *argv[]) {
     for (int i = 2; i + 1 < argc; ++i) {
         if (strcmp(argv[i], "--progress-json") != 0) continue;
@@ -2253,6 +2258,38 @@ static int run_failed_build(int argc, char *argv[]) {
         } else if (strcmp(argv[1], "--disk-full-continuing-build") == 0) {
             fputs("OSError: [Errno 28] No space left on device: 'cache.tmp' -- cache disabled, "
                   "continuing\n", stdout);
+        } else if (strcmp(argv[1], "--winerror-112-build") == 0) {
+            /* Only the numeric Windows marker, as for [Errno 28] above. */
+            fputs("[WinError 112]\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-warning-name-build") == 0) {
+            fputs("cp: error writing 'D:\\fixture\\warning.tmp': No space left on device\n",
+                  stdout);
+        } else if (strcmp(argv[1], "--disk-full-localized-winerror-build") == 0) {
+            fputs("OSError: [WinError 112] Il n'y a pas assez d'espace sur le disque: "
+                  "'D:\\\\fixture\\\\package.staging'\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-two-names-build") == 0) {
+            fputs("OSError: [Errno 28] No space left on device: 'a.staging' -> 'b.staging'\n",
+                  stdout);
+        } else if (strcmp(argv[1], "--disk-full-hash-error-build") == 0) {
+            fputs("../buffer.c:1:2: error: #error No space left in buffer\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-hash-error-phrase-build") == 0) {
+            fputs("../buffer.c:1:2: error: #error No space left on device\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-word-after-build") == 0) {
+            fputs("ld.exe: final link failed: No space left in buffer\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-ignored-build") == 0) {
+            fputs("ld: undefined reference to main\n"
+                  "cache: error: No space left on device (ignored)\n"
+                  "make: *** [link] Error 1\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-localized-warning-build") == 0) {
+            fputs("ld: undefined reference to main\n"
+                  "Warnung: Cache: No space left on device\n"
+                  "make: *** [link] Error 1\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-open-quote-build") == 0) {
+            /* Cut off mid-command: the open quote holds a blank, then the phrase. */
+            fputs("gcc -o \"D:\\fixture\\My No space left on device", stdout);
+        } else if (strcmp(argv[1], "--disk-full-open-quote-colon-build") == 0) {
+            /* As above, but a ": " and an error word inside the open quote. */
+            fputs("gcc -o 'D:/fixture/error: No space left on device", stdout);
         }
         return -1;
     }
@@ -2279,7 +2316,19 @@ static void test_failed_build_reason(void) {
         { "--disk-full-localized-build", false },   /* localized fatal error, then gcc's trailer */
         { "--disk-full-helper-code-build", false }, /* a helper code line ends the build */
         { "--disk-full-continuing-build", false },  /* text after the quoted name: the build went on */
-        { "--disk-full-cut-tail-build", false }     /* the tail's cut-off first fragment is the marker */
+        { "--disk-full-cut-tail-build", false },    /* the tail's cut-off first fragment is the marker */
+        /* #4202 round 4: the reason is the system's exact error, in an error report. */
+        { "--winerror-112-build", true },           /* Windows numeric marker only, normalized */
+        { "--disk-full-warning-name-build", true }, /* a quoted name is not a warning label */
+        { "--disk-full-localized-winerror-build", true }, /* explanation with an apostrophe */
+        { "--disk-full-two-names-build", true },    /* Python's OSError with two file names */
+        { "--disk-full-hash-error-build", false },  /* "#error No space left in buffer" */
+        { "--disk-full-hash-error-phrase-build", false }, /* the phrase follows "#error ", not ": " */
+        { "--disk-full-word-after-build", false },  /* a word after the phrase: not the system text */
+        { "--disk-full-ignored-build", false },     /* "(ignored)" after the phrase */
+        { "--disk-full-localized-warning-build", false }, /* no label names a failure */
+        { "--disk-full-open-quote-build", false },  /* the phrase inside a cut-off command's quote */
+        { "--disk-full-open-quote-colon-build", false } /* ": " and "error" inside that quote */
     };
     int wrong = 0;
     for (size_t i = 0u; i < sizeof(modes) / sizeof(modes[0]); ++i) {
@@ -2997,7 +3046,12 @@ int main(int argc, char *argv[]) {
         "--disk-full-error-path-build", "--disk-full-winerror-build",
         "--disk-full-make-stop-build", "--disk-full-localized-build",
         "--disk-full-helper-code-build", "--disk-full-continuing-build",
-        "--disk-full-cut-tail-build"
+        "--disk-full-cut-tail-build", "--winerror-112-build",
+        "--disk-full-warning-name-build", "--disk-full-localized-winerror-build",
+        "--disk-full-two-names-build", "--disk-full-hash-error-build",
+        "--disk-full-hash-error-phrase-build", "--disk-full-word-after-build",
+        "--disk-full-ignored-build", "--disk-full-localized-warning-build",
+        "--disk-full-open-quote-build", "--disk-full-open-quote-colon-build"
     };
     if (argc > 2) {
         for (size_t m = 0u; m < sizeof(failed_build_modes) / sizeof(failed_build_modes[0]); ++m) {
