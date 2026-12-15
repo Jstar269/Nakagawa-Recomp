@@ -546,22 +546,38 @@ data is missing, the subsequent launch can still stop.
 While a game has an installed package, its title page checks the inbox copy for that game, without changing
 anything. **Play** always starts the installed build. The page says one of these:
 
-- **A different build is waiting, with steps.** The inbox build passes the same checks **Import and play** runs,
-  judged only by the files its completion record lists, as Import copies only those. The steps are below. An
-  installed build that fails its own checks counts as different only when its completion record lists other
-  files; a damaged copy of the same build gets no notice.
+The page follows one rule. It tells you to remove an installed build only when every fact that advice
+depends on was read successfully, from the same files Remove and Import read; is still true after you follow
+the steps; and was read again rather than taken from an earlier check that skipped a file it could not open.
+Any doubt gives the "could not confirm" notice, which never asks you to delete anything.
+
+- **A different build is waiting, with steps.** The inbox build passes the checks **Import and play** runs,
+  judged only by the files its completion record lists, as Import copies only those. One shortcut: the page
+  matches the disc image against digests it remembered for the image's unchanged file, where Import reads the
+  image again in full. The steps are below. An installed build that fails its own checks counts as different
+  only when its completion record lists other files; a damaged copy of the same build gets no notice. The
+  steps are shown only when adding the disc again gives the game the same library entry (the same disc key,
+  catalogue title, executable and disc revision), and never for an experimental game, whose profile Remove
+  deletes and adding the disc writes again.
 - **A build is waiting, but it cannot replace the installed one from here.** Either its record of your disc
   does not match the one the app keeps, even only in formatting (Import keeps the record already in the app),
-  or another library entry uses the same disc ID (Remove then keeps the package, and Import is not offered).
-  No steps are shown.
+  or another library entry uses the same disc ID, in this app's library or in the library file Remove reads
+  again (Remove then keeps the package, and Import is not offered). No steps are shown.
 - **Some files are missing or still changing.** The copy is incomplete or still arriving. The page looks again
   every two seconds while it is open.
 - **It cannot be used.** The copy did not change while it was checked but fails the checks: it may be damaged
   or cut short, made from a different dump of the disc, built for another device, or built by a different
   Nakagawa version. Copy it again, or build it again on the PC from this disc with the matching version.
-- **Some files changed or could not be read.** A file of either build, the disc's records or the disc image
-  changed while the page checked them, or is there but could not be opened. No steps are shown; the page checks
-  again. When the page sees a change after showing steps, it hides them until the new check finishes.
+- **The app could not confirm that it can replace the installed build.** No steps are shown, and a second
+  line says why:
+  - a file the check reads (a listed file of either build, either identity record, an experimental game's
+    profile, the disc image or the library file) changed while it was checked, or is there but could not be
+    opened. The page checks again every two seconds. When the page sees a change after showing steps, it hides
+    them until the new check finishes;
+  - removing the game and adding the disc again would change what the check relied on: the game is
+    experimental, or the entry the disc image gives now differs from the one in the library;
+  - the installed build's completion record is missing or is not a valid list of files, so the two builds
+    cannot be compared.
 
 The steps, and what each one removes:
 

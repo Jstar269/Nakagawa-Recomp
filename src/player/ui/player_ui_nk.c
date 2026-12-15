@@ -124,6 +124,7 @@ typedef struct PlayerUiInboxJob {
     SDL_AtomicInt rechecking; /* the check found a change since `previous` */
     GameRecord game;
     char root[NK_MAX_PATH];
+    char library[NK_MAX_PATH]; /* the library file Remove reads again */
     const char *inbox;
     NkAndroidInboxReport previous;
     NkAndroidInboxReport report;
@@ -4165,7 +4166,8 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
 
 #if defined(__ANDROID__)
 /* How often an open title page looks at the inbox again. A look whose file metadata
-   matches the last finished check reuses it and hashes nothing. */
+   matches the last finished check reuses it once every file it read opens again: it
+   hashes only the inbox's identity record, and reads the library file. */
 #define PLAYER_UI_INBOX_RECHECK_MS 2000u
 
 static bool player_ui_nk_inbox_cancelled(void *user) {
@@ -4178,7 +4180,7 @@ static void player_ui_nk_inbox_rechecking(void *user) {
 
 static int SDLCALL player_ui_nk_inbox_worker(void *userdata) {
     PlayerUiInboxJob *job = userdata;
-    (void)player_android_package_recheck(job->inbox, job->root, &job->game,
+    (void)player_android_package_recheck(job->inbox, job->root, job->library, &job->game,
                                          player_ui_nk_inbox_cancelled,
                                          player_ui_nk_inbox_rechecking, job,
                                          &job->previous, &job->report);
@@ -4237,7 +4239,8 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     job->game = *game;
     job->inbox = nk_platform_android_package_inbox();
     if (same) job->previous = player->inbox_check.report;
-    if (!job->inbox || !player_app_data_root(app, job->root, sizeof(job->root))) {
+    if (!job->inbox || !player_app_data_root(app, job->root, sizeof(job->root)) ||
+        !player_android_inbox_library_path(app, job->library, sizeof(job->library))) {
         free(job);
         return;
     }

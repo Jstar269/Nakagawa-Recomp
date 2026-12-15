@@ -433,9 +433,9 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_TITLE_ACH_256,
                FLOW_PAGE_TITLE_INBOX } FlowCase;
 
-/* Which notice state FLOW_PAGE_TITLE_INBOX draws (0: the steps; 1 to 5: the others). */
+/* Which notice state FLOW_PAGE_TITLE_INBOX draws (0: the steps; 1 to 7: the others). */
 static int g_inbox_case = 0;
-#define INBOX_CASES 6
+#define INBOX_CASES 8
 
 /* The window size the game-found and Settings cases lay out for. */
 static float g_flow_width = 1280.0f;
@@ -1310,7 +1310,9 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
                 {NK_UI_STR(TITLE_INBOX_DIFFERENT), NK_UI_STR(TITLE_INBOX_BLOCKED_SHARED), false},
                 {NK_UI_STR(TITLE_INBOX_ARRIVING), NULL, false},
                 {NK_UI_STR(TITLE_INBOX_UNUSABLE), NULL, false},
-                {NK_UI_STR(TITLE_INBOX_UNKNOWN), NULL, false},
+                {NK_UI_STR(TITLE_INBOX_UNKNOWN), NK_UI_STR(TITLE_INBOX_UNKNOWN_READ), false},
+                {NK_UI_STR(TITLE_INBOX_UNKNOWN), NK_UI_STR(TITLE_INBOX_UNKNOWN_AFTER), false},
+                {NK_UI_STR(TITLE_INBOX_UNKNOWN), NK_UI_STR(TITLE_INBOX_UNKNOWN_INSTALLED), false},
             };
             title.android_inbox_state = cases[g_inbox_case].state;
             title.android_inbox_plays = NK_UI_STR(TITLE_INBOX_PLAYS);

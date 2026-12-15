@@ -359,16 +359,26 @@ typedef enum {
     NK_ANDROID_INBOX_NONE = 0, /* No installed/inbox pair to compare. */
     NK_ANDROID_INBOX_SAME,
     NK_ANDROID_INBOX_DIFFERENT, /* differs, and Import would accept it */
-    NK_ANDROID_INBOX_UNKNOWN,   /* a file changed during the check, or is there but unreadable */
+    NK_ANDROID_INBOX_UNKNOWN,   /* not confirmed: no steps (`doubt` says why) */
     NK_ANDROID_INBOX_ARRIVING,  /* inbox files missing, or changing while read */
     NK_ANDROID_INBOX_UNUSABLE,  /* complete and unchanged, but Import would refuse it */
     NK_ANDROID_INBOX_BLOCKED,   /* differs, but Import refuses its identity record */
     NK_ANDROID_INBOX_CANCELLED
 } NkAndroidInboxComparison;
 
+/* Why a result is UNKNOWN. READ is looked at again on every check; the others hold for
+ * as long as the stamp does. */
+typedef enum {
+    NK_ANDROID_INBOX_DOUBT_READ = 0, /* a file it reads changed, or is there but unreadable */
+    NK_ANDROID_INBOX_DOUBT_AFTER,    /* the steps change a fact it read (the player's check) */
+    NK_ANDROID_INBOX_DOUBT_INSTALLED /* the installed build's file list is missing or invalid */
+} NkAndroidInboxDoubt;
+
 typedef struct {
     NkAndroidInboxComparison result;
+    NkAndroidInboxDoubt doubt; /* for UNKNOWN */
     bool installed_plays; /* the installed package passed the launch validator */
+    bool library_shared;  /* the player's: the library file holds another image of the disc */
     bool stamp_ok;
     char stamp[65];       /* file metadata of both trees and the disc image */
 } NkAndroidInboxReport;
@@ -376,11 +386,12 @@ typedef struct {
 /* Read-only package comparison, not approval to import or launch. The inbox
  * package goes through Import's own acceptance check (package_import_check), read
  * as Import's staging copy of it (only the files its completion record lists). A
- * `previous` report with the same stamp is reused, as the validation cache does;
- * otherwise `rechecking` (may be NULL) is called before anything is validated, and a
- * result is given only if every input still has its first stamp afterwards. `cancel`
- * stops a package hash within one 32 KiB read (source-media hashing reads 1 MiB). Both
- * callbacks get `cancel_user`. */
+ * `previous` report with the same stamp is reused, as the validation cache does, but
+ * only after every file the decision reads opens again; otherwise `rechecking` (may be
+ * NULL) is called before anything is validated, and a result is given only if every
+ * input still has its first stamp afterwards. `cancel` stops a package hash within one
+ * 32 KiB read (source-media hashing reads 1 MiB). Both callbacks get `cancel_user`.
+ * The player's rule for the steps is at player_android_package_recheck. */
 NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     const char *inbox, const char *root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
