@@ -2724,11 +2724,24 @@ typedef struct {
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
 #if defined(__ANDROID__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
-NkAndroidInboxComparison player_android_package_probe(const char *inbox, const char *root,
-                                                       const GameRecord *game);
+NkAndroidInboxComparison player_android_package_probe(
+    const char *inbox, const char *root, const GameRecord *game,
+    bool (*cancel)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
 bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown);
-const char *player_android_inbox_notice(const GameRecord *checked, const GameRecord *shown,
-                                        NkAndroidInboxComparison comparison);
+/* What the title page says, in the order it is drawn; NULL lines are not drawn. The
+   steps (before, steps) are given only where Import would accept the build and no
+   other library entry shares the disc ID (Remove keeps a shared package). */
+typedef struct {
+    const char *state;
+    const char *plays;
+    const char *reason;
+    const char *before;
+    const char *steps;
+} PlayerAndroidInboxNotice;
+bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *shown,
+                                 const NkAndroidInboxReport *report, bool disc_id_shared,
+                                 PlayerAndroidInboxNotice *out);
 #endif
 void player_launch_work_run(PlayerLaunchWork *work);
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work);

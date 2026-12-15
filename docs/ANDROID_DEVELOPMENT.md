@@ -543,8 +543,30 @@ the game through the normal Play path. A different existing identity record is n
 disc before importing. Import installs the package without adding the disc or staging its game data; if required
 data is missing, the subsequent launch can still stop.
 
-If the title page says a different package is waiting in the inbox, **Play** still uses the installed build.
-If the page says it could not compare the package yet, finish copying both folders and open the title page again.
+While a game has an installed package, its title page checks the inbox copy for that game, without changing
+anything. **Play** always starts the installed build. The page says one of these:
+
+- **A different build is waiting, with steps.** The inbox build passes the same checks **Import and play** runs.
+  The steps are below.
+- **A different build is waiting, but it cannot replace the installed one from here.** Either the inbox build was
+  made from a different record of your disc (Import keeps the record already in the app), or another library
+  entry uses the same disc ID (Remove then keeps the package, and Import is not offered). No steps are shown.
+- **Some files are missing or still changing.** The copy is incomplete or still arriving. The page looks again
+  every two seconds while it is open.
+- **This version of the app cannot use it.** The copy is complete but fails the checks; build it again on the PC
+  with the matching Nakagawa version.
+
+The steps, and what each one removes:
+
+1. **Stop the game.** Removes nothing.
+2. **Remove from library**, with every delete option left unticked. Removes the installed build, its enhanced
+   variants and build caches, the game's extracted files except its Memory Stick folder, and the library entry.
+   It also removes the app's own copy of the disc image, if it made one when you added the disc, so keep the
+   original disc image file. It keeps your saves, the expanded disc copy, the decrypted files and the disc's
+   identity record.
+3. **Add the original disc image again.** Removes nothing.
+4. **Import and play.** Installs the inbox build after checking it again. The old build is already gone at
+   this point; if this check fails, the game has no build until a working one is in the inbox.
 
 A build on the phone also needs a C compiler, GNU Make and CPython in the APK. Android lets an
 app run only the programs it ships in its native library folder, so those would ship there as

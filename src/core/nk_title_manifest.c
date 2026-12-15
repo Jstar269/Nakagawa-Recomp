@@ -2291,6 +2291,12 @@ static bool nk_manifest_json_escape(const char *source, char *out, size_t out_le
 
 static NkTitleManifestCancelFn s_manifest_cancel_check = NULL;
 static void *s_manifest_cancel_user = NULL;
+#if defined(__ANDROID__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* The inbox comparison's own stop, for its thread only: leaving the title page
+ * stops that comparison and nothing else. */
+static _Thread_local NkTitleManifestCancelFn s_thread_cancel_check = NULL;
+static _Thread_local void *s_thread_cancel_user = NULL;
+#endif
 
 void nk_title_manifest_set_cancel_check(NkTitleManifestCancelFn cancelled, void *user) {
     s_manifest_cancel_check = cancelled;
@@ -2298,6 +2304,9 @@ void nk_title_manifest_set_cancel_check(NkTitleManifestCancelFn cancelled, void 
 }
 
 static bool manifest_cancelled(void) {
+#if defined(__ANDROID__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (s_thread_cancel_check != NULL && s_thread_cancel_check(s_thread_cancel_user)) return true;
+#endif
     return s_manifest_cancel_check != NULL && s_manifest_cancel_check(s_manifest_cancel_user);
 }
 
@@ -3212,6 +3221,15 @@ void nk_title_manifest_test_set_validation_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx) {
     s_package_validation_checkpoint = checkpoint;
     s_package_validation_checkpoint_ctx = ctx;
+}
+
+static NkPackageValidationCheckpointFn s_android_inbox_checkpoint = NULL;
+static void *s_android_inbox_checkpoint_ctx = NULL;
+
+void nk_title_manifest_test_set_android_inbox_checkpoint(
+    NkPackageValidationCheckpointFn checkpoint, void *ctx) {
+    s_android_inbox_checkpoint = checkpoint;
+    s_android_inbox_checkpoint_ctx = ctx;
 }
 
 bool nk_title_manifest_test_package_cache_entry(uint64_t *out_catalog_epoch,
@@ -5949,13 +5967,15 @@ static NkRuntimePackageStatus validate_aot_package_with(
     uint32_t player_abi_version,
     NkSourceMediaCheck media_check,
     NkRuntimePackageInfo *out_info,
+    PackageComparisonSnapshot *comparison,
     char *reason,
     size_t reason_size
 ) {
     NkRuntimePackageStatus status = nk_title_manifest_validate_aot_package_checked(
         user_data_root, disc_id, enhancement_package_id, title_id, is_experimental,
         selected_executable,
-        current_disc_version, source_iso_path, player_abi_version, media_check, out_info, NULL,
+        current_disc_version, source_iso_path, player_abi_version, media_check, out_info,
+        comparison,
         reason, reason_size);
     if (status != NK_RUNTIME_PACKAGE_OK && manifest_cancelled()) {
         if (out_info) memset(out_info, 0, sizeof(*out_info));
@@ -5985,7 +6005,7 @@ NkRuntimePackageStatus nk_title_manifest_validate_aot_package(
     return validate_aot_package_with(
         user_data_root, disc_id, enhancement_package_id, title_id, is_experimental,
         selected_executable, current_disc_version, source_iso_path, player_abi_version,
-        NK_SOURCE_MEDIA_FULL, out_info, reason, reason_size);
+        NK_SOURCE_MEDIA_FULL, out_info, NULL, reason, reason_size);
 }
 
 /* A screen's status: a display shortcut, never a reason to start a game. */
@@ -6006,7 +6026,7 @@ NkRuntimePackageStatus nk_title_manifest_validate_aot_package_for_display(
     return validate_aot_package_with(
         user_data_root, disc_id, enhancement_package_id, title_id, is_experimental,
         selected_executable, current_disc_version, source_iso_path, player_abi_version,
-        NK_SOURCE_MEDIA_DISPLAY, out_info, reason, reason_size);
+        NK_SOURCE_MEDIA_DISPLAY, out_info, NULL, reason, reason_size);
 }
 
 static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
@@ -6532,6 +6552,56 @@ static bool package_import_modules_match(const char *package, const char *identi
     return ok;
 }
 
+typedef enum {
+    PACKAGE_IMPORT_OK = 0,
+    PACKAGE_IMPORT_INVALID,
+    PACKAGE_IMPORT_IDENTITY_CONFLICT
+} PackageImportCheck;
+
+/* What Import accepts, read-only and in one place: the package and identity under
+ * source_root (Import's private staging copy, or the inbox for the title page's
+ * notice), and the library's identity record under user_data_root, which Import
+ * never replaces when it differs (package_import_install_identity). */
+static PackageImportCheck package_import_check(
+    const char *source_root, const char *user_data_root, const char *disc,
+    const char *title_id, bool is_experimental, const char *selected_executable,
+    const char *disc_version, const char *iso_path, uint32_t player_abi_version,
+    NkSourceMediaCheck media_check, NkRuntimePackageInfo *info,
+    PackageComparisonSnapshot *snapshot, char *reason, size_t reason_size) {
+    char identity[NK_MAX_PATH * 2], relative[80], existing[NK_MAX_PATH * 2];
+    char expected[65], actual[65];
+    reason[0] = '\0';
+    if (validate_aot_package_with(source_root, disc, NULL, title_id, is_experimental,
+            selected_executable, disc_version, iso_path, player_abi_version, media_check,
+            info, snapshot, reason, reason_size) != NK_RUNTIME_PACKAGE_OK) {
+        return PACKAGE_IMPORT_INVALID;
+    }
+    if (!package_import_is_arm64_library(info->executable_path)) {
+        snprintf(reason, reason_size,
+                 "The inbox package does not contain an arm64 Android shared library.");
+        return PACKAGE_IMPORT_INVALID;
+    }
+    reason[0] = '\0';
+    if (!package_local_identity_file(source_root, disc, identity) ||
+        !package_import_modules_match(info->package_root, identity,
+            snapshot ? obj_get(snapshot->completion, "artifacts") : NULL, reason, reason_size)) {
+        if (!reason[0]) snprintf(reason, reason_size,
+            "The imported title input identity could not be read to verify its guest modules.");
+        return PACKAGE_IMPORT_INVALID;
+    }
+    snprintf(relative, sizeof(relative), "title-input-identities/%s/title-input-identity.json", disc);
+    if (!package_join_path(existing, sizeof(existing), user_data_root, relative) ||
+        (!nk_platform_path_missing(existing) &&
+         (!package_local_identity_file(user_data_root, disc, existing) ||
+          !package_hash_file(identity, expected) || !package_hash_file(existing, actual) ||
+          strcmp(expected, actual) != 0))) {
+        snprintf(reason, reason_size,
+                 "The inbox identity could not be installed or conflicts with the library identity.");
+        return PACKAGE_IMPORT_IDENTITY_CONFLICT;
+    }
+    return PACKAGE_IMPORT_OK;
+}
+
 #if defined(__ANDROID__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
 static bool package_comparison_still_current(const PackageComparisonSnapshot *snapshot,
                                              const char *root, const char *disc,
@@ -6569,49 +6639,122 @@ static bool package_comparison_equal(const PackageComparisonSnapshot *a,
     return true;
 }
 
+/* The metadata of one tree's listed artifacts, completion record and identity
+ * bytes; false while any of them is missing or unreadable. */
+static bool android_inbox_tree_stamp(const char *base, const char *disc, char out[65]) {
+    char package[NK_MAX_PATH * 2], relative[32], identity[NK_MAX_PATH * 2];
+    char files[65], manifest[65], identity_hash[65];
+    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    if (!package_join_path(package, sizeof(package), base, relative) ||
+        !package_completion_identity(package, files, manifest) ||
+        !package_local_identity_file(base, disc, identity) ||
+        !package_hash_file(identity, identity_hash)) return false;
+    NkSha256 ctx;
+    nk_sha256_init(&ctx);
+    nk_sha256_update(&ctx, (const uint8_t *)files, 64);
+    nk_sha256_update(&ctx, (const uint8_t *)manifest, 64);
+    nk_sha256_update(&ctx, (const uint8_t *)identity_hash, 64);
+    package_identity_finish(&ctx, out);
+    return true;
+}
+
+static bool android_inbox_result_final(NkAndroidInboxComparison result) {
+    return result == NK_ANDROID_INBOX_SAME || result == NK_ANDROID_INBOX_DIFFERENT ||
+           result == NK_ANDROID_INBOX_BLOCKED || result == NK_ANDROID_INBOX_UNUSABLE;
+}
+
 NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     const char *inbox, const char *root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
-    const char *disc_version, const char *iso_path, uint32_t player_abi_version) {
+    const char *disc_version, const char *iso_path, uint32_t player_abi_version,
+    bool (*cancel)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
     char disc[10], relative[32], paths[2][NK_MAX_PATH * 2];
+    char installed_stamp[65], inbox_before[65], inbox_after[65], reason[1024];
     const char *roots[] = {root, inbox};
-    if (!nk_manifest_normalize_disc_id(disc_id, disc)) return NK_ANDROID_INBOX_NONE;
+    memset(out, 0, sizeof(*out));
+    if (!nk_manifest_normalize_disc_id(disc_id, disc)) return out->result;
     snprintf(relative, sizeof(relative), "packages/%s", disc);
     for (size_t i = 0; i < 2; ++i) {
         if (!package_join_path(paths[i], sizeof(paths[i]), roots[i], relative) ||
-            nk_platform_path_missing(paths[i])) return NK_ANDROID_INBOX_NONE;
+            nk_platform_path_missing(paths[i])) return out->result;
     }
-    NkAndroidInboxComparison result = NK_ANDROID_INBOX_UNKNOWN;
     PackageComparisonSnapshot snapshots[2] = {0};
     NkRuntimePackageInfo packages[2];
-    for (size_t i = 0; i < 2; ++i) {
-        char identity[NK_MAX_PATH * 2], error[512];
-        snapshots[i].profile_root = root;
-        if (!nk_platform_dir_exists(paths[i]) || package_path_is_symlink(paths[i]) ||
-            !package_path_is_within(roots[i], paths[i]) ||
-            !package_local_identity_file(roots[i], disc, identity) ||
-            nk_title_manifest_validate_aot_package_checked(
-                roots[i], disc, NULL, title_id, is_experimental, selected_executable,
-                disc_version, iso_path, player_abi_version, NK_SOURCE_MEDIA_DISPLAY,
-                &packages[i], &snapshots[i], error, sizeof(error)) != NK_RUNTIME_PACKAGE_OK ||
-            !package_import_is_arm64_library(packages[i].executable_path) ||
-            !package_import_modules_match(packages[i].package_root, identity,
-                obj_get(snapshots[i].completion, "artifacts"), error, sizeof(error))) goto done;
+    PackageImportCheck check;
+    s_thread_cancel_check = cancel;
+    s_thread_cancel_user = cancel_user;
+    snapshots[0].profile_root = snapshots[1].profile_root = root;
+    out->result = NK_ANDROID_INBOX_ARRIVING;
+    /* The inbox's copy is still arriving while any listed file, its completion
+     * record or its identity record is missing or unreadable. */
+    if (!nk_platform_dir_exists(paths[1]) || package_path_is_symlink(paths[1]) ||
+        !package_path_is_within(inbox, paths[1]) ||
+        !android_inbox_tree_stamp(inbox, disc, inbox_before)) goto done;
+    {
+        /* Metadata names a state to reuse a result for, as the validation cache's key
+         * does; it never decides whether the two builds are the same. */
+        PackageFileIdentity image;
+        bool installed_ok = android_inbox_tree_stamp(root, disc, installed_stamp);
+        NkSha256 ctx;
+        nk_sha256_init(&ctx);
+        nk_sha256_update(&ctx, (const uint8_t *)inbox_before, 64);
+        if (installed_ok) nk_sha256_update(&ctx, (const uint8_t *)installed_stamp, 64);
+        nk_sha256_update(&ctx, (const uint8_t *)iso_path, strlen(iso_path) + 1u);
+        out->stamp_ok = installed_ok && package_file_identity(iso_path, &image);
+        if (out->stamp_ok) package_identity_update_file(&ctx, "image", &image);
+        package_identity_finish(&ctx, out->stamp);
     }
-    /* Metadata is only a stability check within each tree, never evidence that
-     * the two packages are equal or different. */
-    if (package_comparison_still_current(&snapshots[0], root, disc, &packages[0]) &&
-        package_comparison_still_current(&snapshots[1], inbox, disc, &packages[1])) {
-        result = package_comparison_equal(&snapshots[0], &snapshots[1])
-            ? NK_ANDROID_INBOX_SAME : NK_ANDROID_INBOX_DIFFERENT;
+    if (out->stamp_ok && previous && previous->stamp_ok &&
+        android_inbox_result_final(previous->result) &&
+        strcmp(previous->stamp, out->stamp) == 0) {
+        *out = *previous;
+        goto done;
     }
+    out->installed_plays = validate_aot_package_with(
+        root, disc, NULL, title_id, is_experimental, selected_executable, disc_version,
+        iso_path, player_abi_version, NK_SOURCE_MEDIA_DISPLAY, &packages[0], &snapshots[0],
+        reason, sizeof(reason)) == NK_RUNTIME_PACKAGE_OK;
+    if (manifest_cancelled()) goto cancelled;
+    check = package_import_check(inbox, root, disc, title_id, is_experimental,
+        selected_executable, disc_version, iso_path, player_abi_version,
+        NK_SOURCE_MEDIA_DISPLAY, &packages[1], &snapshots[1], reason, sizeof(reason));
+    if (manifest_cancelled()) goto cancelled;
+    if (check == PACKAGE_IMPORT_INVALID) {
+        /* Refused: a copy that changed while it was read is still arriving; one that
+         * stayed the same is a package this app cannot use. */
+        out->result = android_inbox_tree_stamp(inbox, disc, inbox_after) &&
+                      strcmp(inbox_before, inbox_after) == 0
+            ? NK_ANDROID_INBOX_UNUSABLE : NK_ANDROID_INBOX_ARRIVING;
+        goto done;
+    }
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    if (s_android_inbox_checkpoint) s_android_inbox_checkpoint(s_android_inbox_checkpoint_ctx);
+#endif
+    out->result = NK_ANDROID_INBOX_UNKNOWN;
+    if (!package_comparison_still_current(&snapshots[1], inbox, disc, &packages[1]) ||
+        (out->installed_plays &&
+         !package_comparison_still_current(&snapshots[0], root, disc, &packages[0]))) goto done;
+    if (check == PACKAGE_IMPORT_IDENTITY_CONFLICT) out->result = NK_ANDROID_INBOX_BLOCKED;
+    else if (out->installed_plays && package_comparison_equal(&snapshots[0], &snapshots[1]))
+        out->result = NK_ANDROID_INBOX_SAME;
+    else out->result = NK_ANDROID_INBOX_DIFFERENT;
+    goto done;
+cancelled:
 done:
+    /* A stopped hash reads as a missing or changed file: the stop decides. */
+    if (manifest_cancelled()) {
+        out->result = NK_ANDROID_INBOX_CANCELLED;
+        out->stamp_ok = false;
+    }
+    s_thread_cancel_check = NULL;
+    s_thread_cancel_user = NULL;
     for (size_t i = 0; i < 2; ++i) {
         json_free(snapshots[i].package);
         json_free(snapshots[i].report);
         json_free(snapshots[i].completion);
     }
-    return result;
+    return out->result;
 }
 #endif
 
@@ -6683,19 +6826,14 @@ bool nk_title_manifest_import_android_package(
         if (!package_import_copy(user_data_root, staging, profile)) goto done;
     }
     NkRuntimePackageInfo info;
-    if (nk_title_manifest_validate_aot_package(
-            staging, disc, NULL, title_id, is_experimental, selected_executable,
-            disc_version, iso_path, player_abi_version, &info, reason, reason_size)
-        != NK_RUNTIME_PACKAGE_OK) {
-        failure = NULL; /* The normal validator supplied the exact reason. */
-        goto done;
-    }
-    failure = "The inbox package does not contain an arm64 Android shared library.";
-    if (!package_import_is_arm64_library(info.executable_path)) goto done;
-    if (reason && reason_size) reason[0] = '\0';
-    if (!package_import_modules_match(staged_package, staged_identity, NULL, reason, reason_size)) {
-        failure = reason && reason_size && reason[0] ? NULL
-            : "The imported title input identity could not be read to verify its guest modules.";
+    char check_reason[1024];
+    /* The title page's notice runs this same check on the inbox (#4498). */
+    if (package_import_check(staging, user_data_root, disc, title_id, is_experimental,
+            selected_executable, disc_version, iso_path, player_abi_version,
+            NK_SOURCE_MEDIA_FULL, &info, NULL, check_reason, sizeof(check_reason))
+        != PACKAGE_IMPORT_OK) {
+        failure = NULL; /* The shared check supplied the exact reason. */
+        if (reason && reason_size) snprintf(reason, reason_size, "%s", check_reason);
         goto done;
     }
     failure = "The inbox identity could not be installed or conflicts with the library identity.";

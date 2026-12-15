@@ -430,8 +430,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_FAILED_FRAME,
                /* A game's page listing the largest set the player keeps (256 rows, #1316),
                   checked by its own test rather than by every sweep. */
-                FLOW_PAGE_TITLE_ACH_256,
-                FLOW_PAGE_TITLE_INBOX } FlowCase;
+               FLOW_PAGE_TITLE_ACH_256,
+               FLOW_PAGE_TITLE_INBOX } FlowCase;
 
 /* The window size the game-found and Settings cases lay out for. */
 static float g_flow_width = 1280.0f;
@@ -1299,8 +1299,10 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             fixture.primary_action = PLAYER_UI_PRIMARY_PLAY;
             fixture.primary_action_enabled = true;
             fixture.package_state = PLAYER_UI_PACKAGE_READY;
-            title.android_inbox_notice = NK_UI_STR(TITLE_INBOX_DIFFERENT);
-            title.android_inbox_different = true;
+            title.android_inbox_state = NK_UI_STR(TITLE_INBOX_DIFFERENT);
+            title.android_inbox_plays = NK_UI_STR(TITLE_INBOX_PLAYS);
+            title.android_inbox_before = NK_UI_STR(TITLE_INBOX_BEFORE);
+            title.android_inbox_steps = NK_UI_STR(TITLE_INBOX_STEPS);
         } else if (which == FLOW_PAGE_TITLE_FONT_NOTE) {
             title.font_note_text = PLAYER_FONT_NOTE_TEXT;
         }
@@ -8674,16 +8676,45 @@ static void test_title_render_notice_full_text(void) {
     }
 }
 
+/* Whether the first visible part of a run starting with `prefix` shows at rest: drawn and
+   not clipped away (a run that wraps may continue below the fold). */
+static bool draw_shows_start(const NkUiDrawList *draw, const char *prefix) {
+    const size_t length = strlen(prefix);
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiTextRun *run = draw->cmd[i].kind == NK_UI_DRAW_TEXT
+                                     ? (const NkUiTextRun *)draw->cmd[i].custom : NULL;
+        if (run != NULL && run->text != NULL && run->length >= length &&
+            memcmp(run->text, prefix, length) == 0) return command_shows(&draw->cmd[i]);
+    }
+    return false;
+}
+
 static void test_title_android_inbox_notice(void) {
-    static const char *const ends[] = {"inbox.", "changed.", "unticked.", "Import", "checked."};
+    /* Last words of each line: a wrapped line is drawn as several runs. */
+    static const char *const ends[] = {"changed.", "build.", "kept.", "play."};
+    static const struct { int w, h, pct; } sizes[] = {
+        {640, 480, 100}, {640, 480, 150}, {960, 540, 150}};
     const NkUiId body = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u);
-    CHECK(flow_case_text_whole(FLOW_PAGE_TITLE_INBOX, 640, 480, body,
-                               ends, sizeof(ends) / sizeof(ends[0])),
-          "at the minimum window size the inbox notice and all steps can be read without truncation");
+    int saved = g_flow_text_size_pct;
     NkUi *ui = NULL;
-    const NkUiDrawList *draw = flow_case_layout(FLOW_PAGE_TITLE_INBOX, 640, 480, &ui);
-    CHECK(draw && ui && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY,
-          "Play stays the default controller focus at the minimum size");
+    const NkUiDrawList *draw = NULL;
+    for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        g_flow_text_size_pct = sizes[s].pct;
+        CHECK(flow_case_text_whole(FLOW_PAGE_TITLE_INBOX, sizes[s].w, sizes[s].h, body,
+                                   ends, sizeof(ends) / sizeof(ends[0])),
+              "the whole inbox notice can be read without truncation");
+        /* At rest, before any scrolling: the notice and the warning before the steps. */
+        draw = flow_case_layout(FLOW_PAGE_TITLE_INBOX, sizes[s].w, sizes[s].h, &ui);
+        CHECK(draw_shows_start(draw, "A different build") &&
+                  draw_shows_start(draw, "Switching deletes the old build"),
+              "the notice and its warning show at rest, above the prompt bar");
+        CHECK(draw && ui && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY,
+              "Play stays the default controller focus");
+        nk_ui_destroy(ui);
+        ui = NULL;
+    }
+    g_flow_text_size_pct = saved;
+    draw = flow_case_layout(FLOW_PAGE_TITLE_INBOX, 640, 480, &ui);
     if (ui) {
         NkUiViewport viewport = launcher_viewport(640, 480, 1.0f);
         NkUiScale scale = nk_ui_scale_for_viewport(&viewport);

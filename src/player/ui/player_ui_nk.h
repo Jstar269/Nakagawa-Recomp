@@ -1276,8 +1276,12 @@ typedef struct {
 
 typedef struct {
     const PlayerUiTitle *title;
-    const char *android_inbox_notice;
-    bool android_inbox_different;
+    /* The Android inbox notice (#4498), in drawing order; NULL lines are not drawn. */
+    const char *android_inbox_state;
+    const char *android_inbox_plays;
+    const char *android_inbox_reason;
+    const char *android_inbox_before;
+    const char *android_inbox_steps;
     size_t title_index;
     const char *achievements_status; /* the signed-in game's achievement status, or NULL */
     /* Why nothing is earned now (cheats on, the 60 FPS game-logic package), or NULL: the card

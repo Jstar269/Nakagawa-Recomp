@@ -32,6 +32,8 @@
 #define TITLE_ID_INBOX_NOTICE TITLE_ID(0x0000D1u)
 #define TITLE_ID_INBOX_STEPS TITLE_ID(0x0000D2u)
 #define TITLE_ID_INBOX_WARNING TITLE_ID(0x0000D3u)
+#define TITLE_ID_INBOX_PLAYS TITLE_ID(0x0000D4u)
+#define TITLE_ID_INBOX_REASON TITLE_ID(0x0000D5u)
 #define TITLE_ID_NOTE TITLE_ID(0x00000Bu)
 #define TITLE_ID_NOTE_TEXT TITLE_ID(0x00000Cu)
 #define TITLE_ID_CRUMB TITLE_ID(0x000002u)
@@ -685,16 +687,6 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         nk_ui_end_container(ui);
                     }
                 }
-                if (model->android_inbox_notice) {
-                    nk_ui_text_role(ui, TITLE_ID_INBOX_NOTICE, model->android_inbox_notice,
-                                    NK_UI_TYPE_BODY_S, theme->paper);
-                    if (model->android_inbox_different) {
-                        nk_ui_text_role(ui, TITLE_ID_INBOX_STEPS, NK_UI_STR(TITLE_INBOX_STEPS),
-                                        NK_UI_TYPE_BODY_S, theme->paper);
-                        nk_ui_text_role(ui, TITLE_ID_INBOX_WARNING, NK_UI_STR(TITLE_INBOX_WARNING),
-                                        NK_UI_TYPE_BODY_S, theme->muted);
-                    }
-                }
                 nk_ui_end_container(ui);
             }
             nk_ui_end_container(ui);
@@ -724,6 +716,23 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             }
             /* Disc verification: what the badge's Verified retail, Modified
                disc or Unknown dump means for this image. */
+            /* The Android inbox notice (#4498) sits high in the main column, so its first
+               lines, and the warning before any step, show at rest on a small screen. */
+            if (model->android_inbox_state != NULL) {
+                const struct { NkUiId id; const char *text; uint32_t rgba; } lines[] = {
+                    {TITLE_ID_INBOX_NOTICE, model->android_inbox_state, theme->paper},
+                    {TITLE_ID_INBOX_PLAYS, model->android_inbox_plays, theme->muted},
+                    {TITLE_ID_INBOX_REASON, model->android_inbox_reason, theme->muted},
+                    {TITLE_ID_INBOX_WARNING, model->android_inbox_before, theme->warning},
+                    {TITLE_ID_INBOX_STEPS, model->android_inbox_steps, theme->paper},
+                };
+                for (size_t i = 0u; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+                    if (lines[i].text != NULL) {
+                        nk_ui_text_role(ui, lines[i].id, lines[i].text, NK_UI_TYPE_BODY_S,
+                                        lines[i].rgba);
+                    }
+                }
+            }
             if (title->disc_check_note != NULL && title->disc_check_note[0] != '\0') {
                 nk_ui_text_role(ui, PLAYER_UI_ID_DISC_VERIFY_TITLE_NOTE, title->disc_check_note,
                                 NK_UI_TYPE_BODY_S, theme->muted);

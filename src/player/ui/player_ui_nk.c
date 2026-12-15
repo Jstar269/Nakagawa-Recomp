@@ -115,6 +115,20 @@ static const PlayerUiCompatibilityRecord s_compatibility_records[] = {
 /* The graphics preset's note: room for both refusal paragraphs (player_app_graphics_preset_note). */
 #define PLAYER_UI_PRESET_NOTE_CAP 512
 
+#if defined(__ANDROID__)
+/* One title-page inbox check (#4498): its own copy of the game and its own stop. */
+typedef struct PlayerUiInboxJob {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancel;
+    GameRecord game;
+    char root[NK_MAX_PATH];
+    const char *inbox;
+    NkAndroidInboxReport previous;
+    NkAndroidInboxReport report;
+} PlayerUiInboxJob;
+#endif
+
 struct PlayerUiNk {
     SDL_Window *window;     /* the launcher window: Settings reads its display's refresh rate */
     bool clock_held;        /* frames are drawn at held_clock_s, not the time of day (#2124) */
@@ -127,13 +141,13 @@ struct PlayerUiNk {
     NkUiRouter *router;
 #if defined(__ANDROID__)
     struct {
-        SDL_Thread *thread;
-        SDL_AtomicInt done;
-        GameRecord game;
-        char root[NK_MAX_PATH];
-        const char *inbox;
-        NkAndroidInboxComparison result;
-        bool left_title;
+        struct PlayerUiInboxJob *job; /* the check running now, or NULL */
+        GameRecord game;              /* the game `report` is for */
+        NkAndroidInboxReport report;
+        bool report_valid;            /* `report` is a finished check of `game` */
+        bool checked_this_visit;      /* a check started on this title-page visit finished */
+        bool visit;                   /* the title page is open */
+        uint64_t next_ms;             /* when to look at the inbox again */
     } inbox_check;
 #endif
     NkUiViewport viewport;
@@ -762,7 +776,12 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
 void player_ui_nk_destroy(PlayerUiNk *player) {
     if (player == NULL) return;
 #if defined(__ANDROID__)
-    if (player->inbox_check.thread) SDL_WaitThread(player->inbox_check.thread, NULL);
+    if (player->inbox_check.job) {
+        /* Bounded: the cancel stops the check's hashing within one 32 KiB read. */
+        SDL_SetAtomicInt(&player->inbox_check.job->cancel, 1);
+        SDL_WaitThread(player->inbox_check.job->thread, NULL);
+        free(player->inbox_check.job);
+    }
 #endif
     player_ui_sign_in_wipe(&player->ra_form);
     /* The editor's buffer may still hold a password typed into it. */
@@ -4143,42 +4162,79 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
 }
 
 #if defined(__ANDROID__)
+/* How often an open title page looks at the inbox again. A look whose file metadata
+   matches the last finished check reuses it and hashes nothing. */
+#define PLAYER_UI_INBOX_RECHECK_MS 2000u
+
+static bool player_ui_nk_inbox_cancelled(void *user) {
+    return SDL_GetAtomicInt(&((PlayerUiInboxJob *)user)->cancel) != 0;
+}
+
 static int SDLCALL player_ui_nk_inbox_worker(void *userdata) {
-    PlayerUiNk *player = userdata;
-    player->inbox_check.result = player_android_package_probe(
-        player->inbox_check.inbox, player->inbox_check.root, &player->inbox_check.game);
-    SDL_SetAtomicInt(&player->inbox_check.done, 1);
+    PlayerUiInboxJob *job = userdata;
+    (void)player_android_package_probe(job->inbox, job->root, &job->game,
+                                       player_ui_nk_inbox_cancelled, job,
+                                       &job->previous, &job->report);
+    SDL_SetAtomicInt(&job->done, 1);
     return 0;
 }
 
-/* Called by the event loop, outside layout and painting. An older visit may
- * finish in the background, but only this visit's matching game can show it. */
+/* Called by the event loop, outside layout and painting. Leaving the page, or a
+ * different game's page, cancels the check; only a check of this visit's game is
+ * ever shown. */
 void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     if (!player) return;
+    uint64_t now = SDL_GetTicks();
     int index = app->selected_game_index;
-    if (nk_ui_router_current(player->router) != PLAYER_UI_ROUTE_TITLE ||
-        index < 0 || index >= app->game_count) {
-        player->inbox_check.left_title = true;
+    bool on_page = nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_TITLE &&
+                   index >= 0 && index < app->game_count;
+    const GameRecord *game = on_page ? &app->games[index] : NULL;
+    PlayerUiInboxJob *job = player->inbox_check.job;
+    if (!on_page) {
+        player->inbox_check.visit = false;
+        player->inbox_check.checked_this_visit = false;
+    }
+    if (job) {
+        if (!on_page || !player_android_inbox_same_game(&job->game, game))
+            SDL_SetAtomicInt(&job->cancel, 1);
+        if (!SDL_GetAtomicInt(&job->done)) return;
+        SDL_WaitThread(job->thread, NULL);
+        if (!SDL_GetAtomicInt(&job->cancel) && job->report.result != NK_ANDROID_INBOX_CANCELLED) {
+            player->inbox_check.game = job->game;
+            player->inbox_check.report = job->report;
+            player->inbox_check.report_valid = true;
+            player->inbox_check.checked_this_visit = true;
+            player_ui_nk_request_present(player);
+        }
+        free(job);
+        player->inbox_check.job = NULL;
+    }
+    if (!on_page) return;
+    bool same = player->inbox_check.report_valid &&
+                player_android_inbox_same_game(&player->inbox_check.game, game);
+    if (!same) player->inbox_check.checked_this_visit = false;
+    if (player->inbox_check.visit && player->inbox_check.checked_this_visit &&
+        now < player->inbox_check.next_ms) return;
+    player->inbox_check.visit = true;
+    player->inbox_check.next_ms = now + PLAYER_UI_INBOX_RECHECK_MS;
+    job = (PlayerUiInboxJob *)calloc(1, sizeof(*job));
+    if (!job) return;
+    job->game = *game;
+    job->inbox = nk_platform_android_package_inbox();
+    if (same) job->previous = player->inbox_check.report;
+    if (!job->inbox || !player_app_data_root(app, job->root, sizeof(job->root))) {
+        free(job);
         return;
     }
-    const GameRecord *game = &app->games[index];
-    if (player->inbox_check.thread) {
-        if (!SDL_GetAtomicInt(&player->inbox_check.done)) return;
-        SDL_WaitThread(player->inbox_check.thread, NULL);
-        player->inbox_check.thread = NULL;
-        player_ui_nk_request_present(player);
+    SDL_SetAtomicInt(&job->done, 0);
+    SDL_SetAtomicInt(&job->cancel, 0);
+    job->thread = SDL_CreateThread(player_ui_nk_inbox_worker, NULL, job);
+    if (!job->thread) {
+        fprintf(stderr, "[PLAYER] Could not start inbox check.\n");
+        free(job);
+        return;
     }
-    if (!player->inbox_check.left_title &&
-        player_android_inbox_same_game(&player->inbox_check.game, game)) return;
-    player->inbox_check.left_title = false;
-    player->inbox_check.game = *game;
-    player->inbox_check.result = NK_ANDROID_INBOX_NONE;
-    player->inbox_check.inbox = nk_platform_android_package_inbox();
-    if (!player->inbox_check.inbox ||
-        !player_app_data_root(app, player->inbox_check.root, sizeof(player->inbox_check.root))) return;
-    SDL_SetAtomicInt(&player->inbox_check.done, 0);
-    player->inbox_check.thread = SDL_CreateThread(player_ui_nk_inbox_worker, NULL, player);
-    if (!player->inbox_check.thread) fprintf(stderr, "[PLAYER] Could not start inbox check.\n");
+    player->inbox_check.job = job;
 }
 #endif
 
@@ -5475,11 +5531,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.host = nk_platform_host_kind();
             model.title = &player->titles[index];
 #if defined(__ANDROID__)
-            if (!player->inbox_check.thread && !player->inbox_check.left_title) {
-                model.android_inbox_notice = player_android_inbox_notice(
-                    &player->inbox_check.game, game, player->inbox_check.result);
-                model.android_inbox_different = model.android_inbox_notice &&
-                    player->inbox_check.result == NK_ANDROID_INBOX_DIFFERENT;
+            PlayerAndroidInboxNotice inbox_notice;
+            if (player->inbox_check.checked_this_visit &&
+                player_android_inbox_notice(
+                    &player->inbox_check.game, game, &player->inbox_check.report,
+                    player_app_count_games_with_disc_id(app, game->disc_id) > 1,
+                    &inbox_notice)) {
+                model.android_inbox_state = inbox_notice.state;
+                model.android_inbox_plays = inbox_notice.plays;
+                model.android_inbox_reason = inbox_notice.reason;
+                model.android_inbox_before = inbox_notice.before;
+                model.android_inbox_steps = inbox_notice.steps;
             }
 #endif
             model.title_index = (size_t)index;

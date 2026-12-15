@@ -4977,9 +4977,82 @@ static const char *android_demo_skip_line(PlayerApp *app, const char *disc) {
 
 /* Take a byte snapshot of every fixture file, including the two identities,
    disc and save. An intentionally missing artifact must stay missing. */
-static void assert_android_inbox_probe(const char *inbox, const char *root,
-                                      const GameRecord *game, const char *save,
-                                      NkAndroidInboxComparison expected) {
+/* What the title page says for a report, by its key words: the steps only where
+   Import would accept the build and no other entry shares the disc ID. */
+static void assert_android_inbox_notice(const GameRecord *game, const NkAndroidInboxReport *report) {
+    PlayerAndroidInboxNotice notice;
+    for (int shared = 0; shared < 2; ++shared) {
+        bool shown = player_android_inbox_notice(game, game, report, shared != 0, &notice);
+        NkAndroidInboxComparison result = report->result;
+        if (result == NK_ANDROID_INBOX_SAME || result == NK_ANDROID_INBOX_NONE ||
+            result == NK_ANDROID_INBOX_CANCELLED) {
+            assert(!shown && !notice.state);
+            continue;
+        }
+        assert(shown && notice.state);
+        assert((notice.plays != NULL) == report->installed_plays);
+        bool steps = result == NK_ANDROID_INBOX_DIFFERENT && !shared;
+        assert((notice.steps != NULL) == steps && (notice.before != NULL) == steps);
+        if (steps) {
+            assert(strstr(notice.before, "deletes the old build before the new one is checked") &&
+                   strstr(notice.before, "copy of the disc") &&
+                   strstr(notice.before, "keep the original disc image file") &&
+                   strstr(notice.before, "Your saves are kept."));
+            assert(strstr(notice.steps, "stop the game") && strstr(notice.steps, "Remove from library") &&
+                   strstr(notice.steps, "every delete option unticked") &&
+                   strstr(notice.steps, "original disc image again") &&
+                   strstr(notice.steps, "Import and play"));
+            assert(!strstr(notice.steps, "both") && !strstr(notice.before, "both"));
+        }
+        switch (result) {
+        case NK_ANDROID_INBOX_DIFFERENT:
+            assert(strstr(notice.state, "different build") &&
+                   strstr(notice.state, "has not changed"));
+            assert(shared ? notice.reason && strstr(notice.reason, "same disc ID") : !notice.reason);
+            break;
+        case NK_ANDROID_INBOX_BLOCKED:
+            assert(strstr(notice.state, "different build") && notice.reason &&
+                   strstr(notice.reason, "cannot replace it from here") &&
+                   strstr(notice.reason, "different record of your disc"));
+            break;
+        case NK_ANDROID_INBOX_ARRIVING:
+            assert(strstr(notice.state, "missing or still changing") && !notice.reason);
+            break;
+        case NK_ANDROID_INBOX_UNUSABLE:
+            assert(strstr(notice.state, "this version of the app cannot use it") && !notice.reason);
+            break;
+        case NK_ANDROID_INBOX_UNKNOWN:
+            assert(strstr(notice.state, "checked again") && !notice.reason);
+            break;
+        default:
+            assert(false);
+        }
+    }
+    GameRecord other = *game;
+    snprintf(other.disc_id, sizeof(other.disc_id), "%s", "ULUS99997");
+    assert(!player_android_inbox_notice(game, &other, report, false, &notice) && !notice.state);
+    other = *game;
+    snprintf(other.iso_path, sizeof(other.iso_path), "%s", "another-copy.iso");
+    assert(!player_android_inbox_notice(game, &other, report, false, &notice) && !notice.state);
+}
+
+static bool android_inbox_cancel_now(void *user) {
+    (void)user;
+    return true;
+}
+
+/* Rewrites a file with its own bytes between validation and the final check: the
+   bytes match, the file's change value does not. */
+static void android_inbox_touch(void *ctx) {
+    char *bytes = read_text_file((const char *)ctx);
+    assert(bytes && rewrite_preserving_size_and_mtime((const char *)ctx, bytes));
+    free(bytes);
+}
+
+static NkAndroidInboxReport assert_android_inbox_probe_with(
+    const char *inbox, const char *root, const GameRecord *game, const char *save,
+    bool (*cancel)(void *), const NkAndroidInboxReport *previous,
+    NkAndroidInboxComparison expected) {
     static const char *leaves[] = {"package.json", "completion-manifest.json", "build-report.json",
         ANDROID_DEMO_LIBRARY, ANDROID_DEMO_IMAGE, "modules/fixture.prx"};
     enum { FILE_COUNT = 2 * (sizeof(leaves) / sizeof(leaves[0]) + 1) + 2 };
@@ -5003,9 +5076,11 @@ static void assert_android_inbox_probe(const char *inbox, const char *root,
         before[i][0] = '\0';
         if (!nk_platform_path_missing(paths[i])) fixture_sha_file(paths[i], before[i]);
     }
-    NkAndroidInboxComparison result = player_android_package_probe(inbox, root, game);
+    NkAndroidInboxReport report;
+    NkAndroidInboxComparison result = player_android_package_probe(
+        inbox, root, game, cancel, NULL, previous, &report);
     if (result != expected) fprintf(stderr, "Inbox comparison: expected %d, got %d\n", expected, result);
-    assert(result == expected);
+    assert(result == expected && report.result == expected);
     for (size_t i = 0; i < FILE_COUNT; ++i) {
         if (!before[i][0]) assert(nk_platform_path_missing(paths[i]));
         else {
@@ -5014,25 +5089,22 @@ static void assert_android_inbox_probe(const char *inbox, const char *root,
             assert(strcmp(before[i], after) == 0);
         }
     }
-    const char *notice = player_android_inbox_notice(game, game, result);
-    if (expected == NK_ANDROID_INBOX_DIFFERENT) {
-        assert(notice && strcmp(notice, "A different package for this game is in the inbox. "
-                                       "Your installed game has not changed.") == 0);
-    } else if (expected == NK_ANDROID_INBOX_UNKNOWN) {
-        assert(notice && strcmp(notice, "A package is in the inbox. It could not be compared yet.") == 0);
-    } else assert(notice == NULL);
-    GameRecord other = *game;
-    snprintf(other.disc_id, sizeof(other.disc_id), "%s", "ULUS99997");
-    assert(player_android_inbox_notice(game, &other, result) == NULL);
-    other = *game;
-    snprintf(other.iso_path, sizeof(other.iso_path), "%s", "another-copy.iso");
-    assert(player_android_inbox_notice(game, &other, result) == NULL);
+    assert_android_inbox_notice(game, &report);
+    return report;
+}
+
+static NkAndroidInboxReport assert_android_inbox_probe(const char *inbox, const char *root,
+                                                       const GameRecord *game, const char *save,
+                                                       NkAndroidInboxComparison expected) {
+    return assert_android_inbox_probe_with(inbox, root, game, save, NULL, NULL, expected);
 }
 
 static void test_android_package_import_validates_before_publish(void) {
     const NkTitleEntry *title = NULL;
     for (int i = 0; i < nk_title_catalog_count && !title; i++) {
         const NkTitleEntry *entry = &nk_title_catalog_entries[i];
+        /* A catalogued title that is not a showcase demo: the title page's inbox check
+           (player_android_package_probe) skips the demos, which ship their own packages. */
         if (entry->id && strncmp(entry->id, "showcase-", 9) != 0 &&
             entry->primary_disc_id) title = entry;
     }
@@ -5176,7 +5248,17 @@ static void test_android_package_import_validates_before_publish(void) {
     /* The completion JSON's formatting is immaterial. */
     FILE *append = nk_fopen_utf8(path, "ab");
     assert(append && fputc('\n', append) != EOF && fclose(append) == 0);
-    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
+    NkAndroidInboxReport same = assert_android_inbox_probe(inbox, destination, &game, save,
+                                                           NK_ANDROID_INBOX_SAME);
+    assert(same.installed_plays && same.stamp_ok);
+    /* Leaving the page stops the check: its hashing reads the stop. */
+    (void)assert_android_inbox_probe_with(inbox, destination, &game, save, android_inbox_cancel_now,
+                                          NULL, NK_ANDROID_INBOX_CANCELLED);
+    /* Nothing changed since the last finished check: it is reused, nothing is hashed. */
+    NkAndroidInboxReport marked = same;
+    marked.result = NK_ANDROID_INBOX_UNUSABLE;
+    (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &marked,
+                                          NK_ANDROID_INBOX_UNUSABLE);
 
     /* A valid rebuild can change an artifact even when its size, write time,
        package manifest and input identity are unchanged. Its completion hash
@@ -5188,7 +5270,12 @@ static void test_android_package_import_validates_before_publish(void) {
     changed[0] = changed[0] == 'x' ? 'y' : 'x';
     assert(rewrite_preserving_size_and_mtime(image, changed));
     free(changed);
-    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_UNKNOWN);
+    /* Complete and unchanged while read, but refused: this app cannot use it. */
+    (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &marked,
+                                          NK_ANDROID_INBOX_UNUSABLE);
+    marked.result = NK_ANDROID_INBOX_SAME;
+    (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &marked,
+                                          NK_ANDROID_INBOX_UNUSABLE);
     fixture_sha_file(image, changed_image_hash);
     completion = read_text_file(path);
     assert(completion);
@@ -5200,8 +5287,26 @@ static void test_android_package_import_validates_before_publish(void) {
     assert(rewrite_preserving_size_and_mtime(path, completion));
     free(completion);
     assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
-    assert(nk_remove_utf8(path) == 0);
+    /* A file that changes after it was validated is not compared (#4498 M3). */
+    char report_path[NK_MAX_PATH + 96];
+    snprintf(report_path, sizeof(report_path), "%s/build-report.json", package);
+    nk_title_manifest_test_set_android_inbox_checkpoint(android_inbox_touch, report_path);
     assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_UNKNOWN);
+    nk_title_manifest_test_set_android_inbox_checkpoint(NULL, NULL);
+    /* A different identity record: Import keeps the library's and refuses, so no steps. */
+    char inbox_identity[NK_MAX_PATH + 96];
+    snprintf(inbox_identity, sizeof(inbox_identity),
+             "%s/title-input-identities/%s/title-input-identity.json", inbox, disc);
+    char *identity_bytes = read_text_file(inbox_identity);
+    assert(identity_bytes);
+    append = nk_fopen_utf8(inbox_identity, "ab");
+    assert(append && fputc('\n', append) != EOF && fclose(append) == 0);
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_BLOCKED);
+    write_text_file(inbox_identity, identity_bytes);
+    free(identity_bytes);
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
+    assert(nk_remove_utf8(path) == 0);
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_ARRIVING);
     puts("[PLAYER_STATE_TEST] Android inbox content, incomplete copy, title binding and unchanged files PASS");
     assert(nk_platform_remove_tree(inbox, NULL));
     assert(nk_platform_remove_tree(destination, NULL));
