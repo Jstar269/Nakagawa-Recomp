@@ -776,6 +776,12 @@ void player_app_sync_library(PlayerApp *app) {
     /* Each title's package variant follows its enhancement setting before any
        check or launch reads the entries. */
     player_app_refresh_title_enhancements(app);
+    /* Remember a second image even if only that sibling is left by the time
+       a check returns. A sole survivor need not be a relocation. */
+    if (app->build_session.disc_id[0] &&
+        player_app_count_games_with_disc_id(app, app->build_session.disc_id) > 1) {
+        app->build_check_had_siblings = true;
+    }
     /* Library synchronization intentionally invalidates the result cache, but
        a title-keyed worker-start failure remains actionable while that title
        is still present. Removal drops it; re-adding then starts clean. */
@@ -8910,6 +8916,10 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     const GameRecord *game = &app->games[game_index];
 
     package_builder_init_session(&app->build_session, game->disc_id, game->title_name);
+    app->build_check_source_generation = app->build_session.session_generation;
+    app->build_check_game = *game;
+    app->build_check_had_siblings = player_app_count_games_with_disc_id(app, game->disc_id) > 1;
+    app->build_check_pending = false;
     snprintf(app->build_session.enhancement_package_id,
              sizeof(app->build_session.enhancement_package_id), "%s",
              game->enhancement_package_id);
@@ -12386,6 +12396,82 @@ void player_app_set_package_revalidation_error(PlayerApp *app, const char *reaso
         snprintf(app->last_error.log_file_path, sizeof(app->last_error.log_file_path),
                  "%s", log_file_path);
     }
+}
+
+/* Scheduling, the queue and a returning worker must agree on a recipient.
+   The build lookup allows a move. A known sibling or another package cannot
+   inherit the check just because it now has the only card for the disc. */
+static int player_build_check_card(const PlayerApp *app) {
+    const PackageBuildSession *build = &app->build_session;
+    int index = player_app_find_built_game(app, build->disc_id, build->iso_path);
+    if (index < 0) return -1;
+    const GameRecord *original = &app->build_check_game;
+    const GameRecord *card = &app->games[index];
+    if (app->build_check_source_generation != build->session_generation) return index;
+    if (!player_game_same_package(original, card)) return -1;
+    if (original->content_sha1[0] && card->content_sha1[0]) {
+        return strcmp(original->content_sha1, card->content_sha1) == 0 ? index : -1;
+    }
+    if (app->build_check_had_siblings && strcmp(original->iso_path, card->iso_path) != 0)
+        return -1;
+    return index;
+}
+
+int player_app_schedule_build_check(PlayerApp *app) {
+    const PackageBuildSession *build = &app->build_session;
+    if (!build->is_complete || build->is_building || build->is_failed || build->is_cancelled ||
+        !build->session_generation || app->build_check_generation == build->session_generation ||
+        player_app_build_session_is_prerequisite_fetch(app) ||
+        player_app_build_session_is_android_export(app)) return -1;
+
+    app->build_check_generation = build->session_generation;
+    int index = player_build_check_card(app);
+    app->build_check_pending = index >= 0;
+    if (index >= 0) {
+        /* A build can bind an executable the card was saved without. */
+        (void)player_app_adopt_profile_executable(app, index);
+        app->build_check_source_generation = build->session_generation;
+        app->build_check_game = app->games[index];
+    } else if (!player_app_rebuild_queue_owns_build(app)) {
+        /* The queue settles a missing recipient in its step, even if the
+           worker was already running when the card left. */
+        player_app_set_build_error(app, "package", "Package completed without its library title.",
+                                   build->log_file_path);
+    }
+    return index;
+}
+
+uint64_t player_app_build_check_generation(const PlayerApp *app, int game_index) {
+    if (!app->build_check_pending || game_index < 0 || game_index >= app->game_count ||
+        app->build_check_generation != app->build_session.session_generation ||
+        strcmp(app->games[game_index].disc_id, app->build_session.disc_id) != 0 ||
+        player_build_check_card(app) != game_index) return 0;
+    return app->build_check_generation;
+}
+
+bool player_app_finish_build_check(PlayerApp *app, const GameRecord *game,
+                                   uint64_t generation, bool ok, const char *reason) {
+    if (!generation) return false;
+    int index = player_app_find_package_card(app, game);
+    if (generation != player_app_build_check_generation(app, index)) return false;
+
+    bool queued = player_app_rebuild_queue_owns_build(app);
+    app->build_check_pending = false;
+    if (ok) {
+        app->games[index].is_prepared = true;
+        app->games[index].status = NK_STATUS_PREPARED;
+        nk_library_add_or_update(&app->library, &app->games[index]);
+        player_app_sync_library(app);
+    }
+    if (queued) {
+        player_app_rebuild_queue_build_checked(app, ok);
+        if (app->active_view == VIEW_BUILDING_PACKAGE) player_app_set_view(app, VIEW_LIBRARY);
+    } else if (ok) {
+        player_app_set_view(app, PLAYER_VIEW_READY_LIBRARY);
+    } else {
+        player_app_set_package_revalidation_error(app, reason, app->build_session.log_file_path);
+    }
+    return true;
 }
 
 bool player_app_apply_build_outcome(PlayerApp *app) {
@@ -17180,15 +17266,21 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
     if (!app || !app->rebuild_queue.active) return;
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     int active = player_rebuild_active_index(queue);
-    /* A check for a removed image can never hand its result to that card.
-       Settle the queue's finished build even if the worker has not started.
-       The next build gets its own generation, so a late result cannot own it. */
+    /* A held queue or its last entry can leave this completed session in
+       place indefinitely. Retire its check before giving up queue ownership.
+       Drop the row so another card with this disc ID cannot inherit a failure. */
     const PackageBuildSession *build = &app->build_session;
     if (active >= 0 && queue->build_generation != 0 &&
         queue->build_generation == build->session_generation &&
         build->is_complete && !build->is_building && !build->is_failed && !build->is_cancelled &&
-        player_app_find_game_by_image(app, build->disc_id, build->iso_path) < 0) {
-        player_app_rebuild_queue_build_checked(app, false);
+        player_build_check_card(app) < 0) {
+        app->build_check_generation = build->session_generation;
+        app->build_check_pending = false;
+        player_dev_log_add(app, "rebuild", "%s: no matching card for the package check; "
+                           "left the queue", build->disc_id);
+        player_rebuild_queue_drop(queue, active);
+        queue->build_generation = 0;
+        player_rebuild_queue_settle(app);
         if (!queue->active) return;
         active = player_rebuild_active_index(queue);
     }

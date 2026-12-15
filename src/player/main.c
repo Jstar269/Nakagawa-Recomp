@@ -3475,20 +3475,18 @@ static int player_package_status_pick(const PlayerApp *app, const PlayerUiNk *ne
         }
     }
     for (int i = 0; i < app->game_count; i++) {
-        if (requested[i] && (!shown_only || force_requested[i])) return i;
+        /* A library refresh rebuilds the request list and clears its force flags.
+           The pending build still needs its worker even if its card moved off screen. */
+        if (requested[i] && (!shown_only || force_requested[i] ||
+                             player_app_build_check_generation(app, i))) return i;
     }
     return -1;
 }
 
 static bool player_package_status_start_next(
     PlayerApp *app, const PlayerUiNk *next_ui, PlayerPackageStatusJob **job_slot,
-    bool requested[MAX_LIBRARY_GAMES], bool force_requested[MAX_LIBRARY_GAMES],
-    const char build_check_disc_id[MAX_DISC_ID_LEN],
-    uint64_t build_check_session_generation,
-    uint64_t build_check_cache_generation,
-    bool *build_check_pending) {
+    bool requested[MAX_LIBRARY_GAMES], bool force_requested[MAX_LIBRARY_GAMES]) {
     if (!app || !job_slot || *job_slot) return false;
-    (void)build_check_cache_generation;
     int index = player_package_status_pick(app, next_ui, requested, force_requested);
     if (index < 0) return false;
 
@@ -3502,13 +3500,7 @@ static bool player_package_status_start_next(
     if (job->game.enhancement_package_id[0]) {
         player_app_enhancement_sources(app, &job->enhancement_sources);
     }
-    if (build_check_pending && *build_check_pending &&
-        build_check_disc_id &&
-        strcmp(build_check_disc_id, job->game.disc_id) == 0 &&
-        build_check_session_generation != 0 &&
-        app->build_session.session_generation == build_check_session_generation) {
-        job->build_session_generation = build_check_session_generation;
-    }
+    job->build_session_generation = player_app_build_check_generation(app, index);
     player_ui_test_catalog_begin(&job->catalog_test);
     snprintf(job->runtime_root, sizeof(job->runtime_root), "%s",
              app->runtime_root);
@@ -3565,11 +3557,7 @@ static bool player_package_status_start_next(
 static void player_package_status_finish(PlayerApp *app,
                                          PlayerPackageStatusJob **job_slot,
                                          bool requested[MAX_LIBRARY_GAMES],
-                                         bool force_requested[MAX_LIBRARY_GAMES],
-                                         char build_check_disc_id[MAX_DISC_ID_LEN],
-                                         uint64_t *build_check_session_generation,
-                                         uint64_t *build_check_cache_generation,
-                                         bool *build_check_pending) {
+                                         bool force_requested[MAX_LIBRARY_GAMES]) {
     if (!app || !job_slot || !*job_slot) return;
     PlayerPackageStatusJob *job = *job_slot;
     if (job->thread) {
@@ -3581,6 +3569,11 @@ static void player_package_status_finish(PlayerApp *app,
        result's title: the other variant has its own package. Of two images of
        a disc ID, the one checked. */
     int current_index = player_app_find_package_card(app, &job->game);
+    /* A retired build worker must not update a replacement card's status either. */
+    if (job->build_session_generation &&
+        job->build_session_generation != player_app_build_check_generation(app, current_index)) {
+        current_index = -1;
+    }
     bool cache_generation_matches =
         job->cache_generation == app->runtime_package_cache_generation;
     /* Any completed worker result resolves a prior worker-start failure for
@@ -3623,43 +3616,14 @@ static void player_package_status_finish(PlayerApp *app,
                                          requested, force_requested);
     }
 
-    /* The finished job owns the build's outcome only when it is still the same
-       disc: a library edit between the build and its check can move the entry,
-       and the index it had then is not an identity. */
-    bool handles_build = build_check_pending && *build_check_pending &&
-                         current_index >= 0 && build_check_disc_id &&
-                         strcmp(build_check_disc_id, job->game.disc_id) == 0 &&
-                         build_check_session_generation &&
-                         *build_check_session_generation != 0 &&
-                         job->build_session_generation ==
-                             *build_check_session_generation &&
-                         app->build_session.session_generation ==
-                             *build_check_session_generation;
-    if (handles_build) {
+    bool ok = job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available;
+    if (player_app_finish_build_check(app, &job->game, job->build_session_generation,
+                                      ok, job->reason)) {
         player_ui_test_report_post_build_validation(
             (int)job->status, job->reason, job->build_session_generation,
             app->build_session.session_generation);
-    }
-    if (handles_build) {
-        /* A Rebuild all build ends in the queue: the user stays where they
-           are, and a failed check leaves the old package, which still plays. */
-        bool queued_build = player_app_rebuild_queue_owns_build(app);
-        *build_check_pending = false;
-        *build_check_cache_generation = 0;
-        /* Keep the completed session identity as a one-shot latch. The build
-           state remains complete after its view changes, and the main loop
-           must not queue the same post-build validation again. */
-        if (queued_build && !(job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available)) {
-            player_app_rebuild_queue_build_checked(app, false);
-            if (app->active_view == VIEW_BUILDING_PACKAGE) {
-                player_app_set_view(app, VIEW_LIBRARY);
-            }
-        } else if (job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available) {
-            app->games[current_index].is_prepared = true;
-            app->games[current_index].status = NK_STATUS_PREPARED;
-            nk_library_add_or_update(&app->library,
-                                     &app->games[current_index]);
-            player_app_sync_library(app);
+        if (ok) {
+            /* Updating the library invalidated its cache. Restore the checked package. */
             current_index = player_app_find_package_card(app, &job->game);
             if (current_index >= 0) {
                 player_app_runtime_package_cache_store(
@@ -3675,19 +3639,8 @@ static void player_package_status_finish(PlayerApp *app,
                         job->package_info.runtime_source_reason);
                 }
             }
-            if (queued_build) {
-                player_app_rebuild_queue_build_checked(app, true);
-                if (app->active_view == VIEW_BUILDING_PACKAGE) {
-                    player_app_set_view(app, VIEW_LIBRARY);
-                }
-            } else {
-                player_app_set_view(app, PLAYER_VIEW_READY_LIBRARY);
-            }
             player_ui_test_report_post_build_transition(app, job->game.disc_id,
                                                         current_index);
-        } else {
-            player_app_set_package_revalidation_error(
-                app, job->reason, app->build_session.log_file_path);
         }
     }
     free(job);
@@ -3701,18 +3654,10 @@ static void player_package_status_finish(PlayerApp *app,
 static void player_package_status_recover_lost_handoff(
     PlayerApp *app,
     PlayerPackageStatusJob **job_slot,
-    bool requested[MAX_LIBRARY_GAMES], bool force_requested[MAX_LIBRARY_GAMES],
-    char build_check_disc_id[MAX_DISC_ID_LEN],
-    uint64_t *build_check_session_generation,
-    uint64_t *build_check_cache_generation,
-    bool *build_check_pending) {
+    bool requested[MAX_LIBRARY_GAMES], bool force_requested[MAX_LIBRARY_GAMES]) {
     if (!app || !job_slot || !*job_slot) return;
     if (!SDL_GetAtomicInt(&(*job_slot)->handoff_failed)) return;
-    player_package_status_finish(app, job_slot, requested, force_requested,
-                                 build_check_disc_id,
-                                 build_check_session_generation,
-                                 build_check_cache_generation,
-                                 build_check_pending);
+    player_package_status_finish(app, job_slot, requested, force_requested);
 }
 
 static bool copy_bounded_text(char *destination, size_t destination_size,
@@ -5858,10 +5803,6 @@ struct PlayerRun {
     uint64_t last_package_cache_generation;
     int last_package_selection;
     uint64_t last_package_scan_tick;
-    char build_check_disc_id[MAX_DISC_ID_LEN];
-    uint64_t build_check_session_generation;
-    uint64_t build_check_cache_generation;
-    bool build_check_pending;
     bool running;
     uint64_t last_tick;
     /* This frame's clock step (player_frame_begin): the one clock the Controls page's
@@ -8422,9 +8363,7 @@ static void player_loop_start(PlayerRun *run) {
     run->last_package_scan_tick = SDL_GetTicks();
     (void)player_package_status_start_next(
         app, run->next_ui, &run->package_status_job, run->package_status_requested,
-        run->package_status_force_requested, run->build_check_disc_id,
-        run->build_check_session_generation, run->build_check_cache_generation,
-        &run->build_check_pending);
+        run->package_status_force_requested);
 
     /* A Rebuild all queue the last session left resumes, and a scan says which
        games an older Nakagawa built (the prompt follows it once per update). */
@@ -8504,10 +8443,7 @@ static void player_frame_begin(PlayerRun *run) {
        state this frame. */
     player_package_status_recover_lost_handoff(
         app, &run->package_status_job, run->package_status_requested,
-        run->package_status_force_requested, run->build_check_disc_id,
-        &run->build_check_session_generation,
-        &run->build_check_cache_generation,
-        &run->build_check_pending);
+        run->package_status_force_requested);
     if (player_ui_test_active(&run->ui_test)) {
         player_ui_test_step_script(&run->ui_test, app, run->window, &run->running,
                                    run->package_status_job != NULL || s_cheat_db_job != NULL);
@@ -8640,11 +8576,7 @@ static void player_frame_events(PlayerRun *run) {
                         player_package_status_finish(
                             app, &run->package_status_job,
                             run->package_status_requested,
-                            run->package_status_force_requested,
-                            run->build_check_disc_id,
-                            &run->build_check_session_generation,
-                            &run->build_check_cache_generation,
-                            &run->build_check_pending);
+                            run->package_status_force_requested);
                     } else if (run->psn_job && event.user.data1 == run->psn_job) {
                         if (event.user.code == PLAYER_STAGING_EVENT_PROGRESS) {
                             sync_psn_progress(app, run->psn_job);
@@ -8879,28 +8811,6 @@ static void player_frame_requests(PlayerRun *run) {
         (void)player_app_prereq_resume_build(app);
     }
 
-    bool build_check_identity_changed = run->build_check_pending &&
-        (!run->build_check_disc_id[0] ||
-         !app->build_session.disc_id[0] ||
-         strcmp(run->build_check_disc_id, app->build_session.disc_id) != 0 ||
-         run->build_check_session_generation == 0 ||
-         app->build_session.session_generation !=
-             run->build_check_session_generation);
-    if (build_check_identity_changed) {
-        /* Only a different build session or title releases the latch;
-           cache epochs describe status identity, not build identity. */
-        run->build_check_pending = false;
-        run->build_check_disc_id[0] = '\0';
-        run->build_check_session_generation = 0;
-        run->build_check_cache_generation = 0;
-    }
-    bool build_check_session_already_handled =
-        run->build_check_session_generation != 0 &&
-        run->build_check_session_generation ==
-            app->build_session.session_generation &&
-        run->build_check_disc_id[0] && app->build_session.disc_id[0] &&
-        strcmp(run->build_check_disc_id, app->build_session.disc_id) == 0;
-
     /* Poll every loop so the child keeps progressing when another view is
        visible. Completion is keyed to the build session's disc, not the
        current library selection. */
@@ -8913,47 +8823,14 @@ static void player_frame_requests(PlayerRun *run) {
         /* A build for Android (#3956): its package is the export, never this PC's, so there
            is no package check and no Play; the dialog shows where it is, once per session. */
         (void)player_app_apply_android_export_outcome(app);
-    } else if (app->build_session.is_complete && !app->build_session.is_building &&
-        !app->build_session.is_failed && !run->build_check_pending &&
-        !build_check_session_already_handled &&
-        !player_app_build_session_is_prerequisite_fetch(app)) {
-        /* The card of the image built, not another image with its disc ID. */
-        int build_game_index = player_app_find_built_game(
-            app, app->build_session.disc_id, app->build_session.iso_path);
-        if (build_game_index >= 0 && build_game_index < app->game_count) {
-            /* The build may have bound the executable this entry was
-               saved without; the check validates against that one. */
-            (void)player_app_adopt_profile_executable(app, build_game_index);
-            snprintf(run->build_check_disc_id, sizeof(run->build_check_disc_id),
-                     "%s", app->build_session.disc_id);
-            run->build_check_session_generation =
-                app->build_session.session_generation;
-            run->build_check_cache_generation =
-                app->runtime_package_cache_generation;
-            run->build_check_pending = true;
-            player_package_status_queue_game(
-                app, build_game_index, true,
-                run->package_status_requested,
-                run->package_status_force_requested);
-        } else {
-            snprintf(run->build_check_disc_id, sizeof(run->build_check_disc_id),
-                     "%s", app->build_session.disc_id);
-            run->build_check_session_generation =
-                app->build_session.session_generation;
-            run->build_check_cache_generation = 0;
-            if (player_app_rebuild_queue_owns_build(app)) {
-                /* Its title left the library during the rebuild. */
-                player_app_rebuild_queue_build_checked(app, false);
-            } else {
-                player_app_set_build_error(
-                    app, "package",
-                    "Package completed without its library title.",
-                    app->build_session.log_file_path);
-            }
-        }
     } else {
-        /* Once per session, like the completion branch above (#1277). */
-        (void)player_app_apply_build_outcome(app);
+        int index = player_app_schedule_build_check(app);
+        if (index >= 0) {
+            player_package_status_queue_game(app, index, true, run->package_status_requested,
+                                             run->package_status_force_requested);
+        } else {
+            (void)player_app_apply_build_outcome(app);
+        }
     }
     /* Rebuild all: the next title starts once nothing else is building,
        and which games an older Nakagawa built is read again when asked. */
@@ -8962,9 +8839,7 @@ static void player_frame_requests(PlayerRun *run) {
 
     (void)player_package_status_start_next(
         app, run->next_ui, &run->package_status_job, run->package_status_requested,
-        run->package_status_force_requested, run->build_check_disc_id,
-        run->build_check_session_generation, run->build_check_cache_generation,
-        &run->build_check_pending);
+        run->package_status_force_requested);
     if (run->package_status_job) {
         player_ui_test_catalog_drive(&run->package_status_job->catalog_test);
     }

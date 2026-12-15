@@ -1160,6 +1160,13 @@ struct PlayerApp {
     SetupWizardState wizard;
     PlayerPackageBuildPreflight package_build_preflight;
     PackageBuildSession build_session;
+    /* A scheduled check keeps its generation after it finishes. The completed
+       child remains visible to the main loop until another session starts. */
+    uint64_t build_check_source_generation;
+    GameRecord build_check_game;
+    bool build_check_had_siblings;
+    uint64_t build_check_generation;
+    bool build_check_pending;
     /* The build session whose failure or cancellation has been shown, so the
        main loop shows it once and the user can leave the card (#1277). */
     uint64_t build_outcome_handled_generation;
@@ -3161,6 +3168,12 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
    encrypted at import) takes the one its validated profile binds, and the
    library is saved. Returns true when the entry changed (#1276). */
 bool player_app_adopt_profile_executable(PlayerApp *app, int game_index);
+/* Schedule a completed build once. Returns the card to force-check, or -1.
+   Each worker carries the generation it picked up, zero for an ordinary scan. */
+int player_app_schedule_build_check(PlayerApp *app);
+uint64_t player_app_build_check_generation(const PlayerApp *app, int game_index);
+bool player_app_finish_build_check(PlayerApp *app, const GameRecord *game,
+                                   uint64_t generation, bool ok, const char *reason);
 /* Show a failed or cancelled build session once per session: a failure opens
    the build error card, a cancel returns to the Library. Later calls for the
    same session do nothing, so the card can be dismissed and the Library left
