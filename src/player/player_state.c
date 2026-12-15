@@ -6612,9 +6612,10 @@ static bool player_redact_error_suffix(const char *t, size_t from, size_t at);
    - a delimiter (a quote, bracket, colon, semicolon and the like) ends it only when no further
      separator follows in the same run of non-blank characters, or another path starts right
      after it, and an apostrophe between two letters never does: so O'Connor\disc.iso,
-     O'Connor, a;b\c and (old)\x stay one path, and 'D:\a': ends;
+     O'Connor, a;b\c and (old)\x stay one path, and 'C:\path\a': ends;
    - a folder name ends where, after spaces, commas or semicolons, another path or a terminal
-     error code starts, and never ends in a space: so "C:\Us" "ers\kate, D:\x" is two paths.
+     error code starts, and never ends in a space: so a profile folder followed by
+     ", C:\path\x" is two paths.
    tools/nk_core/report_bundle.py states the same rule as regular expressions. */
 static bool player_redact_run_has_sep(const char *t, size_t k) {
     while (t[k] != '\0' && strchr(" \t\r\n", t[k]) == NULL && !player_redact_sep(t[k])) ++k;

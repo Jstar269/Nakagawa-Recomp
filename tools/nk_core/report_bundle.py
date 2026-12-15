@@ -103,7 +103,7 @@ _ERROR_SUFFIX = r"(?:[,;]|(?<![ \t]))[ \t]+(?ai:error)=[0-9]+[ \t]*(?=[\r\n]|\Z)
 # starts right after it, and an apostrophe between two letters never does: so O'Connor\disc.iso,
 # O'Connor, a;b\c and (old)\x stay one path. A folder name ends where, after spaces, commas or
 # semicolons, another path or a terminal error code starts, and never ends in a space: so a
-# profile folder followed by ", D:\x" is two paths.
+# profile folder followed by ", C:\path\x" is two paths.
 _START = rf"(?-i:{_OUTSIDE_PATH_START.pattern})"
 _LETTER = r"[A-Za-z0-9\x80-\U0010ffff]"
 _DELIMITER_KEPT = (rf"(?:(?-i:(?<={_LETTER}')(?={_LETTER}))"
