@@ -17186,9 +17186,12 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
             /* The build the queue asked for, possibly started again after the
                tool download: adopt its session. The download itself runs in
                the session the queue's start made, with the title's disc ID,
-               and is not the build (#4309). */
+               and is not the build (#4309). A build for Android from the
+               game's page is never the queue's: it makes no PC package and
+               its outcome never reaches the queue (#4507). */
             if (queue->build_generation == 0 &&
                 !player_app_build_session_is_prerequisite_fetch(app) &&
+                !player_app_build_session_is_android_export(app) &&
                 strcmp(app->build_session.disc_id, entry->disc_id) == 0) {
                 queue->build_generation = app->build_session.session_generation;
             }

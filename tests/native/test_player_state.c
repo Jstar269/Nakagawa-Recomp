@@ -6012,6 +6012,106 @@ static void linux_tools_just_installed(PlayerApp *app) {
 }
 #endif
 
+#if defined(_WIN32) || defined(_WIN64)
+/* #4507: an export from the game's page does not build its PC package. */
+static void test_android_export_with_build_queue(PlayerApp *app, const char *user_root,
+                                                 bool queue_first) {
+    const char sep = nk_platform_path_separator();
+    char path[NATIVE_TEST_PATH_MAX + 192];
+    char reason[2048];
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    assert(!queue->active);
+    snprintf(path, sizeof(path), "%s%cpackages%cULUS99998", user_root, sep, sep);
+    assert(test_remove_tree(path));
+    player_app_runtime_package_cache_invalidate(app);
+    player_app_set_view(app, VIEW_LIBRARY);
+    app->last_error.error_code[0] = '\0';
+
+    if (queue_first) {
+        assert(player_app_build_queue_add(app, 0));
+        assert(player_app_build_queue_add(app, 3));
+        /* Leave the first entry active at Back from the tools question. Make the
+           fixture tools available again before starting the export from the page. */
+        snprintf(path, sizeof(path), "%s%cprerequisites%cinstalled.json", user_root, sep, sep);
+        assert(!nk_platform_file_exists(path));
+        write_text_file(path, "{}\n");
+        player_app_rebuild_queue_step(app);
+        assert(nk_remove_utf8(path) == 0);
+        assert(app->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+        assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE && !app->build_session.is_building);
+        player_app_prereq_cancel(app);
+    }
+
+    memset(&app->android_export, 0, sizeof(app->android_export));
+    int n = snprintf(app->android_export.apk_path, sizeof(app->android_export.apk_path),
+                     "%s%cqueue-fixture.apk", user_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(app->android_export.apk_path));
+    write_text_file(app->android_export.apk_path, "fixture\n");
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "android");
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK", app->android_export.apk_path);
+    assert(player_app_start_android_export(app, 0));
+    uint64_t export_generation = app->build_session.session_generation;
+    if (!queue_first) {
+        assert(player_app_build_queue_add(app, 0));
+        assert(player_app_build_queue_add(app, 3));
+    }
+    player_app_rebuild_queue_step(app);
+    assert(queue->active && !queue->paused && queue->build_generation == 0);
+    assert(!player_app_rebuild_queue_owns_build(app));
+    assert(queue->entries[0].state == (queue_first ? PLAYER_REBUILD_ACTIVE : PLAYER_REBUILD_PENDING));
+    assert(queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    assert(app->build_session.session_generation == export_generation);
+    assert(player_app_android_export_state_for(app, 0) == PLAYER_ANDROID_EXPORT_BUILDING);
+
+    /* Like main.c, deliver the export result before stepping the queue. */
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    assert(player_app_apply_android_export_outcome(app));
+    assert(!player_app_apply_android_export_outcome(app));
+    snprintf(path, sizeof(path), "%s%cexports%candroid%cULUS99998", user_root, sep, sep, sep);
+    assert(strcmp(app->android_export.folder, path) == 0);
+    assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
+    assert(player_app_validate_runtime_package(app, &app->games[0], NULL, reason,
+                                               sizeof(reason)) == NK_RUNTIME_PACKAGE_MISSING);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK", NULL);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    player_app_rebuild_queue_step(app);
+    if (queue_first) {
+        /* The pre-existing rule for a queued start that never ran: Resume after Back. */
+        assert(queue->active && queue->paused && queue->build_generation == 0);
+        assert(queue->entries[0].state == PLAYER_REBUILD_PENDING && !app->build_session.is_building);
+        assert(player_app_build_queue_resume(app));
+        player_app_rebuild_queue_step(app);
+    }
+    assert(!queue->paused && app->build_session.is_building);
+    assert(player_app_rebuild_queue_owns_build(app));
+    assert(app->build_session.session_generation != export_generation);
+    assert(!player_app_build_session_is_android_export(app));
+    assert(strcmp(app->build_session.disc_id, "ULUS99998") == 0);
+    assert(player_app_android_export_state_for(app, 0) == PLAYER_ANDROID_EXPORT_READY);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    player_app_runtime_package_cache_invalidate(app);
+    assert(player_app_validate_runtime_package(app, &app->games[0], NULL, reason,
+                                               sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+    player_app_rebuild_queue_build_checked(app, true);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    player_app_rebuild_queue_step(app);
+    assert(queue->entries[0].state == PLAYER_REBUILD_DONE);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(strcmp(app->build_session.disc_id, "ULUS99995") == 0);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    /* The reuse child writes no second package. */
+    player_app_rebuild_queue_build_checked(app, false);
+    assert(!queue->active);
+    printf("[PLAYER_STATE_TEST] Android export %s the build queue stays separate PASS\n",
+           queue_first ? "after" : "before");
+    assert(nk_remove_utf8(app->android_export.apk_path) == 0);
+    memset(&app->android_export, 0, sizeof(app->android_export));
+}
+#endif
+
 /* #4309: a queued build that first has to download the build tools. The download runs in
  * the build session the queue's start made, and the queue took it for the build: the build
  * that followed was never the queue's, so the queue paused after that one game, and a
@@ -6357,6 +6457,8 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
 #if defined(_WIN32) || defined(_WIN64)
     test_queue_start_during_setup(app, user_root, true, QUEUE_START_OK);
     test_queue_start_during_setup(app, user_root, true, QUEUE_START_NO_CLI);
+    test_android_export_with_build_queue(app, user_root, true);
+    test_android_export_with_build_queue(app, user_root, false);
     snprintf(path, sizeof(path), "%s%cassets%cprereq_manifest.json", app->install_root, sep, sep);
     assert(nk_remove_utf8(path) == 0);
 #endif
