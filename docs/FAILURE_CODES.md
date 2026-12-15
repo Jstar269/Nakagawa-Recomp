@@ -505,6 +505,7 @@ name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<nam
 | Boundary | Issue | Meaning |
 | --- | --- | --- |
 | `aot-return-target-mismatch` | 1034 | A translated function returned to an address that is neither its caller's resume point nor the resume point of an enclosing call. |
+| `display-unsupported` | 4545 | The display offers no standard (SDR) picture mode the game window can show the game, its pause menu and its HUD in (a display set to HDR only, for example). At the start no window opens and the game does not start; while the game runs, the display changed or the window moved to such a display. The runtime prints `DISPLAY_UNSUPPORTED`; the launcher's card says to turn HDR off or use another display. |
 | `graphics-device-lost` | 3741 | The graphics device was lost (the driver may have reset) or presenting could not recover, so no more frames can be shown. The runtime prints `RENDERER_LOST` and stops as a closed window does; the launcher's card says the graphics device was lost. |
 | `guest-deadlock` | 3382 | A game thread waits on a kernel object, another thread's end, the pad or the VBLANK, and nothing the runtime runs can wake one. The runtime prints `GUEST_DEADLOCK` with each thread's wait and ends with status 12; a bring-up report names it `RUNTIME_SEMANTIC_BOUNDARY` with the runtime boundary `GUEST_DEADLOCK`. |
 | `host-fiber-stack-bounds-unavailable` | 118 | The dispatcher could not measure the host fiber stack before a nested guest call. |

@@ -963,6 +963,10 @@ class StopBoundaryTests(unittest.TestCase):
         lost = re.findall(r'#define GUI_RENDERER_LOST_BOUNDARY\s+"([a-z0-9-]+)"', gui)
         self.assertEqual(len(lost), 1)
         names |= set(lost)
+        # And a display the window cannot show the game, its pause menu and its HUD in (#4545).
+        display = re.findall(r'#define GUI_DISPLAY_UNSUPPORTED_BOUNDARY\s+"([a-z0-9-]+)"', gui)
+        self.assertEqual(len(display), 1)
+        names |= set(display)
         prefixes = set(re.findall(r'"(unsupported-import-)"', hle))
         boundaries = REGISTRY["stop_boundaries"]
         self.assertEqual(names, set(boundaries["names"]))

@@ -646,33 +646,42 @@ typedef struct {
     VkResult result;        /* of the read of the entries (or of the count, when that failed) */
     int n;                  /* entries read */
     int complete;           /* VK_SUCCESS: every entry the surface offers was read */
+    int reads;              /* count-and-read rounds it took (SURFACE_FORMAT_READS at most) */
     VkSurfaceFormatKHR *pairs;
     int *formats, *color_spaces;
     unsigned *features;
 } SurfacePairs;
 
 #ifdef SR_VIDEOREC_SELFTEST
-/* Selftest builds only: the surface's list replaced by one the test gives, answered with
- * vkGetPhysicalDeviceSurfaceFormatsKHR's count and VK_INCOMPLETE rules (`grow` entries more
- * after the count query, as a list that grows between the two calls). A pick that the real
- * surface does not offer is not made into a swapchain; s_test_surface_pick records every pick. */
+/* Selftest builds only: the surface's list replaced by the n pairs the test gives, answered with
+ * vkGetPhysicalDeviceSurfaceFormatsKHR's count and VK_INCOMPLETE rules. A list that grew between
+ * the count and the read: the next `lag` count queries miss its last `grow` entries (one-shot
+ * each), and every read returns the whole list's first *n entries, VK_INCOMPLETE while that is
+ * not all of it. s_test_surface_counts counts the count queries. A nonzero usage mask is ANDed
+ * into the surface's supportedUsageFlags. A pick that the real surface does not offer is not made
+ * into a swapchain; s_test_surface_pick records every pick and s_test_swap_creates every
+ * vkCreateSwapchainKHR call. */
 static const VkSurfaceFormatKHR *s_test_surface_pairs;
-static uint32_t s_test_surface_pair_n, s_test_surface_pair_grow, s_test_surface_counted;
+static uint32_t s_test_surface_pair_n, s_test_surface_pair_grow, s_test_surface_pair_lag;
+static uint32_t s_test_surface_counts;
+static VkImageUsageFlags s_test_surface_usage_mask;
+static unsigned s_test_swap_creates;
 static struct { int index; int format; int color_space; int complete; int made; } s_test_surface_pick;
 
 static VkResult surface_formats_query(uint32_t *n, VkSurfaceFormatKHR *out) {
     if (!s_test_surface_pairs) return vkGetPhysicalDeviceSurfaceFormatsKHR(s_pdev, s_surf, n, out);
-    uint32_t avail = s_test_surface_pair_n;
+    const uint32_t avail = s_test_surface_pair_n;
     if (!out) {
+        s_test_surface_counts++;
         *n = avail;
-        s_test_surface_counted = 1;
+        if (s_test_surface_pair_lag) {
+            s_test_surface_pair_lag--;
+            *n = avail > s_test_surface_pair_grow ? avail - s_test_surface_pair_grow : 1u;
+        }
         return VK_SUCCESS;
     }
-    if (s_test_surface_counted) avail += s_test_surface_pair_grow;
-    s_test_surface_counted = 0;
     const uint32_t w = *n < avail ? *n : avail;
-    for (uint32_t i = 0; i < w; i++)
-        out[i] = s_test_surface_pairs[i < s_test_surface_pair_n ? i : s_test_surface_pair_n - 1];
+    for (uint32_t i = 0; i < w; i++) out[i] = s_test_surface_pairs[i];
     *n = w;
     return w < avail ? VK_INCOMPLETE : VK_SUCCESS;
 }
@@ -703,28 +712,43 @@ static void surface_pairs_free(SurfacePairs *sp) {
     memset(sp, 0, sizeof *sp);
 }
 
-/* Reads every pair the surface offers: the count, then the entries. Returns 0 only when the
- * lists cannot be allocated (said on stderr); a failed query is left in sp->result. */
+/* How many times surface_pairs_read counts and reads a list that keeps coming back VK_INCOMPLETE
+ * (it grew between the count and the read; a display connected or reconfigured just then). One
+ * more round normally reads it whole. A driver whose list grows on every round would otherwise
+ * hold the present in this loop for ever; after the last round the partial list goes to the pick,
+ * which takes no sRGB fallback and no refusal from it (sdl3vk_pick_surface_pair, -3), and
+ * create_swapchain names it. */
+enum { SURFACE_FORMAT_READS = 8 };
+
+/* Reads every pair the surface offers: the count, then the entries, again while the read comes
+ * back VK_INCOMPLETE (#4545), up to SURFACE_FORMAT_READS rounds. Returns 0 only when the lists
+ * cannot be allocated (said on stderr); a failed query is left in sp->result, and a list still
+ * incomplete after the last round in sp->complete (0). */
 static int surface_pairs_read(SurfacePairs *sp) {
-    memset(sp, 0, sizeof *sp);
-    uint32_t nf = 0;
-    VkResult r = surface_formats_query(&nf, NULL);
-    if (r == VK_SUCCESS && nf > 0 && nf <= (uint32_t)INT_MAX) {
-        sp->pairs = (VkSurfaceFormatKHR *)calloc(nf, sizeof *sp->pairs);
-        sp->formats = (int *)calloc(nf, sizeof *sp->formats);
-        sp->color_spaces = (int *)calloc(nf, sizeof *sp->color_spaces);
-        sp->features = (unsigned *)calloc(nf, sizeof *sp->features);
-        if (!sp->pairs || !sp->formats || !sp->color_spaces || !sp->features) {
-            fprintf(stderr, "sdl3vk: out of memory reading %u surface formats\n", nf);
-            surface_pairs_free(sp);
-            return 0;
+    for (int pass = 1;; pass++) {
+        memset(sp, 0, sizeof *sp);
+        uint32_t nf = 0;
+        VkResult r = surface_formats_query(&nf, NULL);
+        if (r == VK_SUCCESS && nf > 0 && nf <= (uint32_t)INT_MAX) {
+            sp->pairs = (VkSurfaceFormatKHR *)calloc(nf, sizeof *sp->pairs);
+            sp->formats = (int *)calloc(nf, sizeof *sp->formats);
+            sp->color_spaces = (int *)calloc(nf, sizeof *sp->color_spaces);
+            sp->features = (unsigned *)calloc(nf, sizeof *sp->features);
+            if (!sp->pairs || !sp->formats || !sp->color_spaces || !sp->features) {
+                fprintf(stderr, "sdl3vk: out of memory reading %u surface formats\n", nf);
+                surface_pairs_free(sp);
+                return 0;
+            }
+            uint32_t got = nf;
+            r = surface_formats_query(&got, sp->pairs);
+            if (r == VK_SUCCESS || r == VK_INCOMPLETE) sp->n = (int)(got < nf ? got : nf);
         }
-        uint32_t got = nf;
-        r = surface_formats_query(&got, sp->pairs);
-        if (r == VK_SUCCESS || r == VK_INCOMPLETE) sp->n = (int)(got < nf ? got : nf);
+        sp->result = r;
+        sp->complete = r == VK_SUCCESS;
+        sp->reads = pass;
+        if (r != VK_INCOMPLETE || pass >= SURFACE_FORMAT_READS) break;
+        surface_pairs_free(sp);
     }
-    sp->result = r;
-    sp->complete = r == VK_SUCCESS;
     for (int i = 0; i < sp->n; i++) {
         sp->formats[i] = (int)sp->pairs[i].format;
         sp->color_spaces[i] = (int)sp->pairs[i].colorSpace;
@@ -756,6 +780,29 @@ static char *surface_pairs_line(const SurfacePairs *sp, int chosen, int recreate
     (void)sdl3vk_surface_format_line(sp->formats, sp->color_spaces, sp->features, sp->n,
                                      sp->complete, chosen, recreated, line, (size_t)len + 1u);
     return line;
+}
+
+/* Set when the window's surface offers no swapchain the whole presenter can draw into (#4545):
+ * no usable pair in its whole format list, or no TRANSFER_DST image usage. Not cleared by
+ * sdl3vk_shutdown, so it outlives a failed sdl3vk_init's unwind for gui_init to name the refusal
+ * (sdl3vk_display_unsupported); cleared when sdl3vk_init starts. */
+static int s_display_unsupported = 0;
+
+int sdl3vk_display_unsupported(void) {
+    return s_display_unsupported;
+}
+
+/* No swapchain is made: `line` and `detail` (without a newline) are printed with how that ends,
+ * and the renderer is terminal. While sdl3vk_init makes the first swapchain, init fails and
+ * unwinds; otherwise the running game is stopped (gui.c). `display` marks a surface the presenter
+ * cannot draw into at all (s_display_unsupported), as opposed to a list that would not hold
+ * still. */
+static void swap_refused(const char *line, const char *detail, int display) {
+    terminal_line("%s%s; %s\n", line, detail,
+                  s_swapchain_in_init ? "the game window does not open"
+                                      : "the renderer is terminal");
+    if (display) s_display_unsupported = 1;
+    s_renderer_terminal = 1;
 }
 
 /* Creates the swapchain, or replaces the current one: the old swapchain is retired into the new
@@ -804,14 +851,37 @@ static int create_swapchain(void) {
     if (ext.width == 0 || ext.height == 0) return 0;
     if (s_swap && !wait_swapchain_unused()) return 0;
 
+    /* The images are drawn by transfers (the frame blit, the clear, the HUD and pause-overlay
+     * copies) and by the UI pass, so the surface must allow TRANSFER_DST as well as the
+     * COLOR_ATTACHMENT Vulkan guarantees (VUID-VkSwapchainCreateInfoKHR-imageUsage-01427).
+     * Without it no swapchain is asked for, and the surface is one the presenter cannot use. */
+    VkImageUsageFlags usage = caps.supportedUsageFlags;
+#ifdef SR_VIDEOREC_SELFTEST
+    if (s_test_surface_usage_mask) usage &= s_test_surface_usage_mask;
+#endif
+    if ((usage & SDL3VK_SWAP_IMAGE_USAGE) != SDL3VK_SWAP_IMAGE_USAGE) {
+        char why[384];
+        (void)snprintf(why, sizeof why,
+                       "sdl3vk: no swapchain: the surface allows the image usages 0x%x, without "
+                       "0x%x of the 0x%x the presenter draws with (TRANSFER_DST 0x2 for the game "
+                       "picture and the pause-menu and HUD copies, COLOR_ATTACHMENT 0x10 for the "
+                       "in-game UI)", (unsigned)usage,
+                       (unsigned)(SDL3VK_SWAP_IMAGE_USAGE & ~(unsigned)usage),
+                       SDL3VK_SWAP_IMAGE_USAGE);
+        swap_refused(why, "", 1);
+        return 0;
+    }
+
     /* The pair is a format the whole presenter draws into (sdl3vk_swap_format_order: the frame
      * blit, the HUD and pause-overlay copies, the UI pass) in the sRGB non-linear colour space,
      * with the features those need: B8G8R8A8_UNORM (the framebuffer byte order), R8G8B8A8_UNORM,
      * then the _SRGB ones, which encode the frame a second time. Every pair the surface offers is
-     * read (#4545); VK_INCOMPLETE is a success code here (the list grew between the count and the
-     * read, and the entries written are valid), so it is not routed through VK_TRY (issue #884).
-     * The pick itself is sdl3vk_pick_surface_pair. With no usable pair no swapchain is made and
-     * the renderer is terminal, with a line naming every pair offered: running without the pause
+     * read (#4545): a read that comes back VK_INCOMPLETE (the list grew between the count and the
+     * read) is made again, and only a whole list decides an _SRGB pick or that nothing is usable;
+     * a list still incomplete after SURFACE_FORMAT_READS rounds gives only a UNORM pick, or none
+     * (-3, terminal, named). VK_INCOMPLETE is not routed through VK_TRY (issue #884). The pick
+     * itself is sdl3vk_pick_surface_pair. With no usable pair no swapchain is made and the
+     * renderer is terminal, with a line naming every pair offered: running without the pause
      * menu and the HUD is not an option. An _SRGB pick is named at every creation. */
     SurfacePairs sp;
     if (!surface_pairs_read(&sp)) return 0;
@@ -831,15 +901,26 @@ static int create_swapchain(void) {
         return 0;
     }
     char *format_line = surface_pairs_line(&sp, pi, s_swap != VK_NULL_HANDLE);
-    if (pi < 0) {
-        if (format_line)
-            terminal_line("%s; the renderer is terminal\n", format_line);
-        else
-            terminal_line("sdl3vk: no swapchain: the surface offers no format the presenter can "
-                          "draw into; the renderer is terminal\n");
+    if (pi == -3) {
+        /* The list grew on every one of SURFACE_FORMAT_READS rounds, and the part read holds no
+         * UNORM pair: an _SRGB pick or a refusal from it could pass over a pair in the rest. */
+        char reads[96];
+        (void)snprintf(reads, sizeof reads, "; the list was still incomplete after %d reads",
+                       sp.reads);
+        swap_refused(format_line ? format_line
+                                 : "sdl3vk: no swapchain: the surface's format list kept growing "
+                                   "while it was read, and the part read holds no usable "
+                                   "B8G8R8A8_UNORM or R8G8B8A8_UNORM pair", reads, 0);
         free(format_line);
         surface_pairs_free(&sp);
-        s_renderer_terminal = 1;
+        return 0;
+    }
+    if (pi < 0) {
+        swap_refused(format_line ? format_line
+                                 : "sdl3vk: no swapchain: the surface offers no format the "
+                                   "presenter can draw into", "", 1);
+        free(format_line);
+        surface_pairs_free(&sp);
         return 0;
     }
     VkSurfaceFormatKHR pick = sp.pairs[pi];
@@ -868,7 +949,7 @@ static int create_swapchain(void) {
     sci.imageColorSpace  = pick.colorSpace;
     sci.imageExtent      = ext;
     sci.imageArrayLayers = 1;
-    sci.imageUsage       = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    sci.imageUsage       = (VkImageUsageFlags)SDL3VK_SWAP_IMAGE_USAGE;   /* checked above */
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sci.preTransform     = (VkSurfaceTransformFlagBitsKHR)pre_xform;
     sci.compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -896,6 +977,9 @@ static int create_swapchain(void) {
     sci.clipped          = VK_TRUE;
     sci.oldSwapchain     = old;
     VkSwapchainKHR made = VK_NULL_HANDLE;
+#ifdef SR_VIDEOREC_SELFTEST
+    s_test_swap_creates++;
+#endif
     VkResult cr = swap_surface_lost_fault(SWAP_LOST_CREATE)
                 ? VK_ERROR_SURFACE_LOST_KHR
                 : vkCreateSwapchainKHR(s_dev, &sci, NULL, &made);
@@ -1252,6 +1336,9 @@ typedef char sdl3vk_swap_format_features_bits[
     (unsigned)(VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
                VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) ==
     SDL3VK_SWAP_FORMAT_FEATURES ? 1 : -1];
+typedef char sdl3vk_swap_image_usage_bits[
+    (unsigned)(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ==
+    SDL3VK_SWAP_IMAGE_USAGE ? 1 : -1];
 #define SDL3VK_FORMAT_GUARD(name, value) \
     typedef char sdl3vk_surface_##name##_is_##value[(int)VK_FORMAT_##name == value ? 1 : -1]
 SDL3VK_FORMAT_GUARD(R4G4B4A4_UNORM_PACK16, 2);
@@ -1381,13 +1468,17 @@ int sdl3vk_pick_surface_pair(int query, int count, const int *formats, const int
     const int incomplete = 5;
     if (query != success && query != incomplete) return -1;
     if (count <= 0 || !formats || !color_spaces || !features) return -1;
-    for (size_t k = 0; k < sizeof sdl3vk_swap_formats / sizeof sdl3vk_swap_formats[0]; k++)
+    for (size_t k = 0; k < sizeof sdl3vk_swap_formats / sizeof sdl3vk_swap_formats[0]; k++) {
+        /* The UNORM formats come first in the table: past them, a part of the list decides
+         * nothing, since an unread entry may be a UNORM pair (#4545). */
+        if (query == incomplete && sdl3vk_swap_formats[k].srgb) return -3;
         for (int i = 0; i < count; i++)
             if (formats[i] == sdl3vk_swap_formats[k].id &&
                 surface_entry_status(formats[i], color_spaces[i], features[i]) ==
                     SURFACE_ENTRY_USABLE)
                 return i;
-    return -2;
+    }
+    return query == incomplete ? -3 : -2;
 }
 
 int sdl3vk_pick_surface_format(int query, int count, const int *formats) {
@@ -1427,18 +1518,26 @@ int sdl3vk_surface_format_line(const int *formats, const int *color_spaces,
                                int recreated, char *out, size_t cap) {
     if (out && cap) out[0] = '\0';
     if (!formats || !color_spaces || !features || count <= 0) return 0;
-    if (chosen != -2 && (chosen < 0 || chosen >= count)) return 0;
+    if (chosen != -2 && chosen != -3 && (chosen < 0 || chosen >= count)) return 0;
     int srgb = 0;
     if (chosen >= 0 && (!sdl3vk_swap_format_order(formats[chosen], NULL, &srgb) || !srgb))
         return 0;
     SurfaceLine b = { out, out ? cap : 0, 0 };
     if (chosen >= 0) {
+        /* The frame blit and the UI pass write through the _SRGB format's encode; the HUD and
+         * the pause menu are copied, which does not convert. */
         surface_line_add(&b, "sdl3vk: swapchain %s with ", recreated ? "recreated" : "created");
         surface_line_entry(&b, formats[chosen], color_spaces[chosen]);
         surface_line_add(&b, " (entry %d): no surface entry%s is a B8G8R8A8_UNORM or "
-                             "R8G8B8A8_UNORM the presenter can draw into, so the game picture is "
-                             "sRGB-encoded twice and looks too light", chosen + 1,
-                         complete ? "" : " read");
+                             "R8G8B8A8_UNORM the presenter can draw into, so the game picture and "
+                             "the in-game UI drawn over it (dialogs, notices) are sRGB-encoded "
+                             "twice and look too light; the pause menu and the HUD look as drawn",
+                         chosen + 1, complete ? "" : " read");
+    } else if (chosen == -3) {
+        surface_line_add(&b, "sdl3vk: no swapchain: the surface's format list grew while it was "
+                             "read, and no entry read is a B8G8R8A8_UNORM or R8G8B8A8_UNORM the "
+                             "presenter can draw into; an sRGB fallback or a refusal is not "
+                             "decided from part of the list");
     } else {
         surface_line_add(&b, "sdl3vk: no swapchain: no surface entry%s is a format the presenter "
                              "can draw the game, the pause menu and the HUD into (B8G8R8A8 or "
@@ -1750,6 +1849,7 @@ static void sdl3vk_set_app_identity(void) {
 int sdl3vk_init(const char *title) {
     s_init_steps = 0;
     s_init_found_device = 0;
+    s_display_unsupported = 0;   /* this init's own surface decides it (#4545) */
     memset(&s_feature_support, 0, sizeof(s_feature_support));
     s_requested_af = 0;
     s_interlock_asked = false;

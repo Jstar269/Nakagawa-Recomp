@@ -2105,6 +2105,10 @@ static void gui_report_render_path(bool vulkan_asked, bool vulkan_started, bool 
 
 #if defined(SR_SDL3VK) && !defined(SR_GUI_PRESENT_SELFTEST)
 static void gui_texdump_at_start(void);   /* the texture dump, started with the run */
+/* Set when gui_init found the display unable to show the game window (#4545); read by the
+ * driver through gui_display_refused, which then ends the run before the game starts. */
+static int s_display_refused;
+static void gui_display_unsupported_line(int at_start);
 #endif
 
 void gui_init(const char *title) {
@@ -2250,6 +2254,15 @@ void gui_init(const char *title) {
                 sr_gui_boot_event("BOOT_EVENT phase=window_ready backend=vulkan");
                 return;
             }
+            if (sdl3vk_display_unsupported()) {
+                /* The display offers no swapchain the presenter can draw the game, its pause
+                 * menu and its HUD into (#4545). The GDI window, or no window at all, would run
+                 * the game without the pause menu, so neither is taken: the refusal is named
+                 * and the driver ends the run before the game starts (gui_display_refused). */
+                gui_display_unsupported_line(1);
+                s_display_refused = 1;
+                return;
+            }
 #ifdef _WIN32
             fprintf(stderr, "gui_init: SDL3/Vulkan init failed; falling back to GDI\n");
 #else
@@ -2368,6 +2381,13 @@ void gui_init(const char *title) {
 }
 
 int gui_on(void) { return s_on; }
+int gui_display_refused(void) {
+#ifdef SR_SDL3VK
+    return s_display_refused;
+#else
+    return 0;   /* only the SDL3/Vulkan window refuses a display */
+#endif
+}
 /* 1 only while a person is looking at a real host window: a presenter is up and it is not the
  * offscreen sink, a headless/dummy-video-driver host, or a headless acceptance launch. Those
  * unattended presenters also report gui_on(), but nobody there can press START, so the
@@ -3588,6 +3608,11 @@ static int gui_dialog_automation(void) {
  * its own: every message box opens through the player's host seam (player_host.c, #3533), and
  * the lost device leaves the window nothing to draw one with. */
 #define GUI_RENDERER_LOST_BOUNDARY "graphics-device-lost"
+/* The same stop when the cause is the display (#4545): the window's surface offers no swapchain
+ * the presenter can draw the game, its pause menu and its HUD into (sdl3vk_display_unsupported),
+ * at the start (gui_init) or after the window moved to such a display or the display changed.
+ * The launcher shows it as its "Display not supported" card. */
+#define GUI_DISPLAY_UNSUPPORTED_BOUNDARY "display-unsupported"
 static int s_renderer_lost_stopped;
 
 static void gui_stop_event(const char *format, ...) {
@@ -3597,14 +3622,33 @@ static void gui_stop_event(const char *format, ...) {
     va_end(args);
 }
 
+/* The player-facing line for a display the presenter cannot draw into (sdl3vk printed the
+ * technical one, naming every pair the surface offers), then the stop event. `at_start`: no
+ * window opened and the game is not started; otherwise the running game stops. */
+static void gui_display_unsupported_line(int at_start) {
+    fprintf(stderr, "DISPLAY_UNSUPPORTED: %s: the display %s no standard (SDR) picture mode the "
+                    "game window can show the game, its pause menu and its HUD in (it may be set "
+                    "to HDR only); turn HDR off for this display or move the game window to "
+                    "another display, then start the game again; %s\n",
+            GUI_DISPLAY_UNSUPPORTED_BOUNDARY, at_start ? "offers" : "now offers",
+            at_start ? "the game is not started" : "the run stops");
+    fflush(stderr);
+    gui_stop_event("BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s",
+                   GUI_DISPLAY_UNSUPPORTED_BOUNDARY);
+}
+
 static void gui_renderer_lost_check(void) {
     if (s_renderer_lost_stopped || !s_sdl3 || !sdl3vk_renderer_terminal()) return;
     s_renderer_lost_stopped = 1;
-    fprintf(stderr, "RENDERER_LOST: %s: the renderer is terminal and can show no more frames; "
-                    "the run stops\n", GUI_RENDERER_LOST_BOUNDARY);
-    fflush(stderr);
-    gui_stop_event("BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s",
-                   GUI_RENDERER_LOST_BOUNDARY);
+    if (sdl3vk_display_unsupported()) {
+        gui_display_unsupported_line(0);
+    } else {
+        fprintf(stderr, "RENDERER_LOST: %s: the renderer is terminal and can show no more "
+                        "frames; the run stops\n", GUI_RENDERER_LOST_BOUNDARY);
+        fflush(stderr);
+        gui_stop_event("BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s",
+                       GUI_RENDERER_LOST_BOUNDARY);
+    }
     gui_quit_request();
 }
 #endif
@@ -4389,6 +4433,9 @@ void ace_smooth_discard(AceBetween *s) {
 /* A failed present is an out-of-date swapchain, unless a run makes the renderer terminal. */
 static int s_stub_terminal;
 int sdl3vk_renderer_terminal(void) { return s_stub_terminal; }
+/* A terminal renderer whose cause is the display (#4545), when a run sets it. */
+static int s_stub_display_unsupported;
+int sdl3vk_display_unsupported(void) { return s_stub_display_unsupported; }
 
 void ace_smooth_size(const AceBetween *s, int *w, int *h) {
     (void)s;
@@ -6054,6 +6101,49 @@ static void selftest_renderer_lost_is_a_named_stop(const char *self) {
     s_stub_held_result = -2;
     g_ace_on = 0;
 }
+
+/* #4545: a renderer that turned terminal because the display offers no swapchain the presenter
+ * can draw the game, its pause menu and its HUD into is the same named stop, under the
+ * display-unsupported boundary the player's "Display not supported" card is named by, never as a
+ * lost graphics device; once, with the quit request a closed window makes. The line gui_init
+ * writes when it refuses such a display at the start is that stop event too. */
+static void selftest_display_unsupported_is_a_named_stop(const char *self) {
+    static const char stop[] =
+        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=display-unsupported\n";
+    static const char lost[] =
+        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=graphics-device-lost\n";
+    char path[1024];
+    (void)snprintf(path, sizeof(path), "%s.display.events", self);
+    (void)remove(path);
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", path);
+
+    s_renderer_lost_stopped = 0;
+    s_quit_requested = 0;
+    s_stub_stop_due_calls = 0;
+    s_stub_terminal = 1;
+    s_stub_display_unsupported = 1;
+    gui_present_end(0, 0);
+    assert(gui_quit_requested());
+    assert(s_stub_stop_due_calls == 1u);
+    assert(selftest_count_lines(path, stop) == 1);
+    assert(selftest_count_lines(path, lost) == 0);
+    /* Once: a later present says nothing more. */
+    gui_present_end(0, 0);
+    gui_renderer_lost_check();
+    assert(selftest_count_lines(path, stop) == 1);
+
+    /* At the start (gui_init): the same stop event, before any present. */
+    (void)remove(path);
+    gui_display_unsupported_line(1);
+    assert(selftest_count_lines(path, stop) == 1);
+    assert(selftest_count_lines(path, lost) == 0);
+
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", NULL);
+    (void)remove(path);
+    s_stub_terminal = 0;
+    s_stub_display_unsupported = 0;
+    s_quit_requested = 0;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -6107,6 +6197,7 @@ int main(int argc, char **argv) {
     selftest_held_present_passes_a_tap_to_the_game();
     selftest_held_present_window_closed_requests_quit();
     selftest_renderer_lost_is_a_named_stop(argv[0]);
+    selftest_display_unsupported_is_a_named_stop(argv[0]);
     selftest_stick_dead_zone_from_profile();
     selftest_busy_display_keeps_real_frames();
     selftest_consecutive_flips_are_not_held();

@@ -6884,6 +6884,23 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                              "Back to library", VIEW_LIBRARY);
         snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
                  "Stopped at %s: the renderer could show no more frames.", where);
+    } else if (strcmp(code, "RUNTIME_SEMANTIC_BOUNDARY") == 0 && boundary != NULL &&
+               strcmp(boundary, "display-unsupported") == 0) {
+        /* The display offers no picture mode the game window can show the game, its pause menu
+           and its HUD in (#4545, gui.c): at the start no window opened and the game did not
+           start; while it ran, the display changed or the window moved to such a display. The
+           card says what to change, not a feature the game needed. */
+        snprintf(message, sizeof(message),
+                 "This display has no standard (SDR) picture mode that the game window can show "
+                 "the game, its pause menu and its HUD in. It may be set to HDR only. Turn HDR "
+                 "off for this display, or move Nakagawa to another display, then press Restart "
+                 "game. If the game was already running, anything since your last in-game save "
+                 "is lost; saves the game finished writing are kept.");
+        player_app_set_error(app, code, "Display not supported", message,
+                             "Back to library", VIEW_LIBRARY);
+        snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
+                 "Stopped at %s: the display offers no picture mode the game window can use.",
+                 where);
     } else if (strcmp(code, "RUNTIME_SEMANTIC_BOUNDARY") == 0) {
         if (boundary != NULL && strcmp(boundary, "target-not-executable") == 0 &&
             nk_disc_id_is_non_retail_key(disc_id)) {
