@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -250,6 +251,29 @@ class NkCliProgressTests(unittest.TestCase):
         )
         self.assertEqual(rows[1]["message"], "Compiling part 3 of 4")
         self.assertEqual(rows[2]["message"], "Linking the package (4 of 4 parts compiled)")
+
+    def test_compile_progress_relay_survives_removed_progress_folder(self) -> None:
+        import nk_cli
+
+        with tempfile.TemporaryDirectory(prefix="nk_cli_compile_progress_") as temp:
+            events_path = Path(temp) / "events.jsonl"
+            progress_dir = Path(temp) / "nk-compile-progress"
+            progress_dir.mkdir()
+            progress_path = progress_dir / "compile-progress.jsonl"
+            reporter = nk_cli._BuildProgressReporter(events_path)
+            relay = nk_cli._CompileProgressRelay(reporter, progress_path, poll_seconds=0.01)
+            progress_path.write_text('{"completed": 0, "total": 4}\n', encoding="utf-8")
+            relay.drain()
+            shutil.rmtree(progress_dir)
+            relay.drain()
+            with relay:
+                pass
+            reporter.close()
+            rows = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(
+            [(row["stage"], row["status"], row["completed"], row["total"]) for row in rows],
+            [("compile", "RUNNING", 0, 4)],
+        )
 
     def test_compile_load_notice_scales_with_the_share_of_the_pc(self) -> None:
         import nk_cli
@@ -571,6 +595,63 @@ class NkCliProgressTests(unittest.TestCase):
         source = Path(nk_cli.__file__).read_text(encoding="utf-8")
         self.assertIn("compile_environment[_COMPILE_PROGRESS_FILE_ENV] = str(progress_path)", source)
         self.assertIn("with _CompileProgressRelay(reporter, progress_path):", source)
+
+    def test_package_compile_survives_removed_progress_folder_and_cleanup_error(self) -> None:
+        # Cleaning up the temporary progress folder at the end of _package_compile must
+        # not fail the build when the folder is already gone or hits a cleanup OSError,
+        # while a real non-zero planner exit still fails the build.
+        cases = (
+            ("removed_ok", False, 0),
+            ("replaced_cleanup_error_ok", True, 0),
+            ("removed_real_failure", False, 7),
+        )
+        for label, replace_with_file, code in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                log, progress = root / "build.log", root / "progress.jsonl"
+                recorded_dir = root / "recorded_progress_dir.txt"
+                child = root / "planner.py"
+                child.write_text(
+                    "from pathlib import Path\n"
+                    "import os, shutil, sys\n"
+                    "progress_file = Path(os.environ['NK_COMPILE_PROGRESS_FILE'])\n"
+                    "progress_dir = progress_file.parent\n"
+                    "Path(sys.argv[1]).write_text(str(progress_dir), encoding='utf-8')\n"
+                    "progress_file.write_text('{\"completed\": 1, \"total\": 2}\\n', encoding='utf-8')\n"
+                    "shutil.rmtree(progress_dir)\n"
+                    "if sys.argv[2] == '1':\n"
+                    "    progress_dir.write_text('not a directory', encoding='utf-8')\n"
+                    "print('building')\n"
+                    "sys.exit(int(sys.argv[3]))\n",
+                    encoding="utf-8",
+                )
+                reporter = nk_cli._BuildProgressReporter(progress, log)
+                try:
+                    with (
+                        contextlib.closing(reporter),
+                        log.open("a", encoding="utf-8") as redirected,
+                        contextlib.redirect_stdout(redirected),
+                        contextlib.redirect_stderr(redirected),
+                    ):
+                        st = nk_cli._PackageBuild(
+                            args=argparse.Namespace(), stage_observer=None, reporter=reporter,
+                            entry={}, entry_root=root, entry_package=root / "package", user_root=root,
+                        )
+                        nk_cli._package_codegen(st)
+                        st.command = [
+                            sys.executable, str(child),
+                            str(recorded_dir), "1" if replace_with_file else "0", str(code),
+                        ]
+                        result = nk_cli._package_compile(st)
+                    self.assertEqual(result, code or None)
+                    self.assertIn("building", log.read_text(encoding="utf-8").splitlines())
+                finally:
+                    if recorded_dir.is_file():
+                        temp_path = Path(recorded_dir.read_text(encoding="utf-8").strip())
+                        if temp_path.is_file():
+                            temp_path.unlink()
+                        elif temp_path.is_dir():
+                            shutil.rmtree(temp_path)
 
     def test_progress_json_invalid_disc_id(self) -> None:
         """Verify --progress-json reports failure for an invalid disc ID format."""

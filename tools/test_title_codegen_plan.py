@@ -515,6 +515,67 @@ class TitleCodegenPlanTests(unittest.TestCase):
         self.assertEqual(first, {"completed": 0, "total": 1, "jobs": 2, "cpus": 24,
                                  "limit": "memory", "speed": "balanced", "free_gb": 4.0})
 
+    def test_make_with_progress_survives_removed_progress_folder(self) -> None:
+        # Removing the temporary progress folder mid-compile (or before the first line)
+        # must not fail the build or abandon Make: drop unwritable lines, report once in
+        # the build log, wait for Make to finish, and return Make's real exit code.
+        for label, remove_before, expected_exit in (
+            ("removed_after_first_line_ok", False, 0),
+            ("removed_after_first_line_fail", False, 7),
+            ("removed_before_first_line_ok", True, 0),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                progress_dir = root / "nk-compile-progress"
+                progress_dir.mkdir()
+                progress = progress_dir / "compile-progress.jsonl"
+                objects = [root / f"part{index}.o" for index in range(3)]
+                done_marker = root / "make_finished.txt"
+                if remove_before:
+                    shutil.rmtree(progress_dir)
+                script = (
+                    "from pathlib import Path\n"
+                    "import shutil, sys, time\n"
+                    "progress_dir = Path(sys.argv[1])\n"
+                    "progress_file = Path(sys.argv[2])\n"
+                    "done_marker = Path(sys.argv[3])\n"
+                    "exit_code = int(sys.argv[4])\n"
+                    "objects = [Path(p) for p in sys.argv[5:]]\n"
+                    "if progress_dir.exists():\n"
+                    "    assert progress_file.is_file()\n"
+                    "    assert progress_file.read_text(encoding='utf-8').splitlines()\n"
+                    "    shutil.rmtree(progress_dir)\n"
+                    "for path in objects:\n"
+                    "    path.write_bytes(b'obj')\n"
+                    "    time.sleep(0.15)\n"
+                    "done_marker.write_text('finished', encoding='utf-8')\n"
+                    "sys.exit(exit_code)\n"
+                )
+                build_log = io.StringIO()
+                with contextlib.redirect_stdout(build_log):
+                    returncode = title_codegen_plan._run_make_with_progress(
+                        [
+                            sys.executable, "-c", script,
+                            str(progress_dir), str(progress), str(done_marker),
+                            str(expected_exit), *map(str, objects),
+                        ],
+                        cwd=root,
+                        env=os.environ.copy(),
+                        counter=title_codegen_plan.CompileProgressCounter(objects),
+                        progress_file=progress,
+                        jobs=4,
+                        cpus=24,
+                        poll_seconds=0.05,
+                    )
+                self.assertEqual(returncode, expected_exit)
+                self.assertEqual(done_marker.read_text(encoding="utf-8"), "finished")
+                self.assertFalse(progress_dir.exists())
+                notices = [
+                    line for line in build_log.getvalue().splitlines()
+                    if "progress could not be written" in line
+                ]
+                self.assertEqual(len(notices), 1, build_log.getvalue())
+
     def test_each_build_speed_sets_the_job_count(self) -> None:
         # Settings > Build speed: Background at most two jobs, Balanced #2286's sizing
         # (up to eight), Fastest one per CPU; every speed within the free memory.

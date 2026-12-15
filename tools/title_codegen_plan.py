@@ -474,10 +474,14 @@ class CompileProgressCounter:
 
 def _write_compile_progress(
     progress_file: Path, completed: int, total: int, load: dict[str, Any]
-) -> None:
+) -> OSError | None:
     row = {"completed": completed, "total": total, **load}
-    with progress_file.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(row) + "\n")
+    try:
+        with progress_file.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row) + "\n")
+    except OSError as exc:
+        return exc
+    return None
 
 
 def _run_make_with_progress(
@@ -496,7 +500,9 @@ def _run_make_with_progress(
 
     Each line also carries the job count and the logical CPUs, and, from ``plan``, the
     build speed, what bound the job count (``limit``) and the free memory then, so the
-    player can say how much of the PC the build is using and why.
+    player can say how much of the PC the build is using and why. A progress line that
+    cannot be written is dropped and reported once in the build log so the build keeps
+    running and Make is always waited for.
     """
     load: dict[str, Any] = {"jobs": jobs, "cpus": cpus}
     if plan is not None:
@@ -505,7 +511,16 @@ def _run_make_with_progress(
         if plan.available_bytes is not None:
             load["free_gb"] = round(plan.available_bytes / 1024**3, 1)
     last = 0
-    _write_compile_progress(progress_file, 0, counter.total, load)
+    progress_warned = False
+
+    def record_progress(completed: int) -> None:
+        nonlocal progress_warned
+        exc = _write_compile_progress(progress_file, completed, counter.total, load)
+        if exc is not None and not progress_warned:
+            progress_warned = True
+            print(f"COMPILE_PROGRESS: progress could not be written: {exc}", flush=True)
+
+    record_progress(0)
     process = subprocess.Popen(command, cwd=cwd, env=env)
     while True:
         try:
@@ -515,7 +530,7 @@ def _run_make_with_progress(
         completed = counter.completed()
         if completed != last:
             last = completed
-            _write_compile_progress(progress_file, completed, counter.total, load)
+            record_progress(completed)
         if returncode is not None:
             return returncode
 
