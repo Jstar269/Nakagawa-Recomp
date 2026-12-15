@@ -3335,10 +3335,15 @@ static bool launch_run_log_disc_id_ok(const char *disc_id) {
 #if defined(NK_LAUNCH_TEST_SEAMS)
 static NkLaunchRunLogCheckpointFn s_run_log_checkpoint = NULL;
 static void *s_run_log_checkpoint_ctx = NULL;
+static bool s_run_log_identity_unreadable = false;
 
 void nk_launch_test_set_run_log_checkpoint(NkLaunchRunLogCheckpointFn fn, void *ctx) {
     s_run_log_checkpoint = fn;
     s_run_log_checkpoint_ctx = ctx;
+}
+
+void nk_launch_test_set_run_log_identity_unreadable(bool unreadable) {
+    s_run_log_identity_unreadable = unreadable;
 }
 
 static void launch_run_log_checkpoint(NkLaunchRunLogPoint point, const char *staged_path) {
@@ -3348,6 +3353,18 @@ static void launch_run_log_checkpoint(NkLaunchRunLogPoint point, const char *sta
 #else
 #define LAUNCH_RUN_LOG_CHECKPOINT(point, staged_path) ((void)0)
 #endif
+
+/* The volume and file number of path (nk_platform_file_change_identity); 0 where they
+   cannot be read. */
+static void launch_run_log_identity(const char *path, uint64_t *volume, uint64_t *file_id) {
+    uint64_t changed = 0;
+    *volume = 0;
+    *file_id = 0;
+#if defined(NK_LAUNCH_TEST_SEAMS)
+    if (s_run_log_identity_unreadable) return; /* as a lookup that fails */
+#endif
+    nk_platform_file_change_identity(path, &changed, volume, file_id);
+}
 
 /* Remove the staging file; one that stays (on Windows, a reader holding it open) is named, and
    the next keep of the same game replaces it. */
@@ -3363,16 +3380,23 @@ static void launch_run_log_drop_part(const char *part) {
    the new log was published. Called with the game's log lock held, so held is never a live
    run's. False, said on stderr, when a log cannot be put back. */
 static bool launch_run_log_recover(const char *last, const char *prev, const char *held) {
+    /* Only a name that is not there at all tells of a keep stopped part way. Something at
+       -last or -prev that is not a log (a folder) is left as it is, and the publish refuses
+       to replace it. */
+    bool last_missing = nk_platform_path_missing(last);
+    bool prev_missing = nk_platform_path_missing(prev);
+    if ((!last_missing && !nk_platform_file_exists(last)) ||
+        (!prev_missing && !nk_platform_file_exists(prev))) return true;
     bool ok;
     if (!nk_platform_file_exists(held)) {
         /* Stopped with the only earlier log, -last, at -prev and nothing published; a kept
            -prev otherwise always has a -last beside it. */
-        if (nk_platform_file_exists(last) || !nk_platform_file_exists(prev)) return true;
+        if (!last_missing || prev_missing) return true;
         ok = nk_rename_utf8(prev, last) == 0;
-    } else if (!nk_platform_file_exists(prev)) {
+    } else if (prev_missing) {
         /* Stopped before the earlier -last was moved. */
         ok = nk_rename_utf8(held, prev) == 0;
-    } else if (!nk_platform_file_exists(last)) {
+    } else if (last_missing) {
         /* Stopped with the earlier -last at -prev and nothing published. */
         ok = nk_rename_utf8(prev, last) == 0 && nk_rename_utf8(held, prev) == 0;
     } else {
@@ -3432,12 +3456,14 @@ static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_byt
         if (out) launch_run_log_drop_part(part);
         return false;
     }
-    /* The staging file this keep wrote, by its volume and file number: only that file is
-       published (a file system that reports neither leaves 0 both times). */
-    uint64_t written_changed = 0;
+    /* The staging file this keep wrote, by its volume and file number, read once it is closed
+       and again just before the publish. That catches another file put in its place between
+       the two; it does not catch the same file rewritten in place, which nothing else does
+       while the lock is held. A file number that cannot be read (0) cannot tell, and the log
+       is then not published. */
     uint64_t written_volume = 0;
     uint64_t written_id = 0;
-    nk_platform_file_change_identity(part, &written_changed, &written_volume, &written_id);
+    launch_run_log_identity(part, &written_volume, &written_id);
 
     /* Publish. The earlier -prev is first set aside at held, so that until the staging file
        is -last every step can be undone and a failure leaves both earlier logs under their
@@ -3457,11 +3483,14 @@ static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_byt
     bool stage_ours = true;
     if (ok) LAUNCH_RUN_LOG_CHECKPOINT(NK_LAUNCH_RUN_LOG_PUBLISHING, part);
     if (ok) {
-        uint64_t staged_changed = 0;
         uint64_t staged_volume = 0;
         uint64_t staged_id = 0;
-        nk_platform_file_change_identity(part, &staged_changed, &staged_volume, &staged_id);
-        if (staged_volume != written_volume || staged_id != written_id) {
+        launch_run_log_identity(part, &staged_volume, &staged_id);
+        if (written_id == 0 || staged_id == 0) {
+            fprintf(stderr, "[nakagawa] RUN_LOG_STAGE_UNKNOWN: cannot tell whether %.600s is "
+                            "the file this keep wrote; it is not kept\n", part);
+            ok = false;
+        } else if (staged_volume != written_volume || staged_id != written_id) {
             fprintf(stderr, "[nakagawa] RUN_LOG_STAGE_REPLACED: %.600s is not the file this "
                             "keep wrote; it is not kept\n", part);
             stage_ours = false;

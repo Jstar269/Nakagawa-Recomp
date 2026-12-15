@@ -3556,6 +3556,43 @@ static void test_keep_run_log_publish_safety(const char *self, const char *base,
     printf("[LAUNCH_TEST] Subtest 22b leg 8: NOT_RUN (POSIX lets a file another process "
            "holds open be renamed and removed, so the staging file cannot be stranded)\n");
 #endif
+    /* 9. The staging file's file number cannot be read, so the keep cannot tell whether the
+       file it would publish is the one it wrote: nothing is published, both earlier logs
+       stay, and no staging file is left. */
+    write_file(events, run_b);
+    nk_launch_test_set_run_log_identity_unreadable(true);
+    published = nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 1024u, kept, sizeof(kept));
+    nk_launch_test_set_run_log_identity_unreadable(false);
+    assert(!published);
+    assert(run_log_file_is(last, run_a));
+    assert(run_log_file_is(prev, earlier_log));
+    assert(!nk_platform_file_exists(part));
+
+    /* 10. A folder at -last beside a real -prev is not a keep stopped part way: the keep
+       (in a process of its own, to read what it says) refuses to replace the folder, says
+       nothing of putting logs back, and -prev keeps its bytes. */
+    {
+        char inside[900];
+        NkProcessHandle runner;
+        assert(nk_remove_utf8(last) == 0);
+        assert(nk_platform_mkdir_p(last));
+        snprintf(inside, sizeof(inside), "%s%cinside", last, sep);
+        write_file(inside, "not a log\n");
+        write_file(other_events, run_b);
+        run_log_start_child(self, "run", other_events, log_dir, marker, child_log, &runner);
+        assert(nk_platform_wait_process(&runner, 60000) == 1);
+        nk_platform_close_process(&runner);
+        assert(read_small_file(child_log, report, sizeof(report)) >= 0);
+        assert(strstr(report, "RUN_LOG_NOT_RESTORED") == NULL);
+        assert(run_log_file_is(prev, earlier_log));
+        assert(nk_platform_dir_exists(last));
+        assert(!nk_platform_file_exists(part));
+        assert(!nk_platform_file_exists(held));
+        assert(nk_remove_utf8(inside) == 0);
+        assert(test_rmdir(last) == 0);
+        write_file(last, run_a);
+        remove(child_log);
+    }
 #if !defined(_WIN32) && !defined(_WIN64)
     {
         /* The kept log has the permissions any log made in the folder has (the umask's). */

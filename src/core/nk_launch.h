@@ -501,13 +501,14 @@ void nk_launch_stop(NkLaunchSession *session);
  * failure out_path is empty and both earlier logs keep their names. One keep of
  * a disc's logs runs at a time, across processes (the lock file -last.txt.lock,
  * tried once, never waited for): a keep that finds it taken fails at once
- * (RUN_LOG_BUSY on stderr). The copy is staged as -last.txt.next and published
- * only if it is still the file this keep wrote. A partial copy the system will
- * not let it remove is named on stderr (RUN_LOG_PART_LEFT) and the next keep of
- * that disc replaces it. A build from before #4450 knows no lock and stages as
- * -last.txt.part: run beside this one it can still rotate the logs underneath
- * it, but its bytes are never published by this one. The events file itself is
- * never changed. */
+ * (RUN_LOG_BUSY on stderr). The copy is staged as -last.txt.next; it is not
+ * published when another file was put in its place, or when its file number
+ * cannot be read to tell. A partial copy the system will not let it remove is
+ * named on stderr (RUN_LOG_PART_LEFT) and the next keep of that disc replaces
+ * it. The events file itself is never changed.
+ * Limit: a player from before #4450 does not take the lock. When it and a newer
+ * player end a run of the same game at the same moment in the same logs folder,
+ * one of the two runs' logs can be lost although both report it kept. */
 #define NK_LAUNCH_RUN_LOG_MAX_BYTES (16u * 1024u * 1024u)
 bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
                                const char *disc_id, uint64_t max_bytes,
@@ -530,6 +531,8 @@ typedef enum {
 typedef void (*NkLaunchRunLogCheckpointFn)(NkLaunchRunLogPoint point, const char *staged_path,
                                            void *ctx);
 void nk_launch_test_set_run_log_checkpoint(NkLaunchRunLogCheckpointFn fn, void *ctx);
+/* While true, every look-up of the staging file's volume and file number fails (reads 0). */
+void nk_launch_test_set_run_log_identity_unreadable(bool unreadable);
 #endif
 
 /* The card for a program the OS refused to start because a security product or
