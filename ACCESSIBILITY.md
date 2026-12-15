@@ -88,8 +88,8 @@ values as a guide for the launcher only.
   on the first screen never flips a switch).
 - Game text-entry prompts (the PSP on-screen keyboard) open a keyboard the player draws in the game window: the
   D-pad or arrow keys move, Cross or Enter types the highlighted key, Start or Tab is OK and Circle or Esc is CANCEL,
-  and a hardware keyboard types directly. Like the launcher, it exposes nothing to a screen reader. Only where the window cannot
-  draw it does Windows show its own input box instead.
+  and a hardware keyboard types directly. Like the launcher, it exposes nothing to a screen reader. Only where the
+  window cannot draw it does Windows show its own input box instead.
 
 ### Seeing the launcher
 
@@ -97,9 +97,9 @@ values as a guide for the launcher only.
   against the ground. Its focus ring, in the brand blue, is drawn just outside the focused control, so the contrast
   depends on what lies under it: 7.2:1 on the ground and at least 6.1:1 on the launcher's panels, but 4.4:1 where it
   crosses the brightest part of the moving background waves. The design record also measures 3.7:1 for the in-game
-  menu's ring over a white game picture. A second theme, Nami, deep blue-green, is unlocked by a hidden code in the launcher;
-  once it is, *Settings > Accessibility > Theme* chooses between them. Nami's text measures lower: its secondary
-  text is 6.4:1 against its ground, and its fainter text is lower than Standard's (see Contrast, above).
+  menu's ring over a white game picture. A second theme, Nami, deep blue-green, is unlocked by a hidden code in the
+  launcher; once it is, *Settings > Accessibility > Theme* chooses between them. Nami's text measures lower: its
+  secondary text is 6.4:1 against its ground, and its fainter text is lower than Standard's (see Contrast, above).
 - **Fonts** are the project's own open fonts (Geist, Geist Mono, Chakra Petch, with Noto Sans JP as a fallback,
   all SIL Open Font License). Body text is 15 pixels at 100% scale. The Latin and Japanese scripts are covered;
   other scripts may show as missing glyphs.
@@ -113,19 +113,20 @@ values as a guide for the launcher only.
   It is saved as `interface_size` in the player's `settings.json` (0 is Automatic).
 - **Text size.** *Settings > Accessibility > Text size* makes the launcher's text Standard (100%), Large (125%) or
   Larger (150%) without growing the rest of the layout, in any window size. Most controls keep their size, a few
-  grow to hold their text (see Targets, above), and the screens make room for the text: columns widen, rows of buttons wrap, the Library shows fewer, wider cards, and a
-  page or card that no longer fits between the bars scrolls. It is saved as `text_size` in `settings.json` (100,
-  125 or 150). The in-game overlay keeps its own text at 100%.
+  grow to hold their text (see Targets, above), and the screens make room for the text: columns widen, rows of
+  buttons wrap, the Library shows fewer, wider cards, and a page or card that no longer fits between the bars
+  scrolls. It is saved as `text_size` in `settings.json` (100, 125 or 150). The in-game overlay keeps its own text
+  at 100%.
 - **High-contrast focus.** *Settings > Accessibility > Contrast* draws the focus ring in white between black
   lines, so it shows on any background. Automatic, the default, turns it on while Windows uses a contrast theme. It
   is saved as `high_contrast_focus` (`auto`, `on` or `off`). It applies to the launcher only: the in-game menu keeps
   its ordinary ring.
 - **Reduce motion.** *Settings > Accessibility > Motion* holds the animated background waves still and turns pulses
   and sweeps into cuts. It also applies to the player's in-game menu, where the focus ring then cuts from entry to
-  entry instead of easing, but not to the game itself. Automatic, the default, follows Windows' *Animation effects* setting and, on Android,
-  *Remove animations* (#4027). It is saved as `reduce_motion_choice` (`auto`, `on` or `off`); `reduce_motion` is
-  still written, true only for On, for older players. A file from an older player keeps its On, and its Off, which
-  was the default, becomes Automatic.
+  entry instead of easing, but not to the game itself. Automatic, the default, follows Windows' *Animation effects*
+  setting and, on Android, *Remove animations* (#4027). It is saved as `reduce_motion_choice` (`auto`, `on` or
+  `off`); `reduce_motion` is still written, true only for On, for older players. A file from an older player keeps
+  its On, and its Off, which was the default, becomes Automatic.
 - **The system's settings apply at once.** The launcher reads Windows' contrast theme and *Animation effects*, and
   Android's *Remove animations*, every frame, so a change there takes effect without a restart.
 - **Volume** has its own setting (*Settings > Game volume*), separate from any volume setting inside a game.
