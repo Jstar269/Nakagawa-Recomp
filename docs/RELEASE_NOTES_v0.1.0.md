@@ -23,7 +23,7 @@ and Vulkan 1.1. To try a PSP game you own, build it on a PC with the Android Nat
    your phone, then select **Build** or **Build again**, whichever is shown.
 3. Follow the transfer instructions on the PC to copy both exported folders to your phone.
 4. Add the same disc image on your phone and open the game's page. Once the package check finishes, choose
-   **Import and play** if offered. An already installed, ready package shows **Play** instead.
+   **IMPORT AND PLAY** if offered. An already installed, ready package shows **PLAY** instead.
 
 Playing a retail game from an unchanged PC export has yet to be verified on a physical Android device.
 
@@ -99,14 +99,20 @@ folder. A portable copy has its own data folder; follow the [portable update ste
   are zero.
 - If a path is too long for the first save copy, the player names that problem and points to the recovery steps.
   **Start without these saves**, when offered, tries to leave those folders out of the copy and keeps the originals.
+- On Windows, a game can now rename a save file it is still using. If the new name belongs to a file the game
+  also has open, the rename is refused and both files stay as they were.
+- If a save problem stops your first game from starting, the first-game guide explains what to do: choose
+  **Copy details** while the error card is open, then choose **Back to library**, and keep your original save
+  folders and your backup.
 - When the game refuses an encrypted PSP save, its log explains why. Nakagawa does not convert or change the save.
 
 ## Setup and building
 
 - If build tools are downloading, **Remove build tools** tells you to wait or cancel the download. If a package
   is building instead, wait for the build to finish.
-- After the build tools install, **Rebuild all** continues in the background instead of opening a standalone
-  build screen.
+- A queued game build continues in the background after the tools install. If the build tools download fails
+  while games are queued, choose **Retry download** on the **Build tools could not be installed** card and agree
+  to the download again; the queued builds then continue in the background.
 - If a queued build would open a start-error card while the setup wizard is open, the queue pauses, setup stays on
   screen, and the error appears when you return to the library.
 
