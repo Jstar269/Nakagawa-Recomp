@@ -4337,7 +4337,9 @@ def _package_compile(st):
         stage_observer("compile", "START", 0)
     log_command(command)
     compile_started = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="nk-compile-progress-") as progress_dir:
+    with tempfile.TemporaryDirectory(
+        prefix="nk-compile-progress-", ignore_cleanup_errors=True
+    ) as progress_dir:
         progress_path = Path(progress_dir) / "compile-progress.jsonl"
         compile_environment = dict(build_environment)
         compile_environment[_COMPILE_PROGRESS_FILE_ENV] = str(progress_path)
