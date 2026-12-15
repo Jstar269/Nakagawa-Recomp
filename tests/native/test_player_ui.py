@@ -9859,6 +9859,37 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.title_play(dimmed).get("TEST00005"), {"mode": "ace"},
                          "an Ace-only row of a game with no package changes nothing")
 
+    def test_deferred_enhanced_choices_belong_to_the_exposed_page(self) -> None:
+        """#4478: the redraw takes Right, then navigation may precede the ordinary frame."""
+        page = (*self.OPEN_FIRST, *self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS,
+                "KEY_RETURN", "WAIT_MS=200")
+        for row, steps, default, saved in (
+            ("mode", 1, "authentic", {"mode": "authentic"}),
+            ("part", 3, "enhanced", {"mode": "library", "af": "16"}),
+        ):
+            settings = {"fps_cap": 0, "enhanced": {"default": default, "af": "8"}}
+            focus = page + ("KEY_DOWN", "WAIT_MS=80") * steps
+            before = self.next_ui_run("library", focus, wait_background=True, settings=settings)
+            self.assertIsInstance(before["settings_json"], bytes)
+            for target in ("TEST00006", "close", "TEST00005", ""):
+                with self.subTest(row=row, target=target):
+                    run = self.next_ui_run(
+                        "library", (*focus, "MODAL_EXPOSE_AFTER_RIGHT", "WAIT_MS=150"),
+                        wait_background=True, settings=settings,
+                        env_extra={"NK_UI_TEST_AFTER_EXPOSE": target})
+                    self.assertIn("modal_expose presents_before=", str(run["stdout"]))
+                    pages = self.enhanced_pages(run)
+                    self.assertEqual(pages[0]["title"], "TEST00005")
+                    if target == "close":
+                        self.assertEqual(self.screens(run)[-1][0], "library")
+                    else:
+                        self.assertEqual(pages[-1]["title"], target or "TEST00005")
+                    if target:
+                        self.assertEqual(run["settings_json"], before["settings_json"],
+                                         "a stale choice must leave the entire file untouched")
+                    else:
+                        self.assertEqual(self.title_play(run), {"TEST00005": saved})
+
     def test_next_ui_title_enhanced_options_are_that_games_and_back_returns(self) -> None:
         """#2055: Enhanced options opens Settings > Enhanced for that game: its rows show the
         game's own values and change only them, and Escape returns to its title page with
