@@ -4543,7 +4543,8 @@ static void test_platform_cards_name_this_platform(void) {
 /* BEGIN report redaction parity vectors (#4489). tools/test_report_bundle.py reads the three
    identity lists and every row of this block and runs them through report_bundle.redact_text,
    so Copy details and the problem-report ZIP keep one text rule. Invented names and paths only;
-   profile folder names are spelled in pieces for the publication audit. */
+   profile folder names, and a backslash pair before a name that would read as a share, are
+   spelled in pieces for the publication audit. */
 static const char *const k_redaction_parity_homes[] = {
     "C:\\Us" "ers\\astervale",
     "/ho" "me/astervale",
@@ -4572,7 +4573,7 @@ static const struct {
     {"/ho" "me/astervale/.local/share/nakagawa", "~/.local/share/nakagawa"},
     {"/var/ho" "me/otheruser/x and /Us" "ers/otheruser/y", "~/x and ~/y"},
     {"file:///Us" "ers/otheruser/Library", "~/Library"},
-    {"C:\\Documents and Settings\\otheruser\\x", "~\\x"},
+    {"C:\\Documents and Set" "tings\\otheruser\\x", "~\\x"},
     {"C:\\Us" "ers\\Unlisted Profile\nnext D:\\x", "~\nnext <path>"},
     {"C:\\Us" "ers\\Public\\Documents\\x", "C:\\Us" "ers\\Public\\Documents\\x"},
     {"D:\\Invented discs\\Blue Comet.iso", "<path>"},
@@ -4580,7 +4581,7 @@ static const struct {
     {"Open \"D:\\People\\O'Connor\\disc.iso\": not found", "Open \"<path>\": not found"},
     {"Open '/mnt/d/Invented \"Orbits\"/Blue.iso': not found", "Open '<path>': not found"},
     {"Open 'D:\\People\\O' Connor\\disc.iso': not found", "Open '<path>': not found"},
-    {"Open 'D:\\People\\O' Connor\\disc.iso\nretry 2", "Open '<path>\nretry 2"},
+    {"Open 'D:\\People\\O' Connor\\disc.iso" "\nretry 2", "Open '<path>\nretry 2"},
     {"root E:/Orbit data/logs/game-SYNTH0001-last.txt; then stop", "root <path>; then stop"},
     /* A comma belongs to a folder name; a second path on the line is replaced whole. */
     {"D:\\Case,Smith\\disc.iso", "<path>"},
@@ -4611,24 +4612,32 @@ static const struct {
     {"a\xC5\xBF" "tervale ran", "<user> ran"},
     {"on ORB\xC4\xB0" "T-PC7 and orb\xC4\xB1" "t-pc7", "on <host> and <host>"},
     {"J\xC3\x96RG and j\xC3\xB6rg", "<user> and <user>"},
-    {"C:\\U\xC5\xBF" "ers\\other\\x", "~\\x"},
-    {"E:\\Profiles\\a\xC5\xBF" "tervale\\games", "~\\games"},
+    {"C:\\" "U\xC5\xBF" "ers\\other\\x", "~\\x"},
+    {"E:\\Profiles\\" "a\xC5\xBF" "tervale\\games", "~\\games"},
     /* A character that folds to an ASCII letter is part of the word; other letters are not. */
     {"\xE2\x84\xAA" "alex and \xC3\xA9" "alex and alex\xC3\xA9",
      "\xE2\x84\xAA" "alex and \xC3\xA9<user> and <user>\xC3\xA9"},
 };
 /* END report redaction parity vectors */
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
 static bool report_account_database_fixture(char *home, size_t home_size, char *user,
                                             size_t user_size) {
     snprintf(home, home_size, "%s", "/srv/astervale");
     snprintf(user, user_size, "%s", "astervale");
     return true;
 }
+#endif
 
 /* With no HOME and no login variable set, the identity comes from the account database, as
-   Python's Path.home() and getpass.getuser() fall back to it (#4489). */
+   Python's Path.home() and getpass.getuser() fall back to it (#4489). The account database is
+   stood in for through the player-state test seam (NK_PLAYER_STATE_TEST_SEAMS). A build without
+   the seams (contrib-check's strict compile, tools/test_native_host_backends.py) cannot do that,
+   so it skips this case and says so; the Makefile's player-state test build runs it. */
 static void test_report_identity_account_database_fallback(void) {
+#if !defined(NK_PLAYER_STATE_TEST_SEAMS)
+    puts("[PLAYER_STATE_TEST] NOT_RUN: the account-database fallback needs NK_PLAYER_STATE_TEST_SEAMS");
+#else
     static const char *const names[] = {"HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "LOGNAME",
                                         "USER", "LNAME", "USERNAME"};
     enum { NAME_COUNT = sizeof(names) / sizeof(names[0]) };
@@ -4657,6 +4666,7 @@ static void test_report_identity_account_database_fallback(void) {
     assert(out != NULL);
     assert(strcmp(out, "opened ~/games/x.iso for <user>") == 0);
     free(out);
+#endif /* NK_PLAYER_STATE_TEST_SEAMS */
 }
 
 static void test_report_redaction_parity_vectors(void) {
@@ -4815,7 +4825,7 @@ static void test_error_cards_are_plain(void) {
         char saved_reason[sizeof(app->last_error.boundary_text)];
         memcpy(saved_reason, app->last_error.boundary_text, sizeof(saved_reason));
         write_text_file(report_run_log,
-                        "BOOT_EVENT phase=open reason=disc path=D:\\Invented discs\\Blue.iso\n"
+                        "BOOT_EVENT phase=open reason=disc path=D:\\Invented discs\\" "Blue.iso\n"
                         "BOOT_EVENT phase=net reason=offline host=ORBIT-PC7 user=astervale\n"
                         "BOOT_EVENT phase=stop reason=semantic-boundary issue=308\n");
         snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),

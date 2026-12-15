@@ -194,6 +194,9 @@ PLAYER_NOT_CODES = {
     "READY", "ERROR", "GET", "POST",
     # environment variables without a project prefix
     "APPDATA", "PATH", "PYTHON", "USER", "USERNAME", "USERPROFILE",
+    # the ones Copy details reads for the account, home and machine names it masks, as
+    # report_bundle.Identity.from_environment reads them (#4489)
+    "COMPUTERNAME", "HOMEDRIVE", "HOMEPATH", "HOSTNAME", "LNAME", "LOGNAME",
     # the second half of an environment variable's name: nk_launch.c writes SR_CHEATS_FILE and
     # SR_CHEATS_CHOICES as two adjacent literals, the markers it looks for in a package's
     # executable
