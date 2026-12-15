@@ -3332,33 +3332,21 @@ static bool launch_run_log_disc_id_ok(const char *disc_id) {
     return true;
 }
 
-/* How long a keep waits for another run of the same game to finish keeping its log. A run
-   that does not get the game's log lock in that time keeps nothing and says so, and its
-   caller keeps the run's output where it was. */
-#define LAUNCH_RUN_LOG_LOCK_WAIT_MS 10000u
-
 #if defined(NK_LAUNCH_TEST_SEAMS)
 static NkLaunchRunLogCheckpointFn s_run_log_checkpoint = NULL;
 static void *s_run_log_checkpoint_ctx = NULL;
-static unsigned s_run_log_lock_wait_ms = LAUNCH_RUN_LOG_LOCK_WAIT_MS;
 
 void nk_launch_test_set_run_log_checkpoint(NkLaunchRunLogCheckpointFn fn, void *ctx) {
     s_run_log_checkpoint = fn;
     s_run_log_checkpoint_ctx = ctx;
 }
 
-void nk_launch_test_set_run_log_lock_wait(unsigned timeout_ms) {
-    s_run_log_lock_wait_ms = timeout_ms;
-}
-
 static void launch_run_log_checkpoint(NkLaunchRunLogPoint point, const char *staged_path) {
     if (s_run_log_checkpoint) s_run_log_checkpoint(point, staged_path, s_run_log_checkpoint_ctx);
 }
 #define LAUNCH_RUN_LOG_CHECKPOINT(point, staged_path) launch_run_log_checkpoint(point, staged_path)
-#define LAUNCH_RUN_LOG_WAIT_MS s_run_log_lock_wait_ms
 #else
 #define LAUNCH_RUN_LOG_CHECKPOINT(point, staged_path) ((void)0)
-#define LAUNCH_RUN_LOG_WAIT_MS LAUNCH_RUN_LOG_LOCK_WAIT_MS
 #endif
 
 /* Remove the staging file; one that stays (on Windows, a reader holding it open) is named, and
@@ -3375,9 +3363,13 @@ static void launch_run_log_drop_part(const char *part) {
    the new log was published. Called with the game's log lock held, so held is never a live
    run's. False, said on stderr, when a log cannot be put back. */
 static bool launch_run_log_recover(const char *last, const char *prev, const char *held) {
-    if (!nk_platform_file_exists(held)) return true;
     bool ok;
-    if (!nk_platform_file_exists(prev)) {
+    if (!nk_platform_file_exists(held)) {
+        /* Stopped with the only earlier log, -last, at -prev and nothing published; a kept
+           -prev otherwise always has a -last beside it. */
+        if (nk_platform_file_exists(last) || !nk_platform_file_exists(prev)) return true;
+        ok = nk_rename_utf8(prev, last) == 0;
+    } else if (!nk_platform_file_exists(prev)) {
         /* Stopped before the earlier -last was moved. */
         ok = nk_rename_utf8(held, prev) == 0;
     } else if (!nk_platform_file_exists(last)) {
@@ -3389,7 +3381,8 @@ static bool launch_run_log_recover(const char *last, const char *prev, const cha
     }
     if (!ok) {
         fprintf(stderr, "[nakagawa] RUN_LOG_NOT_RESTORED: an earlier keep of this game was "
-                        "stopped part way and its logs could not be put back (%.600s)\n", held);
+                        "stopped part way and its logs could not be put back (%.600s, "
+                        "%.600s)\n", prev, held);
     }
     return ok;
 }
@@ -3418,8 +3411,8 @@ static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_byt
             if (ch == '\n') break;
         }
     }
-    /* Only the lock holder writes the staging file, so a file there is one a stopped keep
-       left; it is replaced, and never kept as a log. */
+    /* Only the lock holder writes the staging file (no released build opens this name), so a
+       file there is one a stopped keep left; it is replaced, and never kept as a log. */
     FILE *out = nk_fopen_utf8(part, "wb");
     bool ok = out != NULL;
     if (ok && cut > 0) {
@@ -3439,6 +3432,12 @@ static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_byt
         if (out) launch_run_log_drop_part(part);
         return false;
     }
+    /* The staging file this keep wrote, by its volume and file number: only that file is
+       published (a file system that reports neither leaves 0 both times). */
+    uint64_t written_changed = 0;
+    uint64_t written_volume = 0;
+    uint64_t written_id = 0;
+    nk_platform_file_change_identity(part, &written_changed, &written_volume, &written_id);
 
     /* Publish. The earlier -prev is first set aside at held, so that until the staging file
        is -last every step can be undone and a failure leaves both earlier logs under their
@@ -3455,10 +3454,23 @@ static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_byt
             ok = last_moved;
         }
     }
+    bool stage_ours = true;
     if (ok) LAUNCH_RUN_LOG_CHECKPOINT(NK_LAUNCH_RUN_LOG_PUBLISHING, part);
+    if (ok) {
+        uint64_t staged_changed = 0;
+        uint64_t staged_volume = 0;
+        uint64_t staged_id = 0;
+        nk_platform_file_change_identity(part, &staged_changed, &staged_volume, &staged_id);
+        if (staged_volume != written_volume || staged_id != written_id) {
+            fprintf(stderr, "[nakagawa] RUN_LOG_STAGE_REPLACED: %.600s is not the file this "
+                            "keep wrote; it is not kept\n", part);
+            stage_ours = false;
+            ok = false;
+        }
+    }
     if (ok && nk_rename_utf8(part, last) != 0) ok = false;
     if (!ok) {
-        launch_run_log_drop_part(part);
+        if (stage_ours) launch_run_log_drop_part(part);
         /* Put the earlier logs back, -last first; -prev is put back only once it no longer
            holds the earlier -last. */
         bool last_back = !last_moved || nk_rename_utf8(prev, last) == 0;
@@ -3490,7 +3502,9 @@ bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
         !out_path || out_size == 0) return false;
 
     /* The staging, set-aside and lock names are the kept names and five bytes, as the one
-       staging name was before them, so every log folder that fitted still fits. */
+       staging name, -last.txt.part, was before them, so every log folder that fitted still
+       fits. Builds before #4450 write -last.txt.part and know no lock; staging under
+       another name keeps their bytes out of what this keep publishes. */
     char last[NK_MAX_PATH];
     char prev[NK_MAX_PATH];
     char part[NK_MAX_PATH];
@@ -3501,7 +3515,7 @@ bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
     int w_prev = snprintf(prev, sizeof(prev), "%s%cgame-%s-prev.txt", log_dir, sep, disc_id);
     if (w_last <= 0 || (size_t)w_last >= sizeof(last) || (size_t)w_last >= out_size ||
         w_prev <= 0 || (size_t)w_prev >= sizeof(prev)) return false;
-    int w_part = snprintf(part, sizeof(part), "%s.part", last);
+    int w_part = snprintf(part, sizeof(part), "%s.next", last);
     int w_held = snprintf(held, sizeof(held), "%s.held", prev);
     int w_lock = snprintf(lock_path, sizeof(lock_path), "%s.lock", last);
     if (w_part <= 0 || (size_t)w_part >= sizeof(part) ||
@@ -3511,13 +3525,16 @@ bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
     if (!nk_platform_mkdir_p(log_dir)) return false;
 
     /* One keep of a game's logs at a time, across processes: two runs that end together
-       never move each other's logs, and each success is a log that is kept. The OS lock
-       goes with a holder that is killed, and the next keep finishes what it left. */
+       never move each other's logs, and each success is a log that is kept. The lock is
+       tried once and never waited for, since the launcher's window thread calls this: a
+       keep that finds it taken fails at once and its caller keeps the run's output. The
+       OS lock goes with a holder that is killed, and the next keep finishes what it left.
+       A file system call that stalls (a network share) is not bounded here. */
     NkFileLock lock;
-    if (!nk_platform_file_lock_acquire(&lock, lock_path, LAUNCH_RUN_LOG_WAIT_MS)) {
+    if (!nk_platform_file_lock_acquire(&lock, lock_path, 0u)) {
         fprintf(stderr, "[nakagawa] RUN_LOG_BUSY: %.600s was not kept: %s\n", last,
                 lock.failure == NK_FILE_LOCK_HELD
-                    ? "another run of this game was keeping its log for the whole wait"
+                    ? "another run of this game was keeping its log"
                     : "its lock file could not be used");
         return false;
     }
