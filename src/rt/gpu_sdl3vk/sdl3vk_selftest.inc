@@ -2029,6 +2029,32 @@ static int sdl3vk_text_keys_selftest(void) {
         (void)mbtn_test_sample(&lx, &ly);
         const TkeyWant kp_unbound[] = { { SDL3VK_KEY_TEXT, '5' } };
         TKEY_CHECK(tkey_queued("keypad 5 unbound, NumLock on (types)", kp_unbound, 1), "see above");
+
+        /* The keypad operators type their signs with or without NumLock. A Cross binding
+         * selects the highlighted cell once without typing the sign, even across polls. */
+        static const struct { SDL_Scancode sc; SDL_Keycode key; const char *text; } kp_ops[] = {
+            { SDL_SCANCODE_KP_DIVIDE,   SDLK_KP_DIVIDE,   "/" },
+            { SDL_SCANCODE_KP_MULTIPLY, SDLK_KP_MULTIPLY, "*" },
+            { SDL_SCANCODE_KP_MINUS,    SDLK_KP_MINUS,    "-" },
+            { SDL_SCANCODE_KP_PLUS,     SDLK_KP_PLUS,     "+" },
+        };
+        for (size_t op = 0; op < sizeof kp_ops / sizeof kp_ops[0]; op++) {
+            s_input_profile.psp_keys[NK_PSP_BTN_CROSS].secondary = kp_ops[op].sc;
+            for (int num = 0; num <= 1; num++) {
+                const SDL_Keymod mod = num ? SDL_KMOD_NUM : SDL_KMOD_NONE;
+                for (int gap = 0; gap <= 3; gap += gap ? 2 : 1) {
+                    char seq[80];
+                    snprintf(seq, sizeof seq, "keypad %s bound, NumLock %s, %d poll end(s) before its text",
+                             kp_ops[op].text, num ? "on" : "off", gap);
+                    tkey_event(kp_ops[op].sc, kp_ops[op].key, mod, true, false);
+                    for (int i = 0; i < gap; i++) (void)mbtn_test_sample(&lx, &ly);
+                    tkey_text(kp_ops[op].text);
+                    tkey_event(kp_ops[op].sc, kp_ops[op].key, mod, false, false);
+                    (void)mbtn_test_sample(&lx, &ly);
+                    TKEY_CHECK(tkey_queued(seq, select, 1), "see above");
+                }
+            }
+        }
         nk_input_profile_init_default(&s_input_profile);
 
         /* A Windows input method composing: the editing keys still edit and a bound key does
