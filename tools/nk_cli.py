@@ -1830,11 +1830,22 @@ class AndroidArchiveError(ValueError):
 
 
 def _android_archive_limit_text(limit: int) -> str:
+    if limit >= 1024 ** 3 and limit % (1024 ** 3) == 0:
+        return f"{limit // (1024 ** 3)} GiB"
     if limit >= 1024 * 1024 and limit % (1024 * 1024) == 0:
         return f"{limit // (1024 * 1024)} MiB"
     if limit >= 1024 and limit % 1024 == 0:
         return f"{limit // 1024} KiB"
     return f"{limit} bytes"
+
+
+def _android_archive_limits(max_entry_bytes: int | None,
+                            max_total_bytes: int | None) -> tuple[int, int]:
+    entry_limit = ANDROID_ARCHIVE_MAX_ENTRY_BYTES if max_entry_bytes is None else max_entry_bytes
+    total_limit = ANDROID_ARCHIVE_MAX_TOTAL_BYTES if max_total_bytes is None else max_total_bytes
+    if entry_limit < 0 or total_limit < 0:
+        raise AndroidArchiveError("archive size limits must be zero or more")
+    return entry_limit, total_limit
 
 
 def _android_archive_name_refusal(name: str, disc_id: str) -> str | None:
@@ -1891,6 +1902,16 @@ def _scan_android_export_archive(
     seen_exact: set[str] = set()
     seen_casefold: dict[str, str] = {}
     total = 0
+    entry_limit_text = _android_archive_limit_text(max_entry_bytes)
+    total_limit_text = _android_archive_limit_text(max_total_bytes)
+
+    def entry_limit_error(name: str) -> AndroidArchiveError:
+        return AndroidArchiveError(
+            f"archive entry {name!r} is larger than the {entry_limit_text} limit")
+
+    def total_limit_error() -> AndroidArchiveError:
+        return AndroidArchiveError(f"archive holds more than the {total_limit_text} total limit")
+
     try:
         archive = zipfile.ZipFile(archive_path)
     except (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError, ValueError) as exc:
@@ -1924,13 +1945,9 @@ def _scan_android_export_archive(
                 raise AndroidArchiveError(
                     f"archive entry {name!r} uses unsupported compression")
             if info.file_size > max_entry_bytes:
-                raise AndroidArchiveError(
-                    f"archive entry {name!r} is larger than the "
-                    f"{_android_archive_limit_text(max_entry_bytes)} limit")
+                raise entry_limit_error(name)
             if total + info.file_size > max_total_bytes:
-                raise AndroidArchiveError(
-                    f"archive holds more than the "
-                    f"{_android_archive_limit_text(max_total_bytes)} total limit")
+                raise total_limit_error()
             chunks: list[bytes] = []
             entry_bytes = 0
             try:
@@ -1942,13 +1959,9 @@ def _scan_android_export_archive(
                         entry_bytes += len(chunk)
                         total += len(chunk)
                         if entry_bytes > max_entry_bytes:
-                            raise AndroidArchiveError(
-                                f"archive entry {name!r} is larger than the "
-                                f"{_android_archive_limit_text(max_entry_bytes)} limit")
+                            raise entry_limit_error(name)
                         if total > max_total_bytes:
-                            raise AndroidArchiveError(
-                                f"archive holds more than the "
-                                f"{_android_archive_limit_text(max_total_bytes)} total limit")
+                            raise total_limit_error()
                         if keep_data:
                             chunks.append(chunk)
             except AndroidArchiveError:
@@ -1972,24 +1985,25 @@ def _scan_android_export_archive(
 
 def read_android_export_archive(
     archive_path: Path, disc_id: str, *,
-    max_entry_bytes: int = ANDROID_ARCHIVE_MAX_ENTRY_BYTES,
-    max_total_bytes: int = ANDROID_ARCHIVE_MAX_TOTAL_BYTES,
+    max_entry_bytes: int | None = None,
+    max_total_bytes: int | None = None,
 ) -> dict[str, bytes]:
     """Read an Android export archive after checking every entry, or refuse with the reason.
 
     Only regular files under packages/<disc_id>/ and title-input-identities/<disc_id>/
     are accepted. The returned mapping holds each archive entry name and its bytes.
     """
+    entry_limit, total_limit = _android_archive_limits(max_entry_bytes, max_total_bytes)
     return _scan_android_export_archive(
-        Path(archive_path), disc_id, max_entry_bytes=max_entry_bytes,
-        max_total_bytes=max_total_bytes, keep_data=True,
+        Path(archive_path), disc_id, max_entry_bytes=entry_limit,
+        max_total_bytes=total_limit, keep_data=True,
     )
 
 
 def write_android_export_archive(
     export_root: Path, disc_id: str, *,
-    max_entry_bytes: int = ANDROID_ARCHIVE_MAX_ENTRY_BYTES,
-    max_total_bytes: int = ANDROID_ARCHIVE_MAX_TOTAL_BYTES,
+    max_entry_bytes: int | None = None,
+    max_total_bytes: int | None = None,
 ) -> Path:
     """Write one archive beside the two export folders, only when it is complete.
 
@@ -1998,13 +2012,22 @@ def write_android_export_archive(
     place after its contents pass the reader's checks.
     """
     export_root = Path(export_root)
+    if not disc_id or "/" in disc_id or "\\" in disc_id or disc_id in (".", ".."):
+        raise AndroidArchiveError(
+            "cannot make the archive: the disc ID is not a safe folder name")
+    max_entry_bytes, max_total_bytes = _android_archive_limits(
+        max_entry_bytes, max_total_bytes)
     if export_root.is_symlink() or not export_root.is_dir():
         raise AndroidArchiveError(
             f"cannot make the archive: {export_root} is not an export folder")
     entries: list[tuple[str, Path]] = []
     total_size = 0
     for folder in ("packages", "title-input-identities"):
-        root = export_root / folder / disc_id
+        parent = export_root / folder
+        if parent.is_symlink():
+            raise AndroidArchiveError(
+                f"cannot make the archive: {folder}/ is a link, not a folder")
+        root = parent / disc_id
         if root.is_symlink() or not root.is_dir():
             raise AndroidArchiveError(
                 f"cannot make the archive: {folder}/{disc_id}/ is missing or not a folder")
@@ -4375,6 +4398,9 @@ def _package_cache_check(st):
     # launches and is reused as it is; the next build its cache key forces writes v3.
     if target_valid and target_schema in {2, 3} and decision.action == "reuse":
         _prune_package_cache(cache_dir)
+        _record_title_input_identity(
+            user_root, title_input_identity, target_dir, reporter,
+            write_archive=bool(getattr(args, "android_archive", False)))
         if not reporter.is_json_stdout:
             print(f"PACKAGE_REUSED: {target_dir}")
             print("CACHE: unchanged key; AOT and native objects reused")
@@ -4382,9 +4408,6 @@ def _package_cache_check(st):
         reporter.log("CACHE: unchanged key; AOT and native objects reused")
         reporter.report("compile", "PASS", "Nothing to compile: the package is already built")
         reporter.report("package", "PASS", f"Package reused: {target_dir}")
-        _record_title_input_identity(
-            user_root, title_input_identity, target_dir, reporter,
-            write_archive=bool(getattr(args, "android_archive", False)))
         _record_aot_stage_result(args, "NOT_RUN", "PACKAGE_CACHE_REUSED")
         _report_reused_package_stages(stage_observer)
         reporter.close()
@@ -4407,6 +4430,9 @@ def _package_cache_check(st):
         if entry_valid and entry_schema in {2, 3}:
             _promote_cache_entry(entry_package, target_dir, cache_dir, cache_key, user_root, disc_id)
             _prune_package_cache(cache_dir, entry_root)
+            _record_title_input_identity(
+                user_root, title_input_identity, target_dir, reporter,
+                write_archive=bool(getattr(args, "android_archive", False)))
             if not reporter.is_json_stdout:
                 print(f"PACKAGE: {target_dir}")
                 print("CACHE: content-addressed entry reused")
@@ -4414,9 +4440,6 @@ def _package_cache_check(st):
             reporter.log("CACHE: content-addressed entry reused")
             reporter.report("compile", "PASS", "Nothing to compile: this code was built before")
             reporter.report("package", "PASS", f"Package ready: {target_dir}")
-            _record_title_input_identity(
-                user_root, title_input_identity, target_dir, reporter,
-                write_archive=bool(getattr(args, "android_archive", False)))
             _record_aot_stage_result(args, "NOT_RUN", "PACKAGE_CACHE_REUSED")
             _report_reused_package_stages(stage_observer)
             reporter.close()

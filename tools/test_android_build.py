@@ -2812,6 +2812,137 @@ class AndroidExportArchiveTests(unittest.TestCase):
         self.assertIn(f"packages/{self.DISC}/package.json", files)
         self.assertIn(f"title-input-identities/{self.DISC}/title-input-identity.json", files)
 
+    def _check_cache_reuse(self, user_root: Path, *, android_archive: bool,
+                           fail_archive: bool = False,
+                           reporter: mock.Mock | None = None) -> tuple[int, mock.Mock, Path]:
+        disc = self.DISC
+        export = self.nk_cli.android_export_root(user_root, disc)
+        target = export / "packages" / disc
+        target.mkdir(parents=True)
+        (target / "package.json").write_bytes(b'{"schema_version": 3}\n')
+        cache_dir = user_root / "cache" / "packages" / disc
+        identity = self._valid_identity()
+        key = {"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}}
+        args = types.SimpleNamespace(
+            target="android", android_archive=android_archive,
+            enhancement_package=None, experimental_60hz=False,
+            code_hook_package=None, ace_cull=False, instruction_trace=False,
+        )
+        reporter = reporter or mock.Mock(is_json_stdout=True)
+        state = types.SimpleNamespace(
+            actual_hash="a" * 64, args=args, cache_dir=cache_dir, cached_header=None,
+            disc_id=disc, entry={"title_id": "synthetic"}, manifest={},
+            manifest_cache_path=self.root / "manifest.json", module_dir=None,
+            reporter=reporter, stage_observer=None, title_input_identity=identity,
+            user_root=user_root,
+        )
+        patches = [
+            mock.patch.object(self.nk_cli, "_android_export_build", return_value=True),
+            mock.patch.object(self.nk_cli, "_select_enhancement_package",
+                              return_value=(None, user_root / "packages" / disc)),
+            mock.patch.object(self.nk_cli, "_select_code_hook_package", return_value=None),
+            mock.patch.object(self.nk_cli, "_stack_code_hook_package",
+                              return_value=(None, None, user_root / "packages" / disc)),
+            mock.patch.object(self.nk_cli, "_current_package_cache_key", return_value=key),
+            mock.patch.object(self.nk_cli.package_cache, "package_cache_key",
+                              return_value={"previous": "key"}),
+            mock.patch.object(self.nk_cli.package_cache, "compare_cache_keys",
+                              return_value=mock.Mock(action="reuse", reasons=[])),
+            mock.patch.object(self.nk_cli.package_cache, "validate_package_cache",
+                              return_value=(True, "ok")),
+            mock.patch.object(self.nk_cli.package_cache, "package_manifest_schema_version",
+                              return_value=3),
+            mock.patch.object(self.nk_cli, "_prune_package_cache"),
+        ]
+        if fail_archive:
+            patches.append(mock.patch.object(
+                self.nk_cli, "write_android_export_archive",
+                side_effect=self.nk_cli.AndroidArchiveError("simulated archive failure")))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            status = self.nk_cli._package_cache_check(state)
+        return status, reporter, export
+
+    def test_cache_reuse_writes_archive_only_with_the_flag(self) -> None:
+        for flag, expected in ((False, False), (True, True)):
+            with self.subTest(android_archive=flag):
+                status, reporter, export = self._check_cache_reuse(
+                    self.root / f"reuse-{flag}", android_archive=flag)
+                self.assertEqual(status, 0)
+                archive = export / f"{self.DISC}.nkandroid"
+                self.assertEqual(archive.is_file(), expected)
+                if expected:
+                    files = self.nk_cli.read_android_export_archive(archive, self.DISC)
+                    self.assertIn(f"packages/{self.DISC}/package.json", files)
+                    self.assertIn(
+                        f"title-input-identities/{self.DISC}/title-input-identity.json", files)
+                    self.assertTrue(any(archive.name in call.args[0]
+                                        for call in reporter.log.call_args_list))
+
+    def test_a_failed_archive_stops_cache_reuse_before_any_pass_report(self) -> None:
+        reporter = mock.Mock(is_json_stdout=True)
+        with self.assertRaises(self.nk_cli.AndroidArchiveError) as caught:
+            self._check_cache_reuse(self.root / "reuse-fail", android_archive=True,
+                                    fail_archive=True, reporter=reporter)
+        self.assertIn("simulated archive failure", str(caught.exception))
+        self.assertEqual(reporter.report.call_args_list, [])
+        reporter.log.assert_not_called()
+
+    def _promote_export(self, user_root: Path, *,
+                        android_archive: bool) -> tuple[int, mock.Mock, Path]:
+        disc = self.DISC
+        export = self.nk_cli.android_export_root(user_root, disc)
+        target = export / "packages" / disc
+        build_dir = self.root / f"build-{user_root.name}"
+        build_dir.mkdir()
+        (build_dir / "package.json").write_text('{"schema_version": 3}\n', encoding="utf-8")
+        args = types.SimpleNamespace(
+            target="android", android_archive=android_archive,
+            enhancement_package=None, experimental_60hz=False,
+            code_hook_package=None, ace_cull=False, instruction_trace=False,
+            aot_stage_result={},
+        )
+        reporter = mock.Mock(is_json_stdout=True)
+        state = types.SimpleNamespace(
+            args=args, build_dir=build_dir, cache_dir=user_root / "cache" / "packages" / disc,
+            cache_key={"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}},
+            disc_id=disc, entry_root=None, native_only=False, package_started=0.0,
+            reporter=reporter, stage_observer=None, target_dir=target,
+            title_input_identity=self._valid_identity(), user_root=user_root,
+            reuse_cache_stage=False, cache_stage_planner_accepted=False,
+        )
+
+        def fake_swap(_staging: Path, destination: Path, _cache: Path) -> None:
+            destination.mkdir(parents=True, exist_ok=True)
+            (destination / "package.json").write_bytes(b'{"schema_version": 3}\n')
+
+        with mock.patch.object(self.nk_cli, "_copy_package_tree_with_space_diagnostics"), \
+                mock.patch.object(self.nk_cli.package_cache, "validate_package_cache",
+                                  return_value=(True, "ok")), \
+                mock.patch.object(self.nk_cli, "_swap_in_package_folder",
+                                  side_effect=fake_swap), \
+                mock.patch.object(self.nk_cli, "_prune_package_cache"):
+            status = self.nk_cli._package_promote(state)
+        return status, reporter, export
+
+    def test_promotion_writes_archive_only_with_the_flag(self) -> None:
+        for flag, expected in ((False, False), (True, True)):
+            with self.subTest(android_archive=flag):
+                status, reporter, export = self._promote_export(
+                    self.root / f"promote-{flag}", android_archive=flag)
+                self.assertEqual(status, 0)
+                archive = export / f"{self.DISC}.nkandroid"
+                self.assertEqual(archive.is_file(), expected)
+                if expected:
+                    files = self.nk_cli.read_android_export_archive(archive, self.DISC)
+                    self.assertEqual(files[f"packages/{self.DISC}/package.json"],
+                                     b'{"schema_version": 3}\n')
+                    self.assertIn(
+                        f"title-input-identities/{self.DISC}/title-input-identity.json", files)
+                    self.assertTrue(any(archive.name in call.args[0]
+                                        for call in reporter.log.call_args_list))
+
     def test_the_build_package_help_lists_the_archive_option(self) -> None:
         result = subprocess.run(
             [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "build-package", "--help"],
