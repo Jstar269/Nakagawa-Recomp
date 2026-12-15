@@ -9286,9 +9286,11 @@ static PlayerSavesResult saves_export_prepare(PlayerApp *app, const char *stamp,
                                           count, error, error_size);
 }
 
+#if defined(NK_SAVES_TEST_SEAMS)
 static void saves_export_change_source(void *ctx) {
     stick_test_file(ctx, "PSP/SAVEDATA/SVX04495DATA00/DATA.BIN", "other save");
 }
+#endif
 
 /* The whole old save folder, including a loose file and a folder without an uppercase
    PARAM.SFO, matches Back up saves. The native snapshot must reject a same-length change. */
@@ -9328,6 +9330,11 @@ static void test_saves_export_from_the_old_folder(void) {
     assert(strstr(error, "Stop the game first") != NULL && snapshot[0] == '\0' && !count.has_saves);
     app->is_game_running = false;
 
+    /* The change during the copy comes through the saves test seam (NK_SAVES_TEST_SEAMS). A
+       build without the seams (contrib-check's strict compile,
+       tools/test_native_host_backends.py) cannot make that change, so it skips this case and says
+       so; the Makefile's player-state test build, which has the seams, runs it. */
+#if defined(NK_SAVES_TEST_SEAMS)
     player_saves_test_export_hook(saves_export_change_source, f.saves);
     assert(saves_export_prepare(app, "20261214-100100", snapshot, sizeof(snapshot), name,
                                 sizeof(name), &count, error, sizeof(error)) == PLAYER_SAVES_FAILED);
@@ -9335,6 +9342,9 @@ static void test_saves_export_from_the_old_folder(void) {
     assert(!snapshot[0] && strstr(error, "Try Copy saves out again") != NULL);
     assert(stick_test_has_text(f.saves, "PSP/SAVEDATA/SVX04495DATA00/DATA.BIN", "other save"));
     stick_test_file(f.saves, "PSP/SAVEDATA/SVX04495DATA00/DATA.BIN", "first save");
+#else
+    puts("[PLAYER_STATE_TEST] NOT_RUN: a save changed during its export needs NK_SAVES_TEST_SEAMS");
+#endif
     assert(player_app_back_up_saves(app, 0, "20261214-100100", PLAYER_SAVE_BACKUP_MANUAL,
                                     backup, sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
     assert(player_app_save_backup_folder(&app->games[0], backups_folder, sizeof(backups_folder)));
