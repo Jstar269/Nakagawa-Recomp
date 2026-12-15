@@ -159,6 +159,17 @@ class TierRuleTests(unittest.TestCase):
                       "launch; the report names what the game's threads were waiting on) | 1 |", text)
         compat_table.check_public(text, sample)
 
+    def test_first_launch_description_requires_a_ready_package(self) -> None:
+        block = compat_table.render_markdown(compat_table.summarize(SAMPLE), "2026-10-31")
+        # The sample has two entries in Does not build; neither has a launch record.
+        self.assertIn("| Does not build | 0 | 0 | 1 | 1 | 2 |", block)
+        self.assertIn(
+            "The library build only tries to start a game once its package is ready. "
+            "The startup check runs without a game window or button presses.",
+            block,
+        )
+        self.assertNotIn("gives each disc one hidden first launch", block)
+
     def test_higher_tiers_say_not_measured_and_settings_are_named(self) -> None:
         block = compat_table.render_markdown(compat_table.summarize(SAMPLE), "2026-10-31")
         self.assertIn("| Reaches menus | not measured |", block)
