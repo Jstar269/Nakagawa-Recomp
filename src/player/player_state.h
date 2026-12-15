@@ -3174,6 +3174,9 @@ void player_app_poll_package_build(PlayerApp *app, uint64_t current_time_ms);
 void player_app_cancel_package_build(PlayerApp *app);
 void player_app_back_from_build(PlayerApp *app);
 bool player_app_build_ready_for_check(const PlayerApp *app);
+/* Record a finished session once, even if its library entry has gone away. */
+bool player_app_take_build_check(const PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
+                                 uint64_t *generation, int *game_index);
 /* Per-build consent and progress state. Consent is never persisted. */
 bool player_app_prereq_begin(PlayerApp *app, int game_index,
                              bool python_missing, bool toolchain_missing);

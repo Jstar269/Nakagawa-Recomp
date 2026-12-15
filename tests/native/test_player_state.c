@@ -90,6 +90,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #define test_rmdir rmdir
 #define nk_ps_chdir chdir
@@ -3978,11 +3979,21 @@ static int player_state_package_builder_child(int argc, char **argv) {
             "\"message\":\"Synthetic rebuild completed.\"}\n");
         return 0;
     }
-    if (mode && strcmp(mode, "reuse") == 0) {
+    if (mode && strcmp(mode, "running") == 0) {
+        /* Stay alive until the parent cancels, even on a busy test host. */
+#if defined(_WIN32) || defined(_WIN64)
+        (void)WaitForSingleObject(GetCurrentProcess(), 30000);
+#else
+        alarm(30);
+        (void)pause();
+#endif
+        return 99;
+    }
+    if (mode && (strcmp(mode, "reuse") == 0 || strcmp(mode, "fail-after-pass") == 0)) {
         write_text_file(progress_path,
             "{\"stage\":\"package\",\"status\":\"PASS\","
             "\"message\":\"Package reused.\"}\n");
-        return 0;
+        return strcmp(mode, "reuse") == 0 ? 0 : 17;
     }
     if (mode && strcmp(mode, "failure") == 0) {
         write_text_file(progress_path,
@@ -5996,6 +6007,8 @@ static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
            download, start);
 }
 
+static void back_before_first_build_poll(PlayerApp *app, int exit_code);
+
 /* #4309: a queued build that first has to download the build tools. The download runs in
  * the build session the queue's start made, and the queue took it for the build: the build
  * that followed was never the queue's, so the queue paused after that one game, and a
@@ -6106,7 +6119,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
 
     /* #4405: BUILD PACKAGE for the same waiting game still opens its own card.
        Cancelling that build leaves the paused queue alone. */
-    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "running");
     start_without_build_tools(app, user_root, true);
     queue_run_tool_download(app, user_root, false);
     assert(player_app_prereq_take_resume(app));
@@ -6139,8 +6152,10 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     assert(player_app_rebuild_queue_owns_build(app));
     assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE &&
            queue->entries[1].state == PLAYER_REBUILD_PENDING && !queue->paused);
-    poll_player_package_build_to_terminal(app);
-    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    back_before_first_build_poll(app, 0);
+    player_app_rebuild_queue_step(app);
+    assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE &&
+           queue->entries[1].state == PLAYER_REBUILD_PENDING);
     /* The check main.c runs after a build; its outcome reaches the queue for the queue's
        own build only. */
     player_app_runtime_package_cache_invalidate(app);
@@ -6900,6 +6915,65 @@ static void test_cancel_after_package_pass(void) {
     puts("[PLAYER_STATE_TEST] Back and cancellation after package PASS passed");
 }
 
+/* Observe the exit without consuming it. The session still has the previous
+   frame's state and only production code can reap the child and read PASS. */
+static void back_before_first_build_poll(PlayerApp *app, int exit_code) {
+    PackageBuildSession *build = &app->build_session;
+#if defined(_WIN32) || defined(_WIN64)
+    assert(WaitForSingleObject((HANDLE)build->process.native_handle, 30000) == WAIT_OBJECT_0);
+#else
+    siginfo_t info = {0};
+    assert(waitid(P_PID, (id_t)build->process.process_id, &info, WEXITED | WNOWAIT) == 0);
+    assert(info.si_code == CLD_EXITED && info.si_status == exit_code);
+#endif
+    assert(build->is_building && build->process.is_active && !build->is_complete);
+    assert(build->progress_file_offset == 0 && nk_platform_get_file_size(build->progress_file_path) > 0);
+    player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+    player_app_back_from_build(app);
+    assert(!build->is_cancelled && !build->is_building);
+    assert(build->is_complete == (exit_code == 0));
+    assert(build->is_failed == (exit_code != 0) && build->exit_code == exit_code);
+    assert(build->progress_file_offset == nk_platform_get_file_size(build->progress_file_path));
+    assert(app->active_view == VIEW_LIBRARY);
+
+    player_app_poll_package_build(app, 1u);
+    char disc_id[MAX_DISC_ID_LEN] = {0};
+    uint64_t generation = 0;
+    int index = -1;
+    assert(player_app_take_build_check(app, disc_id, &generation, &index) == (exit_code == 0));
+    if (exit_code == 0) {
+        assert(index == 0 && generation == build->session_generation);
+        assert(strcmp(disc_id, build->disc_id) == 0);
+        player_app_poll_package_build(app, 2u);
+        assert(!player_app_take_build_check(app, disc_id, &generation, &index));
+        assert(!player_app_apply_build_outcome(app));
+    } else {
+        assert(player_app_apply_build_outcome(app) && app->active_view == VIEW_ERROR);
+        assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") == 0);
+        assert(!player_app_apply_build_outcome(app));
+    }
+}
+
+static void test_back_before_build_poll(PlayerApp *app) {
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    assert(player_app_start_package_build(app, 0));
+    back_before_first_build_poll(app, 0);
+
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "fail-after-pass");
+    assert(player_app_start_package_build(app, 0));
+    back_before_first_build_poll(app, 17);
+
+    player_app_set_view(app, VIEW_LIBRARY);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "running");
+    assert(player_app_start_package_build(app, 0));
+    assert(nk_platform_is_process_running(&app->build_session.process));
+    player_app_back_from_build(app);
+    assert(app->build_session.is_cancelled && !app->build_session.is_building);
+    assert(!player_app_build_ready_for_check(app) && app->active_view == VIEW_LIBRARY);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    puts("[PLAYER_STATE_TEST] Back before first poll preserves exit 0, exit 17 and live cancel PASS");
+}
+
 static void test_build_outcome_is_shown_once_per_session(void) {
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
     assert(app != NULL);
@@ -7405,6 +7479,8 @@ static void test_package_build_lifecycle(const char *self_executable) {
                rebuild_app, &rebuild_app->games[0], NULL,
                incompatible_reason, sizeof(incompatible_reason)) ==
            NK_RUNTIME_PACKAGE_OK);
+
+    test_back_before_build_poll(rebuild_app);
 
     /* The enhanced build (docs/ENHANCEMENT_CONTRACT.md section 9): the authentic
        package being ready does not make the enhanced one ready; building it
@@ -22526,7 +22602,10 @@ int main(int argc, char **argv) {
         native_test_isolate_user_data_roots();
         test_cancel_after_package_pass();
         test_build_outcome_is_shown_once_per_session();
-        return 0;
+        char self[NK_MAX_PATH];
+        assert(nk_platform_absolute_path(argv[0], self, sizeof(self)));
+        test_package_build_lifecycle(self);
+        return s_package_rebuild_skipped ? 77 : 0;
     }
     if (argc == 2 && strcmp(argv[1], "--automatic-save-backups") == 0) {
         native_test_create_root("automatic-save-backups");

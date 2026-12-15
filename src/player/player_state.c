@@ -9296,6 +9296,20 @@ bool player_app_build_ready_for_check(const PlayerApp *app) {
            !app->build_session.is_failed && !app->build_session.is_cancelled;
 }
 
+bool player_app_take_build_check(const PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
+                                 uint64_t *generation, int *game_index) {
+    if (!player_app_build_ready_for_check(app) || player_app_build_session_is_prerequisite_fetch(app))
+        return false;
+    const PackageBuildSession *build = &app->build_session;
+    if (*generation != 0 && *generation == build->session_generation &&
+        disc_id[0] && strcmp(disc_id, build->disc_id) == 0) return false;
+
+    snprintf(disc_id, MAX_DISC_ID_LEN, "%s", build->disc_id);
+    *generation = build->session_generation;
+    *game_index = player_app_find_built_game(app, build->disc_id, build->iso_path);
+    return true;
+}
+
 bool player_app_prereq_begin(PlayerApp *app, int game_index,
                              bool python_missing, bool toolchain_missing) {
     if (!app || game_index < 0 || game_index >= app->game_count ||

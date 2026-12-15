@@ -8898,17 +8898,11 @@ static void player_frame_requests(PlayerRun *run) {
         run->build_check_session_generation = 0;
         run->build_check_cache_generation = 0;
     }
-    bool build_check_session_already_handled =
-        run->build_check_session_generation != 0 &&
-        run->build_check_session_generation ==
-            app->build_session.session_generation &&
-        run->build_check_disc_id[0] && app->build_session.disc_id[0] &&
-        strcmp(run->build_check_disc_id, app->build_session.disc_id) == 0;
-
     /* Poll every loop so the child keeps progressing when another view is
        visible. Completion is keyed to the build session's disc, not the
        current library selection. */
     player_app_poll_package_build(app, SDL_GetTicks());
+    int build_game_index;
     /* nk_cli.py reports the package PASS before it has finished writing, so the
        build counts as done only once its child has exited cleanly. A finished
        tools download leaves the session complete too; that is the prerequisite
@@ -8917,20 +8911,14 @@ static void player_frame_requests(PlayerRun *run) {
         /* A build for Android (#3956): its package is the export, never this PC's, so there
            is no package check and no Play; the dialog shows where it is, once per session. */
         (void)player_app_apply_android_export_outcome(app);
-    } else if (player_app_build_ready_for_check(app) && !run->build_check_pending &&
-        !build_check_session_already_handled &&
-        !player_app_build_session_is_prerequisite_fetch(app)) {
-        /* The card of the image built, not another image with its disc ID. */
-        int build_game_index = player_app_find_built_game(
-            app, app->build_session.disc_id, app->build_session.iso_path);
+    } else if (!run->build_check_pending &&
+               player_app_take_build_check(app, run->build_check_disc_id,
+                                           &run->build_check_session_generation,
+                                           &build_game_index)) {
         if (build_game_index >= 0 && build_game_index < app->game_count) {
             /* The build may have bound the executable this entry was
                saved without; the check validates against that one. */
             (void)player_app_adopt_profile_executable(app, build_game_index);
-            snprintf(run->build_check_disc_id, sizeof(run->build_check_disc_id),
-                     "%s", app->build_session.disc_id);
-            run->build_check_session_generation =
-                app->build_session.session_generation;
             run->build_check_cache_generation =
                 app->runtime_package_cache_generation;
             run->build_check_pending = true;
@@ -8939,10 +8927,6 @@ static void player_frame_requests(PlayerRun *run) {
                 run->package_status_requested,
                 run->package_status_force_requested);
         } else {
-            snprintf(run->build_check_disc_id, sizeof(run->build_check_disc_id),
-                     "%s", app->build_session.disc_id);
-            run->build_check_session_generation =
-                app->build_session.session_generation;
             run->build_check_cache_generation = 0;
             if (player_app_rebuild_queue_owns_build(app)) {
                 /* Its title left the library during the rebuild. */
