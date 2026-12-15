@@ -556,11 +556,32 @@ class AndroidAppContractTests(unittest.TestCase):
                              ("SDL_ttf/external/plutovg/LICENSE", "plutovg-LICENSE")):
             self.assertIn(f'from(File(depsDir, "{source}"))', body)
             self.assertIn(f'rename {{ "{name}" }}', body)
-        self.assertEqual(len(re.findall(r'into\("app/assets/licenses"\)', body)), 6)
+        # Six third-party texts and the project's own three (the case below).
+        self.assertEqual(len(re.findall(r'into\("app/assets/licenses"\)', body)), 9)
         # Every submodule deps.cmake pins is one the APK names the licence of.
         deps = (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8")
         for path in re.findall(r'"(external/[a-z]+)=[0-9a-f]{40}"', deps):
             self.assertIn(f'from(File(depsDir, "SDL_ttf/{path}/', body, path)
+
+    def test_apk_ships_the_projects_own_licence_and_notices(self) -> None:
+        """The APK conveys the program, so it carries the licence it is released under
+        (GPL-3.0-or-later) and the project's notices and credits, as the Windows ZIP does (#4541):
+        LICENSE, NOTICE.md and CREDITS.md from the repository root, unrenamed and unfiltered, beside
+        the third-party licence texts the app unpacks."""
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        stage = re.search(r'tasks\.register<Sync>\("stageBundledAssets"\) \{(.*?)\n\}\n', gradle, re.S)
+        self.assertIsNotNone(stage)
+        assert stage is not None
+        body = stage.group(1)
+        lines = body.splitlines()
+        for name in ("LICENSE", "NOTICE.md", "CREDITS.md"):
+            self.assertTrue((ROOT / name).is_file(), name)
+            step = f'from(File(repoRoot, "{name}")) {{ into("app/assets/licenses") }}'
+            # One bare copy at the top level of the task: no rename, filter or expand changes the
+            # file's name or bytes, and no condition leaves it out of a build.
+            self.assertEqual([line.strip() for line in lines if f'"{name}"' in line], [step], name)
+            self.assertIn("\n    " + step + "\n", body + "\n", name)
+        self.assertNotRegex(body, r"\b(filter|expand|filteringCharset)\b")
 
     @staticmethod
     def _sdl_orientation_request(hint: str, resizable: bool) -> str:

@@ -445,6 +445,11 @@ val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
     from(File(depsDir, "SDL_ttf/external/harfbuzz/COPYING")) { into("app/assets/licenses"); rename { "HarfBuzz-COPYING" } }
     from(File(depsDir, "SDL_ttf/external/plutosvg/LICENSE")) { into("app/assets/licenses"); rename { "plutosvg-LICENSE" } }
     from(File(depsDir, "SDL_ttf/external/plutovg/LICENSE")) { into("app/assets/licenses"); rename { "plutovg-LICENSE" } }
+    // The program's own licence (GPL-3.0-or-later), notices and credits go with every APK, as
+    // they go with the Windows ZIP, byte for byte as the repository holds them (#4541).
+    from(File(repoRoot, "LICENSE")) { into("app/assets/licenses") }
+    from(File(repoRoot, "NOTICE.md")) { into("app/assets/licenses") }
+    from(File(repoRoot, "CREDITS.md")) { into("app/assets/licenses") }
     from(File(repoRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }
     from(File(repoRoot, "assets/redump")) { into("app/assets/redump") }
     // TitleActivity runs from the app files directory. The runtime loads these
