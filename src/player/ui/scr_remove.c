@@ -15,6 +15,7 @@
 #include "nk_ui_widgets.h"
 #include "scr_shared.h"
 
+#include <math.h>
 #include <stdio.h>
 
 /* English retains the existing control. A translated choice that needs more
@@ -587,10 +588,12 @@ NkUiId player_ui_android_focus_for(PlayerUiAndroidStage stage) {
 }
 
 /* The result card once built: where the export is, the steps to the phone, Open folder.
-   The folder and the steps' phone path are long runs with no spaces, so the card breaks
-   them after their separators (nk_ui_text_break) at the room the card has, and the runs
-   wrap, so no part of either is drawn past the card. `width` is the dialog card's inner
-   width; the card's own 14 px padding leaves `width - 28` for its text. */
+   The folder is a path whose folder names may hold spaces, so it breaks after separators
+   and never at a space, which keeps every character visible (nk_ui_text_break_path); the
+   steps' phone path is a long run with no spaces and breaks after its separators
+   (nk_ui_text_break). Both wrap at the room the card has, so no part of either is drawn
+   past the card. `width` is the dialog card's inner width; the card's own 14 px padding
+   leaves `width - 28` for its text. */
 static void android_ready_card(NkUi *ui, const NkUiTheme *theme, const PlayerUiAndroidModel *model,
                                PlayerUiAction *result, float width) {
     NkUiLayout card = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(width), sizing_fit(), 6.0f);
@@ -607,7 +610,7 @@ static void android_ready_card(NkUi *ui, const NkUiTheme *theme, const PlayerUiA
         nk_ui_text_role(ui, FLOW_ID_DETAILS + 1u, nk_ui_caps(ui, NK_UI_STR(REMOVE_ANDROID_READY)),
                         NK_UI_TYPE_LABEL_S, note_rgba(theme, PLAYER_UI_NOTE_DONE));
         nk_ui_text(ui, FLOW_ID_DETAILS + 2u,
-                   nk_ui_text_break(ui, safe_text(model->folder, ""), &folder, text_width),
+                   nk_ui_text_break_path(ui, safe_text(model->folder, ""), &folder, text_width),
                    &folder);
         nk_ui_text(ui, FLOW_ID_DETAILS + 3u,
                    nk_ui_text_break(ui, NK_UI_STR(REMOVE_ANDROID_STEPS), &steps, text_width),
@@ -622,6 +625,28 @@ static void android_ready_card(NkUi *ui, const NkUiTheme *theme, const PlayerUiA
         }
         nk_ui_end_container(ui);
     }
+}
+
+/* Page Up and Page Down (the pad's triggers) scroll the dialog's card a view less one
+   line, as on the consent cards and the developer log. On the result card with a deep
+   export path, focus on Open folder can settle the card below its first lines, and no
+   control above Open folder takes an Up focus move; this brings the card's start back.
+   The focused control stays focused. */
+static void android_card_scroll(NkUi *ui) {
+    NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
+    float line = nk_ui_line_height(ui, &body);
+    NkUiScrollState state;
+    NkUiNavDir page;
+    const bool known = nk_ui_scroll_state(ui, FLOW_ID_CARD, &state);
+    float offset = known ? state.offset : 0.0f;
+    const float start = offset;
+    while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page)) {
+        float step = known && state.viewport > 2.0f * line ? state.viewport - line : line;
+        offset += page == NK_UI_DIR_RIGHT ? step : -step;
+    }
+    if (known && offset > state.max_offset) offset = state.max_offset;
+    if (offset < 0.0f) offset = 0.0f;
+    if (known && fabsf(offset - start) >= 0.5f) nk_ui_scroll_to(ui, FLOW_ID_CARD, offset);
 }
 
 /* Build for Android (#3956, Experimental): what it makes and that nothing is sent, the APK
@@ -651,6 +676,7 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
                            model->logical_height > 80.0f ? model->logical_height : 800.0f,
                            640.0f);
     if (inner <= 0.0f) return result;
+    android_card_scroll(ui);
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(REMOVE_ANDROID_HEADING), theme->accent_dark);
     if (model->stage == PLAYER_UI_ANDROID_NDK_MISSING) {
         /* The one plain screen for a missing or wrong NDK: what is needed, that Nakagawa
