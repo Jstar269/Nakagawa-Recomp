@@ -6503,42 +6503,68 @@ static void sched_pause_end(uint64_t t0, int reason) {
  * of that thread, so nothing ran for the hold. Only a hold the window system reports from inside
  * the pump counts (sched_host_pump_held: SDL's live-resize expose); a pump that is merely slow
  * (a driver stall, a fullscreen sync) and reports nothing stays guest time, as it always was.
- * From the report until the outermost pump returns, one interval drives everything: the audio
- * device stands still for it and the pause accounting (sched_pause_exclude) takes it out of the
- * guest timeline, so guest time, display counts, waits and timers resume where they stood and no
- * display-timing notification is owed. The paced clock is read at both ends, so an interval the
- * paced clock ran through at one speed is taken out at that speed even when input as the pump
- * returns changes the speed (auto-load fast forward, sync_sdl_input) before the outermost leave.
- * It counts as a pause (sched_pause_count), so what plans around pauses sees it. A pump nested
+ * A pump that reports a hold was held from its entry: the system's loop took the thread inside
+ * that call, and SDL's first report comes some milliseconds into it (about 11 ms on Windows). So
+ * the clocks are read when the outermost pump is entered and again when it returns, and the
+ * pause accounting (sched_pause_exclude) takes that whole interval out of the guest timeline:
+ * guest time, display counts, waits and timers resume where they stood, and no display-timing
+ * notification is owed. The audio device can only stop at the report and stands still from there
+ * until the pump returns. Each clock is subtracted in its own units, so an interval the paced
+ * clock ran through at one speed is taken out at that speed even when input as the pump returns
+ * changes the speed (auto-load fast forward, sync_sdl_input) before the outermost leave. A hold
+ * counts as a pause (sched_pause_count), so what plans around pauses sees it. A pump nested
  * inside another is the outermost's. Inside an open pause the pause already accounts for the
- * time. Runs on whatever fiber called the pump: it moves clock anchors only, runs no guest
- * code, and logs one line per hold. */
+ * time. Runs on whatever fiber called the pump: it moves clock anchors only, runs no guest code,
+ * and logs one line per hold. */
 static int s_host_pump_held;
-static uint64_t s_host_pump_held_host_ns;
-static uint64_t s_host_pump_held_pace_ns;
+static uint64_t s_host_pump_entry_host_ns;
+static uint64_t s_host_pump_entry_pace_ns;
+static int s_host_pump_audio_stopped;     /* the device stopped for the last hold (the log's audio=) */
+static int s_host_audio_restart_owed;     /* a restart failed; it is tried once more */
 
 void sched_host_pump_enter(void) {
     if (s_host_pump_depth++ == 0u) {
         s_host_pump_held = 0;
         s_host_pump_audio_held = 0;
+        s_host_pump_entry_host_ns = host_now_ns();
+        s_host_pump_entry_pace_ns = pace_ns_at(s_host_pump_entry_host_ns);
     }
 }
 
 /* Called from inside the held pump (an SDL event watch, on the pumping thread), once per
- * outermost pump. It notes where the hold began on both clocks and stops the audio device so
- * the queue does not drain into silence. The device's own lock is the only lock that takes, and
- * the device thread's pull callback takes no runtime lock (audio_sdl3.c sr_audio_pull_callback),
- * so it cannot wait on the pumping thread. A host that supplies one audio hook without the other
- * gets neither: a stop that is never restarted would leave the device silent. */
+ * outermost pump. It marks the pump held and stops the audio device so the queue does not drain
+ * into silence. The device's own lock is the only lock that takes, and the device thread's pull
+ * callback takes no runtime lock (audio_sdl3.c sr_audio_pull_callback), so it cannot wait on the
+ * pumping thread. A host that supplies one audio hook without the other gets neither: a stop that
+ * is never restarted would leave the device silent. */
 void sched_host_pump_held(void) {
     if (!s_host_pump_depth || s_host_pump_held) return;
     s_host_pump_held = 1;
-    s_host_pump_held_host_ns = host_now_ns();
-    s_host_pump_held_pace_ns = pace_ns_at(s_host_pump_held_host_ns);
+    s_host_pump_audio_stopped = 0;
     if (!sr_sched_pause_host || !sr_sched_pause_host->audio_hold || !sr_sched_pause_host->audio_release)
         return;
     s_host_pump_audio_held = 1;
-    sr_sched_pause_host->audio_hold();
+    s_host_pump_audio_stopped = sr_sched_pause_host->audio_hold() ? 1 : 0;
+}
+
+/* Restarts the device after a hold. A failed restart is tried once more at the next pump's
+ * leave, and reported by name each time; a second failure leaves it stopped, reported. */
+static void sched_host_audio_restart(void) {
+    if (!sr_sched_pause_host || !sr_sched_pause_host->audio_release) return;
+    if (sr_sched_pause_host->audio_release()) {
+        s_host_audio_restart_owed = 0;
+        return;
+    }
+    if (!s_host_audio_restart_owed) {
+        s_host_audio_restart_owed = 1;
+        fprintf(stderr, "SR_PAUSE: the audio output did not restart after the window hold; it is "
+                        "tried again at the next event pump\n");
+    } else {
+        s_host_audio_restart_owed = 0;
+        fprintf(stderr, "SR_PAUSE: the audio output did not restart after the window hold, twice; "
+                        "sound stays stopped\n");
+    }
+    fflush(stderr);
 }
 
 void sched_host_pump_leave(void) {
@@ -6550,16 +6576,17 @@ void sched_host_pump_leave(void) {
     if (--s_host_pump_depth != 0u) return;
     if (s_host_pump_audio_held) {
         s_host_pump_audio_held = 0;
-        if (sr_sched_pause_host && sr_sched_pause_host->audio_release)
-            sr_sched_pause_host->audio_release();
+        if (s_host_pump_audio_stopped || s_host_audio_restart_owed) sched_host_audio_restart();
+    } else if (s_host_audio_restart_owed) {
+        sched_host_audio_restart();
     }
     if (!s_host_pump_held) return;
     s_host_pump_held = 0;
     if (s_pause_active) return;
     const uint64_t t1 = host_now_ns();
     const uint64_t p1 = pace_ns_at(t1);
-    const uint64_t held_ns = t1 >= s_host_pump_held_host_ns ? t1 - s_host_pump_held_host_ns : 0u;
-    const uint64_t held_pace_ns = p1 >= s_host_pump_held_pace_ns ? p1 - s_host_pump_held_pace_ns : 0u;
+    const uint64_t held_ns = t1 >= s_host_pump_entry_host_ns ? t1 - s_host_pump_entry_host_ns : 0u;
+    const uint64_t held_pace_ns = p1 >= s_host_pump_entry_pace_ns ? p1 - s_host_pump_entry_pace_ns : 0u;
     sched_pause_exclude(held_ns, held_pace_ns);
     if (s_pause_count == UINT64_MAX) {
         fprintf(stderr, "SR_PAUSE: pause diagnostics overflow\n");
@@ -6572,11 +6599,9 @@ void sched_host_pump_leave(void) {
                     "paused for it (vcount=%u vtime_us=%llu holds=%llu audio=%s)\n",
             (unsigned long long)(held_ns / 1000000u), (unsigned)sr_display_vcount(),
             (unsigned long long)s_vtime_us, (unsigned long long)s_host_block_count,
-            sr_sched_pause_host && sr_sched_pause_host->audio_hold && sr_sched_pause_host->audio_release
-                ? "held" : "not held");
+            s_host_pump_audio_stopped ? "stopped" : "not stopped");
     fflush(stderr);
 }
-
 uint64_t sched_host_block_count(void) { return s_host_block_count; }
 
 static SrPauseFrame sched_pause_script_frame(uint64_t deadline_ns) {

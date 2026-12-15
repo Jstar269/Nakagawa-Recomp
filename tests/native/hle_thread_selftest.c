@@ -812,7 +812,13 @@ static uint64_t s_test_gui_poll_ns;
 /* Whether the pump polls the host input and stamps it, as the SDL3 window's does (gui.c
  * sync_sdl_input); 0 is a pump that reads nothing, as the GDI window's. */
 static int s_test_gui_pump_polls;
+/* 1: the next pump is a window hold (#4335): the scheduler counts it as a pause inside the pump. */
+static int s_test_gui_pump_holds;
 void gui_pump(void) {
+    if (s_test_gui_pump_holds) {
+        s_test_gui_pump_holds = 0;
+        s_pause_count++;
+    }
     if (s_test_gui_pump_polls) s_test_gui_poll_ns = sched_host_now_ns();
 }
 int gui_headless_acceptance_complete(void) { return 0; }
@@ -70813,6 +70819,23 @@ static void test_pad_late_through_the_boundary(void) {
         pad_update_resume(u, t + 12u * PAD_MS);
         expect(ace_pad_plan()->refreshed == 0u && pad_read_newest() == 0u,
                "pad: a pause that opened during the hold blocks the refresh");
+    }
+    pad_late_teardown();
+
+    /* S2c (#4335): the window is held inside the refresh's own pump. The pause count was checked
+     * before that pump; the hold inside it counts as a pause too, and the sample keeps what the
+     * VBLANK latched rather than taking input from after the hold. */
+    pad_late_fixture();
+    {
+        const uint64_t t = s_pad_vblank_ns;
+        TCB *u = pad_update_start();
+        expect(pad_update_held(u), "pad: held before the window hold");
+        s_test_gui_buttons = NK_PSP_BTN_CROSS_BIT;
+        s_test_gui_pump_holds = 1;
+        pad_update_resume(u, t + 12u * PAD_MS);
+        s_test_gui_pump_holds = 0;
+        expect(ace_pad_plan()->refreshed == 0u && pad_read_newest() == 0u,
+               "pad: a window hold inside the refresh's own pump blocks the refresh");
     }
     pad_late_teardown();
 

@@ -173,13 +173,18 @@ static uint64_t g_test_pump_last_ns, g_test_pump_max_gap_ns;
 static uint64_t g_test_pump_block_ns;
 static int g_test_pump_block_held;
 static void (*g_test_pump_after_fn)(void);
+/* How far into the held pump SDL's first report comes (about 11 ms on Windows); 0: at entry. */
+static uint64_t g_test_pump_marker_after_ns;
 int gui_on(void) { return g_test_gui_on; }
 void gui_pump(void) {
     uint64_t gap = g_test_host_ns - g_test_pump_last_ns;
     if (gap > g_test_pump_max_gap_ns) g_test_pump_max_gap_ns = gap;
     if (g_test_pump_block_ns) {
+        const uint64_t before_marker = g_test_pump_marker_after_ns < g_test_pump_block_ns
+            ? g_test_pump_marker_after_ns : 0u;
+        g_test_host_ns += before_marker;
         if (g_test_pump_block_held) sched_host_pump_held();
-        g_test_host_ns += g_test_pump_block_ns;
+        g_test_host_ns += g_test_pump_block_ns - before_marker;
         g_test_pump_block_ns = 0;
         /* What runs after the poll inside the same gui_pump (sync_sdl_input). */
         if (g_test_pump_after_fn) g_test_pump_after_fn();
@@ -535,16 +540,28 @@ static unsigned g_hold_test_audio_holds, g_hold_test_audio_releases;
 static uint64_t g_hold_test_audio_stopped_at, g_hold_test_audio_stopped_ns;
 static int g_hold_test_audio_stopped;
 
-static void hold_test_audio_hold(void) {
+/* A stop or restart SDL refuses: g_hold_test_audio_hold_fails refuses every stop,
+ * g_hold_test_audio_release_fails the next that many restarts. */
+static int g_hold_test_audio_hold_fails;
+static unsigned g_hold_test_audio_release_fails;
+
+static int hold_test_audio_hold(void) {
     g_hold_test_audio_holds++;
+    if (g_hold_test_audio_hold_fails) return 0;
+    if (!g_hold_test_audio_stopped) g_hold_test_audio_stopped_at = g_test_host_ns;
     g_hold_test_audio_stopped = 1;
-    g_hold_test_audio_stopped_at = g_test_host_ns;
+    return 1;
 }
 
-static void hold_test_audio_release(void) {
+static int hold_test_audio_release(void) {
     g_hold_test_audio_releases++;
+    if (g_hold_test_audio_release_fails) {
+        g_hold_test_audio_release_fails--;
+        return 0;
+    }
     if (g_hold_test_audio_stopped) g_hold_test_audio_stopped_ns += g_test_host_ns - g_hold_test_audio_stopped_at;
     g_hold_test_audio_stopped = 0;
+    return 1;
 }
 
 static int pause_test_busy_reason(void) { return g_pause_test_busy_reason; }
@@ -6625,6 +6642,9 @@ static void test_pause_s6_entry_and_exit_work_are_excluded(void) {
  * The held-pump seam (gui_pump above) stands in for Windows' move/size loop: the scheduler's own
  * pump call, sched_pump_host_window, returns only after the hold. */
 static void hold_test_reset(void) {
+    g_test_pump_marker_after_ns = 0u;
+    g_hold_test_audio_hold_fails = 0;
+    g_hold_test_audio_release_fails = 0u;
     s_ff_speed = 1u;
     s_ff_host_anchor_ns = 0u;
     s_ff_pace_anchor_ns = 0u;
@@ -6858,6 +6878,71 @@ static void test_hold_h6_open_pause_is_not_counted_twice(void) {
     hold_test_done();
 }
 
+/* SDL's first report comes some milliseconds into the held pump (about 11 ms on Windows). The pump
+ * was held from its entry, so the hold counts from there: a delay with 3 ms left when the pump is
+ * entered is not due when the guest resumes. */
+static void test_hold_h10_hold_counts_from_the_pump_entry(void) {
+    hold_test_reset();
+    s_vbl_next_us = UINT64_MAX;
+    int sleeper = mk(0x118au, TH_WAIT_DELAY, 20);
+    s_tcb[sleeper].wake = s_vtime_us + 3000u;
+    const uint64_t total0 = s_pause_total_ns;
+    g_test_pump_marker_after_ns = 11000000u;
+    g_test_pump_block_ns = 2000000000ull;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    vtime_refresh();
+    sched_promote_expired_waits();
+    expect(s_vtime_us == 1000u && s_tcb[sleeper].state == TH_WAIT_DELAY,
+           "H10 a delay with 3 ms left at the held pump's entry is not due at resume");
+    expect(s_pause_total_ns - total0 == 2000000000ull,
+           "H10 the whole held pump, from its entry, is paused time");
+    g_test_host_ns += 3000000u;
+    vtime_refresh();
+    sched_promote_expired_waits();
+    expect(s_tcb[sleeper].state == TH_READY, "H10 the delay comes due after its own 3 ms");
+    hold_test_done();
+}
+
+/* The log's audio= says what the device did; a refused restart is tried once more at the next
+ * pump, and a second refusal is the last try. */
+static void test_hold_h11_audio_summary_and_restart(void) {
+    hold_test_reset();
+    g_hold_test_audio_hold_fails = 1;
+    g_test_pump_block_ns = 1000000000ull;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    expect(!s_host_pump_audio_stopped && g_hold_test_audio_holds == 1u && g_hold_test_audio_releases == 0u,
+           "H11 a stop SDL refused is reported as not stopped, and nothing is restarted");
+    hold_test_done();
+
+    hold_test_reset();
+    g_hold_test_audio_release_fails = 1u;
+    g_test_pump_block_ns = 1000000000ull;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    expect(s_host_pump_audio_stopped && g_hold_test_audio_releases == 1u && g_hold_test_audio_stopped &&
+               s_host_audio_restart_owed,
+           "H11 a refused restart leaves the device stopped and owes one more try");
+    g_test_host_ns += 20000000u;
+    sched_pump_host_window();   /* an ordinary pump: the second try */
+    expect(g_hold_test_audio_releases == 2u && !g_hold_test_audio_stopped && !s_host_audio_restart_owed,
+           "H11 the next pump restarts the device");
+    hold_test_done();
+
+    hold_test_reset();
+    g_hold_test_audio_release_fails = 2u;
+    g_test_pump_block_ns = 1000000000ull;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    g_test_host_ns += 20000000u;
+    sched_pump_host_window();
+    g_test_host_ns += 20000000u;
+    sched_pump_host_window();
+    expect(g_hold_test_audio_releases == 2u && !s_host_audio_restart_owed,
+           "H11 a second refusal is the last try, reported, and not retried at every pump");
+    hold_test_done();
+}
 /* The two SrPauseHost members are optional: an initializer that names neither leaves both NULL,
  * and a held pump with them NULL, or with no pause host at all, still pauses the guest. */
 static void test_hold_h7_audio_members_are_optional(void) {
@@ -8135,6 +8220,8 @@ int main(int argc, char **argv) {
     test_hold_h7_audio_members_are_optional();
     test_hold_h8_hold_inside_open_pause_counts_once();
     test_hold_h9_speed_change_as_the_hold_ends();
+    test_hold_h10_hold_counts_from_the_pump_entry();
+    test_hold_h11_audio_summary_and_restart();
     test_pause_s7_forces_lone_busy_thread_switch();
     test_pause_s8_defers_illegal_switch_windows();
     test_pause_s9_loop_does_no_guest_work();

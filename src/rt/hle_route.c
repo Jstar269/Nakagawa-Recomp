@@ -2054,10 +2054,14 @@ static int pad_refresh_possible(void) {
 static int pad_refresh_live(void) {
     if (!pad_refresh_possible()) return 0;
     const uint64_t polled_before = gui_input_poll_ns();
+    const uint64_t pauses_before = sched_pause_count();
     gui_pump();
     /* Only a pump that polled the host input has anything to refresh with: the GDI window reads
      * its keys when it presents, not here. */
     if (gui_input_poll_ns() == polled_before) return 0;
+    /* A pause inside this very pump (a window hold, #4335, counts as one): its input is from after
+     * the pause, so the sample keeps what the VBLANK latched, as for a pause during the hold. */
+    if (sched_pause_count() != pauses_before) return 0;
     /* The pump can take a pause request (gui.c): the sample is then left as the VBLANK latched
      * it, as sr_ctrl_sample commits none at a pause request. Then every gate again on the
      * buttons the pump read. */

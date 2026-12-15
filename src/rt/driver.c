@@ -51,8 +51,8 @@ void sr_register_all(void);
 extern void sr_audio_pause_enter(void);
 extern void sr_audio_pause_leave(void);
 extern int sr_audio_pause_script_ready(void);
-extern void sr_audio_host_hold(void);
-extern void sr_audio_host_release(void);
+extern int sr_audio_host_hold(void);
+extern int sr_audio_host_release(void);
 extern int sr_audio_init(void);
 /* Ace Mode's peak=limit (#2137): the host audio backend's true-peak limiter (audio_sdl3.c). */
 extern int sr_audio_set_true_peak_limiter(int on);

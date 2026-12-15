@@ -155,8 +155,8 @@ void sr_audio_pause_enter(void) {}
 void sr_audio_pause_leave(void) {}
 int sr_audio_pause_script_ready(void) { return 1; }
 /* A held window pump stops and restarts the device (#4335); the gate has none. */
-void sr_audio_host_hold(void) {}
-void sr_audio_host_release(void) {}
+int sr_audio_host_hold(void) { return 0; }
+int sr_audio_host_release(void) { return 1; }
 /* driver.c opens the host audio device before the scheduler starts (#2361); the microtest never
  * enters the scheduler, and this link has no audio backend: no device. */
 int sr_audio_init(void) { return -1; }

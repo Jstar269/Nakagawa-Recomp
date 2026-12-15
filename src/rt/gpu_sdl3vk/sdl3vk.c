@@ -2368,7 +2368,15 @@ static SDL_MouseButtonFlags (*s_mouse_buttons_fn)(void) = NULL;
 static int s_pump_input_repair_owed;
 
 static void pump_begin(void) {
-    if (!s_pump_watch_added && s_win) s_pump_watch_added = SDL_AddEventWatch(pump_hold_watch, NULL) ? 1 : 0;
+    if (!s_pump_watch_added && s_win) {
+        s_pump_watch_added = SDL_AddEventWatch(pump_hold_watch, NULL) ? 1 : 0;
+        static int watch_failure_reported;
+        if (!s_pump_watch_added && !watch_failure_reported) {
+            watch_failure_reported = 1;
+            fprintf(stderr, "sdl3vk: the window-hold watch could not be added (%s); moving or resizing "
+                            "the window is not seen as a pause\n", SDL_GetError());
+        }
+    }
     if (s_pump_depth++ == 0u) s_pump_held = 0;
     if (s_pump_enter_fn) s_pump_enter_fn();
     if (s_pump_test_inside_fn) s_pump_test_inside_fn();

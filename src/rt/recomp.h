@@ -2709,10 +2709,12 @@ typedef struct SrPauseHost {
     void (*leave)(void);
     /* A host pump the window system holds (#4335, sched_host_pump_held): audio_hold stops the
      * output device where it is, from inside the held pump, and audio_release restarts it once
-     * the pump returns. Neither touches the queued audio or any guest state. Both or neither:
-     * a host that supplies only one gets neither called. */
-    void (*audio_hold)(void);
-    void (*audio_release)(void);
+     * the pump returns. Each returns 1 when the device did stop (is running again), 0 when it did
+     * not; release is called only after a hold that stopped it, and a failed restart is tried once
+     * more. Neither touches the queued audio or any guest state. Both or neither: a host that
+     * supplies only one gets neither called. */
+    int (*audio_hold)(void);
+    int (*audio_release)(void);
 } SrPauseHost;
 extern const SrPauseHost *sr_sched_pause_host;
 /* The window's pause presenter (src/rt/gui.c, C9b). gui_pause_presenter is 1 when the
