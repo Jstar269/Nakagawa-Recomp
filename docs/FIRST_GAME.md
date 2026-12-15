@@ -210,12 +210,14 @@ folder in portable mode), so the copy holds the library, settings and saves. Kee
 
 **On `main`,** start the game on desktop and use its own load screen. Look for a checkpoint you knew before
 the upgrade. If it is not there, stop before saving new progress. Keep the backup and both sets of save folders.
-The **Saves** page describes files on the shared Memory Stick; seeing a file there does not prove the game loaded it.
+On a ready shared Memory Stick, the **Saves** page lists files from that stick. Seeing a file there does not prove
+the game loaded it, and saves from a custom `SR_MEMSTICK` run may be elsewhere.
 
 If you left out a folder and the shared stick is ready, close the game. Open **Saves** on the matching game's page.
-If **Bring in** appears for the older save you want, open it and read the confirmation. If it says your current save
-stays active, the older version goes into `Kept copies`. It does not replace your current save. If **Bring in** is
-missing, keep the folder and your backup. Do not copy files over the active save to try to make the action appear.
+If **Bring in** appears for the older save you want, open it and read the confirmation.
+If the shared stick already has a different version of that same save, a successful import keeps the active
+version and puts the offered version in `Kept copies`.
+If **Bring in** is missing, keep the folder and your backup. Do not copy over the active save to make the action appear.
 
 If **Kept copies from the move to the shared Memory Stick** appears in **Saves**, those are the copies set aside
 during the first copy. They are not the active saves. **Open save folder** opens the save location for the
@@ -228,19 +230,24 @@ separate backup before changing anything. The heading is a list, not a button fo
 
 Close the game and every Nakagawa window, back up your data (section 7), check the new ZIP (section 2) and extract
 it into a **new program folder**. Keep the old folder and the backup until the new copy has built or started the game
-and loaded the save you expect. A normal profile uses the same data folders as before: on Windows both copies use
-`%LOCALAPPDATA%\Nakagawa`, so a new program folder does not get saves of its own
-([updating](SETUP.md#install-update-and-uninstall-windows)).
+and loaded the save you expect. Check **About** before starting a game. By default, both versions use
+`%LOCALAPPDATA%\Nakagawa`: a separate program folder does not isolate the saves. If you use
+`--user-data-root`, back up the active root first. Reuse its resolved absolute path for an in-place upgrade,
+or copy the whole root into a separate empty folder and point the new player at the copy. See
+[updating](SETUP.md#install-update-and-uninstall-windows).
 
-**On `main`,** the first start of a built game copies the saves of older per-game folders, v0.0.4's included, onto the
-shared Memory Stick and leaves the old folders as they are. If it shows **Your saves could not be moved**
-(`SAVES_NOT_MOVED`), stop and keep your backup and the message. Do not choose **Start without these saves** if you
-want to carry on from the old save. From then on the game saves on the shared Memory Stick, and that progress is not
-copied back into the old folders. A v0.0.4 player reads only the old folders, so going back to v0.0.4 shows the saves
-as they were before the update. The progress made on `main` is not lost: it stays on the shared Memory Stick
-([before you go back](SETUP.md#your-saves-the-shared-memory-stick)).
+**On `main`,** the first launch that uses the shared Memory Stick copies eligible old saves and
+leaves the original folders in place. If a save error stops the launch, choose **Back to library**
+and keep the backup. Do not choose **Start without these saves** if you need the named saves.
+Once the game starts, load a save you recognize before writing new progress.
 
-**Portable mode.** Before you start the new copy, copy both `portable.txt` and the whole `data` folder from the old
+**Going back does not undo the move.** v0.0.4 doesn't read the shared Memory Stick by default.
+It sees whatever is in its own per-game folder; new progress and any kept copies stay with the
+new player's active profile. Back up both sets before going back. Try the older player with a separate copy of the
+old profile, not over your working upgrade. See [before you go back](SETUP.md#your-saves-the-shared-memory-stick).
+
+**Portable mode (without a data-root override).** Close both players and back up the old data. Extract to a
+separate folder. Before you start it, copy both `portable.txt` and the whole `data` folder from the old
 `bin` folder to the new `bin` folder. Open **About** in the new player and check that it names the new copy's data
 folder. A copied library can still point at disc images or prepared files in the old folder, so seeing the game's
 card is not enough to delete the old copy. Keep your original `.iso` outside both folders.
@@ -272,9 +279,10 @@ in `stage-output.txt` and `stage-errors.txt` in the new `bin` folder. Require al
 **`STAGING_RESULT status=PASS`** and a **`STAGED_ROOT`** path inside the new `bin\data`; then reopen the new player
 and build the game there. If any of them is missing, keep the old folder.
 
-Before you delete an old portable copy, rename its folder, start the new player, launch the game and load the save
-you expect. If anything is missing or will not build or play, give the old folder its name back and keep it while you
-sort it out. Keep your separate backup even after that check.
+Before retiring an old portable copy, check the new library's image, source-image and prepared paths. With both
+players closed and your separate backup intact, temporarily rename only the old program folder if it is
+separate from the new one. Relaunch the new player, check **About**, and load the save you expect. If anything
+is missing, close the player, restore the old folder's name and keep both copies.
 
 ## Other platforms
 
