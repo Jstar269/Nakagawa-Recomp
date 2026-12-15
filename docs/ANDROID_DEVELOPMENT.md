@@ -548,19 +548,22 @@ anything. **Play** always starts the installed build. The page says one of these
 
 - **A different build is waiting, with steps.** The inbox build passes the same checks **Import and play** runs.
   The steps are below.
-- **A different build is waiting, but it cannot replace the installed one from here.** Either the inbox build was
-  made from a different record of your disc (Import keeps the record already in the app), or another library
-  entry uses the same disc ID (Remove then keeps the package, and Import is not offered). No steps are shown.
+- **A build is waiting, but it cannot replace the installed one from here.** Either its record of your disc
+  does not match the one the app keeps, even only in formatting (Import keeps the record already in the app),
+  or another library entry uses the same disc ID (Remove then keeps the package, and Import is not offered).
+  No steps are shown.
 - **Some files are missing or still changing.** The copy is incomplete or still arriving. The page looks again
   every two seconds while it is open.
-- **This version of the app cannot use it.** The copy is complete but fails the checks; build it again on the PC
-  with the matching Nakagawa version.
+- **It cannot be used.** The copy did not change while it was checked but fails the checks: it may be damaged
+  or cut short, made from a different dump of the disc, built for another device, or built by a different
+  Nakagawa version. Copy it again, or build it again on the PC from this disc with the matching version.
 
 The steps, and what each one removes:
 
 1. **Stop the game.** Removes nothing.
 2. **Remove from library**, with every delete option left unticked. Removes the installed build, its enhanced
-   variants and build caches, the game's extracted files except its Memory Stick folder, and the library entry.
+   variants and build caches, the game's extracted files except its Memory Stick folder, the game's
+   `experimental/<DISC>` folder (its profile, written again when you add the disc), and the library entry.
    It also removes the app's own copy of the disc image, if it made one when you added the disc, so keep the
    original disc image file. It keeps your saves, the expanded disc copy, the decrypted files and the disc's
    identity record.

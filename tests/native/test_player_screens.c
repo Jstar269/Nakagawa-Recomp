@@ -433,6 +433,10 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_TITLE_ACH_256,
                FLOW_PAGE_TITLE_INBOX } FlowCase;
 
+/* Which notice state FLOW_PAGE_TITLE_INBOX draws (0: the steps; 1 to 5: the others). */
+static int g_inbox_case = 0;
+#define INBOX_CASES 6
+
 /* The window size the game-found and Settings cases lay out for. */
 static float g_flow_width = 1280.0f;
 static float g_flow_height = 800.0f;
@@ -1299,10 +1303,20 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             fixture.primary_action = PLAYER_UI_PRIMARY_PLAY;
             fixture.primary_action_enabled = true;
             fixture.package_state = PLAYER_UI_PACKAGE_READY;
-            title.android_inbox_state = NK_UI_STR(TITLE_INBOX_DIFFERENT);
+            /* Every state the notice has (player_android_inbox_notice), g_inbox_case. */
+            static const struct { const char *state, *reason; bool steps; } cases[] = {
+                {NK_UI_STR(TITLE_INBOX_DIFFERENT), NULL, true},
+                {NK_UI_STR(TITLE_INBOX_BLOCKED), NK_UI_STR(TITLE_INBOX_BLOCKED_RECORD), false},
+                {NK_UI_STR(TITLE_INBOX_DIFFERENT), NK_UI_STR(TITLE_INBOX_BLOCKED_SHARED), false},
+                {NK_UI_STR(TITLE_INBOX_ARRIVING), NULL, false},
+                {NK_UI_STR(TITLE_INBOX_UNUSABLE), NULL, false},
+                {NK_UI_STR(TITLE_INBOX_UNKNOWN), NULL, false},
+            };
+            title.android_inbox_state = cases[g_inbox_case].state;
             title.android_inbox_plays = NK_UI_STR(TITLE_INBOX_PLAYS);
-            title.android_inbox_before = NK_UI_STR(TITLE_INBOX_BEFORE);
-            title.android_inbox_steps = NK_UI_STR(TITLE_INBOX_STEPS);
+            title.android_inbox_reason = cases[g_inbox_case].reason;
+            title.android_inbox_before = cases[g_inbox_case].steps ? NK_UI_STR(TITLE_INBOX_BEFORE) : NULL;
+            title.android_inbox_steps = cases[g_inbox_case].steps ? NK_UI_STR(TITLE_INBOX_STEPS) : NULL;
         } else if (which == FLOW_PAGE_TITLE_FONT_NOTE) {
             title.font_note_text = PLAYER_FONT_NOTE_TEXT;
         }
@@ -8676,43 +8690,55 @@ static void test_title_render_notice_full_text(void) {
     }
 }
 
-/* Whether the first visible part of a run starting with `prefix` shows at rest: drawn and
-   not clipped away (a run that wraps may continue below the fold). */
-static bool draw_shows_start(const NkUiDrawList *draw, const char *prefix) {
-    const size_t length = strlen(prefix);
+/* Whether PLAY's button and its label are drawn whole, unclipped and inside the window. */
+static bool title_play_whole(const NkUiDrawList *draw, int width, int height) {
+    bool button = false;
     for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
-        const NkUiTextRun *run = draw->cmd[i].kind == NK_UI_DRAW_TEXT
-                                     ? (const NkUiTextRun *)draw->cmd[i].custom : NULL;
-        if (run != NULL && run->text != NULL && run->length >= length &&
-            memcmp(run->text, prefix, length) == 0) return command_shows(&draw->cmd[i]);
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->element_id == PLAYER_UI_ID_TITLE_PRIMARY && cmd->kind == NK_UI_DRAW_RECTANGLE &&
+            command_shows(cmd) && cmd->clip[0] == cmd->bounds[0] && cmd->clip[1] == cmd->bounds[1] &&
+            cmd->clip[2] == cmd->bounds[2] && cmd->clip[3] == cmd->bounds[3] &&
+            cmd->bounds[0] >= 0 && cmd->bounds[1] >= 0 && cmd->bounds[2] <= width &&
+            cmd->bounds[3] <= height) {
+            button = true;
+        }
     }
-    return false;
+    return button && draw_shows_whole(draw, "PLAY", width, height);
 }
 
 static void test_title_android_inbox_notice(void) {
-    /* Last words of each line: a wrapped line is drawn as several runs. */
-    static const char *const ends[] = {"changed.", "build.", "kept.", "play."};
+    /* Last words of each line: a wrapped line is drawn as several runs. The notice's first
+       line ends "has not changed."; the steps state adds the warning and the steps. */
+    static const char *const steps_ends[] = {"changed.", "build.", "kept.", "play."};
+    static const char *const state_ends[] = {"changed.", "build."};
     static const struct { int w, h, pct; } sizes[] = {
-        {640, 480, 100}, {640, 480, 150}, {960, 540, 150}};
+        {1280, 720, 100}, {640, 480, 100}, {640, 480, 150}, {960, 540, 150}};
     const NkUiId body = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u);
     int saved = g_flow_text_size_pct;
     NkUi *ui = NULL;
     const NkUiDrawList *draw = NULL;
-    for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
-        g_flow_text_size_pct = sizes[s].pct;
-        CHECK(flow_case_text_whole(FLOW_PAGE_TITLE_INBOX, sizes[s].w, sizes[s].h, body,
-                                   ends, sizeof(ends) / sizeof(ends[0])),
-              "the whole inbox notice can be read without truncation");
-        /* At rest, before any scrolling: the notice and the warning before the steps. */
-        draw = flow_case_layout(FLOW_PAGE_TITLE_INBOX, sizes[s].w, sizes[s].h, &ui);
-        CHECK(draw_shows_start(draw, "A different build") &&
-                  draw_shows_start(draw, "Switching deletes the old build"),
-              "the notice and its warning show at rest, above the prompt bar");
-        CHECK(draw && ui && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY,
-              "Play stays the default controller focus");
-        nk_ui_destroy(ui);
-        ui = NULL;
+    for (int c = 0; c < INBOX_CASES; ++c) {
+        g_inbox_case = c;
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            g_flow_text_size_pct = sizes[s].pct;
+            /* At rest, before any scrolling: PLAY whole on screen and focused. */
+            draw = flow_case_layout(FLOW_PAGE_TITLE_INBOX, sizes[s].w, sizes[s].h, &ui);
+            if (!title_play_whole(draw, sizes[s].w, sizes[s].h))
+                fprintf(stderr, "  PLAY not whole at rest: notice %d at %d x %d, %d%% text\n", c,
+                        sizes[s].w, sizes[s].h, sizes[s].pct);
+            CHECK(title_play_whole(draw, sizes[s].w, sizes[s].h),
+                  "PLAY is whole on screen at rest with the inbox notice");
+            CHECK(draw && ui && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY,
+                  "Play stays the default controller focus");
+            nk_ui_destroy(ui);
+            ui = NULL;
+            /* The notice, its warning and its steps are reached by scrolling, uncut. */
+            CHECK(flow_case_text_whole(FLOW_PAGE_TITLE_INBOX, sizes[s].w, sizes[s].h, body,
+                                       c == 0 ? steps_ends : state_ends, c == 0 ? 4u : 2u),
+                  "the whole inbox notice can be read without truncation");
+        }
     }
+    g_inbox_case = 0;
     g_flow_text_size_pct = saved;
     draw = flow_case_layout(FLOW_PAGE_TITLE_INBOX, 640, 480, &ui);
     if (ui) {

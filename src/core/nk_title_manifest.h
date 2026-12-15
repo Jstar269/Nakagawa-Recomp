@@ -489,9 +489,12 @@ bool nk_package_build_identity_equal(const NkPackageBuildIdentity *a,
 typedef void (*NkPackageValidationCheckpointFn)(void *ctx);
 void nk_title_manifest_test_set_validation_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
-/* Runs between the inbox comparison's validation and its final stability check. */
+/* Runs where the inbox comparison reads the inbox again after validating it: before
+   the final stability check, and before a refused copy's second stamp. */
 void nk_title_manifest_test_set_android_inbox_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
+/* How many files package_hash_file has hashed in this process. */
+size_t nk_title_manifest_test_hashed_files(void);
 bool nk_title_manifest_test_package_cache_entry(uint64_t *out_catalog_epoch,
                                                 char out_status_identity[65]);
 bool nk_title_manifest_test_source_iso_path_valid(const char *path);

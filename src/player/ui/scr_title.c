@@ -716,23 +716,6 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             }
             /* Disc verification: what the badge's Verified retail, Modified
                disc or Unknown dump means for this image. */
-            /* The Android inbox notice (#4498) sits high in the main column, so its first
-               lines, and the warning before any step, show at rest on a small screen. */
-            if (model->android_inbox_state != NULL) {
-                const struct { NkUiId id; const char *text; uint32_t rgba; } lines[] = {
-                    {TITLE_ID_INBOX_NOTICE, model->android_inbox_state, theme->paper},
-                    {TITLE_ID_INBOX_PLAYS, model->android_inbox_plays, theme->muted},
-                    {TITLE_ID_INBOX_REASON, model->android_inbox_reason, theme->muted},
-                    {TITLE_ID_INBOX_WARNING, model->android_inbox_before, theme->warning},
-                    {TITLE_ID_INBOX_STEPS, model->android_inbox_steps, theme->paper},
-                };
-                for (size_t i = 0u; i < sizeof(lines) / sizeof(lines[0]); ++i) {
-                    if (lines[i].text != NULL) {
-                        nk_ui_text_role(ui, lines[i].id, lines[i].text, NK_UI_TYPE_BODY_S,
-                                        lines[i].rgba);
-                    }
-                }
-            }
             if (title->disc_check_note != NULL && title->disc_check_note[0] != '\0') {
                 nk_ui_text_role(ui, PLAYER_UI_ID_DISC_VERIFY_TITLE_NOTE, title->disc_check_note,
                                 NK_UI_TYPE_BODY_S, theme->muted);
@@ -913,6 +896,23 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
                     nk_ui_flow_end(ui, &flow);
+                }
+            }
+            /* The Android inbox notice (#4498) sits under the action row, so PLAY stays on
+               screen at rest whatever the notice says; the notice scrolls with the page. */
+            if (model->android_inbox_state != NULL) {
+                const struct { NkUiId id; const char *text; uint32_t rgba; } lines[] = {
+                    {TITLE_ID_INBOX_NOTICE, model->android_inbox_state, theme->paper},
+                    {TITLE_ID_INBOX_PLAYS, model->android_inbox_plays, theme->muted},
+                    {TITLE_ID_INBOX_REASON, model->android_inbox_reason, theme->muted},
+                    {TITLE_ID_INBOX_WARNING, model->android_inbox_before, theme->warning},
+                    {TITLE_ID_INBOX_STEPS, model->android_inbox_steps, theme->paper},
+                };
+                for (size_t i = 0u; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+                    if (lines[i].text != NULL) {
+                        nk_ui_text_role(ui, lines[i].id, lines[i].text, NK_UI_TYPE_BODY_S,
+                                        lines[i].rgba);
+                    }
                 }
             }
             if (scr_input_guide_present(&model->input_guide)) {

@@ -7433,7 +7433,10 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
     switch (report->result) {
     case NK_ANDROID_INBOX_DIFFERENT:
     case NK_ANDROID_INBOX_BLOCKED:
-        out->state = NK_UI_STR(TITLE_INBOX_DIFFERENT);
+        /* A refused identity record may differ only in its formatting: the build is not
+           called different. */
+        out->state = report->result == NK_ANDROID_INBOX_BLOCKED ? NK_UI_STR(TITLE_INBOX_BLOCKED)
+                                                                : NK_UI_STR(TITLE_INBOX_DIFFERENT);
         if (report->result == NK_ANDROID_INBOX_BLOCKED) {
             out->reason = NK_UI_STR(TITLE_INBOX_BLOCKED_RECORD);
         } else if (disc_id_shared) {
