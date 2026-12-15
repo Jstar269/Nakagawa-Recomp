@@ -2941,15 +2941,25 @@ bool player_app_graphics_preset_note(const PlayerApp *app, char *out, size_t cap
     if (row->part[PLAYER_PART_UPSCALE] == 1 &&
         app->fsr1_session_preset == player_app_graphics_preset(app) &&
         app->fsr1_session_refusal != NK_FSR1_REFUSAL_NONE) {
-        const int n = snprintf(out, cap,
-            app->fsr1_session_refusal == NK_FSR1_REFUSAL_QUEUE_NO_COMPUTE
-                ? NK_UI_STR(SETTINGS_PRESET_FSR1_QUEUE_REFUSED)
-                : app->fsr1_session_refusal == NK_FSR1_REFUSAL_IMAGE_LIMIT
-                    ? NK_UI_STR(SETTINGS_PRESET_FSR1_SIZE_REFUSED)
-                    : app->fsr1_session_refusal == NK_FSR1_REFUSAL_IMAGE_ALLOCATION
-                        ? NK_UI_STR(SETTINGS_PRESET_FSR1_ALLOCATION_REFUSED)
-                        : NK_UI_STR(SETTINGS_PRESET_FSR1_STARTUP_REFUSED),
-            row->label);
+        const char *format;
+        switch (app->fsr1_session_refusal) {
+        case NK_FSR1_REFUSAL_QUEUE_NO_COMPUTE:
+            format = NK_UI_STR(SETTINGS_PRESET_FSR1_QUEUE_REFUSED);
+            break;
+        case NK_FSR1_REFUSAL_STARTUP:
+            format = NK_UI_STR(SETTINGS_PRESET_FSR1_STARTUP_REFUSED);
+            break;
+        case NK_FSR1_REFUSAL_IMAGE_LIMIT:
+            format = NK_UI_STR(SETTINGS_PRESET_FSR1_SIZE_REFUSED);
+            break;
+        case NK_FSR1_REFUSAL_IMAGE_ALLOCATION:
+            format = NK_UI_STR(SETTINGS_PRESET_FSR1_ALLOCATION_REFUSED);
+            break;
+        default:
+            format = NK_UI_STR(SETTINGS_PRESET_FSR1_UNKNOWN_REFUSED);
+            break;
+        }
+        const int n = snprintf(out, cap, format, row->label);
         if (n <= 0 || (size_t)n >= cap) {
             out[0] = '\0';
             return false;
@@ -5797,10 +5807,14 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
         return false;
     }
     if (on_stick) {
-        /* What stayed on the shared stick, named by count on the library screen. */
-        snprintf(app->library_notice, sizeof(app->library_notice),
-                 NK_UI_STR(REMOVE_SAVES_STICK_STAYED), (unsigned long)stayed_shared,
-                 (unsigned long)stayed_unclaimed);
+        if (stayed_shared == 0u && stayed_unclaimed == 0u) {
+            snprintf(app->library_notice, sizeof(app->library_notice), "%s",
+                     NK_UI_STR(REMOVE_SAVES_STICK_DONE));
+        } else {
+            snprintf(app->library_notice, sizeof(app->library_notice),
+                     NK_UI_STR(REMOVE_SAVES_STICK_STAYED), (unsigned long)stayed_shared,
+                     (unsigned long)stayed_unclaimed);
+        }
         if (error && error_size) snprintf(error, error_size, "%s", app->library_notice);
     }
     return true;
@@ -7686,8 +7700,9 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
                      : NK_UI_STR(ERROR_SAVES_UNREADABLE_FORMAT), named);
     }
     /* With no folder to name, the card follows the reason's codes, matched whole: a newer or
-       damaged record, too little space, a damaged journal or a taken destination each name what
-       helps; any other code gets the generic card, which promises nothing about what changed. */
+       damaged record, too little space, a damaged journal, a taken destination or a saves folder
+       too deep for the move each name what helps; any other code gets the generic card, which
+       promises nothing about what changed. */
     const char *title = NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE);
     if (!folders[0]) {
         const char *text = NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE);
@@ -7706,6 +7721,11 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
         } else if (player_stick_reason_names(reason, "MIGRATION_DESTINATION_CONFLICT")) {
             title = NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE);
             text = NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE);
+        } else if (player_stick_reason_names(reason, "MIGRATION_PATH_TOO_LONG")) {
+            /* Every route that names it writes only Nakagawa's own records and copies, never an
+               old save folder; the first check runs before any record is written. */
+            title = NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_TITLE);
+            text = NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_MESSAGE);
         } else if (!player_launch_code_is(reason, "SAVES_NOT_MOVED")) {
             /* A layout or move code of its own, not named with SAVES_NOT_MOVED: the saves
                were not being moved, so the title does not say so. */
@@ -9519,19 +9539,21 @@ bool player_app_request_user_folder(PlayerApp *app, NkPathType kind) {
 
 void player_app_remove_prerequisites(PlayerApp *app) {
     if (!app) return;
-    /* Rebuild all can be running behind the confirmation card. */
-    if (app->build_session.is_building) {
-        player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
-                             "Wait for the package build to finish, then remove the build tools.",
-                             "Back to settings", VIEW_SETTINGS);
-        return;
-    }
+    /* The download comes first: it runs in the build session, so is_building is
+       set while it downloads too (#4457). */
     if (app->prerequisite_job_started || app->prerequisite_fetcher_started ||
         app->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP ||
         app->prerequisites.phase == PLAYER_PREREQ_DOWNLOAD) {
         player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
                              "The build tools are being downloaded or installed. Wait for that to "
                              "finish, or cancel it, then remove them.",
+                             "Back to settings", VIEW_SETTINGS);
+        return;
+    }
+    /* Rebuild all can be running behind the confirmation card. */
+    if (app->build_session.is_building) {
+        player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
+                             "Wait for the package build to finish, then remove the build tools.",
                              "Back to settings", VIEW_SETTINGS);
         return;
     }

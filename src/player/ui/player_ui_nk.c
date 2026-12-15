@@ -950,9 +950,15 @@ static size_t player_ui_font_lines(const PlayerApp *app, const char **lines, siz
     return count;
 }
 
-/* The setup wizard's model, from the player's wizard state. */
+static const char *player_ui_controller_label(const PlayerSettings *settings) {
+    if (!settings->controller_connected) return NK_UI_STR(ADAPTER_KEYBOARD_AND_MOUSE);
+    return settings->controller_name[0] ? settings->controller_name
+                                        : NK_UI_STR(ADAPTER_CONTROLLER_CONNECTED);
+}
+
 static bool player_ui_unrecorded_experimental(const GameRecord *game);
 
+/* The setup wizard's model, from the player's wizard state. */
 static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app,
                                               NkUiScale scale) {
     const NkUiTheme *theme = nk_ui_theme(player->ui);
@@ -1026,8 +1032,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
                      player_ui_resolution_word(app->settings.resolution_scale));
             snprintf(player->wizard_controller, sizeof(player->wizard_controller),
                      NK_UI_STR(ADAPTER_DISC_CONTROLLER),
-                     app->settings.controller_connected ? app->settings.controller_name
-                                                        : NK_UI_STR(ADAPTER_KEYBOARD_AND_MOUSE));
+                     player_ui_controller_label(&app->settings));
             model.resolution_line = player->wizard_resolution;
             model.controller_line = player->wizard_controller;
             model.font_line_count = player_ui_font_lines(
@@ -1573,10 +1578,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.system_reduced_motion = app->system_reduced_motion;
     model.launcher_theme = player_ui_launcher_theme_name(app);
     snprintf(player->settings_controller, sizeof(player->settings_controller), "%s",
-             app->settings.controller_connected
-                 ? (app->settings.controller_name[0] != '\0' ? app->settings.controller_name
-                                                             : NK_UI_STR(ADAPTER_CONTROLLER_CONNECTED))
-                 : NK_UI_STR(ADAPTER_KEYBOARD_AND_MOUSE));
+             player_ui_controller_label(&app->settings));
     model.controller_line = player->settings_controller;
     /* nk_platform_get_path creates the folder, and it cannot change while the
        player runs, so it is looked up once. */
@@ -3172,6 +3174,33 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
 /* Add a save with the folder picked: a save of that name already there asks
    before it is replaced, and on a READY shared stick a name that is not the
    game's asks before it is added (#2744). */
+bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app) {
+    int index = app->saves_pick_index;
+    return player && nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES &&
+           !player_ui_nk_flow_view(app->active_view) && player->saves_index == index &&
+           (player->saves_waiting_pick || player->saves_ask == PLAYER_UI_SAVES_ASK_REPLACE ||
+            player->saves_ask == PLAYER_UI_SAVES_ASK_OTHER_NAME) &&
+           player_app_saves_blocker(app, index) == NULL &&
+           strcmp(app->games[index].disc_id, player->saves_disc) == 0;
+}
+
+void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app) {
+    app->request_save_folder_picker = false;
+    app->saves_pick_ready = false;
+    app->saves_picked[0] = '\0';
+    if (!player) return;
+    if (player->saves_waiting_pick) {
+        player->saves_waiting_pick = false;
+        player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
+    }
+    if (player->saves_ask == PLAYER_UI_SAVES_ASK_REPLACE ||
+        player->saves_ask == PLAYER_UI_SAVES_ASK_OTHER_NAME) {
+        player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+    }
+    player->saves_ask_path[0] = '\0';
+    player->saves_ask_other_name = false;
+}
+
 static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
                                 const char *picked, bool replace, bool other_name) {
     char stamp[24];
@@ -3304,7 +3333,8 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
         app->saves_pick_index = index;
         app->request_save_folder_picker = true;
         player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL,
-                               NK_UI_STR(ADAPTER_SAVES_PICK_FOLDER));
+                               nk_platform_host_kind() == NK_HOST_ANDROID
+                                   ? "" : NK_UI_STR(ADAPTER_SAVES_PICK_FOLDER));
     } else if (op == PLAYER_UI_SAVES_BRING_IN && !blocked && player->saves_bring_in.name[0]) {
         player->saves_ask = PLAYER_UI_SAVES_ASK_BRING_IN;
         player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
@@ -5551,7 +5581,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_CYCLE_PLAY_MODE) {
-                if (player->titles[index].ace_enabled) player_app_cycle_title_play_mode(app, index);
+                if (player->titles[index].ace_enabled) {
+                    player_app_cycle_title_play_mode(app, index);
+                    /* The Fonts card can appear above Play mode. Reveal the button
+                       again unless a later input has already moved focus away. */
+                    if (nk_ui_focused(player->ui) == PLAYER_UI_ID_TITLE_ACE) {
+                        nk_ui_focus(player->ui, PLAYER_UI_ID_TITLE_ACE);
+                    }
+                }
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_OPEN_PLAY_OPTIONS) {
                 if (player->titles[index].options_enabled) {
@@ -5722,16 +5759,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         } else {
             PlayerUiSavesModel model;
             const char *blocked = player_app_saves_blocker(app, index);
-            if (app->saves_pick_ready) {
-                /* The folder Add a save picked (main.c takes it from the picker). */
-                bool ours = player->saves_waiting_pick && app->saves_pick_index == index;
-                app->saves_pick_ready = false;
-                player->saves_waiting_pick = false;
-                player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-                if (ours && blocked == NULL) {
-                    player_ui_saves_add(player, app, index, app->saves_picked, false, false);
-                }
-            }
             if (blocked != NULL) player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
             if (player->saves_focus != 0u) {
                 nk_ui_focus(player->ui, player->saves_focus);
@@ -5740,6 +5767,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             memset(&model, 0, sizeof(model));
             model.title = app->games[index].title_name;
             model.title_index = (size_t)index;
+            model.host = nk_platform_host_kind();
             model.has_saves = player->saves_has;
             model.saves_bytes = player->saves_bytes;
             model.rows = player->saves_rows;
@@ -5768,6 +5796,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.status = player->saves_status;
             model.status_kind = player->saves_status_kind;
             model.blocked = blocked;
+            if (!blocked && player->saves_waiting_pick && nk_platform_host_kind() == NK_HOST_ANDROID) {
+                model.blocked = NK_UI_STR(ADAPTER_SAVES_READING);
+                model.status = "";
+            }
             model.logical_width = scale.logical_w;
             model.logical_height = scale.logical_h;
             action = player_ui_screen_saves(player->ui, &model);
@@ -5776,12 +5808,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                     /* Back answers the question with Cancel first. */
                     player_ui_saves_op(player, app, index, PLAYER_UI_SAVES_CANCEL, NULL);
                 } else {
-                    player->saves_waiting_pick = false;
+                    player_ui_nk_cancel_save_pick(player, app);
                     (void)nk_ui_router_pop(player->router);
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_SAVES) {
-                player_ui_saves_op(player, app, index, (unsigned)action.primary, out_action);
+                if (!player->saves_waiting_pick) {
+                    player_ui_saves_op(player, app, index, (unsigned)action.primary, out_action);
+                }
                 action.kind = PLAYER_UI_ACTION_NONE;
             }
         }
@@ -5986,7 +6020,22 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
     player_ui_secret_draw(player, scale, now_s);
     draw_list = nk_ui_end(player->ui);
-    if (nk_ui_take_prompt_back(player->ui)) player_ui_push_system_back(player);
+    if (nk_ui_take_prompt_back(player->ui)) {
+        if (player->saves_waiting_pick) player_ui_nk_cancel_save_pick(player, app);
+        player_ui_push_system_back(player);
+    } else if (app->saves_pick_ready) {
+        /* Consume a completed save only after the card and prompt bar have both
+           handled this frame's input. Back must beat a simultaneous completion,
+           and Enter cannot also answer a new question or start another pick. */
+        if (player->saves_waiting_pick && player_ui_nk_holds_save_pick(player, app)) {
+            app->saves_pick_ready = false;
+            player->saves_waiting_pick = false;
+            player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
+            player_ui_saves_add(player, app, player->saves_index, app->saves_picked, false, false);
+        } else {
+            player_ui_nk_cancel_save_pick(player, app);
+        }
+    }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     if (g_title_achievement_count) {
         player_ui_title_report_achievement_rows(draw_list, g_title_achievement_count,
@@ -6013,6 +6062,25 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     if (draw_list == NULL) return false;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     player_ui_report_enhanced_panel(player, draw_list);
+    /* The showcase cards draw their own status line (child 5). Observe its
+       actual text and the package check behind it, including on --screenshot. */
+    if (route == PLAYER_UI_ROUTE_LIBRARY) {
+        for (int i = 0; i < app->game_count; ++i) {
+            const GameRecord *game = &app->games[i];
+            if (!game->is_showcase_package) continue;
+            NkUiId status = nk_ui_child_id(PLAYER_UI_ID_LIBRARY_ITEM(i), 5u);
+            for (uint32_t j = 0; j < draw_list->ncmd; ++j) {
+                const NkUiDrawCmd *cmd = &draw_list->cmd[j];
+                if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != status) continue;
+                const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+                if (run && run->text) {
+                    printf("[PLAYER_UI_TEST] demo_status disc=%s pending=%d text=%.*s\n",
+                           game->disc_id, player_app_runtime_package_check_pending(app, game),
+                           (int)run->length, run->text);
+                }
+            }
+        }
+    }
 #endif
     {
         NkUiId focus_now = nk_ui_focused(player->ui);

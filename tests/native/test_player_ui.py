@@ -3870,6 +3870,66 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(shown[asked + 2][0], title,
                          f"the next Back closes the card to the title page: {shown}")
 
+    def test_next_ui_add_save_picker_and_replacement(self) -> None:
+        """A desktop pick is borrowed through the entire confirmation and survives either answer."""
+        name = "TEST00005_SLOT"
+        unit = f"TEST00005/PSP/SAVEDATA/{name}"
+        files = {"PARAM.SFO": b"metadata", "nested/data.bin": b"new contents", "empty": b""}
+        with tempfile.TemporaryDirectory(prefix="picked-save-") as folder:
+            picked = Path(folder) / name
+            for relative, data in files.items():
+                path = picked / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            for answer in ("add", "cancel", "replace"):
+                with self.subTest(answer=answer):
+                    initial = {} if answer == "add" else {f"{unit}/PARAM.SFO": b"original"}
+                    focus_add = () if not initial else ("KEY_RIGHT", "WAIT_MS=100")
+                    confirm = {"add": (), "cancel": ("KEY_ESCAPE",),
+                               "replace": ("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN")}[answer]
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200",
+                         *focus_add, "KEY_RETURN", "WAIT_MS=100", f"PICK_FILE={picked}",
+                         "WAIT_MS=300", *confirm, "WAIT_MS=200"),
+                        dedicated_data_root=True, save_fixture=initial,
+                    )
+                    expected = initial if answer == "cancel" else {
+                        f"{unit}/{relative}": data for relative, data in files.items()}
+                    self.assertEqual(run["save_fixture"], {".nakagawa-stick.lock": b"", **expected})
+                    self.assertEqual({p.relative_to(picked).as_posix(): p.read_bytes()
+                                      for p in picked.rglob("*") if p.is_file()}, files)
+                    if initial:
+                        frames = run["frames"]
+                        assert isinstance(frames, list)
+                        self.assertIn((8, 0x4426), [(int(f["next_route"]), int(f["next_focus"]))
+                                                   for f in frames], "Cancel must have first focus")
+
+    def test_next_ui_save_pick_completion_respects_same_frame_input(self) -> None:
+        """Back wins even if the first complete copy arrives on that input frame."""
+        with tempfile.TemporaryDirectory(prefix="save-input-") as folder:
+            picked = Path(folder) / "TEST00005_SLOT"
+            picked.mkdir()
+            (picked / "PARAM.SFO").write_bytes(b"new")
+            for key in ("KEY_AC_BACK", "TOUCH_UP", "KEY_RETURN"):
+                with self.subTest(key=key):
+                    touch = ("MOUSE_MOVE=100,692", "TOUCH_DOWN", "TOUCH_UP", "WAIT_MS=200",
+                             "MOUSE_MOVE=1202,692", "TOUCH_DOWN") if key == "TOUCH_UP" else ()
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200",
+                         "KEY_RETURN", "WAIT_MS=100", *touch, f"PICK_WITH_INPUT={picked}", key,
+                         "WAIT_MS=300", f"PICK_FILE={picked}", "WAIT_MS=200"),
+                        dedicated_data_root=True, save_fixture={},
+                    )
+                    if key == "KEY_RETURN":
+                        self.assertEqual(run["save_fixture"], {
+                            ".nakagawa-stick.lock": b"", "TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"new"})
+                        self.assertEqual(str(run["stdout"]).count("pick_file answered"), 1)
+                    else:
+                        self.assertEqual(run["save_fixture"], {})
+                        self.assertEqual(self.screens(run)[-1], ("library", "2"))
+
     @staticmethod
     def ready_stick_bring_in_fixture() -> dict[str, bytes]:
         unit = "PSP/SAVEDATA/TEST00005_SLOT"
@@ -9601,6 +9661,136 @@ class NativePlayerUiTests(unittest.TestCase):
                          "with its package, Ace follows Enhanced and the badge says Ace")
         self.assertEqual(self.title_play(packaged), {}, "back to the library: nothing is kept")
 
+    def test_next_ui_play_mode_stays_visible_after_ace_returns_to_authentic(self) -> None:
+        """#4268. Switching to Authentic inserts the Fonts card above the same focus."""
+        # With 60 FPS off, PLAY starts enabled and one Down reaches Play mode.
+        ace = {"mode": "ace", "logic_60": "off"}
+        settings = {"text_size": 125, "title_play": {"TEST00006": ace}}
+        down = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300")
+        with tempfile.TemporaryDirectory(prefix=".title-focus-", dir=ROOT) as tmp:
+            for activate in (False, True):
+                with self.subTest(activate=activate):
+                    shot = Path(tmp) / ("activated.bmp" if activate else "down.bmp")
+                    events = down + (("KEY_RETURN", "WAIT_MS=4000") if activate else ())
+                    run = self.next_ui_run(
+                        "ready", events, width=1280, height=720, screenshot_path=shot,
+                        post_build_ready=True, wait_background=True, settings=settings,
+                        enhancement_packages={"TEST00006": "display-smoke-v1"})
+                    self.assertEqual(self.focus_trail(run)[-2:],
+                                     [self.TITLE_PRIMARY, self.TITLE_PLAY_MODE])
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual(frames[-1]["next_primary_label"], "PLAY")
+                    self.assertEqual(self.play_badges(run, "TEST00006"),
+                                     [("Ace", "Ace")] + ([("none", "Library default")]
+                                                         if activate else []))
+
+                    width, height, bits, pixels = read_bmp(shot)
+                    self.assertEqual((width, height), (1280, 720))
+                    step = bits // 8
+                    stride = width * step  # already aligned at this width
+                    rows = [pixels[i:i + stride] for i in range(0, height * stride, stride)]
+                    if struct.unpack_from("<i", shot.read_bytes(), 22)[0] > 0:
+                        rows.reverse()  # positive BMP height stores the bottom row first
+
+                    # The bar starts at the full-width divider, above its fill.
+                    divider = height - 56
+                    self.assertGreater(rows[divider].count(bytes.fromhex("2d231c")), width * .95)
+                    self.assertGreater(rows[divider + 1].count(bytes.fromhex("211812")), width * .95)
+                    # Look for BOTH horizontal strokes in the right column. With
+                    # the bottom clipped, the top alone still clears the divider.
+                    # The 44 px button has a 3 px gap and a 3 px ring on each side.
+                    blue = bytes.fromhex("f09f6b")
+                    bands = {y for y in range(height // 2, divider)
+                             if rows[y][width // 2 * step:].count(blue) >= 80}
+                    strokes = {y for y in bands if {y + 1, y + 2} <= bands}
+                    self.assertTrue(any(y + 53 in strokes for y in strokes),
+                                    f"Missing full PLAY MODE ring above {divider}: {sorted(bands)}")
+
+        # The step above must bring the Fonts card (player_app_font_note), the layout change
+        # this test is about: two Ups from Play mode pass PLAY and land on one of its buttons.
+        fonts = {str(0x200E), str(0x200F)}  # PLAYER_UI_ID_TITLE_FONT_NOTE_GET / _HIDE
+        run = self.next_ui_run(
+            "ready", down + ("KEY_RETURN", "WAIT_MS=300", "KEY_UP", "WAIT_MS=120", "KEY_UP",
+                             "WAIT_MS=300"),
+            width=1280, height=720, post_build_ready=True, wait_background=True,
+            settings=settings, enhancement_packages={"TEST00006": "display-smoke-v1"})
+        trail = self.focus_trail(run)
+        self.assertEqual(self.play_badges(run, "TEST00006"),
+                         [("Ace", "Ace"), ("none", "Library default")])
+        self.assertIn(trail[-1], fonts, f"no Fonts card above PLAY: {trail}")
+
+    def test_next_ui_play_mode_step_keeps_a_later_move(self) -> None:
+        """#4268. A move right after Enter on Play mode wins over the reveal that the step asks
+        for: the mode steps once, focus stays on Enhanced options, and the next Enter opens
+        them instead of stepping the mode again."""
+        # Right in the very next frame, with no wait: the harness sends one scripted step per
+        # main-loop pass (player_ui_test_step_script) and draws every pass, so a key and the
+        # next one meet in one frame only when nk_ui holds input for a new layout (the
+        # held-release case, test_next_ui_play_mode_step_in_a_frame_with_a_later_move).
+        settings = {"text_size": 125,
+                    "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
+        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300",
+                  "KEY_RETURN", "KEY_RIGHT", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=500")
+        run = self.next_ui_run(
+            "ready", events, width=1280, height=720, post_build_ready=True,
+            wait_background=True, settings=settings,
+            enhancement_packages={"TEST00006": "display-smoke-v1"})
+        trail = self.focus_trail(run)
+        self.assertEqual(self.play_badges(run, "TEST00006"),
+                         [("Ace", "Ace"), ("none", "Library default")],
+                         "Enter stepped the mode once; the second Enter did not step it again")
+        self.assertIn(self.TITLE_PLAY_OPTIONS, trail, trail)
+        moved = trail.index(self.TITLE_PLAY_OPTIONS)
+        self.assertEqual(trail[moved - 1], self.TITLE_PLAY_MODE, trail)
+        self.assertNotIn(self.TITLE_PLAY_MODE, trail[moved:], "focus went back to Play mode")
+        modes = [page.get("mode") for page in self.enhanced_pages(run)
+                 if page.get("title") == "TEST00006"]
+        self.assertTrue(modes and all(str(mode).startswith("Library") for mode in modes),
+                        f"Enter on Enhanced options opens them in the new mode: {modes}")
+
+    def test_next_ui_play_mode_step_in_a_frame_with_a_later_move(self) -> None:
+        """#4268. A click on Play mode and a move away taken in the same frame: the mode
+        steps, focus stays where the move took it, and the next Enter opens Enhanced
+        options instead of stepping the mode again."""
+        # Enter steps Ace to Library default, which brings the Fonts card the frame after. A
+        # press on Play mode in that frame registers the card's buttons before their first
+        # layout, so nk_ui_begin holds the release one frame and takes it with the Down
+        # that follows: release and move share a frame. At 150 % text Play mode overlaps
+        # (700, 616) in both layouts, and Enhanced options sits below it; Right finds
+        # nothing beside Play mode while its label reads Library default.
+        settings = {"text_size": 150,
+                    "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
+        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300",
+                  "MOUSE_MOVE=700,616", "WAIT_MS=100", "KEY_RETURN", "MOUSE_DOWN", "MOUSE_UP",
+                  "KEY_DOWN", "WAIT_MS=350", "KEY_RETURN", "WAIT_MS=350")
+        run = self.next_ui_run(
+            "ready", events, width=1280, height=720, post_build_ready=True,
+            wait_background=True, settings=settings,
+            enhancement_packages={"TEST00006": "display-smoke-v1"})
+        self.assertEqual([mode for _, mode in self.play_badges(run, "TEST00006")],
+                         ["Ace", "Library default", "Authentic"],
+                         "Enter and the click each stepped the mode; the last Enter did not")
+        # The badge shows a step in the frame after it. The click's step must show after the
+        # Down's frame, so the release was held and taken with the Down.
+        step = 0
+        down = events.index("MOUSE_UP") + 2  # script_step counts steps from 1
+        for line in str(run["stdout"]).splitlines():
+            frame = re.search(r"\] frame=\d+ .* script_step=(\d+) ", line)
+            if frame:
+                step = int(frame.group(1))
+            elif "disc=TEST00006 badge=none chosen=Authentic" in line:
+                break
+        self.assertEqual(step, down, "the click's release and the Down share one frame")
+        trail = self.focus_trail(run)
+        self.assertIn(self.TITLE_PLAY_OPTIONS, trail, trail)
+        moved = trail.index(self.TITLE_PLAY_OPTIONS)
+        self.assertEqual(trail[moved - 1], self.TITLE_PLAY_MODE, trail)
+        self.assertNotIn(self.TITLE_PLAY_MODE, trail[moved:], "focus went back to Play mode")
+        self.assertEqual([page.get("mode") for page in self.enhanced_pages(run)
+                          if page.get("title") == "TEST00006"], ["Authentic"],
+                         "Enter on Enhanced options opens them in the mode the click chose")
+
     def test_next_ui_enhanced_page_mode_cycles_without_unavailable_ace(self) -> None:
         """Review #2644 D3: on the page of a game with no package of its own, the Play mode row
         steps Library default, Authentic and Enhanced and never stops at Ace, which that game
@@ -10914,6 +11104,56 @@ class FirstRunRouteTests(unittest.TestCase):
                     self.assertIn("--launch-index needs a value" if not value
                                   else "--launch-index must be a whole number", completed.stderr)
                     self.assertNotIn("SAMPLE", completed.stdout + completed.stderr)
+
+    def test_fresh_screenshot_checks_both_bundled_demos(self) -> None:
+        """#4270: the one frame a screenshot saves must not present unchecked demos as missing."""
+        with tempfile.TemporaryDirectory(prefix=".demo-shot-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            # Discovery looks beside the executable. Keep these packages out of the
+            # shared test player's sandbox, which must have no demos for other tests.
+            exe = scratch / PLAYER_EXE.name
+            shutil.copy2(PLAYER_EXE, exe)
+            for dll in PLAYER_EXE.parent.glob("*.dll"):
+                shutil.copy2(dll, scratch / dll.name)
+            demos = scratch / "demos"
+            (demos / "images").mkdir(parents=True)
+            source = b"synthetic demo executable"
+            for disc_id, title_id in (("TEST00007", "showcase-scene-v1"),
+                                      ("TEST00008", "showcase-breakout-v1")):
+                synthetic_art_iso(demos / "images" / f"{disc_id}.iso", source_executable=source)
+                synthetic_ready_package(demos, source, disc_id=disc_id, title_id=title_id)
+
+            def capture(name: str, *, settle: bool = False, delay: bool = False) -> bytes:
+                shot = scratch / f"{name}.bmp"
+                env = self.scratch_env(scratch)
+                if delay:
+                    env["NK_UI_TEST_SCREENSHOT_DELAY_MS"] = "250"
+                args = (["--view=library", "--ui-test-events=", "--ui-test-wait-background",
+                         f"--ui-test-screenshot={shot}"] if settle else [f"--screenshot={shot}"])
+                run = subprocess.run(
+                    [str(exe), f"--user-data-root={scratch / name}",
+                     f"--runtime-root={scratch / 'runtime'}", *args],
+                    cwd=ROOT, env=env, capture_output=True, encoding="utf-8", errors="replace",
+                    timeout=120, check=False,
+                )
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertTrue(shot.is_file(), run.stdout)
+                # The last status drawn for each demo, after any interactive frames.
+                shown = {disc: (pending, word) for disc, pending, word in re.findall(
+                    r"demo_status disc=(\S+) pending=(\d) text=\S+ (.+)", run.stdout)}
+                status = ("0", "READY") if settle else ("1", "CHECKING")
+                expected = {"TEST00008": status}
+                if name != "missing":
+                    expected["TEST00007"] = status
+                self.assertEqual(shown, expected, run.stdout)
+                return shot.read_bytes()
+
+            self.assertTrue(capture("fresh") == capture("delayed", delay=True),
+                            "a delay changed the demo screenshot")
+            capture("settled", settle=True)
+            # A genuinely missing package must still fail discovery.
+            (demos / "packages" / "TEST00007" / "package.json").unlink()
+            capture("missing")
 
     def test_screenshot_that_is_not_saved_fails_the_run(self) -> None:
         """Audit 2026-11-17: --screenshot logged a failed save and still exited 0, and a

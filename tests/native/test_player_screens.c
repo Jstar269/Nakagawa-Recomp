@@ -11082,6 +11082,34 @@ static unsigned saves_op(PlayerUiAction action) {
     return action.kind == PLAYER_UI_ACTION_SAVES ? (unsigned)action.primary : 0u;
 }
 
+/* #4414: the app-private Android folder has no file manager action. Check
+   the rendered row and controller navigation with and without a save. */
+static void check_saves_folder(NkUi *ui, PlayerUiSavesModel saves) {
+    static char dump[CASE_DUMP_CAP];
+    const NkHostKind hosts[] = {NK_HOST_WINDOWS, NK_HOST_LINUX, NK_HOST_ANDROID};
+    for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); ++i) {
+        saves.host = hosts[i];
+        bool android = saves.host == NK_HOST_ANDROID;
+        nk_ui_focus(ui, PLAYER_UI_ID_SAVES_ADD);
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK((strstr(dump, "OPEN SAVE FOLDER") != NULL) == !android,
+              "only desktop Saves cards show Open save folder");
+        push_nav(ui, NK_UI_DIR_RIGHT);
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        (void)end_frame(ui);
+        CHECK(nk_ui_focused(ui) == (android ? PLAYER_UI_ID_SAVES_BACK
+                                            : PLAYER_UI_ID_SAVES_OPEN_FOLDER),
+              "Right from Add goes straight to Back on Android and to the folder on desktop");
+        PlayerUiAction open = activate_saves_button(PLAYER_UI_ID_SAVES_OPEN_FOLDER, &saves);
+        CHECK((saves_op(open) == PLAYER_UI_SAVES_OPEN_FOLDER) == !android,
+              "only desktop Saves cards can request a file manager");
+    }
+}
+
 /* #1883: the Saves dialog's controls say what they ask for, Restore and a
    replacing Add ask first, and a running game keeps every change off. */
 static void test_saves_dialog(void) {
@@ -11140,6 +11168,7 @@ static void test_saves_dialog(void) {
           "a row's Restore names its row (and only asks)");
     action = activate_saves_button(PLAYER_UI_ID_SAVES_BACK, &saves);
     CHECK(action.kind == PLAYER_UI_ACTION_BACK, "Back leaves the dialog");
+    check_saves_folder(ui, saves);
     saves.total = 9u;
     saves.first_row = 4u;
     nk_ui_begin(ui, 0.0);
@@ -11262,6 +11291,7 @@ static void test_saves_dialog(void) {
           "a game with nothing saved says so");
     action = activate_saves_button(PLAYER_UI_ID_SAVES_BACK_UP, &saves);
     CHECK(action.kind == PLAYER_UI_ACTION_NONE, "no saves keeps Back up saves off");
+    check_saves_folder(ui, saves);
     nk_ui_destroy(ui);
 }
 

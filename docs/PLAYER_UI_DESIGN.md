@@ -585,7 +585,8 @@ SAVES on the title page opens a flow card, 640 px wide, over it (#1883). The eye
 `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line: "Its saves and game data take
 *size*. Backups are copies kept on this PC.", or, with nothing saved yet, "No saves yet. Add a save copies one in
 from a folder you pick." One row of buttons follows, wrapping at a larger text size: BACK UP SAVES (`PRIMARY`, off
-with no saves), ADD A SAVE, OPEN SAVE FOLDER (the folder the old title-page button opened) and BACK. A `BODY_S` line
+with no saves), ADD A SAVE, OPEN SAVE FOLDER on desktop and BACK. Android keeps saves in app-private
+storage, so it omits OPEN SAVE FOLDER. Pressing Right from ADD A SAVE goes straight to BACK. A `BODY_S` line
 under them says what the last action did, in `ready` when it worked. A `LABEL_S` `muted` line counts the backups
 ("BACKUPS 1-4 OF 9, NEWEST FIRST", or NO BACKUPS YET), then a box lists four at a time, each row its date and time in
 `paper`, what made it (Backed up, Before a restore, Before adding a save, Before a removal, Before play) and its size in `DATA`
@@ -593,8 +594,10 @@ under them says what the last action did, in `ready` when it worked. A `LABEL_S`
 
 RESTORE asks first, in the same card: "Restore the backup from *date*?" in `BODY` `paper`, "Your current saves
 are backed up first and kept, so you can go back to them." in `muted`, then CANCEL (first focus) and RESTORE
-(`PRIMARY`). ADD A SAVE opens the system's folder picker; the folder picked is a save's own folder, the one holding
-its `PARAM.SFO` inside a `SAVEDATA` folder, and it is copied into the game's `PSP/SAVEDATA`. A save of the same name
+(`PRIMARY`). On desktop, ADD A SAVE opens the system's folder picker. Pick one save's own folder
+containing `PARAM.SFO`; it can be a backup stored outside `SAVEDATA`. The player copies the selected folder into
+`PSP/SAVEDATA` for the game. On Experimental Android,
+ADD A SAVE asks for a folder picker, but the on-device round trip is not verified. A save of the same name
 already there asks "A save named *name* is already here. Replace it?" with CANCEL (first focus) and REPLACE
 (`DANGER`). Back answers a question with Cancel; with no question up, Back closes the card.
 
@@ -632,11 +635,11 @@ another game uses them or they are shared. ADD A SAVE puts the save in the stick
 start with this game's ID, so it may be another game's save. Add it to the shared Memory
 Stick anyway?" with CANCEL (first focus) and ADD ANYWAY (`PRIMARY`), another game's save
 or a shared one of that name is refused by name, and a save of the game's that it
-replaces goes to Kept copies. OPEN SAVE FOLDER opens the stick's `PSP/SAVEDATA`. Remove
+replaces goes to Kept copies. On desktop, OPEN SAVE FOLDER opens the stick's `PSP/SAVEDATA`. Remove
 with saves deletes only the title's own units and says how many shared and unclaimed
 saves stayed. Each of these writes holds the stick lock and stops at once with
 `STICK_IN_USE` while a game or another Nakagawa holds it. While the saves are being moved
-(`MOVING`), BACK UP SAVES and OPEN SAVE FOLDER use the old folder and the rest stop with
+(`MOVING`), BACK UP SAVES and the desktop OPEN SAVE FOLDER use the old folder and the rest stop with
 `SAVES_NOT_MOVED`; a layout record Nakagawa cannot read stops every action by its code.
 
 ### Add to Steam (built)
@@ -941,7 +944,8 @@ page) so every row fits 960 x 540. The proposed whole-Settings tabbed layout bel
 
 ### Controller settings (built)
 
-Settings > Controls opens one page under the top bar with SETTINGS active. Under the `CONTROLS` heading (left out
+From Settings, choose CONTROLLER AND KEYBOARD on the Controls row. It opens one page under the top bar with
+SETTINGS active. Under the `CONTROLS` heading (left out
 below 680 px tall), CONTROLLER and KEYBOARD (the one shown filled; Up from the first binding) choose whose bindings the
 page shows, beside one status line: what the last binding changed, a load or save problem in `error`, the prompt
 while a button is awaited, or which controller is connected. Two cards side by side:
@@ -1090,10 +1094,12 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
   in progress the dialog says so ("The game is saving") and offers RESUME and BACK only.
 - Controller disconnected (560 px): `▲ CONTROLLER DISCONNECTED · GAME PAUSED` in `warning` and what to do; once a
   pad is back, `● CONTROLLER CONNECTED · GAME PAUSED` in `ready`. RESUME (primary) and PAUSE MENU.
-- Input: Esc and the pad's back button go back a page and resume from the menu; F1 and the pad's Start resume from
-  any page; Guide resumes from anywhere. Back on the controller dialog goes to the menu, never into the game.
-- Without SDL3_ttf or the bundled fonts the runtime shows the frozen frame under the scrim alone (C9b's overlay),
-  and says why once on stderr; Esc, F1, Guide and the pad's back button resume.
+- Input: Esc and the pad's east face button go back a page and resume from the menu; F1 and the pad's Start
+  resume from any page. Guide resumes from anywhere. The back action on the controller dialog goes to the menu,
+  never into the game. The east face button here is not the controller's physical Back/View button.
+- Without SDL3_ttf or the bundled fonts, the runtime shows the frozen frame under the scrim (C9b's overlay) and
+  displays a fallback notice if it fits. It logs why the menu is unavailable. Esc, F1, Guide and the pad's east
+  face button resume.
 
 ## States
 
@@ -1131,14 +1137,16 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
 5. Details (`DATA`, `muted`, wrapped in a ground-filled box): paths, the boundary, the log file.
 6. Buttons: the recovery action first and primary (default "Back to library"), then a retry when the failure can
    be retried, then COPY DETAILS.
-7. A game failure adds a report row: "This is a known issue (#N)." with VIEW ISSUE #N ON GITHUB when the cause is known, REPORT
-   THIS GAME and SEE EXISTING REPORTS; the prompt-bar hint says "Copy details uses the clipboard and Report opens
-   your browser. Nothing is sent anywhere."
+7. A reportable game-stop error with a disc ID adds REPORT THIS GAME and SEE EXISTING REPORTS. When the stop maps
+   to a known issue, the row also says "This is a known issue (#N)." and offers VIEW ISSUE #N ON GITHUB.
+   COPY DETAILS writes text to the clipboard; review it before sharing because it can still show local paths
+   outside the profile. REPORT THIS GAME opens a GitHub discussion draft, with game,
+   version, platform and problem facts in the browser URL. Opening it does not submit the draft or upload logs.
 
 **The problem report** (Settings > Problem report, `settings_problem_report` in `scr_settings.c`) says before it
-starts what the ZIP holds and what it leaves out ("Your user name and folders are replaced, and game files, saves
-and keys are left out. Nothing is uploaded."), lists the files it would hold, and when it is written reminds the
-user that GitHub issues are public. Its result line is `ready` when the report is written and `warning` when it
+starts what the ZIP holds and what it leaves out. The ZIP uses a limited list of inputs and redacts known names
+and common path shapes, not every private detail. The card previews a limited list with a count of the remaining
+entries and reminds the user that GitHub issues are public. Creating the ZIP does not upload it. Its result line is `ready` when the report is written and `warning` when it
 could not be written or Python is missing, and the warning names what to run instead.
 
 **Wording rules** written down today: say what happened in plain words, then what to do; name the recovery action

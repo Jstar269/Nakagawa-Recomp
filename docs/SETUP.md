@@ -359,9 +359,13 @@ available. If the stick already holds a different version, it stays active and t
 
 **Before you go back to an older player.** An older player (v0.0.4 or earlier) starts its games from
 the per-game folders only, which hold your saves as they were before the
-move. To carry on from a newer save there, close Nakagawa and copy that game's save folders from
-`saves/Memory Stick/PSP/SAVEDATA` into the game's own folder, `saves/<DISC_ID>/PSP/SAVEDATA`. When
-you come back, **Bring in** offers what the older player saved since.
+move. To carry on from a newer save there, close both players, back up the whole `saves` folder, and copy only
+the whole save folders you can identify as belonging to that game from `saves/Memory Stick/PSP/SAVEDATA` into the
+game's own folder, `saves/<DISC_ID>/PSP/SAVEDATA`. If a folder of the same name is already there, move it to a
+separate place and keep it, then copy the newer folder into the now-vacant name; do not merge the contents. Keep
+that backup and the folder you moved aside, and load a checkpoint you recognize before saving new progress. When
+you come back, close the game and check **Saves** for a **Bring in** offer. If it is not offered for the save you
+want, keep the older folder and your backup.
 
 **`SR_MEMSTICK` still wins.** A Memory Stick folder named with `SR_MEMSTICK` in the environment
 Nakagawa starts with is used as it is: no
@@ -395,7 +399,7 @@ for another commit or an unfinished build; pass `--allow-player-source-mismatch`
 warning (executables without a stamp warn and still stage).
 
 **Add to Steam** ([#2152](https://github.com/Jstar269/nakagawa-recomp/issues/2152)), on Windows and Linux; the
-player does not offer it on Android or macOS, where it cannot find Steam. To start a game from Steam
+player does not offer the shortcut on Android or macOS. To start a game from Steam
 (for Steam Input, Big Picture or a handheld), exit Steam, open the game's page in the player, and choose
 **Add to Steam**. Choose the Steam account if more than one has signed in on this system, then **Add to Steam**
 again. The shortcut starts the player executable with `--launch-title=<disc ID>` from the player's own folder, which
@@ -1764,7 +1768,7 @@ its recorded size. A folder that fails the check is refused with
 downloaded in its place: extract the release zip again into a short folder path. The player
 does not hash the bundled files, about 7,600 files and 700 MB, because that would hold BUILD
 PACKAGE for seconds; packaging verifies them. **Settings → Third-party notices** then lists the
-bundled components and opens `prereqs/notices`, and **Remove Downloaded Build Tools** never
+bundled components; **Open licence texts** opens `prereqs/notices`. **Remove build tools** never
 touches `prereqs/`.
 
 When a pinned Windows prerequisite is missing, BUILD PACKAGE opens one consent
@@ -1774,10 +1778,13 @@ the answer applies only to that build. If CPython is missing, the native player
 first downloads the pinned embeddable archive and checks its HTTPS host, exact
 size, and SHA-256 before extracting it. The verified runtime then runs the
 Python fetcher for the remaining packages. A progress card shows the current
-component and received/total bytes. **CANCEL** removes partial downloads and
-staged extraction data. A successful install resumes BUILD PACKAGE
-automatically. Named error cards explain offline, redirect, size, hash, and disk
-errors and offer a retry.
+component and received/total bytes. **Cancel** stops this request and returns to the library when the
+installer stops. The installer cleans up an unfinished download or extraction, but verified archives and tools
+already installed can remain. A later build asks again if it needs tools and can reuse verified downloads.
+A successful install resumes the requested build. **Rebuild all** continues in the background instead of
+opening the standalone build screen. If a queued build would open a start-error card while the setup wizard is
+open, the queue pauses, setup stays on screen, and the error appears when you return to the library. Named error
+cards explain offline, redirect, size, hash, and disk errors and offer a retry.
 
 The pinned candidate download set is recorded in
 [`assets/prereq_manifest.json`](../assets/prereq_manifest.json): CPython 3.15.2
@@ -1818,12 +1825,14 @@ folder, and a link with another member's name or with a member inside it (also
 where the path already exists, as a Windows 8.3 alias can make it). A device or FIFO stops it with `ARCHIVE_SPECIAL_FILE_REJECTED`. Nothing is
 kept from a refused archive.
 
-Downloaded tools, verified archives, and extracted licence texts live under the
-current user's Nakagawa data folder in `prerequisites/`. **Settings → About &
-Licenses** lists installed components, versions, and licence identifiers and
-opens the notice folder. **Settings → Remove Downloaded Build Tools** removes
-that prerequisites folder after confirmation; it does not remove the game
-library, ISO files, saves, or built packages. Every pinned entry carries a resolved
+Downloaded tools, verified archives and extracted licence texts live under the active Nakagawa data folder
+in `prerequisites/`. **Settings > Third-party notices** lists components, versions and licences;
+**Open licence texts** opens the notice folder when tools are listed. To remove downloaded tools, open
+**Settings > Build tools and cache > Remove build tools**, then choose **Remove tools** on the confirmation
+card. If a download or install is running, wait for it to finish or cancel it first. If a package is building,
+wait for the build to finish. Removal does not touch bundled tools, the library, disc images, saves or built
+packages. You don't need to rebuild just because you removed the tools: a package that is still usable can be
+played, and a later build asks for tools if it needs them. Every pinned entry carries a resolved
 SPDX licence expression ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)): the
 public-domain tzdata and windows-default-manifest packages use `LicenseRef-` identifiers, and
 their `notice_location` names the notice. `test_every_pinned_license_is_a_resolved_spdx_expression`
@@ -2247,11 +2256,12 @@ outside the published repository.
 
 ### Local problem report (`nk_cli.py report`)
 
-`python tools/nk_cli.py report --title <DISC_ID>` writes one ZIP you can attach to an issue yourself. It
-is made on your PC and **nothing is uploaded**: the code uses no network library, and a test fails if it
-opens a connection. The ZIP goes to `<user data>\reports\<UTC time>-<title>.zip`; `--preview` lists the
-files without writing it, `--json` prints the list for a tool, and `--no-doctor` leaves out the toolchain
-check (the one slow step).
+`python tools/nk_cli.py report --title <DISC_ID>` writes a local diagnostic ZIP. The bare command uses the default
+data root. For the profile the player is actually using, open **Settings > Problem report**, or pass its data root
+with `--user-data-root` and specify `--logs-dir` and `--config-dir` if those folders are separate. The CLI writes to
+`reports/` under the selected data root unless you give `--output-dir`. The filename includes a UTC timestamp and a
+title or launcher label. `--preview` lists the entries without writing a ZIP; `--json` prints the result as JSON;
+`--no-doctor` skips the toolchain check. The command does not upload the report.
 
 | File in the ZIP | What it is |
 | --- | --- |
@@ -2262,16 +2272,17 @@ check (the one slow step).
 | `flight-recorder-summary.json` | The newest `flight-recorder*.json`'s scalar fields and the size of each list; never its events or memory |
 | `nk_doctor.txt` | `tools/nk_doctor.py --json` |
 
-Only those files are ever opened, so nothing is "everything except a few exclusions". Each is also
-refused by rule when it is a game file or disc image, a decrypted module, a save, a frame or memory dump,
-a trace, a key or a console-bound value, or when it is not plain text, and long logs keep their last 2 MiB
-from a whole line. Every line is redacted: your home folder (backslash or slash, the doubled slashes of
-JSON, the `\\?\` and `file:///` prefixes, the `/mnt/c` mount, and the Windows, Linux and macOS profile
-folders, found both by the account this PC names and by their shape) becomes `~`, your account name becomes `<user>` and this PC's name `<host>`. A path on another drive (a drive letter, a colon and either slash, or a `/mnt/<letter>` mount), or a UNC share (two backslashes, a server name, then a share name), becomes `<path>`, and the rest of its line goes with it, so a diagnostic line keeps its words but not its path. The path ends early at a quote, `<`, `>`, `|`, `*`, `?`, `;`, `,` or `:`, so a folder name with one of those can leave its last part visible. Not covered: other absolute paths such as `/opt/...` or `/Volumes/...`, and a name that appears with no path around it, other than the account and machine names this PC knows. Read the ZIP before you
-attach it.
+The ZIP collects selected diagnostic entries, not the whole profile. The tool can read local system, package and
+toolchain information to make those entries. It filters candidate log and settings files by name and type. For a long
+log, it retains at most the last 2 MiB of source bytes before redaction and starts at the next whole line if it
+finds a newline in that tail. The tool masks known profile, account and computer
+names and common Windows, WSL and UNC path shapes. It also masks values under recognized sensitive keys in settings
+JSON. Unrecognized names, paths such as `/opt/...` or `/Volumes/...`, path fragments after punctuation,
+credentials in free text, and game-derived details can remain. Keep the ZIP and complete logs local. Share only the
+relevant lines after reviewing them and removing private details.
 
-In the launcher, **Settings > Problem report** does the same: it lists every file with its size, **Create the
-report** writes the ZIP, and **Open folder** shows it. The launcher runs the command above with the
+In the launcher, **Settings > Problem report** previews the entries and their sizes, with a count for entries
+that do not fit on the card. **Create the report** writes the ZIP; **Open folder** opens its containing folder. The launcher runs the command above with the
 Python of its build tools: the release ZIP's own, or the one the player downloaded. A copy from the release ZIP uses no
 other Python, even one on `PATH`; a player built from source also tries `PYTHON` and `PATH`. With none it shows the
 command to run yourself instead of failing quietly. Creating
