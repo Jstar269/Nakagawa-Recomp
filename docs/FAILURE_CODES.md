@@ -44,7 +44,7 @@ The **Where** column of each table names the places a code can appear:
 | `staging` | The code a game-file staging run returns (`nk_core.prep_engine`). |
 | `decrypt` | The built-in decryption result: `nk_psp_status_name`, the status word `nk_decrypt` prints, the player's disc check, and `decrypt_step.first_failure_code` in a `library_build` record. |
 | `disc` | A disc image, PlayStation Store package or Redump datafile the player or the tools refuse (`nk_disc_expand`, the PBP rules in `nk_iso.c`, `nk_disc_verify`). |
-| `player` | The `Code:` line of the player's problem report. |
+| player | A code shown on a player card, in Copy details, or in a build log the player gives you access to. A detail code can appear under a different card code. |
 | `library` | A `tools/library_build.py` or `tools/library_sweep.py` record, beyond the report codes those tools copy. |
 
 ## inspect
@@ -177,6 +177,21 @@ works in the folder it names. A disc image marked read-only keeps that attribute
 on Windows the staged link to it is removed without changing it. Archive discs use
 the native player's separate staging transaction.
 
+| Code | Where | Meaning |
+| --- | --- | --- |
+| `DISC_MODULE_CANDIDATE_LIMIT` | player | The disc exceeded the allowed number of guest-module candidates. See the module-discovery advice below. |
+| `DISC_MODULE_DIRECTORY_LIMIT` | player | The scanner reached its limit for disc-module directories. See the module-discovery advice below. |
+| `DISC_MODULE_EMBEDDED_OVERLAP` | player | During an experimental build, embedded module headers claim images that together exceed the scan's size limit for one disc file. See the build log and the module-discovery advice below. |
+| `DISC_MODULE_PATH_LIMIT` | player | A member path in the ISO's module tree exceeds the scanner's limit. This can happen before the member is identified as a module. See the module-discovery advice below. |
+| `DISC_MODULE_SCAN_ALLOCATION_FAILED` | player | The scan could not allocate memory for module discovery. Close other programs and retry without deleting disc files or saves. |
+| `DISC_MODULE_TREE_INVALID` | player | A module directory could not be read or its layout is invalid. See the module-discovery advice below. |
+| `DISC_MODULE_TREE_OPEN_FAILED` | player | The ISO could not be opened for module discovery. Check that the original image and its storage are readable; keep the original. |
+| `DUPLICATE_DISC_MODULE_BASENAME` | player | Two discovered modules would use the same host filename. See the module-discovery advice below. |
+
+**Module-discovery advice:** Keep the source image unchanged. If it might be incomplete, check it against a known
+matching copy. If the error repeats with a verified copy, report the code and the relevant lines from **Copy details** or the build log, whichever contains it. Review those lines before sharing.
+Do not rename, remove or rewrite modules in the original image.
+
 ## analyze
 
 | Code | Where | Meaning |
@@ -251,6 +266,18 @@ the native player's separate staging transaction.
 | `PACKAGE_ROUTE_FAILED` | route | The package route stopped on a file-system or value error that carries no more specific route code. |
 | `PACKAGE_UNSUPPORTED_PATH` | route | A path has spaces or characters the Make recipes cannot quote, and no short-name form exists. The output directory can also use `NK_BUILD_ROOT`; an enhancement data root is read in place, so only its short form or a move to another location helps. |
 | `RUNTIME_PACKAGE_NOT_READY` | player | The game has no usable package for this launch. It may be missing, incompatible, or a transferred Android package may have been refused. Use **Copy details** to see the reason. On a PC, use the build or repair action the game page offers. On Experimental Android, check the matching stock export and its two inbox folders; the launcher APK does not build a replacement. |
+| `PACKAGE_FOLDER_LOCKED` | player | Windows kept a package folder in use during the swap, so the builder could not move it. Wait for the file handle to clear and retry. Keep the package cache and leave security software enabled. |
+| `PACKAGE_RESTORE_UNREADABLE` | player | The builder could not list the cache for a package left aside by an interrupted swap. Keep the cache and previous copies, check the drive and folder access, then retry the build. |
+| `ENCRYPTED_EXECUTABLE` | player | The disc's EBOOT.BIN could not be decrypted by the built-in check, and no usable decrypted executable was available. Read the reason in **Copy details**. If you have a decrypted EBOOT.elf from your own disc, place it in the per-title folder named in the details. Keep the original image unchanged. |
+| `ENCRYPTED_MODULE` | player | A disc module is encrypted and no usable decrypted copy was available. Read the details for the module name and the reason. If you have a decrypted copy from your own disc, place it in the per-title folder named there. Keep the original image unchanged. |
+| `SELECTED_EXECUTABLE_CHANGED` | player | The executable selected by the current disc check differs from the one recorded in the library, or the library has no recorded selection. Verify that this is the intended image and add that image again without removing the old entry or editing library files. |
+| `SOURCE_ISO_IDENTITY_MISMATCH` | player | The image at the saved path does not match the entry's disc identity. Add the intended image from a separate path. Keep both images, the old entry and its saves; do not overwrite the file at the saved path. |
+| `SOURCE_ISO_MISSING` | player | The source ISO recorded in the library is not available. Put the original image back or add it from its retained location. Keep the old library and saves while checking. |
+| `SOURCE_ISO_SFO_MISSING` | player | The player could not read the source ISO’s game information (PARAM.SFO). Add the correct original disc image; do not alter its metadata to force a match. |
+| `SOURCE_ISO_UNREADABLE` | player | The player found a source path but could not inspect its ISO. Check access to the original image or add a verified copy; do not overwrite the only copy. |
+| `TITLE_PROFILE_DATA_ROOT_UNAVAILABLE` | player | The build check could not resolve the per-user data folder. Check the selected root in About and that the drive is available; do not start a blank profile in place of your old one. |
+| `TITLE_PROFILE_IDENTITY_MISMATCH` | player | The image matches the entry's disc identity, but the current built-in title lookup returned no title or a different title ID. Verify the image and report the reviewed **Copy details** if the mismatch persists. Do not edit the image or the library identity. |
+| `TITLE_PROFILE_IDENTITY_MISSING` | player | The library entry does not identify a title and disc for the build. Keep the entry and its saves; add the correct original disc image again. |
 
 ## run
 
@@ -455,6 +482,19 @@ the native player's separate staging transaction.
 | `UPDATE_UNPACK_FAILED` | player | Windows' archive tool did not start. |
 | `UPDATE_UNPACK_UNAVAILABLE` | player | Windows' archive tool was not found. |
 | `UPDATE_VERSION_UNKNOWN` | player | This build carries no version to compare. |
+| `ARCHIVE_INVALID` | player | A verified build-tool archive has a file entry with no readable payload. Keep the archive unchanged and report the tool name and reviewed error; retrying the same pinned archive may repeat the failure. |
+| `ARCHIVE_LINK_REJECTED` | player | A link in the tool archive is not safe to install. Leave the archive unchanged and report the reviewed error. |
+| `ARCHIVE_PATH_REJECTED` | player | The installer refused a build-tool archive member with an unsafe name or location. Keep the archive unchanged and report the tool name and reviewed error. Do not unpack it by hand or bypass the check. |
+| `ARCHIVE_SPECIAL_FILE_REJECTED` | player | The tool archive contains a device entry or named pipe the installer does not accept. Do not extract it by hand. |
+| `ARCHIVE_UNSUPPORTED` | player | The installer could not open the tool archive. For a zstd archive, check that the Python used by the installer has zstd support. If it does, report the tool name and reviewed error; this code can also mean the archive is unreadable. |
+| `INSTALL_PATH_CONFLICT` | player | A file and folder need the same path during tool installation. Keep your existing data and report the reviewed details before moving anything. |
+| `INSTALL_ROOT_REJECTED` | player | The tool installer refused a destination inside the source tree. Choose the normal per-user location or a separate writable folder. |
+| `LINUX_BUNDLED_SDL3_UNUSABLE` | player | The SDL3 library for the Linux package is missing or unsuitable. Check the documented Linux prerequisites, then rebuild. |
+| `ARCHIVE_LINK_UNRESOLVED` | player | The installer could not resolve a link target in the verified tool archive. Keep the archive unchanged and report the tool name and reviewed error. Do not edit or replace archive members. |
+| `INSTALL_WRITE_FAILED` | player | The installer could not write verified tool data locally. Check that the active data folder is writable and has room, then retry; leave your saves and library intact. |
+| `PACKAGE_METADATA_MISMATCH` | player | A tool package's unpacked name or version did not match the pinned entry. Keep the archive unchanged and report the expected and actual values from the reviewed details. Do not override the pin. |
+| `PREREQUISITE_MANIFEST_NOT_FOUND` | player | Nakagawa could not locate or read the pinned build-tools manifest. Check that the whole release was extracted and is readable. Extract into a separate folder if needed; keep the old installation and its data. |
+| `REMOVE_PLAN_FAILED` | player | The player could not prepare a safe removal plan. No removal was run from this card. Keep the game, disc and saves in place; read the reason before trying again. |
 
 ## Stop boundaries
 
