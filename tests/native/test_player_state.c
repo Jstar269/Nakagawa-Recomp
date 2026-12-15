@@ -9281,144 +9281,195 @@ static void test_remove_stick_notice(const char *disc, bool shared, bool unclaim
    refuses every action by its code. */
 static PlayerSavesResult saves_export_prepare(PlayerApp *app, const char *stamp, char *snapshot,
                                               size_t snapshot_size, char *name, size_t name_size,
-                                              unsigned *count, char *error, size_t error_size) {
+                                              PlayerSaveExportCounts *count, char *error, size_t error_size) {
     return player_app_save_export_prepare(app, 0, stamp, snapshot, snapshot_size, name, name_size,
                                           count, error, error_size);
 }
 
-/* #4495: Copy saves out (Android) snapshots every save folder of the title in its old folder,
-   each with PARAM.SFO directly inside, and nothing else; a running game refuses it as Add a
-   save is refused; the host's answer is read strictly, a failed or cancelled copy says so and
-   leaves the app's saves as they were, and only the export's own snapshot is ever removed.
+static void saves_export_change_source(void *ctx) {
+    stick_test_file(ctx, "PSP/SAVEDATA/SVX04495DATA00/DATA.BIN", "other save");
+}
 
-   Failing before: there was no way to copy a save out of the app. */
+/* The whole old save folder, including a loose file and a folder without an uppercase
+   PARAM.SFO, matches Back up saves. The native snapshot must reject a same-length change. */
 static void test_saves_export_from_the_old_folder(void) {
     RemovalFixture f;
     PlayerApp *app;
-    PlayerSaveExportReport report;
     char error[NK_MAX_PATH * 2 + 512];
     char snapshot[NK_MAX_PATH];
     char first[NK_MAX_PATH];
+    char backup[NK_MAX_PATH];
+    char saves[NK_MAX_PATH * 2];
+    char exported_zip[NK_MAX_PATH * 2];
+    char backups_folder[NK_MAX_PATH];
     char name[96];
-    char text[1024];
-    unsigned count = 99u;
+    char first_name[96];
+    PlayerSaveExportCounts count;
     removal_fixture_make(&f, "SVX04495");
     app = removal_test_app(&f, "SVX04495");
+    assert(nk_platform_remove_tree(f.saves, NULL));
 
     assert(saves_export_prepare(app, "20261214-100000", snapshot, sizeof(snapshot), name,
                                 sizeof(name), &count, error, sizeof(error)) ==
            PLAYER_SAVES_NOTHING);
-    assert(count == 0u && snapshot[0] == '\0' && name[0] == '\0');
+    assert(!count.has_saves && !count.backups && snapshot[0] == '\0' && name[0] == '\0');
 
     stick_test_file(f.saves, "PSP/SAVEDATA/SVX04495DATA00/PARAM.SFO", "PSF one");
     stick_test_file(f.saves, "PSP/SAVEDATA/SVX04495DATA00/DATA.BIN", "first save");
-    stick_test_file(f.saves, "PSP/SAVEDATA/SVX04495DATA01/PARAM.SFO", "PSF two");
+    stick_test_file(f.saves, "PSP/SAVEDATA/SVX04495DATA01/param.sfo", "PSF two");
     stick_test_file(f.saves, "PSP/SAVEDATA/SVX04495DATA01/SUB/DATA.BIN", "second save");
     stick_test_file(f.saves, "PSP/SAVEDATA/NOTASAVE00/DATA.BIN", "no PARAM.SFO");
-    stick_test_file(f.saves, "PSP/SAVEDATA/.SVX04495DATA00-add-20261214/PARAM.SFO", "temp");
+    stick_test_file(f.saves, "LOOSE.BIN", "also in the backup");
 
     app->is_game_running = true;
     assert(saves_export_prepare(app, "20261214-100100", snapshot, sizeof(snapshot), name,
                                 sizeof(name), &count, error, sizeof(error)) ==
            PLAYER_SAVES_FAILED);
-    assert(strstr(error, "Stop the game first") != NULL && snapshot[0] == '\0' && count == 0u);
+    assert(strstr(error, "Stop the game first") != NULL && snapshot[0] == '\0' && !count.has_saves);
     app->is_game_running = false;
 
+    player_saves_test_export_hook(saves_export_change_source, f.saves);
     assert(saves_export_prepare(app, "20261214-100100", snapshot, sizeof(snapshot), name,
-                                sizeof(name), &count, error, sizeof(error)) ==
-           PLAYER_SAVES_DONE);
-    assert(count == 2u && strcmp(name, "SVX04495 saves 20261214-100100") == 0);
-    assert(stick_test_has_text(snapshot, "SVX04495DATA00/PARAM.SFO", "PSF one") &&
-           stick_test_has_text(snapshot, "SVX04495DATA00/DATA.BIN", "first save") &&
-           stick_test_has_text(snapshot, "SVX04495DATA01/PARAM.SFO", "PSF two") &&
-           stick_test_has_text(snapshot, "SVX04495DATA01/SUB/DATA.BIN", "second save"));
-    assert(stick_test_missing(snapshot, "NOTASAVE00") &&
-           stick_test_missing(snapshot, ".SVX04495DATA00-add-20261214"));
+                                sizeof(name), &count, error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    player_saves_test_export_hook(NULL, NULL);
+    assert(!snapshot[0] && strstr(error, "Try Copy saves out again") != NULL);
+    assert(stick_test_has_text(f.saves, "PSP/SAVEDATA/SVX04495DATA00/DATA.BIN", "other save"));
+    stick_test_file(f.saves, "PSP/SAVEDATA/SVX04495DATA00/DATA.BIN", "first save");
+    assert(player_app_back_up_saves(app, 0, "20261214-100100", PLAYER_SAVE_BACKUP_MANUAL,
+                                    backup, sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(player_app_save_backup_folder(&app->games[0], backups_folder, sizeof(backups_folder)));
+    assert(saves_export_prepare(app, "20261214-100200", first, sizeof(first), first_name,
+                                sizeof(first_name), &count, error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(count.has_saves && count.saves == 3u && count.backups == 1u);
+    stick_test_path(saves, sizeof(saves), first, "Saves");
+    assert(saves_test_zip_names_under(backup, saves) == 12u);
+    assert(stick_test_has_text(saves, "LOOSE.BIN", "also in the backup") &&
+           stick_test_has_text(saves, "PSP/SAVEDATA/NOTASAVE00/DATA.BIN", "no PARAM.SFO"));
+    stick_test_path(exported_zip, sizeof(exported_zip), first,
+                    "Backups/SVX04495-saves-20261214-100100.zip");
+    assert(saves_test_zip_names_under(exported_zip, saves) == 12u);
 
-    /* A copy that did not read back the same names the save; nothing in the app changed. */
-    assert(player_save_export_parse("failed\tSVX04495DATA01\tremoved\tSVX04495 saves "
-                                    "20261214-100100", &report));
-    assert(report.outcome == PLAYER_SAVE_EXPORT_FAILED && report.removed &&
-           strcmp(report.save, "SVX04495DATA01") == 0);
-    assert(!player_save_export_message(&report, text, sizeof(text)));
-    assert(strstr(text, "\"SVX04495DATA01\" did not copy correctly") != NULL &&
-           strstr(text, "nothing was left") != NULL && strstr(text, "have not changed") != NULL);
-    assert(player_app_save_export_discard(snapshot) && nk_platform_path_missing(snapshot));
-    assert(stick_test_has_text(f.saves, "PSP/SAVEDATA/SVX04495DATA00/DATA.BIN", "first save") &&
-           stick_test_has_text(f.saves, "PSP/SAVEDATA/SVX04495DATA01/SUB/DATA.BIN",
-                               "second save") &&
-           stick_test_has_text(f.saves, "PSP/SAVEDATA/NOTASAVE00/DATA.BIN", "no PARAM.SFO"));
-    assert(player_save_export_parse("failed\tSVX04495DATA00\tkept\tSVX04495 saves 1", &report) &&
-           !report.removed);
-    assert(!player_save_export_message(&report, text, sizeof(text)) &&
-           strstr(text, "\"SVX04495 saves 1\" is incomplete") != NULL);
-
-    /* A closed picker says nothing and changes nothing; a finished copy says where and that the
-       originals stay. */
-    assert(player_save_export_parse("cancelled", &report) &&
-           report.outcome == PLAYER_SAVE_EXPORT_CANCELLED);
-    assert(!player_save_export_message(&report, text, sizeof(text)) && text[0] == '\0');
-    assert(player_save_export_parse("done\t2\tSVX04495 saves 20261214-100100", &report) &&
-           report.outcome == PLAYER_SAVE_EXPORT_DONE && report.count == 2u);
-    assert(player_save_export_message(&report, text, sizeof(text)) &&
-           strstr(text, "Copied 2 saves to the folder \"SVX04495 saves 20261214-100100\"") &&
-           strstr(text, "still in Nakagawa") != NULL);
-    assert(player_save_export_parse("taken\tSVX04495 saves 1", &report) &&
-           report.outcome == PLAYER_SAVE_EXPORT_TAKEN);
-    assert(!player_save_export_message(&report, text, sizeof(text)) &&
-           strstr(text, "nothing was copied") != NULL);
-    assert(player_save_export_parse("unavailable", &report) &&
-           report.outcome == PLAYER_SAVE_EXPORT_UNAVAILABLE);
-    {
-        static const char *const wrong[] = {
-            "", "done\t0\tx", "done\t2\t", "done\t2", "done\tx\ty", "failed\tA\tmaybe\tB",
-            "failed\tA\tkept", "taken\t", "cancelled\textra", "copied\t1\tx"
-        };
-        for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); ++i) {
-            assert(!player_save_export_parse(wrong[i], &report));
-            assert(report.outcome == PLAYER_SAVE_EXPORT_UNREADABLE);
-            assert(!player_save_export_message(&report, text, sizeof(text)) && text[0] != '\0');
-        }
-        assert(!player_save_export_parse(NULL, &report));
-    }
-
-    /* Only an export's own snapshot is ever removed; a new export clears a leftover one. */
+    /* Refuse the root, a trailing slash, and a path through any other component. */
     assert(!player_app_save_export_discard(f.saves) && nk_platform_dir_exists(f.saves));
     assert(!player_app_save_export_discard("") && !player_app_save_export_discard(NULL));
-    assert(saves_export_prepare(app, "20261214-100200", first, sizeof(first), name, sizeof(name),
-                                &count, error, sizeof(error)) == PLAYER_SAVES_DONE);
     {
         char escape[NK_MAX_PATH * 2];
-        snprintf(escape, sizeof(escape), "%s%c..%c..", first, nk_platform_path_separator(),
-                 nk_platform_path_separator());
+        char root[NK_MAX_PATH];
+        char alias[NK_MAX_PATH * 2];
+        char sep = nk_platform_path_separator();
+        snprintf(root, sizeof(root), "%s", first);
+        *strrchr(root, sep) = '\0';
+        assert(!player_app_save_export_discard(root));
+        snprintf(escape, sizeof(escape), "%s%c", root, sep);
         assert(!player_app_save_export_discard(escape) && nk_platform_dir_exists(first));
+        snprintf(escape, sizeof(escape), "%s%c", first, sep);
+        assert(!player_app_save_export_discard(escape) && nk_platform_dir_exists(first));
+        snprintf(escape, sizeof(escape), "%s%c..%c..", first, sep, sep);
+        assert(!player_app_save_export_discard(escape) && nk_platform_dir_exists(first));
+        stick_test_path(alias, sizeof(alias), root, "SVX04495-20261214-100200-0123456789abcdef");
+#if defined(_WIN32) || defined(_WIN64)
+        char command[NK_MAX_PATH * 4];
+        snprintf(command, sizeof(command), "cmd /d /c mklink /J \"%s\" \"%s\" >nul 2>&1",
+                 alias, f.saves);
+        bool linked = system(command) == 0;
+#else
+        bool linked = symlink(f.saves, alias) == 0;
+#endif
+        if (linked) {
+            /* Even a reservation next to a junction doesn't make its target our snapshot. */
+            char reservation[NK_MAX_PATH * 3];
+            snprintf(reservation, sizeof(reservation), "%s.reserve", alias);
+            write_text_file(reservation, "");
+            stick_test_path(escape, sizeof(escape), alias, "PSP");
+            assert(!player_app_save_export_discard(escape));
+            assert(!player_app_save_export_discard(alias));
+            assert(stick_test_has_text(f.saves, "PSP/SAVEDATA/SVX04495DATA00/DATA.BIN", "first save"));
+            assert(nk_platform_remove_tree(alias, NULL));
+            assert(nk_remove_utf8(reservation) == 0);
+        } else {
+            note_case_not_run("save export discard through a link: host could not make the link");
+        }
     }
-    assert(saves_export_prepare(app, "20261214-100300", snapshot, sizeof(snapshot), name,
+    assert(saves_export_prepare(app, "20261214-100200", snapshot, sizeof(snapshot), name,
                                 sizeof(name), &count, error, sizeof(error)) == PLAYER_SAVES_DONE);
-    assert(nk_platform_path_missing(first) && nk_platform_dir_exists(snapshot));
+    assert(strcmp(first_name, name) != 0 && nk_platform_dir_exists(first) && nk_platform_dir_exists(snapshot));
+    assert(player_app_save_export_discard(first));
     assert(player_app_save_export_discard(snapshot));
     assert(stick_test_has_text(f.saves, "PSP/SAVEDATA/SVX04495DATA00/DATA.BIN", "first save"));
     (void)nk_platform_remove_tree(f.saves, NULL);
+    assert(saves_export_prepare(app, "20261214-100300", snapshot, sizeof(snapshot), name,
+                                sizeof(name), &count, error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(!count.has_saves && count.saves == 0u && count.backups == 1u);
+    assert(player_app_save_export_discard(snapshot));
+    assert(nk_platform_remove_tree(backups_folder, NULL));
     remove(app->library.library_path);
     free(app);
-    printf("PASS: Copy saves out snapshots the title's saves and reads the host's answer\n");
+    printf("PASS: Copy saves out matches the per-game backup, verifies the source and owns its snapshot\n");
 }
 
-/* #4495: on a READY shared stick Copy saves out takes the title's units in PSP/SAVEDATA, its own
-   and the one it shares, read under the stick lock; another game's save and an unclaimed one
-   stay out though each holds a PARAM.SFO, and a held lock refuses at once.
+static void test_saves_export_results(void) {
+    PlayerApp *app = calloc(1u, sizeof(*app));
+    PlayerSaveExportReport report;
+    char text[1024], oversized[PLAYER_SAVE_EXPORT_REPLY_MAX + 1u];
+    const char *requested = "SVX04495 saves 20261214-100100-0123456789abcdef";
+    static const char *const wrong[] = {
+        "", "done\t2\t", "done\t2\tFolder\t", "done\t2\tbad\nname", "done\t2\tbad\tname",
+        "done\t999999999999999999999999999999\tx", "cancelled\t", "cancelled\textra",
+        "done\t2", "done\tx\ty", "failed\tA\tmaybe\tname:B", "failed\tA\tkept\t", "copied\t1\tx"
+    };
+    assert(app);
+    memset(oversized, 'x', sizeof(oversized));
+    memcpy(oversized, "done\t2\t", 7u);
+    oversized[sizeof(oversized) - 1u] = '\0';
+    assert(!player_save_export_parse(oversized, &report));
+    for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); ++i) {
+        assert(!player_save_export_parse(wrong[i], &report) && report.outcome == PLAYER_SAVE_EXPORT_UNKNOWN);
+    }
+    snprintf(report.requested, sizeof(report.requested), "%s", requested);
+    assert(player_save_export_message(&report, text, sizeof(text)) == PLAYER_SAVE_EXPORT_NOTE_WARNING);
+    assert(strstr(text, requested) && strstr(text, "could not confirm") &&
+           strstr(text, "Copy saves out again") && !strstr(text, "delete"));
+    player_app_save_export_notice(app, "SVX04495", PLAYER_SAVE_EXPORT_NOTE_WARNING, text);
+    /* The library index was reused: the other game's page cannot take the late notice. */
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "OTH04495");
+    assert(player_app_take_save_export_notice(app, app->games[0].disc_id, text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_NONE && !text[0]);
+    player_app_save_export_notice(app, "OTH04495", PLAYER_SAVE_EXPORT_NOTE_DONE, "Other copy verified");
+    assert(player_app_take_save_export_notice(app, "SVX04495", text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_WARNING && strstr(text, requested));
+    assert(player_app_take_save_export_notice(app, "OTH04495", text, sizeof(text)) ==
+           PLAYER_SAVE_EXPORT_NOTE_DONE && strcmp(text, "Other copy verified") == 0);
+    assert(player_save_export_parse("failed\tSave/file\tkept\tname:Exact folder", &report));
+    assert(player_save_export_message(&report, text, sizeof(text)) == PLAYER_SAVE_EXPORT_NOTE_WARNING);
+    assert(strstr(text, "Save/file") && strstr(text, "\"Exact folder\"") && !strstr(text, "delete"));
+    assert(player_save_export_parse("failed\tSave/file\tkept\tunnamed", &report));
+    assert(player_save_export_message(&report, text, sizeof(text)) == PLAYER_SAVE_EXPORT_NOTE_WARNING);
+    assert(strstr(text, "name could not be shown"));
+    assert(player_save_export_parse("done\t2\tExact folder", &report) && report.files == 2u);
+    report.has_saves = true;
+    report.saves = 1u;
+    report.backups = 1u;
+    assert(player_save_export_message(&report, text, sizeof(text)) == PLAYER_SAVE_EXPORT_NOTE_DONE);
+    assert(strstr(text, "1 backup") && strstr(text, "2 files") && strstr(text, "Exact folder"));
+    assert(player_save_export_parse("cancelled", &report));
+    assert(player_save_export_message(&report, text, sizeof(text)) == PLAYER_SAVE_EXPORT_NOTE_NONE && !text[0]);
+    player_app_clear_save_export_notices(app);
+    free(app);
+    printf("PASS: Copy saves out rejects malformed replies and delivers notices only to their disc\n");
+}
 
-   Failing before: there was no way to copy a save out of the app. */
+/* READY stick: use Back up's complete owned/shared set, even without a PARAM.SFO marker. */
 static void test_saves_export_from_a_ready_shared_stick(void) {
     StickFixture s;
     NkFileLock lock;
     char error[NK_MAX_PATH * 2 + 512];
     char snapshot[NK_MAX_PATH];
+    char backup[NK_MAX_PATH];
+    char saves[NK_MAX_PATH * 2];
     char name[96];
     char relative[96];
-    unsigned count = 0u;
+    PlayerSaveExportCounts count;
     stick_fixture_make(&s, "SVE04495");
-    stick_test_file(s.paths.stick, "PSP/SAVEDATA/SHARED01/PARAM.SFO", "PSF shared");
     stick_test_file(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/PARAM.SFO", "PSF other's");
     stick_test_file(s.paths.stick, "PSP/SAVEDATA/STRAY00001/PARAM.SFO", "PSF nobody's");
 
@@ -9429,15 +9480,19 @@ static void test_saves_export_from_a_ready_shared_stick(void) {
     assert(strstr(error, "STICK_IN_USE") != NULL && snapshot[0] == '\0');
     nk_platform_file_lock_release(&lock);
 
+    assert(player_app_back_up_saves(s.app, 0, "20261214-110000", PLAYER_SAVE_BACKUP_MANUAL,
+                                    backup, sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
     assert(saves_export_prepare(s.app, "20261214-110100", snapshot, sizeof(snapshot), name,
                                 sizeof(name), &count, error, sizeof(error)) ==
            PLAYER_SAVES_DONE);
-    assert(count == 2u && strcmp(name, "SVE04495 saves 20261214-110100") == 0);
-    snprintf(relative, sizeof(relative), "%s/DATA.BIN", s.own + strlen("PSP/SAVEDATA/"));
-    assert(stick_test_has_text(snapshot, relative, "own old"));
-    assert(stick_test_has_text(snapshot, "SHARED01/PARAM.SFO", "PSF shared"));
-    assert(stick_test_missing(snapshot, "RMV01305DATA00") &&
-           stick_test_missing(snapshot, "STRAY00001"));
+    assert(count.has_saves && count.saves == 2u && count.backups == 1u);
+    stick_test_path(saves, sizeof(saves), snapshot, "Saves");
+    assert(saves_test_zip_names_under(backup, saves) == 7u);
+    snprintf(relative, sizeof(relative), "%s/DATA.BIN", s.own);
+    assert(stick_test_has_text(saves, relative, "own old"));
+    assert(stick_test_has_text(saves, "PSP/SAVEDATA/SHARED01/DATA.BIN", "shared"));
+    assert(stick_test_missing(saves, "PSP/SAVEDATA/RMV01305DATA00") &&
+           stick_test_missing(saves, "PSP/SAVEDATA/STRAY00001"));
     assert(player_app_save_export_discard(snapshot) && nk_platform_path_missing(snapshot));
     snprintf(relative, sizeof(relative), "%s/DATA.BIN", s.own);
     assert(stick_test_has_text(s.paths.stick, relative, "own old") &&
@@ -22819,6 +22874,7 @@ int main(int argc, char **argv) {
     test_saves_on_a_ready_shared_stick();
     test_saves_export_from_the_old_folder();
     test_saves_export_from_a_ready_shared_stick();
+    test_saves_export_results();
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);

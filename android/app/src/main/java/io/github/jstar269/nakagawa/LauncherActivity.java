@@ -41,7 +41,11 @@ import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -291,16 +295,12 @@ public class LauncherActivity extends SDLActivity {
         }
     }
 
-    /** Copy saves out (#4495): the native side's private snapshot, one folder per save, into a
-     * new folder of its own under the folder the user picked. It only reads the snapshot. It
-     * refuses a name already there rather than merge, reads every file back through the
-     * provider and compares its size and SHA-256, and on any failure deletes the one folder it
-     * made (never anything else). The answer is tab-separated for player_save_export_parse. */
+    /** Copy the private snapshot to a new folder. Read every file back through the provider
+     * and check the final tree. On failure remove only documents we can account for. */
     static final class SaveExport {
         interface Target {
             String root() throws IOException;
-            /** The child of parent with this name (ASCII case aside, as FAT compares), or null. */
-            String find(String parent, String name) throws IOException;
+            Map<String, Entry> children(String parent) throws IOException;
             String create(String parent, String name, boolean folder) throws IOException;
             String name(String id) throws IOException;
             OutputStream write(String id) throws IOException;
@@ -308,22 +308,57 @@ public class LauncherActivity extends SDLActivity {
             boolean delete(String id);
         }
 
+        static final class Entry {
+            final String name;
+            final boolean folder;
+
+            Entry(String name, boolean folder) {
+                this.name = name;
+                this.folder = folder;
+            }
+        }
+
+        private static final class Made {
+            final String parent, id, name, path;
+            final boolean folder;
+            long size;
+            byte[] hash;
+
+            Made(String parent, String id, String name, String path, boolean folder) {
+                this.parent = parent;
+                this.id = id;
+                this.name = name;
+                this.path = path;
+                this.folder = folder;
+            }
+
+            boolean matches(Entry entry) {
+                return entry != null && folder == entry.folder && name.equals(entry.name);
+            }
+        }
+
         private final byte[] buffer = new byte[65536];
+        private final List<Made> made = new ArrayList<>();
+        private final Set<String> ids = new HashSet<>();
         private volatile boolean cancelled;
         private String result;
+        private String item = "";
+        private boolean unconfirmedCreate;
+        private Made marker;
 
         synchronized String poll() {
             return result;
         }
 
-        synchronized void finish(String answer) {
-            if (!cancelled) result = answer;
+        synchronized boolean finish(String answer) {
+            if (cancelled) return false;
+            result = answer;
+            return true;
         }
 
         /** A copy still running stops at its next file and deletes what it wrote. */
         synchronized void cancel() {
             cancelled = true;
-            result = null;
         }
 
         private void check() throws IOException {
@@ -331,80 +366,124 @@ public class LauncherActivity extends SDLActivity {
         }
 
         private static String field(String text) {
-            return text == null ? "" : text.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ');
+            if (text == null || !StandardCharsets.UTF_8.newEncoder().canEncode(text)
+                    || text.getBytes(StandardCharsets.UTF_8).length >= 256) return "";
+            for (int i = 0; i < text.length(); i++) {
+                if (text.charAt(i) < 32 || text.charAt(i) == 127) return "";
+            }
+            return text;
         }
 
         void run(File snapshot, Target target, String name) {
-            String made = null;
-            String save = "";
-            String where = name;
+            String where = "";
             try {
-                File[] saves = snapshot.listFiles();
-                if (saves == null || saves.length == 0) throw new IOException("Nothing to copy");
-                Arrays.sort(saves);
-                for (File folder : saves) {
-                    if (!folder.isDirectory() || Files.isSymbolicLink(folder.toPath())
-                            || !new File(folder, "PARAM.SFO").isFile()) {
-                        save = folder.getName();
-                        throw new IOException("Not a save folder");
+                check();
+                String parent = target.root();
+                ids.add(parent);
+                Map<String, Entry> before = target.children(parent);
+                for (Entry entry : before.values()) {
+                    if (name.equalsIgnoreCase(entry.name)) {
+                        finish("taken\t" + name);
+                        return;
                     }
                 }
                 check();
-                String parent = target.root();
-                if (target.find(parent, name) != null) {
-                    finish("taken\t" + field(name));
+                String id = target.create(parent, name, true);
+                where = target.name(id);
+                Made root = remember(target, before, parent, id, name, where, "", true);
+                if (root == null) {
+                    finish("notnew\t" + named(where));
                     return;
                 }
-                made = target.create(parent, name, true);
-                where = target.name(made);
-                // A provider that chose another name found one there after all.
-                if (!name.equals(where)) {
-                    boolean removed = target.delete(made);
-                    made = null;
-                    finish(removed ? "taken\t" + field(name) : "failed\t\tkept\t" + field(where));
-                    return;
+                // Mark the folder before putting save data in it, including if Android stops
+                // the process or the provider stops responding before cleanup can run.
+                marker = create(target, root, "INCOMPLETE.txt", false);
+                try (OutputStream out = target.write(marker.id)) {
+                    out.write("This save export is incomplete. Do not rely on it.\n"
+                            .getBytes(StandardCharsets.UTF_8));
                 }
-                for (File folder : saves) {
-                    save = folder.getName();
-                    copyFolder(target, made, folder);
+                copyFolder(target, root, snapshot);
+                int files = verify(target);
+                complete(target, root);
+                if (!finish("done\t" + files + "\t" + where)) {
+                    cleanup(target);
                 }
-                finish("done\t" + saves.length + "\t" + field(where));
-                made = null;
             } catch (IOException | RuntimeException e) {
-                boolean removed = made == null || target.delete(made);
-                finish("failed\t" + field(save) + "\t" + (removed ? "removed" : "kept") + "\t"
-                        + field(where));
+                if (made.isEmpty()) {
+                    // A provider can throw after carrying out create. Do not infer its outcome.
+                    finish("unknown");
+                } else {
+                    boolean removed = !unconfirmedCreate && cleanup(target);
+                    if (!removed) {
+                        try {
+                            where = target.name(made.get(0).id);
+                        } catch (IOException | RuntimeException unavailable) {
+                            where = null;
+                        }
+                    }
+                    finish("failed\t" + field(item) + "\t" + (removed ? "removed" : "kept")
+                            + "\t" + named(where));
+                }
             }
         }
 
-        private void copyFolder(Target target, String parent, File folder) throws IOException {
+        private static String named(String name) {
+            String exact = field(name);
+            return exact.isEmpty() ? "unnamed" : "name:" + exact;
+        }
+
+        private Made remember(Target target, Map<String, Entry> before, String parent, String id,
+                              String name, String shown, String path, boolean folder) throws IOException {
+            if (before.containsKey(id) || ids.contains(id) || !name.equals(shown)) return null;
+            Made entry = new Made(parent, id, name, path, folder);
+            if (!entry.matches(target.children(parent).get(id))) return null;
+            ids.add(id);
+            made.add(entry);
+            return entry;
+        }
+
+        private Made create(Target target, Made parent, String name, boolean folder) throws IOException {
             check();
-            String id = target.create(parent, folder.getName(), true);
-            if (!folder.getName().equals(target.name(id))) throw new IOException("Renamed folder");
+            String path = parent.path.isEmpty() ? name : parent.path + "/" + name;
+            item = path;
+            Map<String, Entry> before = target.children(parent.id);
+            for (Entry entry : before.values()) {
+                if (name.equalsIgnoreCase(entry.name)) throw new IOException("Name already exists");
+            }
+            unconfirmedCreate = true;
+            String id = target.create(parent.id, name, folder);
+            Made entry = remember(target, before, parent.id, id, name, target.name(id), path, folder);
+            if (entry == null) throw new IOException("Provider did not create a new document");
+            unconfirmedCreate = false;
+            return entry;
+        }
+
+        private void copyFolder(Target target, Made parent, File folder) throws IOException {
             File[] children = folder.listFiles();
             if (children == null) throw new IOException("Unreadable snapshot");
             Arrays.sort(children);
             for (File child : children) {
                 if (Files.isSymbolicLink(child.toPath())) throw new IOException("Link in snapshot");
-                if (child.isDirectory()) copyFolder(target, id, child);
-                else copyFile(target, id, child);
+                if (child.isDirectory()) copyFolder(target, create(target, parent, child.getName(), true), child);
+                else if (child.isFile()) copyFile(target, create(target, parent, child.getName(), false), child);
+                else throw new IOException("Not a regular file");
             }
         }
 
-        private void copyFile(Target target, String parent, File file) throws IOException {
-            check();
-            MessageDigest digest;
+        private static MessageDigest digest() throws IOException {
             try {
-                digest = MessageDigest.getInstance("SHA-256");
+                return MessageDigest.getInstance("SHA-256");
             } catch (NoSuchAlgorithmException impossible) {
                 throw new IOException(impossible);
             }
+        }
+
+        private void copyFile(Target target, Made entry, File file) throws IOException {
+            MessageDigest digest = digest();
             long size = file.length();
-            String id = target.create(parent, file.getName(), false);
-            if (!file.getName().equals(target.name(id))) throw new IOException("Renamed file");
             long written = 0;
             try (InputStream in = Files.newInputStream(file.toPath());
-                 OutputStream out = target.write(id)) {
+                 OutputStream out = target.write(entry.id)) {
                 for (int n; (n = in.read(buffer)) != -1;) {
                     check();
                     out.write(buffer, 0, n);
@@ -413,17 +492,112 @@ public class LauncherActivity extends SDLActivity {
                 }
             }
             if (written != size) throw new IOException("Snapshot changed");
-            byte[] sent = digest.digest();
-            long read = 0;
-            try (InputStream back = target.read(id)) {
-                for (int n; (n = back.read(buffer)) != -1;) {
-                    check();
-                    digest.update(buffer, 0, n);
-                    read += n;
+            entry.size = written;
+            entry.hash = digest.digest();
+        }
+
+        private int verify(Target target) throws IOException {
+            Map<String, Set<String>> expected = new HashMap<>();
+            for (Made entry : made) {
+                expected.computeIfAbsent(entry.parent, key -> new HashSet<>()).add(entry.id);
+                if (entry.folder) expected.computeIfAbsent(entry.id, key -> new HashSet<>());
+            }
+            int files = 0;
+            for (Made entry : made) {
+                check();
+                item = entry.path;
+                if (entry.folder || entry == marker) continue;
+                MessageDigest digest = digest();
+                long read = 0;
+                try (InputStream back = target.read(entry.id)) {
+                    for (int n; (n = back.read(buffer)) != -1;) {
+                        check();
+                        if (n <= 0 || n > entry.size - read) throw new IOException("Wrong file size");
+                        digest.update(buffer, 0, n);
+                        read += n;
+                    }
+                }
+                if (read != entry.size || !MessageDigest.isEqual(entry.hash, digest.digest())) {
+                    throw new IOException("The copy reads back differently");
+                }
+                files++;
+            }
+            // Check the final tree too: a zero-byte stream alone does not prove a file exists.
+            Map<String, Map<String, Entry>> listings = new HashMap<>();
+            for (Made entry : made) {
+                check();
+                item = entry.path;
+                if (entry.folder) {
+                    listings.put(entry.id, target.children(entry.id));
+                    if (!expected.get(entry.id).equals(listings.get(entry.id).keySet())) {
+                        throw new IOException("The exported folder changed");
+                    }
+                }
+                Map<String, Entry> listing = listings.get(entry.parent);
+                if (listing == null) listing = target.children(entry.parent);
+                if (!entry.matches(listing.get(entry.id))) throw new IOException("Document changed");
+            }
+            return files;
+        }
+
+        private void complete(Target target, Made root) throws IOException {
+            check();
+            item = "";
+            Map<String, Entry> before = target.children(root.id);
+            if (!marker.matches(before.get(marker.id))) throw new IOException("Export marker changed");
+            int expected = 0;
+            for (Made entry : made) {
+                if (entry.parent.equals(root.id)) {
+                    if (!entry.matches(before.get(entry.id))) throw new IOException("Export folder changed");
+                    expected++;
                 }
             }
-            if (read != written || !MessageDigest.isEqual(sent, digest.digest())) {
-                throw new IOException("The copy reads back differently");
+            if (before.size() != expected) throw new IOException("Export folder changed");
+            target.delete(marker.id);
+            before.remove(marker.id);
+            Map<String, Entry> after = target.children(root.id);
+            if (!before.keySet().equals(after.keySet())) throw new IOException("Export folder changed");
+            for (Map.Entry<String, Entry> entry : before.entrySet()) {
+                Entry current = after.get(entry.getKey());
+                if (current.folder != entry.getValue().folder || !current.name.equals(entry.getValue().name)) {
+                    throw new IOException("Export document changed");
+                }
+            }
+            if (!root.matches(target.children(root.parent).get(root.id))) {
+                throw new IOException("Export folder changed");
+            }
+        }
+
+        private boolean cleanup(Target target) {
+            // Never recursively delete: a directory may now contain someone else's document.
+            Made root = made.get(0);
+            try {
+                if (!root.matches(target.children(root.parent).get(root.id))) return false;
+            } catch (IOException | RuntimeException unavailable) {
+                return false;
+            }
+            for (int i = made.size() - 1; i >= 0; i--) {
+                Made entry = made.get(i);
+                try {
+                    Map<String, Entry> siblings = target.children(entry.parent);
+                    if (entry.matches(siblings.get(entry.id))
+                            && (entry != marker || siblings.size() == 1)
+                            && (!entry.folder || target.children(entry.id).isEmpty())) {
+                        target.delete(entry.id);
+                    }
+                } catch (IOException | RuntimeException ignored) {
+                    // The final listing, not the provider's delete reply, determines the result.
+                }
+            }
+            try {
+                Map<String, Entry> after = target.children(root.parent);
+                if (after.containsKey(root.id)) return false;
+                for (Entry entry : after.values()) {
+                    if (root.name.equalsIgnoreCase(entry.name)) return false;
+                }
+                return true;
+            } catch (IOException | RuntimeException unreadable) {
+                return false;
             }
         }
     }
@@ -447,23 +621,26 @@ public class LauncherActivity extends SDLActivity {
         }
 
         @Override
-        public String find(String parent, String name) throws IOException {
+        public Map<String, SaveExport.Entry> children(String parent) throws IOException {
             Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree,
                     DocumentsContract.getDocumentId(Uri.parse(parent)));
-            String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME };
+            String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
+                    Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS };
+            Map<String, SaveExport.Entry> entries = new HashMap<>();
             try (Cursor cursor = resolver.query(children, columns, null, null, null)) {
                 if (cursor == null) throw new IOException("No document listing");
                 SaveDocuments.complete(cursor);
                 while (cursor.moveToNext()) {
-                    String shown = cursor.getString(1);
-                    if (shown != null && shown.equalsIgnoreCase(name)) {
-                        return DocumentsContract.buildDocumentUriUsingTree(tree, cursor.getString(0))
-                                .toString();
+                    SaveTree.Entry entry = SaveDocuments.entry(cursor);
+                    String id = DocumentsContract.buildDocumentUriUsingTree(tree, entry.id).toString();
+                    if (entry.name == null || entries.put(id,
+                            new SaveExport.Entry(entry.name, entry.directory)) != null) {
+                        throw new IOException("Ambiguous document listing");
                     }
                 }
                 SaveDocuments.complete(cursor);
             }
-            return null;
+            return entries;
         }
 
         @Override
@@ -471,13 +648,18 @@ public class LauncherActivity extends SDLActivity {
             Uri made = DocumentsContract.createDocument(resolver, Uri.parse(parent),
                     folder ? Document.MIME_TYPE_DIR : "application/octet-stream", name);
             if (made == null) throw new IOException("Cannot create document");
-            return made.toString();
+            if (!tree.getAuthority().equals(made.getAuthority())) throw new IOException("Wrong provider");
+            return DocumentsContract.buildDocumentUriUsingTree(tree,
+                    DocumentsContract.getDocumentId(made)).toString();
         }
 
         @Override
         public String name(String id) throws IOException {
             try (Cursor cursor = resolver.query(Uri.parse(id), NAME, null, null, null)) {
-                if (cursor == null || !cursor.moveToFirst()) throw new IOException("No document");
+                if (cursor == null || cursor.getCount() != 1 || !cursor.moveToFirst()) {
+                    throw new IOException("No document");
+                }
+                SaveDocuments.complete(cursor);
                 return cursor.getString(0);
             }
         }
@@ -602,6 +784,7 @@ public class LauncherActivity extends SDLActivity {
     }
 
     private static final ExecutorService sSaveCopies = saveWorkers();
+    private static final ExecutorService sExportCopies = saveWorkers();
     private static final ExecutorService sSaveCancels = saveWorkers();
     private static final ExecutorService sSaveCleanup = Executors.newSingleThreadExecutor();
     private static final AtomicBoolean sSweepStarted = new AtomicBoolean();
@@ -669,6 +852,7 @@ public class LauncherActivity extends SDLActivity {
                 Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
                 pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                         | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                pick.putExtra(Intent.EXTRA_LOCAL_ONLY, true);
                 request.awaitingResult = true;
                 startActivityForResult(pick, request.code);
             } catch (RuntimeException failure) {
@@ -680,7 +864,12 @@ public class LauncherActivity extends SDLActivity {
 
     /** Called by player_host_save_export on SDL's thread (#4495). Null means pending. The
      * snapshot is the native side's, which removes it after the answer or RELEASE. */
-    private String saveExport(long id, int action, String snapshot, String name) {
+    private byte[] saveExport(long id, int action, String snapshot, String name) {
+        String answer = saveExportReply(id, action, snapshot, name);
+        return answer == null ? null : answer.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private String saveExportReply(long id, int action, String snapshot, String name) {
         synchronized (mSaveLock) {
             if (action == 1) {
                 if (mExport != null || sCurrent != this || snapshot == null || name == null) {
@@ -690,13 +879,13 @@ public class LauncherActivity extends SDLActivity {
                 mExport = request;
                 runOnUiThread(() -> startExportPicker(request));
             }
-            if (mExport == null || mExport.id != id) return "cancelled";
+            if (mExport == null || mExport.id != id) return "unknown";
             if (action == 2) {
                 mExport.copy.cancel();
                 mExport = null;
                 return "cancelled";
             }
-            if (sCurrent != this) return "cancelled";
+            if (sCurrent != this) return "unknown";
             return mExport.copy.poll();
         }
     }
@@ -747,18 +936,19 @@ public class LauncherActivity extends SDLActivity {
             ExportRequest export = mExport;
             if (export != null && export.awaitingResult && requestCode == export.code) {
                 export.awaitingResult = false;
-                if (resultCode == RESULT_CANCELED || sCurrent != this) {
+                if (resultCode == RESULT_CANCELED) {
                     export.copy.finish("cancelled");
-                } else if (resultCode != RESULT_OK || data == null || data.getData() == null) {
-                    export.copy.finish("unavailable");
+                } else if (sCurrent != this || resultCode != RESULT_OK || data == null
+                        || data.getData() == null) {
+                    export.copy.finish("unknown");
                 } else {
                     ExportDocuments documents = new ExportDocuments(
                             getApplicationContext().getContentResolver(), data.getData());
                     try {
-                        sSaveCopies.execute(() -> export.copy.run(export.snapshot, documents,
+                        sExportCopies.execute(() -> export.copy.run(export.snapshot, documents,
                                                                   export.name));
                     } catch (RejectedExecutionException busy) {
-                        export.copy.finish("failed\t\tremoved\t" + SaveExport.field(export.name));
+                        export.copy.finish("unknown");
                     }
                 }
                 return;
@@ -842,6 +1032,7 @@ public class LauncherActivity extends SDLActivity {
     protected void onDestroy() {
         if (sCurrent == this) sCurrent = null;
         synchronized (mSaveLock) {
+            if (mExport != null) mExport.copy.cancel();
             // An unpublished copy cannot be in use by the native save writer.
             if (mSave != null && mSave.copy.poll() == null) {
                 mSave.close();

@@ -939,27 +939,31 @@ translation, with no "isn't responding" dialog; on a device it is not yet measur
 
 ### Saves (Experimental)
 
-A game's saves and the ZIPs **Back up saves** writes stay in the app's private files folder. The
-app's backup rules keep them out of cloud backup and device-to-device transfer
-([Backup](#what-the-device-and-the-stores-read)), and there is no **Open save folder** on Android.
+A game's saves and the ZIPs **Back up saves** writes stay in the app's private files folder until
+you copy them out. The app's backup rules keep the originals out of cloud backup and device-to-device
+transfer (see **Backup** below), and there is no **Open save folder** on Android.
 **Uninstalling the app or clearing its data erases every save and backup you have not copied out.**
 
 - **Add a save** copies one save folder (the one that holds `PARAM.SFO`) into the app through the
   system folder picker. The native save writer checks it and backs up a save it replaces.
-- **Copy saves out** (#4495) copies this game's current saves to a folder you pick, such as
-  `Download` or an SD card. The game must not be running. The player first copies each of the
-  game's save folders that holds `PARAM.SFO` into a private snapshot. On a shared Memory Stick
-  that means only the game's own and shared saves, never another game's. The launcher then asks
-  the system folder picker for a folder with a one-time write grant. It adds no storage
-  permission, keeps no access afterwards and uploads nothing. In the picked folder it makes a new
-  folder named `<disc ID> saves <date>-<time>`, with one ordinary PSP save folder per save. Copy
-  those save folders into `PSP/SAVEDATA` on a PC, another handheld or a PSP. It never writes into a
-  folder that is already there: if the name is taken, nothing is copied. It reads every file back
-  through the provider and compares its size and SHA-256 with the snapshot. On any failure it
-  deletes the folder it made and names the save that failed. If the provider refuses that
-  delete, the message names the folder as incomplete. The Saves page says where the copy is, how
-  many saves it holds, and that your saves are still in the app. Nothing in the app is changed. A
-  closed picker changes nothing. The backup ZIPs are not copied out yet.
+- **Copy saves out** (#4495) copies this game's current save data and its existing backup ZIPs to a
+  folder you pick, such as a local `Download` folder or an SD card. Stop the game first. Nakagawa
+  takes the same current data as **Back up saves**: the whole per-game save folder, or this game's
+  own and shared data on a shared Memory Stick. It checks the snapshot against its source before
+  opening the picker. In the folder you picked, it asks for a new folder named for the disc ID,
+  date, time and a unique suffix. `Saves/` holds the current data. Copy the individual save folders
+  in `Saves/PSP/SAVEDATA` into `PSP/SAVEDATA` on a PC, another handheld or a PSP. `Backups/` holds the
+  game's existing ZIPs, if any.
+- Nakagawa asks Android to show only local destinations, using a temporary read and write grant
+  instead of broad storage permissions. This asks the system picker for local content; it does not
+  tell Nakagawa whether the folder or its provider syncs files later. For an offline copy, choose
+  a folder on local storage that you know is not synced. Nakagawa does not send the copy to a server.
+- Before reporting success, Nakagawa reads every exported file back through the provider and checks
+  its size and SHA-256. The result on the game's **Saves** page says what was checked and where it
+  went. The export leaves your originals in the app. Cancel the picker and no destination is written.
+  If the copy fails, retry in a writable folder with room. Nakagawa adds an `INCOMPLETE.txt` marker
+  before it writes save data and removes it after verification. Keep the app and its data until you
+  have a confirmed copy, even if a provider does not show the marker after an interruption.
 
 The copy and check are host-tested (`tools.test_android_build`, `test_player_state`); on a device
 the picker, the provider and the copy are NOT_RUN.

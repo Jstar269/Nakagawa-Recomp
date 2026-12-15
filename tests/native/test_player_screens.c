@@ -11309,6 +11309,10 @@ static void test_saves_dialog(void) {
     action = activate_saves_button(PLAYER_UI_ID_SAVES_BACK_UP, &saves);
     CHECK(action.kind == PLAYER_UI_ACTION_NONE, "no saves keeps Back up saves off");
     check_saves_folder(ui, saves);
+    saves.host = NK_HOST_ANDROID;
+    saves.total = 1u;
+    action = activate_saves_button(PLAYER_UI_ID_SAVES_EXPORT, &saves);
+    CHECK(saves_op(action) == PLAYER_UI_SAVES_EXPORT, "a backup alone can be copied out on Android");
     nk_ui_destroy(ui);
 }
 

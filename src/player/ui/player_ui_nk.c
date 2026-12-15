@@ -3201,23 +3201,6 @@ void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app) {
     player->saves_ask_other_name = false;
 }
 
-void player_ui_nk_save_export_result(PlayerUiNk *player, PlayerApp *app, int index, bool done,
-                                     const char *text) {
-    const char *said = text ? text : "";
-    if (said[0]) fprintf(stderr, "SAVES_EXPORT %s: %s\n", done ? "DONE" : "NOT_DONE", said);
-    if (player && nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES &&
-        player->saves_index == index) {
-        player_ui_saves_status(player, done ? PLAYER_UI_NOTE_DONE
-                                       : said[0] ? PLAYER_UI_NOTE_WARNING : PLAYER_UI_NOTE_NEUTRAL,
-                               said);
-        return;
-    }
-    if (!done && said[0]) {
-        player_app_set_error(app, "SAVES_EXPORT_FAILED", "Your saves were not copied out", said,
-                             NK_UI_STR(ADAPTER_RECOVERY_BACK), VIEW_LIBRARY);
-    }
-}
-
 static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
                                 const char *picked, bool replace, bool other_name) {
     char stamp[24];
@@ -3358,11 +3341,11 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
             player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL,
                                    NK_UI_STR(ADAPTER_SAVES_EXPORT_BUSY));
         } else {
-            app->save_export_index = index;
+            snprintf(app->save_export_disc, sizeof(app->save_export_disc), "%s",
+                     app->games[index].disc_id);
             app->request_save_export = true;
             player->saves_focus = PLAYER_UI_ID_SAVES_EXPORT;
-            player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL,
-                                   NK_UI_STR(ADAPTER_SAVES_EXPORT_PICK));
+            player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
         }
     } else if (op == PLAYER_UI_SAVES_BRING_IN && !blocked && player->saves_bring_in.name[0]) {
         player->saves_ask = PLAYER_UI_SAVES_ASK_BRING_IN;
@@ -5782,6 +5765,19 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             PlayerUiSavesModel model;
             const char *blocked = player_app_saves_blocker(app, index);
             if (blocked != NULL) player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+            {
+                /* Copy saves out (#4495): this game's result, however late it came. */
+                char note[sizeof(player->saves_status)];
+                PlayerSaveExportNote kind =
+                    player_app_take_save_export_notice(app, player->saves_disc, note, sizeof(note));
+                if (kind != PLAYER_SAVE_EXPORT_NOTE_NONE) {
+                    player_ui_saves_status(player,
+                                           kind == PLAYER_SAVE_EXPORT_NOTE_DONE ? PLAYER_UI_NOTE_DONE
+                                           : kind == PLAYER_SAVE_EXPORT_NOTE_WARNING
+                                               ? PLAYER_UI_NOTE_WARNING : PLAYER_UI_NOTE_NEUTRAL,
+                                           note);
+                }
+            }
             if (player->saves_focus != 0u) {
                 nk_ui_focus(player->ui, player->saves_focus);
                 player->saves_focus = 0u;

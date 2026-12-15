@@ -861,10 +861,13 @@ static void player_take_save_folder_pick(PlayerUiNk *ui, PlayerApp *app) {
     }
 }
 
-/* Saves > Copy saves out (#4495): the snapshot the host copies from, and its request. */
+/* Saves > Copy saves out (#4495): the snapshot the host copies from, its request, and the game
+   it is for by disc ID (a library index can move while the host works). */
 static uint64_t s_export_request;
-static int s_export_index;
 static char s_export_snapshot[NK_MAX_PATH];
+static char s_export_disc[NK_MAX_DISC_ID_LEN];
+static char s_export_name[96];
+static PlayerSaveExportCounts s_export_counts;
 
 static void player_end_save_export(void) {
     char answer[16];
@@ -880,52 +883,65 @@ static void player_end_save_export(void) {
     s_export_snapshot[0] = '\0';
 }
 
-static void player_report_save_export(PlayerUiNk *ui, PlayerApp *app, const char *answer) {
+static void player_report_save_export(PlayerApp *app, const char *answer) {
     PlayerSaveExportReport report;
-    char text[PLAYER_ERROR_DETAILS_MAX];
-    bool done;
+    char text[PLAYER_SAVE_EXPORT_REPLY_MAX + 512];
+    PlayerSaveExportNote kind;
     (void)player_save_export_parse(answer, &report);
-    done = player_save_export_message(&report, text, sizeof(text));
+    if ((report.outcome == PLAYER_SAVE_EXPORT_DONE || report.outcome == PLAYER_SAVE_EXPORT_TAKEN) &&
+        strcmp(report.where, s_export_name) != 0) {
+        report.outcome = PLAYER_SAVE_EXPORT_UNKNOWN;
+    }
+    snprintf(report.requested, sizeof(report.requested), "%s", s_export_name);
+    report.has_saves = s_export_counts.has_saves;
+    report.saves = s_export_counts.saves;
+    report.backups = s_export_counts.backups;
+    kind = player_save_export_message(&report, text, sizeof(text));
     player_end_save_export();
     app->save_export_busy = false;
-    player_ui_nk_save_export_result(ui, app, s_export_index, done, text);
+    if (text[0]) fprintf(stderr, "SAVES_EXPORT %s: %s\n", s_export_disc, text);
+    player_app_save_export_notice(app, s_export_disc, kind, text);
 }
 
 /* Snapshot first, so the host reads a copy that a game started meanwhile cannot change, then
    the host's picker and copy; a cancelled picker or a failure leaves the app's saves as they
-   were. */
-static void player_poll_save_export(PlayerUiNk *ui, PlayerApp *app) {
-    char answer[512];
+   were. The result waits for that game's Saves page (player_app_take_save_export_notice). */
+static void player_poll_save_export(PlayerApp *app) {
+    char answer[PLAYER_SAVE_EXPORT_REPLY_MAX];
     if (!s_export_request) {
         char stamp[24];
-        char name[96];
         char error[PLAYER_ERROR_DETAILS_MAX];
-        unsigned count = 0u;
+        int index = player_app_find_game_by_disc_id(app, app->save_export_disc);
         PlayerSavesResult result;
         app->request_save_export = false;
-        s_export_index = app->save_export_index;
+        if (index < 0 || index >= app->game_count) return;
+        snprintf(s_export_disc, sizeof(s_export_disc), "%s", app->games[index].disc_id);
         player_app_save_stamp_now(stamp, sizeof(stamp));
-        result = player_app_save_export_prepare(app, s_export_index, stamp, s_export_snapshot,
-                                                sizeof(s_export_snapshot), name, sizeof(name),
-                                                &count, error, sizeof(error));
+        result = player_app_save_export_prepare(app, index, stamp, s_export_snapshot,
+                                                sizeof(s_export_snapshot), s_export_name,
+                                                sizeof(s_export_name), &s_export_counts, error,
+                                                sizeof(error));
         if (result != PLAYER_SAVES_DONE) {
             s_export_snapshot[0] = '\0';
-            player_ui_nk_save_export_result(ui, app, s_export_index, false,
-                                            result == PLAYER_SAVES_NOTHING
-                                                ? NK_UI_STR(ADAPTER_SAVES_EXPORT_NONE) : error);
+            player_app_save_export_notice(app, s_export_disc,
+                                          result == PLAYER_SAVES_NOTHING
+                                              ? PLAYER_SAVE_EXPORT_NOTE_NEUTRAL
+                                              : PLAYER_SAVE_EXPORT_NOTE_WARNING,
+                                          result == PLAYER_SAVES_NOTHING
+                                              ? NK_UI_STR(ADAPTER_SAVES_EXPORT_NONE) : error);
             return;
         }
         app->save_export_busy = true;
         s_export_request = ++s_save_sequence;
-        if (player_host_save_export(s_export_request, PLAYER_SAVE_OPEN, s_export_snapshot, name,
-                                    answer, sizeof(answer))) {
-            player_report_save_export(ui, app, answer);
+        if (player_host_save_export(s_export_request, PLAYER_SAVE_OPEN, s_export_snapshot,
+                                    s_export_name, answer, sizeof(answer))) {
+            player_report_save_export(app, answer);
         }
         return;
     }
     if (player_host_save_export(s_export_request, PLAYER_SAVE_POLL, NULL, NULL, answer,
                                 sizeof(answer))) {
-        player_report_save_export(ui, app, answer);
+        player_report_save_export(app, answer);
     }
 }
 
@@ -8818,7 +8834,7 @@ static void player_frame_requests(PlayerRun *run) {
     } else if (s_export_request || app->request_save_export) {
         /* Only Android has a host export; elsewhere the Saves page offers Open save folder. */
         if (nk_platform_host_kind() == NK_HOST_ANDROID && !player_ui_test_active(&run->ui_test)) {
-            player_poll_save_export(run->next_ui, app);
+            player_poll_save_export(app);
         } else {
             app->request_save_export = false;
         }
@@ -9302,6 +9318,7 @@ static int player_shutdown(PlayerRun *run) {
     content_import_shutdown();
     player_release_save_folder();
     player_end_save_export();
+    player_app_clear_save_export_notices(app);
     player_app_finish_content_import(app, false);
     destroy_disc_check_job(&run->disc_check_job);
     player_cover_art_shutdown(&run->cover_art);

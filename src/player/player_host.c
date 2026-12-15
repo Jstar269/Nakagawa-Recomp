@@ -252,7 +252,7 @@ bool player_host_save_export(uint64_t request, PlayerSaveOperation operation,
                              const char *snapshot, const char *name, char *answer,
                              size_t capacity) {
     if (!answer || capacity == 0u) return true;
-    (void)snprintf(answer, capacity, "unavailable");
+    answer[0] = '\0'; /* Unknown unless we get a complete reply. */
 #if defined(__ANDROID__)
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     bool finished = true;
@@ -263,21 +263,25 @@ bool player_host_save_export(uint64_t request, PlayerSaveOperation operation,
     jobject activity = (jobject)SDL_GetAndroidActivity();
     jclass cls = activity ? (*env)->GetObjectClass(env, activity) : NULL;
     jmethodID method = cls ? (*env)->GetMethodID(env, cls, "saveExport",
-                                                 "(JILjava/lang/String;Ljava/lang/String;)"
-                                                 "Ljava/lang/String;") : NULL;
+                                                 "(JILjava/lang/String;Ljava/lang/String;)[B") : NULL;
     jstring from = method && snapshot ? (*env)->NewStringUTF(env, snapshot) : NULL;
-    jstring to = method && name ? (*env)->NewStringUTF(env, name) : NULL;
+    jstring to = method && name && !(*env)->ExceptionCheck(env)
+                     ? (*env)->NewStringUTF(env, name) : NULL;
     if (method && !(*env)->ExceptionCheck(env)) {
-        jstring reply = (jstring)(*env)->CallObjectMethod(env, activity, method, (jlong)request,
+        jbyteArray reply = (jbyteArray)(*env)->CallObjectMethod(env, activity, method, (jlong)request,
                                                           (jint)operation, from, to);
         if (!(*env)->ExceptionCheck(env)) {
             if (!reply) {
                 finished = false;
             } else {
-                const char *text = (*env)->GetStringUTFChars(env, reply, NULL);
-                if (text) {
-                    (void)snprintf(answer, capacity, "%s", text);
-                    (*env)->ReleaseStringUTFChars(env, reply, text);
+                jsize length = (*env)->GetArrayLength(env, reply);
+                if (length > 0 && (size_t)length < capacity) {
+                    (*env)->GetByteArrayRegion(env, reply, 0, length, (jbyte *)answer);
+                    if (!(*env)->ExceptionCheck(env) && !memchr(answer, '\0', (size_t)length)) {
+                        answer[length] = '\0';
+                    } else {
+                        answer[0] = '\0';
+                    }
                 }
             }
         }
@@ -290,6 +294,7 @@ bool player_host_save_export(uint64_t request, PlayerSaveOperation operation,
     (void)operation;
     (void)snapshot;
     (void)name;
+    (void)snprintf(answer, capacity, "unavailable");
     return true;
 #endif
 }

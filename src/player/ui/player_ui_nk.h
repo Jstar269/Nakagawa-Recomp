@@ -2018,11 +2018,6 @@ bool player_ui_nk_find_open(const PlayerUiNk *player);
 /* A pick belongs to the Saves card that opened it, through both Add questions. */
 bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app);
 void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app);
-/* Copy saves out (#4495): what the export of games[index] came to, from
-   player_save_export_message. The Saves page of that game shows it; elsewhere a failure is a
-   card. */
-void player_ui_nk_save_export_result(PlayerUiNk *player, PlayerApp *app, int index, bool done,
-                                     const char *text);
 /* RetroAchievements' SIGN IN (#1316): hands the sign-in form's username and password to the one
    sign-in request (player_ui_sign_in_take: the form's password is wiped whatever the result). */
 bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t username_cap,
