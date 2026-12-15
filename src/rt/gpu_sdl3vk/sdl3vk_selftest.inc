@@ -2332,6 +2332,58 @@ static int sdl3vk_touch_controls_selftest(void) {
                 (void)mbtn_test_sample(&lx, &ly);
                 (void)sdl3vk_take_pause_request();
             }
+
+            /* A remote opened first does not hold a controller off (#4287), and the touch pad
+             * follows the pad chosen (#4235): the controller that connects is chosen without a
+             * pause and the touch pad hides, letting go of a finger held on it. Losing that
+             * controller with the remote still connected pauses, falls back to the remote and
+             * gives the touch pad back. */
+            if (s_pad) {
+                SDL_CloseGamepad(s_pad);
+                s_pad = NULL;
+                touch_pad_follow_pad();
+            }
+            const SDL_JoystickID kept = SDL_AttachVirtualJoystick(&remote);
+            TOUCH_CHECK(kept != 0, "the virtual remote is unavailable: %s", SDL_GetError());
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(kept && s_pad && SDL_GetGamepadID(s_pad) == kept,
+                        "a remote alone was not opened");
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 45, cross_x, cross_y);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK((seen & cross) && sdl3vk_touch_pad_view(960, 544, &view) == 1,
+                        "with only a remote open the touch pad does not hold Cross (0x%x)", seen);
+            SDL_VirtualJoystickDesc after_remote = desc;
+            after_remote.name = "Nakagawa touch selftest controller after a remote";
+            const SDL_JoystickID ctl = SDL_AttachVirtualJoystick(&after_remote);
+            TOUCH_CHECK(ctl != 0, "the virtual controller is unavailable: %s", SDL_GetError());
+            (void)mbtn_test_sample(&lx, &ly);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(ctl && s_pad && SDL_GetGamepadID(s_pad) == ctl,
+                        "a controller connected while a remote was open was not chosen");
+            TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                        "a controller taking over from a remote paused the game");
+            TOUCH_CHECK((seen & cross) == 0 && sdl3vk_touch_pad_view(960, 544, &view) == 0,
+                        "the touch pad did not yield to a controller chosen over a remote (0x%x)",
+                        seen);
+            if (ctl) SDL_DetachVirtualJoystick(ctl);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_PAD_LOST,
+                        "losing the chosen controller with a remote connected did not pause");
+            TOUCH_CHECK(kept && s_pad && SDL_GetGamepadID(s_pad) == kept,
+                        "losing the controller did not fall back to the remote");
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK((seen & cross) == 0 && sdl3vk_touch_pad_view(960, 544, &view) == 1,
+                        "the touch pad did not come back clear with only the remote left (0x%x)",
+                        seen);
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 46, circle_x, circle_y);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 46, circle_x, circle_y);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(seen & circle, "a tap on Circle after falling back to the remote was not "
+                        "seen (0x%x)", seen);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 45, cross_x, cross_y);
+            if (kept) SDL_DetachVirtualJoystick(kept);
+            (void)mbtn_test_sample(&lx, &ly);
+            (void)sdl3vk_take_pause_request();
         }
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     }
