@@ -210,6 +210,10 @@ static int s_ui_test_pick_count;
 static bool s_ui_test_pick_pending;
 static SDL_AtomicInt s_ui_test_cheat_db_background;
 static SDL_ThreadID s_ui_test_main_thread;
+/* ENHANCEMENT_ARRIVES=<disc ID>: the title whose declaration appears, and whether it has
+   (a disc check held for it waits on that). */
+static char s_ui_test_arrival_disc[MAX_DISC_ID_LEN];
+static SDL_AtomicInt s_ui_test_enhancement_arrived;
 
 int player_ui_test_next_event(const char *script, size_t *cursor,
                                     SDL_Event *event) {
@@ -529,6 +533,16 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         s_ui_test_pick_count = count;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
+        return 1;
+    }
+    /* ENHANCEMENT_ARRIVES=<disc ID>: the title's own Ace declaration appears in the user's
+       enhancements folder at this step, as one copied in while the player runs. The player
+       reads it at its next library synchronization, not here. */
+    if (strncmp(token, "ENHANCEMENT_ARRIVES=", 20) == 0) {
+        if (!token[20] || strlen(token + 20) >= sizeof(s_ui_test_arrival_disc)) return -1;
+        snprintf(s_ui_test_arrival_disc, sizeof(s_ui_test_arrival_disc), "%s", token + 20);
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES;
         return 1;
     }
     if (strncmp(token, "DROP_FILE=", 10) == 0) {
@@ -1092,6 +1106,35 @@ static unsigned s_ui_test_catalog_reload_count;
 static unsigned s_ui_test_catalog_reload_completed;
 static bool s_ui_test_catalog_reload_started;
 static bool s_ui_test_catalog_reload_failed;
+
+/* ENHANCEMENT_ARRIVES: <data root>/enhancements/<disc>-60hz.json for the game's library title
+   id, the file a user copies in (docs/ENHANCEMENT_CONTRACT.md section 9.4). */
+static bool player_ui_test_write_enhancement(const PlayerApp *app, const char *disc_id) {
+    char root[NK_MAX_PATH];
+    char folder[NK_MAX_PATH];
+    char path[NK_MAX_PATH];
+    char leaf[MAX_DISC_ID_LEN];
+    const GameRecord *game = NULL;
+    for (int i = 0; i < app->game_count && i < MAX_LIBRARY_GAMES; i++) {
+        if (strcmp(app->games[i].disc_id, disc_id) == 0) game = &app->games[i];
+    }
+    if (!game || !game->title_id[0] || !player_app_data_root(app, root, sizeof(root))) {
+        return false;
+    }
+    snprintf(leaf, sizeof(leaf), "%s", disc_id);
+    for (char *c = leaf; *c; c++) {
+        if (*c >= 'A' && *c <= 'Z') *c = (char)(*c - 'A' + 'a');
+    }
+    int n = snprintf(folder, sizeof(folder), "%s/enhancements", root);
+    if (n < 0 || (size_t)n >= sizeof(folder) || !nk_platform_mkdir_p(folder)) return false;
+    n = snprintf(path, sizeof(path), "%s/%s-60hz.json", folder, leaf);
+    if (n < 0 || (size_t)n >= sizeof(path)) return false;
+    FILE *f = nk_fopen_utf8(path, "wb");
+    if (!f) return false;
+    int wrote = fprintf(f, "{\"id\": \"fixture-60hz\", \"target_title_id\": \"%s\"}",
+                        game->title_id);
+    return (fclose(f) == 0) & (wrote > 0);
+}
 
 void player_ui_test_init(PlayerUiTest *t) {
     memset(t, 0, sizeof(*t));
@@ -1936,6 +1979,17 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                 *running = false;
             }
         } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES) {
+            bool wrote = player_ui_test_write_enhancement(app, s_ui_test_arrival_disc);
+            printf("[PLAYER_UI_TEST] enhancement_arrives disc=%s result=%s\n",
+                   s_ui_test_arrival_disc, wrote ? "PASS" : "FAIL");
+            SDL_SetAtomicInt(&s_ui_test_enhancement_arrived, 1);
+            if (!wrote) {
+                t->failed = true;
+                t->quit_queued = true;
+                *running = false;
+            }
+        } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_GAME_EXIT) {
             /* Only the process is faked: from here player_app_monitor_game_session
                sees a session that has ended and takes its real exit path. The run
@@ -2299,6 +2353,17 @@ void player_ui_test_report_pick_taken(const char *what) {
 
 void player_ui_test_hold_disc_check(void) {
     const char *hold = getenv("NK_UI_TEST_DISC_CHECK_HOLD_MS");
+    if (hold && strcmp(hold, "arrival") == 0) {
+        /* Until the script's ENHANCEMENT_ARRIVES has run, so the check's library
+           synchronization is the first to read the declaration. The bound only keeps a
+           script without that step from hanging; the run's own timeout reports it. */
+        uint64_t expired = SDL_GetTicks() + 60000u;
+        while (SDL_GetAtomicInt(&s_ui_test_enhancement_arrived) == 0 &&
+               SDL_GetTicks() < expired) {
+            SDL_Delay(1u);
+        }
+        return;
+    }
     if (hold && hold[0]) SDL_Delay((Uint32)strtoul(hold, NULL, 10));
 }
 

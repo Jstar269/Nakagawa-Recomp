@@ -191,8 +191,11 @@ focus, by key, pad or pointer, is scrolled fully into view, by the least it take
 list inside a page that scrolls, up to `NK_UI_FOCUS_SCROLL_DEPTH` deep) every container around the control scrolls,
 the innermost first, each to show what the one inside it shows of the control. A move is judged on the layout
 before it, and a page that describes its focused control changes height with the focus, so the two layouts after a
-focus change bring the focused control into view again where they put it (`NK_UI_FOCUS_REVEAL_FRAMES`). The
-launcher draws at 60 Hz while a list, or anything else, still moves (`player_ui_nk_wait_ms`) and waits for input
+focus change bring the focused control into view again where they put it (`NK_UI_FOCUS_REVEAL_FRAMES`). Later, a
+page can still change shape under the focused control on its own (a card appears above it, or a library refresh
+moves the title page's Play mode beside PLAY): a focused control the screen showed whole that a layout moves out of
+view is scrolled back into view, focus unchanged, while one the user scrolled away from stays where they scrolled.
+The launcher draws at 60 Hz while a list, or anything else, still moves (`player_ui_nk_wait_ms`) and waits for input
 again once it settles. A wheel over anything else is
 the screen's own: the library turns its page with it. Only the lines a long list shows are laid out, with spacers
 for the rest, so its length costs nothing (`test_scroll_container` in `tests/native/test_nk_ui_core.c`).

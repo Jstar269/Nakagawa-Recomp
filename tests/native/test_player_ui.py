@@ -9807,6 +9807,99 @@ class NativePlayerUiTests(unittest.TestCase):
                     else:
                         self.assertIn(trail[-1], offer, f"{label}: offer unreachable: {trail}")
 
+    def focus_ring_strokes(self, shot: Path) -> list[list[int]]:
+        """The rows of the focus ring's horizontal strokes in the page's right column, above
+        the prompt bar: each run of at most three adjacent rows of the ring's blue. Taller runs
+        are a filled button of the same blue (BUILD PACKAGE, or the focused button's face)."""
+        width, height, bits, pixels = read_bmp(shot)
+        step = bits // 8
+        stride = (width * step + 3) & ~3
+        rows = [pixels[i:i + width * step] for i in range(0, height * stride, stride)]
+        if struct.unpack_from("<i", shot.read_bytes(), 22)[0] > 0:
+            rows.reverse()  # positive BMP height stores the bottom row first
+        divider = next((y for y in range(height - 1, height // 2, -1)
+                        if rows[y].count(bytes.fromhex("2d231c")) > width * .95), height)
+        blue = bytes.fromhex("f09f6b")
+        runs: list[list[int]] = []
+        for y in range(divider):
+            if rows[y][width // 2 * step:].count(blue) < 65:
+                continue
+            if runs and y == runs[-1][-1] + 1:
+                runs[-1].append(y)
+            else:
+                runs.append([y])
+        return [run for run in runs if len(run) <= 3]
+
+    def test_next_ui_play_mode_moved_by_a_library_refresh_stays_in_view(self) -> None:
+        """#4505 review: Play mode is focused in the scrolled ENHANCEMENTS card of a disc just
+        added, and the game's own Ace declaration arrives while the disc check runs. The
+        check's library synchronization reads it and moves Play mode up beside the primary
+        action, long after focus last moved. Focus stays on Play mode and the page scrolls it
+        back into view, its ring whole, at 960x540 with 150 % text."""
+        with tempfile.TemporaryDirectory(prefix=".ace-arrives-", dir=ROOT) as tmp:
+            iso_path = Path(tmp) / "synthetic.iso"
+            create_test_iso_with_executables(
+                iso_path, build_plain_mips_elf(), disc_id="TEST00043",
+                title="Synthetic Checked Disc")
+            iso = iso_path.read_bytes()
+            # An imported disc list, so the check runs with or without the bundled one.
+            disc_list = ("<?xml version=\"1.0\"?>\n<datafile>\n<header><name>Synthetic</name>"
+                         "<version>1</version></header>\n<game name=\"Synthetic Checked Disc\">"
+                         f"<rom name=\"synthetic.iso\" size=\"{len(iso)}\" "
+                         f"crc=\"{zlib.crc32(iso):08x}\" "
+                         f"sha1=\"{hashlib.sha1(iso).hexdigest()}\"/></game>\n</datafile>\n")
+            down, up = ("KEY_DOWN", "WAIT_MS=120"), ("KEY_UP", "WAIT_MS=120")
+            # Add the disc, open its page (the library's third tile), then down into the
+            # ENHANCEMENTS card and back up to Play mode, the card's first row.
+            opened = ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
+                      "KEY_RETURN", "WAIT_MS=400", "KEY_RIGHT", "WAIT_MS=100", "KEY_RIGHT",
+                      "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400") + down * 4 + up * 2
+            # Ace saved for the title with 60 FPS off, and every Enhanced part set, so the
+            # card's description runs to several lines.
+            parts = {"ssaa": "2", "texscale": "2", "depth": "32", "upscale": "fsr1",
+                     "peak": "limit", "load": "auto", "shadow": "soft", "pad": "late",
+                     "readout": "on"}
+            settings = {"fps_cap": -1, "text_size": 150, "title_play": {
+                "TEST00043": {"mode": "ace", "logic_60": "off", **parts}}}
+            shots = {arrives: Path(tmp) / f"arrives-{arrives}.bmp" for arrives in (False, True)}
+            runs = {}
+            for arrives, shot in shots.items():
+                events = opened + (("ENHANCEMENT_ARRIVES=TEST00043",) if arrives else ()) + (
+                    "WAIT_MS=3000",)
+                runs[arrives] = self.next_ui_run(
+                    "library", events, drop_bytes=("synthetic.iso", iso), disc_list=disc_list,
+                    env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "arrival" if arrives
+                               else "1500"},
+                    settings=settings, screenshot_path=shot, width=960, height=540)
+            strokes = {arrives: self.focus_ring_strokes(shot) for arrives, shot in shots.items()}
+        for arrives, run in runs.items():
+            stdout = str(run["stdout"])
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            label = f"declaration arrives={arrives}"
+            self.assertEqual(re.findall(r"^\[PLAYER\] DISC_CHECK disc=(\S+) result=(\S+)",
+                                        stdout, re.M), [("TEST00043", "HASHED")], label)
+            self.assertEqual((frames[-1]["next_route"], frames[-1]["selected_disc"]),
+                             ("2", "TEST00043"), f"{label}: still on the title page")
+            self.assertEqual(frames[-1]["next_focus"], self.TITLE_PLAY_MODE,
+                             f"{label}: focus stays on Play mode")
+            tags = re.findall(r"next_ui_enhancement_tag disc=TEST00043 tag=(\S+)", stdout)
+            self.assertEqual(tags, ["none", "Experimental"] if arrives else ["none"], label)
+            runs_of_rows = strokes[arrives]
+            self.assertGreaterEqual(len(runs_of_rows), 2,
+                                    f"{label}: one stroke of the ring, the other clipped: "
+                                    f"{runs_of_rows}")
+            self.assertGreaterEqual(runs_of_rows[-1][0] - runs_of_rows[0][-1], 30,
+                                    f"{label}: no whole button between the strokes: "
+                                    f"{runs_of_rows}")
+        arrived = str(runs[True]["stdout"])
+        self.assertIn("enhancement_arrives disc=TEST00043 result=PASS", arrived)
+        self.assertLess(arrived.index("enhancement_arrives disc=TEST00043"),
+                        arrived.index("DISC_CHECK disc=TEST00043"),
+                        "the declaration arrived while the check ran")
+        self.assertLess(strokes[True][0][0], strokes[False][0][0],
+                        "Play mode moved up the page beside the primary action")
+
     def test_next_ui_title_play_mode_button_steps_its_modes(self) -> None:
         """#2055: the title page's Play mode button steps Library default, Authentic, Enhanced
         and, only for a game with a package of its own, Ace; the choice is saved for that game

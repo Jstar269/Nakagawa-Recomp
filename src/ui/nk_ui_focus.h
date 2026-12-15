@@ -103,7 +103,8 @@ bool nk_ui_focus_register_scroller(NkUiFocusGraph *graph, const NkUiFocusScrolle
    keep what they were registered with. For the two layouts after focus changed, the
    focused entry is brought into view again where this layout put it: a page that
    describes its focused control changes shape with the focus, after the move was
-   judged. */
+   judged. After that, a focused entry the last layout showed whole that this one moves
+   out of view in its content is brought into view again; a scroll alone moves nothing. */
 void nk_ui_focus_place(NkUiFocusGraph *graph,
                        bool (*rect_of)(void *user, NkUiId id, NkUiRect *rect),
                        bool (*scroll_of)(void *user, NkUiId id, float *scroll_y,
