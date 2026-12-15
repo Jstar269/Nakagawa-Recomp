@@ -620,9 +620,73 @@ static PlayerUiAction library_demos(NkUi *ui, const PlayerUiLibraryModel *model,
 /* Whether the heading row holds the LIBRARY heading beside everything else it
    shows (count, FIND, SORT, the update notice, the rebuild line and the pager)
    in `room` across. */
+static float library_rebuild_buttons_width(NkUi *ui, const PlayerUiLibraryModel *model) {
+    uint32_t small = NK_UI_BUTTON_SMALL;
+    float used = 0.0f;
+    if (model->rebuild_notice_offers_all) {
+        used += 2.0f * NK_UI_SPACE_3 + nk_ui_button_width(ui, NK_UI_STR(LIBRARY_REBUILD_ALL), small) +
+                nk_ui_button_width(ui, NK_UI_STR(LIBRARY_HIDE), small);
+    }
+    if (model->rebuild_notice_offers_queue) {
+        used += NK_UI_SPACE_3 + nk_ui_button_width(ui, NK_UI_STR(LIBRARY_QUEUE), small);
+    }
+    return used;
+}
+
+/* The rebuild line: games an older Nakagawa built, with Rebuild all and Hide, or the
+   build queue's state, with Queue, which opens it. Never the default focus: that stays
+   on the first card. In the heading row its text is one line; on a line of its own
+   (`max_width` > 0) it breaks to fit beside its buttons. */
+static void library_rebuild_line(NkUi *ui, const PlayerUiLibraryModel *model, float max_width,
+                                 PlayerUiAction *result) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    /* On its own line the row spans the page, so its text wraps beside the buttons. */
+    NkUiLayout notice = layout_make(NK_UI_LAYOUT_ROW,
+                                    max_width > 0.0f ? sizing_grow() : sizing_fit(),
+                                    sizing_fit(), NK_UI_SPACE_3);
+    notice.align_y = NK_UI_ALIGN_CENTER;
+    if (!nk_ui_begin_container(ui, LIBRARY_ID_REBUILD, &notice, NULL)) return;
+    {
+        NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION, theme->warning);
+        text.wrap = max_width > 0.0f;
+        if (max_width > 0.0f) {
+            /* nk_ui_text_break splits only a word wider than the room; the wrap does the
+               rest. */
+            float room = max_width - library_rebuild_buttons_width(ui, model);
+            nk_ui_text(ui, LIBRARY_ID_REBUILD_TEXT,
+                       nk_ui_text_break(ui, model->rebuild_notice, &text,
+                                        room > 80.0f ? room : 80.0f),
+                       &text);
+        } else {
+            nk_ui_text(ui, LIBRARY_ID_REBUILD_TEXT, model->rebuild_notice, &text);
+        }
+    }
+    if (model->rebuild_notice_offers_all) {
+        if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_REBUILD_ALL, NK_UI_STR(LIBRARY_REBUILD_ALL),
+                         NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
+            result->kind = PLAYER_UI_ACTION_REBUILD;
+            result->primary = (PlayerUiPrimaryAction)PLAYER_UI_REBUILD_ALL;
+        }
+        if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_REBUILD_HIDE, NK_UI_STR(LIBRARY_HIDE),
+                         NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
+            result->kind = PLAYER_UI_ACTION_REBUILD;
+            result->primary = (PlayerUiPrimaryAction)PLAYER_UI_REBUILD_HIDE_BANNER;
+        }
+    }
+    if (model->rebuild_notice_offers_queue) {
+        if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_QUEUE, NK_UI_STR(LIBRARY_QUEUE),
+                         NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
+            result->kind = PLAYER_UI_ACTION_QUEUE;
+            result->primary = (PlayerUiPrimaryAction)PLAYER_UI_QUEUE_OPEN;
+        }
+    }
+    nk_ui_end_container(ui);
+}
+
+/* `with_rebuild`: whether the rebuild line is counted in the row, or has a line of its own. */
 static bool library_heading_fits(NkUi *ui, const PlayerUiLibraryModel *model,
                                  const char *count_text, bool has_games, size_t page_count,
-                                 float room) {
+                                 float room, bool with_rebuild) {
     NkUiTextStyle heading = nk_ui_type(NK_UI_TYPE_DISPLAY, 0u);
     NkUiTextStyle caption = nk_ui_type(NK_UI_TYPE_CAPTION, 0u);
     NkUiTextStyle label = nk_ui_type(NK_UI_TYPE_LABEL_S, 0u);
@@ -647,16 +711,10 @@ static bool library_heading_fits(NkUi *ui, const PlayerUiLibraryModel *model,
                 NK_UI_SPACE_3 +
                 nk_ui_button_width(ui, model->verify_offers_cancel ? NK_UI_STR(LIBRARY_CANCEL) : NK_UI_STR(LIBRARY_HIDE), small);
     }
-    if (model->rebuild_notice != NULL && model->rebuild_notice[0] != '\0') {
+    if (with_rebuild && model->rebuild_notice != NULL && model->rebuild_notice[0] != '\0') {
         caption.wrap = false;
-        used += NK_UI_SPACE_4 + nk_ui_text_width(ui, model->rebuild_notice, &caption);
-        if (model->rebuild_notice_offers_all) {
-            used += 2.0f * NK_UI_SPACE_3 + nk_ui_button_width(ui, NK_UI_STR(LIBRARY_REBUILD_ALL), small) +
-                    nk_ui_button_width(ui, NK_UI_STR(LIBRARY_HIDE), small);
-        }
-        if (model->rebuild_notice_offers_queue) {
-            used += NK_UI_SPACE_3 + nk_ui_button_width(ui, NK_UI_STR(LIBRARY_QUEUE), small);
-        }
+        used += NK_UI_SPACE_4 + nk_ui_text_width(ui, model->rebuild_notice, &caption) +
+                library_rebuild_buttons_width(ui, model);
     }
     if (page_count > 1u) {
         used += NK_UI_SPACE_4 + nk_ui_button_width(ui, NK_UI_STR(LIBRARY_PREVIOUS), small) + NK_UI_SPACE_3 +
@@ -751,6 +809,13 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
         } else {
             (void)snprintf(count_text, sizeof(count_text), NK_UI_STR(LIBRARY_NO_GAMES));
         }
+        /* The rebuild line sits in the heading row when the whole row fits with the
+           LIBRARY heading; otherwise it has a line of its own under the row, so its
+           text is never drawn over the row's controls and the heading stays. */
+        bool has_rebuild = model->rebuild_notice != NULL && model->rebuild_notice[0] != '\0';
+        bool rebuild_inline = has_rebuild &&
+            library_heading_fits(ui, model, count_text, has_games, page_count,
+                                 width - 2.0f * gutter, true);
         /* Heading row: the screen name, its count, and the pager when needed. */
         layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_4);
         layout.align_y = NK_UI_ALIGN_END;
@@ -759,7 +824,7 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                the heading do not fit across it (a larger text size), the heading
                is left out, as Settings leaves its own out of a short window. */
             if (library_heading_fits(ui, model, count_text, has_games, page_count,
-                                     width - 2.0f * gutter)) {
+                                     width - 2.0f * gutter, rebuild_inline)) {
                 nk_ui_text_role(ui, LIBRARY_ID_HEADING, NK_UI_STR(LIBRARY_HEADING), NK_UI_TYPE_DISPLAY,
                                 theme->paper);
             }
@@ -823,40 +888,7 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                     nk_ui_end_container(ui);
                 }
             }
-            /* Games an older Nakagawa built: one line with Rebuild all and
-               Hide, or the build queue's count while it runs, with Queue,
-               which opens it. Never the default focus: that stays on the
-               first card. */
-            if (model->rebuild_notice != NULL && model->rebuild_notice[0] != '\0') {
-                NkUiLayout notice = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                                NK_UI_SPACE_3);
-                notice.align_y = NK_UI_ALIGN_CENTER;
-                if (nk_ui_begin_container(ui, LIBRARY_ID_REBUILD, &notice, NULL)) {
-                    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION, theme->warning);
-                    text.wrap = false;
-                    nk_ui_text(ui, LIBRARY_ID_REBUILD_TEXT, model->rebuild_notice, &text);
-                    if (model->rebuild_notice_offers_all) {
-                        if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_REBUILD_ALL, NK_UI_STR(LIBRARY_REBUILD_ALL),
-                                         NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-                            result.kind = PLAYER_UI_ACTION_REBUILD;
-                            result.primary = (PlayerUiPrimaryAction)PLAYER_UI_REBUILD_ALL;
-                        }
-                        if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_REBUILD_HIDE, NK_UI_STR(LIBRARY_HIDE),
-                                         NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-                            result.kind = PLAYER_UI_ACTION_REBUILD;
-                            result.primary = (PlayerUiPrimaryAction)PLAYER_UI_REBUILD_HIDE_BANNER;
-                        }
-                    }
-                    if (model->rebuild_notice_offers_queue) {
-                        if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_QUEUE, NK_UI_STR(LIBRARY_QUEUE),
-                                         NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-                            result.kind = PLAYER_UI_ACTION_QUEUE;
-                            result.primary = (PlayerUiPrimaryAction)PLAYER_UI_QUEUE_OPEN;
-                        }
-                    }
-                    nk_ui_end_container(ui);
-                }
-            }
+            if (rebuild_inline) library_rebuild_line(ui, model, 0.0f, &result);
             if (page_count > 1u) {
                 NkUiLayout pager = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                                NK_UI_SPACE_3);
@@ -882,6 +914,9 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                 }
             }
             nk_ui_end_container(ui);
+        }
+        if (has_rebuild && !rebuild_inline) {
+            library_rebuild_line(ui, model, width - 2.0f * gutter, &result);
         }
 
         /* A library.json a newer Nakagawa saved is kept as it is, not shown as an
@@ -915,6 +950,7 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                          NK_UI_BODY_PAD_TOP - NK_UI_BODY_PAD_BOTTOM -
                          library_heading_row_height(nk_ui_text_scale(ui)) - NK_UI_SPACE_4 -
                          (has_notice ? LIBRARY_NOTICE_ROW_HEIGHT : 0.0f) -
+                         (has_rebuild && !rebuild_inline ? LIBRARY_NOTICE_ROW_HEIGHT : 0.0f) -
                          library_demos_height(demo_count, columns, nk_ui_text_scale(ui));
             PlayerUiAction empty = library_empty(ui, room >= LIBRARY_EMPTY_CARD_HEIGHT,
                                                   model->host);

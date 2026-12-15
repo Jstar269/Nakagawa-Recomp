@@ -356,7 +356,9 @@ struct PlayerUiNk {
     bool rebuild_pushed;
     bool rebuild_focus_pending;
     char rebuild_text[256];
-    char rebuild_notice[96];
+    /* The library's rebuild line (player_app_rebuild_banner_text): its longest sentence,
+       the queue waiting for another job, with a count of three digits, is 96 bytes. */
+    char rebuild_notice[160];
     /* the content import notice, the failed automatic save backup, the data folder notice, the
        library file's notice, the drop summary, what the command line had that was ignored
        (player_cli_notice) and the first move's kept copies, together */

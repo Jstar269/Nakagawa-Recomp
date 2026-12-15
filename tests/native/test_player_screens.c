@@ -2217,6 +2217,157 @@ static void test_library_centres_in_a_wide_window(void) {
     nk_ui_destroy(ui);
 }
 
+static NkUiTextSize screen_test_wide_measure(void *user, int font, int px, const char *text,
+                                             size_t length);
+static NkUiViewport launcher_viewport(int width, int height, float display_scale);
+static bool draw_text_of(const NkUiDrawList *draw, NkUiId id, char *out, size_t cap);
+
+/* The union of every command drawn for `id` (device px); false when none is. Text only when
+   `text_only`. */
+static bool library_drawn_box(const NkUiDrawList *draw, NkUiId id, bool text_only, int box[4],
+                              bool *clipped) {
+    bool any = false;
+    if (clipped != NULL) *clipped = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->element_id != id || (text_only && cmd->kind != NK_UI_DRAW_TEXT)) continue;
+        if (cmd->bounds[2] <= cmd->bounds[0] || cmd->bounds[3] <= cmd->bounds[1]) continue;
+        if (clipped != NULL &&
+            (cmd->clip[0] > cmd->bounds[0] || cmd->clip[1] > cmd->bounds[1] ||
+             cmd->clip[2] < cmd->bounds[2] || cmd->clip[3] < cmd->bounds[3])) {
+            *clipped = true;
+        }
+        if (!any || cmd->bounds[0] < box[0]) box[0] = cmd->bounds[0];
+        if (!any || cmd->bounds[1] < box[1]) box[1] = cmd->bounds[1];
+        if (!any || cmd->bounds[2] > box[2]) box[2] = cmd->bounds[2];
+        if (!any || cmd->bounds[3] > box[3]) box[3] = cmd->bounds[3];
+        any = true;
+    }
+    return any;
+}
+
+/* `text` without its spaces and line breaks, in `out`. */
+static void library_squeeze(const char *text, char *out, size_t cap) {
+    size_t n = 0u;
+    for (; text != NULL && *text != '\0' && n + 1u < cap; ++text) {
+        if (*text != ' ' && *text != '\n') out[n++] = *text;
+    }
+    if (cap > 0u) out[n] = '\0';
+}
+
+/* #4507: the library's rebuild line, in every state it has, at 1280x720 / 100 %, 960x540 /
+   150 % and 640x480 / 150 % text, with glyphs as wide as the mono face, and once with a
+   longer, accented sentence as a translation would make it. Its text is drawn whole and
+   unclipped inside the window, never over a control of the heading row (FIND, SORT, its own
+   Queue or Rebuild all and Hide, the pager), the heading, the count or a card, and the
+   LIBRARY heading stays. A sentence the row has no room for gets a line of its own under
+   the row. */
+static void test_library_queue_line_fits(void) {
+    static const struct { const char *text; bool queue; } lines[] = {
+        {"Building 1 of 5", true},
+        {"The build queue is paused. 5 games are waiting.", true},
+        {"The build queue goes on when the Build for Android has finished. 5 games are waiting.",
+         true},
+        {"The build queue goes on when the build or download that is running ends. "
+         "999 games are waiting.", true},
+        {"5 games were built by an older Nakagawa.", false},
+        {"[\xC5\xA2\xC4\xA5\xC3\xA9 \xC6\x80\xC5\xA9\xC3\xAE\xC4\xBC\xC4\x91 "
+         "q\xC5\xA9\xC3\xA9\xC5\xA9\xC3\xA9 \xC4\x9F\xC5\x8D\xC3\xA9\xC5\xA1 \xC5\x8D\xC3\xB1 "
+         "\xC5\xB5\xC4\xA5\xC3\xA9\xC3\xB1 \xC5\xA3\xC4\xA5\xC3\xA9 \xC6\x81\xC5\xA9\xC3\xAE"
+         "\xC4\xBC\xC4\x91 \xC6\x92\xC5\x8D\xC5\x95 \xC4\x80\xC3\xB1\xC4\x91\xC5\x95\xC5\x8D"
+         "\xC3\xAE\xC4\x91 \xC4\xA5\xC3\xA0\xC5\xA1 \xC6\x92\xC3\xAE\xC3\xB1\xC3\xAE\xC5\xA1"
+         "\xC4\xA5\xC3\xA9\xC4\x91. 5 \xC4\x9F\xC3\xA0m\xC3\xA9\xC5\xA1 \xC3\xA0\xC5\x95\xC3\xA9 "
+         "\xC5\xB5\xC3\xA0\xC3\xAE\xC5\xA3\xC3\xAE\xC3\xB1\xC4\x9F. \xC4\x93\xC4\x93\xC4\x93"
+         "\xC4\x93\xC4\x93\xC4\x93\xC4\x93\xC4\x93\xC4\x93\xC4\x93]", true},
+    };
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
+    static const NkUiId controls[] = {
+        PLAYER_UI_ID_LIBRARY_FIND, PLAYER_UI_ID_LIBRARY_SORT, PLAYER_UI_ID_LIBRARY_QUEUE,
+        PLAYER_UI_ID_LIBRARY_REBUILD_ALL, PLAYER_UI_ID_LIBRARY_REBUILD_HIDE,
+        PLAYER_UI_ID_LIBRARY_PAGE_PREVIOUS, PLAYER_UI_ID_LIBRARY_PAGE_NEXT,
+        NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000007u),   /* the page label */
+        NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000022u),   /* the LIBRARY heading */
+        NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000123u),   /* the count */
+        PLAYER_UI_ID_LIBRARY_ITEM(0u)};
+    const NkUiId line_id = NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000009u);
+    const NkUiId heading_id = NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000022u);
+    for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        for (size_t l = 0u; l < sizeof(lines) / sizeof(lines[0]); ++l) {
+            NkUiConfig config;
+            NkUiTextBackend text = screen_test_text_backend();
+            NkUiViewport viewport = launcher_viewport(sizes[s].w, sizes[s].h, 1.0f);
+            NkUiScale scale;
+            PlayerUiLibraryModel model;
+            const NkUiDrawList *draw = NULL;
+            char drawn[512];
+            char want[512];
+            char got[512];
+            int line[4] = {0, 0, 0, 0};
+            bool clipped = false;
+            bool ok = true;
+            NkUi *ui;
+            viewport.text_size_pct = sizes[s].pct;
+            scale = nk_ui_scale_for_viewport(&viewport);
+            text.measure = screen_test_wide_measure;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            config.text = &text;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create the library line UI");
+            if (ui == NULL) return;
+            nk_ui_set_viewport(ui, &viewport);
+            memset(&model, 0, sizeof(model));
+            model.titles = k_titles;
+            model.title_count = sizeof(k_titles) / sizeof(k_titles[0]);
+            model.page_size = player_ui_library_page_size_at(
+                scale.logical_w, scale.logical_h, nk_ui_text_scale(ui), false,
+                player_ui_library_demo_count(model.titles, model.title_count), &model.columns);
+            model.logical_width = scale.logical_w;
+            model.logical_height = scale.logical_h;
+            model.page_label = "Page 1 of 2";
+            model.sort_label = "Recently played";
+            model.rebuild_notice = lines[l].text;
+            model.rebuild_notice_offers_queue = lines[l].queue;
+            model.rebuild_notice_offers_all = !lines[l].queue;
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_library(ui, &model);
+                draw = end_frame(ui);
+            }
+            ok = library_drawn_box(draw, line_id, true, line, &clipped) && !clipped &&
+                 line[0] >= 0 && line[1] >= 0 && line[2] <= sizes[s].w && line[3] <= sizes[s].h;
+            library_squeeze(lines[l].text, want, sizeof(want));
+            library_squeeze(draw_text_of(draw, line_id, drawn, sizeof(drawn)) ? drawn : "", got,
+                            sizeof(got));
+            ok = ok && strcmp(want, got) == 0;
+            for (size_t c = 0u; ok && c < sizeof(controls) / sizeof(controls[0]); ++c) {
+                int box[4] = {0, 0, 0, 0};
+                if (!library_drawn_box(draw, controls[c], false, box, NULL)) continue;
+                if (line[0] < box[2] && box[0] < line[2] && line[1] < box[3] && box[1] < line[3]) {
+                    fprintf(stderr, "  the line overlaps element 0x%08X at %dx%d/%d%%: \"%s\"\n",
+                            (unsigned)controls[c], sizes[s].w, sizes[s].h, sizes[s].pct,
+                            lines[l].text);
+                    ok = false;
+                }
+            }
+#ifndef NK_UI_PSEUDO_LAYOUT_TEST
+            ok = ok && draw_text_of(draw, heading_id, drawn, sizeof(drawn));
+#else
+            (void)heading_id;
+#endif
+            if (!ok) {
+                fprintf(stderr, "  library line at %dx%d/%d%%: \"%s\" drawn \"%s\" at %d,%d-%d,%d%s\n",
+                        sizes[s].w, sizes[s].h, sizes[s].pct, lines[l].text, got, line[0], line[1],
+                        line[2], line[3], clipped ? " clipped" : "");
+            }
+            CHECK(ok, "the library's rebuild line is whole, unclipped, over no control, and the "
+                      "LIBRARY heading stays");
+            nk_ui_destroy(ui);
+        }
+    }
+}
+
 /* The library's SORT button names the sort and asks for the next one; there
    is none without games or without a sort. */
 static void test_library_sort_button(void) {
@@ -14066,6 +14217,7 @@ int main(int argc, char **argv) {
     test_library_render_notices();
     test_title_render_notice_full_text();
     test_library_centres_in_a_wide_window();
+    test_library_queue_line_fits();
     test_library_sort_button();
     test_library_find_box();
     test_library_find_box_is_the_shared_keyboard();
