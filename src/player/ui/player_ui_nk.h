@@ -289,9 +289,11 @@ typedef enum {
     PLAYER_UI_REBUILD_TITLE          /* the title page's Rebuild (.title_index) */
 } PlayerUiRebuildOp;
 
-/* The once-per-update prompt (two choices) and the launch reminder: one
+/* The update, library, launch and game page confirmations: one
    sentence each, with the primary choice focused first. */
 typedef struct {
+    bool offer_others;
+    PlayerUiRebuildOp origin;   /* ALL or TITLE for the extra confirmation from a page */
     const char *title;          /* the reminder: the game's name; NULL for the prompt */
     const char *text;
     float logical_width;
@@ -1457,6 +1459,7 @@ enum {
     PLAYER_UI_ID_LIBRARY_REBUILD_ALL = 0x4530u,       /* the older-build banner's Rebuild all */
     PLAYER_UI_ID_LIBRARY_REBUILD_HIDE = 0x4531u,      /* the older-build banner's Hide */
     PLAYER_UI_ID_REBUILD_PRIMARY = 0x4532u,           /* Rebuild all / Rebuild now */
+    PLAYER_UI_ID_REBUILD_OTHERS = 0x4534u,
     PLAYER_UI_ID_REBUILD_SECOND = 0x4533u,            /* Later / Play anyway */
     PLAYER_UI_ID_TITLE_REBUILD = 0x2021u,             /* the title page's Rebuild */
     PLAYER_UI_ID_TITLE_QUEUE = 0x2022u,               /* Add to / Remove from queue */

@@ -355,6 +355,8 @@ struct PlayerUiNk {
        open; Back closing it answers with the second choice. */
     bool rebuild_pushed;
     bool rebuild_focus_pending;
+    PlayerUiRebuildOp rebuild_origin;
+    char rebuild_disc[MAX_DISC_ID_LEN];
     char rebuild_text[256];
     char rebuild_notice[96];
     /* the content import notice, the failed automatic save backup, the data folder notice, the
@@ -373,7 +375,9 @@ struct PlayerUiNk {
     size_t queue_first;
     PlayerUiQueueRow queue_rows[PLAYER_UI_QUEUE_ROW_CAP];
     char queue_status[PLAYER_UI_QUEUE_ROW_CAP][32];
+    char queue_names[PLAYER_UI_QUEUE_ROW_CAP][384];
     char queue_follow_disc[MAX_DISC_ID_LEN];
+    char queue_follow_variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     NkUiId queue_follow_base;
     bool queue_follow_back;
     char build_queue_line[96];   /* the build card's "2 more games wait..." */
@@ -2139,12 +2143,9 @@ static size_t player_ui_queue_list(const PlayerApp *app, int *list, int *games, 
     return count;
 }
 
-static size_t player_ui_queue_find(const PlayerApp *app, const int *list, size_t total,
-                                   const char *disc_id) {
-    for (size_t i = 0u; i < total; ++i) {
-        if (strcmp(app->rebuild_queue.entries[list[i]].disc_id, disc_id) == 0) return i;
-    }
-    return total;
+static void player_ui_follow_entry(PlayerUiNk *player, const PlayerRebuildEntry *entry) {
+    snprintf(player->queue_follow_disc, sizeof(player->queue_follow_disc), "%s", entry->disc_id);
+    snprintf(player->queue_follow_variant, sizeof(player->queue_follow_variant), "%s", entry->variant);
 }
 
 /* The build queue (PLAYER_UI_ROUTE_QUEUE): a page of rows, and after Up,
@@ -2161,7 +2162,14 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
     size_t follow = total;
     size_t shown;
     if (player->queue_follow_disc[0] != '\0') {
-        follow = player_ui_queue_find(app, list, total, player->queue_follow_disc);
+        for (size_t i = 0; i < total; ++i) {
+            const PlayerRebuildEntry *entry = &queue->entries[list[i]];
+            if (strcmp(entry->disc_id, player->queue_follow_disc) == 0 &&
+                strcmp(entry->variant, player->queue_follow_variant) == 0) {
+                follow = i;
+                break;
+            }
+        }
         if (follow < total) player->queue_first = follow - follow % PLAYER_UI_QUEUE_ROW_CAP;
     }
     if (player->queue_first >= total) {
@@ -2180,7 +2188,17 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
         memset(row, 0, sizeof(*row));
         row->title = app->games[game].title_name[0] ? app->games[game].title_name
                                                     : app->games[game].disc_id;
-        row->title_index = (size_t)game;
+        if (entry->pinned) {
+            const char *mode = !entry->variant[0] ? NK_UI_STR(ADAPTER_MODE_AUTHENTIC)
+                : strchr(entry->variant, '+') ? NK_UI_STR(ADAPTER_QUEUE_BOTH)
+                : strcmp(entry->variant, app->title_enhancements[game].cull_package_id) == 0
+                    ? NK_UI_STR(ADAPTER_QUEUE_CULL) : NK_UI_STR(ADAPTER_QUEUE_TIMING);
+            snprintf(player->queue_names[r], sizeof(player->queue_names[r]), "%s - %.320s",
+                     mode, row->title);
+            row->title = player->queue_names[r];
+        }
+        /* Within the screen each row identifies a package, not just a game. */
+        row->title_index = at;
         row->building = entry->state == PLAYER_REBUILD_ACTIVE;
         if (row->building) {
             float fraction = app->build_session.is_building &&
@@ -2235,9 +2253,12 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
     result = player_ui_screen_queue(player->ui, &model);
     if (result.kind == PLAYER_UI_ACTION_QUEUE) {
         PlayerUiQueueOp op = (PlayerUiQueueOp)result.primary;
-        size_t at = result.title_index < (size_t)app->game_count
-            ? player_ui_queue_find(app, list, total, app->games[result.title_index].disc_id)
-            : total;
+        size_t at = result.title_index;
+        if (at < total && (op == PLAYER_UI_QUEUE_EARLIER || op == PLAYER_UI_QUEUE_LATER ||
+                           op == PLAYER_UI_QUEUE_REMOVE)) {
+            result.choice_index = list[at];
+            result.title_index = (size_t)list_games[at];
+        }
         if (op == PLAYER_UI_QUEUE_PAGE_BACK || op == PLAYER_UI_QUEUE_PAGE_NEXT) {
             if (op == PLAYER_UI_QUEUE_PAGE_BACK && player->queue_first >= PLAYER_UI_QUEUE_ROW_CAP) {
                 player->queue_first -= PLAYER_UI_QUEUE_ROW_CAP;
@@ -2247,16 +2268,14 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
             }
             result.kind = PLAYER_UI_ACTION_NONE;
         } else if ((op == PLAYER_UI_QUEUE_EARLIER || op == PLAYER_UI_QUEUE_LATER) && at < total) {
-            snprintf(player->queue_follow_disc, sizeof(player->queue_follow_disc), "%s",
-                     queue->entries[list[at]].disc_id);
+            player_ui_follow_entry(player, &queue->entries[list[at]]);
             player->queue_follow_base = op == PLAYER_UI_QUEUE_EARLIER
                 ? PLAYER_UI_ID_QUEUE_UP_BASE : PLAYER_UI_ID_QUEUE_DOWN_BASE;
         } else if (op == PLAYER_UI_QUEUE_REMOVE && at < total) {
             /* The next game's Remove takes the focus, or the one before. */
             size_t next = at + 1u < total ? at + 1u : at > 0u ? at - 1u : total;
             if (next < total) {
-                snprintf(player->queue_follow_disc, sizeof(player->queue_follow_disc), "%s",
-                         queue->entries[list[next]].disc_id);
+                player_ui_follow_entry(player, &queue->entries[list[next]]);
                 player->queue_follow_base = PLAYER_UI_ID_QUEUE_REMOVE_BASE;
             } else {
                 player->queue_follow_back = true;
@@ -5027,11 +5046,18 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
            a launch's reminder is up, and the route follows it, over the
            library or the title page. Back pops the route; that answers with
            the second choice (Later, Play anyway). */
-        bool rebuild_modal = player_app_rebuild_prompt_visible(app) ||
+        if (player->rebuild_origin == PLAYER_UI_REBUILD_TITLE &&
+            player_app_find_game_by_disc_id(app, player->rebuild_disc) < 0) {
+            player->rebuild_origin = PLAYER_UI_REBUILD_NONE;
+        }
+        bool rebuild_modal = player->rebuild_origin != PLAYER_UI_REBUILD_NONE ||
+                             player_app_rebuild_prompt_visible(app) ||
                              player_app_rebuild_reminder_visible(app);
         if (player->rebuild_pushed && route != PLAYER_UI_ROUTE_REBUILD) {
             player->rebuild_pushed = false;
-            if (rebuild_modal) {
+            if (player->rebuild_origin != PLAYER_UI_REBUILD_NONE) {
+                player->rebuild_origin = PLAYER_UI_REBUILD_NONE;
+            } else if (rebuild_modal) {
                 rebuild_answer.kind = PLAYER_UI_ACTION_REBUILD;
                 rebuild_answer.primary = (PlayerUiPrimaryAction)(
                     player_app_rebuild_reminder_visible(app) ? PLAYER_UI_REBUILD_PLAY_ANYWAY
@@ -5959,8 +5985,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             nk_ui_focus(player->ui, PLAYER_UI_ID_REBUILD_PRIMARY);
             player->rebuild_focus_pending = false;
         }
-        if (player_app_rebuild_reminder_visible(app)) {
-            int index = player_app_find_game_by_disc_id(app, app->outdated.reminder_disc_id);
+        model.origin = player->rebuild_origin;
+        const char *disc = model.origin == PLAYER_UI_REBUILD_TITLE ? player->rebuild_disc
+            : player_app_rebuild_reminder_visible(app) ? app->outdated.reminder_disc_id : NULL;
+        model.offer_others = player_app_rebuild_has_others(app, disc);
+        int index = disc ? player_app_find_game_by_disc_id(app, disc) : -1;
+        if (disc) {
             model.title = index >= 0 && app->games[index].title_name[0]
                 ? app->games[index].title_name : NK_UI_STR(ADAPTER_TITLE_FALLBACK);
             model.text = PLAYER_REBUILD_REMINDER_TEXT;
@@ -5973,6 +6003,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         model.logical_height = scale.logical_h;
         action = player_ui_screen_rebuild(player->ui, &model);
         if (action.kind == PLAYER_UI_ACTION_REBUILD) {
+            if (model.origin == PLAYER_UI_REBUILD_TITLE) action.title_index = (size_t)index;
+            player->rebuild_origin = PLAYER_UI_REBUILD_NONE;
             if (out_action != NULL) *out_action = action;
             (void)nk_ui_router_pop(player->router);
             player->rebuild_pushed = false;
@@ -6018,6 +6050,18 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     /* The action is handed back before the frame is finished: its route has
        already changed (a confirmation dialog closed, the rebuild prompt was
        answered), so a frame that cannot be drawn must not drop it. */
+    /* The two pages normally rebuild immediately. Only ask a second
+       question when this game (or one in the banner) has another old build. */
+    if (action.kind == PLAYER_UI_ACTION_REBUILD) {
+        PlayerUiRebuildOp op = (PlayerUiRebuildOp)action.primary;
+        bool title = op == PLAYER_UI_REBUILD_TITLE && action.title_index < (size_t)app->game_count;
+        const char *disc = title ? app->games[action.title_index].disc_id : NULL;
+        if ((title || op == PLAYER_UI_REBUILD_ALL) && player_app_rebuild_has_others(app, disc)) {
+            player->rebuild_origin = op;
+            snprintf(player->rebuild_disc, sizeof(player->rebuild_disc), "%s", disc ? disc : "");
+            action.kind = PLAYER_UI_ACTION_NONE;
+        }
+    }
     if (action.kind == PLAYER_UI_ACTION_NONE) action = rebuild_answer;
     if (out_action != NULL && action.kind != PLAYER_UI_ACTION_NONE) {
         *out_action = action;

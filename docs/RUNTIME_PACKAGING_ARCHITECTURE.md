@@ -521,8 +521,8 @@ the Python digest; `tests/native/test_player_state.c` and
 values from `package.json` alone (`nk_title_manifest_aot_package_build_identity`).
 A game can have several packages (the authentic one, and one for each Ace
 variant it was built as). Each is built on its own and records its own values,
-and the player judges the one the game's settings select, which is the one
-PLAY starts and a rebuild builds.
+and the card judges the one the game's settings select. PLAY starts that
+package and a normal rebuild builds it.
 A package whose values differ is *outdated*: rebuilding it compiles this
 version's runtime, and regenerates its C when the translator changed. These
 are exactly the components the build tools compare before they reuse a
@@ -547,6 +547,11 @@ What the player does (it suggests a rebuild and never forces one):
   answer records the version, so the prompt shows once per update.
   `rebuild_prompt_version` is an optional key: a file without it has never
   shown the prompt.
+* When a game has other old builds, the update prompt and the launch reminder
+  offer to rebuild those too. Rebuild all in the library and Rebuild on the
+  game's page open the same choice. The main button still rebuilds only the
+  version selected for play. The extra choice includes every old build the
+  player can still make for those games, even if the play mode changes later.
 * After Later, a library line ("N games were built by an older Nakagawa.")
   offers Rebuild all and Hide. Hide lasts for the session; the line comes back
   at the next start while outdated games remain.
@@ -559,7 +564,7 @@ What the player does (it suggests a rebuild and never forces one):
   A build you started on its own still opens the build card. The library line counts ("Rebuilding 2 of 5", or
   "Building 2 of 5" once the queue holds a first build) and each card shows
   its state, its place in the queue and its compile progress. The line and
-  the cards count the same games: the ones this run of the queue builds, with
+  the cards count the same packages: the ones this run of the queue builds, with
   the finished ones first, so the game behind "Rebuilding 2 of 5" is followed
   by "Queued 3 of 5". A queued game that turns out to need no build (it was
   rebuilt on its own in the meantime) leaves the run and is not counted. A
@@ -581,19 +586,21 @@ What the player does (it suggests a rebuild and never forces one):
   If that build would have opened an error card, the card appears when you return to the Library. The build
   card says how many games follow.
 * The queue survives a restart in `rebuild-queue.json` beside `settings.json`:
-  `{"format": "nakagawa-rebuild-queue", "schema_version": 2, "titles":
+  `{"format": "nakagawa-rebuild-queue", "schema_version": 3, "titles":
   [{"disc_id": "...", "kind": "build" | "rebuild", "state": "pending" |
   "done" | "missing_disc" | "failed"}]}`, in queue order. A build that was
-  running is saved as `pending` and starts again. A schema 1 file (no `kind`,
-  every title a rebuild) is read as rebuilds and rewritten as schema 2. A file
+  running is saved as `pending` and starts again. A rebuild can also name a
+  `variant` (empty for Authentic, the package ID for Ace). Without it, the
+  build follows PLAY when its turn comes. Schemas 1 (all rebuilds) and 2
+  keep that behavior and are rewritten as schema 3. A file
   with another format or an unknown member is left in place and not resumed;
   a file with a newer `schema_version` is not resumed and is never replaced or
   removed. The file goes when nothing is pending.
 * The person's Pause is the marker file `rebuild-queue-paused` beside it, there
   only while a queue is paused; its presence is the whole record and its bytes
   are never read. A paused queue's build that was running starts again only
-  after Resume. The queue file keeps the shape every released player reads, so
-  an older player resumes the queue and ignores the pause. A marker with no
+  after Resume. An older player that understands schema 2 leaves a schema 3
+  queue and its pause marker alone. A marker with no
   queue file beside it (an older player finished the queue) is removed at
   start.
 

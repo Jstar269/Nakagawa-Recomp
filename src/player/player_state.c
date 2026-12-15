@@ -3730,6 +3730,7 @@ static void player_app_choose_package_variant(GameRecord *game,
                                               const PlayerTitleEnhancement *enhancement,
                                               bool logic_60, bool cull);
 static void player_outdated_remove(PlayerApp *app, const char *disc_id);
+static int player_rebuild_active_index(const PlayerRebuildQueue *queue);
 
 static void player_app_select_package_variant(PlayerApp *app, int game_index) {
     GameRecord *game = &app->games[game_index];
@@ -3787,6 +3788,39 @@ static void player_app_choose_package_variant(GameRecord *game,
     } else {
         game->enhancement_package_id[0] = '\0';
     }
+}
+
+/* Enumerate the folders this builder can actually recreate, using the same
+   variant names as PLAY. A missing declaration rules out its old folders. */
+static bool player_build_variant(const PlayerTitleEnhancement *enhancement, int parts,
+                                 GameRecord *game) {
+    bool timing = (parts & 1) != 0;
+    bool cull = (parts & 2) != 0;
+    if ((timing && !enhancement->available) || (cull && !enhancement->cull_available)) {
+        return false;
+    }
+    player_app_choose_package_variant(game, enhancement, timing, cull);
+    return !parts || (nk_title_manifest_enhancement_variant_valid(game->enhancement_package_id) &&
+                      (parts != 3 || strchr(game->enhancement_package_id, '+')));
+}
+
+static bool player_rebuild_target(const PlayerApp *app, int index, const char *variant,
+                                  GameRecord *target) {
+    *target = app->games[index];
+    /* The command line names the parts to build. A declaration may have
+       changed since the scan, so check that they still name this variant. */
+    PlayerTitleEnhancement available = {0};
+    if (*variant) {
+        NkLaunchEnhancementSources sources;
+        player_app_enhancement_sources(app, &sources);
+        (void)player_read_title_enhancement(sources.user_root, sources.shipped_root,
+                                             target, &available);
+    }
+    for (int parts = 0; parts < 4; ++parts) {
+        if (player_build_variant(&available, parts, target) &&
+            strcmp(target->enhancement_package_id, variant) == 0) return true;
+    }
+    return false;
 }
 
 /* A change to a part or a mode at the library's level can change what every title builds. */
@@ -8910,7 +8944,8 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
    download still opens its consent card: only the user can agree to it. */
 static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                 bool show_build_view,
-                                                const char *android_apk) {
+                                                const char *android_apk,
+                                                const PlayerRebuildEntry *queued) {
     if (!app) return false;
     if (app->build_session.is_building) {
         player_app_set_error(
@@ -8921,7 +8956,13 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     }
     if (game_index < 0 || game_index >= app->game_count) return false;
     /* A build for Android is the stock package, so the entry's enhancement has no say. */
-    if (!android_apk && player_app_title_60hz_blocked(app, game_index)) {
+    GameRecord target;
+    bool pinned = queued && queued->pinned;
+    if (pinned && !player_rebuild_target(app, game_index, queued->variant, &target)) {
+        player_app_set_build_error(app, "preflight", "This build is no longer available.", "");
+        return false;
+    }
+    if (!android_apk && !pinned && player_app_title_60hz_blocked(app, game_index)) {
         player_app_set_error(
             app, "ENHANCEMENT_UNAVAILABLE", "60 FPS enhancement unavailable",
             "60 FPS game logic is on for this game, but its enhancement package is missing "
@@ -8946,8 +8987,9 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     package_builder_init_session(&app->build_session, game->disc_id, game->title_name);
     snprintf(app->build_session.enhancement_package_id,
              sizeof(app->build_session.enhancement_package_id), "%s",
-             game->enhancement_package_id);
-    app->build_session.enhancement_hook_only = game->enhancement_hook_only;
+             pinned ? target.enhancement_package_id : game->enhancement_package_id);
+    app->build_session.enhancement_hook_only = pinned ? target.enhancement_hook_only
+                                                      : game->enhancement_hook_only;
     /* This card's own image: another one can have the same disc ID. */
     snprintf(app->build_session.iso_path, sizeof(app->build_session.iso_path), "%s",
              game->iso_path);
@@ -9053,6 +9095,12 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         }
         if (!player_app_prereq_begin(app, game_index, !have_python,
                                      missing_toolchain)) return false;
+        app->prerequisites.from_queue = queued != NULL;
+        app->prerequisites.pinned = pinned;
+        if (pinned) {
+            snprintf(app->prerequisites.variant, sizeof(app->prerequisites.variant), "%s",
+                     queued->variant);
+        }
         app->android_export.resume_after_tools = android_apk != NULL;
         app->prerequisites.items = list;
         app->prerequisites.item_count = (int)list.count;
@@ -9116,7 +9164,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
 }
 
 bool player_app_start_package_build(PlayerApp *app, int game_index) {
-    return player_app_start_package_build_view(app, game_index, true, NULL);
+    return player_app_start_package_build_view(app, game_index, true, NULL, NULL);
 }
 
 bool player_app_can_build_for_android_on(const PlayerApp *app, int game_index,
@@ -9187,7 +9235,7 @@ bool player_app_start_android_export(PlayerApp *app, int game_index) {
     export_state->log_file_path[0] = '\0';
     export_state->resume_after_tools = false;
     /* The dialog shows the build, so the build card does not open. */
-    if (!player_app_start_package_build_view(app, game_index, false, export_state->apk_path) ||
+    if (!player_app_start_package_build_view(app, game_index, false, export_state->apk_path, NULL) ||
         !app->build_session.is_building) {
         return false;
     }
@@ -9468,11 +9516,16 @@ bool player_app_prereq_resume_build(PlayerApp *app) {
     }
     /* The queue's build when its entry waits on this fetch with no build yet. A pending
        entry for the same game can still be built from its own page, and stays the person's. */
-    const PlayerRebuildEntry *entry = player_app_rebuild_entry(app, &app->games[game_index]);
-    bool queued = app->rebuild_queue.active && entry && entry->state == PLAYER_REBUILD_ACTIVE &&
-                  app->rebuild_queue.build_generation == 0 &&
-                  player_app_build_session_is_prerequisite_fetch(app);
-    bool started = player_app_start_package_build_view(app, game_index, !queued, NULL);
+    int active = player_rebuild_active_index(&app->rebuild_queue);
+    const PlayerRebuildEntry *entry = active < 0 ? NULL : &app->rebuild_queue.entries[active];
+    bool queued = app->prerequisites.from_queue;
+    if (queued && (!app->rebuild_queue.active || !entry || app->rebuild_queue.build_generation ||
+                   !player_app_build_session_is_prerequisite_fetch(app) ||
+                   strcmp(entry->disc_id, app->prerequisites.disc_id) != 0 ||
+                   entry->pinned != app->prerequisites.pinned ||
+                   strcmp(entry->variant, app->prerequisites.variant) != 0)) return false;
+    bool started = player_app_start_package_build_view(app, game_index, !queued, NULL,
+                                                       queued ? entry : NULL);
     /* As the queue's own start does: the build is the queue's from here, so one that ends
        before the queue's next step still reaches the queue, not an error card. */
     if (started && queued && app->build_session.is_building) {
@@ -16385,12 +16438,21 @@ bool player_app_outdated_scan_begin(PlayerApp *app, PlayerOutdatedScan *scan) {
     for (int i = 0; i < app->game_count && scan->count < MAX_LIBRARY_GAMES; i++) {
         const GameRecord *game = &app->games[i];
         if (!player_outdated_scan_game(game)) continue;
-        snprintf(scan->disc_ids[scan->count], sizeof(scan->disc_ids[0]), "%s", game->disc_id);
+        PlayerOutdatedTitle *packages = &scan->packages[scan->count];
+        snprintf(packages->disc_id, sizeof(packages->disc_id), "%s", game->disc_id);
         snprintf(scan->iso_paths[scan->count], sizeof(scan->iso_paths[0]), "%s",
                  game->iso_path);
         /* The package PLAY starts and a rebuild builds (#4325). */
-        snprintf(scan->variants[scan->count], sizeof(scan->variants[0]), "%s",
-                 game->enhancement_package_id);
+        snprintf(packages->variant, sizeof(packages->variant), "%s", game->enhancement_package_id);
+        GameRecord candidate = {0};
+        for (int parts = 0; parts < 4 && packages->other_count < 3; ++parts) {
+            if (!player_build_variant(&app->title_enhancements[i], parts, &candidate) ||
+                strcmp(candidate.enhancement_package_id, game->enhancement_package_id) == 0) {
+                continue;
+            }
+            snprintf(packages->others[packages->other_count++], sizeof(packages->others[0]),
+                     "%s", candidate.enhancement_package_id);
+        }
         scan->count++;
     }
     app->outdated.scan_running = true;
@@ -16405,12 +16467,23 @@ void player_outdated_scan_run(PlayerOutdatedScan *scan) {
     }
     if (!scan->identity_known) return;
     for (int i = 0; i < scan->count; i++) {
-        if (!player_package_built_by_older_version(scan->user_data_root, scan->disc_ids[i],
-                                                    scan->variants[i], &scan->identity)) {
+        PlayerOutdatedTitle *packages = &scan->packages[i];
+        int old = 0;
+        for (int j = 0; j < packages->other_count; ++j) {
+            if (player_package_built_by_older_version(scan->user_data_root, packages->disc_id,
+                                                      packages->others[j], &scan->identity)) {
+                if (old != j) memcpy(packages->others[old], packages->others[j],
+                                     sizeof(packages->others[old]));
+                ++old;
+            }
+        }
+        packages->other_count = old;
+        if (!player_package_built_by_older_version(scan->user_data_root, packages->disc_id,
+                                                    packages->variant, &scan->identity)) {
             continue;
         }
         scan->outdated[i] = true;
-        scan->disc_missing[i] = scan->iso_paths[i][0] == '\0' ||
+        packages->disc_missing = scan->iso_paths[i][0] == '\0' ||
                                 !nk_platform_file_exists(scan->iso_paths[i]);
     }
 }
@@ -16449,14 +16522,12 @@ void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *s
     for (int i = 0; scan->identity_known && i < scan->count; i++) {
         /* The library may have changed while the worker read the packages. */
         if (!scan->outdated[i]) continue;
-        int index = player_app_find_game_by_disc_id(app, scan->disc_ids[i]);
-        if (index < 0 || strcmp(scan->variants[i], app->games[index].enhancement_package_id) != 0) {
+        const PlayerOutdatedTitle *title = &scan->packages[i];
+        int index = player_app_find_game_by_disc_id(app, title->disc_id);
+        if (index < 0 || strcmp(title->variant, app->games[index].enhancement_package_id) != 0) {
             continue;
         }
-        PlayerOutdatedTitle *title = &app->outdated.titles[app->outdated.count++];
-        snprintf(title->disc_id, sizeof(title->disc_id), "%s", scan->disc_ids[i]);
-        snprintf(title->variant, sizeof(title->variant), "%s", scan->variants[i]);
-        title->disc_missing = scan->disc_missing[i];
+        app->outdated.titles[app->outdated.count++] = *title;
     }
     if (app->outdated.count > 1) {
         qsort(app->outdated.titles, (size_t)app->outdated.count,
@@ -16520,7 +16591,7 @@ size_t player_app_rebuild_prompt_text(const PlayerApp *app, char *out, size_t ou
     return player_written_length(written, out_size);
 }
 
-void player_app_rebuild_prompt_answer(PlayerApp *app, bool rebuild_all) {
+static void player_rebuild_record_answer(PlayerApp *app, bool rebuild_all) {
     if (!app || !app->outdated.prompt_visible) return;
     app->outdated.prompt_visible = false;
     snprintf(app->settings.rebuild_prompt_version,
@@ -16531,19 +16602,30 @@ void player_app_rebuild_prompt_answer(PlayerApp *app, bool rebuild_all) {
     }
     player_dev_log_add(app, "rebuild", "prompt answered: %s",
                        rebuild_all ? "Rebuild all" : "Later");
+}
+
+void player_app_rebuild_prompt_answer(PlayerApp *app, bool rebuild_all) {
+    if (!app || !app->outdated.prompt_visible) return;
+    player_rebuild_record_answer(app, rebuild_all);
     if (rebuild_all) (void)player_app_rebuild_all(app);
 }
 
+/* An unpinned entry can resolve to any variant, so it cannot coexist
+   with a pinned entry for that disc. */
 static int player_rebuild_find_count(const PlayerRebuildQueue *queue, int count,
-                                     const char *disc_id) {
+                                     const char *disc_id, const char *variant) {
     for (int i = 0; queue && disc_id && i < count; i++) {
-        if (strcmp(queue->entries[i].disc_id, disc_id) == 0) return i;
+        const PlayerRebuildEntry *entry = &queue->entries[i];
+        if (strcmp(entry->disc_id, disc_id) == 0 &&
+            (!variant || !entry->pinned || strcmp(entry->variant, variant) == 0)) return i;
     }
     return -1;
 }
 
-static int player_rebuild_find(const PlayerRebuildQueue *queue, const char *disc_id) {
-    return queue ? player_rebuild_find_count(queue, queue->count, disc_id) : -1;
+static int player_rebuild_selected(const PlayerApp *app, const char *disc_id) {
+    int index = disc_id && *disc_id ? player_app_find_game_by_disc_id(app, disc_id) : -1;
+    return player_rebuild_find_count(&app->rebuild_queue, app->rebuild_queue.count, disc_id,
+                                      index < 0 ? NULL : app->games[index].enhancement_package_id);
 }
 
 static int player_rebuild_active_index(const PlayerRebuildQueue *queue) {
@@ -16705,7 +16787,8 @@ void player_app_rebuild_reminder_rebuild_now(PlayerApp *app) {
 const PlayerRebuildEntry *player_app_rebuild_entry(const PlayerApp *app,
                                                    const GameRecord *game) {
     if (!app || !game || !game->disc_id[0]) return NULL;
-    int index = player_rebuild_find(&app->rebuild_queue, game->disc_id);
+    int index = player_rebuild_find_count(&app->rebuild_queue, app->rebuild_queue.count,
+                                          game->disc_id, game->enhancement_package_id);
     return index >= 0 ? &app->rebuild_queue.entries[index] : NULL;
 }
 
@@ -16823,10 +16906,12 @@ bool player_app_rebuild_queue_save(const PlayerApp *app) {
     for (int i = 0; i < app->rebuild_queue.count; i++) {
         /* Disc IDs are checked to be plain letters, digits, - and _ when they
            are read back, so they need no escaping. */
-        fprintf(f, "%s\n    {\"disc_id\": \"%s\", \"kind\": \"%s\", \"state\": \"%s\"}",
-                i ? "," : "", app->rebuild_queue.entries[i].disc_id,
-                player_queue_kind_name(app->rebuild_queue.entries[i].kind),
-                player_rebuild_state_name(app->rebuild_queue.entries[i].state));
+        const PlayerRebuildEntry *entry = &app->rebuild_queue.entries[i];
+        fprintf(f, "%s\n    {\"disc_id\": \"%s\", \"kind\": \"%s\", \"state\": \"%s\"",
+                i ? "," : "", entry->disc_id, player_queue_kind_name(entry->kind),
+                player_rebuild_state_name(entry->state));
+        if (entry->pinned) fprintf(f, ", \"variant\": \"%s\"", entry->variant);
+        fputc('}', f);
     }
     fprintf(f, "\n  ]\n}\n");
     bool ok = fflush(f) == 0;
@@ -16877,7 +16962,7 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
     int64_t schema = 0;
     const NkJsonNode *titles = root ? nk_json_obj_get(root, "titles") : NULL;
     const char *format = root ? nk_json_get_string(nk_json_obj_get(root, "format")) : NULL;
-    if (!root || root->type != NK_JSON_OBJECT || root->u.obj.count != 3) {
+    if (!root || root->type != NK_JSON_OBJECT) {
         why = "is not a rebuild queue";
     } else if (!format || strcmp(format, PLAYER_REBUILD_QUEUE_FORMAT) != 0) {
         why = "has another format";
@@ -16887,7 +16972,7 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
     } else if (schema > PLAYER_REBUILD_QUEUE_SCHEMA_VERSION) {
         why = "was written by a newer Nakagawa";
         app->rebuild_queue.file_is_newer = true;
-    } else if (!titles || titles->type != NK_JSON_ARRAY ||
+    } else if (root->u.obj.count != 3 || !titles || titles->type != NK_JSON_ARRAY ||
                nk_json_array_count(titles) > MAX_LIBRARY_GAMES) {
         why = "has no valid title list";
     }
@@ -16899,14 +16984,18 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
         PlayerRebuildState state;
         /* Schema 1 queued only rebuilds and had no kind. */
         PlayerQueueKind kind = PLAYER_QUEUE_REBUILD;
-        size_t members = schema == 1 ? 2u : 3u;
+        const NkJsonNode *target = schema == 3 ? nk_json_obj_get(item, "variant") : NULL;
+        const char *variant = target ? nk_json_get_string(target) : NULL;
+        size_t members = schema == 1 ? 2u : target ? 4u : 3u;
         if (!item || item->type != NK_JSON_OBJECT || item->u.obj.count != members ||
             !player_rebuild_disc_id_valid(disc_id) ||
             !player_rebuild_state_from_name(
                 nk_json_get_string(nk_json_obj_get(item, "state")), &state) ||
             (schema >= 2 && !player_queue_kind_from_name(
                 nk_json_get_string(nk_json_obj_get(item, "kind")), &kind)) ||
-            player_rebuild_find_count(queue, count, disc_id) >= 0) {
+            (target && (!variant || kind != PLAYER_QUEUE_REBUILD ||
+                        (*variant && !nk_title_manifest_enhancement_variant_valid(variant)))) ||
+            player_rebuild_find_count(queue, count, disc_id, variant) >= 0) {
             why = "has an invalid title";
             break;
         }
@@ -16914,6 +17003,9 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
                  disc_id);
         queue->entries[count].state = state;
         queue->entries[count].kind = kind;
+        queue->entries[count].pinned = target != NULL;
+        snprintf(queue->entries[count].variant, sizeof(queue->entries[count].variant), "%s",
+                 variant ? variant : "");
         count++;
     }
     if (root) nk_json_free(root);
@@ -16935,9 +17027,9 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
     player_dev_log_add(app, "rebuild", "build queue %s with %d titles%s",
                        queue->held ? "loaded, paused," : "resumed", count,
                        schema == 1 ? " (from a schema 1 rebuild queue)" : "");
-    /* Schema 1 becomes schema 2 on disk at once: every title a rebuild. */
-    if (schema == 1 && !player_app_rebuild_queue_save(app)) {
-        player_dev_log_add(app, "rebuild", "the schema 1 queue file could not be rewritten");
+    /* Legacy entries still follow PLAY when their turn comes. */
+    if (schema < PLAYER_REBUILD_QUEUE_SCHEMA_VERSION && !player_app_rebuild_queue_save(app)) {
+        player_dev_log_add(app, "rebuild", "the old queue file could not be rewritten");
     }
     return true;
 }
@@ -16951,9 +17043,11 @@ static void player_rebuild_queue_drop(PlayerRebuildQueue *queue, int index) {
 /* Adds (or re-queues) one title, last in the queue. */
 static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, PlayerQueueKind kind) {
     PlayerRebuildQueue *queue = &app->rebuild_queue;
-    if (!player_rebuild_disc_id_valid(disc_id) ||
-        player_app_find_game_by_disc_id(app, disc_id) < 0) return false;
-    int index = player_rebuild_find(queue, disc_id);
+    if (!player_rebuild_disc_id_valid(disc_id)) return false;
+    int game = player_app_find_game_by_disc_id(app, disc_id);
+    if (game < 0) return false;
+    const char *variant = app->games[game].enhancement_package_id;
+    int index = player_rebuild_find_count(queue, queue->count, disc_id, variant);
     if (index >= 0) {
         if (queue->entries[index].state == PLAYER_REBUILD_PENDING ||
             queue->entries[index].state == PLAYER_REBUILD_ACTIVE) return false;
@@ -16961,10 +17055,15 @@ static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, Player
         player_rebuild_queue_drop(queue, index);
     }
     if (queue->count >= MAX_LIBRARY_GAMES) return false;
+    bool siblings = player_rebuild_find_count(queue, queue->count, disc_id, NULL) >= 0;
+    if (siblings && kind != PLAYER_QUEUE_REBUILD) return false;
     snprintf(queue->entries[queue->count].disc_id,
              sizeof(queue->entries[queue->count].disc_id), "%s", disc_id);
     queue->entries[queue->count].state = PLAYER_REBUILD_PENDING;
     queue->entries[queue->count].kind = kind;
+    queue->entries[queue->count].pinned = siblings;
+    snprintf(queue->entries[queue->count].variant, sizeof(queue->entries[queue->count].variant),
+             "%s", siblings ? variant : "");
     queue->count++;
     return true;
 }
@@ -17031,9 +17130,10 @@ int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int 
         /* The one building was the first that waited when it started, and
            nothing moves past it, so it is always first. */
         int active = player_rebuild_active_index(&app->rebuild_queue);
+        int selected = player_rebuild_selected(app, disc_id);
         if (active >= 0) {
             total = 1;
-            if (disc_id && strcmp(app->rebuild_queue.entries[active].disc_id, disc_id) == 0) {
+            if (active == selected) {
                 place = 1;
             }
         }
@@ -17041,7 +17141,7 @@ int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int 
             const PlayerRebuildEntry *entry = &app->rebuild_queue.entries[i];
             if (entry->state != PLAYER_REBUILD_PENDING) continue;
             total++;
-            if (disc_id && strcmp(entry->disc_id, disc_id) == 0) place = total;
+            if (i == selected) place = total;
         }
     }
     if (out_total) *out_total = total;
@@ -17050,11 +17150,13 @@ int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int 
 
 bool player_app_build_queue_remove(PlayerApp *app, const char *disc_id) {
     if (!app || !app->rebuild_queue.active) return false;
+    return player_app_build_queue_edit(app, player_rebuild_selected(app, disc_id), 0);
+}
+
+static bool player_queue_remove_at(PlayerApp *app, int index) {
     PlayerRebuildQueue *queue = &app->rebuild_queue;
-    int index = player_rebuild_find(queue, disc_id);
-    if (index < 0 || queue->entries[index].state != PLAYER_REBUILD_PENDING) return false;
+    player_dev_log_add(app, "rebuild", "%s removed from the build queue", queue->entries[index].disc_id);
     player_rebuild_queue_drop(queue, index);
-    player_dev_log_add(app, "rebuild", "%s removed from the build queue", disc_id);
     if (!player_app_build_queue_has_waiting(app)) {
         /* Nothing waits: the queue ends, and its file goes. */
         queue->active = false;
@@ -17069,9 +17171,15 @@ bool player_app_build_queue_remove(PlayerApp *app, const char *disc_id) {
 
 bool player_app_build_queue_move(PlayerApp *app, const char *disc_id, int direction) {
     if (!app || !app->rebuild_queue.active || direction == 0) return false;
+    return player_app_build_queue_edit(app, player_rebuild_selected(app, disc_id), direction);
+}
+
+bool player_app_build_queue_edit(PlayerApp *app, int index, int direction) {
+    if (!app || !app->rebuild_queue.active) return false;
     PlayerRebuildQueue *queue = &app->rebuild_queue;
-    int index = player_rebuild_find(queue, disc_id);
-    if (index < 0 || queue->entries[index].state != PLAYER_REBUILD_PENDING) return false;
+    if (index < 0 || index >= queue->count ||
+        queue->entries[index].state != PLAYER_REBUILD_PENDING) return false;
+    if (!direction) return player_queue_remove_at(app, index);
     int step = direction < 0 ? -1 : 1;
     int other = index + step;
     /* Past finished titles, and past waiting ones whose game left the library
@@ -17091,9 +17199,12 @@ bool player_app_build_queue_move(PlayerApp *app, const char *disc_id, int direct
     PlayerRebuildEntry moved = queue->entries[index];
     queue->entries[index] = queue->entries[other];
     queue->entries[other] = moved;
-    int total = 0;
-    int place = player_app_build_queue_place(app, disc_id, &total);
-    player_dev_log_add(app, "rebuild", "%s moved to %d of %d in the build queue", disc_id,
+    int place = 0, total = 0;
+    for (int i = 0; i < queue->count; ++i) {
+        if (player_rebuild_waiting(&queue->entries[i])) ++total;
+        if (i == other) place = total;
+    }
+    player_dev_log_add(app, "rebuild", "%s moved to %d of %d in the build queue", moved.disc_id,
                        place, total);
     (void)player_app_rebuild_queue_save(app);
     return true;
@@ -17129,6 +17240,75 @@ bool player_app_build_queue_resume(PlayerApp *app) {
     return true;
 }
 
+bool player_app_rebuild_has_others(const PlayerApp *app, const char *disc_id) {
+    if (!app) return false;
+    if (disc_id) {
+        const PlayerOutdatedTitle *title = player_outdated_find(app, disc_id);
+        return title && title->other_count > 0;
+    }
+    for (int i = 0; i < app->outdated.count; ++i) {
+        if (app->outdated.titles[i].other_count) return true;
+    }
+    return false;
+}
+
+/* Commit the whole choice or none of it. Never silently lose the last few
+   packages of a large library when the queue is full. */
+bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id) {
+    if (!app) return false;
+    PlayerRebuildQueue *next = malloc(sizeof(*next));
+    if (!next) {
+        player_app_set_build_error(app, "preflight", "Not enough memory for the build queue.", "");
+        return false;
+    }
+    *next = app->rebuild_queue;
+    if (!next->active) {
+        next->count = 0;
+        next->build_generation = 0;
+    }
+    int added = 0;
+    for (int i = 0; i < app->outdated.count; ++i) {
+        const PlayerOutdatedTitle *title = &app->outdated.titles[i];
+        if (disc_id && strcmp(title->disc_id, disc_id) != 0) continue;
+        int index = player_app_find_game_by_disc_id(app, title->disc_id);
+        if (index < 0 || !player_rebuild_disc_id_valid(title->disc_id) ||
+            strcmp(title->variant, app->games[index].enhancement_package_id) != 0) continue;
+        for (int j = 0; j <= title->other_count; ++j) {
+            const char *variant = j ? title->others[j - 1] : title->variant;
+            GameRecord target;
+            if (!player_rebuild_target(app, index, variant, &target) ||
+                !player_app_selected_package_outdated(app, &target)) continue;
+            int at = player_rebuild_find_count(next, next->count, title->disc_id, variant);
+            if (at >= 0) {
+                PlayerRebuildEntry *waiting = &next->entries[at];
+                if (waiting->state == PLAYER_REBUILD_ACTIVE ||
+                    (waiting->state == PLAYER_REBUILD_PENDING && waiting->pinned)) continue;
+                player_rebuild_queue_drop(next, at);
+            }
+            if (next->count >= MAX_LIBRARY_GAMES) {
+                free(next);
+                player_app_set_build_error(app, "preflight",
+                    "The queue is full. Rebuild fewer games at a time.", "");
+                return false;
+            }
+            PlayerRebuildEntry *entry = &next->entries[next->count++];
+            entry->kind = PLAYER_QUEUE_REBUILD;
+            entry->state = PLAYER_REBUILD_PENDING;
+            entry->pinned = true;
+            snprintf(entry->disc_id, sizeof(entry->disc_id), "%s", title->disc_id);
+            snprintf(entry->variant, sizeof(entry->variant), "%s", variant);
+            ++added;
+        }
+    }
+    app->rebuild_queue = *next;
+    free(next);
+    if (!disc_id) player_rebuild_record_answer(app, true);
+    else app->outdated.reminder_visible = false;
+    app->outdated.scan_requested = true;
+    player_dev_log_add(app, "rebuild", "%d outdated packages queued", added);
+    return player_rebuild_queue_start(app, added);
+}
+
 bool player_app_rebuild_all(PlayerApp *app) {
     if (!app) return false;
     player_rebuild_queue_begin_run(app);
@@ -17144,9 +17324,26 @@ bool player_app_rebuild_all(PlayerApp *app) {
 }
 
 bool player_app_rebuild_queue_owns_build(const PlayerApp *app) {
-    return app && app->rebuild_queue.active && app->rebuild_queue.build_generation != 0 &&
-           app->rebuild_queue.build_generation == app->build_session.session_generation &&
-           player_rebuild_active_index(&app->rebuild_queue) >= 0;
+    if (!app || !app->rebuild_queue.active || !app->rebuild_queue.build_generation ||
+        app->rebuild_queue.build_generation != app->build_session.session_generation ||
+        player_app_build_session_is_prerequisite_fetch(app) ||
+        player_app_build_session_is_android_export(app)) return false;
+    int active = player_rebuild_active_index(&app->rebuild_queue);
+    if (active < 0) return false;
+    const PlayerRebuildEntry *entry = &app->rebuild_queue.entries[active];
+    return strcmp(app->build_session.disc_id, entry->disc_id) == 0 &&
+           (!entry->pinned || strcmp(app->build_session.enhancement_package_id, entry->variant) == 0);
+}
+
+bool player_app_rebuild_check_target(const PlayerApp *app, int index, GameRecord *target) {
+    if (!target || !player_app_rebuild_queue_owns_build(app) || index < 0 ||
+        index != player_app_find_built_game(app, app->build_session.disc_id,
+                                            app->build_session.iso_path)) return false;
+    *target = app->games[index];
+    snprintf(target->enhancement_package_id, sizeof(target->enhancement_package_id), "%s",
+             app->build_session.enhancement_package_id);
+    target->enhancement_hook_only = app->build_session.enhancement_hook_only;
+    return true;
 }
 
 /* The queue is done once nothing is pending or building. Its entries stay in
@@ -17169,7 +17366,7 @@ static void player_rebuild_queue_settle(PlayerApp *app) {
 }
 
 void player_app_rebuild_queue_build_checked(PlayerApp *app, bool ok) {
-    if (!app) return;
+    if (!player_app_rebuild_queue_owns_build(app)) return;
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     int active = player_rebuild_active_index(queue);
     if (active < 0) return;
@@ -17180,7 +17377,10 @@ void player_app_rebuild_queue_build_checked(PlayerApp *app, bool ok) {
         player_dev_log_add(app, "rebuild", ok ? "%s built" :
                            "%s: the build did not finish; the queue goes on", entry->disc_id);
     } else {
-        if (ok) player_outdated_remove(app, entry->disc_id);
+        const PlayerOutdatedTitle *title = player_outdated_find(app, entry->disc_id);
+        if (ok && title && strcmp(title->variant, app->build_session.enhancement_package_id) == 0) {
+            player_outdated_remove(app, entry->disc_id);
+        }
         player_dev_log_add(app, "rebuild", ok ? "%s rebuilt" :
                            "%s: the rebuild did not finish; its old package stays",
                            entry->disc_id);
@@ -17194,8 +17394,11 @@ void player_app_rebuild_queue_build_checked(PlayerApp *app, bool ok) {
    install (#4470). A cancelled retry pauses the queue again in its next step. */
 static void player_rebuild_queue_retry_tools(PlayerApp *app) {
     PlayerRebuildQueue *queue = &app->rebuild_queue;
-    int index = player_rebuild_find(queue, app->prerequisites.disc_id);
-    if (!queue->active || index < 0 || player_rebuild_active_index(queue) >= 0 ||
+    int index = player_rebuild_find_count(queue, queue->count, app->prerequisites.disc_id,
+                                          app->prerequisites.variant);
+    if (!app->prerequisites.from_queue || !queue->active || index < 0 ||
+        queue->entries[index].pinned != app->prerequisites.pinned ||
+        player_rebuild_active_index(queue) >= 0 ||
         queue->entries[index].state != PLAYER_REBUILD_PENDING ||
         app->build_session.is_building) return;
     queue->entries[index].state = PLAYER_REBUILD_ACTIVE;
@@ -17219,19 +17422,11 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
     if (active >= 0) {
         PlayerRebuildEntry *entry = &queue->entries[active];
         if (app->build_session.is_building) {
-            /* The build the queue asked for, possibly started again after the
-               tool download: adopt its session. The download itself runs in
-               the session the queue's start made, with the title's disc ID,
-               and is not the build (#4309). */
-            if (queue->build_generation == 0 &&
-                !player_app_build_session_is_prerequisite_fetch(app) &&
-                strcmp(app->build_session.disc_id, entry->disc_id) == 0) {
-                queue->build_generation = app->build_session.session_generation;
-            }
+            /* Only start and prerequisite resume can assign ownership. A
+               different build of this same disc may be running instead. */
             return;
         }
-        if (queue->build_generation != 0 &&
-            queue->build_generation == app->build_session.session_generation) {
+        if (player_app_rebuild_queue_owns_build(app)) {
             /* Ended: a failure or cancel reaches the queue through
                player_app_apply_build_outcome, a finished build through the
                check after it (player_app_rebuild_queue_build_checked). */
@@ -17244,7 +17439,8 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         queue->paused = true;
         queue->build_generation = 0;
         /* Its build tools download failed: that card's Retry download goes on with it. */
-        app->prerequisites.queue_retry = app->prerequisites.phase == PLAYER_PREREQ_FAILED &&
+        app->prerequisites.queue_retry = app->prerequisites.from_queue &&
+                                         app->prerequisites.phase == PLAYER_PREREQ_FAILED &&
                                          strcmp(app->prerequisites.disc_id, entry->disc_id) == 0;
         player_dev_log_add(app, "rebuild", "%s: its build did not start; the queue waits",
                            entry->disc_id);
@@ -17276,7 +17472,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         const PlayerRebuildEntry *entry = &queue->entries[i];
         if (entry->state != PLAYER_REBUILD_PENDING) continue;
         int index = player_app_find_game_by_disc_id(app, entry->disc_id);
-        bool rebuilt_since = entry->kind == PLAYER_QUEUE_REBUILD &&
+        bool rebuilt_since = !entry->pinned && entry->kind == PLAYER_QUEUE_REBUILD &&
             app->outdated.scanned && app->outdated.identity_known &&
             index >= 0 && !player_app_game_is_outdated(app, &app->games[index]) &&
             !player_app_selected_package_outdated(app, &app->games[index]);
@@ -17305,6 +17501,20 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
                                entry->disc_id);
             continue;
         }
+        if (entry->pinned) {
+            GameRecord target;
+            if (!player_rebuild_target(app, index, entry->variant, &target)) {
+                entry->state = PLAYER_REBUILD_FAILED;
+                player_dev_log_add(app, "rebuild", "%s: build option no longer available",
+                                   entry->disc_id);
+                continue;
+            }
+            if (!player_app_selected_package_outdated(app, &target)) {
+                player_dev_log_add(app, "rebuild", "%s: package no longer outdated", entry->disc_id);
+                player_rebuild_queue_drop(queue, i--);
+                continue;
+            }
+        }
         if (!player_app_build_package_preflight(app, index, true)) {
             /* This title's own inputs refuse the build (its card shows why);
                the rest of the queue goes on. */
@@ -17320,7 +17530,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
                            entry->kind == PLAYER_QUEUE_BUILD ? "build" : "rebuild");
         bool in_setup = app->active_view == VIEW_SETUP_WIZARD;
         uint64_t previous_generation = app->build_session.session_generation;
-        if (!player_app_start_package_build_view(app, index, false, NULL)) {
+        if (!player_app_start_package_build_view(app, index, false, NULL, entry)) {
             if (in_setup && app->active_view == VIEW_ERROR) {
                 queue->deferred_start_error = app->last_error;
                 app->active_view = VIEW_SETUP_WIZARD;

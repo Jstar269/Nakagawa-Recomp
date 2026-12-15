@@ -661,6 +661,9 @@ typedef struct {
     /* The build queue's own start opened this download, and the queue paused when it
        failed: Retry download makes the queue's game its build again (#4470). */
     bool queue_retry;
+    bool from_queue;
+    bool pinned;
+    char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     /* The verified release bundle (#1285) the About screen listed, or empty
        when it listed the per-user download; licence texts open from here. */
     char bundle_root[NK_MAX_PATH];
@@ -999,6 +1002,9 @@ typedef struct {
 typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
     char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
+    /* At most three other buildable combinations of timing and culling. */
+    int other_count;
+    char others[3][NK_MAX_ENHANCEMENT_PACKAGE_ID];
     bool disc_missing;      /* its source disc image is not where the library says */
 } PlayerOutdatedTitle;
 
@@ -1048,29 +1054,31 @@ typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
     PlayerRebuildState state;
     PlayerQueueKind kind;
+    bool pinned;  /* false follows PLAY at start, true with "" means Authentic */
+    char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
 } PlayerRebuildEntry;
 
 /* The build queue: one queue for Add to queue and Rebuild all, one build at a
  * time, in its order. Its file, rebuild-queue.json beside settings.json:
- *   {"format": "nakagawa-rebuild-queue", "schema_version": 2,
+ *   {"format": "nakagawa-rebuild-queue", "schema_version": 3,
  *    "titles": [{"disc_id": "TEST00006", "kind": "build", "state": "pending"}, ...]}
  * The titles are in queue order. kind is "build" or "rebuild"; state is
  * "pending", "done", "missing_disc" or "failed", and a title whose build was
  * running when the player closed is saved as "pending" and starts again.
  * Schema 1 had no kind: every title in it is a rebuild, and the next save
- * writes schema 2. A file with another format or an unknown member is not
- * resumed. A file with a newer schema_version is not resumed and never
+ * writes schema 3. Schema 3 adds an optional "variant" for pinned rebuilds.
+ * Without it (including schemas 1 and 2), follow PLAY. A file with another
+ * format or an unknown member is not resumed. A file with a newer schema_version is not resumed and never
  * replaced or removed: this player's queue then lasts until it closes. The
  * file goes once nothing is pending.
  *
  * The queue screen's Pause lives beside it in rebuild-queue-paused, a marker
- * whose presence alone means "paused" (its bytes are never read). Keeping it
- * out of rebuild-queue.json leaves that file in the shape every released
- * player reads, so an older player resumes the queue and ignores the pause.
+ * whose presence alone means "paused" (its bytes are never read).
+ * A newer queue and its marker are left together for the newer player.
  * The marker exists only while a queue is paused; a marker with no queue file
  * beside it is stale (an older player finished the queue) and goes at start. */
 #define PLAYER_REBUILD_QUEUE_FORMAT "nakagawa-rebuild-queue"
-#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 2
+#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 3
 #define PLAYER_REBUILD_QUEUE_FILE "rebuild-queue.json"
 #define PLAYER_REBUILD_QUEUE_PAUSED_FILE "rebuild-queue-paused"
 
@@ -3019,21 +3027,20 @@ bool player_app_rebuild_package(PlayerApp *app, int game_index);
    and settings.rebuild_prompt_version is not player_version.
    A game is judged by the package PLAY would start: the one its settings select
    (GameRecord.enhancement_package_id: its authentic package, or an Ace build),
-   which is also the one a rebuild builds. Its other packages are not judged
-   (#4325). A change of that selection asks for a new scan. */
+   which is also the one a normal rebuild builds. Other ages only decide
+   which extra packages to offer at confirmation (#4328). A change of that
+   selection asks for a new scan. */
 typedef struct {
     char source_root[NK_MAX_PATH];
     char user_data_root[NK_MAX_PATH];
     bool identity_known;
     NkPackageBuildIdentity identity;
     int count;
-    char disc_ids[MAX_LIBRARY_GAMES][MAX_DISC_ID_LEN];
     char iso_paths[MAX_LIBRARY_GAMES][NK_MAX_PATH];
-    /* The package each game selects ("" is its authentic one). */
-    char variants[MAX_LIBRARY_GAMES][NK_MAX_ENHANCEMENT_PACKAGE_ID];
-    /* Results, written by player_outdated_scan_run. */
+    /* PLAY's package and its buildable alternatives. The worker keeps
+       only old alternatives and marks the selected package separately. */
+    PlayerOutdatedTitle packages[MAX_LIBRARY_GAMES];
     bool outdated[MAX_LIBRARY_GAMES];
-    bool disc_missing[MAX_LIBRARY_GAMES];
 } PlayerOutdatedScan;
 
 bool player_app_outdated_scan_begin(PlayerApp *app, PlayerOutdatedScan *scan);
@@ -3100,6 +3107,11 @@ void player_app_rebuild_reminder_rebuild_now(PlayerApp *app);
    none is pending. load reads the file at start (the queue resumes); a file
    from a newer player is not read. */
 bool player_app_rebuild_all(PlayerApp *app);
+/* NULL disc_id means the games in Rebuild all. */
+bool player_app_rebuild_has_others(const PlayerApp *app, const char *disc_id);
+bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id);
+/* Edit one visible package by queue index. Zero removes it, -1/+1 moves it. */
+bool player_app_build_queue_edit(PlayerApp *app, int index, int direction);
 bool player_app_rebuild_enqueue(PlayerApp *app, const char *disc_id);
 /* The title page's Add to queue: the game goes last in the build queue (a
    rebuild if an older Nakagawa built it), and the queue starts if it was idle.
@@ -3135,6 +3147,7 @@ bool player_app_rebuild_queue_path(const PlayerApp *app, char *out, size_t out_s
 /* The build session that runs belongs to the queue. Its outcome goes to the
    queue, not to a card, and the view stays where the user is. */
 bool player_app_rebuild_queue_owns_build(const PlayerApp *app);
+bool player_app_rebuild_check_target(const PlayerApp *app, int index, GameRecord *target);
 /* The check after a queue build finished: ok when the new package passed. */
 void player_app_rebuild_queue_build_checked(PlayerApp *app, bool ok);
 /* The queue's entry for a game, or NULL. */
