@@ -5840,6 +5840,62 @@ static void test_controller_touch_pad(void) {
               flow_case_shows(FLOW_CONTROLLER_GAME, 960, 540,
                               NK_UI_EN_CONTROLLER_TOUCH_PAD_OFF_HINT),
           "the touch pad Off page does not fit 960 x 540 at 150% text");
+
+    /* The button takes no room from what the page has to say: a binding conflict names both
+       controls, and a key capture says how to stop, whole beside or under the button. With
+       the pad Off the hint is whole too, and in every launcher window and at every height
+       just above where the page takes its tall layout, nothing runs off the window. */
+    {
+        static const struct { int w; int h; } windows[] = {
+            {1280, 720}, {960, 540}, {1366, 705}, {853, 480}, {1920, 1080}
+        };
+        static const struct { int w; int from; int to; } bands[] = {
+            {960, 540, 600}, {1280, 700, 860}
+        };
+        static const int text_sizes[] = {100, 125, 150};
+        static const struct { FlowCase which; const char *status; } pages[] = {
+            {FLOW_CONTROLLER_GAME, "Conflict: Y (Triangle) bound to both Triangle and Square"},
+            {FLOW_CONTROLLER_KEYS, "Press the key for Start. 5 s left; Esc stops."}
+        };
+        char message[240];
+        for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+            g_flow_text_size_pct = text_sizes[t];
+            for (int on = 0; on <= 1; ++on) {
+                g_flow_touch_pad = on;
+                for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+                    for (size_t s = 0u; s < sizeof(windows) / sizeof(windows[0]); ++s) {
+                        const int w = windows[s].w, h = windows[s].h;
+                        (void)snprintf(message, sizeof(message),
+                                       "touch pad %s: \"%s\" is not whole, or the page does not "
+                                       "fit, at %d x %d with %d%% text",
+                                       on ? "On" : "Off", pages[p].status, w, h, text_sizes[t]);
+                        CHECK(flow_case_fits(pages[p].which, w, h, dump, sizeof(dump)) &&
+                                  dump_says(dump, pages[p].status) &&
+                                  (on ||dump_says(dump, NK_UI_EN_CONTROLLER_TOUCH_PAD_OFF_HINT)) &&
+                                  hint_bar_whole(pages[p].which, w, h),
+                              message);
+                    }
+                    for (size_t b = 0u; b < sizeof(bands) / sizeof(bands[0]); ++b) {
+                        int misfit = 0;
+                        for (int h = bands[b].from; h <= bands[b].to && misfit == 0; ++h) {
+                            if (!flow_case_fits(pages[p].which, bands[b].w, h, NULL, 0u) ||
+                                !hint_bar_whole(pages[p].which, bands[b].w, h)) {
+                                misfit = h;
+                            }
+                        }
+                        (void)snprintf(message, sizeof(message),
+                                       "touch pad %s: the %s page runs off a %d x %d window at "
+                                       "%d%% text",
+                                       on ? "On" : "Off",
+                                       pages[p].which == FLOW_CONTROLLER_KEYS ? "keyboard"
+                                                                              : "controller",
+                                       bands[b].w, misfit, text_sizes[t]);
+                        CHECK(misfit == 0, message);
+                    }
+                }
+            }
+        }
+    }
     g_flow_text_size_pct = saved_text_size_pct;
     g_flow_touch_pad = -1;
 }

@@ -209,6 +209,9 @@ static void controller_live(NkUi *ui, const PlayerUiControllerModel *model, floa
 /* CONTROLLER and KEYBOARD: whose bindings the rows show, the one shown filled. The
    pair is 240 px, or as wide as a larger text size makes its two words. */
 #define PAD_DEVICE_WIDTH 240.0f
+/* The launcher's smallest logical height (PLAYER_UI_DESIGN_HEIGHT, the viewport's
+   min_logical_h): a 960 x 540 window, and every 16:9 one. */
+#define PAD_DESIGN_HEIGHT 720.0f
 static float controller_device_width(NkUi *ui) {
     /* controller_button_label keeps 2 px spare beside the padding. */
     float each = nk_ui_button_width(ui, NK_UI_STR(CONTROLLER_CONTROLLER), NK_UI_BUTTON_SMALL) + 2.0f;
@@ -271,12 +274,22 @@ static void controller_keyboard_card(NkUi *ui, const PlayerUiControllerModel *mo
 static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model, float width,
                                float height, PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
-    /* The Android row can also have a recovery hint. Use the compact layout at
-       the launcher's 720 px design height to leave room for both it and the footer. */
-    bool tall = model->offer_touch_pad ? height > 720.0f : height >= 680.0f;
     bool show_touch_pad_hint = model->offer_touch_pad && !model->touch_pad_on;
     float column = width - 2.0f * (width < NK_UI_NARROW_WIDTH ? NK_UI_GUTTER_NARROW
                                                               : NK_UI_GUTTER);
+    const char *status = safe_text(model->status, NK_UI_STR(CONTROLLER_REMAP_INSTRUCTIONS));
+    NkUiTextStyle status_text = nk_ui_type(NK_UI_TYPE_BODY_S,
+                                           model->status_error ? theme->error : theme->muted);
+    NkUiTextStyle hint_text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
+    const char *touch_pad_label = model->touch_pad_on ? NK_UI_STR(CONTROLLER_TOUCH_PAD_ON)
+                                                      : NK_UI_STR(CONTROLLER_TOUCH_PAD_OFF);
+    float status_width;
+    /* The status beside the device choices: one line, or two beside the Android touch pad
+       button, which takes room from it. Two lines there have about the room one line had
+       without the button, so a conflict still names both controls and a key capture still
+       says how to stop (#4239). */
+    int status_lines = model->offer_touch_pad ? 2 : 1;
+    bool tall;
     float stick_card;
     float buttons_inner;
     float half;
@@ -284,6 +297,25 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model, f
     char eyebrow[160];
     NkUiLayout layout;
     if (column > 1120.0f) column = 1120.0f;
+    status_width = column - controller_device_width(ui) - NK_UI_SPACE_3;
+    if (model->offer_touch_pad) {
+        NkUiTextStyle display = nk_ui_type(NK_UI_TYPE_DISPLAY, theme->paper);
+        /* What the tall layout adds to the compact one: the heading, and the wider gaps
+           between the column's three parts and between the seven rows of each column of
+           bindings. */
+        float tall_extra = nk_ui_line_height(ui, &display) + NK_UI_SPACE_1 +
+                           2.0f * (NK_UI_SPACE_4 - NK_UI_SPACE_2) +
+                           (float)(PLAYER_UI_CONTROLLER_BUTTONS / 2u - 1u) *
+                               (NK_UI_SPACE_2 - NK_UI_SPACE_1);
+        status_width -= nk_ui_button_width(ui, touch_pad_label, NK_UI_BUTTON_ROW) + NK_UI_SPACE_3;
+        /* The button, a two-line status and the recovery hint make the head taller than on
+           a desktop, so the 680 px cut below does not hold. The compact layout is made to
+           fit the launcher's 720 px design height with them at every text size; the tall one
+           is taken only with its own extra height on top of that. */
+        tall = height >= PAD_DESIGN_HEIGHT + tall_extra;
+    } else {
+        tall = height >= 680.0f;
+    }
     stick_card = column >= 1000.0f ? 320.0f : 260.0f;
     /* Cards pad 20 px either side; the two columns of rows have 16 px between. */
     buttons_inner = column - NK_UI_SPACE_4 - stick_card - 2.0f * NK_UI_SPACE_5;
@@ -299,8 +331,6 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model, f
         NkUiLayout head = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
                                       NK_UI_SPACE_1);
         if (nk_ui_begin_container(ui, PAD_ID_HEAD, &head, NULL)) {
-            NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S,
-                                            model->status_error ? theme->error : theme->muted);
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
                                          NK_UI_SPACE_3);
             row.align_y = NK_UI_ALIGN_CENTER;
@@ -311,33 +341,26 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model, f
                                 theme->paper);
             }
             if (nk_ui_begin_container(ui, PAD_ID_DEVICE, &row, NULL)) {
-                float status_width = column - controller_device_width(ui) - NK_UI_SPACE_3;
                 controller_device(ui, model, result);
                 /* Keep the touch pad with the device choices so it does not crowd out the
                    mapping actions at large text sizes (#4239). */
-                if (model->offer_touch_pad) {
-                    const char *label = model->touch_pad_on ? NK_UI_STR(CONTROLLER_TOUCH_PAD_ON)
-                                                           : NK_UI_STR(CONTROLLER_TOUCH_PAD_OFF);
-                    status_width -= nk_ui_button_width(ui, label, NK_UI_BUTTON_ROW) + NK_UI_SPACE_3;
-                    if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_TOUCH_PAD, label, NK_UI_BUTTON_ROW)) {
-                        *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD, 0u);
-                    }
+                if (model->offer_touch_pad &&
+                    nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_TOUCH_PAD, touch_pad_label,
+                                 NK_UI_BUTTON_ROW)) {
+                    *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD, 0u);
                 }
                 nk_ui_text(ui, PAD_ID_TEXT + 1u,
-                           nk_ui_text_clamp(ui, safe_text(model->status,
-                                                           NK_UI_STR(CONTROLLER_REMAP_INSTRUCTIONS)),
-                                            &text, status_width, 1),
-                           &text);
+                           nk_ui_text_clamp(ui, status, &status_text, status_width, status_lines),
+                           &status_text);
                 nk_ui_end_container(ui);
             }
             /* With the Android touch pad off, how to turn it back on from a game (#4239): the
                pause menu has no switch for it. */
             if (show_touch_pad_hint) {
-                NkUiTextStyle hint = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
                 nk_ui_text(ui, PAD_ID_TEXT + 2u,
-                           nk_ui_text_clamp(ui, NK_UI_STR(CONTROLLER_TOUCH_PAD_OFF_HINT), &hint,
-                                            column, 2),
-                           &hint);
+                           nk_ui_text_clamp(ui, NK_UI_STR(CONTROLLER_TOUCH_PAD_OFF_HINT),
+                                            &hint_text, column, 2),
+                           &hint_text);
             }
             nk_ui_end_container(ui);
         }
