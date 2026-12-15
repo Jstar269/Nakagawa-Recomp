@@ -398,13 +398,20 @@ typedef struct {
     int part[PLAYER_PART_COUNT];
 } PlayerEnhancedSettings;
 
-/* One title's choice, saved only while it differs from the library somewhere. */
+typedef enum {
+    PLAYER_ACE_OFFER_NONE,
+    PLAYER_ACE_OFFER_PENDING,
+    PLAYER_ACE_OFFER_SHOWN
+} PlayerAceOffer;
+
+/* A title's own choices and whether it has had its introduction to Ace. */
 typedef struct {
     char key[PLAYER_DISC_ID_KEY_LEN];
     PlayerPlayMode mode;
     int part[PLAYER_PART_COUNT];   /* -1 follows the library, else one of the part's values */
     /* Ace's own parts, each -1 (on, the default) or 0 (off for this title). */
     int logic_60;                  /* the title's 60 FPS game logic package */
+    PlayerAceOffer ace_offer;
 } PlayerTitlePlay;
 
 /* A title's texture pack (docs/ENHANCEMENT_CONTRACT.md 10.12): the folder the player chose for it,
@@ -2486,6 +2493,8 @@ void player_app_cycle_enhanced_part(PlayerApp *app, int part);
  * off for as long as it is chosen. */
 void player_app_cycle_title_play_mode(PlayerApp *app, int game_index);
 PlayerPlayMode player_app_title_play_mode(const PlayerApp *app, int game_index);
+/* Returns true once, on the first eligible title page after a clean play. */
+bool player_app_take_ace_offer(PlayerApp *app, int game_index);
 /* A title's part: Library default, then each of the part's values, then Library default. */
 void player_app_cycle_title_part(PlayerApp *app, int game_index, int part);
 /* Sets the library part to `value_index`, or a title part to its index; -1 clears a title's

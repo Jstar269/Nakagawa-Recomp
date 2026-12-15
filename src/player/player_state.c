@@ -1617,10 +1617,11 @@ static void title_play_blank(PlayerTitlePlay *entry) {
     entry->mode = PLAYER_PLAY_LIBRARY;
     for (int p = 0; p < PLAYER_PART_COUNT; p++) entry->part[p] = -1;
     entry->logic_60 = -1;
+    entry->ace_offer = PLAYER_ACE_OFFER_NONE;
 }
 
 static bool title_play_differs(const PlayerTitlePlay *t) {
-    if (t->mode != PLAYER_PLAY_LIBRARY || t->logic_60 >= 0) return true;
+    if (t->mode != PLAYER_PLAY_LIBRARY || t->logic_60 >= 0 || t->ace_offer) return true;
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
         if (t->part[p] >= 0) return true;
     }
@@ -1756,6 +1757,9 @@ static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode
             continue;
         }
         entry.mode = play_mode_from_word(nk_json_get_string(nk_json_obj_get(member->val, "mode")));
+        const char *offer = nk_json_get_string(nk_json_obj_get(member->val, "ace_offer"));
+        if (offer && strcmp(offer, "pending") == 0) entry.ace_offer = PLAYER_ACE_OFFER_PENDING;
+        if (offer && strcmp(offer, "shown") == 0) entry.ace_offer = PLAYER_ACE_OFFER_SHOWN;
         for (int p = 0; p < PLAYER_PART_COUNT; p++) {
             const NkJsonNode *node = nk_json_obj_get(member->val, k_enhanced_parts[p].key);
             if (!node) continue;
@@ -2012,6 +2016,10 @@ static void play_settings_write(FILE *f, const PlayerSettings *settings) {
             }
         }
         if (t->logic_60 >= 0) fprintf(f, ", \"logic_60\": \"off\"");
+        if (t->ace_offer) {
+            fprintf(f, ", \"ace_offer\": \"%s\"",
+                    t->ace_offer == PLAYER_ACE_OFFER_PENDING ? "pending" : "shown");
+        }
         fprintf(f, "}");
     }
     fprintf(f, "},\n");
@@ -8776,6 +8784,31 @@ void (*g_player_state_test_after_live_read)(PlayerApp *app) = NULL;
 bool (*g_player_state_test_stick_move_step)(void *context, size_t done, size_t total) = NULL;
 #endif
 
+/* The launcher stays navigable during play. Remember the running disc even
+   if another page is open, and keep its offer pending across restarts. */
+static void player_offer_ace_after_play(PlayerApp *app) {
+    int index = player_app_find_built_game(app, app->launch_session.disc_id,
+                                           app->running_iso_path);
+    PlayerTitlePlay entry;
+    if (index < 0 || !app->title_enhancements[index].available ||
+        !title_play_entry(app, index, &entry) || entry.ace_offer) return;
+    entry.ace_offer = app->running_play_mode == PLAYER_PLAY_ACE || entry.mode == PLAYER_PLAY_ACE
+        ? PLAYER_ACE_OFFER_SHOWN : PLAYER_ACE_OFFER_PENDING;
+    if (player_app_title_play_store(app, &entry)) maybe_persist_settings(app);
+}
+
+bool player_app_take_ace_offer(PlayerApp *app, int game_index) {
+    PlayerTitlePlay entry;
+    if (!app || game_index < 0 || game_index >= app->game_count ||
+        !app->title_enhancements[game_index].available ||
+        !title_play_entry(app, game_index, &entry) ||
+        entry.ace_offer != PLAYER_ACE_OFFER_PENDING) return false;
+    entry.ace_offer = PLAYER_ACE_OFFER_SHOWN;
+    if (!player_app_title_play_store(app, &entry)) return false;
+    maybe_persist_settings(app);
+    return entry.mode != PLAYER_PLAY_ACE;
+}
+
 bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     if (!app || !app->is_game_running) return false;
     if (app->launch_time_ms == 0) {
@@ -8804,6 +8837,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
        window_ready alone is not that: it is written before guest code runs. */
     bool premature_exit = elapsed_ms < 500 && (code != 0 || !app->child_first_frame);
     bool runtime_failed = premature_exit || code != 0 || has_semantic_stop;
+    if (!runtime_failed && app->child_first_frame) player_offer_ace_after_play(app);
     /* Restart game on the card relaunches this one. */
     char stopped_disc_id[sizeof(app->last_error.subject_disc_id)];
     snprintf(stopped_disc_id, sizeof(stopped_disc_id), "%s",

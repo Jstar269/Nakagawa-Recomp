@@ -1331,7 +1331,12 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
                          app->games[running_index].title_name);
             }
             app->child_window_ready = !starting;
+            app->child_first_frame = !starting;
         }
+    }
+    /* A running game or a bound executable has completed library discovery. */
+    if (t->fake_game_running || (t->mode && bind_test_eboot && strcmp(bind_test_eboot, "1") == 0)) {
+        player_app_refresh_title_enhancements(app);
     }
     /* RetroAchievements' signed-in states for the pictures of its rows and its title card
        (#1316). A UI regression run never signs in or reaches a server, so the state is set
