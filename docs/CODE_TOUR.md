@@ -17,6 +17,10 @@ because they change with every pull request.
 | `src/core/` | C | Code the player and the tools share: reading disc images, decryption, title manifests, starting a game. |
 | `tools/` | Python | Analysis and code generation, the `nk_cli.py` command line, and the test suite (`tools/test_*.py`). |
 | `src/rt/` | C | The runtime: everything linked into each built game, standing in for the PSP's system software and hardware. |
+| `src/ref/` | C++ | The reference interpreter ([`ARCHITECTURE.md`](ARCHITECTURE.md#srcref--reference-interpreter)). |
+| `src/psp_companion/` | C | Nakagawa Font Copy, the program that runs on a PSP. |
+| `src/platform/` | C | Host code of ports that have their own (`n3ds`, the New Nintendo 3DS build; [platforms](PLATFORMS.md#support-tiers)). |
+| `android/` | Gradle, Java | The Android app's project ([`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md)). |
 | `tests/native/`, `tests/fuzzers/` | C | The native self-tests and their shared helpers, built only by test targets such as `native-core-tests`, and the fuzz targets. |
 | `Makefile`, `mk/` | GNU Make | The build. The top-level `Makefile` includes one `mk/*.mk` file per concern, for example `mk/runtime_sources.mk` (what goes into a game's executable) and `mk/selftests.mk` (the native self-tests). |
 | `build/` | generated | Generated C and objects. Never committed, never edited by hand. |

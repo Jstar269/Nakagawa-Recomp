@@ -25,10 +25,11 @@ repository holds no retail game data and never will. The only games in it are th
    [The pieces](docs/CODE_TOUR.md#the-pieces) maps the code. Before changing provenance or publication controls, CI,
    or codegen, read [`docs/PUBLICATION_READINESS.md`](docs/PUBLICATION_READINESS.md), [`docs/CI.md`](docs/CI.md), or
    [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and Section 7.
-2. Work from an issue ([`docs/STATUS.md`](docs/STATUS.md) summarizes them). For more than a small fix, comment there
-   first. An issue you file gets a label and a milestone ([which](CONTRIBUTING.md#start-here)).
-3. Branch from freshly fetched `origin/main` (Section 1). Make the change with a test that fails before and passes
-   after; documentation runs the documentation gates instead. Run its checks (Section 9), then open the pull request
+2. Work from an issue ([`docs/STATUS.md`](docs/STATUS.md) names the work areas). For more than a small fix, comment
+   there first. An issue you file gets a label and a milestone ([which](CONTRIBUTING.md#start-here)).
+3. Branch from freshly fetched `origin/main` (Section 1). Make the change, in the
+   [style of its area](CONTRIBUTING.md#make-a-focused-change), with a test that fails before and passes after;
+   documentation runs the documentation gates instead. Run its checks (Section 9), then open the pull request
    (Section 10).
 
 If asked only to review or diagnose, report and stop: no branch, worktree, commit, pull request or other external
@@ -53,9 +54,9 @@ cited section has the rest of the rule.
   databases. Public source carries only the reviewed key tables Section 5 names. Game data is any byte copied from a
   game, in any encoding; game titles and disc IDs are not game data. Another fact about one game (a file digest, an
   address, an offset, a symbol name) is public only in a form its contract admits: a
-  [title manifest](assets/titles/README.md) carries none of them, and a
-  [published enhancement package](docs/ENHANCEMENT_CONTRACT.md#51-published-site-data) carries an executable digest,
-  project-authored names with their addresses, and keyed digests of the bytes it checks.
+  [title manifest](assets/titles/README.md) carries addresses (load addresses, executable spans, runtime bindings)
+  and no digest, and a [published enhancement package](docs/ENHANCEMENT_CONTRACT.md#51-published-site-data) carries an
+  executable digest, project-authored names with their addresses, and keyed digests of the bytes it checks.
 - **No private captures in public** (Section 5). Never commit or publish private traces, captures, frame, memory or
   audio dumps, private logs, or anything showing a user name or local path.
 - Everything the two limits above name stays in a private workspace, where an authorized task's own agent may collect
@@ -69,8 +70,8 @@ cited section has the rest of the rule.
   hacks, arbitrary state writes, invented assets or VFS aliases that hide missing behavior. No host crash to signal a
   gap either. A modeled PSP error returned to the guest and reported visibly is not one.
 - **No hand edits to generated code**: never edit a generated file under `build/` (`<game>_recomp*.c` and the rest) or
-  a committed output that `python tools/regen_all.py --list` names. Change the generator, analysis or runtime and
-  regenerate.
+  the generated content of a committed output that `python tools/regen_all.py --list` names. Change the generator,
+  analysis or runtime and regenerate.
 - **No network use** in the player or runtime outside a documented opt-in feature, and none in tests (Section 5).
 - **No lost player data.** No change deletes, overwrites or resets a player's saves, settings or library except by the
   player's own explicit action. A run that can write them uses a disposable data folder or a copy
@@ -120,7 +121,7 @@ explicit approval (Section 2) in the current turn, even under an autonomous inte
 - firmware, flash, NAND, or idStorage writes, and any other action that can permanently alter or damage a device;
 - disclosing private inputs, routes, saves, captures, traces, keys, paths, or derived bytes, except the presentation
   media Section 5 allows;
-- disclosing a vulnerability in public, in an advisory, issue, pull request or commit
+- disclosing a vulnerability in public: a published advisory, or its details in an issue, pull request or commit
   ([reported privately](SECURITY.md#report-a-vulnerability));
 - creating, moving, pushing or deleting Git tags; creating, editing, deleting, publishing or unpublishing GitHub
   Releases; uploading release assets; or changing a published version.
@@ -136,8 +137,9 @@ swaps, cables) are the person's, never simulated or assumed. The device writes a
   record, expand a wildcard, edit hashes to self-attest, or use `--no-verify` to bypass a publication failure.
 - `--provenance-self-consistency` is a tripwire, not an attestation. Release readiness requires the external trusted
   ledger.
-- A commit carries the regenerated controls ([`contrib-refresh`](CONTRIBUTING.md#provenance-controls)) for the paths it
-  changes and nothing more. A refresh after merging `main` is its own commit.
+- A commit carries the regenerated controls
+  ([`tools/contrib_refresh.py`](CONTRIBUTING.md#provenance-controls)) for the paths it changes and nothing more. A
+  refresh after merging `main` is its own commit.
 - Never hand-edit `PUBLIC_EXPORT.json`, `assets/public_provenance_ledger.json` or `assets/public_source_profile.json`.
   Preserve SPDX, copyright, upstream and third-party notices.
 - Every AI-assisted commit, an agent's included, ends with one `Assisted-by:` line per tool, never
@@ -250,8 +252,8 @@ Report each as `PASS`, `FAIL`, `SKIP`, `BLOCKED`, or `NOT_RUN`.
   gates, the full applicable hosted matrix on its own head included.
 - Before the first push, check [Findings to pre-empt](.github/REVIEW.md#findings-to-pre-empt).
 - A change that touches native code (what hosted CI routes to the native gates) is also built in a Linux shell such as
-  WSL first, because hosted Linux builds it with and without SDL3. Documentation and Python tools outside that routing
-  need no Linux build.
+  WSL first ([targets](docs/LINUX_DEVELOPMENT.md#makefile)), because hosted Linux builds it with and without SDL3.
+  Documentation and Python tools outside that routing need no Linux build.
 
 ## 10. PR and integration authorization
 
@@ -285,5 +287,4 @@ Report each as `PASS`, `FAIL`, `SKIP`, `BLOCKED`, or `NOT_RUN`.
 ## 11. Reporting and cleanup
 
 End an implementation task with exact facts, not a play-by-play, in the
-[report template](docs/AI_USAGE.md#the-final-report) (read it before reporting). `NOT_PERFORMED` names each tag,
-release, asset, version, hardware or private-input operation intentionally not performed, or says `none`.
+[report template](docs/AI_USAGE.md#the-final-report) (read it before reporting: it says what `NOT_PERFORMED` lists).

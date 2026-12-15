@@ -7,11 +7,11 @@ PSP and game inputs as untrusted. Parser and guest-span hardening is tracked in 
 
 | Version | Supported | Status / Support Policy |
 | :--- | :--- | :--- |
-| `main` | :white_check_mark: | Active development line, toward v0.1.0. Fixes for all security reports land here. |
-| `v0.0.4` | :white_check_mark: | Fourth experimental release ([release notes](docs/RELEASE_NOTES_v0.0.4.md)). Fixes land on `main` and ship in the next release; no backported point releases. |
-| `v0.0.3` | :x: | Third experimental release ([release notes](docs/RELEASE_NOTES_v0.0.3.md)). Superseded by `v0.0.4`; it receives no fixes. |
-| `v0.0.2` | :x: | Second experimental release ([release notes](docs/RELEASE_NOTES_v0.0.2.md)). Superseded by `v0.0.3`; it receives no fixes. |
-| `v0.0.1` | :x: | First experimental release ([#278](https://github.com/Jstar269/nakagawa-recomp/issues/278)). Superseded by `v0.0.2`; it receives no fixes. |
+| `main` | Yes | Active development line, toward v0.1.0. Fixes for all security reports land here. |
+| `v0.0.4` | Yes | Fourth experimental release ([release notes](docs/RELEASE_NOTES_v0.0.4.md)). Fixes land on `main` and ship in the next release; no backported point releases. |
+| `v0.0.3` | No | Third experimental release ([release notes](docs/RELEASE_NOTES_v0.0.3.md)). Superseded by `v0.0.4`; it receives no fixes. |
+| `v0.0.2` | No | Second experimental release ([release notes](docs/RELEASE_NOTES_v0.0.2.md)). Superseded by `v0.0.3`; it receives no fixes. |
+| `v0.0.1` | No | First experimental release ([release notes](docs/RELEASE_NOTES_v0.0.1.md)). Superseded by `v0.0.2`; it receives no fixes. |
 
 ### Release policy
 
@@ -63,7 +63,8 @@ dependency alert links it, so users can audit the decision.
   publication audit block a committed secret.
 - **What exists.** Workflows use the per-run `GITHUB_TOKEN` (read-only by default; jobs request only the extra
   scopes they need) and two fine-grained tokens: one for the provenance workflows and one read-only token for the
-  Trusted CI verdict. Neither runs pull-request code.
+  Trusted CI verdict. Neither runs pull-request code. The two update-signing secret keys are kept offline by the
+  maintainer and are never in the repository or in CI ([`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md)).
 - **Who can access them.** Only the maintainer (see [Governance and roles](CONTRIBUTING.md#governance-and-roles)).
 - **Rotation.** Tokens are created with an expiry of at most one year and rotated before it, and immediately
   when exposure is suspected or a person with access leaves.
@@ -198,15 +199,17 @@ Why the project's security requirements are met, in brief:
   (5) The player's opt-in network features → the player, each crossed only after its own opt-in, with the hosts
   and payloads in `docs/SETUP.md` "Network use". Check for updates also accepts only this repository's release
   pages and assets, through a bounded parser and HTTPS to allowlisted GitHub hosts, and keeps a downloaded ZIP only
-  if it matches the release's published SHA-256.
+  if the release's checksum file carries both update signatures
+  ([`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md)) and the ZIP matches the SHA-256 in that file.
 - **Secure design principles applied.** Fail closed: unsupported behaviour stops with a named reason instead of
   guessing. Complete mediation: every guest-to-host access is checked against the guest span. Least privilege:
   workflows default to read-only tokens and pin every action by commit. Economy of mechanism: one runtime,
   one dispatch path, no permissive switches. Defence in depth: a file that passes one check is still
   bounds-checked by every later parser.
 - **Common weaknesses countered.** Memory errors (CWE-119/787/125): bounds-checked parsers with hostile-input tests
-  ([`docs/PARSER_SAFETY_INVENTORY.json`](docs/PARSER_SAFETY_INVENTORY.json)), ASan/UBSan fuzzing (ClusterFuzzLite)
-  and CodeQL on every change. Path traversal (CWE-22): the VFS and extraction tools refuse paths outside their roots;
+  ([`docs/PARSER_SAFETY_INVENTORY.json`](docs/PARSER_SAFETY_INVENTORY.json)), ASan/UBSan parser fuzzing in the hosted native gates
+  (`fuzz-parsers`) and in ClusterFuzzLite (nightly, and on pull requests that touch its targets), and CodeQL on every
+  change before it lands. Path traversal (CWE-22): the VFS and extraction tools refuse paths outside their roots;
   the emulated Memory Stick refuses to create or truncate a file through a junction or symbolic link already in place,
   checking where the file would land before it touches the file system, and refuses to open for writing a file with
   more than one hard link (such a file still opens for reading); a link swapped in by another program during the

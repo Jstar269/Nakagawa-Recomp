@@ -585,7 +585,7 @@ all of these hold:
   `TestCase` and `__name__` are bound by their imports alone and never rebound, and a class derived from the real
   `unittest.TestCase` or `IsolatedAsyncioTestCase` (directly, or through classes the module defines) has a `test`
   method;
-* no file other than a covered test, a document (`.md` or `.rst` anywhere, `.txt` under `docs/` other than a
+* no file other than a `tools/test_<name>.py` file, a document (`.md` or `.rst` anywhere, `.txt` under `docs/` other than a
   `CMakeLists.txt`), the three provenance controls or `tools/ci_test_weights.json` names its module: any
   `test_<name>` word counts (an import in any form, a string, a build or CI line), in any letter case (a
   case-insensitive file system opens `tools/Test_Name.py` as the covered file), with backslash-newline

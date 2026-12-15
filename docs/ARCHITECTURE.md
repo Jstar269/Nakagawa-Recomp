@@ -695,11 +695,11 @@ generated chunk policy.
 [AGENTS.md section 7](../AGENTS.md#7-current-execution-contract) points here, and this contract binds every change to
 the areas it names. Re-check live source before changing these; PR numbers are navigation, not evidence.
 
-- **PR #118:** the interpreter is a fail-closed floor: only analyzer-owned spans run, unsupported forms fail closed; not an all-Allegrex interpreter.
-- **PR #126:** a `jr`/`jalr` target is latched at transfer, before link writes and the delay slot.
-- **PR #127:** `dispatch_call` carries `target` and `resume_pc`; CALL and TAIL differ; live `$ra` is not a resume descriptor.
-- **PR #128:** cosimulation compares AOT/interpreter state, CALL/TAIL cells included; its negative corpus fails closed; a build-only mutant is not a valid semantic kill.
-- **Issue #2172:** resume at a PC is native re-entry and opt-in (`codegen.py --state-resume`; default output stays
+- **Interpreter floor (PR #118):** the interpreter is a fail-closed floor: only analyzer-owned spans run, unsupported forms fail closed; not an all-Allegrex interpreter.
+- **Indirect jump targets (PR #126):** a `jr`/`jalr` target is latched at transfer, before link writes and the delay slot.
+- **Call and resume descriptors (PR #127):** `dispatch_call` carries `target` and `resume_pc`; CALL and TAIL differ; live `$ra` is not a resume descriptor.
+- **Cosimulation (PR #128):** cosimulation compares AOT/interpreter state, CALL/TAIL cells included; its negative corpus fails closed; a build-only mutant is not a valid semantic kill.
+- **Resume at a PC (issue #2172):** resume at a PC is native re-entry and opt-in (`codegen.py --state-resume`; default output stays
   byte-identical; [contract](#resume-at-a-pc-direct-save-states)): a parked thread is a frame
   list (body entry, resume point and kind, entry `$sp`) read from its return-boundary records, never from live
   `$ra` or host frames; anything not exactly describable or resumable is refused by name, and it does not extend

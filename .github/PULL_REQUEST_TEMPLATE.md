@@ -27,14 +27,14 @@ Closes #
 ## Only if it applies
 
 <!-- Delete what does not apply. List each new file and where it came from.
-     The provenance check may fail until a maintainer approves the files. See "New test files" in CONTRIBUTING.md for the exception. -->
+     **Trusted provenance attestation** and **Hygiene and security** stay red until a maintainer admits the new files. See "New test files" in CONTRIBUTING.md for the exception. -->
 
 | New file | Written by, or derived from (project and revision) | License |
 | --- | --- | --- |
 | | | |
 
-- [ ] Or: new third-party material is identified below, with its exact source, revision and license, and its notices are kept.
-- [ ] Or: material AI assistance is disclosed below, with the source needed for review.
+- [ ] New third-party material is listed in the table above, with its exact source, revision and license, and its notices are kept.
+- [ ] Material AI assistance is disclosed here (which tool, for which part), with the source needed for review.
 
 ## Contribution rights
 

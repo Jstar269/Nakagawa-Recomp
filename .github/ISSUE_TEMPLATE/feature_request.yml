@@ -3,6 +3,11 @@ description: Propose a focused improvement
 labels:
   - enhancement
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Start the title with the area, then a short summary, for example `Player: remember the last library sort`.
+
   - type: checkboxes
     id: prerequisites
     attributes:

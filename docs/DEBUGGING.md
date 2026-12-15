@@ -2717,9 +2717,9 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
 - **Find an HLE handler.** `git grep -n "sr_hle_register(0x<nid>" src/rt/` names the handler for a NID
   (`src/rt/nid_names.h` maps NIDs to names), and `python tools/hle_sources.py --defining-file <handler>`
   names the `src/rt/hle_<subsystem>.c` file that defines it. Check its argument reads against the function's public signature
-  (`AGENTS.md` section 7).
+  ([Current execution contract](ARCHITECTURE.md#current-execution-contract): never read past it).
 - **Run one native self-test the way CI does.** `mingw32-make GAME_NAME=ci BUILD_DIR=build/windows-runtime CC=gcc
-  hle-thread-selftest` (likewise `psmf-media-selftest`). Each prints a `<name>: N checks, M failures` summary; there is
+  hle-thread-selftest` (likewise `psmf-media-selftest`; Linux: `make CC=gcc hle-thread-selftest`). Each prints a `<name>: N checks, M failures` summary; there is
   no per-test filter, so run the whole target.
 - **Record a video.** `SR_VIDEOREC_DIR=<private folder>` plus `SR_DETERMINISTIC_CLOCK=1`,
   `SR_VIDEOREC_SIZE=3840x2160`, a route
@@ -2893,7 +2893,8 @@ called for is written as a `gap` frame in its place and counted in `record.json`
 with `SR_PADSCRIPT` to record the same route in Authentic and Enhanced or Ace Mode, once the route is
 qualified on the deterministic clock (above), with `SR_VIDEOREC_START` to skip the boot, and with
 `SR_EXIT_AT_VBLANK` to end it. A recording of a
-retail title is private: keep it out of the repository and every upload.
+retail title is a raw capture and stays private: keep it out of the repository and every upload. Only the
+maintainer publishes a curated clip made from one (`AGENTS.md` section 5, presentation media).
 
 ## Troubleshooting
 
