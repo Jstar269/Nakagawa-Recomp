@@ -939,8 +939,8 @@ translation, with no "isn't responding" dialog; on a device it is not yet measur
 
 ### Saves (Experimental)
 
-A game's saves and the ZIPs **Back up saves** writes stay in the app's private files folder until
-you copy them out. The app's backup rules keep the originals out of cloud backup and device-to-device
+A game's original saves and the ZIPs **Back up saves** writes remain in the app's private files folder,
+even after you copy them out. The app's backup rules keep the originals out of cloud backup and device-to-device
 transfer (see **Backup** below), and there is no **Open save folder** on Android.
 **Uninstalling the app or clearing its data erases every save and backup you have not copied out.**
 
@@ -951,22 +951,28 @@ transfer (see **Backup** below), and there is no **Open save folder** on Android
   takes the same current data as **Back up saves**: the whole per-game save folder, or this game's
   own and shared data on a shared Memory Stick. It checks the snapshot against its source before
   opening the picker. In the folder you picked, it asks for a new folder named for the disc ID,
-  date, time and a unique suffix. `Saves/` holds the current data. Copy the individual save folders
-  in `Saves/PSP/SAVEDATA` into `PSP/SAVEDATA` on a PC, another handheld or a PSP. `Backups/` holds the
-  game's existing ZIPs, if any.
+  date, time and a unique suffix. `Saves/` holds the save data from when you started the copy.
+  If you make more progress, copy your saves out again before switching devices.
+- On another Android install, add the same game, then choose **Saves > Add a save**. Pick one of
+  the exported folders in `Saves/PSP/SAVEDATA`, the one that contains `PARAM.SFO`. Load a save
+  you recognize before deleting the old app or its data. `Backups/` contains the existing ZIPs;
+  **Add a save** does not open ZIP files.
+- To use an exported save on a PC or PSP, copy its individual folder into `PSP/SAVEDATA` in the
+  Memory Stick folder that installation or device uses.
 - Nakagawa asks Android to show only local destinations, using a temporary read and write grant
   instead of broad storage permissions. This asks the system picker for local content; it does not
   tell Nakagawa whether the folder or its provider syncs files later. For an offline copy, choose
   a folder on local storage that you know is not synced. Nakagawa does not send the copy to a server.
-- Before reporting success, Nakagawa reads every exported file back through the provider and checks
-  its size and SHA-256. The result on the game's **Saves** page says what was checked and where it
-  went. The export leaves your originals in the app. Cancel the picker and no destination is written.
-  If the copy fails, retry in a writable folder with room. Nakagawa adds an `INCOMPLETE.txt` marker
-  before it writes save data and removes it after verification. Keep the app and its data until you
-  have a confirmed copy, even if a provider does not show the marker after an interruption.
+- Before reporting success, Nakagawa reads each copied file back to check that it matches. The
+  result on the game's **Saves** page tells you what was checked when it was copied. Cancel the picker
+  and no destination is written. If the copy fails, retry in a writable folder with room.
+- An interrupted attempt can leave a folder behind. Nakagawa writes an `INCOMPLETE.txt` marker
+  before it writes save data and removes it after verification. A missing marker alone does not
+  confirm a copy. Keep the app and its data until the **Saves** page confirms the copy.
 
-The copy and check are host-tested (`tools.test_android_build`, `test_player_state`); on a device
-the picker, the provider and the copy are NOT_RUN.
+Developer note: the worker checks each file's size and SHA-256 after read-back, then rechecks size
+and any last-modified value the provider supplies. The copy and check are host-tested
+(`tools.test_android_build`, `test_player_state`); the picker, provider and copy are not yet tried on a device.
 
 ### Picked discs and fonts
 

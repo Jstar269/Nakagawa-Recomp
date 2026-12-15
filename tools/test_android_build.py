@@ -414,14 +414,21 @@ _SAVE_EXPORT_PROBE = r"""
         final java.util.List<String> deleted = new java.util.ArrayList<>();
         String alias;
         SaveExport export;
+        boolean directoryDelete;
+        boolean markerDeleted;
         Folder(File top, String mode) { this.top = top; this.mode = mode; }
         public String root() { return top.getPath(); }
         public Map<String, SaveExport.Entry> children(String parent) throws IOException {
+            if (mode.equals("lost-after-delete") && markerDeleted) {
+                markerDeleted = false;  // A single lost reply must not make a subsequent delete safe.
+                throw new IOException("listing interrupted");
+            }
             Map<String, SaveExport.Entry> entries = new HashMap<>();
             File[] children = new File(parent).listFiles();
             if (children == null) throw new IOException("unavailable");
             for (File child : children) {
-                entries.put(child.getPath(), new SaveExport.Entry(name(child.getPath()), child.isDirectory()));
+                entries.put(child.getPath(), new SaveExport.Entry(name(child.getPath()), child.isDirectory(),
+                                                                  child.length(), child.lastModified()));
             }
             return entries;
         }
@@ -432,6 +439,10 @@ _SAVE_EXPORT_PROBE = r"""
             }
             String given = mode.equals("rename") && parent.equals(top.getPath()) ? name + " (1)" : name;
             File f = new File(parent, given);
+            if (mode.equals("late-existing") && name.equals("DATA.BIN")) {
+                put(new File(parent), name, "somebody else's file");
+                return f.getPath();
+            }
             if (folder ? !f.mkdir() : !f.createNewFile()) throw new IOException("exists");
             made.add(f.getPath());
             return f.getPath();
@@ -441,7 +452,9 @@ _SAVE_EXPORT_PROBE = r"""
                     ? alias : new File(id).getName();
         }
         public OutputStream write(String id) throws IOException {
-            if (mode.equals("full") && id.endsWith("DATA.BIN")) throw new IOException("no room");
+            if ((mode.equals("full") || mode.equals("directory-race")) && id.endsWith("DATA.BIN")) {
+                throw new IOException("no room");
+            }
             if (mode.equals("foreign") && id.endsWith("DATA.BIN")) {
                 put(top, made.get(0).substring(top.getPath().length() + 1) + "/KEEP.TXT", "arrived later");
                 throw new IOException("no room");
@@ -457,16 +470,47 @@ _SAVE_EXPORT_PROBE = r"""
                 return new java.io.ByteArrayInputStream(new byte[0]);
             }
             if (mode.equals("late-cancel") && id.endsWith("EMPTY.BIN")) export.cancel();
+            if ((mode.equals("mtime-race") || mode.equals("size-race")) && id.endsWith("EMPTY.BIN")) {
+                File first = new File(made.get(0), "ULUS00001SAVE00/DATA.BIN");
+                long previous = first.lastModified();
+                Files.write(first.toPath(), (mode.equals("size-race") ? "short" : "FIRST SAVE")
+                        .getBytes(StandardCharsets.UTF_8));
+                Files.setLastModifiedTime(first.toPath(), java.nio.file.attribute.FileTime.fromMillis(
+                        previous + (mode.equals("size-race") ? 0 : 4000)));
+            }
             if (mode.equals("stuck") && id.endsWith("PARAM.SFO")) {
                 return new java.io.ByteArrayInputStream(new byte[0]);
             }
             return Files.newInputStream(new File(id).toPath());
         }
-        public boolean delete(String id) {
+        public void delete(String id) throws IOException {
             deleted.add(id);
-            if (mode.equals("stuck")) return true;  // The delete reply alone proves nothing.
-            return new File(id).delete();
+            File file = new File(id);
+            if (file.isDirectory()) {
+                // Model a provider that recursively deletes. Another writer can insert a file
+                // after the caller's last listing, right as the delete reaches the provider.
+                directoryDelete = true;
+                put(file, "FOREIGN.TXT", "another writer");
+                recursiveDelete(file);
+                return;
+            }
+            if (mode.equals("stuck")) return;
+            if (id.endsWith("INCOMPLETE.txt")) {
+                if (mode.equals("reject-marker-delete")) return;
+                Files.delete(file.toPath());
+                markerDeleted = true;
+                if (mode.equals("cancel-at-delete")) export.cancel();
+                if (mode.equals("throw-after-delete")) throw new IOException("reply lost");
+            } else {
+                Files.delete(file.toPath());
+            }
         }
+    }
+
+    static void recursiveDelete(File file) throws IOException {
+        File[] children = file.listFiles();
+        if (children != null) for (File child : children) recursiveDelete(child);
+        Files.delete(file.toPath());
     }
 
     static void put(File root, String relative, String text) throws IOException {
@@ -495,11 +539,15 @@ _SAVE_EXPORT_PROBE = r"""
         new File(snapshot, "ULUS00001SAVE01/EMPTY.BIN").createNewFile();
         int before = count(snapshot);
         String name = "ULUS00001 saves 20261214-120000";
-        for (String mode : new String[]{"ok", "taken", "rename", "reused", "corrupt", "full",
-                                       "stuck", "cancel", "late-cancel", "missing-empty", "foreign"}) {
+        for (String mode : new String[]{"ok", "taken", "taken-file", "rename", "reused", "corrupt", "full",
+                                       "stuck", "cancel", "late-cancel", "missing-empty", "foreign",
+                                       "directory-race", "late-existing", "size-race", "mtime-race", "cancel-at-delete",
+                                       "reject-marker-delete", "throw-after-delete", "lost-after-delete"}) {
+            if (args.length > 1 && !mode.equals(args[1])) continue;
             File picked = new File(args[0], "picked-" + mode);
             put(picked, "Other/KEEP.TXT", "the user's own file");
             if (mode.equals("taken")) put(picked, "ulus00001 SAVES 20261214-120000/KEEP.TXT", "theirs");
+            if (mode.equals("taken-file")) put(picked, name, "theirs");
             SaveExport export = new SaveExport();
             Folder target = new Folder(picked, mode);
             target.export = export;
@@ -507,7 +555,7 @@ _SAVE_EXPORT_PROBE = r"""
             export.run(snapshot, target, name);
             String answer = export.poll();
             File out = new File(picked, name);
-            if (mode.equals("ok")) {
+            if (mode.equals("ok") || mode.equals("cancel-at-delete")) {
                 assert ("done\t5\t" + name).equals(answer) : answer;
                 assert text(out, "ULUS00001SAVE00/PARAM.SFO").equals("PSF one");
                 assert text(out, "ULUS00001SAVE00/DATA.BIN").equals("first save");
@@ -515,11 +563,15 @@ _SAVE_EXPORT_PROBE = r"""
                 File empty = new File(out, "ULUS00001SAVE01/EMPTY.BIN");
                 assert empty.isFile() && empty.length() == 0;
                 assert count(out) == before : count(out);
+                assert target.deleted.size() == 1 && target.markerDeleted;
             } else if (mode.equals("taken")) {
                 assert ("taken\t" + name).equals(answer) : answer;
                 assert target.made.isEmpty();
                 File theirs = new File(picked, "ulus00001 SAVES 20261214-120000");
                 assert count(theirs) == 1 && text(theirs, "KEEP.TXT").equals("theirs");
+            } else if (mode.equals("taken-file")) {
+                assert ("taken\t" + name).equals(answer) && target.made.isEmpty() : answer;
+                assert text(picked, name).equals("theirs");
             } else if (mode.equals("rename")) {
                 assert ("notnew\tname:" + name + " (1)").equals(answer) : answer;
                 assert new File(picked, name + " (1)").isDirectory() && target.deleted.isEmpty();
@@ -527,26 +579,40 @@ _SAVE_EXPORT_PROBE = r"""
                 assert ("notnew\tname:" + name).equals(answer) : answer;
                 assert target.deleted.isEmpty() && target.made.isEmpty() && count(new File(picked, "Other")) == 1;
             } else if (mode.equals("corrupt")) {
-                assert ("failed\tULUS00001SAVE01/SUB/DATA.BIN\tremoved\tname:" + name).equals(answer) : answer;
-                assert !out.exists();
-            } else if (mode.equals("full")) {
-                assert ("failed\tULUS00001SAVE00/DATA.BIN\tremoved\tname:" + name).equals(answer) : answer;
-                assert !out.exists();
+                assert ("failed\tULUS00001SAVE01/SUB/DATA.BIN\t" + name).equals(answer) : answer;
+                assert new File(out, "INCOMPLETE.txt").isFile();
+                assert !new File(out, "ULUS00001SAVE00/DATA.BIN").exists();
+            } else if (mode.equals("full") || mode.equals("directory-race")) {
+                assert !target.directoryDelete : "recursive delete would remove the foreign file";
+                assert ("failed\tULUS00001SAVE00/DATA.BIN\t" + name).equals(answer) : answer;
+                assert new File(out, "INCOMPLETE.txt").isFile();
+                assert !new File(out, "ULUS00001SAVE00/DATA.BIN").exists();
             } else if (mode.equals("stuck")) {
-                assert ("failed\tULUS00001SAVE00/PARAM.SFO\tkept\tname:" + name).equals(answer) : answer;
+                assert ("failed\tULUS00001SAVE00/PARAM.SFO\t" + name).equals(answer) : answer;
                 assert new File(out, "INCOMPLETE.txt").isFile();
-            } else if (mode.equals("missing-empty")) {
-                assert ("failed\tULUS00001SAVE01\tremoved\tname:" + name).equals(answer) : answer;
-                assert !out.exists();
+            } else if (mode.equals("missing-empty") || mode.equals("mtime-race") || mode.equals("size-race")) {
+                assert "unknown".equals(answer) : answer;
+                assert target.deleted.isEmpty() && new File(out, "INCOMPLETE.txt").isFile();
             } else if (mode.equals("foreign")) {
-                assert ("failed\tULUS00001SAVE00/DATA.BIN\tkept\tname:" + name).equals(answer) : answer;
-                assert text(out, "KEEP.TXT").equals("arrived later") && count(out) == 2;
+                assert ("failed\tULUS00001SAVE00/DATA.BIN\t" + name).equals(answer) : answer;
+                assert text(out, "KEEP.TXT").equals("arrived later");
                 assert new File(out, "INCOMPLETE.txt").isFile();
+            } else if (mode.equals("late-existing")) {
+                assert ("failed\tULUS00001SAVE00/DATA.BIN\t" + name).equals(answer) : answer;
+                assert target.deleted.isEmpty() && new File(out, "INCOMPLETE.txt").isFile();
+                assert text(out, "ULUS00001SAVE00/DATA.BIN").equals("somebody else's file");
             } else if (mode.equals("late-cancel")) {
-                assert answer == null && !out.exists() && !target.deleted.isEmpty() : answer;
+                assert answer.startsWith("failed\t") && !target.deleted.isEmpty() : answer;
+                assert new File(out, "INCOMPLETE.txt").isFile();
+            } else if (mode.endsWith("after-delete") || mode.equals("reject-marker-delete")) {
+                assert "unknown".equals(answer) && target.deleted.size() == 1 : answer;
+                assert text(out, "ULUS00001SAVE00/DATA.BIN").equals("first save");
+                assert text(out, "ULUS00001SAVE01/SUB/DATA.BIN").equals("second save");
+                assert new File(out, "INCOMPLETE.txt").exists() == mode.equals("reject-marker-delete");
             } else {
-                assert answer == null && !out.exists() && target.made.isEmpty() : answer;
+                assert "unknown".equals(answer) && !out.exists() && target.made.isEmpty() : answer;
             }
+            assert !target.directoryDelete : mode;
             assert text(picked, "Other/KEEP.TXT").equals("the user's own file") : mode;
             assert count(snapshot) == before && text(snapshot, "ULUS00001SAVE01/SUB/DATA.BIN").equals("second save") : mode;
         }
@@ -998,6 +1064,17 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn('"saveExport"', host)
         self.assertIn('"(JILjava/lang/String;Ljava/lang/String;)[B"', host)
         self.assertIn("pick.putExtra(Intent.EXTRA_LOCAL_ONLY, true);", launcher)
+
+    def test_save_export_preparation_is_presented_before_snapshot(self) -> None:
+        main = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
+        ui = (ROOT / "src/player/ui/player_ui_nk.c").read_text(encoding="utf-8")
+        poll = main.split("static void player_poll_save_export(", 1)[1].split("\n}", 1)[0]
+        before_prepare = poll.split("player_app_save_export_prepare(", 1)[0]
+        self.assertIn("if (app->save_export_phase != PLAYER_SAVE_EXPORT_PREPARATION_SHOWN) return;",
+                      before_prepare)
+        self.assertRegex(ui, r"if \(SDL_RenderPresent\(renderer\) && save_export_preparing_drawn &&\s+"
+                             r"app->save_export_phase == PLAYER_SAVE_EXPORT_PREPARING\) \{\s+"
+                             r"app->save_export_phase = PLAYER_SAVE_EXPORT_PREPARATION_SHOWN;")
 
     def test_document_import_uses_the_provider_size_and_bounded_shutdown(self) -> None:
         java = (ROOT / "android/app/src/main/java/io/github/jstar269/nakagawa/"

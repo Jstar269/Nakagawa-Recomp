@@ -23,7 +23,11 @@ Playing a retail game from an unchanged PC export has yet to be verified on a ph
 
 Saves stay inside the app, so uninstalling it or clearing its data erases them. Before that, use **Copy saves out**
 on the game's **Saves** page: it copies the game's current save data and backup ZIPs to a folder you pick,
-checks every file and leaves the originals in the app (Experimental, not yet tried on a device).
+reads each copied file back to check that it matches, and leaves the originals in the app (Experimental,
+not yet tried on a device). An interrupted attempt can leave a folder behind. On another Android install,
+add the same game, choose **Saves > Add a save**, and pick the exported folder that contains `PARAM.SFO`.
+**Add a save** does not open ZIP files. Keep the app and its data until the Saves page confirms the copy,
+and check that a save loads in the new install before clearing anything.
 
 ## Your saves on desktop
 

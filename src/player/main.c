@@ -867,7 +867,6 @@ static uint64_t s_export_request;
 static char s_export_snapshot[NK_MAX_PATH];
 static char s_export_disc[NK_MAX_DISC_ID_LEN];
 static char s_export_name[96];
-static PlayerSaveExportCounts s_export_counts;
 
 static void player_end_save_export(void) {
     char answer[16];
@@ -887,18 +886,20 @@ static void player_report_save_export(PlayerApp *app, const char *answer) {
     PlayerSaveExportReport report;
     char text[PLAYER_SAVE_EXPORT_REPLY_MAX + 512];
     PlayerSaveExportNote kind;
+    if (strcmp(answer, "picking") == 0 || strcmp(answer, "copying") == 0) {
+        app->save_export_phase = strcmp(answer, "picking") == 0
+                                     ? PLAYER_SAVE_EXPORT_PICKING : PLAYER_SAVE_EXPORT_COPYING;
+        return;
+    }
     (void)player_save_export_parse(answer, &report);
     if ((report.outcome == PLAYER_SAVE_EXPORT_DONE || report.outcome == PLAYER_SAVE_EXPORT_TAKEN) &&
         strcmp(report.where, s_export_name) != 0) {
         report.outcome = PLAYER_SAVE_EXPORT_UNKNOWN;
     }
     snprintf(report.requested, sizeof(report.requested), "%s", s_export_name);
-    report.has_saves = s_export_counts.has_saves;
-    report.saves = s_export_counts.saves;
-    report.backups = s_export_counts.backups;
     kind = player_save_export_message(&report, text, sizeof(text));
     player_end_save_export();
-    app->save_export_busy = false;
+    app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
     if (text[0]) fprintf(stderr, "SAVES_EXPORT %s: %s\n", s_export_disc, text);
     player_app_save_export_notice(app, s_export_disc, kind, text);
 }
@@ -909,17 +910,19 @@ static void player_report_save_export(PlayerApp *app, const char *answer) {
 static void player_poll_save_export(PlayerApp *app) {
     char answer[PLAYER_SAVE_EXPORT_REPLY_MAX];
     if (!s_export_request) {
+        /* Present the preparation status before doing any synchronous snapshot work. */
+        if (app->save_export_phase != PLAYER_SAVE_EXPORT_PREPARATION_SHOWN) return;
         char stamp[24];
         char error[PLAYER_ERROR_DETAILS_MAX];
         int index = player_app_find_game_by_disc_id(app, app->save_export_disc);
         PlayerSavesResult result;
-        app->request_save_export = false;
+        app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
         if (index < 0 || index >= app->game_count) return;
         snprintf(s_export_disc, sizeof(s_export_disc), "%s", app->games[index].disc_id);
         player_app_save_stamp_now(stamp, sizeof(stamp));
         result = player_app_save_export_prepare(app, index, stamp, s_export_snapshot,
                                                 sizeof(s_export_snapshot), s_export_name,
-                                                sizeof(s_export_name), &s_export_counts, error,
+                                                sizeof(s_export_name), NULL, error,
                                                 sizeof(error));
         if (result != PLAYER_SAVES_DONE) {
             s_export_snapshot[0] = '\0';
@@ -931,7 +934,7 @@ static void player_poll_save_export(PlayerApp *app) {
                                               ? NK_UI_STR(ADAPTER_SAVES_EXPORT_NONE) : error);
             return;
         }
-        app->save_export_busy = true;
+        app->save_export_phase = PLAYER_SAVE_EXPORT_PICKING;
         s_export_request = ++s_save_sequence;
         if (player_host_save_export(s_export_request, PLAYER_SAVE_OPEN, s_export_snapshot,
                                     s_export_name, answer, sizeof(answer))) {
@@ -7245,8 +7248,13 @@ static void player_note_data_layout(PlayerApp *app) {
 }
 
 static void player_run_init(PlayerRun *run) {
+    static bool checked_interrupted_exports;
     memset(run, 0, sizeof(*run));
     player_app_init(&run->app);
+    if (!checked_interrupted_exports && nk_platform_host_kind() == NK_HOST_ANDROID) {
+        checked_interrupted_exports = true;
+        player_app_recover_save_exports(&run->app);
+    }
     snprintf(run->app.player_version, sizeof(run->app.player_version), "%s", NK_PLAYER_VERSION);
     player_note_data_layout(&run->app);
     const char *executable_directory = SDL_GetBasePath();
@@ -8829,14 +8837,17 @@ static void player_frame_requests(PlayerRun *run) {
     player_take_save_folder_pick(run->next_ui, app);
     if (!run->running || app->should_quit) {
         player_end_save_export();
-        app->request_save_export = false;
-        app->save_export_busy = false;
-    } else if (s_export_request || app->request_save_export) {
+        app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
+    } else if (app->save_export_phase != PLAYER_SAVE_EXPORT_IDLE) {
         /* Only Android has a host export; elsewhere the Saves page offers Open save folder. */
         if (nk_platform_host_kind() == NK_HOST_ANDROID && !player_ui_test_active(&run->ui_test)) {
+            int before = app->save_export_phase;
             player_poll_save_export(app);
+            if (before == PLAYER_SAVE_EXPORT_PREPARING || before != (int)app->save_export_phase) {
+                player_ui_nk_request_present(run->next_ui);
+            }
         } else {
-            app->request_save_export = false;
+            app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
         }
     }
     if (app->android_export.request_apk_picker) {

@@ -1321,8 +1321,13 @@ struct PlayerApp {
     PlayerTexturePackInfo texpack_page_info;
     int saves_pick_index;
     /* Saves > Copy saves out (#4495, Android): main.c snapshots the requested disc. */
-    bool request_save_export;
-    bool save_export_busy;
+    enum {
+        PLAYER_SAVE_EXPORT_IDLE = 0,
+        PLAYER_SAVE_EXPORT_PREPARING,
+        PLAYER_SAVE_EXPORT_PREPARATION_SHOWN,
+        PLAYER_SAVE_EXPORT_PICKING,
+        PLAYER_SAVE_EXPORT_COPYING
+    } save_export_phase;
     char save_export_disc[NK_MAX_DISC_ID_LEN];
     /* One pending result per disc, until that game's Saves page shows it. */
     struct PlayerSaveExportNotice *save_export_notices;
@@ -1871,6 +1876,8 @@ PlayerSavesResult player_app_save_export_prepare(PlayerApp *app, int game_index,
  * snapshot root, with no trailing separator, that resolves to itself (no link or junction in
  * any component). False, and nothing removed, for any other path. */
 bool player_app_save_export_discard(const char *snapshot);
+/* Once at process startup, before there can be a live export. */
+void player_app_recover_save_exports(PlayerApp *app);
 
 typedef enum {
     PLAYER_SAVE_EXPORT_DONE = 0,     /* every file copied, read back and matched */
@@ -1896,26 +1903,21 @@ typedef enum {
 typedef struct {
     PlayerSaveExportOutcome outcome;
     unsigned files;       /* DONE: files copied and read back */
-    bool removed;         /* FAILED: the export's own folder was deleted and seen gone */
     char where[256];      /* the folder as the provider names it, "" when it could not be */
     char item[256];       /* FAILED: the path in the copy that failed, or "" */
     /* Filled by the caller from player_app_save_export_prepare: */
     char requested[96];   /* the folder name the export asked for */
-    bool has_saves;
-    unsigned saves;
-    unsigned backups;
 } PlayerSaveExportReport;
 
 /* The host's answer, tab-separated, with names free of controls and shorter than 256 bytes:
- * "done" files where, "taken" where, "notnew" name, "failed" item removed|kept name,
- * "cancelled" or "unavailable". The name is "name:" plus the exact name, or "unnamed" when
- * it cannot be shown (not allowed for removed). Anything else, a missing or extra field (a
+ * "done" files where, "taken" where, "notnew" name, "failed" item marked-folder,
+ * "cancelled" or "unavailable". The notnew name is "name:" plus the exact name, or "unnamed".
+ * Anything else, a missing or extra field (a
  * trailing tab), a count that is not 0 to 999999, or an
  * answer of PLAYER_SAVE_EXPORT_REPLY_MAX bytes or more, is UNKNOWN (false). */
 bool player_save_export_parse(const char *answer, PlayerSaveExportReport *out);
-/* What the Saves page tells the user (NONE with "" for CANCELLED). Only a verified outcome ever
- * names something as gone; an UNKNOWN result names the requested folder and never asks for a
- * deletion. */
+/* What the Saves page tells the user (NONE with "" for CANCELLED). An UNKNOWN result names
+ * the requested folder and never asks for a deletion. */
 PlayerSaveExportNote player_save_export_message(const PlayerSaveExportReport *report,
                                                 char *text, size_t size);
 /* The result of the export of the game with disc_id, kept until that game's Saves page shows it

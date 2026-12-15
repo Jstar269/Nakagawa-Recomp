@@ -305,16 +305,19 @@ public class LauncherActivity extends SDLActivity {
             String name(String id) throws IOException;
             OutputStream write(String id) throws IOException;
             InputStream read(String id) throws IOException;
-            boolean delete(String id);
+            void delete(String id) throws IOException;
         }
 
         static final class Entry {
             final String name;
             final boolean folder;
+            final long size, modified;
 
-            Entry(String name, boolean folder) {
+            Entry(String name, boolean folder, long size, long modified) {
                 this.name = name;
                 this.folder = folder;
+                this.size = size;
+                this.modified = modified;
             }
         }
 
@@ -323,6 +326,7 @@ public class LauncherActivity extends SDLActivity {
             final boolean folder;
             long size;
             byte[] hash;
+            Entry checked;
 
             Made(String parent, String id, String name, String path, boolean folder) {
                 this.parent = parent;
@@ -344,25 +348,33 @@ public class LauncherActivity extends SDLActivity {
         private String result;
         private String item = "";
         private boolean unconfirmedCreate;
+        private boolean committing;
         private Made marker;
 
         synchronized String poll() {
             return result;
         }
 
-        synchronized boolean finish(String answer) {
-            if (cancelled) return false;
+        synchronized void finish(String answer) {
             result = answer;
-            return true;
         }
 
-        /** A copy still running stops at its next file and deletes what it wrote. */
+        /** A running worker checks between provider calls. Cleanup may itself be refused. */
         synchronized void cancel() {
             cancelled = true;
         }
 
         private void check() throws IOException {
             if (cancelled) throw new IOException("Export closed");
+        }
+
+        private synchronized void beginCommit() throws IOException {
+            check();
+            committing = true;
+        }
+
+        private static final class Unconfirmed extends IOException {
+            Unconfirmed() { super("The final export state could not be confirmed"); }
         }
 
         private static String field(String text) {
@@ -404,26 +416,22 @@ public class LauncherActivity extends SDLActivity {
                 }
                 copyFolder(target, root, snapshot);
                 int files = verify(target);
-                complete(target, root);
-                if (!finish("done\t" + files + "\t" + where)) {
-                    cleanup(target);
-                }
+                checkTree(target, true);
+                beginCommit();
+                target.delete(marker.id);
+                // No rollback from here, even if the delete threw after taking effect,
+                // confirmation fails, or the activity stops waiting for the result.
+                checkTree(target, false);
+                finish("done\t" + files + "\t" + where);
             } catch (IOException | RuntimeException e) {
-                if (made.isEmpty()) {
-                    // A provider can throw after carrying out create. Do not infer its outcome.
+                if (committing || e instanceof Unconfirmed || marker == null) {
                     finish("unknown");
-                } else {
-                    boolean removed = !unconfirmedCreate && cleanup(target);
-                    if (!removed) {
-                        try {
-                            where = target.name(made.get(0).id);
-                        } catch (IOException | RuntimeException unavailable) {
-                            where = null;
-                        }
-                    }
-                    finish("failed\t" + field(item) + "\t" + (removed ? "removed" : "kept")
-                            + "\t" + named(where));
+                    return;
                 }
+                String incomplete = incompleteFolder(target);
+                if (!incomplete.isEmpty() && !unconfirmedCreate) cleanupFiles(target);
+                incomplete = incompleteFolder(target);
+                finish(incomplete.isEmpty() ? "unknown" : "failed\t" + field(item) + "\t" + incomplete);
             }
         }
 
@@ -436,7 +444,10 @@ public class LauncherActivity extends SDLActivity {
                               String name, String shown, String path, boolean folder) throws IOException {
             if (before.containsKey(id) || ids.contains(id) || !name.equals(shown)) return null;
             Made entry = new Made(parent, id, name, path, folder);
-            if (!entry.matches(target.children(parent).get(id))) return null;
+            Entry listed = target.children(parent).get(id);
+            if (!entry.matches(listed) || (folder ? !target.children(id).isEmpty() : listed.size != 0)) {
+                return null;
+            }
             ids.add(id);
             made.add(entry);
             return entry;
@@ -497,16 +508,13 @@ public class LauncherActivity extends SDLActivity {
         }
 
         private int verify(Target target) throws IOException {
-            Map<String, Set<String>> expected = new HashMap<>();
-            for (Made entry : made) {
-                expected.computeIfAbsent(entry.parent, key -> new HashSet<>()).add(entry.id);
-                if (entry.folder) expected.computeIfAbsent(entry.id, key -> new HashSet<>());
-            }
             int files = 0;
             for (Made entry : made) {
                 check();
                 item = entry.path;
                 if (entry.folder || entry == marker) continue;
+                Entry before = target.children(entry.parent).get(entry.id);
+                if (!entry.matches(before) || before.size != entry.size) throw new Unconfirmed();
                 MessageDigest digest = digest();
                 long read = 0;
                 try (InputStream back = target.read(entry.id)) {
@@ -520,84 +528,73 @@ public class LauncherActivity extends SDLActivity {
                 if (read != entry.size || !MessageDigest.isEqual(entry.hash, digest.digest())) {
                     throw new IOException("The copy reads back differently");
                 }
+                Entry after = target.children(entry.parent).get(entry.id);
+                if (!entry.matches(after) || !sameMetadata(before, after)) throw new Unconfirmed();
+                entry.checked = after;
                 files++;
-            }
-            // Check the final tree too: a zero-byte stream alone does not prove a file exists.
-            Map<String, Map<String, Entry>> listings = new HashMap<>();
-            for (Made entry : made) {
-                check();
-                item = entry.path;
-                if (entry.folder) {
-                    listings.put(entry.id, target.children(entry.id));
-                    if (!expected.get(entry.id).equals(listings.get(entry.id).keySet())) {
-                        throw new IOException("The exported folder changed");
-                    }
-                }
-                Map<String, Entry> listing = listings.get(entry.parent);
-                if (listing == null) listing = target.children(entry.parent);
-                if (!entry.matches(listing.get(entry.id))) throw new IOException("Document changed");
             }
             return files;
         }
 
-        private void complete(Target target, Made root) throws IOException {
-            check();
-            item = "";
-            Map<String, Entry> before = target.children(root.id);
-            if (!marker.matches(before.get(marker.id))) throw new IOException("Export marker changed");
-            int expected = 0;
-            for (Made entry : made) {
-                if (entry.parent.equals(root.id)) {
-                    if (!entry.matches(before.get(entry.id))) throw new IOException("Export folder changed");
-                    expected++;
+        private static boolean sameMetadata(Entry a, Entry b) {
+            return a.size == b.size && a.modified == b.modified;
+        }
+
+        private void checkTree(Target target, boolean withMarker) throws IOException {
+            try {
+                Map<String, Integer> expected = new HashMap<>();
+                Map<String, Map<String, Entry>> listings = new HashMap<>();
+                for (Made entry : made) {
+                    if (entry == marker && !withMarker) continue;
+                    expected.merge(entry.parent, 1, Integer::sum);
+                    if (entry.folder) expected.putIfAbsent(entry.id, 0);
                 }
-            }
-            if (before.size() != expected) throw new IOException("Export folder changed");
-            target.delete(marker.id);
-            before.remove(marker.id);
-            Map<String, Entry> after = target.children(root.id);
-            if (!before.keySet().equals(after.keySet())) throw new IOException("Export folder changed");
-            for (Map.Entry<String, Entry> entry : before.entrySet()) {
-                Entry current = after.get(entry.getKey());
-                if (current.folder != entry.getValue().folder || !current.name.equals(entry.getValue().name)) {
-                    throw new IOException("Export document changed");
+                for (Made entry : made) {
+                    if (entry == marker && !withMarker) continue;
+                    Map<String, Entry> siblings = listings.get(entry.parent);
+                    if (siblings == null) {
+                        siblings = target.children(entry.parent);
+                        listings.put(entry.parent, siblings);
+                    }
+                    Entry listed = siblings.get(entry.id);
+                    if (!entry.matches(listed) || (entry.checked != null && !sameMetadata(entry.checked, listed))) {
+                        throw new Unconfirmed();
+                    }
+                    if (entry.folder) {
+                        Map<String, Entry> children = target.children(entry.id);
+                        if (children.size() != expected.get(entry.id)
+                                || (!withMarker && children.containsKey(marker.id))) throw new Unconfirmed();
+                        listings.put(entry.id, children);
+                    }
                 }
-            }
-            if (!root.matches(target.children(root.parent).get(root.id))) {
-                throw new IOException("Export folder changed");
+            } catch (IOException | RuntimeException unavailable) {
+                throw new Unconfirmed();
             }
         }
 
-        private boolean cleanup(Target target) {
-            // Never recursively delete: a directory may now contain someone else's document.
+        private String incompleteFolder(Target target) {
             Made root = made.get(0);
             try {
-                if (!root.matches(target.children(root.parent).get(root.id))) return false;
+                Entry shown = target.children(root.parent).get(root.id);
+                return shown != null && shown.folder && marker.matches(target.children(root.id).get(marker.id))
+                        ? field(shown.name) : "";
             } catch (IOException | RuntimeException unavailable) {
-                return false;
+                return "";
             }
+        }
+
+        private void cleanupFiles(Target target) {
+            // SAF directory deletes can be recursive. A listing cannot make one safe.
             for (int i = made.size() - 1; i >= 0; i--) {
                 Made entry = made.get(i);
+                if (entry.folder || entry == marker) continue;
                 try {
-                    Map<String, Entry> siblings = target.children(entry.parent);
-                    if (entry.matches(siblings.get(entry.id))
-                            && (entry != marker || siblings.size() == 1)
-                            && (!entry.folder || target.children(entry.id).isEmpty())) {
+                    if (entry.matches(target.children(entry.parent).get(entry.id))) {
                         target.delete(entry.id);
                     }
                 } catch (IOException | RuntimeException ignored) {
                     // The final listing, not the provider's delete reply, determines the result.
                 }
-            }
-            try {
-                Map<String, Entry> after = target.children(root.parent);
-                if (after.containsKey(root.id)) return false;
-                for (Entry entry : after.values()) {
-                    if (root.name.equalsIgnoreCase(entry.name)) return false;
-                }
-                return true;
-            } catch (IOException | RuntimeException unreadable) {
-                return false;
             }
         }
     }
@@ -625,7 +622,8 @@ public class LauncherActivity extends SDLActivity {
             Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree,
                     DocumentsContract.getDocumentId(Uri.parse(parent)));
             String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
-                    Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS };
+                    Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS, Document.COLUMN_SIZE,
+                    Document.COLUMN_LAST_MODIFIED };
             Map<String, SaveExport.Entry> entries = new HashMap<>();
             try (Cursor cursor = resolver.query(children, columns, null, null, null)) {
                 if (cursor == null) throw new IOException("No document listing");
@@ -633,8 +631,10 @@ public class LauncherActivity extends SDLActivity {
                 while (cursor.moveToNext()) {
                     SaveTree.Entry entry = SaveDocuments.entry(cursor);
                     String id = DocumentsContract.buildDocumentUriUsingTree(tree, entry.id).toString();
+                    int column = cursor.getColumnIndex(Document.COLUMN_LAST_MODIFIED);
+                    long modified = column < 0 || cursor.isNull(column) ? -1 : cursor.getLong(column);
                     if (entry.name == null || entries.put(id,
-                            new SaveExport.Entry(entry.name, entry.directory)) != null) {
+                            new SaveExport.Entry(entry.name, entry.directory, entry.size, modified)) != null) {
                         throw new IOException("Ambiguous document listing");
                     }
                 }
@@ -679,12 +679,8 @@ public class LauncherActivity extends SDLActivity {
         }
 
         @Override
-        public boolean delete(String id) {
-            try {
-                return DocumentsContract.deleteDocument(resolver, Uri.parse(id));
-            } catch (IOException | RuntimeException failure) {
-                return false;
-            }
+        public void delete(String id) throws IOException {
+            DocumentsContract.deleteDocument(resolver, Uri.parse(id));
         }
     }
 
@@ -828,6 +824,7 @@ public class LauncherActivity extends SDLActivity {
         final File snapshot;
         final String name;
         boolean awaitingResult;
+        boolean copying;
 
         ExportRequest(long id, String snapshot, String name) {
             this.id = id;
@@ -862,7 +859,7 @@ public class LauncherActivity extends SDLActivity {
         }
     }
 
-    /** Called by player_host_save_export on SDL's thread (#4495). Null means pending. The
+    /** Called by player_host_save_export on SDL's thread (#4495). The reply includes the phase. The
      * snapshot is the native side's, which removes it after the answer or RELEASE. */
     private byte[] saveExport(long id, int action, String snapshot, String name) {
         String answer = saveExportReply(id, action, snapshot, name);
@@ -886,7 +883,8 @@ public class LauncherActivity extends SDLActivity {
                 return "cancelled";
             }
             if (sCurrent != this) return "unknown";
-            return mExport.copy.poll();
+            String answer = mExport.copy.poll();
+            return answer != null ? answer : mExport.copying ? "copying" : "picking";
         }
     }
 
@@ -942,6 +940,7 @@ public class LauncherActivity extends SDLActivity {
                         || data.getData() == null) {
                     export.copy.finish("unknown");
                 } else {
+                    export.copying = true;
                     ExportDocuments documents = new ExportDocuments(
                             getApplicationContext().getContentResolver(), data.getData());
                     try {
@@ -1051,7 +1050,7 @@ public class LauncherActivity extends SDLActivity {
         synchronized (mSaveLock) {
             if (mSave != null) mSave.close();
             mSave = null;
-            // A copy out still running deletes the folder it made.
+            // The worker can attempt file cleanup if the provider returns and the copy is uncommitted.
             if (mExport != null) mExport.copy.cancel();
             mExport = null;
         }

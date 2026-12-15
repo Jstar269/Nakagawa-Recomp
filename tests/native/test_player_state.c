@@ -9401,10 +9401,55 @@ static void test_saves_export_from_the_old_folder(void) {
                                 sizeof(name), &count, error, sizeof(error)) == PLAYER_SAVES_DONE);
     assert(!count.has_saves && count.saves == 0u && count.backups == 1u);
     assert(player_app_save_export_discard(snapshot));
+    /* An extant but uninspectable save root must not become a backup-only success. */
+    write_text_file(f.saves, "not a directory");
+    assert(saves_export_prepare(app, "20261214-100400", snapshot, sizeof(snapshot), name,
+                                sizeof(name), &count, error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(!snapshot[0] && strstr(error, "Couldn't inspect this game's save folder"));
+    assert(saves_test_has_text(f.saves, "not a directory"));
+    assert(nk_remove_utf8(f.saves) == 0);
     assert(nk_platform_remove_tree(backups_folder, NULL));
     remove(app->library.library_path);
     free(app);
     printf("PASS: Copy saves out matches the per-game backup, verifies the source and owns its snapshot\n");
+}
+
+static void test_save_export_startup_recovery(void) {
+    static const char attempt[] = "SVX04496-20261214-100200-0123456789abcdef";
+    PlayerApp *app = calloc(1u, sizeof(*app));
+    char data[NK_MAX_PATH], root[NK_MAX_PATH], snapshot[NK_MAX_PATH * 2];
+    char reserve[NK_MAX_PATH * 2], second[NK_MAX_PATH * 2], unrelated[NK_MAX_PATH * 2], note[512];
+    assert(app && nk_platform_get_path(NK_PATH_DATA, data, sizeof(data)));
+    stick_test_path(root, sizeof(root), data, "save-export");
+    stick_test_path(snapshot, sizeof(snapshot), root, attempt);
+    stick_test_path(reserve, sizeof(reserve), root, "SVX04496-20261214-100200-0123456789abcdef.reserve");
+    stick_test_path(second, sizeof(second), root, "SVX04496-20261214-100201-0123456789abcdef.reserve");
+    stick_test_path(unrelated, sizeof(unrelated), root, "unrelated.reserve");
+    stick_test_file(snapshot, "Saves/DATA.BIN", "private staging");
+    write_text_file(reserve, "");
+    write_text_file(second, "");  /* Stopped after reservation but before directory creation. */
+    write_text_file(unrelated, "keep");
+
+    app->save_export_phase = PLAYER_SAVE_EXPORT_COPYING;
+    player_app_recover_save_exports(app);
+    assert(nk_platform_dir_exists(snapshot) && nk_platform_file_exists(reserve));
+    assert(player_app_take_save_export_notice(app, "SVX04496", note, sizeof(note)) ==
+           PLAYER_SAVE_EXPORT_NOTE_NONE);
+    app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
+    player_app_recover_save_exports(app);
+    assert(nk_platform_path_missing(snapshot) && nk_platform_path_missing(reserve) &&
+           nk_platform_path_missing(second) && saves_test_has_text(unrelated, "keep"));
+    assert(player_app_take_save_export_notice(app, "OTH04496", note, sizeof(note)) ==
+           PLAYER_SAVE_EXPORT_NOTE_NONE);
+    assert(player_app_take_save_export_notice(app, "SVX04496", note, sizeof(note)) ==
+           PLAYER_SAVE_EXPORT_NOTE_WARNING);
+    assert(strstr(note, "interrupted last time") && strstr(note, "marked INCOMPLETE"));
+    player_app_recover_save_exports(app);
+    assert(player_app_take_save_export_notice(app, "SVX04496", note, sizeof(note)) ==
+           PLAYER_SAVE_EXPORT_NOTE_NONE);
+    assert(nk_remove_utf8(unrelated) == 0);
+    free(app);
+    printf("PASS: startup retires stale save exports and leaves one notice for their disc\n");
 }
 
 static void test_saves_export_results(void) {
@@ -9415,7 +9460,7 @@ static void test_saves_export_results(void) {
     static const char *const wrong[] = {
         "", "done\t2\t", "done\t2\tFolder\t", "done\t2\tbad\nname", "done\t2\tbad\tname",
         "done\t999999999999999999999999999999\tx", "cancelled\t", "cancelled\textra",
-        "done\t2", "done\tx\ty", "failed\tA\tmaybe\tname:B", "failed\tA\tkept\t", "copied\t1\tx"
+        "done\t2", "done\tx\ty", "failed\tA\tremoved\tname:B", "failed\tA\t", "copied\t1\tx"
     };
     assert(app);
     memset(oversized, 'x', sizeof(oversized));
@@ -9439,18 +9484,16 @@ static void test_saves_export_results(void) {
            PLAYER_SAVE_EXPORT_NOTE_WARNING && strstr(text, requested));
     assert(player_app_take_save_export_notice(app, "OTH04495", text, sizeof(text)) ==
            PLAYER_SAVE_EXPORT_NOTE_DONE && strcmp(text, "Other copy verified") == 0);
-    assert(player_save_export_parse("failed\tSave/file\tkept\tname:Exact folder", &report));
+    assert(player_save_export_parse("failed\tSave/file\tExact folder", &report));
     assert(player_save_export_message(&report, text, sizeof(text)) == PLAYER_SAVE_EXPORT_NOTE_WARNING);
-    assert(strstr(text, "Save/file") && strstr(text, "\"Exact folder\"") && !strstr(text, "delete"));
-    assert(player_save_export_parse("failed\tSave/file\tkept\tunnamed", &report));
+    assert(strstr(text, "The copy did not finish. Check that the folder is writable and has room") &&
+           strstr(text, "\"Exact folder\" is marked INCOMPLETE") && strstr(text, "Save/file"));
+    assert(player_save_export_parse("taken\tExact name", &report));
     assert(player_save_export_message(&report, text, sizeof(text)) == PLAYER_SAVE_EXPORT_NOTE_WARNING);
-    assert(strstr(text, "name could not be shown"));
+    assert(strcmp(text, "Something named \"Exact name\" is already there. Pick another folder.") == 0);
     assert(player_save_export_parse("done\t2\tExact folder", &report) && report.files == 2u);
-    report.has_saves = true;
-    report.saves = 1u;
-    report.backups = 1u;
     assert(player_save_export_message(&report, text, sizeof(text)) == PLAYER_SAVE_EXPORT_NOTE_DONE);
-    assert(strstr(text, "1 backup") && strstr(text, "2 files") && strstr(text, "Exact folder"));
+    assert(strcmp(text, "Copied and checked 2 files in \"Exact folder\". Your original saves are still in Nakagawa.") == 0);
     assert(player_save_export_parse("cancelled", &report));
     assert(player_save_export_message(&report, text, sizeof(text)) == PLAYER_SAVE_EXPORT_NOTE_NONE && !text[0]);
     player_app_clear_save_export_notices(app);
@@ -16069,7 +16112,11 @@ static void graphics_preset_boot_fixture(PlayerApp *app, PlayerLaunchWork *work,
     char line[192];
     app->is_game_running = false;
     app->settings.enhanced.library = mode;
+    /* Play is allowed while Android's provider reads its private snapshot. */
+    app->save_export_phase = PLAYER_SAVE_EXPORT_COPYING;
+    snprintf(app->save_export_disc, sizeof(app->save_export_disc), "%s", app->games[0].disc_id);
     assert(player_app_launch_begin(app, 0, work));
+    app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
     graphics_preset_session(&work->settings, &work->session.config, &play, line, sizeof(line));
     work->play_mode = play.mode;
     assert(player_app_launch_finish(app, work));
@@ -22875,6 +22922,7 @@ int main(int argc, char **argv) {
     test_saves_export_from_the_old_folder();
     test_saves_export_from_a_ready_shared_stick();
     test_saves_export_results();
+    test_save_export_startup_recovery();
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);

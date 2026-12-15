@@ -7241,13 +7241,8 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     const char *root = player_package_root(app, game);
     memset(work, 0, sizeof(*work));
     app->close_confirmation_pending = false;
-    if ((app->save_export_busy || app->request_save_export) &&
-        nk_ascii_casecmp(app->save_export_disc, game->disc_id) == 0) {
-        player_app_set_error(app, "SAVES_EXPORT_BUSY", "A save export is still open",
-                             "Wait for Copy saves out to finish, then try starting this game again.",
-                             "Back to library", VIEW_LIBRARY);
-        return false;
-    }
+    /* An Android export worker reads only its staged snapshot. If Play wins before staging,
+       player_app_save_export_prepare checks launch_pending/is_game_running before any read. */
     /* "Play without the pack" covers this launch only, so it is taken now, whatever follows. */
     char game_key[PLAYER_DISC_ID_KEY_LEN];
     const bool have_key = player_disc_id_key(game->disc_id, game_key);
@@ -12485,8 +12480,8 @@ PlayerSavesResult player_app_save_export_prepare(PlayerApp *app, int game_index,
     game = &app->games[game_index];
     if (!player_saves_stamp_ok(stamp) || !nk_platform_random_bytes(nonce, sizeof(nonce)) ||
         !player_save_export_root(root, sizeof(root), true)) {
-        player_saves_error(error, error_size, "Nakagawa could not make a private folder for the "
-                           "copy. Nothing was copied out.");
+        player_saves_error(error, error_size, "Couldn't make a temporary copy on this device. "
+                           "No saves were exported.");
         return PLAYER_SAVES_FAILED;
     }
     place = player_app_saves_place(&code);
@@ -12512,8 +12507,8 @@ PlayerSavesResult player_app_save_export_prepare(PlayerApp *app, int game_index,
     }
     if (!made) {
         snapshot[0] = '\0';
-        player_saves_error(error, error_size, "A folder for the copy could not be made in %s. "
-                           "Nothing was copied out.", root);
+        player_saves_error(error, error_size, "Couldn't make a temporary copy on this device. "
+                           "No saves were exported.");
         return PLAYER_SAVES_FAILED;
     }
     snprintf(saves, sizeof(saves), "%s%cSaves", snapshot, sep);
@@ -12527,7 +12522,13 @@ PlayerSavesResult player_app_save_export_prepare(PlayerApp *app, int game_index,
             player_saves_error(error, error_size, "The save folder could not be found. Nothing "
                                "was copied out.");
             got_saves = -1;
-        } else if (!nk_platform_dir_exists(folder) || !player_saves_folder_has_entries(folder)) {
+        } else if (nk_platform_path_missing(folder)) {
+            got_saves = 0;
+        } else if (!nk_platform_dir_exists(folder)) {
+            player_saves_error(error, error_size, "Couldn't inspect this game's save folder. "
+                               "No saves or backups were exported.");
+            got_saves = -1;
+        } else if (!player_saves_folder_has_entries(folder)) {
             got_saves = 0;
         } else {
             got_saves = player_save_export_copy(folder, saves, true, true, game->disc_id, error,
@@ -12648,6 +12649,64 @@ void player_app_clear_save_export_notices(PlayerApp *app) {
     }
 }
 
+typedef struct {
+    PlayerApp *app;
+    const char *root;
+    unsigned inspected, attempts;
+} PlayerSaveExportRecovery;
+
+static bool player_save_export_recover_one(const char *name, bool folder, void *opaque) {
+    static const char suffix[] = ".reserve";
+    PlayerSaveExportRecovery *recovery = opaque;
+    char disc[NK_MAX_DISC_ID_LEN], stamp[16];
+    char snapshot[NK_MAX_PATH], reservation[NK_MAX_PATH + 16];
+    size_t n = strlen(name);
+    const size_t tail = 1u + 15u + 1u + 16u + sizeof(suffix) - 1u;
+    char sep = nk_platform_path_separator();
+    int a, b;
+
+    /* Limit work at startup; only the app's reserved names are candidates. An ordinary
+       launch never scans or deletes anything in the chosen destination. */
+    if (recovery->inspected++ >= 64u || recovery->attempts >= 8u) return false;
+    if (folder || n <= tail || n - tail >= sizeof(disc) ||
+        strcmp(name + n - (sizeof(suffix) - 1u), suffix) != 0) return true;
+    size_t disc_len = n - tail;
+    memcpy(disc, name, disc_len);
+    disc[disc_len] = '\0';
+    memcpy(stamp, name + disc_len + 1u, sizeof(stamp) - 1u);
+    stamp[sizeof(stamp) - 1u] = '\0';
+    if (name[disc_len] != '-' || name[disc_len + 16u] != '-' ||
+        !player_removal_disc_id_ok(disc) || !player_saves_stamp_ok(stamp)) return true;
+    for (size_t i = disc_len + 17u; i < disc_len + 33u; ++i) {
+        if (!strchr("0123456789abcdef", name[i])) return true;
+    }
+    a = snprintf(snapshot, sizeof(snapshot), "%s%c%.*s", recovery->root, sep,
+                 (int)(n - (sizeof(suffix) - 1u)), name);
+    b = snprintf(reservation, sizeof(reservation), "%s%c%s", recovery->root, sep, name);
+    if (a <= 0 || (size_t)a >= sizeof(snapshot) || b <= 0 || (size_t)b >= sizeof(reservation)) return true;
+    FILE *file = nk_platform_open_regular_file(reservation);
+    if (!file) return true;
+    bool empty = fgetc(file) == EOF && !ferror(file);
+    fclose(file);
+    if (!empty) return true;
+
+    ++recovery->attempts;
+    bool cleared = nk_platform_path_missing(snapshot) ? nk_remove_utf8(reservation) == 0
+                                                      : player_app_save_export_discard(snapshot);
+    if (!cleared) fprintf(stderr, "SAVES_EXPORT: interrupted snapshot could not be removed for %s\n", disc);
+    player_app_save_export_notice(recovery->app, disc, PLAYER_SAVE_EXPORT_NOTE_WARNING,
+                                  NK_UI_STR(ADAPTER_SAVES_EXPORT_INTERRUPTED));
+    return true;
+}
+
+void player_app_recover_save_exports(PlayerApp *app) {
+    char root[NK_MAX_PATH];
+    if (!app || app->save_export_phase != PLAYER_SAVE_EXPORT_IDLE ||
+        !player_save_export_root(root, sizeof(root), false)) return;
+    PlayerSaveExportRecovery recovery = {app, root, 0u, 0u};
+    (void)nk_platform_list_dir_counted(root, player_save_export_recover_one, &recovery, NULL);
+}
+
 #define PLAYER_SAVE_EXPORT_FIELD_MAX 256u
 
 static bool player_save_export_digits(const char *text, unsigned *out) {
@@ -12670,7 +12729,7 @@ static bool player_save_export_name_field(const char *field, char *out, size_t s
 }
 
 bool player_save_export_parse(const char *answer, PlayerSaveExportReport *out) {
-    char fields[4][PLAYER_SAVE_EXPORT_FIELD_MAX + 5u];
+    char fields[3][PLAYER_SAVE_EXPORT_FIELD_MAX + 5u];
     size_t count = 0u;
     const char *at = answer;
     bool ok = false;
@@ -12680,7 +12739,7 @@ bool player_save_export_parse(const char *answer, PlayerSaveExportReport *out) {
     if (!answer || strlen(answer) >= PLAYER_SAVE_EXPORT_REPLY_MAX) return false;
     for (;;) {
         size_t length = strcspn(at, "\t");
-        if (count == 4u || length >= (strncmp(at, "name:", 5u) == 0
+        if (count == 3u || length >= (strncmp(at, "name:", 5u) == 0
                                          ? sizeof(fields[0]) : PLAYER_SAVE_EXPORT_FIELD_MAX)) {
             return false;
         }
@@ -12711,11 +12770,8 @@ bool player_save_export_parse(const char *answer, PlayerSaveExportReport *out) {
              player_save_export_digits(fields[1], &out->files);
         out->outcome = PLAYER_SAVE_EXPORT_DONE;
     } else if (strcmp(fields[0], "failed") == 0) {
-        out->removed = count == 4u && strcmp(fields[2], "removed") == 0;
-        ok = count == 4u && strlen(fields[1]) < sizeof(out->item) &&
-             (out->removed || strcmp(fields[2], "kept") == 0) &&
-             player_save_export_name_field(fields[3], out->where, sizeof(out->where)) &&
-             (!out->removed || out->where[0]);
+        ok = count == 3u && strlen(fields[1]) < sizeof(out->item) && fields[2][0] &&
+             strlen(fields[2]) < sizeof(out->where);
         out->outcome = PLAYER_SAVE_EXPORT_FAILED;
         if (ok) memcpy(out->item, fields[1], strlen(fields[1]) + 1u);
     }
@@ -12726,7 +12782,7 @@ bool player_save_export_parse(const char *answer, PlayerSaveExportReport *out) {
     }
     if (out->outcome == PLAYER_SAVE_EXPORT_TAKEN) {
         memcpy(out->where, fields[1], strlen(fields[1]) + 1u);
-    } else if (out->outcome == PLAYER_SAVE_EXPORT_DONE) {
+    } else if (out->outcome == PLAYER_SAVE_EXPORT_DONE || out->outcome == PLAYER_SAVE_EXPORT_FAILED) {
         memcpy(out->where, fields[2], strlen(fields[2]) + 1u);
     }
     return true;
@@ -12735,34 +12791,18 @@ bool player_save_export_parse(const char *answer, PlayerSaveExportReport *out) {
 PlayerSaveExportNote player_save_export_message(const PlayerSaveExportReport *report,
                                                 char *text, size_t size) {
     static const char unchanged[] = "This copy did not change your saves in Nakagawa.";
-    char holds[192];
     if (!text || size == 0u) return PLAYER_SAVE_EXPORT_NOTE_NONE;
     text[0] = '\0';
     if (!report) return PLAYER_SAVE_EXPORT_NOTE_NONE;
     switch (report->outcome) {
     case PLAYER_SAVE_EXPORT_DONE:
-        if (report->has_saves && report->backups > 0u) {
-            snprintf(holds, sizeof(holds), "this game's save folder as Back up saves takes it "
-                     "(%u folder%s in PSP/SAVEDATA) and %u backup%s", report->saves,
-                     report->saves == 1u ? "" : "s", report->backups,
-                     report->backups == 1u ? "" : "s");
-        } else if (report->has_saves) {
-            snprintf(holds, sizeof(holds), "this game's save folder as Back up saves takes it "
-                     "(%u folder%s in PSP/SAVEDATA)", report->saves,
-                     report->saves == 1u ? "" : "s");
-        } else {
-            snprintf(holds, sizeof(holds), "this game's %u backup%s (it has no saves now)",
-                     report->backups, report->backups == 1u ? "" : "s");
-        }
-        snprintf(text, size, "Copied %s to the new folder \"%s\". All %u files were read back "
-                 "and matched. %s", holds, report->where, report->files, unchanged);
+        snprintf(text, size, "Copied and checked %u file%s in \"%s\". Your original saves are "
+                 "still in Nakagawa.", report->files, report->files == 1u ? "" : "s", report->where);
         return PLAYER_SAVE_EXPORT_NOTE_DONE;
     case PLAYER_SAVE_EXPORT_CANCELLED:
         return PLAYER_SAVE_EXPORT_NOTE_NONE;
     case PLAYER_SAVE_EXPORT_TAKEN:
-        snprintf(text, size, "The folder you picked already has a folder named \"%s\", so "
-                 "nothing was copied and nothing there was changed. Try Copy saves out again in "
-                 "a moment. %s", report->where, unchanged);
+        snprintf(text, size, "Something named \"%s\" is already there. Pick another folder.", report->where);
         return PLAYER_SAVE_EXPORT_NOTE_WARNING;
     case PLAYER_SAVE_EXPORT_NOT_NEW:
         if (report->where[0]) {
@@ -12778,29 +12818,14 @@ PlayerSaveExportNote player_save_export_message(const PlayerSaveExportReport *re
         }
         return PLAYER_SAVE_EXPORT_NOTE_WARNING;
     case PLAYER_SAVE_EXPORT_FAILED:
-        if (report->removed) {
-            snprintf(text, size, "%s%s%s did not copy correctly. Nakagawa deleted the files and "
-                     "folders this copy made and checked that \"%s\" is gone. Check that the "
-                     "folder you picked has room, then try Copy saves out again. %s",
-                     report->item[0] ? "\"" : "", report->item[0] ? report->item : "The copy",
-                     report->item[0] ? "\"" : "", report->where, unchanged);
-        } else if (report->where[0]) {
-            snprintf(text, size, "%s%s%s did not copy correctly, and the new folder \"%s\" could "
-                     "not be cleared safely. It is incomplete: do not rely on it. Try Copy saves "
-                     "out again. %s", report->item[0] ? "\"" : "",
-                     report->item[0] ? report->item : "The copy", report->item[0] ? "\"" : "",
-                     report->where, unchanged);
-        } else {
-            snprintf(text, size, "%s%s%s did not copy correctly, and the new folder this copy "
-                     "made (its name could not be shown) could not be cleared safely. It is "
-                     "incomplete: do not rely on it. Try Copy saves out again. %s",
-                     report->item[0] ? "\"" : "", report->item[0] ? report->item : "The copy",
-                     report->item[0] ? "\"" : "", unchanged);
-        }
+        snprintf(text, size, "The copy did not finish. Check that the folder is writable and has "
+                 "room, or pick another folder. \"%s\" is marked INCOMPLETE. You can delete it if "
+                 "it only contains files from this attempt.%s%s%s", report->where,
+                 report->item[0] ? " Last item: \"" : "", report->item,
+                 report->item[0] ? "\"." : "");
         return PLAYER_SAVE_EXPORT_NOTE_WARNING;
     case PLAYER_SAVE_EXPORT_UNAVAILABLE:
-        snprintf(text, size, "Android could not show the folder picker, so nothing was copied. "
-                 "Try Copy saves out again. %s", unchanged);
+        snprintf(text, size, "Couldn't start Copy saves out. Try again.");
         return PLAYER_SAVE_EXPORT_NOTE_WARNING;
     case PLAYER_SAVE_EXPORT_UNKNOWN:
     default:
