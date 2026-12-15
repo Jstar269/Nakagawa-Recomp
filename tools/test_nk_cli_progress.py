@@ -776,6 +776,165 @@ class NkCliProgressTests(unittest.TestCase):
                     expected_diag or make_error,
                 )
 
+    def test_package_compile_preserves_split_diagnostic_when_progress_stops(self) -> None:
+        # When a child writes a diagnostic in two flushed halves with the progress folder
+        # removed between them, deferring the progress notice until after Make exits keeps
+        # the diagnostic unbroken so _package_compile reports the compiler's line instead
+        # of only the exit code, and on exit 0 the notice is the last line with success.
+        import title_codegen_plan
+
+        planner_dir = str(Path(title_codegen_plan.__file__).resolve().parent)
+        tools_dir = str(ROOT / "tools")
+        planner_driver = (
+            "from pathlib import Path\n"
+            "import os, sys\n"
+            "sys.path.insert(0, sys.argv[2])\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import title_codegen_plan\n"
+            "root = Path(sys.argv[3])\n"
+            "make_path = sys.argv[4]\n"
+            "failed_marker = Path(sys.argv[5])\n"
+            "expected_exit = sys.argv[6]\n"
+            "first_half = sys.argv[7]\n"
+            "second_half = sys.argv[8]\n"
+            "progress_file = Path(os.environ['NK_COMPILE_PROGRESS_FILE'])\n"
+            "objects = [root / 'part0.o', root / 'part1.o']\n"
+            "real_write = title_codegen_plan._write_compile_progress\n"
+            "def observe_write(path, completed, total, load):\n"
+            "    exc = real_write(path, completed, total, load)\n"
+            "    if exc is not None and not failed_marker.exists():\n"
+            "        failed_marker.write_text('failed', encoding='utf-8')\n"
+            "    return exc\n"
+            "title_codegen_plan._write_compile_progress = observe_write\n"
+            "rc = title_codegen_plan._run_make_with_progress(\n"
+            "    [\n"
+            "        sys.executable, make_path,\n"
+            "        str(progress_file.parent), str(progress_file),\n"
+            "        str(failed_marker), expected_exit, first_half, second_half,\n"
+            "        *map(str, objects),\n"
+            "    ],\n"
+            "    cwd=root,\n"
+            "    env=os.environ.copy(),\n"
+            "    counter=title_codegen_plan.CompileProgressCounter(objects),\n"
+            "    progress_file=progress_file,\n"
+            "    jobs=2,\n"
+            "    cpus=8,\n"
+            "    poll_seconds=0.02,\n"
+            ")\n"
+            "sys.exit(rc)\n"
+        )
+        fake_make_source = (
+            "from pathlib import Path\n"
+            "import shutil, sys, time\n"
+            "progress_dir = Path(sys.argv[1])\n"
+            "progress_file = Path(sys.argv[2])\n"
+            "failed_marker = Path(sys.argv[3])\n"
+            "exit_code = int(sys.argv[4])\n"
+            "first_half = sys.argv[5]\n"
+            "second_half = sys.argv[6]\n"
+            "objects = [Path(p) for p in sys.argv[7:]]\n"
+            "assert progress_file.is_file()\n"
+            "assert progress_file.read_text(encoding='utf-8').splitlines()\n"
+            "sys.stdout.write(first_half)\n"
+            "sys.stdout.flush()\n"
+            "shutil.rmtree(progress_dir)\n"
+            "objects[0].write_bytes(b'obj0')\n"
+            "deadline = time.monotonic() + 5.0\n"
+            "while not failed_marker.is_file() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "assert failed_marker.is_file(), 'expected progress write failure while child ran'\n"
+            "time.sleep(0.1)\n"
+            "sys.stdout.write(second_half + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.exit(exit_code)\n"
+        )
+        first_half = "part.c:1: err"
+        second_half = "or: real compiler diagnostic"
+        expected_line = first_half + second_half
+        expected_notice = "COMPILE_PROGRESS: progress updates stopped (FileNotFoundError)."
+
+        for label, expected_exit in (("split_diagnostic_exit_7", 7), ("split_diagnostic_exit_0", 0)):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                work = root / "work"
+                work.mkdir()
+                log, progress = root / "build.log", root / "progress.jsonl"
+                failed_marker = root / "write_failed.txt"
+                child = root / "planner.py"
+                child.write_text(planner_driver, encoding="utf-8")
+                fake_make = root / "fake_make.py"
+                fake_make.write_text(fake_make_source, encoding="utf-8")
+                stages: list[tuple[str, str]] = []
+                out, err = io.StringIO(), io.StringIO()
+                reporter = nk_cli._BuildProgressReporter(progress, log)
+                with (
+                    contextlib.closing(reporter),
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                ):
+                    st = nk_cli._PackageBuild(
+                        args=argparse.Namespace(),
+                        stage_observer=lambda stage, status, _ms, _stages=stages: _stages.append(
+                            (stage, status),
+                        ),
+                        reporter=reporter,
+                        entry={},
+                        entry_root=root,
+                        entry_package=root / "package",
+                        user_root=root,
+                    )
+                    nk_cli._package_codegen(st)
+                    st.command = [
+                        sys.executable, str(child), planner_dir, tools_dir,
+                        str(work), str(fake_make), str(failed_marker),
+                        str(expected_exit), first_half, second_half,
+                    ]
+                    result = nk_cli._package_compile(st)
+
+                self.assertEqual(result, expected_exit or None, err.getvalue())
+                out_text = out.getvalue()
+                out_lines = out_text.splitlines()
+                log_text = log.read_text(encoding="utf-8")
+                log_lines = log_text.splitlines()
+
+                self.assertIn(expected_line, out_lines, out_text)
+                self.assertIn(expected_line, log_lines, log_text)
+                out_notices = [line for line in out_lines if line.startswith("COMPILE_PROGRESS:")]
+                log_notices = [line for line in log_lines if line.startswith("COMPILE_PROGRESS:")]
+                self.assertEqual(out_notices, [expected_notice], out_text)
+                self.assertEqual(log_notices, [expected_notice], log_text)
+                self.assertGreater(
+                    out_text.index(expected_notice),
+                    out_text.index(expected_line) + len(expected_line),
+                    out_text,
+                )
+                self.assertGreater(
+                    log_text.index(expected_notice),
+                    log_text.index(expected_line) + len(expected_line),
+                    log_text,
+                )
+                self.assertEqual(out_lines[-1], expected_notice, out_text)
+
+                events = [
+                    json.loads(line)
+                    for line in progress.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                fail_events = [
+                    ev for ev in events if ev.get("stage") == "compile" and ev.get("status") == "FAIL"
+                ]
+                if expected_exit != 0:
+                    self.assertEqual(len(fail_events), 1, events)
+                    fail_message = fail_events[0]["message"]
+                    self.assertIn(expected_line, fail_message)
+                    self.assertNotIn(f"build exited with code {expected_exit}", fail_message)
+                    self.assertNotIn("COMPILE_PROGRESS", fail_message)
+                    self.assertIn(("compile", "FAIL"), stages)
+                else:
+                    self.assertEqual(fail_events, [], events)
+                    self.assertIn(("compile", "PASS"), stages)
+                    self.assertEqual(log_lines[-1], expected_notice, log_text)
+
     def test_progress_json_invalid_disc_id(self) -> None:
         """Verify --progress-json reports failure for an invalid disc ID format."""
         cmd = [

@@ -507,9 +507,9 @@ def _run_make_with_progress(
     Each line also carries the job count and the logical CPUs, and, from ``plan``, the
     build speed, what bound the job count (``limit``) and the free memory then, so the
     player can say how much of the PC the build is using and why. After the first
-    progress write fails, progress updates stop for the rest of the run, one fixed
-    path-free ASCII notice is written without letting stdout errors fail the build,
-    and Make is always waited for.
+    progress write fails, progress updates stop for the rest of the run, Make is
+    always waited for, and one fixed path-free ASCII notice is written after Make
+    exits without letting stdout errors fail the build.
     """
     load: dict[str, Any] = {"jobs": jobs, "cpus": cpus}
     if plan is not None:
@@ -518,28 +518,32 @@ def _run_make_with_progress(
         if plan.available_bytes is not None:
             load["free_gb"] = round(plan.available_bytes / 1024**3, 1)
     last = 0
-    progress_disabled = False
+    progress_warning: str | None = None
 
     def record_progress(completed: int) -> None:
-        nonlocal progress_disabled
-        if progress_disabled:
+        nonlocal progress_warning
+        if progress_warning is not None:
             return
         exc = _write_compile_progress(progress_file, completed, counter.total, load)
         if exc is not None:
-            progress_disabled = True
-            try:
-                print(_compile_progress_warning(exc), flush=True)
-            except (OSError, ValueError):
-                pass
+            progress_warning = _compile_progress_warning(exc)
+
+    def emit_progress_warning() -> None:
+        if progress_warning is None:
+            return
+        try:
+            print(progress_warning, flush=True)
+        except (OSError, ValueError):
+            pass
 
     record_progress(0)
     process = subprocess.Popen(command, cwd=cwd, env=env)
     returncode: int | None = None
     try:
         while True:
-            if progress_disabled:
+            if progress_warning is not None:
                 returncode = process.wait()
-                return returncode
+                break
             try:
                 returncode = process.wait(timeout=poll_seconds)
             except subprocess.TimeoutExpired:
@@ -549,10 +553,12 @@ def _run_make_with_progress(
                 last = completed
                 record_progress(completed)
             if returncode is not None:
-                return returncode
+                break
     finally:
         if returncode is None:
             process.wait()
+    emit_progress_warning()
+    return returncode
 
 
 def _object_path(text: str, cwd: Path) -> Path:
