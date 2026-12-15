@@ -10,6 +10,7 @@ import argparse
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
+import codecs
 import contextlib
 import copy
 import errno
@@ -1897,15 +1898,47 @@ _ANDROID_ARCHIVE_METADATA_NAMES = frozenset({
     "package.json", "build-report.json", "completion-manifest.json",
     "title-manifest.json", "title-input-identity.json",
 })
+_ANDROID_ARCHIVE_METADATA_SUFFIXES = frozenset({
+    ".json", ".jsonl", ".txt", ".md", ".log", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+})
 _ANDROID_ARCHIVE_READ_CHUNK = 256 * 1024
 _ANDROID_ARCHIVE_BUFFERED_WRITE_BYTES = 1024 * 1024
+_ANDROID_ARCHIVE_METADATA_TAIL_CHARS = 8192
 _ANDROID_ARCHIVE_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
-_ANDROID_ARCHIVE_LOCAL_PATH_RE = re.compile(
-    r"(?<![\w+.-])[A-Za-z]:[\\/]|(?<=-I)[A-Za-z]:[\\/]|"
-    r"(?<![\w.-])/(?:Users|home|root)/|(?<=-I)/(?:Users|home|root)/|"
-    r"\\\\[^\\/\s\"']+\\[^\\/\s\"']+",
-    re.IGNORECASE,
-)
+_ANDROID_ARCHIVE_DRIVE_PATH_RE = re.compile(r"([A-Za-z]):[\\/]")
+_ANDROID_ARCHIVE_HOME_PATH_RE = re.compile(r"/Users/|/home/|/root/", re.IGNORECASE)
+_ANDROID_ARCHIVE_UNC_PATH_RE = re.compile(
+    r"\\{2,}[^\\/\s\"']+\\+[^\\/\s\"']+")
+_ANDROID_ARCHIVE_URL_PREFIX_RE = re.compile(
+    r"(?:https?|ftps?)://[^\s\"']*$", re.IGNORECASE)
+
+
+def _android_archive_is_metadata_path(rel: str) -> bool:
+    name = rel.rsplit("/", 1)[-1]
+    if name in _ANDROID_ARCHIVE_METADATA_NAMES:
+        return True
+    if "." not in name:
+        return False
+    return ("." + name.rsplit(".", 1)[1].lower()) in _ANDROID_ARCHIVE_METADATA_SUFFIXES
+
+
+def _android_archive_local_path_match(text: str) -> str | None:
+    for match in _ANDROID_ARCHIVE_DRIVE_PATH_RE.finditer(text):
+        if match.end() < len(text) and text[match.end()] == "/":
+            token_start = match.start()
+            while token_start > 0 and (
+                    text[token_start - 1].isalnum() or text[token_start - 1] in "+.-"):
+                token_start -= 1
+            if match.start() - token_start + 1 >= 2:
+                continue  # a URL scheme such as https://, not a drive path
+        return match.group(0)
+    for match in _ANDROID_ARCHIVE_HOME_PATH_RE.finditer(text):
+        prefix = text[max(0, match.start() - 256):match.start()]
+        if _ANDROID_ARCHIVE_URL_PREFIX_RE.search(prefix):
+            continue
+        return match.group(0)
+    match = _ANDROID_ARCHIVE_UNC_PATH_RE.search(text)
+    return match.group(0) if match is not None else None
 
 
 def _android_archive_path_is_redirect(path: Path, rel_label: Path | str) -> bool:
@@ -2000,9 +2033,12 @@ def _android_archive_collect_tree(
 
 def _android_archive_open_source(
     source: Path, rel: str, expected_size: int, max_entry_bytes: int,
-    remaining_total: int | None = None,
+    remaining_total: int | None = None, *, root_resolved: Path | None = None,
 ) -> BinaryIO:
-    """Open one regular source file and verify the measured size on its open handle."""
+    """Open one regular source file and verify size, containment and type on its handle."""
+    if root_resolved is not None and not _android_archive_path_within(root_resolved, source):
+        raise AndroidArchiveError(
+            f"cannot make the archive: {rel} resolves outside its export folder")
     if _android_archive_path_is_redirect(source, rel):
         raise AndroidArchiveError(
             f"cannot make the archive: {rel} is a link or junction, not a regular file")
@@ -2065,9 +2101,10 @@ def _android_archive_read_chunks(
 
 
 def _android_archive_hash_source(
-    source: Path, rel: str, size: int, max_entry_bytes: int,
+    source: Path, rel: str, size: int, max_entry_bytes: int, root_resolved: Path,
 ) -> str:
-    stream = _android_archive_open_source(source, rel, size, max_entry_bytes)
+    stream = _android_archive_open_source(
+        source, rel, size, max_entry_bytes, root_resolved=root_resolved)
     with stream:
         digest, _ = _android_archive_read_chunks(stream, rel, size, collect=False)
     return digest
@@ -2075,44 +2112,67 @@ def _android_archive_hash_source(
 
 def _android_archive_read_metadata(
     source: Path, rel: str, size: int, max_entry_bytes: int, max_metadata_bytes: int,
+    root_resolved: Path,
 ) -> tuple[bytes, str]:
     if size > max_metadata_bytes:
         raise AndroidArchiveError(
             f"cannot make the archive: {rel} is larger than the metadata limit")
-    stream = _android_archive_open_source(source, rel, size, max_entry_bytes)
+    stream = _android_archive_open_source(
+        source, rel, size, max_entry_bytes, root_resolved=root_resolved)
     with stream:
         digest, data = _android_archive_read_chunks(stream, rel, size, collect=True)
     return data, digest
 
 
-def _android_archive_json_strings(value: Any):
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for item in value.values():
-            yield from _android_archive_json_strings(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from _android_archive_json_strings(item)
-
-
 def _android_archive_check_metadata_paths(rel: str, data: bytes) -> None:
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        text = data.decode("utf-8", "replace")
-    try:
-        document = json.loads(text)
-    except (ValueError, RecursionError):
-        strings: Any = (text,)
-    else:
-        strings = _android_archive_json_strings(document)
-    for value in strings:
-        match = _ANDROID_ARCHIVE_LOCAL_PATH_RE.search(value)
-        if match is not None:
+    text = data.decode("utf-8", "replace")
+    _android_archive_check_metadata_text(rel, text)
+
+
+def _android_archive_check_metadata_text(rel: str, text: str) -> None:
+    match = _android_archive_local_path_match(text)
+    if match is not None:
+        raise AndroidArchiveError(
+            f"cannot make the archive: {rel} contains a local path or user name "
+            f"({match}); rebuild without local filesystem paths in package metadata")
+
+
+def _android_archive_scan_metadata_source(
+    source: Path, rel: str, size: int, max_entry_bytes: int,
+    expected_digest: str | None, root_resolved: Path,
+) -> str:
+    stream = _android_archive_open_source(
+        source, rel, size, max_entry_bytes, root_resolved=root_resolved)
+    digest = hashlib.sha256()
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    tail = ""
+    remaining = size
+    with stream:
+        try:
+            while remaining > 0:
+                chunk = stream.read(min(_ANDROID_ARCHIVE_READ_CHUNK, remaining))
+                if not chunk:
+                    raise AndroidArchiveError(
+                        f"cannot make the archive: {rel} changed while the archive was being made")
+                digest.update(chunk)
+                remaining -= len(chunk)
+                text = tail + decoder.decode(chunk, final=False)
+                _android_archive_check_metadata_text(rel, text)
+                tail = text[-_ANDROID_ARCHIVE_METADATA_TAIL_CHARS:]
+            _android_archive_check_metadata_text(rel, tail + decoder.decode(b"", final=True))
+            if stream.read(1):
+                raise AndroidArchiveError(
+                    f"cannot make the archive: {rel} changed while the archive was being made")
+        except AndroidArchiveError:
+            raise
+        except OSError as exc:
             raise AndroidArchiveError(
-                f"cannot make the archive: {rel} contains a local path or user name "
-                f"({match.group(0)}); rebuild without local filesystem paths in package metadata")
+                f"cannot make the archive: {rel} cannot be read: {exc}") from exc
+    observed = digest.hexdigest()
+    if expected_digest is not None and observed != expected_digest:
+        raise AndroidArchiveError(
+            f"cannot make the archive: {rel} does not match the completion manifest")
+    return observed
 
 
 def _android_archive_manifest_inventory(
@@ -2167,10 +2227,10 @@ def _android_archive_manifest_inventory(
 
 def _android_archive_write_entry(
     archive: zipfile.ZipFile, rel: str, source: Path, size: int, expected_digest: str,
-    max_entry_bytes: int, remaining_total: int,
+    max_entry_bytes: int, remaining_total: int, root_resolved: Path,
 ) -> None:
     stream = _android_archive_open_source(
-        source, rel, size, max_entry_bytes, remaining_total)
+        source, rel, size, max_entry_bytes, remaining_total, root_resolved=root_resolved)
     info = zipfile.ZipInfo(rel, date_time=_ANDROID_ARCHIVE_TIMESTAMP)
     info.compress_type = zipfile.ZIP_STORED
     info.create_system = 0
@@ -2365,6 +2425,8 @@ def write_android_export_archive(
     collected: list[tuple[str, Path, int]] = []
     package_prefix = f"packages/{disc_id}/"
     identity_prefix = f"title-input-identities/{disc_id}/"
+    package_root_resolved: Path | None = None
+    identity_root_resolved: Path | None = None
     for folder in ("packages", "title-input-identities"):
         parent = export_root / folder
         if _android_archive_path_is_redirect(parent, parent):
@@ -2379,7 +2441,14 @@ def write_android_export_archive(
         if not _android_archive_path_within(export_root_resolved, root_resolved):
             raise AndroidArchiveError(
                 f"cannot make the archive: {folder}/{disc_id}/ resolves outside the export folder")
+        if folder == "packages":
+            package_root_resolved = root_resolved
+        else:
+            identity_root_resolved = root_resolved
         _android_archive_collect_tree(root, export_root, root_resolved, folder, disc_id, collected)
+    if package_root_resolved is None or identity_root_resolved is None:
+        raise AndroidArchiveError(
+            "cannot make the archive: an export root could not be resolved")
     package_entries = [
         entry for entry in collected if entry[0].startswith(package_prefix)
     ]
@@ -2414,30 +2483,31 @@ def write_android_export_archive(
     if manifest_entry is not None:
         manifest_bytes, manifest_digest = _android_archive_read_metadata(
             manifest_entry[1], manifest_rel, manifest_entry[2], max_entry_bytes,
-            package_cache.MAX_CACHE_JSON_BYTES,
+            package_cache.MAX_CACHE_JSON_BYTES, package_root_resolved,
         )
         _android_archive_check_metadata_paths(manifest_rel, manifest_bytes)
         _android_archive_manifest_inventory(
             manifest_rel, manifest_bytes, package_entries, expected_digests)
         expected_digests[manifest_rel] = manifest_digest
+
+    def entry_root(rel: str) -> Path:
+        if rel.startswith(package_prefix):
+            assert package_root_resolved is not None
+            return package_root_resolved
+        assert identity_root_resolved is not None
+        return identity_root_resolved
+
     for rel, source, size in entries:
         if rel == manifest_rel:
             continue
-        name = rel.rsplit("/", 1)[-1]
-        if name in _ANDROID_ARCHIVE_METADATA_NAMES:
-            limit = (package_cache.MAX_BUILD_REPORT_JSON_BYTES
-                     if name == "build-report.json"
-                     else package_cache.MAX_CACHE_JSON_BYTES)
-            data, digest = _android_archive_read_metadata(
-                source, rel, size, max_entry_bytes, limit)
-            _android_archive_check_metadata_paths(rel, data)
-            if rel in expected_digests and expected_digests[rel] != digest:
-                raise AndroidArchiveError(
-                    f"cannot make the archive: {rel} does not match the completion manifest")
-            expected_digests[rel] = digest
+        root_resolved = entry_root(rel)
+        if _android_archive_is_metadata_path(rel):
+            expected_digest = expected_digests.get(rel)
+            expected_digests[rel] = _android_archive_scan_metadata_source(
+                source, rel, size, max_entry_bytes, expected_digest, root_resolved)
         elif rel not in expected_digests:
             expected_digests[rel] = _android_archive_hash_source(
-                source, rel, size, max_entry_bytes)
+                source, rel, size, max_entry_bytes, root_resolved)
 
     expected_files: dict[str, tuple[int, str]] = {}
     for rel, _, size in entries:
@@ -2463,7 +2533,7 @@ def write_android_export_archive(
                 digest = expected_files[rel][1]
                 _android_archive_write_entry(
                     archive, rel, source, size, digest, max_entry_bytes,
-                    max_total_bytes - written_total,
+                    max_total_bytes - written_total, entry_root(rel),
                 )
                 written_total += size
         with open(temporary, "rb+") as stream:

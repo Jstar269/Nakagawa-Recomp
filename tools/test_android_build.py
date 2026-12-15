@@ -3142,6 +3142,7 @@ class AndroidExportArchiveTests(unittest.TestCase):
         self._invented_tree()
         package = self.export / "packages" / self.DISC
         package_json = package / "package.json"
+        original_package_json = package_json.read_bytes()
         self.nk_cli.write_android_export_archive(self.export, self.DISC)
         archive_path = self.nk_cli.android_export_archive_path(self.export, self.DISC)
         earlier = archive_path.read_bytes()
@@ -3149,10 +3150,13 @@ class AndroidExportArchiveTests(unittest.TestCase):
             "-IC:/Users/SyntheticReviewer/sdk/include",
             "-I/home/SyntheticReviewer/sdk/include",
             "-I\\\\server\\share\\sdk",
+            "-isystemC:\\Users\\SyntheticReviewer\\sdk\\include",
+            "-isystem/home/SyntheticReviewer/sdk/include",
+            "C:\\Users\\SyntheticReviewer\\sdk\\include",
         )
         for flag in cases:
             with self.subTest(flag=flag):
-                package_json.write_text(json.dumps({"compile_flags": flag}), encoding="utf-8")
+                package_json.write_bytes(json.dumps({"compile_flags": flag}).encode("utf-8"))
                 reporter = mock.Mock(is_json_stdout=True)
                 with self.assertRaises(self.nk_cli.AndroidArchiveError) as caught:
                     self.nk_cli._record_title_input_identity(
@@ -3161,6 +3165,29 @@ class AndroidExportArchiveTests(unittest.TestCase):
                 self.assertIn("local path", str(caught.exception))
                 self.assertEqual(archive_path.read_bytes(), earlier)
                 reporter.log.assert_not_called()
+        package_json.write_bytes(original_package_json)
+        for metadata_name in ("extra.json", "build-report.json"):
+            with self.subTest(metadata_name=metadata_name):
+                metadata = package / metadata_name
+                metadata.write_text(
+                    json.dumps({"path": "C:/Users/SyntheticReviewer/sdk/include"}),
+                    encoding="utf-8")
+                try:
+                    with self.assertRaises(self.nk_cli.AndroidArchiveError) as caught:
+                        self.nk_cli.write_android_export_archive(self.export, self.DISC)
+                    self.assertIn("local path", str(caught.exception))
+                    self.assertIn(metadata_name, str(caught.exception))
+                    self.assertEqual(archive_path.read_bytes(), earlier)
+                finally:
+                    metadata.unlink()
+        manifest = package / "completion-manifest.json"
+        document = json.loads(self._archive_inventory(package).decode("utf-8"))
+        document["note"] = "C:/Users/SyntheticReviewer/sdk/include"
+        manifest.write_text(json.dumps(document), encoding="utf-8")
+        with self.assertRaises(self.nk_cli.AndroidArchiveError) as caught:
+            self.nk_cli.write_android_export_archive(self.export, self.DISC)
+        self.assertIn("local path", str(caught.exception))
+        self.assertEqual(archive_path.read_bytes(), earlier)
         self.assertEqual(list(self.export.glob("*.tmp")), [])
 
     def test_a_plain_export_warns_but_keeps_an_earlier_archive(self) -> None:
