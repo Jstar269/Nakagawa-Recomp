@@ -492,9 +492,15 @@ python tools/nk_cli.py build-package <disc-id> --target android --android-apk <N
 ```
 
 The package goes to `exports/android/<disc-id>/` in the PC's Nakagawa data folder, which holds
-the two folders above and nothing else: copy both into `files/package-import/`. The PC's own
+the two folders above (and nothing else unless `--android-archive` is given): copy both into
+`files/package-import/`. The PC's own
 package for the disc (`packages/<disc-id>/`) is left as it is, and a build for the PC later keeps
 the export's cache entry, so building again for either is not a full rebuild.
+
+Add `--android-archive` to also write `exports/android/<disc-id>/<disc-id>.nkandroid` beside the
+two folders. The file is a ZIP archive that holds the same two folders and regular files, for
+moving the package to the phone as one file. The two folders are still there, and the copy steps
+above are unchanged. Opening the file on the handheld is not in the player yet.
 
 The PC player runs the same build from a game's page: **Build for Android (Experimental)** opens
 a dialog where **Choose APK** picks the APK and **Build** starts it. The build runs in the

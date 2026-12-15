@@ -31,6 +31,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import tempfile
@@ -39,6 +40,7 @@ from typing import Any
 import unittest
 from unittest import mock
 import sys
+import warnings
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -2567,6 +2569,257 @@ class AndroidPackageExportTests(unittest.TestCase):
             status = self.nk_cli.cmd_build_package(self._command_args())
         self.assertNotEqual(status, 0)
         self.assertNotIn("must stay in per-user data", stderr.getvalue())
+
+
+class AndroidExportArchiveTests(unittest.TestCase):
+    """#4212 slice 1: the PC Android export also writes one archive beside its two folders."""
+
+    DISC = "ULUS99998"
+
+    def setUp(self) -> None:
+        import nk_cli  # noqa: PLC0415
+
+        self.nk_cli = nk_cli
+        temporary = tempfile.TemporaryDirectory(prefix="nk-android-archive-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.export = self.root / "exports" / "android" / self.DISC
+
+    def _folder_files(self, export: Path) -> dict[str, bytes]:
+        archive_name = f"{self.DISC}.nkandroid"
+        return {
+            path.relative_to(export).as_posix(): path.read_bytes()
+            for path in sorted(export.rglob("*"))
+            if path.is_file() and path.name != archive_name
+        }
+
+    def _invented_tree(self, export: Path | None = None, *,
+                       mtime: int | None = None) -> dict[str, bytes]:
+        export = export or self.export
+        package = export / "packages" / self.DISC
+        (package / "modules").mkdir(parents=True)
+        (package / "package.json").write_bytes(b'{"schema_version": 3}\n')
+        (package / "modules" / "game.prx").write_bytes(b"invented module\x00\x01")
+        identity = export / "title-input-identities" / self.DISC
+        identity.mkdir(parents=True)
+        (identity / "title-input-identity.json").write_bytes(
+            b'{"disc": {"id": "ULUS99998"}}\n')
+        if mtime is not None:
+            for path in export.rglob("*"):
+                if path.is_file():
+                    os.utime(path, (mtime, mtime))
+        return self._folder_files(export)
+
+    def _valid_identity(self) -> dict[str, Any]:
+        return self.nk_cli.package_cache.build_title_input_identity(
+            manifest={"id": "synthetic", "schema_version": 1},
+            executable_name="EBOOT.BIN",
+            executable_sha256="a" * 64,
+            modules=[],
+            disc_id=self.DISC,
+            region="NA",
+        )
+
+    def _write_raw_archive(self, entries: tuple[Any, ...]) -> Path:
+        path = self.root / "raw.nkandroid"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with zipfile.ZipFile(path, "w") as archive:
+                for entry in entries:
+                    if isinstance(entry, zipfile.ZipInfo):
+                        archive.writestr(entry, b"entry bytes")
+                    else:
+                        name, data = entry
+                        info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                        info.compress_type = zipfile.ZIP_STORED
+                        info.create_system = 0
+                        info.external_attr = 0x20
+                        archive.writestr(info, data)
+        return path
+
+    def _base_entries(self) -> list[tuple[str, bytes]]:
+        return [
+            (f"packages/{self.DISC}/package.json", b"{}"),
+            (f"title-input-identities/{self.DISC}/title-input-identity.json", b"{}"),
+        ]
+
+    def _assert_refused(self, entries: tuple[Any, ...], expected: str,
+                        **kwargs: int) -> None:
+        path = self._write_raw_archive(entries)
+        with self.assertRaises(self.nk_cli.AndroidArchiveError) as caught:
+            self.nk_cli.read_android_export_archive(path, self.DISC, **kwargs)
+        self.assertIn(expected, str(caught.exception))
+
+    def test_round_trip_gives_back_the_same_files_and_bytes(self) -> None:
+        expected = self._invented_tree()
+        archive_path = self.nk_cli.write_android_export_archive(self.export, self.DISC)
+        self.assertEqual(archive_path, self.export / f"{self.DISC}.nkandroid")
+        self.assertTrue(archive_path.is_file())
+        files = self.nk_cli.read_android_export_archive(archive_path, self.DISC)
+        self.assertEqual(files, expected)
+        for name, data in expected.items():
+            self.assertEqual(files[name], data)
+
+    def test_two_exports_of_the_same_build_are_byte_identical(self) -> None:
+        first_export = self.root / "first" / "exports" / "android" / self.DISC
+        second_export = self.root / "second" / "exports" / "android" / self.DISC
+        expected = self._invented_tree(first_export, mtime=1_000_000_000)
+        self._invented_tree(second_export, mtime=1_700_000_000)
+        first = self.nk_cli.write_android_export_archive(first_export, self.DISC)
+        second = self.nk_cli.write_android_export_archive(second_export, self.DISC)
+        data = first.read_bytes()
+        self.assertEqual(data, second.read_bytes())
+        self.assertNotIn(str(self.root).encode("utf-8"), data)
+        with zipfile.ZipFile(first) as archive:
+            infos = archive.infolist()
+        self.assertEqual([info.filename for info in infos], sorted(expected))
+        for info in infos:
+            self.assertEqual(info.date_time, (1980, 1, 1, 0, 0, 0))
+            self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
+            self.assertEqual(info.create_system, 0)
+
+    def test_rejects_an_entry_outside_the_two_folders(self) -> None:
+        entries = tuple(self._base_entries() + [("other/file.txt", b"x")])
+        self._assert_refused(entries, "outside the two expected folders")
+
+    def test_rejects_an_absolute_entry_path(self) -> None:
+        for name in (f"/packages/{self.DISC}/abs.txt",
+                     f"C:/packages/{self.DISC}/abs.txt"):
+            with self.subTest(name=name):
+                entries = tuple(self._base_entries() + [(name, b"x")])
+                self._assert_refused(entries, "absolute path")
+
+    def test_rejects_a_parent_traversal_entry(self) -> None:
+        entries = tuple(self._base_entries() + [
+            (f"packages/{self.DISC}/../evil.txt", b"x")])
+        self._assert_refused(entries, "leaves the export folder")
+
+    def test_rejects_a_link_entry(self) -> None:
+        link = zipfile.ZipInfo(f"packages/{self.DISC}/link",
+                               date_time=(1980, 1, 1, 0, 0, 0))
+        link.create_system = 3
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        self._assert_refused(tuple(self._base_entries()) + (link,),
+                             "is a link, not a regular file")
+
+    def test_rejects_other_non_regular_entries(self) -> None:
+        folder = zipfile.ZipInfo(f"packages/{self.DISC}/folder/",
+                                 date_time=(1980, 1, 1, 0, 0, 0))
+        folder.create_system = 3
+        folder.external_attr = (stat.S_IFDIR | 0o755) << 16
+        self._assert_refused(tuple(self._base_entries()) + (folder,),
+                             "is a folder, not a regular file")
+        fifo = zipfile.ZipInfo(f"packages/{self.DISC}/fifo",
+                               date_time=(1980, 1, 1, 0, 0, 0))
+        fifo.create_system = 3
+        fifo.external_attr = (stat.S_IFIFO | 0o600) << 16
+        self._assert_refused(tuple(self._base_entries()) + (fifo,),
+                             "is not a regular file")
+
+    def test_rejects_a_duplicate_entry_name(self) -> None:
+        entries = self._base_entries()
+        entries.append((f"packages/{self.DISC}/package.json", b"again"))
+        self._assert_refused(tuple(entries), "appears more than once")
+
+    def test_rejects_a_name_differing_only_by_case(self) -> None:
+        entries = self._base_entries()
+        entries.append((f"packages/{self.DISC}/PACKAGE.JSON", b"again"))
+        self._assert_refused(tuple(entries), "differs only by letter case")
+
+    def test_rejects_an_entry_over_the_size_bound(self) -> None:
+        entries = self._base_entries()
+        entries.append((f"packages/{self.DISC}/big.bin", b"x" * 16))
+        self._assert_refused(tuple(entries), "larger than the 8 bytes limit",
+                             max_entry_bytes=8, max_total_bytes=1024)
+
+    def test_rejects_a_total_over_the_size_bound(self) -> None:
+        entries = self._base_entries()
+        entries.append((f"packages/{self.DISC}/more.bin", b"12345"))
+        self._assert_refused(tuple(entries), "total limit",
+                             max_entry_bytes=8, max_total_bytes=6)
+
+    def test_rejects_a_truncated_archive(self) -> None:
+        self._invented_tree()
+        archive_path = self.nk_cli.write_android_export_archive(self.export, self.DISC)
+        raw = archive_path.read_bytes()
+        archive_path.write_bytes(raw[: len(raw) // 2])
+        with self.assertRaises(self.nk_cli.AndroidArchiveError) as caught:
+            self.nk_cli.read_android_export_archive(archive_path, self.DISC)
+        self.assertIn("incomplete or damaged", str(caught.exception))
+
+    def test_a_failure_midway_leaves_no_new_archive_and_keeps_the_earlier_one(self) -> None:
+        self._invented_tree()
+        archive_path = self.nk_cli.write_android_export_archive(self.export, self.DISC)
+        earlier = archive_path.read_bytes()
+        original_writestr = zipfile.ZipFile.writestr
+
+        def fail_second(zip_file: zipfile.ZipFile, info: Any, data: bytes) -> Any:
+            fail_second.calls += 1  # type: ignore[attr-defined]
+            if fail_second.calls == 2:  # type: ignore[attr-defined]
+                raise OSError("simulated disk full midway")
+            return original_writestr(zip_file, info, data)
+
+        fail_second.calls = 0  # type: ignore[attr-defined]
+        with mock.patch.object(zipfile.ZipFile, "writestr", fail_second):
+            with self.assertRaises(self.nk_cli.AndroidArchiveError) as caught:
+                self.nk_cli.write_android_export_archive(self.export, self.DISC)
+        self.assertIn("simulated disk full midway", str(caught.exception))
+        self.assertEqual(archive_path.read_bytes(), earlier)
+        prefix = f".{self.DISC}.nkandroid."
+        self.assertEqual(
+            [path.name for path in self.export.iterdir() if path.name.startswith(prefix)], [])
+        fresh = self.root / "fresh" / "exports" / "android" / self.DISC
+        self._invented_tree(fresh)
+        fail_second.calls = 0  # type: ignore[attr-defined]
+        with mock.patch.object(zipfile.ZipFile, "writestr", fail_second):
+            with self.assertRaises(self.nk_cli.AndroidArchiveError):
+                self.nk_cli.write_android_export_archive(fresh, self.DISC)
+        self.assertEqual(sorted(path.name for path in fresh.iterdir()),
+                         ["packages", "title-input-identities"])
+
+    def test_two_folder_output_is_unchanged_with_and_without_the_option(self) -> None:
+        identity = self._valid_identity()
+        plain_user = self.root / "plain-user"
+        archive_user = self.root / "archive-user"
+        plain_export = self.nk_cli.android_export_root(plain_user, self.DISC)
+        archive_export = self.nk_cli.android_export_root(archive_user, self.DISC)
+        self._invented_tree(plain_export)
+        self._invented_tree(archive_export)
+        for user_root, export_root, write_archive in (
+            (plain_user, plain_export, False),
+            (archive_user, archive_export, True),
+        ):
+            reporter = mock.Mock(is_json_stdout=True)
+            self.nk_cli._record_title_input_identity(
+                user_root, identity, export_root / "packages" / self.DISC, reporter,
+                write_archive=write_archive)
+            message = reporter.log.call_args.args[0]
+            self.assertIn("ANDROID_EXPORT:", message)
+            archive_name = f"{self.DISC}.nkandroid"
+            if write_archive:
+                self.assertIn(archive_name, message)
+                self.assertIn("holds the same two folders in one file", message)
+                self.assertIn("still there", message)
+                self.assertIn("cannot open this file yet.", message)
+            else:
+                self.assertNotIn(archive_name, message)
+        self.assertEqual(self._folder_files(plain_export), self._folder_files(archive_export))
+        self.assertFalse((plain_export / f"{self.DISC}.nkandroid").exists())
+        archive_path = archive_export / f"{self.DISC}.nkandroid"
+        self.assertTrue(archive_path.is_file())
+        files = self.nk_cli.read_android_export_archive(archive_path, self.DISC)
+        self.assertEqual(files, self._folder_files(archive_export))
+        self.assertIn(f"packages/{self.DISC}/package.json", files)
+        self.assertIn(f"title-input-identities/{self.DISC}/title-input-identity.json", files)
+
+    def test_the_build_package_help_lists_the_archive_option(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "build-package", "--help"],
+            capture_output=True, encoding="utf-8", errors="replace", check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--android-archive", result.stdout)
+        self.assertIn(".nkandroid", result.stdout)
 
 
 # A local run of the whole export route: the arm64 Nakagawa APK whose libSDL3.so the package

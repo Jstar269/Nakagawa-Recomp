@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -1787,6 +1788,10 @@ ANDROID_NDK_VERSION = "30.0.16248370"  # android/app/build.gradle.kts ndkVersion
 ANDROID_TITLE_API = 29  # the app's minSdk, the API level the title library links for
 ANDROID_APK_SDL3_MEMBER = "lib/arm64-v8a/libSDL3.so"
 ANDROID_SDL3_MAX_BYTES = 64 * 1024 * 1024
+ANDROID_ARCHIVE_SUFFIX = ".nkandroid"
+ANDROID_ARCHIVE_MAX_ENTRY_BYTES = 512 * 1024 * 1024
+ANDROID_ARCHIVE_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+_ANDROID_ARCHIVE_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
 _ELF_MACHINE_AARCH64 = 183
 _ELF_TYPE_SHARED = 3
 
@@ -1813,6 +1818,280 @@ def android_export_root(user_root: Path, disc_id: str) -> Path:
     imports from its files/package-import/ folder.
     """
     return user_root / "exports" / "android" / disc_id
+
+
+def android_export_archive_path(export_root: Path, disc_id: str) -> Path:
+    """The single file an Android export writes beside its two folders."""
+    return export_root / f"{disc_id}{ANDROID_ARCHIVE_SUFFIX}"
+
+
+class AndroidArchiveError(ValueError):
+    """An Android export archive was refused; its message gives the reason in plain words."""
+
+
+def _android_archive_limit_text(limit: int) -> str:
+    if limit >= 1024 * 1024 and limit % (1024 * 1024) == 0:
+        return f"{limit // (1024 * 1024)} MiB"
+    if limit >= 1024 and limit % 1024 == 0:
+        return f"{limit // 1024} KiB"
+    return f"{limit} bytes"
+
+
+def _android_archive_name_refusal(name: str, disc_id: str) -> str | None:
+    """Why an archive entry name is not a regular file under the two export roots."""
+    if not name:
+        return "archive has an entry with an empty name"
+    if "\x00" in name:
+        return f"archive entry {name!r} has a null byte in its name"
+    if (name.startswith("/") or name.startswith("\\\\")
+            or re.match(r"^[A-Za-z]:[\\/]", name)):
+        return f"archive entry {name!r} is an absolute path"
+    if "\\" in name:
+        return f"archive entry {name!r} uses a backslash; paths must use forward slashes"
+    if name.endswith("/"):
+        return f"archive entry {name!r} is a folder, not a regular file"
+    parts = name.split("/")
+    if ".." in parts:
+        return f"archive entry {name!r} contains '..' and leaves the export folder"
+    if "" in parts or "." in parts:
+        return f"archive entry {name!r} has an empty or '.' part in its path"
+    roots = (f"packages/{disc_id}/", f"title-input-identities/{disc_id}/")
+    if not any(name.startswith(root) for root in roots):
+        return (f"archive entry {name!r} is outside the two expected folders "
+                f"packages/{disc_id}/ and title-input-identities/{disc_id}/")
+    return None
+
+
+def _android_archive_entry_refusal(info: zipfile.ZipInfo) -> str | None:
+    """Why an archive entry is not a plain regular file."""
+    name = info.filename
+    if info.is_dir() or name.endswith("/"):
+        return f"archive entry {name!r} is a folder, not a regular file"
+    mode = info.external_attr >> 16
+    kind = stat.S_IFMT(mode)
+    if kind == stat.S_IFLNK:
+        return f"archive entry {name!r} is a link, not a regular file"
+    if kind == stat.S_IFDIR:
+        return f"archive entry {name!r} is a folder, not a regular file"
+    if kind not in (0, stat.S_IFREG):
+        return f"archive entry {name!r} is not a regular file"
+    if info.create_system == 0 and (info.external_attr & 0x10):
+        return f"archive entry {name!r} is a folder, not a regular file"
+    if info.flag_bits & 0x1:
+        return f"archive entry {name!r} is encrypted; only regular files are accepted"
+    return None
+
+
+def _scan_android_export_archive(
+    archive_path: Path, disc_id: str, *, max_entry_bytes: int, max_total_bytes: int,
+    keep_data: bool,
+) -> dict[str, bytes]:
+    """Check every entry of an export archive; optionally keep the file bytes."""
+    files: dict[str, bytes] = {}
+    seen_exact: set[str] = set()
+    seen_casefold: dict[str, str] = {}
+    total = 0
+    try:
+        archive = zipfile.ZipFile(archive_path)
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError, ValueError) as exc:
+        raise AndroidArchiveError("archive is incomplete or damaged") from exc
+    except OSError as exc:
+        raise AndroidArchiveError(f"archive cannot be read: {exc}") from exc
+    with archive:
+        infos = archive.infolist()
+        if not infos:
+            raise AndroidArchiveError(
+                "archive is empty; it must hold packages/ and title-input-identities/")
+        for info in infos:
+            name = info.filename
+            reason = _android_archive_name_refusal(name, disc_id)
+            if reason is not None:
+                raise AndroidArchiveError(reason)
+            reason = _android_archive_entry_refusal(info)
+            if reason is not None:
+                raise AndroidArchiveError(reason)
+            if name in seen_exact:
+                raise AndroidArchiveError(f"archive entry {name!r} appears more than once")
+            folded = name.casefold()
+            if folded in seen_casefold:
+                raise AndroidArchiveError(
+                    f"archive entry {name!r} differs only by letter case from "
+                    f"{seen_casefold[folded]!r}"
+                )
+            seen_exact.add(name)
+            seen_casefold[folded] = name
+            if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise AndroidArchiveError(
+                    f"archive entry {name!r} uses unsupported compression")
+            if info.file_size > max_entry_bytes:
+                raise AndroidArchiveError(
+                    f"archive entry {name!r} is larger than the "
+                    f"{_android_archive_limit_text(max_entry_bytes)} limit")
+            if total + info.file_size > max_total_bytes:
+                raise AndroidArchiveError(
+                    f"archive holds more than the "
+                    f"{_android_archive_limit_text(max_total_bytes)} total limit")
+            chunks: list[bytes] = []
+            entry_bytes = 0
+            try:
+                with archive.open(info) as stream:
+                    while True:
+                        chunk = stream.read(256 * 1024)
+                        if not chunk:
+                            break
+                        entry_bytes += len(chunk)
+                        total += len(chunk)
+                        if entry_bytes > max_entry_bytes:
+                            raise AndroidArchiveError(
+                                f"archive entry {name!r} is larger than the "
+                                f"{_android_archive_limit_text(max_entry_bytes)} limit")
+                        if total > max_total_bytes:
+                            raise AndroidArchiveError(
+                                f"archive holds more than the "
+                                f"{_android_archive_limit_text(max_total_bytes)} total limit")
+                        if keep_data:
+                            chunks.append(chunk)
+            except AndroidArchiveError:
+                raise
+            except NotImplementedError as exc:
+                raise AndroidArchiveError(
+                    f"archive entry {name!r} uses unsupported compression") from exc
+            except (zipfile.BadZipFile, EOFError, zlib.error, OSError, RuntimeError) as exc:
+                raise AndroidArchiveError(
+                    f"archive is incomplete or damaged: entry {name!r} could not be read") from exc
+            if entry_bytes != info.file_size:
+                raise AndroidArchiveError(
+                    f"archive is incomplete or damaged: entry {name!r} ends early")
+            if keep_data:
+                files[name] = b"".join(chunks)
+        for root in (f"packages/{disc_id}/", f"title-input-identities/{disc_id}/"):
+            if not any(name.startswith(root) for name in seen_exact):
+                raise AndroidArchiveError(f"archive is missing the {root} folder")
+    return files
+
+
+def read_android_export_archive(
+    archive_path: Path, disc_id: str, *,
+    max_entry_bytes: int = ANDROID_ARCHIVE_MAX_ENTRY_BYTES,
+    max_total_bytes: int = ANDROID_ARCHIVE_MAX_TOTAL_BYTES,
+) -> dict[str, bytes]:
+    """Read an Android export archive after checking every entry, or refuse with the reason.
+
+    Only regular files under packages/<disc_id>/ and title-input-identities/<disc_id>/
+    are accepted. The returned mapping holds each archive entry name and its bytes.
+    """
+    return _scan_android_export_archive(
+        Path(archive_path), disc_id, max_entry_bytes=max_entry_bytes,
+        max_total_bytes=max_total_bytes, keep_data=True,
+    )
+
+
+def write_android_export_archive(
+    export_root: Path, disc_id: str, *,
+    max_entry_bytes: int = ANDROID_ARCHIVE_MAX_ENTRY_BYTES,
+    max_total_bytes: int = ANDROID_ARCHIVE_MAX_TOTAL_BYTES,
+) -> Path:
+    """Write one archive beside the two export folders, only when it is complete.
+
+    Entry order, timestamps and attributes are fixed, so two exports of the same files
+    are byte-identical. The file is written under a temporary name and renamed into
+    place after its contents pass the reader's checks.
+    """
+    export_root = Path(export_root)
+    if export_root.is_symlink() or not export_root.is_dir():
+        raise AndroidArchiveError(
+            f"cannot make the archive: {export_root} is not an export folder")
+    entries: list[tuple[str, Path]] = []
+    total_size = 0
+    for folder in ("packages", "title-input-identities"):
+        root = export_root / folder / disc_id
+        if root.is_symlink() or not root.is_dir():
+            raise AndroidArchiveError(
+                f"cannot make the archive: {folder}/{disc_id}/ is missing or not a folder")
+        count = 0
+        try:
+            for directory, dirnames, filenames in os.walk(root, followlinks=False):
+                directory_path = Path(directory)
+                for dirname in sorted(dirnames):
+                    child = directory_path / dirname
+                    if child.is_symlink():
+                        raise AndroidArchiveError(
+                            f"cannot make the archive: "
+                            f"{child.relative_to(export_root).as_posix()} is a link, "
+                            "not a regular file")
+                for filename in sorted(filenames):
+                    child = directory_path / filename
+                    try:
+                        status = os.lstat(child)
+                    except OSError as exc:
+                        raise AndroidArchiveError(
+                            f"cannot make the archive: {filename} cannot be read: {exc}"
+                        ) from exc
+                    rel = child.relative_to(export_root).as_posix()
+                    if stat.S_ISLNK(status.st_mode):
+                        raise AndroidArchiveError(
+                            f"cannot make the archive: {rel} is a link, not a regular file")
+                    if not stat.S_ISREG(status.st_mode):
+                        raise AndroidArchiveError(
+                            f"cannot make the archive: {rel} is not a regular file")
+                    if status.st_size > max_entry_bytes:
+                        raise AndroidArchiveError(
+                            f"cannot make the archive: {rel} is larger than the "
+                            f"{_android_archive_limit_text(max_entry_bytes)} limit")
+                    total_size += status.st_size
+                    if total_size > max_total_bytes:
+                        raise AndroidArchiveError(
+                            f"cannot make the archive: the export holds more than the "
+                            f"{_android_archive_limit_text(max_total_bytes)} total limit")
+                    entries.append((rel, child))
+                    count += 1
+        except OSError as exc:
+            raise AndroidArchiveError(
+                f"cannot make the archive: {folder}/{disc_id}/ cannot be read: {exc}"
+            ) from exc
+        if count == 0:
+            raise AndroidArchiveError(
+                f"cannot make the archive: {folder}/{disc_id}/ has no files")
+    entries.sort(key=lambda item: item[0])
+    final_path = android_export_archive_path(export_root, disc_id)
+    temporary: Path | None = None
+    try:
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{disc_id}{ANDROID_ARCHIVE_SUFFIX}.", suffix=".tmp", dir=export_root,
+        )
+        temporary = Path(temporary_name)
+        os.close(descriptor)
+        with zipfile.ZipFile(
+            temporary, "w", compression=zipfile.ZIP_STORED, allowZip64=True
+        ) as archive:
+            for rel, source in entries:
+                data = source.read_bytes()
+                info = zipfile.ZipInfo(rel, date_time=_ANDROID_ARCHIVE_TIMESTAMP)
+                info.compress_type = zipfile.ZIP_STORED
+                info.create_system = 0
+                info.external_attr = 0x20  # MS-DOS archive attribute: a regular file
+                info.internal_attr = 0
+                info.extra = b""
+                info.comment = b""
+                archive.writestr(info, data)
+        with open(temporary, "rb+") as stream:
+            stream.flush()
+            os.fsync(stream.fileno())
+        _scan_android_export_archive(
+            temporary, disc_id, max_entry_bytes=max_entry_bytes,
+            max_total_bytes=max_total_bytes, keep_data=False,
+        )
+        os.replace(temporary, final_path)
+        temporary = None
+    except OSError as exc:
+        raise AndroidArchiveError(f"cannot write the export archive: {exc}") from exc
+    finally:
+        if temporary is not None and temporary.exists():
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+    return final_path
 
 
 def _is_android_export_package(target_dir: Path) -> bool:
@@ -4103,7 +4382,9 @@ def _package_cache_check(st):
         reporter.log("CACHE: unchanged key; AOT and native objects reused")
         reporter.report("compile", "PASS", "Nothing to compile: the package is already built")
         reporter.report("package", "PASS", f"Package reused: {target_dir}")
-        _record_title_input_identity(user_root, title_input_identity, target_dir, reporter)
+        _record_title_input_identity(
+            user_root, title_input_identity, target_dir, reporter,
+            write_archive=bool(getattr(args, "android_archive", False)))
         _record_aot_stage_result(args, "NOT_RUN", "PACKAGE_CACHE_REUSED")
         _report_reused_package_stages(stage_observer)
         reporter.close()
@@ -4133,7 +4414,9 @@ def _package_cache_check(st):
             reporter.log("CACHE: content-addressed entry reused")
             reporter.report("compile", "PASS", "Nothing to compile: this code was built before")
             reporter.report("package", "PASS", f"Package ready: {target_dir}")
-            _record_title_input_identity(user_root, title_input_identity, target_dir, reporter)
+            _record_title_input_identity(
+                user_root, title_input_identity, target_dir, reporter,
+                write_archive=bool(getattr(args, "android_archive", False)))
             _record_aot_stage_result(args, "NOT_RUN", "PACKAGE_CACHE_REUSED")
             _report_reused_package_stages(stage_observer)
             reporter.close()
@@ -4724,7 +5007,8 @@ def _package_validate(st):
 
 
 def _record_title_input_identity(user_root: Path, identity: Mapping[str, Any],
-                                 target_dir: Path, reporter: Any) -> None:
+                                 target_dir: Path, reporter: Any, *,
+                                 write_archive: bool = False) -> None:
     """Record the title's input identity; an Android export also gets its own copy.
 
     The app's package import reads the record from title-input-identities/<disc>/ beside
@@ -4734,11 +5018,22 @@ def _record_title_input_identity(user_root: Path, identity: Mapping[str, Any],
     if _is_android_export_package(target_dir):
         export_root = target_dir.parents[1]
         package_cache.write_local_title_input_identity(export_root, identity)
+        archive_path: Path | None = None
+        if write_archive:
+            export_root = _require_child(user_root, export_root, "Android export folder")
+            archive_path = write_android_export_archive(export_root, target_dir.name)
         message = (f"ANDROID_EXPORT: {export_root} holds packages/ and title-input-identities/; "
                    "copy both into the Nakagawa app's files/package-import/ folder")
+        if archive_path is not None:
+            message += (f". The file {archive_path.name} holds the same two folders in one file "
+                        "for moving them to the phone; the two folders are still there, and "
+                        "the phone app cannot open this file yet.")
         if not reporter.is_json_stdout:
             print(message)
         reporter.log(message)
+    elif write_archive:
+        raise AndroidArchiveError(
+            "--android-archive writes the single file only for an Android export folder.")
 
 
 def _package_promote(st: Any) -> int:
@@ -4796,7 +5091,9 @@ def _package_promote(st: Any) -> int:
         if not valid_staging:
             raise PackageBuildError(f"Package staging verification failed: {staging_reason}")
         backup = _swap_in_package_folder(staging, target_dir, cache_dir)
-        _record_title_input_identity(user_root, title_input_identity, target_dir, reporter)
+        _record_title_input_identity(
+            user_root, title_input_identity, target_dir, reporter,
+            write_archive=bool(getattr(args, "android_archive", False)))
         if backup is not None:
             shutil.rmtree(backup, ignore_errors=True)
     finally:
@@ -4847,6 +5144,10 @@ def _build_package(args: argparse.Namespace, stage_observer,
     st.disc_id = disc_id
     st.register_local_identity = register_local_identity
     try:
+        if getattr(args, "android_archive", False) and not _android_export_build(args):
+            raise PackageBuildError(
+                "--android-archive writes the single export file only when this command "
+                "builds an Android export on a PC; add --target android.")
         with contextlib.ExitStack() as stack:
             if _android_export_build(args):
                 _refuse_android_export_variants(args)
@@ -8413,6 +8714,10 @@ def main() -> int:
     p_build.add_argument("--android-apk", type=Path, default=None,
                          help="with --target android: the arm64 Nakagawa APK installed on the "
                               "device; the package links its libSDL3.so")
+    p_build.add_argument("--android-archive", action="store_true", default=False,
+                         help="with --target android on a PC: also write <disc id>.nkandroid "
+                              "beside packages/ and title-input-identities/, one file that "
+                              "holds both folders")
     p_build.set_defaults(func=cmd_build_package)
 
     p_bringup = subparsers.add_parser(
