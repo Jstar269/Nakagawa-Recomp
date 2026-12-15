@@ -3254,6 +3254,7 @@ static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
 static void player_ui_saves_bring_in(PlayerUiNk *player, PlayerApp *app, int index) {
     NkMemstickPlanUnit selected = player->saves_bring_in;
     NkMemstickCollisionResult result = player_app_bring_in(app, index, &selected);
+    player_app_note_bring_in(app, index, result, &selected);
     char text[sizeof(player->saves_status)];
     player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
     player_ui_saves_reload(player, app, index);

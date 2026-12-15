@@ -7245,7 +7245,7 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
        player_app_save_export_prepare checks launch_pending/is_game_running before any read.
        Play stays allowed (a stuck provider must not block it), so the copy's words say it is
        older than this game's newest progress. */
-    player_app_note_save_change(app, game->disc_id);
+    player_app_note_game_started(app, game->disc_id);
     /* "Play without the pack" covers this launch only, so it is taken now, whatever follows. */
     char game_key[PLAYER_DISC_ID_KEY_LEN];
     const bool have_key = player_disc_id_key(game->disc_id, game_key);
@@ -12216,12 +12216,49 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
 
 /* ---- Copy saves out (#4495; player_state.h, player_app_save_export_prepare) ---- */
 
+/* Marks the running copy out of date, in memory and (N3) as an empty "<snapshot>.stale" file in
+   the app's private save-export root, beside the host's commit receipt, so a start after an
+   abrupt stop can still say so. Never a file in the player's chosen folder. */
+static void player_save_export_mark_stale(PlayerApp *app) {
+    char stale[NK_MAX_PATH + 16];
+    app->save_export_stale = true;
+    int n = app->save_export_snapshot[0]
+                ? snprintf(stale, sizeof(stale), "%s.stale", app->save_export_snapshot) : -1;
+    if (n > 0 && (size_t)n < sizeof(stale) && nk_platform_path_missing(stale)) {
+        FILE *file = nk_platform_fopen_private(stale, "wbx");
+        if (file) fclose(file);
+    }
+}
+
 void player_app_note_save_change(PlayerApp *app, const char *disc_id) {
     if (!app || !disc_id || !disc_id[0] || !app->save_export_started[0] ||
         nk_ascii_casecmp(app->save_export_disc, disc_id) != 0) {
         return;
     }
-    app->save_export_stale = true;
+    player_save_export_mark_stale(app);
+}
+
+void player_app_note_game_started(PlayerApp *app, const char *disc_id) {
+    if (!app || !disc_id || !disc_id[0] || !app->save_export_started[0]) return;
+    /* N2: a copy holding shared saves on the shared Memory Stick can be changed by any game
+       that shares them. Which games those are is in the stick's claims record, read only
+       under the stick lock, so any game started on the shared stick counts; a copy with only
+       this game's own saves is out of date only when this game starts. */
+    if (app->save_export_shared || nk_ascii_casecmp(app->save_export_disc, disc_id) == 0) {
+        player_save_export_mark_stale(app);
+    }
+}
+
+void player_app_note_bring_in(PlayerApp *app, int game_index, NkMemstickCollisionResult result,
+                              const NkMemstickPlanUnit *unit) {
+    /* N1: a brought-in save that became the active one changed this game's saves. A kept copy
+       (Kept copies is not in the export) or an identical one changed nothing the copy holds. */
+    if (!app || game_index < 0 || game_index >= app->game_count || !unit ||
+        result != NK_MEMSTICK_COLLISION_COPIED || unit->decision == NK_MEMSTICK_PLAN_KEEP ||
+        unit->decision == NK_MEMSTICK_PLAN_DEDUPLICATE) {
+        return;
+    }
+    player_app_note_save_change(app, app->games[game_index].disc_id);
 }
 
 const char *player_app_save_export_status(const PlayerApp *app, const char *disc_id, char *out,
@@ -12378,7 +12415,7 @@ static bool player_save_export_copy(const char *from, const char *to, bool folde
 /* The title's units on the READY stick, exactly the ones Back up takes (player_saves_zip_stick),
    read under the stick lock, at their paths on the stick. */
 static int player_save_export_stick(PlayerApp *app, int game_index, const char *saves,
-                                    char *error, size_t error_size) {
+                                    bool *shared, char *error, size_t error_size) {
     PlayerStick stick;
     const char **paths;
     uint8_t before[32];
@@ -12403,6 +12440,7 @@ static int player_save_export_stick(PlayerApp *app, int game_index, const char *
         const NkMemstickOwnedUnit *unit = &stick.units.units[i];
         char from[NK_MAX_PATH * 2];
         char to[NK_MAX_PATH * 2];
+        if (unit->owner != NK_MEMSTICK_OWNER_OWN) *shared = true;
         if (!player_stick_join(stick.paths.stick, paths[i], from, sizeof(from)) ||
             !player_stick_join(saves, paths[i], to, sizeof(to))) {
             player_saves_error(error, error_size, "The path of %s is too long. Nothing was "
@@ -12522,6 +12560,7 @@ PlayerSavesResult player_app_save_export_prepare(PlayerApp *app, int game_index,
     PlayerSavesPlace place;
     const GameRecord *game;
     unsigned backup_count = 0u;
+    bool shared = false;
     unsigned char nonce[8];
     char suffix[sizeof(nonce) * 2u + 1u];
     int got_saves;
@@ -12576,7 +12615,7 @@ PlayerSavesResult player_app_save_export_prepare(PlayerApp *app, int game_index,
     snprintf(saves, sizeof(saves), "%s%cSaves", snapshot, sep);
     snprintf(backups, sizeof(backups), "%s%cBackups", snapshot, sep);
     if (place == PLAYER_SAVES_SHARED_STICK) {
-        got_saves = player_save_export_stick(app, game_index, saves, error, error_size);
+        got_saves = player_save_export_stick(app, game_index, saves, &shared, error, error_size);
     } else {
         /* Back up takes the whole save folder (player_saves_zip); so does the copy. */
         char folder[NK_MAX_PATH];
@@ -12617,6 +12656,7 @@ PlayerSavesResult player_app_save_export_prepare(PlayerApp *app, int game_index,
         counts->saves = got_saves > 0 ? player_save_export_count_folders(saves) : 0u;
         counts->backups = backup_count;
         counts->has_saves = got_saves > 0;
+        counts->shared = got_saves > 0 && shared;
     }
     player_dev_log_add(app, "saves", "made %s for an export", snapshot);
     return PLAYER_SAVES_DONE;
@@ -12661,6 +12701,11 @@ bool player_app_save_export_discard(const char *snapshot) {
     /* The host's commit receipt beside the snapshot, when it wrote one. */
     char committed[NK_MAX_PATH + 16];
     n = snprintf(committed, sizeof(committed), "%s.committed", snapshot);
+    if (n > 0 && (size_t)n < sizeof(committed) && nk_platform_file_exists(committed) &&
+        nk_remove_utf8(committed) != 0) {
+        return false;
+    }
+    n = snprintf(committed, sizeof(committed), "%s.stale", snapshot);
     if (n > 0 && (size_t)n < sizeof(committed) && nk_platform_file_exists(committed) &&
         nk_remove_utf8(committed) != 0) {
         return false;
@@ -12762,22 +12807,32 @@ static bool player_save_export_recover_one(const char *name, bool folder, void *
 
     ++recovery->attempts;
     /* The export folder's own name: "<disc> saves <stamp>-<hex>" (player_app_save_export_prepare). */
-    char export_folder[96], committed[NK_MAX_PATH + 16], note[512];
+    char export_folder[96], committed[NK_MAX_PATH + 16], stale_mark[NK_MAX_PATH + 16], note[640];
+    char when[24];
     snprintf(export_folder, sizeof(export_folder), "%s saves %.*s", disc, 32, name + disc_len + 1u);
     int c = snprintf(committed, sizeof(committed), "%s.committed", snapshot);
     /* The host writes this only after the marker was removed and the final listing checked. */
     bool was_committed = c > 0 && (size_t)c < sizeof(committed) &&
                          nk_platform_file_exists(committed);
+    /* N3: the out-of-date mark the player wrote while this copy ran, beside the receipt. */
+    int s = snprintf(stale_mark, sizeof(stale_mark), "%s.stale", snapshot);
+    bool was_stale = s > 0 && (size_t)s < sizeof(stale_mark) && nk_platform_file_exists(stale_mark);
+    if (!player_save_export_stamp_text(stamp, when, sizeof(when))) snprintf(when, sizeof(when), "%s", stamp);
     bool cleared = nk_platform_path_missing(snapshot) ? nk_remove_utf8(reservation) == 0
                                                       : player_app_save_export_discard(snapshot);
     if (was_committed && !nk_platform_path_missing(committed)) (void)nk_remove_utf8(committed);
+    if (was_stale && !nk_platform_path_missing(stale_mark)) (void)nk_remove_utf8(stale_mark);
     if (!cleared) fprintf(stderr, "SAVES_EXPORT: interrupted snapshot could not be removed for %s\n", disc);
-    snprintf(note, sizeof(note),
-             was_committed ? NK_UI_STR(ADAPTER_SAVES_EXPORT_COMMITTED_FORMAT)
-                           : NK_UI_STR(ADAPTER_SAVES_EXPORT_INTERRUPTED_FORMAT), export_folder);
+    if (!was_committed) {
+        snprintf(note, sizeof(note), NK_UI_STR(ADAPTER_SAVES_EXPORT_INTERRUPTED_FORMAT), export_folder);
+    } else {
+        snprintf(note, sizeof(note),
+                 was_stale ? NK_UI_STR(ADAPTER_SAVES_EXPORT_COMMITTED_STALE_FORMAT)
+                           : NK_UI_STR(ADAPTER_SAVES_EXPORT_COMMITTED_FORMAT), export_folder, when);
+    }
     player_app_save_export_notice(recovery->app, disc,
-                                  was_committed ? PLAYER_SAVE_EXPORT_NOTE_DONE
-                                                : PLAYER_SAVE_EXPORT_NOTE_WARNING, note);
+                                  was_committed && !was_stale ? PLAYER_SAVE_EXPORT_NOTE_DONE
+                                                              : PLAYER_SAVE_EXPORT_NOTE_WARNING, note);
     /* Once in the library too, through its existing notice line, if that line is free. */
     if (!recovery->app->library_notice[0]) {
         snprintf(recovery->app->library_notice, sizeof(recovery->app->library_notice),
@@ -12883,13 +12938,10 @@ PlayerSaveExportNote player_save_export_message(const PlayerSaveExportReport *re
     if (!report) return PLAYER_SAVE_EXPORT_NOTE_NONE;
     switch (report->outcome) {
     case PLAYER_SAVE_EXPORT_DONE:
-        snprintf(text, size, "Copied and checked %u file%s in \"%s\". The copy holds this game's "
-                 "saves as they were at %s; progress saved after that is not in it. Your original "
-                 "saves are still in Nakagawa.%s", report->files, report->files == 1u ? "" : "s",
-                 report->where, report->started[0] ? report->started : "the start of the copy",
-                 report->stale ? " This game was started or its saves changed after that, so "
-                                 "this copy is out of date: copy saves out again before you "
-                                 "uninstall." : "");
+        snprintf(text, size, NK_UI_STR(ADAPTER_SAVES_EXPORT_DONE_FORMAT), report->files,
+                 report->files == 1u ? "" : "s", report->where,
+                 report->started[0] ? report->started : "the start of the copy",
+                 report->stale ? NK_UI_STR(ADAPTER_SAVES_EXPORT_DONE_STALE) : "");
         return PLAYER_SAVE_EXPORT_NOTE_DONE;
     case PLAYER_SAVE_EXPORT_CANCELLED:
         return PLAYER_SAVE_EXPORT_NOTE_NONE;

@@ -1333,6 +1333,10 @@ struct PlayerApp {
        whether that game was started or its saves were changed by Nakagawa since then. */
     char save_export_started[24];
     bool save_export_stale;
+    /* The copy holds shared saves on the shared Memory Stick, which other games can change. */
+    bool save_export_shared;
+    /* The running copy's private snapshot, for its "<snapshot>.stale" mark. */
+    char save_export_snapshot[NK_MAX_PATH];
     /* One pending result per disc, until that game's Saves page shows it. */
     struct PlayerSaveExportNotice *save_export_notices;
     bool saves_pick_ready;
@@ -1869,6 +1873,7 @@ typedef struct {
     bool has_saves;      /* Saves/ holds the save folder or the stick units */
     unsigned saves;      /* folders in Saves/PSP/SAVEDATA */
     unsigned backups;    /* ZIPs in Backups/ */
+    bool shared;         /* Saves/ holds shared units of the READY stick */
 } PlayerSaveExportCounts;
 
 PlayerSavesResult player_app_save_export_prepare(PlayerApp *app, int game_index,
@@ -1887,6 +1892,13 @@ bool player_save_export_stamp_text(const char *stamp, char *out, size_t size);
 /* Records that the game with disc_id was started or its saves were changed by Nakagawa: an
    export of that game whose snapshot is already taken no longer holds its newest saves. */
 void player_app_note_save_change(PlayerApp *app, const char *disc_id);
+/* A game was started: the copy is out of date when it is that game, or when the copy holds
+   shared saves of the shared Memory Stick (which any game there may change). */
+void player_app_note_game_started(PlayerApp *app, const char *disc_id);
+/* Bring in finished for games[game_index]: the copy is out of date when the brought-in save
+   became the active one. */
+void player_app_note_bring_in(PlayerApp *app, int game_index, NkMemstickCollisionResult result,
+                              const NkMemstickPlanUnit *unit);
 /* The running export's status for the Saves page of disc_id (in out), or NULL when no export
    of that game runs. Copying names the snapshot's time and that later progress is not in it. */
 const char *player_app_save_export_status(const PlayerApp *app, const char *disc_id, char *out,

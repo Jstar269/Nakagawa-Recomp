@@ -11190,27 +11190,38 @@ static bool saves_status_reads(const char *status, const char *first, const char
 }
 
 static void check_saves_export_words_fit(void) {
-    char text[640];
+    /* The longest inputs each text can get: a title of NK_MAX_TITLE_LEN - 1 bytes, the
+       longest export folder name (a 31-byte disc ID, NK_MAX_DISC_ID_LEN - 1, plus
+       " saves <stamp>-<16 hex>": 70 bytes) and the largest file count (999999). */
+    char title[NK_MAX_TITLE_LEN];
+    char folder[96];
+    char text[1024];
+    memset(title, 'W', sizeof(title) - 1u);
+    title[sizeof(title) - 1u] = '\0';
+    (void)snprintf(folder, sizeof(folder), "%s saves 20261214-100200-0123456789abcdef",
+                   "ABCDEFGHIJKLMNOPQRSTUVWXYZ01234");
+    CHECK(strlen(folder) == 70u, "the longest export folder name is 70 bytes");
     (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_COPYING_FORMAT),
                    "2026-12-14 10:01");
     CHECK(saves_status_reads(text, "Still copying", "closed."),
           "the copying text reads whole at 960x540 and 150% text");
-    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_OTHER_FORMAT),
-                   "Synthetic Untested Fixture With A Long Name");
+    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_OTHER_FORMAT), title);
     CHECK(saves_status_reads(text, "A copy for", "out."),
-          "the other-game text reads whole at 960x540 and 150% text");
-    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_INTERRUPTED_FORMAT),
-                   "SVX04495 saves 20261214-100200-0123456789abcdef");
+          "the other-game text with the longest title reads whole at 960x540 and 150% text");
+    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_INTERRUPTED_FORMAT), folder);
     CHECK(saves_status_reads(text, "Nakagawa closed", "again."),
           "the interrupted text reads whole at 960x540 and 150% text");
-    /* The longest success text (player_save_export_message, stale, a 47-byte folder name). */
-    CHECK(saves_status_reads("Copied and checked 1234 files in \"SVX04495 saves "
-                             "20261214-100200-0123456789abcdef\". The copy holds this game's "
-                             "saves as they were at 2026-12-14 10:01; progress saved after that "
-                             "is not in it. Your original saves are still in Nakagawa. This game "
-                             "was started or its saves changed after that, so this copy is out "
-                             "of date: copy saves out again before you uninstall.",
-                             "Copied and", "uninstall."),
+    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_COMMITTED_FORMAT), folder,
+                   "2026-12-14 10:01");
+    CHECK(saves_status_reads(text, "The last Copy", "uninstall."),
+          "the finished-before-close text reads whole at 960x540 and 150% text");
+    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_COMMITTED_STALE_FORMAT),
+                   folder, "2026-12-14 10:01");
+    CHECK(saves_status_reads(text, "The last Copy", "uninstall."),
+          "the out-of-date finished-before-close text reads whole at 960x540 and 150% text");
+    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_DONE_FORMAT), 999999u, "s",
+                   folder, "2026-12-14 10:01", NK_UI_STR(ADAPTER_SAVES_EXPORT_DONE_STALE));
+    CHECK(saves_status_reads(text, "Copied and", "uninstall."),
           "the out-of-date success text reads whole at 960x540 and 150% text");
 }
 

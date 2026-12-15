@@ -904,6 +904,8 @@ static void player_report_save_export(PlayerApp *app, const char *answer) {
     app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
     app->save_export_started[0] = '\0';
     app->save_export_stale = false;
+    app->save_export_shared = false;
+    app->save_export_snapshot[0] = '\0';
     if (text[0]) fprintf(stderr, "SAVES_EXPORT %s: %s\n", s_export_disc, text);
     player_app_save_export_notice(app, s_export_disc, kind, text);
 }
@@ -920,13 +922,14 @@ static void player_poll_save_export(PlayerApp *app) {
         char error[PLAYER_ERROR_DETAILS_MAX];
         int index = player_app_find_game_by_disc_id(app, app->save_export_disc);
         PlayerSavesResult result;
+        PlayerSaveExportCounts counts;
         app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
         if (index < 0 || index >= app->game_count) return;
         snprintf(s_export_disc, sizeof(s_export_disc), "%s", app->games[index].disc_id);
         player_app_save_stamp_now(stamp, sizeof(stamp));
         result = player_app_save_export_prepare(app, index, stamp, s_export_snapshot,
                                                 sizeof(s_export_snapshot), s_export_name,
-                                                sizeof(s_export_name), NULL, error,
+                                                sizeof(s_export_name), &counts, error,
                                                 sizeof(error));
         if (result != PLAYER_SAVES_DONE) {
             s_export_snapshot[0] = '\0';
@@ -942,6 +945,9 @@ static void player_poll_save_export(PlayerApp *app) {
         (void)player_save_export_stamp_text(stamp, app->save_export_started,
                                             sizeof(app->save_export_started));
         app->save_export_stale = false;
+        app->save_export_shared = counts.shared;
+        snprintf(app->save_export_snapshot, sizeof(app->save_export_snapshot), "%s",
+                 s_export_snapshot);
         s_export_request = ++s_save_sequence;
         if (player_host_save_export(s_export_request, PLAYER_SAVE_OPEN, s_export_snapshot,
                                     s_export_name, answer, sizeof(answer))) {
@@ -8846,6 +8852,8 @@ static void player_frame_requests(PlayerRun *run) {
         player_end_save_export();
         app->save_export_phase = PLAYER_SAVE_EXPORT_IDLE;
         app->save_export_started[0] = '\0';
+        app->save_export_shared = false;
+        app->save_export_snapshot[0] = '\0';
     } else if (app->save_export_phase != PLAYER_SAVE_EXPORT_IDLE) {
         /* Only Android has a host export; elsewhere the Saves page offers Open save folder. */
         if (nk_platform_host_kind() == NK_HOST_ANDROID && !player_ui_test_active(&run->ui_test)) {

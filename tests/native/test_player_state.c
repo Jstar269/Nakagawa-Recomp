@@ -9340,7 +9340,7 @@ static void test_saves_export_from_the_old_folder(void) {
     assert(player_app_save_backup_folder(&app->games[0], backups_folder, sizeof(backups_folder)));
     assert(saves_export_prepare(app, "20261214-100200", first, sizeof(first), first_name,
                                 sizeof(first_name), &count, error, sizeof(error)) == PLAYER_SAVES_DONE);
-    assert(count.has_saves && count.saves == 3u && count.backups == 1u);
+    assert(count.has_saves && count.saves == 3u && count.backups == 1u && !count.shared);
     stick_test_path(saves, sizeof(saves), first, "Saves");
     assert(saves_test_zip_names_under(backup, saves) == 12u);
     assert(stick_test_has_text(saves, "LOOSE.BIN", "also in the backup") &&
@@ -9408,6 +9408,49 @@ static void test_saves_export_from_the_old_folder(void) {
     assert(!snapshot[0] && strstr(error, "Couldn't inspect this game's save folder"));
     assert(saves_test_has_text(f.saves, "not a directory"));
     assert(nk_remove_utf8(f.saves) == 0);
+    {
+        /* Round 5 test gap: restoring this game from an automatic (before-launch) backup while
+           a copy runs marks the copy out of date, in memory and as the private .stale mark. */
+        char automatic[NK_MAX_PATH * 2], kept[NK_MAX_PATH], data[NK_MAX_PATH];
+        char fake_root[NK_MAX_PATH], fake[NK_MAX_PATH], mark[NK_MAX_PATH + 16], manual[NK_MAX_PATH];
+        PlayerSaveBackup listed[8];
+        size_t listed_total = 0u;
+        stick_test_file(f.saves, "PSP/SAVEDATA/SVX04495DATA00/DATA.BIN", "auto");
+        /* Back up refuses to write an automatic kind itself; the launch writes those. A manual
+           backup renamed to the before-launch name is listed as one. */
+        assert(player_app_back_up_saves(app, 0, "20261214-100500", PLAYER_SAVE_BACKUP_MANUAL,
+                                        manual, sizeof(manual), error, sizeof(error)) ==
+               PLAYER_SAVES_DONE);
+        snprintf(automatic, sizeof(automatic), "%s%cSVX04495-saves-20261214-100500-before-launch.zip",
+                 backups_folder, nk_platform_path_separator());
+        assert(nk_rename_utf8(manual, automatic) == 0);
+        assert(player_app_list_save_backups(app, 0, listed, 8u, &listed_total) >= 1u);
+        bool found_automatic = false;
+        for (size_t i = 0; i < listed_total && i < 8u; ++i) {
+            if (strcmp(listed[i].path, automatic) == 0 &&
+                listed[i].kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH) found_automatic = true;
+        }
+        assert(found_automatic);
+        assert(nk_platform_get_path(NK_PATH_DATA, data, sizeof(data)));
+        stick_test_path(fake_root, sizeof(fake_root), data, "save-export");
+        stick_test_path(fake, sizeof(fake), fake_root, "SVX04495-20261214-100500-0123456789abcdef");
+        snprintf(mark, sizeof(mark), "%s.stale", fake);
+        assert(nk_platform_mkdir_p(fake_root));
+        snprintf(app->save_export_disc, sizeof(app->save_export_disc), "SVX04495");
+        snprintf(app->save_export_started, sizeof(app->save_export_started), "2026-12-14 10:05");
+        snprintf(app->save_export_snapshot, sizeof(app->save_export_snapshot), "%s", fake);
+        app->save_export_stale = false;
+        assert(player_app_restore_saves(app, 0, automatic, "20261214-100600", kept, sizeof(kept),
+                                        error, sizeof(error)) == PLAYER_SAVES_DONE);
+        assert(app->save_export_stale);
+        assert(nk_platform_file_exists(mark));
+        assert(nk_remove_utf8(mark) == 0);
+        app->save_export_started[0] = '\0';
+        app->save_export_snapshot[0] = '\0';
+        app->save_export_stale = false;
+        if (kept[0]) (void)nk_platform_remove_tree(kept, NULL);
+        (void)nk_platform_remove_tree(f.saves, NULL);
+    }
     assert(nk_platform_remove_tree(backups_folder, NULL));
     remove(app->library.library_path);
     free(app);
@@ -9466,6 +9509,25 @@ static void test_save_export_startup_recovery(void) {
         assert(strstr(note, "finished before Nakagawa closed") &&
                strstr(note, "\"SVX04496 saves 20261214-100200-0123456789abcdef\"") &&
                !strstr(note, "INCOMPLETE"));
+        /* N3: the time, and that anything played after it is not in the copy. */
+        assert(strstr(note, "as they were at 2026-12-14 10:02") &&
+               strstr(note, "Anything played after that time is not in it") &&
+               strstr(note, "copy saves out again before you uninstall"));
+        /* N3: the private .stale mark beside the receipt gives the stronger wording. */
+        char stale[NK_MAX_PATH * 3];
+        stick_test_file(snapshot, "Saves/DATA.BIN", "private staging");
+        write_text_file(reserve, "");
+        write_text_file(committed, "");
+        snprintf(stale, sizeof(stale), "%s.stale", snapshot);
+        write_text_file(stale, "");
+        player_app_recover_save_exports(app);
+        assert(nk_platform_path_missing(snapshot) && nk_platform_path_missing(reserve) &&
+               nk_platform_path_missing(committed) && nk_platform_path_missing(stale));
+        assert(player_app_take_save_export_notice(app, "SVX04496", note, sizeof(note)) ==
+               PLAYER_SAVE_EXPORT_NOTE_WARNING);
+        assert(strstr(note, "copied and checked, but it is out of date") &&
+               strstr(note, "as they were at 2026-12-14 10:02") &&
+               strstr(note, "Copy saves out again before you uninstall"));
     }
     assert(nk_remove_utf8(unrelated) == 0);
     free(app);
@@ -9539,11 +9601,37 @@ static void test_saves_export_results(void) {
         assert(!player_app_save_export_status(app, "OTH04495", status, sizeof(status)));
         player_app_note_save_change(app, "OTH04495");
         assert(!app->save_export_stale);
+        /* N2: another game's start marks the copy only when the copy holds shared saves. */
+        app->save_export_shared = false;
+        player_app_note_game_started(app, "OTH04495");
+        assert(!app->save_export_stale);
+        app->save_export_shared = true;
+        player_app_note_game_started(app, "OTH04495");
+        assert(app->save_export_stale);
+        app->save_export_stale = false;
+        app->save_export_shared = false;
+        /* N1: bringing in a save that became the active one marks it; a kept or identical
+           one, or one that did not copy, does not. */
+        {
+            NkMemstickPlanUnit unit;
+            memset(&unit, 0, sizeof(unit));
+            unit.decision = NK_MEMSTICK_PLAN_KEEP;
+            player_app_note_bring_in(app, 0, NK_MEMSTICK_COLLISION_COPIED, &unit);
+            unit.decision = NK_MEMSTICK_PLAN_DEDUPLICATE;
+            player_app_note_bring_in(app, 0, NK_MEMSTICK_COLLISION_COPIED, &unit);
+            unit.decision = NK_MEMSTICK_PLAN_STAGE;
+            player_app_note_bring_in(app, 0, NK_MEMSTICK_COLLISION_STICK_IN_USE, &unit);
+            player_app_note_bring_in(app, 1, NK_MEMSTICK_COLLISION_COPIED, &unit);
+            assert(!app->save_export_stale);
+            player_app_note_bring_in(app, 0, NK_MEMSTICK_COLLISION_COPIED, &unit);
+            assert(app->save_export_stale);
+            app->save_export_stale = false;
+        }
         player_app_note_save_change(app, "svx04495");
         assert(app->save_export_stale);
         report.stale = app->save_export_stale;
         assert(player_save_export_message(&report, text, sizeof(text)) == PLAYER_SAVE_EXPORT_NOTE_DONE);
-        assert(strstr(text, "started or its saves changed after that") &&
+        assert(strstr(text, "This game, or a game that shares these saves, was started") &&
                strstr(text, "copy saves out again before you uninstall"));
         /* F2: another game's page says whose copy runs; this game's page does not. */
         assert(player_app_save_export_other(app, "OTH04495", status, sizeof(status)) &&
@@ -9596,6 +9684,7 @@ static void test_saves_export_from_a_ready_shared_stick(void) {
                                 sizeof(name), &count, error, sizeof(error)) ==
            PLAYER_SAVES_DONE);
     assert(count.has_saves && count.saves == 2u && count.backups == 1u);
+    assert(count.shared);  /* N2: SHARED01 is in the copy */
     stick_test_path(saves, sizeof(saves), snapshot, "Saves");
     assert(saves_test_zip_names_under(backup, saves) == 7u);
     snprintf(relative, sizeof(relative), "%s/DATA.BIN", s.own);

@@ -954,8 +954,10 @@ transfer (see **Backup** below), and there is no **Open save folder** on Android
   date, time and a unique suffix. `Saves/` holds the saves as they were when the copy started; the
   Saves page shows that local time while it copies and when it is done. Progress saved after that
   is not in the copy. You can still start a game while a copy runs. If you start this game, or
-  restore or add one of its saves, after the copy started, the result says the copy is out of date:
-  copy saves out again before you uninstall. Keep Nakagawa open while it copies: the copy stops if
+  restore, add or bring in one of its saves, after the copy started, the result says the copy is out
+  of date: copy saves out again before you uninstall. On a shared Memory Stick, when the copy holds
+  saves this game shares with other games, starting any game marks the copy out of date, because
+  Nakagawa does not check which games share them while the copy runs. Keep Nakagawa open while it copies: the copy stops if
   the app is closed. Only one copy runs at a time; another game's Saves page says which game's
   copy is running.
 - On another Android install, add the same game, then choose **Saves > Add a save**. Pick one of
@@ -976,7 +978,10 @@ transfer (see **Backup** below), and there is no **Open save folder** on Android
   confirm a copy. Keep the app and its data until the **Saves** page confirms the copy. If
   Nakagawa closed during a copy, the next start names that copy's folder on the game's **Saves**
   page (and once in the library): marked INCOMPLETE if it was interrupted, or copied and checked
-  if it had already finished. Nakagawa never deletes a folder, and never deletes a file this
+  if it had already finished. A finished copy's notice gives the date and time the copy started and
+  says anything played after that time is not in it; if Nakagawa knew a game was started or the
+  saves changed during the copy, it says the copy is out of date. Either way, copy saves out again
+  before you uninstall if you played since then. Nakagawa never deletes a folder, and never deletes a file this
   attempt did not write.
 
 Developer note: the worker checks each file's size and SHA-256 after read-back, then rechecks size
