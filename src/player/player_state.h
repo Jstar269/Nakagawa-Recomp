@@ -1388,6 +1388,10 @@ struct PlayerApp {
        labels mean the size is unknown, never zero. */
     bool measure_build_storage;
     bool measure_cover_storage;
+    /* From a request until its result lands: an empty label then reads
+       "Measuring…", not "unknown". */
+    bool build_storage_measuring;
+    bool cover_storage_measuring;
     char shared_cache_size_label[32];
     char tools_size_label[32];
     char cover_art_cache_size_label[32];
@@ -3293,6 +3297,10 @@ size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_
 bool player_app_factory_reset(PlayerApp *app, const char *stamp);
 /* Settings > Build tools and cache: delete the shared library cache and say so. */
 void player_app_clear_shared_library_cache(PlayerApp *app);
+/* Ask the storage worker for new sizes: build for the shared library cache and the
+   downloaded tools, covers for the cover art cache. Their labels read
+   "Measuring…" until the result lands. */
+void player_app_request_storage_sizes(PlayerApp *app, bool build, bool covers);
 /* Clear cached box art so covers can download again when viewed (#2632). */
 void player_app_refresh_cover_art_cache(PlayerApp *app);
 void player_app_toggle_download_cover_art(PlayerApp *app);

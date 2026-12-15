@@ -1705,9 +1705,14 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.cheat_db_download_available = app->cheat_db.download_available;
     model.cheat_db_busy = app->cheat_db.busy || app->cheat_db.picking;
     model.cheat_db_fetching_sources = app->cheat_db.fetching_sources;
-    model.shared_cache_size = app->shared_cache_size_label;
-    model.tools_size = app->tools_size_label;
-    model.cover_art_cache_size = app->cover_art_cache_size_label;
+    /* An empty label is "Measuring…" while its result is on the way, else unknown. */
+    model.shared_cache_size = app->shared_cache_size_label[0] || !app->build_storage_measuring
+                                  ? app->shared_cache_size_label : NK_UI_STR(SETTINGS_MEASURING);
+    model.tools_size = app->tools_size_label[0] || !app->build_storage_measuring
+                           ? app->tools_size_label : NK_UI_STR(SETTINGS_MEASURING);
+    model.cover_art_cache_size = app->cover_art_cache_size_label[0] || !app->cover_storage_measuring
+                                     ? app->cover_art_cache_size_label
+                                     : NK_UI_STR(SETTINGS_MEASURING);
     model.share_system_libraries = app->settings.share_system_libraries;
     /* The build tools and cache page says what its clear button did. */
     if (model.page == PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE && app->settings_notice[0] != '\0') {

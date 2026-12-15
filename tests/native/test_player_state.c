@@ -28189,6 +28189,45 @@ int main(int argc, char **argv) {
             assert(strcmp(s_app2->settings_notice,
                           "Cover art cache cleared. Covers for every verified disc download "
                           "again now.") == 0);
+            /* #4313: a clear that fails part way asks for a new size, as the shared
+               library cache's clear does, instead of keeping the old one on screen. */
+            assert(nk_platform_mkdir_p(cover_dir));
+            {
+                FILE *f = nk_platform_fopen_private(cover_path, "wb");
+                assert(f && fwrite(png, 1u, sizeof(png), f) == sizeof(png));
+                fclose(f);
+            }
+            snprintf(s_app2->cover_art_cache_size_label,
+                     sizeof(s_app2->cover_art_cache_size_label), "1 KB");
+            s_app2->measure_cover_storage = false;
+            bool clear_refused = true;
+#if defined(_WIN32) || defined(_WIN64)
+            /* No sharing: the cover cannot be deleted while this handle is open. */
+            FILE *held_cover = fopen(cover_path, "rb");
+            assert(held_cover);
+            player_app_refresh_cover_art_cache(s_app2);
+            fclose(held_cover);
+#else
+            int cover_dir_fd = open(cover_dir, O_RDONLY | O_DIRECTORY);
+            assert(cover_dir_fd >= 0);
+            assert(fchmod(cover_dir_fd, 0500) == 0);
+            player_app_refresh_cover_art_cache(s_app2);
+            assert(fchmod(cover_dir_fd, 0700) == 0);
+            assert(close(cover_dir_fd) == 0);
+            /* root removes the file whatever the folder's mode. */
+            clear_refused = geteuid() != 0;
+#endif
+            if (clear_refused) {
+                assert(strstr(s_app2->settings_notice, "Couldn't delete every file") != NULL);
+                assert(s_app2->measure_cover_storage);
+                assert(s_app2->cover_art_cache_size_label[0] == '\0');
+                assert(s_app2->cover_art_generation == 1u);
+                player_app_refresh_cover_art_cache(s_app2);
+                assert(s_app2->cover_art_generation == 2u);
+            } else {
+                printf("[PLAYER_STATE_TEST] a failed cover art clear asks for a new size SKIP (root)\n");
+            }
+            assert(nk_cover_art_cache_size(data_root, &bytes) && bytes == 0u);
         }
 
         /* Both opt-in network settings (#1139 and #2632) persist and default to off

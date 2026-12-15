@@ -2117,6 +2117,8 @@ class NativePlayerUiTests(unittest.TestCase):
         post_build_ready: bool = False,
         downloaded_tool_payload: bool = False,
         shared_cache: dict[str, bytes] | None = None,
+        shared_cache_hard_links: dict[str, str] | None = None,
+        shared_cache_outside_link: str | None = None,
         data_root_present: bool = True,
         profile_refusal: bool = False,
         build_preflight: str | None = None,
@@ -2208,6 +2210,26 @@ class NativePlayerUiTests(unittest.TestCase):
                 item = runtime_root / "cache" / "shared-libraries" / name
                 item.parent.mkdir(parents=True, exist_ok=True)
                 item.write_bytes(contents)
+            shared_root = runtime_root / "cache" / "shared-libraries"
+            for name, existing in (shared_cache_hard_links or {}).items():
+                # A second name for a file already in the cache, as the tools download makes.
+                (shared_root / name).parent.mkdir(parents=True, exist_ok=True)
+                os.link(shared_root / existing, shared_root / name)
+            if shared_cache_outside_link is not None:
+                # A folder link to 8 KB outside the data folder: a junction on Windows,
+                # which needs no privilege, else a symlink.
+                outside = scratch / "outside-the-data-folder"
+                outside.mkdir()
+                (outside / "outside.bin").write_bytes(bytes(8192))
+                link = shared_root / shared_cache_outside_link
+                link.parent.mkdir(parents=True, exist_ok=True)
+                if os.name == "nt":
+                    # mklink takes backslashes only; an MSYS2 Python spells paths with "/".
+                    subprocess.run(["cmd", "/c", "mklink", "/J", str(link).replace("/", "\\"),
+                                    str(outside).replace("/", "\\")],
+                                   check=True, capture_output=True)
+                else:
+                    link.symlink_to(outside, target_is_directory=True)
             tool_marker: Path | None = None
             if downloaded_tool_payload:
                 tool_marker = runtime_root / "prerequisites" / "synthetic-tool" / "marker.txt"
@@ -6386,6 +6408,34 @@ class NativePlayerUiTests(unittest.TestCase):
             shared_cache={"shallow": bytes(1024), "d/" * 40 + "end": bytes(1024)})
         self.assertIn("next_ui_build_cache shared=unknown|tools=1 KB|covers=0 KB",
                       str(run["stdout"]))
+
+    def test_build_cache_counts_a_hard_linked_file_once(self) -> None:
+        """#4313: two names of one file use its bytes on the disk once."""
+        run = self.next_ui_run(
+            "build-cache", ("WAIT_MS=400",), shared_cache={"one/a": bytes(2048)},
+            shared_cache_hard_links={"two/b": "one/a"})
+        self.assertIn("next_ui_build_cache shared=2 KB|tools=0 KB|covers=0 KB",
+                      str(run["stdout"]))
+
+    def test_build_cache_counts_a_link_as_itself(self) -> None:
+        """#4313: a folder link is never followed, and one link does not make the size
+        unknown. The 8 KB it leads to, outside the data folder, are not counted."""
+        run = self.next_ui_run(
+            "build-cache", ("WAIT_MS=400",), shared_cache={"one/a": bytes(2048)},
+            shared_cache_outside_link="elsewhere")
+        sizes = re.findall(r"next_ui_build_cache shared=([^|]+)\|", str(run["stdout"]))
+        # A junction's own size is 0 on Windows; a symlink's is the length of its target.
+        self.assertIn(sizes[-1], ("2 KB", "3 KB"), sizes)
+
+    def test_build_cache_says_measuring_until_the_sizes_land(self) -> None:
+        """#4313: a size on its way reads "Measuring…", never "unknown"."""
+        run = self.next_ui_run("build-cache", ("WAIT_MS=400",), downloaded_tool_payload=True)
+        stdout = str(run["stdout"])
+        # The ellipsis is matched loosely: the pipe is decoded with the locale's code page.
+        self.assertRegex(stdout, r"next_ui_build_cache shared=Measuring[^|]*\|"
+                                 r"tools=Measuring[^|]*\|covers=Measuring[^\n]*\n")
+        self.assertNotIn("=unknown", stdout)
+        self.assertIn("next_ui_build_cache shared=0 KB|tools=1 KB|covers=0 KB", stdout)
 
     def test_next_ui_cover_art_opt_in_and_refresh(self) -> None:
         """#2632: cover art download is off by default, opt-in via Settings > Online and

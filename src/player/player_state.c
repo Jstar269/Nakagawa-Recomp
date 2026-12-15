@@ -5843,11 +5843,7 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (view == VIEW_LIBRARY && app->kept_copies_notice[0]) app->kept_copies_notice_visible = true;
     if (view != VIEW_ACE_SETTINGS) app->enhanced_page_disc[0] = '\0';
     if (view != VIEW_PSP_FONTS) app->fonts_page_from_title = false;
-    if (view == VIEW_BUILD_CACHE) {
-        app->measure_build_storage = app->measure_cover_storage = true;
-        app->shared_cache_size_label[0] = app->tools_size_label[0] = '\0';
-        app->cover_art_cache_size_label[0] = '\0';
-    }
+    if (view == VIEW_BUILD_CACHE) player_app_request_storage_sizes(app, true, true);
     app->active_view = view;
 }
 
@@ -9316,10 +9312,7 @@ void player_app_poll_package_build(PlayerApp *app, uint64_t current_time_ms) {
     package_builder_poll(&app->build_session, current_time_ms);
     /* The prerequisite fetcher also uses this session. Even a failed build
        can leave new files behind. */
-    if (building && !app->build_session.is_building) {
-        app->measure_build_storage = true;
-        app->shared_cache_size_label[0] = app->tools_size_label[0] = '\0';
-    }
+    if (building && !app->build_session.is_building) player_app_request_storage_sizes(app, true, false);
 }
 
 void player_app_cancel_package_build(PlayerApp *app) {
@@ -12274,8 +12267,19 @@ void player_app_clear_shared_library_cache(PlayerApp *app) {
                  "Shared library cache cleared. The next build compiles its libraries again.");
     }
     /* A failed removal may have cleared part of the folder. */
-    app->shared_cache_size_label[0] = '\0';
-    app->measure_build_storage = true;
+    player_app_request_storage_sizes(app, true, false);
+}
+
+void player_app_request_storage_sizes(PlayerApp *app, bool build, bool covers) {
+    if (!app) return;
+    if (build) {
+        app->measure_build_storage = app->build_storage_measuring = true;
+        app->shared_cache_size_label[0] = app->tools_size_label[0] = '\0';
+    }
+    if (covers) {
+        app->measure_cover_storage = app->cover_storage_measuring = true;
+        app->cover_art_cache_size_label[0] = '\0';
+    }
 }
 
 void player_app_toggle_cheats(PlayerApp *app) {
@@ -12305,6 +12309,8 @@ void player_app_refresh_cover_art_cache(PlayerApp *app) {
                  "The app-data folder is unavailable. No cover art was removed.");
         return;
     }
+    /* A failed removal may have cleared part of the folder. */
+    player_app_request_storage_sizes(app, false, true);
     if (!nk_cover_art_clear_cache(data_root, code, sizeof(code),
                                   app->settings_notice, sizeof(app->settings_notice))) {
         return;
@@ -12312,7 +12318,6 @@ void player_app_refresh_cover_art_cache(PlayerApp *app) {
     memset(app->cover_art_state, 0, sizeof(app->cover_art_state));
     nk_cover_art_misses_clear(&app->cover_art_misses);
     app->cover_art_generation++;
-    app->measure_cover_storage = true;
     nk_cover_art_format_size(0u, app->cover_art_cache_size_label,
                              sizeof(app->cover_art_cache_size_label));
     snprintf(app->settings_notice, sizeof(app->settings_notice), "%s",
