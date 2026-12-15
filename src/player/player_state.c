@@ -12350,7 +12350,8 @@ void player_app_set_build_error(
         snprintf(app->last_error.failed_stage, sizeof(app->last_error.failed_stage), "%s", failed_stage);
     }
     if (boundary_text) {
-        snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text), "%s", boundary_text);
+        package_builder_copy_text(app->last_error.boundary_text,
+                                  sizeof(app->last_error.boundary_text), boundary_text);
     }
     if (refused) {
         /* The message already carries the reason; the details name the step. */

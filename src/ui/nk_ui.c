@@ -148,6 +148,10 @@ struct NkUi {
     NkUiId container_ids[64];   /* the open containers, outermost first */
     float wheel_notches;
     bool scroll_moving;
+    /* The laid containers the player's wheel, drag or a drag's momentum moved in this
+       frame's nk_ui_begin (nk_ui_scrolled_by_player). */
+    NkUiId player_scrolled[NK_UI_SCROLL_MAX];
+    size_t player_scrolled_count;
     bool transitioning;     /* a transition ran in the last frame's layout */
     uint32_t ring_generation; /* the focus ring's element; a new one cuts to a new page */
     NkUiArtFade art_fades[NK_UI_ART_FADES];
@@ -231,7 +235,7 @@ bool nk_ui_clay_appeared(void *clay, NkUiId id);
 void nk_ui_clay_set_debug(void *clay, bool enabled);
 bool nk_ui_clay_debug(void *clay);
 float nk_ui_clay_update_scroll(void *clay, const NkUiId *ids, size_t count, float wheel_px,
-                               float delta_s);
+                               float delta_s, float *by_player);
 NkUiId nk_ui_clay_pointer_target(void *clay, bool (*accept)(void *user, NkUiId id), void *user);
 bool nk_ui_clay_end(void *clay, NkUiDrawBuffer *draw, float density,
                     float delta_s, NkUiClayPaint paint, void *paint_user);
@@ -707,11 +711,19 @@ void nk_ui_begin(NkUi *ui, double now_s) {
     ui->hover_id = ui->pointer_hover && ui->pointer_inside ? nk_ui_pointer_target(ui) : 0u;
     {
         NkUiFocusScrollRequest request;
+        float by_player[NK_UI_SCROLL_MAX];
+        size_t laid;
         float moved = nk_ui_clay_update_scroll(ui->clay, ui->laid_ids, ui->laid_count,
                                                ui->wheel_notches * NK_UI_WHEEL_NOTCH_PX,
-                                               (float)ui->frame_delta_s);
+                                               (float)ui->frame_delta_s, by_player);
         ui->scroll_moving = moved > 0.0f;
         ui->wheel_notches = 0.0f;
+        ui->player_scrolled_count = 0u;
+        for (laid = 0u; laid < ui->laid_count && laid < NK_UI_SCROLL_MAX; ++laid) {
+            if (by_player[laid] > 0.01f) {
+                ui->player_scrolled[ui->player_scrolled_count++] = ui->laid_ids[laid];
+            }
+        }
         if (ui->pointer_down) {
             ui->press_travel += moved;
             if (ui->press_travel > NK_UI_DRAG_SLOP) {
@@ -2216,6 +2228,14 @@ bool nk_ui_element_rect(const NkUi *ui, NkUiId id, NkUiRect *out) {
 
 bool nk_ui_scroll_in_motion(const NkUi *ui) {
     return ui != NULL && ui->scroll_moving;
+}
+
+bool nk_ui_scrolled_by_player(const NkUi *ui, NkUiId id) {
+    size_t i;
+    for (i = 0u; ui != NULL && id != 0u && i < ui->player_scrolled_count; ++i) {
+        if (ui->player_scrolled[i] == id) return true;
+    }
+    return false;
 }
 
 bool nk_ui_in_motion(const NkUi *ui) {

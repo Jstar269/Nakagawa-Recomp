@@ -1902,7 +1902,7 @@ bool package_builder_parse_progress_line(
             return false;
         }
         safe_str_copy(out_event->error_code, sizeof(out_event->error_code), code);
-        safe_str_copy(out_event->message, sizeof(out_event->message), message);
+        package_builder_copy_text(out_event->message, sizeof(out_event->message), message);
         snprintf(out_event->stage, sizeof(out_event->stage), "preflight");
         snprintf(out_event->status, sizeof(out_event->status), "FAIL");
         out_event->stage_enum = PACKAGE_BUILD_STAGE_PREFLIGHT;
@@ -1924,7 +1924,8 @@ bool package_builder_parse_progress_line(
 
     safe_str_copy(out_event->stage, sizeof(out_event->stage), nk_json_get_string(n_stage));
     safe_str_copy(out_event->status, sizeof(out_event->status), nk_json_get_string(n_status));
-    safe_str_copy(out_event->message, sizeof(out_event->message), nk_json_get_string(n_message));
+    package_builder_copy_text(out_event->message, sizeof(out_event->message),
+                              nk_json_get_string(n_message));
     {
         /* Optional compile part count; a malformed or inconsistent pair is ignored,
            leaving the event without a count rather than refusing the line. */
@@ -1979,10 +1980,10 @@ void package_builder_init_session(
     safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name), "idle");
 }
 
-void package_builder_add_output_line(
-    PackageBuildSession *session,
-    const char *line
-) {
+/* Appends line with its mark: sentence_at is where its sentence starts. A marked line whose
+   sentence did not fit whole, or is empty, is kept unmarked. */
+static void add_marked_output_line(PackageBuildSession *session, const char *line,
+                                   PackageBuildLineMark mark, size_t sentence_at) {
     if (!session || !line) return;
     int slot = (session->output_line_head + session->output_line_count) % PACKAGE_BUILD_MAX_OUTPUT_LINES;
     if (session->output_line_count < PACKAGE_BUILD_MAX_OUTPUT_LINES) {
@@ -1990,7 +1991,20 @@ void package_builder_add_output_line(
     } else {
         session->output_line_head = (session->output_line_head + 1) % PACKAGE_BUILD_MAX_OUTPUT_LINES;
     }
-    safe_str_copy(session->output_lines[slot], PACKAGE_BUILD_LINE_LEN, line);
+    bool whole = package_builder_copy_text(session->output_lines[slot], PACKAGE_BUILD_LINE_LEN,
+                                           line);
+    if (!whole || sentence_at >= strlen(session->output_lines[slot])) {
+        mark = PACKAGE_BUILD_LINE_RAW;
+    }
+    session->output_marks[slot] = mark;
+    session->output_sentence_at[slot] = mark == PACKAGE_BUILD_LINE_RAW ? 0u : sentence_at;
+}
+
+void package_builder_add_output_line(
+    PackageBuildSession *session,
+    const char *line
+) {
+    add_marked_output_line(session, line, PACKAGE_BUILD_LINE_RAW, 0u);
 }
 
 const char *package_builder_get_output_line(
@@ -2000,6 +2014,20 @@ const char *package_builder_get_output_line(
     if (!session || index < 0 || index >= session->output_line_count) return "";
     int slot = (session->output_line_head + index) % PACKAGE_BUILD_MAX_OUTPUT_LINES;
     return session->output_lines[slot];
+}
+
+PackageBuildLineMark package_builder_get_output_mark(
+    const PackageBuildSession *session,
+    int index,
+    const char **sentence
+) {
+    if (sentence) *sentence = NULL;
+    if (!session || index < 0 || index >= session->output_line_count) return PACKAGE_BUILD_LINE_RAW;
+    int slot = (session->output_line_head + index) % PACKAGE_BUILD_MAX_OUTPUT_LINES;
+    PackageBuildLineMark mark = session->output_marks[slot];
+    if (mark == PACKAGE_BUILD_LINE_RAW) return PACKAGE_BUILD_LINE_RAW;
+    if (sentence) *sentence = session->output_lines[slot] + session->output_sentence_at[slot];
+    return mark;
 }
 
 float package_builder_compile_fraction(const PackageBuildSession *session) {
@@ -2087,7 +2115,8 @@ void package_builder_apply_event(
         session->current_stage = event->stage_enum;
     }
     if (event->message[0]) {
-        safe_str_copy(session->current_message, sizeof(session->current_message), event->message);
+        package_builder_copy_text(session->current_message, sizeof(session->current_message),
+                                  event->message);
     }
     if (event->item_id[0]) {
         safe_str_copy(session->current_item_id, sizeof(session->current_item_id), event->item_id);
@@ -2115,17 +2144,37 @@ void package_builder_apply_event(
        show it, so it would only push the meaningful lines out of the log. */
     if (event->parts_total == 0) {
         /* The whole event: PACKAGE_BUILD_LINE_LEN holds the longest message an event
-           carries, so no reason is cut here (nor split inside a character). */
+           carries, so no reason is cut here (nor split inside a character). The line is
+           marked from the event itself, never read back from its text: only a stage the
+           parser names, starting, passing or failing with a message, is a step shown
+           with a mark; any other event (an unknown stage, one whose name holds "] ")
+           stays as it is written. */
         char line_buf[PACKAGE_BUILD_LINE_LEN];
-        snprintf(line_buf, sizeof(line_buf), "[%.31s] %.31s: %.511s",
-                 event->stage, event->status, event->message);
-        package_builder_add_output_line(session, line_buf);
+        PackageBuildLineMark mark = PACKAGE_BUILD_LINE_RAW;
+        int prefix = snprintf(line_buf, sizeof(line_buf), "[%.31s] %.31s: ",
+                              event->stage, event->status);
+        if (prefix < 0) prefix = 0;
+        (void)snprintf(line_buf + prefix, sizeof(line_buf) - (size_t)prefix, "%.*s",
+                       (int)(sizeof(event->message) - 1u), event->message);
+        if (event->stage_enum != PACKAGE_BUILD_STAGE_IDLE &&
+            package_builder_stage_named(event->stage, strlen(event->stage)) == event->stage_enum &&
+            event->message[0] != '\0' && event->message[0] != ' ' && event->message[0] != '\t') {
+            if (event->status_enum == PACKAGE_PROGRESS_STATUS_START) {
+                mark = PACKAGE_BUILD_LINE_STARTED;
+            } else if (event->status_enum == PACKAGE_PROGRESS_STATUS_PASS) {
+                mark = PACKAGE_BUILD_LINE_PASSED;
+            } else if (event->status_enum == PACKAGE_PROGRESS_STATUS_FAIL) {
+                mark = PACKAGE_BUILD_LINE_FAILED;
+            }
+        }
+        add_marked_output_line(session, line_buf, mark, (size_t)prefix);
     }
 
     if (event->status_enum == PACKAGE_PROGRESS_STATUS_FAIL) {
         session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
         session->is_failed = true;
-        safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary), event->message);
+        package_builder_copy_text(session->failure_boundary, sizeof(session->failure_boundary),
+                                  event->message);
     } else if (event->stage_enum == PACKAGE_BUILD_STAGE_PACKAGE &&
                event->status_enum == PACKAGE_PROGRESS_STATUS_PASS) {
         session->current_stage = PACKAGE_BUILD_STAGE_COMPLETE;
@@ -3087,9 +3136,13 @@ NkResult package_builder_start(
     snprintf(session->speed_line, sizeof(session->speed_line), "Build speed: %s",
              package_build_speed_name(session->build_speed));
 
+    /* The player's own line, so the Build screen shows it as a step that starts. */
     char spawn_msg[PACKAGE_BUILD_LINE_LEN];
-    snprintf(spawn_msg, sizeof(spawn_msg), "[build] START: Building package for %s", session->disc_id);
-    package_builder_add_output_line(session, spawn_msg);
+    static const char spawn_prefix[] = "[build] START: ";
+    snprintf(spawn_msg, sizeof(spawn_msg), "%sBuilding package for %s", spawn_prefix,
+             session->disc_id);
+    add_marked_output_line(session, spawn_msg, PACKAGE_BUILD_LINE_STARTED,
+                           sizeof(spawn_prefix) - 1u);
 
     return NK_OK;
 }

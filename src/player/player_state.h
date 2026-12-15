@@ -727,7 +727,8 @@ typedef struct {
     char recovery_action_label[64];
     PlayerView return_view;
     char failed_stage[64];
-    char boundary_text[512];
+    /* The reason as given (Copy details' "Reason:"): a build's holds its whole failure reason */
+    char boundary_text[PACKAGE_BUILD_MESSAGE_LEN];
     char log_file_path[MAX_PATH_LEN];
     /* The game the card is about, for its retry action; "" for none. */
     char subject_disc_id[32];

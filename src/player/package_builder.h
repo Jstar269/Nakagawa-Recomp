@@ -28,9 +28,10 @@ typedef enum {
 
 /* The stage a progress event's stage name (name[0..len), not NUL-terminated) is one of:
  * Preflight, Extract, Compile (also "codegen") or Package (also "build_package"); IDLE for a
- * name the builder does not know. The progress parser and the Build screen's marks both go
- * by it, so a line the parser does not count as a stage is never shown as one. In the header
- * so the screen's own tests, which do not link the builder, use the same table. */
+ * name the builder does not know. The progress parser goes by it, and an output line gets a
+ * mark for the Build screen only from an event whose stage it names
+ * (package_builder_get_output_mark), so a line the parser does not count as a stage is never
+ * shown as one. */
 static inline PackageBuildStage package_builder_stage_named(const char *name, size_t len) {
     static const struct {
         const char *name;
@@ -84,10 +85,50 @@ typedef enum {
     PACKAGE_PROGRESS_STATUS_FAIL
 } PackageProgressStatus;
 
+/* A progress event's message, with its NUL: room for the longest reason nk_cli.py gives for
+ * a build that stopped (tools/nk_cli.py _package_build_failure_message):
+ * "PACKAGE_BUILD_FAILED: ", the first compiler diagnostic, at most 300 characters and so at
+ * most 1200 bytes of UTF-8, " (exit code <int>; full log: ", the player's log path (under
+ * NK_MAX_PATH) and ")". The event, the session's reason, the Build screen's line and Copy
+ * details all carry it whole. A longer message is cut at a character, never inside one, and
+ * ends in "…" so the cut shows (package_builder_copy_text). */
+#define PACKAGE_BUILD_MESSAGE_LEN 2048
+#define PACKAGE_BUILD_FAILURE_LONGEST                                                   \
+    (sizeof("PACKAGE_BUILD_FAILED: ") - 1u + 300u * 4u +                                \
+     sizeof(" (exit code -2147483648; full log: ") - 1u + (NK_MAX_PATH - 1u) + 1u)
+typedef char package_build_message_holds_a_failure[
+    PACKAGE_BUILD_MESSAGE_LEN > PACKAGE_BUILD_FAILURE_LONGEST ? 1 : -1];
+
+/* Copies src into dest[0..dest_size): whole when it fits, else cut at the last character
+ * that leaves room for "…" (U+2026) and the NUL, so a cut never splits a UTF-8 character
+ * and the reader sees that the text goes on. A dest_size under 4 holds only what fits whole
+ * of src at a character boundary. Returns whether src was copied whole. */
+static inline bool package_builder_copy_text(char *dest, size_t dest_size, const char *src) {
+    static const char more[] = "\xE2\x80\xA6";
+    size_t len;
+    size_t keep;
+    if (dest == NULL || dest_size == 0u) return false;
+    if (src == NULL) src = "";
+    len = strlen(src);
+    if (len < dest_size) {
+        memcpy(dest, src, len + 1u);
+        return true;
+    }
+    keep = dest_size > sizeof(more) ? dest_size - sizeof(more) : dest_size - 1u;
+    while (keep > 0u && ((unsigned char)src[keep] & 0xC0u) == 0x80u) --keep;
+    memcpy(dest, src, keep);
+    if (dest_size > sizeof(more)) {
+        memcpy(dest + keep, more, sizeof(more));
+    } else {
+        dest[keep] = '\0';
+    }
+    return false;
+}
+
 typedef struct {
     char stage[32];
     char status[32];
-    char message[512];
+    char message[PACKAGE_BUILD_MESSAGE_LEN];
     char item_id[96];
     char error_code[48];
     uint64_t item_received_bytes;
@@ -135,9 +176,22 @@ typedef struct {
 
 #define PACKAGE_BUILD_MAX_OUTPUT_LINES 8
 /* An output line holds a whole progress event as package_builder_apply_event writes it,
- * "[<stage>] <status>: <message>": 1 + 31 + 2 + 31 + 2 + 511 bytes and the NUL (579), so the
- * Build screen shows a failure's reason as whole as Copy details does. */
-#define PACKAGE_BUILD_LINE_LEN 640
+ * "[<stage>] <status>: <message>": 1 + 31 + 2 + 31 + 2 bytes, the message
+ * (PACKAGE_BUILD_MESSAGE_LEN - 1) and the NUL, so the Build screen shows a failure's reason as
+ * whole as Copy details does. */
+#define PACKAGE_BUILD_LINE_LEN (PACKAGE_BUILD_MESSAGE_LEN + 128)
+
+/* What the Build screen may show of an output line in place of its text
+ * (package_builder_get_output_mark). The builder gives a mark only to a line it wrote itself
+ * and knows: an event of a stage the parser names (package_builder_stage_named) that starts,
+ * passes or fails with a message, and the player's own line that starts a build. Every other
+ * line, an unknown stage's or a malformed one's included, is RAW and shown as it is. */
+typedef enum {
+    PACKAGE_BUILD_LINE_RAW = 0,
+    PACKAGE_BUILD_LINE_STARTED,
+    PACKAGE_BUILD_LINE_PASSED,
+    PACKAGE_BUILD_LINE_FAILED
+} PackageBuildLineMark;
 
 typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];
@@ -147,8 +201,8 @@ typedef struct {
     uint64_t session_generation;
     PackageBuildStage current_stage;
     char current_stage_name[32];
-    char current_message[512];
-    char failure_boundary[512];
+    char current_message[PACKAGE_BUILD_MESSAGE_LEN];
+    char failure_boundary[PACKAGE_BUILD_MESSAGE_LEN];
     char current_item_id[96];
     char failure_code[48];
     uint64_t item_received_bytes;
@@ -211,6 +265,9 @@ typedef struct {
 
     /* Circular buffer of last output lines */
     char output_lines[PACKAGE_BUILD_MAX_OUTPUT_LINES][PACKAGE_BUILD_LINE_LEN];
+    /* Each line's mark and where its sentence starts in it, set by the code that wrote it */
+    PackageBuildLineMark output_marks[PACKAGE_BUILD_MAX_OUTPUT_LINES];
+    size_t output_sentence_at[PACKAGE_BUILD_MAX_OUTPUT_LINES];
     int output_line_count;
     int output_line_head;
 
@@ -254,7 +311,7 @@ void package_builder_apply_event(
     const PackageProgressEvent *event
 );
 
-/* Append an output line to the circular buffer. */
+/* Append an output line to the circular buffer, unmarked (PACKAGE_BUILD_LINE_RAW). */
 void package_builder_add_output_line(
     PackageBuildSession *session,
     const char *line
@@ -264,6 +321,15 @@ void package_builder_add_output_line(
 const char *package_builder_get_output_line(
     const PackageBuildSession *session,
     int index
+);
+
+/* The mark of the output line at that index (PackageBuildLineMark) and, for a marked line,
+ * its sentence: the part of the line after "[<stage>] <status>: ", in *sentence. RAW, with
+ * *sentence NULL, for an unmarked line or an index out of range. */
+PackageBuildLineMark package_builder_get_output_mark(
+    const PackageBuildSession *session,
+    int index,
+    const char **sentence
 );
 
 /* Locate runnable CPython 3.15.x, or 3.14.x when no 3.15 runs, from PYTHON, UCRT64, or

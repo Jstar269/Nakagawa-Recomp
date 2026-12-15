@@ -9501,31 +9501,50 @@ static const NkUiDrawCmd *find_command(const NkUiDrawList *list, NkUiId id, int 
     return NULL;
 }
 
-/* The build card borrows its four lines from the session's output ring. */
+/* The build card borrows its four lines from the session's output ring, each with the mark
+   the builder gave it (package_builder_get_output_mark; tests/native/test_package_builder.c
+   checks which events get which). A marked line shows its sentence after its mark; any other
+   line shows as it is, however much it reads like a step: the screen never takes a mark from
+   a line's text (review of b79264d49: "[compile] PASS: Ready] FAIL: ..." came from an event
+   of no known stage, and the player's own start line kept its wrapper). */
 static void test_build_output_lines(void) {
     static const struct { int w, h, pct; } sizes[] = {{1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
-    static const struct { const char *raw, *shown; } cases[] = {
-        {"[preflight] PASS: Files ready", "✓ Files ready"},
-        {"[compile] START: Building café", "◆ Building café"},
-        {"[compile] FAIL: Missing part: end", "× Missing part: end"},
-        {"[build] CANCEL: Still raw", NULL},
-        {"[", NULL}, {"[compile", NULL}, {"[] PASS: Missing stage", NULL},
-        {"[compile] START: ", NULL}, {"[compile] FAIL:", NULL},
-        {"[unreasonably_long_stage_name_over_31] PASS: Keep", NULL},
-        {"[compile] PASS:  ", NULL}, {"[café] PASS: Raw", NULL}, {"[compile] PASS:No space", NULL},
+    static const struct { const char *raw, *shown; PlayerUiBuildLineMark mark; } cases[] = {
+        {"[preflight] PASS: Files ready", "✓ Files ready", PLAYER_UI_BUILD_LINE_PASSED},
+        {"[compile] START: Building café", "◆ Building café", PLAYER_UI_BUILD_LINE_STARTED},
+        {"[compile] FAIL: Missing part: end", "× Missing part: end", PLAYER_UI_BUILD_LINE_FAILED},
+        {"[build] CANCEL: Still raw", NULL, PLAYER_UI_BUILD_LINE_RAW},
+        {"[", NULL, PLAYER_UI_BUILD_LINE_RAW}, {"[compile", NULL, PLAYER_UI_BUILD_LINE_RAW},
+        {"[] PASS: Missing stage", NULL, PLAYER_UI_BUILD_LINE_RAW},
+        {"[compile] START: ", NULL, PLAYER_UI_BUILD_LINE_RAW},
+        {"[compile] FAIL:", NULL, PLAYER_UI_BUILD_LINE_RAW},
+        {"[unreasonably_long_stage_name_over_31] PASS: Keep", NULL, PLAYER_UI_BUILD_LINE_RAW},
+        {"[compile] PASS:  ", NULL, PLAYER_UI_BUILD_LINE_RAW},
+        {"[café] PASS: Raw", NULL, PLAYER_UI_BUILD_LINE_RAW},
+        {"[compile] PASS:No space", NULL, PLAYER_UI_BUILD_LINE_RAW},
         /* Only a stage the builder knows gets a mark: the parser counts no other as a
            stage, so an unknown one passing is no step done (review of 938f7794b). */
-        {"[future] PASS: Needs attention", NULL}, {"[future] FAIL: Unknown stage", NULL},
-        {"[build] START: Building package for TEST00007", NULL},
-        {"[codegen] PASS: Code translated", "✓ Code translated"},
-        {"[build_package] START: Packing the game", "◆ Packing the game"},
-        {"[Compile] PASS: Case counts", NULL},
+        {"[future] PASS: Needs attention", NULL, PLAYER_UI_BUILD_LINE_RAW},
+        {"[future] FAIL: Unknown stage", NULL, PLAYER_UI_BUILD_LINE_RAW},
+        /* An event whose stage is "compile] PASS: Ready": no stage the parser knows. */
+        {"[compile] PASS: Ready] FAIL: Needs attention", NULL, PLAYER_UI_BUILD_LINE_RAW},
+        /* Read as a step only from its text, never: the builder did not mark it. */
+        {"[compile] PASS: Unmarked by the builder", NULL, PLAYER_UI_BUILD_LINE_RAW},
+        /* The player's own start of a build, which the builder marks. */
+        {"[build] START: Building package for TEST00007", "◆ Building package for TEST00007",
+         PLAYER_UI_BUILD_LINE_STARTED},
+        {"[codegen] PASS: Code translated", "✓ Code translated", PLAYER_UI_BUILD_LINE_PASSED},
+        {"[build_package] START: Packing the game", "◆ Packing the game",
+         PLAYER_UI_BUILD_LINE_STARTED},
+        {"[Compile] PASS: Case counts", NULL, PLAYER_UI_BUILD_LINE_RAW},
         {"[compile] FAIL: A very long reason must wrap and still show its final words "
          "including the file name that tells the player exactly what went wrong. LAST_FILE",
          "× A very long reason must wrap and still show its final words "
-         "including the file name that tells the player exactly what went wrong. LAST_FILE"},
+         "including the file name that tells the player exactly what went wrong. LAST_FILE",
+         PLAYER_UI_BUILD_LINE_FAILED},
         {"unrecognised_0123456789012345678901234567890123456789012345678901234567890123456789"
-         "0123456789012345678901234567890123456789012345678901234567890123456789_END", NULL},
+         "0123456789012345678901234567890123456789012345678901234567890123456789_END", NULL,
+         PLAYER_UI_BUILD_LINE_RAW},
     };
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
         NkUiViewport vp = launcher_viewport(sizes[i].w, sizes[i].h, 1.0f);
@@ -9549,6 +9568,10 @@ static void test_build_output_lines(void) {
             const char *want = cases[k].shown ? cases[k].shown : cases[k].raw;
             snprintf(raw, sizeof(raw), "%s", cases[k].raw);
             model.lines[0] = raw;
+            /* As the builder gives it: a marked line's sentence follows "[stage] STATUS: ". */
+            model.marks[0] = cases[k].mark;
+            model.sentences[0] = cases[k].mark != PLAYER_UI_BUILD_LINE_RAW
+                ? strstr(raw, ": ") + 2 : NULL;
             model.line_count = 1;
             nk_ui_begin(ui, 0.0);
             (void)player_ui_screen_build(ui, &model);
@@ -9588,6 +9611,8 @@ static void test_build_output_lines(void) {
             CHECK(strlen(raw) == 16u + 511u, "the longest event line is built");
             snprintf(want, sizeof(want), "\"" FLOW_MARK_CROSS " %s\"", raw + head);
             model.lines[0] = raw;
+            model.marks[0] = PLAYER_UI_BUILD_LINE_FAILED;
+            model.sentences[0] = raw + head;
             model.line_count = 1;
             nk_ui_begin(ui, 0.0);
             (void)player_ui_screen_build(ui, &model);
@@ -9746,6 +9771,225 @@ static void test_build_log_follows_newest_line(void) {
             draw = build_frames(ui, &model, &clock_s);
             CHECK(build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)),
                   "paged back to the newest line, the card follows a new line again");
+        }
+        nk_ui_destroy(ui);
+    }
+}
+
+/* The card's offset now, or -1 before it is laid out. */
+static float build_card_offset(NkUi *ui) {
+    NkUiScrollState state;
+    return nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) ? state.offset : -1.0f;
+}
+
+/* One frame of the build screen. */
+static const NkUiDrawList *build_frame(NkUi *ui, const PlayerUiBuildModel *model, double *clock_s) {
+    *clock_s += 1.0 / 60.0;
+    nk_ui_begin(ui, *clock_s);
+    (void)player_ui_screen_build(ui, model);
+    return end_frame(ui);
+}
+
+/* One wheel notch with the pointer over the middle of the build card. */
+static void build_card_wheel(NkUi *ui, NkUiNavDir dir) {
+    NkUiRect card;
+    NkUiEvent wheel;
+    CHECK(nk_ui_element_rect(ui, FLOW_ID_CARD, &card), "the build card has a place for the wheel");
+    memset(&wheel, 0, sizeof(wheel));
+    wheel.type = NK_UI_EV_WHEEL;
+    wheel.x = card.x + card.w * 0.5f;
+    wheel.y = card.y + card.h * 0.5f;
+    wheel.dir = dir;
+    wheel.down = true;
+    nk_ui_push_event(ui, &wheel);
+}
+
+/* The review of b79264d49 (#4530 round 3): following the newest line was derived from where
+   the card had moved, so a move that was not the player's turned it off, and a wheel notch
+   was judged against rows laid out before the wheel moved them. Following is now a state only
+   the player's input changes:
+   - a burst of short lines in one frame pulls the card back inside its shorter content, a text
+     size change and back moves it again, and long lines then come back, all with no input:
+     the newest line is whole in view at the end;
+   - one wheel notch up stays exactly where it put the card, frame after frame and while a new
+     line comes in; wheeled back down to the newest line, the card follows new lines again. */
+static void test_build_log_following_is_the_players(void) {
+    static const struct { int w, h, pct; } sizes[] = {{960, 540, 150}, {640, 480, 150}};
+    static const char *const long_lines[] = {
+        "[preflight] PASS: The game and its title file are in order, the build tools on this PC "
+        "are ready to use, and there is room on the drive for the package and its build files.",
+        "[extract] PASS: The game's program files are ready, every module the title manifest "
+        "names was found on the disc, and each one matched the size and checksum it lists.",
+        "[compile] START: Compiling the translated code for this PC, which takes a few minutes "
+        "the first time a game is built and much less when only a few parts have changed.",
+        "[compile] FAIL: The compiler stopped on a part of the translated code, so the package "
+        "was not written; Copy details has the whole report to send with an issue. FIRST_FAILURE",
+        "[package] FAIL: A line that comes in while the wheel has the card away from the newest "
+        "line keeps the card exactly where the wheel left it. HELD_LINE",
+        "[package] FAIL: Wheeled back down to the newest line, the card follows each new line "
+        "again as it comes in. FOLLOWED_LINE",
+    };
+    static const char *const short_lines[] = {"[compile] RUNNING: a", "[compile] RUNNING: b",
+                                              "[compile] RUNNING: c", "[compile] RUNNING: d"};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        NkUiViewport vp = launcher_viewport(sizes[i].w, sizes[i].h, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&vp);
+        NkUiTextBackend text = screen_test_text_backend();
+        NkUiConfig config = {0};
+        PlayerUiBuildModel model = {0};
+        PlayerUiBuildScroll keep = {0.0f, false, false};
+        NkUiScrollState state;
+        const NkUiDrawList *draw = NULL;
+        double clock_s = 0.0;
+        char what[200];
+        text.measure = screen_test_wide_measure;
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create the build log following UI");
+        if (!ui) continue;
+        vp.text_size_pct = sizes[i].pct;
+        nk_ui_set_viewport(ui, &vp);
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        model.title_line = "Synthetic Showcase Scene (TEST00007)";
+        model.stage = 2;
+        model.fraction = -1.0f;
+        model.message = "Compiling the translated game for this PC.";
+        model.speed_line = "Build speed: Balanced. 6 parts at a time, as many as the free "
+                           "memory allows (14.2 GB free).";
+        model.queue_line = "Then 2 more games from the build queue.";
+        model.notice = "Building uses most of your PC's power for a few minutes, so other apps "
+                       "may feel slower until it finishes.";
+        model.scroll = &keep;
+        /* Four long lines in one frame, then four short ones in one frame (the card pulled
+           back inside shorter content), a text size change and back, then long lines again:
+           nothing the player did, so the card still follows. */
+        for (size_t k = 0; k < 4u; ++k) model.lines[k] = long_lines[k];
+        model.line_count = 4u;
+        draw = build_frames(ui, &model, &clock_s);
+        snprintf(what, sizeof(what), "%dx%d at %d %%: four long lines make the card scroll to "
+                 "follow the newest one", sizes[i].w, sizes[i].h, sizes[i].pct);
+        CHECK(nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) && state.max_offset > 0.5f &&
+                  state.offset > 0.5f, what);
+        CHECK(build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)),
+              "a burst of four long lines: the newest is whole in view");
+        for (size_t k = 0; k < 4u; ++k) model.lines[k] = short_lines[k];
+        draw = build_frames(ui, &model, &clock_s);
+        snprintf(what, sizeof(what), "%dx%d at %d %%: four short lines in one frame: the newest "
+                 "is whole in view", sizes[i].w, sizes[i].h, sizes[i].pct);
+        CHECK(build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)), what);
+        vp.text_size_pct = 100;
+        nk_ui_set_viewport(ui, &vp);
+        (void)build_frames(ui, &model, &clock_s);
+        vp.text_size_pct = sizes[i].pct;
+        nk_ui_set_viewport(ui, &vp);
+        (void)build_frames(ui, &model, &clock_s);
+        for (size_t k = 0; k < 4u; ++k) model.lines[k] = long_lines[k];
+        draw = build_frames(ui, &model, &clock_s);
+        snprintf(what, sizeof(what), "%dx%d at %d %%: long lines again after the card was pulled "
+                 "back and the text size changed, with no input: the newest is whole in view "
+                 "(offset %.1f)", sizes[i].w, sizes[i].h, sizes[i].pct,
+                 (double)build_card_offset(ui));
+        CHECK(build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)), what);
+
+        /* One wheel notch up over the card: it stays exactly there. */
+        {
+            const float followed = build_card_offset(ui);
+            float wheeled;
+            build_card_wheel(ui, NK_UI_DIR_UP);
+            draw = build_frame(ui, &model, &clock_s);
+            wheeled = build_card_offset(ui);
+            snprintf(what, sizeof(what), "%dx%d at %d %%: a wheel notch up scrolls the card "
+                     "(%.1f to %.1f)", sizes[i].w, sizes[i].h, sizes[i].pct, (double)followed,
+                     (double)wheeled);
+            CHECK(wheeled < followed - 0.5f, what);
+            for (int frame = 0; frame < 4; ++frame) {
+                draw = build_frame(ui, &model, &clock_s);
+                snprintf(what, sizeof(what), "%dx%d at %d %%: frame %d after the wheel, the card "
+                         "stays where the wheel put it (%.1f, now %.1f)", sizes[i].w, sizes[i].h,
+                         sizes[i].pct, frame + 1, (double)wheeled, (double)build_card_offset(ui));
+                CHECK(fabsf(build_card_offset(ui) - wheeled) < 0.5f, what);
+            }
+            CHECK(!build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)),
+                  "the wheel notch took the newest line out of view");
+            model.lines[0] = long_lines[1];
+            model.lines[1] = long_lines[2];
+            model.lines[2] = long_lines[3];
+            model.lines[3] = long_lines[4];
+            draw = build_frames(ui, &model, &clock_s);
+            snprintf(what, sizeof(what), "%dx%d at %d %%: a new line leaves the card where the "
+                     "wheel put it (%.1f, now %.1f)", sizes[i].w, sizes[i].h, sizes[i].pct,
+                     (double)wheeled, (double)build_card_offset(ui));
+            CHECK(fabsf(build_card_offset(ui) - wheeled) < 0.5f, what);
+            for (int notch = 0; notch < 40 && !build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u));
+                 ++notch) {
+                build_card_wheel(ui, NK_UI_DIR_DOWN);
+                draw = build_frame(ui, &model, &clock_s);
+            }
+            CHECK(build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)),
+                  "the wheel brings the newest line back into view");
+            model.lines[0] = long_lines[2];
+            model.lines[1] = long_lines[3];
+            model.lines[2] = long_lines[4];
+            model.lines[3] = long_lines[5];
+            draw = build_frames(ui, &model, &clock_s);
+            CHECK(build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)),
+                  "wheeled back to the newest line, the card follows a new line again");
+        }
+
+        /* A failure reason taller than the card (an event keeps up to 2047 bytes) is the
+           newest line, under three as long. They become short in one frame: the card is
+           pulled back to the end of the shorter content, where the tall line does not fill
+           the card from its start. That pull is not the player's, so the longer lines that
+           come next are still followed, each whole in view. */
+        {
+            static char big[4][1700];
+            /* Each new line is taller than the short one it pushes out, so the content grows
+               and only a card that follows keeps the newest line in view. */
+            const char *const after[] = {long_lines[3], long_lines[4], long_lines[5]};
+            NkUiRect tall;
+            NkUiRect card;
+            for (size_t k = 0; k < 4u; ++k) {
+                static const char head[] = "[compile] FAIL: ";
+                char word[] = "reason0 words ";
+                size_t used = sizeof(head) - 1u;
+                memcpy(big[k], head, used);
+                word[6] = (char)('0' + (int)k);
+                while (used + sizeof(word) < sizeof(big[k])) {
+                    memcpy(big[k] + used, word, sizeof(word) - 1u);
+                    used += sizeof(word) - 1u;
+                }
+                big[k][used] = '\0';
+                model.lines[k] = big[k];
+            }
+            model.marks[3] = PLAYER_UI_BUILD_LINE_FAILED;
+            model.sentences[3] = big[3] + strlen("[compile] FAIL: ");
+            draw = build_frames(ui, &model, &clock_s);
+            /* The newest line's row (scr_build.c's BUILD_LOG_ROW(3)) is taller than the card. */
+            CHECK(nk_ui_element_rect(ui, (NkUiId)(FLOW_ID_LOG + 9u + 3u), &tall) &&
+                      nk_ui_element_rect(ui, FLOW_ID_CARD, &card) && tall.h > card.h,
+                  "the tall failure reason is taller than the card");
+            for (size_t k = 0; k < 3u; ++k) model.lines[k] = short_lines[k];
+            draw = build_frames(ui, &model, &clock_s);
+            for (size_t step = 0; step < 3u; ++step) {
+                model.lines[0] = step == 0u ? short_lines[1] : step == 1u ? short_lines[2] : big[3];
+                model.lines[1] = step == 0u ? short_lines[2] : step == 1u ? big[3] : after[0];
+                model.lines[2] = step == 0u ? big[3] : step == 1u ? after[0] : after[1];
+                model.lines[3] = after[step];
+                for (size_t k = 0; k < 4u; ++k) {
+                    model.marks[k] = model.lines[k] == big[3] ? PLAYER_UI_BUILD_LINE_FAILED
+                                                              : PLAYER_UI_BUILD_LINE_RAW;
+                    model.sentences[k] = model.lines[k] == big[3]
+                        ? big[3] + strlen("[compile] FAIL: ") : NULL;
+                }
+                draw = build_frames(ui, &model, &clock_s);
+                snprintf(what, sizeof(what), "%dx%d at %d %%: line %zu after the card was pulled "
+                         "back under a tall failure: the newest is whole in view (offset %.1f)",
+                         sizes[i].w, sizes[i].h, sizes[i].pct, step + 1u,
+                         (double)build_card_offset(ui));
+                CHECK(build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)), what);
+            }
         }
         nk_ui_destroy(ui);
     }
@@ -14313,6 +14557,7 @@ int main(int argc, char **argv) {
     test_library_touch_prompts();
     test_build_output_lines();
     test_build_log_follows_newest_line();
+    test_build_log_following_is_the_players();
     test_build_bar_shows_compiled_parts();
     test_library_demos();
     test_library_render_notices();
