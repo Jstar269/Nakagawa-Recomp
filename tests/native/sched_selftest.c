@@ -172,6 +172,7 @@ static uint64_t g_test_pump_last_ns, g_test_pump_max_gap_ns;
  * system also reports the hold from inside the pump, as SDL's live-resize expose does. */
 static uint64_t g_test_pump_block_ns;
 static int g_test_pump_block_held;
+static void (*g_test_pump_after_fn)(void);
 int gui_on(void) { return g_test_gui_on; }
 void gui_pump(void) {
     uint64_t gap = g_test_host_ns - g_test_pump_last_ns;
@@ -180,6 +181,8 @@ void gui_pump(void) {
         if (g_test_pump_block_held) sched_host_pump_held();
         g_test_host_ns += g_test_pump_block_ns;
         g_test_pump_block_ns = 0;
+        /* What runs after the poll inside the same gui_pump (sync_sdl_input). */
+        if (g_test_pump_after_fn) g_test_pump_after_fn();
     }
     g_test_pump_last_ns = g_test_host_ns;
     g_test_pumps++;
@@ -6622,6 +6625,10 @@ static void test_pause_s6_entry_and_exit_work_are_excluded(void) {
  * The held-pump seam (gui_pump above) stands in for Windows' move/size loop: the scheduler's own
  * pump call, sched_pump_host_window, returns only after the hold. */
 static void hold_test_reset(void) {
+    s_ff_speed = 1u;
+    s_ff_host_anchor_ns = 0u;
+    s_ff_pace_anchor_ns = 0u;
+    g_test_pump_after_fn = NULL;
     pause_test_reset(1, 2000u);
     s_clock_epoch_ns = 1000000u;
     s_vbl_next_ns = 18000000u;
@@ -6643,6 +6650,10 @@ static void hold_test_reset(void) {
 }
 
 static void hold_test_done(void) {
+    s_ff_speed = 1u;
+    s_ff_host_anchor_ns = 0u;
+    s_ff_pace_anchor_ns = 0u;
+    g_test_pump_after_fn = NULL;
     g_test_gui_on = 0;
     g_test_pump_block_ns = 0u;
     g_test_pump_block_held = 0;
@@ -6651,6 +6662,7 @@ static void hold_test_done(void) {
 
 static void test_hold_h1_time_display_waits_and_timers(void) {
     hold_test_reset();
+    const uint64_t pauses0 = sched_pause_count();
     int waiter = mk(0x1181u, TH_WAIT_OBJ, 20);
     s_tcb[waiter].wait_obj = VBLANK_WAIT_OBJ;
     s_tcb[waiter].wake = SCHED_WAIT_FOREVER;
@@ -6677,6 +6689,8 @@ static void test_hold_h1_time_display_waits_and_timers(void) {
     expect(s_tcb[sleeper].state == TH_WAIT_DELAY && g_pause_test_alarm_calls == 0,
            "H1 neither a delay nor an alarm expires across the hold");
     expect(sched_host_block_count() == 1u, "H1 the hold is counted once");
+    expect(sched_pause_count() == pauses0 + 1u,
+           "H1 the hold counts as a pause for what plans around pauses (Ace pad=late)");
     g_test_host_ns += 5000000u;
     vtime_refresh();
     sched_promote_expired_waits();
@@ -6724,7 +6738,8 @@ static void test_hold_h3_repeated_holds_accumulate_nothing(void) {
     hold_test_reset();
     const uint64_t total0 = s_pause_total_ns;
     for (int i = 0; i < 5; i++) {
-        g_test_pump_block_ns = 1000000000ull;   /* no expose report: the duration alone counts */
+        g_test_pump_block_ns = 1000000000ull;
+        g_test_pump_block_held = 1;
         sched_pump_host_window();
         g_test_host_ns += 1000000u;
         vtime_refresh();
@@ -6747,24 +6762,58 @@ static void test_hold_h4_ordinary_pump_is_ordinary_time(void) {
     vtime_refresh();
     expect(s_vtime_us == 11000u && sched_host_block_count() == 0u,
            "H4 a ten millisecond pump stays guest time, as before");
-    /* The threshold itself: a pump of exactly SCHED_HOST_BLOCK_NS is ordinary time, one
-     * nanosecond more is a hold. */
+    /* A slow pump the window system did not report (a 60 ms driver stall, a fullscreen sync)
+     * is guest time too, as on main: no pause, no audio stop. */
     const uint64_t total0 = s_pause_total_ns;
-    g_test_pump_block_ns = SCHED_HOST_BLOCK_NS;
+    const uint64_t pauses0 = sched_pause_count();
+    g_test_pump_block_ns = 60000000u;
     s_host_pump_valid = 0;
     sched_pump_host_window();
     vtime_refresh();
-    expect(s_vtime_us == 11000u + SCHED_HOST_BLOCK_NS / 1000u && sched_host_block_count() == 0u &&
-               s_pause_total_ns == total0,
-           "H4 a pump of exactly SCHED_HOST_BLOCK_NS stays guest time and is no pause");
-    const uint64_t vtime1 = s_vtime_us;
-    g_test_pump_block_ns = SCHED_HOST_BLOCK_NS + 1u;
+    expect(s_vtime_us == 71000u && sched_host_block_count() == 0u && s_pause_total_ns == total0 &&
+               sched_pause_count() == pauses0 && g_hold_test_audio_holds == 0u,
+           "H4 a 60 ms pump with no reported hold stays guest time and stops no audio");
+    /* A reported hold shorter than that is a pause, and the audio stands still for exactly the
+     * interval the guest does. */
+    const uint64_t host0 = g_test_host_ns;
+    g_test_pump_block_ns = 10000000u;
+    g_test_pump_block_held = 1;
     s_host_pump_valid = 0;
     sched_pump_host_window();
     vtime_refresh();
-    expect(s_vtime_us == vtime1 && sched_host_block_count() == 1u &&
-               s_pause_total_ns - total0 == SCHED_HOST_BLOCK_NS + 1u,
-           "H4 one nanosecond past SCHED_HOST_BLOCK_NS is a hold");
+    expect(s_vtime_us == 71000u && sched_host_block_count() == 1u &&
+               s_pause_total_ns - total0 == 10000000u && sched_pause_count() == pauses0 + 1u,
+           "H4 a reported 10 ms hold is a pause counted once, however short");
+    expect(g_hold_test_audio_holds == 1u && g_hold_test_audio_releases == 1u &&
+               g_hold_test_audio_stopped_ns == g_test_host_ns - host0,
+           "H4 the audio stands still for exactly the interval taken out of guest time");
+    hold_test_done();
+}
+
+/* Auto-load fast forward ends on input read as the held pump returns (sync_sdl_input inside
+ * gui_pump), before the scheduler's own leave: the hold ran on the paced clock at the old speed
+ * and is taken out at that speed. */
+static void hold_test_end_fast_forward(void) { pace_set_speed(1u); }
+
+static void test_hold_h9_speed_change_as_the_hold_ends(void) {
+    hold_test_reset();
+    s_vbl_next_us = s_vtime_us + 16683u;
+    int sleeper = mk(0x1189u, TH_WAIT_DELAY, 20);
+    s_tcb[sleeper].wake = s_vtime_us + 5000u;
+    pace_set_speed(4u);
+    g_test_pump_block_ns = 3000000000ull;
+    g_test_pump_block_held = 1;
+    g_test_pump_after_fn = hold_test_end_fast_forward;
+    sched_pump_host_window();
+    g_test_pump_after_fn = NULL;
+    vtime_refresh();
+    sched_promote_expired_waits();
+    scheduler_service_pending();
+    expect(s_ff_speed == 1u, "H9 the input as the hold ended turned fast forward off");
+    expect(s_vtime_us == 1000u && host_us() == 1000u,
+           "H9 a three-second hold at speed 4 leaves guest time where it stood");
+    expect(g_test_vblank_delivered == 0 && g_test_vcount == 0 && s_tcb[sleeper].state == TH_WAIT_DELAY,
+           "H9 no display period and no deadline comes due for the hold");
     hold_test_done();
 }
 
@@ -6801,6 +6850,7 @@ static void test_hold_h6_open_pause_is_not_counted_twice(void) {
     const uint64_t epoch0 = s_clock_epoch_ns;
     s_pause_active = 1;   /* the pause's own frame pumps; the pause accounts for its time */
     g_test_pump_block_ns = 1000000000ull;
+    g_test_pump_block_held = 1;
     sched_pump_host_window();
     s_pause_active = 0;
     expect(s_clock_epoch_ns == epoch0 && sched_host_block_count() == 0u,
@@ -6830,6 +6880,17 @@ static void test_hold_h7_audio_members_are_optional(void) {
                       : "H7 with no pause host the hold still pauses the guest");
         hold_test_done();
     }
+    /* One audio hook without the other: neither runs, so the device is never left stopped. */
+    static const SrPauseHost hold_only = { .frame = pause_test_frame, .audio_hold = hold_test_audio_hold };
+    hold_test_reset();
+    sr_sched_pause_host = &hold_only;
+    g_test_pump_block_ns = 2000000000ull;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    vtime_refresh();
+    expect(g_hold_test_audio_holds == 0u && !g_hold_test_audio_stopped && s_vtime_us == 1000u,
+           "H7 audio_hold without audio_release is not called, and the hold still pauses the guest");
+    hold_test_done();
     sr_sched_pause_host = &s_pause_test_host;
 }
 
@@ -8073,6 +8134,7 @@ int main(int argc, char **argv) {
     test_hold_h6_open_pause_is_not_counted_twice();
     test_hold_h7_audio_members_are_optional();
     test_hold_h8_hold_inside_open_pause_counts_once();
+    test_hold_h9_speed_change_as_the_hold_ends();
     test_pause_s7_forces_lone_busy_thread_switch();
     test_pause_s8_defers_illegal_switch_windows();
     test_pause_s9_loop_does_no_guest_work();

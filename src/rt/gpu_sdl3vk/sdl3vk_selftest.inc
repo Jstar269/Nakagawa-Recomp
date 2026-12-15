@@ -1932,6 +1932,18 @@ static int sdl3vk_held_pump_input_selftest(void) {
     seen = mbtn_test_sample(&lx, &ly);
     HOLD_CHECK(!(seen & rbit), "right released is still R (0x%x)", seen);
 
+    /* A hold that ends inside a wait (the pause screen's, a minimised window's) owes its repair
+     * to the next poll, whose own pump starts unheld. */
+    mbtn_test_button(SDL_BUTTON_RIGHT, true);
+    (void)mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(mbtn_test_sample(&lx, &ly) & rbit, "right held before a hold in a wait is not R");
+    s_hold_test_system_buttons = 0;
+    s_pump_test_inside_fn = hold_test_inside_held_pump;
+    sdl3vk_wait_events(1u);
+    s_pump_test_inside_fn = NULL;
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(!(seen & rbit), "right released during a hold inside a wait is still R (0x%x)", seen);
+
     profile_test_setenv("NK_INPUT_PROFILE", NULL);
     profile_test_use_defaults();
     remove(tmp_profile);
@@ -1952,6 +1964,91 @@ static int sdl3vk_held_pump_input_selftest(void) {
 }
 #undef HOLD_CHECK
 
+/* ---- the registered watch sees SDL's live-resize expose (#4335); no Vulkan needed --------
+ * A hidden SDL window stands in for the game's. Exposes are pushed from inside a poll's pump,
+ * and SDL hands each to the registered watch as it is pushed, as it hands the live-resize expose
+ * on during Windows' move/size loop: an ordinary expose and another window's are not a hold, this
+ * window's is, and the observer hears enter, held, leave in that order with the pump marked held
+ * when it leaves. Windows' real move/size loop is not driven here. */
+static char s_watch_test_order[8];
+static int s_watch_test_n;
+static int s_watch_test_held_at_leave;
+static int s_watch_test_ignored_ok;
+
+static void watch_test_note(char c) {
+    if (s_watch_test_n < (int)sizeof s_watch_test_order - 1) s_watch_test_order[s_watch_test_n++] = c;
+}
+static void watch_test_enter(void) { watch_test_note('E'); }
+static void watch_test_held(void) { watch_test_note('H'); }
+static void watch_test_leave(void) {
+    watch_test_note('L');
+    s_watch_test_held_at_leave = s_pump_held;
+}
+
+static void watch_test_push_expose(SDL_WindowID id, Sint32 data1) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = SDL_EVENT_WINDOW_EXPOSED;
+    ev.window.windowID = id;
+    ev.window.data1 = data1;
+    (void)SDL_PushEvent(&ev);
+}
+
+static void watch_test_inside(void) {
+    const SDL_WindowID id = SDL_GetWindowID(s_win);
+    watch_test_push_expose(id, 0);        /* an ordinary expose */
+    watch_test_push_expose(id + 1000u, 1); /* another window's live resize */
+    s_watch_test_ignored_ok = !s_pump_held && s_watch_test_n == 1;
+    watch_test_push_expose(id, 1);        /* this window's live resize */
+}
+
+static int sdl3vk_held_pump_watch_selftest(void) {
+    int ok = 1;
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+        printf("held_pump_watch_selftest: SKIP: SDL video unavailable: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_Window *const w = SDL_CreateWindow("held pump watch selftest", 64, 64, SDL_WINDOW_HIDDEN);
+    if (!w) {
+        printf("held_pump_watch_selftest: SKIP: no SDL window: %s\n", SDL_GetError());
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        return 1;
+    }
+    SDL_Window *const saved_win = s_win;
+    s_win = w;
+    s_watch_test_n = 0;
+    memset(s_watch_test_order, 0, sizeof s_watch_test_order);
+    s_watch_test_held_at_leave = 0;
+    s_watch_test_ignored_ok = 0;
+    s_hold_test_system_buttons = 0;
+    s_mouse_buttons_fn = hold_test_system_buttons;
+    sdl3vk_set_pump_observer(watch_test_enter, watch_test_held, watch_test_leave);
+    s_pump_test_inside_fn = watch_test_inside;
+    int quit = 0;
+    poll_input(&quit);
+    s_pump_test_inside_fn = NULL;
+    sdl3vk_set_pump_observer(NULL, NULL, NULL);
+    if (!s_watch_test_ignored_ok) {
+        fprintf(stderr, "held_pump_watch_selftest: an ordinary expose or another window's marked the pump held\n");
+        ok = 0;
+    }
+    if (strcmp(s_watch_test_order, "EHL") != 0 || !s_watch_test_held_at_leave) {
+        fprintf(stderr, "held_pump_watch_selftest: the watch did not report this window's live-resize "
+                        "expose before leave (order %s, held at leave %d)\n",
+                s_watch_test_order, s_watch_test_held_at_leave);
+        ok = 0;
+    }
+    if (s_pump_watch_added) SDL_RemoveEventWatch(pump_hold_watch, NULL);
+    s_pump_watch_added = 0;
+    s_win = saved_win;
+    SDL_DestroyWindow(w);
+    s_mouse_buttons_fn = NULL;
+    s_mouse_held = 0;
+    s_pump_input_repair_owed = 0;
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    if (ok) printf("held_pump_watch_selftest: OK\n");
+    return ok;
+}
 /* ---- touch controls selftest (#3444 stage 5, #360); no Vulkan needed --------------------
  * Drives the real event path (poll_input) with pushed finger events. A desktop build routes no
  * finger to the touch controls, so a tap on the Cross zone presses nothing. With the routing
@@ -4203,6 +4300,11 @@ static int sdl3vk_capture_selftest_body(void) {
         return 1;
     }
 
+    /* ---- the registered watch and SDL's live-resize expose (#4335); no Vulkan needed ---- */
+    if (!sdl3vk_held_pump_watch_selftest()) {
+        fprintf(stderr, "gpu capture selftest: held pump watch selftest failed\n");
+        return 1;
+    }
     /* ---- touch controls (#3444 stage 5); no Vulkan needed -------------------------- */
     if (!sdl3vk_touch_controls_selftest()) {
         fprintf(stderr, "gpu capture selftest: touch controls selftest failed\n");

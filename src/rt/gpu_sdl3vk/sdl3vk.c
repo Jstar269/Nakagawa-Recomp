@@ -2358,22 +2358,26 @@ static bool SDLCALL pump_hold_watch(void *userdata, SDL_Event *ev) {
     return true;   /* a watch's return value is ignored; the event stays queued */
 }
 
+/* Selftest seams for a held pump, NULL in production; only sdl3vk_selftest.inc, included below,
+ * sets them. s_pump_test_inside_fn runs inside every pump (a poll, a wait, a window sync), where
+ * SDL's live-resize expose would come; s_mouse_buttons_fn stands in the system's own button state. */
+static void (*s_pump_test_inside_fn)(void) = NULL;
+static SDL_MouseButtonFlags (*s_mouse_buttons_fn)(void) = NULL;
+/* A held pump's input repair is owed to the next input poll: a hold can end inside a wait or a
+ * window sync, which read no input, and the next poll's pump starts unheld. */
+static int s_pump_input_repair_owed;
+
 static void pump_begin(void) {
     if (!s_pump_watch_added && s_win) s_pump_watch_added = SDL_AddEventWatch(pump_hold_watch, NULL) ? 1 : 0;
     if (s_pump_depth++ == 0u) s_pump_held = 0;
     if (s_pump_enter_fn) s_pump_enter_fn();
+    if (s_pump_test_inside_fn) s_pump_test_inside_fn();
 }
 
 static void pump_end(void) {
     if (s_pump_leave_fn) s_pump_leave_fn();
-    if (s_pump_depth) s_pump_depth--;
+    if (s_pump_depth && --s_pump_depth == 0u && s_pump_held) s_pump_input_repair_owed = 1;
 }
-
-/* Selftest seams for a held pump, NULL in production; only sdl3vk_selftest.inc, included below,
- * sets them. s_pump_test_inside_fn runs inside every poll's pump, where SDL's live-resize expose
- * would come; s_mouse_buttons_fn stands in the system's own button state. */
-static void (*s_pump_test_inside_fn)(void) = NULL;
-static SDL_MouseButtonFlags (*s_mouse_buttons_fn)(void) = NULL;
 
 /* The clicks still held after a hold: of `held` (s_mouse_held), the buttons the system reports
  * down now. The system's move/size loop can take a button's release for itself, so the release
@@ -2403,7 +2407,6 @@ static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
     SDL_Event ev;
     pump_begin();
-    if (s_pump_test_inside_fn) s_pump_test_inside_fn();
     sdl3vk_refresh_cutout();
     while (SDL_PollEvent(&ev)) {
         back_key_as_escape(&ev);
@@ -2553,7 +2556,6 @@ static void poll_input_on_this_stack(void *arg) {
         default: break;
         }
     }
-    const int pump_held = s_pump_held && s_pump_depth == 1u;
     pump_end();
 
     int key_count = 0;
@@ -2562,7 +2564,10 @@ static void poll_input_on_this_stack(void *arg) {
      * (gui.c read_keys); SR_PADSCRIPT keeps the defaults, as it does for the gamepad. */
     const NkInputProfile *key_prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
     bool keys[NK_HOST_KEY_LIMIT];
-    if (pump_held) pump_held_release_input();
+    if (s_pump_input_repair_owed && !s_pump_depth) {
+        s_pump_input_repair_owed = 0;
+        pump_held_release_input();
+    }
     host_key_state(k, key_count, s_mouse_held, keys);
     /* The on-screen keyboard's keys are its own (s_text_keys): neither its buttons nor its
      * stick keys reach the game while it is open, nor a key still held as it closes. */

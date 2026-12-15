@@ -1212,7 +1212,16 @@ static int s_host_hold_paused;
 void sr_audio_host_hold(void) {
     if (s_audio_state != AUDIO_STATE_ACTIVE || s_host_hold_paused || SDL_AudioDevicePaused(s_device_id))
         return;
-    if (SDL_PauseAudioDevice(s_device_id)) s_host_hold_paused = 1;
+    if (SDL_PauseAudioDevice(s_device_id)) {
+        s_host_hold_paused = 1;
+        return;
+    }
+    static int reported;
+    if (!reported) {
+        reported = 1;
+        fprintf(stderr, "audio: the output could not stop while the window was held; queued audio "
+                        "plays on and may run dry: %s\n", SDL_GetError());
+    }
 }
 
 void sr_audio_host_release(void) {

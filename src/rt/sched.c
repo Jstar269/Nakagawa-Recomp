@@ -299,9 +299,8 @@ static int s_pause_script_timed;
 static uint64_t s_pause_total_ns;
 static uint64_t s_pause_count;
 /* A host event pump the window system held (#4335, sched_host_pump_leave): how deep the pump
- * calls are nested, when the outermost one began, and the holds counted so far. */
+ * calls are nested, and the holds counted so far. */
 static unsigned s_host_pump_depth;
-static uint64_t s_host_pump_t0;
 static int s_host_pump_audio_held;   /* audio_hold ran during the outermost pump */
 static uint64_t s_host_block_count;
 static int s_pause_exit_reason;
@@ -6501,30 +6500,43 @@ static void sched_pause_end(uint64_t t0, int reason) {
 /* A host event pump the window system held (#4335). On Windows, moving or resizing the window,
  * or holding its title bar, keeps the thread inside the system's move/size loop for as long as
  * the button is down, and the pump returns only on release. The game's guest threads are fibers
- * of that thread, so nothing ran for the whole hold. A pump that returns normally takes well
- * under a millisecond; one that held the thread longer than SCHED_HOST_BLOCK_NS (three display
- * periods: longer than any pump that only drains events, shorter than a person's hold) was a
- * hold, and the whole held interval is taken out of the guest timeline by the pause accounting
- * (sched_pause_exclude): guest time, display counts, waits and timers resume where they stood,
- * and no display-timing notification is owed for it. A pump nested inside another (a present's
- * pump inside the scheduler's) is measured once, by the outermost. Inside an open pause the
- * pause itself already accounts for the time. Runs on whatever fiber called the pump: it moves
- * host-clock anchors only and runs no guest code. */
-#define SCHED_HOST_BLOCK_NS 50050000u
+ * of that thread, so nothing ran for the hold. Only a hold the window system reports from inside
+ * the pump counts (sched_host_pump_held: SDL's live-resize expose); a pump that is merely slow
+ * (a driver stall, a fullscreen sync) and reports nothing stays guest time, as it always was.
+ * From the report until the outermost pump returns, one interval drives everything: the audio
+ * device stands still for it and the pause accounting (sched_pause_exclude) takes it out of the
+ * guest timeline, so guest time, display counts, waits and timers resume where they stood and no
+ * display-timing notification is owed. The paced clock is read at both ends, so an interval the
+ * paced clock ran through at one speed is taken out at that speed even when input as the pump
+ * returns changes the speed (auto-load fast forward, sync_sdl_input) before the outermost leave.
+ * It counts as a pause (sched_pause_count), so what plans around pauses sees it. A pump nested
+ * inside another is the outermost's. Inside an open pause the pause already accounts for the
+ * time. Runs on whatever fiber called the pump: it moves clock anchors only, runs no guest
+ * code, and logs one line per hold. */
+static int s_host_pump_held;
+static uint64_t s_host_pump_held_host_ns;
+static uint64_t s_host_pump_held_pace_ns;
+
 void sched_host_pump_enter(void) {
     if (s_host_pump_depth++ == 0u) {
-        s_host_pump_t0 = host_now_ns();
+        s_host_pump_held = 0;
         s_host_pump_audio_held = 0;
     }
 }
 
-/* Called from inside the held pump (an SDL event watch, on the pumping thread): it stops the
- * audio device so the queue does not drain into silence, and nothing else. The device's own
- * lock is the only lock it takes, and the device thread's pull callback takes no runtime lock
- * (audio_sdl3.c sr_audio_pull_callback), so it cannot wait on the pumping thread. */
+/* Called from inside the held pump (an SDL event watch, on the pumping thread), once per
+ * outermost pump. It notes where the hold began on both clocks and stops the audio device so
+ * the queue does not drain into silence. The device's own lock is the only lock that takes, and
+ * the device thread's pull callback takes no runtime lock (audio_sdl3.c sr_audio_pull_callback),
+ * so it cannot wait on the pumping thread. A host that supplies one audio hook without the other
+ * gets neither: a stop that is never restarted would leave the device silent. */
 void sched_host_pump_held(void) {
-    if (!s_host_pump_depth || s_host_pump_audio_held) return;
-    if (!sr_sched_pause_host || !sr_sched_pause_host->audio_hold) return;
+    if (!s_host_pump_depth || s_host_pump_held) return;
+    s_host_pump_held = 1;
+    s_host_pump_held_host_ns = host_now_ns();
+    s_host_pump_held_pace_ns = pace_ns_at(s_host_pump_held_host_ns);
+    if (!sr_sched_pause_host || !sr_sched_pause_host->audio_hold || !sr_sched_pause_host->audio_release)
+        return;
     s_host_pump_audio_held = 1;
     sr_sched_pause_host->audio_hold();
 }
@@ -6541,21 +6553,27 @@ void sched_host_pump_leave(void) {
         if (sr_sched_pause_host && sr_sched_pause_host->audio_release)
             sr_sched_pause_host->audio_release();
     }
+    if (!s_host_pump_held) return;
+    s_host_pump_held = 0;
+    if (s_pause_active) return;
     const uint64_t t1 = host_now_ns();
-    if (t1 < s_host_pump_t0 || t1 - s_host_pump_t0 <= SCHED_HOST_BLOCK_NS || s_pause_active) return;
-    const uint64_t held_ns = t1 - s_host_pump_t0;
-    /* Under fast forward the paced clock ran at its speed through the hold. */
-    if (held_ns > UINT64_MAX / s_ff_speed) {
-        fprintf(stderr, "SR_PAUSE: host-clock anchor overflow; refusing to corrupt the guest timeline\n");
+    const uint64_t p1 = pace_ns_at(t1);
+    const uint64_t held_ns = t1 >= s_host_pump_held_host_ns ? t1 - s_host_pump_held_host_ns : 0u;
+    const uint64_t held_pace_ns = p1 >= s_host_pump_held_pace_ns ? p1 - s_host_pump_held_pace_ns : 0u;
+    sched_pause_exclude(held_ns, held_pace_ns);
+    if (s_pause_count == UINT64_MAX) {
+        fprintf(stderr, "SR_PAUSE: pause diagnostics overflow\n");
         fflush(stderr);
         abort();
     }
-    sched_pause_exclude(held_ns, held_ns * s_ff_speed);
+    s_pause_count++;
     if (s_host_block_count < UINT64_MAX) s_host_block_count++;
-    fprintf(stderr, "SR_PAUSE: the host window held the event pump for %llu ms; the guest was "
-                    "paused for it (vcount=%u vtime_us=%llu holds=%llu)\n",
+    fprintf(stderr, "SR_PAUSE: the window system held the event pump for %llu ms; the guest was "
+                    "paused for it (vcount=%u vtime_us=%llu holds=%llu audio=%s)\n",
             (unsigned long long)(held_ns / 1000000u), (unsigned)sr_display_vcount(),
-            (unsigned long long)s_vtime_us, (unsigned long long)s_host_block_count);
+            (unsigned long long)s_vtime_us, (unsigned long long)s_host_block_count,
+            sr_sched_pause_host && sr_sched_pause_host->audio_hold && sr_sched_pause_host->audio_release
+                ? "held" : "not held");
     fflush(stderr);
 }
 
