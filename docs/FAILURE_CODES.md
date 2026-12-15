@@ -355,6 +355,7 @@ the native player's separate staging transaction.
 | `ANDROID_SDL3_HEADERS_MISSING` | player | Build for Android: SDL3's headers were not found beside the build tools. |
 | `BUILD_LIBRARIES_MISSING` | route | A Linux package build was asked for on a system without SDL3's or Vulkan's development files (headers and link libraries), which a game is compiled and linked against. The message names each missing piece and the package that provides it. When the check of Vulkan's files could not give an answer (no Make or compiler, a Makefile or `LIBS` that Make or the shell cannot read, or a link that reports neither a definition nor an unresolved reference of the loader's entry point `vkGetInstanceProcAddr`), the message says so and why; a check with no answer never passes. Nothing was generated or compiled. `nk_cli.py build-package` reports it as a failed `preflight`, which the player shows as "Build not started". |
 | `BUILD_TOOLCHAIN_MISSING` | player | The build tools are not installed. |
+| `BUILD_TOOLS_UNCHECKED` | player | Check access to the build tools folder and try again. |
 | `CACHE_CLEAR_FAILED` | player | Some files in the shared-library cache could not be removed. |
 | `CANCELLED` | decrypt, disc, player | The operation was cancelled; nothing was kept. |
 | `CHEAT_DB_BAD_ARGUMENT` | player | A cheat database step was given no pinned source, file or transport. |

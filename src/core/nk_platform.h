@@ -87,6 +87,13 @@ bool nk_platform_dir_exists(const char *path);
  * unreadable parent) is not missing, so a caller about to delete a name must not take it for
  * gone. An entry of any kind, a directory included, is not missing. */
 bool nk_platform_path_missing(const char *path);
+/* Inspect the final component without following links or junctions. Callers
+ * checking a relative path must inspect its parents first. */
+typedef enum {
+    NK_ENTRY_UNKNOWN, NK_ENTRY_MISSING, NK_ENTRY_OTHER, NK_ENTRY_DIRECTORY, NK_ENTRY_FILE
+} NkEntryKind;
+NkEntryKind nk_platform_inspect_entry(const char *path, uint64_t *size);
+
 /* Call fn(name, ctx) for each regular file directly inside dir (names in UTF-8,
  * unsorted; subdirectories are skipped). Stops early when fn returns false.
  * Returns false when dir cannot be opened. */

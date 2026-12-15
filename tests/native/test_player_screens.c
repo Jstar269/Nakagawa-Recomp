@@ -432,6 +432,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                   checked by its own test rather than by every sweep. */
                FLOW_PAGE_TITLE_ACH_256 } FlowCase;
 
+static NkHostKind g_notices_host = NK_HOST_WINDOWS;
 /* The window size the game-found and Settings cases lay out for. */
 static float g_flow_width = 1280.0f;
 static float g_flow_height = 800.0f;
@@ -875,6 +876,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.tools[1] = k_settings_tools[1];
     settings.tool_count = 2u;
     settings.tools_incomplete = which == FLOW_SETTINGS_NOTICES;
+    if (settings.tools_incomplete) settings.host = g_notices_host;
     settings.logical_width = g_flow_width;
     settings.logical_height = g_flow_height;
     return player_ui_screen_settings(ui, &settings);
@@ -5366,10 +5368,17 @@ static void test_settings_pages(void) {
     CHECK(dump_flow_case(FLOW_SETTINGS_NOTICES, dump, sizeof(dump)) &&
               strstr(dump, "synthetic-compiler 14.2") != NULL &&
               strstr(dump, "build tools are incomplete") != NULL &&
+              strstr(dump, "Start a build to review the download.") != NULL &&
               strstr(dump, "GNU GPL version 3.") != NULL &&
               strstr(dump, "also allows later versions;") != NULL,
           "the notices list the downloaded tools and the program's licence: GNU GPL version 3, "
           "with later versions allowed only for its own code");
+    g_notices_host = NK_HOST_LINUX;
+    CHECK(dump_flow_case(FLOW_SETTINGS_NOTICES, dump, sizeof(dump)) &&
+              strstr(dump, "Use your system's Python, GCC and make.") != NULL &&
+              strstr(dump, "review the download") == NULL,
+          "a Windows data folder on Linux points to system tools");
+    g_notices_host = NK_HOST_WINDOWS;
     /* The About page's licence card (maintainer decision 2026-11-19): the program is GNU GPL
        version 3, since two included parts are version 3 only; Nakagawa's own code also
        allows later versions. The page fits the 1280 x 720 design size without scrolling. */
@@ -11527,6 +11536,24 @@ static NkUiId android_default_focus(const PlayerUiAndroidModel *model) {
    chosen, shows the build with Stop build, then a card with the export's folder and how to
    copy it to the phone, a failure with its log, and for a missing NDK one screen that names
    the version and how to install it. Every case fits 960 x 540. */
+/* The path may wrap even within the name of the final folder. Check the
+   entire path and require the instructions' lines to remain visible. */
+static bool android_import_path_shows(int width, int height) {
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw = flow_case_layout(FLOW_PAGE_ANDROID_READY, width, height, &ui);
+    char steps[1024];
+    const NkUiId id = FLOW_ID_DETAILS + 3u;
+    bool visible = draw_text_of(draw, id, steps, sizeof(steps)) &&
+                   strstr(steps, "Android/data/io.github.jstar269.nakagawa/files/package-import/");
+    for (uint32_t i = 0u; visible && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind == NK_UI_DRAW_TEXT && cmd->element_id == id && !command_shows(cmd))
+            visible = false;
+    }
+    nk_ui_destroy(ui);
+    return visible;
+}
+
 static void test_build_for_android_dialog(void) {
     static char dump[CASE_DUMP_CAP];
     NkUiConfig config;
@@ -11731,7 +11758,7 @@ static void test_build_for_android_dialog(void) {
             CHECK(flow_case_fits(cases[i], 960, 540, dump, sizeof(dump)),
                   "Build for Android, its dialog and its results fit the 960 x 540 minimum window");
         }
-        CHECK(flow_case_shows(FLOW_PAGE_ANDROID_READY, 960, 540, "package-import") &&
+        CHECK(android_import_path_shows(960, 540) &&
                   flow_case_shows(FLOW_PAGE_ANDROID_NDK, 960, 540, "CHECK AGAIN"),
               "at 960 x 540 the copy steps and Check again are on screen");
     }
@@ -11749,8 +11776,7 @@ static void test_build_for_android_dialog(void) {
                                "at %d x %d with %d%% text the result card's copy steps and Open "
                                "folder are on screen unscrolled",
                                sizes[z].w, sizes[z].h, pcts[p]);
-                CHECK(flow_case_shows(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h,
-                                      "package-import") &&
+                CHECK(android_import_path_shows(sizes[z].w, sizes[z].h) &&
                           flow_case_shows(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h,
                                           "OPEN FOLDER"),
                       message);

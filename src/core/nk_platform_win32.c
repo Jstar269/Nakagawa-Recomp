@@ -229,18 +229,30 @@ static HANDLE tree_find_first(TreePath *tree, WIN32_FIND_DATAW *data) {
     return find;
 }
 
-static bool tree_size_at(TreePath *tree, void *ctx) {
-    uint64_t *bytes = (uint64_t *)ctx;
+static NkEntryKind inspect_entry_wide(const WCHAR *path, uint64_t *size) {
     WIN32_FILE_ATTRIBUTE_DATA info;
-    if (!GetFileAttributesExW(tree->path, GetFileExInfoStandard, &info)) {
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &info)) {
         DWORD error = GetLastError();
-        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
+            ? NK_ENTRY_MISSING : NK_ENTRY_UNKNOWN;
     }
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return true;
-    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-        *bytes += ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
-        return true;
-    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return NK_ENTRY_OTHER;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return NK_ENTRY_DIRECTORY;
+    *size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+    return NK_ENTRY_FILE;
+}
+
+NkEntryKind nk_platform_inspect_entry(const char *path, uint64_t *size) {
+    WCHAR wide[32768];
+    if (!path || !*path || !size || !utf8_to_wide(path, wide, 32768)) return NK_ENTRY_UNKNOWN;
+    return inspect_entry_wide(wide, size);
+}
+
+static bool tree_size_at(TreePath *tree, void *ctx) {
+    uint64_t size;
+    NkEntryKind kind = inspect_entry_wide(tree->path, &size);
+    if (kind == NK_ENTRY_FILE) *(uint64_t *)ctx += size;
+    if (kind != NK_ENTRY_DIRECTORY) return kind != NK_ENTRY_UNKNOWN;
     WIN32_FIND_DATAW data;
     HANDLE find = tree_find_first(tree, &data);
     if (find == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;

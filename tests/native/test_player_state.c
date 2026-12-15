@@ -10109,7 +10109,11 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
     assert(app->active_view == VIEW_ERROR);
     assert(strcmp(app->last_error.error_code, "PREREQUISITE_BUNDLE_INVALID") == 0);
     /* The card says what to do; the tool's own line (which part is damaged) is in the details. */
-    assert(strstr(app->last_error.message, "Extract the download again") != NULL);
+    assert(strstr(app->last_error.message, "Extract the ZIP again") != NULL);
+    assert(!player_app_open_prerequisite_about(app));
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "PREREQUISITE_BUNDLE_INVALID") == 0);
+    assert(strstr(app->last_error.message, "Extract the ZIP again") != NULL);
     assert(strstr(app->last_error.details, "cpython-embed-amd64") != NULL);
     assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
     assert(!app->build_session.is_building);
@@ -10130,6 +10134,14 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
     printf("[PLAYER_STATE_TEST] bundled prerequisites PASS\n");
 #endif
 }
+
+#if defined(_WIN32) || defined(_WIN64)
+static const char *unreadable_tool;
+static NkEntryKind fail_tool_inspection(const char *path, uint64_t *size) {
+    if (strstr(path, unreadable_tool)) return NK_ENTRY_UNKNOWN;
+    return nk_platform_inspect_entry(path, size);
+}
+#endif
 
 /* #3749: BUILD PACKAGE on a Windows release install (bin/ beside source/tools/nk_cli.py) with
  * no prereqs/ bundle and no Python of its own offers the pinned download, and starts no Python
@@ -10258,6 +10270,23 @@ static void test_release_install_build_starts_no_outside_python(const char *self
     write_bundle_state_file(user_root, "prerequisites/msys64/ucrt64/bin/helper.dll", "helper");
     assert(player_app_open_prerequisite_about(app));
     assert(app->prerequisites.item_count == 1);
+    /* A failed metadata lookup is not evidence for a repair download. */
+    const char *failures[] = {"helper.dll", "installed.json"};
+    package_builder_inspect_entry = fail_tool_inspection;
+    for (size_t i = 0; i < 2; ++i) {
+        unreadable_tool = failures[i];
+        assert(!player_app_open_prerequisite_about(app));
+        assert(app->active_view == VIEW_ERROR);
+        assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_UNCHECKED") == 0);
+        assert(strstr(app->last_error.message, "Check access to the build tools folder and try again."));
+        player_app_set_view(app, VIEW_LIBRARY);
+        assert(!player_app_start_package_build(app, 0));
+        assert(app->active_view == VIEW_ERROR && !app->build_session.is_building);
+        assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_UNCHECKED") == 0);
+        assert(strstr(app->last_error.message, "Check access to the build tools folder and try again."));
+        assert(!app->prerequisite_job_started && !app->prerequisite_fetcher_started);
+    }
+    package_builder_inspect_entry = nk_platform_inspect_entry;
     /* A partial removal leaves the tools and their record but loses a supporting DLL. */
     char helper[NATIVE_TEST_PATH_MAX];
     snprintf(helper, sizeof(helper), "%s%cprerequisites%cmsys64%cucrt64%cbin%chelper.dll",
@@ -10272,7 +10301,8 @@ static void test_release_install_build_starts_no_outside_python(const char *self
     reopened->games[0] = app->games[0];
     reopened->game_count = 1;
     assert(player_app_open_prerequisite_about(reopened));
-    assert(reopened->prerequisites.item_count == 0 && reopened->prerequisites.items.incomplete);
+    assert(reopened->prerequisites.item_count == 0 &&
+           reopened->prerequisites.items.status == PACKAGE_TOOLS_INCOMPLETE);
     assert(player_app_start_package_build(reopened, 0));
     assert(reopened->active_view == VIEW_PREREQ_CONSENT && !reopened->build_session.is_building);
     player_app_prereq_cancel(reopened);
@@ -10283,7 +10313,7 @@ static void test_release_install_build_starts_no_outside_python(const char *self
     snprintf(helper, sizeof(helper), "%s%cprerequisites%cinstalled.json", user_root, sep, sep);
     assert(nk_remove_utf8(helper) == 0);
     assert(player_app_open_prerequisite_about(reopened));
-    assert(reopened->prerequisites.items.incomplete);
+    assert(reopened->prerequisites.items.status == PACKAGE_TOOLS_INCOMPLETE);
     assert(player_app_start_package_build(reopened, 0));
     assert(reopened->active_view == VIEW_PREREQ_CONSENT && !reopened->build_session.is_building);
     free(reopened);
@@ -22526,6 +22556,8 @@ int main(int argc, char **argv) {
         native_test_isolate_user_data_roots();
         char self[NK_MAX_PATH];
         assert(nk_platform_get_executable_path(self, sizeof(self)));
+        test_tree_helpers_walk_a_deep_tree();
+        test_bundled_prerequisite_build(self);
         test_release_install_build_starts_no_outside_python(self);
         return 0;
     }

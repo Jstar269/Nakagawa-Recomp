@@ -2058,7 +2058,7 @@ static void test_prereq_package_record_required(void) {
     assert(nk_platform_mkdir_p(prereqs_root));
 
     /* No installed.json yet: do not flag a system toolchain as incomplete. */
-    assert(!package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(package_builder_per_user_tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
 
     /* Pre-#3457 record: MSYS2 .pkg.tar.zst artifact lacks a "package" object. */
     bundle_test_write(prereqs_root, "installed.json",
@@ -2076,7 +2076,7 @@ static void test_prereq_package_record_required(void) {
     package_builder_mark_prerequisites_installed(&list, data_root);
     assert(list.items[0].installed);
     assert(!list.items[1].installed);
-    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(package_builder_per_user_tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
 
     /* Non-object "package" value is also rejected. */
     bundle_test_write(prereqs_root, "installed.json",
@@ -2092,7 +2092,18 @@ static void test_prereq_package_record_required(void) {
     package_builder_mark_prerequisites_installed(&list, data_root);
     assert(list.items[0].installed);
     assert(!list.items[1].installed);
-    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(package_builder_per_user_tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+
+    static const char *const programs[] = {
+        "msys64/ucrt64/bin/gcc.exe",
+        "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0/cc1.exe",
+        "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0/collect2.exe",
+        "msys64/ucrt64/x86_64-w64-mingw32/bin/as.exe",
+        "msys64/ucrt64/x86_64-w64-mingw32/bin/ld.exe",
+        "msys64/ucrt64/bin/mingw32-make.exe"
+    };
+    for (size_t i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i)
+        bundle_test_write(prereqs_root, programs[i], "program");
 
     /* Complete record with "package" object counts as installed. */
     bundle_test_write(prereqs_root, "installed.json",
@@ -2109,22 +2120,78 @@ static void test_prereq_package_record_required(void) {
     package_builder_mark_prerequisites_installed(&list, data_root);
     assert(list.items[0].installed);
     assert(list.items[1].installed);
-    assert(!package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(package_builder_per_user_tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+
+    char path[NATIVE_TEST_PATH_MAX];
+    for (size_t i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i) {
+        bundle_test_path(path, sizeof(path), prereqs_root, programs[i]);
+        assert(nk_remove_utf8(path) == 0);
+        assert(package_builder_per_user_tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+        bundle_test_write(prereqs_root, programs[i], "program");
+    }
 
     /* The same record can outlive the DLL or its notice. Read both on each check. */
     bundle_test_write(prereqs_root, "installed.json",
         "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[]},"
-        "\"mingw-w64-ucrt-x86_64-gcc\":{\"notices\":[\"notices/gcc/COPYING\"],"
+        "\"mingw-w64-ucrt-x86_64-gcc\":{\"notices\":[\"notices/mingw-w64-ucrt-x86_64-gcc/COPYING\"],"
         "\"package\":{\"dlls\":{\"ucrt64/bin/helper.dll\":\"digest\"}}}}}");
-    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(package_builder_per_user_tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
     bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "helper");
-    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
-    bundle_test_write(prereqs_root, "notices/gcc/COPYING", "notice");
-    assert(!package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(package_builder_per_user_tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    bundle_test_write(prereqs_root, "notices/mingw-w64-ucrt-x86_64-gcc/COPYING", "notice");
+    assert(package_builder_per_user_tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
     char helper[NATIVE_TEST_PATH_MAX];
     bundle_test_path(helper, sizeof(helper), prereqs_root, "msys64/ucrt64/bin/helper.dll");
     assert(nk_remove_utf8(helper) == 0);
-    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(package_builder_per_user_tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "");
+    assert(package_builder_per_user_tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    assert(nk_remove_utf8(helper) == 0 && nk_platform_mkdir_p(helper));
+    assert(package_builder_per_user_tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+
+    /* The target really exists. Neither a sibling's notice nor a redirected
+       directory under our own ID can supply this artifact's notice. */
+    const char *prefix = "{\"installed\":{\"cpython-embed-amd64\":{},"
+                         "\"mingw-w64-ucrt-x86_64-gcc\":{\"package\":{\"dlls\":{}},\"notices\":[";
+    const char *own = "notices/mingw-w64-ucrt-x86_64-gcc";
+    char record[1024];
+    bundle_test_write(prereqs_root, "notices/other/COPYING", "other");
+    snprintf(record, sizeof(record), "%s\"notices/other/COPYING\"]}}}", prefix);
+    bundle_test_write(prereqs_root, "installed.json", record);
+    assert(package_builder_per_user_tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    snprintf(record, sizeof(record), "%s\"%s/COPYING\",\"%s/COPYING\"]}}}", prefix, own, own);
+    bundle_test_write(prereqs_root, "installed.json", record);
+    assert(package_builder_per_user_tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+
+    FILE *many = bundle_test_open(prereqs_root, "installed.json", "wb");
+    fputs(prefix, many);
+    for (int i = 0; i < 65; ++i) {
+        snprintf(record, sizeof(record), "%s/file%d", own, i);
+        bundle_test_write(prereqs_root, record, "notice");
+        fprintf(many, "%s\"%s\"", i ? "," : "", record);
+    }
+    fputs("]}}}", many);
+    assert(fclose(many) == 0);
+    assert(package_builder_per_user_tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+
+    char target[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(target, sizeof(target), prereqs_root, "notices/other");
+    bundle_test_path(path, sizeof(path), prereqs_root, "notices/mingw-w64-ucrt-x86_64-gcc/link");
+#if defined(_WIN32) || defined(_WIN64)
+    char command[2 * NATIVE_TEST_PATH_MAX + 64];
+    snprintf(command, sizeof(command), "cmd /c mklink /J \"%s\" \"%s\" >NUL", path, target);
+    assert(system(command) == 0);
+#else
+    assert(symlink(target, path) == 0);
+#endif
+    snprintf(record, sizeof(record), "%s\"%s/link/COPYING\"]}}}", prefix, own);
+    bundle_test_write(prereqs_root, "installed.json", record);
+    snprintf(record, sizeof(record), "%s/link/COPYING", own);
+    bundle_test_path(helper, sizeof(helper), prereqs_root, record);
+    assert(nk_platform_file_exists(helper));
+    assert(package_builder_per_user_tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    assert(nk_platform_remove_tree(path, NULL));
 
     /* Marking the same list again reads the record afresh: an artifact counted once
      * is not still counted after its record loses the "package" object or the
@@ -2154,8 +2221,8 @@ static void test_prereq_package_record_required(void) {
         "{\"schema_version\": 1, \"installed\": {}}\n");
     char missing_cli[NATIVE_TEST_PATH_MAX];
     bundle_test_path(missing_cli, sizeof(missing_cli), fx.root, "no-such-nk_cli.py");
-    assert(!package_builder_per_user_prerequisites_incomplete(missing_cli, data_root));
-    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(package_builder_per_user_tools_status(missing_cli, data_root) == PACKAGE_TOOLS_OK);
+    assert(package_builder_per_user_tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
 }
 
 /* The build child for test_build_speed_reaches_the_child: this binary, started by

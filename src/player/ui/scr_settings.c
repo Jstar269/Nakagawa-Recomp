@@ -3374,10 +3374,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                             inner - 32.0f, 1), &data);
             }
             if (model->tools_incomplete || model->tool_count == 0u) {
-                nk_ui_text_role(ui, SET_ID_TEXT + 0x9Fu,
-                                model->tools_incomplete ? NK_UI_STR(SETTINGS_NOTICES_TOOLS_INCOMPLETE)
-                                                        : NK_UI_STR(SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS),
-                                NK_UI_TYPE_BODY_S, theme->muted);
+                const char *message = NK_UI_STR(SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS);
+                if (model->tools_incomplete)
+                    message = model->host == NK_HOST_WINDOWS ? NK_UI_STR(SETTINGS_NOTICES_TOOLS_INCOMPLETE)
+                                                             : NK_UI_STR(SETTINGS_NOTICES_SYSTEM_TOOLS);
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x9Fu, message, NK_UI_TYPE_BODY_S, theme->muted);
             }
             nk_ui_end_container(ui);
         }

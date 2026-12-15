@@ -6185,6 +6185,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"DATA_DIR_UNAVAILABLE", "Data folder needed"},
     {"PYTHON_NOT_FOUND", "Build tools needed"},
     {"CLI_NOT_FOUND", "Build tools needed"},
+    {"BUILD_TOOLS_UNCHECKED", "Build tools could not be checked"},
     {"BUILD_TOOLCHAIN_MISSING", "Build tools needed"},
     {"PREREQUISITE_MANIFEST_INVALID", "Build tools damaged"},
     {"PREREQUISITE_BUNDLE_INVALID", "Build tools damaged"},
@@ -8871,6 +8872,23 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     return true;
 }
 
+static bool player_tools_unchecked(PlayerApp *app, bool settings) {
+    player_app_set_error(app, "BUILD_TOOLS_UNCHECKED", "Build tools could not be checked",
+                         "Check access to the build tools folder and try again.",
+                         settings ? "Back to settings" : "Back to library",
+                         settings ? VIEW_SETTINGS : VIEW_LIBRARY);
+    return false;
+}
+
+static bool player_tools_bundle_invalid(PlayerApp *app, const char *details, bool settings) {
+    player_app_set_error_with_details(
+        app, "PREREQUISITE_BUNDLE_INVALID", "Bundled build tools are damaged",
+        "Extract the ZIP again with all its folders and start the player from there.",
+        details, settings ? "Back to settings" : "Back to library",
+        settings ? VIEW_SETTINGS : VIEW_LIBRARY);
+    return false;
+}
+
 /* BUILD PACKAGE shows the build card; a Rebuild all build (show_build_view
    false) runs behind whatever the user looks at. A build that needs the tool
    download still opens its consent card: only the user can agree to it. */
@@ -8958,14 +8976,12 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     PackageBundledTools bundled;
     PackageBundleStatus bundle_status =
         package_builder_resolve_bundled_tools(app->install_root, cli_path, &bundled);
-    if (bundle_status == PACKAGE_BUNDLE_INVALID) {
-        player_app_set_error_with_details(
-            app, "PREREQUISITE_BUNDLE_INVALID", "Bundled build tools are damaged",
-            "The build tools that came with Nakagawa Recomp are damaged or incomplete. "
-            "Extract the download again, keeping every folder, then start the player "
-            "from the extracted folder.",
-            bundled.error, "Back to library", VIEW_LIBRARY);
-        return false;
+    if (bundle_status == PACKAGE_BUNDLE_INVALID)
+        return player_tools_bundle_invalid(app, bundled.error, false);
+    PackageToolsStatus tools = PACKAGE_TOOLS_OK;
+    if (bundle_status == PACKAGE_BUNDLE_ABSENT && package_builder_toolchain_download_available()) {
+        tools = package_builder_per_user_tools_status(cli_path, user_data_root);
+        if (tools == PACKAGE_TOOLS_UNCHECKED) return player_tools_unchecked(app, false);
     }
     bool have_python;
     bool have_gcc;
@@ -8986,12 +9002,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                       user_data_root,
                                                       make_path, sizeof(make_path));
     }
-    bool missing_toolchain = !have_gcc || !have_make;
-    if (!missing_toolchain && bundle_status != PACKAGE_BUNDLE_VALID &&
-        package_builder_toolchain_download_available() &&
-        package_builder_per_user_prerequisites_incomplete(cli_path, user_data_root)) {
-        missing_toolchain = true;
-    }
+    bool missing_toolchain = !have_gcc || !have_make || tools == PACKAGE_TOOLS_INCOMPLETE;
     if ((!have_python || missing_toolchain) && !package_builder_toolchain_download_available()) {
         /* No download exists off Windows: the build runs the system's python,
            gcc and make, so the card names the first one missing and the
@@ -9470,15 +9481,19 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
     /* A verified release bundle (#1285) is what BUILD PACKAGE uses, so list it
        and its notices; otherwise list the per-user download. */
     char bundle_root[NK_MAX_PATH];
-    if (package_builder_bundled_prerequisites_root(app->install_root, bundle_root,
-                                                   sizeof(bundle_root)) &&
-        package_builder_check_bundled_prerequisites(bundle_root, &list, error, sizeof(error)) ==
-            PACKAGE_BUNDLE_VALID) {
+    PackageBundleStatus bundle = PACKAGE_BUNDLE_ABSENT;
+    if (package_builder_bundled_prerequisites_root(app->install_root, bundle_root, sizeof(bundle_root)))
+        bundle = package_builder_check_bundled_prerequisites(bundle_root, &list, error, sizeof(error));
+    if (bundle == PACKAGE_BUNDLE_INVALID) return player_tools_bundle_invalid(app, error, true);
+    if (bundle == PACKAGE_BUNDLE_VALID) {
         package_builder_mark_prerequisites_installed_at(&list, bundle_root);
+        if (list.status == PACKAGE_TOOLS_INCOMPLETE)
+            return player_tools_bundle_invalid(app, "A listed build tool file is missing.", true);
     } else {
         bundle_root[0] = '\0';
         package_builder_mark_prerequisites_installed(&list, data_root);
     }
+    if (list.status == PACKAGE_TOOLS_UNCHECKED) return player_tools_unchecked(app, true);
     app->prerequisites.items = list;
     snprintf(app->prerequisites.bundle_root, sizeof(app->prerequisites.bundle_root), "%s",
              bundle_root);

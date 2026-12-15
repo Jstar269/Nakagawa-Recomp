@@ -102,11 +102,15 @@ typedef struct {
     bool installed;
 } PackagePrerequisite;
 
+typedef enum {
+    PACKAGE_TOOLS_OK, PACKAGE_TOOLS_INCOMPLETE, PACKAGE_TOOLS_UNCHECKED
+} PackageToolsStatus;
+
 typedef struct {
     PackagePrerequisite items[PACKAGE_BUILDER_MAX_PREREQUISITES];
     size_t count;
     uint64_t total_bytes;
-    bool incomplete; /* a per-user install exists but needs repair */
+    PackageToolsStatus status;
 } PackagePrerequisiteList;
 
 #define PACKAGE_BUILD_MAX_OUTPUT_LINES 8
@@ -303,11 +307,11 @@ void package_builder_mark_prerequisites_installed(PackagePrerequisiteList *list,
                                                    const char *data_root);
 void package_builder_mark_prerequisites_installed_at(PackagePrerequisiteList *list,
                                                       const char *prerequisites_root);
-/* True when a per-user build-tools record or payload remains and at least
- * one pinned artifact is not counted as installed
- * (for example, a pre-#3457 MSYS2 record without a "package" object, #3480). */
-bool package_builder_per_user_prerequisites_incomplete(const char *cli_path,
-                                                       const char *data_root);
+/* No per-user install means the system tools may be used. */
+PackageToolsStatus package_builder_per_user_tools_status(const char *cli_path, const char *data_root);
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+extern NkEntryKind (*package_builder_inspect_entry)(const char *, uint64_t *);
+#endif
 
 /* Bundled build prerequisites (#1285). A release zip carries the pinned tree in
  * prereqs/ beside bin/ and source/: the python/, msys64/ and notices/ layout of
