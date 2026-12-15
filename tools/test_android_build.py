@@ -35,7 +35,7 @@ import struct
 import subprocess
 import tempfile
 import types
-from typing import Any, NoReturn
+from typing import IO, Any, NoReturn
 import unittest
 from unittest import mock
 import sys
@@ -3967,7 +3967,7 @@ def _alignment_not_run(case: unittest.TestCase, reason: str) -> NoReturn:
     case.skipTest(f"NOT_RUN: {reason}")
 
 
-def _elf_head(handle: Any) -> bytes:
+def _elf_head(handle: IO[bytes]) -> bytes:
     """The ELF header and program headers of the file open in `handle`, read from its start, so a
     100 MB toolchain library is not read whole. A file that is not ELF64 yields its first 64 bytes."""
     head = handle.read(64)
