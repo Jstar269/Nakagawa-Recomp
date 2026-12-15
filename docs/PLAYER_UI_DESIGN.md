@@ -109,7 +109,7 @@ letter-spacing (it follows every character).
 | `BODY` | Geist | 15 / 22 | 0 | running text |
 | `BODY_S` | Geist | 14 / 21 | 0 | card paragraphs |
 | `CAPTION` | Geist | 13 / 19 | 0 | hints, counts, notes |
-| `FOOTNOTE` | Geist, `dim` | 12 / 16 | 0 | sources and fine print |
+| `FOOTNOTE` | Geist | 12 / 16 | 0 | sources and fine print. Use `muted` on panels, including the in-game overlay, and `paper` over waves |
 | `LABEL` | Geist Mono Medium, caps | 12 / 16 | 0.08em | buttons, prompts, tabs |
 | `LABEL_L` | Geist Mono Medium, caps | 14 / 18 | 0.12em | the large primary button |
 | `LABEL_S` | Geist Mono Medium, caps | 11 / 14 | 0.06em | chips, card meta rows |
@@ -1161,9 +1161,9 @@ wording, do not exist yet.
 
 ## Accessibility
 
-- Text contrast is at least 4.5:1 for everything except `dim`, which is reserved for disabled controls and
-  footnotes; over the brightest wave point muted and error text stay at 4.6:1. The measured pairs and the places
-  `dim` falls short are under [Contrast](#contrast).
+- Aim for 4.5:1 for small text. Over the brightest wave, `muted` reaches 4.6:1 in Standard and 4.2:1 in the
+  Wave theme. Love All uses `paper` for its credits note to meet the target in both. See [Contrast](#contrast)
+  for the Standard theme's measured pairs and known shortfalls.
 - Focus ring 7.2:1 on the ground, at least 6.1:1 on any surface, 4.4:1 over the brightest wave point and 3.7:1 on
   the scrim over a white game frame; high-contrast focus for any background, from Settings > Accessibility or a
   Windows contrast theme.
@@ -1309,8 +1309,12 @@ until one is settled the record lists the code as it is.
 
 ## Token record
 
-The block below is the machine-readable form of this page's tokens. `PlayerUiDesignTokenTests` in
-`tests/native/test_player_ui.py` reads it and checks that:
+Each screen chooses its text colours. The native tests inspect the colours in the text draw commands.
+`test_player_screens.c` checks the locked achievement description, the overflow note and the Love All credits
+note in both launcher themes. `test_overlay_screens.c` checks the empty VRAM picture's caption.
+
+`PlayerUiDesignTokenTests` in `tests/native/test_player_ui.py` reads source text and the token record below.
+It calculates contrast for the listed pairs and checks that:
 
 - every `NkUiTheme` field is under `colours` with its value in `g_n1_theme` (`src/ui/nk_ui_theme.c`), and the
   Colour table above agrees;
@@ -1510,8 +1514,8 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"name": "hc_keyline", "colour": "hc_keyline_black", "role": "the high-contrast ring's keylines"}
   ],
   "pairs": [
-    {"text": "paper", "on": "ground", "kind": "text", "roles": ["DISPLAY", "TITLE_XL", "BODY", "DATA", "LABEL"], "where": "screen names and text on the page; secondary button labels (nk_ui_button_text_rgba); text in ground boxes (scr_error.c details, scr_form.c wizard boxes)"},
-    {"text": "paper", "on": "wave_limit", "kind": "text", "roles": ["DISPLAY", "TITLE_XL", "BODY", "DATA", "LABEL"], "where": "the same text on the page over the waves or backdrop"},
+    {"text": "paper", "on": "ground", "kind": "text", "roles": ["DISPLAY", "TITLE_XL", "BODY", "DATA", "LABEL", "FOOTNOTE"], "where": "screen names and text on the page; Love All's credits note (scr_love_all.c); secondary button labels (nk_ui_button_text_rgba); text in ground boxes (scr_error.c details, scr_form.c wizard boxes)"},
+    {"text": "paper", "on": "wave_limit", "kind": "text", "roles": ["DISPLAY", "TITLE_XL", "BODY", "DATA", "LABEL", "FOOTNOTE"], "where": "the same text on the page over the waves or backdrop"},
     {"text": "muted", "on": "ground", "kind": "text", "roles": ["BODY_S", "CAPTION", "EYEBROW", "DATA", "LABEL"], "where": "captions and eyebrows on the page; tab labels (nk_ui_section_tabs); option chips and stepper values (scr_settings.c); details and file lists in ground boxes"},
     {"text": "muted", "on": "wave_limit", "kind": "text", "roles": ["CAPTION", "EYEBROW", "LABEL"], "where": "captions, eyebrows and tab labels on the page over the waves or backdrop"},
     {"text": "dim", "on": "ground", "kind": "text", "roles": ["FOOTNOTE", "CAPTION", "DATA", "LABEL"], "where": "About's source commit and data folder (scr_about.c); the update link and the copied file in ground boxes (scr_settings.c, scr_wizard.c); disabled button labels (nk_ui_button_text_rgba); a dimmed row's chips and arrows (scr_settings.c)"},

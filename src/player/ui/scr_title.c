@@ -273,9 +273,9 @@ static float title_achievement_icon(const NkUi *ui) {
 }
 
 /* One achievement: its icon slot, its title in the strong style (two lines at most), its
-   description under it in the dim style (one line), and its points in a pill at the right:
+   description under it in muted text (one line), and its points in a pill at the right:
    the number alone, since the card's progress line above says "N of M points" once.
-   An unlocked one is at full contrast with the accent on its frame; a locked one is dimmed. */
+   Unlocking brightens the title and points and adds the accent to the frame. */
 static void title_achievement_row(NkUi *ui, size_t index, const PlayerUiAchievementRow *row,
                                   float inner) {
     const NkUiTheme *theme = nk_ui_theme(ui);
@@ -323,8 +323,7 @@ static void title_achievement_row(NkUi *ui, size_t index, const PlayerUiAchievem
         if (nk_ui_begin_container(ui, id + 3u, &column, NULL)) {
             NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TILE_TITLE,
                                              unlocked ? theme->paper : theme->muted);
-            NkUiTextStyle words = nk_ui_type(NK_UI_TYPE_CAPTION,
-                                             unlocked ? theme->muted : theme->dim);
+            NkUiTextStyle words = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
             nk_ui_text(ui, id + 4u,
                        nk_ui_text_clamp(ui, safe_text(row->title, NK_UI_STR(TITLE_ACHIEVEMENT_UNTITLED)),
                                         &title, text_w, 2), &title);
@@ -462,7 +461,7 @@ static void title_achievements_card(NkUi *ui, const PlayerUiTitleModel *model, f
     }
     if (model->achievements_more[0]) {
         nk_ui_text_role(ui, TITLE_ID_ACHIEVEMENTS_MORE, model->achievements_more,
-                        NK_UI_TYPE_FOOTNOTE, theme->dim);
+                        NK_UI_TYPE_FOOTNOTE, theme->muted);
     }
     nk_ui_end_container(ui);
 }
