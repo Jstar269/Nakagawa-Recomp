@@ -17150,6 +17150,18 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
     if (!app || !app->rebuild_queue.active) return;
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     int active = player_rebuild_active_index(queue);
+    /* A check for a removed image can never hand its result to that card.
+       Settle the queue's finished build even if the worker has not started.
+       The next build gets its own generation, so a late result cannot own it. */
+    const PackageBuildSession *build = &app->build_session;
+    if (active >= 0 && queue->build_generation != 0 &&
+        queue->build_generation == build->session_generation &&
+        build->is_complete && !build->is_building && !build->is_failed && !build->is_cancelled &&
+        player_app_find_game_by_image(app, build->disc_id, build->iso_path) < 0) {
+        player_app_rebuild_queue_build_checked(app, false);
+        if (!queue->active) return;
+        active = player_rebuild_active_index(queue);
+    }
     if (active >= 0) {
         PlayerRebuildEntry *entry = &queue->entries[active];
         if (app->build_session.is_building) {

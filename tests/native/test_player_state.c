@@ -25,6 +25,7 @@
 #endif
 
 #include "player_state.h"
+#include "nk_shared_helpers.h"
 #include "player_enhanced_fixture.h"
 #include "ace.h"
 #include "iso_reader.h"
@@ -6839,6 +6840,101 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     memset(&app->outdated, 0, sizeof(app->outdated));
     memset(&app->rebuild_queue, 0, sizeof(app->rebuild_queue));
     app->settings_path[0] = '\0';
+}
+
+/* Removal can precede the check worker's result. Its old card no longer exists
+   to receive the result, so the queue must make progress without that handoff. */
+static void test_queue_removed_during_check(const char *self) {
+#if !defined(__ANDROID__)
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    char root[NK_MAX_PATH], tools[NK_MAX_PATH], path[NATIVE_TEST_PATH_MAX];
+    const char sep = nk_platform_path_separator();
+    assert(nk_shared_path_join(root, sizeof(root), native_test_get_root(), "queue-check", sep,
+                               NK_SHARED_PATH_JOIN_ALWAYS, NK_SHARED_PATH_REQUIRE_FIT));
+    assert(nk_shared_path_join(tools, sizeof(tools), root, "tools", sep,
+                               NK_SHARED_PATH_JOIN_ALWAYS, NK_SHARED_PATH_REQUIRE_FIT));
+    write_tree_file(root, "tools/nk_cli.py", "# synthetic CLI\n");
+#if defined(_WIN32) || defined(_WIN64)
+    write_tree_file(tools, "gcc.exe", "gcc");
+    write_tree_file(tools, "mingw32-make.exe", "make");
+#else
+    write_tree_file(tools, "gcc", "gcc");
+    write_tree_file(tools, "make", "make");
+#endif
+    bool had_path, had_python, had_mode, had_install;
+    char *old_path = capture_environment_value("PATH", &had_path);
+    char *old_python = capture_environment_value("PYTHON", &had_python);
+    char *old_mode = capture_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", &had_mode);
+    char *old_install = capture_environment_value("NK_INSTALL_ROOT", &had_install);
+    nk_ps_set_env("NK_INSTALL_ROOT", NULL);
+    nk_ps_set_env("PATH", tools);
+    nk_ps_set_env("PYTHON", self);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    snprintf(app->runtime_root, sizeof(app->runtime_root), "%s", root);
+    snprintf(app->install_root, sizeof(app->install_root), "%s", root);
+    nk_library_init(&app->library);
+    snprintf(path, sizeof(path), "%s%clibrary.json", root, sep);
+    assert(strlen(path) < sizeof(app->library.library_path));
+    memcpy(app->library.library_path, path, strlen(path) + 1u);
+    static const char *const ids[] = {"TEST00071", "TEST00072"};
+    for (int i = 0; i < 2; ++i) {
+        GameRecord game = {0};
+        snprintf(game.disc_id, sizeof(game.disc_id), "%s", ids[i]);
+        snprintf(game.title_name, sizeof(game.title_name), "Check %d", i);
+        snprintf(game.title_id, sizeof(game.title_id), "experimental-test0007%d", i + 1);
+        snprintf(game.selected_executable, sizeof(game.selected_executable), "EBOOT.BIN");
+        snprintf(path, sizeof(path), "%s%c%d.iso", root, sep, i);
+        assert(strlen(path) < sizeof(game.iso_path));
+        memcpy(game.iso_path, path, strlen(path) + 1u);
+        write_player_package_preflight_iso(path, ids[i], game.title_name, false);
+        game.iso_size_bytes = (uint64_t)nk_platform_get_file_size(path);
+        game.is_experimental = true;
+        game.executable_eboot_kind = NK_ISO_EXEC_MIPS_ELF32;
+        game.executable_selection = NK_ISO_EXEC_SELECTION_EBOOT;
+        write_experimental_profile_fixture(root, ids[i], game.title_id, "EBOOT.BIN", FIXTURE_SHA256);
+        assert(nk_library_add_or_update(&app->library, &game) == NK_OK);
+    }
+    assert(nk_library_save(&app->library, app->library.library_path) == NK_OK);
+    player_app_sync_library(app);
+    player_app_set_view(app, VIEW_LIBRARY);
+    for (int i = 0; i < 2; ++i)
+        assert(player_app_build_queue_add(app, player_app_find_game_by_disc_id(app, ids[i])));
+    player_app_rebuild_queue_step(app);
+    assert(player_app_rebuild_queue_owns_build(app) && app->build_session.is_building);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    uint64_t first = app->build_session.session_generation;
+    int index = player_app_find_game_by_disc_id(app, ids[0]);
+    assert(index >= 0);
+    GameRecord checked = app->games[index];
+    player_app_rebuild_queue_step(app);
+    assert(app->rebuild_queue.entries[0].state == PLAYER_REBUILD_ACTIVE);
+    assert(player_app_remove_game(app, player_app_find_package_card(app, &checked)));
+    assert(player_app_find_package_card(app, &checked) < 0);
+    player_app_rebuild_queue_step(app);
+    assert(app->rebuild_queue.entries[0].state == PLAYER_REBUILD_FAILED);
+    assert(app->rebuild_queue.entries[1].state == PLAYER_REBUILD_ACTIVE);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(app->build_session.session_generation != first);
+    assert(strcmp(app->build_session.disc_id, ids[1]) == 0);
+    poll_player_package_build_to_terminal(app);
+    player_app_rebuild_queue_build_checked(app, false);
+    assert(!app->rebuild_queue.active);
+    restore_environment_value("PATH", old_path, had_path);
+    restore_environment_value("PYTHON", old_python, had_python);
+    restore_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", old_mode, had_mode);
+    restore_environment_value("NK_INSTALL_ROOT", old_install, had_install);
+    free(old_path);
+    free(old_python);
+    free(old_mode);
+    free(old_install);
+    free(app);
+    puts("[PLAYER_STATE_TEST] removal during validation starts the next queued game PASS");
+#else
+    (void)self;
+    puts("SKIP queue removal needs a desktop build child");
+#endif
 }
 
 static void test_build_outcome_is_shown_once_per_session(void) {
@@ -22460,6 +22556,14 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
 
 int main(int argc, char **argv) {
     const bool ace_declarations_only = argc == 2 && strcmp(argv[1], "--ace-declarations") == 0;
+    if (argc == 2 && strcmp(argv[1], "--queue-remove-check") == 0) {
+        native_test_create_root("queue-remove-check");
+        native_test_isolate_user_data_roots();
+        char self[NK_MAX_PATH];
+        assert(nk_platform_get_executable_path(self, sizeof(self)));
+        test_queue_removed_during_check(self);
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--automatic-save-backups") == 0) {
         native_test_create_root("automatic-save-backups");
         native_test_isolate_user_data_roots();
@@ -22676,6 +22780,7 @@ int main(int argc, char **argv) {
     test_android_demo_packages_use_the_desktop_discovery();
     test_android_package_import_validates_before_publish();
     test_android_generic_package_uses_its_build_manifest();
+    test_queue_removed_during_check(self_executable);
     test_build_outcome_is_shown_once_per_session();
     test_android_export_outcome();
     test_display_path_hides_profile_folder();
