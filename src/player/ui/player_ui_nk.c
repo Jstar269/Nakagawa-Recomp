@@ -5583,7 +5583,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_CYCLE_PLAY_MODE) {
-                if (player->titles[index].ace_enabled) player_app_cycle_title_play_mode(app, index);
+                if (player->titles[index].ace_enabled) {
+                    player_app_cycle_title_play_mode(app, index);
+                    /* The Fonts card can appear above Play mode. Reveal the button
+                       again unless a later input has already moved focus away. */
+                    if (nk_ui_focused(player->ui) == PLAYER_UI_ID_TITLE_ACE) {
+                        nk_ui_focus(player->ui, PLAYER_UI_ID_TITLE_ACE);
+                    }
+                }
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_OPEN_PLAY_OPTIONS) {
                 if (player->titles[index].options_enabled) {
