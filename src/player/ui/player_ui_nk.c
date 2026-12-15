@@ -125,6 +125,17 @@ struct PlayerUiNk {
     NkUiTextBackend text;
     NkUiSdlInput input;
     NkUiRouter *router;
+#if defined(__ANDROID__)
+    struct {
+        SDL_Thread *thread;
+        SDL_AtomicInt done;
+        GameRecord game;
+        char root[NK_MAX_PATH];
+        const char *inbox;
+        NkAndroidInboxComparison result;
+        bool left_title;
+    } inbox_check;
+#endif
     NkUiViewport viewport;
     size_t library_page;
     int enhanced_tab;       /* session UI state; never serialized with player settings */
@@ -750,6 +761,9 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
 
 void player_ui_nk_destroy(PlayerUiNk *player) {
     if (player == NULL) return;
+#if defined(__ANDROID__)
+    if (player->inbox_check.thread) SDL_WaitThread(player->inbox_check.thread, NULL);
+#endif
     player_ui_sign_in_wipe(&player->ra_form);
     /* The editor's buffer may still hold a password typed into it. */
     {
@@ -4128,6 +4142,46 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
     }
 }
 
+#if defined(__ANDROID__)
+static int SDLCALL player_ui_nk_inbox_worker(void *userdata) {
+    PlayerUiNk *player = userdata;
+    player->inbox_check.result = player_android_package_probe(
+        player->inbox_check.inbox, player->inbox_check.root, &player->inbox_check.game);
+    SDL_SetAtomicInt(&player->inbox_check.done, 1);
+    return 0;
+}
+
+/* Called by the event loop, outside layout and painting. An older visit may
+ * finish in the background, but only this visit's matching game can show it. */
+void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
+    if (!player) return;
+    int index = app->selected_game_index;
+    if (nk_ui_router_current(player->router) != PLAYER_UI_ROUTE_TITLE ||
+        index < 0 || index >= app->game_count) {
+        player->inbox_check.left_title = true;
+        return;
+    }
+    const GameRecord *game = &app->games[index];
+    if (player->inbox_check.thread) {
+        if (!SDL_GetAtomicInt(&player->inbox_check.done)) return;
+        SDL_WaitThread(player->inbox_check.thread, NULL);
+        player->inbox_check.thread = NULL;
+        player_ui_nk_request_present(player);
+    }
+    if (!player->inbox_check.left_title &&
+        player_android_inbox_same_game(&player->inbox_check.game, game)) return;
+    player->inbox_check.left_title = false;
+    player->inbox_check.game = *game;
+    player->inbox_check.result = NK_ANDROID_INBOX_NONE;
+    player->inbox_check.inbox = nk_platform_android_package_inbox();
+    if (!player->inbox_check.inbox ||
+        !player_app_data_root(app, player->inbox_check.root, sizeof(player->inbox_check.root))) return;
+    SDL_SetAtomicInt(&player->inbox_check.done, 0);
+    player->inbox_check.thread = SDL_CreateThread(player_ui_nk_inbox_worker, NULL, player);
+    if (!player->inbox_check.thread) fprintf(stderr, "[PLAYER] Could not start inbox check.\n");
+}
+#endif
+
 static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
                                                    const PlayerApp *app,
                                                    int index, bool on_title_page,
@@ -5420,6 +5474,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             memset(&model, 0, sizeof(model));
             model.host = nk_platform_host_kind();
             model.title = &player->titles[index];
+#if defined(__ANDROID__)
+            if (!player->inbox_check.thread && !player->inbox_check.left_title) {
+                model.android_inbox_notice = player_android_inbox_notice(
+                    &player->inbox_check.game, game, player->inbox_check.result);
+                model.android_inbox_different = model.android_inbox_notice &&
+                    player->inbox_check.result == NK_ANDROID_INBOX_DIFFERENT;
+            }
+#endif
             model.title_index = (size_t)index;
             player_ui_title_cheats(player, app, index, &model);
             if (app->settings.achievements_enabled) {

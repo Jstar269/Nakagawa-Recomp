@@ -2723,6 +2723,13 @@ typedef struct {
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
+#if defined(__ANDROID__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+NkAndroidInboxComparison player_android_package_probe(const char *inbox, const char *root,
+                                                       const GameRecord *game);
+bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown);
+const char *player_android_inbox_notice(const GameRecord *checked, const GameRecord *shown,
+                                        NkAndroidInboxComparison comparison);
+#endif
 void player_launch_work_run(PlayerLaunchWork *work);
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work);
 /* Frees what player_app_launch_begin gave the work, for a work that never reaches

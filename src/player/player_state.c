@@ -18,6 +18,9 @@
 #include "player_state.h"
 #include "setup_staging.h"
 #include "../ui/nk_ui_text.h"
+#if defined(__ANDROID__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+#include "../rt/recomp.h"
+#endif
 #include "ace.h"
 #include "texrepl.h"
 #include "nk_font.h"
@@ -7398,6 +7401,34 @@ bool player_app_android_package_available(const PlayerApp *app, const GameRecord
            player_app_data_root(app, root, sizeof(root)) &&
            player_android_package_inbox(root, game) != NULL;
 }
+
+#if defined(__ANDROID__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+NkAndroidInboxComparison player_android_package_probe(const char *inbox, const char *root,
+                                                       const GameRecord *game) {
+    if (!inbox || !root || !game || game->is_sample || player_game_is_showcase(game) ||
+        game->is_showcase_package || !game->iso_path[0] || game->enhancement_package_id[0] ||
+        nk_platform_path_is_device(game->iso_path)) return NK_ANDROID_INBOX_NONE;
+    return nk_title_manifest_compare_android_package(
+        inbox, root, game->disc_id, game->title_id, game->is_experimental,
+        game->selected_executable, game->disc_version, game->iso_path, SR_CPUSTATE_ABI_VERSION);
+}
+
+bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown) {
+    return player_game_same_package(checked, shown) &&
+           strcmp(checked->iso_path, shown->iso_path) == 0 &&
+           strcmp(checked->title_id, shown->title_id) == 0 &&
+           strcmp(checked->selected_executable, shown->selected_executable) == 0 &&
+           strcmp(checked->disc_version, shown->disc_version) == 0;
+}
+
+const char *player_android_inbox_notice(const GameRecord *checked, const GameRecord *shown,
+                                        NkAndroidInboxComparison comparison) {
+    if (!player_android_inbox_same_game(checked, shown)) return NULL;
+    if (comparison == NK_ANDROID_INBOX_DIFFERENT) return NK_UI_STR(TITLE_INBOX_DIFFERENT);
+    if (comparison == NK_ANDROID_INBOX_UNKNOWN) return NK_UI_STR(TITLE_INBOX_UNKNOWN);
+    return NULL;
+}
+#endif
 
 void player_launch_work_run(PlayerLaunchWork *work) {
     if (!work) return;

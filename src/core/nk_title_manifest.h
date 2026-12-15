@@ -354,6 +354,21 @@ NkRuntimePackageStatus nk_title_manifest_validate_aot_package_for_display(
     size_t reason_size
 );
 
+#if defined(__ANDROID__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+typedef enum {
+    NK_ANDROID_INBOX_NONE = 0, /* No installed/inbox pair to compare. */
+    NK_ANDROID_INBOX_SAME,
+    NK_ANDROID_INBOX_DIFFERENT,
+    NK_ANDROID_INBOX_UNKNOWN
+} NkAndroidInboxComparison;
+
+/* Read-only package comparison, not approval to import or launch. */
+NkAndroidInboxComparison nk_title_manifest_compare_android_package(
+    const char *inbox, const char *root, const char *disc_id,
+    const char *title_id, bool is_experimental, const char *selected_executable,
+    const char *disc_version, const char *iso_path, uint32_t player_abi_version);
+#endif
+
 /* The source-media step of validation on its own: true when the image at iso_path holds the
  * executable and every module that the title input identity record (JSON text, an object
  * with a "source_media" object) names, with the recorded SHA-256 digests. False with the

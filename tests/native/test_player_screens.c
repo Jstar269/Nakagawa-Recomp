@@ -419,7 +419,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_RA_PASSWORD,
                /* Mouse aiming (#1791): its settings off and at their defaults, on with the
                   widest value every row can show, and the keyboard keys with aiming on. */
-               FLOW_CONTROLLER_AIM, FLOW_CONTROLLER_AIM_ON, FLOW_CONTROLLER_KEYS_AIM_ON,
+                FLOW_CONTROLLER_AIM, FLOW_CONTROLLER_AIM_ON, FLOW_CONTROLLER_KEYS_AIM_ON,
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
                FLOW_PAGE_LOVE_ALL,
 #endif
@@ -430,7 +430,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_FAILED_FRAME,
                /* A game's page listing the largest set the player keeps (256 rows, #1316),
                   checked by its own test rather than by every sweep. */
-               FLOW_PAGE_TITLE_ACH_256 } FlowCase;
+                FLOW_PAGE_TITLE_ACH_256,
+                FLOW_PAGE_TITLE_INBOX } FlowCase;
 
 /* The window size the game-found and Settings cases lay out for. */
 static float g_flow_width = 1280.0f;
@@ -1241,7 +1242,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
     }
     if (which == FLOW_PAGE_TITLE_ENHANCED || which == FLOW_PAGE_TITLE_AUTHENTIC ||
         which == FLOW_PAGE_TITLE_RENDER || which == FLOW_PAGE_TITLE_RENDER_EFFECTS ||
-        which == FLOW_PAGE_TITLE_FONT_NOTE) {
+        which == FLOW_PAGE_TITLE_FONT_NOTE || which == FLOW_PAGE_TITLE_INBOX) {
         /* #2245: a game's page as the player fills it for the user's own disc on Enhanced (or
            Authentic): every Enhanced part on, the longest last-session line the runtime's
            report gives, the disc check, the compatibility notes with the developer view, and
@@ -1293,6 +1294,13 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         } else if (which == FLOW_PAGE_TITLE_RENDER_EFFECTS) {
             title.render_notice_heading = "Partly drawn in software";
             title.render_notice_text = k_render_effects_all;
+        } else if (which == FLOW_PAGE_TITLE_INBOX) {
+            fixture = k_titles[6];
+            fixture.primary_action = PLAYER_UI_PRIMARY_PLAY;
+            fixture.primary_action_enabled = true;
+            fixture.package_state = PLAYER_UI_PACKAGE_READY;
+            title.android_inbox_notice = NK_UI_STR(TITLE_INBOX_DIFFERENT);
+            title.android_inbox_different = true;
         } else if (which == FLOW_PAGE_TITLE_FONT_NOTE) {
             title.font_note_text = PLAYER_FONT_NOTE_TEXT;
         }
@@ -3561,6 +3569,7 @@ static int pseudo_layout_report(bool pseudo) {
             g_enhanced_mode_index = PLAYER_PLAY_ACE;
             g_enhanced_mode_count = 3;
             pseudo_check_flow(FLOW_SETTINGS_ACE_TITLE, report_case);
+            pseudo_check_flow(FLOW_PAGE_TITLE_INBOX, report_case + 1);
             g_enhanced_focus_id = 0u;
             g_enhanced_mode_index = -1;
             g_enhanced_mode_count = 0;
@@ -8661,6 +8670,34 @@ static void test_title_render_notice_full_text(void) {
         CHECK(draw != NULL && g_ended_ok && dump_frame(ui, dump, sizeof(dump)) < sizeof(dump) &&
                   dump_says(dump, full) && dump_says(dump, "DRAWN IN SOFTWARE"),
               "the title page carries the full render notice the card's indicator points to");
+        nk_ui_destroy(ui);
+    }
+}
+
+static void test_title_android_inbox_notice(void) {
+    static const char *const ends[] = {"inbox.", "changed.", "unticked.", "Import", "checked."};
+    const NkUiId body = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u);
+    CHECK(flow_case_text_whole(FLOW_PAGE_TITLE_INBOX, 640, 480, body,
+                               ends, sizeof(ends) / sizeof(ends[0])),
+          "at the minimum window size the inbox notice and all steps can be read without truncation");
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw = flow_case_layout(FLOW_PAGE_TITLE_INBOX, 640, 480, &ui);
+    CHECK(draw && ui && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY,
+          "Play stays the default controller focus at the minimum size");
+    if (ui) {
+        NkUiViewport viewport = launcher_viewport(640, 480, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        NkUiEvent accept = {.type = NK_UI_EV_ACTIVATE, .down = true};
+        g_flow_width = scale.logical_w;
+        g_flow_height = scale.logical_h;
+        nk_ui_push_event(ui, &accept);
+        nk_ui_begin(ui, 0.0);
+        PlayerUiAction result = draw_flow_case(ui, FLOW_PAGE_TITLE_INBOX);
+        (void)end_frame(ui);
+        CHECK(result.kind == PLAYER_UI_ACTION_PRIMARY && result.primary == PLAYER_UI_PRIMARY_PLAY,
+              "controller activation still plays the installed game");
+        g_flow_width = 1280.0f;
+        g_flow_height = 800.0f;
         nk_ui_destroy(ui);
     }
 }
@@ -14065,6 +14102,7 @@ int main(int argc, char **argv) {
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();
+    test_title_android_inbox_notice();
     test_library_centres_in_a_wide_window();
     test_library_sort_button();
     test_library_find_box();

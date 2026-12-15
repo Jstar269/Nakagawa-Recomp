@@ -543,6 +543,9 @@ the game through the normal Play path. A different existing identity record is n
 disc before importing. Import installs the package without adding the disc or staging its game data; if required
 data is missing, the subsequent launch can still stop.
 
+If the title page says a different package is waiting in the inbox, **Play** still uses the installed build.
+If the page says it could not compare the package yet, finish copying both folders and open the title page again.
+
 A build on the phone also needs a C compiler, GNU Make and CPython in the APK. Android lets an
 app run only the programs it ships in its native library folder, so those would ship there as
 `lib*.so` files. `nk_platform_spawn_tool` starts only programs in that folder, and on Android the

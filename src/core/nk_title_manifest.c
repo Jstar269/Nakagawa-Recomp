@@ -5188,6 +5188,7 @@ static bool package_validate_completion(const char *package_root,
                                         const char *exe_hash,
                                         char out_identity_digest[65],
                                         char out_completion_digest[65],
+                                        JsonNode **out_completion,
                                         char *error, size_t error_size) {
     static const char * const allowed_keys[] = {
         "format", "schema_version", "status", "cache_key", "title_input_identity",
@@ -5356,7 +5357,8 @@ static bool package_validate_completion(const char *package_root,
         }
     }
     package_identity_finish(&identity_ctx, out_identity_digest);
-    json_free(completion);
+    if (out_completion) *out_completion = completion;
+    else json_free(completion);
     return true;
 }
 
@@ -5909,6 +5911,15 @@ static bool package_validate_variant(const JsonNode *package,
 /* A validation the host cancelled fails with that reason and
    NK_RUNTIME_PACKAGE_UNKNOWN, whatever check the abandoned hash fell through
    to: it says nothing about the package. Only a valid package is ever cached. */
+typedef struct {
+    const char *profile_root;
+    JsonNode *package;
+    JsonNode *completion;
+    JsonNode *report;
+    char file_identity[65];
+    char input_identity[65];
+} PackageComparisonSnapshot;
+
 static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     const char *user_data_root,
     const char *disc_id,
@@ -5921,6 +5932,7 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     uint32_t player_abi_version,
     NkSourceMediaCheck media_check,
     NkRuntimePackageInfo *out_info,
+    PackageComparisonSnapshot *comparison,
     char *reason,
     size_t reason_size
 );
@@ -5943,7 +5955,7 @@ static NkRuntimePackageStatus validate_aot_package_with(
     NkRuntimePackageStatus status = nk_title_manifest_validate_aot_package_checked(
         user_data_root, disc_id, enhancement_package_id, title_id, is_experimental,
         selected_executable,
-        current_disc_version, source_iso_path, player_abi_version, media_check, out_info,
+        current_disc_version, source_iso_path, player_abi_version, media_check, out_info, NULL,
         reason, reason_size);
     if (status != NK_RUNTIME_PACKAGE_OK && manifest_cancelled()) {
         if (out_info) memset(out_info, 0, sizeof(*out_info));
@@ -6009,6 +6021,7 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     uint32_t player_abi_version,
     NkSourceMediaCheck media_check,
     NkRuntimePackageInfo *out_info,
+    PackageComparisonSnapshot *comparison,
     char *reason,
     size_t reason_size
 ) {
@@ -6145,7 +6158,7 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     char package_digest[65];
     package_hash_bytes(package_text, package_length, package_digest);
     char status_identity_digest[65] = "";
-    bool status_identity_valid = !is_experimental &&
+    bool status_identity_valid = !comparison && !is_experimental &&
         nk_title_manifest_aot_package_cache_identity_at_epoch(
             user_data_root, normalized, enhancement_package_id, title_id, false,
             selected_executable,
@@ -6217,6 +6230,7 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     if (!package_validate_completion(package_root, package, obj_get(package, "cache"),
                                      package_digest, exe_relative, exe_hash,
                                      package_identity_digest, resolved_info.completion_digest,
+                                     comparison ? &comparison->completion : NULL,
                                      parse_error, sizeof(parse_error))) {
         package_rebuild_reason(reason, reason_size, parse_error);
         json_free(package);
@@ -6268,7 +6282,8 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
                 return NK_RUNTIME_PACKAGE_STALE;
             }
         } else if (!nk_title_manifest_read_experimental_profile(
-                user_data_root, normalized, title_id, selected_executable,
+                comparison ? comparison->profile_root : user_data_root,
+                normalized, title_id, selected_executable,
                 NULL, profile_hash, profile_error, sizeof(profile_error))) {
             package_rebuild_reason(reason, reason_size, profile_error);
             json_free(package);
@@ -6344,13 +6359,12 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
         json_free(package);
         return NK_RUNTIME_PACKAGE_STALE;
     }
-    json_free(report);
-    json_free(package);
-
     bool cacheable = strlen(package_root) < sizeof(resolved_info.package_root) &&
                      strlen(resolved_executable) < sizeof(resolved_info.executable_path) &&
                      strlen(resolved_image) < sizeof(resolved_info.image_path);
     if (out_info && !cacheable) {
+        json_free(report);
+        json_free(package);
         /* A rebuild writes the same paths again, so the card names what fixes it. */
         if (reason && reason_size) {
             snprintf(reason, reason_size,
@@ -6364,7 +6378,7 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
         memcpy(resolved_info.executable_path, resolved_executable,
                strlen(resolved_executable) + 1);
         memcpy(resolved_info.image_path, resolved_image, strlen(resolved_image) + 1);
-        if (!is_experimental) {
+        if (!comparison && !is_experimental) {
             /* The publication point. A catalog clear/reload landing here must
                not be absorbed into the entry: the digest below is the one that
                gets published next to `catalog_epoch`, so it has to be computed
@@ -6389,6 +6403,15 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
                     &resolved_info);
             }
         }
+    }
+    if (comparison) {
+        comparison->package = package;
+        comparison->report = report;
+        memcpy(comparison->file_identity, package_identity_digest, 65);
+        memcpy(comparison->input_identity, validated_identity_file_digest, 65);
+    } else {
+        json_free(report);
+        json_free(package);
     }
     if (out_info) *out_info = resolved_info;
     if (reason && reason_size) snprintf(reason, reason_size, "Runtime package is valid for %s.", normalized);
@@ -6475,6 +6498,7 @@ static bool package_import_is_arm64_library(const char *path) {
  * modules the runtime needs, so an omitted module must fail the import even
  * when every listed completion artifact is intact. */
 static bool package_import_modules_match(const char *package, const char *identity_path,
+                                         const JsonNode *artifacts,
                                          char *reason, size_t reason_size) {
     char error[128] = "";
     char *text = NULL;
@@ -6496,6 +6520,7 @@ static bool package_import_modules_match(const char *package, const char *identi
         if (ok) {
             int written = snprintf(relative, sizeof(relative), "modules/%s", name);
             ok = written > 0 && (size_t)written < sizeof(relative) &&
+                 (!artifacts || package_completion_has_path(artifacts, relative)) &&
                  package_direct_file(package, relative, path, sizeof(path)) &&
                  package_hash_file(path, actual) && strcmp(actual, expected) == 0;
         }
@@ -6506,6 +6531,89 @@ static bool package_import_modules_match(const char *package, const char *identi
     json_free(identity);
     return ok;
 }
+
+#if defined(__ANDROID__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+static bool package_comparison_still_current(const PackageComparisonSnapshot *snapshot,
+                                             const char *root, const char *disc,
+                                             const NkRuntimePackageInfo *info) {
+    char path[NK_MAX_PATH * 2], digest[65], completion_digest[65];
+    return package_local_identity_file(root, disc, path) &&
+           package_hash_file(path, digest) && strcmp(digest, snapshot->input_identity) == 0 &&
+           package_completion_identity(info->package_root, digest, completion_digest) &&
+           strcmp(digest, snapshot->file_identity) == 0 &&
+           strcmp(completion_digest, info->completion_digest) == 0;
+}
+
+static bool package_comparison_equal(const PackageComparisonSnapshot *a,
+                                     const PackageComparisonSnapshot *b) {
+    if (!json_nodes_equal(a->package, b->package) || !json_nodes_equal(a->report, b->report))
+        return false;
+    const JsonNode *left = obj_get(a->completion, "artifacts");
+    const JsonNode *right = obj_get(b->completion, "artifacts");
+    if (left->u.arr.count != right->u.arr.count) return false;
+    for (size_t i = 0; i < left->u.arr.count; ++i) {
+        const JsonNode *record = left->u.arr.items[i];
+        const char *path = obj_get(record, "path")->u.str_val;
+        /* These JSON files were compared as parsed content above. For everything
+         * else compare the verified artifact hashes, independent of list order. */
+        bool parsed = strcmp(path, "package.json") == 0 || strcmp(path, "build-report.json") == 0;
+        bool matched = false;
+        for (size_t j = 0; j < right->u.arr.count; ++j) {
+            if (strcmp(path, obj_get(right->u.arr.items[j], "path")->u.str_val) == 0) {
+                matched = parsed || json_nodes_equal(record, right->u.arr.items[j]);
+                break;
+            }
+        }
+        if (!matched) return false;
+    }
+    return true;
+}
+
+NkAndroidInboxComparison nk_title_manifest_compare_android_package(
+    const char *inbox, const char *root, const char *disc_id,
+    const char *title_id, bool is_experimental, const char *selected_executable,
+    const char *disc_version, const char *iso_path, uint32_t player_abi_version) {
+    char disc[10], relative[32], paths[2][NK_MAX_PATH * 2];
+    const char *roots[] = {root, inbox};
+    if (!nk_manifest_normalize_disc_id(disc_id, disc)) return NK_ANDROID_INBOX_NONE;
+    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    for (size_t i = 0; i < 2; ++i) {
+        if (!package_join_path(paths[i], sizeof(paths[i]), roots[i], relative) ||
+            nk_platform_path_missing(paths[i])) return NK_ANDROID_INBOX_NONE;
+    }
+    NkAndroidInboxComparison result = NK_ANDROID_INBOX_UNKNOWN;
+    PackageComparisonSnapshot snapshots[2] = {0};
+    NkRuntimePackageInfo packages[2];
+    for (size_t i = 0; i < 2; ++i) {
+        char identity[NK_MAX_PATH * 2], error[512];
+        snapshots[i].profile_root = root;
+        if (!nk_platform_dir_exists(paths[i]) || package_path_is_symlink(paths[i]) ||
+            !package_path_is_within(roots[i], paths[i]) ||
+            !package_local_identity_file(roots[i], disc, identity) ||
+            nk_title_manifest_validate_aot_package_checked(
+                roots[i], disc, NULL, title_id, is_experimental, selected_executable,
+                disc_version, iso_path, player_abi_version, NK_SOURCE_MEDIA_DISPLAY,
+                &packages[i], &snapshots[i], error, sizeof(error)) != NK_RUNTIME_PACKAGE_OK ||
+            !package_import_is_arm64_library(packages[i].executable_path) ||
+            !package_import_modules_match(packages[i].package_root, identity,
+                obj_get(snapshots[i].completion, "artifacts"), error, sizeof(error))) goto done;
+    }
+    /* Metadata is only a stability check within each tree, never evidence that
+     * the two packages are equal or different. */
+    if (package_comparison_still_current(&snapshots[0], root, disc, &packages[0]) &&
+        package_comparison_still_current(&snapshots[1], inbox, disc, &packages[1])) {
+        result = package_comparison_equal(&snapshots[0], &snapshots[1])
+            ? NK_ANDROID_INBOX_SAME : NK_ANDROID_INBOX_DIFFERENT;
+    }
+done:
+    for (size_t i = 0; i < 2; ++i) {
+        json_free(snapshots[i].package);
+        json_free(snapshots[i].report);
+        json_free(snapshots[i].completion);
+    }
+    return result;
+}
+#endif
 
 static bool package_import_install_identity(const char *root, const char *disc,
                                             const char *source, const char *target,
@@ -6585,7 +6693,7 @@ bool nk_title_manifest_import_android_package(
     failure = "The inbox package does not contain an arm64 Android shared library.";
     if (!package_import_is_arm64_library(info.executable_path)) goto done;
     if (reason && reason_size) reason[0] = '\0';
-    if (!package_import_modules_match(staged_package, staged_identity, reason, reason_size)) {
+    if (!package_import_modules_match(staged_package, staged_identity, NULL, reason, reason_size)) {
         failure = reason && reason_size && reason[0] ? NULL
             : "The imported title input identity could not be read to verify its guest modules.";
         goto done;

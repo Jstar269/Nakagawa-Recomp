@@ -4975,11 +4975,65 @@ static const char *android_demo_skip_line(PlayerApp *app, const char *disc) {
     return NULL;
 }
 
+/* Take a byte snapshot of every fixture file, including the two identities,
+   disc and save. An intentionally missing artifact must stay missing. */
+static void assert_android_inbox_probe(const char *inbox, const char *root,
+                                      const GameRecord *game, const char *save,
+                                      NkAndroidInboxComparison expected) {
+    static const char *leaves[] = {"package.json", "completion-manifest.json", "build-report.json",
+        ANDROID_DEMO_LIBRARY, ANDROID_DEMO_IMAGE, "modules/fixture.prx"};
+    enum { FILE_COUNT = 2 * (sizeof(leaves) / sizeof(leaves[0]) + 1) + 2 };
+    char paths[FILE_COUNT][NK_MAX_PATH * 2];
+    char before[FILE_COUNT][65];
+    const char *roots[] = {root, inbox};
+    size_t n = 0;
+    for (size_t i = 0; i < 2; ++i) {
+        for (size_t j = 0; j < sizeof(leaves) / sizeof(leaves[0]); ++j) {
+            snprintf(paths[n], sizeof(paths[n]), "%s/packages/%s/%s", roots[i], game->disc_id, leaves[j]);
+            ++n;
+        }
+        snprintf(paths[n], sizeof(paths[n]), "%s/title-input-identities/%s/title-input-identity.json",
+                 roots[i], game->disc_id);
+        ++n;
+    }
+    snprintf(paths[n], sizeof(paths[n]), "%s", game->iso_path);
+    ++n;
+    snprintf(paths[n], sizeof(paths[n]), "%s", save);
+    for (size_t i = 0; i < FILE_COUNT; ++i) {
+        before[i][0] = '\0';
+        if (!nk_platform_path_missing(paths[i])) fixture_sha_file(paths[i], before[i]);
+    }
+    NkAndroidInboxComparison result = player_android_package_probe(inbox, root, game);
+    if (result != expected) fprintf(stderr, "Inbox comparison: expected %d, got %d\n", expected, result);
+    assert(result == expected);
+    for (size_t i = 0; i < FILE_COUNT; ++i) {
+        if (!before[i][0]) assert(nk_platform_path_missing(paths[i]));
+        else {
+            char after[65];
+            fixture_sha_file(paths[i], after);
+            assert(strcmp(before[i], after) == 0);
+        }
+    }
+    const char *notice = player_android_inbox_notice(game, game, result);
+    if (expected == NK_ANDROID_INBOX_DIFFERENT) {
+        assert(notice && strcmp(notice, "A different package for this game is in the inbox. "
+                                       "Your installed game has not changed.") == 0);
+    } else if (expected == NK_ANDROID_INBOX_UNKNOWN) {
+        assert(notice && strcmp(notice, "A package is in the inbox. It could not be compared yet.") == 0);
+    } else assert(notice == NULL);
+    GameRecord other = *game;
+    snprintf(other.disc_id, sizeof(other.disc_id), "%s", "ULUS99997");
+    assert(player_android_inbox_notice(game, &other, result) == NULL);
+    other = *game;
+    snprintf(other.iso_path, sizeof(other.iso_path), "%s", "another-copy.iso");
+    assert(player_android_inbox_notice(game, &other, result) == NULL);
+}
+
 static void test_android_package_import_validates_before_publish(void) {
     const NkTitleEntry *title = NULL;
     for (int i = 0; i < nk_title_catalog_count && !title; i++) {
         const NkTitleEntry *entry = &nk_title_catalog_entries[i];
-        if (entry->id && strncmp(entry->id, "showcase-", 9) == 0 &&
+        if (entry->id && strncmp(entry->id, "showcase-", 9) != 0 &&
             entry->primary_disc_id) title = entry;
     }
     assert(title != NULL);
@@ -5091,6 +5145,64 @@ static void test_android_package_import_validates_before_publish(void) {
     assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
         false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
     puts("[PLAYER_STATE_TEST] Android package validation and no-replace import PASS");
+
+    GameRecord game = {0};
+    snprintf(game.disc_id, sizeof(game.disc_id), "%s", disc);
+    snprintf(game.title_id, sizeof(game.title_id), "%s", title->id);
+    assert(strlen(iso) < sizeof(game.iso_path));
+    memcpy(game.iso_path, iso, strlen(iso) + 1);
+    snprintf(game.selected_executable, sizeof(game.selected_executable), "EBOOT.BIN");
+    snprintf(game.disc_version, sizeof(game.disc_version), "1.00");
+    char save[NK_MAX_PATH + 85];
+    snprintf(save, sizeof(save), "%s/save.bin", destination);
+    write_text_file(save, "synthetic saved game");
+    snprintf(path, sizeof(path), "%s/completion-manifest.json", package);
+    /* Make the inbox write time explicitly different from the just-installed
+       copy while the bytes still match. */
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wide[32768];
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 32768) > 0);
+    HANDLE clock_file = CreateFileW(wide, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ,
+                                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(clock_file != INVALID_HANDLE_VALUE);
+    FILETIME old = {0xD53E8000u, 0x01BF53EBu}; /* 2000-01-01 UTC */
+    assert(SetFileTime(clock_file, NULL, NULL, &old));
+    assert(CloseHandle(clock_file));
+#else
+    const struct timespec old[2] = {{0, UTIME_OMIT}, {946684800, 0}};
+    assert(utimensat(AT_FDCWD, path, old, 0) == 0);
+#endif
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
+    /* The completion JSON's formatting is immaterial. */
+    FILE *append = nk_fopen_utf8(path, "ab");
+    assert(append && fputc('\n', append) != EOF && fclose(append) == 0);
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
+
+    /* A valid rebuild can change an artifact even when its size, write time,
+       package manifest and input identity are unchanged. Its completion hash
+       must be updated; without that update the copy is incomplete or corrupt. */
+    char original_image_hash[65], changed_image_hash[65];
+    fixture_sha_file(image, original_image_hash);
+    char *changed = read_text_file(image);
+    assert(changed && changed[0]);
+    changed[0] = changed[0] == 'x' ? 'y' : 'x';
+    assert(rewrite_preserving_size_and_mtime(image, changed));
+    free(changed);
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_UNKNOWN);
+    fixture_sha_file(image, changed_image_hash);
+    completion = read_text_file(path);
+    assert(completion);
+    char *image_record = strstr(completion, ANDROID_DEMO_IMAGE);
+    assert(image_record);
+    char *old_hash = strstr(image_record, original_image_hash);
+    assert(old_hash);
+    memcpy(old_hash, changed_image_hash, 64);
+    assert(rewrite_preserving_size_and_mtime(path, completion));
+    free(completion);
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
+    assert(nk_remove_utf8(path) == 0);
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_UNKNOWN);
+    puts("[PLAYER_STATE_TEST] Android inbox content, incomplete copy, title binding and unchanged files PASS");
     assert(nk_platform_remove_tree(inbox, NULL));
     assert(nk_platform_remove_tree(destination, NULL));
     assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);

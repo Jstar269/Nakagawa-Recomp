@@ -1276,6 +1276,8 @@ typedef struct {
 
 typedef struct {
     const PlayerUiTitle *title;
+    const char *android_inbox_notice;
+    bool android_inbox_different;
     size_t title_index;
     const char *achievements_status; /* the signed-in game's achievement status, or NULL */
     /* Why nothing is earned now (cheats on, the 60 FPS game-logic package), or NULL: the card
@@ -2084,6 +2086,9 @@ void player_ui_nk_note_window_focus(PlayerUiNk *player, bool focused);
 /* Once per loop, whatever view shows: the launcher music follows its setting,
    whether a game is starting or running, and the window's focus (#2207). */
 void player_ui_nk_update_music(PlayerUiNk *player, PlayerApp *app);
+#if defined(__ANDROID__)
+void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app);
+#endif
 /* True when neither the launcher music, an open game page's clip nor the UI sounds
    hold an audio stream and no worker is decoding a track or clip: a game may start.
    True for a NULL player. */
