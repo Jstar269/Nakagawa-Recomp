@@ -683,6 +683,12 @@ bool nk_platform_host_name(char *out, size_t out_size) {
     return wide_to_utf8(name, out, out_size);
 }
 
+bool nk_platform_account_database(char *home, size_t home_size, char *user, size_t user_size) {
+    if (home && home_size) home[0] = '\0';
+    if (user && user_size) user[0] = '\0';
+    return false;
+}
+
 bool nk_platform_credential_store_available(void) {
     return true;
 }

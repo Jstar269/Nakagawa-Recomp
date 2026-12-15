@@ -211,7 +211,12 @@ class OutsideProfilePathTests(unittest.TestCase):
             "\\\\?\\D:\\Games\\x": "<path>",
             "file:///D:/Games/x": "<path>",
             "/mnt/d/Games/SyntheticTitle/x": "<path>",
-            "step 3 ok: D:\\Games\\x, then done": "step 3 ok: <path>, then done",
+            # A comma can be part of a folder name, so it does not end the path (#4489).
+            "step 3 ok: D:\\Games\\x, then done": "step 3 ok: <path>",
+            "D:\\Case,Smith\\disc.iso": "<path>",
+            # A second path on the line is replaced whole, not left with its tail (#4489).
+            "open D:\\a failed E:\\b ERROR=13": "open <path> <path>",
+            "copy D:\\a to \\\\NASBOX\\x; done": "copy <path> <path>; done",
             "[Errno 2] No such file or directory: 'D:\\Games\\x.py'":
                 "[Errno 2] No such file or directory: '<path>'",
             "D:\\Program Files (x86)\\Games\\x": "<path>",
@@ -240,23 +245,28 @@ class OutsideProfilePathTests(unittest.TestCase):
 
 
 _C_STRING = r'"(?:[^"\\\n]|\\.)*"'
-_C_ESCAPES = {"\\": "\\", '"': '"', "'": "'", "n": "\n", "r": "\r", "t": "\t", "?": "?"}
+_C_ESCAPES = {"\\": b"\\", '"': b'"', "'": b"'", "n": b"\n", "r": b"\r", "t": b"\t", "?": b"?"}
 
 
 def _c_strings(text: str) -> str:
-    """The value of adjacent C string literals, as the compiler joins them."""
-    value = []
+    """The value of adjacent C string literals, as the compiler joins them, read as UTF-8."""
+    value = bytearray()
     for literal in re.findall(_C_STRING, text):
         body = literal[1:-1]
         i = 0
         while i < len(body):
-            if body[i] == "\\":
-                value.append(_C_ESCAPES[body[i + 1]])
+            if body[i] == "\\" and body[i + 1] == "x":
+                digits = re.match(r"[0-9A-Fa-f]+", body[i + 2:])
+                assert digits is not None
+                value.append(int(digits.group(0), 16))
+                i += 2 + len(digits.group(0))
+            elif body[i] == "\\":
+                value += _C_ESCAPES[body[i + 1]]
                 i += 2
             else:
-                value.append(body[i])
+                value += body[i].encode("utf-8")
                 i += 1
-    return "".join(value)
+    return value.decode("utf-8")
 
 
 class CopyDetailsParityTests(unittest.TestCase):
@@ -274,9 +284,37 @@ class CopyDetailsParityTests(unittest.TestCase):
 
     def _list(self, block: str, name: str) -> tuple[str, ...]:
         body = re.search(r"\b" + name + r"\[\] = \{(.*?)\n\};", block, re.S)
-        self.assertIsNotNone(body, name)
+        assert body is not None, name
         entries = [line.strip().rstrip(",") for line in body.group(1).splitlines() if line.strip()]
         return tuple(_c_strings(entry) for entry in entries)
+
+    def test_native_fold_table_is_this_pythons_ignorecase(self) -> None:
+        """The native case folding (k_player_redact_fold) is re.IGNORECASE's equivalence: every
+        assigned character this Python folds is in the table with the same result, and the
+        table folds no assigned character this Python leaves alone."""
+        import _sre
+        import unicodedata
+        from importlib import import_module
+
+        source = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        start = source.index("/* BEGIN report redaction fold table */")
+        end = source.index("/* END report redaction fold table */", start)
+        rows = re.findall(r"\{0x([0-9A-F]+)u, 0x([0-9A-F]+)u, (-?\d+), (\d+)u\}", source[start:end])
+        self.assertGreater(len(rows), 100)
+        native: dict[int, int] = {}
+        for first, last, delta, step in rows:
+            for code in range(int(first, 16), int(last, 16) + 1, int(step)):
+                native[code] = code + int(delta)
+
+        extra_cases: dict[int, tuple[int, ...]] = import_module("re._casefix")._EXTRA_CASES
+
+        for code in range(0x110000):
+            if unicodedata.category(chr(code)) == "Cn":
+                continue
+            lower = int(_sre.unicode_tolower(code))
+            expected = min((lower,) + extra_cases.get(lower, ()))
+            if native.get(code, code) != expected:
+                self.fail(f"native case fold differs from re.IGNORECASE at U+{code:04X}")
 
     def test_native_vectors_match_the_zip_rule(self) -> None:
         block = self._block()

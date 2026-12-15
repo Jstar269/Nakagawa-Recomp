@@ -85,20 +85,23 @@ class ReportError(Exception):
 
 _SEP = r"[\\/]+"
 _WORD_AFTER = r"(?![A-Za-z0-9_\-])"
+_DRIVE_HOME_AFTER = r"(?![A-Za-z0-9_,\-])"
 _USERS_DIR = re.compile(
     r"(?:\\\\\?\\|\\\\\.\\|file:/+)?"
     r"(?:(?:/mnt/[A-Za-z]|[A-Za-z]:))?"
     r"[\\/]+(?:Users|Documents and Settings)[\\/]+"
     # Spaces belong to a profile name; line breaks and tabs end it.
-    r"(?P<name>[^\\/\"'<>|:*?,;(){}\[\]\r\n\t]+)",
+    r"(?P<name>[^\\/\"'<>|:*?;(){}\[\]\r\n\t]+)",
     re.IGNORECASE)
 _POSIX_HOME = re.compile(
     r"(?<![A-Za-z0-9_.\-])(?:/var)?/(?:home|Users)/(?P<name>[^/\"'<>|:*?,;(){}\[\]\r\n\t]+)"
 )
 # A path outside the profile folder (#4327): a drive (with a ``\\?\``, ``\\.\`` or ``file:///``
 # prefix, or a WSL ``/mnt/x`` mount) or a UNC share, in either slash, JSON-escaped or not. It runs
-# to the end of its line or to a quote, ``<``, ``>``, ``|``, ``*``, ``?``, ``;``, ``,`` or ``:``, so a
-# folder name with spaces or brackets is replaced whole and a comma or colon ends the path.
+# to the end of its line, to a quote, ``<``, ``>``, ``|``, ``*``, ``?``, ``;`` or ``:``, or to the start
+# of another such path (without the spaces before it), so a folder name with spaces, brackets or a
+# comma is replaced whole, a colon ends the path and a second path on the line is replaced whole
+# too (#4489). src/player/player_state.c applies the same rule to Copy details.
 _OUTSIDE_PATH_START = re.compile(
     # A serialized diagnostic can put a path after a JSON-escaped line break ("\\n", "\\r" or
     # "\\t"). Its last character is a letter, so the ordinary word boundary rejects the path.
@@ -106,7 +109,7 @@ _OUTSIDE_PATH_START = re.compile(
     r"(?:(?:\\\\\?\\|\\\\\.\\|file:/+)?[A-Za-z]:|/mnt/[A-Za-z]|(?:\\\\){1,2}[A-Za-z0-9_$][A-Za-z0-9._$-]*)"
     r"[\\/]+"
 )
-_OUTSIDE_PATH_END = re.compile(r"[\r\n\t\"'<>|:*?,;]")
+_OUTSIDE_PATH_END = re.compile(rf"(?P<following>{_OUTSIDE_PATH_START.pattern})|[\r\n\t\"'<>|:*?;]")
 
 
 @dataclass(frozen=True)
@@ -166,7 +169,7 @@ def _path_regex(path: str) -> re.Pattern[str] | None:
     if not parts:
         return None
     body = _SEP.join(re.escape(p) for p in parts)
-    return re.compile(head + body + _WORD_AFTER, flags)
+    return re.compile(head + body + (_DRIVE_HOME_AFTER if drive else _WORD_AFTER), flags)
 
 
 def _name_regex(name: str) -> re.Pattern[str] | None:
@@ -190,8 +193,12 @@ def _redact_outside_paths(text: str) -> str:
             search_from = shape.end()
             continue
         end = _OUTSIDE_PATH_END.search(text, start.end())
+        stop = end.start() if end is not None else len(text)
+        if end is not None and end.group("following") is not None:
+            while stop > start.end() and text[stop - 1] == " ":
+                stop -= 1
         parts.extend((text[copied:start.start()], "<path>"))
-        copied = search_from = end.start() if end is not None else len(text)
+        copied = search_from = stop
     parts.append(text[copied:])
     return "".join(parts)
 

@@ -1739,6 +1739,10 @@ extern void (*g_player_state_test_after_live_read)(PlayerApp *app);
 /* Test seam: the first move's step callback of a start whose caller sets none (a start
    through player_app_launch_game), so a test can change an old folder during the copy. */
 extern bool (*g_player_state_test_stick_move_step)(void *context, size_t done, size_t total);
+/* Test seam: answers for nk_platform_account_database in player_report_environment_identity,
+   so a test can stand in for a POSIX service account's password entry. */
+extern bool (*g_player_state_test_account_database)(char *home, size_t home_size, char *user,
+                                                    size_t user_size);
 #endif
 
 #if defined(NK_SAVES_TEST_SEAMS)
@@ -1941,24 +1945,27 @@ typedef struct {
 } PlayerReportIdentity;
 /* Storage for player_report_environment_identity. */
 typedef struct {
-    char homes[3][MAX_PATH_LEN];
-    char users[3][256];
+    char homes[4][MAX_PATH_LEN];
+    char users[4][256];
     char hosts[3][256];
-    const char *home_ptrs[3];
-    const char *user_ptrs[3];
+    const char *home_ptrs[4];
+    const char *user_ptrs[4];
     const char *host_ptrs[3];
 } PlayerReportEnvironment;
 /* This machine's identity, read as Identity.from_environment reads it:
-   USERPROFILE, HOME and HOMEDRIVE+HOMEPATH; USERNAME, USER and LOGNAME;
-   COMPUTERNAME, HOSTNAME and the host's own name (nk_platform_host_name). */
+   USERPROFILE, HOME and HOMEDRIVE+HOMEPATH, and the account database's home
+   when HOME is unset; USERNAME, USER and LOGNAME, the login name (which can
+   be LNAME), and the account database's name when no login variable is set
+   (nk_platform_account_database); COMPUTERNAME, HOSTNAME and the host's own
+   name (nk_platform_host_name). */
 void player_report_environment_identity(PlayerReportEnvironment *env,
                                         PlayerReportIdentity *out);
 /* `in` with report_bundle.redact_text's rules: a home folder of `identity` in
    any spelling and any profile or home folder by shape as "~" (a generic one
    such as Public stays), a path on a drive, a WSL mount or a UNC share as
-   "<path>" up to a quote, < > | * ? ; , : or the end of its line, then the
+   "<path>" up to a delimiter, another path or the end of its line, then the
    account and machine names, as whole words, as "<user>" and "<host>".
-   Letters compare without case in ASCII only. A new string the caller frees,
+   Case-insensitive rules use Unicode as Python's regex does. The caller frees the new string,
    or NULL when memory runs out: never the raw text. */
 char *player_report_redact_text(const char *in, const PlayerReportIdentity *identity);
 /* The report for an explicit identity: what the tests use. */

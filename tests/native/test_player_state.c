@@ -4552,6 +4552,9 @@ static const char *const k_redaction_parity_homes[] = {
 static const char *const k_redaction_parity_users[] = {
     "astervale",
     "av",
+    "kate",
+    "alex",
+    "j\xC3\xB6rg",
 };
 static const char *const k_redaction_parity_hosts[] = {
     "ORBIT-PC7",
@@ -4574,7 +4577,13 @@ static const struct {
     {"C:\\Us" "ers\\Public\\Documents\\x", "C:\\Us" "ers\\Public\\Documents\\x"},
     {"D:\\Invented discs\\Blue Comet.iso", "<path>"},
     {"Opened 'D:\\Invented discs\\Blue.iso': not found", "Opened '<path>': not found"},
-    {"root E:/Orbit data/logs/game-SYNTH0001-last.txt, then stop", "root <path>, then stop"},
+    {"root E:/Orbit data/logs/game-SYNTH0001-last.txt; then stop", "root <path>; then stop"},
+    /* A comma belongs to a folder name; a second path on the line is replaced whole. */
+    {"D:\\Case,Smith\\disc.iso", "<path>"},
+    {"C:\\Us" "ers\\astervale,Smith\\disc.iso", "~\\disc.iso"},
+    {"E:\\Profiles\\astervale,Smith\\disc.iso", "<path>"},
+    {"open D:\\a failed E:\\b ERROR=13", "open <path> <path>"},
+    {"x D:\\a and C:\\Us" "ers\\Public\\y z", "x <path> C:\\Us" "ers\\Public\\y z"},
     {"\\\\NASBOX7\\share\\games\\x.iso", "<path>"},
     {"\\\\\\\\NASBOX7\\\\share", "<path>"},
     {"\\\\.\\D:\\x", "<path>"},
@@ -4589,8 +4598,59 @@ static const struct {
     {"disc ULUS10591 region NA, 2.5/3 frames at 60 fps", "disc ULUS10591 region NA, 2.5/3 frames at 60 fps"},
     {"src/player/main.c:2389 and https://example.invalid/page", "src/player/main.c:2389 and https://example.invalid/page"},
     {"time 12:30:44, a/b and /usr/lib/x", "time 12:30:44, a/b and /usr/lib/x"},
+    /* IGNORECASE as Python's re applies it: the Kelvin sign (U+212A) is k, long s (U+017F)
+       is s, dotted and dotless I (U+0130, U+0131) are i, and other letters fold by case. */
+    {"owner=\xE2\x84\xAA" "ate", "owner=<user>"},
+    {"a\xC5\xBF" "tervale ran", "<user> ran"},
+    {"on ORB\xC4\xB0" "T-PC7 and orb\xC4\xB1" "t-pc7", "on <host> and <host>"},
+    {"J\xC3\x96RG and j\xC3\xB6rg", "<user> and <user>"},
+    {"C:\\U\xC5\xBF" "ers\\other\\x", "~\\x"},
+    {"E:\\Profiles\\a\xC5\xBF" "tervale\\games", "~\\games"},
+    /* A character that folds to an ASCII letter is part of the word; other letters are not. */
+    {"\xE2\x84\xAA" "alex and \xC3\xA9" "alex and alex\xC3\xA9",
+     "\xE2\x84\xAA" "alex and \xC3\xA9<user> and <user>\xC3\xA9"},
 };
 /* END report redaction parity vectors */
+
+static bool report_account_database_fixture(char *home, size_t home_size, char *user,
+                                            size_t user_size) {
+    snprintf(home, home_size, "%s", "/srv/astervale");
+    snprintf(user, user_size, "%s", "astervale");
+    return true;
+}
+
+/* With no HOME and no login variable set, the identity comes from the account database, as
+   Python's Path.home() and getpass.getuser() fall back to it (#4489). */
+static void test_report_identity_account_database_fallback(void) {
+    static const char *const names[] = {"HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "LOGNAME",
+                                        "USER", "LNAME", "USERNAME"};
+    enum { NAME_COUNT = sizeof(names) / sizeof(names[0]) };
+    char saved[NAME_COUNT][1024];
+    bool was_set[NAME_COUNT];
+    for (size_t i = 0; i < NAME_COUNT; ++i) {
+        const char *value = getenv(names[i]);
+        was_set[i] = value != NULL;
+        snprintf(saved[i], sizeof(saved[i]), "%s", value ? value : "");
+        set_environment_value(names[i], "");
+    }
+    g_player_state_test_account_database = report_account_database_fixture;
+    PlayerReportEnvironment env;
+    PlayerReportIdentity identity;
+    player_report_environment_identity(&env, &identity);
+    g_player_state_test_account_database = NULL;
+    for (size_t i = 0; i < NAME_COUNT; ++i) restore_environment_value(names[i], saved[i], was_set[i]);
+    bool home_found = false, user_found = false;
+    for (size_t i = 0; i < identity.home_count; ++i)
+        home_found = home_found || strcmp(identity.home_dirs[i], "/srv/astervale") == 0;
+    for (size_t i = 0; i < identity.user_count; ++i)
+        user_found = user_found || strcmp(identity.user_names[i], "astervale") == 0;
+    assert(home_found && user_found);
+    char *out = player_report_redact_text("opened /srv/astervale/games/x.iso for astervale",
+                                          &identity);
+    assert(out != NULL);
+    assert(strcmp(out, "opened ~/games/x.iso for <user>") == 0);
+    free(out);
+}
 
 static void test_report_redaction_parity_vectors(void) {
     const PlayerReportIdentity identity = {
@@ -4701,8 +4761,8 @@ static void test_error_cards_are_plain(void) {
         char expected[NATIVE_TEST_PATH_MAX + 160];
         assert(shown != NULL);
         snprintf(expected, sizeof(expected), "Log file: %s\n", shown);
-        if (report_run_log[0] != '\0' && report_run_log[1] == ':')
-            assert(strcmp(shown, "<path>") == 0);   /* a drive path: the build root's */
+        /* This build directory may be inside the home. The separate synthetic log-path
+           case below guarantees an outside path independently of the environment. */
         free(shown);
         char *log_line = strstr(report, "\nLog file: ");
         assert(log_line != NULL);
@@ -4755,13 +4815,13 @@ static void test_error_cards_are_plain(void) {
                  "Stopped at unsupported-import-scenetadhocinit on ORBIT-PC7");
         snprintf(app->last_error.details, sizeof(app->last_error.details),
                  "Couldn't read 'E:\\Orbit data\\games\\Blue Comet.iso': not found\n"
-                 "Mirror at \\\\NASBOX7\\share\\psp, retried 2 times\n"
+                 "Mirror at \\\\NASBOX7\\share\\psp; retried 2 times\n"
                  "Opened C:\\Us" "ers\\astervale\\Documents\\notes.txt for astervale");
         assert(player_app_format_error_report_with(app, "v0.0.1", &identity,
                                                    report, sizeof(report)) > 0);
         assert(strstr(report, "Reason: Stopped at unsupported-import-scenetadhocinit on <host>\n"));
         assert(strstr(report, "Details: Couldn't read '<path>': not found\n"
-                              "Mirror at <path>, retried 2 times\n"
+                              "Mirror at <path>; retried 2 times\n"
                               "Opened ~\\Documents\\notes.txt for <user>\n") != NULL);
         assert(strstr(report, "Last boot events:\n"
                               "  BOOT_EVENT phase=open reason=disc path=<path>\n"
@@ -4775,8 +4835,7 @@ static void test_error_cards_are_plain(void) {
         for (size_t i = 0; i < sizeof(leaks) / sizeof(leaks[0]); ++i)
             assert(strstr(report, leaks[i]) == NULL);
 
-        /* A log file outside the profile shows as a placeholder (a WSL mount spelling,
-           which no host here has, so opening it reads nothing). */
+        /* A log file on the invented WSL mount is outside the only supplied home (C:). */
         char saved_log[sizeof(app->last_error.log_file_path)];
         memcpy(saved_log, app->last_error.log_file_path, sizeof(saved_log));
         snprintf(app->last_error.log_file_path, sizeof(app->last_error.log_file_path),
@@ -4786,6 +4845,107 @@ static void test_error_cards_are_plain(void) {
         assert(strstr(report, "\nLog file: <path>\n") != NULL);
         assert(strstr(report, "Orbit") == NULL);
         memcpy(app->last_error.log_file_path, saved_log, sizeof(saved_log));
+
+        /* A boot event longer than the line buffer is left out with a note, never copied as
+           a fragment cut before redaction: here the cut falls inside the host name, so the
+           fragment would end in "host=ORBIT", which no whole-name rule matches. */
+        {
+            char long_event[PLAYER_DEV_LOG_LINE_MAX * 2];
+            char log_text[PLAYER_DEV_LOG_LINE_MAX * 3];
+            static const char head[] = "BOOT_EVENT phase=pad pad=";
+            static const char tail[] = " host=ORBIT";
+            size_t cut = PLAYER_DEV_LOG_LINE_MAX - 1u;   /* what one read keeps */
+            size_t pad = cut - (sizeof(head) - 1u) - (sizeof(tail) - 1u);
+            memcpy(long_event, head, sizeof(head) - 1u);
+            memset(long_event + sizeof(head) - 1u, 'x', pad);
+            memcpy(long_event + sizeof(head) - 1u + pad, tail, sizeof(tail));
+            assert(strlen(long_event) == cut);
+            snprintf(log_text, sizeof(log_text),
+                     "BOOT_EVENT phase=boot reason=entry\n%s-PC7 done\n"
+                     "BOOT_EVENT phase=stop reason=semantic-boundary issue=308\n", long_event);
+            write_text_file(report_run_log, log_text);
+            assert(player_app_format_error_report_with(app, "v0.0.1", &identity,
+                                                       report, sizeof(report)) > 0);
+            assert(strstr(report, "Last boot events:\n"
+                                  "  BOOT_EVENT phase=boot reason=entry\n"
+                                  "  [a longer boot event was left out]\n"
+                                  "  BOOT_EVENT phase=stop reason=semantic-boundary issue=308\n"));
+            assert(strstr(report, "ORBIT") == NULL && strstr(report, "phase=pad") == NULL);
+        }
+
+        /* Names are masked in free text, never in the diagnostic identifiers: an account
+           named like the failure code and a host named like the disc ID leave both. */
+        {
+            static const char commit[] = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+            const char *const colliding_users[] = {"runtime_semantic_boundary", "01.07",
+                                                  "f123456789ab", commit};
+            static const char *const colliding_hosts[] = {"TEST00042"};
+            const PlayerReportIdentity colliding = {homes, 1u, colliding_users, 4u,
+                                                    colliding_hosts, 1u};
+            assert(strlen(commit) == 40u);
+            bool saved_about_launch = app->last_error.about_launch;
+            char saved_package[sizeof(app->last_error.launch_package)];
+            char saved_runtime[sizeof(app->last_error.launch_runtime_source)];
+            memcpy(saved_package, app->last_error.launch_package, sizeof(saved_package));
+            memcpy(saved_runtime, app->last_error.launch_runtime_source, sizeof(saved_runtime));
+            app->last_error.about_launch = true;
+            char saved_version[sizeof(app->games[0].disc_version)];
+            memcpy(saved_version, app->games[0].disc_version, sizeof(saved_version));
+            snprintf(app->games[0].disc_version, sizeof(saved_version), "01.07");
+            snprintf(app->last_error.launch_package, sizeof(app->last_error.launch_package),
+                     "ready, identity f123456789ab");
+            snprintf(app->last_error.launch_runtime_source,
+                     sizeof(app->last_error.launch_runtime_source), "%s (TEST00042)", commit);
+            snprintf(app->last_error.details, sizeof(app->last_error.details),
+                     "seen on TEST00042 as runtime_semantic_boundary");
+            assert(player_app_format_error_report_with(app, "v0.0.1", &colliding,
+                                                       report, sizeof(report)) > 0);
+            assert(strstr(report, "Code: RUNTIME_SEMANTIC_BOUNDARY\n") != NULL);
+            assert(strstr(report, "Disc ID: TEST00042\n") != NULL);
+            assert(strstr(report, "Disc version: 01.07\n") != NULL);
+            assert(strstr(report, "Package: ready, identity f123456789ab\n") != NULL);
+            char runtime_line[80];
+            snprintf(runtime_line, sizeof(runtime_line), "Runtime source: %s (<host>)\n", commit);
+            assert(strstr(report, runtime_line) != NULL);
+            assert(strstr(report, "Details: seen on <host> as <user>\n") != NULL);
+            app->last_error.about_launch = saved_about_launch;
+            memcpy(app->last_error.launch_package, saved_package, sizeof(saved_package));
+            memcpy(app->last_error.launch_runtime_source, saved_runtime, sizeof(saved_runtime));
+            memcpy(app->games[0].disc_version, saved_version, sizeof(saved_version));
+        }
+
+        /* Expansion past the caller's buffer keeps whole lines and says so on one last line;
+           no UTF-8 character is cut. */
+        {
+            static const char *const x_users[] = {"x"};
+            const PlayerReportIdentity x_identity = {homes, 1u, x_users, 1u, NULL, 0u};
+            char *details = app->last_error.details;
+            for (size_t i = 0; i < 2047u; ++i) details[i] = (i % 2u) ? ' ' : 'x';
+            details[2047] = '\0';
+            char small[PLAYER_ERROR_DETAILS_MAX + 4096];
+            size_t written = player_app_format_error_report_with(app, "v0.0.1", &x_identity,
+                                                                 small, sizeof(small));
+            assert(written == strlen(small) && written < sizeof(small));
+            static const char note[] = "[Report shortened: some details did not fit]\n";
+            assert(written >= sizeof(note) - 1u);
+            assert(strcmp(small + written - (sizeof(note) - 1u), note) == 0);
+            assert(strstr(small, "Details: ") == NULL);   /* never half a field */
+            assert(strstr(small, "Code: RUNTIME_SEMANTIC_BOUNDARY\n") != NULL);
+
+            /* Put the caller's old byte limit one byte into the first UTF-8 character. */
+            snprintf(details, sizeof(app->last_error.details), "\xC3\xA9 tail");
+            assert(player_app_format_error_report_with(app, "v0.0.1", &x_identity,
+                                                       report, sizeof(report)) > 0);
+            const char *utf8 = strstr(report, "\xC3\xA9");
+            assert(utf8 != NULL);
+            size_t cap = (size_t)(utf8 - report) + 2u;
+            assert(cap <= sizeof(small));
+            written = player_app_format_error_report_with(app, "v0.0.1", &x_identity, small,
+                                                          cap);
+            assert(written >= sizeof(note) - 1u && written < cap);
+            assert(strcmp(small + written - (sizeof(note) - 1u), note) == 0);
+            assert(strchr(small, '\xC3') == NULL && strchr(small, '\xA9') == NULL);
+        }
         memcpy(app->last_error.boundary_text, saved_reason, sizeof(saved_reason));
         app->last_error.details[0] = '\0';
     }
@@ -22787,6 +22947,7 @@ int main(int argc, char **argv) {
     test_bundled_prerequisite_build(self_executable);
     test_release_install_build_starts_no_outside_python(self_executable);
     test_report_redaction_parity_vectors();
+    test_report_identity_account_database_fallback();
     test_error_cards_are_plain();
     test_every_error_code_has_a_friendly_card();
     test_link_and_library_failures_are_cards();

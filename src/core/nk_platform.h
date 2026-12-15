@@ -194,6 +194,11 @@ bool nk_platform_os_description(char *out, size_t out_size);
  * so text meant for a public report can leave it out (#4489). False, with out empty, when the
  * host gives none or it does not fit. */
 bool nk_platform_host_name(char *out, size_t out_size);
+/* The current account's home folder and name from the account database (the password entry
+ * of the real user ID on POSIX, as Python's Path.home() and getpass.getuser() fall back to it),
+ * so text meant for a public report can leave them out (#4489). A value that is absent or
+ * does not fit is empty; false when neither value is available. */
+bool nk_platform_account_database(char *home, size_t home_size, char *user, size_t user_size);
 
 /* Per-user OS credential storage. Secrets are never written to a settings or other plain file.
  * Unsupported platforms return false and do not provide a file fallback. */

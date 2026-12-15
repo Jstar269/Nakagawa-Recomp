@@ -6338,15 +6338,6 @@ bool player_app_retry_from_error(PlayerApp *app) {
    a line boundary in the run's own log. */
 static const char k_player_native_crash_header[] = "=== PSP RECOMPILER CRASH REPORT ===";
 
-static void player_report_append(char *out, size_t out_size, size_t *used,
-                                 const char *label, const char *value) {
-    if (!value || !value[0] || *used + 1u >= out_size) return;
-    int written = snprintf(out + *used, out_size - *used, "%s%s\n", label, value);
-    if (written < 0) return;
-    size_t room = out_size - *used - 1u;
-    *used += (size_t)written < room ? (size_t)written : room;
-}
-
 /* The report link's redaction (Copy details uses player_report_redact_text): the
    profile folder as "~" (the display rewrite the Settings paths use), then the user name, as a
    whole word anywhere else, as "<user>" (the developer log's rewrite). */
@@ -6367,9 +6358,9 @@ static void player_report_redact(const char *in, const char *profile, const char
    the same order: each known home folder in any spelling as "~"; a Windows, WSL or file-URL
    profile folder of any account, and a Linux or macOS home of any account, as "~" (a generic
    profile such as Public keeps its name); a path on a drive, a WSL /mnt mount or a UNC share
-   as "<path>" up to a quote, < > | * ? ; , : or the end of its line; then the account names as
-   "<user>" and the machine names as "<host>", as whole words. Letters compare without case in
-   ASCII only. tools/test_report_bundle.py runs the shared vectors in
+   as "<path>" up to a delimiter, another path or the end of its line; then the
+   account names as "<user>" and the machine names as "<host>", as whole words under Python's
+   Unicode regex case rules. tools/test_report_bundle.py runs the shared vectors in
    tests/native/test_player_state.c against both, so the two cannot drift. */
 
 typedef struct {
@@ -6415,14 +6406,181 @@ static size_t player_redact_seps(const char *s) {
     return n;
 }
 
-/* The length of `word` at s, compared with or without ASCII case; 0 when it is not there. */
-static size_t player_redact_lit(const char *s, const char *word, size_t n, bool icase) {
-    for (size_t i = 0; i < n; ++i) {
-        if (s[i] == '\0') return 0;
-        if (icase ? player_redact_lower(s[i]) != player_redact_lower(word[i]) : s[i] != word[i])
-            return 0;
+/* The character at s as a code point, with its length in bytes: 0 and 0 at the end. A byte
+   that does not start a valid UTF-8 sequence stands for itself, 0xDC00 + byte, which folds to
+   nothing else. */
+static uint32_t player_redact_cp(const char *s, size_t *len) {
+    const unsigned char *u = (const unsigned char *)s;
+    uint32_t cp;
+    size_t n;
+    if (u[0] == 0) { *len = 0; return 0; }
+    if (u[0] < 0x80) { *len = 1; return u[0]; }
+    if (u[0] >= 0xC2 && u[0] <= 0xDF) { cp = u[0] & 0x1Fu; n = 2; }
+    else if (u[0] >= 0xE0 && u[0] <= 0xEF) { cp = u[0] & 0x0Fu; n = 3; }
+    else if (u[0] >= 0xF0 && u[0] <= 0xF4) { cp = u[0] & 0x07u; n = 4; }
+    else { *len = 1; return 0xDC00u + u[0]; }
+    for (size_t k = 1; k < n; ++k) {
+        if ((u[k] & 0xC0u) != 0x80u) { *len = 1; return 0xDC00u + u[0]; }
+        cp = (cp << 6) | (u[k] & 0x3Fu);
     }
-    return n;
+    if ((n == 3 && cp < 0x800u) || (n == 4 && (cp < 0x10000u || cp > 0x10FFFFu)) ||
+        (cp >= 0xD800u && cp <= 0xDFFFu)) {
+        *len = 1;
+        return 0xDC00u + u[0];
+    }
+    *len = n;
+    return cp;
+}
+
+/* Python's re.IGNORECASE equivalence (#4489): every character maps to the smallest member of
+   its class, from _sre.unicode_tolower and re._compiler._EXTRA_CASES (Unicode 17.0, Python
+   3.15). So the Kelvin sign, long s and dotted or dotless I fold to k, s and i, as they match in
+   the ZIP. Each row: first, last, the difference to add and the step between the characters it
+   covers. tools/test_report_bundle.py regenerates this table from the running Python and
+   compares it. */
+static const struct {
+    uint32_t first;
+    uint32_t last;
+    int32_t delta;
+    uint32_t step;
+} k_player_redact_fold[] = {
+/* BEGIN report redaction fold table */
+    {0x41u, 0x5Au, 32, 1u}, {0xC0u, 0xD6u, 32, 1u}, {0xD8u, 0xDEu, 32, 1u}, {0x100u, 0x12Eu, 1, 2u},
+    {0x130u, 0x130u, -199, 1u}, {0x131u, 0x131u, -200, 1u}, {0x132u, 0x136u, 1, 2u},
+    {0x139u, 0x147u, 1, 2u}, {0x14Au, 0x176u, 1, 2u}, {0x178u, 0x178u, -121, 1u},
+    {0x179u, 0x17Du, 1, 2u}, {0x17Fu, 0x17Fu, -268, 1u}, {0x181u, 0x181u, 210, 1u},
+    {0x182u, 0x184u, 1, 2u}, {0x186u, 0x186u, 206, 1u}, {0x187u, 0x187u, 1, 1u},
+    {0x189u, 0x18Au, 205, 1u}, {0x18Bu, 0x18Bu, 1, 1u}, {0x18Eu, 0x18Eu, 79, 1u},
+    {0x18Fu, 0x18Fu, 202, 1u}, {0x190u, 0x190u, 203, 1u}, {0x191u, 0x191u, 1, 1u},
+    {0x193u, 0x193u, 205, 1u}, {0x194u, 0x194u, 207, 1u}, {0x196u, 0x196u, 211, 1u},
+    {0x197u, 0x197u, 209, 1u}, {0x198u, 0x198u, 1, 1u}, {0x19Cu, 0x19Cu, 211, 1u},
+    {0x19Du, 0x19Du, 213, 1u}, {0x19Fu, 0x19Fu, 214, 1u}, {0x1A0u, 0x1A4u, 1, 2u},
+    {0x1A6u, 0x1A6u, 218, 1u}, {0x1A7u, 0x1A7u, 1, 1u}, {0x1A9u, 0x1A9u, 218, 1u},
+    {0x1ACu, 0x1ACu, 1, 1u}, {0x1AEu, 0x1AEu, 218, 1u}, {0x1AFu, 0x1AFu, 1, 1u},
+    {0x1B1u, 0x1B2u, 217, 1u}, {0x1B3u, 0x1B5u, 1, 2u}, {0x1B7u, 0x1B7u, 219, 1u},
+    {0x1B8u, 0x1B8u, 1, 1u}, {0x1BCu, 0x1BCu, 1, 1u}, {0x1C4u, 0x1C4u, 2, 1u},
+    {0x1C5u, 0x1C5u, 1, 1u}, {0x1C7u, 0x1C7u, 2, 1u}, {0x1C8u, 0x1C8u, 1, 1u},
+    {0x1CAu, 0x1CAu, 2, 1u}, {0x1CBu, 0x1DBu, 1, 2u}, {0x1DEu, 0x1EEu, 1, 2u},
+    {0x1F1u, 0x1F1u, 2, 1u}, {0x1F2u, 0x1F4u, 1, 2u}, {0x1F6u, 0x1F6u, -97, 1u},
+    {0x1F7u, 0x1F7u, -56, 1u}, {0x1F8u, 0x21Eu, 1, 2u}, {0x220u, 0x220u, -130, 1u},
+    {0x222u, 0x232u, 1, 2u}, {0x23Au, 0x23Au, 10795, 1u}, {0x23Bu, 0x23Bu, 1, 1u},
+    {0x23Du, 0x23Du, -163, 1u}, {0x23Eu, 0x23Eu, 10792, 1u}, {0x241u, 0x241u, 1, 1u},
+    {0x243u, 0x243u, -195, 1u}, {0x244u, 0x244u, 69, 1u}, {0x245u, 0x245u, 71, 1u},
+    {0x246u, 0x24Eu, 1, 2u}, {0x370u, 0x372u, 1, 2u}, {0x376u, 0x376u, 1, 1u},
+    {0x37Fu, 0x37Fu, 116, 1u}, {0x386u, 0x386u, 38, 1u}, {0x388u, 0x38Au, 37, 1u},
+    {0x38Cu, 0x38Cu, 64, 1u}, {0x38Eu, 0x38Fu, 63, 1u}, {0x391u, 0x398u, 32, 1u},
+    {0x399u, 0x399u, -84, 1u}, {0x39Au, 0x39Bu, 32, 1u}, {0x39Cu, 0x39Cu, -743, 1u},
+    {0x39Du, 0x3A1u, 32, 1u}, {0x3A3u, 0x3A3u, 31, 1u}, {0x3A4u, 0x3ABu, 32, 1u},
+    {0x3B9u, 0x3B9u, -116, 1u}, {0x3BCu, 0x3BCu, -775, 1u}, {0x3C3u, 0x3C3u, -1, 1u},
+    {0x3CFu, 0x3CFu, 8, 1u}, {0x3D0u, 0x3D0u, -30, 1u}, {0x3D1u, 0x3D1u, -25, 1u},
+    {0x3D5u, 0x3D5u, -15, 1u}, {0x3D6u, 0x3D6u, -22, 1u}, {0x3D8u, 0x3EEu, 1, 2u},
+    {0x3F0u, 0x3F0u, -54, 1u}, {0x3F1u, 0x3F1u, -48, 1u}, {0x3F4u, 0x3F4u, -60, 1u},
+    {0x3F5u, 0x3F5u, -64, 1u}, {0x3F7u, 0x3F7u, 1, 1u}, {0x3F9u, 0x3F9u, -7, 1u},
+    {0x3FAu, 0x3FAu, 1, 1u}, {0x3FDu, 0x3FFu, -130, 1u}, {0x400u, 0x40Fu, 80, 1u},
+    {0x410u, 0x42Fu, 32, 1u}, {0x460u, 0x480u, 1, 2u}, {0x48Au, 0x4BEu, 1, 2u},
+    {0x4C0u, 0x4C0u, 15, 1u}, {0x4C1u, 0x4CDu, 1, 2u}, {0x4D0u, 0x52Eu, 1, 2u},
+    {0x531u, 0x556u, 48, 1u}, {0x10A0u, 0x10C5u, 7264, 1u}, {0x10C7u, 0x10C7u, 7264, 1u},
+    {0x10CDu, 0x10CDu, 7264, 1u}, {0x13A0u, 0x13EFu, 38864, 1u}, {0x13F0u, 0x13F5u, 8, 1u},
+    {0x1C80u, 0x1C80u, -6222, 1u}, {0x1C81u, 0x1C81u, -6221, 1u}, {0x1C82u, 0x1C82u, -6212, 1u},
+    {0x1C83u, 0x1C84u, -6210, 1u}, {0x1C85u, 0x1C85u, -6211, 1u}, {0x1C86u, 0x1C86u, -6204, 1u},
+    {0x1C87u, 0x1C87u, -6180, 1u}, {0x1C89u, 0x1C89u, 1, 1u}, {0x1C90u, 0x1CBAu, -3008, 1u},
+    {0x1CBDu, 0x1CBFu, -3008, 1u}, {0x1E00u, 0x1E94u, 1, 2u}, {0x1E9Bu, 0x1E9Bu, -58, 1u},
+    {0x1E9Eu, 0x1E9Eu, -7615, 1u}, {0x1EA0u, 0x1EFEu, 1, 2u}, {0x1F08u, 0x1F0Fu, -8, 1u},
+    {0x1F18u, 0x1F1Du, -8, 1u}, {0x1F28u, 0x1F2Fu, -8, 1u}, {0x1F38u, 0x1F3Fu, -8, 1u},
+    {0x1F48u, 0x1F4Du, -8, 1u}, {0x1F59u, 0x1F5Fu, -8, 2u}, {0x1F68u, 0x1F6Fu, -8, 1u},
+    {0x1F88u, 0x1F8Fu, -8, 1u}, {0x1F98u, 0x1F9Fu, -8, 1u}, {0x1FA8u, 0x1FAFu, -8, 1u},
+    {0x1FB8u, 0x1FB9u, -8, 1u}, {0x1FBAu, 0x1FBBu, -74, 1u}, {0x1FBCu, 0x1FBCu, -9, 1u},
+    {0x1FBEu, 0x1FBEu, -7289, 1u}, {0x1FC8u, 0x1FCBu, -86, 1u}, {0x1FCCu, 0x1FCCu, -9, 1u},
+    {0x1FD3u, 0x1FD3u, -7235, 1u}, {0x1FD8u, 0x1FD9u, -8, 1u}, {0x1FDAu, 0x1FDBu, -100, 1u},
+    {0x1FE3u, 0x1FE3u, -7219, 1u}, {0x1FE8u, 0x1FE9u, -8, 1u}, {0x1FEAu, 0x1FEBu, -112, 1u},
+    {0x1FECu, 0x1FECu, -7, 1u}, {0x1FF8u, 0x1FF9u, -128, 1u}, {0x1FFAu, 0x1FFBu, -126, 1u},
+    {0x1FFCu, 0x1FFCu, -9, 1u}, {0x2126u, 0x2126u, -7517, 1u}, {0x212Au, 0x212Au, -8383, 1u},
+    {0x212Bu, 0x212Bu, -8262, 1u}, {0x2132u, 0x2132u, 28, 1u}, {0x2160u, 0x216Fu, 16, 1u},
+    {0x2183u, 0x2183u, 1, 1u}, {0x24B6u, 0x24CFu, 26, 1u}, {0x2C00u, 0x2C2Fu, 48, 1u},
+    {0x2C60u, 0x2C60u, 1, 1u}, {0x2C62u, 0x2C62u, -10743, 1u}, {0x2C63u, 0x2C63u, -3814, 1u},
+    {0x2C64u, 0x2C64u, -10727, 1u}, {0x2C67u, 0x2C6Bu, 1, 2u}, {0x2C6Du, 0x2C6Du, -10780, 1u},
+    {0x2C6Eu, 0x2C6Eu, -10749, 1u}, {0x2C6Fu, 0x2C6Fu, -10783, 1u}, {0x2C70u, 0x2C70u, -10782, 1u},
+    {0x2C72u, 0x2C72u, 1, 1u}, {0x2C75u, 0x2C75u, 1, 1u}, {0x2C7Eu, 0x2C7Fu, -10815, 1u},
+    {0x2C80u, 0x2CE2u, 1, 2u}, {0x2CEBu, 0x2CEDu, 1, 2u}, {0x2CF2u, 0x2CF2u, 1, 1u},
+    {0xA640u, 0xA648u, 1, 2u}, {0xA64Au, 0xA64Au, -35266, 1u}, {0xA64Bu, 0xA64Bu, -35267, 1u},
+    {0xA64Cu, 0xA66Cu, 1, 2u}, {0xA680u, 0xA69Au, 1, 2u}, {0xA722u, 0xA72Eu, 1, 2u},
+    {0xA732u, 0xA76Eu, 1, 2u}, {0xA779u, 0xA77Bu, 1, 2u}, {0xA77Du, 0xA77Du, -35332, 1u},
+    {0xA77Eu, 0xA786u, 1, 2u}, {0xA78Bu, 0xA78Bu, 1, 1u}, {0xA78Du, 0xA78Du, -42280, 1u},
+    {0xA790u, 0xA792u, 1, 2u}, {0xA796u, 0xA7A8u, 1, 2u}, {0xA7AAu, 0xA7AAu, -42308, 1u},
+    {0xA7ABu, 0xA7ABu, -42319, 1u}, {0xA7ACu, 0xA7ACu, -42315, 1u}, {0xA7ADu, 0xA7ADu, -42305, 1u},
+    {0xA7AEu, 0xA7AEu, -42308, 1u}, {0xA7B0u, 0xA7B0u, -42258, 1u}, {0xA7B1u, 0xA7B1u, -42282, 1u},
+    {0xA7B2u, 0xA7B2u, -42261, 1u}, {0xA7B3u, 0xA7B3u, 928, 1u}, {0xA7B4u, 0xA7C2u, 1, 2u},
+    {0xA7C4u, 0xA7C4u, -48, 1u}, {0xA7C5u, 0xA7C5u, -42307, 1u}, {0xA7C6u, 0xA7C6u, -35384, 1u},
+    {0xA7C7u, 0xA7C9u, 1, 2u}, {0xA7CBu, 0xA7CBu, -42343, 1u}, {0xA7CCu, 0xA7DAu, 1, 2u},
+    {0xA7DCu, 0xA7DCu, -42561, 1u}, {0xA7F5u, 0xA7F5u, 1, 1u}, {0xFB06u, 0xFB06u, -1, 1u},
+    {0xFF21u, 0xFF3Au, 32, 1u}, {0x10400u, 0x10427u, 40, 1u}, {0x104B0u, 0x104D3u, 40, 1u},
+    {0x10570u, 0x1057Au, 39, 1u}, {0x1057Cu, 0x1058Au, 39, 1u}, {0x1058Cu, 0x10592u, 39, 1u},
+    {0x10594u, 0x10595u, 39, 1u}, {0x10C80u, 0x10CB2u, 64, 1u}, {0x10D50u, 0x10D65u, 32, 1u},
+    {0x118A0u, 0x118BFu, 32, 1u}, {0x16E40u, 0x16E5Fu, 32, 1u}, {0x16EA0u, 0x16EB8u, 27, 1u},
+    {0x1E900u, 0x1E921u, 34, 1u},
+/* END report redaction fold table */
+};
+
+static uint32_t player_redact_fold(uint32_t cp) {
+    size_t lo = 0;
+    size_t hi = sizeof(k_player_redact_fold) / sizeof(k_player_redact_fold[0]);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        if (k_player_redact_fold[mid].first <= cp) lo = mid + 1u; else hi = mid;
+    }
+    if (lo == 0) return cp;
+    --lo;
+    if (cp > k_player_redact_fold[lo].last ||
+        (cp - k_player_redact_fold[lo].first) % k_player_redact_fold[lo].step != 0)
+        return cp;
+    return (uint32_t)((int32_t)cp + k_player_redact_fold[lo].delta);
+}
+
+/* The length at s of `word` (n bytes), compared byte for byte or, with `icase`, character by
+   character after folding; 0 when it is not there. */
+static size_t player_redact_lit(const char *s, const char *word, size_t n, bool icase) {
+    if (!icase) {
+        for (size_t i = 0; i < n; ++i) {
+            if (s[i] == '\0' || s[i] != word[i]) return 0;
+        }
+        return n;
+    }
+    size_t at = 0;
+    size_t w = 0;
+    while (w < n) {
+        size_t s_len, w_len;
+        uint32_t a = player_redact_cp(s + at, &s_len);
+        uint32_t b = player_redact_cp(word + w, &w_len);
+        if (s_len == 0 || w_len == 0 || player_redact_fold(a) != player_redact_fold(b)) return 0;
+        at += s_len;
+        w += w_len;
+    }
+    return at;
+}
+
+/* Whether the character at s is in [A-Za-z0-9] (and `_` with `underscore`): under `icase` as
+   the ZIP's IGNORECASE patterns see it, so a character that folds to an ASCII letter counts. */
+static bool player_redact_word_cp(uint32_t cp, bool icase, bool underscore) {
+    if (icase) cp = player_redact_fold(cp);
+    return cp < 0x80u && (player_redact_alnum((char)cp) || (underscore && cp == '_'));
+}
+
+/* The length at s of one [A-Za-z] character, folded under `icase`; 0 when there is none. */
+static size_t player_redact_letter(const char *s, bool icase) {
+    size_t len;
+    uint32_t cp = player_redact_cp(s, &len);
+    if (icase) cp = player_redact_fold(cp);
+    return len && cp < 0x80u && player_redact_alpha((char)cp) ? len : 0;
+}
+
+/* The code point before t+i, decoding back over UTF-8 continuation bytes; 0 at the start. */
+static uint32_t player_redact_cp_before(const char *t, size_t i) {
+    if (i == 0) return 0;
+    size_t start = i - 1;
+    while (start > 0 && i - start < 4u && ((unsigned char)t[start] & 0xC0u) == 0x80u) --start;
+    size_t len;
+    uint32_t cp = player_redact_cp(t + start, &len);
+    return start + len == i ? cp : 0xDC00u + (unsigned char)t[i - 1];
 }
 
 /* The lengths the optional `\\?\`, `\\.\` or `file:/+` prefix (and `/` when `slash`) can take
@@ -6433,11 +6591,12 @@ static size_t player_redact_prefixes(const char *s, bool icase, bool slash, size
     size_t count = 0;
     if (s[0] == '\\' && s[1] == '\\' && (s[2] == '?' || s[2] == '.') && s[3] == '\\')
         lens[count++] = 4;
-    if (player_redact_lit(s, "file:", 5, icase)) {
+    size_t file = player_redact_lit(s, "file:", 5, icase);
+    if (file) {
         size_t n = 0;
-        while (s[5 + n] == '/') ++n;
-        if (n >= 1) lens[count++] = 5 + n;
-        if (n >= 2) lens[count++] = 5 + n - 1;
+        while (s[file + n] == '/') ++n;
+        if (n >= 1) lens[count++] = file + n;
+        if (n >= 2) lens[count++] = file + n - 1;
     }
     if (slash && s[0] == '/') lens[count++] = 1;
     lens[count++] = 0;
@@ -6445,15 +6604,19 @@ static size_t player_redact_prefixes(const char *s, bool icase, bool slash, size
 }
 
 static bool player_redact_name_char(char c, bool backslash_ends) {
-    return c != '\0' && c != '/' && !(backslash_ends && c == '\\') &&
-           strchr("\"'<>|:*?,;(){}[]\r\n\t", c) == NULL;
+    return c != '\0' && c != '/' && (backslash_ends ? c != '\\' : c != ',') &&
+           strchr("\"'<>|:*?;(){}[]\r\n\t", c) == NULL;
 }
 
 static bool player_redact_generic_profile(const char *name, size_t n) {
     static const char *const generic[] = {"public", "default", "default user", "all users",
                                           "shared", "defaultuser0", "guest"};
     for (size_t i = 0; i < sizeof(generic) / sizeof(generic[0]); ++i) {
-        if (strlen(generic[i]) == n && player_redact_lit(name, generic[i], n, true)) return true;
+        /* Python's str.lower(): only ASCII letters here can equal these names. */
+        if (strlen(generic[i]) != n) continue;
+        size_t k = 0;
+        while (k < n && player_redact_lower(name[k]) == generic[i][k]) ++k;
+        if (k == n) return true;
     }
     return false;
 }
@@ -6466,8 +6629,11 @@ static bool player_redact_users_dir(const char *t, size_t i, size_t *end, bool *
         const char *s = t + i + prefixes[p];
         size_t drives[3];
         size_t drive_count = 0;
-        if (player_redact_lit(s, "/mnt/", 5, true) && player_redact_alpha(s[5])) drives[drive_count++] = 6;
-        if (player_redact_alpha(s[0]) && s[1] == ':') drives[drive_count++] = 2;
+        size_t mnt = player_redact_lit(s, "/mnt/", 5, true);
+        size_t letter = mnt ? player_redact_letter(s + mnt, true) : 0;
+        if (letter) drives[drive_count++] = mnt + letter;
+        letter = player_redact_letter(s, true);
+        if (letter && s[letter] == ':') drives[drive_count++] = letter + 1u;
         drives[drive_count++] = 0;
         for (size_t d = 0; d < drive_count; ++d) {
             const char *q = s + drives[d];
@@ -6560,6 +6726,41 @@ static bool player_redact_outside_start(const char *t, size_t i, size_t *end) {
     return false;
 }
 
+/* Where an outside path that starts its separators at t+from ends (_outside_path_end): at a
+   quote, < > | * ? ; : or the end of its line, or where another outside path starts, without
+   the spaces before that one, so a second path on the line is replaced whole. A comma does not
+   end it: a folder name can hold one. */
+static size_t player_redact_outside_end(const char *t, size_t from) {
+    size_t k = from;
+    for (; !strchr("\r\n\t\"'<>|:*?;", t[k]); ++k) {
+        size_t next_end;
+        if (player_redact_outside_start(t, k, &next_end)) {
+            while (k > from && t[k - 1] == ' ') --k;
+            return k;
+        }
+    }
+    return k;
+}
+
+/* str.strip() in the ZIP treats these Unicode characters as whitespace. */
+static bool player_redact_space(uint32_t cp) {
+    return (cp >= 0x09u && cp <= 0x0Du) || (cp >= 0x1Cu && cp <= 0x20u) ||
+           cp == 0x85u || cp == 0xA0u || cp == 0x1680u ||
+           (cp >= 0x2000u && cp <= 0x200Au) || cp == 0x2028u || cp == 0x2029u ||
+           cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u;
+}
+
+static const char *player_redact_trim(const char *s, size_t *n) {
+    size_t len;
+    while (player_redact_space(player_redact_cp(s, &len))) s += len;
+    size_t last = 0;
+    for (size_t at = 0; s[at]; at += len) {
+        if (!player_redact_space(player_redact_cp(s + at, &len))) last = at + len;
+    }
+    *n = last;
+    return s;
+}
+
 /* A known home folder (_path_regex), split into the components the pattern joins. */
 typedef struct {
     const char *text;   /* trimmed; `len` bytes */
@@ -6567,13 +6768,13 @@ typedef struct {
     bool drive;
 } PlayerRedactHome;
 
+static size_t player_redact_code_points(const char *s, size_t n);
+
 static bool player_redact_home_prepare(const char *home, PlayerRedactHome *out) {
-    const char *s = home;
-    size_t n = strlen(home);
-    while (n > 0 && isspace((unsigned char)s[0])) { ++s; --n; }
-    while (n > 0 && isspace((unsigned char)s[n - 1])) --n;
+    size_t n;
+    const char *s = player_redact_trim(home, &n);
     while (n > 0 && player_redact_sep(s[n - 1])) --n;
-    if (n < 3) return false;
+    if (player_redact_code_points(s, n) < 3) return false;
     out->text = s;
     out->len = n;
     out->drive = player_redact_alpha(s[0]) && s[1] == ':';
@@ -6598,12 +6799,16 @@ static bool player_redact_home_rest(const PlayerRedactHome *h, size_t at, const 
             if (seps == 0) return false;
             q += seps;
         }
-        if (!player_redact_lit(q, h->text + at, part, icase)) return false;
-        q += part;
+        size_t matched = player_redact_lit(q, h->text + at, part, icase);
+        if (!matched) return false;
+        q += matched;
         at += part;
         first = false;
     }
-    if (player_redact_alnum(*q) || *q == '_' || *q == '-') return false;
+    size_t next_len;
+    uint32_t next = player_redact_cp(q, &next_len);
+    if (player_redact_word_cp(next, icase, true) || next == '-' || (h->drive && next == ','))
+        return false;
     *out_end = q;
     return true;
 }
@@ -6617,12 +6822,13 @@ static bool player_redact_home_at(const char *t, size_t i, const PlayerRedactHom
             for (int mnt = 1; mnt >= 0; --mnt) {
                 const char *q = t + i + prefixes[p];
                 if (mnt) {
-                    if (!player_redact_lit(q, "/mnt/", 5, true)) continue;
-                    q += 5;
+                    size_t m = player_redact_lit(q, "/mnt/", 5, true);
+                    if (!m) continue;
+                    q += m;
                 }
-                if (player_redact_lower(q[0]) != player_redact_lower(h->text[0]) || q[1] != ':')
-                    continue;
-                if (player_redact_home_rest(h, 2, q + 2, true, true, &q_end)) {
+                size_t letter = player_redact_lit(q, h->text, 1, true);
+                if (!letter || q[letter] != ':') continue;
+                if (player_redact_home_rest(h, 2, q + letter + 1u, true, true, &q_end)) {
                     *end = (size_t)(q_end - t);
                     return true;
                 }
@@ -6637,14 +6843,17 @@ static bool player_redact_home_at(const char *t, size_t i, const PlayerRedactHom
     return true;
 }
 
-/* A name (_name_regex) at t+i: a whole word, without ASCII case. */
+/* A name (_name_regex) at t+i: a whole word under IGNORECASE, so the characters before and
+   after are judged after folding (a Kelvin sign next to the name makes it part of a word). */
 static bool player_redact_name_at(const char *t, size_t i, const char *name, size_t n,
                                   bool short_name, size_t *end) {
-    if (i > 0 && (player_redact_alnum(t[i - 1]) || (!short_name && t[i - 1] == '_'))) return false;
-    if (!player_redact_lit(t + i, name, n, true)) return false;
-    char next = t[i + n];
-    if (player_redact_alnum(next) || (!short_name && next == '_')) return false;
-    *end = i + n;
+    if (player_redact_word_cp(player_redact_cp_before(t, i), true, !short_name)) return false;
+    size_t matched = player_redact_lit(t + i, name, n, true);
+    if (!matched) return false;
+    size_t next_len;
+    if (player_redact_word_cp(player_redact_cp(t + i + matched, &next_len), true, !short_name))
+        return false;
+    *end = i + matched;
     return true;
 }
 
@@ -6704,7 +6913,7 @@ static char *player_redact_pass(const char *in, const PlayerRedactPass *pass) {
                         end = shape_end;    /* a generic profile folder keeps its name */
                     } else {
                         generic = false;
-                        end += strcspn(in + end, "\r\n\t\"'<>|:*?,;");
+                        end = player_redact_outside_end(in, end);
                     }
                 }
                 break;
@@ -6770,10 +6979,8 @@ char *player_report_redact_text(const char *in, const PlayerReportIdentity *iden
         size_t count = list == 0 ? id->user_count : id->host_count;
         player_redact_order(names, count, order);
         for (size_t k = 0; k < count; ++k) {
-            const char *name = names[order[k]];
-            size_t n = strlen(name);
-            while (n > 0 && isspace((unsigned char)name[0])) { ++name; --n; }
-            while (n > 0 && isspace((unsigned char)name[n - 1])) --n;
+            size_t n;
+            const char *name = player_redact_trim(names[order[k]], &n);
             if (n == 0) continue;
             pass = (PlayerRedactPass){PLAYER_REDACT_NAME, NULL, name, n,
                                       player_redact_code_points(name, n) < 3u,
@@ -6786,44 +6993,83 @@ char *player_report_redact_text(const char *in, const PlayerReportIdentity *iden
     return text;
 }
 
-/* The ZIP's Identity.from_environment, from the environment and the host's own name. */
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+bool (*g_player_state_test_account_database)(char *home, size_t home_size, char *user,
+                                             size_t user_size) = NULL;
+#endif
+
+static bool player_report_account_database(char *home, size_t home_size, char *user,
+                                           size_t user_size) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (g_player_state_test_account_database)
+        return g_player_state_test_account_database(home, home_size, user, user_size);
+#endif
+    return nk_platform_account_database(home, home_size, user, user_size);
+}
+
+static void player_report_add_identity(const char **values, size_t *count, const char *value) {
+    if (!value[0]) return;
+    for (size_t i = 0; i < *count; ++i) {
+        if (strcmp(values[i], value) == 0) return;
+    }
+    values[(*count)++] = value;
+}
+
+/* The ZIP's Identity.from_environment: Path.home() (HOME, else the account database on
+   POSIX), USERPROFILE, HOME and HOMEDRIVE+HOMEPATH; getpass.getuser() (LOGNAME, USER, LNAME
+   or USERNAME, else the account database), USERNAME, USER and LOGNAME; COMPUTERNAME,
+   HOSTNAME and the host's own name. So a service account with no HOME or USER set still has
+   its home folder and name masked (#4489). */
 void player_report_environment_identity(PlayerReportEnvironment *env, PlayerReportIdentity *out) {
     static const char *const home_vars[] = {"USERPROFILE", "HOME"};
+    static const char *const login_vars[] = {"LOGNAME", "USER", "LNAME", "USERNAME"};
     static const char *const user_vars[] = {"USERNAME", "USER", "LOGNAME"};
     static const char *const host_vars[] = {"COMPUTERNAME", "HOSTNAME"};
     memset(env, 0, sizeof(*env));
     memset(out, 0, sizeof(*out));
     size_t homes = 0, users = 0, hosts = 0;
-    for (size_t i = 0; i < 2; ++i) {
-        if (nk_platform_env_utf8(home_vars[i], env->homes[homes], sizeof(env->homes[0])) == 1 &&
-            env->homes[homes][0])
-            ++homes;
-    }
+    for (size_t i = 0; i < 2; ++i)
+        nk_platform_env_utf8(home_vars[i], env->homes[i], sizeof(env->homes[i]));
+    bool have_home = env->homes[1][0] != '\0';
     {
         char drive[16];
         char path[MAX_PATH_LEN];
         if (nk_platform_env_utf8("HOMEDRIVE", drive, sizeof(drive)) == 1 && drive[0] &&
             nk_platform_env_utf8("HOMEPATH", path, sizeof(path)) == 1 && path[0]) {
-            int written = snprintf(env->homes[homes], sizeof(env->homes[0]), "%s%s", drive, path);
-            if (written > 0 && (size_t)written < sizeof(env->homes[0])) ++homes;
-            else env->homes[homes][0] = '\0';
+            int written = snprintf(env->homes[2], sizeof(env->homes[2]), "%s%s", drive, path);
+            if (written < 0 || (size_t)written >= sizeof(env->homes[2])) env->homes[2][0] = '\0';
         }
     }
+    bool have_login = false;
+    for (size_t i = 0; i < 4 && !have_login; ++i) {
+        nk_platform_env_utf8(login_vars[i], env->users[0], sizeof(env->users[0]));
+        have_login = env->users[0][0] != '\0';
+    }
+    if (!have_home || !have_login) {
+        char db_user[sizeof(env->users[0])] = "";
+        player_report_account_database(env->homes[3], sizeof(env->homes[3]),
+                                       db_user, sizeof(db_user));
+        if (!have_login) memcpy(env->users[0], db_user, strlen(db_user) + 1u);
+        if (have_home) env->homes[3][0] = '\0';
+    }
+    /* Path.home() contributes the primary directory first, then the environment aliases. */
+    bool windows = nk_platform_host_kind() == NK_HOST_WINDOWS;
+    size_t primary = windows ? (env->homes[0][0] ? 0u : 2u) : (have_home ? 1u : 3u);
+    player_report_add_identity(env->home_ptrs, &homes, env->homes[primary]);
+    for (size_t i = 0; i < 3; ++i)
+        player_report_add_identity(env->home_ptrs, &homes, env->homes[i]);
+    player_report_add_identity(env->home_ptrs, &homes, env->homes[3]);
+    player_report_add_identity(env->user_ptrs, &users, env->users[0]);
     for (size_t i = 0; i < 3; ++i) {
-        if (nk_platform_env_utf8(user_vars[i], env->users[users], sizeof(env->users[0])) == 1 &&
-            env->users[users][0])
-            ++users;
+        nk_platform_env_utf8(user_vars[i], env->users[i + 1], sizeof(env->users[i + 1]));
+        player_report_add_identity(env->user_ptrs, &users, env->users[i + 1]);
     }
     for (size_t i = 0; i < 2; ++i) {
-        if (nk_platform_env_utf8(host_vars[i], env->hosts[hosts], sizeof(env->hosts[0])) == 1 &&
-            env->hosts[hosts][0])
-            ++hosts;
+        nk_platform_env_utf8(host_vars[i], env->hosts[i], sizeof(env->hosts[i]));
+        player_report_add_identity(env->host_ptrs, &hosts, env->hosts[i]);
     }
-    if (nk_platform_host_name(env->hosts[hosts], sizeof(env->hosts[0])) && env->hosts[hosts][0])
-        ++hosts;
-    for (size_t i = 0; i < homes; ++i) env->home_ptrs[i] = env->homes[i];
-    for (size_t i = 0; i < users; ++i) env->user_ptrs[i] = env->users[i];
-    for (size_t i = 0; i < hosts; ++i) env->host_ptrs[i] = env->hosts[i];
+    if (nk_platform_host_name(env->hosts[2], sizeof(env->hosts[2])))
+        player_report_add_identity(env->host_ptrs, &hosts, env->hosts[2]);
     out->home_dirs = env->home_ptrs;
     out->home_count = homes;
     out->user_names = env->user_ptrs;
@@ -6832,15 +7078,51 @@ void player_report_environment_identity(PlayerReportEnvironment *env, PlayerRepo
     out->host_count = hosts;
 }
 
-/* A report line with its value redacted first, so the line's own truncation can only cut
-   text that is already safe; a value that cannot be redacted is left out, visibly. */
-static void player_report_append_redacted(char *out, size_t out_size, size_t *used,
-                                          const char *label, const char *value,
-                                          const PlayerReportIdentity *identity) {
+/* A report line, "label value\n"; nothing for an empty value. */
+static void player_report_add(PlayerRedactBuf *report, const char *label, const char *value) {
     if (!value || !value[0]) return;
-    char *safe = player_report_redact_text(value, identity);
-    player_report_append(out, out_size, used, label,
-                         safe ? safe : "[left out: it could not be redacted]");
+    player_redact_put(report, label, strlen(label));
+    player_redact_put(report, value, strlen(value));
+    player_redact_put(report, "\n", 1);
+}
+
+/* A report line with its value redacted first, so no cut can reach text that is not redacted
+   yet; a value that cannot be redacted is left out, visibly. A diagnostic identifier (the
+   code, the disc ID and version, the package line) is redacted without the account and
+   machine names (#4489): an account named like a failure code or a host named like a disc ID
+   must not erase the fact the report exists to carry. Free text gets every rule. */
+static void player_report_add_redacted(PlayerRedactBuf *report, const char *label,
+                                       const char *value, const PlayerReportIdentity *identity,
+                                       bool names) {
+    if (!value || !value[0]) return;
+    PlayerReportIdentity paths_only = {0};
+    if (identity) {
+        paths_only = *identity;
+        paths_only.user_count = 0;
+        paths_only.host_count = 0;
+    }
+    char *safe = player_report_redact_text(value, names ? identity : &paths_only);
+    player_report_add(report, label, safe ? safe : "[left out: it could not be redacted]");
+    free(safe);
+}
+
+/* A recorded runtime source starts with a validated 40-digit lowercase commit hash
+   (nk_title_manifest.c). Everything after it, and every unrecognized record, is free text. */
+static void player_report_add_runtime_source(PlayerRedactBuf *report, const char *value,
+                                             const PlayerReportIdentity *identity) {
+    const char label[] = "Runtime source: ";
+    if (strspn(value, "0123456789abcdef") != 40u || strncmp(value + 40, " (", 2) != 0) {
+        player_report_add_redacted(report, label, value, identity, true);
+        return;
+    }
+    char *safe = player_report_redact_text(value + 40, identity);
+    if (safe) {
+        player_redact_put(report, label, sizeof(label) - 1u);
+        player_redact_put(report, value, 40u);
+        player_report_add(report, "", safe);
+    } else {
+        player_report_add(report, label, "[left out: it could not be redacted]");
+    }
     free(safe);
 }
 
@@ -6880,6 +7162,31 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
     return player_app_format_error_report_with(app, version, &identity, out, out_size);
 }
 
+/* The finished, redacted report into the caller's buffer. When it does not fit, whole lines
+   are kept (so no UTF-8 character and no field is cut in two) and one last line says the
+   report was shortened. */
+static size_t player_report_finish(const PlayerRedactBuf *report, char *out, size_t out_size) {
+    static const char shortened[] = "[Report shortened: some details did not fit]\n";
+    static const char failed[] = "[Report left out: there was not enough memory to build it]\n";
+    if (report->failed || !report->data) {
+        snprintf(out, out_size, "%s", failed);
+        return strlen(out);
+    }
+    if (report->len < out_size) {
+        memcpy(out, report->data, report->len + 1u);
+        return report->len;
+    }
+    size_t note = sizeof(shortened) - 1u;
+    size_t keep = out_size - 1u > note ? out_size - 1u - note : 0;
+    while (keep > 0 && report->data[keep - 1] != '\n') --keep;
+    memcpy(out, report->data, keep);
+    size_t room = out_size - 1u - keep;
+    size_t take = note < room ? note : room;
+    memcpy(out + keep, shortened, take);
+    out[keep + take] = '\0';
+    return keep + take;
+}
+
 size_t player_app_format_error_report_with(const PlayerApp *app, const char *version,
                                            const PlayerReportIdentity *identity,
                                            char *out, size_t out_size) {
@@ -6887,35 +7194,31 @@ size_t player_app_format_error_report_with(const PlayerApp *app, const char *ver
     out[0] = '\0';
     if (!app) return 0;
     const ErrorState *error = &app->last_error;
-    char raw[PLAYER_ERROR_DETAILS_MAX + 4096];
-    size_t used = 0;
-    raw[0] = '\0';
-    player_report_append(raw, sizeof(raw), &used, "", "Nakagawa Recomp problem report");
-    player_report_append_redacted(raw, sizeof(raw), &used, "Nakagawa Recomp ",
-                                  version && version[0] ? version : "(unknown version)", identity);
-    player_report_append_redacted(raw, sizeof(raw), &used, "System: ",
-                                  player_platform_name(), identity);
-    player_report_append_redacted(raw, sizeof(raw), &used, "Problem: ", error->title, identity);
-    player_report_append_redacted(raw, sizeof(raw), &used, "Code: ", error->error_code, identity);
+    PlayerRedactBuf report = {0};
+    player_redact_put(&report, "", 0);
+    player_report_add(&report, "", "Nakagawa Recomp problem report");
+    player_report_add_redacted(&report, "Nakagawa Recomp ",
+                               version && version[0] ? version : "(unknown version)", identity,
+                               true);
+    player_report_add_redacted(&report, "System: ", player_platform_name(), identity, true);
+    player_report_add_redacted(&report, "Problem: ", error->title, identity, true);
+    player_report_add_redacted(&report, "Code: ", error->error_code, identity, false);
     int index = player_app_error_subject_index(app, error);
     if (index >= 0) {
-        player_report_append_redacted(raw, sizeof(raw), &used, "Game: ",
-                                      app->games[index].title_name, identity);
+        player_report_add_redacted(&report, "Game: ", app->games[index].title_name, identity,
+                                   true);
     }
-    player_report_append_redacted(raw, sizeof(raw), &used, "Disc ID: ",
-                                  error->subject_disc_id, identity);
+    player_report_add_redacted(&report, "Disc ID: ", error->subject_disc_id, identity, false);
     if (index >= 0) {
-        player_report_append_redacted(raw, sizeof(raw), &used, "Disc version: ",
-                                      app->games[index].disc_version, identity);
+        player_report_add_redacted(&report, "Disc version: ", app->games[index].disc_version,
+                                   identity, false);
     }
     /* Beside the player's own commit on the version line (#2875). A card about a
        launch names the package that launch spawned, as it recorded it then (#2998);
        the library's stored status may be another build's by now. */
     if (error->about_launch) {
-        player_report_append_redacted(raw, sizeof(raw), &used, "Package: ",
-                                      error->launch_package, identity);
-        player_report_append_redacted(raw, sizeof(raw), &used, "Runtime source: ",
-                                      error->launch_runtime_source, identity);
+        player_report_add_redacted(&report, "Package: ", error->launch_package, identity, false);
+        player_report_add_runtime_source(&report, error->launch_runtime_source, identity);
     } else if (index >= 0) {
         const PlayerRuntimePackageCacheEntry *package =
             player_runtime_cache_for_game(app, &app->games[index]);
@@ -6923,37 +7226,34 @@ size_t player_app_format_error_report_with(const PlayerApp *app, const char *ver
             char line[128];
             player_package_report_line(package->status, package->package_identity, line,
                                        sizeof(line));
-            player_report_append_redacted(raw, sizeof(raw), &used, "Package: ", line, identity);
-            player_report_append_redacted(raw, sizeof(raw), &used, "Runtime source: ",
-                                          package->runtime_source, identity);
+            player_report_add_redacted(&report, "Package: ", line, identity, false);
+            player_report_add_runtime_source(&report, package->runtime_source, identity);
         }
     }
-    player_report_append_redacted(raw, sizeof(raw), &used, "Boundary: ",
-                                  error->stop_boundary, identity);
+    player_report_add_redacted(&report, "Boundary: ", error->stop_boundary, identity, true);
     {
         unsigned int issue = player_error_known_issue(error);
         if (issue != 0) {
             char line[16];
             snprintf(line, sizeof(line), "#%u", issue);
-            player_report_append(raw, sizeof(raw), &used, "Known issue: ", line);
+            player_report_add(&report, "Known issue: ", line);
         }
     }
-    player_report_append_redacted(raw, sizeof(raw), &used, "Stage: ",
-                                  error->failed_stage, identity);
-    player_report_append_redacted(raw, sizeof(raw), &used, "Reason: ",
-                                  error->boundary_text, identity);
-    player_report_append_redacted(raw, sizeof(raw), &used, "Details: ", error->details, identity);
+    player_report_add_redacted(&report, "Stage: ", error->failed_stage, identity, true);
+    player_report_add_redacted(&report, "Reason: ", error->boundary_text, identity, true);
+    player_report_add_redacted(&report, "Details: ", error->details, identity, true);
     /* The launch card summarizes long lists. Copy the same stock IDs the retry would use. */
-    player_report_append_redacted(raw, sizeof(raw), &used, "Save folders: ",
-                                  error->leave_out_saves, identity);
-    player_report_append_redacted(raw, sizeof(raw), &used, "Log file: ",
-                                  error->log_file_path, identity);
+    player_report_add_redacted(&report, "Save folders: ", error->leave_out_saves, identity, true);
+    player_report_add_redacted(&report, "Log file: ", error->log_file_path, identity, true);
     /* The last few boot events say how far the game got. They come from this
        error's own run log (logs/game-<disc>-last.txt, #1303), never from the
        developer log: that log spans every launch of the session and holds only
        the first lines of each run, so a run whose events came later showed the
-       previous game's events instead. */
+       previous game's events instead. An event longer than the line buffer is
+       left out with a note, never copied as a fragment cut before its redaction
+       (#4489): a name that crosses the cut would no longer match. */
     char events[8][PLAYER_DEV_LOG_LINE_MAX];
+    bool event_too_long[8] = {false};
     size_t event_count = 0;
     size_t event_next = 0;
     char renderer[32] = "";
@@ -6968,6 +7268,13 @@ size_t player_app_format_error_report_with(const PlayerApp *app, const char *ver
         while (fgets(chunk, sizeof(chunk), run_log)) {
             size_t len = strlen(chunk);
             bool line_ends = len > 0 && chunk[len - 1] == '\n';
+            bool whole_line = line_ends;
+            if (!line_ends) {
+                /* A line with no newline is whole only when the file ends with it. */
+                int next = fgetc(run_log);
+                if (next == EOF) whole_line = true;
+                else ungetc(next, run_log);
+            }
             if (at_line_start) {
                 /* The runtime's last-resort reporter (src/rt/driver.c, sr_crash_filter)
                    writes this exact header before its fault and register lines. Only a
@@ -6985,17 +7292,20 @@ size_t player_app_format_error_report_with(const PlayerApp *app, const char *ver
                 while (len > 0 && (chunk[len - 1] == '\n' || chunk[len - 1] == '\r')) {
                     chunk[--len] = '\0';
                 }
-                /* The game window's renderer: vulkan, gdi or offscreen. */
+                /* The game window's renderer: vulkan, gdi or offscreen, when the whole
+                   token is in this chunk. */
                 if (strncmp(chunk, window_prefix, sizeof(window_prefix) - 1u) == 0) {
                     const char *name = chunk + sizeof(window_prefix) - 1u;
                     size_t n = strcspn(name, " ");
-                    if (n > 0 && n < sizeof(renderer)) {
+                    if (n > 0 && n < sizeof(renderer) && (name[n] == ' ' || whole_line)) {
                         memcpy(renderer, name, n);
                         renderer[n] = '\0';
                     }
                 }
                 /* Keep the last eight: a ring, read back oldest first. */
-                memcpy(events[event_next], chunk, len + 1u);
+                event_too_long[event_next] = !whole_line;
+                if (whole_line) memcpy(events[event_next], chunk, len + 1u);
+                else events[event_next][0] = '\0';
                 event_next = (event_next + 1u) % 8u;
                 if (event_count < 8u) ++event_count;
             }
@@ -7004,20 +7314,22 @@ size_t player_app_format_error_report_with(const PlayerApp *app, const char *ver
         fclose(run_log);
     }
     if (native_crash_reported)
-        player_report_append(raw, sizeof(raw), &used, "Runtime: ", "reported a native crash");
-    player_report_append_redacted(raw, sizeof(raw), &used, "Renderer: ", renderer, identity);
+        player_report_add(&report, "Runtime: ", "reported a native crash");
+    player_report_add_redacted(&report, "Renderer: ", renderer, identity, true);
     if (event_count > 0) {
-        player_report_append(raw, sizeof(raw), &used, "", "Last boot events:");
+        player_report_add(&report, "", "Last boot events:");
         for (size_t i = 0; i < event_count; ++i) {
-            player_report_append_redacted(raw, sizeof(raw), &used, "  ",
-                                          events[(event_next + 8u - event_count + i) % 8u],
-                                          identity);
+            size_t slot = (event_next + 8u - event_count + i) % 8u;
+            if (event_too_long[slot]) {
+                player_report_add(&report, "  ", "[a longer boot event was left out]");
+            } else {
+                player_report_add_redacted(&report, "  ", events[slot], identity, true);
+            }
         }
     }
-    /* Every value was redacted before it was appended; cutting the finished text to the
-       caller's buffer can only shorten text that is already safe. */
-    snprintf(out, out_size, "%s", raw);
-    return strlen(out);
+    size_t written = player_report_finish(&report, out, out_size);
+    free(report.data);
+    return written;
 }
 
 /* ---- Report this game -------------------------------------------------------

@@ -23,6 +23,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pwd.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -505,6 +506,37 @@ bool nk_platform_host_name(char *out, size_t out_size) {
         return false;
     }
     return true;
+}
+
+bool nk_platform_account_database(char *home, size_t home_size, char *user, size_t user_size) {
+    if (!home || home_size == 0u || !user || user_size == 0u) return false;
+    home[0] = '\0';
+    user[0] = '\0';
+    long size = sysconf(_SC_GETPW_R_SIZE_MAX);
+    size_t buffer_size = size > 0 ? (size_t)size : 16384u;
+    struct passwd entry;
+    struct passwd *found = NULL;
+    char *buffer = NULL;
+    int status;
+    for (;;) {
+        char *grown = realloc(buffer, buffer_size);
+        if (!grown) {
+            free(buffer);
+            return false;
+        }
+        buffer = grown;
+        status = getpwuid_r(getuid(), &entry, buffer, buffer_size, &found);
+        if (status != ERANGE || buffer_size > (size_t)-1 / 2u) break;
+        buffer_size *= 2u;
+    }
+    if (status == 0 && found) {
+        if (found->pw_dir && strlen(found->pw_dir) < home_size)
+            memcpy(home, found->pw_dir, strlen(found->pw_dir) + 1u);
+        if (found->pw_name && strlen(found->pw_name) < user_size)
+            memcpy(user, found->pw_name, strlen(found->pw_name) + 1u);
+    }
+    free(buffer);
+    return home[0] || user[0];
 }
 
 bool nk_platform_credential_store_available(void) {

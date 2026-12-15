@@ -1137,8 +1137,8 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
    Review it before sharing. Report opens a prefilled page in your browser without posting."
 
 **The problem report** (Settings > Problem report, `settings_problem_report` in `scr_settings.c`) says before it
-starts what the ZIP holds and what it leaves out ("It masks some personal details and leaves out game files, saves
-and keys. Review it before sharing. Nothing is uploaded."), lists the files it would hold, and when it is written reminds the
+starts what the ZIP holds and what it leaves out ("It masks some personal details and leaves out game, save and key
+files. Review it before sharing. Nothing is uploaded."), lists the files it would hold, and when it is written reminds the
 user that GitHub issues are public. Its result line is `ready` when the report is written and `warning` when it
 could not be written or Python is missing, and the warning names what to run instead.
 
