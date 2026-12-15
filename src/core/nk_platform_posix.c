@@ -656,6 +656,42 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
     return true;
 }
 
+bool nk_platform_file_lock_probe_existing(const char *path, NkFileLockFailure *failure) {
+    NkFileLockFailure unused;
+    if (!failure) failure = &unused;
+    *failure = NK_FILE_LOCK_IO;
+    if (!path || !*path) return false;
+    /* No O_CREAT: a name that is gone is not a lock that was let go. An unlinked file keeps
+       its holder's flock, and a file made again here would be another one. */
+    int flags = O_RDWR;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = open(path, flags);
+    if (fd < 0) return false;
+    int rc;
+    do {
+        rc = flock(fd, LOCK_EX | LOCK_NB);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
+        if (errno == EWOULDBLOCK) *failure = NK_FILE_LOCK_HELD;
+        close(fd);
+        return false;
+    }
+    struct stat held;
+    struct stat named;
+    bool same = fstat(fd, &held) == 0 && held.st_nlink != 0 && lstat(path, &named) == 0 &&
+                named.st_dev == held.st_dev && named.st_ino == held.st_ino;
+    flock(fd, LOCK_UN);
+    close(fd);
+    if (!same) return false;
+    *failure = NK_FILE_LOCK_OK;
+    return true;
+}
+
 /* There is no single-instance guard on POSIX yet (#2006 added the Windows one): every start
    reports NK_INSTANCE_ACQUIRED, and a second player opens beside the first. */
 NkInstanceResult nk_platform_single_instance_acquire(NkSingleInstance *instance,

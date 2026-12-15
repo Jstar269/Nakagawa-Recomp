@@ -2634,22 +2634,49 @@ static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
     /* Permission bits do not stop root. */
     probe_blocked = probe_blocked && geteuid() != 0;
 #endif
+    /* The card puts the instruction first and the path last. At the size where the whole
+       lock path fits, it names the file; one byte less, it names the locks folder and speaks
+       of the lock files in it (never "this lock file" beside a folder), and only the path
+       is shortened. Failing before: the path came mid-sentence, so a long one cut off the
+       instruction, and a folder could be shown as "that file". */
+    static const char file_text[] =
+        "Nakagawa could not test a build lock, so it cannot tell whether a package build is "
+        "running. No files were removed. If no build is running, delete this lock file, then "
+        "try again: ";
+    static const char folder_text[] =
+        "Nakagawa could not test a lock file in this folder, so it cannot tell whether a "
+        "package build is running. No files were removed. If no build is running, delete the "
+        "build-package lock files in it, then try again: ";
+    char expected[sizeof(message)];
+    char fitting[sizeof(message)];
+    char short_by_one[sizeof(message)];
+    n = snprintf(expected, sizeof(expected), "%s%s", file_text, lock_path);
+    assert(n > 0 && (size_t)n < sizeof(expected));
+    const size_t exact = (size_t)n + 1u;
     bool refused = false;
+    bool refused_fitting = false;
+    bool refused_short = false;
     bool marker_kept = false;
     if (probe_blocked) {
         refused = !package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
                                                            message, sizeof(message));
+        refused_fitting = !package_builder_remove_downloaded_tools(
+            data_root, code, sizeof(code), fitting, exact);
+        refused_short = !package_builder_remove_downloaded_tools(
+            data_root, code, sizeof(code), short_by_one, exact - 1u);
         marker_kept = nk_platform_file_exists(marker);
     }
     assert(write_deny_end(&deny));
     if (probe_blocked) {
-        assert(refused);
+        assert(refused && refused_fitting && refused_short && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-        assert(strstr(message, "could not check whether a package build is running") != NULL);
-        assert(strstr(message, lock_path) != NULL);
-        assert(strstr(message, "If no build is running, delete that file, then try again.") != NULL);
-        assert(strstr(message, "No files were removed.") != NULL);
-        assert(marker_kept);
+        assert(strcmp(message, expected) == 0);
+        assert(strcmp(fitting, expected) == 0);
+        const size_t lead = sizeof(folder_text) - 1u;
+        assert(strncmp(short_by_one, folder_text, lead) == 0);
+        assert(strstr(short_by_one, "delete this lock file") == NULL);
+        assert(strlen(short_by_one) > lead &&
+               strncmp(short_by_one + lead, locks_dir, strlen(short_by_one) - lead) == 0);
     } else {
         printf("[PACKAGE_BUILDER_TEST] an unreadable build lock refuses the removal SKIP "
                "(permission bits do not stop this user)\n");
@@ -2669,6 +2696,17 @@ static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
  * could not examine (POSIX: a locks folder that can be listed but not searched) and a
  * listing that ended on an error (Windows: a name that is not valid UTF-16) were all
  * passed over, and the tools were removed. */
+typedef struct {
+    const char *target;
+    bool removed;
+} LockProbeRemoval;
+
+/* package_builder_test_set_lock_probe_hook: the lock was listed; remove it before the probe. */
+static void remove_lock_before_probe(const char *lock_path, void *ctx) {
+    LockProbeRemoval *removal = (LockProbeRemoval *)ctx;
+    if (strcmp(lock_path, removal->target) == 0 && remove(lock_path) == 0) removal->removed = true;
+}
+
 static void test_remove_tools_lock_scan_sees_every_entry(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest: tool removal lock scan sees every entry\n");
     char data_root[NK_MAX_PATH];
@@ -2785,7 +2823,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     assert(DeleteFileW(wide_entry));
     assert(!removed && marker_kept);
     assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-    assert(strstr(message, "could not read the list of build locks in") != NULL);
+    assert(strstr(message, "could not read the list of build locks") != NULL);
     assert(strstr(message, locks_dir) != NULL);
 #else
     n = snprintf(entry, sizeof(entry), "%s%cbuild-package-TEST80016.lock", locks_dir, sep);
@@ -2804,7 +2842,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     if (searchable_only_by_root) {
         assert(!removed && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-        assert(strstr(message, "could not look at the build lock") != NULL);
+        assert(strstr(message, "could not look at a build lock") != NULL);
         assert(strstr(message, entry) != NULL);
     } else {
         printf("[PACKAGE_BUILDER_TEST] an unsearchable locks folder refuses the removal SKIP "
@@ -2813,6 +2851,33 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     }
     assert(remove(entry) == 0);
 #endif
+
+    /* 4. A listed lock that is gone when probed: the check fails and the probe makes no
+          new file (a POSIX build keeps its lock on a file unlinked under it, and a lock on
+          a file made again would be another lock). The next try no longer lists it. The
+          test-only hook removes the file between the listing and the probe. Failing before:
+          the probe created the name again, took that new lock, and the tools went. */
+    n = snprintf(entry, sizeof(entry), "%s%cbuild-package-TEST80017.lock", locks_dir, sep);
+    assert(n > 0 && (size_t)n < sizeof(entry));
+    assert(touch_path(entry));
+    LockProbeRemoval vanish;
+    memset(&vanish, 0, sizeof(vanish));
+    vanish.target = entry;
+    package_builder_test_set_lock_probe_hook(remove_lock_before_probe, &vanish);
+    removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                      message, sizeof(message));
+    package_builder_test_set_lock_probe_hook(NULL, NULL);
+    marker_kept = nk_platform_file_exists(marker);
+    bool not_made_again = nk_platform_path_missing(entry);
+    NkFileLockFailure probe_failure = NK_FILE_LOCK_OK;
+    bool probe_free = nk_platform_file_lock_probe_existing(entry, &probe_failure);
+    bool still_missing = nk_platform_path_missing(entry);
+    if (!not_made_again || !still_missing) (void)remove(entry);
+    assert(vanish.removed && !removed && marker_kept);
+    assert(not_made_again && !probe_free && probe_failure == NK_FILE_LOCK_IO && still_missing);
+    assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
+    assert(strstr(message, "Nakagawa could not test a build lock") == message);
+    assert(strstr(message, entry) != NULL);
 
     /* Every leg undone: nothing holds a lock, and the tools go. */
     assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),

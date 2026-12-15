@@ -508,6 +508,13 @@ void package_builder_request_prerequisite_cancel(
 bool package_builder_remove_downloaded_tools(const char *data_root,
                                             char *error_code, size_t error_code_size,
                                             char *error_message, size_t error_message_size);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+/* Test only: package_builder_remove_downloaded_tools calls hook with each build lock's path
+   after the listing and before the probe, so a test can change the file in between. NULL
+   clears it. */
+void package_builder_test_set_lock_probe_hook(void (*hook)(const char *lock_path, void *ctx),
+                                              void *ctx);
+#endif
 /* Delete the shared library cache, <data_root>/cache/shared-libraries: the compiled
  * system libraries builds share (#1306), which live only there. A missing cache
  * counts as cleared. */

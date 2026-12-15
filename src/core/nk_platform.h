@@ -522,6 +522,13 @@ void nk_platform_single_instance_release(NkSingleInstance *instance);
    file each time this one locks it (lock->failure HELD), or the file cannot be opened or
    locked (IO). */
 bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned timeout_ms);
+/* Test once, without waiting, whether another holder keeps the lock on an existing file,
+   the same lock nk_platform_file_lock_acquire takes. Nothing is created: the file is
+   opened only when it exists (POSIX: never through a symlink), locked, and released at
+   once. True when it was free. False with *failure (may be NULL) HELD when another holder
+   keeps it, or IO when it cannot be opened or locked (a missing file included), or when
+   the name no longer opens the file that was locked (removed or replaced meanwhile). */
+bool nk_platform_file_lock_probe_existing(const char *path, NkFileLockFailure *failure);
 /* Release a lock; one not held is left alone. */
 void nk_platform_file_lock_release(NkFileLock *lock);
 /* Close this reference without unlocking: on POSIX a child that inherited the locked

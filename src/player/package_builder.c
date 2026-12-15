@@ -1546,9 +1546,21 @@ typedef struct {
     const char *locks_dir;
     bool held;
     PackageBuildLockProblem problem; /* the first one; a held lock still wins */
+    bool problem_is_file;            /* problem_path is the lock itself, not its folder */
     char problem_path[NK_MAX_PATH];
     char disc_id[16];
 } PackageBuildLockScan;
+
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+static void (*s_lock_probe_hook)(const char *lock_path, void *ctx);
+static void *s_lock_probe_hook_ctx;
+
+void package_builder_test_set_lock_probe_hook(void (*hook)(const char *lock_path, void *ctx),
+                                              void *ctx) {
+    s_lock_probe_hook = hook;
+    s_lock_probe_hook_ctx = ctx;
+}
+#endif
 
 /* Every spelling the building side can lock through: on case-insensitive storage (Windows,
    and macOS by default) Python's open of build-package-<DISC>.lock reaches a file stored as
@@ -1572,10 +1584,51 @@ static bool package_build_lock_name(const char *name, size_t *id_start, size_t *
 }
 
 static void package_build_lock_problem(PackageBuildLockScan *scan,
-                                       PackageBuildLockProblem problem, const char *path) {
+                                       PackageBuildLockProblem problem, const char *path,
+                                       bool is_file) {
     if (scan->problem != PACKAGE_LOCK_SCAN_CLEAR) return;
     scan->problem = problem;
+    scan->problem_is_file = is_file;
     snprintf(scan->problem_path, sizeof(scan->problem_path), "%s", path);
+}
+
+/* The refusal card: what failed and what to do come first and the path last, so a long
+   path can only shorten itself, never the instruction. A lock whose full path does not
+   fit is named by its folder, and the card then speaks of the lock files in that folder. */
+static void package_build_lock_card(const PackageBuildLockScan *scan, char *out, size_t size) {
+    const char *file_text;
+    const char *folder_text;
+    if (scan->problem == PACKAGE_LOCK_SCAN_LIST_FAILED) {
+        file_text = folder_text =
+            "Nakagawa could not read the list of build locks, so it cannot tell whether a "
+            "package build is running. No files were removed. Check that your account can "
+            "open this folder, then try again: ";
+    } else if (scan->problem == PACKAGE_LOCK_SCAN_OPEN_FAILED) {
+        file_text =
+            "Nakagawa could not test a build lock, so it cannot tell whether a package build "
+            "is running. No files were removed. If no build is running, delete this lock "
+            "file, then try again: ";
+        folder_text =
+            "Nakagawa could not test a lock file in this folder, so it cannot tell whether a "
+            "package build is running. No files were removed. If no build is running, delete "
+            "the build-package lock files in it, then try again: ";
+    } else {
+        file_text =
+            "Nakagawa could not look at a build lock, so it cannot tell whether a package "
+            "build is running. No files were removed. It may be a link, which Nakagawa does "
+            "not follow, or its folder may not let your account open it. When no build is "
+            "running, delete this lock file or fix its folder's permissions, then try again: ";
+        folder_text =
+            "Nakagawa could not look at a lock file in this folder, so it cannot tell whether "
+            "a package build is running. No files were removed. It may be a link, which "
+            "Nakagawa does not follow, or the folder may not let your account open it. When "
+            "no build is running, delete its build-package lock files or fix its "
+            "permissions, then try again: ";
+    }
+    bool name_file = scan->problem_is_file &&
+                     strlen(file_text) + strlen(scan->problem_path) < size;
+    snprintf(out, size, "%s%s", name_file ? file_text : folder_text,
+             name_file || !scan->problem_is_file ? scan->problem_path : scan->locks_dir);
 }
 
 /* A build lock whose entry the listing would not open: a link (Python's open follows it,
@@ -1590,8 +1643,9 @@ static bool package_build_lock_skipped(const char *name, void *ctx) {
     char path[NK_MAX_PATH];
     int n = snprintf(path, sizeof(path), "%s%c%s", scan->locks_dir,
                      nk_platform_path_separator(), name);
+    bool fits = n >= 0 && (size_t)n < sizeof(path);
     package_build_lock_problem(scan, PACKAGE_LOCK_SCAN_NOT_EXAMINED,
-                               n < 0 || (size_t)n >= sizeof(path) ? scan->locks_dir : path);
+                               fits ? path : scan->locks_dir, fits);
     return true;
 }
 
@@ -1605,23 +1659,25 @@ static bool package_build_lock_visit(const char *name, bool is_dir, void *ctx) {
     int n = snprintf(path, sizeof(path), "%s%c%s", scan->locks_dir,
                      nk_platform_path_separator(), name);
     if (n < 0 || (size_t)n >= sizeof(path)) {
-        package_build_lock_problem(scan, PACKAGE_LOCK_SCAN_OPEN_FAILED, scan->locks_dir);
+        package_build_lock_problem(scan, PACKAGE_LOCK_SCAN_OPEN_FAILED, scan->locks_dir, false);
         return true;
     }
-    NkFileLock lock;
-    if (nk_platform_file_lock_acquire(&lock, path, 0u)) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (s_lock_probe_hook) s_lock_probe_hook(path, s_lock_probe_hook_ctx);
+#endif
+    /* Open existing only: the probe never makes a lock file. */
+    NkFileLockFailure failure;
+    if (nk_platform_file_lock_probe_existing(path, &failure)) {
         /* Nobody holds it: a finished or crashed build left the file, and the OS
            released its lock with its process. */
-        nk_platform_file_lock_release(&lock);
         return true;
     }
-    if (lock.failure != NK_FILE_LOCK_HELD) {
-        /* Removed since the listing (and the folder refused the probe's new file): no
-           build holds a lock through a name that is gone. */
-        if (nk_platform_path_missing(path)) return true;
+    if (failure != NK_FILE_LOCK_HELD) {
         /* It cannot be opened or tested, so it may still be held by a build: the check
-           fails, and the scan goes on in case another lock is held. */
-        package_build_lock_problem(scan, PACKAGE_LOCK_SCAN_OPEN_FAILED, path);
+           fails, and the scan goes on in case another lock is held. That includes a name
+           listed above and gone now: a POSIX build keeps its lock on a file unlinked under
+           it, so a missing name proves nothing. The next try no longer lists it. */
+        package_build_lock_problem(scan, PACKAGE_LOCK_SCAN_OPEN_FAILED, path, true);
         return true;
     }
     scan->held = true;
@@ -1662,13 +1718,13 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
     memset(&scan, 0, sizeof(scan));
     scan.locks_dir = locks_dir;
     if (n < 0 || (size_t)n >= sizeof(locks_dir)) {
-        package_build_lock_problem(&scan, PACKAGE_LOCK_SCAN_LIST_FAILED, data_root);
+        package_build_lock_problem(&scan, PACKAGE_LOCK_SCAN_LIST_FAILED, data_root, false);
     } else if (!nk_platform_list_dir_report_skipped(locks_dir, package_build_lock_visit,
                                                    package_build_lock_skipped, &scan) &&
                !scan.held && !nk_platform_path_missing(locks_dir)) {
         /* The strict walk: a listing that stops on a read error, not at its normal end,
            may have missed a held lock. No locks folder means no build has run. */
-        package_build_lock_problem(&scan, PACKAGE_LOCK_SCAN_LIST_FAILED, locks_dir);
+        package_build_lock_problem(&scan, PACKAGE_LOCK_SCAN_LIST_FAILED, locks_dir, false);
     }
     if (scan.held) {
         if (error_code && error_code_size) snprintf(error_code, error_code_size, "TOOLS_IN_USE");
@@ -1692,27 +1748,7 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
     if (scan.problem != PACKAGE_LOCK_SCAN_CLEAR) {
         if (error_code && error_code_size) snprintf(error_code, error_code_size, "TOOLS_REMOVE_FAILED");
         if (error_message && error_message_size) {
-            if (scan.problem == PACKAGE_LOCK_SCAN_LIST_FAILED) {
-                snprintf(error_message, error_message_size,
-                    "Nakagawa could not check whether a package build is running: it could "
-                    "not read the list of build locks in %s. Check that your account can "
-                    "open that folder, then try again. No files were removed.",
-                    scan.problem_path);
-            } else if (scan.problem == PACKAGE_LOCK_SCAN_OPEN_FAILED) {
-                snprintf(error_message, error_message_size,
-                    "Nakagawa could not check whether a package build is running: it could "
-                    "not open the build lock %s to test it. If no build is running, delete "
-                    "that file, then try again. No files were removed.",
-                    scan.problem_path);
-            } else {
-                snprintf(error_message, error_message_size,
-                    "Nakagawa could not check whether a package build is running: it could "
-                    "not look at the build lock %s. It may be a link, which Nakagawa does "
-                    "not follow, or your account may not be allowed to open the folder it "
-                    "is in. When no build is running, delete it or fix that folder's "
-                    "permissions, then try again. No files were removed.",
-                    scan.problem_path);
-            }
+            package_build_lock_card(&scan, error_message, error_message_size);
         }
         return false;
     }

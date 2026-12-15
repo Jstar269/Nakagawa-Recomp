@@ -6586,8 +6586,8 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
         "remove the build tools.";
 #if defined(_WIN32) || defined(_WIN64)
     static const char *const paused_notice =
-        "The downloaded build tools were removed. When the build queue builds its next game, "
-        "it will ask to download them again first.";
+        "The downloaded build tools were removed. The queue's next build looks for tools "
+        "again and may ask to download them.";
 #else
     static const char *const paused_notice = "The downloaded build tools were removed.";
 #endif
@@ -10380,8 +10380,11 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
     assert(!nk_platform_dir_exists(path));
 
     /* A paused queue with a game still to build, and downloaded tools beside the bundle:
-       removing them leaves the bundle, which the next build uses without a download, so
-       the notice promises none. Failing before: it said the queue would ask to download. */
+       removing them leaves the bundle, which the next build uses without a download. The
+       notice promises no download and is chosen without probing the bundle (no Python is
+       started on Settings' thread): on Windows it says tools will be looked for again.
+       Failing before: the first fix said the queue would ask to download, and the second
+       ran the bundle check to pick the plain sentence. */
     assert(nk_platform_mkdir_p(path));
     write_bundle_state_file(user_root, "prerequisites/installed.json", "{}");
     PlayerRebuildQueue saved_queue = app->rebuild_queue;
@@ -10396,7 +10399,13 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
     player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
     player_app_remove_prerequisites(app);
     assert(app->active_view == VIEW_SETTINGS);
+#if defined(_WIN32) || defined(_WIN64)
+    assert(strcmp(app->settings_notice,
+                  "The downloaded build tools were removed. The queue's next build looks for "
+                  "tools again and may ask to download them.") == 0);
+#else
     assert(strcmp(app->settings_notice, "The downloaded build tools were removed.") == 0);
+#endif
     assert(!nk_platform_dir_exists(path));
     app->rebuild_queue = saved_queue;
 
