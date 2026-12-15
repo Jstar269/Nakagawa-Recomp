@@ -3941,6 +3941,280 @@ class AndroidShowcaseBuildTests(unittest.TestCase):
                 self.assertEqual(android_package_manifest_problems(package), [])
 
 
+# Devices with 16 KB memory pages map a library's LOAD segments only at multiples of 16 KB, so a
+# library linked for 4 KB pages fails to load there and the app does not start (#4544).
+ANDROID_PAGE_ALIGN = 0x4000
+ANDROID_APK_LIBRARY_PREFIX = "lib/arm64-v8a/"
+# The APK whose arm64 libraries and zip layout AndroidPageAlignmentTests check (the release APK,
+# android/app/build/outputs/apk/release/app-release-unsigned.apk), and a staged arm64 jniLibs
+# folder (the toolchain's <nk.toolchain>/jniLibs/arm64-v8a). With ..._REQUIRED=1 a missing one fails.
+ANDROID_ALIGNMENT_APK = "NK_ANDROID_APK"
+ANDROID_ALIGNMENT_JNILIBS = "NK_ANDROID_JNILIBS"
+ANDROID_ALIGNMENT_REQUIRED = "NK_ANDROID_ALIGNMENT_REQUIRED"
+_PT_PHDR_SIZE = 56
+
+
+def _elf_head(handle: Any) -> bytes:
+    """The ELF header and program headers of the file open in `handle`, read from its start, so a
+    100 MB toolchain library is not read whole. A file that is not ELF64 yields its first 64 bytes."""
+    head = handle.read(64)
+    if len(head) < 64 or head[:4] != b"\x7fELF" or head[4] != 2:
+        return head
+    phoff = struct.unpack_from("<Q", head, 0x20)[0]
+    phentsize, phnum = struct.unpack_from("<HH", head, 0x36)
+    end = phoff + phentsize * phnum
+    return head + handle.read(end - 64) if 64 < end <= 1 << 20 else head
+
+
+def android_page_alignment_problems(name: str, head: bytes) -> list[str]:
+    """What keeps one arm64 library from loading on a device with 16 KB pages, one line each.
+
+    `head` holds the file from its start through its program headers (_elf_head). It must be a
+    little-endian ELF64 AArch64 object with a LOAD segment, and each LOAD segment's alignment (the
+    Align column of `llvm-readelf -lW`) must be a multiple of ANDROID_PAGE_ALIGN.
+    """
+    if len(head) < 64 or head[:4] != b"\x7fELF":
+        return [f"{name}: not an ELF file"]
+    if head[4] != 2 or head[5] != 1:
+        return [f"{name}: not a little-endian ELF64 object"]
+    machine = struct.unpack_from("<H", head, 18)[0]
+    if machine != _EM_AARCH64:
+        return [f"{name}: ELF machine {machine}, not AArch64 ({_EM_AARCH64})"]
+    phoff = struct.unpack_from("<Q", head, 0x20)[0]
+    phentsize, phnum = struct.unpack_from("<HH", head, 0x36)
+    if phnum and (phentsize < _PT_PHDR_SIZE or phoff + phentsize * phnum > len(head)):
+        return [f"{name}: its {phnum} program headers at {phoff:#x} are not readable"]
+    problems = []
+    loads = 0
+    for index in range(phnum):
+        kind, _flags, offset, _vaddr, _paddr, _filesz, _memsz, align = struct.unpack_from(
+            "<IIQQQQQQ", head, phoff + index * phentsize)
+        if kind != _PT_LOAD:
+            continue
+        loads += 1
+        if align < ANDROID_PAGE_ALIGN or align % ANDROID_PAGE_ALIGN:
+            problems.append(f"{name}: LOAD segment at offset {offset:#x} is aligned to {align:#x}, not a "
+                            f"multiple of {ANDROID_PAGE_ALIGN:#x}, so a device with 16 KB pages cannot load "
+                            "it (link with -Wl,-z,max-page-size=16384)")
+    if not loads:
+        problems.append(f"{name}: has no LOAD segment")
+    return problems
+
+
+def android_apk_alignment_problems(apk: Path) -> list[str]:
+    """android_page_alignment_problems for every lib/arm64-v8a/*.so the APK holds; an APK that
+    holds none is refused, so a wrong file or ABI never passes by checking nothing."""
+    problems = []
+    with zipfile.ZipFile(apk) as archive:
+        members = [info for info in archive.infolist()
+                   if info.filename.startswith(ANDROID_APK_LIBRARY_PREFIX) and info.filename.endswith(".so")]
+        for info in members:
+            with archive.open(info) as handle:
+                problems += android_page_alignment_problems(info.filename, _elf_head(handle))
+    if not members:
+        problems.append(f"{apk.name}: holds no {ANDROID_APK_LIBRARY_PREFIX}*.so")
+    return problems
+
+
+def android_jnilibs_alignment_problems(folder: Path) -> list[str]:
+    """android_page_alignment_problems for every *.so in a staged arm64 jniLibs folder; an empty
+    folder is refused."""
+    libraries = sorted(folder.glob("*.so"))
+    problems = []
+    for library in libraries:
+        with library.open("rb") as handle:
+            problems += android_page_alignment_problems(library.name, _elf_head(handle))
+    if not libraries:
+        problems.append(f"{folder}: holds no *.so")
+    return problems
+
+
+def android_zipalign_command(apk: Path) -> list[str] | None:
+    """`zipalign -c -P 16 -v 4 <apk>` from the build-tools the app builds with (buildToolsVersion
+    in android/app/build.gradle.kts) under ANDROID_HOME or ANDROID_SDK_ROOT, else from PATH.
+    -P 16 checks that each uncompressed .so starts on a 16 KB boundary, so the APK guards a later
+    switch from useLegacyPackaging (compressed libraries) to libraries mapped from the APK."""
+    gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+    version = re.search(r'buildToolsVersion = "([^"]+)"', gradle)
+    tool = None
+    for sdk in filter(None, (os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT"))):
+        for name in ("zipalign", "zipalign.exe"):
+            candidate = Path(sdk) / "build-tools" / (version.group(1) if version else "") / name
+            if version and candidate.is_file():
+                tool = str(candidate)
+                break
+        if tool:
+            break
+    tool = tool or shutil.which("zipalign")
+    return [tool, "-c", "-P", "16", "-v", "4", str(apk)] if tool else None
+
+
+def _elf_with_loads(*aligns: int, machine: int = _EM_AARCH64) -> bytes:
+    """An ELF64 header and one LOAD program header per alignment in `aligns`."""
+    header = bytearray(_elf_header(machine))
+    struct.pack_into("<Q", header, 0x20, 64)
+    struct.pack_into("<HH", header, 0x36, _PT_PHDR_SIZE, len(aligns))
+    program = b"".join(struct.pack("<IIQQQQQQ", _PT_LOAD, 5, index * 0x10000, index * 0x10000,
+                                   index * 0x10000, 0x100, 0x100, align)
+                       for index, align in enumerate(aligns))
+    return bytes(header) + program
+
+
+def _android_llvm_tool(name: str) -> str | None:
+    """An LLVM tool from NK_ANDROID_LLVM_BIN, the NDK the app builds with (ndkVersion) under
+    ANDROID_HOME or ANDROID_SDK_ROOT, else PATH."""
+    folders = [os.environ.get("NK_ANDROID_LLVM_BIN", "")]
+    gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+    ndk = re.search(r'ndkVersion = "([^"]+)"', gradle)
+    for sdk in filter(None, (os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT"))):
+        prebuilt = Path(sdk) / "ndk" / (ndk.group(1) if ndk else "") / "toolchains" / "llvm" / "prebuilt"
+        folders += [str(host / "bin") for host in sorted(prebuilt.glob("*"))] if ndk else []
+    for folder in filter(None, folders):
+        for candidate in (name, name + ".exe"):
+            if (Path(folder) / candidate).is_file():
+                return str(Path(folder) / candidate)
+    return shutil.which(name)
+
+
+class AndroidPageAlignmentCheckTests(unittest.TestCase):
+    """The 16 KB page check AndroidPageAlignmentTests applies, on synthetic and linked libraries:
+    each case it must refuse is refused, and what it must accept is accepted (#4544)."""
+
+    def test_load_segments_aligned_to_16_kb_or_more_pass(self) -> None:
+        self.assertEqual(android_page_alignment_problems("libok.so", _elf_with_loads(0x4000, 0x4000)), [])
+        self.assertEqual(android_page_alignment_problems("libok.so", _elf_with_loads(0x10000)), [])
+
+    def test_a_load_segment_aligned_below_16_kb_is_refused_by_name(self) -> None:
+        problems = android_page_alignment_problems("libfour.so", _elf_with_loads(0x4000, 0x1000))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("libfour.so: LOAD segment at offset 0x10000 is aligned to 0x1000", problems[0])
+        self.assertEqual(len(android_page_alignment_problems("libx.so", _elf_with_loads(0x2000, 0x1000))), 2)
+
+    def test_an_alignment_that_is_not_a_multiple_of_16_kb_is_refused(self) -> None:
+        self.assertEqual(len(android_page_alignment_problems("libodd.so", _elf_with_loads(0x6000))), 1)
+
+    def test_other_program_headers_are_not_load_segments(self) -> None:
+        head = bytearray(_elf_with_loads(0x4000, 0x1000))
+        struct.pack_into("<I", head, 64 + _PT_PHDR_SIZE, _PT_DYNAMIC)
+        self.assertEqual(android_page_alignment_problems("libdyn.so", bytes(head)), [])
+
+    def test_what_is_not_an_arm64_library_is_refused(self) -> None:
+        self.assertEqual(android_page_alignment_problems("libx.so", b"not an elf"), ["libx.so: not an ELF file"])
+        self.assertIn("not a little-endian ELF64", android_page_alignment_problems(
+            "libx.so", _elf_header(_EM_AARCH64, elf_class=1))[0])
+        self.assertIn("not AArch64", android_page_alignment_problems(
+            "libx.so", _elf_with_loads(0x4000, machine=62))[0])
+        self.assertEqual(android_page_alignment_problems("libx.so", _elf_with_loads()),
+                         ["libx.so: has no LOAD segment"])
+        self.assertIn("not readable", android_page_alignment_problems(
+            "libx.so", _elf_with_loads(0x4000)[:100])[0])
+
+    def test_the_apk_check_reads_every_arm64_library_and_only_those(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            apk = _fake_apk(Path(scratch) / "app.apk", {
+                "lib/arm64-v8a/libmain.so": _elf_with_loads(0x4000),
+                "lib/arm64-v8a/libnk_clang.so": _elf_with_loads(0x1000),
+                "lib/x86_64/libmain.so": b"another ABI",
+                "assets/toolchain/sysroot.tar": b"not a library"})
+            problems = android_apk_alignment_problems(apk)
+            self.assertEqual(len(problems), 1)
+            self.assertTrue(problems[0].startswith("lib/arm64-v8a/libnk_clang.so: LOAD segment"), problems)
+            empty = _fake_apk(Path(scratch) / "empty.apk", {"lib/x86_64/libmain.so": _elf_with_loads(0x4000)})
+            self.assertEqual(android_apk_alignment_problems(empty),
+                             ["empty.apk: holds no lib/arm64-v8a/*.so"])
+
+    def test_the_jnilibs_check_reads_every_library_in_the_folder(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            folder = Path(scratch)
+            self.assertEqual(android_jnilibs_alignment_problems(folder), [f"{folder}: holds no *.so"])
+            (folder / "libnk_lld.so").write_bytes(_elf_with_loads(0x4000) + bytes(0x200))
+            self.assertEqual(android_jnilibs_alignment_problems(folder), [])
+            (folder / "libpython3.15.so").write_bytes(_elf_with_loads(0x1000))
+            problems = android_jnilibs_alignment_problems(folder)
+            self.assertEqual(len(problems), 1)
+            self.assertTrue(problems[0].startswith("libpython3.15.so: LOAD segment"), problems)
+
+    def test_a_library_linked_for_4_kb_pages_is_refused_and_one_for_16_kb_passes(self) -> None:
+        """Real lld links: the check agrees with the Align column of `llvm-readelf -lW`."""
+        clang, readelf = _android_llvm_tool("clang"), _android_llvm_tool("llvm-readelf")
+        if clang is None or readelf is None:
+            self.skipTest("NOT_RUN: no clang and llvm-readelf (set NK_ANDROID_LLVM_BIN or ANDROID_HOME)")
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            root = Path(scratch)
+            (root / "x.c").write_text("int nk_align_probe(int v) { return v + 1; }\n", encoding="ascii")
+            for page, refused in ((4096, True), (16384, False)):
+                library = root / f"libpage{page}.so"
+                link = subprocess.run(
+                    [clang, "--target=aarch64-linux-android29", "-shared", "-nostdlib", "-fuse-ld=lld",
+                     f"-Wl,-z,max-page-size={page}", "-o", str(library), str(root / "x.c")],
+                    capture_output=True, text=True, check=False, timeout=120)
+                if link.returncode != 0 and "unable to find" in link.stderr + link.stdout:
+                    self.skipTest("NOT_RUN: this clang cannot link for Android: " + link.stderr.strip()[:200])
+                self.assertEqual(link.returncode, 0, link.stderr)
+                listing = subprocess.run([readelf, "-lW", str(library)], capture_output=True, text=True,
+                                         check=True, timeout=120).stdout
+                aligns = [int(line.split()[-1], 16) for line in listing.splitlines()
+                          if line.split()[:1] == ["LOAD"]]
+                with self.subTest(page=page):
+                    self.assertTrue(aligns)
+                    self.assertEqual(all(align < ANDROID_PAGE_ALIGN for align in aligns), refused, listing)
+                    with library.open("rb") as handle:
+                        problems = android_page_alignment_problems(library.name, _elf_head(handle))
+                    self.assertEqual(len(problems), len(aligns) if refused else 0, problems)
+
+    def test_zipalign_refuses_an_uncompressed_library_off_a_16_kb_boundary(self) -> None:
+        """The zip half of the check: `zipalign -c -P 16` refuses a stored .so that does not start
+        on a 16 KB boundary, and passes the same APK once `zipalign -P 16` has aligned it."""
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            apk = Path(scratch) / "stored.apk"
+            with zipfile.ZipFile(apk, "w", zipfile.ZIP_STORED) as archive:
+                archive.writestr("AndroidManifest.xml", b"x" * 1000)
+                archive.writestr("lib/arm64-v8a/libmain.so", _elf_with_loads(0x4000))
+            command = android_zipalign_command(apk)
+            if command is None:
+                self.skipTest("NOT_RUN: no zipalign (set ANDROID_HOME to an SDK with the build-tools)")
+            self.assertNotEqual(subprocess.run(command, capture_output=True, timeout=120).returncode, 0)
+            aligned = Path(scratch) / "aligned.apk"
+            subprocess.run([command[0], "-P", "16", "-f", "4", str(apk), str(aligned)],
+                           capture_output=True, check=True, timeout=120)
+            self.assertEqual(subprocess.run(command[:-1] + [str(aligned)], capture_output=True,
+                                            timeout=120).returncode, 0)
+
+
+class AndroidPageAlignmentTests(unittest.TestCase):
+    """Every arm64 library a built APK ships, and every library of a staged jniLibs folder, loads on
+    a device with 16 KB pages, and the APK passes `zipalign -c -P 16 -v 4` (#4544). Hosted CI builds
+    no release APK, so this runs where the release APK is built (docs/ANDROID_DEVELOPMENT.md, "The
+    release APK"); without the variables it reports NOT_RUN as a skip."""
+
+    def _named(self, variable: str, want_dir: bool) -> Path:
+        value = os.environ.get(variable, "")
+        path = Path(value)
+        if value and (path.is_dir() if want_dir else path.is_file()):
+            return path
+        reason = (f"NOT_RUN: {variable} names no {'folder' if want_dir else 'file'}"
+                  + (f" ({value})" if value else ""))
+        if os.environ.get(ANDROID_ALIGNMENT_REQUIRED) == "1":
+            raise AssertionError(f"{ANDROID_ALIGNMENT_REQUIRED}=1: {reason}")
+        self.skipTest(reason)
+
+    def test_every_arm64_library_in_the_apk_is_aligned_for_16_kb_pages(self) -> None:
+        self.assertEqual(android_apk_alignment_problems(self._named(ANDROID_ALIGNMENT_APK, False)), [])
+
+    def test_the_apk_passes_zipalign_with_16_kb_pages(self) -> None:
+        apk = self._named(ANDROID_ALIGNMENT_APK, False)
+        command = android_zipalign_command(apk)
+        if command is None:
+            if os.environ.get(ANDROID_ALIGNMENT_REQUIRED) == "1":
+                raise AssertionError(f"{ANDROID_ALIGNMENT_REQUIRED}=1: no zipalign")
+            self.skipTest("NOT_RUN: no zipalign (set ANDROID_HOME to an SDK with the build-tools)")
+        result = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(result.returncode, 0, (result.stdout + result.stderr)[-4000:])
+
+    def test_every_staged_jnilibs_library_is_aligned_for_16_kb_pages(self) -> None:
+        self.assertEqual(android_jnilibs_alignment_problems(self._named(ANDROID_ALIGNMENT_JNILIBS, True)), [])
+
+
 class AndroidDeviceFacingResourceTests(unittest.TestCase):
     """What a device reads from the app besides its code (#4017): the launcher icon, the
     backup and transfer rules, Game Mode, the Vulkan requirement, and the store texts."""

@@ -278,6 +278,24 @@ Android installs no unsigned APK: it is the file the owner signs offline, by
 compared by. Its version is the player's, as above. Unlike a debug build it keeps `TitleActivity`
 private and is not debuggable.
 
+Some newer phones use 16 KB memory pages, and on them a library whose loadable segments are aligned
+to only 4 KB does not load, so the app does not start
+([#4544](https://github.com/Jstar269/Nakagawa-Recomp/issues/4544)). Check the APK before it is
+signed or published:
+
+```bash
+NK_ANDROID_APK=android/app/build/outputs/apk/release/app-release-unsigned.apk \
+python -m unittest -v tools.test_android_build.AndroidPageAlignmentTests
+```
+
+It reads every `lib/arm64-v8a/*.so` in the APK and fails on any `LOAD` segment aligned to less
+than 0x4000 (the Align column of `llvm-readelf -lW`), and runs `zipalign -c -P 16 -v 4` on the APK
+from the build-tools under `ANDROID_HOME`. The APK compresses its libraries
+(`useLegacyPackaging`), so the zip check guards a later switch to libraries loaded from the APK
+itself. `NK_ANDROID_JNILIBS` names a staged `jniLibs/arm64-v8a` folder, such as the toolchain's
+under `nk.toolchain`, to check it before a build. Without the variables the tests report
+`NOT_RUN` as skips; `NK_ANDROID_ALIGNMENT_REQUIRED=1` makes that a failure.
+
 Gradle signs the release APK itself only when the builder names all four settings below, from
 outside the repository; the APK is then `app-release.apk`. This is for the owner's own signing
 machine: no keystore, password or alias is in the repository, its `gradle.properties` or CI.
