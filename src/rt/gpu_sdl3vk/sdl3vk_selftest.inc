@@ -1677,13 +1677,28 @@ static const bool *tkey_state(int *count) {
     return s_tkey_state;
 }
 
-static void tkey_set(SDL_Scancode sc, bool down) {
+static void tkey_event(SDL_Scancode sc, SDL_Keycode key, SDL_Keymod mod, bool down, bool repeat) {
     s_tkey_state[sc] = down;
     SDL_Event ev;
     SDL_zero(ev);
     ev.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
     ev.key.scancode = sc;
+    ev.key.key = key;
+    ev.key.mod = mod;
     ev.key.down = down;
+    ev.key.repeat = repeat;
+    SDL_PushEvent(&ev);
+}
+
+static void tkey_set(SDL_Scancode sc, bool down) {
+    tkey_event(sc, SDLK_UNKNOWN, SDL_KMOD_NONE, down, false);
+}
+
+static void tkey_text(const char *text) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = SDL_EVENT_TEXT_INPUT;
+    ev.text.text = text;
     SDL_PushEvent(&ev);
 }
 
@@ -1745,6 +1760,81 @@ static int sdl3vk_text_keys_selftest(void) {
     TKEY_CHECK(seen & start, "Enter pressed again after the keyboard closed is not START (0x%x)", seen);
     tkey_set(SDL_SCANCODE_RETURN, false);
     (void)mbtn_test_sample(&lx, &ly);
+
+    /* Real event pairs, through poll_input, with the OSK owning the keyboard. ENTER is
+     * the queue action the GUI dispatches as selecting the highlighted cell. */
+    sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+    for (int remap = 0; remap <= 1; remap++) {
+        if (remap) s_input_profile.psp_keys[NK_PSP_BTN_CROSS].primary = SDL_SCANCODE_V;
+        const SDL_Scancode sc = remap ? SDL_SCANCODE_V : SDL_SCANCODE_X;
+        const SDL_Keycode key = remap ? SDLK_V : SDLK_X;
+        const char *letter = remap ? "v" : "x";
+        Sdl3VkKeyEvent kev[8];
+        tkey_event(sc, key, SDL_KMOD_NONE, true, false);
+        tkey_text(letter);
+        seen = mbtn_test_sample(&lx, &ly);
+        int n = sdl3vk_take_key_events(kev, 8);
+        TKEY_CHECK(seen == 0, "%s Cross reached the guest (0x%x)", letter, seen);
+        TKEY_CHECK(n == 1 && kev[0].key == SDL3VK_KEY_ENTER,
+                   "%s Cross: expected one select and no text, got %d event(s), first %d",
+                   letter, n, n > 0 ? kev[0].key : -1);
+
+        tkey_event(sc, key, SDL_KMOD_LSHIFT, true, true);
+        tkey_text(remap ? "V" : "X");
+        seen = mbtn_test_sample(&lx, &ly);
+        n = sdl3vk_take_key_events(kev, 8);
+        TKEY_CHECK(seen == 0 && n == 0, "%s Cross repeat: guest=0x%x, queued %d event(s)",
+                   letter, seen, n);
+        tkey_event(sc, key, SDL_KMOD_NONE, false, false);
+    }
+    {
+        static const struct { SDL_Scancode sc; SDL_Keycode key; const char *text; int want; } pad[] = {
+            { SDL_SCANCODE_Q,      SDLK_Q,      "q", SDL3VK_KEY_CASE },
+            { SDL_SCANCODE_Z,      SDLK_Z,      "z", SDL3VK_KEY_ESCAPE },
+            { SDL_SCANCODE_RETURN, SDLK_RETURN, NULL, SDL3VK_KEY_TAB },
+            { SDL_SCANCODE_UP,     SDLK_UP,     NULL, SDL3VK_KEY_UP },
+            { SDL_SCANCODE_A,      SDLK_A,      "a", SDL3VK_KEY_NONE },  /* Square has no OSK action */
+        };
+        for (size_t i = 0; i < sizeof pad / sizeof pad[0]; i++) {
+            Sdl3VkKeyEvent kev[8];
+            tkey_event(pad[i].sc, pad[i].key, SDL_KMOD_NONE, true, false);
+            if (pad[i].text) tkey_text(pad[i].text);
+            tkey_event(pad[i].sc, pad[i].key, SDL_KMOD_NONE, false, false);
+            seen = mbtn_test_sample(&lx, &ly);
+            const int n = sdl3vk_take_key_events(kev, 8);
+            TKEY_CHECK(seen == 0 && (pad[i].want ? n == 1 && kev[0].key == pad[i].want : n == 0),
+                       "bound key %d: guest=0x%x, queued %d event(s), first %d, expected %d",
+                       pad[i].sc, seen, n, n > 0 ? kev[0].key : -1, pad[i].want);
+        }
+    }
+    {
+        Sdl3VkKeyEvent kev[8];
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false);
+        tkey_text("x");
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false);
+        tkey_event(SDL_SCANCODE_B, SDLK_B, SDL_KMOD_NONE, true, false);
+        tkey_text("b");
+        tkey_event(SDL_SCANCODE_B, SDLK_B, SDL_KMOD_NONE, false, false);
+        tkey_text("\xC3\xA9");     /* IME commit, no key event */
+        tkey_event(SDL_SCANCODE_V, SDLK_V, SDL_KMOD_LCTRL, true, false);
+        tkey_text("v");           /* one-character paste, even matching the mapped key */
+        tkey_event(SDL_SCANCODE_V, SDLK_V, SDL_KMOD_LCTRL, false, false);
+        SDL_Event edit = { .edit = { .type = SDL_EVENT_TEXT_EDITING, .text = "v" } };
+        SDL_PushEvent(&edit);
+        tkey_event(SDL_SCANCODE_V, SDLK_V, SDL_KMOD_NONE, true, false);
+        tkey_text("v");           /* committing a composition can produce the same character */
+        tkey_event(SDL_SCANCODE_V, SDLK_V, SDL_KMOD_NONE, false, false);
+        seen = mbtn_test_sample(&lx, &ly);
+        const int n = sdl3vk_take_key_events(kev, 8);
+        static const uint32_t want[] = { 'x', 'b', 0xE9u, 'v', 'v' };
+        TKEY_CHECK(seen == 0 && n == 5, "free text: guest=0x%x, queued %d event(s)", seen, n);
+        for (int i = 0; i < n && i < 5; i++)
+            TKEY_CHECK(kev[i].key == SDL3VK_KEY_TEXT && kev[i].codepoint == want[i],
+                       "free text %d: got key %d, U+%04X; wanted U+%04X",
+                       i, kev[i].key, (unsigned)kev[i].codepoint, (unsigned)want[i]);
+    }
+    sdl3vk_set_text_claim(0);
+    nk_input_profile_init_default(&s_input_profile);
 
     /* Typed text: each well-formed UTF-8 character is one SDL3VK_KEY_TEXT. A lead byte cut
      * short, a stray continuation byte, an overlong form, a surrogate and a value past

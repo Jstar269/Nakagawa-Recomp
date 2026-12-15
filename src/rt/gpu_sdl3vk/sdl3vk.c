@@ -1934,6 +1934,7 @@ static uint32_t s_button_pulse;
  * from s_button_pulse, which the guest's sample consumes, so both see every press. */
 static uint32_t s_pad_pulse;
 static int      s_text_claim;
+static bool     s_text_composing;
 /* Keyboard keys the on-screen keyboard has (sdl3vk.h, text entry): every key held while it
  * is open, and once it closes each key still held, until that key is let go or pressed anew.
  * The game sees none of them, so a key typed into the field, or the Enter that confirmed it,
@@ -1983,8 +1984,8 @@ static int screen_keyboard_shown(void) {
 }
 
 /* The editing keys the keyboard uses. Auto-repeat is kept for the movement and backspace
- * keys, as on a real keyboard; typing is not repeated. Enter on a physical keyboard types the
- * highlighted key, as Cross does; the system screen keyboard's Enter (Android's soft keyboard
+ * keys, as on a real keyboard. An unbound physical Enter types the highlighted key,
+ * as Cross does; the system screen keyboard's Enter (Android's soft keyboard
  * sends its Enter or Done as SDLK_RETURN) is that keyboard's "finished", so it is DONE (#4003):
  * a touch-only player has no other way to answer, and the grid's own OK row is under it. */
 static int text_entry_key(SDL_Keycode k, int screen_keyboard, int *repeats) {
@@ -2048,6 +2049,33 @@ uint32_t sdl3vk_map_key(const NkInputProfile *profile, int scancode) {
 static uint32_t keyboard_button(SDL_Scancode sc) {
     const NkInputProfile *prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
     return sdl3vk_map_key(prof, (int)sc);
+}
+
+/* Match the OSK's pad actions. A bound button with no OSK action still owns its key. */
+static void queue_osk_buttons(uint32_t buttons, bool repeat) {
+    static const struct { uint32_t bit; int key; bool repeats; } map[] = {
+        { NK_PSP_BTN_UP_BIT,       SDL3VK_KEY_UP,     true },
+        { NK_PSP_BTN_DOWN_BIT,     SDL3VK_KEY_DOWN,   true },
+        { NK_PSP_BTN_LEFT_BIT,     SDL3VK_KEY_LEFT,   true },
+        { NK_PSP_BTN_RIGHT_BIT,    SDL3VK_KEY_RIGHT,  true },
+        { NK_PSP_BTN_CROSS_BIT,    SDL3VK_KEY_ENTER,  false },
+        { NK_PSP_BTN_CIRCLE_BIT,   SDL3VK_KEY_ESCAPE, false },
+        { NK_PSP_BTN_START_BIT,    SDL3VK_KEY_TAB,    false },
+        { NK_PSP_BTN_LTRIGGER_BIT, SDL3VK_KEY_CASE,   false },
+        { NK_PSP_BTN_RTRIGGER_BIT, SDL3VK_KEY_CASE,   false },
+    };
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) {
+        if ((buttons & map[i].bit) && (!repeat || map[i].repeats))
+            key_queue_push(map[i].key, 0);
+    }
+}
+
+/* SDL's text event has no scancode or origin. Match only the immediate, identical single
+ * character from this window, using the current keyboard layout and modifiers. Never arm
+ * a match during composition or for clipboard shortcuts. */
+static uint32_t osk_key_echo(const SDL_KeyboardEvent *key) {
+    const SDL_Keycode ch = SDL_GetKeyFromScancode(key->scancode, key->mod, false);
+    return ch >= 0x20 && ch != 0x7F && ch <= 0x10FFFF ? ch : 0;
 }
 
 static uint32_t gamepad_button(Uint8 button) {
@@ -2325,9 +2353,13 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
 static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
     SDL_Event ev;
+    char key_echo[5] = {0};
+    SDL_WindowID echo_window = 0;
     sdl3vk_refresh_cutout();
     while (SDL_PollEvent(&ev)) {
         back_key_as_escape(&ev);
+        if (ev.type != SDL_EVENT_TEXT_INPUT) key_echo[0] = '\0';
+        if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) s_text_composing = false;
         /* Device bookkeeping and quit are the window's own, claimed or not. */
         switch (ev.type) {
         case SDL_EVENT_QUIT: s_quit_requested = 1; break;
@@ -2399,6 +2431,23 @@ static void poll_input_on_this_stack(void *arg) {
         }
         switch (ev.type) {
         case SDL_EVENT_KEY_DOWN:
+            if (s_text_claim == SDL3VK_TEXT_OSK) {
+                if (s_text_composing) break;
+                const bool soft_enter = (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) &&
+                                        screen_keyboard_shown();
+                if (!soft_enter && !(ev.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI))) {
+                    const uint32_t buttons = keyboard_button(ev.key.scancode);
+                    if (buttons) {
+                        queue_osk_buttons(buttons, ev.key.repeat);
+                        const uint32_t echo = osk_key_echo(&ev.key);
+                        if (echo) {
+                            *SDL_UCS4ToUTF8(echo, key_echo) = '\0';
+                            echo_window = ev.key.windowID;
+                        }
+                        break;
+                    }
+                }
+            }
             /* Esc and F1 ask for the pause and are consumed. While the on-screen keyboard is
              * open Esc cancels it instead; F1 still asks, and the scheduler refuses with the
              * keyboard reason. */
@@ -2432,8 +2481,15 @@ static void poll_input_on_this_stack(void *arg) {
                     key_queue_push(key, 0);
             }
             break;
+        case SDL_EVENT_TEXT_EDITING:
+            if (s_text_claim == SDL3VK_TEXT_OSK) s_text_composing = ev.edit.text && *ev.edit.text;
+            break;
         case SDL_EVENT_TEXT_INPUT:
-            if (s_text_claim) queue_text_utf8(ev.text.text);
+            if (s_text_claim && (!key_echo[0] || echo_window != ev.text.windowID ||
+                                 strcmp(key_echo, ev.text.text) != 0))
+                queue_text_utf8(ev.text.text);
+            key_echo[0] = '\0';
+            s_text_composing = false;
             break;
         case SDL_EVENT_MOUSE_MOTION:
             /* Where fingers are touch controls, the mouse SDL also makes of a finger is not
@@ -2808,10 +2864,11 @@ static void set_text_input_on_this_stack(void *arg) {
 
 /* Start or stop the window's text input with the keyboard. Claiming also clears any queued
  * keys, so a keyboard opened now does not act on keys pressed before it. */
-void sdl3vk_set_text_claim(int on) {
-    on = on != 0;
-    if (on == s_text_claim) return;
-    s_text_claim = on;
+void sdl3vk_set_text_claim(int mode) {
+    if (mode == s_text_claim) return;
+    int on = mode != SDL3VK_TEXT_NONE;
+    s_text_claim = mode;
+    s_text_composing = false;
     if (on) {
         s_key_head = 0;
         s_key_count = 0;
