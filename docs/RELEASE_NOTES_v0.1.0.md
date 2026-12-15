@@ -8,6 +8,58 @@ release qualification are tracked in [#2752](https://github.com/Jstar269/Nakagaw
 For the published release, see the [v0.0.4 release notes](RELEASE_NOTES_v0.0.4.md).
 The evidence the release must publish has its own unfilled form, the [v0.1.0 release evidence](RELEASE_EVIDENCE_v0.1.0.md).
 
+## Checking your download
+
+These steps are for the Windows ZIP, `nakagawa-recomp-0.1.0-windows-x64.zip`.
+
+v0.1.0 is not code-signed, so the first time you run `nakagawa_player.exe`, Windows SmartScreen may say
+"Windows protected your PC", because the file has no publisher signature. That warning is about the missing
+signature, not about anything found in the file. Don't turn SmartScreen or your antivirus off. Instead, before you
+choose **More info** and then **Run anyway**, check that the download is the one this project built:
+
+1. From the release page, also download `nakagawa-recomp-0.1.0-windows-x64.zip.sha256`, published next to the
+   ZIP, into the same folder. Before you extract the ZIP, open PowerShell in that folder and run this. It prints
+   `True` when the ZIP's SHA-256 matches the published one:
+
+   ```powershell
+   $Expected = (Get-Content .\nakagawa-recomp-0.1.0-windows-x64.zip.sha256 -Raw).Split(' ')[0]
+   (Get-FileHash .\nakagawa-recomp-0.1.0-windows-x64.zip -Algorithm SHA256).Hash -eq $Expected
+   ```
+
+2. After extracting, open PowerShell in the extracted folder (the one with `bin\` in it).
+   `SHA256SUMS.txt` there lists the SHA-256 of every file in the package. This checks each one and prints any
+   file that does not match, then the number of mismatches, which should be 0:
+
+   ```powershell
+   $Bad = 0
+   Get-Content .\SHA256SUMS.txt | ForEach-Object {
+       $Hash, $Name = $_ -split '  ', 2
+       if ((Get-FileHash -LiteralPath $Name -Algorithm SHA256).Hash.ToLower() -ne $Hash) { $Name; $Bad++ }
+   }
+   "Mismatches: $Bad"
+   ```
+
+3. With the [GitHub CLI](https://cli.github.com/), check that each file under `bin\` was built by this
+   repository's release workflow. Each file carries a signed build attestation. The GitHub CLI needs you to sign
+   in once first (`gh auth login`). Set `$Commit` to the full 40-character commit the release page names, then
+   check every file under `bin\`:
+
+   ```powershell
+   $Commit = '<the 40-character commit from the release page>'
+   Get-ChildItem .\bin -Recurse -File | ForEach-Object {
+       gh attestation verify $_.FullName --repo Jstar269/Nakagawa-Recomp `
+           --signer-workflow Jstar269/Nakagawa-Recomp/.github/workflows/provenance-attestation.yml `
+           --source-ref refs/heads/main --source-digest $Commit
+   }
+   ```
+
+If any check fails, don't run the file. Report it privately, as [`SECURITY.md`](../SECURITY.md#report-a-vulnerability)
+describes.
+
+These steps have no signature check for the checksum file: the repository does not hold the project's
+update-signing public keys yet, so there is no key to check a `.minisig` against
+([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#the-public-keys-in-the-build)).
+
 ## Android ARM64 (Experimental)
 
 The APK includes only the launcher, with no games or demos. You need an ARM64 device with Android 10 or later
