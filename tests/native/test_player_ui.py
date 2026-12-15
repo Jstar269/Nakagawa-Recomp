@@ -4968,7 +4968,8 @@ class NativePlayerUiTests(unittest.TestCase):
     TITLE_TO_PLAY_MODE = ("KEY_TAB", "WAIT_MS=80") * 4
     # The packaged TEST00006's page with Ace chosen on it, so its 60 FPS game-logic package is
     # what it would launch: Play mode steps Authentic, Enhanced, Ace (as the Enhanced walks do).
-    OPEN_TITLE_ACE = (*OPEN_TITLE, *TITLE_TO_PLAY_MODE,
+    # Authentic shows Get fonts and Hide between the actions and Play mode.
+    OPEN_TITLE_ACE = (*OPEN_TITLE, *TITLE_TO_PLAY_MODE, *(("KEY_TAB", "WAIT_MS=80") * 2),
                       *(("KEY_RETURN", "WAIT_MS=120") * 3), "WAIT_MS=200")
 
     @staticmethod
@@ -9540,10 +9541,10 @@ class NativePlayerUiTests(unittest.TestCase):
         Nothing is built: the press on Build is never made."""
         apk = str(ROOT / "build" / "synthetic-nakagawa.apk")
         # One game the user added (SCAL00000): the samples offer no Build for Android. Its
-        # page opens on Saves; Down passes the play mode to Build for Android, beside Add to
+        # page opens on Saves; Down passes Fonts and Play mode to Build for Android, beside Add to
         # Steam in the row under the cards.
         to_android = ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300",
-                      "KEY_DOWN", "WAIT_MS=80", "KEY_DOWN", "WAIT_MS=80")
+                      *self.DOWN_PAST_FONTS, "KEY_DOWN", "WAIT_MS=80")
         run = self.run_player(
             "library", (*to_android, "KEY_RETURN", "WAIT_MS=200", f"PICK_FILE={apk}",
                         "KEY_RETURN", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=200"),
@@ -9572,6 +9573,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # From the title page's first focus, Down reaches the ENHANCEMENTS card's Play mode button;
     # Right from there is Enhanced options.
     DOWN_TO_PLAY_MODE = ("KEY_DOWN", "WAIT_MS=80")
+    DOWN_PAST_FONTS = DOWN_TO_PLAY_MODE * 2
     TO_PLAY_OPTIONS = ("KEY_RIGHT", "WAIT_MS=80")
     # A library default of Enhanced, every part named (a part the block leaves out is off).
     LIBRARY_ENHANCED = {"enhanced": {"default": "enhanced", "af": "16", "text": "on",
@@ -9631,7 +9633,7 @@ class NativePlayerUiTests(unittest.TestCase):
         alone, and the library card's badge follows it."""
         presses = ("KEY_RETURN", "WAIT_MS=120") * 4
         run = self.next_ui_run(
-            "library", (*self.OPEN_FIRST, *self.DOWN_TO_PLAY_MODE, *presses),
+            "library", (*self.OPEN_FIRST, *self.DOWN_PAST_FONTS, *presses),
             wait_background=True)
         self.assertIn(self.TITLE_PLAY_MODE, self.focus_trail(run), "Down reaches Play mode")
         chosen = [mode for _, mode in self.play_badges(run, "TEST00005")]
@@ -9648,7 +9650,7 @@ class NativePlayerUiTests(unittest.TestCase):
         # A sample game never has a package (player_read_title_enhancement), so the packaged
         # case is the "ready" fixture's TEST00006, opened with Enter.
         packaged = self.next_ui_run(
-            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_TO_PLAY_MODE,
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
                       *presses),
             post_build_ready=True, wait_background=True,
             enhancement_packages={"TEST00006": "display-smoke-v1"})
@@ -9708,17 +9710,16 @@ class NativePlayerUiTests(unittest.TestCase):
                                     f"Missing full PLAY MODE ring above {divider}: {sorted(bands)}")
 
         # The step above must bring the Fonts card (player_app_font_note), the layout change
-        # this test is about: two Ups from Play mode pass PLAY and land on one of its buttons.
+        # this test is about: Up from Play mode reaches one of its buttons before PLAY.
         fonts = {str(0x200E), str(0x200F)}  # PLAYER_UI_ID_TITLE_FONT_NOTE_GET / _HIDE
         run = self.next_ui_run(
-            "ready", down + ("KEY_RETURN", "WAIT_MS=300", "KEY_UP", "WAIT_MS=120", "KEY_UP",
-                             "WAIT_MS=300"),
+            "ready", down + ("KEY_RETURN", "WAIT_MS=300", "KEY_UP", "WAIT_MS=300"),
             width=1280, height=720, post_build_ready=True, wait_background=True,
             settings=settings, enhancement_packages={"TEST00006": "display-smoke-v1"})
         trail = self.focus_trail(run)
         self.assertEqual(self.play_badges(run, "TEST00006"),
                          [("Ace", "Ace"), ("none", "Library default")])
-        self.assertIn(trail[-1], fonts, f"no Fonts card above PLAY: {trail}")
+        self.assertIn(trail[-1], fonts, f"no Fonts card below PLAY: {trail}")
 
     def test_next_ui_play_mode_step_keeps_a_later_move(self) -> None:
         """#4268. A move right after Enter on Play mode wins over the reveal that the step asks
@@ -9953,7 +9954,7 @@ class NativePlayerUiTests(unittest.TestCase):
         a copy in the user's data folder that declares it, reads Experimental."""
         # The "ready" fixture reads the title's package when its play mode changes, so the run
         # opens the title and steps Play mode once (to Authentic; the card stays for the package).
-        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_TO_PLAY_MODE,
+        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
                   "KEY_RETURN", "WAIT_MS=200")
         package = {"id": "fixture-60hz", "target_title_id": "display-smoke-v1"}
         released = {"experimental": False}
@@ -10069,7 +10070,7 @@ class NativePlayerUiTests(unittest.TestCase):
         settings = {"enhanced": dict(self.EVERY_PART_ON),
                     "title_play": {"TEST00006": {"mode": "authentic"}}}
         run = self.next_ui_run(
-            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_TO_PLAY_MODE,
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
                       *(("KEY_RETURN", "WAIT_MS=200") * steps)),
             post_build_ready=True, wait_background=True, settings=settings,
             enhancement_packages={"TEST00006": "display-smoke-v1"},
@@ -10099,7 +10100,7 @@ class NativePlayerUiTests(unittest.TestCase):
             "ready",
             # Open the title and step its Play mode to Enhanced, then Ace (with culling),
             # and let that build's check finish.
-            ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_TO_PLAY_MODE,
+            ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
              "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=800",
              # Back to the library, Settings (F1), its Play mode row opens the library's
              # Settings > Enhanced. Down from Graphics preset is Play mode, then the active

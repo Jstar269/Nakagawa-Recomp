@@ -9501,6 +9501,58 @@ static const NkUiDrawCmd *find_command(const NkUiDrawList *list, NkUiId id, int 
     return NULL;
 }
 
+static void test_title_play_then_fonts(void) {
+    static const struct { int w, h, pct; } sizes[] = {{1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
+    static const NkUiNavDir moves[] = {NK_UI_DIR_DOWN, NK_UI_DIR_RIGHT, NK_UI_DIR_LEFT, NK_UI_DIR_UP};
+    static const NkUiId order[] = {PLAYER_UI_ID_TITLE_PRIMARY, PLAYER_UI_ID_TITLE_FONT_NOTE_GET,
+                                    PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE, PLAYER_UI_ID_TITLE_FONT_NOTE_GET,
+                                    PLAYER_UI_ID_TITLE_PRIMARY};
+    const NkUiId package = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x26u);
+    const NkUiId header = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x28u);
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        NkUiViewport vp = launcher_viewport(sizes[i].w, sizes[i].h, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&vp);
+        NkUiTextBackend text = screen_test_text_backend();
+        NkUiConfig config = {0};
+        PlayerUiTitleModel model = {0};
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create the title navigation UI");
+        if (!ui) continue;
+        vp.text_size_pct = sizes[i].pct;
+        nk_ui_set_viewport(ui, &vp);
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        model.title = &k_titles[0];
+        model.font_note_text = PLAYER_FONT_NOTE_TEXT;
+        for (size_t step = 0; step < sizeof(order) / sizeof(order[0]); ++step) {
+            if (step) push_nav(ui, moves[step - 1]);
+            const NkUiDrawList *draw = NULL;
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_title(ui, &model);
+                draw = end_frame(ui);
+            }
+            char why[128];
+            snprintf(why, sizeof(why), "PLAY to Fonts and back at %dx%d step %zu: expected %04X, got %04X",
+                     sizes[i].w, sizes[i].h, step, order[step], nk_ui_focused(ui));
+            CHECK(nk_ui_focused(ui) == order[step], why);
+            if (!step) {
+                CHECK(find_command(draw, header, NK_UI_DRAW_RECTANGLE, 0u) &&
+                          !find_command(draw, package, NK_UI_DRAW_RECTANGLE, 0u),
+                      "READY appears under the title alone");
+            }
+        }
+        model.title = &k_titles[1];
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        CHECK(find_command(end_frame(ui), package, NK_UI_DRAW_RECTANGLE, 0u),
+              "Needs setup keeps the package chip");
+        nk_ui_destroy(ui);
+    }
+}
+
 static void test_wizard_summary_fits_the_card(void) {
     static const int widths[] = {960, 1280};
     static const int text_sizes[] = {90, 100, 125, 150};
@@ -14033,6 +14085,7 @@ int main(int argc, char **argv) {
     test_controller_mouse_aim();
     test_controller_binding_glyphs();
     test_version_line();
+    test_title_play_then_fonts();
     test_design_system_layout();
     test_title_with_a_running_game();
     test_title_enhancement_card();

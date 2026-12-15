@@ -642,8 +642,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                            package card describes the package. */
                         nk_ui_status_pill(ui, TITLE_ID_STATUS_PILL, "\xE2\x97\x8F", NK_UI_STR(TITLE_READY),
                                           theme->ready);
-                    } else if (title->library_status != NULL &&
-                               title->library_status[0] != '\0') {
+                    } else if (title->library_status != NULL && title->library_status[0] != '\0' &&
+                               (title->package_state != PLAYER_UI_PACKAGE_READY ||
+                                strcmp(title->library_status, NK_UI_STR(ADAPTER_LIBRARY_READY)) != 0)) {
+                        /* An older build can still play. Keep its warning here too. */
                         nk_ui_status_pill(ui, TITLE_ID_STATUS_PILL, title->status_marker,
                                           title->library_status, title->status_rgba);
                     }
@@ -763,53 +765,6 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                  NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
                     result = action(PLAYER_UI_ACTION_HIDE_RENDER_NOTICE, model->title_index,
                                     PLAYER_UI_PRIMARY_NONE);
-                }
-                nk_ui_end_container(ui);
-            }
-            /* The font note (owner request 2026-11-19): Authentic is the game as released, and
-               stand-in or replacement fonts are not, so the page says so in one sentence, with
-               the way to the PSP's own fonts and Hide. A fact in the page's own colours, never a
-               warning: nothing stops the game from starting, and it is never the default focus,
-               which stays on PLAY. */
-            if (model->font_note_text != NULL && model->font_note_text[0] != '\0' &&
-                nk_ui_card_begin(ui, TITLE_ID_FONT_NOTE, sizing_grow(), sizing_fit(),
-                                 NK_UI_SPACE_2)) {
-                nk_ui_eyebrow(ui, TITLE_ID_FONT_EYEBROW, NK_UI_STR(TITLE_FONTS_HEADING));
-                nk_ui_text_role(ui, TITLE_ID_FONT_TEXT, model->font_note_text, NK_UI_TYPE_BODY_S,
-                                theme->paper);
-                row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
-                row.align_y = NK_UI_ALIGN_CENTER;
-                {
-                    /* Full-size secondary buttons (NK_UI_CONTROL_HEIGHT, 44 px), as the
-                       ENHANCEMENTS card's: the small control is kept for the library's heading row
-                       and the on-screen keyboard (docs/PLAYER_UI_DESIGN.md, Accessibility). */
-                    NkUiFlowRow flow;
-                    const uint32_t flags = NK_UI_BUTTON_NOT_DEFAULT;
-                    /* Only a PC can find a PSP connected by USB: on Android the search lists
-                       drive roots the app cannot read, so there the note offers Choose font
-                       files on Settings > PSP fonts instead (#4034). */
-                    const bool pc = player_ui_host_is_pc(model->host);
-                    const char *get_label =
-                        pc ? NK_UI_STR(TITLE_GET_PSP_FONTS) : NK_UI_STR(TITLE_CHOOSE_FONTS);
-                    if (nk_ui_flow_begin(ui, &flow, TITLE_ID_FONT_ACTIONS, &row,
-                                         width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
-                                             2.0f * NK_UI_SPACE_5)) {
-                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, get_label, flags));
-                        if (nk_ui_button(ui,
-                                         pc ? PLAYER_UI_ID_TITLE_FONT_NOTE_GET
-                                            : PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE,
-                                         get_label, flags)) {
-                            result = action(pc ? PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS
-                                               : PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS,
-                                            model->title_index, PLAYER_UI_PRIMARY_NONE);
-                        }
-                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_HIDE), flags));
-                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE, NK_UI_STR(TITLE_HIDE), flags)) {
-                            result = action(PLAYER_UI_ACTION_HIDE_FONT_NOTE, model->title_index,
-                                            PLAYER_UI_PRIMARY_NONE);
-                        }
-                        nk_ui_flow_end(ui, &flow);
-                    }
                 }
                 nk_ui_end_container(ui);
             }
@@ -977,6 +932,56 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                     NK_UI_TYPE_BODY_S, theme->muted);
                     nk_ui_progress_bar(ui, TITLE_ID_START_BAR, bar > 40.0f ? bar : 40.0f,
                                        -1.0f, model->now_s);
+                }
+                nk_ui_end_container(ui);
+            }
+            /* The font note (owner request 2026-11-19): Authentic is the game as released, and
+               stand-in or replacement fonts are not, so the page says so in one sentence, with
+               the way to the PSP's own fonts and Hide. A fact in the page's own colours, never a
+               warning: nothing stops the game from starting, and it is never the default focus,
+               which stays on PLAY. */
+            if (model->font_note_text != NULL && model->font_note_text[0] != '\0' &&
+                nk_ui_card_begin(ui, TITLE_ID_FONT_NOTE, sizing_grow(), sizing_fit(),
+                                 NK_UI_SPACE_2)) {
+                nk_ui_eyebrow(ui, TITLE_ID_FONT_EYEBROW, NK_UI_STR(TITLE_FONTS_HEADING));
+                nk_ui_text_role(ui, TITLE_ID_FONT_TEXT, model->font_note_text, NK_UI_TYPE_BODY_S,
+                                theme->paper);
+                row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+                row.align_y = NK_UI_ALIGN_CENTER;
+                {
+                    /* Full-size secondary buttons (NK_UI_CONTROL_HEIGHT, 44 px), as the
+                       ENHANCEMENTS card's: the small control is kept for the library's heading row
+                       and the on-screen keyboard (docs/PLAYER_UI_DESIGN.md, Accessibility). */
+                    NkUiFlowRow flow;
+                    const uint32_t flags = NK_UI_BUTTON_NOT_DEFAULT;
+                    /* Only a PC can find a PSP connected by USB: on Android the search lists
+                       drive roots the app cannot read, so there the note offers Choose font
+                       files on Settings > PSP fonts instead (#4034). */
+                    const bool pc = player_ui_host_is_pc(model->host);
+                    const char *get_label =
+                        pc ? NK_UI_STR(TITLE_GET_PSP_FONTS) : NK_UI_STR(TITLE_CHOOSE_FONTS);
+                    if (nk_ui_flow_begin(ui, &flow, TITLE_ID_FONT_ACTIONS, &row,
+                                         width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
+                                             2.0f * NK_UI_SPACE_5)) {
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, get_label, flags));
+                        /* The wide Fonts button can be closer to Saves than to PLAY.
+                           Return to PLAY while leaving setup actions in spatial order. */
+                        NkUiId up = title->primary_action == PLAYER_UI_PRIMARY_PLAY
+                            ? PLAYER_UI_ID_TITLE_PRIMARY : 0u;
+                        if (nk_ui_button_between(ui, pc ? PLAYER_UI_ID_TITLE_FONT_NOTE_GET
+                                                       : PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE,
+                                                 get_label, flags, up, 0u)) {
+                            result = action(pc ? PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS
+                                               : PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS,
+                                            model->title_index, PLAYER_UI_PRIMARY_NONE);
+                        }
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_HIDE), flags));
+                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE, NK_UI_STR(TITLE_HIDE), flags)) {
+                            result = action(PLAYER_UI_ACTION_HIDE_FONT_NOTE, model->title_index,
+                                            PLAYER_UI_PRIMARY_NONE);
+                        }
+                        nk_ui_flow_end(ui, &flow);
+                    }
                 }
                 nk_ui_end_container(ui);
             }
