@@ -9547,6 +9547,30 @@ bool player_app_request_user_folder(PlayerApp *app, NkPathType kind) {
     return player_app_request_open_folder(app, path);
 }
 
+const char *player_app_settings_notice_for(const PlayerApp *app, PlayerView view) {
+    if (!app || !app->settings_notice[0]) return NULL;
+    return view == VIEW_BUILD_CACHE || app->settings_newer_schema ? app->settings_notice : NULL;
+}
+
+/* Remove build tools while something may still use them: which card for which state, first
+   match wins. A card names only what the player can do in that state; Pause only while the
+   queue screen offers it (player_app_build_queue_offers_pause, the same rule the screen
+   draws its rows by).
+   1. The tools download or install runs: wait for it, or cancel it.
+   2. A build runs, and the queue screen offers Pause (the queue lists a game and is neither
+      paused nor held): "Pause the queue". Waiting for this build is not enough, since the
+      queue starts its next game after it.
+   3. A build runs, and the queue screen offers no Pause (no queue, a paused or held queue, or
+      one whose games all left the library): wait for that build, named as the player knows
+      it: "the build for Android" for an Android export, else "the package build".
+   4. A cancelled build has not stopped yet: wait, or end its process by hand.
+   5. No build runs, but the queue screen offers Pause (between two queued builds): as 2.
+   6. Otherwise the removal goes ahead, unless a build lock is held or cannot be checked
+      (package_builder_remove_downloaded_tools says which). Its notice, on Build tools and
+      cache, adds the queue's next build when a game the queue would still build waits. */
+static const char k_remove_tools_queue_text[] =
+    "There are games in the build queue. Pause the queue before removing the build tools.";
+
 void player_app_remove_prerequisites(PlayerApp *app) {
     if (!app) return;
     /* The download comes first: it runs in the build session, so is_building is
@@ -9563,19 +9587,19 @@ void player_app_remove_prerequisites(PlayerApp *app) {
     /* The build queue goes on: it starts its next game once the one that builds has ended
        and been checked, and that game would find the tools gone (#4457). A paused or held
        queue starts nothing by itself, so its games alone do not hold the tools (#4449); the
-       notice below says what Resume will need then. */
-    static const char queue_goes_on_text[] =
-        "There are games in the build queue. Pause the queue before removing the build "
-        "tools.";
-    bool queue_goes_on = player_app_build_queue_has_waiting(app) &&
-                         !app->rebuild_queue.paused && !player_app_build_queue_held(app);
+       notice below says what Resume will need then. Nor does a game that left the library:
+       the queue builds it no more (#4485 is the queue that stops on such a game). */
+    bool queue_goes_on = player_app_build_queue_offers_pause(app);
     /* A build can be running behind the confirmation card. When it is one of the queue's
        games, waiting for it alone is not enough. */
     if (app->build_session.is_building) {
         player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
-                             queue_goes_on ? queue_goes_on_text
-                                           : "Wait for the package build to finish, then "
-                                             "remove the build tools.",
+                             queue_goes_on ? k_remove_tools_queue_text
+                             : player_app_build_session_is_android_export(app)
+                                 ? "Wait for the build for Android to finish, then remove "
+                                   "the build tools."
+                                 : "Wait for the package build to finish, then remove the "
+                                   "build tools.",
                              "Back to settings", VIEW_SETTINGS);
         return;
     }
@@ -9596,13 +9620,17 @@ void player_app_remove_prerequisites(PlayerApp *app) {
     /* Between two queued builds is_building is false: the one that ended waits for its
        package check, and then the next waits for the queue's next step. */
     if (queue_goes_on) {
-        player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use", queue_goes_on_text,
-                             "Back to settings", VIEW_SETTINGS);
+        player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
+                             k_remove_tools_queue_text, "Back to settings", VIEW_SETTINGS);
         return;
     }
+    /* A game the queue would still build waits: one the queue screen lists. */
     bool queue_pending = false;
-    for (int i = 0; app->rebuild_queue.active && i < app->rebuild_queue.count; i++) {
-        if (app->rebuild_queue.entries[i].state == PLAYER_REBUILD_PENDING) queue_pending = true;
+    for (int i = 0; i < app->rebuild_queue.count; i++) {
+        if (app->rebuild_queue.entries[i].state == PLAYER_REBUILD_PENDING &&
+            player_app_build_queue_entry_game(app, i) >= 0) {
+            queue_pending = true;
+        }
     }
     char data_root[NK_MAX_PATH];
     char code[48];
@@ -9625,7 +9653,9 @@ void player_app_remove_prerequisites(PlayerApp *app) {
                      ? "The downloaded build tools were removed. The queue's next build looks "
                        "for tools again and may ask to download them."
                      : "The downloaded build tools were removed.");
-        player_app_set_view(app, VIEW_SETTINGS);
+        /* Back to the page the removal was asked from, which shows this notice: the main
+           Settings page shows none. */
+        player_app_set_view(app, VIEW_BUILD_CACHE);
         return;
     }
     player_app_set_error(app, code[0] ? code : "TOOLS_REMOVE_FAILED",
@@ -17025,6 +17055,26 @@ bool player_app_build_queue_has_waiting(const PlayerApp *app) {
     if (!app || !app->rebuild_queue.active) return false;
     for (int i = 0; i < app->rebuild_queue.count; i++) {
         if (player_rebuild_waiting(&app->rebuild_queue.entries[i])) return true;
+    }
+    return false;
+}
+
+int player_app_build_queue_entry_game(const PlayerApp *app, int entry) {
+    if (!app || !app->rebuild_queue.active || entry < 0 || entry >= app->rebuild_queue.count ||
+        entry >= MAX_LIBRARY_GAMES ||
+        !player_rebuild_waiting(&app->rebuild_queue.entries[entry])) {
+        return -1;
+    }
+    return player_app_find_game_by_disc_id(app, app->rebuild_queue.entries[entry].disc_id);
+}
+
+bool player_app_build_queue_offers_pause(const PlayerApp *app) {
+    if (!app || !app->rebuild_queue.active || app->rebuild_queue.paused ||
+        app->rebuild_queue.held) {
+        return false;
+    }
+    for (int i = 0; i < app->rebuild_queue.count; i++) {
+        if (player_app_build_queue_entry_game(app, i) >= 0) return true;
     }
     return false;
 }

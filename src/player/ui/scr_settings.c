@@ -3462,9 +3462,12 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 }
             }
             if (model->notice != NULL && model->notice[0] != '\0') {
+                /* Three lines: Remove build tools' notice with a game waiting in a paused queue
+                   says two things, and at 150% text in the smallest window two lines cut off
+                   the second (what the queue's next build will need). */
                 NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);
                 nk_ui_text(ui, SET_ID_TEXT + 0xCCu,
-                           nk_ui_text_clamp(ui, model->notice, &text, inner - 32.0f, 2), &text);
+                           nk_ui_text_clamp(ui, model->notice, &text, inner - 32.0f, 3), &text);
             }
             nk_ui_end_container(ui);
         }

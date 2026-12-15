@@ -1726,20 +1726,23 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
            may have missed a held lock. No locks folder means no build has run. */
         package_build_lock_problem(&scan, PACKAGE_LOCK_SCAN_LIST_FAILED, locks_dir, false);
     }
+    /* What the probe measured is that something holds the lock, not who: a package build
+       holds it while it runs, so one may be running, and the card says no more. */
     if (scan.held) {
         if (error_code && error_code_size) snprintf(error_code, error_code_size, "TOOLS_IN_USE");
         if (error_message && error_message_size) {
             if (scan.disc_id[0]) {
                 snprintf(error_message, error_message_size,
-                    "A package build for %s is running in another Nakagawa window or "
-                    "command, so the build tools are in use. Wait for that build to "
-                    "finish, then remove the build tools. No files were removed.",
+                    "The build lock for %s is held, so a package build may be running in "
+                    "another Nakagawa window or command. No files were removed. Wait for that "
+                    "build to finish, or close that window or command, then remove the build "
+                    "tools.",
                     scan.disc_id);
             } else {
                 snprintf(error_message, error_message_size,
-                    "A package build is running in another Nakagawa window or command, so "
-                    "the build tools are in use. Wait for that build to finish, then remove "
-                    "the build tools. No files were removed.");
+                    "A build lock is held, so a package build may be running in another "
+                    "Nakagawa window or command. No files were removed. Wait for that build "
+                    "to finish, or close that window or command, then remove the build tools.");
             }
         }
         return false;

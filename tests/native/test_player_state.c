@@ -6580,6 +6580,44 @@ static void remove_tools_from_queue_case(PlayerApp *app, const char *data_root,
     memcpy(app->runtime_root, runtime_root, sizeof(runtime_root));
 }
 
+/* #4456 review: the removal went ahead, and the page it returns to shows `notice`, through the
+ * call the Settings adapter makes for the page of the active view. Failing before: it went
+ * back to the main Settings page, which shows no notice, so neither the removal nor what the
+ * queue's next build will need reached the player. */
+static void assert_tools_removed_notice_shown(const PlayerApp *app, const char *notice) {
+    const char *shown = player_app_settings_notice_for(app, app->active_view);
+    if (app->active_view != VIEW_BUILD_CACHE || !shown || strcmp(shown, notice) != 0) {
+        fprintf(stderr, "[PLAYER_STATE_TEST] after the removal: view %d, notice shown \"%s\", "
+                "card \"%s\"\n", (int)app->active_view, shown ? shown : "(none)",
+                app->active_view == VIEW_ERROR ? app->last_error.message : "(none)");
+    }
+    assert(app->active_view == VIEW_BUILD_CACHE);
+    assert(shown && strcmp(shown, notice) == 0);
+}
+
+/* #4456 review: the removal was refused with `message`; a card that names Pause comes only
+ * while the queue screen offers Pause (the rule above player_app_remove_prerequisites). */
+static void assert_tools_refused_with(const PlayerApp *app, const char *message) {
+    if (app->active_view != VIEW_ERROR || strcmp(app->last_error.message, message) != 0) {
+        fprintf(stderr, "[PLAYER_STATE_TEST] the removal card: view %d, \"%s\"\n",
+                (int)app->active_view, app->active_view == VIEW_ERROR
+                                           ? app->last_error.message : "(none)");
+    }
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "TOOLS_IN_USE") == 0);
+    assert(strcmp(app->last_error.message, message) == 0);
+    assert(app->last_error.return_view == VIEW_SETTINGS);
+    assert(!strstr(message, "Pause") || player_app_build_queue_offers_pause(app));
+}
+
+/* The queue as it was before a case that left it stuck on a game gone from the library
+ * (#4485): empty, and its file gone. */
+static void reset_build_queue(PlayerApp *app, const char *queue_path) {
+    memset(&app->rebuild_queue, 0, sizeof(app->rebuild_queue));
+    (void)player_app_rebuild_queue_save(app);
+    assert(!nk_platform_file_exists(queue_path));
+}
+
 static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *user_root) {
     static const char *const refused =
         "There are games in the build queue. Pause the queue before removing the build "
@@ -6719,8 +6757,8 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
     assert(!app->build_session.is_building && queue->held);
     assert(queue->entries[1].state == PLAYER_REBUILD_ACTIVE);
     remove_tools_from_queue_case(app, scratch, scratch_marker);
-    assert(app->active_view == VIEW_SETTINGS && !nk_platform_file_exists(scratch_marker));
-    assert(strcmp(app->settings_notice, "The downloaded build tools were removed.") == 0);
+    assert(!nk_platform_file_exists(scratch_marker));
+    assert_tools_removed_notice_shown(app, "The downloaded build tools were removed.");
     player_app_runtime_package_cache_invalidate(app);
     player_app_rebuild_queue_build_checked(
         app, player_app_validate_runtime_package(app, second, NULL, reason, sizeof(reason)) ==
@@ -6738,8 +6776,8 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
     player_app_rebuild_queue_step(app);
     assert(!app->build_session.is_building && queue->held);
     remove_tools_from_queue_case(app, scratch, scratch_marker);
-    assert(app->active_view == VIEW_SETTINGS && !nk_platform_file_exists(scratch_marker));
-    assert(strcmp(app->settings_notice, paused_notice) == 0);
+    assert(!nk_platform_file_exists(scratch_marker));
+    assert_tools_removed_notice_shown(app, paused_notice);
     assert(queue->entries[0].state == PLAYER_REBUILD_PENDING &&
            queue->entries[1].state == PLAYER_REBUILD_PENDING);
     assert(player_app_build_queue_resume(app));
@@ -6752,8 +6790,8 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
     assert(queue->entries[0].state == PLAYER_REBUILD_PENDING &&
            queue->entries[1].state == PLAYER_REBUILD_PENDING);
     remove_tools_from_queue_case(app, scratch, scratch_marker);
-    assert(app->active_view == VIEW_SETTINGS && !nk_platform_file_exists(scratch_marker));
-    assert(strcmp(app->settings_notice, paused_notice) == 0);
+    assert(!nk_platform_file_exists(scratch_marker));
+    assert_tools_removed_notice_shown(app, paused_notice);
     printf("[PLAYER_STATE_TEST] a paused or held build queue lets the build tools go, and "
            "the notice says what Resume needs PASS\n");
 
@@ -6811,6 +6849,139 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
     assert(!queue->active && !nk_platform_file_exists(queue_path));
     printf("[PLAYER_STATE_TEST] the build queue waits for a cancelled build to stop, then "
            "goes on by itself PASS\n");
+    app->active_view = VIEW_LIBRARY;
+    app->last_error.error_code[0] = '\0';
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+
+    /* #4456 review, round 5: the card names Pause only while the queue screen offers it, in
+       every state of the rule above player_app_remove_prerequisites. A game leaves the
+       library as in the queue reorder test: no library entry has its disc ID any more. */
+    {
+        static const char wait_package[] =
+            "Wait for the package build to finish, then remove the build tools.";
+        static const char wait_android[] =
+            "Wait for the build for Android to finish, then remove the build tools.";
+        GameRecord *first = &app->games[0];
+        char first_disc[sizeof(first->disc_id)];
+        memcpy(first_disc, first->disc_id, sizeof(first_disc));
+
+        /* (a) One queued game: its build ended, and the game left the library while its
+           package check was outstanding. That check cannot settle it (#4485), so the queue
+           keeps it as building, but its screen lists no game and offers no Pause, and the
+           queue builds nothing more. The tools go. Failing before: the card said to pause
+           the queue, and the queue screen had no Pause. */
+        for (int twice = 0; twice < 2; twice++) {
+            /* (b) The same with a second game behind it: that one is listed and would start
+               next, so the card names Pause, which the screen offers; once paused, the
+               tools go, and the notice names what the queue's next build will need. */
+            nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+            for (size_t i = 0; i < sizeof(discs) / sizeof(discs[0]); i++) {
+                snprintf(path, sizeof(path), "%s%cpackages%c%s", user_root, sep, sep, discs[i]);
+                if (nk_platform_dir_exists(path)) assert(test_remove_tree(path));
+            }
+            player_app_runtime_package_cache_invalidate(app);
+            assert(player_app_build_queue_add(app, 0));
+            if (twice) assert(player_app_build_queue_add(app, 3));
+            player_app_rebuild_queue_step(app);
+            assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+            poll_player_package_build_to_terminal(app);
+            assert(app->build_session.is_complete && !app->build_session.is_failed);
+            player_app_rebuild_queue_step(app);
+            assert(!app->build_session.is_building &&
+                   queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+            assert(player_app_build_queue_offers_pause(app));
+            snprintf(first->disc_id, sizeof(first->disc_id), "ULUS90003");
+            player_app_rebuild_queue_step(app);
+            assert(queue->active && queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+            assert(player_app_build_queue_entry_game(app, 0) < 0);
+            if (!twice) {
+                assert(!player_app_build_queue_offers_pause(app));
+                remove_tools_from_queue_case(app, scratch, scratch_marker);
+                assert_tools_removed_notice_shown(app, "The downloaded build tools were removed.");
+                assert(!nk_platform_file_exists(scratch_marker));
+            } else {
+                assert(player_app_build_queue_entry_game(app, 1) == 3);
+                app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
+                player_app_remove_prerequisites(app);
+                assert_tools_refused_with(app, refused);
+                assert(nk_platform_file_exists(marker));
+                assert(player_app_build_queue_pause(app));
+                remove_tools_from_queue_case(app, scratch, scratch_marker);
+                assert(!nk_platform_file_exists(scratch_marker));
+                assert_tools_removed_notice_shown(app, paused_notice);
+            }
+            memcpy(first->disc_id, first_disc, sizeof(first_disc));
+            reset_build_queue(app, queue_path);
+            app->active_view = VIEW_LIBRARY;
+            app->last_error.error_code[0] = '\0';
+        }
+        printf("[PLAYER_STATE_TEST] a queued game that left the library during its check: "
+               "the card names Pause only while the queue screen offers it PASS\n");
+
+        /* (c) The queue's one game builds and leaves the library: the screen lists nothing,
+           and nothing starts after this build, so the card says to wait for it. Failing
+           before: it said to pause the queue. */
+        snprintf(path, sizeof(path), "%s%cpackages%c%s", user_root, sep, sep, discs[0]);
+        if (nk_platform_dir_exists(path)) assert(test_remove_tree(path));
+        player_app_runtime_package_cache_invalidate(app);
+        assert(player_app_build_queue_add(app, 0));
+        player_app_rebuild_queue_step(app);
+        assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+        snprintf(first->disc_id, sizeof(first->disc_id), "ULUS90003");
+        assert(!player_app_build_queue_offers_pause(app));
+        app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
+        player_app_remove_prerequisites(app);
+        assert_tools_refused_with(app, wait_package);
+        assert(app->build_session.is_building && nk_platform_file_exists(marker));
+        poll_player_package_build_to_terminal(app);
+        memcpy(first->disc_id, first_disc, sizeof(first_disc));
+        reset_build_queue(app, queue_path);
+        app->active_view = VIEW_LIBRARY;
+        app->last_error.error_code[0] = '\0';
+
+        /* (d) A build for Android runs, with no queue and then with a queue that would start a
+           game after it. The card names the build as the player knows it, and Pause only
+           while the queue offers it. Failing before: it called the export "the package
+           build". */
+        assert(!app->build_session.is_building && !queue->active);
+        app->build_session.is_building = true;
+        snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+                 "%s", "stock.apk");
+        assert(player_app_build_session_is_android_export(app));
+        app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
+        player_app_remove_prerequisites(app);
+        assert_tools_refused_with(app, wait_android);
+        assert(player_app_build_queue_add(app, 3));
+        app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
+        player_app_remove_prerequisites(app);
+        assert_tools_refused_with(app, refused);
+        assert(player_app_build_queue_pause(app));
+        app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
+        player_app_remove_prerequisites(app);
+        assert_tools_refused_with(app, wait_android);
+        assert(nk_platform_file_exists(marker));
+        app->build_session.is_building = false;
+        app->build_session.android_apk_path[0] = '\0';
+        assert(player_app_build_queue_remove(app, "ULUS99995"));
+        assert(!queue->active && !nk_platform_file_exists(queue_path));
+
+        /* (e) A paused queue whose only waiting game left the library: the queue drops it at
+           its next step and builds nothing, so the notice names no next build. Failing
+           before: it said the queue's next build may ask to download the tools. */
+        queue->active = true;
+        queue->paused = true;
+        queue->count = 1;
+        snprintf(queue->entries[0].disc_id, sizeof(queue->entries[0].disc_id), "ULUS90004");
+        queue->entries[0].state = PLAYER_REBUILD_PENDING;
+        queue->entries[0].kind = PLAYER_QUEUE_BUILD;
+        assert(player_app_build_queue_entry_game(app, 0) < 0);
+        remove_tools_from_queue_case(app, scratch, scratch_marker);
+        assert_tools_removed_notice_shown(app, "The downloaded build tools were removed.");
+        assert(!nk_platform_file_exists(scratch_marker));
+        reset_build_queue(app, queue_path);
+        printf("[PLAYER_STATE_TEST] the Remove build tools card names only what the player can "
+               "do: a build, a build for Android, a queue whose game left the library PASS\n");
+    }
     app->active_view = VIEW_LIBRARY;
     app->last_error.error_code[0] = '\0';
     memset(&app->prerequisites, 0, sizeof(app->prerequisites));
@@ -10229,7 +10400,7 @@ static void test_remove_tools_waits_for_package_build(void) {
 
     app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
     player_app_remove_prerequisites(app);
-    assert(app->active_view == VIEW_SETTINGS);
+    assert_tools_removed_notice_shown(app, "The downloaded build tools were removed.");
     assert(!nk_platform_file_exists(marker));
     assert(!app->prerequisites.item_count && !app->prerequisites.items.items[0].installed);
     assert(native_test_remove_tree(app->runtime_root));
@@ -10398,13 +10569,12 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
     app->settings_notice[0] = '\0';
     player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
     player_app_remove_prerequisites(app);
-    assert(app->active_view == VIEW_SETTINGS);
 #if defined(_WIN32) || defined(_WIN64)
-    assert(strcmp(app->settings_notice,
-                  "The downloaded build tools were removed. The queue's next build looks for "
-                  "tools again and may ask to download them.") == 0);
+    assert_tools_removed_notice_shown(
+        app, "The downloaded build tools were removed. The queue's next build looks for "
+             "tools again and may ask to download them.");
 #else
-    assert(strcmp(app->settings_notice, "The downloaded build tools were removed.") == 0);
+    assert_tools_removed_notice_shown(app, "The downloaded build tools were removed.");
 #endif
     assert(!nk_platform_dir_exists(path));
     app->rebuild_queue = saved_queue;

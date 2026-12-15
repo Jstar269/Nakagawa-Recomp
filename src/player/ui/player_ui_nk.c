@@ -1707,15 +1707,9 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.cheat_db_fetching_sources = app->cheat_db.fetching_sources;
     model.cover_art_cache_size = app->cover_art_cache_size_label;
     model.share_system_libraries = app->settings.share_system_libraries;
-    /* The build tools and cache page says what its clear button did. */
-    if (model.page == PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE && app->settings_notice[0] != '\0') {
-        model.notice = app->settings_notice;
-    }
-    /* Settings a newer Nakagawa saved are kept and not replaced; every page says
-       so, since no change made on any of them is saved. */
-    if (app->settings_newer_schema && app->settings_notice[0] != '\0') {
-        model.notice = app->settings_notice;
-    }
+    /* The build tools and cache page says what its buttons did; settings a newer Nakagawa
+       saved are named on every page. */
+    model.notice = player_app_settings_notice_for(app, app->active_view);
     /* The graphics preset's note (#2150) says where it applies, on the page that has its row:
        Settings > Enhanced. It is derived from the choice, so it goes with Custom and is back
        after a restart. */
@@ -2116,18 +2110,15 @@ static PlayerUiAction player_ui_render_developer_log(PlayerUiNk *player, PlayerA
 /* The build queue screen's games: the one building, then the ones that wait,
    in queue order, as indices into app->rebuild_queue.entries, with each one's
    library index in `games`. A game no longer in the library is left out (the
-   queue skips it). Each entry's game is looked up once. */
+   queue skips it): player_app_build_queue_entry_game, the rule Remove build
+   tools also asks before it names Pause. Each entry's game is looked up once. */
 static size_t player_ui_queue_list(const PlayerApp *app, int *list, int *games, size_t cap) {
     static int entry_game[MAX_LIBRARY_GAMES];
     const PlayerRebuildQueue *queue = &app->rebuild_queue;
     int entries = queue->count < MAX_LIBRARY_GAMES ? queue->count : MAX_LIBRARY_GAMES;
     size_t count = 0u;
     if (!queue->active) return 0u;
-    for (int i = 0; i < entries; ++i) {
-        entry_game[i] = queue->entries[i].state == PLAYER_REBUILD_ACTIVE ||
-                        queue->entries[i].state == PLAYER_REBUILD_PENDING
-            ? player_app_find_game_by_disc_id(app, queue->entries[i].disc_id) : -1;
-    }
+    for (int i = 0; i < entries; ++i) entry_game[i] = player_app_build_queue_entry_game(app, i);
     for (int pass = 0; pass < 2; ++pass) {
         PlayerRebuildState want = pass == 0 ? PLAYER_REBUILD_ACTIVE : PLAYER_REBUILD_PENDING;
         for (int i = 0; i < entries && count < cap; ++i) {

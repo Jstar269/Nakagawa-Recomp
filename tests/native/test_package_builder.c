@@ -2605,10 +2605,14 @@ static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
     assert(!package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
                                                     message, sizeof(message)));
     assert(strcmp(code, "TOOLS_IN_USE") == 0);
+    /* The holder here is not a build, and the card does not say it is one: the probe saw
+       only that the lock is held (#4456 review). Failing before: it said a build for the
+       disc was running and the tools were in use. */
     assert(strcmp(message,
-                  "A package build for TEST80013 is running in another Nakagawa window or "
-                  "command, so the build tools are in use. Wait for that build to finish, "
-                  "then remove the build tools. No files were removed.") == 0);
+                  "The build lock for TEST80013 is held, so a package build may be running in "
+                  "another Nakagawa window or command. No files were removed. Wait for that "
+                  "build to finish, or close that window or command, then remove the build "
+                  "tools.") == 0);
     assert(nk_platform_file_exists(marker));
 
     /* The holder ends; its lock file stays, as a crashed build's does, and no longer
@@ -2763,7 +2767,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     assert(remove(entry) == 0);
     assert(!removed && marker_kept);
     assert(strcmp(code, "TOOLS_IN_USE") == 0);
-    assert(strstr(message, "A package build for TEST80014 is running") != NULL);
+    assert(strstr(message, "The build lock for TEST80014 is held") != NULL);
 
     /* 2. A lock that is a link: it is not followed, so it cannot be tested. */
     n = snprintf(entry, sizeof(entry), "%s%cbuild-package-TEST80015.lock", locks_dir, sep);
