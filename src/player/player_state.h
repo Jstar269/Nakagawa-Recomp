@@ -2734,6 +2734,10 @@ void player_launch_work_release(PlayerLaunchWork *work);
 
 /* Ask the event loop to start game `game_index` (see request_launch). */
 void player_app_request_launch(PlayerApp *app, int game_index);
+/* Take a queued launch index, or discard the request and its choices if it cannot start. */
+int player_app_take_launch_request(PlayerApp *app, bool launch_job_outstanding);
+/* End the request and clear both of its one-launch choices. */
+void player_app_discard_launch_request(PlayerApp *app);
 
 /* Copy the launch-relevant player settings into a prepared session's runtime
  * configuration (resolution, frame cap, vsync, fullscreen, master volume).

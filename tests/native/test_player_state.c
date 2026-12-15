@@ -20632,6 +20632,66 @@ static void memstick_stock_prepare(NkLaunchSession *session, const NkGameEntry *
     session->stick_move_step = memstick_stock_move_step;
 }
 
+/* A card's choice must not follow a dropped or replaced retry into ordinary Play. */
+static void memstick_stock_request_choices(const char *root, const NkGameEntry *game,
+                                           const NkMemstickPaths *paths, const char *own) {
+    const char sep = nk_platform_path_separator();
+    PlayerApp *app = calloc(1u, sizeof(*app));
+    assert(app);
+    nk_library_init(&app->library);
+    assert(nk_library_add_or_update(&app->library, game) == NK_OK);
+    NkGameEntry other_game = *game;
+    snprintf(other_game.disc_id, sizeof(other_game.disc_id), "TEST05555");
+    snprintf(other_game.iso_path, sizeof(other_game.iso_path), "%s%cother.iso", root, sep);
+    assert(nk_library_add_or_update(&app->library, &other_game) == NK_OK);
+    player_app_sync_library(app);
+    player_app_set_runtime_root(app, root);
+    int first_index = player_app_find_added_game(app, game);
+    int other_index = player_app_find_added_game(app, &other_game);
+    assert(first_index >= 0 && other_index >= 0 && first_index != other_index);
+    char active[NK_MAX_PATH + 64];
+    snprintf(active, sizeof(active), "%s%cPSP%cSAVEDATA%cRECOVER01%cDATA.BIN",
+             paths->stick, sep, sep, sep, sep);
+    for (int replace = 0; replace < 2; ++replace) {
+        assert(nk_platform_mkdir_p(paths->saves));
+        write_text_file(own, "not a folder");
+        assert(!player_app_launch_game(app, first_index));
+        assert(!strcmp(app->last_error.leave_out_saves, game->disc_id));
+        assert(player_app_retry_from_error(app));
+        assert(app->request_launch && app->request_launch_index == first_index);
+        assert(!strcmp(app->launch_leave_out_saves, game->disc_id));
+        if (replace) {
+            player_app_request_launch(app, other_index);
+            assert(app->request_launch && app->request_launch_index == other_index);
+        } else {
+            /* The dispatcher drops the retry when another launch job is outstanding. */
+            assert(player_app_take_launch_request(app, true) == -1 && !app->request_launch);
+        }
+        bool retry_choice_cleared = !app->launch_leave_out_key[0] &&
+                                    !app->launch_leave_out_saves[0] &&
+                                    !app->launch_leave_out_unreadable;
+        assert(nk_platform_path_missing(paths->record) && nk_remove_utf8(own) == 0);
+        MemstickOldFile recovered;
+        memstick_old_file(&recovered, own, "PSP/SAVEDATA/RECOVER01/DATA.BIN", "recovered save");
+        player_app_request_launch(app, first_index);
+        int requested = player_app_take_launch_request(app, false);
+        assert(requested == first_index);
+        assert(player_app_launch_game(app, requested));
+        assert(nk_launch_wait(&app->launch_session, 10000) == 0);
+        nk_launch_stop(&app->launch_session);
+        app->is_game_running = false;
+        assert(run_log_contains(active, "recovered save"));
+        assert(retry_choice_cleared);
+        NkMemstickLayout layout;
+        assert(nk_memstick_layout_read(paths->saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+        const NkMemstickSource *source = nk_memstick_layout_find_source(&layout, game->disc_id);
+        assert(source && source->status != NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE);
+        nk_memstick_layout_free(&layout);
+        assert(nk_platform_remove_tree(paths->saves, NULL));
+    }
+    free(app);
+}
+
 static void test_memstick_stock_entry(const char *self) {
     native_test_create_root("memstick-stock-entry");
     native_test_isolate_user_data_roots();
@@ -20656,11 +20716,21 @@ static void test_memstick_stock_entry(const char *self) {
     NkMemstickPaths paths;
     assert(nk_memstick_layout_paths(saves, &paths));
 
+    char own[NK_MAX_PATH + 32];
+    snprintf(own, sizeof(own), "%s%c%s", saves, sep, game.disc_id);
+    native_test_set_env("SR_MEMSTICK", "");
+    native_test_set_env("NK_REPEAT_LAUNCH_REPORT_FILE", report);
+    native_test_set_env("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+    native_test_set_env("NK_REPEAT_LAUNCH_ABORT", "");
+    native_test_set_env("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
+    memstick_stock_request_choices(root, &game, &paths, own);
+    assert(nk_remove_utf8(report) == 0);
+    native_test_set_env("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+
     /* The old folders: this game's own, with three saves, and a retired game's loose file.
        Four groups: LOOSE.BIN, then the three saves. */
-    char own[NK_MAX_PATH + 32], retired[NK_MAX_PATH + 32], left[NK_MAX_PATH + 32];
+    char retired[NK_MAX_PATH + 32], left[NK_MAX_PATH + 32];
     char other[NK_MAX_PATH + 32];
-    snprintf(own, sizeof(own), "%s%c%s", saves, sep, game.disc_id);
     snprintf(retired, sizeof(retired), "%s%cTEST01234", saves, sep);
     snprintf(left, sizeof(left), "%s%cTEST09999", saves, sep);
     snprintf(other, sizeof(other), "%s%cTEST05555", saves, sep);
@@ -20675,12 +20745,6 @@ static void test_memstick_stock_entry(const char *self) {
     memstick_old_file(&old[3], retired, "LOOSE.BIN", "retired game's loose save");
     /* A plain file where an old folder would be: the move cannot read it as one. */
     write_text_file(left, "not a folder");
-
-    native_test_set_env("SR_MEMSTICK", "");
-    native_test_set_env("NK_REPEAT_LAUNCH_REPORT_FILE", report);
-    native_test_set_env("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
-    native_test_set_env("NK_REPEAT_LAUNCH_ABORT", "");
-    native_test_set_env("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
 
     /* The switch: a package launch with no SR_MEMSTICK uses <saves>/Memory Stick, and
        preparing it makes nothing. */
@@ -21014,6 +21078,7 @@ static void test_memstick_stock_entry(const char *self) {
     assert(player_app_bring_in(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
     assert(run_log_contains(active, "now readable"));
     memstick_old_files_unchanged(&recovered, 1u);
+
     free(app);
     native_test_assert_real_config_untouched();
     puts("[PLAYER_STATE_TEST] STOCK SHARED STICK ENTRY PASSED");

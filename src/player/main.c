@@ -3115,6 +3115,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_ERROR_RECOVER) {
+        player_app_discard_launch_request(app);
         if (app->last_error.return_view == VIEW_PREREQ_CONSENT &&
             app->prerequisites.phase == PLAYER_PREREQ_FAILED) {
             player_app_prereq_retry(app);
@@ -3131,6 +3132,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_CANCEL_SAVES_MOVE) {
+        player_app_discard_launch_request(app);
         /* The launch worker stops after the save it copies and goes back to the library. */
         if (app->launch_pending && app->stick_move_active) app->stick_move_cancel_requested = true;
         return;
@@ -3169,6 +3171,8 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     }
     if (action->title_index >= (size_t)app->game_count) return;
     index = (int)action->title_index;
+    if (app->request_launch && app->request_launch_index != index)
+        player_app_discard_launch_request(app);
     app->selected_game_index = index;
     if (action->kind == PLAYER_UI_ACTION_OPEN_SAVE_FOLDER) {
         player_ui_open_save_folder(app, action->title_index);
@@ -5022,10 +5026,6 @@ static void player_launch_job_spawn(PlayerLaunchJob *job, bool launcher_audio_cl
    device. */
 static PlayerLaunchJob *player_launch_job_start(PlayerApp *app, int game_index,
                                                 bool launcher_audio_closed, PlayerRun *run) {
-    if (!app || app->launch_pending || app->is_game_running ||
-        game_index < 0 || game_index >= app->game_count) {
-        return NULL;
-    }
     PlayerLaunchJob *job = (PlayerLaunchJob *)calloc(1, sizeof(*job));
     if (!job) {
         (void)player_app_launch_game(app, game_index);
@@ -9096,18 +9096,13 @@ static void player_frame_render(PlayerRun *run) {
     /* Consume renderer requests in the same frame that created them. A
        later event batch may change the selected title before the next
        loop iteration, which must not redirect this retry. */
-    if (app->request_launch) {
-        app->request_launch = false;
-        if (!run->launch_job) {
-            player_note_launcher_display(app, run->window);
-            run->launch_job = player_launch_job_start(
-                app, app->request_launch_index,
-                player_ui_nk_launcher_audio_closed(run->next_ui), run);
-        }
-        /* A request dropped here (a launch already running, or one refused before
-           player_app_launch_begin) must not leave its "Play without the pack" for a later launch;
-           a launch that began has already taken it. */
-        app->launch_without_pack[0] = '\0';
+    int launch_index = player_app_take_launch_request(app, run->launch_job != NULL);
+    if (launch_index >= 0) {
+        player_note_launcher_display(app, run->window);
+        run->launch_job = player_launch_job_start(
+            app, launch_index, player_ui_nk_launcher_audio_closed(run->next_ui), run);
+        /* The inline fallback can fail before launch_begin takes the choices. */
+        player_app_discard_launch_request(app);
     }
     if (app->request_factory_reset) {
         app->request_factory_reset = false;
@@ -9156,6 +9151,7 @@ static void player_frame_render(PlayerRun *run) {
 /* Stops the jobs and the game, saves, and tears the window down; the exit code. */
 static int player_shutdown(PlayerRun *run) {
     PlayerApp *app = &run->app;
+    player_app_discard_launch_request(app);
     SDL_RemoveEventWatch(player_window_expose_watch, run);
     /* A binding made in the same moment as the quit is written before closing; a
        write that fails now has nowhere left to be shown, so it goes to the log. */
