@@ -1403,13 +1403,8 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
     KNOWN_SHORTFALLS = {
         ("dim", "ground"): (4.16, "footnotes, disabled labels and a dimmed row's chips on the page"),
         ("dim", "wave_limit"): (2.53, "About's footnotes over the brightest waves allowed"),
-        ("dim", "panel"): (3.86, "a game card's disc ID, footnotes and notes in cards"),
-        ("dim", "control"): (3.55, "a disabled primary button; a focused card's disc ID"),
-        ("dim", "pressed"): (3.06, "a pressed game card's disc ID"),
-        ("dim", "art_tint_0"): (3.71, "the art placeholder's caption"),
-        ("dim", "art_tint_1"): (2.86, "the art placeholder's caption"),
-        ("dim", "art_tint_2"): (3.56, "the art placeholder's caption"),
-        ("dim", "art_tint_3"): (3.59, "the art placeholder's caption"),
+        ("dim", "panel"): (3.86, "notes in cards and disabled buttons on a card"),
+        ("dim", "control"): (3.55, "a disabled primary button"),
         ("selected_neutral_edge_dimmed", "control"): (
             2.64, "a dimmed row's value edge against its own box, accepted as the row is inert"),
     }
@@ -1610,6 +1605,59 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
             self.assertIn(key, measured, f"known shortfall no longer listed in the record: {key}")
             self.assertEqual(round(measured[key][0], 2), ratio,
                              f"{key} ({reason}) measures {measured[key][0]:.2f}:1, recorded {ratio}:1")
+
+    def test_disc_id_art_caption_and_overlay_footnotes_meet_the_text_target(self) -> None:
+        """#4543: a game card's disc ID, the art placeholder's caption and the in-game overlay's
+        footnotes are text a player needs, so each meets 4.5:1 on every fill the source draws
+        under it, with the colour each site names in the source. tests/native/test_launcher_secret.c
+        draws the card in every launcher theme and state."""
+        theme = self.theme_values()
+
+        def luminance(rgba: str) -> float:
+            return wcag_luminance(self.rgba(rgba)[:3])
+
+        widgets = _c_code("src/ui/nk_ui_widgets.c")
+        tile = _c_function_body(widgets, "nk_ui_tile")
+        disc = re.search(r"spec->disc_id,\s*NK_UI_TYPE_LABEL_S,\s*theme->(\w+)\)", tile)
+        card = re.search(r"style = nk_ui_fill\((.*?),\s*focused \|\|", tile, re.S)
+        caption = re.search(r"placeholder, NK_UI_TYPE_MICRO,\s*theme->(\w+)\)",
+                            _c_function_body(widgets, "nk_ui_art_content"))
+        dialog = re.search(r"nk_ui_fill\(theme->(\w+),",
+                           _c_function_body(widgets, "nk_ui_dialog_begin_scroll"))
+        self.assertIsNotNone(disc, "nk_ui_tile's disc ID")
+        self.assertIsNotNone(card, "nk_ui_tile's card fill")
+        self.assertIsNotNone(caption, "nk_ui_art_content's placeholder caption")
+        self.assertIsNotNone(dialog, "nk_ui_dialog_begin_scroll's card fill")
+        assert disc and card and caption and dialog
+        card_fills = re.findall(r"theme->(\w+)", card.group(1))
+        self.assertEqual(sorted(card_fills), ["pressed", "surface_high", "surface_raised"],
+                         "a card is filled at rest, hovered and pressed")
+        art_fills = re.findall(r"0x([0-9A-Fa-f]{6})FFu",
+                               _c_function_body(widgets, "nk_ui_art_tint") +
+                               _c_function_body(widgets, "nk_ui_art_fill"))
+        self.assertEqual(len(art_fills), 6, "the four art tints and the two showcase fills")
+        self.assertIn("nk_ui_dialog_begin_scroll(",
+                      _c_function_body(_c_code("src/rt/overlay/nk_overlay.c"), "nk_overlay_page_begin"),
+                      "the overlay's pages sit on the dialog card")
+        sites = [(f"a game card's disc ID (theme->{disc.group(1)})", disc.group(1),
+                  [(name, theme[name]) for name in card_fills]),
+                 (f"the art placeholder's caption (theme->{caption.group(1)})", caption.group(1),
+                  [("#" + rgb, rgb + "FF") for rgb in art_fills])]
+        footnotes = 0
+        for path in sorted((ROOT / "src" / "rt" / "overlay").glob("*.c")):
+            rel = path.relative_to(ROOT).as_posix()
+            for colour in re.findall(r"nk_ui_type\(NK_UI_TYPE_FOOTNOTE,\s*theme->(\w+)\)", _c_code(rel)):
+                footnotes += 1
+                sites.append((f"a footnote in {path.name} (theme->{colour})", colour,
+                              [(dialog.group(1), theme[dialog.group(1)])]))
+        self.assertEqual(footnotes, 4, "the overlay's footnotes: Controls, Settings, VRAM and Profile")
+        short = []
+        for what, colour, fills in sites:
+            for name, fill in fills:
+                ratio = wcag_contrast(luminance(theme[colour]), luminance(fill))
+                if ratio < self.TARGETS["text"]:
+                    short.append(f"{what} on {name}: {ratio:.2f}:1")
+        self.assertEqual(short, [], "text a player needs below 4.5:1")
 
     def test_known_shortfalls_table_matches(self) -> None:
         measured = self.measured_pairs()
