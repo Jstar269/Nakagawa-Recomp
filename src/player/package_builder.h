@@ -110,6 +110,10 @@ typedef struct {
 
 #define PACKAGE_BUILD_MAX_OUTPUT_LINES 8
 #define PACKAGE_BUILD_LINE_LEN 256
+/* A failed build whose data drive has less free space than this when it ends is
+   reported as out of disk space (#4202). Below it the build cannot reliably write one
+   more object or a package copy; above it nothing is claimed, whatever the log says. */
+#define PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES (64u * 1024u * 1024u)
 
 typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];
@@ -180,6 +184,16 @@ typedef struct {
     bool is_failed;
     bool is_cancelled;
     int exit_code;
+    /* The drive the build writes to (the user data root, else the logs folder), and
+       what was measured on it when the build failed: disk_nearly_full when fewer than
+       disk_full_limit_bytes were free (0 there means PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES).
+       The error card says the disk is full from this measurement only, never from the
+       text of a reason or of the log. */
+    char data_volume_path[NK_MAX_PATH];
+    uint64_t disk_full_limit_bytes;
+    uint64_t disk_free_bytes;
+    bool disk_free_measured;
+    bool disk_nearly_full;
 
     /* Circular buffer of last output lines */
     char output_lines[PACKAGE_BUILD_MAX_OUTPUT_LINES][PACKAGE_BUILD_LINE_LEN];
@@ -199,11 +213,6 @@ bool package_builder_parse_progress_line(
     size_t line_len,
     PackageProgressEvent *out_event
 );
-
-/* Whether text names the disk-full condition ("No space left", "[Errno 28]",
- * "[WinError 112]", "not enough space on the disk"). NULL names nothing. The build
- * error card and the failed helper's log tail share this one recognition. */
-bool package_builder_text_names_disk_full(const char *text);
 
 /* Initialize a build session for a title. */
 void package_builder_init_session(

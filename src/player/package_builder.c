@@ -2915,6 +2915,9 @@ static void package_builder_reset_run_state(PackageBuildSession *session) {
     session->exit_code = -1;
     session->start_time_ms = 0;
     session->elapsed_ms = 0;
+    session->disk_free_measured = false;
+    session->disk_nearly_full = false;
+    session->disk_free_bytes = 0u;
 }
 
 NkResult package_builder_start(
@@ -2952,6 +2955,10 @@ NkResult package_builder_start(
     nk_remove_utf8(session->progress_file_path);
     nk_remove_utf8(session->log_file_path);
     session->progress_file_offset = 0;
+    /* nk_cli.py writes the build and the package under the user data root; with none
+       given, the logs folder stands in for its drive. */
+    safe_str_copy(session->data_volume_path, sizeof(session->data_volume_path),
+                  user_data_root && user_data_root[0] ? user_data_root : ldir);
 
     /* The longest command line: 10 fixed, 2 for the data root, 1 for the shared libraries,
        2 for the enhancement flags or 4 for the Android target (never both), 2 for the image,
@@ -3181,269 +3188,22 @@ static void read_new_progress_lines(PackageBuildSession *session) {
     fclose(f);
 }
 
-/* Whether `needle` occurs in text[0..n). */
-static bool build_log_contains(const char *text, size_t n, const char *needle) {
-    size_t m = strlen(needle);
-    if (m == 0u || n < m) return false;
-    for (size_t i = 0u; i + m <= n; ++i) {
-        if (memcmp(text + i, needle, m) == 0) return true;
-    }
-    return false;
-}
-
-/* Whether `word` occurs in text[0..n) as a whole word, ASCII case-insensitive:
-   its neighbours are not letters, digits, '_' or '-', so -Werror is not "error". */
-static bool build_log_has_word(const char *text, size_t n, const char *word) {
-    size_t m = strlen(word);
-    if (m == 0u || n < m) return false;
-    for (size_t i = 0u; i + m <= n; ++i) {
-        if (i > 0u) {
-            unsigned char before = (unsigned char)text[i - 1u];
-            if (isalnum(before) || before == '_' || before == '-') continue;
-        }
-        if (i + m < n) {
-            unsigned char after = (unsigned char)text[i + m];
-            if (isalnum(after) || after == '_') continue;
-        }
-        size_t k = 0u;
-        while (k < m && tolower((unsigned char)text[i + k]) ==
-                        tolower((unsigned char)word[k])) {
-            ++k;
-        }
-        if (k == m) return true;
-    }
-    return false;
-}
-
-/* The texts that name the disk-full condition (ENOSPC, and Windows' ERROR_DISK_FULL
-   as Python prints it). The build error card (player_app_set_build_error) and the
-   log tail below both recognise disk-full by this one list. */
-static const char *const kDiskFullMarkers[] = {
-    "No space left", "[Errno 28]", "[WinError 112]", "not enough space on the disk",
-};
-
-bool package_builder_text_names_disk_full(const char *text) {
-    if (!text) return false;
-    for (size_t i = 0u; i < sizeof(kDiskFullMarkers) / sizeof(kDiskFullMarkers[0]); ++i) {
-        if (strstr(text, kDiskFullMarkers[i]) != NULL) return true;
-    }
-    return false;
-}
-
-/* How many bytes of the log's end the fallback reads (build_log_tail_has_disk_full). */
-enum { BUILD_LOG_TAIL_BYTES = 4096 };
-
-static bool build_log_is_blank(char c) { return c == ' ' || c == '\t'; }
-
-/* Whether line[at..n) starts with `lit`; its length goes to *len. */
-static bool build_log_starts_with(const char *line, size_t n, size_t at, const char *lit,
-                                  size_t *len) {
-    size_t m = strlen(lit);
-    if (at > n || n - at < m || memcmp(line + at, lit, m) != 0) return false;
-    *len = m;
-    return true;
-}
-
-/* Part 2 of the rule (build_log_ends_with_disk_full): whether line[at..n) is exactly the
-   operating system's disk-full error, then Python's file-name part, and nothing else.
-   The error is the numeric code "[Errno 28]" (ENOSPC) or "[WinError 112]"
-   (ERROR_DISK_FULL), alone or followed by the system's own explanation in any language
-   (letters, blanks and apostrophes), or the whole English system text "No space left on
-   device" or "There is not enough space on the disk", with no word after it. An optional
-   full stop may follow; then nothing, or ": 'name'" or ": 'name' -> 'name'" as Python
-   prints an OSError's file names, with nothing after the last closing quote. No other
-   note, such as "(ignored)", may follow. */
-static bool build_log_reason_ends_line(const char *line, size_t n, size_t at) {
-    static const char *const kCodes[] = { "[Errno 28]", "[WinError 112]" };
-    static const char *const kTexts[] = {
-        "No space left on device", "There is not enough space on the disk",
-    };
-    size_t k = 0u, m = 0u;
-    for (size_t i = 0u; i < sizeof(kCodes) / sizeof(kCodes[0]) && k == 0u; ++i) {
-        if (!build_log_starts_with(line, n, at, kCodes[i], &m)) continue;
-        k = at + m;
-        if (k < n && !build_log_is_blank(line[k])) return false;
-        while (k < n && (isalpha((unsigned char)line[k]) || (unsigned char)line[k] >= 0x80u ||
-                         build_log_is_blank(line[k]) || line[k] == '\'')) ++k;
-    }
-    for (size_t i = 0u; i < sizeof(kTexts) / sizeof(kTexts[0]) && k == 0u; ++i) {
-        if (build_log_starts_with(line, n, at, kTexts[i], &m)) k = at + m;
-    }
-    if (k == 0u) return false;
-    if (k < n && line[k] == '.') ++k;
-    while (k < n && build_log_is_blank(line[k])) ++k;
-    if (k >= n) return true;
-    if (line[k++] != ':') return false;
-    for (int name = 0; name < 2; ++name) {
-        while (k < n && build_log_is_blank(line[k])) ++k;
-        if (k >= n || (line[k] != '\'' && line[k] != '"')) return false;
-        char quote = line[k++];
-        while (k < n && line[k] != quote) k += (line[k] == '\\' && k + 1u < n) ? 2u : 1u;
-        if (k >= n) return false;
-        ++k;
-        while (k < n && build_log_is_blank(line[k])) ++k;
-        if (k >= n) return true;
-        if (name > 0 || n - k < 2u || line[k] != '-' || line[k + 1u] != '>') return false;
-        k += 2u;
-    }
-    return false;
-}
-
-/* Whether s[0..n) is `word`, ASCII case-insensitive (ends_only: s ends with it). */
-static bool build_log_word_is(const char *s, size_t n, const char *word, bool ends_only) {
-    size_t m = strlen(word);
-    if (n < m || (!ends_only && n != m)) return false;
-    for (size_t i = 0u; i < m; ++i) {
-        if (tolower((unsigned char)s[n - m + i]) != tolower((unsigned char)word[i])) return false;
-    }
-    return true;
-}
-
-/* Part 3 of the rule: whether the labels before the reason make the line an error
-   report. `top` is the line with every quoted span masked, so a quoted name never counts;
-   the labels are top[0..c), split at ": ". A bare reason (no labels) is one, as Python
-   prints an OSError. Otherwise no label may name a warning or a note (its first or last
-   word is "warning" or "note", or its last word ends in "warning", as Python's
-   UserWarning), and a label must name the failure: the whole word "error", "fatal",
-   "failed", "cannot" or "can't", or a Python exception class such as "OSError". A label
-   in another language names neither, so the line keeps the generic text. */
-static bool build_log_labels_report_error(const char *top, size_t c) {
-    if (c == 0u) return true;
-    for (size_t s = 0u; s < c;) {
-        size_t e = s;
-        while (e < c && !(top[e] == ':' && e + 1u < c && build_log_is_blank(top[e + 1u]))) ++e;
-        size_t fa = s;
-        while (fa < e && !isalpha((unsigned char)top[fa])) ++fa;
-        size_t fb = fa;
-        while (fb < e && isalpha((unsigned char)top[fb])) ++fb;
-        size_t lb = e;
-        while (lb > s && !isalpha((unsigned char)top[lb - 1u])) --lb;
-        size_t la = lb;
-        while (la > s && isalpha((unsigned char)top[la - 1u])) --la;
-        if (build_log_word_is(top + fa, fb - fa, "warning", false) ||
-            build_log_word_is(top + fa, fb - fa, "note", false) ||
-            build_log_word_is(top + la, lb - la, "note", false) ||
-            build_log_word_is(top + la, lb - la, "warning", true)) return false;
-        s = e + 1u;
-    }
-    static const char *const kFailureWords[] = { "error", "fatal", "failed", "cannot", "can't" };
-    for (size_t i = 0u; i < sizeof(kFailureWords) / sizeof(kFailureWords[0]); ++i) {
-        if (build_log_has_word(top, c, kFailureWords[i])) return true;
-    }
-    for (size_t i = 1u; i + 5u <= c; ++i) {
-        if (memcmp(top + i, "Error", 5u) == 0 && isalpha((unsigned char)top[i - 1u]) &&
-            (i + 5u == c || !isalnum((unsigned char)top[i + 5u]))) return true;
-    }
-    return false;
-}
-
-/* Parts 2 and 3 of the rule for the line that ended the build. Reading left to right,
-   a double-quoted span, or a single-quoted one opened at the start of a word, is masked:
-   a reason inside a quote, even one a cut-off command never closed, is a name, not a
-   reason. The reason must start the line or follow a ": " outside any quote. */
-static bool build_log_line_reports_disk_full(const char *line, size_t n) {
-    char top[BUILD_LOG_TAIL_BYTES];
-    if (n > sizeof(top)) return false;
-    char quote = 0;
-    for (size_t i = 0u; i < n; ++i) {
-        if (!quote) {
-            size_t c = i;
-            while (c > 0u && build_log_is_blank(top[c - 1u])) --c;
-            bool reason_may_start = i == 0u || (c < i && c > 0u && top[c - 1u] == ':');
-            if (reason_may_start && build_log_reason_ends_line(line, n, i)) {
-                return build_log_labels_report_error(top, i == 0u ? 0u : c - 1u);
-            }
-        }
-        char ch = line[i];
-        if (quote) {
-            if (ch == quote) quote = 0;
-            top[i] = '\x01';
-        } else if (ch == '"' ||
-                   (ch == '\'' && (i == 0u || build_log_is_blank(line[i - 1u]) ||
-                                   line[i - 1u] == '=' || line[i - 1u] == '('))) {
-            quote = ch;
-            top[i] = '\x01';
-        } else {
-            top[i] = ch;
-        }
-    }
-    return false;
-}
-
-/* Whether the line is one of the known trailers a driver prints after the error that
-   ended the build: make's "*** [target] Error N" and "*** Waiting for unfinished
-   jobs", collect2's "ld returned", gcc's "compilation terminated.". */
-static bool build_log_line_is_trailer(const char *line, size_t n) {
-    static const char kErrorN[] = "] Error ";
-    size_t d = n;
-    while (d > 0u && isdigit((unsigned char)line[d - 1u])) --d;
-    if (d < n && d >= sizeof(kErrorN) - 1u &&
-        memcmp(line + d - (sizeof(kErrorN) - 1u), kErrorN, sizeof(kErrorN) - 1u) == 0 &&
-        build_log_contains(line, d, ": *** [")) return true;
-    if (build_log_contains(line, n, ": *** Waiting for unfinished jobs")) return true;
-    if (build_log_contains(line, n, "collect2") &&
-        build_log_contains(line, n, "ld returned")) return true;
-    return n == strlen("compilation terminated.") &&
-           memcmp(line, "compilation terminated.", n) == 0;
-}
-
-/* The rule, as a whole. The fallback says disk full only when the line that ended the
-   build is itself an error report whose reason is the operating system's disk-full
-   error; any doubt keeps the generic text, which is always true.
-   1. Which line: the last real line of the log's tail, and nothing before it. When the
-      tail starts mid-file its cut-off first line is dropped. Walking back from the end,
-      blank lines and the known trailers (build_log_line_is_trailer) are skipped; the
-      first other line, make's "*** ... Stop." included, ended the build.
-   2. Its reason: the line ends with the system's disk-full error in a fixed form, at the
-      line's start or after a ": " outside any quote (build_log_reason_ends_line,
-      build_log_line_reports_disk_full).
-   3. Its kind: the labels before the reason name a failure and no warning or note
-      (build_log_labels_report_error). */
-static bool build_log_ends_with_disk_full(const char *tail, size_t len, bool cut) {
-    size_t begin = 0u;
-    if (cut) {
-        const char *nl = memchr(tail, '\n', len);
-        if (!nl) return false;
-        begin = (size_t)(nl - tail) + 1u;
-    }
-    size_t end = len;
-    while (end > begin) {
-        size_t start = end;
-        while (start > begin && tail[start - 1u] != '\n') --start;
-        size_t a = start, b = end;
-        while (b > a && (tail[b - 1u] == '\r' || build_log_is_blank(tail[b - 1u]))) --b;
-        while (a < b && build_log_is_blank(tail[a])) ++a;
-        if (b > a && !build_log_line_is_trailer(tail + a, b - a)) {
-            return build_log_line_reports_disk_full(tail + a, b - a);
-        }
-        if (start == begin) break;
-        end = start - 1u;
-    }
-    return false;
-}
-
-/* A failed helper can end with no reason of its own. The card still needs the
-   disk-full advice when the line that ended the build names the condition (the
-   rule is at build_log_ends_with_disk_full), and only the fixed disk-full words go
-   into the reason, never a command line or a path from the log. */
-static bool build_log_tail_has_disk_full(const char *path) {
-    if (!path || !path[0]) return false;
-    FILE *f = nk_fopen_utf8(path, "rb");
-    if (!f) return false;
-    bool found = false;
-    if (fseek(f, 0, SEEK_END) == 0) {
-        long end = ftell(f);
-        if (end > 0) {
-            long start = end > BUILD_LOG_TAIL_BYTES ? end - BUILD_LOG_TAIL_BYTES : 0;
-            if (fseek(f, start, SEEK_SET) == 0) {
-                char tail[BUILD_LOG_TAIL_BYTES];
-                size_t got = fread(tail, 1, sizeof(tail), f);
-                found = build_log_ends_with_disk_full(tail, got, start > 0);
-            }
-        }
-    }
-    fclose(f);
-    return found;
+/* When a build fails, the free space of the drive it writes to is measured once
+   (#4202). Only that measurement, never the text of the log or of a reason, lets the
+   card say the disk is full: a compiler that dies of a full disk prints free text,
+   and so does any other error that merely quotes the words. */
+static void package_builder_measure_disk_at_failure(PackageBuildSession *session) {
+    session->disk_free_measured = false;
+    session->disk_nearly_full = false;
+    session->disk_free_bytes = 0u;
+    uint64_t free_bytes = 0u;
+    if (!session->data_volume_path[0] ||
+        !nk_platform_available_disk_bytes(session->data_volume_path, &free_bytes)) return;
+    uint64_t limit = session->disk_full_limit_bytes ? session->disk_full_limit_bytes
+                                                    : PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES;
+    session->disk_free_measured = true;
+    session->disk_free_bytes = free_bytes;
+    session->disk_nearly_full = free_bytes < limit;
 }
 
 void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms) {
@@ -3488,16 +3248,19 @@ void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms
             if (session->current_stage != PACKAGE_BUILD_STAGE_FAILED) {
                 session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
             }
+            package_builder_measure_disk_at_failure(session);
             if (!session->failure_boundary[0]) {
-                /* The log can end mid-command. Only a progress event gives a reason,
-                   but a disk-full marker at the end is still a reason the card knows. */
+                /* Only a progress event gives a reason. The log stays the place to read
+                   what happened: whatever it says, nothing is taken from it here. */
                 const char *stage = session->current_stage_name;
                 const char *stage_name = stage[0] && strcmp(stage, "idle") != 0 ? stage : "the build";
-                if (build_log_tail_has_disk_full(session->log_file_path)) {
+                if (session->disk_nearly_full) {
                     snprintf(session->failure_boundary, sizeof(session->failure_boundary),
-                             "The build helper ended unexpectedly during %s (exit %d): "
-                             "No space left on device. Free space, then try again.",
-                             stage_name, session->exit_code);
+                             "The build helper ended unexpectedly during %s (exit %d), with "
+                             "%llu MB free on the drive that holds Nakagawa's data. Free "
+                             "space, then try again.",
+                             stage_name, session->exit_code,
+                             (unsigned long long)(session->disk_free_bytes / (1024u * 1024u)));
                 } else {
                     snprintf(session->failure_boundary, sizeof(session->failure_boundary),
                              "The build helper ended unexpectedly during %s (exit %d). "
@@ -3516,6 +3279,10 @@ void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms
             safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary),
                           "The build process ended without confirming a package. "
                           "Check the build log.");
+        }
+        /* A failed build that exited 0 (a FAIL event, or no package PASS) is measured too. */
+        if (session->is_failed && session->exit_code == 0) {
+            package_builder_measure_disk_at_failure(session);
         }
     }
 }

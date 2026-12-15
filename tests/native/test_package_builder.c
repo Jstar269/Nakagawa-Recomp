@@ -2184,20 +2184,15 @@ static int run_build_speed_probe(int argc, char *argv[]) {
     return released ? 0 : 5;
 }
 /* Stand in for nk_cli.py. The last command spans more than one 512-byte log
- * read, so the old fallback reported just its tail as the reason (#4202). The
- * disk-full modes name the condition in different shapes: on the last line, as
- * the numeric errno alone, in an OSError with its file name after the reason, with
- * a period, or before collect2's and make's summary lines. The last four modes are
- * the false cases: a warning with the phrase that the build survived, a warning
- * ending with the phrase, a command's output file name, and an error line whose
- * output path ends with the phrase. The round-3 modes end with Windows' disk-full
- * OSError (disk full), or end with a different error after an earlier disk-full line,
- * with text after the quoted name, or with a tail cut exactly at a marker (generic).
- * The round-4 modes: the bare Windows code, a quoted name that says "warning", a
- * localized explanation with an apostrophe and Python's two-name OSError (disk full);
- * a "#error" whose text starts like the phrase, the phrase with a word or a note after
- * it, a localized warning label, and a cut-off command whose open quote holds the
- * phrase (generic). */
+ * read, so the old fallback reported just its tail as the reason (#4202). The other
+ * modes are the logs five review rounds raised against reading the log's text for a
+ * full disk: genuine system disk-full errors in many shapes (a bare line, [Errno 28]
+ * or [WinError 112] alone, Python's OSError with one or two file names, ld before
+ * collect2's and make's trailers, a localized explanation) and look-alikes (warnings,
+ * a "#error" directive, file names and cut-off quoted commands that contain the
+ * words, an ignored or continuing cache error, a later different error). Since round
+ * 6 the log's text decides nothing: every mode gets the generic reason unless the
+ * drive is measured as nearly full (test_failed_build_reason). */
 static int run_failed_build(int argc, char *argv[]) {
     for (int i = 2; i + 1 < argc; ++i) {
         if (strcmp(argv[i], "--progress-json") != 0) continue;
@@ -2296,98 +2291,132 @@ static int run_failed_build(int argc, char *argv[]) {
     return 2;
 }
 
+/* Run one failed-helper fixture to its end with the given disk-full limit. */
+static void run_failed_build_fixture(PackageBuildSession *session, const char *mode,
+                                     uint64_t disk_full_limit_bytes) {
+    package_builder_init_session(session, "TEST80009", "Interrupted Build");
+    session->disk_full_limit_bytes = disk_full_limit_bytes;
+    assert(package_builder_start(session, s_self_executable, mode, native_test_get_root(),
+                                 native_test_get_root()) == NK_OK);
+    uint64_t deadline = route_now_ms() + 30000u;
+    while (session->is_building && route_now_ms() < deadline) {
+        package_builder_poll(session, route_now_ms());
+        if (session->is_building) route_pause_ms(10);
+    }
+    assert(!session->is_building && session->is_failed && !session->is_complete);
+    assert(session->current_stage == PACKAGE_BUILD_STAGE_FAILED);
+    assert(strcmp(session->current_stage_name, "compile") == 0);
+#ifdef _WIN32
+    assert(session->exit_code == -1);
+#else
+    assert(session->exit_code == 255); /* POSIX keeps the low byte. */
+#endif
+    FILE *log = nk_fopen_utf8(session->log_file_path, "rb");
+    char line[1024];
+    assert(log && fgets(line, sizeof(line), log));
+    fclose(log);
+    assert(strlen(line) > 512);
+    if (strcmp(mode, "--disk-full-filename-build") == 0) {
+        assert(strstr(line, "No space left on device") != NULL);
+    } else {
+        assert(strstr(line, "--command-tail") != NULL);
+    }
+    const char *boundary = session->failure_boundary;
+    assert(strstr(boundary, "--command-tail") == NULL);
+    assert(strstr(boundary, "fixture") == NULL && strstr(boundary, "cache") == NULL);
+    /* The log's words never become the reason. */
+    assert(strstr(boundary, "No space left") == NULL && strstr(boundary, "Errno") == NULL);
+}
+
+/* #4202 round 6: only the free space measured on the build's drive when it fails says
+ * the disk is full, never the text of the log. Every log fixture of rounds 1 to 5 runs
+ * with a limit of 1 byte, which no drive with any free space is under: each one, whatever
+ * its log says, gets the generic reason. With a limit no drive reaches (UINT64_MAX) the
+ * same helpers are measured as nearly full: a helper without a reason gets the disk-full
+ * reason with the measured megabytes, and a structured reason is kept. */
 static void test_failed_build_reason(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest: failed helper keeps the command in the log\n");
-    const struct { const char *mode; bool disk_full; } modes[] = {
-        { "--interrupted-build", false },        /* no reason in the log: generic text */
-        { "--reported-failure", false },         /* the progress FAIL message is the reason */
-        { "--disk-full-build", true },           /* bare marker on the last line */
-        { "--errno-28-build", true },            /* numeric marker only, normalized */
-        { "--disk-full-oserror-build", true },   /* OSError line, file name after the reason */
-        { "--disk-full-make-build", true },      /* ld error, then collect2 and make summaries */
-        { "--disk-full-period-build", true },    /* reason followed by a period */
-        { "--disk-full-warning-build", false },  /* marker in a warning, then another fatal error */
-        { "--disk-full-warning-last-build", false }, /* warning line ending with the marker */
-        { "--disk-full-filename-build", false }, /* marker only in a command's output file name */
-        { "--disk-full-error-path-build", false }, /* error line whose output path ends with the marker */
-        /* #4202 round 3: the last real line decides, never an earlier disk-full line. */
-        { "--disk-full-winerror-build", true },     /* Windows' disk-full OSError, quoted path after it */
-        { "--disk-full-make-stop-build", false },   /* make's "*** No rule ... Stop." ends the build */
-        { "--disk-full-localized-build", false },   /* localized fatal error, then gcc's trailer */
-        { "--disk-full-helper-code-build", false }, /* a helper code line ends the build */
-        { "--disk-full-continuing-build", false },  /* text after the quoted name: the build went on */
-        { "--disk-full-cut-tail-build", false },    /* the tail's cut-off first fragment is the marker */
-        /* #4202 round 4: the reason is the system's exact error, in an error report. */
-        { "--winerror-112-build", true },           /* Windows numeric marker only, normalized */
-        { "--disk-full-warning-name-build", true }, /* a quoted name is not a warning label */
-        { "--disk-full-localized-winerror-build", true }, /* explanation with an apostrophe */
-        { "--disk-full-two-names-build", true },    /* Python's OSError with two file names */
-        { "--disk-full-hash-error-build", false },  /* "#error No space left in buffer" */
-        { "--disk-full-hash-error-phrase-build", false }, /* the phrase follows "#error ", not ": " */
-        { "--disk-full-word-after-build", false },  /* a word after the phrase: not the system text */
-        { "--disk-full-ignored-build", false },     /* "(ignored)" after the phrase */
-        { "--disk-full-localized-warning-build", false }, /* no label names a failure */
-        { "--disk-full-open-quote-build", false },  /* the phrase inside a cut-off command's quote */
-        { "--disk-full-open-quote-colon-build", false } /* ": " and "error" inside that quote */
+    static const char *const modes[] = {
+        "--interrupted-build", "--reported-failure",
+        /* Rounds 1 to 5: logs that end with, or contain, disk-full words. */
+        "--disk-full-build", "--errno-28-build", "--disk-full-oserror-build",
+        "--disk-full-make-build", "--disk-full-period-build", "--disk-full-warning-build",
+        "--disk-full-warning-last-build", "--disk-full-filename-build",
+        "--disk-full-error-path-build", "--disk-full-winerror-build",
+        "--disk-full-make-stop-build", "--disk-full-localized-build",
+        "--disk-full-helper-code-build", "--disk-full-continuing-build",
+        "--disk-full-cut-tail-build", "--winerror-112-build",
+        "--disk-full-warning-name-build", "--disk-full-localized-winerror-build",
+        "--disk-full-two-names-build", "--disk-full-hash-error-build",
+        "--disk-full-hash-error-phrase-build", "--disk-full-word-after-build",
+        "--disk-full-ignored-build", "--disk-full-localized-warning-build",
+        "--disk-full-open-quote-build", "--disk-full-open-quote-colon-build"
     };
     int wrong = 0;
     for (size_t i = 0u; i < sizeof(modes) / sizeof(modes[0]); ++i) {
         PackageBuildSession session;
-        package_builder_init_session(&session, "TEST80009", "Interrupted Build");
-        assert(package_builder_start(&session, s_self_executable, modes[i].mode, native_test_get_root(),
-                                     native_test_get_root()) == NK_OK);
-        uint64_t deadline = route_now_ms() + 30000u;
-        while (session.is_building && route_now_ms() < deadline) {
-            package_builder_poll(&session, route_now_ms());
-            if (session.is_building) route_pause_ms(10);
-        }
-        assert(!session.is_building && session.is_failed && !session.is_complete);
-        assert(session.current_stage == PACKAGE_BUILD_STAGE_FAILED);
-        assert(strcmp(session.current_stage_name, "compile") == 0);
-#ifdef _WIN32
-        assert(session.exit_code == -1);
-#else
-        assert(session.exit_code == 255); /* POSIX keeps the low byte. */
-#endif
-        FILE *log = nk_fopen_utf8(session.log_file_path, "rb");
-        char line[1024];
-        assert(log && fgets(line, sizeof(line), log));
-        fclose(log);
-        assert(strlen(line) > 512);
-        if (strcmp(modes[i].mode, "--disk-full-filename-build") == 0) {
-            assert(strstr(line, "No space left on device") != NULL);
-        } else {
-            assert(strstr(line, "--command-tail") != NULL);
-        }
+        run_failed_build_fixture(&session, modes[i], 1u);
         const char *boundary = session.failure_boundary;
-        assert(strstr(boundary, "--command-tail") == NULL);
-        assert(strstr(boundary, "fixture") == NULL && strstr(boundary, "cache") == NULL);
-        if (strcmp(modes[i].mode, "--interrupted-build") == 0 ||
-            strcmp(modes[i].mode, "--reported-failure") == 0) {
-            char expected[160];
-            if (strcmp(modes[i].mode, "--reported-failure") == 0) {
-                snprintf(expected, sizeof(expected), "Compiler missing.");
-            } else {
-                snprintf(expected, sizeof(expected),
-                         "The build helper ended unexpectedly during compile (exit %d). "
-                         "Run setup again to continue.", session.exit_code);
-            }
-            if (strcmp(boundary, expected) != 0) {
-                fprintf(stderr, "  FAIL %s: boundary \"%s\", expected \"%s\"\n",
-                        modes[i].mode, boundary, expected);
-                ++wrong;
-            }
-        } else if (modes[i].disk_full) {
-            if (strstr(boundary, "No space left on device. Free space, then try again.") == NULL) {
-                fprintf(stderr, "  FAIL %s: \"%s\" lost the normalized disk-full reason\n",
-                        modes[i].mode, boundary);
-                ++wrong;
-            }
-        } else if (strstr(boundary, "No space left on device") != NULL ||
-                   strstr(boundary, "Free space, then try again.") != NULL ||
-                   strstr(boundary, "Run setup again to continue.") == NULL) {
-            fprintf(stderr, "  FAIL %s: incidental marker diagnosed: \"%s\"\n",
-                    modes[i].mode, boundary);
+        char expected[200];
+        if (strcmp(modes[i], "--reported-failure") == 0) {
+            snprintf(expected, sizeof(expected), "Compiler missing.");
+        } else {
+            snprintf(expected, sizeof(expected),
+                     "The build helper ended unexpectedly during compile (exit %d). "
+                     "Run setup again to continue.", session.exit_code);
+        }
+        if (strcmp(boundary, expected) != 0 || !session.disk_free_measured ||
+            session.disk_nearly_full) {
+            fprintf(stderr, "  FAIL %s (drive not full): boundary \"%s\", expected \"%s\"; "
+                    "measured %d, nearly full %d\n", modes[i], boundary, expected,
+                    (int)session.disk_free_measured, (int)session.disk_nearly_full);
+            ++wrong;
+        }
+        nk_remove_utf8(session.progress_file_path);
+        nk_remove_utf8(session.log_file_path);
+    }
+    /* The same helpers on a drive measured as nearly full. */
+    static const char *const full_modes[] = {
+        "--interrupted-build", "--reported-failure", "--disk-full-build",
+        "--disk-full-hash-error-build"
+    };
+    for (size_t i = 0u; i < sizeof(full_modes) / sizeof(full_modes[0]); ++i) {
+        PackageBuildSession session;
+        run_failed_build_fixture(&session, full_modes[i], UINT64_MAX);
+        const char *boundary = session.failure_boundary;
+        bool ok = session.disk_free_measured && session.disk_nearly_full;
+        if (strcmp(full_modes[i], "--reported-failure") == 0) {
+            ok = ok && strcmp(boundary, "Compiler missing.") == 0;
+        } else {
+            char prefix[120];
+            snprintf(prefix, sizeof(prefix),
+                     "The build helper ended unexpectedly during compile (exit %d), with ",
+                     session.exit_code);
+            char tail[160];
+            snprintf(tail, sizeof(tail), "%llu MB free on the drive that holds Nakagawa's "
+                     "data. Free space, then try again.",
+                     (unsigned long long)(session.disk_free_bytes / (1024u * 1024u)));
+            ok = ok && strncmp(boundary, prefix, strlen(prefix)) == 0 &&
+                 strcmp(boundary + strlen(prefix), tail) == 0;
+        }
+        if (!ok) {
+            fprintf(stderr, "  FAIL %s (drive nearly full): boundary \"%s\"; measured %d, "
+                    "nearly full %d\n", full_modes[i], boundary,
+                    (int)session.disk_free_measured, (int)session.disk_nearly_full);
+            ++wrong;
+        }
+        nk_remove_utf8(session.progress_file_path);
+        nk_remove_utf8(session.log_file_path);
+    }
+    /* No limit set: the stated one, PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES, decides. */
+    {
+        PackageBuildSession session;
+        run_failed_build_fixture(&session, "--interrupted-build", 0u);
+        if (!session.disk_free_measured ||
+            session.disk_nearly_full !=
+                (session.disk_free_bytes < (uint64_t)PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES)) {
+            fprintf(stderr, "  FAIL default limit: free %llu, nearly full %d\n",
+                    (unsigned long long)session.disk_free_bytes, (int)session.disk_nearly_full);
             ++wrong;
         }
         nk_remove_utf8(session.progress_file_path);

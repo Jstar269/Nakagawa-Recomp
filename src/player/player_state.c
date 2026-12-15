@@ -12207,7 +12207,10 @@ void player_app_set_build_error(
        the reason says what the user needs to do (#1286). */
     bool refused = failed_stage && strcmp(failed_stage, "preflight") == 0;
     bool disk_full = reason && strstr(reason, "PACKAGE_DISK_FULL:") != NULL;
-    bool compile_disk_full = package_builder_text_names_disk_full(reason);
+    /* Disk full only on the drive measured when the build failed, never on words in the
+       reason: a compiler error can quote them (#4552). */
+    bool compile_disk_full = app->build_session.is_failed &&
+                             app->build_session.disk_nearly_full;
     char msg[512];
     if (refused) {
         snprintf(msg, sizeof(msg), "%.400s The build did not start.",

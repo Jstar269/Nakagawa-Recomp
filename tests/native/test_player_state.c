@@ -4681,13 +4681,36 @@ static void test_error_cards_are_plain(void) {
     assert(strstr(app->last_error.message, "1,234 bytes") != NULL);
     assert(strstr(app->last_error.message, "56 bytes") != NULL);
     assert(strstr(app->last_error.message, "PACKAGE_DISK_FULL") == NULL);
-    player_app_set_build_error(app, "package",
-                               "[Errno 28] No space left on device: 'package.staging'", NULL);
+    /* #4552: a failed build's reason never says the disk is full by its words, which a
+       compiler error can quote; only the free space measured when it failed does. */
+    app->build_session.is_failed = true;
+    app->build_session.disk_nearly_full = false;
+    static const char *const kDiskWordReasons[] = {
+        "[Errno 28] No space left on device: 'package.staging'",
+        "PACKAGE_BUILD_FAILED: ../buffer.c:1:2: error: #error No space left in buffer "
+        "(exit code 2)",
+        "OSError: [WinError 112] There is not enough space on the disk",
+    };
+    for (size_t i = 0u; i < sizeof(kDiskWordReasons) / sizeof(kDiskWordReasons[0]); ++i) {
+        player_app_set_build_error(app, "compile", kDiskWordReasons[i], NULL);
+        assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") == 0);
+        assert(strstr(app->last_error.message, "disk space") == NULL);
+        assert(strstr(app->last_error.message, "The build stopped before the game was ready") != NULL);
+    }
+    app->build_session.disk_nearly_full = true;
+    player_app_set_build_error(app, "compile", "PACKAGE_BUILD_FAILED: build exited with code 2",
+                               NULL);
     assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") == 0);
     assert(strcmp(app->last_error.title, "Couldn't finish building") == 0);
     assert(strstr(app->last_error.message, "Compilation ran out of disk space") != NULL);
     assert(strstr(app->last_error.message, "package size could be measured") != NULL);
     assert(strcmp(player_error_retry_label(&app->last_error), "Try again") == 0);
+    /* The measurement belongs to a failed build only. */
+    app->build_session.is_failed = false;
+    player_app_set_build_error(app, "package", "Package completed without its library title.",
+                               NULL);
+    assert(strstr(app->last_error.message, "disk space") == NULL);
+    app->build_session.disk_nearly_full = false;
     player_app_set_build_error(app, "preflight",
                                "Build refused: TEST00042 is already being built by another "
                                "Nakagawa window.", NULL);
