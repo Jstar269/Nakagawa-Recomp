@@ -52,9 +52,10 @@ cited section has the rest of the rule.
   console-bound values, console-unique or user keys, tokens, passwords and other credentials, and game-byte Ghidra
   databases. Public source carries only the reviewed key tables Section 5 names. Game data is any byte copied from a
   game, in any encoding; game titles and disc IDs are not game data. Another fact about one game (a file digest, an
-  address, an offset, a symbol name) is public only in a form its contract admits:
-  [title manifests](assets/titles/README.md),
-  [published enhancement packages](docs/ENHANCEMENT_CONTRACT.md#51-published-site-data).
+  address, an offset, a symbol name) is public only in a form its contract admits: a
+  [title manifest](assets/titles/README.md) carries none of them, and a
+  [published enhancement package](docs/ENHANCEMENT_CONTRACT.md#51-published-site-data) carries an executable digest,
+  project-authored names with their addresses, and keyed digests of the bytes it checks.
 - **No private captures in public** (Section 5). Never commit or publish private traces, captures, frame, memory or
   audio dumps, private logs, or anything showing a user name or local path.
 - Everything the two limits above name stays in a private workspace, where an authorized task's own agent may collect
