@@ -430,6 +430,13 @@ go on decides the transition:
   lifecycle selftest runs them through the game-frame and pause-overlay presents. The swapchain
   line on stderr (surface extent, transform, the transform it was created with) is printed on
   Android; elsewhere only for a surface whose transform is not the identity.
+- The swapchain format is `B8G8R8A8_UNORM`, else `R8G8B8A8_UNORM`, else the first other UNORM
+  format the surface lists, else the first that is not sRGB (`sdl3vk_pick_surface_format`). An sRGB
+  format is taken only when the surface offers nothing else: the frame is already sRGB-encoded, so
+  it is encoded a second time and looks too light (#4545). A swapchain made with any format but the
+  two preferred ones prints a line at every creation and recreation
+  (`sdl3vk_surface_format_line`) naming the format, why it was taken (saying so when colours are
+  encoded twice) and every format the surface offers.
 - An armed capture's readback buffer is made before the acquire, so a failure to make it fails
   the capture and nothing else.
 - The present that turns the renderer terminal prints one line naming why

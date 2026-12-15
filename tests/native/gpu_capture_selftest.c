@@ -240,6 +240,67 @@ int main(void) {
         assert(sdl3vk_pick_surface_format(RES_SUCCESS, 2, NULL) == -1);
         assert(sdl3vk_pick_surface_format(RES_OUT_OF_HOST_MEMORY, 4, two_bgra) == -1);
     }
+    /* Neither preferred format (issue #4545): an sRGB format listed first never wins over a
+     * UNORM or other non-sRGB format, a UNORM format wins over a wider float one, and only an
+     * sRGB-only surface gets an sRGB format; any pick but the two preferred formats is named on
+     * stderr, and an sRGB pick says colours are encoded twice. */
+    {
+        enum { FMT_BGRA8_SRGB = 50, FMT_RGBA8_SRGB = 43, FMT_A2B10G10R10_UNORM = 64,
+               FMT_RGBA16_SFLOAT = 97, FMT_A8B8G8R8_SRGB = 57 };
+        static const int srgb_then_unorm[] = { FMT_BGRA8_SRGB, FMT_A2B10G10R10_UNORM };
+        static const int srgb_then_float[] = { FMT_BGRA8_SRGB, FMT_RGBA16_SFLOAT };
+        static const int float_then_unorm[] = { FMT_RGBA16_SFLOAT, FMT_BGRA8_SRGB,
+                                                FMT_A2B10G10R10_UNORM };
+        static const int srgb_only[] = { FMT_BGRA8_SRGB, FMT_RGBA8_SRGB, FMT_A8B8G8R8_SRGB };
+        static const int unknown_first[] = { 1000156000, FMT_BGRA8_SRGB };
+        static const int preferred[] = { FMT_BGRA8_SRGB, 44 };
+        assert(sdl3vk_pick_surface_format(0, 2, srgb_then_unorm) == 1);
+        assert(sdl3vk_pick_surface_format(5, 2, srgb_then_unorm) == 1);
+        assert(sdl3vk_pick_surface_format(0, 2, srgb_then_float) == 1);
+        assert(sdl3vk_pick_surface_format(0, 3, float_then_unorm) == 2);
+        assert(sdl3vk_pick_surface_format(0, 3, srgb_only) == 0);
+        assert(sdl3vk_pick_surface_format(0, 2, unknown_first) == 0);
+        assert(sdl3vk_pick_surface_format(0, 2, preferred) == 1);
+        /* An sRGB entry past the 32-entry cap is never read, so a UNORM one there is not seen. */
+        int big[40];
+        for (int i = 0; i < 40; i++) big[i] = FMT_BGRA8_SRGB;
+        big[31] = FMT_A2B10G10R10_UNORM;
+        assert(sdl3vk_pick_surface_format(5, 40, big) == 31);
+        big[31] = FMT_BGRA8_SRGB;
+        big[32] = FMT_A2B10G10R10_UNORM;
+        assert(sdl3vk_pick_surface_format(5, 40, big) == 0);
+
+        assert(strcmp(sdl3vk_surface_format_name(44), "B8G8R8A8_UNORM") == 0);
+        assert(strcmp(sdl3vk_surface_format_name(FMT_BGRA8_SRGB), "B8G8R8A8_SRGB") == 0);
+        assert(sdl3vk_surface_format_name(1000156000) == NULL);
+        char line[512];
+        assert(sdl3vk_surface_format_line(preferred, 2, 1, 0, line, sizeof(line)) == 0);
+        assert(line[0] == '\0');
+        assert(sdl3vk_surface_format_line(preferred, 2, 2, 0, line, sizeof(line)) == 0);
+        assert(sdl3vk_surface_format_line(NULL, 2, 0, 0, line, sizeof(line)) == 0);
+        int n = sdl3vk_surface_format_line(srgb_then_unorm, 2, 1, 0, line, sizeof(line));
+        assert(n == (int)strlen(line) && n > 0);
+        assert(strcmp(line, "sdl3vk: swapchain created: surface format A2B10G10R10_UNORM_PACK32 "
+                            "(the surface offers neither B8G8R8A8_UNORM nor R8G8B8A8_UNORM; this "
+                            "is the first UNORM format it lists); surface offers B8G8R8A8_SRGB "
+                            "A2B10G10R10_UNORM_PACK32") == 0);
+        n = sdl3vk_surface_format_line(srgb_then_float, 2, 1, 1, line, sizeof(line));
+        assert(strcmp(line, "sdl3vk: swapchain recreated: surface format R16G16B16A16_SFLOAT "
+                            "(the surface offers no UNORM format; this is the first format it "
+                            "lists that is not sRGB); surface offers B8G8R8A8_SRGB "
+                            "R16G16B16A16_SFLOAT") == 0);
+        n = sdl3vk_surface_format_line(srgb_only, 3, 0, 1, line, sizeof(line));
+        assert(strcmp(line, "sdl3vk: swapchain recreated: surface format B8G8R8A8_SRGB (the "
+                            "surface offers only sRGB formats, so colours will be encoded twice "
+                            "and the picture will look too light); surface offers B8G8R8A8_SRGB "
+                            "R8G8B8A8_SRGB A8B8G8R8_SRGB_PACK32") == 0);
+        n = sdl3vk_surface_format_line(unknown_first, 2, 0, 0, line, sizeof(line));
+        assert(strstr(line, "surface format VkFormat1000156000 (") != NULL);
+        assert(strstr(line, "surface offers VkFormat1000156000 B8G8R8A8_SRGB") != NULL);
+        char tiny[16];
+        n = sdl3vk_surface_format_line(srgb_only, 3, 0, 0, tiny, sizeof(tiny));
+        assert(n == 15 && strlen(tiny) == 15);
+    }
     /* F3 (#314): off, the performance HUD, off again; developer mode adds the profile HUD
      * between them, and a profile mode outside developer mode goes off. */
     {

@@ -682,10 +682,12 @@ static int create_swapchain(void) {
     if (ext.width == 0 || ext.height == 0) return 0;
     if (s_swap && !wait_swapchain_unused()) return 0;
 
-    /* Prefer BGRA8 UNORM (matches the framebuffer byte order), then RGBA8 UNORM; fall back to
-     * whatever the surface offers first. VK_INCOMPLETE is a success code here (the surface has
-     * more formats than fmts[] holds, and the entries written are valid), so it is not routed
-     * through VK_TRY (issue #884). The pick itself is sdl3vk_pick_surface_format. */
+    /* Prefer BGRA8 UNORM (matches the framebuffer byte order), then RGBA8 UNORM; then any UNORM
+     * format, then any format that is not sRGB, and an sRGB format only when the surface offers
+     * nothing else; a pick that is neither preferred format is named on stderr at every
+     * creation (#4545). VK_INCOMPLETE is a success code here (the surface has more formats than
+     * fmts[] holds, and the entries written are valid), so it is not routed through VK_TRY
+     * (issue #884). The pick itself is sdl3vk_pick_surface_format. */
     VkSurfaceFormatKHR fmts[SDL3VK_SURFACE_FORMAT_CAP]; uint32_t nf = SDL3VK_SURFACE_FORMAT_CAP;
     VkResult fr = vkGetPhysicalDeviceSurfaceFormatsKHR(s_pdev, s_surf, &nf, fmts);
     int fmt_ids[SDL3VK_SURFACE_FORMAT_CAP];
@@ -784,6 +786,12 @@ static int create_swapchain(void) {
     if (sdl3vk_present_mode_log_due(&s_present_logged_mode, &s_present_logged_vsync,
                                     (int)sci.presentMode, vsync_on))
         fprintf(stderr, "%s\n", present_line);
+    {
+        char format_line[512];
+        if (sdl3vk_surface_format_line(fmt_ids, nk, pi, old != VK_NULL_HANDLE, format_line,
+                                       sizeof(format_line)) > 0)
+            fprintf(stderr, "%s\n", format_line);
+    }
     if (old) vkDestroySwapchainKHR(s_dev, old, NULL);
     /* Every present that waited on these was to the old swapchain, and the queue was idle
      * before it was replaced (wait_swapchain_unused). */
@@ -1083,18 +1091,85 @@ int sdl3vk_resize_rebuild_due(int pending, int have_swapchain, int in_background
 }
 
 /* Guard the Vulkan values sdl3vk_pick_surface_format compares against (passed as plain
- * ints, see sdl3vk.h): VK_SUCCESS, VK_INCOMPLETE, VK_FORMAT_B8G8R8A8_UNORM and
- * VK_FORMAT_R8G8B8A8_UNORM. */
+ * ints, see sdl3vk.h): VK_SUCCESS, VK_INCOMPLETE and the formats of sdl3vk_surface_formats. */
 typedef char sdl3vk_surface_success_is_0[(int)VK_SUCCESS == 0 ? 1 : -1];
 typedef char sdl3vk_surface_incomplete_is_5[(int)VK_INCOMPLETE == 5 ? 1 : -1];
-typedef char sdl3vk_surface_bgra8_unorm_is_44[(int)VK_FORMAT_B8G8R8A8_UNORM == 44 ? 1 : -1];
-typedef char sdl3vk_surface_rgba8_unorm_is_37[(int)VK_FORMAT_R8G8B8A8_UNORM == 37 ? 1 : -1];
+#define SDL3VK_FORMAT_GUARD(name, value) \
+    typedef char sdl3vk_surface_##name##_is_##value[(int)VK_FORMAT_##name == value ? 1 : -1]
+SDL3VK_FORMAT_GUARD(R4G4B4A4_UNORM_PACK16, 2);
+SDL3VK_FORMAT_GUARD(B4G4R4A4_UNORM_PACK16, 3);
+SDL3VK_FORMAT_GUARD(R5G6B5_UNORM_PACK16, 4);
+SDL3VK_FORMAT_GUARD(B5G6R5_UNORM_PACK16, 5);
+SDL3VK_FORMAT_GUARD(R5G5B5A1_UNORM_PACK16, 6);
+SDL3VK_FORMAT_GUARD(B5G5R5A1_UNORM_PACK16, 7);
+SDL3VK_FORMAT_GUARD(A1R5G5B5_UNORM_PACK16, 8);
+SDL3VK_FORMAT_GUARD(R8G8B8_UNORM, 23);
+SDL3VK_FORMAT_GUARD(R8G8B8_SRGB, 29);
+SDL3VK_FORMAT_GUARD(B8G8R8_UNORM, 30);
+SDL3VK_FORMAT_GUARD(B8G8R8_SRGB, 36);
+SDL3VK_FORMAT_GUARD(R8G8B8A8_UNORM, 37);
+SDL3VK_FORMAT_GUARD(R8G8B8A8_SRGB, 43);
+SDL3VK_FORMAT_GUARD(B8G8R8A8_UNORM, 44);
+SDL3VK_FORMAT_GUARD(B8G8R8A8_SRGB, 50);
+SDL3VK_FORMAT_GUARD(A8B8G8R8_UNORM_PACK32, 51);
+SDL3VK_FORMAT_GUARD(A8B8G8R8_SRGB_PACK32, 57);
+SDL3VK_FORMAT_GUARD(A2R10G10B10_UNORM_PACK32, 58);
+SDL3VK_FORMAT_GUARD(A2B10G10R10_UNORM_PACK32, 64);
+SDL3VK_FORMAT_GUARD(R16G16B16A16_UNORM, 91);
+SDL3VK_FORMAT_GUARD(R16G16B16A16_SFLOAT, 97);
+SDL3VK_FORMAT_GUARD(B10G11R11_UFLOAT_PACK32, 122);
+#undef SDL3VK_FORMAT_GUARD
+
+/* The colour formats a surface may offer for the swapchain, by name (issue #4545). A UNORM
+ * entry is written by the frame blit as it is, so the sRGB-encoded frame reaches the display
+ * once; an sRGB entry would encode it a second time and the picture would look too light. */
+enum { SURFACE_FMT_OTHER = 0, SURFACE_FMT_UNORM = 1, SURFACE_FMT_SRGB = 2 };
+static const struct { int id; const char *name; int kind; } sdl3vk_surface_formats[] = {
+    { 2, "R4G4B4A4_UNORM_PACK16", SURFACE_FMT_UNORM },
+    { 3, "B4G4R4A4_UNORM_PACK16", SURFACE_FMT_UNORM },
+    { 4, "R5G6B5_UNORM_PACK16", SURFACE_FMT_UNORM },
+    { 5, "B5G6R5_UNORM_PACK16", SURFACE_FMT_UNORM },
+    { 6, "R5G5B5A1_UNORM_PACK16", SURFACE_FMT_UNORM },
+    { 7, "B5G5R5A1_UNORM_PACK16", SURFACE_FMT_UNORM },
+    { 8, "A1R5G5B5_UNORM_PACK16", SURFACE_FMT_UNORM },
+    { 23, "R8G8B8_UNORM", SURFACE_FMT_UNORM },
+    { 29, "R8G8B8_SRGB", SURFACE_FMT_SRGB },
+    { 30, "B8G8R8_UNORM", SURFACE_FMT_UNORM },
+    { 36, "B8G8R8_SRGB", SURFACE_FMT_SRGB },
+    { 37, "R8G8B8A8_UNORM", SURFACE_FMT_UNORM },
+    { 43, "R8G8B8A8_SRGB", SURFACE_FMT_SRGB },
+    { 44, "B8G8R8A8_UNORM", SURFACE_FMT_UNORM },
+    { 50, "B8G8R8A8_SRGB", SURFACE_FMT_SRGB },
+    { 51, "A8B8G8R8_UNORM_PACK32", SURFACE_FMT_UNORM },
+    { 57, "A8B8G8R8_SRGB_PACK32", SURFACE_FMT_SRGB },
+    { 58, "A2R10G10B10_UNORM_PACK32", SURFACE_FMT_UNORM },
+    { 64, "A2B10G10R10_UNORM_PACK32", SURFACE_FMT_UNORM },
+    { 91, "R16G16B16A16_UNORM", SURFACE_FMT_UNORM },
+    { 97, "R16G16B16A16_SFLOAT", SURFACE_FMT_OTHER },
+    { 122, "B10G11R11_UFLOAT_PACK32", SURFACE_FMT_OTHER },
+};
+
+static int surface_format_kind(int format) {
+    for (size_t i = 0; i < sizeof sdl3vk_surface_formats / sizeof sdl3vk_surface_formats[0]; i++)
+        if (sdl3vk_surface_formats[i].id == format) return sdl3vk_surface_formats[i].kind;
+    return SURFACE_FMT_OTHER;
+}
+
+const char *sdl3vk_surface_format_name(int format) {
+    for (size_t i = 0; i < sizeof sdl3vk_surface_formats / sizeof sdl3vk_surface_formats[0]; i++)
+        if (sdl3vk_surface_formats[i].id == format) return sdl3vk_surface_formats[i].name;
+    return NULL;
+}
+
+/* The two formats the pick prefers: 8-bit UNORM, so the frame blit writes them without an sRGB
+ * encode, and the HUD and the pause overlay (8-bit RGBA or BGRA texels) can be copied into them. */
+static int surface_format_preferred(int format) {
+    return format == 44 /* B8G8R8A8_UNORM */ || format == 37 /* R8G8B8A8_UNORM */;
+}
 
 int sdl3vk_pick_surface_format(int query, int count, const int *formats) {
     const int success = 0;
     const int incomplete = 5;
-    /* The 8-bit UNORM formats, in order: the frame blit writes them without an sRGB encode, and
-     * the HUD and the pause overlay (8-bit RGBA or BGRA texels) can be copied into them. */
     static const int unorm8[] = { 44 /* B8G8R8A8 */, 37 /* R8G8B8A8 */ };
     if (query != success && query != incomplete) return -1;
     if (count > SDL3VK_SURFACE_FORMAT_CAP) count = SDL3VK_SURFACE_FORMAT_CAP;
@@ -1102,7 +1177,53 @@ int sdl3vk_pick_surface_format(int query, int count, const int *formats) {
     for (size_t k = 0; k < sizeof unorm8 / sizeof unorm8[0]; k++)
         for (int i = 0; i < count; i++)
             if (formats[i] == unorm8[k]) return i;
+    /* Neither: the first UNORM colour format listed, then the first format that is not sRGB, and
+     * an sRGB format only when the surface lists nothing else (#4545). */
+    for (int i = 0; i < count; i++)
+        if (surface_format_kind(formats[i]) == SURFACE_FMT_UNORM) return i;
+    for (int i = 0; i < count; i++)
+        if (surface_format_kind(formats[i]) != SURFACE_FMT_SRGB) return i;
     return 0;
+}
+
+int sdl3vk_surface_format_line(const int *formats, int count, int chosen, int recreated,
+                               char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    out[0] = '\0';
+    if (count > SDL3VK_SURFACE_FORMAT_CAP) count = SDL3VK_SURFACE_FORMAT_CAP;
+    if (!formats || chosen < 0 || chosen >= count) return 0;
+    const int fmt = formats[chosen];
+    if (surface_format_preferred(fmt)) return 0;
+    const int kind = surface_format_kind(fmt);
+    const char *why;
+    if (kind == SURFACE_FMT_UNORM)
+        why = "the surface offers neither B8G8R8A8_UNORM nor R8G8B8A8_UNORM; this is the first "
+              "UNORM format it lists";
+    else if (kind == SURFACE_FMT_SRGB)
+        why = "the surface offers only sRGB formats, so colours will be encoded twice and the "
+              "picture will look too light";
+    else
+        why = "the surface offers no UNORM format; this is the first format it lists that is "
+              "not sRGB";
+    const char *name = sdl3vk_surface_format_name(fmt);
+    char unknown[24];
+    if (!name) {
+        snprintf(unknown, sizeof(unknown), "VkFormat%d", fmt);
+        name = unknown;
+    }
+    size_t at = 0;
+    int n = snprintf(out, cap, "sdl3vk: swapchain %s: surface format %s (%s); surface offers",
+                     recreated ? "recreated" : "created", name, why);
+    if (n < 0) { out[0] = '\0'; return 0; }
+    at = (size_t)n < cap ? (size_t)n : cap - 1;
+    for (int i = 0; i < count && at + 1 < cap; i++) {
+        const char *f = sdl3vk_surface_format_name(formats[i]);
+        n = f ? snprintf(out + at, cap - at, " %s", f)
+              : snprintf(out + at, cap - at, " VkFormat%d", formats[i]);
+        if (n < 0) break;
+        at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+    }
+    return (int)at;
 }
 
 /* ---- init --------------------------------------------------------------------------- */

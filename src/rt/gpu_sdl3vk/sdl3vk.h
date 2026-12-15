@@ -124,10 +124,26 @@ int sdl3vk_present_mode_log_due(int *last_mode, int *last_vsync, int mode, int v
  * than the caller's array holds; the entries written are valid, so it is accepted. `formats`
  * lists the VkFormat values as plain ints; only the first min(count, SDL3VK_SURFACE_FORMAT_CAP)
  * entries are read. Returns the index of the first VK_FORMAT_B8G8R8A8_UNORM (44) entry, else of
- * the first VK_FORMAT_R8G8B8A8_UNORM (37) entry, else 0.
+ * the first VK_FORMAT_R8G8B8A8_UNORM (37) entry, else of the first other UNORM colour format,
+ * else of the first format that is not sRGB, else 0 (every entry is sRGB, and the frame, already
+ * sRGB-encoded, is encoded a second time; issue #4545).
  * Returns -1 when the query failed, count is zero, or formats is NULL. */
 #define SDL3VK_SURFACE_FORMAT_CAP 32
 int sdl3vk_pick_surface_format(int query, int count, const int *formats);
+
+/* The VkFormat name (without VK_FORMAT_) of a colour format a surface may offer, or NULL for a
+ * format the pick does not know by name. */
+const char *sdl3vk_surface_format_name(int format);
+
+/* The stderr line the presenter prints for a new swapchain whose format, formats[chosen], is
+ * neither preferred format (issue #4545), at every creation, `recreated` nonzero when an earlier
+ * swapchain was replaced. It names the format, why it was taken (the first UNORM format listed,
+ * the first that is not sRGB, or an sRGB format because nothing else is offered, which encodes
+ * colours twice) and every format the surface offers (the first SDL3VK_SURFACE_FORMAT_CAP).
+ * Writes a NUL-terminated line without a newline and returns its length, truncated to cap - 1;
+ * writes an empty line and returns 0 for a preferred format or a chosen index out of range. */
+int sdl3vk_surface_format_line(const int *formats, int count, int chosen, int recreated,
+                               char *out, size_t cap);
 
 /* How a game frame is scaled into the window (issue #1129), chosen by SR_PRESENT_SCALING:
  *   sharp    (default) fit the window keeping the 480:272 aspect; at a fractional scale the frame
