@@ -153,15 +153,23 @@ bool nk_platform_available_disk_bytes(const char *path, uint64_t *available) {
     return true;
 }
 
-NkEntryKind nk_platform_inspect_entry(const char *path, uint64_t *size) {
+static NkEntryKind inspect_entry_posix(const char *path, uint64_t *size, bool follow) {
     struct stat st;
     if (!path || !*path || !size) return NK_ENTRY_UNKNOWN;
-    if (lstat(path, &st) != 0)
+    if ((follow ? stat(path, &st) : lstat(path, &st)) != 0)
         return errno == ENOENT || errno == ENOTDIR ? NK_ENTRY_MISSING : NK_ENTRY_UNKNOWN;
     if (S_ISDIR(st.st_mode)) return NK_ENTRY_DIRECTORY;
     if (!S_ISREG(st.st_mode)) return NK_ENTRY_OTHER;
     *size = (uint64_t)st.st_size;
     return NK_ENTRY_FILE;
+}
+
+NkEntryKind nk_platform_inspect_entry(const char *path, uint64_t *size) {
+    return inspect_entry_posix(path, size, false);
+}
+
+NkEntryKind nk_platform_inspect_target(const char *path, uint64_t *size) {
+    return inspect_entry_posix(path, size, true);
 }
 
 static bool tree_size_posix(const char *path, uint64_t *bytes) {

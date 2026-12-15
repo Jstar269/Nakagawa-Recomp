@@ -229,13 +229,17 @@ static HANDLE tree_find_first(TreePath *tree, WIN32_FIND_DATAW *data) {
     return find;
 }
 
+/* Only "no such file" and "no such path" say a name is absent; access denied, a refused name
+   and a lost device leave it unknown. */
+static NkEntryKind inspect_error_kind(DWORD error) {
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
+        ? NK_ENTRY_MISSING : NK_ENTRY_UNKNOWN;
+}
+
 static NkEntryKind inspect_entry_wide(const WCHAR *path, uint64_t *size) {
     WIN32_FILE_ATTRIBUTE_DATA info;
-    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &info)) {
-        DWORD error = GetLastError();
-        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
-            ? NK_ENTRY_MISSING : NK_ENTRY_UNKNOWN;
-    }
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &info))
+        return inspect_error_kind(GetLastError());
     if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return NK_ENTRY_OTHER;
     if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return NK_ENTRY_DIRECTORY;
     *size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
@@ -246,6 +250,24 @@ NkEntryKind nk_platform_inspect_entry(const char *path, uint64_t *size) {
     WCHAR wide[32768];
     if (!path || !*path || !size || !utf8_to_wide(path, wide, 32768)) return NK_ENTRY_UNKNOWN;
     return inspect_entry_wide(wide, size);
+}
+
+/* Opening for attributes alone follows a junction or link to what it names and reads no
+   data; backup semantics let the open name a folder. */
+NkEntryKind nk_platform_inspect_target(const char *path, uint64_t *size) {
+    WCHAR wide[32768];
+    if (!path || !*path || !size || !utf8_to_wide(path, wide, 32768)) return NK_ENTRY_UNKNOWN;
+    HANDLE handle = CreateFileW(wide, FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (handle == INVALID_HANDLE_VALUE) return inspect_error_kind(GetLastError());
+    BY_HANDLE_FILE_INFORMATION info;
+    BOOL ok = GetFileInformationByHandle(handle, &info);
+    CloseHandle(handle);
+    if (!ok) return NK_ENTRY_UNKNOWN;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return NK_ENTRY_DIRECTORY;
+    *size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+    return NK_ENTRY_FILE;
 }
 
 static bool tree_size_at(TreePath *tree, void *ctx) {

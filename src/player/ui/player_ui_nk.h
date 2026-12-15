@@ -1228,10 +1228,12 @@ typedef struct {
     unsigned long long bytes;
 } PlayerUiPrereqItem;
 
-/* The one-time build tool download: consent (VIEW_PREREQ_CONSENT) or progress
+/* The build tool download: consent (VIEW_PREREQ_CONSENT) or progress
    (VIEW_PREREQ_PROGRESS). */
 typedef struct {
     bool in_progress;
+    /* Installed tools were found incomplete: the card offers to download them again. */
+    bool repair;
     const PlayerUiPrereqItem *items;
     size_t item_count;
     unsigned long long total_bytes;

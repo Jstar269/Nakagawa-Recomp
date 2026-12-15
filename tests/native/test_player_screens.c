@@ -413,7 +413,10 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_CHEATS, FLOW_PAGE_CHEATS_OFF, FLOW_PAGE_CHEATS_NONE,
                FLOW_PAGE_TITLE_LONGEST_AUTHENTIC, FLOW_PAGE_TITLE_LONGEST_ENHANCED,
                FLOW_PAGE_TITLE_LONGEST_ACE,
-               FLOW_CONSENT_FULL, FLOW_NICKNAME_FIRST, FLOW_NICKNAME_FULL,
+               FLOW_CONSENT_FULL,
+               /* The offer to download installed build tools again that were found
+                  incomplete (#4477). */
+               FLOW_CONSENT_REPAIR, FLOW_NICKNAME_FIRST, FLOW_NICKNAME_FULL,
                FLOW_NICKNAME_REFUSED,
                /* RetroAchievements' password editor with a password typed (#1316). */
                FLOW_RA_PASSWORD,
@@ -1703,6 +1706,17 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         pre.items = g_full_prereqs;
         pre.item_count = sizeof(g_full_prereqs) / sizeof(g_full_prereqs[0]);
         pre.total_bytes = total;
+        pre.logical_width = g_flow_width;
+        pre.logical_height = g_flow_height;
+        return player_ui_screen_prereq(ui, &pre);
+    }
+    if (which == FLOW_CONSENT_REPAIR) {
+        PlayerUiPrereqModel pre;
+        memset(&pre, 0, sizeof(pre));
+        pre.repair = true;
+        pre.items = k_prereqs;
+        pre.item_count = sizeof(k_prereqs) / sizeof(k_prereqs[0]);
+        pre.total_bytes = 53481472ull;
         pre.logical_width = g_flow_width;
         pre.logical_height = g_flow_height;
         return player_ui_screen_prereq(ui, &pre);
@@ -5379,6 +5393,15 @@ static void test_settings_pages(void) {
               strstr(dump, "review the download") == NULL,
           "a Windows data folder on Linux points to system tools");
     g_notices_host = NK_HOST_WINDOWS;
+    /* #4477: installed tools found incomplete are offered again as a repair; the card says
+       so and does not call the download one-time. */
+    CHECK(dump_flow_case(FLOW_CONSENT_REPAIR, dump, sizeof(dump)) &&
+              strstr(dump, "The installed build tools are incomplete, so they will be downloaded") &&
+              strstr(dump, "Download the build tools again?") &&
+              !strstr(dump, "ne-time") && !strstr(dump, "NE-TIME") &&
+              dump_flow_case(FLOW_CONSENT, dump, sizeof(dump)) &&
+              (strstr(dump, "ne-time") || strstr(dump, "NE-TIME")),
+          "the repair card says the installed tools are incomplete and will be downloaded again");
     /* The About page's licence card (maintainer decision 2026-11-19): the program is GNU GPL
        version 3, since two included parts are version 3 only; Nakagawa's own code also
        allows later versions. The page fits the 1280 x 720 design size without scrolling. */
@@ -11536,23 +11559,6 @@ static NkUiId android_default_focus(const PlayerUiAndroidModel *model) {
    chosen, shows the build with Stop build, then a card with the export's folder and how to
    copy it to the phone, a failure with its log, and for a missing NDK one screen that names
    the version and how to install it. Every case fits 960 x 540. */
-/* The path may wrap even within the name of the final folder. Check the
-   entire path and require the instructions' lines to remain visible. */
-static bool android_import_path_shows(int width, int height) {
-    NkUi *ui = NULL;
-    const NkUiDrawList *draw = flow_case_layout(FLOW_PAGE_ANDROID_READY, width, height, &ui);
-    char steps[1024];
-    const NkUiId id = FLOW_ID_DETAILS + 3u;
-    bool visible = draw_text_of(draw, id, steps, sizeof(steps)) &&
-                   strstr(steps, "Android/data/io.github.jstar269.nakagawa/files/package-import/");
-    for (uint32_t i = 0u; visible && i < draw->ncmd; ++i) {
-        const NkUiDrawCmd *cmd = &draw->cmd[i];
-        if (cmd->kind == NK_UI_DRAW_TEXT && cmd->element_id == id && !command_shows(cmd))
-            visible = false;
-    }
-    nk_ui_destroy(ui);
-    return visible;
-}
 
 static void test_build_for_android_dialog(void) {
     static char dump[CASE_DUMP_CAP];
@@ -11758,7 +11764,7 @@ static void test_build_for_android_dialog(void) {
             CHECK(flow_case_fits(cases[i], 960, 540, dump, sizeof(dump)),
                   "Build for Android, its dialog and its results fit the 960 x 540 minimum window");
         }
-        CHECK(android_import_path_shows(960, 540) &&
+        CHECK(flow_case_shows(FLOW_PAGE_ANDROID_READY, 960, 540, "package-import") &&
                   flow_case_shows(FLOW_PAGE_ANDROID_NDK, 960, 540, "CHECK AGAIN"),
               "at 960 x 540 the copy steps and Check again are on screen");
     }
@@ -11776,7 +11782,8 @@ static void test_build_for_android_dialog(void) {
                                "at %d x %d with %d%% text the result card's copy steps and Open "
                                "folder are on screen unscrolled",
                                sizes[z].w, sizes[z].h, pcts[p]);
-                CHECK(android_import_path_shows(sizes[z].w, sizes[z].h) &&
+                CHECK(flow_case_shows(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h,
+                                      "package-import") &&
                           flow_case_shows(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h,
                                           "OPEN FOLDER"),
                       message);

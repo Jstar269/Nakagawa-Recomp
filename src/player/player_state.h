@@ -657,6 +657,9 @@ typedef struct {
     char error_message[512];
     bool cancel_requested;
     bool bootstrap_python;
+    /* The consent card offers to download installed build tools again because files of
+       theirs are missing or empty (#4477), not to download them for the first time. */
+    bool repair;
     bool resume_build_pending;
     /* The build queue's own start opened this download, and the queue paused when it
        failed: Retry download makes the queue's game its build again (#4470). */
