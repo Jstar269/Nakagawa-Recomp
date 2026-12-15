@@ -2625,6 +2625,11 @@ unsigned player_ui_nk_test_focus(const PlayerUiNk *player) {
     return player != NULL && player->ui != NULL ? (unsigned)nk_ui_focused(player->ui) : 0u;
 }
 
+bool player_ui_nk_test_focus_rect(const PlayerUiNk *player, NkUiRect *rect) {
+    NkUiId focused = player != NULL && player->ui != NULL ? nk_ui_focused(player->ui) : 0u;
+    return focused != 0u && rect != NULL && nk_ui_element_rect(player->ui, focused, rect);
+}
+
 const char *player_ui_nk_test_find(const PlayerUiNk *player) {
     return player_ui_nk_find_open(player) ? player->find_query : NULL;
 }

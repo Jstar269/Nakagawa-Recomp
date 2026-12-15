@@ -49,14 +49,16 @@ static const char *settings_on_off(bool on) {
 }
 
 /* NULL selects a switch. Launcher music can also name an audio problem
-   in its state label. Other values open a page or cycle through choices. */
+   in its state label. Other values open a page or cycle through choices.
+   min_height keeps a row level with the row beside it (0 for none). */
 static bool settings_row(NkUi *ui, uint32_t k, NkUiId button, const char *name,
-                         const char *value, bool on, float name_width) {
+                         const char *value, bool on, float name_width, float min_height) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
     NkUiId base = (NkUiId)(SET_ID_ROWS + k * 4u);
     bool pressed = false;
     row.align_y = NK_UI_ALIGN_CENTER;
+    row.height.min = min_height;
     if (!nk_ui_begin_container(ui, base, &row, NULL)) return false;
     {
         NkUiLayout cell = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(name_width), sizing_fit(),
@@ -79,12 +81,13 @@ static bool settings_row(NkUi *ui, uint32_t k, NkUiId button, const char *name,
 /* A named level with a - and a + either side of it. */
 static void settings_level_row(NkUi *ui, uint32_t k, const char *name, const char *value, NkUiId down,
                                NkUiId up, NkUiId text_id, PlayerUiSettingsOp down_op,
-                               PlayerUiSettingsOp up_op, float name_width,
+                               PlayerUiSettingsOp up_op, float name_width, float min_height,
                                PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
     NkUiId base = (NkUiId)(SET_ID_ROWS + k * 4u);
     row.align_y = NK_UI_ALIGN_CENTER;
+    row.height.min = min_height;
     if (!nk_ui_begin_container(ui, base, &row, NULL)) return;
     {
         NkUiLayout cell = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(name_width), sizing_fit(),
@@ -151,16 +154,27 @@ void player_ui_refresh_advisory_text(double refresh_hz, char *out, size_t out_si
     }
 }
 
+/* The rows the two cards of the main page pair up, top down. */
+#define SETTINGS_LEVEL_ROWS 6
+
+/* The whole main page fits a window smaller than the design size at the design text size
+   (960 x 540 at 100 %): there its switch rows, a full target each, take the room the heading
+   and the wider gaps had. A larger text size scrolls the page as before, heading and all. */
+static bool settings_main_compact(const NkUi *ui) {
+    return nk_ui_density(ui) < 1.0f && nk_ui_text_scale(ui) <= 1.0f;
+}
+
+static float settings_enhanced_text_height(NkUi *ui, const char *text, NkUiTypeRole role,
+                                           float width);
+
 static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float width,
                           float height, PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
-    /* Reclaim space around the rows when fitting a full-size target into
-       a smaller window. The active tab already names this page. */
-    bool compact = height < 800.0f || nk_ui_density(ui) < 1.0f;
-    float gap = compact ? NK_UI_SPACE_1 : NK_UI_SPACE_2;
     float column = width - 2.0f * (width < 900.0f ? NK_UI_GUTTER_NARROW : NK_UI_GUTTER);
     float card;
     float name_width;
+    float level[SETTINGS_LEVEL_ROWS];
+    const bool compact = settings_main_compact(ui);
     char line[192];
     NkUiLayout layout;
     if (column > 1040.0f) column = 1040.0f;
@@ -184,6 +198,29 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
     }
     if (name_width > 200.0f) name_width = 200.0f;
     if (name_width < 110.0f) name_width = 110.0f;
+    {
+        /* A row and the row beside it in the other card share one height: the
+           taller of a switch (a full-height target) and a name that wraps. The
+           cards stay level, so Left and Right keep to the row beside. */
+        static const struct { const char *name; bool toggle; } side[2][SETTINGS_LEVEL_ROWS] = {
+            {{NK_UI_STR(SETTINGS_RESOLUTION), false}, {NK_UI_STR(SETTINGS_VSYNC), true},
+             {NK_UI_STR(SETTINGS_GAME_FULLSCREEN), true}, {NK_UI_STR(SETTINGS_SCALING), false},
+             {NK_UI_STR(SETTINGS_PLAY_MODE), false}, {NK_UI_STR(SETTINGS_SAVE_BACKUPS), false}},
+            {{NK_UI_STR(SETTINGS_GAME_VOLUME), false},
+             {NK_UI_STR(SETTINGS_LAUNCHER_FULLSCREEN_F11), true},
+             {NK_UI_STR(SETTINGS_ACCESSIBILITY), false}, {NK_UI_STR(SETTINGS_MENU_SOUNDS), true},
+             {NK_UI_STR(SETTINGS_CONTROLS), false}, {NK_UI_STR(SETTINGS_UPDATES), false}}
+        };
+        for (int i = 0; i < SETTINGS_LEVEL_ROWS; ++i) {
+            level[i] = 0.0f;
+            for (int card_side = 0; card_side < 2; ++card_side) {
+                float need = settings_enhanced_text_height(ui, side[card_side][i].name,
+                                                           NK_UI_TYPE_BODY, name_width);
+                if (side[card_side][i].toggle) need = fmaxf(need, nk_ui_toggle_height(ui));
+                level[i] = fmaxf(level[i], need);
+            }
+        }
+    }
     layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(column), sizing_fit(),
                          compact ? NK_UI_SPACE_1 : NK_UI_SPACE_4);
     if (!nk_ui_begin_container(ui, SET_ID_COLUMN, &layout, NULL)) return;
@@ -221,23 +258,25 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
     }
     layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_4);
     if (nk_ui_begin_container(ui, SET_ID_CARDS, &layout, NULL)) {
-        if (nk_ui_card_begin(ui, SET_ID_GAME, sizing_fixed(card), sizing_grow(), gap)) {
+        if (nk_ui_card_begin(ui, SET_ID_GAME, sizing_fixed(card), sizing_grow(),
+                             compact ? NK_UI_SPACE_1 : NK_UI_SPACE_2)) {
             nk_ui_eyebrow(ui, SET_ID_TEXT + 0x10u, NK_UI_STR(SETTINGS_GAME));
             if (settings_row(ui, 0u, PLAYER_UI_ID_SETTINGS_RESOLUTION, NK_UI_STR(SETTINGS_RESOLUTION),
-                             safe_text(model->resolution, NK_UI_STR(SETTINGS_DEFAULT_RESOLUTION)), false, name_width)) {
+                             safe_text(model->resolution, NK_UI_STR(SETTINGS_DEFAULT_RESOLUTION)), false, name_width, level[0])) {
                 *result = settings_op(PLAYER_UI_SETTINGS_CYCLE_RESOLUTION);
             }
             if (settings_row(ui, 2u, PLAYER_UI_ID_SETTINGS_VSYNC, NK_UI_STR(SETTINGS_VSYNC),
-                             NULL, model->vsync, name_width)) {
+                             NULL, model->vsync, name_width, level[1])) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_VSYNC);
             }
             if (settings_row(ui, 3u, PLAYER_UI_ID_SETTINGS_FULLSCREEN, NK_UI_STR(SETTINGS_GAME_FULLSCREEN),
                              NULL, model->fullscreen,
-                             name_width)) {
+                             name_width, level[2])) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_FULLSCREEN);
             }
             if (settings_row(ui, 4u, PLAYER_UI_ID_SETTINGS_SCALING, NK_UI_STR(SETTINGS_SCALING),
-                             safe_text(model->scaling, NK_UI_STR(SETTINGS_SHARP)), false, name_width)) {
+                             safe_text(model->scaling, NK_UI_STR(SETTINGS_SHARP)), false, name_width,
+                             level[3])) {
                 *result = settings_op(PLAYER_UI_SETTINGS_CYCLE_SCALING);
             }
             /* The play mode (#2055): one row that opens Settings > Enhanced, where the
@@ -245,7 +284,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
             if (settings_row(ui, 12u, PLAYER_UI_ID_SETTINGS_ACE_OPEN, NK_UI_STR(SETTINGS_PLAY_MODE),
                              model->enhanced_library_on ? NK_UI_STR(SETTINGS_ENHANCED_OPTIONS)
                                                         : NK_UI_STR(SETTINGS_AUTHENTIC_OPTIONS),
-                             false, name_width)) {
+                             false, name_width, level[4])) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ACE);
             }
             char count[16];
@@ -255,7 +294,61 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                                PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN,
                                PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, SET_ID_TEXT + 0x13u,
                                PLAYER_UI_SETTINGS_SAVE_BACKUPS_DOWN,
-                               PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP, name_width, result);
+                               PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP, name_width, level[5], result);
+            nk_ui_end_container(ui);
+        }
+        if (nk_ui_card_begin(ui, SET_ID_LAUNCHER, sizing_fixed(card), sizing_grow(),
+                             compact ? NK_UI_SPACE_1 : NK_UI_SPACE_2)) {
+            nk_ui_eyebrow(ui, SET_ID_TEXT + 0x20u, NK_UI_STR(SETTINGS_LAUNCHER_AND_SOUND));
+            char volume[16];
+            snprintf(volume, sizeof(volume), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT), model->volume);
+            settings_level_row(ui, 5u, NK_UI_STR(SETTINGS_GAME_VOLUME), volume,
+                               PLAYER_UI_ID_SETTINGS_VOLUME_DOWN, PLAYER_UI_ID_SETTINGS_VOLUME_UP,
+                               SET_ID_TEXT + 0x11u, PLAYER_UI_SETTINGS_VOLUME_DOWN,
+                               PLAYER_UI_SETTINGS_VOLUME_UP, name_width, level[0], result);
+            if (settings_row(ui, 6u, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN,
+                             NK_UI_STR(SETTINGS_LAUNCHER_FULLSCREEN_F11), NULL,
+                             model->launcher_fullscreen, name_width, level[1])) {
+                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_FULLSCREEN);
+            }
+            if (settings_row(ui, 7u, PLAYER_UI_ID_SETTINGS_ACCESSIBILITY, NK_UI_STR(SETTINGS_ACCESSIBILITY),
+                             NK_UI_STR(SETTINGS_SIZE_CONTRAST_MOTION), false, name_width,
+                             level[2])) {
+                *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY);
+            }
+            if (settings_row(ui, 8u, PLAYER_UI_ID_SETTINGS_UI_SOUNDS, NK_UI_STR(SETTINGS_MENU_SOUNDS),
+                             NULL, model->ui_sounds, name_width, level[3])) {
+                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_UI_SOUNDS);
+            }
+            if (settings_row(ui, 9u, PLAYER_UI_ID_SETTINGS_CONTROLLER, NK_UI_STR(SETTINGS_CONTROLS),
+                             NK_UI_STR(SETTINGS_CONTROLLER_AND_KEYBOARD), false, name_width, level[4])) {
+                *result = settings_op(PLAYER_UI_SETTINGS_OPEN_CONTROLLER);
+            }
+            if (settings_row(ui, 10u, PLAYER_UI_ID_SETTINGS_UPDATES, NK_UI_STR(SETTINGS_UPDATES),
+                             NK_UI_STR(SETTINGS_CHECK_FOR_UPDATES), false, name_width, level[5])) {
+                *result = settings_op(PLAYER_UI_SETTINGS_CHECK_UPDATES);
+            }
+            /* Launcher music (#2207), at the card's end so the rows above keep their
+               places beside the GAME rows. Its level is its own, as the menu sounds'
+               is: Game volume is the game's. */
+            if (settings_row(ui, 14u, PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC, NK_UI_STR(SETTINGS_LAUNCHER_MUSIC),
+                             model->launcher_music_value,
+                             model->launcher_music, name_width, 0.0f)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_MUSIC);
+            }
+            snprintf(volume, sizeof(volume), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT),
+                     model->music_volume);
+            settings_level_row(ui, 15u, NK_UI_STR(SETTINGS_MUSIC_VOLUME), volume,
+                               PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN,
+                               PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_UP, SET_ID_TEXT + 0x12u,
+                               PLAYER_UI_SETTINGS_MUSIC_VOLUME_DOWN,
+                               PLAYER_UI_SETTINGS_MUSIC_VOLUME_UP, name_width, 0.0f, result);
+            /* A game's own startup clip on its page (SND0.AT3), at the Music volume. */
+            if (settings_row(ui, 16u, PLAYER_UI_ID_SETTINGS_GAME_MUSIC, NK_UI_STR(SETTINGS_GAME_PAGE_MUSIC),
+                             NULL, model->game_music,
+                             name_width, 0.0f)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_GAME_MUSIC);
+            }
             {
                 NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
                 (void)snprintf(line, sizeof(line), NK_UI_STR(SETTINGS_CONTROLLER_FORMAT),
@@ -272,58 +365,6 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                     nk_ui_text(ui, SET_ID_TEXT + 0x22u,
                                nk_ui_text_clamp(ui, saves, &text, card - 40.0f, 1), &text);
                 }
-            }
-            nk_ui_end_container(ui);
-        }
-        if (nk_ui_card_begin(ui, SET_ID_LAUNCHER, sizing_fixed(card), sizing_grow(), gap)) {
-            nk_ui_eyebrow(ui, SET_ID_TEXT + 0x20u, NK_UI_STR(SETTINGS_LAUNCHER_AND_SOUND));
-            char volume[16];
-            snprintf(volume, sizeof(volume), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT), model->volume);
-            settings_level_row(ui, 5u, NK_UI_STR(SETTINGS_GAME_VOLUME), volume,
-                               PLAYER_UI_ID_SETTINGS_VOLUME_DOWN, PLAYER_UI_ID_SETTINGS_VOLUME_UP,
-                               SET_ID_TEXT + 0x11u, PLAYER_UI_SETTINGS_VOLUME_DOWN,
-                               PLAYER_UI_SETTINGS_VOLUME_UP, name_width, result);
-            if (settings_row(ui, 6u, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN,
-                             NK_UI_STR(SETTINGS_LAUNCHER_FULLSCREEN_F11), NULL,
-                             model->launcher_fullscreen, name_width)) {
-                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_FULLSCREEN);
-            }
-            if (settings_row(ui, 7u, PLAYER_UI_ID_SETTINGS_ACCESSIBILITY, NK_UI_STR(SETTINGS_ACCESSIBILITY),
-                             NK_UI_STR(SETTINGS_SIZE_CONTRAST_MOTION), false, name_width)) {
-                *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY);
-            }
-            if (settings_row(ui, 8u, PLAYER_UI_ID_SETTINGS_UI_SOUNDS, NK_UI_STR(SETTINGS_MENU_SOUNDS),
-                             NULL, model->ui_sounds, name_width)) {
-                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_UI_SOUNDS);
-            }
-            if (settings_row(ui, 9u, PLAYER_UI_ID_SETTINGS_CONTROLLER, NK_UI_STR(SETTINGS_CONTROLS),
-                             NK_UI_STR(SETTINGS_CONTROLLER_AND_KEYBOARD), false, name_width)) {
-                *result = settings_op(PLAYER_UI_SETTINGS_OPEN_CONTROLLER);
-            }
-            if (settings_row(ui, 10u, PLAYER_UI_ID_SETTINGS_UPDATES, NK_UI_STR(SETTINGS_UPDATES),
-                             NK_UI_STR(SETTINGS_CHECK_FOR_UPDATES), false, name_width)) {
-                *result = settings_op(PLAYER_UI_SETTINGS_CHECK_UPDATES);
-            }
-            /* Launcher music (#2207), at the card's end so the rows above keep their
-               places beside the GAME rows. Its level is its own, as the menu sounds'
-               is: Game volume is the game's. */
-            if (settings_row(ui, 14u, PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC, NK_UI_STR(SETTINGS_LAUNCHER_MUSIC),
-                             model->launcher_music_value,
-                             model->launcher_music, name_width)) {
-                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_MUSIC);
-            }
-            snprintf(volume, sizeof(volume), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT),
-                     model->music_volume);
-            settings_level_row(ui, 15u, NK_UI_STR(SETTINGS_MUSIC_VOLUME), volume,
-                               PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN,
-                               PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_UP, SET_ID_TEXT + 0x12u,
-                               PLAYER_UI_SETTINGS_MUSIC_VOLUME_DOWN,
-                               PLAYER_UI_SETTINGS_MUSIC_VOLUME_UP, name_width, result);
-            /* A game's own startup clip on its page (SND0.AT3), at the Music volume. */
-            if (settings_row(ui, 16u, PLAYER_UI_ID_SETTINGS_GAME_MUSIC, NK_UI_STR(SETTINGS_GAME_PAGE_MUSIC),
-                             NULL, model->game_music,
-                             name_width)) {
-                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_GAME_MUSIC);
             }
             nk_ui_end_container(ui);
         }
@@ -3693,7 +3734,8 @@ PlayerUiAction player_ui_screen_settings(NkUi *ui, const PlayerUiSettingsModel *
     }
     layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_grow(), 0.0f);
     layout.align_x = NK_UI_ALIGN_CENTER;
-    layout.padding_top = height >= 800.0f && nk_ui_density(ui) >= 1.0f ? NK_UI_SPACE_7 : NK_UI_SPACE_1;
+    layout.padding_top = settings_main_compact(ui) ? NK_UI_SPACE_1
+                         : height >= 680.0f ? NK_UI_SPACE_7 : NK_UI_SPACE_4;
     layout.scroll = SCR_PAGE_BODY_SCROLLS;
     if (nk_ui_begin_container(ui, SET_ID_BODY, &layout, NULL)) {
         settings_main(ui, model, width, height, &result);

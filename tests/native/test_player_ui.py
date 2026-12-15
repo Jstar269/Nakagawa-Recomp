@@ -7024,10 +7024,46 @@ class NativePlayerUiTests(unittest.TestCase):
                          "Right from VSync, the row that is now second, is Launcher fullscreen "
                          "(F11) beside it, not the top bar")
         mouse = self.next_ui_run(
-            "settings", ("WAIT_MS=100", "MOUSE_MOVE=1010,392", "MOUSE_DOWN", "MOUSE_UP",
-                         "WAIT_MS=100"),
+            "settings", ("WAIT_MS=100", self.settings_controls_pointer(), "MOUSE_DOWN",
+                         "MOUSE_UP", "WAIT_MS=100"),
         )
         self.assertEqual([view for view, _ in self.screens(mouse)], ["settings", "controller"])
+
+    def settings_controls_pointer(self) -> str:
+        """The mouse move to the middle of Settings > Controls where the page draws it
+        (#4530: a switch row is taller than a button row, so the rows below move)."""
+        focus = self.SETTINGS_FOCUS
+        walk = self.next_ui_run(
+            "settings", ("WAIT_MS=100",) + ("KEY_DOWN",) * 3 + ("KEY_RIGHT", "KEY_DOWN",
+                                                                  "WAIT_MS=100"),
+        )
+        frames = walk["frames"]
+        assert isinstance(frames, list)
+        drawn = [frame["next_focus_rect"] for frame in frames
+                 if frame["next_focus"] == focus["controller"]]
+        self.assertTrue(drawn, "the walk reaches Controls")
+        x, y, w, h = (int(part) for part in drawn[-1].split(","))
+        self.assertTrue(w > 0 and h > 0, f"Controls has a drawn place: {drawn[-1]}")
+        return f"MOUSE_MOVE={x + w // 2},{y + h // 2}"
+
+    def test_next_ui_settings_left_returns_beside_a_switch(self) -> None:
+        """#4530: Right from Scaling is Menu sounds, and Left comes back to Scaling, not
+        to Game fullscreen above it (a switch row is taller than a button row). Return
+        then changes Scaling and leaves Game fullscreen as it was. At 150% text in the
+        smallest window the same round trip holds."""
+        focus = self.SETTINGS_FOCUS
+        keys = ("WAIT_MS=100",) + ("KEY_DOWN",) * 3 + ("KEY_RIGHT", "KEY_LEFT", "KEY_RETURN",
+                                                       "WAIT_MS=100")
+        for size in ({}, {"settings": {"text_size": 150}, "width": 960, "height": 540},
+                     {"settings": {"text_size": 150}, "width": 640, "height": 480}):
+            with self.subTest(**{k: v for k, v in size.items() if k != "settings"}):
+                run = self.next_ui_run("settings", keys, **size)
+                self.assertEqual(self.focus_trail(run)[-3:],
+                                 [focus["scaling"], focus["ui_sounds"], focus["scaling"]])
+                settings = run["settings"]
+                assert isinstance(settings, dict)
+                self.assertEqual(settings.get("present_scaling"), "integer")
+                self.assertIs(settings.get("fullscreen", False), False)
 
     # The launcher's classic cheat code (src/player/ui/launcher_secret.h): Up, Up, Down, Down,
     # Left, Right, Left, Right, then the launcher's Back and Select, on the keyboard or a pad.
@@ -7220,7 +7256,7 @@ class NativePlayerUiTests(unittest.TestCase):
             "library",
             ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200",
              "MOUSE_MOVE=483,31", "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=200",
-             "MOUSE_MOVE=1010,392", "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=200") +
+             self.settings_controls_pointer(), "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=200") +
             self.TO_CALIBRATE + ("KEY_DOWN", "KEY_LEFT", "KEY_RETURN", "WAIT_MS=200"),
         )
         frames = run["frames"]

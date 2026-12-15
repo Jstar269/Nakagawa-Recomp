@@ -789,10 +789,11 @@ switch colours and draws the 4 px white focus ring between 2 px black keylines. 
 Choices with more states, including Automatic, keep their buttons.
 
 The SETTINGS tab (#1302) has two cards. GAME contains Resolution, VSync, Game fullscreen, Scaling, Play mode
-and Auto save backups (Off or 1–20 backups per game). The controller and saves folder captions sit below
-these rows. LAUNCHER AND SOUND contains Game volume, Launcher fullscreen, Accessibility, Menu sounds,
-Controls, Check for updates, Launcher music, Music volume and Game page music. CHECK FOR UPDATES opens the
-Updates card and asks GitHub (see [network use](SETUP.md#network-use)).
+and Auto save backups (Off or 1–20 backups per game). LAUNCHER AND SOUND contains Game volume, Launcher
+fullscreen, Accessibility, Menu sounds, Controls, Check for updates, Launcher music, Music volume and Game page
+music, then the controller and saves folder captions. CHECK FOR UPDATES opens the Updates card and asks GitHub
+(see [network use](SETUP.md#network-use)). A row and the row beside it in the other card share one height (the
+taller of a switch and a wrapped name), so the cards stay level and Left and Right reach the row beside.
 Below the cards are DONE (saves and returns to the Library), ONLINE AND DEVELOPER,
 THIRD-PARTY NOTICES and BUILD TOOLS AND CACHE (#1306: the share libraries switch, CLEAR SHARED LIBRARY CACHE and
 REMOVE BUILD TOOLS); the online options, the notices, build tools and cache and the removal check are dialog cards.
@@ -939,8 +940,9 @@ fallback) and say native colour is used; a reason this launcher does not know st
 paragraphs in the existing wrapping and scrolling detail panel. These are session notes, never
 edits to the saved preset, and a fresh launch clears them. A title's explicit off switch and
 Authentic mode suppress a refusal note for an unrequested part.
-Left and Right change a focused value, while Q and E or the controller shoulders switch Enhanced tabs. Every change is saved as it is made. Below 800 logical px high or at reduced density the `SETTINGS` heading is left out (the tab names the
-page) so every row fits 960 x 540. The proposed whole-Settings tabbed layout below remains a design that is not built:
+Left and Right change a focused value, while Q and E or the controller shoulders switch Enhanced tabs. Every change is saved as it is made. Below a 680 px tall window the `SETTINGS` heading is left out (the tab names the
+page). A window smaller than the design size at the design text size (960 x 540 at 100%) also leaves it out and
+tightens the gaps, so the whole page fits there; at a larger text size the page scrolls with its heading. The proposed whole-Settings tabbed layout below remains a design that is not built:
 
 - Top bar with SETTINGS active; `SETTINGS` in `DISPLAY`; a tab row (`LABEL`, 10/12 px padding, 3 px accent rule
   under the active tab, `line` underneath): DISPLAY, AUDIO, CONTROLS, PATHS AND STORAGE, ACCESSIBILITY, ABOUT.

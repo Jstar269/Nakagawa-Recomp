@@ -9710,6 +9710,203 @@ static void test_settings_and_untested_tones(void) {
     g_flow_text_size_pct = saved;
 }
 
+/* The main Settings page in a launcher window of w x h at pct text size, with
+   VSync on and Resolution focused (where the page opens), laid out a few times. */
+static NkUi *settings_main_ui(int w, int h, int pct, PlayerUiSettingsModel *model,
+                              NkUiTextBackend *text, float *density) {
+    NkUiViewport vp = launcher_viewport(w, h, 1.0f);
+    NkUiConfig config = {0};
+    NkUiPrefs prefs = {0};
+    vp.text_size_pct = pct;
+    if (w == 1920) vp.ui_scale_pct = 150;
+    NkUiScale scale = nk_ui_scale_for_viewport(&vp);
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = text;
+    NkUi *ui = screen_ui_create(&config);
+    if (ui == NULL) return NULL;
+    nk_ui_set_viewport(ui, &vp);
+    prefs.reduce_motion = true;
+    nk_ui_set_prefs(ui, &prefs);
+    memset(model, 0, sizeof(*model));
+    model->logical_width = scale.logical_w;
+    model->logical_height = scale.logical_h;
+    model->vsync = true;
+    model->volume = 80;
+    model->music_volume = 80;
+    model->save_backup_keep = 5;
+    model->controller_line = "keyboard and mouse";
+    model->saves_folder = "C:/Saves";
+    if (density) *density = scale.density;
+    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_RESOLUTION);
+    for (int frame = 0; frame < 3; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, model);
+        (void)end_frame(ui);
+    }
+    return ui;
+}
+
+/* #4530: the page opens at its top, with the SETTINGS heading and its sentence
+   in view, as before the switches; the Controller and Saves lines stay at the
+   end of the LAUNCHER AND SOUND card. */
+static void test_settings_main_opens_at_top(int w, int h, int pct) {
+    const NkUiId body = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000020u);
+    const NkUiId heading = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001000u);
+    const NkUiId sentence = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001001u);
+    const NkUiId launcher = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000025u);
+    const NkUiId lines[] = {NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001021u),
+                            NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001022u)};
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiSettingsModel model;
+    NkUiScrollState state;
+    NkUiRect view = {0}, card = {0}, music = {0};
+    float density = 1.0f;
+    NkUi *ui = settings_main_ui(w, h, pct, &model, &text, &density);
+    CHECK(ui != NULL, "create the Settings page at rest");
+    if (!ui) return;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_settings(ui, &model);
+    const NkUiDrawList *draw = end_frame(ui);
+    const NkUiDrawCmd *head = find_command(draw, heading, NK_UI_DRAW_TEXT, 0u);
+    const NkUiDrawCmd *line = find_command(draw, sentence, NK_UI_DRAW_TEXT, 0u);
+    char words[32] = "";
+    CHECK(nk_ui_scroll_state(ui, body, &state) && state.offset == 0.0f,
+          "Settings opens at the top of its page, not scrolled");
+    const bool placed = nk_ui_element_rect(ui, body, &view);
+    const NkUiPixelRect page = nk_ui_round_rect(view, density);
+    CHECK(placed && head && line && draw_text_of(draw, heading, words, sizeof(words)) &&
+              strcmp(words, "SETTINGS") == 0 &&
+              head->bounds[1] >= page.y0 && head->bounds[3] <= page.y1 &&
+              line->bounds[1] >= head->bounds[3] && line->bounds[3] <= page.y1,
+          "the SETTINGS heading and its sentence show at the top of the page at rest");
+    /* The lines end the page's cards, which can run below the window. */
+    nk_ui_scroll_to(ui, body, 100000.0f);
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, &model);
+        draw = end_frame(ui);
+    }
+    CHECK(nk_ui_element_rect(ui, launcher, &card) &&
+              nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_GAME_MUSIC, &music),
+          "the LAUNCHER AND SOUND card and its last switch are laid out");
+    const NkUiPixelRect beside = nk_ui_round_rect(card, density);
+    const NkUiPixelRect last = nk_ui_round_rect(music, density);
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+        const NkUiDrawCmd *at = find_command(draw, lines[i], NK_UI_DRAW_TEXT, 0u);
+        CHECK(at && at->bounds[0] >= beside.x0 && at->bounds[2] <= beside.x1 &&
+                  at->bounds[1] >= last.y1,
+              "the Controller and Saves lines end the LAUNCHER AND SOUND card");
+    }
+    nk_ui_destroy(ui);
+}
+
+/* #4530: Left and Right keep to the row beside, as with the old buttons. A switch
+   is taller than a button, so a row beside one is as tall and the cards stay level:
+   from Scaling, Right is Menu sounds and Left comes back to Scaling. */
+static NkUiId settings_main_move(int w, int h, int pct, NkUiId from, NkUiNavDir dir) {
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiSettingsModel model;
+    NkUi *ui = settings_main_ui(w, h, pct, &model, &text, NULL);
+    NkUiId to = 0u;
+    if (!ui) return 0u;
+    nk_ui_focus(ui, from);
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, &model);
+        (void)end_frame(ui);
+    }
+    push_nav(ui, dir);
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_settings(ui, &model);
+    (void)end_frame(ui);
+    to = nk_ui_focused(ui);
+    nk_ui_destroy(ui);
+    return to;
+}
+
+static void test_settings_main_rows_stay_level(int w, int h, int pct) {
+    static const struct { NkUiId game, launcher; const char *what; } rows[] = {
+        {PLAYER_UI_ID_SETTINGS_RESOLUTION, PLAYER_UI_ID_SETTINGS_VOLUME_DOWN, "Resolution and Game volume"},
+        {PLAYER_UI_ID_SETTINGS_VSYNC, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN, "VSync and Launcher fullscreen"},
+        {PLAYER_UI_ID_SETTINGS_FULLSCREEN, PLAYER_UI_ID_SETTINGS_ACCESSIBILITY, "Game fullscreen and Accessibility"},
+        {PLAYER_UI_ID_SETTINGS_SCALING, PLAYER_UI_ID_SETTINGS_UI_SOUNDS, "Scaling and Menu sounds"},
+        {PLAYER_UI_ID_SETTINGS_ACE_OPEN, PLAYER_UI_ID_SETTINGS_CONTROLLER, "Play mode and Controls"},
+        {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, PLAYER_UI_ID_SETTINGS_UPDATES, "Auto save backups + and Updates"},
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+        const NkUiId right = settings_main_move(w, h, pct, rows[i].game, NK_UI_DIR_RIGHT);
+        const NkUiId left = settings_main_move(w, h, pct, rows[i].launcher, NK_UI_DIR_LEFT);
+        if (right != rows[i].launcher || left != rows[i].game) {
+            fprintf(stderr, "FAIL: %dx%d at %d%%: %s: Right gave 0x%X, Left gave 0x%X\n", w, h, pct,
+                    rows[i].what, (unsigned)right, (unsigned)left);
+            ++failures;
+        }
+    }
+}
+
+/* #4530: a switch held down shows the pressed ground and keeps its state (the ON word,
+   the knob to the right, no solid accent fill), and the release changes it once. */
+static void test_settings_switch_held_press(int w, int h, int pct, bool touch) {
+    const NkUiTheme *theme = nk_ui_theme_n1();
+    const NkUiId id = PLAYER_UI_ID_SETTINGS_VSYNC;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiSettingsModel model;
+    NkUiPrefs prefs = {0};
+    NkUiEvent press = {0};
+    NkUiRect rect = {0};
+    float density = 1.0f;
+    int toggles = 0;
+    NkUi *ui = settings_main_ui(w, h, pct, &model, &text, &density);
+    CHECK(ui != NULL, "create the Settings page for a held press");
+    if (!ui) return;
+    prefs.reduce_motion = true;
+    prefs.touch = touch;
+    nk_ui_set_prefs(ui, &prefs);
+    CHECK(nk_ui_element_rect(ui, id, &rect), "the VSync switch is laid out");
+    press.type = NK_UI_EV_POINTER;
+    press.x = rect.x + rect.w * 0.5f;
+    press.y = rect.y + rect.h * 0.5f;
+    press.down = true;
+    nk_ui_push_event(ui, &press);
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        PlayerUiAction held = player_ui_screen_settings(ui, &model);
+        const NkUiDrawList *draw = end_frame(ui);
+        toggles += settings_op_is(held, PLAYER_UI_SETTINGS_TOGGLE_VSYNC) ? 1 : 0;
+        CHECK(nk_ui_pressed(ui, id) && find_command(draw, id, NK_UI_DRAW_RECTANGLE, theme->pressed) &&
+                  !find_command(draw, id, NK_UI_DRAW_RECTANGLE, theme->accent_dark) &&
+                  !find_command(draw, id, NK_UI_DRAW_RECTANGLE, theme->accent_pressed),
+              "a held ON switch shows the pressed ground, not a solid accent fill");
+        check_switch(draw, id, true, false, density);
+    }
+    CHECK(toggles == 0, "holding the switch down changes nothing yet");
+    press.down = false;
+    nk_ui_push_event(ui, &press);
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        PlayerUiAction released = player_ui_screen_settings(ui, &model);
+        (void)end_frame(ui);
+        toggles += settings_op_is(released, PLAYER_UI_SETTINGS_TOGGLE_VSYNC) ? 1 : 0;
+    }
+    CHECK(toggles == 1, "the release changes the switch exactly once");
+    nk_ui_destroy(ui);
+}
+
+static void test_settings_main_page_keeps_its_shape(void) {
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {1280, 720, 150}, {960, 540, 150}, {640, 480, 150}, {1920, 1080, 100}};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        test_settings_main_opens_at_top(sizes[i].w, sizes[i].h, sizes[i].pct);
+        test_settings_main_rows_stay_level(sizes[i].w, sizes[i].h, sizes[i].pct);
+        test_settings_switch_held_press(sizes[i].w, sizes[i].h, sizes[i].pct, false);
+        test_settings_switch_held_press(sizes[i].w, sizes[i].h, sizes[i].pct, true);
+    }
+    /* The smallest window at the design text size fits the whole page without its heading
+       (the fit checks in test_settings_pages); its rows stay level all the same. */
+    test_settings_main_rows_stay_level(960, 540, 100);
+    test_settings_switch_held_press(960, 540, 100, false);
+}
+
 static void test_wizard_summary_fits_the_card(void) {
     static const int widths[] = {960, 1280};
     static const int text_sizes[] = {90, 100, 125, 150};
@@ -14244,6 +14441,7 @@ int main(int argc, char **argv) {
     test_version_line();
     test_library_status();
     test_settings_and_untested_tones();
+    test_settings_main_page_keeps_its_shape();
     test_design_system_layout();
     test_title_with_a_running_game();
     test_title_enhancement_card();

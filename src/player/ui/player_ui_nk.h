@@ -2047,6 +2047,9 @@ int player_ui_nk_test_route(const PlayerUiNk *player);
 int player_ui_nk_test_build_built(const PlayerUiNk *player);
 /* Test only: the control the next UI focuses, or 0. */
 unsigned player_ui_nk_test_focus(const PlayerUiNk *player);
+/* Test only: where that control is by the last layout, in logical px; false when nothing
+   is focused or it was not laid out. A mouse walk clicks where a control is drawn. */
+bool player_ui_nk_test_focus_rect(const PlayerUiNk *player, NkUiRect *rect);
 /* Test only: what the nickname editor holds and its count ("12 / 32 bytes") in
    count, or NULL (and "") while it is closed. */
 const char *player_ui_nk_test_nickname(const PlayerUiNk *player, char *count, size_t cap);
