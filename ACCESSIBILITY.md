@@ -22,16 +22,26 @@ written design system, [`docs/PLAYER_UI_DESIGN.md`](docs/PLAYER_UI_DESIGN.md). I
   two buttons, focus is always visible, and nothing needs a pointer or hover.
 - **Colour never carries meaning alone.** A game's status is a word and a shape (`●` ready, `▲` needs setup,
   `◆` experimental, `?` untested), then a colour.
-- **Contrast.** Text aims for at least 4.5:1 against its background. Some text falls short today, and not all of it
-  is disabled or fine print: the disc ID on a game card (3.86:1, 3.55:1 when the card is hovered or focused and 3.06:1
-  while it is pressed), the caption on the placeholder shown in place of a game's art (2.86:1 to 3.71:1, by its
-  tint) and the footnotes on the in-game overlay's pages (3.86:1). The design record's
-  [Known shortfalls](docs/PLAYER_UI_DESIGN.md#known-shortfalls) table lists every one.
-- **Targets.** Standard buttons are at least 44 pixels high. Small controls are 34 pixels high at 100% size: the
-  library's FIND, SORT and page buttons, the on-screen keyboard's keys, the value and `-` / `+` buttons on the rows
-  of Settings and Controller settings, some secondary buttons on other screens (such as the setup wizard's font
-  buttons), and the in-game menu's entries when the full-size menu does not fit. A larger *Interface size* makes
-  them larger.
+- **Contrast.** Text aims for at least 4.5:1 against its background. Some falls short today: the labels of disabled
+  controls, which WCAG, our guide, exempts, and text that is neither disabled nor exempt, such as About's source
+  commit and data folder lines (4.16:1, and 2.53:1 where they sit over the brightest waves) and the hint on an empty
+  library (3.86:1). The design record's [Known shortfalls](docs/PLAYER_UI_DESIGN.md#known-shortfalls) table lists
+  every pair below its target, its ratio and where it is drawn.
+  - The disc ID on a game card is 3.86:1 at rest and with keyboard focus, 3.55:1 under the pointer, 3.06:1 pressed.
+  - The caption on the placeholder shown in place of a game's art is 2.86:1 to 3.71:1, by the placeholder's tint.
+  - The footnotes on the in-game overlay's pages are 3.86:1.
+- **Targets.** These sizes are layout pixels at the standard *Text size*; a larger text size makes a button taller,
+  never shorter. Standard buttons are at least 44 pixels high and small controls 34. The small controls include the
+  library's FIND, SORT and page buttons and the buttons on its update, disc check and rebuild notices; the on-screen
+  keyboard's keys; the value and `-` / `+` buttons on the rows of Settings and Controller settings; and secondary
+  buttons on other screens, such as the setup wizard's font buttons. What reaches the screen depends on the window:
+  - The launcher keeps its 1280 x 720 layout. In a window that holds it, a layout pixel is at least one screen
+    pixel, and *Interface size* (or, on Automatic, Windows' *Scale*) makes it larger only as far as the window
+    allows. A smaller window draws the layout smaller: in a window of 960 x 540 screen pixels a 44-pixel button is
+    33 pixels on screen and a 34-pixel control about 26.
+  - The in-game menu follows Windows' *Scale* setting, not *Interface size*, and a layout pixel there is never smaller
+    than a screen pixel. Its RESUME button is always at least 44 pixels high; its other entries are 34 when the full-size menu does not
+    fit the game window.
 - **Nothing needs motion to be understood.**
 - **Plain words.** Messages say what happened and what to do, and the player names what it cannot do instead of
   pretending.
@@ -104,10 +114,13 @@ so we use its contrast and target-size values as a guide for the launcher only.
   or a controller like every other setting. The music fades out before a game starts and while the launcher window
   is in the background, and never plays during a game. Menu sounds are off by default as well. Neither carries
   information: everything they accompany is shown on screen.
-- **Game page music is on by default.** A game's page plays that game's own startup clip, the short track a PSP's
-  home menu plays for it, at the *Music volume*. *Settings > Game page music* turns it off. The library list stays
-  silent, the launcher music pauses while the clip plays, and the clip fades out before the game starts. Like the
-  launcher music, it carries no information.
+- **Game page music is on by default.** While a game's page is open, the launcher plays that game's own startup
+  clip, the short track a PSP's home menu plays for it, on a loop at the *Music volume*. A game without a clip is
+  silent. *Settings > Game page music* turns it off, and a *Music volume* of 0 silences it too. The launcher music
+  pauses while the clip plays. The clip fades out over 0.3 seconds when you leave the page, when the launcher window
+  loses focus and before the game starts, so it is still heard for that moment after you go back to the library.
+  Browsing the library starts no clip, and the library makes no other sound unless *Launcher music* or menu sounds
+  are on. Like the launcher music, the clip carries no information.
 - **Status and errors are words first.** Every error screen has a plain-language title, a "what to do" sentence and
   a named recovery button. A disc the player cannot use is explained, not just refused.
 
@@ -141,8 +154,8 @@ We know about each of these. They are open work, not a promise of dates. Each is
 | Environment | Status |
 | --- | --- |
 | Windows 11 x64 with a Vulkan-capable GPU, SDL3 | Supported: this is where the player is built and used today. |
-| Linux (Ubuntu) | The runtime and the installed player are built and smoke-tested in hosted CI without a display. Interactive use of the launcher on Linux is not supported ([`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md)). |
-| Android | In progress. The player and showcase demos are built for arm64 phones and handhelds, and for the x86_64 emulator as a development route ([`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md)). There is no Android player release yet; the [v0.1.0 draft notes](docs/RELEASE_NOTES_v0.1.0.md) describe an Experimental launcher-only APK. Playing a game exported unchanged from a PC has not yet been verified on a physical Android device. |
+| Linux x64 (Ubuntu 24.04) | A development player and runtime you build from source ([`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md)). Hosted CI builds them and checks them without a display: the player's UI flows, staging a source-owned demo disc, and the two showcase demos with dummy video and audio. Interactive use on a Linux desktop, and Steam Deck, have not been verified, and nothing on Linux has been checked for accessibility. There is no Linux player release yet; the [v0.1.0 draft notes](docs/RELEASE_NOTES_v0.1.0.md) describe an Experimental Linux x64 archive, to be published only if it passes its release checks. |
+| Android | In progress. The launcher builds for arm64 devices, and for the x86_64 emulator as a development route. The showcase demos are packaged for arm64 only and have run in the emulator under ARM translation ([`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md)). There is no Android player release yet; the [v0.1.0 draft notes](docs/RELEASE_NOTES_v0.1.0.md) describe an Experimental launcher-only APK. Playing a game exported unchanged from a PC has not yet been verified on a physical Android device. |
 | macOS and consoles | No player to download. Some are planned or in progress ([`docs/PLATFORMS.md`](docs/PLATFORMS.md)); none has been checked for accessibility. |
 | Input | Keyboard and mouse; SDL3 gamepads. Touch, eye tracking, switch and voice devices are untested. |
 | Assistive technology | None tested. A tool that works at the operating-system level (a magnifier, a key remapper, an on-screen keyboard) may help, but we have not verified any. |
