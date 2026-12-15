@@ -17182,36 +17182,47 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
     int active = player_rebuild_active_index(queue);
     if (active >= 0) {
         PlayerRebuildEntry *entry = &queue->entries[active];
-        if (app->build_session.is_building) {
-            /* The build the queue asked for, possibly started again after the
-               tool download: adopt its session. The download itself runs in
-               the session the queue's start made, with the title's disc ID,
-               and is not the build (#4309). A build for Android from the
-               game's page is never the queue's: it makes no PC package and
-               its outcome never reaches the queue (#4507). */
+        /* The build the queue asked for, possibly started again after the tool
+           download, is the session with the title's disc ID; the download itself
+           runs in the session the queue's start made and is not the build (#4309).
+           A Build for Android from the game's page or after its own tools download
+           is never the queue's: it makes no PC package and its outcome never
+           reaches the queue (#4507). While one runs, or waits on its tools, an
+           active entry whose build never made a session goes back to waiting and
+           pauses the queue, as a queued start that could not begin does. */
+        bool android_export_instead = queue->build_generation == 0 &&
+            ((app->build_session.is_building &&
+              player_app_build_session_is_android_export(app)) ||
+             (app->android_export.resume_after_tools &&
+              player_prerequisite_flow_active(app)));
+        if (app->build_session.is_building && !android_export_instead) {
             if (queue->build_generation == 0 &&
                 !player_app_build_session_is_prerequisite_fetch(app) &&
-                !player_app_build_session_is_android_export(app) &&
                 strcmp(app->build_session.disc_id, entry->disc_id) == 0) {
                 queue->build_generation = app->build_session.session_generation;
             }
             return;
         }
-        if (queue->build_generation != 0 &&
-            queue->build_generation == app->build_session.session_generation) {
-            /* Ended: a failure or cancel reaches the queue through
-               player_app_apply_build_outcome, a finished build through the
-               check after it (player_app_rebuild_queue_build_checked). */
-            return;
+        if (!android_export_instead) {
+            if (queue->build_generation != 0 &&
+                queue->build_generation == app->build_session.session_generation) {
+                /* Ended: a failure or cancel reaches the queue through
+                   player_app_apply_build_outcome, a finished build through the
+                   check after it (player_app_rebuild_queue_build_checked). */
+                return;
+            }
+            if (queue->build_generation == 0 && player_prerequisite_flow_active(app)) return;
         }
-        if (queue->build_generation == 0 && player_prerequisite_flow_active(app)) return;
-        /* Its build never ran: the tool download was cancelled, or a card
-           says why it could not start. Wait for Rebuild all again. */
+        /* Its build never ran: the tool download was cancelled, a card says why
+           it could not start, or a Build for Android runs instead. Wait for
+           Rebuild all again. */
         entry->state = PLAYER_REBUILD_PENDING;
         queue->paused = true;
         queue->build_generation = 0;
-        /* Its build tools download failed: that card's Retry download goes on with it. */
+        /* Its build tools download failed: that card's Retry download goes on with it.
+           A Build for Android's tools download keeps its own card's Retry. */
         app->prerequisites.queue_retry = app->prerequisites.phase == PLAYER_PREREQ_FAILED &&
+                                         !app->android_export.resume_after_tools &&
                                          strcmp(app->prerequisites.disc_id, entry->disc_id) == 0;
         player_dev_log_add(app, "rebuild", "%s: its build did not start; the queue waits",
                            entry->disc_id);

@@ -6012,7 +6012,6 @@ static void linux_tools_just_installed(PlayerApp *app) {
 }
 #endif
 
-#if defined(_WIN32) || defined(_WIN64)
 /* #4507: an export from the game's page does not build its PC package. */
 static void test_android_export_with_build_queue(PlayerApp *app, const char *user_root,
                                                  bool queue_first) {
@@ -6030,6 +6029,7 @@ static void test_android_export_with_build_queue(PlayerApp *app, const char *use
     if (queue_first) {
         assert(player_app_build_queue_add(app, 0));
         assert(player_app_build_queue_add(app, 3));
+#if defined(_WIN32) || defined(_WIN64)
         /* Leave the first entry active at Back from the tools question. Make the
            fixture tools available again before starting the export from the page. */
         snprintf(path, sizeof(path), "%s%cprerequisites%cinstalled.json", user_root, sep, sep);
@@ -6040,6 +6040,16 @@ static void test_android_export_with_build_queue(PlayerApp *app, const char *use
         assert(app->prerequisites.phase == PLAYER_PREREQ_CONSENT);
         assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE && !app->build_session.is_building);
         player_app_prereq_cancel(app);
+#else
+        /* Desktop Linux has no tools download: stand in for the queued start whose
+           tools question came back with Back. The state matches Windows after
+           player_app_prereq_cancel: active, with no build session or generation. */
+        queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
+        queue->build_generation = 0;
+        assert(player_app_prereq_begin(app, 0, false, true));
+        player_app_prereq_cancel(app);
+        assert(app->prerequisites.phase == PLAYER_PREREQ_CANCELLED);
+#endif
     }
 
     memset(&app->android_export, 0, sizeof(app->android_export));
@@ -6056,12 +6066,22 @@ static void test_android_export_with_build_queue(PlayerApp *app, const char *use
         assert(player_app_build_queue_add(app, 3));
     }
     player_app_rebuild_queue_step(app);
-    assert(queue->active && !queue->paused && queue->build_generation == 0);
+    assert(queue->active && queue->build_generation == 0);
+    /* The first entry was active at Back from the tools question, or an entry was
+       queued during the export. Either way the export is not its build: it waits
+       pending. The cancelled-tools pause holds the queue paused; an entry queued
+       during the export starts its PC build by itself once the export ends. */
     assert(!player_app_rebuild_queue_owns_build(app));
-    assert(queue->entries[0].state == (queue_first ? PLAYER_REBUILD_ACTIVE : PLAYER_REBUILD_PENDING));
+    assert(queue->entries[0].state == PLAYER_REBUILD_PENDING);
     assert(queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    assert(queue->paused == queue_first);
     assert(app->build_session.session_generation == export_generation);
     assert(player_app_android_export_state_for(app, 0) == PLAYER_ANDROID_EXPORT_BUILDING);
+    {
+        PlayerRebuildCard card;
+        assert(player_app_rebuild_card(app, &app->games[0], &card) && !card.rebuilding);
+        assert(strcmp(card.word, "Queued") == 0 && card.fraction < 0.0f);
+    }
 
     /* Like main.c, deliver the export result before stepping the queue. */
     poll_player_package_build_to_terminal(app);
@@ -6110,7 +6130,128 @@ static void test_android_export_with_build_queue(PlayerApp *app, const char *use
     assert(nk_remove_utf8(app->android_export.apk_path) == 0);
     memset(&app->android_export, 0, sizeof(app->android_export));
 }
+
+/* #4507 review P2: a queued PC start whose tools question was left with Back stays
+   waiting while that game's Build for Android runs: the card says Queued, exposes no
+   Android compile fraction, the banner says the queue is paused, and the entry can be
+   removed from the queue. On Windows the queued start opens the tools consent card and
+   Back cancels it; desktop Linux has no tools download, so the same state (entry active
+   with no build session or generation) is set through the existing state seam. */
+static void test_android_export_releases_queued_start(PlayerApp *app, const char *user_root) {
+    const char sep = nk_platform_path_separator();
+    char path[NATIVE_TEST_PATH_MAX + 192];
+    char text[256];
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    PlayerRebuildCard card;
+    assert(!queue->active);
+    snprintf(path, sizeof(path), "%s%cpackages%cULUS99998", user_root, sep, sep);
+    assert(test_remove_tree(path));
+    player_app_runtime_package_cache_invalidate(app);
+    player_app_set_view(app, VIEW_LIBRARY);
+    app->last_error.error_code[0] = '\0';
+
+    assert(player_app_build_queue_add(app, 0));
+    assert(player_app_build_queue_add(app, 3));
+#if defined(_WIN32) || defined(_WIN64)
+    /* Leave the first entry active at Back from the tools question. */
+    snprintf(path, sizeof(path), "%s%cprerequisites%cinstalled.json", user_root, sep, sep);
+    assert(!nk_platform_file_exists(path));
+    write_text_file(path, "{}\n");
+    player_app_rebuild_queue_step(app);
+    assert(nk_remove_utf8(path) == 0);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+    player_app_prereq_cancel(app);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_CANCELLED);
+#else
+    /* Desktop Linux has no tools download: stand in for the queued start whose
+       tools question came back with Back, as test_build_queue_tool_download's
+       Linux harness does. */
+    queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
+    queue->build_generation = 0;
+    assert(player_app_prereq_begin(app, 0, false, true));
+    player_app_prereq_cancel(app);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_CANCELLED);
 #endif
+    assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE &&
+           !app->build_session.is_building && queue->build_generation == 0);
+
+    memset(&app->android_export, 0, sizeof(app->android_export));
+    int n = snprintf(app->android_export.apk_path, sizeof(app->android_export.apk_path),
+                     "%s%cqueue-fixture.apk", user_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(app->android_export.apk_path));
+    write_text_file(app->android_export.apk_path, "fixture\n");
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "android");
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK", app->android_export.apk_path);
+    assert(player_app_start_android_export(app, 0));
+    /* The Android child reports its own compile progress. */
+    app->build_session.current_stage = PACKAGE_BUILD_STAGE_COMPILE;
+    app->build_session.parts_completed = 2;
+    app->build_session.parts_total = 4;
+    assert(package_builder_compile_fraction(&app->build_session) >= 0.0f);
+    player_app_rebuild_queue_step(app);
+    assert(queue->active && queue->paused && queue->build_generation == 0);
+    assert(!player_app_rebuild_queue_owns_build(app));
+    assert(queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    assert(queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    assert(strcmp(queue->entries[0].disc_id, "ULUS99998") == 0);
+    assert(strcmp(queue->entries[1].disc_id, "ULUS99995") == 0);
+    assert(app->build_session.is_building && player_app_build_session_is_android_export(app));
+    assert(player_app_rebuild_card(app, &app->games[0], &card));
+    assert(strcmp(card.word, "Queued") == 0 && !card.rebuilding);
+    assert(card.fraction < 0.0f);
+    assert(card.queue_place == 1 && card.queue_total == 2);
+    {
+        bool saved_dismissed = app->outdated.banner_dismissed;
+        app->outdated.banner_dismissed = true;
+        (void)player_app_rebuild_banner_text(app, text, sizeof(text), NULL);
+        app->outdated.banner_dismissed = saved_dismissed;
+        assert(strcmp(text, "The build queue is paused. 2 games are waiting.") == 0);
+    }
+    /* The queued PC entry is waiting, so it can leave the queue while the
+       Android export runs. */
+    assert(player_app_build_queue_remove(app, "ULUS99998"));
+    assert(queue->active && queue->paused && queue->count == 1);
+    assert(strcmp(queue->entries[0].disc_id, "ULUS99995") == 0 &&
+           queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    assert(player_app_build_queue_remove(app, "ULUS99995"));
+    assert(!queue->active && !queue->paused && queue->count == 0);
+
+    /* Let the export child end, then put the environment back. */
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    assert(player_app_apply_android_export_outcome(app));
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK", NULL);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    assert(nk_remove_utf8(app->android_export.apk_path) == 0);
+    memset(&app->android_export, 0, sizeof(app->android_export));
+
+    /* A Build for Android that first asks for build tools is not the queue's build
+       either: while its consent card is up, the queued PC start waits pending and the
+       queue stays paused. Its Retry download remains the Android card's own. */
+    assert(player_app_build_queue_add(app, 0));
+    assert(player_app_build_queue_add(app, 3));
+    queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
+    queue->build_generation = 0;
+    memset(&app->android_export, 0, sizeof(app->android_export));
+    assert(player_app_prereq_begin(app, 0, false, true));
+    app->android_export.resume_after_tools = true;
+    player_app_rebuild_queue_step(app);
+    assert(queue->active && queue->paused && queue->build_generation == 0);
+    assert(queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    assert(queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    assert(!app->prerequisites.queue_retry);
+    assert(app->android_export.resume_after_tools);
+    assert(player_app_rebuild_card(app, &app->games[0], &card));
+    assert(strcmp(card.word, "Queued") == 0 && !card.rebuilding && card.fraction < 0.0f);
+    player_app_prereq_cancel(app);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_CANCELLED);
+    memset(&app->android_export, 0, sizeof(app->android_export));
+    assert(player_app_build_queue_remove(app, "ULUS99998"));
+    assert(player_app_build_queue_remove(app, "ULUS99995"));
+    assert(!queue->active && !queue->paused);
+    printf("[PLAYER_STATE_TEST] a Build for Android leaves a cancelled queued start waiting and "
+           "removable PASS\n");
+}
 
 /* #4309: a queued build that first has to download the build tools. The download runs in
  * the build session the queue's start made, and the queue took it for the build: the build
@@ -6457,8 +6598,11 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
 #if defined(_WIN32) || defined(_WIN64)
     test_queue_start_during_setup(app, user_root, true, QUEUE_START_OK);
     test_queue_start_during_setup(app, user_root, true, QUEUE_START_NO_CLI);
+#endif
     test_android_export_with_build_queue(app, user_root, true);
     test_android_export_with_build_queue(app, user_root, false);
+    test_android_export_releases_queued_start(app, user_root);
+#if defined(_WIN32) || defined(_WIN64)
     snprintf(path, sizeof(path), "%s%cassets%cprereq_manifest.json", app->install_root, sep, sep);
     assert(nk_remove_utf8(path) == 0);
 #endif
