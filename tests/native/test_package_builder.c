@@ -2184,7 +2184,13 @@ static int run_build_speed_probe(int argc, char *argv[]) {
     return released ? 0 : 5;
 }
 /* Stand in for nk_cli.py. The last command spans more than one 512-byte log
- * read, so the old fallback reported just its tail as the reason (#4202). */
+ * read, so the old fallback reported just its tail as the reason (#4202). The
+ * disk-full modes name the condition in different shapes: on the last line, as
+ * the numeric errno alone, in an OSError with its file name after the reason, with
+ * a period, or before collect2's and make's summary lines. The last four modes are
+ * the false cases: a warning with the phrase that the build survived, a warning
+ * ending with the phrase, a command's output file name, and an error line whose
+ * output path ends with the phrase. */
 static int run_failed_build(int argc, char *argv[]) {
     for (int i = 2; i + 1 < argc; ++i) {
         if (strcmp(argv[i], "--progress-json") != 0) continue;
@@ -2196,11 +2202,32 @@ static int run_failed_build(int argc, char *argv[]) {
                   progress);
         }
         if (fclose(progress) != 0) return 2;
-        printf("build-tool --input %0600d --command-tail\n", 1);
+        if (strcmp(argv[1], "--disk-full-filename-build") == 0) {
+            printf("build-tool --input %0600d -o D:\\fixture\\No space left on device\n", 1);
+        } else {
+            printf("build-tool --input %0600d --command-tail\n", 1);
+        }
         if (strcmp(argv[1], "--disk-full-build") == 0) {
             fputs("No space left on device\n", stdout);
         } else if (strcmp(argv[1], "--errno-28-build") == 0) {
-            fputs("[Errno 28] No space left on device\n", stdout);
+            /* Only the numeric marker: the reason must be normalized to the words. */
+            fputs("[Errno 28]\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-oserror-build") == 0) {
+            fputs("OSError: [Errno 28] No space left on device: 'package.staging'\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-make-build") == 0) {
+            fputs("ld.exe: cannot open output file foo.exe: No space left on device\n"
+                  "collect2.exe: error: ld returned 1 exit status\n"
+                  "make: *** [Makefile:3: foo.exe] Error 1\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-period-build") == 0) {
+            fputs("cc1.exe: fatal error: foo.c: No space left on device.\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-warning-build") == 0) {
+            fputs("Cache write: No space left on device; bypassing cache\n"
+                  "compiler: fatal error: missing.h\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-warning-last-build") == 0) {
+            fputs("warning: cache error: No space left on device\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-error-path-build") == 0) {
+            fputs("gcc: error: cannot open output file D:\\fixture\\No space left on device\n",
+                  stdout);
         }
         return -1;
     }
@@ -2209,12 +2236,24 @@ static int run_failed_build(int argc, char *argv[]) {
 
 static void test_failed_build_reason(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest: failed helper keeps the command in the log\n");
-    const char *modes[] = { "--interrupted-build", "--reported-failure",
-                            "--disk-full-build", "--errno-28-build" };
-    for (int i = 0; i < 4; ++i) {
+    const struct { const char *mode; bool disk_full; } modes[] = {
+        { "--interrupted-build", false },        /* no reason in the log: generic text */
+        { "--reported-failure", false },         /* the progress FAIL message is the reason */
+        { "--disk-full-build", true },           /* bare marker on the last line */
+        { "--errno-28-build", true },            /* numeric marker only, normalized */
+        { "--disk-full-oserror-build", true },   /* OSError line, file name after the reason */
+        { "--disk-full-make-build", true },      /* ld error, then collect2 and make summaries */
+        { "--disk-full-period-build", true },    /* reason followed by a period */
+        { "--disk-full-warning-build", false },  /* marker in a warning, then another fatal error */
+        { "--disk-full-warning-last-build", false }, /* warning line ending with the marker */
+        { "--disk-full-filename-build", false }, /* marker only in a command's output file name */
+        { "--disk-full-error-path-build", false } /* error line whose output path ends with the marker */
+    };
+    int wrong = 0;
+    for (size_t i = 0u; i < sizeof(modes) / sizeof(modes[0]); ++i) {
         PackageBuildSession session;
         package_builder_init_session(&session, "TEST80009", "Interrupted Build");
-        assert(package_builder_start(&session, s_self_executable, modes[i], native_test_get_root(),
+        assert(package_builder_start(&session, s_self_executable, modes[i].mode, native_test_get_root(),
                                      native_test_get_root()) == NK_OK);
         uint64_t deadline = route_now_ms() + 30000u;
         while (session.is_building && route_now_ms() < deadline) {
@@ -2233,23 +2272,46 @@ static void test_failed_build_reason(void) {
         char line[1024];
         assert(log && fgets(line, sizeof(line), log));
         fclose(log);
-        assert(strlen(line) > 512 && strstr(line, "--command-tail"));
-        assert(!strstr(session.failure_boundary, "--command-tail"));
-        if (i == 0) {
-            char expected[160];
-            snprintf(expected, sizeof(expected),
-                     "The build helper ended unexpectedly during compile (exit %d). "
-                     "Run setup again to continue.", session.exit_code);
-            assert(strcmp(session.failure_boundary, expected) == 0);
-        } else if (i == 1) {
-            assert(strcmp(session.failure_boundary, "Compiler missing.") == 0);
+        assert(strlen(line) > 512);
+        if (strcmp(modes[i].mode, "--disk-full-filename-build") == 0) {
+            assert(strstr(line, "No space left on device") != NULL);
         } else {
-            assert(strstr(session.failure_boundary, "No space left on device") != NULL);
-            assert(strstr(session.failure_boundary, "--command-tail") == NULL);
+            assert(strstr(line, "--command-tail") != NULL);
+        }
+        const char *boundary = session.failure_boundary;
+        assert(strstr(boundary, "--command-tail") == NULL);
+        if (strcmp(modes[i].mode, "--interrupted-build") == 0 ||
+            strcmp(modes[i].mode, "--reported-failure") == 0) {
+            char expected[160];
+            if (strcmp(modes[i].mode, "--reported-failure") == 0) {
+                snprintf(expected, sizeof(expected), "Compiler missing.");
+            } else {
+                snprintf(expected, sizeof(expected),
+                         "The build helper ended unexpectedly during compile (exit %d). "
+                         "Run setup again to continue.", session.exit_code);
+            }
+            if (strcmp(boundary, expected) != 0) {
+                fprintf(stderr, "  FAIL %s: boundary \"%s\", expected \"%s\"\n",
+                        modes[i].mode, boundary, expected);
+                ++wrong;
+            }
+        } else if (modes[i].disk_full) {
+            if (strstr(boundary, "No space left on device. Free space, then try again.") == NULL) {
+                fprintf(stderr, "  FAIL %s: \"%s\" lost the normalized disk-full reason\n",
+                        modes[i].mode, boundary);
+                ++wrong;
+            }
+        } else if (strstr(boundary, "No space left on device") != NULL ||
+                   strstr(boundary, "Free space, then try again.") != NULL ||
+                   strstr(boundary, "Run setup again to continue.") == NULL) {
+            fprintf(stderr, "  FAIL %s: incidental marker diagnosed: \"%s\"\n",
+                    modes[i].mode, boundary);
+            ++wrong;
         }
         nk_remove_utf8(session.progress_file_path);
         nk_remove_utf8(session.log_file_path);
     }
+    assert(wrong == 0);
 }
 
 /* Audit 2026-11-17: nk_cli.py reports the package PASS line before it has finished (it
@@ -2894,11 +2956,17 @@ static void test_prerequisite_fetch_refuses_a_running_session(void) {
 int main(int argc, char *argv[]) {
     if (argc == 2 && strcmp(argv[1], "--child-exit-zero") == 0) return 0;
     if (argc == 2 && strcmp(argv[1], "--child-exit-three") == 0) return 3;
-    if (argc > 2 && (strcmp(argv[1], "--interrupted-build") == 0 ||
-                     strcmp(argv[1], "--reported-failure") == 0 ||
-                     strcmp(argv[1], "--disk-full-build") == 0 ||
-                     strcmp(argv[1], "--errno-28-build") == 0)) {
-        return run_failed_build(argc, argv);
+    static const char *const failed_build_modes[] = {
+        "--interrupted-build", "--reported-failure", "--disk-full-build",
+        "--errno-28-build", "--disk-full-oserror-build", "--disk-full-make-build",
+        "--disk-full-period-build", "--disk-full-warning-build",
+        "--disk-full-warning-last-build", "--disk-full-filename-build",
+        "--disk-full-error-path-build"
+    };
+    if (argc > 2) {
+        for (size_t m = 0u; m < sizeof(failed_build_modes) / sizeof(failed_build_modes[0]); ++m) {
+            if (strcmp(argv[1], failed_build_modes[m]) == 0) return run_failed_build(argc, argv);
+        }
     }
     if (argc > 2 && strcmp(argv[1], "--build-speed-probe") == 0) {
         return run_build_speed_probe(argc, argv);

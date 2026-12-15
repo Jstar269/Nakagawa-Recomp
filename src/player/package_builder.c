@@ -3181,10 +3181,145 @@ static void read_new_progress_lines(PackageBuildSession *session) {
     fclose(f);
 }
 
+/* Whether `needle` occurs in text[0..n). */
+static bool build_log_contains(const char *text, size_t n, const char *needle) {
+    size_t m = strlen(needle);
+    if (m == 0u || n < m) return false;
+    for (size_t i = 0u; i + m <= n; ++i) {
+        if (memcmp(text + i, needle, m) == 0) return true;
+    }
+    return false;
+}
+
+/* Whether `word` occurs in text[0..n) as a whole word, ASCII case-insensitive:
+   its neighbours are not letters, digits, '_' or '-', so -Werror is not "error". */
+static bool build_log_has_word(const char *text, size_t n, const char *word) {
+    size_t m = strlen(word);
+    if (m == 0u || n < m) return false;
+    for (size_t i = 0u; i + m <= n; ++i) {
+        if (i > 0u) {
+            unsigned char before = (unsigned char)text[i - 1u];
+            if (isalnum(before) || before == '_' || before == '-') continue;
+        }
+        if (i + m < n) {
+            unsigned char after = (unsigned char)text[i + m];
+            if (isalnum(after) || after == '_') continue;
+        }
+        size_t k = 0u;
+        while (k < m && tolower((unsigned char)text[i + k]) ==
+                        tolower((unsigned char)word[k])) {
+            ++k;
+        }
+        if (k == m) return true;
+    }
+    return false;
+}
+
+/* The words that mark a log line as an error rather than progress or a warning. */
+static bool build_log_line_has_error_word(const char *line, size_t n) {
+    static const char *const words[] = {
+        "error", "fatal", "failed", "failure", "cannot", "denied",
+        "exception", "traceback", "errno", "oserror", "enospc", "winerror",
+    };
+    for (size_t i = 0u; i < sizeof(words) / sizeof(words[0]); ++i) {
+        if (build_log_has_word(line, n, words[i])) return true;
+    }
+    return false;
+}
+
+/* The two disk-full reasons a helper can name. */
+static const char *const kBuildLogDiskFullMarkers[] = {
+    "No space left on device",
+    "[Errno 28]",
+};
+
+/* Whether the error line ends by naming disk-full: the marker is the reason the
+   line ends with, so only whitespace, a full stop, a quoted ": 'file'" detail or a
+   "(...)" note may follow it. A marker in a path or a quoted name, or on a line
+   with no error word before it, is a file name or a command line, not the reason. */
+static bool build_log_line_ends_disk_full(const char *line, size_t n) {
+    for (size_t w = 0u;
+         w < sizeof(kBuildLogDiskFullMarkers) / sizeof(kBuildLogDiskFullMarkers[0]); ++w) {
+        size_t m = strlen(kBuildLogDiskFullMarkers[w]);
+        for (size_t i = 0u; i + m <= n; ++i) {
+            if (memcmp(line + i, kBuildLogDiskFullMarkers[w], m) != 0) continue;
+            size_t after = i + m;
+            while (after < n && (line[after] == ' ' || line[after] == '\t')) ++after;
+            bool tail_ok = after >= n;
+            if (!tail_ok && line[after] == '(') tail_ok = true;
+            if (!tail_ok && line[after] == '.') {
+                size_t d = after + 1u;
+                while (d < n && (line[d] == ' ' || line[d] == '\t')) ++d;
+                tail_ok = d >= n;
+            }
+            if (!tail_ok && line[after] == ':') {
+                size_t d = after + 1u;
+                while (d < n && (line[d] == ' ' || line[d] == '\t')) ++d;
+                tail_ok = d < n && (line[d] == '\'' || line[d] == '"');
+            }
+            if (!tail_ok) continue;
+            if (i > 0u) {
+                unsigned char before = (unsigned char)line[i - 1u];
+                if (before == '"' || before == '\'' || before == '/' || before == '\\') continue;
+                if (!build_log_line_has_error_word(line, i)) continue;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whether the line is a build driver's one-line summary of an error already printed
+   above it (make's "*** [target] Error N", collect2's ld status): the error that
+   ended the build is the line before it. */
+static bool build_log_line_is_summary(const char *line, size_t n) {
+    if (build_log_contains(line, n, ": *** ")) return true;
+    if (build_log_contains(line, n, "collect2") &&
+        build_log_contains(line, n, "ld returned")) return true;
+    return false;
+}
+
+/* Whether the line is a warning or a note: neither is the error that ended the
+   build, even when its text quotes an error word and a disk-full marker. */
+static bool build_log_line_is_warning(const char *line, size_t n) {
+    if (build_log_has_word(line, n, "warning")) return true;
+    if (build_log_has_word(line, n, "note") && build_log_contains(line, n, ":")) return true;
+    return false;
+}
+
+/* Whether the log's ending names disk-full as the error that ended the build: walk
+   back from the last non-empty line and stop at the first line that is an error (the
+   bare marker, or a line with an error word; not a warning, note, progress line or a
+   driver's summary). Only that line can name disk-full. An earlier marker is
+   incidental, and a later different error is the ending error. */
+static bool build_log_ends_with_disk_full(const char *tail) {
+    size_t end = strlen(tail);
+    while (end > 0u) {
+        size_t start = end;
+        while (start > 0u && tail[start - 1u] != '\n') --start;
+        size_t a = start, b = end;
+        while (b > a && (tail[b - 1u] == '\n' || tail[b - 1u] == '\r' ||
+                         tail[b - 1u] == ' ' || tail[b - 1u] == '\t')) --b;
+        while (a < b && (tail[a] == ' ' || tail[a] == '\t')) ++a;
+        if (b > a) {
+            const char *line = tail + a;
+            size_t len = b - a;
+            if (!build_log_line_is_summary(line, len) &&
+                !build_log_line_is_warning(line, len)) {
+                if (build_log_line_ends_disk_full(line, len)) return true;
+                if (build_log_line_has_error_word(line, len)) return false;
+            }
+        }
+        if (start == 0u) break;
+        end = start - 1u;
+    }
+    return false;
+}
+
 /* A failed helper can end with no reason of its own. The card still needs the
-   disk-full advice when the log's last bytes name the condition, but the log can
-   hold a command line, so only these two markers are read and only the marker is
-   copied into the reason. */
+   disk-full advice when the error that ended the build names the condition (the
+   rule is in build_log_ends_with_disk_full), and only the marker is copied into
+   the reason, never a command line. */
 static bool build_log_tail_has_disk_full(const char *path) {
     if (!path || !path[0]) return false;
     FILE *f = nk_fopen_utf8(path, "rb");
@@ -3198,8 +3333,7 @@ static bool build_log_tail_has_disk_full(const char *path) {
                 char tail[4097];
                 size_t got = fread(tail, 1, sizeof(tail) - 1, f);
                 tail[got] = '\0';
-                found = strstr(tail, "No space left on device") != NULL ||
-                        strstr(tail, "[Errno 28]") != NULL;
+                found = build_log_ends_with_disk_full(tail);
             }
         }
     }
