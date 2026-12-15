@@ -216,6 +216,7 @@ typedef struct {
        name per line, recorded as left-by-choice before the move is planned again. Only these
        are left out; another folder that cannot move is still named and refused. */
     char stick_leave_out[1024];
+    bool stick_leave_out_unreadable;
     /* After a SAVES_NOT_MOVED refusal of folders that are unreadable or changing: their names,
        one per line, for the card that offers to start without them; "" otherwise. Names only,
        never a path. */

@@ -21038,13 +21038,20 @@ static size_t s_change_calls;
 static MemstickOldFile s_change;
 static char s_change_folder[NK_MAX_PATH + 32];
 
+static const char *s_unreadable_folder;
+
 static bool memstick_change_step(void *context, size_t done, size_t total) {
     (void)context;
     (void)done;
     (void)total;
-    if (s_change_calls++ == s_change_call)
+    if (s_change_calls++ == s_change_call) {
         memstick_old_file(&s_change, s_change_folder, "PSP/SAVEDATA/CHANGED01/DATA.BIN",
                           "added during the copy");
+        if (s_unreadable_folder) {
+            assert(nk_platform_remove_empty_dir(s_unreadable_folder));
+            write_text_file(s_unreadable_folder, "no longer a folder");
+        }
+    }
     return true;
 }
 
@@ -21433,6 +21440,37 @@ static void test_memstick_stock_restart(const char *self) {
     assert(strcmp(session.stick_move_folders, "TEST01234") == 0);
     assert(!session.shared_stick_lock.held);
 
+    /* A plan that cannot be opened as a file tells us nothing about its contents. */
+    memstick_join(file, sizeof(file), paths.migration, "psp-savedata/plan.json");
+    assert(nk_remove_utf8(file) == 0 && nk_platform_mkdir_p(file));
+    memstick_stock_prepare(&session, &game, root);
+    assert(nk_launch_start(&session) != NK_OK);
+    assert(strcmp(session.last_error, "SAVES_NOT_MOVED: MIGRATION_PLAN_IO") == 0);
+    assert(!session.shared_stick_lock.held && nk_platform_path_missing(paths.stick));
+
+    /* Where the host permits it, only the journal name overflows the path buffer. */
+    char deep[NK_MAX_PATH], error[512];
+    size_t length = NK_MAX_PATH - 40u;
+    assert(strlen(root) + 1u < length);
+    snprintf(deep, sizeof(deep), "%s%c", root, sep);
+    size_t prefix = strlen(deep);
+    for (size_t i = prefix; i < length; ++i) deep[i] = (i - prefix + 1u) % 100u ? 'd' : sep;
+    deep[length] = '\0';
+    if (!nk_platform_path_exceeds_limit(deep, true)) {
+        NkMemstickPaths deep_paths;
+        NkFileLock lock;
+        assert(nk_platform_mkdir_p(deep) && nk_memstick_layout_paths(deep, &deep_paths));
+        assert(nk_platform_file_lock_acquire(&lock, deep_paths.lock, 0u));
+        assert(nk_memstick_open_shared(deep, NULL, NULL, error, sizeof(error)) ==
+               NK_MEMSTICK_SHARED_REFUSED);
+        assert(strcmp(error, "SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG") == 0);
+        assert(nk_platform_path_missing(deep_paths.record) &&
+               nk_platform_path_missing(deep_paths.migration));
+        nk_platform_file_lock_release(&lock);
+    } else {
+        puts("SKIP deep journal path exceeds the host directory limit");
+    }
+
     /* 4. A damaged journal stays a named refusal: no restart, nothing set aside. */
     memstick_restart_fresh(saves, &game, own, retired, sizeof(own), old);
     memstick_restart_cancel(&game, root, &paths);
@@ -21499,6 +21537,36 @@ static void test_memstick_stock_restart(const char *self) {
        tools/test_native_host_backends.py) cannot make that change, so it skips this case and says
        so; the Makefile's player-state test build, which has the seams, runs it. */
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* One folder changes while another becomes unreadable. Only the latter belongs on
+       this card, and only that folder may be omitted by accepting it. */
+    char unreadable[NK_MAX_PATH + 32];
+    memstick_join(unreadable, sizeof(unreadable), saves, "TEST05555");
+    assert(nk_platform_mkdir_p(unreadable));
+    s_unreadable_folder = unreadable;
+    g_player_state_test_stick_move_step = memstick_change_step;
+    memstick_change_at(1u, retired);
+    assert(!player_app_launch_game(app, 0));
+    g_player_state_test_stick_move_step = NULL;
+    s_unreadable_folder = NULL;
+    assert(strcmp(app->last_error.boundary_text, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE") == 0);
+    assert(strcmp(app->last_error.leave_out_saves, "TEST05555") == 0);
+    assert(strstr(app->last_error.message, "TEST05555") &&
+           !strstr(app->last_error.message, "TEST01234"));
+    assert(player_app_retry_from_error(app));
+    app->request_launch = false;
+    assert(player_app_launch_game(app, 0));
+    NkMemstickLayout moved;
+    assert(nk_memstick_layout_read(saves, &moved, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    const NkMemstickSource *left = nk_memstick_layout_find_source(&moved, "TEST05555");
+    assert(left && left->status == NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE);
+    assert(strcmp(left->reason, "MIGRATION_SOURCE_UNREADABLE") == 0);
+    nk_memstick_layout_free(&moved);
+    memstick_join(file, sizeof(file), paths.stick, "PSP/SAVEDATA/CHANGED01/DATA.BIN");
+    assert(run_log_contains(file, "added during the copy"));
+    memstick_restart_end(&app->launch_session, &paths);
+    app->is_game_running = false;
+
+    memstick_restart_fresh(saves, &game, own, retired, sizeof(own), old);
     g_player_state_test_stick_move_step = memstick_change_step;
     memstick_change_at(1u, retired);
     assert(!player_app_launch_game(app, 0));
@@ -21519,6 +21587,7 @@ static void test_memstick_stock_restart(const char *self) {
         assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
         const NkMemstickSource *source = nk_memstick_layout_find_source(&layout, "TEST01234");
         assert(source && source->status == NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE);
+        assert(strcmp(source->reason, "MIGRATION_SOURCE_CHANGING") == 0);
         nk_memstick_layout_free(&layout);
     }
     memstick_set_aside_name(&paths, aside);

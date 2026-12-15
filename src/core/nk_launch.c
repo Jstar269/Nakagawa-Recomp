@@ -2186,12 +2186,15 @@ static const NkMemstickPlanSource *launch_stick_source(const NkMemstickSavePlan 
 
 /* The folders that changed between two plans of the same saves folder, one per line. */
 static void launch_stick_changed(const NkMemstickSavePlan *before, const NkMemstickSavePlan *after,
-                                 char *list, size_t size) {
+                                 bool unreadable, char *list, size_t size) {
     for (int pass = 0; pass < 2; ++pass) {
         const NkMemstickSavePlan *one = pass ? after : before, *other = pass ? before : after;
         for (size_t i = 0; i < one->source_count; ++i) {
             const NkMemstickPlanSource *source = &one->sources[i];
             const NkMemstickPlanSource *peer = launch_stick_source(other, source->slot);
+            const NkMemstickPlanSource *current = pass ? source : peer;
+            if (unreadable != (current && current->status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE))
+                continue;
             bool changed = !peer || peer->status != source->status ||
                            !launch_stick_slot_units_same(one, other, source->slot);
             if (changed && !launch_stick_list_has(list, source->slot))
@@ -2263,7 +2266,7 @@ static NkMemstickSharedResult launch_stick_begin(NkLaunchSession *session,
         if (result == NK_MEMSTICK_SHARED_REFUSED && strstr(err, "MIGRATION_SOURCE_CHANGING")) {
             NkMemstickSavePlan again;
             if (launch_stick_plan(session, paths, &again)) {
-                launch_stick_changed(&plan, &again, folders, sizeof(folders));
+                launch_stick_changed(&plan, &again, false, folders, sizeof(folders));
                 nk_memstick_save_plan_free(&again);
             }
             if (folders[0]) {
@@ -2300,7 +2303,8 @@ static NkMemstickSharedResult launch_stick_copy_refused(NkLaunchSession *session
     session->stick_move_folders[0] = '\0';
     if (nk_memstick_savedata_move_rescan(paths->saves, &frozen, &now) ==
         NK_MEMSTICK_COLLISION_COPIED) {
-        launch_stick_changed(&frozen, &now, session->stick_move_folders,
+        launch_stick_changed(&frozen, &now, !strcmp(code, "MIGRATION_SOURCE_UNREADABLE"),
+                             session->stick_move_folders,
                              sizeof(session->stick_move_folders));
         nk_memstick_save_plan_free(&now);
         nk_memstick_save_plan_free(&frozen);
@@ -2399,7 +2403,9 @@ static NkMemstickSharedResult launch_stick_leave_out_frozen(NkLaunchSession *ses
         line = next;
     }
     if (count && nk_memstick_leave_out_sources(paths->saves, slots, count,
-                                               "MIGRATION_SOURCE_CHANGING",
+                                               session->stick_leave_out_unreadable
+                                                   ? "MIGRATION_SOURCE_UNREADABLE"
+                                                   : "MIGRATION_SOURCE_CHANGING",
                                                launch_stick_written_by(session),
                                                session->last_error,
                                                sizeof(session->last_error)) !=

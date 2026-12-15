@@ -6315,11 +6315,13 @@ bool player_app_retry_from_error(PlayerApp *app) {
            those as left-by-choice before it plans the first move again (#2744). */
         char key[PLAYER_DISC_ID_KEY_LEN];
         if (!player_disc_id_key(app->games[index].disc_id, key)) return false;
+        const bool unreadable = app->last_error.leave_out_unreadable;
         char folders[sizeof(app->launch_leave_out_saves)];
         snprintf(folders, sizeof(folders), "%s", app->last_error.leave_out_saves);
         player_app_request_launch(app, index);
         if (app->request_launch && app->request_launch_index == index) {
             memcpy(app->launch_leave_out_key, key, sizeof(app->launch_leave_out_key));
+            app->launch_leave_out_unreadable = unreadable;
             snprintf(app->launch_leave_out_saves, sizeof(app->launch_leave_out_saves), "%s",
                      folders);
         }
@@ -7250,6 +7252,7 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     /* "Start without these saves" also covers this launch only. */
     if (have_key && app->launch_leave_out_key[0] &&
         strcmp(app->launch_leave_out_key, game_key) == 0) {
+        work->stick_leave_out_unreadable = app->launch_leave_out_unreadable;
         snprintf(work->stick_leave_out, sizeof(work->stick_leave_out), "%s",
                  app->launch_leave_out_saves);
     }
@@ -7546,6 +7549,7 @@ void player_launch_work_run(PlayerLaunchWork *work) {
     /* The shared stick's first move runs inside the start, on this worker (#2744). */
     snprintf(session->stick_written_by, sizeof(session->stick_written_by), "%s",
              work->stick_written_by);
+    session->stick_leave_out_unreadable = work->stick_leave_out_unreadable;
     snprintf(session->stick_leave_out, sizeof(session->stick_leave_out), "%s",
              work->stick_leave_out);
     session->stick_move_step = work->stick_move_step;
@@ -7744,6 +7748,8 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
                  work->game.iso_path);
         snprintf(app->last_error.leave_out_saves, sizeof(app->last_error.leave_out_saves), "%s",
                  folders);
+        app->last_error.leave_out_unreadable =
+            player_stick_reason_names(reason, "MIGRATION_SOURCE_UNREADABLE");
         app->last_error.retry = PLAYER_ERROR_RETRY_WITHOUT_SAVES;
     }
     return true;
