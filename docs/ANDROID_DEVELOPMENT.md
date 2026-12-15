@@ -40,8 +40,8 @@ unchanged PC export has not yet been verified on a physical Android device.
    `package-import/title-input-identities/<DISC_ID>/title-input-identity.json`. Don't copy the whole
    `<DISC_ID>` export folder as another layer, and don't substitute files from the PC's normal package folder.
    If your transfer method cannot write there, see the [PC transfer example](#build-the-package-on-the-pc-experimental).
-5. **Start the game.** Open the matching disc's page. Wait if it says **Checking package**. Choose
-   **Import and play** if it appears; if the installed package is ready, choose **Play**. Import does not
+5. **Start the game.** Open the matching disc's page. Wait if it says **CHECKING PACKAGE**. Choose
+   **IMPORT AND PLAY** if it appears; if the installed package is ready, choose **PLAY**. Import does not
    replace a package already installed. If neither launch button is available, finish or retry the package
    check if the page offers that action, then check the two inbox paths and the disc image. An existing but
    unusable package can also block import; recopying the inbox does not replace it. If **Game not ready**
@@ -564,7 +564,7 @@ adb push "<pc-data>/exports/android/<disc-id>/title-input-identities/<disc-id>" 
 `<pc-data>` is the PC's Nakagawa data folder. Both folders come from the export, not from the PC's own
 `packages/` and `title-input-identities/` folders beside it.
 
-Open the matching disc's title card. Choose **Import and play** if it appears. It is offered only once the
+Open the matching disc's title card. Choose **IMPORT AND PLAY** if it appears. It is offered only once the
 package check finishes, for a stock library disc without an installed package and with a completion manifest
 in the inbox. If the matching package is already ready, the button is **Play** instead; import does not replace
 an installed package. The launcher copies the listed files into private staging and checks them against the
@@ -1108,7 +1108,7 @@ holding the import lock can refuse another disc import until its call returns or
 | --- | --- |
 | Launcher library | An APK built with `nk.demos` lists the showcase demos and Play starts them from the files folder: checked on the PC against the same packages, and in the emulator under ARM translation, where both start, run and return to their detail page with exit code 0 ([Run in the emulator](#run-in-the-emulator)); no device has run it. Such an APK is for local use only until it is audited for build paths ([Build](#build)); its demo packages carry none, and the trimmed packages have not run in the emulator. Other bundled titles (`nk.titles`) are not listed; they start from `adb` (above). |
 | Disc import | The system document picker (SAF) hands the launcher a document URI. A background copy checks the provider's length when available and checks the local write against the bytes received. A second file with the same name is refused. See [Picked discs and fonts](#picked-discs-and-fonts) for cancellation, recovery and removal. The Android picker round trip has not been run on a device. |
-| Packages from a PC | Experimental: `nk_cli.py build-package --target android` builds the stock arm64 package on a PC into an export folder laid out as the app's inbox ([above](#build-the-package-on-the-pc-experimental)); not yet measured with a retail title on a device. A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **Import and play** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
+| Packages from a PC | Experimental: `nk_cli.py build-package --target android` builds the stock arm64 package on a PC into an export folder laid out as the app's inbox ([above](#build-the-package-on-the-pc-experimental)); not yet measured with a retail title on a device. A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **IMPORT AND PLAY** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
 | Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the phone | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. Pausing the guest, its audio and its clock in the background is not done. |

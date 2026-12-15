@@ -216,8 +216,8 @@ and trying a demo to adding your disc and finding your saves.
 3. Drag your disc image or supported `EBOOT.PBP` into the library. Check the disc's page and choose
    **Add to library** if offered; if the page asks for files, follow its instructions. On an empty library, you
    can choose **Start setup wizard** instead and follow the first-game guide.
-4. Open the game's card. If it says **Checking package**, wait. Choose **Build package** or **Rebuild package** if
-   offered, then choose **Play** when available.
+4. Open the game's card. If it says **CHECKING PACKAGE**, wait. Choose **BUILD PACKAGE** or **REBUILD PACKAGE** if
+   offered, then choose **PLAY** when available.
 
 Nakagawa decrypts your game on your PC. This release does not import
 [PSP system firmware](docs/SETUP.md#encrypted-executables).

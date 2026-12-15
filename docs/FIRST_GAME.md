@@ -188,75 +188,77 @@ package does not need rebuilding just because you used Ace.
 
 ## 7. Find and protect your saves
 
-After you close the game, open its card and choose **Saves**. Choose **Open save folder**.
+Close the game, open its card, and choose **Saves**. On Windows, **Open save folder** shows the folder
+Nakagawa manages. If it cannot open the folder, read the message and leave the saves in place.
 
-On a normal Windows profile, settings, saves and logs are under `%LOCALAPPDATA%\Nakagawa`, and the library and built
-games are in its `data` folder. You can paste `%LOCALAPPDATA%\Nakagawa` into File Explorer's address bar.
+Close all Nakagawa windows and games before copying files. Keep the backup outside both program folders:
 
-- **v0.0.4:** the game's Memory Stick is `%LOCALAPPDATA%\Nakagawa\saves\UCUS98701`, with its saves in
-  `PSP\SAVEDATA` below it.
-- **On `main`:** Windows games share one Memory Stick, and the saves are in
-  `%LOCALAPPDATA%\Nakagawa\saves\Memory Stick\PSP\SAVEDATA`, which also holds other games' saves. On a ready
-  shared stick, **Open save folder** opens that folder
-  ([the shared Memory Stick](SETUP.md#your-saves-the-shared-memory-stick)).
+- **Default Windows:** Paste `%LOCALAPPDATA%\Nakagawa` into File Explorer's address bar. Copy the whole
+  `Nakagawa` folder, including `saves` beside `data`.
+- **Portable:** Copy the whole `bin\data` folder beside the player.
+- **Custom data folder:** If you use `--user-data-root`, copy the folder you gave that option.
 
-In portable mode, replace `%LOCALAPPDATA%\Nakagawa` with the copy's `bin\data`. For example, v0.0.4 saves are in
-`bin\data\saves\UCUS98701\PSP\SAVEDATA`.
-
-To back up, close the player first, then copy the whole `%LOCALAPPDATA%\Nakagawa` folder (or the whole `bin\data`
-folder in portable mode), so the copy holds the library, settings and saves. Keep it outside both program folders.
-
-### Check which save the upgraded game uses
-
-**On `main`,** start the game on desktop and use its own load screen. Look for a checkpoint you knew before
-the upgrade. If it is not there, stop before saving new progress. Keep the backup and both sets of save folders.
-On a ready shared Memory Stick, the **Saves** page lists files from that stick. Seeing a file there does not prove
-the game loaded it, and saves from a custom `SR_MEMSTICK` run may be elsewhere.
-
-If you left out a folder and the shared stick is ready, close the game. Open **Saves** on the matching game's page.
-If **Bring in** appears for the older save you want, open it and read the confirmation.
-If the shared stick already has a different version of that same save, a successful import keeps the active
-version and puts the offered version in `Kept copies`.
-If **Bring in** is missing, keep the folder and your backup. Do not copy over the active save to make the action appear.
-
-If **Kept copies from the move to the shared Memory Stick** appears in **Saves**, those are the copies set aside
-during the first copy. They are not the active saves. **Open save folder** opens the save location for the
-player profile you are using, including a portable profile. On a ready shared Memory Stick it opens
-`PSP/SAVEDATA`, not `Kept copies`. If the game ran with a custom `SR_MEMSTICK`, look in that custom Memory Stick
-folder for saves from that run. Look for `Kept copies` beside `Memory Stick` in the `saves` folder. Keep a
-separate backup before changing anything. The heading is a list, not a button for switching between copies.
+A version that uses per-game saves normally keeps this game's saves under `saves\UCUS98701\PSP\SAVEDATA`
+inside that backup. On `main`, a ready shared stick uses `saves\Memory Stick\PSP\SAVEDATA`, which can also
+hold saves from other games. If you use `SR_MEMSTICK`, look under `PSP\SAVEDATA` in the folder you chose.
+**Open save folder** does not follow that setting. Back up a custom stick outside the profile separately.
 
 ## 8. Update without leaving your data behind
 
-Close the game and every Nakagawa window, back up your data (section 7), check the new ZIP (section 2) and extract
-it into a **new program folder**. Keep the old folder and the backup until the new copy has built or started the game
-and loaded the save you expect. Check **About** before starting a game. By default, both versions use
-`%LOCALAPPDATA%\Nakagawa`: a separate program folder does not isolate the saves. If you use
-`--user-data-root`, back up the active root first. Reuse its resolved absolute path for an in-place upgrade,
-or copy the whole root into a separate empty folder and point the new player at the copy. See
-[updating](SETUP.md#install-update-and-uninstall-windows).
+With both players and games closed, make the backup above, check the ZIP (section 2), and extract it into
+a new program folder. Before opening it:
 
-**On `main`,** the first start of a built game copies the saves of older per-game folders, v0.0.4's included, onto the
-shared Memory Stick and leaves the old folders as they are. If a card about your saves stops the game from starting,
-choose **Back to library**. Keep the save folders and your backup in place. Some cards name the problem in
-the title, such as **Not enough space for your saves** or **Saves from a newer Nakagawa**; use the reason code
-from **Copy details** to find what to do in [Failure codes](FAILURE_CODES.md#run). Do not choose
-**Start without these saves** if you need those saves now. After a successful upgrade, the game saves on
-the shared Memory Stick, and that progress is not copied back into the old folders. A v0.0.4 player starts its
-games from the old folders only, so going back to v0.0.4 shows the saves as they were before the update. The
-progress made on `main` is not lost: it stays on the shared Memory Stick
-([before you go back](SETUP.md#your-saves-the-shared-memory-stick)).
+- **Default Windows:** Both versions normally use `%LOCALAPPDATA%\Nakagawa` for the same Windows user.
+  A new program folder does not separate the saves.
+- **Portable, without a data-folder option:** Copy `portable.txt` and the whole `data` folder from the old
+  `bin` to the new `bin`. Check that you have `bin\data`, not `bin\data\data`.
+- **Custom data folder:** For an in-place update, use the same full path with `--user-data-root`. To test
+  on a copy, put the backup's contents in an empty folder and point the option at it. If the backup has
+  `saves`, it belongs directly inside that folder.
 
-**Going back does not undo the move.** v0.0.4 doesn't read the shared Memory Stick by default.
-It sees whatever is in its own per-game folder; new progress and any kept copies stay with the
-new player's active profile. Back up both sets before going back. Try the older player with a separate copy of the
-old profile, not over your working upgrade. See [before you go back](SETUP.md#your-saves-the-shared-memory-stick).
+If you use `SR_MEMSTICK`, copying the profile does not isolate the stick. To test on a writable copy of
+that stick, open PowerShell from the new player's `bin` folder and start the player in that same window:
 
-**Portable mode (without a data-root override).** Close both players and back up the old data. Extract to a
-separate folder. Before you start it, copy both `portable.txt` and the whole `data` folder from the old
-`bin` folder to the new `bin` folder. Open **About** in the new player and check that it names the new copy's data
-folder. A copied library can still point at disc images or prepared files in the old folder, so seeing the game's
-card is not enough to delete the old copy. Keep your original `.iso` outside both folders.
+```powershell
+$env:SR_MEMSTICK = 'C:\path\to\test-stick'
+.\nakagawa_player.exe
+```
+
+Replace the example path with the full path of the copied stick folder, not its `PSP\SAVEDATA` subfolder.
+If you also use `--user-data-root`, include that option with the full path of the intended profile. If
+you cannot point the player at the stick copy, skip the isolated test rather than starting the game
+against the original. Keep the backups.
+
+Whenever these steps tell you to reopen or relaunch the new player, use the same launch command and
+options. If you are testing on a copied stick, set `SR_MEMSTICK` to that copy in PowerShell before each
+launch. Do not reopen from a shortcut or by double-clicking the player for that test.
+
+In the new player, check **About** before starting a game. It should show the intended data folder, such
+as the new `bin\data` in portable mode. **About** does not check `SR_MEMSTICK`.
+
+On `main`, Nakagawa tries to set up the shared stick if needed before starting a built game that uses it.
+It leaves the original folders in place. If a save problem stops the game, choose **Copy details** while
+the card is open. Paste the copied text into Notepad and look up the reason in [Failure codes](FAILURE_CODES.md#run).
+Then choose **Back to library**. Keep the save folders and your backup. If **Start without these saves**
+appears, leave it alone if you need those saves now.
+
+Look for a checkpoint you remember on the game's own load screen. If it is missing, close the game
+without choosing to save. Keep the save folders and backups. A file on the **Saves** page does not tell
+you what the game loaded. If the first copy skipped a save, close the game and open its **Saves** page in
+the new player. If **Bring in** appears, check the name and the proposed result, then choose **Bring in**
+again only if it is the save you want. It looks in this player's own save folders, not an external backup.
+If it is missing, do not overwrite the active save to make it appear.
+
+If **Kept copies from the move to the shared Memory Stick** appears, it lists this game's surviving
+first-copy entries. They are not the active saves. Leave `saves\Kept copies` in place until you have
+checked your separate backup. It can also hold later **Bring in** copies that the heading does not list.
+
+**Going back?** Progress made on the shared stick stays there. Follow [the rollback steps](SETUP.md#your-saves-the-shared-memory-stick)
+before trying an older player. See also [Windows updating](SETUP.md#install-update-and-uninstall-windows).
+
+**Portable disc paths:** Keep the old program and your backup until the new copy loads the checkpoint
+you expect. Its library can still point into the old folder even if its card appears. Keep the original
+`.iso` outside both program folders and check the paths before retiring the old copy.
 
 If a copied game still points into the old folder, close the player, open PowerShell in the **new `bin` folder** and
 prepare the disc into the new data root. Replace the example path with the full path of your retained `.iso`:
