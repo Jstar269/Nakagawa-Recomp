@@ -2111,6 +2111,21 @@ static void test_prereq_package_record_required(void) {
     assert(list.items[1].installed);
     assert(!package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
 
+    /* The same record can outlive the DLL or its notice. Read both on each check. */
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[]},"
+        "\"mingw-w64-ucrt-x86_64-gcc\":{\"notices\":[\"notices/gcc/COPYING\"],"
+        "\"package\":{\"dlls\":{\"ucrt64/bin/helper.dll\":\"digest\"}}}}}");
+    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "helper");
+    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    bundle_test_write(prereqs_root, "notices/gcc/COPYING", "notice");
+    assert(!package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    char helper[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(helper, sizeof(helper), prereqs_root, "msys64/ucrt64/bin/helper.dll");
+    assert(nk_remove_utf8(helper) == 0);
+    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+
     /* Marking the same list again reads the record afresh: an artifact counted once
      * is not still counted after its record loses the "package" object or the
      * whole installed.json goes away. */

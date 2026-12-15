@@ -1039,6 +1039,7 @@ typedef struct {
     /* Third-party notices: "name version · licence" per downloaded tool */
     const char *tools[PLAYER_UI_SETTINGS_TOOLS];
     size_t tool_count;
+    bool tools_incomplete;
     /* PSP fonts: one status line per slot (Japanese, the 16 Latin indices,
        Korean) and the last import's result */
     const char *font_lines[18];

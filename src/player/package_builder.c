@@ -261,6 +261,35 @@ static bool prerequisite_needs_package_record(const PackagePrerequisite *item) {
     return item && strstr(item->filename, ".pkg.tar.") != NULL;
 }
 
+static bool bundle_join(char *out, size_t out_size, const char *root, const char *relative);
+static bool bundle_relative_path_safe(const char *path);
+
+/* The per-user fetcher records DLL names relative to msys64 and notices relative
+   to the install root. Check only that bounded inventory, without hashing the tree. */
+static bool prerequisite_files_present(const char *root, const NkJsonNode *record,
+                                       const NkJsonNode *pkg) {
+    char path[NK_MAX_PATH], relative[NK_MAX_PATH];
+    if (pkg) {
+        const NkJsonNode *dlls = nk_json_obj_get(pkg, "dlls");
+        if (!nk_json_is_object(dlls)) return false;
+        for (size_t i = 0; i < dlls->u.obj.count; ++i) {
+            int n = snprintf(relative, sizeof(relative), "msys64/%s", dlls->u.obj.members[i].key);
+            if (n < 0 || (size_t)n >= sizeof(relative) || !bundle_relative_path_safe(relative) ||
+                !bundle_join(path, sizeof(path), root, relative) || !nk_platform_file_exists(path))
+                return false;
+        }
+    }
+    const NkJsonNode *notices = nk_json_obj_get(record, "notices");
+    if (notices && !nk_json_is_array(notices)) return false;
+    for (size_t i = 0; i < nk_json_array_count(notices); ++i) {
+        const char *notice = nk_json_get_string(nk_json_array_get(notices, i));
+        if (!notice || strncmp(notice, "notices/", 8) || !bundle_relative_path_safe(notice) ||
+            !bundle_join(path, sizeof(path), root, notice) || !nk_platform_file_exists(path))
+            return false;
+    }
+    return true;
+}
+
 void package_builder_mark_prerequisites_installed_at(PackagePrerequisiteList *list,
                                                       const char *prerequisites_root) {
     if (!list || !prerequisites_root || !prerequisites_root[0]) return;
@@ -299,10 +328,9 @@ void package_builder_mark_prerequisites_installed_at(PackagePrerequisiteList *li
         PackagePrerequisite *item = &list->items[i];
         NkJsonNode *record = nk_json_obj_get(installed, item->id);
         if (!record || !nk_json_is_object(record)) continue;
-        if (prerequisite_needs_package_record(item)) {
-            NkJsonNode *pkg = nk_json_obj_get(record, "package");
-            if (!pkg || !nk_json_is_object(pkg)) continue;
-        }
+        NkJsonNode *pkg = nk_json_obj_get(record, "package");
+        if (prerequisite_needs_package_record(item) && !nk_json_is_object(pkg)) continue;
+        if (!prerequisite_files_present(prerequisites_root, record, pkg)) continue;
         item->installed = true;
         NkJsonNode *version = nk_json_obj_get(record, "version");
         NkJsonNode *license = nk_json_obj_get(record, "license");
@@ -329,25 +357,30 @@ void package_builder_mark_prerequisites_installed(PackagePrerequisiteList *list,
                      data_root, nk_platform_path_separator());
     if (n < 0 || (size_t)n >= sizeof(prerequisites_root)) return;
     package_builder_mark_prerequisites_installed_at(list, prerequisites_root);
+    /* A partial removal can also lose installed.json first. A surviving tool
+       directory for a pinned package still belongs to a download. */
+    char path[NK_MAX_PATH];
+    bool recorded = bundle_join(path, sizeof(path), prerequisites_root, "installed.json") &&
+                    !nk_platform_path_missing(path);
+    list->incomplete = false;
+    for (size_t i = 0; i < list->count; ++i) {
+        if (list->items[i].installed) continue;
+        const char *folder = prerequisite_needs_package_record(&list->items[i]) ? "msys64" : "python";
+        if (recorded || (bundle_join(path, sizeof(path), prerequisites_root, folder) &&
+                         nk_platform_dir_exists(path))) {
+            list->incomplete = true;
+            break;
+        }
+    }
 }
 
 bool package_builder_per_user_prerequisites_incomplete(const char *cli_path,
                                                        const char *data_root) {
     if (!cli_path || !cli_path[0] || !data_root || !data_root[0]) return false;
-    char installed_path[NK_MAX_PATH];
-    char sep = nk_platform_path_separator();
-    int n = snprintf(installed_path, sizeof(installed_path), "%s%cprerequisites%cinstalled.json",
-                     data_root, sep, sep);
-    if (n < 0 || (size_t)n >= sizeof(installed_path) || !nk_platform_file_exists(installed_path)) {
-        return false;
-    }
     PackagePrerequisiteList list;
     if (!package_builder_load_prerequisites(cli_path, &list, NULL, 0)) return false;
     package_builder_mark_prerequisites_installed(&list, data_root);
-    for (size_t i = 0; i < list.count; i++) {
-        if (!list.items[i].installed) return true;
-    }
-    return false;
+    return list.incomplete;
 }
 
 /* ---- Bundled prerequisites (#1285) ---------------------------------------

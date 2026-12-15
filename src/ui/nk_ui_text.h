@@ -728,6 +728,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_NONE "None"
 #define NK_UI_EN_SETTINGS_NOT_NOW "Not now"
 #define NK_UI_EN_SETTINGS_NOTICES_LICENCE_SUMMARY "Nakagawa Recomp is free software under the GNU GPL version 3. Its own " "code also allows later versions; see LICENSE and NOTICE.md. Not " "affiliated with or endorsed by Sony Interactive Entertainment; " "PlayStation and PSP are its trademarks."
+#define NK_UI_EN_SETTINGS_NOTICES_TOOLS_INCOMPLETE "The downloaded build tools are incomplete. Build again to download them."
 #define NK_UI_EN_SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS "No build tools have been downloaded on this PC yet."
 #define NK_UI_EN_SETTINGS_OFF "Off"
 #define NK_UI_EN_SETTINGS_OFF_LOWERCASE "off"

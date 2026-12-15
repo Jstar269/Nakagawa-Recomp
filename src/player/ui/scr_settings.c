@@ -3373,9 +3373,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                            nk_ui_text_clamp(ui, safe_text(model->tools[i], ""), &data,
                                             inner - 32.0f, 1), &data);
             }
-            if (model->tool_count == 0u) {
+            if (model->tools_incomplete || model->tool_count == 0u) {
                 nk_ui_text_role(ui, SET_ID_TEXT + 0x9Fu,
-                                NK_UI_STR(SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS),
+                                model->tools_incomplete ? NK_UI_STR(SETTINGS_NOTICES_TOOLS_INCOMPLETE)
+                                                        : NK_UI_STR(SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS),
                                 NK_UI_TYPE_BODY_S, theme->muted);
             }
             nk_ui_end_container(ui);
