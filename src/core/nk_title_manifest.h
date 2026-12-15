@@ -359,7 +359,7 @@ typedef enum {
     NK_ANDROID_INBOX_NONE = 0, /* No installed/inbox pair to compare. */
     NK_ANDROID_INBOX_SAME,
     NK_ANDROID_INBOX_DIFFERENT, /* differs, and Import would accept it */
-    NK_ANDROID_INBOX_UNKNOWN,   /* a file changed between validation and the final check */
+    NK_ANDROID_INBOX_UNKNOWN,   /* a file changed during the check, or is there but unreadable */
     NK_ANDROID_INBOX_ARRIVING,  /* inbox files missing, or changing while read */
     NK_ANDROID_INBOX_UNUSABLE,  /* complete and unchanged, but Import would refuse it */
     NK_ANDROID_INBOX_BLOCKED,   /* differs, but Import refuses its identity record */
@@ -374,14 +374,18 @@ typedef struct {
 } NkAndroidInboxReport;
 
 /* Read-only package comparison, not approval to import or launch. The inbox
- * package goes through Import's own acceptance check (package_import_check). A
+ * package goes through Import's own acceptance check (package_import_check), read
+ * as Import's staging copy of it (only the files its completion record lists). A
  * `previous` report with the same stamp is reused, as the validation cache does;
- * `cancel` stops any hash this call runs within one 32 KiB read. */
+ * otherwise `rechecking` (may be NULL) is called before anything is validated, and a
+ * result is given only if every input still has its first stamp afterwards. `cancel`
+ * stops a package hash within one 32 KiB read (source-media hashing reads 1 MiB). Both
+ * callbacks get `cancel_user`. */
 NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     const char *inbox, const char *root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
     const char *disc_version, const char *iso_path, uint32_t player_abi_version,
-    bool (*cancel)(void *user), void *cancel_user,
+    bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
 #endif
 
@@ -489,8 +493,8 @@ bool nk_package_build_identity_equal(const NkPackageBuildIdentity *a,
 typedef void (*NkPackageValidationCheckpointFn)(void *ctx);
 void nk_title_manifest_test_set_validation_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
-/* Runs where the inbox comparison reads the inbox again after validating it: before
-   the final stability check, and before a refused copy's second stamp. */
+/* Runs where the inbox comparison has its result and is about to read every input's
+   stamp again before giving it. */
 void nk_title_manifest_test_set_android_inbox_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
 /* How many files package_hash_file has hashed in this process. */

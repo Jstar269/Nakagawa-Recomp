@@ -2728,6 +2728,16 @@ NkAndroidInboxComparison player_android_package_probe(
     const char *inbox, const char *root, const GameRecord *game,
     bool (*cancel)(void *user), void *cancel_user,
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
+/* The probe, calling `rechecking(cancel_user)` when it found a change since `previous`
+   and starts a new check. */
+NkAndroidInboxComparison player_android_package_recheck(
+    const char *inbox, const char *root, const GameRecord *game,
+    bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
+/* What the page shows while a check that found a change runs: a result that gave
+   steps or a refusal no longer holds, so it reads as being checked again, without
+   steps. True when it changed the report. */
+bool player_android_inbox_pending(NkAndroidInboxReport *report);
 bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown);
 /* What the title page says, in the order it is drawn; NULL lines are not drawn. The
    steps (before, steps) are given only where Import would accept the build and no

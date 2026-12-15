@@ -546,8 +546,10 @@ data is missing, the subsequent launch can still stop.
 While a game has an installed package, its title page checks the inbox copy for that game, without changing
 anything. **Play** always starts the installed build. The page says one of these:
 
-- **A different build is waiting, with steps.** The inbox build passes the same checks **Import and play** runs.
-  The steps are below.
+- **A different build is waiting, with steps.** The inbox build passes the same checks **Import and play** runs,
+  judged only by the files its completion record lists, as Import copies only those. The steps are below. An
+  installed build that fails its own checks counts as different only when its completion record lists other
+  files; a damaged copy of the same build gets no notice.
 - **A build is waiting, but it cannot replace the installed one from here.** Either its record of your disc
   does not match the one the app keeps, even only in formatting (Import keeps the record already in the app),
   or another library entry uses the same disc ID (Remove then keeps the package, and Import is not offered).
@@ -557,6 +559,9 @@ anything. **Play** always starts the installed build. The page says one of these
 - **It cannot be used.** The copy did not change while it was checked but fails the checks: it may be damaged
   or cut short, made from a different dump of the disc, built for another device, or built by a different
   Nakagawa version. Copy it again, or build it again on the PC from this disc with the matching version.
+- **Some files changed or could not be read.** A file of either build, the disc's records or the disc image
+  changed while the page checked them, or is there but could not be opened. No steps are shown; the page checks
+  again. When the page sees a change after showing steps, it hides them until the new check finishes.
 
 The steps, and what each one removes:
 

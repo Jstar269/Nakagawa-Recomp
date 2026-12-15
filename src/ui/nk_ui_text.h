@@ -336,7 +336,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_TITLE_INBOX_BLOCKED_SHARED "This build cannot replace it from here: another game in your library uses the same disc ID."
 #define NK_UI_EN_TITLE_INBOX_ARRIVING "A package for this game is in the inbox, but some of its files are missing or still changing, so it was not compared. Your installed build has not changed."
 #define NK_UI_EN_TITLE_INBOX_UNUSABLE "A package for this game is in the inbox, but it cannot be used. It may be damaged or incomplete, or made for a different disc or app version. Your installed build has not changed."
-#define NK_UI_EN_TITLE_INBOX_UNKNOWN "A package for this game is in the inbox. Some files changed while it was checked, so it will be checked again. Your installed build has not changed."
+#define NK_UI_EN_TITLE_INBOX_UNKNOWN "A package for this game is in the inbox. Some files changed or could not be read while it was checked, so it is being checked again. Your installed build has not changed."
 #define NK_UI_EN_TITLE_READY "Ready"
 #define NK_UI_EN_TITLE_BREADCRUMB "Library \xE2\x80\xBA Title"
 #define NK_UI_EN_TITLE_UNTITLED_GAME "Untitled PSP game"

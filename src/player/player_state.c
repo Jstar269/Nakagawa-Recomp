@@ -7403,9 +7403,9 @@ bool player_app_android_package_available(const PlayerApp *app, const GameRecord
 }
 
 #if defined(__ANDROID__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
-NkAndroidInboxComparison player_android_package_probe(
+NkAndroidInboxComparison player_android_package_recheck(
     const char *inbox, const char *root, const GameRecord *game,
-    bool (*cancel)(void *user), void *cancel_user,
+    bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
     memset(out, 0, sizeof(*out));
     if (!inbox || !root || !game || game->is_sample || player_game_is_showcase(game) ||
@@ -7414,7 +7414,24 @@ NkAndroidInboxComparison player_android_package_probe(
     return nk_title_manifest_compare_android_package(
         inbox, root, game->disc_id, game->title_id, game->is_experimental,
         game->selected_executable, game->disc_version, game->iso_path, SR_CPUSTATE_ABI_VERSION,
-        cancel, cancel_user, previous, out);
+        cancel, rechecking, cancel_user, previous, out);
+}
+
+NkAndroidInboxComparison player_android_package_probe(
+    const char *inbox, const char *root, const GameRecord *game,
+    bool (*cancel)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
+    return player_android_package_recheck(inbox, root, game, cancel, NULL, cancel_user,
+                                          previous, out);
+}
+
+bool player_android_inbox_pending(NkAndroidInboxReport *report) {
+    if (report->result != NK_ANDROID_INBOX_DIFFERENT && report->result != NK_ANDROID_INBOX_BLOCKED &&
+        report->result != NK_ANDROID_INBOX_UNUSABLE) return false;
+    report->result = NK_ANDROID_INBOX_UNKNOWN;
+    report->installed_plays = false;
+    report->stamp_ok = false;
+    return true;
 }
 
 bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown) {

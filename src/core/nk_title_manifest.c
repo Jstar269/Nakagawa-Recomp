@@ -5942,6 +5942,9 @@ static bool package_validate_variant(const JsonNode *package,
    to: it says nothing about the package. Only a valid package is ever cached. */
 typedef struct {
     const char *profile_root;
+    /* Judge the tree as Import's staging copy of it: only the files its completion
+       record lists are there (package_import_artifacts). */
+    bool staged;
     JsonNode *package;
     JsonNode *completion;
     JsonNode *report;
@@ -6286,8 +6289,13 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
         char profile_hash[65];
         char profile_error[320] = "";
         char manifest_path[NK_MAX_PATH * 2];
-        bool has_manifest = package_join_path(manifest_path, sizeof(manifest_path),
-                                               package_root, "title-manifest.json") &&
+        /* Import copies only the listed artifacts, so in a staged reading an unlisted
+           launch manifest is not there and the profile supplies the launch (#4498). */
+        bool has_manifest = (!comparison || !comparison->staged ||
+                             package_completion_has_path(obj_get(comparison->completion, "artifacts"),
+                                                         "title-manifest.json")) &&
+                            package_join_path(manifest_path, sizeof(manifest_path),
+                                              package_root, "title-manifest.json") &&
                             !nk_platform_path_missing(manifest_path);
         if (has_manifest) {
             NkTitleEntrySnapshot snapshot = {0};
@@ -6650,23 +6658,42 @@ static bool package_comparison_equal(const PackageComparisonSnapshot *a,
     return true;
 }
 
-/* The metadata of one tree's listed artifacts, completion record and identity
- * bytes; false while any of them is missing or unreadable. */
+/* The metadata of one tree's listed artifacts and completion record, and its identity
+ * record's bytes; false while any of them is missing or unreadable. A record over the
+ * JSON limit, which every check refuses, is named by its metadata and never read. */
 static bool android_inbox_tree_stamp(const char *base, const char *disc, char out[65]) {
+    static const uint8_t oversized[] = "oversized";
     char package[NK_MAX_PATH * 2], relative[32], identity[NK_MAX_PATH * 2];
     char files[65], manifest[65], identity_hash[65];
+    PackageFileIdentity identity_file;
     snprintf(relative, sizeof(relative), "packages/%s", disc);
     if (!package_join_path(package, sizeof(package), base, relative) ||
         !package_completion_identity(package, files, manifest) ||
         !package_local_identity_file(base, disc, identity) ||
-        !package_hash_file(identity, identity_hash)) return false;
+        !package_file_identity(identity, &identity_file)) return false;
+    bool too_big = identity_file.size > NK_MANIFEST_MAX_BYTES;
+    if (!too_big && !package_hash_file(identity, identity_hash)) return false;
     NkSha256 ctx;
     nk_sha256_init(&ctx);
     nk_sha256_update(&ctx, (const uint8_t *)files, 64);
     nk_sha256_update(&ctx, (const uint8_t *)manifest, 64);
-    nk_sha256_update(&ctx, (const uint8_t *)identity_hash, 64);
+    if (too_big) {
+        nk_sha256_update(&ctx, oversized, sizeof(oversized));
+        package_identity_update_file(&ctx, "identity", &identity_file);
+    } else {
+        nk_sha256_update(&ctx, (const uint8_t *)identity_hash, 64);
+    }
     package_identity_finish(&ctx, out);
     return true;
+}
+
+/* A library record both checks read, relative to its root: 0 the disc's identity
+ * record, 1 an experimental game's profile. */
+static void android_library_record(const char *disc, int record, char *out, size_t size) {
+    if (record == 0)
+        snprintf(out, size, "title-input-identities/%s/title-input-identity.json", disc);
+    else
+        snprintf(out, size, "experimental/%s/profile.json", disc);
 }
 
 /* The installed side's metadata, whole or damaged: a missing or unreadable file is named
@@ -6706,11 +6733,147 @@ static void android_installed_stamp(const char *base, const char *disc, NkSha256
         }
     }
     if (manifest) json_free(manifest);
-    snprintf(relative, sizeof(relative), "title-input-identities/%s/title-input-identity.json", disc);
-    if (package_direct_file(base, relative, path, sizeof(path)) && package_file_identity(path, &identity))
-        package_identity_update_file(ctx, "identity", &identity);
-    else
-        nk_sha256_update(ctx, missing, sizeof(missing));
+    /* The library's own records, which both checks read: its identity record and an
+       experimental game's profile, which supplies the launch where no manifest does. */
+    for (int record = 0; record < 2; ++record) {
+        android_library_record(disc, record, relative, sizeof(relative));
+        if (package_direct_file(base, relative, path, sizeof(path)) &&
+            package_file_identity(path, &identity))
+            package_identity_update_file(ctx, relative, &identity);
+        else
+            nk_sha256_update(ctx, missing, sizeof(missing));
+    }
+}
+
+/* True when a file one of the checks reads is there but cannot be opened. A locked or
+ * denied file says nothing about either build, so nothing read past it is final. */
+static bool android_inbox_file_unreadable(const char *path) {
+    if (nk_platform_path_missing(path) || nk_platform_dir_exists(path)) return false;
+    FILE *file = nk_fopen_utf8(path, "rb");
+    if (!file) return true;
+    fclose(file);
+    return false;
+}
+
+static bool android_inbox_tree_unreadable(const char *base, const char *disc) {
+    static const char *const fixed[] = {
+        NK_AOT_COMPLETION_MANIFEST, "package.json", "build-report.json", "title-manifest.json"
+    };
+    char package[NK_MAX_PATH * 2], relative[96], path[NK_MAX_PATH * 2], error[128];
+    char *text = NULL;
+    size_t length = 0;
+    bool unreadable = false;
+    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    if (!package_join_path(package, sizeof(package), base, relative)) return false;
+    for (size_t i = 0; !unreadable && i < sizeof(fixed) / sizeof(fixed[0]); ++i)
+        unreadable = package_join_path(path, sizeof(path), package, fixed[i]) &&
+                     android_inbox_file_unreadable(path);
+    for (int record = 0; !unreadable && record < 2; ++record) {
+        android_library_record(disc, record, relative, sizeof(relative));
+        unreadable = package_join_path(path, sizeof(path), base, relative) &&
+                     android_inbox_file_unreadable(path);
+    }
+    JsonNode *manifest = NULL;
+    if (!unreadable && package_join_path(path, sizeof(path), package, NK_AOT_COMPLETION_MANIFEST) &&
+        package_read_json(path, 1024u * 1024u, NULL, &text, &length, error, sizeof(error))) {
+        manifest = json_parse(text, length, error, sizeof(error));
+        free(text);
+    }
+    const JsonNode *artifacts = manifest ? obj_get(manifest, "artifacts") : NULL;
+    for (size_t i = 0; !unreadable && artifacts && artifacts->type == JSON_ARRAY &&
+                       i < artifacts->u.arr.count; ++i) {
+        const char *name = NULL;
+        unreadable = package_string(obj_get(artifacts->u.arr.items[i], "path"), &name) &&
+                     is_valid_artifact_path(name) &&
+                     package_join_path(path, sizeof(path), package, name) &&
+                     android_inbox_file_unreadable(path);
+    }
+    if (manifest) json_free(manifest);
+    return unreadable;
+}
+
+static bool android_inbox_inputs_unreadable(const char *inbox, const char *root,
+                                            const char *disc, const char *iso_path) {
+    return android_inbox_tree_unreadable(root, disc) || android_inbox_tree_unreadable(inbox, disc) ||
+           android_inbox_file_unreadable(iso_path);
+}
+
+/* Everything a result depends on, by metadata (the inbox identity record by its bytes):
+ * the inbox tree, the installed side whole or damaged, the library's records and the
+ * disc image. False while the inbox tree is incomplete; `image_ok` is false when the
+ * image's metadata could not be read, and such a stamp is never reused. */
+static bool android_inbox_stamp(const char *inbox, const char *root, const char *disc,
+                                const char *iso_path, char inbox_stamp[65], bool *image_ok,
+                                char out[65]) {
+    PackageFileIdentity image;
+    NkSha256 ctx;
+    if (!android_inbox_tree_stamp(inbox, disc, inbox_stamp)) return false;
+    /* Metadata names a state to reuse a result for, as the validation cache's key
+     * does; it never decides whether the two builds are the same. */
+    nk_sha256_init(&ctx);
+    nk_sha256_update(&ctx, (const uint8_t *)inbox_stamp, 64);
+    android_installed_stamp(root, disc, &ctx);
+    nk_sha256_update(&ctx, (const uint8_t *)iso_path, strlen(iso_path) + 1u);
+    *image_ok = package_file_identity(iso_path, &image);
+    if (*image_ok) package_identity_update_file(&ctx, "image", &image);
+    package_identity_finish(&ctx, out);
+    return true;
+}
+
+/* Whether the installed package, which failed its checks, lists the inbox's build: the
+ * same artifacts by path and digest, with package.json and build-report.json equal as
+ * parsed content where their bytes differ. A record that cannot be read lists none. */
+static bool android_installed_json_equal(const char *package, const char *name,
+                                         size_t limit, const JsonNode *expected) {
+    char path[NK_MAX_PATH * 2], error[128];
+    char *text = NULL;
+    size_t length = 0;
+    if (!expected || !package_direct_file(package, name, path, sizeof(path)) ||
+        !package_read_json(path, limit, NULL, &text, &length, error, sizeof(error))) return false;
+    JsonNode *actual = json_parse(text, length, error, sizeof(error));
+    free(text);
+    bool equal = actual && json_nodes_equal(actual, expected);
+    if (actual) json_free(actual);
+    return equal;
+}
+
+static bool android_installed_lists_build(const char *root, const char *disc,
+                                          const PackageComparisonSnapshot *inbox) {
+    char package[NK_MAX_PATH * 2], relative[32], path[NK_MAX_PATH * 2], error[128];
+    char *text = NULL;
+    size_t length = 0;
+    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    if (!package_join_path(package, sizeof(package), root, relative) ||
+        !package_direct_file(package, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) ||
+        !package_read_json(path, 1024u * 1024u, NULL, &text, &length, error, sizeof(error)))
+        return false;
+    JsonNode *completion = json_parse(text, length, error, sizeof(error));
+    free(text);
+    const JsonNode *mine = completion ? obj_get(completion, "artifacts") : NULL;
+    const JsonNode *theirs = obj_get(inbox->completion, "artifacts");
+    bool same = mine && mine->type == JSON_ARRAY && theirs &&
+                mine->u.arr.count == theirs->u.arr.count;
+    for (size_t i = 0; same && i < theirs->u.arr.count; ++i) {
+        const JsonNode *record = theirs->u.arr.items[i];
+        const char *name = obj_get(record, "path")->u.str_val; /* checked by validation */
+        const JsonNode *match = NULL;
+        for (size_t j = 0; j < mine->u.arr.count && !match; ++j) {
+            const char *other = NULL;
+            if (package_string(obj_get(mine->u.arr.items[j], "path"), &other) &&
+                strcmp(other, name) == 0) match = mine->u.arr.items[j];
+        }
+        if (!match) {
+            same = false;
+        } else if (!json_nodes_equal(record, match)) {
+            bool is_package = strcmp(name, "package.json") == 0;
+            same = (is_package || strcmp(name, "build-report.json") == 0) &&
+                   android_installed_json_equal(package, name,
+                       is_package ? (size_t)NK_MANIFEST_MAX_BYTES : (size_t)NK_BUILD_REPORT_MAX_BYTES,
+                       is_package ? inbox->package : inbox->report);
+        }
+    }
+    if (completion) json_free(completion);
+    return same;
 }
 
 static bool android_inbox_result_final(NkAndroidInboxComparison result) {
@@ -6722,10 +6885,12 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     const char *inbox, const char *root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
     const char *disc_version, const char *iso_path, uint32_t player_abi_version,
-    bool (*cancel)(void *user), void *cancel_user,
+    bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
     char disc[10], relative[32], paths[2][NK_MAX_PATH * 2];
-    char inbox_before[65], inbox_after[65], reason[1024];
+    char inbox_before[65], inbox_after[65], stamp_after[65], reason[1024];
+    bool image_after = false;
+    NkAndroidInboxComparison result;
     const char *roots[] = {root, inbox};
     memset(out, 0, sizeof(*out));
     if (!nk_manifest_normalize_disc_id(disc_id, disc)) return out->result;
@@ -6740,31 +6905,26 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     s_thread_cancel_check = cancel;
     s_thread_cancel_user = cancel_user;
     snapshots[0].profile_root = snapshots[1].profile_root = root;
+    /* The inbox is read as Import's staging copy of it: only its listed files. */
+    snapshots[1].staged = true;
     out->result = NK_ANDROID_INBOX_ARRIVING;
     /* The inbox's copy is still arriving while any listed file, its completion
      * record or its identity record is missing or unreadable. */
     if (!nk_platform_dir_exists(paths[1]) || package_path_is_symlink(paths[1]) ||
         !package_path_is_within(inbox, paths[1]) ||
-        !android_inbox_tree_stamp(inbox, disc, inbox_before)) goto done;
-    {
-        /* Metadata names a state to reuse a result for, as the validation cache's key
-         * does; it never decides whether the two builds are the same. */
-        PackageFileIdentity image;
-        NkSha256 ctx;
-        nk_sha256_init(&ctx);
-        nk_sha256_update(&ctx, (const uint8_t *)inbox_before, 64);
-        android_installed_stamp(root, disc, &ctx);
-        nk_sha256_update(&ctx, (const uint8_t *)iso_path, strlen(iso_path) + 1u);
-        out->stamp_ok = package_file_identity(iso_path, &image);
-        if (out->stamp_ok) package_identity_update_file(&ctx, "image", &image);
-        package_identity_finish(&ctx, out->stamp);
-    }
+        !android_inbox_stamp(inbox, root, disc, iso_path, inbox_before, &out->stamp_ok,
+                             out->stamp)) goto done;
     if (out->stamp_ok && previous && previous->stamp_ok &&
         android_inbox_result_final(previous->result) &&
         strcmp(previous->stamp, out->stamp) == 0) {
         *out = *previous;
         goto done;
     }
+    /* Something changed since the result the page shows: that result is obsolete. */
+    if (rechecking) rechecking(cancel_user);
+    out->result = NK_ANDROID_INBOX_UNKNOWN;
+    /* A file that is there but cannot be opened decides nothing: look again later. */
+    if (android_inbox_inputs_unreadable(inbox, root, disc, iso_path)) goto done;
     out->installed_plays = validate_aot_package_with(
         root, disc, NULL, title_id, is_experimental, selected_executable, disc_version,
         iso_path, player_abi_version, NK_SOURCE_MEDIA_DISPLAY, &packages[0], &snapshots[0],
@@ -6774,28 +6934,34 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
         selected_executable, disc_version, iso_path, player_abi_version,
         NK_SOURCE_MEDIA_DISPLAY, &packages[1], &snapshots[1], reason, sizeof(reason));
     if (manifest_cancelled()) goto cancelled;
-    if (check == PACKAGE_IMPORT_INVALID) {
-        /* Refused: a copy that changed while it was read is still arriving; one that
-         * stayed the same is a package this app cannot use. */
-#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
-        if (s_android_inbox_checkpoint) s_android_inbox_checkpoint(s_android_inbox_checkpoint_ctx);
-#endif
-        out->result = android_inbox_tree_stamp(inbox, disc, inbox_after) &&
-                      strcmp(inbox_before, inbox_after) == 0
-            ? NK_ANDROID_INBOX_UNUSABLE : NK_ANDROID_INBOX_ARRIVING;
-        goto done;
-    }
+    if (check == PACKAGE_IMPORT_INVALID) result = NK_ANDROID_INBOX_UNUSABLE;
+    else if (check == PACKAGE_IMPORT_IDENTITY_CONFLICT) result = NK_ANDROID_INBOX_BLOCKED;
+    else if (out->installed_plays)
+        result = package_comparison_equal(&snapshots[0], &snapshots[1])
+            ? NK_ANDROID_INBOX_SAME : NK_ANDROID_INBOX_DIFFERENT;
+    /* An installed build that fails its checks differs only where its own record lists
+       another build: a lost record or file of the same build is no different build. */
+    else result = android_installed_lists_build(root, disc, &snapshots[1])
+            ? NK_ANDROID_INBOX_SAME : NK_ANDROID_INBOX_DIFFERENT;
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
     if (s_android_inbox_checkpoint) s_android_inbox_checkpoint(s_android_inbox_checkpoint_ctx);
 #endif
-    out->result = NK_ANDROID_INBOX_UNKNOWN;
-    if (!package_comparison_still_current(&snapshots[1], inbox, disc, &packages[1]) ||
+    /* A result is published only while every input still has the stamp it started
+     * with. A refused copy that changed while it was read is still arriving. */
+    if (!android_inbox_stamp(inbox, root, disc, iso_path, inbox_after, &image_after,
+                             stamp_after) || strcmp(inbox_before, inbox_after) != 0) {
+        out->result = check == PACKAGE_IMPORT_INVALID ? NK_ANDROID_INBOX_ARRIVING
+                                                      : NK_ANDROID_INBOX_UNKNOWN;
+        goto done;
+    }
+    if (image_after != out->stamp_ok || strcmp(stamp_after, out->stamp) != 0 ||
+        (result != NK_ANDROID_INBOX_SAME &&
+         android_inbox_inputs_unreadable(inbox, root, disc, iso_path)) ||
+        (check != PACKAGE_IMPORT_INVALID &&
+         !package_comparison_still_current(&snapshots[1], inbox, disc, &packages[1])) ||
         (out->installed_plays &&
          !package_comparison_still_current(&snapshots[0], root, disc, &packages[0]))) goto done;
-    if (check == PACKAGE_IMPORT_IDENTITY_CONFLICT) out->result = NK_ANDROID_INBOX_BLOCKED;
-    else if (out->installed_plays && package_comparison_equal(&snapshots[0], &snapshots[1]))
-        out->result = NK_ANDROID_INBOX_SAME;
-    else out->result = NK_ANDROID_INBOX_DIFFERENT;
+    out->result = result;
     goto done;
 cancelled:
 done:

@@ -121,6 +121,7 @@ typedef struct PlayerUiInboxJob {
     SDL_Thread *thread;
     SDL_AtomicInt done;
     SDL_AtomicInt cancel;
+    SDL_AtomicInt rechecking; /* the check found a change since `previous` */
     GameRecord game;
     char root[NK_MAX_PATH];
     const char *inbox;
@@ -777,7 +778,8 @@ void player_ui_nk_destroy(PlayerUiNk *player) {
     if (player == NULL) return;
 #if defined(__ANDROID__)
     if (player->inbox_check.job) {
-        /* Bounded: the cancel stops the check's hashing within one 32 KiB read. */
+        /* Bounded: the cancel stops the check's hashing within one read (32 KiB for a
+           package file, 1 MiB for a disc member). */
         SDL_SetAtomicInt(&player->inbox_check.job->cancel, 1);
         SDL_WaitThread(player->inbox_check.job->thread, NULL);
         free(player->inbox_check.job);
@@ -4170,11 +4172,16 @@ static bool player_ui_nk_inbox_cancelled(void *user) {
     return SDL_GetAtomicInt(&((PlayerUiInboxJob *)user)->cancel) != 0;
 }
 
+static void player_ui_nk_inbox_rechecking(void *user) {
+    SDL_SetAtomicInt(&((PlayerUiInboxJob *)user)->rechecking, 1);
+}
+
 static int SDLCALL player_ui_nk_inbox_worker(void *userdata) {
     PlayerUiInboxJob *job = userdata;
-    (void)player_android_package_probe(job->inbox, job->root, &job->game,
-                                       player_ui_nk_inbox_cancelled, job,
-                                       &job->previous, &job->report);
+    (void)player_android_package_recheck(job->inbox, job->root, &job->game,
+                                         player_ui_nk_inbox_cancelled,
+                                         player_ui_nk_inbox_rechecking, job,
+                                         &job->previous, &job->report);
     SDL_SetAtomicInt(&job->done, 1);
     return 0;
 }
@@ -4197,7 +4204,15 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     if (job) {
         if (!on_page || !player_android_inbox_same_game(&job->game, game))
             SDL_SetAtomicInt(&job->cancel, 1);
-        if (!SDL_GetAtomicInt(&job->done)) return;
+        if (!SDL_GetAtomicInt(&job->done)) {
+            /* The running check found a change: the steps shown so far may no longer
+               hold, so they go until it finishes. */
+            if (SDL_GetAtomicInt(&job->rechecking) && player->inbox_check.report_valid &&
+                player_android_inbox_same_game(&player->inbox_check.game, &job->game) &&
+                player_android_inbox_pending(&player->inbox_check.report))
+                player_ui_nk_request_present(player);
+            return;
+        }
         SDL_WaitThread(job->thread, NULL);
         if (!SDL_GetAtomicInt(&job->cancel) && job->report.result != NK_ANDROID_INBOX_CANCELLED) {
             player->inbox_check.game = job->game;
@@ -4228,6 +4243,7 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     }
     SDL_SetAtomicInt(&job->done, 0);
     SDL_SetAtomicInt(&job->cancel, 0);
+    SDL_SetAtomicInt(&job->rechecking, 0);
     job->thread = SDL_CreateThread(player_ui_nk_inbox_worker, NULL, job);
     if (!job->thread) {
         fprintf(stderr, "[PLAYER] Could not start inbox check.\n");
