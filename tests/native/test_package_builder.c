@@ -2190,7 +2190,9 @@ static int run_build_speed_probe(int argc, char *argv[]) {
  * a period, or before collect2's and make's summary lines. The last four modes are
  * the false cases: a warning with the phrase that the build survived, a warning
  * ending with the phrase, a command's output file name, and an error line whose
- * output path ends with the phrase. */
+ * output path ends with the phrase. The round-3 modes end with Windows' disk-full
+ * OSError (disk full), or end with a different error after an earlier disk-full line,
+ * with text after the quoted name, or with a tail cut exactly at a marker (generic). */
 static int run_failed_build(int argc, char *argv[]) {
     for (int i = 2; i + 1 < argc; ++i) {
         if (strcmp(argv[i], "--progress-json") != 0) continue;
@@ -2204,6 +2206,11 @@ static int run_failed_build(int argc, char *argv[]) {
         if (fclose(progress) != 0) return 2;
         if (strcmp(argv[1], "--disk-full-filename-build") == 0) {
             printf("build-tool --input %0600d -o D:\\fixture\\No space left on device\n", 1);
+        } else if (strcmp(argv[1], "--disk-full-cut-tail-build") == 0) {
+            /* The last 4096 bytes start exactly at the marker inside this command
+               line: 23 marker bytes, 4073 blanks, no newline (#4202 round 3). */
+            printf("build-tool --input %0600d --command-tail -o D:\\fixture\\"
+                   "No space left on device%4073s", 1, "");
         } else {
             printf("build-tool --input %0600d --command-tail\n", 1);
         }
@@ -2228,6 +2235,24 @@ static int run_failed_build(int argc, char *argv[]) {
         } else if (strcmp(argv[1], "--disk-full-error-path-build") == 0) {
             fputs("gcc: error: cannot open output file D:\\fixture\\No space left on device\n",
                   stdout);
+        } else if (strcmp(argv[1], "--disk-full-winerror-build") == 0) {
+            fputs("OSError: [WinError 112] There is not enough space on the disk: "
+                  "'D:\\\\fixture\\\\package.staging'\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-make-stop-build") == 0) {
+            fputs("cp: error writing 'D:\\fixture\\cache\\x.o': No space left on device\n"
+                  "mingw32-make: *** No rule to make target 'foo.c', needed by 'foo.o'.  Stop.\n",
+                  stdout);
+        } else if (strcmp(argv[1], "--disk-full-localized-build") == 0) {
+            fputs("cp: error writing 'D:\\fixture\\cache\\x.o': No space left on device\n"
+                  "cc1.exe: schwerwiegender Fehler: foo.h: Datei oder Verzeichnis nicht gefunden\n"
+                  "compilation terminated.\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-helper-code-build") == 0) {
+            fputs("cp: error writing 'D:\\fixture\\cache\\x.o': No space left on device\n"
+                  "PACKAGE_CODEGEN_FAILED: codegen stopped before the package was written\n",
+                  stdout);
+        } else if (strcmp(argv[1], "--disk-full-continuing-build") == 0) {
+            fputs("OSError: [Errno 28] No space left on device: 'cache.tmp' -- cache disabled, "
+                  "continuing\n", stdout);
         }
         return -1;
     }
@@ -2247,7 +2272,14 @@ static void test_failed_build_reason(void) {
         { "--disk-full-warning-build", false },  /* marker in a warning, then another fatal error */
         { "--disk-full-warning-last-build", false }, /* warning line ending with the marker */
         { "--disk-full-filename-build", false }, /* marker only in a command's output file name */
-        { "--disk-full-error-path-build", false } /* error line whose output path ends with the marker */
+        { "--disk-full-error-path-build", false }, /* error line whose output path ends with the marker */
+        /* #4202 round 3: the last real line decides, never an earlier disk-full line. */
+        { "--disk-full-winerror-build", true },     /* Windows' disk-full OSError, quoted path after it */
+        { "--disk-full-make-stop-build", false },   /* make's "*** No rule ... Stop." ends the build */
+        { "--disk-full-localized-build", false },   /* localized fatal error, then gcc's trailer */
+        { "--disk-full-helper-code-build", false }, /* a helper code line ends the build */
+        { "--disk-full-continuing-build", false },  /* text after the quoted name: the build went on */
+        { "--disk-full-cut-tail-build", false }     /* the tail's cut-off first fragment is the marker */
     };
     int wrong = 0;
     for (size_t i = 0u; i < sizeof(modes) / sizeof(modes[0]); ++i) {
@@ -2280,6 +2312,7 @@ static void test_failed_build_reason(void) {
         }
         const char *boundary = session.failure_boundary;
         assert(strstr(boundary, "--command-tail") == NULL);
+        assert(strstr(boundary, "fixture") == NULL && strstr(boundary, "cache") == NULL);
         if (strcmp(modes[i].mode, "--interrupted-build") == 0 ||
             strcmp(modes[i].mode, "--reported-failure") == 0) {
             char expected[160];
@@ -2961,7 +2994,10 @@ int main(int argc, char *argv[]) {
         "--errno-28-build", "--disk-full-oserror-build", "--disk-full-make-build",
         "--disk-full-period-build", "--disk-full-warning-build",
         "--disk-full-warning-last-build", "--disk-full-filename-build",
-        "--disk-full-error-path-build"
+        "--disk-full-error-path-build", "--disk-full-winerror-build",
+        "--disk-full-make-stop-build", "--disk-full-localized-build",
+        "--disk-full-helper-code-build", "--disk-full-continuing-build",
+        "--disk-full-cut-tail-build"
     };
     if (argc > 2) {
         for (size_t m = 0u; m < sizeof(failed_build_modes) / sizeof(failed_build_modes[0]); ++m) {

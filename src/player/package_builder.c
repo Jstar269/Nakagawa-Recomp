@@ -3215,68 +3215,75 @@ static bool build_log_has_word(const char *text, size_t n, const char *word) {
     return false;
 }
 
-/* The words that mark a log line as an error rather than progress or a warning. */
-static bool build_log_line_has_error_word(const char *line, size_t n) {
-    static const char *const words[] = {
-        "error", "fatal", "failed", "failure", "cannot", "denied",
-        "exception", "traceback", "errno", "oserror", "enospc", "winerror",
-    };
-    for (size_t i = 0u; i < sizeof(words) / sizeof(words[0]); ++i) {
-        if (build_log_has_word(line, n, words[i])) return true;
+/* The texts that name the disk-full condition (ENOSPC, and Windows' ERROR_DISK_FULL
+   as Python prints it). The build error card (player_app_set_build_error) and the
+   log tail below both recognise disk-full by this one list. */
+static const char *const kDiskFullMarkers[] = {
+    "No space left", "[Errno 28]", "[WinError 112]", "not enough space on the disk",
+};
+
+bool package_builder_text_names_disk_full(const char *text) {
+    if (!text) return false;
+    for (size_t i = 0u; i < sizeof(kDiskFullMarkers) / sizeof(kDiskFullMarkers[0]); ++i) {
+        if (strstr(text, kDiskFullMarkers[i]) != NULL) return true;
     }
     return false;
 }
 
-/* The two disk-full reasons a helper can name. */
-static const char *const kBuildLogDiskFullMarkers[] = {
-    "No space left on device",
-    "[Errno 28]",
-};
+static bool build_log_is_blank(char c) { return c == ' ' || c == '\t'; }
 
-/* Whether the error line ends by naming disk-full: the marker is the reason the
-   line ends with, so only whitespace, a full stop, a quoted ": 'file'" detail or a
-   "(...)" note may follow it. A marker in a path or a quoted name, or on a line
-   with no error word before it, is a file name or a command line, not the reason. */
+/* Whether the marker at line[at..at+m) is the reason the line ends with: it starts the
+   line or follows a blank or ':', and only the reason's own words (letters and blanks,
+   any language), an optional full stop, then nothing, a final "(...)" note, or
+   ": 'quoted file name'" with nothing after the closing quote may follow it. */
+static bool build_log_marker_ends_line(const char *line, size_t n, size_t at, size_t m) {
+    if (at > 0u && !build_log_is_blank(line[at - 1u]) && line[at - 1u] != ':') return false;
+    size_t k = at + m;
+    while (k < n && (isalpha((unsigned char)line[k]) || (unsigned char)line[k] >= 0x80u ||
+                     build_log_is_blank(line[k]))) ++k;
+    if (k < n && line[k] == '.') ++k;
+    while (k < n && build_log_is_blank(line[k])) ++k;
+    if (k >= n) return true;
+    if (line[k] == '(') return memchr(line + k, ')', n - k) == line + n - 1u;
+    if (line[k] != ':') return false;
+    ++k;
+    while (k < n && build_log_is_blank(line[k])) ++k;
+    if (k >= n || (line[k] != '\'' && line[k] != '"')) return false;
+    char quote = line[k++];
+    while (k < n && line[k] != quote) k += (line[k] == '\\' && k + 1u < n) ? 2u : 1u;
+    if (k >= n) return false;
+    for (++k; k < n; ++k) {
+        if (!build_log_is_blank(line[k])) return false;
+    }
+    return true;
+}
+
 static bool build_log_line_ends_disk_full(const char *line, size_t n) {
-    for (size_t w = 0u;
-         w < sizeof(kBuildLogDiskFullMarkers) / sizeof(kBuildLogDiskFullMarkers[0]); ++w) {
-        size_t m = strlen(kBuildLogDiskFullMarkers[w]);
+    for (size_t w = 0u; w < sizeof(kDiskFullMarkers) / sizeof(kDiskFullMarkers[0]); ++w) {
+        size_t m = strlen(kDiskFullMarkers[w]);
         for (size_t i = 0u; i + m <= n; ++i) {
-            if (memcmp(line + i, kBuildLogDiskFullMarkers[w], m) != 0) continue;
-            size_t after = i + m;
-            while (after < n && (line[after] == ' ' || line[after] == '\t')) ++after;
-            bool tail_ok = after >= n;
-            if (!tail_ok && line[after] == '(') tail_ok = true;
-            if (!tail_ok && line[after] == '.') {
-                size_t d = after + 1u;
-                while (d < n && (line[d] == ' ' || line[d] == '\t')) ++d;
-                tail_ok = d >= n;
-            }
-            if (!tail_ok && line[after] == ':') {
-                size_t d = after + 1u;
-                while (d < n && (line[d] == ' ' || line[d] == '\t')) ++d;
-                tail_ok = d < n && (line[d] == '\'' || line[d] == '"');
-            }
-            if (!tail_ok) continue;
-            if (i > 0u) {
-                unsigned char before = (unsigned char)line[i - 1u];
-                if (before == '"' || before == '\'' || before == '/' || before == '\\') continue;
-                if (!build_log_line_has_error_word(line, i)) continue;
-            }
-            return true;
+            if (memcmp(line + i, kDiskFullMarkers[w], m) == 0 &&
+                build_log_marker_ends_line(line, n, i, m)) return true;
         }
     }
     return false;
 }
 
-/* Whether the line is a build driver's one-line summary of an error already printed
-   above it (make's "*** [target] Error N", collect2's ld status): the error that
-   ended the build is the line before it. */
-static bool build_log_line_is_summary(const char *line, size_t n) {
-    if (build_log_contains(line, n, ": *** ")) return true;
+/* Whether the line is one of the known trailers a driver prints after the error that
+   ended the build: make's "*** [target] Error N" and "*** Waiting for unfinished
+   jobs", collect2's "ld returned", gcc's "compilation terminated.". */
+static bool build_log_line_is_trailer(const char *line, size_t n) {
+    static const char kErrorN[] = "] Error ";
+    size_t d = n;
+    while (d > 0u && isdigit((unsigned char)line[d - 1u])) --d;
+    if (d < n && d >= sizeof(kErrorN) - 1u &&
+        memcmp(line + d - (sizeof(kErrorN) - 1u), kErrorN, sizeof(kErrorN) - 1u) == 0 &&
+        build_log_contains(line, d, ": *** [")) return true;
+    if (build_log_contains(line, n, ": *** Waiting for unfinished jobs")) return true;
     if (build_log_contains(line, n, "collect2") &&
         build_log_contains(line, n, "ld returned")) return true;
-    return false;
+    return n == strlen("compilation terminated.") &&
+           memcmp(line, "compilation terminated.", n) == 0;
 }
 
 /* Whether the line is a warning or a note: neither is the error that ended the
@@ -3287,39 +3294,43 @@ static bool build_log_line_is_warning(const char *line, size_t n) {
     return false;
 }
 
-/* Whether the log's ending names disk-full as the error that ended the build: walk
-   back from the last non-empty line and stop at the first line that is an error (the
-   bare marker, or a line with an error word; not a warning, note, progress line or a
-   driver's summary). Only that line can name disk-full. An earlier marker is
-   incidental, and a later different error is the ending error. */
-static bool build_log_ends_with_disk_full(const char *tail) {
-    size_t end = strlen(tail);
-    while (end > 0u) {
+/* The rule: the last real line of the log's tail decides, and nothing before it.
+   When the tail starts mid-file its cut-off first line is dropped. Walking back from
+   the end, blank lines and the known trailers (build_log_line_is_trailer) are skipped;
+   the first other line, make's "*** ... Stop." included, is the line that ended the
+   build. It names disk-full only when it is not a warning or note and a disk-full
+   marker is the reason it ends with (build_log_marker_ends_line); otherwise the
+   build gets the generic text. */
+static bool build_log_ends_with_disk_full(const char *tail, size_t len, bool cut) {
+    size_t begin = 0u;
+    if (cut) {
+        const char *nl = memchr(tail, '\n', len);
+        if (!nl) return false;
+        begin = (size_t)(nl - tail) + 1u;
+    }
+    size_t end = len;
+    while (end > begin) {
         size_t start = end;
-        while (start > 0u && tail[start - 1u] != '\n') --start;
+        while (start > begin && tail[start - 1u] != '\n') --start;
         size_t a = start, b = end;
-        while (b > a && (tail[b - 1u] == '\n' || tail[b - 1u] == '\r' ||
-                         tail[b - 1u] == ' ' || tail[b - 1u] == '\t')) --b;
-        while (a < b && (tail[a] == ' ' || tail[a] == '\t')) ++a;
-        if (b > a) {
-            const char *line = tail + a;
-            size_t len = b - a;
-            if (!build_log_line_is_summary(line, len) &&
-                !build_log_line_is_warning(line, len)) {
-                if (build_log_line_ends_disk_full(line, len)) return true;
-                if (build_log_line_has_error_word(line, len)) return false;
-            }
+        while (b > a && (tail[b - 1u] == '\r' || build_log_is_blank(tail[b - 1u]))) --b;
+        while (a < b && build_log_is_blank(tail[a])) ++a;
+        if (b > a && !build_log_line_is_trailer(tail + a, b - a)) {
+            return !build_log_line_is_warning(tail + a, b - a) &&
+                   build_log_line_ends_disk_full(tail + a, b - a);
         }
-        if (start == 0u) break;
+        if (start == begin) break;
         end = start - 1u;
     }
     return false;
 }
 
 /* A failed helper can end with no reason of its own. The card still needs the
-   disk-full advice when the error that ended the build names the condition (the
-   rule is in build_log_ends_with_disk_full), and only the marker is copied into
-   the reason, never a command line. */
+   disk-full advice when the line that ended the build names the condition (the
+   rule is at build_log_ends_with_disk_full), and only the fixed disk-full words go
+   into the reason, never a command line or a path from the log. */
+enum { BUILD_LOG_TAIL_BYTES = 4096 };
+
 static bool build_log_tail_has_disk_full(const char *path) {
     if (!path || !path[0]) return false;
     FILE *f = nk_fopen_utf8(path, "rb");
@@ -3328,12 +3339,11 @@ static bool build_log_tail_has_disk_full(const char *path) {
     if (fseek(f, 0, SEEK_END) == 0) {
         long end = ftell(f);
         if (end > 0) {
-            long start = end > 4096 ? end - 4096 : 0;
+            long start = end > BUILD_LOG_TAIL_BYTES ? end - BUILD_LOG_TAIL_BYTES : 0;
             if (fseek(f, start, SEEK_SET) == 0) {
-                char tail[4097];
-                size_t got = fread(tail, 1, sizeof(tail) - 1, f);
-                tail[got] = '\0';
-                found = build_log_ends_with_disk_full(tail);
+                char tail[BUILD_LOG_TAIL_BYTES];
+                size_t got = fread(tail, 1, sizeof(tail), f);
+                found = build_log_ends_with_disk_full(tail, got, start > 0);
             }
         }
     }

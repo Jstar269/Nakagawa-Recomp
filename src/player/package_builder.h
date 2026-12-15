@@ -200,6 +200,11 @@ bool package_builder_parse_progress_line(
     PackageProgressEvent *out_event
 );
 
+/* Whether text names the disk-full condition ("No space left", "[Errno 28]",
+ * "[WinError 112]", "not enough space on the disk"). NULL names nothing. The build
+ * error card and the failed helper's log tail share this one recognition. */
+bool package_builder_text_names_disk_full(const char *text);
+
 /* Initialize a build session for a title. */
 void package_builder_init_session(
     PackageBuildSession *session,

@@ -12207,10 +12207,7 @@ void player_app_set_build_error(
        the reason says what the user needs to do (#1286). */
     bool refused = failed_stage && strcmp(failed_stage, "preflight") == 0;
     bool disk_full = reason && strstr(reason, "PACKAGE_DISK_FULL:") != NULL;
-    bool compile_disk_full = reason &&
-        (strstr(reason, "No space left") != NULL || strstr(reason, "[Errno 28]") != NULL ||
-         strstr(reason, "[WinError 112]") != NULL ||
-         strstr(reason, "not enough space on the disk") != NULL);
+    bool compile_disk_full = package_builder_text_names_disk_full(reason);
     char msg[512];
     if (refused) {
         snprintf(msg, sizeof(msg), "%.400s The build did not start.",
