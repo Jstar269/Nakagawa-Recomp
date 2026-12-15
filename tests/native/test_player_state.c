@@ -6841,6 +6841,65 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     app->settings_path[0] = '\0';
 }
 
+static void build_pass_before_exit(PlayerApp *app) {
+    static const char pass[] = "{\"stage\":\"package\",\"status\":\"PASS\",\"message\":\"cached\"}";
+    PackageProgressEvent event;
+    package_builder_init_session(&app->build_session, "ULUS99998", "Cancel fixture");
+    app->build_session.is_building = true;
+    assert(package_builder_parse_progress_line(pass, strlen(pass), &event));
+    package_builder_apply_event(&app->build_session, &event);
+    assert(app->build_session.is_complete && !player_app_build_ready_for_check(app));
+}
+
+static void test_cancel_after_package_pass(void) {
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    PackageBuildSession *build = &app->build_session;
+    build_pass_before_exit(app);
+    player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+    player_app_back_from_build(app);
+    assert(app->active_view == VIEW_LIBRARY);
+    assert(build->is_building && !build->is_cancelled && build->is_complete);
+
+    /* Once the child has finished, even an explicit cancel does nothing. */
+    build->is_building = false;
+    player_app_cancel_package_build(app);
+    assert(player_app_build_ready_for_check(app) && !build->is_cancelled);
+
+    /* A cancel that was accepted must win over the provisional PASS, including
+       a late successful package check in either order with the outcome pass. */
+    for (int order = 0; order < 3; ++order) {
+        build_pass_before_exit(app);
+        PlayerRebuildQueue *queue = &app->rebuild_queue;
+        if (order) {
+            queue->active = true;
+            queue->count = 1;
+            queue->build_generation = build->session_generation;
+            queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
+            queue->entries[0].kind = PLAYER_QUEUE_BUILD;
+            snprintf(queue->entries[0].disc_id, sizeof(queue->entries[0].disc_id), "ULUS99998");
+            assert(player_app_rebuild_queue_owns_build(app));
+        }
+        player_app_set_view(app, VIEW_SETTINGS);
+        player_app_cancel_package_build(app);
+        player_app_poll_package_build(app, 1u);
+        assert(build->is_cancelled && !build->is_complete && !build->is_building);
+        assert(!player_app_build_ready_for_check(app));
+        if (order == 1) player_app_rebuild_queue_build_checked(app, true);
+        assert(!player_app_apply_build_outcome(app));
+        if (order == 2) player_app_rebuild_queue_build_checked(app, true);
+        if (order) assert(!queue->active && queue->entries[0].state == PLAYER_REBUILD_FAILED);
+        assert(app->active_view == VIEW_SETTINGS);
+    }
+    package_builder_init_session(build, "ULUS99998", "Cancel fixture");
+    build->is_building = true;
+    player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+    player_app_back_from_build(app);
+    assert(build->is_cancelled && app->active_view == VIEW_LIBRARY);
+    free(app);
+    puts("[PLAYER_STATE_TEST] Back and cancellation after package PASS passed");
+}
+
 static void test_build_outcome_is_shown_once_per_session(void) {
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
     assert(app != NULL);
@@ -7522,6 +7581,8 @@ static void test_package_build_lifecycle(const char *self_executable) {
     assert(player_app_start_package_build(rebuild_app, 0));
     poll_player_package_build_to_terminal(rebuild_app);
     assert(rebuild_app->build_session.is_complete);
+    player_app_cancel_package_build(rebuild_app);
+    assert(player_app_build_ready_for_check(rebuild_app));
     assert(!player_app_apply_build_outcome(rebuild_app));
     assert(rebuild_app->active_view == VIEW_BUILDING_PACKAGE);
     player_app_runtime_package_cache_invalidate(rebuild_app);
@@ -22460,6 +22521,13 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
 
 int main(int argc, char **argv) {
     const bool ace_declarations_only = argc == 2 && strcmp(argv[1], "--ace-declarations") == 0;
+    if (argc == 2 && strcmp(argv[1], "--build-cancel") == 0) {
+        native_test_create_root("build-cancel");
+        native_test_isolate_user_data_roots();
+        test_cancel_after_package_pass();
+        test_build_outcome_is_shown_once_per_session();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--automatic-save-backups") == 0) {
         native_test_create_root("automatic-save-backups");
         native_test_isolate_user_data_roots();
@@ -22676,6 +22744,7 @@ int main(int argc, char **argv) {
     test_android_demo_packages_use_the_desktop_discovery();
     test_android_package_import_validates_before_publish();
     test_android_generic_package_uses_its_build_manifest();
+    test_cancel_after_package_pass();
     test_build_outcome_is_shown_once_per_session();
     test_android_export_outcome();
     test_display_path_hides_profile_folder();

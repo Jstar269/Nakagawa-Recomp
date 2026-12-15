@@ -3280,6 +3280,7 @@ void package_builder_cancel(PackageBuildSession *session) {
         }
         nk_platform_close_process(&session->process);
         session->is_building = false;
+        session->is_complete = false;
         session->is_cancelled = true;
         session->current_stage = PACKAGE_BUILD_STAGE_CANCELLED;
         safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name), "cancelled");
