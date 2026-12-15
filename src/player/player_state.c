@@ -2941,15 +2941,25 @@ bool player_app_graphics_preset_note(const PlayerApp *app, char *out, size_t cap
     if (row->part[PLAYER_PART_UPSCALE] == 1 &&
         app->fsr1_session_preset == player_app_graphics_preset(app) &&
         app->fsr1_session_refusal != NK_FSR1_REFUSAL_NONE) {
-        const int n = snprintf(out, cap,
-            app->fsr1_session_refusal == NK_FSR1_REFUSAL_QUEUE_NO_COMPUTE
-                ? NK_UI_STR(SETTINGS_PRESET_FSR1_QUEUE_REFUSED)
-                : app->fsr1_session_refusal == NK_FSR1_REFUSAL_IMAGE_LIMIT
-                    ? NK_UI_STR(SETTINGS_PRESET_FSR1_SIZE_REFUSED)
-                    : app->fsr1_session_refusal == NK_FSR1_REFUSAL_IMAGE_ALLOCATION
-                        ? NK_UI_STR(SETTINGS_PRESET_FSR1_ALLOCATION_REFUSED)
-                        : NK_UI_STR(SETTINGS_PRESET_FSR1_STARTUP_REFUSED),
-            row->label);
+        const char *format;
+        switch (app->fsr1_session_refusal) {
+        case NK_FSR1_REFUSAL_QUEUE_NO_COMPUTE:
+            format = NK_UI_STR(SETTINGS_PRESET_FSR1_QUEUE_REFUSED);
+            break;
+        case NK_FSR1_REFUSAL_STARTUP:
+            format = NK_UI_STR(SETTINGS_PRESET_FSR1_STARTUP_REFUSED);
+            break;
+        case NK_FSR1_REFUSAL_IMAGE_LIMIT:
+            format = NK_UI_STR(SETTINGS_PRESET_FSR1_SIZE_REFUSED);
+            break;
+        case NK_FSR1_REFUSAL_IMAGE_ALLOCATION:
+            format = NK_UI_STR(SETTINGS_PRESET_FSR1_ALLOCATION_REFUSED);
+            break;
+        default:
+            format = NK_UI_STR(SETTINGS_PRESET_FSR1_UNKNOWN_REFUSED);
+            break;
+        }
+        const int n = snprintf(out, cap, format, row->label);
         if (n <= 0 || (size_t)n >= cap) {
             out[0] = '\0';
             return false;
@@ -5797,10 +5807,14 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
         return false;
     }
     if (on_stick) {
-        /* What stayed on the shared stick, named by count on the library screen. */
-        snprintf(app->library_notice, sizeof(app->library_notice),
-                 NK_UI_STR(REMOVE_SAVES_STICK_STAYED), (unsigned long)stayed_shared,
-                 (unsigned long)stayed_unclaimed);
+        if (stayed_shared == 0u && stayed_unclaimed == 0u) {
+            snprintf(app->library_notice, sizeof(app->library_notice), "%s",
+                     NK_UI_STR(REMOVE_SAVES_STICK_DONE));
+        } else {
+            snprintf(app->library_notice, sizeof(app->library_notice),
+                     NK_UI_STR(REMOVE_SAVES_STICK_STAYED), (unsigned long)stayed_shared,
+                     (unsigned long)stayed_unclaimed);
+        }
         if (error && error_size) snprintf(error, error_size, "%s", app->library_notice);
     }
     return true;
@@ -6431,6 +6445,8 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
     player_report_append(raw, sizeof(raw), &used, "Stage: ", error->failed_stage);
     player_report_append(raw, sizeof(raw), &used, "Reason: ", error->boundary_text);
     player_report_append(raw, sizeof(raw), &used, "Details: ", error->details);
+    /* The launch card summarizes long lists. Copy the same stock IDs the retry would use. */
+    player_report_append(raw, sizeof(raw), &used, "Save folders: ", error->leave_out_saves);
     player_report_append(raw, sizeof(raw), &used, "Log file: ", error->log_file_path);
     /* The last few boot events say how far the game got. They come from this
        error's own run log (logs/game-<disc>-last.txt, #1303), never from the
@@ -6890,9 +6906,12 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                      "Stopped at %s: a jump outside the code Nakagawa found before the run "
                      "started. Tracked in issue %u.", where, issue != 0 ? issue : 308u);
         } else if (issue != 0) {
+            /* An older package gave every import stop issue=308 (#4442); the issue its
+               boundary maps to now is the one Copy details names as the known issue. */
+            unsigned int known = player_known_issue_for_boundary(boundary);
             snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
                      "Stopped at %s (not supported yet). A known gap, tracked in issue %u.",
-                     where, issue);
+                     where, issue == 308u && known != 0u ? known : issue);
         } else {
             snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
                      "Stopped at %s (not supported yet).", where);
@@ -7605,6 +7624,18 @@ static bool player_launch_code_is(const char *reason, const char *code) {
     return strncmp(reason, code, length) == 0 && (reason[length] == '\0' || reason[length] == ':');
 }
 
+/* True when one of a stick refusal's codes ("SAVES_NOT_MOVED: MIGRATION_NO_SPACE", reduced to
+   its codes by the launch) is exactly code: a longer code that begins with it does not match. */
+static bool player_stick_reason_names(const char *reason, const char *code) {
+    for (const char *at = reason; *at;) {
+        if (player_launch_code_is(at, code)) return true;
+        const char *next = strstr(at, ": ");
+        if (!next) break;
+        at = next + 2;
+    }
+    return false;
+}
+
 /* The shared stick's refusals of a start (#2744), each on its own card, with the code and the
    named reason in the details. None names a path: saves paths stay out of the card, stdout
    and stderr. Cancel of the first move goes back to the library with no card. */
@@ -7645,27 +7676,64 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
     const char *folders = app->launch_session.stick_move_folders;
     char message[1536];
     if (folders[0]) {
-        char named[sizeof(app->launch_session.stick_move_folders) * 2u];
+        /* Do not let a long list push the consequences of Start without off the card.
+           Show whole names or a count, never a subset of the folders the retry will skip. */
+        char named[64] = "";
         size_t used = 0u;
-        for (const char *line = folders; *line && used + 1u < sizeof(named);) {
+        unsigned count = 0u;
+        for (const char *line = folders; *line;) {
             size_t span = strcspn(line, "\n");
-            int n = snprintf(named + used, sizeof(named) - used, "%s%.*s", used ? ", " : "",
-                             (int)span, line);
-            if (n < 0 || (size_t)n >= sizeof(named) - used) break;
-            used += (size_t)n;
+            ++count;
+            if (used < sizeof(named)) {
+                int n = snprintf(named + used, sizeof(named) - used, "%s%.*s",
+                                 used ? ", " : "", (int)span, line);
+                used = n < 0 ? sizeof(named) : used + (size_t)n;
+            }
             line += span;
             if (*line) ++line;
         }
-        named[used] = '\0';
+        if (used >= sizeof(named))
+            snprintf(named, sizeof(named), NK_UI_STR(ERROR_SAVES_FOLDER_COUNT_FORMAT), count);
         snprintf(message, sizeof(message),
-                 strstr(reason, "MIGRATION_SOURCE_CHANGING")
+                 player_stick_reason_names(reason, "MIGRATION_SOURCE_CHANGING")
                      ? NK_UI_STR(ERROR_SAVES_CHANGING_FORMAT)
                      : NK_UI_STR(ERROR_SAVES_UNREADABLE_FORMAT), named);
-    } else {
-        snprintf(message, sizeof(message), "%s", NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE));
     }
-    player_app_set_error(app, "SAVES_NOT_MOVED", NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE), message,
-                         "Back to library", VIEW_LIBRARY);
+    /* With no folder to name, the card follows the reason's codes, matched whole: a newer or
+       damaged record, too little space, a damaged journal, a taken destination or a saves folder
+       too deep for the move each name what helps; any other code gets the generic card, which
+       promises nothing about what changed. */
+    const char *title = NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE);
+    if (!folders[0]) {
+        const char *text = NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE);
+        if (player_stick_reason_names(reason, "SAVES_LAYOUT_NEWER")) {
+            title = NK_UI_STR(ERROR_SAVES_LAYOUT_NEWER_TITLE);
+            text = NK_UI_STR(ERROR_SAVES_LAYOUT_NEWER_MESSAGE);
+        } else if (player_stick_reason_names(reason, "SAVES_LAYOUT_DAMAGED")) {
+            title = NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_TITLE);
+            text = NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_MESSAGE);
+        } else if (player_stick_reason_names(reason, "MIGRATION_NO_SPACE")) {
+            title = NK_UI_STR(ERROR_SAVES_NO_SPACE_TITLE);
+            text = NK_UI_STR(ERROR_SAVES_NO_SPACE_MESSAGE);
+        } else if (player_stick_reason_names(reason, "MIGRATION_JOURNAL_DAMAGED")) {
+            title = NK_UI_STR(ERROR_SAVES_JOURNAL_DAMAGED_TITLE);
+            text = NK_UI_STR(ERROR_SAVES_JOURNAL_DAMAGED_MESSAGE);
+        } else if (player_stick_reason_names(reason, "MIGRATION_DESTINATION_CONFLICT")) {
+            title = NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE);
+            text = NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE);
+        } else if (player_stick_reason_names(reason, "MIGRATION_PATH_TOO_LONG")) {
+            /* Every route that names it writes only Nakagawa's own records and copies, never an
+               old save folder; the first check runs before any record is written. */
+            title = NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_TITLE);
+            text = NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_MESSAGE);
+        } else if (!player_launch_code_is(reason, "SAVES_NOT_MOVED")) {
+            /* A layout or move code of its own, not named with SAVES_NOT_MOVED: the saves
+               were not being moved, so the title does not say so. */
+            title = NK_UI_STR(ERROR_SAVES_NOT_READY_TITLE);
+        }
+        snprintf(message, sizeof(message), "%s", text);
+    }
+    player_app_set_error(app, "SAVES_NOT_MOVED", title, message, "Back to library", VIEW_LIBRARY);
     player_set_boundary_text(app, reason);
     app->last_error.about_launch = true;
     char key[PLAYER_DISC_ID_KEY_LEN];
@@ -9358,8 +9426,13 @@ bool player_app_prereq_resume_build(PlayerApp *app) {
         }
         return player_app_start_android_export(app, game_index);
     }
-    /* On a refusal the state helper has already opened the actionable card. */
-    return player_app_start_package_build(app, game_index);
+    /* The queue adopts the build generation on its next step, after this fetch.
+       A pending entry for the same game can still be built from its own page. */
+    const PlayerRebuildEntry *entry = player_app_rebuild_entry(app, &app->games[game_index]);
+    bool queued = app->rebuild_queue.active && entry && entry->state == PLAYER_REBUILD_ACTIVE &&
+                  app->rebuild_queue.build_generation == 0 &&
+                  player_app_build_session_is_prerequisite_fetch(app);
+    return player_app_start_package_build_view(app, game_index, !queued, NULL);
 }
 
 bool player_app_build_session_is_prerequisite_fetch(const PlayerApp *app) {
@@ -9466,12 +9539,21 @@ bool player_app_request_user_folder(PlayerApp *app, NkPathType kind) {
 
 void player_app_remove_prerequisites(PlayerApp *app) {
     if (!app) return;
+    /* The download comes first: it runs in the build session, so is_building is
+       set while it downloads too (#4457). */
     if (app->prerequisite_job_started || app->prerequisite_fetcher_started ||
         app->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP ||
         app->prerequisites.phase == PLAYER_PREREQ_DOWNLOAD) {
         player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
                              "The build tools are being downloaded or installed. Wait for that to "
                              "finish, or cancel it, then remove them.",
+                             "Back to settings", VIEW_SETTINGS);
+        return;
+    }
+    /* Rebuild all can be running behind the confirmation card. */
+    if (app->build_session.is_building) {
+        player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
+                             "Wait for the package build to finish, then remove the build tools.",
                              "Back to settings", VIEW_SETTINGS);
         return;
     }
@@ -17100,6 +17182,18 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         (void)player_app_rebuild_queue_save(app);
         return;
     }
+    if (queue->deferred_start_error.error_code[0]) {
+        if (queue->paused) {
+            /* Setup can finish in either library view. Leave any intervening
+               card alone, then show the original failure once, before Resume. */
+            if (app->active_view != VIEW_LIBRARY && app->active_view != PLAYER_VIEW_READY_LIBRARY) {
+                return;
+            }
+            app->last_error = queue->deferred_start_error;
+            app->active_view = VIEW_ERROR;
+        }
+        queue->deferred_start_error.error_code[0] = '\0';
+    }
     /* Paused: the person's Pause, or a build that could not start. A build
        that ran when Pause came was followed above; no next one starts. */
     if (queue->paused || queue->held || app->build_session.is_building ||
@@ -17155,7 +17249,20 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         (void)player_app_rebuild_queue_save(app);
         player_dev_log_add(app, "rebuild", "%s: %s started", entry->disc_id,
                            entry->kind == PLAYER_QUEUE_BUILD ? "build" : "rebuild");
+        bool in_setup = app->active_view == VIEW_SETUP_WIZARD;
+        uint64_t previous_generation = app->build_session.session_generation;
         if (!player_app_start_package_build_view(app, index, false, NULL)) {
+            if (in_setup && app->active_view == VIEW_ERROR) {
+                queue->deferred_start_error = app->last_error;
+                app->active_view = VIEW_SETUP_WIZARD;
+                /* A failed spawn also marks the new session failed. Its card
+                   is already saved; don't report it again next frame. A
+                   refusal before session creation leaves the old outcome alone. */
+                const PackageBuildSession *session = &app->build_session;
+                if (session->is_failed && session->session_generation != previous_generation) {
+                    app->build_outcome_handled_generation = session->session_generation;
+                }
+            }
             entry->state = PLAYER_REBUILD_PENDING;
             queue->paused = true;
             (void)player_app_rebuild_queue_save(app);

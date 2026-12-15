@@ -157,10 +157,19 @@ make CC=gcc GAME_NAME=ci BUILD_DIR=build/slt-check \
   psmf-media-selftest atrac3p-selftest atrac3p-bridge-selftest cosim-selftest
 ```
 
+When Make finds no SDL3 on Linux, the same `native-core-tests` command runs the **Linux no-SDL3
+subset**. It prints `SKIP psmf-media-focused-selftest` because that test links the runtime's SDL3
+audio backend. The core, player and other selftests still run. `tex-scale-selftest`,
+`nk-ui-overlay-host-selftest`, `nk-ui-sdlr-selftest` and the SDL translation part of
+`nk-ui-focus-selftest` report their own skips. Install SDL3 and set `NK_REQUIRE_SDL3=1` to make
+missing SDL3 a failure. Setting `SDL3_DIR` or `SDL3_PATH` also keeps the full suite, even if
+the path is wrong. Naming `psmf-media-focused-selftest` alongside `native-core-tests` runs
+the media test once. Run `clean` separately so Make checks for SDL3.
+
 On a Linux host with no SDL3 installed, `NK_HEADLESS_SDL3=1` builds the selftests that open no
 window and touch no GPU or audio device against a test-only stand-in for the SDL3 thread, timer and
 atomic calls (`tests/native/sdl3_headless.h`). It covers `sched-selftest` and `hle-thread-selftest`;
-`native-core-tests` and `psmf-media-selftest` still need SDL3. `heap-selftest`, `profiler-selftest`,
+`psmf-media-focused-selftest` and `psmf-media-selftest` still need SDL3. `heap-selftest`, `profiler-selftest`,
 `vfpu-tables-selftest`, `vfpu-interp-selftest`, `watchpoints-file-selftest` and
 `dispatch-isolation-selftest` link neither SDL3 nor Vulkan, so they build and run without the switch. Make refuses the switch when it finds SDL3, when
 `NK_REQUIRE_SDL3=1` is set, and beside a clean goal (which skips the search for SDL3; run it on its

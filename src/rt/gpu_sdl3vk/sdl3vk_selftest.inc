@@ -103,6 +103,128 @@ static int sdl3vk_window_mode_selftest(void) {
     return ok;
 }
 
+/* ---- the display cutout (#4038): the insets Android reports for the game window reach the
+ * window present's placement (sdl3vk_window_plan), with a stand-in for the Android reader. A
+ * 1920x1080 phone with an 80-pixel camera hole at one short edge: a picture that fills the width
+ * without it (Sharp, or a Fill picture) is fitted beside it instead; Integer's 1440x816 already
+ * clears it and stays centred; no cutout places the picture exactly as before. Each case reads
+ * the insets through the input poll, as the game does, and a window smaller than the image scales
+ * them up to the image's pixels, rounding up so the strip still covers the cutout. The offscreen
+ * video driver, so the cell needs no display. */
+static Sdl3VkInsets s_cutout_test_value;
+static Sdl3VkInsets cutout_test_read(void) { return s_cutout_test_value; }
+
+static int cutout_test_text_area(int image_w, int image_h, SDL_Rect want) {
+    const VkExtent2D saved_extent = s_swap_ext;
+    const int saved_y0 = s_text_area_y0, saved_y1 = s_text_area_y1;
+    s_swap_ext = (VkExtent2D){ (uint32_t)image_w, (uint32_t)image_h };
+    sdl3vk_set_text_area_rows(224, PSP_H);
+    set_text_input_area();
+    SDL_Rect area = { 0 };
+    const bool read = SDL_GetTextInputArea(s_win, &area, NULL);
+    sdl3vk_set_text_area_rows(saved_y0, saved_y1);
+    s_swap_ext = saved_extent;
+    if (!read) {
+        fprintf(stderr, "cutout_selftest: SDL_GetTextInputArea: %s\n", SDL_GetError());
+        return 0;
+    }
+    if (area.x != want.x || area.y != want.y || area.w != want.w || area.h != want.h) {
+        fprintf(stderr, "cutout_selftest: keyboard area for a %dx%d image: %d,%d %dx%d, "
+                        "want %d,%d %dx%d in window points\n",
+                image_w, image_h, area.x, area.y, area.w, area.h, want.x, want.y, want.w, want.h);
+        return 0;
+    }
+    return 1;
+}
+
+static int sdl3vk_cutout_selftest(void) {
+    static const struct {
+        Sdl3VkInsets cutout;
+        int mode, srcw, x, y, w, h;
+    } cases[] = {
+        { { 80, 0, 0, 0 }, SDL3VK_SCALING_SHARP, 480, 80, 19, 1840, 1042 },
+        { { 0, 0, 80, 0 }, SDL3VK_SCALING_SHARP, 480, 0, 19, 1840, 1042 },
+        { { 80, 0, 0, 0 }, SDL3VK_SCALING_BILINEAR, 632, 80, 144, 1840, 791 },
+        { { 80, 0, 0, 0 }, SDL3VK_SCALING_INTEGER, 480, 240, 132, 1440, 816 },
+        { { 0, 0, 0, 0 }, SDL3VK_SCALING_SHARP, 480, 7, 0, 1905, 1080 },
+        { { 0, 0, 0, 0 }, SDL3VK_SCALING_BILINEAR, 632, 0, 127, 1920, 826 },
+    };
+    const char *driver = SDL_GetHint(SDL_HINT_VIDEO_DRIVER);
+    char saved_driver[64];
+    (void)snprintf(saved_driver, sizeof saved_driver, "%s", driver ? driver : "");
+    (void)SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+    const bool started = SDL_InitSubSystem(SDL_INIT_VIDEO);
+    (void)SDL_SetHint(SDL_HINT_VIDEO_DRIVER, saved_driver[0] ? saved_driver : NULL);
+    if (!started) {
+        fprintf(stderr, "cutout_selftest: SDL video unavailable: %s\n", SDL_GetError());
+        return 0;
+    }
+    SDL_Window *const saved_win = s_win;
+    Sdl3VkInsets (*const saved_read)(void) = s_read_cutout;
+    const Sdl3VkInsets saved_cutout = s_cutout;
+    const int saved_scaling = s_scaling;
+    int ok = 1, quit = 0;
+    s_win = NULL;   /* no window: the insets are already in the image's pixels */
+    s_read_cutout = cutout_test_read;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        s_cutout_test_value = cases[i].cutout;
+        poll_input(&quit);
+        s_scaling = cases[i].mode;
+        const Sdl3VkPresentPlan p = sdl3vk_window_plan(cases[i].srcw, 272, 1920, 1080);
+        const Sdl3VkInsets c = cases[i].cutout;
+        if (p.x != cases[i].x || p.y != cases[i].y || p.w != cases[i].w || p.h != cases[i].h ||
+            p.x < c.left || p.x + p.w > 1920 - c.right) {
+            fprintf(stderr, "cutout_selftest: %dx272 mode %d in 1920x1080 with cutout L%d R%d: "
+                            "picture at %d,%d %dx%d, want %d,%d %dx%d\n",
+                    cases[i].srcw, cases[i].mode, c.left, c.right, p.x, p.y, p.w, p.h,
+                    cases[i].x, cases[i].y, cases[i].w, cases[i].h);
+            ok = 0;
+        }
+    }
+    /* A 1280x720 window whose image is 1920x1080: a 41-pixel strip is 61.5 of the image's
+     * pixels, so 62; the other edges stay 0. */
+    s_cutout_test_value = (Sdl3VkInsets){ 41, 0, 0, 0 };
+    poll_input(&quit);
+    SDL_Window *const win = SDL_CreateWindow("cutout_selftest", 1280, 720, 0);
+    int ww = 0, wh = 0;
+    if (!win || !SDL_GetWindowSizeInPixels(win, &ww, &wh) || ww != 1280 || wh != 720) {
+        fprintf(stderr, "cutout_selftest: no 1280x720 offscreen window (%dx%d): %s\n", ww, wh,
+                SDL_GetError());
+        ok = 0;
+    } else {
+        s_win = win;
+        const Sdl3VkInsets in = sdl3vk_present_inset(1920, 1080);
+        const Sdl3VkInsets same = sdl3vk_present_inset(1280, 720);
+        if (in.left != 62 || in.top != 0 || in.right != 0 || in.bottom != 0 || same.left != 41) {
+            fprintf(stderr, "cutout_selftest: a 41-pixel strip of a 1280x720 window is %d,%d,%d,%d "
+                            "in a 1920x1080 image (want 62,0,0,0) and %d in a 1280x720 one (want "
+                            "41)\n", in.left, in.top, in.right, in.bottom, same.left);
+            ok = 0;
+        }
+        s_scaling = SDL3VK_SCALING_SHARP;
+        if (!cutout_test_text_area(1280, 720, (SDL_Rect){ 41, 587, 1239, 124 })) ok = 0;
+        if (!cutout_test_text_area(1920, 1080, (SDL_Rect){ 41, 586, 1239, 125 })) ok = 0;
+        /* Only the horizontal extent changes here. */
+        if (!cutout_test_text_area(1920, 720, (SDL_Rect){ 216, 592, 848, 128 })) ok = 0;
+#ifdef SR_VIDEOREC_SELFTEST
+        /* Keep the 1280x720 drawable and report a 640x360 window to the text area setter.
+         * The left edge at 62 image pixels maps to 20.66 points, rounded down to 20. */
+        s_selftest_text_area_window_size = (SDL_Point){ 640, 360 };
+        if (!cutout_test_text_area(1920, 1080, (SDL_Rect){ 20, 293, 620, 63 })) ok = 0;
+        s_selftest_text_area_window_size = (SDL_Point){ 0, 0 };
+#endif
+    }
+    if (win) SDL_DestroyWindow(win);
+    s_scaling = saved_scaling;
+    s_read_cutout = saved_read;
+    s_cutout = saved_cutout;
+    s_win = saved_win;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    if (ok) printf("cutout_selftest: OK\n");
+    return ok;
+}
+
 static void profile_test_setenv(const char *name, const char *value) {
 #ifdef _WIN32
     if (value && value[0]) {
@@ -1747,8 +1869,10 @@ static int sdl3vk_text_keys_selftest(void) {
  * on, as on Android: a touch SDL makes up from a mouse or a pen presses nothing; a tap shorter
  * than one poll is a press; a finger that stays down holds its button until its UP; a stick
  * finger moves the stick and a cancel centres it; a focus loss, the background, the overlay
- * and the on-screen keyboard each let go of every finger; and under SR_PADSCRIPT no finger
- * reaches the game. No window is open, so the mapping takes the PSP screen's shape. */
+ * and the on-screen keyboard each let go of every finger; under SR_PADSCRIPT no finger
+ * reaches the game; and while a game controller is connected no finger does either, while a
+ * keyboard or a TV remote that SDL opens as a gamepad leaves touch on (#4211). No
+ * window is open, so the mapping takes the PSP screen's shape. */
 #define TOUCH_CHECK(cond, ...) do { if (!(cond)) { \
     fprintf(stderr, "touch_controls_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
 /* A point `h` window heights from the left or the right edge, on the PSP screen's shape. */
@@ -1946,6 +2070,271 @@ static int sdl3vk_touch_controls_selftest(void) {
     touch_test_finger(SDL_EVENT_FINGER_UP, screen, 12, cross_x, cross_y);
     touch_test_finger(SDL_EVENT_FINGER_UP, screen, 13, circle_x, circle_y);
     (void)mbtn_test_sample(&lx, &ly);
+
+    /* The pad the in-game UI draws (#4211), in a 2400 x 1080 window with a cutout strip on its
+     * left and the system's gesture strip along its bottom: the view's area is the window's
+     * safe area in the image's pixels, at the window's size and at half of it, and a finger the
+     * real event path routes presses each zone of nk_touch_zones(view area) where it is drawn:
+     * half a pixel inside a disc's rim, not half a pixel outside it, and nothing in a strip.
+     * The pad hides while a controller is open, the overlay or the on-screen keyboard has the
+     * input, the app is in the background or the routing is off, and SR_TOUCH_PAD reads 0 and
+     * "off" as off. */
+    {
+        const NkTouchArea safe = {110.0f, 0.0f, 2290.0f, 1017.0f};
+        NkTouchPadView view, half;
+        NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+        s_touch_test_window.w = 2400.0f;
+        s_touch_test_window.h = 1080.0f;
+        s_touch_test_window.area = safe;
+        memset(&view, 0, sizeof view);
+        memset(&half, 0, sizeof half);
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1 && view.area.x == safe.x &&
+                    view.area.y == safe.y && view.area.w == safe.w && view.area.h == safe.h &&
+                    view.pressed == 0 && view.lx == 128 && view.ly == 128,
+                    "the pad's view at the window's size is %.1f,%.1f %.1fx%.1f 0x%x, expected the "
+                    "safe area and nothing held", (double)view.area.x, (double)view.area.y,
+                    (double)view.area.w, (double)view.area.h, view.pressed);
+        TOUCH_CHECK(sdl3vk_touch_pad_view(1200, 540, &half) == 1 && half.area.x == 55.0f &&
+                    half.area.y == 0.0f && half.area.w == 1145.0f && half.area.h == 508.5f,
+                    "the pad's view at half the window's size is %.1f,%.1f %.1fx%.1f",
+                    (double)half.area.x, (double)half.area.y, (double)half.area.w,
+                    (double)half.area.h);
+        nk_touch_zones(&view.area, z);
+        const NkTouchZone *c = &z[NK_TOUCH_ZONE_CROSS];
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 20, (c->cx + c->r - 0.5f) / 2400.0f,
+                          c->cy / 1080.0f);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(seen & cross, "a finger inside the drawn Cross's rim did not press it (0x%x)", seen);
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1 && (view.pressed & cross),
+                    "the pad's view does not show the held Cross (0x%x)", view.pressed);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 20, 0.0f, 0.0f);
+        (void)mbtn_test_sample(&lx, &ly);
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 21, (c->cx + c->r + 0.5f) / 2400.0f,
+                          c->cy / 1080.0f);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK((seen & cross) == 0, "a finger outside the drawn Cross's rim pressed it (0x%x)",
+                    seen);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 21, 0.0f, 0.0f);
+        (void)mbtn_test_sample(&lx, &ly);
+        /* The stick, drawn round its zone: a finger in it dragged right past its rim takes the nub. */
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 22, z[NK_TOUCH_ZONE_STICK].cx / 2400.0f,
+                          z[NK_TOUCH_ZONE_STICK].cy / 1080.0f);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 22,
+                          (z[NK_TOUCH_ZONE_STICK].cx + 2.0f * z[NK_TOUCH_ZONE_STICK].r) / 2400.0f,
+                          z[NK_TOUCH_ZONE_STICK].cy / 1080.0f);
+        (void)mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(lx == 255 && ly == 128, "the drawn stick dragged past its rim gave %u,%u", lx, ly);
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1 && view.lx == 255 &&
+                    view.ly == 128, "the pad's view shows the stick at %u,%u", view.lx, view.ly);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 22, 0.0f, 0.0f);
+        (void)mbtn_test_sample(&lx, &ly);
+        /* A finger in the cutout strip, level with L, presses nothing. */
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 23, 55.0f / 2400.0f,
+                          z[NK_TOUCH_ZONE_L].cy / 1080.0f);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(seen == 0 && lx == 128 && ly == 128,
+                    "a finger in the cutout strip gave 0x%x %u,%u", seen, lx, ly);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 23, 0.0f, 0.0f);
+        (void)mbtn_test_sample(&lx, &ly);
+
+        /* Where the pad hides. */
+        memset(&view, 0, sizeof view);
+        view.pressed = 0xA5A5u;
+        sdl3vk_set_text_claim(1);
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0 && view.pressed == 0xA5A5u,
+                    "the pad shows while the on-screen keyboard has the input");
+        sdl3vk_set_text_claim(0);
+        sdl3vk_set_input_claim(pause_test_sink, &sink);
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
+                    "the pad shows while the overlay has the input");
+        sdl3vk_set_input_claim(NULL, NULL);
+        s_app_background = 1;
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0, "the pad shows in the background");
+        s_app_background = 0;
+        /* An open game controller (the virtual ones below take the real path). */
+        s_touch_pad_yields = 1;
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
+                    "the pad shows with a controller open");
+        s_touch_pad_yields = 0;
+        s_touch_routed = 0;
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
+                    "the pad shows with the touch routing off");
+        s_touch_routed = 1;
+        TOUCH_CHECK(sdl3vk_touch_pad_view(0, 1080, &view) == 0 &&
+                    sdl3vk_touch_pad_view(2400, 1080, NULL) == 0,
+                    "the pad's view takes an empty image or no view");
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1, "the pad does not show again");
+        TOUCH_CHECK(sdl3vk_touch_pad_setting(NULL) && sdl3vk_touch_pad_setting("") &&
+                    sdl3vk_touch_pad_setting("1") && sdl3vk_touch_pad_setting("on") &&
+                    !sdl3vk_touch_pad_setting("0") && !sdl3vk_touch_pad_setting("off") &&
+                    !sdl3vk_touch_pad_setting("OFF"),
+                    "SR_TOUCH_PAD is not read as 0 and off for off, anything else for on");
+        memset(&s_touch_test_window, 0, sizeof s_touch_test_window);
+    }
+
+    /* A controller takes over from the touch pad (#4211), through the real event path with a
+     * virtual gamepad: a finger held on Cross as it connects lets go; while it is connected a
+     * tap presses nothing and a finger that stays down holds nothing, and the pad is not drawn;
+     * once it disconnects, that finger still holds nothing and a new tap presses at once. */
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        TOUCH_CHECK(0, "SDL gamepad subsystem unavailable: %s", SDL_GetError());
+    } else {
+        NkTouchPadView view;
+        SDL_VirtualJoystickDesc desc;
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        desc.nbuttons = SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1;
+        desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u;
+        desc.button_mask = (1u << (SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1)) - 1u;
+        desc.name = "Nakagawa touch selftest pad";
+        (void)mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(s_pad == NULL, "a controller is open before the virtual one connects");
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 30, cross_x, cross_y);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(seen & cross, "a finger down on Cross before the controller is not held (0x%x)",
+                    seen);
+        const SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
+        TOUCH_CHECK(id != 0, "the virtual gamepad is unavailable: %s", SDL_GetError());
+        (void)mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(s_pad != NULL, "the virtual gamepad was not opened");
+        for (int i = 0; i < 2; i++) {
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK((seen & cross) == 0, "a finger held on Cross as the controller connected "
+                        "still holds it (sample %d: 0x%x)", i, seen);
+        }
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 31, circle_x, circle_y);
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 32, cross_x, cross_y);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 32, cross_x, cross_y);
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 33, TOUCH_TEST_FROM_LEFT(0.26f), 0.78f);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 33, TOUCH_TEST_FROM_LEFT(0.56f), 0.78f);
+        for (int i = 0; i < 2; i++) {
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK((seen & (cross | circle)) == 0 && lx == 128 && ly == 128,
+                        "with a controller connected a touch pressed the pad (sample %d: 0x%x "
+                        "%u,%u)", i, seen, lx, ly);
+        }
+        TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == 0,
+                    "the pad shows with a controller connected");
+        if (id) SDL_DetachVirtualJoystick(id);
+        (void)mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(s_pad == NULL, "the virtual gamepad stayed open after it disconnected");
+        (void)sdl3vk_take_pause_request();
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK((seen & (cross | circle)) == 0 && lx == 128 && ly == 128,
+                    "after the controller disconnected, fingers that went down while it was "
+                    "connected press the pad (0x%x %u,%u)", seen, lx, ly);
+        TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == 1,
+                    "the pad does not show once the controller disconnected");
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 34, cross_x, cross_y);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 34, cross_x, cross_y);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(seen & cross, "a tap on Cross right after the controller disconnected was not "
+                    "seen (0x%x)", seen);
+        for (SDL_FingerID f = 30; f <= 34; f++)
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, f, 0.0f, 0.0f);
+        (void)mbtn_test_sample(&lx, &ly);
+
+        /* A keyboard with arrow keys or a TV remote, which SDL opens on Android as a gamepad
+         * with buttons and a D-pad but no stick and no hat: it is opened, and the touch pad
+         * stays, drawn and pressed, a finger held as it connects still held. A D-pad pad with a
+         * hat and no stick is a game controller and takes over. */
+        {
+            SDL_VirtualJoystickDesc remote;
+            SDL_INIT_INTERFACE(&remote);
+            remote.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+            remote.nbuttons = SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1;
+            remote.button_mask = (1u << SDL_GAMEPAD_BUTTON_SOUTH) | (1u << SDL_GAMEPAD_BUTTON_BACK) |
+                                 (1u << SDL_GAMEPAD_BUTTON_DPAD_UP) |
+                                 (1u << SDL_GAMEPAD_BUTTON_DPAD_DOWN) |
+                                 (1u << SDL_GAMEPAD_BUTTON_DPAD_LEFT) |
+                                 (1u << SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
+            remote.name = "Nakagawa touch selftest remote";
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 40, cross_x, cross_y);
+            (void)mbtn_test_sample(&lx, &ly);
+            const SDL_JoystickID rid = SDL_AttachVirtualJoystick(&remote);
+            TOUCH_CHECK(rid != 0, "the virtual remote is unavailable: %s", SDL_GetError());
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(s_pad != NULL, "the virtual remote was not opened as a gamepad");
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(seen & cross, "a finger held on Cross as a remote connected was let go "
+                        "(0x%x)", seen);
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 41, circle_x, circle_y);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 41, circle_x, circle_y);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(seen & circle, "with a remote connected a tap on Circle was not seen (0x%x)",
+                        seen);
+            TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == 1,
+                        "the pad hides with a remote connected");
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 40, cross_x, cross_y);
+            (void)mbtn_test_sample(&lx, &ly);
+            if (rid) SDL_DetachVirtualJoystick(rid);
+            (void)mbtn_test_sample(&lx, &ly);
+            (void)sdl3vk_take_pause_request();
+
+            SDL_VirtualJoystickDesc hat_pad = remote;
+            hat_pad.nhats = 1;
+            hat_pad.name = "Nakagawa touch selftest hat pad";
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 42, cross_x, cross_y);
+            (void)mbtn_test_sample(&lx, &ly);
+            const SDL_JoystickID hid = SDL_AttachVirtualJoystick(&hat_pad);
+            TOUCH_CHECK(hid != 0, "the virtual hat pad is unavailable: %s", SDL_GetError());
+            (void)mbtn_test_sample(&lx, &ly);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(s_pad != NULL && (seen & cross) == 0 &&
+                            sdl3vk_touch_pad_view(960, 544, &view) == 0,
+                        "a D-pad pad with a hat did not take over from the touch pad (0x%x)", seen);
+            if (hid) SDL_DetachVirtualJoystick(hid);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 42, cross_x, cross_y);
+            (void)mbtn_test_sample(&lx, &ly);
+            (void)sdl3vk_take_pause_request();
+
+            /* With the remote's buttons and no hat, one axis leaves touch on and two axes
+             * make a stick that takes over. Check both sides of the boundary. */
+            for (int axes = 1; axes <= 2; axes++) {
+                const bool touch_expected = axes == 1;
+                SDL_VirtualJoystickDesc axis_pad = remote;
+                axis_pad.naxes = (Uint16)axes;
+                axis_pad.axis_mask = (1u << axes) - 1u;
+                axis_pad.name = "Nakagawa touch selftest axis pad";
+                /* Removing the previous pad can select another gamepad. Leave the slot free
+                 * for this pad's ADDED event. Removal will pick up any remaining pad. */
+                if (s_pad) {
+                    SDL_CloseGamepad(s_pad);
+                    s_pad = NULL;
+                    touch_pad_follow_pad();
+                }
+                touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 43, cross_x, cross_y);
+                seen = mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(seen & cross, "Cross was not held before the %d-axis pad connected", axes);
+                const SDL_JoystickID aid = SDL_AttachVirtualJoystick(&axis_pad);
+                TOUCH_CHECK(aid != 0, "the virtual %d-axis pad is unavailable: %s", axes, SDL_GetError());
+                (void)mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(s_pad && SDL_GetGamepadID(s_pad) == aid,
+                            "the active gamepad is not the virtual %d-axis pad", axes);
+                SDL_Joystick *axis_joy = s_pad ? SDL_GetGamepadJoystick(s_pad) : NULL;
+                TOUCH_CHECK(axis_joy && SDL_GetNumJoystickAxes(axis_joy) == axes &&
+                                SDL_GetNumJoystickHats(axis_joy) == 0,
+                            "the active joystick must have %d axes and no hat", axes);
+                seen = mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(((seen & cross) != 0) == touch_expected,
+                            "wrong held Cross state as the %d-axis pad connected (0x%x)", axes, seen);
+                touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 44, circle_x, circle_y);
+                touch_test_finger(SDL_EVENT_FINGER_UP, screen, 44, circle_x, circle_y);
+                seen = mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(((seen & circle) != 0) == touch_expected,
+                            "wrong Circle tap state with the %d-axis pad connected (0x%x)", axes, seen);
+                TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == touch_expected,
+                            "wrong touch pad visibility with the %d-axis pad connected", axes);
+                touch_test_finger(SDL_EVENT_FINGER_UP, screen, 43, cross_x, cross_y);
+                (void)mbtn_test_sample(&lx, &ly);
+                if (aid) SDL_DetachVirtualJoystick(aid);
+                (void)mbtn_test_sample(&lx, &ly);
+                (void)sdl3vk_take_pause_request();
+            }
+        }
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    }
 
     s_touch_routed = SDL3VK_TOUCH_ROUTED_DEFAULT;
     nk_touch_controls_init(&s_touch);
@@ -3683,6 +4072,12 @@ static int sdl3vk_capture_selftest_body(void) {
         return 1;
     }
 
+    /* ---- the display cutout (#4038); no Vulkan needed ------------------------------- */
+    if (!sdl3vk_cutout_selftest()) {
+        fprintf(stderr, "gpu capture selftest: cutout selftest failed\n");
+        return 1;
+    }
+
     /* ---- input profile mapping selftest (#357); no Vulkan needed ------------------- */
     if (!sdl3vk_input_profile_selftest()) {
         fprintf(stderr, "gpu capture selftest: input profile selftest failed\n");
@@ -3768,13 +4163,19 @@ static int sdl3vk_capture_selftest_body(void) {
         return 1;
     }
 
-    /* ---- touch controls (#3444 stage 5): the layout takes the window's shape ----------- */
+    /* ---- touch controls (#3444 stage 5, #4211): the layout takes the window's pixels, and
+     * the pad's area (its safe area) lies inside them ------------------------------------ */
     {
         int w = 0, h = 0;
+        float ww = 0.0f, wh = 0.0f;
+        NkTouchArea area;
         const int sized = SDL_GetWindowSizeInPixels(s_win, &w, &h) && w > 0 && h > 0;
-        if (!sized || touch_view_aspect() != (float)w / (float)h) {
-            fprintf(stderr, "touch: the layout's aspect %f is not the %dx%d window's\n",
-                    (double)touch_view_aspect(), w, h);
+        touch_window_area(&ww, &wh, &area);
+        if (!sized || ww != (float)w || wh != (float)h || area.w <= 0.0f || area.h <= 0.0f ||
+            area.x < 0.0f || area.y < 0.0f || area.x + area.w > ww || area.y + area.h > wh) {
+            fprintf(stderr, "touch: the layout's window %.0fx%.0f (area %.1f,%.1f %.1fx%.1f) is "
+                            "not the %dx%d window's\n", (double)ww, (double)wh, (double)area.x,
+                    (double)area.y, (double)area.w, (double)area.h, w, h);
             ok = 0;
         }
     }
@@ -4165,6 +4566,49 @@ static int sdl3vk_capture_selftest_body(void) {
                             "frame blits read %d, %d, then %d wide after a new swapchain (want "
                             "%d, %d, %d)\n", plan.prescale, shown, reached, sw[0], sw[1], sw[2],
                     PSP_W, PSP_W, plan.prescale * PSP_W);
+            ok = 0;
+        }
+    }
+
+    /* ---- a display cutout keeps the window's picture clear of it (#4038) ---------------
+     * The production present: the stand-in reader's 60-pixel strip at the left reaches the
+     * window through the input poll (sdl3vk_refresh_cutout) and the present's own plan
+     * (sdl3vk_window_plan), so the bilinear 480x272 frame in a 900x500 place is blitted beside
+     * the strip rather than at the plain plan's x. The extent stands in for the one
+     * create_swapchain stored; the strip is scaled from the window's pixels to it. */
+    {
+        const int saved_scaling = s_scaling;
+        const VkExtent2D saved_ext = s_swap_ext;
+        Sdl3VkInsets (*const saved_read)(void) = s_read_cutout;
+        const Sdl3VkInsets saved_cutout = s_cutout;
+        int quit = 0;
+        s_scaling = SDL3VK_SCALING_BILINEAR;
+        s_read_cutout = cutout_test_read;
+        s_cutout_test_value = (Sdl3VkInsets){ 60, 0, 0, 0 };
+        poll_input(&quit);
+        s_swap_ext.width = 900u;
+        s_swap_ext.height = 500u;
+        const Sdl3VkInsets strip = sdl3vk_present_inset(900, 500);
+        const Sdl3VkPresentPlan plain = sdl3vk_present_plan(s_scaling, PSP_W, PSP_H, 900, 500,
+                                                            (int)s_max_image_dim);
+        const Sdl3VkPresentPlan want = sdl3vk_present_plan_inset(s_scaling, PSP_W, PSP_H, 900, 500,
+                                                                 strip, (int)s_max_image_dim);
+        memset(&s_last_blit, 0, sizeof(s_last_blit));
+        const int shown = sdl3vk_present_rgba(px) == 1;
+        s_cutout_test_value = (Sdl3VkInsets){ 0, 0, 0, 0 };
+        poll_input(&quit);
+        s_read_cutout = saved_read;
+        s_cutout = saved_cutout;
+        s_swap_ext = saved_ext;
+        s_scaling = saved_scaling;
+        if (!shown || strip.left <= 0 || plain.x >= strip.left || s_last_blit.dx != want.x ||
+            s_last_blit.dy != want.y || s_last_blit.dw != want.w || s_last_blit.dh != want.h ||
+            s_last_blit.dx < strip.left) {
+            fprintf(stderr, "cutout present: shown %d; a %d-pixel strip in a 900x500 place: the "
+                            "frame was blitted at %d,%d %dx%d, want %d,%d %dx%d (without the "
+                            "strip %d,%d %dx%d)\n", shown, strip.left, s_last_blit.dx,
+                    s_last_blit.dy, s_last_blit.dw, s_last_blit.dh, want.x, want.y, want.w, want.h,
+                    plain.x, plain.y, plain.w, plain.h);
             ok = 0;
         }
     }

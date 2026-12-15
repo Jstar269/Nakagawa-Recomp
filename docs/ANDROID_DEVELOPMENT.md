@@ -24,10 +24,15 @@ This page covers building and running the Android app from source. The plan it b
   immersive mode: the status bar and the navigation bar or gesture line are hidden (a swipe from
   an edge shows them for a moment, over the game), and the window covers the whole display, the
   bars' places and a display cutout included (`TitleActivity` asks for the cutout's short edges
-  on Android 10; SDL asks for every edge from Android 11). The picture is fitted to that whole
+  on Android 10; SDL asks for every edge from Android 11). The picture is fitted to that
   window by Settings > Scaling, as in a desktop's fullscreen: on a 1920x1080 screen, Sharp and
   Bilinear draw 1905x1080, leaving 7 pixels at each side because the PSP's 480x272 picture is
-  slightly narrower than 16:9, and Integer draws 1440x816. The
+  slightly narrower than 16:9, and Integer draws 1440x816. A cutout's strip stays clear of it
+  (#4038): `NakagawaHost.Surface` keeps the cutout's safe insets, and the presenter fits the
+  picture to the area beside them and centres it on the screen, moved only as far as it must be,
+  so an 80-pixel cutout at the left of that screen gives Sharp 1840x1042 at x = 80. A display
+  with no cutout draws as before; the gesture areas, which stay set while the bars are hidden,
+  are not counted. The
   launcher keeps the system bars, as other Android apps do; its own Fullscreen setting hides them.
 - **A title's runtime library** is the package's generated C compiled with the runtime for the
   device's ABI (`nk_add_title_runtime` in `CMakeLists.txt`). Packages are built on a PC by the
@@ -1015,7 +1020,7 @@ holding the import lock can refuse another disc import until its call returns or
 | Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the phone | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. Pausing the guest, its audio and its clock in the background is not done. |
-| Input | Touch controls are not built; SDL gamepads reach the runtime's ordinary input path. |
+| Input | SDL gamepads reach the runtime's ordinary input path. Without a controller the game window draws an on-screen touch pad (#4211): L and R in the top corners, the D-pad and the stick on the left, the face buttons on the right, Select and Start at the bottom, kept out of a display cutout and the system's gesture strips (SDL's safe area). The drawn zones are the zones fingers press, from one table (`nk_touch_zones` in `src/core/nk_input_profile.h`). While a game controller is open the pad hides and touches on it press nothing (a finger held as the controller connects lets go; touch works again as soon as the last controller disconnects). A keyboard with arrow keys or a TV remote, which SDL opens on Android as a gamepad, does not count: the runtime counts a gamepad as a game controller only when it has a stick (two axes) or a hat, SDL's own test for a device that is a controller, so with one the pad stays; it also hides while the pause overlay or the game's on-screen keyboard has the input; `SR_TOUCH_PAD=0` turns it off, touch and drawing both. Checked by host selftests and drawn by the in-game UI's selftest on a headless device; no device has run it. |
 | Video | The FFmpeg H.264 subset builds for Android; it has not been run on a device. |
 | Devices | The APK has run only in the emulator. The native test set has run on one physical arm64 device, an Android 16 handheld with a Snapdragon 7 Gen 4-class SoC ([Native tests on a device](#native-tests-on-a-device)). Memory and API floors have not been measured. |
 

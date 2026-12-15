@@ -601,6 +601,15 @@ def _check_instruction_location(obj: Mapping[str, Any], path: str, role: str) ->
         )
 
 
+_SITE_WORD_COUNT_ERROR = "Only one-word sites and lui/ori float pairs have a defined rewrite (fail-closed refusal)"
+
+
+def _validate_site_word_count(site: dict[str, Any], path: str) -> None:
+    count = site.setdefault("word_count", 1)
+    if not _is_int(count) or count not in (1, 2):
+        fail(f"{path}.word_count", f"word_count must be an integer in [1, 2], got {count!r}. {_SITE_WORD_COUNT_ERROR}")
+
+
 def validate_package(data: Any) -> dict[str, Any]:
     """Validate an enhancement package declaration dictionary.
 
@@ -882,18 +891,7 @@ def validate_package(data: Any) -> dict[str, Any]:
                 )
             seen_positions.add(pos_key)
 
-            if "word_count" in site:
-                word_count = site["word_count"]
-                wc_path = f"{site_path}.word_count"
-                if (
-                    not isinstance(word_count, int)
-                    or isinstance(word_count, bool)
-                    or word_count < 1
-                    or word_count > 16
-                ):
-                    fail(wc_path, f"word_count must be an integer in [1, 16], got {word_count!r}")
-            else:
-                site["word_count"] = 1
+            _validate_site_word_count(site, site_path)
 
             transform = site["transform"]
             tf_path = f"{site_path}.transform"
@@ -1928,7 +1926,7 @@ def _validate_sites_v2(data: dict[str, Any], ratios: Mapping[str, int], selector
         if position in boundary_words:
             fail(path, "a boundary must not be a rewritten site")
         seen_positions.add(position)
-        _check_int(site.setdefault("word_count", 1), f"{path}.word_count", 1, 16)
+        _validate_site_word_count(site, path)
         transform = _check_transform_v2(site["transform"], f"{path}.transform", V2_SITE_TRANSFORMS, "site")
         v1_name = V2_SITE_TRANSFORMS[transform]
         view = {key: value for key, value in site.items() if key not in _V2_SITE_ONLY_KEYS}
@@ -4440,10 +4438,7 @@ def verify_and_resolve_sites(
         elif word_count == 2:
             stock_values[site["id"]] = _lui_ori_value(site, stock_words[0], stock_words[1])
         if word_count not in (1, 2):
-            fail(
-                f"{site_path}.word_count",
-                "Only one-word sites and lui/ori float pairs have a defined rewrite (fail-closed refusal)",
-            )
+            fail(f"{site_path}.word_count", _SITE_WORD_COUNT_ERROR)
         pending.append((site, site_path, fn_addr, site_addr, stock_words))
 
     located: dict[str, _Located] = {entry[0]["id"]: entry for entry in pending}

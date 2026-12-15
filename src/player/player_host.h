@@ -41,6 +41,18 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
                              const char *start_folder,
                              SDL_DialogFileCallback callback, void *userdata);
 
+/* A document tree cannot be passed to the native save writer. The host owns
+ * the prepared copy until RELEASE, including while the player asks Replace. */
+typedef enum {
+    PLAYER_SAVE_POLL = 0, PLAYER_SAVE_OPEN = 1, PLAYER_SAVE_RELEASE = 2
+} PlayerSaveOperation;
+typedef enum {
+    PLAYER_SAVE_PENDING, PLAYER_SAVE_PREPARED, PLAYER_SAVE_CANCELLED,
+    PLAYER_SAVE_UNAVAILABLE, PLAYER_SAVE_UNREADABLE
+} PlayerSaveSelection;
+PlayerSaveSelection player_host_save_folder(uint64_t request, PlayerSaveOperation operation,
+                                             char *path, size_t capacity);
+
 /* Ask the host's file manager to show the folder at path. False when it could
  * not be asked; SDL_GetError() then says why, when it knows. Windows hands the
  * folder to its shell, which reports its own failures; elsewhere SDL opens a

@@ -664,6 +664,8 @@ static int s_swapchain_resize_pending = 0;
  * (rebuilt, kept as it was because the window is minimized, or the surface was lost and the
  * present replaces it); -1 when the rebuild made the renderer terminal. */
 static int create_swapchain(void);
+static void touch_apply_setting(void);
+static void touch_pad_follow_pad(void);
 static int apply_pending_resize(void) {
     if (!sdl3vk_resize_rebuild_due(s_swapchain_resize_pending, s_swap != VK_NULL_HANDLE,
                                    s_app_background, s_surface_lost)) return 0;
@@ -1280,6 +1282,105 @@ static void sdl3vk_apply_window_mode(void) {
     }
 }
 
+/* The game window's display cutout in its pixels (#4038), which the next present keeps the picture
+ * clear of. Read on each input poll, on the thread's own stack, because Android may move it (a
+ * turn from one landscape to the other) without changing the window's size. The reader is a
+ * variable only so the selftest can stand in for Android; nothing else changes it. */
+static Sdl3VkInsets s_cutout;
+#ifdef SDL_PLATFORM_ANDROID
+#include <jni.h>
+
+/* NakagawaHost.Surface.sCutoutInsets: the display cutout's safe insets in the game window, in its
+ * pixels, as Android last gave them to the window (WindowInsets.getDisplayCutout), 16 bits each,
+ * left, top, right and bottom from the low bits up, in one long so a read never mixes two sets.
+ * SDL's own safe area is not used: SDL 3.4 adds the system gesture areas to the cutout, which stay
+ * set in immersive mode, and reports it from Android 11 only. A class or field that cannot be
+ * found is reported once, and the picture then fills the window as before. */
+static Sdl3VkInsets sdl3vk_android_cutout(void) {
+    static jclass s_class;
+    static jfieldID s_field;
+    static int s_unavailable;
+    const Sdl3VkInsets none = { 0, 0, 0, 0 };
+    if (s_unavailable) return none;
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    if (!env) return none;
+    if (!s_field) {
+        /* The app's classes come from the activity's class loader; JNI's FindClass on a thread
+         * Java did not start sees only the system's. */
+        jclass found = NULL;
+        jobject activity = (jobject)SDL_GetAndroidActivity();
+        if (activity) {
+            jclass activity_class = (*env)->GetObjectClass(env, activity);
+            jmethodID get_loader = (*env)->GetMethodID(env, activity_class, "getClassLoader",
+                                                       "()Ljava/lang/ClassLoader;");
+            jobject loader = get_loader ? (*env)->CallObjectMethod(env, activity, get_loader) : NULL;
+            if (loader && !(*env)->ExceptionCheck(env)) {
+                jclass loader_class = (*env)->GetObjectClass(env, loader);
+                jmethodID load_class = (*env)->GetMethodID(env, loader_class, "loadClass",
+                                                           "(Ljava/lang/String;)Ljava/lang/Class;");
+                jstring name = (*env)->NewStringUTF(env, "io.github.jstar269.nakagawa.NakagawaHost$Surface");
+                if (load_class && name)
+                    found = (jclass)(*env)->CallObjectMethod(env, loader, load_class, name);
+                if (name) (*env)->DeleteLocalRef(env, name);
+                (*env)->DeleteLocalRef(env, loader_class);
+            }
+            if (loader) (*env)->DeleteLocalRef(env, loader);
+            (*env)->DeleteLocalRef(env, activity_class);
+            (*env)->DeleteLocalRef(env, activity);
+        }
+        jfieldID field = NULL;
+        if (found && !(*env)->ExceptionCheck(env))
+            field = (*env)->GetStaticFieldID(env, found, "sCutoutInsets", "J");
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            field = NULL;
+        }
+        if (field) s_class = (jclass)(*env)->NewGlobalRef(env, found);
+        if (found) (*env)->DeleteLocalRef(env, found);
+        if (!field || !s_class) {
+            fprintf(stderr, "sdl3vk: the display cutout cannot be read (NakagawaHost.Surface."
+                            "sCutoutInsets not found); the picture may lie under it\n");
+            s_unavailable = 1;
+            return none;
+        }
+        s_field = field;
+    }
+    const uint64_t packed = (uint64_t)(*env)->GetStaticLongField(env, s_class, s_field);
+    const Sdl3VkInsets in = { (int)(packed & 0xFFFFu), (int)((packed >> 16) & 0xFFFFu),
+                              (int)((packed >> 32) & 0xFFFFu), (int)((packed >> 48) & 0xFFFFu) };
+    return in;
+}
+static Sdl3VkInsets (*s_read_cutout)(void) = sdl3vk_android_cutout;
+#else
+static Sdl3VkInsets (*s_read_cutout)(void) = NULL;
+#endif
+
+static void sdl3vk_refresh_cutout(void) {
+    if (s_read_cutout) s_cutout = s_read_cutout();
+}
+
+Sdl3VkInsets sdl3vk_present_inset(int dw, int dh) {
+    Sdl3VkInsets in = s_cutout;
+    int ww = 0, wh = 0;
+    /* The swapchain's extent is the window's pixel size on Android; should they differ, the
+     * strips scale with it, rounded up so they still cover the cutout. */
+    if (s_win && SDL_GetWindowSizeInPixels(s_win, &ww, &wh) && ww > 0 && wh > 0 && dw > 0 &&
+        dh > 0 && (ww != dw || wh != dh)) {
+        in.left = (int)(((long long)in.left * dw + ww - 1) / ww);
+        in.right = (int)(((long long)in.right * dw + ww - 1) / ww);
+        in.top = (int)(((long long)in.top * dh + wh - 1) / wh);
+        in.bottom = (int)(((long long)in.bottom * dh + wh - 1) / wh);
+    }
+    return in;
+}
+
+/* Where the window's picture goes in a dw x dh swapchain image: the present scaling's fit, clear
+ * of a display cutout (#4038). */
+static Sdl3VkPresentPlan sdl3vk_window_plan(int srcw, int srch, int dw, int dh) {
+    return sdl3vk_present_plan_inset(s_scaling, srcw, srch, dw, dh, sdl3vk_present_inset(dw, dh),
+                                     (int)s_max_image_dim);
+}
+
 /* The game window, created centred on the launcher's display so it never appears on
  * another one first. */
 static SDL_Window *sdl3vk_create_window(const char *title) {
@@ -1699,9 +1800,11 @@ int sdl3vk_init(const char *title) {
     if (hud_env && hud_env[0] && strcmp(hud_env, "0") != 0) {
         sdl3vk_hud_set_enabled(1);
     }
+    touch_apply_setting();
 
     sdl3vk_init_input_profile();
     pad_rescan(0);
+    touch_pad_follow_pad();
     fprintf(stderr, "sdl3vk: init ok (%ux%u swapchain, fmt %d, gamepad=%s)\n",
             s_swap_ext.width, s_swap_ext.height, (int)s_swap_fmt, s_pad ? "yes" : "no");
     return 1;
@@ -2112,9 +2215,12 @@ static void back_key_as_escape(SDL_Event *ev) {
 }
 
 /* Touch controls (#3444 stage 5, #360; nk_input_profile.h). Fingers press PSP buttons and move
- * the stick on Android only. On a desktop a touchscreen or a pen does what it did before
- * (nothing the game reads), since no overlay shows where the zones are; the selftests turn
- * the routing on there to test it. Every finger is let go when the window stops getting the
+ * the stick on Android only, where the in-game UI draws the pad (sdl3vk_touch_pad_view, #4211).
+ * On a desktop a touchscreen or a pen does what it did before (nothing the game reads); the
+ * selftests turn the routing on there to test it. SR_TOUCH_PAD=0 turns the pad off on Android,
+ * the routing and the drawing both. While a game controller is open (touch_pad_follow_pad) the
+ * pad is neither drawn nor pressed: a finger held as it connects lets go, and once the last one
+ * goes fingers press the pad again at once. Every finger is let go when the window stops getting the
  * touches: a focus loss, the background, the overlay or the on-screen keyboard taking the
  * input. */
 #if defined(__ANDROID__)
@@ -2124,36 +2230,124 @@ static void back_key_as_escape(SDL_Event *ev) {
 #endif
 static int             s_touch_routed = SDL3VK_TOUCH_ROUTED_DEFAULT;
 static NkTouchControls s_touch;
+/* Test seam, set only by the touch selftest: a window of this many pixels, with the pad in
+ * `area`, stands in for the real window and its safe area while w is above 0. */
+static struct { float w, h; NkTouchArea area; } s_touch_test_window;
+/* Whether the open gamepad is a game controller, which takes over from the touch pad (#4211). */
+static int             s_touch_pad_yields;
 
-/* The window's width over its height, which the touch layout keeps its shape by; 0 (the PSP
- * screen's shape) with no window. */
-static float touch_view_aspect(void) {
-    int w = 0, h = 0;
-    if (!s_win || !SDL_GetWindowSizeInPixels(s_win, &w, &h) || w <= 0 || h <= 0) return 0.0f;
-    return (float)w / (float)h;
+/* Follows the open gamepad: a game controller turns the touch pad off, letting go of every
+ * finger as it does, and its going turns the pad back on. On Android SDL also opens a keyboard
+ * with arrow keys or a TV remote as a gamepad (SDL_HINT_TV_REMOTE_AS_JOYSTICK, on by default,
+ * and SDLControllerManager.isDeviceSDLJoystick taking any SOURCE_DPAD device); with that hint
+ * off SDL's Android joystick driver drops a device with fewer than 2 axes and no hat as "not
+ * actually a controller". The same test here keeps the touch pad for such a device and leaves
+ * it the gamepad it is, so a remote still plays as SDL makes it. */
+static void touch_pad_follow_pad(void) {
+    /* The same rule picks the pad (nk_pad_is_controller), so selection and touch agree. */
+    const int yields = nk_pad_is_controller(pad_candidate(s_pad));
+    if (yields && !s_touch_pad_yields) nk_touch_controls_init(&s_touch);
+    s_touch_pad_yields = yields;
+}
+
+int sdl3vk_touch_pad_setting(const char *value) {
+    return !(value && (strcmp(value, "0") == 0 || SDL_strcasecmp(value, "off") == 0));
+}
+
+/* The touch pad's setting (#4211), read when the window opens: off turns the routing off, and
+ * with it the drawing. */
+static void touch_apply_setting(void) {
+    if (!sdl3vk_touch_pad_setting(getenv("SR_TOUCH_PAD"))) s_touch_routed = 0;
+}
+
+/* The window's size in pixels and the area the touch pad lies in, in those pixels: the window
+ * less the strips SDL's safe area leaves along its edges (a display cutout, and on Android the
+ * system's gesture strips), so no zone lies where the system takes the touches. With no window,
+ * the PSP screen's shape at unit height and no strips. */
+static void touch_window_area(float *win_w, float *win_h, NkTouchArea *area) {
+    int pw = 0, ph = 0, w = 0, h = 0;
+    SDL_Rect safe;
+    if (s_touch_test_window.w > 0.0f) {
+        *win_w = s_touch_test_window.w;
+        *win_h = s_touch_test_window.h;
+        *area = s_touch_test_window.area;
+        return;
+    }
+    *win_w = NK_TOUCH_DEFAULT_ASPECT;
+    *win_h = 1.0f;
+    if (s_win && SDL_GetWindowSizeInPixels(s_win, &pw, &ph) && pw > 0 && ph > 0) {
+        *win_w = (float)pw;
+        *win_h = (float)ph;
+    }
+    area->x = 0.0f;
+    area->y = 0.0f;
+    area->w = *win_w;
+    area->h = *win_h;
+    /* The safe area is in the window's points; its pixels may be more. */
+    if (s_win && pw > 0 && ph > 0 && SDL_GetWindowSize(s_win, &w, &h) && w > 0 && h > 0 &&
+        SDL_GetWindowSafeArea(s_win, &safe) && safe.w > 0 && safe.h > 0) {
+        const float sx = (float)pw / (float)w, sy = (float)ph / (float)h;
+        area->x = (float)safe.x * sx;
+        area->y = (float)safe.y * sy;
+        area->w = (float)safe.w * sx;
+        area->h = (float)safe.h * sy;
+    }
+}
+
+/* A finger's position in the pad's area, and the area's aspect, for the touch controls. */
+static void touch_area_point(const SDL_TouchFingerEvent *t, float *x, float *y, float *aspect) {
+    float ww = 0.0f, wh = 0.0f;
+    NkTouchArea area;
+    touch_window_area(&ww, &wh, &area);
+    nk_touch_area_point(&area, ww, wh, t->x, t->y, x, y, aspect);
+}
+
+int sdl3vk_touch_routed(void) { return s_touch_routed; }
+
+int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
+    float ww = 0.0f, wh = 0.0f;
+    NkTouchArea area;
+    if (!out || pixel_w <= 0 || pixel_h <= 0) return 0;
+    /* Drawn only where fingers reach the game: not with a controller to play with, nor while
+     * the overlay or the on-screen keyboard has the input, nor in the background. */
+    if (!s_touch_routed || s_touch_pad_yields || s_text_claim || s_claim_sink || s_app_background)
+        return 0;
+    touch_window_area(&ww, &wh, &area);
+    if (ww <= 0.0f || wh <= 0.0f || area.w <= 0.0f || area.h <= 0.0f) return 0;
+    const float sx = (float)pixel_w / ww, sy = (float)pixel_h / wh;
+    out->area.x = area.x * sx;
+    out->area.y = area.y * sy;
+    out->area.w = area.w * sx;
+    out->area.h = area.h * sy;
+    nk_touch_controls_sample(&s_touch, &out->pressed, &out->lx, &out->ly);
+    return 1;
 }
 
 /* One finger event for the touch controls. A touch SDL makes up from a mouse or a pen is not
- * a finger. A finger going down under SR_PADSCRIPT or while the on-screen keyboard has the
- * input is not tracked, so it is neither a press now nor held later; one that goes down for
+ * a finger. A finger going down under SR_PADSCRIPT, while the on-screen keyboard has the input
+ * or while a controller is open (the pad is not drawn then, #4211) is not tracked, so it is
+ * neither a press now nor held later, after the controller goes too; one that goes down for
  * the game is a press too, so a tap shorter than one poll still reaches the game. */
 static void touch_route(const SDL_TouchFingerEvent *t) {
     if (t->touchID == SDL_MOUSE_TOUCHID || t->touchID == SDL_PEN_TOUCHID) return;
     switch (t->type) {
     case SDL_EVENT_FINGER_DOWN: {
-        if (s_text_claim || padscript_active()) return;
+        if (s_text_claim || padscript_active() || s_touch_pad_yields) return;
         uint32_t before = 0, after = 0;
+        float x = 0.0f, y = 0.0f, aspect = 0.0f;
+        touch_area_point(t, &x, &y, &aspect);
         nk_touch_controls_sample(&s_touch, &before, NULL, NULL);
-        nk_touch_controls_finger_down(&s_touch, (int64_t)t->fingerID, t->x, t->y,
-                                      touch_view_aspect());
+        nk_touch_controls_finger_down(&s_touch, (int64_t)t->fingerID, x, y, aspect);
         nk_touch_controls_sample(&s_touch, &after, NULL, NULL);
         s_button_pulse |= after & ~before;
         break;
     }
-    case SDL_EVENT_FINGER_MOTION:
-        nk_touch_controls_finger_motion(&s_touch, (int64_t)t->fingerID, t->x, t->y,
-                                        touch_view_aspect());
+    case SDL_EVENT_FINGER_MOTION: {
+        float x = 0.0f, y = 0.0f, aspect = 0.0f;
+        touch_area_point(t, &x, &y, &aspect);
+        nk_touch_controls_finger_motion(&s_touch, (int64_t)t->fingerID, x, y, aspect);
         break;
+    }
     default:   /* SDL_EVENT_FINGER_UP, SDL_EVENT_FINGER_CANCELED */
         nk_touch_controls_finger_up(&s_touch, (int64_t)t->fingerID);
         break;
@@ -2163,6 +2357,7 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
 static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
     SDL_Event ev;
+    sdl3vk_refresh_cutout();
     while (SDL_PollEvent(&ev)) {
         back_key_as_escape(&ev);
         /* Device bookkeeping and quit are the window's own, claimed or not. */
@@ -2192,12 +2387,20 @@ static void poll_input_on_this_stack(void *arg) {
             break;
 #endif
         case SDL_EVENT_GAMEPAD_ADDED:
+            /* Considered even while a remote is open (#4287). A game controller that is
+             * selected takes over from the touch pad: a finger held as it connects lets go,
+             * so no touch button stays held (#4211). */
             pad_consider(ev.gdevice.which);
+            touch_pad_follow_pad();
             break;
         case SDL_EVENT_GAMEPAD_REMOVED:
             if (s_pad && SDL_GetGamepadID(s_pad) == ev.gdevice.which) {
                 SDL_CloseGamepad(s_pad); s_pad = NULL;
+                /* A gamepad still connected takes over, a controller before a remote, so the
+                 * player can answer the pause with it; the touch pad follows the final choice,
+                 * returning when none or only a remote is left. */
                 pad_rescan(ev.gdevice.which);
+                touch_pad_follow_pad();
                 /* The controller in use went away mid-game either way: the game pauses. */
                 pause_request_latch(SDL3VK_PAUSE_REQUEST_PAD_LOST);
             }
@@ -2363,8 +2566,9 @@ static void poll_input_on_this_stack(void *arg) {
     }
     /* Touch controls (#3444 stage 5, #360): the buttons every finger holds, and the touch stick
      * when the controller, the stick keys and the aim all leave the nub centred. Never under
-     * SR_PADSCRIPT. */
-    if (!padscript_active()) {
+     * SR_PADSCRIPT, nor while a game controller is open (#4211): no finger is tracked then
+     * anyway (touch_pad_follow_pad, touch_route), so this check is a second guard by design. */
+    if (!padscript_active() && !s_touch_pad_yields) {
         uint32_t touch_buttons = 0;
         uint8_t touch_lx = 128, touch_ly = 128;
         nk_touch_controls_sample(&s_touch, &touch_buttons, &touch_lx, &touch_ly);
@@ -2547,19 +2751,21 @@ int sdl3vk_input_claimed(void) { return s_claim_sink != NULL; }
  * text input from the guest's VBLANK, on a guest coroutine. */
 static int s_text_area_y0, s_text_area_y1;   /* frame rows kept above a screen keyboard */
 
-int sdl3vk_text_area_rect(const Sdl3VkPresentPlan *plan, float pixels_per_point, int y0, int y1,
-                          int *x, int *y, int *w, int *h) {
-    if (!plan || plan->w <= 0 || plan->h <= 0 || !(pixels_per_point > 0.0f)) return 0;
+static int text_area_rect_scaled(const Sdl3VkPresentPlan *plan, double image_w, double image_h,
+                                 SDL_Point window, int y0, int y1, int *x, int *y, int *w, int *h) {
+    if (!plan || plan->w <= 0 || plan->h <= 0 || !(image_w > 0.0) || !(image_h > 0.0))
+        return 0;
     if (y0 < 0) y0 = 0;
     if (y1 > PSP_H) y1 = PSP_H;
     if (y1 <= y0) return 0;
-    /* Frame rows to swapchain pixels by the picture's own scale, then to window points. */
-    const float top = (float)plan->y + (float)y0 * (float)plan->h / (float)PSP_H;
-    const float bottom = (float)plan->y + (float)y1 * (float)plan->h / (float)PSP_H;
-    const int rx = (int)floorf((float)plan->x / pixels_per_point);
-    const int ry = (int)floorf(top / pixels_per_point);
-    const int rr = (int)ceilf((float)(plan->x + plan->w) / pixels_per_point);
-    const int rb = (int)ceilf(bottom / pixels_per_point);
+    /* Frame rows to swapchain pixels by the picture's own scale, then map each axis to
+     * window points before rounding the rectangle outward. */
+    const double top = plan->y + (double)y0 * plan->h / PSP_H;
+    const double bottom = plan->y + (double)y1 * plan->h / PSP_H;
+    const int rx = (int)floor((double)plan->x * window.x / image_w);
+    const int ry = (int)floor(top * window.y / image_h);
+    const int rr = (int)ceil(((double)plan->x + plan->w) * window.x / image_w);
+    const int rb = (int)ceil(bottom * window.y / image_h);
     if (x) *x = rx;
     if (y) *y = ry;
     if (w) *w = rr - rx;
@@ -2567,10 +2773,32 @@ int sdl3vk_text_area_rect(const Sdl3VkPresentPlan *plan, float pixels_per_point,
     return 1;
 }
 
+int sdl3vk_text_area_rect(const Sdl3VkPresentPlan *plan, float pixels_per_point, int y0, int y1,
+                          int *x, int *y, int *w, int *h) {
+    return text_area_rect_scaled(plan, pixels_per_point, pixels_per_point, (SDL_Point){ 1, 1 },
+                                 y0, y1, x, y, w, h);
+}
+
 void sdl3vk_set_text_area_rows(int y0, int y1) {
     s_text_area_y0 = y0;
     s_text_area_y1 = y1;
 }
+
+#ifdef SR_VIDEOREC_SELFTEST
+/* Intercept only SDL's point query in the setter. A pixel query must still see the real
+ * offscreen drawable, even when the test simulates a high-density window. */
+static SDL_Point s_selftest_text_area_window_size;
+
+static bool selftest_get_window_size(SDL_Window *window, int *w, int *h) {
+    if (s_selftest_text_area_window_size.x > 0) {
+        *w = s_selftest_text_area_window_size.x;
+        *h = s_selftest_text_area_window_size.y;
+        return true;
+    }
+    return SDL_GetWindowSize(window, w, h);
+}
+#define SDL_GetWindowSize selftest_get_window_size
+#endif
 
 /* SDL hands the text input area to Android when the screen keyboard is shown, which pans the
  * window so the area stays above it; set it first. No area set leaves SDL's default. */
@@ -2582,16 +2810,20 @@ static void set_text_input_area(void) {
         return;
     }
     if (!SDL_GetWindowSizeInPixels(s_win, &pw, &ph) || !SDL_GetWindowSize(s_win, &ww, &wh) ||
-        pw <= 0 || ph <= 0 || ww <= 0)
+        pw <= 0 || ph <= 0 || ww <= 0 || wh <= 0)
         return;
     const int dw = s_swap_ext.width ? (int)s_swap_ext.width : pw;
     const int dh = s_swap_ext.height ? (int)s_swap_ext.height : ph;
-    const Sdl3VkPresentPlan plan = sdl3vk_present_plan(s_scaling, PSP_W, PSP_H, dw, dh,
-                                                       (int)s_max_image_dim);
-    if (sdl3vk_text_area_rect(&plan, (float)pw / (float)ww, s_text_area_y0, s_text_area_y1,
+    /* The picture's real place, clear of a display cutout (#4038), so the area is where it is drawn. */
+    const Sdl3VkPresentPlan plan = sdl3vk_window_plan(PSP_W, PSP_H, dw, dh);
+    if (text_area_rect_scaled(&plan, dw, dh, (SDL_Point){ ww, wh }, s_text_area_y0, s_text_area_y1,
                               &area.x, &area.y, &area.w, &area.h))
         (void)SDL_SetTextInputArea(s_win, &area, 0);
 }
+
+#ifdef SR_VIDEOREC_SELFTEST
+#undef SDL_GetWindowSize
+#endif
 
 static void set_text_input_on_this_stack(void *arg) {
     if (*(const int *)arg) {
@@ -2971,6 +3203,23 @@ Sdl3VkPresentPlan sdl3vk_present_plan(int mode, int srcw, int srch, int dw, int 
 int sdl3vk_present_needs_clear(const Sdl3VkPresentPlan *plan, int dw, int dh) {
     if (!plan || dw <= 0 || dh <= 0) return 1;
     return plan->x != 0 || plan->y != 0 || plan->w != dw || plan->h != dh;
+}
+
+Sdl3VkPresentPlan sdl3vk_present_plan_inset(int mode, int srcw, int srch, int dw, int dh,
+                                            Sdl3VkInsets inset, int max_dim) {
+    int l = inset.left > 0 ? inset.left : 0, t = inset.top > 0 ? inset.top : 0;
+    int r = inset.right > 0 ? inset.right : 0, b = inset.bottom > 0 ? inset.bottom : 0;
+    if ((long long)l + r >= dw || (long long)t + b >= dh) l = t = r = b = 0;
+    Sdl3VkPresentPlan p = sdl3vk_present_plan(mode, srcw, srch, dw - l - r, dh - t - b, max_dim);
+    if (p.w <= 0 || p.h <= 0) return p;
+    /* Centred in the whole image, as without a cutout, unless that puts it over a strip. */
+    p.x = (dw - p.w) / 2;
+    if (p.x < l) p.x = l;
+    else if (p.x + p.w > dw - r) p.x = dw - r - p.w;
+    p.y = (dh - p.h) / 2;
+    if (p.y < t) p.y = t;
+    else if (p.y + p.h > dh - b) p.y = dh - b - p.h;
+    return p;
 }
 
 int sdl3vk_wants_fullscreen(const char *value, int android) {
@@ -3571,10 +3820,9 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         }
         if (!show) { why = "nothing to show"; goto fail_acquired; }
 
-        /* fb image -> swapchain, aspect-correct letterbox blit. */
+        /* fb image -> swapchain, aspect-correct letterbox blit, clear of a display cutout. */
         int dw = (int)s_swap_ext.width, dh = (int)s_swap_ext.height;
-        Sdl3VkPresentPlan plan = sdl3vk_present_plan(s_scaling, showw, showh, dw, dh,
-                                                     (int)s_max_image_dim);
+        Sdl3VkPresentPlan plan = sdl3vk_window_plan(showw, showh, dw, dh);
         barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -4470,6 +4718,7 @@ static void shutdown_on_this_stack(void *unused) {
         s_inst = VK_NULL_HANDLE;
     }
     if (s_pad)         { SDL_CloseGamepad(s_pad); s_pad = NULL; }
+    touch_pad_follow_pad();
     if (s_win)         { SDL_DestroyWindow(s_win); s_win = NULL; }
     s_mouse_captured = false;                      /* the window took its grab with it */
     s_mouse_held = 0;                              /* and no click outlives it */

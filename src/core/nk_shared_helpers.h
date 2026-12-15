@@ -170,14 +170,16 @@ int nk_render_path_event_format(const NkRenderPath *path, char *out, size_t out_
  * malformed feature list. An absent list means zero; unknown feature names are ignored so a
  * newer runtime does not hide a known fallback or known missing feature from this player. */
 bool nk_render_path_event_parse(const char *line, NkRenderPath *out);
-/* One requested FSR 1 pass could not be initialized. A supported pass that is
- * idle for an equal-size frame has no refusal. The reasons are wire tokens. */
+/* A requested FSR 1 pass could not start or process a frame. A supported pass
+ * idle for an equal-size frame has no refusal. UNKNOWN is a reason from another
+ * runtime build that we can read as a refusal but never write. */
 typedef enum {
     NK_FSR1_REFUSAL_NONE = 0,
     NK_FSR1_REFUSAL_QUEUE_NO_COMPUTE,
     NK_FSR1_REFUSAL_STARTUP,
     NK_FSR1_REFUSAL_IMAGE_LIMIT,
     NK_FSR1_REFUSAL_IMAGE_ALLOCATION,
+    NK_FSR1_REFUSAL_UNKNOWN,
 } NkFsr1Refusal;
 
 const char *nk_fsr1_refusal_event(NkFsr1Refusal reason);
