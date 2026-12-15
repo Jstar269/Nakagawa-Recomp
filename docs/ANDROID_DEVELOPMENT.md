@@ -502,6 +502,13 @@ two folders. The file is a ZIP archive that holds the same two folders and regul
 moving the package to the phone as one file. The two folders are still there, and the copy steps
 above are unchanged. Opening the file on the handheld is not in the player yet.
 
+The archive is a snapshot of the two folders at the moment it is written. A later export without
+`--android-archive` leaves an existing `<disc-id>.nkandroid` file in place and warns that it no
+longer matches the folders; build again with `--android-archive` to replace it, or delete the file
+if you do not need it. If writing a new archive fails, the build stops and an earlier archive, if
+present, is kept unchanged. A failed fresh promotion removes the previous package backup it parked
+in the cache instead of leaving a `previous-android-*` folder behind.
+
 The PC player runs the same build from a game's page: **Build for Android (Experimental)** opens
 a dialog where **Choose APK** picks the APK and **Build** starts it. The build runs in the
 dialog, never in the PC build's card or the PC package's status, and logs to
