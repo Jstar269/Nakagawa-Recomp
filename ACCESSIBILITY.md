@@ -31,11 +31,14 @@ written design system, [`docs/PLAYER_UI_DESIGN.md`](docs/PLAYER_UI_DESIGN.md). I
   ([#4563](https://github.com/Jstar269/nakagawa-recomp/issues/4563)). The design record's
   [Known shortfalls](docs/PLAYER_UI_DESIGN.md#known-shortfalls) table lists the pairs below their target in the
   Standard theme, with each ratio and where it is drawn.
-- **Targets.** These sizes are layout pixels. Standard buttons are at least 44 pixels high and small controls 34, at
-  every *Text size*: a larger text size does not make them larger. The small controls include the library's FIND,
-  SORT and page buttons and the buttons on its update, disc check and rebuild notices; the on-screen keyboard's keys;
-  the value and `-` / `+` buttons on the rows of Settings and its Controls page; and secondary buttons on other
-  screens, such as the setup wizard's font buttons. What reaches the screen depends on the window:
+- **Targets.** These sizes are layout pixels. At Standard text, buttons are at least 44 pixels high and small
+  controls 34. Most buttons keep that height at every *Text size*; a few controls grow to hold larger text, such as
+  the character keys of the launcher's on-screen keyboard, which are 34 pixels at Standard, 42 at Large and 50 at
+  Larger. The small controls include the library's FIND, SORT and page buttons and the buttons on its update, disc
+  check and rebuild notices; the on-screen keyboard's keys; the value and `-` / `+` buttons on the rows of the main
+  Settings page and the Controls page; and secondary buttons on other screens, such as the setup wizard's font
+  buttons. The value buttons of *Settings > Accessibility* are full-size, 44 pixels. What reaches the screen depends
+  on the window:
   - The launcher keeps its 1280 x 720 layout. In a window that holds it, a layout pixel is at least one screen
     pixel, and Interface size (or, on Automatic, Windows' *Scale*) makes it larger, and so makes the targets
     larger, only as far as the window allows. A smaller window draws the layout smaller: in a window of 960 x 540
@@ -73,44 +76,53 @@ values as a guide for the launcher only.
   the bottom face button to select, the right face button to go back, shoulder buttons to switch tabs.
 - **Prompts match what you are using.** The prompt bar at the bottom of each screen shows keyboard keycaps, or the
   button glyphs of your controller as it reports them (letters or shapes). It switches the moment a pad connects or
-  you press a key, and falls back when the pad disconnects. The top bar names the active set.
+  you press a key, and falls back when the pad disconnects. The top bar names the active set. After you tap a touch
+  screen, the prompt bar shows its actions as buttons to tap instead (a tap on a control selects it), the top bar
+  says TOUCH, and the focus ring is hidden until you use a key, the mouse or a controller again; Android's back
+  button is Back.
 - **Controller remapping for games.** *Settings > Controls* lets you rebind each PSP button to a gamepad input or a
   key, choose which stick is the PSP's analog stick, change the dead zones and trigger threshold, and calibrate the
-  stick. An input another PSP button already uses moves to that button in exchange, and the page says which button
-  now has what.
+  stick. The PSP button you chose gets the input you press. If another PSP button already used that input, that
+  button gets your chosen button's previous input in exchange, and the page says which button now has what.
 - The setup wizard works with keyboard, mouse or controller alone, and its default focus is the safe action (Enter
   on the first screen never flips a switch).
 - Game text-entry prompts (the PSP on-screen keyboard) open a keyboard the player draws in the game window: the
-  D-pad or arrow keys move, Cross or Enter types the highlighted key, Start is OK and Circle is CANCEL, and a hardware
-  keyboard types directly. Like the launcher, it exposes nothing to a screen reader. Only where the window cannot
+  D-pad or arrow keys move, Cross or Enter types the highlighted key, Start or Tab is OK and Circle or Esc is CANCEL,
+  and a hardware keyboard types directly. Like the launcher, it exposes nothing to a screen reader. Only where the window cannot
   draw it does Windows show its own input box instead.
 
 ### Seeing the launcher
 
 - **Two dark themes.** Standard, the default, has a near-black ground and light text: its secondary text is 7.6:1
-  against the ground, and its focus ring, in the brand blue, is 7.2:1 against the ground and at least 6.1:1 against
-  any surface it surrounds. A second theme, Nami, deep blue-green, is unlocked by a hidden code in the launcher;
+  against the ground. Its focus ring, in the brand blue, is drawn just outside the focused control, so the contrast
+  depends on what lies under it: 7.2:1 on the ground and at least 6.1:1 on the launcher's panels, but 4.4:1 where it
+  crosses the brightest part of the moving background waves. The design record also measures 3.7:1 for the in-game
+  menu's ring over a white game picture. A second theme, Nami, deep blue-green, is unlocked by a hidden code in the launcher;
   once it is, *Settings > Accessibility > Theme* chooses between them. Nami's text measures lower: its secondary
   text is 6.4:1 against its ground, and its fainter text is lower than Standard's (see Contrast, above).
 - **Fonts** are the project's own open fonts (Geist, Geist Mono, Chakra Petch, with Noto Sans JP as a fallback,
   all SIL Open Font License). Body text is 15 pixels at 100% scale. The Latin and Japanese scripts are covered;
   other scripts may show as missing glyphs.
-- **The window resizes.** The layout reflows by width: the grid goes from one to six columns, margins narrow below
-  900 pixels, and there is a minimum window size.
+- **The window resizes,** down to a minimum size. The launcher lays its screens out for at least 1280 x 720 layout
+  pixels: a smaller window draws that layout smaller (see Targets, above), and a wider one gives the layout more
+  room. The library, for example, shows four game cards in a row in a 1280-pixel layout at Standard text, up to six
+  in a wider window, and fewer at a larger *Text size*.
 - **Interface size.** *Settings > Accessibility > Interface* follows Windows' "Scale" setting by default
   (Automatic), or makes text and targets 100, 125, 150 or 200% as large. The launcher keeps its 1280 x 720 layout,
   so a larger size needs a larger window: 150% needs 1920 x 1080, as launcher fullscreen (F11) on a 1080p screen.
   It is saved as `interface_size` in the player's `settings.json` (0 is Automatic).
 - **Text size.** *Settings > Accessibility > Text size* makes the launcher's text Standard (100%), Large (125%) or
-  Larger (150%) without growing the rest of the layout, in any window size. Controls keep their size, and the
-  screens make room for the text: columns widen, rows of buttons wrap, the Library shows fewer, wider cards, and a
+  Larger (150%) without growing the rest of the layout, in any window size. Most controls keep their size, a few
+  grow to hold their text (see Targets, above), and the screens make room for the text: columns widen, rows of buttons wrap, the Library shows fewer, wider cards, and a
   page or card that no longer fits between the bars scrolls. It is saved as `text_size` in `settings.json` (100,
   125 or 150). The in-game overlay keeps its own text at 100%.
 - **High-contrast focus.** *Settings > Accessibility > Contrast* draws the focus ring in white between black
   lines, so it shows on any background. Automatic, the default, turns it on while Windows uses a contrast theme. It
-  is saved as `high_contrast_focus` (`auto`, `on` or `off`).
+  is saved as `high_contrast_focus` (`auto`, `on` or `off`). It applies to the launcher only: the in-game menu keeps
+  its ordinary ring.
 - **Reduce motion.** *Settings > Accessibility > Motion* holds the animated background waves still and turns pulses
-  and sweeps into cuts. Automatic, the default, follows Windows' *Animation effects* setting and, on Android,
+  and sweeps into cuts. It also applies to the player's in-game menu, where the focus ring then cuts from entry to
+  entry instead of easing, but not to the game itself. Automatic, the default, follows Windows' *Animation effects* setting and, on Android,
   *Remove animations* (#4027). It is saved as `reduce_motion_choice` (`auto`, `on` or `off`); `reduce_motion` is
   still written, true only for On, for older players. A file from an older player keeps its On, and its Off, which
   was the default, becomes Automatic.
@@ -153,7 +165,7 @@ We know about each of these. They are open work, not a promise of dates. Each is
 | **No light theme and no colour-blind palette.** | Both launcher themes are dark. Status is already word-and-shape, so meaning is kept, but you cannot choose colours beyond the two themes. | None. |
 | **Launcher shortcuts are fixed.** The in-game keys mirror a PSP by default (`X`, `Z`, `A`, `S`, `Q`, `W`, Enter, Shift, arrow keys; see [`docs/SETUP.md`](docs/SETUP.md)), and you can change them on the Controls page in Settings (choose **KEYBOARD**, [#1467](https://github.com/Jstar269/nakagawa-recomp/pull/1467)). The launcher's own keys, and Esc, F1 and F3 in a game, can't be changed. | Moving around the launcher with other keys needs a controller or an external remapping tool. | Use a controller (any SDL3 pad), or a system-level key remapper. |
 | **No captions, subtitles or transcripts.** The player shows whatever a game shows. Spoken or musical content in a game is not captioned. | If a game relies on sound for information, the player adds nothing to replace it. | None. |
-| **No photosensitivity protection.** The player does not limit flashing or motion in a running game. Reduce motion affects the launcher only. | A game that flashes will flash. | Check the game's own content warnings before playing. |
+| **No photosensitivity protection.** The player does not limit flashing or motion in a running game. Reduce motion affects the launcher and the player's in-game menu, not the game. | A game that flashes will flash. | Check the game's own content warnings before playing. |
 | **Launcher text is English only.** | English is the only shipped catalog. | Contributors can [add launcher strings or test a translation](CONTRIBUTING.md#launcher-strings). |
 | **No full accessibility audit in CI.** The layout checks catch focus, spacing and alignment regressions, and the player UI tests check the design record's contrast figures and step the Accessibility settings with the keyboard, but nothing checks for every barrier. | A new barrier can land unnoticed. | Report it (below). |
 | **No testing with assistive technology and no user research.** We have not tested with screen readers, magnifiers, switch devices or voice control, and we have not worked with disabled users. | Unknown barriers exist. | Report what you find. |
@@ -163,10 +175,10 @@ We know about each of these. They are open work, not a promise of dates. Each is
 | Environment | Status |
 | --- | --- |
 | Windows 11 x64 with a Vulkan-capable GPU, SDL3 | Supported: this is where the player is built and used today. |
-| Linux x64 (Ubuntu 24.04) | A development player and runtime you build from source ([`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md)). Hosted CI builds them and checks them without a display: the player's UI flows, staging a source-owned demo disc, and the two showcase demos with dummy video and audio. The same headless run includes the player UI tests that step the Accessibility settings (Interface size, Text size, high-contrast focus, Reduce motion) with the keyboard and check that each is saved and that focus returns to its row. Interactive use on a Linux desktop, Steam Deck, and use with assistive technology on Linux have not been verified. There is no Linux player release yet; the [v0.1.0 draft notes](docs/RELEASE_NOTES_v0.1.0.md) describe an Experimental Linux x64 archive, to be published only if it passes its release checks. |
+| Linux x64 (Ubuntu 24.04) | A development player and runtime you build from source ([`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md)). Hosted CI builds them and checks them without a display: the player's UI flows, staging a source-owned demo disc, and the two showcase demos with dummy video and audio. The same headless run includes the player UI tests that step the Accessibility settings (Interface size, Text size, high-contrast focus, Reduce motion) with the keyboard and check that the choices are saved and that Back returns focus to the Accessibility row in Settings. Interactive use on a Linux desktop, Steam Deck, and use with assistive technology on Linux have not been verified. There is no Linux player release yet; the [v0.1.0 draft notes](docs/RELEASE_NOTES_v0.1.0.md) describe an Experimental Linux x64 archive, to be published only if it passes its release checks. |
 | Android | In progress. The launcher builds for arm64 devices, and for the x86_64 emulator as a development route. The showcase demos are packaged for arm64 only and have run in the emulator under ARM translation ([`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md)). There is no Android player release yet; the [v0.1.0 draft notes](docs/RELEASE_NOTES_v0.1.0.md) describe an Experimental launcher-only APK. Playing a game exported unchanged from a PC has not yet been verified on a physical Android device. |
 | macOS and consoles | No player to download. Some are planned or in progress ([`docs/PLATFORMS.md`](docs/PLATFORMS.md)); none has been checked for accessibility. |
-| Input | Keyboard and mouse; SDL3 gamepads. Touch, eye tracking, switch and voice devices have not been tested for accessibility. |
+| Input | Keyboard and mouse; SDL3 gamepads; touch screens, such as an Android phone's, where the prompt bar becomes buttons to tap (see Input, above). Touch, eye tracking, switch and voice devices have not been tested for accessibility. |
 | Assistive technology | None tested. A tool that works at the operating-system level (a magnifier, a key remapper, an on-screen keyboard) may help, but we have not verified any. |
 
 ## Contributing accessibly
