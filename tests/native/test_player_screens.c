@@ -9501,6 +9501,73 @@ static const NkUiDrawCmd *find_command(const NkUiDrawList *list, NkUiId id, int 
     return NULL;
 }
 
+/* The build card borrows its four lines from the session's output ring. */
+static void test_build_output_lines(void) {
+    static const struct { int w, h, pct; } sizes[] = {{1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
+    static const struct { const char *raw, *shown; } cases[] = {
+        {"[preflight] PASS: Files ready", "✓ Files ready"},
+        {"[compile] START: Building café", "◆ Building café"},
+        {"[compile] FAIL: Missing part: end", "× Missing part: end"},
+        {"[build] CANCEL: Still raw", NULL},
+        {"[", NULL}, {"[compile", NULL}, {"[] PASS: Missing stage", NULL},
+        {"[compile] START: ", NULL}, {"[compile] FAIL:", NULL},
+        {"[unreasonably_long_stage_name_over_31] PASS: Keep", NULL},
+        {"[compile] PASS:  ", NULL}, {"[café] PASS: Raw", NULL}, {"[compile] PASS:No space", NULL},
+        {"[compile] FAIL: A very long reason must wrap and still show its final words "
+         "including the file name that tells the player exactly what went wrong. LAST_FILE",
+         "× A very long reason must wrap and still show its final words "
+         "including the file name that tells the player exactly what went wrong. LAST_FILE"},
+        {"unrecognised_0123456789012345678901234567890123456789012345678901234567890123456789"
+         "0123456789012345678901234567890123456789012345678901234567890123456789_END", NULL},
+    };
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        NkUiViewport vp = launcher_viewport(sizes[i].w, sizes[i].h, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&vp);
+        NkUiTextBackend text = screen_test_text_backend();
+        NkUiConfig config = {0};
+        PlayerUiBuildModel model = {0};
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create build output UI");
+        if (!ui) continue;
+        vp.text_size_pct = sizes[i].pct;
+        nk_ui_set_viewport(ui, &vp);
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        model.title_line = "Synthetic build";
+        model.stage = 2;
+        for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); ++k) {
+            char raw[PACKAGE_BUILD_LINE_LEN], shown[PACKAGE_BUILD_LINE_LEN + 1];
+            const char *want = cases[k].shown ? cases[k].shown : cases[k].raw;
+            snprintf(raw, sizeof(raw), "%s", cases[k].raw);
+            model.lines[0] = raw;
+            model.line_count = 1;
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_build(ui, &model);
+            const NkUiDrawList *draw = end_frame(ui);
+            /* Clay consumes the separating space at a word wrap. A long
+               unbroken token, by contrast, must rejoin without spaces. */
+            static char dump[CASE_DUMP_CAP];
+            char quoted[PACKAGE_BUILD_LINE_LEN + 2];
+            snprintf(quoted, sizeof(quoted), "\"%s\"", want);
+            CHECK(draw_text_of(draw, FLOW_ID_LOG + 1u, shown, sizeof(shown)) &&
+                      (strcmp(shown, want) == 0 ||
+                       (dump_frame(ui, dump, sizeof(dump)) < sizeof(dump) &&
+                        dump_says(dump, quoted))), want);
+            CHECK(strcmp(raw, cases[k].raw) == 0, "drawing leaves the borrowed build line byte-identical");
+            if (cases[k].shown && strstr(raw, "] FAIL: ")) {
+                CHECK(find_command(draw, FLOW_ID_LOG + 1u, NK_UI_DRAW_TEXT, nk_ui_theme(ui)->error),
+                      "the marked failure reason uses danger text");
+            } else {
+                CHECK(find_command(draw, FLOW_ID_LOG + 1u, NK_UI_DRAW_TEXT, nk_ui_theme(ui)->muted),
+                      "ordinary progress and unknown lines keep the normal log colour");
+            }
+        }
+        nk_ui_destroy(ui);
+    }
+}
+
 static void test_wizard_summary_fits_the_card(void) {
     static const int widths[] = {960, 1280};
     static const int text_sizes[] = {90, 100, 125, 150};
@@ -14061,6 +14128,7 @@ int main(int argc, char **argv) {
     test_android_fonts_offer_no_psp_search();
     test_safe_area_pixel_rect();
     test_library_touch_prompts();
+    test_build_output_lines();
     test_build_bar_shows_compiled_parts();
     test_library_demos();
     test_library_render_notices();

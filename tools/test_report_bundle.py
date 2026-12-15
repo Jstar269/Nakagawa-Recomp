@@ -344,6 +344,26 @@ class BundleTests(unittest.TestCase):
         path = rb.write_bundle(plan, self.base / "reports", now=NOW)
         return zipfile.ZipFile(path)
 
+    def test_build_lines_stay_raw_in_logs_and_problem_reports(self) -> None:
+        from nk_cli import _BuildProgressReporter  # noqa: PLC0415
+
+        log = self.fx.logs / "build_TEST00001.log"
+        reporter = _BuildProgressReporter(None, log)
+        try:
+            reporter.report("preflight", "PASS", "Files ready")
+            reporter.report("compile", "START", "Compiling")
+            reporter.report("compile", "FAIL", "Missing part: end")
+        finally:
+            reporter.close()
+        expected = os.linesep.join(("[preflight] PASS: Files ready", "[compile] START: Compiling",
+                                    "[compile] FAIL: Missing part: end", "")).encode()
+        self.assertEqual(log.read_bytes(), expected)
+        # The report takes player output, never standalone build logs.
+        (self.fx.logs / "player-output.txt").write_bytes(log.read_bytes())
+        with self.written(build(self.fx.inputs())) as archive:
+            self.assertNotIn("logs/" + log.name, archive.namelist())
+            self.assertEqual(archive.read("logs/player-output.txt"), expected)
+
     def test_expected_files_are_present(self) -> None:
         plan = build(self.fx.inputs())
         with self.written(plan) as archive:

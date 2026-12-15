@@ -8,9 +8,47 @@
 #include "nk_ui_text.h"
 #include "nk_ui_widgets.h"
 #include "scr_shared.h"
+#include "package_builder.h"
 
 #include <stdio.h>
 #include <string.h>
+
+/* package_builder_apply_event writes "[stage] STATUS: message". Only the
+   display borrows the sentence. Leave unfamiliar output and the ring alone. */
+static const char *build_display_line(const char *raw, char marked[PACKAGE_BUILD_LINE_LEN],
+                                      NkUiTextStyle *text, const NkUiTheme *theme) {
+    if (raw[0] != '[') return raw;
+    size_t end = 1u;
+    /* A progress event holds at most 31 bytes of stage name. */
+    while (end < sizeof(((PackageProgressEvent *)0)->stage) && raw[end] != ']') {
+        unsigned char c = (unsigned char)raw[end];
+        if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+            !(c >= '0' && c <= '9') && c != '_' && c != '-') return raw;
+        ++end;
+    }
+    if (end == 1u || raw[end] != ']') return raw;
+    const char *message = raw + end + 1u;
+    const char *mark;
+    bool failed = false;
+    if (strncmp(message, " PASS: ", 7u) == 0) {
+        mark = FLOW_MARK_CHECK;
+        message += 7;
+    } else if (strncmp(message, " START: ", 8u) == 0) {
+        mark = FLOW_MARK_DIAMOND " ";
+        message += 8;
+    } else if (strncmp(message, " FAIL: ", 7u) == 0) {
+        failed = true;
+        mark = FLOW_MARK_CROSS " ";
+        message += 7;
+    } else {
+        return raw;
+    }
+    if (!message[0] || message[0] == ' ' || message[0] == '\t') return raw;
+    int n = snprintf(marked, PACKAGE_BUILD_LINE_LEN, "%s%.*s", mark, PACKAGE_BUILD_LINE_LEN, message);
+    if (n < 0 || n >= PACKAGE_BUILD_LINE_LEN) return raw;
+    if (failed) text->rgba = theme->error;
+    return marked;
+}
 
 PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model) {
     static const char *const stages[4] = {NK_UI_STR(BUILD_PREFLIGHT), NK_UI_STR(BUILD_EXTRACT), NK_UI_STR(BUILD_COMPILE), NK_UI_STR(BUILD_PACKAGE)};
@@ -108,18 +146,24 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
                    nk_ui_text_clamp(ui, model->queue_line, &text, inner, 1), &text);
     }
     {
-        NkUiLayout log = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fixed(104.0f),
+        NkUiLayout log = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
                                      2.0f);
         NkUiStyle style = scr_flow_box_style(theme, 0x080B0FFFu);
+        /* Keep the four-line box, growing inside the scrolling dialog for long output. */
+        log.height.min = 104.0f;
         log.padding_top = log.padding_bottom = 10.0f;
         log.padding_left = log.padding_right = 14.0f;
         if (nk_ui_begin_container(ui, FLOW_ID_LOG, &log, &style)) {
             NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
             text.line_height = 20.0f;
             for (size_t i = 0u; i < model->line_count && i < 4u; ++i) {
+                char marked[PACKAGE_BUILD_LINE_LEN];
+                NkUiTextStyle row = text;
+                row.wrap = true;
+                const char *line = build_display_line(safe_text(model->lines[i], " "), marked,
+                                                      &row, theme);
                 nk_ui_text(ui, (NkUiId)(FLOW_ID_LOG + 1u + (NkUiId)i),
-                           nk_ui_text_clamp(ui, safe_text(model->lines[i], " "), &text,
-                                            inner - 28.0f, 1), &text);
+                           nk_ui_text_break(ui, line, &row, inner - 28.0f), &row);
             }
             if (model->line_count == 0u) {
                 nk_ui_text(ui, FLOW_ID_LOG + 8u, NK_UI_STR(BUILD_WAITING_FOR_OUTPUT), &text);
