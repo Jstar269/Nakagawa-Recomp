@@ -9570,8 +9570,9 @@ class NativePlayerUiTests(unittest.TestCase):
     TITLE_PLAY_OPTIONS = str(0x200B)
     ENHANCED_PAGE_PART = str(0x4543)  # Settings > Enhanced's first part row, texture filtering
     OPEN_FIRST = ("WAIT_MS=300", FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
-    # From the title page's first focus, Down reaches the ENHANCEMENTS card's Play mode button;
-    # Right from there is Enhanced options.
+    # From PLAY, one Down reaches Play mode when the Fonts note is absent.
+    # With the note, the first Down reaches Get fonts and the second reaches Play mode.
+    # Right from Play mode reaches Enhanced options.
     DOWN_TO_PLAY_MODE = ("KEY_DOWN", "WAIT_MS=80")
     DOWN_PAST_FONTS = DOWN_TO_PLAY_MODE * 2
     TO_PLAY_OPTIONS = ("KEY_RIGHT", "WAIT_MS=80")

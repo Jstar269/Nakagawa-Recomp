@@ -2705,6 +2705,12 @@ static bool build_title_golden(char *out, size_t cap, size_t *used) {
         }
     }
     fixture = k_titles[0];
+    model.font_note_text = PLAYER_FONT_NOTE_TEXT;
+    if (!append_case(out, cap, used, "title-ready-with-fonts", ui, NULL, &model)) {
+        nk_ui_destroy(ui);
+        return false;
+    }
+    model.font_note_text = NULL;
     {
         /* The package card while a game starts and while it runs (#1297, #1298). */
         static const struct { PlayerUiPackageState state; const char *name; } live[] = {
@@ -9539,11 +9545,37 @@ static void test_title_play_then_fonts(void) {
                      sizes[i].w, sizes[i].h, step, order[step], nk_ui_focused(ui));
             CHECK(nk_ui_focused(ui) == order[step], why);
             if (!step) {
+                NkUiRect body, play, back, fonts;
+                CHECK(nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x20u), &body) &&
+                          nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_PRIMARY, &play) &&
+                          rect_inside(play, body) &&
+                          rect_inside(play, (NkUiRect){0, 0, scale.logical_w, scale.logical_h}) &&
+                          find_command(draw, PLAYER_UI_ID_TITLE_PRIMARY, NK_UI_DRAW_TEXT, 0u),
+                      "PLAY is fully visible in the title body at rest with Fonts shown");
+                /* Back is last, even when the action buttons wrap. */
+                CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_BACK, &back) &&
+                          nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x78u), &fonts) &&
+                          fonts.y >= back.y + back.h,
+                      "the Fonts card starts below the last action button");
                 CHECK(find_command(draw, header, NK_UI_DRAW_RECTANGLE, 0u) &&
                           !find_command(draw, package, NK_UI_DRAW_RECTANGLE, 0u),
                       "READY appears under the title alone");
             }
         }
+        PlayerUiTitle older = k_titles[0];
+        char warning[32];
+        older.library_status = "Out of date";
+        older.status_marker = "▲";
+        older.status_rgba = nk_ui_theme_n1()->warning;
+        older.rebuild_offered = true;
+        model.title = &older;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        const NkUiDrawList *draw = end_frame(ui);
+        CHECK(find_command(draw, package, NK_UI_DRAW_RECTANGLE, 0u) &&
+                  draw_text_of(draw, nk_ui_child_id(package, 2u), warning, sizeof(warning)) &&
+                  strcmp(warning, "OUT OF DATE") == 0,
+              "a playable older build keeps OUT OF DATE on the package card beside Rebuild");
         model.title = &k_titles[1];
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_title(ui, &model);
