@@ -4343,9 +4343,9 @@ def _check_alignment_report(case: unittest.TestCase, variable: str, where: Path,
 class AndroidApkPageAlignmentTests(unittest.TestCase):
     """Every arm64 library a built APK ships is aligned for 16 KB pages, and the APK passes
     `zipalign -c -P 16 -v 4` (#4544). Hosted CI builds no release APK, so this runs where the
-    release APK is built (docs/ANDROID_DEVELOPMENT.md, "The release APK"). Without NK_ANDROID_APK,
-    zipalign or an arm64 library it reports NOT_RUN as a skip; NK_ANDROID_ALIGNMENT_REQUIRED=1 makes
-    each a failure."""
+    release APK is built (docs/ANDROID_DEVELOPMENT.md, "The release APK"). Without NK_ANDROID_APK
+    or zipalign it reports NOT_RUN as a skip, and NK_ANDROID_ALIGNMENT_REQUIRED=1 makes each a
+    failure. An APK that is supplied but holds no arm64 library fails either way."""
 
     def test_every_arm64_library_in_the_apk_is_aligned_for_16_kb_pages(self) -> None:
         apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
