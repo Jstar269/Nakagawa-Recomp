@@ -10843,6 +10843,8 @@ static void test_setting_label_holds_a_long_value(void) {
    warns that disc images can be deleted, and keeps the saves unless their box is ticked. */
 static void test_remove_from_library(void) {
     static char dump[CASE_DUMP_CAP];
+    static const char disc_warning[] = "Removing this game can delete disc images. "
+                                       "Back up any image you want to keep before removing the game.";
     static const PlayerUiRemoveItem items[] = {
         {"Built package", 3u * 1024u * 1024u}, {"Build cache", 512u * 1024u},
         {"Disc files Nakagawa copied", 40u * 1024u * 1024u}
@@ -10905,10 +10907,11 @@ static void test_remove_from_library(void) {
               strstr(dump, "40.0 MB") != NULL,
           "the dialog lists each item with its size");
     CHECK(strstr(dump, "LISTED FILE SIZE: 43.5 MB") != NULL, "the dialog totals the files listed");
-    CHECK(strstr(dump, "Removing this game can delete disc images.") != NULL,
-          "the dialog warns that removing the game can delete disc images");
+    CHECK(dump_says(dump, disc_warning),
+          "the dialog warns to back up disc images before removing the game");
     CHECK(strstr(dump, "Your saves stay.") != NULL &&
-              strstr(dump, "backs up saves before deleting them") == NULL,
+              !dump_says(dump, "backs up saves before deleting them") &&
+              !dump_says(dump, "will be deleted too"),
           "the saves box starts unticked and the saves stay");
     action = activate_remove_button(PLAYER_UI_ID_REMOVE_CONFIRM, &remove);
     CHECK(action.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM && action.title_index == 3u &&
@@ -10931,8 +10934,9 @@ static void test_remove_from_library(void) {
     (void)player_ui_screen_remove(ui, &remove);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "Nakagawa backs up saves before deleting them.") != NULL,
-          "a ticked box explains the backup before deletion");
+    CHECK(dump_says(dump, "Nakagawa backs up saves before deleting them. "
+                         "Shared saves and saves it cannot match to this game can stay."),
+          "a ticked saves box explains the backup and which saves can stay");
     action = activate_remove_button(PLAYER_UI_ID_REMOVE_CONFIRM, &remove);
     CHECK(action.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM &&
               (unsigned)action.primary == PLAYER_UI_REMOVE_ALSO_SAVES,
@@ -10946,6 +10950,8 @@ static void test_remove_from_library(void) {
     CHECK(strstr(dump, "This can remove the copied disc and decrypted files,") != NULL &&
               strstr(dump, "including files you added.") != NULL,
           "a ticked disc copy box warns about manually added files too");
+    CHECK(dump_says(dump, disc_warning),
+          "the disc-image backup warning still shows with the disc copy box ticked");
     /* Audit F-7ec512c1: the ticked disc copy (5.0 MB) is freed too, so the total counts
        it. Failing-before: the total stayed at the built files' 43.5 MB. */
     CHECK(strstr(dump, "LISTED FILE SIZE: 48.5 MB") != NULL &&
@@ -10987,7 +10993,7 @@ static void test_remove_from_library(void) {
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "no built files listed for removal.") != NULL &&
               strstr(dump, "No saves are listed for removal.") != NULL &&
-              strstr(dump, "Removing this game can delete disc images.") != NULL,
+              dump_says(dump, disc_warning),
           "a game with nothing listed says so and keeps the disc-image warning");
     remove.imported_discs[0] = "first.iso";
     remove.imported_discs[1] = "second.iso";
@@ -10998,7 +11004,7 @@ static void test_remove_from_library(void) {
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Imported disc copy to delete: first.iso") != NULL &&
               strstr(dump, "Imported disc copy to delete: second.iso") != NULL &&
-              strstr(dump, "Removing this game can delete disc images.") != NULL,
+              dump_says(dump, disc_warning),
           "each imported disc copy Remove deletes is named, beside the disc-image warning");
     CHECK(strstr(dump, "Built package") != NULL && strstr(dump, "3.0 MB") != NULL &&
               strstr(dump, "Build cache") != NULL && strstr(dump, "512.0 KB") != NULL,
@@ -11211,9 +11217,10 @@ static void test_saves_dialog(void) {
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Restore the backup from 2026-11-04 13:58:44?") != NULL &&
-              strstr(dump, "backs up this game's current saves") != NULL &&
+              dump_says(dump, "Nakagawa backs up this game's current saves before restoring. "
+                              "On the shared Memory Stick, it skips existing saves that another game uses.") &&
               strstr(dump, "BACK UP SAVES") == NULL,
-          "Restore asks first, says the saves now are kept, and holds the card");
+          "Restore asks first, explains backup before restore and the shared-save skip, and holds the card");
     action = activate_saves_button(PLAYER_UI_ID_SAVES_CONFIRM, &saves);
     CHECK(saves_op(action) == PLAYER_UI_SAVES_CONFIRM, "the question's Restore confirms");
     action = activate_saves_button(PLAYER_UI_ID_SAVES_CANCEL, &saves);
@@ -12756,8 +12763,10 @@ static void test_disc_verify_line_badge_and_note(void) {
         (void)end_frame(ui);
         (void)dump_frame(ui, dump, sizeof(dump));
         CHECK(strstr(dump, "image of this disc in your library uses them.") != NULL &&
-                  strstr(dump, "No saves are listed for removal.") == NULL &&
-                  strstr(dump, "no built files listed for removal") == NULL,
+                  !dump_says(dump, "No saves are listed for removal.") &&
+                  !dump_says(dump, "no built files listed for removal") &&
+                  !dump_says(dump, "This game has no saves.") &&
+                  !dump_says(dump, "has not built anything"),
               "the dialog says the shared files and saves stay");
         nk_ui_destroy(ui);
     }
