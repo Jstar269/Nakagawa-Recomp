@@ -6501,10 +6501,10 @@ static void sched_pause_end(uint64_t t0, int reason) {
  * or holding its title bar, keeps the thread inside the system's move/size loop for as long as
  * the button is down, and the pump returns only on release. The game's guest threads are fibers
  * of that thread, so nothing ran for the hold. Only a hold the window system reports from inside
- * the pump counts (sched_host_pump_held: SDL's live-resize expose); a pump that is merely slow
- * (a driver stall, a fullscreen sync) and reports nothing stays guest time, as it always was.
+ * the pump counts (sched_host_pump_held); a pump that is merely slow (a driver stall, a fullscreen
+ * sync) and reports nothing stays guest time, as it always was.
  * A pump that reports a hold was held from its entry: the system's loop took the thread inside
- * that call, and SDL's first report comes some milliseconds into it (about 11 ms on Windows). So
+ * that call, and a report from a live-resize expose can arrive after the loop has started. So
  * the clocks are read when the outermost pump is entered and again when it returns, and the
  * pause accounting (sched_pause_exclude) takes that whole interval out of the guest timeline:
  * guest time, display counts, waits and timers resume where they stood, and no display-timing
@@ -6531,7 +6531,7 @@ void sched_host_pump_enter(void) {
     }
 }
 
-/* Called from inside the held pump (an SDL event watch, on the pumping thread), once per
+/* Called from inside the held pump (by the presenter on the pumping thread), once per
  * outermost pump. It marks the pump held and stops the audio device so the queue does not drain
  * into silence. The device's own lock is the only lock that takes, and the device thread's pull
  * callback takes no runtime lock (audio_sdl3.c sr_audio_pull_callback), so it cannot wait on the

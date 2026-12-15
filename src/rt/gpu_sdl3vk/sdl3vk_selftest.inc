@@ -2002,6 +2002,75 @@ static void watch_test_inside(void) {
     watch_test_push_expose(id, 1);        /* this window's live resize */
 }
 
+static void watch_test_reset(void) {
+    s_watch_test_n = 0;
+    memset(s_watch_test_order, 0, sizeof s_watch_test_order);
+    s_watch_test_held_at_leave = 0;
+    s_watch_test_ignored_ok = 0;
+}
+
+#ifdef _WIN32
+static HWND s_watch_test_hwnd, s_watch_test_other_hwnd;
+static int s_watch_test_markers, s_watch_test_held_at_entry;
+
+static bool SDLCALL watch_test_count_markers(void *userdata, SDL_Event *ev) {
+    const SDL_WindowID *id = userdata;
+    if (ev->type == SDL_EVENT_WINDOW_EXPOSED && ev->window.data1 == 1 && ev->window.windowID == *id)
+        s_watch_test_markers++;
+    return true;
+}
+
+static void watch_test_inside_native(void) {
+    SendMessageW(s_watch_test_other_hwnd, WM_ENTERSIZEMOVE, 0, 0);
+    SendMessageW(s_watch_test_other_hwnd, WM_EXITSIZEMOVE, 0, 0);
+    s_watch_test_ignored_ok = !s_pump_held && s_watch_test_n == 1;
+    SendMessageW(s_watch_test_hwnd, WM_ENTERSIZEMOVE, 0, 0);
+    s_watch_test_held_at_entry = s_pump_held && strcmp(s_watch_test_order, "EH") == 0;
+    SendMessageW(s_watch_test_hwnd, WM_EXITSIZEMOVE, 0, 0);
+}
+
+/* Send the two native notifications back to back, during the real pump bracket. No expose
+ * is injected: SDL must call the installed hook on entry, before the matching exit is sent. */
+static int watch_test_short_win32_hold(void) {
+    s_watch_test_hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(s_win),
+                                             SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+    if (!s_watch_test_hwnd) {
+        printf("held_pump_native_selftest: SKIP: SDL video is not using a Win32 window\n");
+        return 1;
+    }
+    SDL_Window *other = SDL_CreateWindow("hold watch other window", 64, 64, SDL_WINDOW_HIDDEN);
+    if (!other) {
+        fprintf(stderr, "held_pump_native_selftest: could not create the other window: %s\n", SDL_GetError());
+        return 0;
+    }
+    s_watch_test_other_hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(other),
+                                                   SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+    SDL_WindowID id = SDL_GetWindowID(s_win);
+    int ok = 0;
+    if (s_watch_test_other_hwnd && SDL_AddEventWatch(watch_test_count_markers, &id)) {
+        watch_test_reset();
+        s_watch_test_markers = s_watch_test_held_at_entry = 0;
+        s_pump_test_inside_fn = watch_test_inside_native;
+        int quit = 0;
+        poll_input(&quit);
+        s_pump_test_inside_fn = NULL;
+        SDL_RemoveEventWatch(watch_test_count_markers, &id);
+        ok = s_watch_test_ignored_ok && s_watch_test_held_at_entry && s_watch_test_held_at_leave &&
+             strcmp(s_watch_test_order, "EHL") == 0 && s_watch_test_markers == 0;
+        if (!ok)
+            fprintf(stderr, "held_pump_native_selftest: want only the game's native entry, no expose "
+                            "(other ignored=%d, held at entry=%d, order=%s, held at leave=%d, markers=%d)\n",
+                    s_watch_test_ignored_ok, s_watch_test_held_at_entry, s_watch_test_order,
+                    s_watch_test_held_at_leave, s_watch_test_markers);
+    } else {
+        fprintf(stderr, "held_pump_native_selftest: could not set up native hold checks: %s\n", SDL_GetError());
+    }
+    SDL_DestroyWindow(other);
+    if (ok) printf("held_pump_native_selftest: OK (entry reported without an expose)\n");
+    return ok;
+}
+#endif
+
 static int sdl3vk_held_pump_watch_selftest(void) {
     int ok = 1;
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
@@ -2016,13 +2085,13 @@ static int sdl3vk_held_pump_watch_selftest(void) {
     }
     SDL_Window *const saved_win = s_win;
     s_win = w;
-    s_watch_test_n = 0;
-    memset(s_watch_test_order, 0, sizeof s_watch_test_order);
-    s_watch_test_held_at_leave = 0;
-    s_watch_test_ignored_ok = 0;
     s_hold_test_system_buttons = 0;
     s_mouse_buttons_fn = hold_test_system_buttons;
     sdl3vk_set_pump_observer(watch_test_enter, watch_test_held, watch_test_leave);
+#ifdef _WIN32
+    ok = watch_test_short_win32_hold();
+#endif
+    watch_test_reset();
     s_pump_test_inside_fn = watch_test_inside;
     int quit = 0;
     poll_input(&quit);
@@ -2038,8 +2107,7 @@ static int sdl3vk_held_pump_watch_selftest(void) {
                 s_watch_test_order, s_watch_test_held_at_leave);
         ok = 0;
     }
-    if (s_pump_watch_added) SDL_RemoveEventWatch(pump_hold_watch, NULL);
-    s_pump_watch_added = 0;
+    pump_remove_hold_observers();
     s_win = saved_win;
     SDL_DestroyWindow(w);
     s_mouse_buttons_fn = NULL;

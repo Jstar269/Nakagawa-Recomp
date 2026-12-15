@@ -2743,10 +2743,10 @@ int      sched_pause_pending(void);
 uint64_t sched_pause_total_ns(void);
 uint64_t sched_pause_count(void);                  /* pauses that have ended, window holds included */
 /* Host event pumps (#4335): every call that pumps the window's events is bracketed by enter and
- * leave. held is called from inside a pump when the window system reports it holds the thread
- * (the window's live-resize expose): from then until the outermost leave the guest is paused and
- * the audio device stands still (SrPauseHost.audio_hold). A slow pump with no report is guest
- * time. sched_host_block_count counts the holds. */
+ * leave. held is called from inside a pump when the window system reports it holds the thread.
+ * Guest pause accounting then runs from the outermost pump's entry to its return; audio can only
+ * stop when the report arrives (SrPauseHost.audio_hold). A pump with no report is guest time.
+ * sched_host_block_count counts the holds. */
 void     sched_host_pump_enter(void);
 void     sched_host_pump_held(void);
 void     sched_host_pump_leave(void);

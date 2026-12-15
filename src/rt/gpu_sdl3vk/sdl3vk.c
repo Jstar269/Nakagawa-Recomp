@@ -2326,10 +2326,10 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
  * On Windows, moving or resizing the window, or holding its title bar, keeps the pumping thread in
  * the system's move/size loop until release, and the game's guest threads are fibers of that
  * thread. The observer (sdl3vk_set_pump_observer: the scheduler) measures every pump and takes a
- * held one out of the guest timeline. SDL reports the hold from inside it as a live-resize expose
- * (data1 == 1) to event watches on the pumping thread; the watch only marks the pump held and
- * tells the observer once, which stops the audio device. It draws nothing: the last presented
- * picture stays as the window system shows it until the pump returns (see poll_input). */
+ * held one out of the guest timeline. On Windows, SDL's native message hook reports entry to
+ * the move/size loop. The live-resize expose watch is a fallback and handles other SDL hosts.
+ * Both only mark the pump held and notify the observer once, which can stop audio. Neither
+ * draws: the last presented picture stays as the window system shows it until the pump returns. */
 static void (*s_pump_enter_fn)(void);
 static void (*s_pump_held_fn)(void);
 static void (*s_pump_leave_fn)(void);
@@ -2343,12 +2343,23 @@ void sdl3vk_set_pump_observer(void (*enter)(void), void (*held)(void), void (*le
     s_pump_leave_fn = leave;
 }
 
-/* The watch's part, separate so the selftest can deliver SDL's live-resize expose directly. */
+/* A native entry and an expose in the same pump are one hold. */
 static void pump_note_held(void) {
     if (!s_pump_depth || s_pump_held) return;
     s_pump_held = 1;
     if (s_pump_held_fn) s_pump_held_fn();
 }
+
+#ifdef _WIN32
+static HWND s_pump_hook_window;
+
+static bool SDLCALL pump_hold_message(void *userdata, MSG *msg) {
+    /* The outermost pump's return ends the hold, not WM_EXITSIZEMOVE. */
+    if (msg->hwnd == (HWND)userdata && msg->message == WM_ENTERSIZEMOVE)
+        pump_note_held();
+    return true;
+}
+#endif
 
 static bool SDLCALL pump_hold_watch(void *userdata, SDL_Event *ev) {
     (void)userdata;
@@ -2367,14 +2378,33 @@ static SDL_MouseButtonFlags (*s_mouse_buttons_fn)(void) = NULL;
  * window sync, which read no input, and the next poll's pump starts unheld. */
 static int s_pump_input_repair_owed;
 
+static void pump_remove_hold_observers(void) {
+#ifdef _WIN32
+    if (s_pump_hook_window) {
+        SDL_SetWindowsMessageHook(NULL, NULL);
+        s_pump_hook_window = NULL;
+    }
+#endif
+    if (s_pump_watch_added) {
+        SDL_RemoveEventWatch(pump_hold_watch, NULL);
+        s_pump_watch_added = 0;
+    }
+}
+
 static void pump_begin(void) {
+#ifdef _WIN32
+    if (!s_pump_hook_window && s_win) {
+        s_pump_hook_window = SDL_GetPointerProperty(SDL_GetWindowProperties(s_win),
+                                                    SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+        if (s_pump_hook_window) SDL_SetWindowsMessageHook(pump_hold_message, s_pump_hook_window);
+    }
+#endif
     if (!s_pump_watch_added && s_win) {
         s_pump_watch_added = SDL_AddEventWatch(pump_hold_watch, NULL) ? 1 : 0;
         static int watch_failure_reported;
         if (!s_pump_watch_added && !watch_failure_reported) {
             watch_failure_reported = 1;
-            fprintf(stderr, "sdl3vk: the window-hold watch could not be added (%s); moving or resizing "
-                            "the window is not seen as a pause\n", SDL_GetError());
+            fprintf(stderr, "sdl3vk: the window-hold expose watch could not be added: %s\n", SDL_GetError());
         }
     }
     if (s_pump_depth++ == 0u) s_pump_held = 0;
@@ -4790,7 +4820,7 @@ static void shutdown_on_this_stack(void *unused) {
     }
     if (s_pad)         { SDL_CloseGamepad(s_pad); s_pad = NULL; }
     touch_pad_follow_pad();
-    if (s_pump_watch_added) { SDL_RemoveEventWatch(pump_hold_watch, NULL); s_pump_watch_added = 0; }
+    pump_remove_hold_observers();
     if (s_win)         { SDL_DestroyWindow(s_win); s_win = NULL; }
     s_mouse_captured = false;                      /* the window took its grab with it */
     s_mouse_held = 0;                              /* and no click outlives it */
