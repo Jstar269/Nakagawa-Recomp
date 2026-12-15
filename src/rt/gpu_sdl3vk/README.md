@@ -430,13 +430,17 @@ go on decides the transition:
   lifecycle selftest runs them through the game-frame and pause-overlay presents. The swapchain
   line on stderr (surface extent, transform, the transform it was created with) is printed on
   Android; elsewhere only for a surface whose transform is not the identity.
-- The swapchain format is `B8G8R8A8_UNORM`, else `R8G8B8A8_UNORM`, else the first other UNORM
-  format the surface lists, else the first that is not sRGB (`sdl3vk_pick_surface_format`). An sRGB
-  format is taken only when the surface offers nothing else: the frame is already sRGB-encoded, so
-  it is encoded a second time and looks too light (#4545). A swapchain made with any format but the
-  two preferred ones prints a line at every creation and recreation
-  (`sdl3vk_surface_format_line`) naming the format, why it was taken (saying so when colours are
-  encoded twice) and every format the surface offers.
+- The swapchain takes only a format every part of the presenter draws into: the frame blit, the
+  HUD's and the pause overlay's 8-bit texel copies and the UI pass (`sdl3vk_swap_format_order`).
+  Those are `B8G8R8A8_UNORM`, else `R8G8B8A8_UNORM`, else `B8G8R8A8_SRGB`, else `R8G8B8A8_SRGB`,
+  each in the `SRGB_NONLINEAR` colour space and with the blit, copy and colour-attachment features
+  for optimal tiling (`sdl3vk_pick_surface_pair`, #4545). Every pair the surface offers is read.
+  An sRGB pick encodes the already sRGB-encoded frame a second time, so the picture looks too
+  light; the pause menu and the HUD are unaffected. Such a swapchain prints a line at every
+  creation and recreation (`sdl3vk_surface_format_line`) naming the pair taken and every pair
+  offered, with why each other one was passed over. When no pair is usable (a surface that offers
+  only 10-bit, float or HDR pairs, for example), no swapchain is made, and the renderer is
+  terminal. A line names every pair offered, so the game never runs without its pause menu.
 - An armed capture's readback buffer is made before the acquire, so a failure to make it fails
   the capture and nothing else.
 - The present that turns the renderer terminal prints one line naming why

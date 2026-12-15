@@ -4391,10 +4391,10 @@ static int sdl3vk_capture_selftest_body(void) {
                 ok = 0;
             }
         }
-        /* A swapchain that is not 8-bit RGBA or BGRA (a 10-bit or a half-float surface, which
-         * create_swapchain takes when the surface offers no B8G8R8A8_UNORM) gets no HUD: the
-         * HUD's 4-byte texels would show the wrong colours there, or be too few for the copy.
-         * The format stands in for the one create_swapchain stored. */
+        /* A swapchain that is not 8-bit RGBA or BGRA (10-bit or half float, which
+         * create_swapchain never takes since #4545) gets no HUD: the HUD's 4-byte texels would
+         * show the wrong colours there, or be too few for the copy. The format stands in for the
+         * one create_swapchain stored. */
         {
             static const VkFormat other[] = { VK_FORMAT_A2B10G10R10_UNORM_PACK32,
                                               VK_FORMAT_R16G16B16A16_SFLOAT };
@@ -5013,6 +5013,169 @@ static int sdl3vk_capture_selftest_body(void) {
             sdl3vk_overlay_release();
         }
     }
+
+    /* ---- the swapchain pair a surface offers (#4545) --------------------------------------
+     * create_swapchain is driven with surface-format lists the test gives, answered with the
+     * query's count and VK_INCOMPLETE rules (surface_formats_query). It takes only a pair the
+     * whole presenter draws into, and on that swapchain the pause overlay is shown (its extent,
+     * in the format's channel order, and two presents) and the HUD is copied from a surface in the
+     * same channel order. With nothing usable no swapchain is made: the renderer is terminal with
+     * one named line, and the pause caller is told (-1), never left waiting on a menu it cannot
+     * see. A pick the real surface does not offer is checked, but its live half is skipped (said
+     * on stdout). The real list is put back at the end. The seam exists only in the selftest
+     * build (SR_VIDEOREC_SELFTEST). */
+#ifdef SR_VIDEOREC_SELFTEST
+    {
+#define SURF_PAIR(f, c) { (VkFormat)(f), (VkColorSpaceKHR)(c) }
+        static const VkSurfaceFormatKHR only_srgb[] = { SURF_PAIR(43, 0), SURF_PAIR(50, 0) };
+        static const VkSurfaceFormatKHR rgba_bgra[] = { SURF_PAIR(37, 0), SURF_PAIR(44, 0) };
+        static const VkSurfaceFormatKHR srgb_rgba[] = { SURF_PAIR(50, 0), SURF_PAIR(37, 0) };
+        static const VkSurfaceFormatKHR unknown_first[] = {
+            SURF_PAIR(1000156000, 0), SURF_PAIR(9, 0), SURF_PAIR(41, 0), SURF_PAIR(97, 0),
+            SURF_PAIR(64, 0), SURF_PAIR(50, 0) };
+        static const VkSurfaceFormatKHR wide_cs[] = {
+            SURF_PAIR(44, 1000104002), SURF_PAIR(44, 1000104008), SURF_PAIR(44, 1000104001),
+            SURF_PAIR(50, 0) };
+        static const VkSurfaceFormatKHR grew[] = { SURF_PAIR(64, 0), SURF_PAIR(50, 0) };
+        static const VkSurfaceFormatKHR only_10bit[] = { SURF_PAIR(64, 0) };
+        /* 40 pairs, the usable one last: past the 32 the presenter once read. */
+        static VkSurfaceFormatKHR long_list[40];
+        for (int i = 0; i < 40; i++) {
+            long_list[i].format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            long_list[i].colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        }
+        long_list[39].format = VK_FORMAT_B8G8R8A8_SRGB;
+#undef SURF_PAIR
+        const struct {
+            const char *what;
+            const VkSurfaceFormatKHR *list;
+            uint32_t n, grow;
+            int want, complete;
+        } scases[] = {
+            { "only sRGB formats", only_srgb, 2, 0, 1, 1 },
+            { "BGRA before RGBA", rgba_bgra, 2, 0, 1, 1 },
+            { "RGBA UNORM before BGRA sRGB", srgb_rgba, 2, 0, 1, 1 },
+            { "unknown, single-channel, integer and wide formats first", unknown_first, 6, 0, 5, 1 },
+            { "wide-gamut and HDR colour spaces", wide_cs, 4, 0, 3, 1 },
+            { "a list that grew while it was read", grew, 2, 1, 1, 0 },
+            { "40 pairs, the usable one last", long_list, 40, 0, 39, 1 },
+        };
+        const int saved_mode = s_hud_enabled;
+        for (size_t c = 0; c < sizeof scases / sizeof scases[0]; c++) {
+            const char *what = scases[c].what;
+            s_test_surface_pairs = scases[c].list;
+            s_test_surface_pair_n = scases[c].n;
+            s_test_surface_pair_grow = scases[c].grow;
+            s_test_surface_pick.complete = -1;
+            const int made = create_swapchain();
+            s_test_surface_pairs = NULL;
+            s_test_surface_pair_grow = 0;
+            const VkSurfaceFormatKHR want = scases[c].list[scases[c].want];
+            if (s_test_surface_pick.index != scases[c].want ||
+                s_test_surface_pick.format != (int)want.format ||
+                s_test_surface_pick.color_space != (int)want.colorSpace ||
+                s_test_surface_pick.complete != scases[c].complete) {
+                fprintf(stderr, "surface pair: %s: picked entry %d (%d/%d, list complete %d); want "
+                                "entry %d (%d/%d, complete %d)\n", what, s_test_surface_pick.index,
+                        s_test_surface_pick.format, s_test_surface_pick.color_space,
+                        s_test_surface_pick.complete, scases[c].want, (int)want.format,
+                        (int)want.colorSpace, scases[c].complete);
+                ok = 0;
+                continue;
+            }
+            if (!s_test_surface_pick.made) {
+                if (made || sdl3vk_renderer_terminal()) {
+                    fprintf(stderr, "surface pair: %s: an unmade pick returned %d, terminal %d\n",
+                            what, made, sdl3vk_renderer_terminal());
+                    ok = 0;
+                }
+                printf("gpu capture selftest: surface pair '%s': pick OK; live half SKIP (this "
+                       "surface does not offer %d/%d)\n", what, (int)want.format,
+                       (int)want.colorSpace);
+                continue;
+            }
+            int want_rgba = -1;
+            (void)sdl3vk_swap_format_order((int)want.format, &want_rgba, NULL);
+            int ow = 0, oh = 0, orgba = -1;
+            if (!made || s_swap_fmt != want.format || s_swap_color_space != want.colorSpace ||
+                sdl3vk_overlay_extent(&ow, &oh, &orgba) != 1 || orgba != want_rgba) {
+                fprintf(stderr, "surface pair: %s: made %d, swapchain %d/%d, overlay extent %dx%d "
+                                "order %d (want %d/%d, order %d)\n", what, made, (int)s_swap_fmt,
+                        (int)s_swap_color_space, ow, oh, orgba, (int)want.format,
+                        (int)want.colorSpace, want_rgba);
+                ok = 0;
+                continue;
+            }
+            const size_t opitch = (size_t)ow * 4u;
+            uint8_t *opx = (uint8_t *)malloc(opitch * (size_t)oh);
+            if (!opx) {
+                fprintf(stderr, "surface pair: %s: out of memory\n", what); ok = 0;
+                continue;
+            }
+            for (size_t i = 0; i < opitch * (size_t)oh; i++) opx[i] = (uint8_t)(i * 5u);
+            const int shown = sdl3vk_present_overlay(opx, (int)opitch);
+            const int again = sdl3vk_present_overlay(NULL, 0);
+            free(opx);
+            sdl3vk_overlay_release();
+            hud_set_mode(SDL3VK_HUD_PERF);
+            const unsigned before = s_hud_last.copies;
+            const int game = sdl3vk_present_rgba(px);
+            const SDL_PixelFormat hud_fmt = s_hud_surf ? s_hud_surf->format : SDL_PIXELFORMAT_UNKNOWN;
+            hud_set_mode(saved_mode);
+            const SDL_PixelFormat want_hud = want_rgba ? SDL_PIXELFORMAT_RGBA32
+                                                       : SDL_PIXELFORMAT_BGRA32;
+            if (shown != 1 || again != 1 || game != 1 || s_hud_last.copies != before + 1u ||
+                hud_fmt != want_hud) {
+                fprintf(stderr, "surface pair: %s: overlay presents %d, %d (want 1, 1), game "
+                                "present %d, HUD copies %u (want 1) from SDL format 0x%x (want "
+                                "0x%x)\n", what, shown, again, game, s_hud_last.copies - before,
+                        (unsigned)hud_fmt, (unsigned)want_hud);
+                ok = 0;
+                continue;
+            }
+            printf("gpu capture selftest: surface pair '%s': %d/%d taken; pause overlay and HUD "
+                   "shown\n", what, (int)want.format, (int)want.colorSpace);
+        }
+        /* Only a 10-bit format: no swapchain, terminal, named once; the pause caller is told. */
+        {
+            const int saved_reported = s_terminal_reported;
+            const unsigned saved_lines = s_terminal_lines;
+            const VkFormat kept = s_swap_fmt;
+            s_terminal_reported = 0;
+            s_terminal_lines = 0;
+            s_test_surface_pairs = only_10bit;
+            s_test_surface_pair_n = 1;
+            const int made = create_swapchain();
+            s_test_surface_pairs = NULL;
+            const int terminal = sdl3vk_renderer_terminal();
+            const int extent = sdl3vk_overlay_extent(NULL, NULL, NULL);
+            const int overlay = sdl3vk_present_overlay(NULL, 0);
+            if (made || s_test_surface_pick.index != -2 || !terminal || s_terminal_lines != 1u ||
+                !s_terminal_reported || s_swap_fmt != kept || extent != -1 || overlay != -1) {
+                fprintf(stderr, "surface pair: only a 10-bit format: made %d, pick %d, terminal %d "
+                                "in %u line(s), swapchain format %d (was %d), overlay extent %d and "
+                                "present %d (want 0, -2, 1 in 1, unchanged, -1, -1)\n", made,
+                        s_test_surface_pick.index, terminal, s_terminal_lines, (int)s_swap_fmt,
+                        (int)kept, extent, overlay);
+                ok = 0;
+            }
+            s_renderer_terminal = 0;
+            s_terminal_reported = saved_reported;
+            s_terminal_lines = saved_lines;
+        }
+        /* The real list again: one of the preferred UNORM formats. */
+        {
+            const int made = create_swapchain();
+            if (!made || !s_test_surface_pick.made || (s_swap_fmt != VK_FORMAT_B8G8R8A8_UNORM &&
+                                                       s_swap_fmt != VK_FORMAT_R8G8B8A8_UNORM) ||
+                s_swap_color_space != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                fprintf(stderr, "surface pair: the real surface gave made %d, %d/%d\n", made,
+                        (int)s_swap_fmt, (int)s_swap_color_space);
+                ok = 0;
+            }
+        }
+    }
+#endif
 
     /* ---- cancel: an armed capture never serviced reports "nothing attempted" --------- */
     if (!sr_capture_arm("selftest_cancel.ppm")) {
