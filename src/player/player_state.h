@@ -658,6 +658,9 @@ typedef struct {
     bool cancel_requested;
     bool bootstrap_python;
     bool resume_build_pending;
+    /* The build queue's own start opened this download, and the queue paused when it
+       failed: Retry download makes the queue's game its build again (#4470). */
+    bool queue_retry;
     /* The verified release bundle (#1285) the About screen listed, or empty
        when it listed the per-user download; licence texts open from here. */
     char bundle_root[NK_MAX_PATH];

@@ -9661,6 +9661,136 @@ class NativePlayerUiTests(unittest.TestCase):
                          "with its package, Ace follows Enhanced and the badge says Ace")
         self.assertEqual(self.title_play(packaged), {}, "back to the library: nothing is kept")
 
+    def test_next_ui_play_mode_stays_visible_after_ace_returns_to_authentic(self) -> None:
+        """#4268. Switching to Authentic inserts the Fonts card above the same focus."""
+        # With 60 FPS off, PLAY starts enabled and one Down reaches Play mode.
+        ace = {"mode": "ace", "logic_60": "off"}
+        settings = {"text_size": 125, "title_play": {"TEST00006": ace}}
+        down = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300")
+        with tempfile.TemporaryDirectory(prefix=".title-focus-", dir=ROOT) as tmp:
+            for activate in (False, True):
+                with self.subTest(activate=activate):
+                    shot = Path(tmp) / ("activated.bmp" if activate else "down.bmp")
+                    events = down + (("KEY_RETURN", "WAIT_MS=4000") if activate else ())
+                    run = self.next_ui_run(
+                        "ready", events, width=1280, height=720, screenshot_path=shot,
+                        post_build_ready=True, wait_background=True, settings=settings,
+                        enhancement_packages={"TEST00006": "display-smoke-v1"})
+                    self.assertEqual(self.focus_trail(run)[-2:],
+                                     [self.TITLE_PRIMARY, self.TITLE_PLAY_MODE])
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual(frames[-1]["next_primary_label"], "PLAY")
+                    self.assertEqual(self.play_badges(run, "TEST00006"),
+                                     [("Ace", "Ace")] + ([("none", "Library default")]
+                                                         if activate else []))
+
+                    width, height, bits, pixels = read_bmp(shot)
+                    self.assertEqual((width, height), (1280, 720))
+                    step = bits // 8
+                    stride = width * step  # already aligned at this width
+                    rows = [pixels[i:i + stride] for i in range(0, height * stride, stride)]
+                    if struct.unpack_from("<i", shot.read_bytes(), 22)[0] > 0:
+                        rows.reverse()  # positive BMP height stores the bottom row first
+
+                    # The bar starts at the full-width divider, above its fill.
+                    divider = height - 56
+                    self.assertGreater(rows[divider].count(bytes.fromhex("2d231c")), width * .95)
+                    self.assertGreater(rows[divider + 1].count(bytes.fromhex("211812")), width * .95)
+                    # Look for BOTH horizontal strokes in the right column. With
+                    # the bottom clipped, the top alone still clears the divider.
+                    # The 44 px button has a 3 px gap and a 3 px ring on each side.
+                    blue = bytes.fromhex("f09f6b")
+                    bands = {y for y in range(height // 2, divider)
+                             if rows[y][width // 2 * step:].count(blue) >= 80}
+                    strokes = {y for y in bands if {y + 1, y + 2} <= bands}
+                    self.assertTrue(any(y + 53 in strokes for y in strokes),
+                                    f"Missing full PLAY MODE ring above {divider}: {sorted(bands)}")
+
+        # The step above must bring the Fonts card (player_app_font_note), the layout change
+        # this test is about: two Ups from Play mode pass PLAY and land on one of its buttons.
+        fonts = {str(0x200E), str(0x200F)}  # PLAYER_UI_ID_TITLE_FONT_NOTE_GET / _HIDE
+        run = self.next_ui_run(
+            "ready", down + ("KEY_RETURN", "WAIT_MS=300", "KEY_UP", "WAIT_MS=120", "KEY_UP",
+                             "WAIT_MS=300"),
+            width=1280, height=720, post_build_ready=True, wait_background=True,
+            settings=settings, enhancement_packages={"TEST00006": "display-smoke-v1"})
+        trail = self.focus_trail(run)
+        self.assertEqual(self.play_badges(run, "TEST00006"),
+                         [("Ace", "Ace"), ("none", "Library default")])
+        self.assertIn(trail[-1], fonts, f"no Fonts card above PLAY: {trail}")
+
+    def test_next_ui_play_mode_step_keeps_a_later_move(self) -> None:
+        """#4268. A move right after Enter on Play mode wins over the reveal that the step asks
+        for: the mode steps once, focus stays on Enhanced options, and the next Enter opens
+        them instead of stepping the mode again."""
+        # Right in the very next frame, with no wait: the harness sends one scripted step per
+        # main-loop pass (player_ui_test_step_script) and draws every pass, so a key and the
+        # next one meet in one frame only when nk_ui holds input for a new layout (the
+        # held-release case, test_next_ui_play_mode_step_in_a_frame_with_a_later_move).
+        settings = {"text_size": 125,
+                    "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
+        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300",
+                  "KEY_RETURN", "KEY_RIGHT", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=500")
+        run = self.next_ui_run(
+            "ready", events, width=1280, height=720, post_build_ready=True,
+            wait_background=True, settings=settings,
+            enhancement_packages={"TEST00006": "display-smoke-v1"})
+        trail = self.focus_trail(run)
+        self.assertEqual(self.play_badges(run, "TEST00006"),
+                         [("Ace", "Ace"), ("none", "Library default")],
+                         "Enter stepped the mode once; the second Enter did not step it again")
+        self.assertIn(self.TITLE_PLAY_OPTIONS, trail, trail)
+        moved = trail.index(self.TITLE_PLAY_OPTIONS)
+        self.assertEqual(trail[moved - 1], self.TITLE_PLAY_MODE, trail)
+        self.assertNotIn(self.TITLE_PLAY_MODE, trail[moved:], "focus went back to Play mode")
+        modes = [page.get("mode") for page in self.enhanced_pages(run)
+                 if page.get("title") == "TEST00006"]
+        self.assertTrue(modes and all(str(mode).startswith("Library") for mode in modes),
+                        f"Enter on Enhanced options opens them in the new mode: {modes}")
+
+    def test_next_ui_play_mode_step_in_a_frame_with_a_later_move(self) -> None:
+        """#4268. A click on Play mode and a move away taken in the same frame: the mode
+        steps, focus stays where the move took it, and the next Enter opens Enhanced
+        options instead of stepping the mode again."""
+        # Enter steps Ace to Library default, which brings the Fonts card the frame after. A
+        # press on Play mode in that frame registers the card's buttons before their first
+        # layout, so nk_ui_begin holds the release one frame and takes it with the Down
+        # that follows: release and move share a frame. At 150 % text Play mode overlaps
+        # (700, 616) in both layouts, and Enhanced options sits below it; Right finds
+        # nothing beside Play mode while its label reads Library default.
+        settings = {"text_size": 150,
+                    "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
+        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300",
+                  "MOUSE_MOVE=700,616", "WAIT_MS=100", "KEY_RETURN", "MOUSE_DOWN", "MOUSE_UP",
+                  "KEY_DOWN", "WAIT_MS=350", "KEY_RETURN", "WAIT_MS=350")
+        run = self.next_ui_run(
+            "ready", events, width=1280, height=720, post_build_ready=True,
+            wait_background=True, settings=settings,
+            enhancement_packages={"TEST00006": "display-smoke-v1"})
+        self.assertEqual([mode for _, mode in self.play_badges(run, "TEST00006")],
+                         ["Ace", "Library default", "Authentic"],
+                         "Enter and the click each stepped the mode; the last Enter did not")
+        # The badge shows a step in the frame after it. The click's step must show after the
+        # Down's frame, so the release was held and taken with the Down.
+        step = 0
+        down = events.index("MOUSE_UP") + 2  # script_step counts steps from 1
+        for line in str(run["stdout"]).splitlines():
+            frame = re.search(r"\] frame=\d+ .* script_step=(\d+) ", line)
+            if frame:
+                step = int(frame.group(1))
+            elif "disc=TEST00006 badge=none chosen=Authentic" in line:
+                break
+        self.assertEqual(step, down, "the click's release and the Down share one frame")
+        trail = self.focus_trail(run)
+        self.assertIn(self.TITLE_PLAY_OPTIONS, trail, trail)
+        moved = trail.index(self.TITLE_PLAY_OPTIONS)
+        self.assertEqual(trail[moved - 1], self.TITLE_PLAY_MODE, trail)
+        self.assertNotIn(self.TITLE_PLAY_MODE, trail[moved:], "focus went back to Play mode")
+        self.assertEqual([page.get("mode") for page in self.enhanced_pages(run)
+                          if page.get("title") == "TEST00006"], ["Authentic"],
+                         "Enter on Enhanced options opens them in the mode the click chose")
+
     def test_next_ui_enhanced_page_mode_cycles_without_unavailable_ace(self) -> None:
         """Review #2644 D3: on the page of a game with no package of its own, the Play mode row
         steps Library default, Authentic and Enhanced and never stops at Ace, which that game

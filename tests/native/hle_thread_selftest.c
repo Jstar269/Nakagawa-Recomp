@@ -319,6 +319,9 @@ extern void sr_hle_test_data_mark_guest_start(void);
 extern unsigned long sr_hle_test_data_walk_calls(void);
 extern unsigned long long sr_hle_test_data_scan_names(void);
 extern unsigned long long sr_hle_test_data_scan_probes(void);
+extern int sr_hle_test_data_loose_refusal(void);
+extern void sr_hle_test_data_fail_final_path(int fail);
+extern int sr_hle_test_data_final_path_inside(const wchar_t *root, const wchar_t *final);
 extern unsigned long long nk_xb_test_lazy_path_calls(void);
 extern void nk_xb_test_reset_lazy_path_calls(void);
 extern unsigned long long nk_xb_test_lazy_whole_archive_buffers(void);
@@ -8936,6 +8939,460 @@ static void test_ms0_unified_namespace(void) {
     free(save_ms);
     free(save_fs);
 }
+
+#ifdef _WIN32
+/* #3743: the Windows sceIoRename renames through the source's own handle, opened without
+ * following a link at the name, relative to a handle on the destination's folder, after each
+ * handle's final path is checked to be inside the Memory Stick. Ordinary renames keep their
+ * guest results; a folder link leading outside, whether present before the call or swapped in
+ * after the by-name checks (the test-only seam), is refused with 0x80010016 and moves nothing.
+ * A host that cannot make a junction reports the link cases as a named SKIP. */
+extern void sr_hle_test_set_rename_after_check(void (*hook)(void *), void *ctx);
+extern int sr_hle_test_rename_leaf_ok(const wchar_t *leaf);
+
+typedef struct {
+    char real[512], moved[512], outside[512];
+    int made;
+} Ms0RenameSwap;
+
+static void ms0rn_backslashes(char *p) {
+    for (; *p; p++) if (*p == '/') *p = '\\';
+}
+
+static int ms0rn_junction(const char *link, const char *target) {
+    char l[512], t[512], cmd[1200];
+    snprintf(l, sizeof l, "%s", link);
+    snprintf(t, sizeof t, "%s", target);
+    ms0rn_backslashes(l);
+    ms0rn_backslashes(t);
+    snprintf(cmd, sizeof cmd, "cmd /c mklink /J \"%s\" \"%s\" >nul 2>&1", l, t);
+    if (system(cmd) != 0) return 0;
+    DWORD attrs = GetFileAttributesA(l);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+static void ms0rn_rmtree(const char *dir) {
+    char d[512], cmd[1200];
+    snprintf(d, sizeof d, "%s", dir);
+    ms0rn_backslashes(d);
+    snprintf(cmd, sizeof cmd, "cmd /c if exist \"%s\" rmdir /s /q \"%s\" >nul 2>&1", d, d);
+    (void)system(cmd);
+}
+
+/* Runs inside sceIoRename between its checks and the rename: the folder becomes a link to
+ * the outside folder. */
+static void ms0rn_swap_hook(void *ctx) {
+    Ms0RenameSwap *sw = (Ms0RenameSwap *)ctx;
+    sw->made = MoveFileA(sw->real, sw->moved) && ms0rn_junction(sw->real, sw->outside);
+}
+
+static uint32_t ms0rn_rename(const char *from, const char *to) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    fd_guest_copy(0x09031000u, from, strlen(from) + 1u);
+    fd_guest_copy(0x09031200u, to, strlen(to) + 1u);
+    cpu.r[4] = 0x09031000u;
+    cpu.r[5] = 0x09031200u;
+    return sr_hle_test_io_rename(&cpu);
+}
+
+static void ms0rn_put(const char *host, const char *bytes) {
+    FILE *f = fopen(host, "wb");
+    if (f) {
+        fwrite(bytes, 1, strlen(bytes), f);
+        fclose(f);
+    }
+}
+
+static void ms0rn_put_guest(const char *guest, const char *bytes) {
+    char host[512];
+    fd_host_path(host, sizeof host, guest);
+    ms0rn_put(host, bytes);
+}
+
+static int ms0rn_has(const char *host, const char *bytes) {
+    return fd_host_bytes_equal(host, (const uint8_t *)bytes, strlen(bytes));
+}
+
+static int ms0rn_has_guest(const char *guest, const char *bytes) {
+    char host[512];
+    fd_host_path(host, sizeof host, guest);
+    return ms0rn_has(host, bytes);
+}
+
+static int ms0rn_gone_guest(const char *guest) {
+    char host[512];
+    fd_host_path(host, sizeof host, guest);
+    return nk_platform_path_missing(host);
+}
+
+/* A narrow test path as a wide one with backslashes; the caller frees it. */
+static wchar_t *ms0rn_wide(const char *utf8) {
+    int need = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+    wchar_t *w = need > 0 ? (wchar_t *)malloc((size_t)need * sizeof(wchar_t)) : NULL;
+    if (!w) return NULL;
+    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w, need);
+    for (wchar_t *p = w; *p; p++) if (*p == L'/') *p = L'\\';
+    return w;
+}
+
+/* 1 when the folder holds an entry spelled exactly `name` (a case-sensitive compare of what the
+ * directory stores, not a lookup that folds case). */
+static int ms0rn_stored(const char *dir_utf8, const wchar_t *name) {
+    wchar_t *dir = ms0rn_wide(dir_utf8);
+    if (!dir) return 0;
+    size_t n = wcslen(dir);
+    wchar_t *pattern = (wchar_t *)malloc((n + 3u) * sizeof(wchar_t));
+    int found = 0;
+    if (pattern) {
+        memcpy(pattern, dir, n * sizeof(wchar_t));
+        wcscpy(pattern + n, L"\\*");
+        WIN32_FIND_DATAW fd;
+        HANDLE f = FindFirstFileW(pattern, &fd);
+        if (f != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(fd.cFileName, name) == 0) found = 1;
+            } while (!found && FindNextFileW(f, &fd));
+            FindClose(f);
+        }
+        free(pattern);
+    }
+    free(dir);
+    return found;
+}
+
+static void ms0rn_wput(const wchar_t *path, const char *bytes) {
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD wrote = 0;
+    WriteFile(f, bytes, (DWORD)strlen(bytes), &wrote, NULL);
+    CloseHandle(f);
+}
+
+static int ms0rn_whas(const wchar_t *path, const char *bytes) {
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    char got[64];
+    DWORD n = 0;
+    BOOL ok = ReadFile(f, got, sizeof got, &n, NULL);
+    CloseHandle(f);
+    return ok && n == strlen(bytes) && memcmp(got, bytes, n) == 0;
+}
+
+static void ms0rn_mkdir_guest(const char *guest) {
+    char host[512];
+    fd_host_path(host, sizeof host, guest);
+    nk_platform_mkdir_p(host);
+}
+
+static void test_ms0_rename_open_handle(void) {
+    static const char ms_root[] = HLE_BUILD_ROOT "/hle_ms0_rename_handle";
+    static const char outside[] = HLE_BUILD_ROOT "/hle_ms0_rename_outside";
+    const char *old_ms = getenv("SR_MEMSTICK");
+    char *save_ms = old_ms ? (char *)malloc(strlen(old_ms) + 1u) : NULL;
+    if (save_ms) memcpy(save_ms, old_ms, strlen(old_ms) + 1u);
+    char host[512];
+
+    nk_platform_mkdir_p(HLE_BUILD_ROOT);
+    ms0rn_rmtree(ms_root);
+    ms0rn_rmtree(outside);
+    nk_platform_mkdir_p(ms_root);
+    nk_platform_mkdir_p(outside);
+    hle_test_setenv("SR_MEMSTICK", ms_root);
+    sr_hle_init();
+
+    /* Ordinary renames keep their results. */
+    expect(ms0rn_rename("ms0:/NOPE.BIN", "ms0:/X.BIN") == 0x80010002u && ms0rn_gone_guest("ms0:/X.BIN"),
+           "#3743 sceIoRename of a missing source returns 0x80010002");
+    ms0rn_put_guest("ms0:/A.BIN", "new");
+    ms0rn_put_guest("ms0:/B.BIN", "old");
+    expect(ms0rn_rename("ms0:/A.BIN", "ms0:/B.BIN") == 0u && ms0rn_gone_guest("ms0:/A.BIN") &&
+               ms0rn_has_guest("ms0:/B.BIN", "new"),
+           "#3743 sceIoRename onto an existing file replaces it");
+    ms0rn_mkdir_guest("ms0:/DDIR");
+    expect(ms0rn_rename("ms0:/B.BIN", "ms0:/DDIR") == 0x80010015u && ms0rn_has_guest("ms0:/B.BIN", "new"),
+           "#3743 sceIoRename onto an existing folder returns 0x80010015 and keeps the source");
+    ms0rn_mkdir_guest("ms0:/F1");
+    ms0rn_mkdir_guest("ms0:/F2");
+    ms0rn_put_guest("ms0:/F1/M.BIN", "across");
+    expect(ms0rn_rename("ms0:/F1/M.BIN", "ms0:/F2/N.BIN") == 0u && ms0rn_gone_guest("ms0:/F1/M.BIN") &&
+               ms0rn_has_guest("ms0:/F2/N.BIN", "across"),
+           "#3743 sceIoRename across folders moves the file");
+    ms0rn_put_guest("ms0:/F1/K.BIN", "inside");
+    expect(ms0rn_rename("ms0:/F1", "ms0:/F3") == 0u && ms0rn_gone_guest("ms0:/F1") &&
+               ms0rn_has_guest("ms0:/F3/K.BIN", "inside"),
+           "#3743 sceIoRename of a folder moves the folder and its contents");
+    ms0rn_mkdir_guest("ms0:/PSP/SAVEDATA/NKRN00000");
+    ms0rn_put_guest("ms0:/PSP/SAVEDATA/NKRN00000/DATA.BIN", "save");
+    expect(ms0rn_rename("ms0:/PSP/SAVEDATA/NKRN00000", "ms0:/PSP/SAVEDATA/NKRN00001") == 0u &&
+               ms0rn_gone_guest("ms0:/PSP/SAVEDATA/NKRN00000") &&
+               ms0rn_has_guest("ms0:/PSP/SAVEDATA/NKRN00001/DATA.BIN", "save"),
+           "#3743 sceIoRename of a save folder moves it with its data");
+    {
+        CpuState cpu;
+        ms0rn_put_guest("ms0:/OPEN.BIN", "open");
+        fd_set_path(&cpu, 0x09031400u, "ms0:/OPEN.BIN");
+        cpu.r[5] = 1u; /* PSP_O_RDONLY */
+        uint32_t fd = sr_hle_test_io_open(&cpu);
+        expect(fd >= 3u && fd < 64u, "#3743 the open-file fixture opens");
+        uint32_t rc = ms0rn_rename("ms0:/OPEN.BIN", "ms0:/OPEN2.BIN");
+        fprintf(stderr, "  #3743 rename of an open file answered 0x%08x\n", (unsigned)rc);
+        expect(rc == 0u && ms0rn_gone_guest("ms0:/OPEN.BIN") && ms0rn_has_guest("ms0:/OPEN2.BIN", "open"),
+               "#3743 sceIoRename of a file the guest holds open renames it");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        if (fd < 64u) (void)sr_hle_test_io_close(&cpu);
+    }
+    /* A read-only destination is refused with 0x80010005 (MoveFileExW answered
+     * ERROR_ACCESS_DENIED here too) and both files keep their bytes. */
+    {
+        char ro_host[512];
+        ms0rn_put_guest("ms0:/RS.BIN", "rs");
+        ms0rn_put_guest("ms0:/RO.BIN", "ro");
+        fd_host_path(ro_host, sizeof ro_host, "ms0:/RO.BIN");
+        expect(SetFileAttributesA(ro_host, FILE_ATTRIBUTE_READONLY) != 0, "#3743 read-only fixture");
+        uint32_t rc = ms0rn_rename("ms0:/RS.BIN", "ms0:/RO.BIN");
+        expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/RS.BIN", "rs") && ms0rn_has(ro_host, "ro"),
+               "#3743 sceIoRename onto a read-only file returns 0x80010005 and changes nothing");
+        SetFileAttributesA(ro_host, FILE_ATTRIBUTE_NORMAL);
+    }
+    /* A source another handle holds without delete sharing cannot be opened for the rename:
+     * 0x80010005 (a sharing violation), nothing changes. */
+    {
+        char rs_host[512];
+        fd_host_path(rs_host, sizeof rs_host, "ms0:/RS.BIN");
+        HANDLE hold = CreateFileA(rs_host, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                  OPEN_EXISTING, 0, NULL);
+        expect(hold != INVALID_HANDLE_VALUE, "#3743 deny-delete holder opens the source");
+        uint32_t rc = ms0rn_rename("ms0:/RS.BIN", "ms0:/RS2.BIN");
+        if (hold != INVALID_HANDLE_VALUE) CloseHandle(hold);
+        fprintf(stderr, "  #3743 rename of a deny-delete-held source answered 0x%08x\n", (unsigned)rc);
+        expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/RS.BIN", "rs") && ms0rn_gone_guest("ms0:/RS2.BIN"),
+               "#3743 sceIoRename of a source held without delete sharing returns 0x80010005 and "
+               "changes nothing");
+    }
+    /* Replacing a destination the guest still holds open is refused with 0x80010005 (the
+     * MoveFileExW route answered ERROR_ACCESS_DENIED too) and both files keep their bytes. */
+    {
+        CpuState cpu;
+        ms0rn_put_guest("ms0:/OPENDST.BIN", "dst");
+        ms0rn_put_guest("ms0:/OPENSRC.BIN", "src");
+        fd_set_path(&cpu, 0x09031400u, "ms0:/OPENDST.BIN");
+        cpu.r[5] = 1u; /* PSP_O_RDONLY */
+        uint32_t fd = sr_hle_test_io_open(&cpu);
+        expect(fd >= 3u && fd < 64u, "#3743 the open-destination fixture opens");
+        uint32_t rc = ms0rn_rename("ms0:/OPENSRC.BIN", "ms0:/OPENDST.BIN");
+        expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/OPENSRC.BIN", "src") &&
+                   ms0rn_has_guest("ms0:/OPENDST.BIN", "dst"),
+               "#3743 sceIoRename onto a file the guest holds open returns 0x80010005 and keeps both");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        if (fd < 64u) (void)sr_hle_test_io_close(&cpu);
+    }
+    /* Interior spaces and non-ASCII names (a BMP letter, a CJK character and a surrogate pair)
+     * rename to exactly the stored spelling, and back as a source. */
+    {
+        ms0rn_put_guest("ms0:/SPACES.BIN", "sp");
+        expect(ms0rn_rename("ms0:/SPACES.BIN", "ms0:/A B  C.BIN") == 0u &&
+                   ms0rn_stored(ms_root, L"A B  C.BIN") && ms0rn_has_guest("ms0:/A B  C.BIN", "sp") &&
+                   ms0rn_gone_guest("ms0:/SPACES.BIN"),
+               "#3743 sceIoRename to a name with interior spaces stores that name");
+        ms0rn_put_guest("ms0:/UNI.BIN", "uni");
+        static const char uni_guest[] = "ms0:/caf\xC3\xA9 \xE6\x97\xA5\xF0\x9F\x98\x80.BIN";
+        static const wchar_t uni_name[] = L"caf\x00E9 \x65E5\xD83D\xDE00.BIN";
+        char uni_host_utf8[600];
+        snprintf(uni_host_utf8, sizeof uni_host_utf8, "%s/%s", ms_root, uni_guest + 5);
+        wchar_t *uni_host = ms0rn_wide(uni_host_utf8);
+        expect(ms0rn_rename("ms0:/UNI.BIN", uni_guest) == 0u && ms0rn_stored(ms_root, uni_name) &&
+                   uni_host && ms0rn_whas(uni_host, "uni") && ms0rn_gone_guest("ms0:/UNI.BIN"),
+               "#3743 sceIoRename to a non-ASCII name stores that name with the bytes");
+        expect(ms0rn_rename(uni_guest, "ms0:/UNI2.BIN") == 0u && ms0rn_has_guest("ms0:/UNI2.BIN", "uni") &&
+                   !ms0rn_stored(ms_root, uni_name),
+               "#3743 sceIoRename of a non-ASCII source moves it");
+        free(uni_host);
+    }
+    /* A case-only rename changes the spelling the directory stores (checked by enumeration,
+     * which a case-insensitive lookup could not tell apart). */
+    {
+        ms0rn_put_guest("ms0:/CASEONE.BIN", "case");
+        expect(ms0rn_rename("ms0:/CASEONE.BIN", "ms0:/caseone.bin") == 0u &&
+                   ms0rn_stored(ms_root, L"caseone.bin") && !ms0rn_stored(ms_root, L"CASEONE.BIN") &&
+                   ms0rn_has_guest("ms0:/caseone.bin", "case"),
+               "#3743 a case-only sceIoRename stores the new spelling and keeps the bytes");
+    }
+    /* Destination names the guest-path policy refuses never reach the rename: 0x80010016, the
+     * source stays. */
+    {
+        static const char *const bad_dsts[] = {"ms0:/A:B.BIN", "ms0:/CON", "ms0:/NUL.TXT",
+                                               "ms0:/X\x01Y.BIN", "ms0:/..", "ms0:/X*.BIN"};
+        for (size_t i = 0; i < sizeof bad_dsts / sizeof bad_dsts[0]; i++) {
+            uint32_t rc = ms0rn_rename("ms0:/RS.BIN", bad_dsts[i]);
+            if (rc != 0x80010016u)
+                fprintf(stderr, "  #3743 rename to bad name %u answered 0x%08x\n", (unsigned)i, (unsigned)rc);
+            expect(rc == 0x80010016u && ms0rn_has_guest("ms0:/RS.BIN", "rs"),
+                   "#3743 sceIoRename to a name the path policy refuses returns 0x80010016");
+        }
+    }
+    /* The leaf the native rename receives passes the same component policy, rule by rule. */
+    {
+        static const struct { const wchar_t *leaf; int ok; } leaves[] = {
+            {L"SAVE.BIN", 1}, {L"DATA", 1}, {L"", 0},       {L".", 0},       {L"..", 0},
+            {L"A\\B", 0},     {L"A/B", 0},  {L"A:B", 0},    {L"A.", 0},      {L"A ", 0},
+            {L"A\x01" L"B", 0}, {L"CON", 0}, {L"nul.txt", 0}, {L"COM1", 0},  {L"A*B", 0},
+        };
+        for (size_t i = 0; i < sizeof leaves / sizeof leaves[0]; i++) {
+            int got = sr_hle_test_rename_leaf_ok(leaves[i].leaf);
+            if (got != leaves[i].ok)
+                fprintf(stderr, "  #3743 leaf %u judged %d, wanted %d\n", (unsigned)i, got, leaves[i].ok);
+            expect(got == leaves[i].ok, "#3743 the rename leaf check applies the component policy");
+        }
+    }
+
+    /* Folder links leading outside the Memory Stick. */
+    char probe[512];
+    snprintf(probe, sizeof probe, "%s/JPROBE", ms_root);
+    if (!ms0rn_junction(probe, outside)) {
+        fprintf(stderr, "SKIP: #3743 sceIoRename folder-link cases need mklink /J (NTFS); 4 case(s) not run\n");
+    } else {
+        RemoveDirectoryA(probe);
+        char out_secret[600], out_in[600];
+        snprintf(out_secret, sizeof out_secret, "%s/SECRET.BIN", outside);
+        snprintf(out_in, sizeof out_in, "%s/IN.BIN", outside);
+        ms0rn_put(out_secret, "secret");
+        fd_host_path(host, sizeof host, "ms0:/JSRC");
+        expect(ms0rn_junction(host, outside), "#3743 a folder link planted inside the Memory Stick");
+        expect(ms0rn_rename("ms0:/JSRC/SECRET.BIN", "ms0:/STOLEN.BIN") == 0x80010016u &&
+                   ms0rn_has(out_secret, "secret") && ms0rn_gone_guest("ms0:/STOLEN.BIN"),
+               "#3743 sceIoRename out of a folder link leading outside returns 0x80010016");
+        ms0rn_put_guest("ms0:/IN.BIN", "in");
+        expect(ms0rn_rename("ms0:/IN.BIN", "ms0:/JSRC/IN.BIN") == 0x80010016u &&
+                   ms0rn_has_guest("ms0:/IN.BIN", "in") && nk_platform_path_missing(out_in),
+               "#3743 sceIoRename into a folder link leading outside returns 0x80010016");
+        RemoveDirectoryA(host);
+
+        /* The source's folder becomes a link after the checks. */
+        Ms0RenameSwap sw;
+        memset(&sw, 0, sizeof sw);
+        fd_host_path(sw.real, sizeof sw.real, "ms0:/RACE");
+        fd_host_path(sw.moved, sizeof sw.moved, "ms0:/RACE_OLD");
+        snprintf(sw.outside, sizeof sw.outside, "%s", outside);
+        ms0rn_mkdir_guest("ms0:/RACE");
+        ms0rn_put_guest("ms0:/RACE/SECRET.BIN", "inside");
+        sr_hle_test_set_rename_after_check(ms0rn_swap_hook, &sw);
+        uint32_t rc = ms0rn_rename("ms0:/RACE/SECRET.BIN", "ms0:/STOLEN.BIN");
+        sr_hle_test_set_rename_after_check(NULL, NULL);
+        if (!sw.made) {
+            fprintf(stderr, "SKIP: #3743 swapped source-folder link case: the swap could not be made\n");
+        } else {
+            fprintf(stderr, "  #3743 rename through a swapped source folder answered 0x%08x\n", (unsigned)rc);
+            expect(rc == 0x80010016u && ms0rn_has(out_secret, "secret") &&
+                       ms0rn_gone_guest("ms0:/STOLEN.BIN"),
+                   "#3743 a source folder swapped for an outside link after the checks is refused "
+                   "with 0x80010016 and nothing outside moves");
+        }
+        RemoveDirectoryA(sw.real);
+
+        /* The destination's folder becomes a link after the checks. */
+        memset(&sw, 0, sizeof sw);
+        fd_host_path(sw.real, sizeof sw.real, "ms0:/RACE2");
+        fd_host_path(sw.moved, sizeof sw.moved, "ms0:/RACE2_OLD");
+        snprintf(sw.outside, sizeof sw.outside, "%s", outside);
+        ms0rn_mkdir_guest("ms0:/RACE2");
+        sr_hle_test_set_rename_after_check(ms0rn_swap_hook, &sw);
+        rc = ms0rn_rename("ms0:/IN.BIN", "ms0:/RACE2/IN.BIN");
+        sr_hle_test_set_rename_after_check(NULL, NULL);
+        if (!sw.made) {
+            fprintf(stderr, "SKIP: #3743 swapped destination-folder link case: the swap could not be made\n");
+        } else {
+            fprintf(stderr, "  #3743 rename into a swapped destination folder answered 0x%08x\n", (unsigned)rc);
+            expect(rc == 0x80010016u && ms0rn_has_guest("ms0:/IN.BIN", "in") &&
+                       nk_platform_path_missing(out_in),
+                   "#3743 a destination folder swapped for an outside link after the checks is "
+                   "refused with 0x80010016 and nothing leaves the Memory Stick");
+        }
+        RemoveDirectoryA(sw.real);
+    }
+
+    ms0rn_rmtree(ms_root);
+    ms0rn_rmtree(outside);
+    hle_test_setenv("SR_MEMSTICK", save_ms);
+    free(save_ms);
+}
+
+/* #3743 review: a legal long name must rename as a SOURCE too. With an extended-length Memory
+ * Stick root of over 300 characters and a 250-byte guest leaf, the source's resolved name is
+ * longer than 520 UTF-16 units; a fixed 520-unit final-path buffer refused that rename with
+ * 0x80010005, where MoveFileExW moved the file. */
+static void test_ms0_rename_long_source(void) {
+    const char *old_ms = getenv("SR_MEMSTICK");
+    char *save_ms = old_ms ? (char *)malloc(strlen(old_ms) + 1u) : NULL;
+    if (save_ms) memcpy(save_ms, old_ms, strlen(old_ms) + 1u);
+
+    wchar_t *build = ms0rn_wide(HLE_BUILD_ROOT);
+    wchar_t full[700], root[700];
+    DWORD n = build ? GetFullPathNameW(build, 700, full, NULL) : 0;
+    free(build);
+    if (n == 0 || n >= 300) {
+        fprintf(stderr, "SKIP: #3743 long-source rename: the build folder path is unusable here\n");
+        free(save_ms);
+        return;
+    }
+    nk_platform_mkdir_p(HLE_BUILD_ROOT);
+    wcscpy(root, wcsncmp(full, L"\\\\?\\", 4) == 0 ? L"" : L"\\\\?\\");
+    wcscat(root, full);
+    wcscat(root, L"\\hle_ms0_rename_long");
+    const size_t base_len = wcslen(root);
+    CreateDirectoryW(root, NULL);
+    while (wcslen(root) < 320u) {
+        wcscat(root, L"\\LONGROOT_COMPONENT_0123456789_ABCDEFGHIJ");
+        CreateDirectoryW(root, NULL);
+    }
+    char root_utf8[1400];
+    WideCharToMultiByte(CP_UTF8, 0, root, -1, root_utf8, (int)sizeof root_utf8, NULL, NULL);
+    hle_test_setenv("SR_MEMSTICK", root_utf8);
+    sr_hle_init();
+
+    char leaf[251];
+    memset(leaf, 'L', 246);
+    memcpy(leaf + 246, ".BIN", 5);
+    char long_guest[260];
+    snprintf(long_guest, sizeof long_guest, "ms0:/%s", leaf);
+    wchar_t short_host[800], long_host[1100];
+    wcscpy(short_host, root);
+    wcscat(short_host, L"\\SHORT.BIN");
+    wcscpy(long_host, root);
+    wcscat(long_host, L"\\");
+    {
+        size_t at = wcslen(long_host);
+        for (size_t i = 0; leaf[i]; i++) long_host[at++] = (wchar_t)(unsigned char)leaf[i];
+        long_host[at] = L'\0';
+    }
+    ms0rn_wput(short_host, "long");
+
+    uint32_t rc = ms0rn_rename("ms0:/SHORT.BIN", long_guest);
+    expect(rc == 0u && ms0rn_whas(long_host, "long") &&
+               GetFileAttributesW(short_host) == INVALID_FILE_ATTRIBUTES,
+           "#3743 sceIoRename to a 250-byte leaf under a long root succeeds");
+    rc = ms0rn_rename(long_guest, "ms0:/SHORT.BIN");
+    fprintf(stderr, "  #3743 rename of a %u-unit resolved source answered 0x%08x\n",
+            (unsigned)(wcslen(long_host)), (unsigned)rc);
+    expect(rc == 0u && ms0rn_whas(short_host, "long") &&
+               GetFileAttributesW(long_host) == INVALID_FILE_ATTRIBUTES,
+           "#3743 sceIoRename of a source whose resolved name passes 520 units succeeds");
+
+    DeleteFileW(short_host);
+    DeleteFileW(long_host);
+    while (wcslen(root) > base_len) {
+        RemoveDirectoryW(root);
+        wchar_t *sep = wcsrchr(root, L'\\');
+        if (!sep) break;
+        *sep = L'\0';
+    }
+    RemoveDirectoryW(root);
+    hle_test_setenv("SR_MEMSTICK", save_ms);
+    free(save_ms);
+}
+#endif
 
 /* The watchdog's thread dump names the kernel object an object wait is on: its class, name and
  * the count or pattern that decides whether the wait can end. A uid no object holds is 0, so
@@ -28053,6 +28510,188 @@ static void test_direct_xb_read_precedence_and_listing(void) {
     hle_test_setenv("SR_DATAROOT", NULL);
     sr_hle_test_data_reset(0);
     hle_archive_fixture_remove(root);
+}
+
+/* #3744: a loose read on Windows judges the opened handle's final path, not only the last part of
+ * the name. A junction planted in a middle folder of the loose data root after the index is built
+ * leads to a file outside the root; the read is refused on the loose-override error path
+ * (0x80010005) and the outside bytes never reach the guest, while an ordinary nested loose file
+ * still reads. The outside folder is a sibling whose name starts with the root's name (<root>2), so
+ * only the separator after the root's last part tells them apart. A data root given in another
+ * case, and one reached through a junction, keep working. A final path that cannot be read is
+ * refused as unverified, not as outside. The POSIX leg is unchanged by this fix, so the case is
+ * Windows-only and reports a named skip elsewhere. */
+#define SR_DATA_TEST_LOOSE_REFUSED_UNVERIFIED 2
+#define SR_DATA_TEST_LOOSE_REFUSED_OUTSIDE    3
+#ifdef _WIN32
+static int hle_loose_fits(int written, size_t capacity) {
+    return written >= 0 && (size_t)written < capacity;
+}
+
+/* 1 made, 0 when mklink /J fails (a host capability), -1 when the command does not fit. */
+static int hle_loose_junction(const char *link, const char *target) {
+    char l[MAX_PATH], t[MAX_PATH], cmd[3 * MAX_PATH];
+    if (!hle_loose_fits(snprintf(l, sizeof(l), "%s", link), sizeof(l)) ||
+        !hle_loose_fits(snprintf(t, sizeof(t), "%s", target), sizeof(t))) return -1;
+    for (char *p = l; *p; p++) if (*p == '/') *p = '\\';
+    for (char *p = t; *p; p++) if (*p == '/') *p = '\\';
+    if (!hle_loose_fits(snprintf(cmd, sizeof(cmd), "cmd /c mklink /J \"%s\" \"%s\" >nul 2>&1", l, t),
+                        sizeof(cmd))) return -1;
+    return system(cmd) == 0 && !nk_platform_path_missing(link);
+}
+
+static int hle_loose_write(const char *path, const char *text) {
+    FILE *file = fopen(path, "wb");
+    if (!file) return 0;
+    int ok = fputs(text, file) >= 0;
+    return fclose(file) == 0 && ok;
+}
+
+static uint32_t hle_loose_read(CpuState *cpu, const char *guest, char *out, size_t capacity) {
+    static const uint32_t data_addr = 0x09106000u;
+    out[0] = '\0';
+    uint32_t fd = disc_route_open(cpu, guest);
+    if (fd < 3u || fd >= 64u) return fd;
+    memset(cpu, 0, sizeof(*cpu)); cpu->r[4] = fd; cpu->r[5] = data_addr; cpu->r[6] = 64u;
+    uint32_t got = sr_hle_test_io_read(cpu);
+    size_t n = got < 64u && got < capacity ? got : 0u;
+    memcpy(out, SR_HOST_LINEAR(data_addr), n);
+    out[n] = '\0';
+    memset(cpu, 0, sizeof(*cpu)); cpu->r[4] = fd;
+    sr_hle_test_io_close(cpu);
+    return fd;
+}
+#endif
+
+static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
+#ifdef _WIN32
+    static const char *const nested_guest = "disc0:/PSP_GAME/USRDIR/data/sound/theme.bin";
+    static const char *const planted_guest = "disc0:/PSP_GAME/USRDIR/data/menu/nested/child.bin";
+    CpuState cpu;
+    char root[MAX_PATH] = "", scratch[MAX_PATH] = "", sibling[MAX_PATH] = "", alias[MAX_PATH] = "";
+    char other_case[MAX_PATH] = "", link[MAX_PATH] = "", sound[MAX_PATH] = "";
+    char sibling_file[MAX_PATH] = "", got[80];
+    char *last = NULL;
+    const unsigned long pid = (unsigned long)getpid();
+    reset_fixture();
+    sr_hle_init();
+    const int made_root = hle_archive_fixture_make(root, sizeof(root));
+    /* Setup that fails stops the case as a failure, never as a capability skip. */
+    if (!made_root || !hle_scratch_root(scratch, sizeof(scratch)) ||
+        !hle_loose_fits(snprintf(sibling, sizeof(sibling), "%s2", root), sizeof(sibling)) ||
+        !hle_loose_fits(snprintf(alias, sizeof(alias), "%s/archive_vfs_alias_%lu", scratch, pid),
+                        sizeof(alias)) ||
+        !hle_loose_fits(snprintf(other_case, sizeof(other_case), "%s", root), sizeof(other_case)) ||
+        !hle_loose_fits(snprintf(link, sizeof(link), "%s/data/menu/nested", root), sizeof(link)) ||
+        !hle_loose_fits(snprintf(sound, sizeof(sound), "%s/data/sound/theme.bin", root),
+                        sizeof(sound)) ||
+        !hle_loose_fits(snprintf(sibling_file, sizeof(sibling_file), "%s/child.bin", sibling),
+                        sizeof(sibling_file)) ||
+        !hle_make_directory(sibling) || !hle_loose_write(sibling_file, "outside-bytes") ||
+        !hle_loose_write(sound, "loose-sound")) {
+        expect(0, "the mid-root junction fixture paths fit and were created");
+        goto cleanup;
+    }
+    /* The same root folder spelt in another case: upper-case its last part. */
+    last = strrchr(other_case, '/');
+    for (char *p = last ? last + 1 : other_case; *p; p++)
+        if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 'a' + 'A');
+    if (strcmp(other_case, root) == 0) {
+        expect(0, "the other-case root spelling differs from the root");
+        goto cleanup;
+    }
+    static const char *const roots_used[3] = {
+        "a nested loose file reads under the data root",
+        "a nested loose file reads under the data root given in another case",
+        "a nested loose file reads under a data root reached through a junction"
+    };
+    for (int pass = 0; pass < 3; pass++) {
+        const char *data_root = pass == 0 ? root : pass == 1 ? other_case : alias;
+        if (pass == 2 && hle_loose_junction(alias, root) != 1) {
+            expect(0, "the root junction was made (the host made the mid-root one)");
+            break;
+        }
+        hle_test_setenv("SR_DATAROOT", data_root);
+        sr_hle_test_data_reset(0);
+        expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY,
+               "the archive route with a loose root reaches READY");
+        uint32_t fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));
+        expect(fd >= 3u && fd < 64u && strcmp(got, "loose-sound") == 0, roots_used[pass]);
+        expect(sr_hle_test_data_loose_refusal() == 0, "a checked loose read records no refusal");
+        /* Planted after READY: the walk refuses a reparse point, the read must as well. */
+        int planted = hle_loose_junction(link, sibling);
+        if (planted < 0) {
+            expect(0, "the mid-root junction command fits");
+            break;
+        }
+        if (planted == 0) {
+            if (pass == 0) {
+                fprintf(stderr, "SKIP: LOOSE_DATA_MID_JUNCTION: this host cannot make a junction (mklink /J)\n");
+            } else {
+                expect(0, "the mid-root junction was made again");
+            }
+            break;
+        }
+        fd = hle_loose_read(&cpu, planted_guest, got, sizeof(got));
+        expect(fd == 0x80010005u, "a loose read through a mid-root junction to <root>2 is refused");
+        expect(got[0] == '\0', "no byte of the <root>2 file reaches the guest");
+        expect(sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_OUTSIDE,
+               "the <root>2 file is refused as outside the root");
+        rmdir(link);
+        /* A final path that cannot be read is a refusal of its own, with the same guest result. */
+        sr_hle_test_data_fail_final_path(1);
+        fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));
+        sr_hle_test_data_fail_final_path(0);
+        expect(fd == 0x80010005u && got[0] == '\0',
+               "a loose read whose final path cannot be read is refused");
+        expect(sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_UNVERIFIED,
+               "a final path that cannot be read is refused as unverified, not as outside");
+        expect(!nk_platform_path_missing(sibling_file), "the <root>2 file is left in place");
+        fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));
+        expect(fd >= 3u && fd < 64u && strcmp(got, "loose-sound") == 0,
+               "the nested loose file still reads after the refusals");
+        hle_test_setenv("SR_DATAROOT", NULL);
+        sr_hle_test_data_reset(0);
+    }
+cleanup:
+    hle_test_setenv("SR_DATAROOT", NULL);
+    sr_hle_test_data_reset(0);
+    if (link[0]) rmdir(link);
+    if (alias[0]) rmdir(alias);
+    if (sibling_file[0]) nk_remove_utf8(sibling_file);
+    if (sibling[0]) rmdir(sibling);
+    if (sound[0]) nk_remove_utf8(sound);
+    if (made_root) hle_archive_fixture_remove(root);
+#else
+    fprintf(stderr, "SKIP: LOOSE_DATA_MID_JUNCTION: Windows final-path check (#3744); POSIX leg unchanged\n");
+#endif
+}
+
+/* #3744: the containment rule on two final paths, as GetFinalPathNameByHandleW gives them (both
+ * normalized to the names on disk, so one folder has one spelling in both). On a folder with
+ * per-directory case sensitivity, Data and data are two folders: a case-insensitive prefix would
+ * put a file of the one inside the other. Making such a folder needs elevation or WSL on this
+ * host, so the rule is checked here on the paths themselves. */
+static void test_loose_final_path_containment_rule(void) {
+#ifdef _WIN32
+    static const struct { const wchar_t *root, *final; int inside; const char *what; } cases[] = {
+        { L"\\\\?\\X:\\games\\Data", L"\\\\?\\X:\\games\\Data\\menu\\a.bin", 1, "a file below the root is inside" },
+        { L"\\\\?\\X:\\games\\Data", L"\\\\?\\X:\\games\\data\\menu\\a.bin", 0,
+          "a file of a folder spelt in another case (case-sensitive Data and data) is not inside" },
+        { L"\\\\?\\X:\\games\\Data", L"\\\\?\\X:\\games\\Data2\\a.bin", 0, "a file of <root>2 is not inside" },
+        { L"\\\\?\\X:\\games\\Data", L"\\\\?\\X:\\games\\Data", 0, "the root itself is not a file inside it" },
+        { L"\\\\?\\X:\\games\\Data", L"\\\\?\\X:\\games\\Data\\", 0, "the root with a separator is not inside" },
+        { L"\\\\?\\X:\\games\\Data", L"\\\\?\\X:\\games\\Dat\\a.bin", 0, "a shorter sibling is not inside" },
+        { L"\\\\?\\C:", L"\\\\?\\C:\\a.bin", 1, "a file of a drive root is inside it" },
+        { L"\\\\?\\UNC\\host\\share\\d", L"\\\\?\\UNC\\host\\share\\d\\a.bin", 1, "a UNC root holds its file" },
+        { L"", L"\\\\?\\C:\\a.bin", 0, "an empty root holds nothing" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        expect(sr_hle_test_data_final_path_inside(cases[i].root, cases[i].final) == cases[i].inside,
+               cases[i].what);
+#else
+    fprintf(stderr, "SKIP: LOOSE_DATA_CONTAINMENT_RULE: Windows final-path check (#3744); POSIX leg unchanged\n");
+#endif
 }
 
 static void test_direct_xb_malformed_archive_fails_closed(void) {
@@ -80869,6 +81508,10 @@ static int hle_selftest_main(int argc, char **argv) {
     test_main_function_exports_link_from_boot();
     test_umd_io_console_model();
     test_ms0_unified_namespace();
+#ifdef _WIN32
+    test_ms0_rename_open_handle();
+    test_ms0_rename_long_source();
+#endif
 #ifndef _WIN32
     test_posix_host_path_components();
 #endif
@@ -81185,6 +81828,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_archive_discovery_walks_past_a_vanished_directory();
     test_primary_extracted_archive_duplicates_match_main();
     test_direct_xb_read_precedence_and_listing();
+    test_direct_xb_loose_read_refuses_mid_root_junction();
+    test_loose_final_path_containment_rule();
     test_direct_xb_malformed_archive_fails_closed();
     test_direct_xb_many_members_skip_loose_walk();
     test_host_data_scan_scaling();
