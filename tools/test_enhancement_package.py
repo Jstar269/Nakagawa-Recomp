@@ -7154,6 +7154,27 @@ class TestPublishedPackages(_SynthTimingElfFixture):
             ("S0386_b", "hst_fn_00110bfc", 264, "gate_30hz_store"),
         ])
 
+    def test_shipped_hot_shots_tennis_package_tests_its_flip_wait_first(self) -> None:
+        """#4274: the title's flip wait is a do-while that waits for a VBLANK before it tests the
+        title's own VBLANK count, so with 60 FPS logic on, every update that overran one VBLANK of
+        host time waited a whole extra VBLANK. Package 16.0.0-pre1 carries one vblank_wait_test_first
+        site, P001_first, on the wait's jal in hst_display_flip_wait, whose counter_site is that
+        loop's vblank_wait_2_to_1 compare (P001) four words after it, and declares the capability.
+        The validator checks the update_boundary it needs and the publication check its site map
+        (test_shipped_packages_validate_and_pass_the_publication_check); what the site does is
+        proven on a fixture by test_a_late_update_starts_at_once_and_never_more_than_one_per_vblank,
+        and that it resolves against the title's executable by the private runs section 9.10.1
+        records."""
+        package = json.loads((ROOT / "assets" / "enhancements" / "ucus98701-60hz.json").read_text("utf-8"))
+        first = [(site["id"], site["function"], site["insn_offset"], site["word_count"], site.get("counter_site"))
+                 for site in package["sites"] if site["transform"] == "vblank_wait_test_first"]
+        self.assertEqual(first, [("P001_first", "hst_display_flip_wait", 64, 1, "P001")])
+        counter = [(site["function"], site["insn_offset"], site["transform"])
+                   for site in package["sites"] if site["id"] == "P001"]
+        self.assertEqual(counter, [("hst_display_flip_wait", 80, "vblank_wait_2_to_1")])
+        self.assertIn("vblank_wait_test_first", package["capabilities"])
+        self.assertIn("update_boundary", package)
+
     def test_shipped_packages_validate_and_pass_the_publication_check(self) -> None:
         """Every package in assets/enhancements/ is a valid published package with no findings.
 
@@ -7183,8 +7204,8 @@ class TestPublishedPackages(_SynthTimingElfFixture):
     _SHIPPED_PACKAGE_PINS = {
         "ucus98701-60hz.json": (
             "hst.timing.native_60hz",
-            "d15c09d86a73e72c656ef9c5ce332df4b40b145737a200ed90bd1196614fd2c6",
-            "6dc1044fcaba219d1ecead3153a0eed4e939c429543c0834d6821b464ff5779f",
+            "815665ad03ba40875d1a231815653825853d08132b2cd7c70c02e74298a5cc82",
+            "434f184c88dae29a0de4ad82a611d62766d7d780f50f5f1250930fc691bc137c",
         ),
         "ucus98744-60hz.json": (
             "lbp.timing.native_60hz",

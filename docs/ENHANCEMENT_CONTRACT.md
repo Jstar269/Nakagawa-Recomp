@@ -662,8 +662,9 @@ declares.
 
 - **Status.** Released from package 14.0.0-pre1 by the owner's decision of 2026-11-12 (#1732), with the known
   limits below. The release carries to package 15.0.0-pre1 (#2547), which adds four sites to 14.0.0-pre1 and
-  changes no other; the coordinator recorded this on 2026-11-13. It is short of the goal #1732 sets, true 60 logic
-  updates a second in menus, the title screen and matches.
+  changes no other; the coordinator recorded this on 2026-11-13. It carries to package 16.0.0-pre1 (#4274), which
+  adds one site to 15.0.0-pre1 and changes no other. It is short of the goal #1732 sets, true 60 logic updates a
+  second in menus, the title screen and matches.
 - **Measured, 14.0.0-pre1** (the side-by-side check of section 9.7, recorded in #2362). Package 14.0.0-pre1
   against the authentic game on a private full-match route (title screen, menus and one full match): 57.2 logic
   updates per game second in the menus (with the boot), 59.9 on the title screen and 57.1 in a match. In that run
@@ -704,8 +705,18 @@ declares.
   measured 58.99 to 59.20 logic updates per second on a host with 14 to 20 % background load. None of the
   compared events differed, but the tool returned exit code 1 because it could not resolve 74 to 76
   random-number generator steps in each pair. The comparison ran; it did not pass.
-- **Not run.** A run on a fully idle host, and a measurement of whether 15.0.0-pre1 costs more per update
-  than 13.0.0-pre1.
+- **Package 16.0.0-pre1** (#4274) adds one site to 15.0.0-pre1 and changes no other: P001_first, the
+  `vblank_wait_test_first` site (section 11.3.2.8) of the title's flip wait, whose compare is P001. The rate the
+  60 Hz logic can reach is one update per VBLANK, 60000/1001 = 59.94 updates a second; the 57.1 above is measured
+  against that. In 15.0.0-pre1 the flip wait is a do-while that waits before it tests the title's VBLANK count, so
+  every update that took longer than one VBLANK of host time waited a whole extra VBLANK: 3.4 % of the match's
+  updates in the 14.0.0-pre1 run above, enough on their own to hold it near 57.
+- **Measured, 16.0.0-pre1** (recorded in #4278). Private runs of one match route (the maintainer's copy) on a host
+  loaded by other builds, a different load in each run, so not a same-load comparison: without the site 31.2 to
+  34.5 logic updates a second in the match (3 runs), with it 41.9 to 54.5 (3 runs). Every run with the site is above
+  every run without it; what is left is guest and GE work over the VBLANK budget on that host, not the wait.
+- **Not run.** A run on a fully idle host, a measurement of whether 15.0.0-pre1 costs more per update
+  than 13.0.0-pre1, and the side-by-side check of section 9.7 on 16.0.0-pre1.
 
 [hst-pre1-comparison]: https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-6883247775
 
