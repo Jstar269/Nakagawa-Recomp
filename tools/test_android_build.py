@@ -406,21 +406,20 @@ _SAVE_TREE_PROBE = r"""
 
 
 _SAVE_EXPORT_PROBE = r"""
-    /** A document target over a plain folder; ids are paths. */
+    /** A document target over a plain folder; ids are paths. It has no delete: the worker
+     * cannot remove anything from the picked tree (#4495 round 9). */
     static class Folder implements SaveExport.Target {
         final File top;
         final String mode;
         final java.util.List<String> made = new java.util.ArrayList<>();
-        final java.util.List<String> deleted = new java.util.ArrayList<>();
         String alias;
         SaveExport export;
-        boolean directoryDelete;
-        boolean markerDeleted;
+        boolean completeMade;
         Folder(File top, String mode) { this.top = top; this.mode = mode; }
         public String root() { return top.getPath(); }
         public Map<String, SaveExport.Entry> children(String parent) throws IOException {
-            if (mode.equals("lost-after-delete") && markerDeleted) {
-                markerDeleted = false;  // A single lost reply must not make a subsequent delete safe.
+            if (mode.equals("lost-after-complete") && completeMade) {
+                completeMade = false;  // One lost reply after the note: the outcome is unknown.
                 throw new IOException("listing interrupted");
             }
             Map<String, SaveExport.Entry> entries = new HashMap<>();
@@ -443,8 +442,22 @@ _SAVE_EXPORT_PROBE = r"""
                 put(new File(parent), name, "somebody else's file");
                 return f.getPath();
             }
+            if (name.equals("COMPLETE.txt")) {
+                if (mode.equals("complete-taken")) put(new File(parent), name, "another writer's note");
+                if (mode.equals("marker-folder")) {
+                    // Another writer puts a folder of its own where the marker was.
+                    File marker = new File(parent, "INCOMPLETE.txt");
+                    Files.delete(marker.toPath());
+                    put(marker, "notes.txt", "other writer's notes");
+                }
+                if (mode.equals("cancel-at-complete")) export.cancel();
+            }
             if (folder ? !f.mkdir() : !f.createNewFile()) throw new IOException("exists");
             made.add(f.getPath());
+            if (name.equals("COMPLETE.txt")) {
+                completeMade = true;
+                if (mode.equals("throw-after-complete")) throw new IOException("reply lost");
+            }
             return f.getPath();
         }
         public String name(String id) {
@@ -468,6 +481,10 @@ _SAVE_EXPORT_PROBE = r"""
                 put(top, made.get(0).substring(top.getPath().length() + 1) + "/KEEP.TXT", "arrived later");
                 throw new IOException("no room");
             }
+            if (mode.equals("marker-edit") && id.endsWith("SUB" + File.separator + "DATA.BIN")) {
+                // Another writer saves its own note over the marker while the copy runs.
+                put(new File(made.get(0)), "INCOMPLETE.txt", "another writer saved this note here");
+            }
             return Files.newOutputStream(new File(id).toPath());
         }
         public InputStream read(String id) throws IOException {
@@ -490,36 +507,11 @@ _SAVE_EXPORT_PROBE = r"""
             if (mode.equals("stuck") && id.endsWith("PARAM.SFO")) {
                 return new java.io.ByteArrayInputStream(new byte[0]);
             }
+            if (mode.equals("complete-differs") && id.endsWith("COMPLETE.txt")) {
+                return new java.io.ByteArrayInputStream("garbled".getBytes(StandardCharsets.UTF_8));
+            }
             return Files.newInputStream(new File(id).toPath());
         }
-        public void delete(String id) throws IOException {
-            deleted.add(id);
-            File file = new File(id);
-            if (file.isDirectory()) {
-                // Model a provider that recursively deletes. Another writer can insert a file
-                // after the caller's last listing, right as the delete reaches the provider.
-                directoryDelete = true;
-                put(file, "FOREIGN.TXT", "another writer");
-                recursiveDelete(file);
-                return;
-            }
-            if (mode.equals("stuck")) return;
-            if (id.endsWith("INCOMPLETE.txt")) {
-                if (mode.equals("reject-marker-delete")) return;
-                Files.delete(file.toPath());
-                markerDeleted = true;
-                if (mode.equals("cancel-at-delete")) export.cancel();
-                if (mode.equals("throw-after-delete")) throw new IOException("reply lost");
-            } else {
-                Files.delete(file.toPath());
-            }
-        }
-    }
-
-    static void recursiveDelete(File file) throws IOException {
-        File[] children = file.listFiles();
-        if (children != null) for (File child : children) recursiveDelete(child);
-        Files.delete(file.toPath());
     }
 
     static void put(File root, String relative, String text) throws IOException {
@@ -550,8 +542,9 @@ _SAVE_EXPORT_PROBE = r"""
         String name = "ULUS00001 saves 20261214-120000";
         for (String mode : new String[]{"ok", "taken", "taken-file", "rename", "reused", "corrupt", "full",
                                        "stuck", "cancel", "late-cancel", "missing-empty", "foreign",
-                                       "directory-race", "late-existing", "size-race", "mtime-race", "cancel-at-delete",
-                                       "reject-marker-delete", "throw-after-delete", "lost-after-delete",
+                                       "directory-race", "late-existing", "size-race", "mtime-race",
+                                       "cancel-at-complete", "marker-edit", "complete-taken", "marker-folder",
+                                       "throw-after-complete", "lost-after-complete", "complete-differs",
                                        "replaced", "edited"}) {
             if (args.length > 1 && !mode.equals(args[1])) continue;
             File picked = new File(args[0], "picked-" + mode);
@@ -568,17 +561,41 @@ _SAVE_EXPORT_PROBE = r"""
             File receipt = new File(args[0], "snapshot.committed");
             boolean committed = receipt.isFile();
             receipt.delete();
+            boolean done = mode.equals("ok") || mode.equals("cancel-at-complete") || mode.equals("marker-edit");
             // Only a confirmed commit leaves the private receipt a later start reads.
-            assert committed == (mode.equals("ok") || mode.equals("cancel-at-delete")) : mode;
-            if (mode.equals("ok") || mode.equals("cancel-at-delete")) {
+            assert committed == done : mode;
+            // A folder the worker made and put anything in says it is not a usable copy unless
+            // COMPLETE.txt is beside the note.
+            if (!target.made.isEmpty() && count(new File(target.made.get(0))) > 0) {
+                assert new File(target.made.get(0), "INCOMPLETE.txt").exists() : mode;
+            }
+            if (done) {
                 assert ("done\t5\t" + name).equals(answer) : answer;
                 assert text(out, "ULUS00001SAVE00/PARAM.SFO").equals("PSF one");
                 assert text(out, "ULUS00001SAVE00/DATA.BIN").equals("first save");
                 assert text(out, "ULUS00001SAVE01/SUB/DATA.BIN").equals("second save");
                 File empty = new File(out, "ULUS00001SAVE01/EMPTY.BIN");
                 assert empty.isFile() && empty.length() == 0;
-                assert count(out) == before : count(out);
-                assert target.deleted.size() == 1 && target.markerDeleted;
+                // The copy, its INCOMPLETE.txt (never removed) and the COMPLETE.txt beside it.
+                assert count(out) == before + 2 : count(out);
+                assert text(out, "COMPLETE.txt").equals(SaveExport.COMPLETE_NOTE);
+                assert text(out, "INCOMPLETE.txt").equals(mode.equals("marker-edit")
+                        ? "another writer saved this note here" : SaveExport.INCOMPLETE_NOTE) : mode;
+                assert SaveExport.INCOMPLETE_NOTE.contains("COMPLETE.txt");
+            } else if (mode.equals("complete-taken")) {
+                // Another writer's COMPLETE.txt is never taken for ours, nor written over.
+                assert "unknown".equals(answer) : answer;
+                assert text(out, "COMPLETE.txt").equals("another writer's note");
+                assert text(out, "INCOMPLETE.txt").equals(SaveExport.INCOMPLETE_NOTE);
+            } else if (mode.equals("marker-folder")) {
+                // The final check sees a folder where the marker was, and keeps it as it is.
+                assert "unknown".equals(answer) : answer;
+                assert text(out, "INCOMPLETE.txt/notes.txt").equals("other writer's notes");
+            } else if (mode.endsWith("after-complete") || mode.equals("complete-differs")) {
+                assert "unknown".equals(answer) : answer;
+                assert text(out, "ULUS00001SAVE00/DATA.BIN").equals("first save");
+                assert text(out, "ULUS00001SAVE01/SUB/DATA.BIN").equals("second save");
+                assert text(out, "INCOMPLETE.txt").equals(SaveExport.INCOMPLETE_NOTE);
             } else if (mode.equals("taken")) {
                 assert ("taken\t" + name).equals(answer) : answer;
                 assert target.made.isEmpty();
@@ -589,51 +606,48 @@ _SAVE_EXPORT_PROBE = r"""
                 assert text(picked, name).equals("theirs");
             } else if (mode.equals("rename")) {
                 assert ("notnew\tname:" + name + " (1)").equals(answer) : answer;
-                assert new File(picked, name + " (1)").isDirectory() && target.deleted.isEmpty();
+                assert new File(picked, name + " (1)").isDirectory();
             } else if (mode.equals("reused")) {
                 assert ("notnew\tname:" + name).equals(answer) : answer;
-                assert target.deleted.isEmpty() && target.made.isEmpty() && count(new File(picked, "Other")) == 1;
+                assert target.made.isEmpty() && count(new File(picked, "Other")) == 1;
             } else if (mode.equals("corrupt")) {
                 assert ("failed\tULUS00001SAVE01/SUB/DATA.BIN\t" + name).equals(answer) : answer;
-                assert new File(out, "INCOMPLETE.txt").isFile() && target.deleted.isEmpty();
+                assert new File(out, "INCOMPLETE.txt").isFile();
                 assert text(out, "ULUS00001SAVE00/DATA.BIN").equals("first save");
             } else if (mode.equals("full") || mode.equals("directory-race")) {
-                assert !target.directoryDelete : "recursive delete would remove the foreign file";
                 assert ("failed\tULUS00001SAVE00/DATA.BIN\t" + name).equals(answer) : answer;
-                assert new File(out, "INCOMPLETE.txt").isFile() && target.deleted.isEmpty();
+                assert new File(out, "INCOMPLETE.txt").isFile();
             } else if (mode.equals("stuck")) {
                 assert ("failed\tULUS00001SAVE00/PARAM.SFO\t" + name).equals(answer) : answer;
                 assert new File(out, "INCOMPLETE.txt").isFile();
             } else if (mode.equals("missing-empty") || mode.equals("mtime-race") || mode.equals("size-race")) {
                 assert "unknown".equals(answer) : answer;
-                assert target.deleted.isEmpty() && new File(out, "INCOMPLETE.txt").isFile();
+                assert new File(out, "INCOMPLETE.txt").isFile();
             } else if (mode.equals("foreign")) {
                 assert ("failed\tULUS00001SAVE00/DATA.BIN\t" + name).equals(answer) : answer;
                 assert text(out, "KEEP.TXT").equals("arrived later");
                 assert new File(out, "INCOMPLETE.txt").isFile();
             } else if (mode.equals("late-existing")) {
                 assert ("failed\tULUS00001SAVE00/DATA.BIN\t" + name).equals(answer) : answer;
-                assert target.deleted.isEmpty() && new File(out, "INCOMPLETE.txt").isFile();
+                assert new File(out, "INCOMPLETE.txt").isFile();
                 assert text(out, "ULUS00001SAVE00/DATA.BIN").equals("somebody else's file");
             } else if (mode.equals("replaced") || mode.equals("edited")) {
                 // A failure deletes nothing: no check proves a file still holds only our bytes.
                 assert ("failed\tULUS00001SAVE00/PARAM.SFO\t" + name).equals(answer) : answer;
-                assert target.deleted.isEmpty() : mode + " deleted " + target.deleted;
                 assert new File(out, "ULUS00001SAVE00/DATA.BIN").isFile() : mode + ": other writer's data deleted";
                 assert text(out, "ULUS00001SAVE00/DATA.BIN").equals("other writer's longer data");
                 assert new File(out, "INCOMPLETE.txt").isFile();
             } else if (mode.equals("late-cancel")) {
-                assert answer.startsWith("failed\t") && target.deleted.isEmpty() : answer;
+                assert answer.startsWith("failed\t") : answer;
                 assert new File(out, "INCOMPLETE.txt").isFile();
-            } else if (mode.endsWith("after-delete") || mode.equals("reject-marker-delete")) {
-                assert "unknown".equals(answer) && target.deleted.size() == 1 : answer;
-                assert text(out, "ULUS00001SAVE00/DATA.BIN").equals("first save");
-                assert text(out, "ULUS00001SAVE01/SUB/DATA.BIN").equals("second save");
-                assert new File(out, "INCOMPLETE.txt").exists() == mode.equals("reject-marker-delete");
             } else {
                 assert "unknown".equals(answer) && !out.exists() && target.made.isEmpty() : answer;
             }
-            assert !target.directoryDelete : mode;
+            // Nothing the worker made is gone: it has no way to delete (the harness itself
+            // removes EMPTY.BIN in missing-empty).
+            for (String path : target.made) {
+                assert mode.equals("missing-empty") || new File(path).exists() : mode + " lost " + path;
+            }
             assert text(picked, "Other/KEEP.TXT").equals("the user's own file") : mode;
             assert count(snapshot) == before && text(snapshot, "ULUS00001SAVE01/SUB/DATA.BIN").equals("second save") : mode;
         }
@@ -1055,7 +1069,8 @@ class AndroidAppContractTests(unittest.TestCase):
     def test_save_export_writes_a_new_verified_folder(self) -> None:
         """Copy saves out (#4495): run the launcher's actual export worker against a folder-backed
         document target. It writes one new folder, refuses a taken name, reads every file back,
-        and on a failure deletes nothing; the snapshot is only read."""
+        and deletes nothing, on a failure or on success: a finished copy says so with a new
+        COMPLETE.txt beside its INCOMPLETE.txt (#4495 round 9); the snapshot is only read."""
         home = os.environ.get("JAVA_HOME", "")
         javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
         if not javac:
@@ -1077,7 +1092,9 @@ class AndroidAppContractTests(unittest.TestCase):
         # The picker asks for a transient write grant; no storage permission is added.
         self.assertIn("Intent.FLAG_GRANT_WRITE_URI_PERMISSION", launcher)
         self.assertIn("DocumentsContract.createDocument(", launcher)
-        manifest = (ANDROID / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+        # Round 9 (High 1): the picked tree is never written by a delete.
+        self.assertNotIn("DocumentsContract.deleteDocument(", launcher)
+        manifest =(ANDROID / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
         for permission in ("WRITE_EXTERNAL_STORAGE", "MANAGE_EXTERNAL_STORAGE",
                            "READ_EXTERNAL_STORAGE"):
             self.assertNotIn(permission, manifest)

@@ -296,8 +296,11 @@ public class LauncherActivity extends SDLActivity {
     }
 
     /** Copy the private snapshot to a new folder. Read every file back through the provider
-     * and check the final tree. On failure keep everything, marked INCOMPLETE: the provider
-     * offers no way to prove a file still holds only what this attempt wrote. */
+     * and check the final tree. Nothing in the picked tree is ever deleted, on failure or on
+     * success: the provider offers no way to prove a document still holds only what this
+     * attempt wrote, so the target has no delete at all. INCOMPLETE.txt, written first, says
+     * the folder is not a usable copy unless COMPLETE.txt is beside it; COMPLETE.txt is written
+     * only once every file read back as copied (#4495 round 9). */
     static final class SaveExport {
         interface Target {
             String root() throws IOException;
@@ -306,8 +309,14 @@ public class LauncherActivity extends SDLActivity {
             String name(String id) throws IOException;
             OutputStream write(String id) throws IOException;
             InputStream read(String id) throws IOException;
-            void delete(String id) throws IOException;
         }
+
+        static final String INCOMPLETE_NOTE =
+                "This save export is not finished unless a file named COMPLETE.txt is in this"
+                + " folder too. Without COMPLETE.txt, do not rely on it.\n";
+        static final String COMPLETE_NOTE =
+                "Nakagawa copied every file of this save export and read each one back before"
+                + " it wrote this note.\n";
 
         static final class Entry {
             final String name;
@@ -364,8 +373,10 @@ public class LauncherActivity extends SDLActivity {
             cancelled = true;
         }
 
+        /** Once the commit has begun a cancel no longer stops the worker: it finishes the note
+         * and its check, and the result says what they found. */
         private void check() throws IOException {
-            if (cancelled) throw new IOException("Export closed");
+            if (cancelled && !committing) throw new IOException("Export closed");
         }
 
         private synchronized void beginCommit() throws IOException {
@@ -411,17 +422,20 @@ public class LauncherActivity extends SDLActivity {
                 // the process or the provider stops responding before cleanup can run.
                 marker = create(target, root, "INCOMPLETE.txt", false);
                 try (OutputStream out = target.write(marker.id)) {
-                    out.write("This save export is incomplete. Do not rely on it.\n"
-                            .getBytes(StandardCharsets.UTF_8));
+                    out.write(INCOMPLETE_NOTE.getBytes(StandardCharsets.UTF_8));
                 }
                 copyFolder(target, root, snapshot);
                 int files = verify(target);
-                checkTree(target, true);
+                checkTree(target);
                 beginCommit();
-                target.delete(marker.id);
-                // No rollback from here, even if the delete threw after taking effect,
-                // confirmation fails, or the activity stops waiting for the result.
-                checkTree(target, false);
+                // No rollback from here, even if a reply is lost after the note was made,
+                // confirmation fails, or the activity stops waiting for the result. The
+                // positive note is a new document of its own, and INCOMPLETE.txt, which another
+                // writer may have changed since, is left as it is (#4495 round 9).
+                Made complete = create(target, root, "COMPLETE.txt", false);
+                writeBytes(target, complete, COMPLETE_NOTE.getBytes(StandardCharsets.UTF_8));
+                verifyOne(target, complete);
+                checkTree(target);
                 // A private receipt beside the snapshot, so a start after an abrupt stop can
                 // tell a committed copy from an interrupted one. Best effort: no receipt only
                 // means the next start says the copy may have been interrupted.
@@ -516,50 +530,64 @@ public class LauncherActivity extends SDLActivity {
             entry.hash = digest.digest();
         }
 
+        /** Writes bytes to a new file of this attempt and keeps what verifyOne checks. */
+        private void writeBytes(Target target, Made entry, byte[] bytes) throws IOException {
+            try (OutputStream out = target.write(entry.id)) {
+                out.write(bytes);
+            }
+            entry.size = bytes.length;
+            entry.hash = digest().digest(bytes);
+        }
+
         private int verify(Target target) throws IOException {
             int files = 0;
             for (Made entry : made) {
-                check();
-                item = entry.path;
                 if (entry.folder || entry == marker) continue;
-                Entry before = target.children(entry.parent).get(entry.id);
-                if (!entry.matches(before) || before.size != entry.size) throw new Unconfirmed();
-                MessageDigest digest = digest();
-                long read = 0;
-                try (InputStream back = target.read(entry.id)) {
-                    for (int n; (n = back.read(buffer)) != -1;) {
-                        check();
-                        if (n <= 0 || n > entry.size - read) throw new IOException("Wrong file size");
-                        digest.update(buffer, 0, n);
-                        read += n;
-                    }
-                }
-                if (read != entry.size || !MessageDigest.isEqual(entry.hash, digest.digest())) {
-                    throw new IOException("The copy reads back differently");
-                }
-                Entry after = target.children(entry.parent).get(entry.id);
-                if (!entry.matches(after) || !sameMetadata(before, after)) throw new Unconfirmed();
-                entry.checked = after;
+                verifyOne(target, entry);
                 files++;
             }
             return files;
+        }
+
+        /** Reads one written file back: same bytes, and the same size and time before and after. */
+        private void verifyOne(Target target, Made entry) throws IOException {
+            check();
+            item = entry.path;
+            Entry before = target.children(entry.parent).get(entry.id);
+            if (!entry.matches(before) || before.size != entry.size) throw new Unconfirmed();
+            MessageDigest digest = digest();
+            long read = 0;
+            try (InputStream back = target.read(entry.id)) {
+                for (int n; (n = back.read(buffer)) != -1;) {
+                    check();
+                    if (n <= 0 || n > entry.size - read) throw new IOException("Wrong file size");
+                    digest.update(buffer, 0, n);
+                    read += n;
+                }
+            }
+            if (read != entry.size || !MessageDigest.isEqual(entry.hash, digest.digest())) {
+                throw new IOException("The copy reads back differently");
+            }
+            Entry after = target.children(entry.parent).get(entry.id);
+            if (!entry.matches(after) || !sameMetadata(before, after)) throw new Unconfirmed();
+            entry.checked = after;
         }
 
         private static boolean sameMetadata(Entry a, Entry b) {
             return a.size == b.size && a.modified == b.modified;
         }
 
-        private void checkTree(Target target, boolean withMarker) throws IOException {
+        /** Every document this attempt made is where it was made, with its name and kind, each
+         * file read back is unchanged, and no folder holds anything else. */
+        private void checkTree(Target target) throws IOException {
             try {
                 Map<String, Integer> expected = new HashMap<>();
                 Map<String, Map<String, Entry>> listings = new HashMap<>();
                 for (Made entry : made) {
-                    if (entry == marker && !withMarker) continue;
                     expected.merge(entry.parent, 1, Integer::sum);
                     if (entry.folder) expected.putIfAbsent(entry.id, 0);
                 }
                 for (Made entry : made) {
-                    if (entry == marker && !withMarker) continue;
                     Map<String, Entry> siblings = listings.get(entry.parent);
                     if (siblings == null) {
                         siblings = target.children(entry.parent);
@@ -571,8 +599,7 @@ public class LauncherActivity extends SDLActivity {
                     }
                     if (entry.folder) {
                         Map<String, Entry> children = target.children(entry.id);
-                        if (children.size() != expected.get(entry.id)
-                                || (!withMarker && children.containsKey(marker.id))) throw new Unconfirmed();
+                        if (children.size() != expected.get(entry.id)) throw new Unconfirmed();
                         listings.put(entry.id, children);
                     }
                 }
@@ -670,11 +697,6 @@ public class LauncherActivity extends SDLActivity {
             InputStream in = resolver.openInputStream(Uri.parse(id));
             if (in == null) throw new IOException("Cannot read document");
             return in;
-        }
-
-        @Override
-        public void delete(String id) throws IOException {
-            DocumentsContract.deleteDocument(resolver, Uri.parse(id));
         }
     }
 

@@ -12395,9 +12395,14 @@ static bool player_save_export_side(const char *snapshot, const char *suffix, ch
 
 #if defined(NK_SAVES_TEST_SEAMS)
 static bool s_save_export_touch_fails;
+static bool s_save_export_listing_fails;
 
 void player_saves_test_fail_export_marks(bool fail) {
     s_save_export_touch_fails = fail;
+}
+
+void player_saves_test_fail_export_listing(bool fail) {
+    s_save_export_listing_fails = fail;
 }
 #endif
 
@@ -12445,6 +12450,10 @@ static bool player_save_export_snapshot_mark(const char *snapshot, bool *fresh_r
     return marked;
 }
 
+static bool player_save_export_missed_covers(const char *snapshot);
+
+/* Round 9 (High 3): a copy that may have missed its mark (player_save_export_missed_covers)
+   is out of date too, whatever is beside it. */
 static bool player_save_export_snapshot_stale(const char *snapshot) {
     char path[NK_MAX_PATH + 16];
     if (!player_save_export_side(snapshot, ".stale", path, sizeof(path)) ||
@@ -12452,7 +12461,7 @@ static bool player_save_export_snapshot_stale(const char *snapshot) {
         return true;
     }
     return !player_save_export_side(snapshot, ".fresh", path, sizeof(path)) ||
-           !nk_platform_file_exists(path);
+           !nk_platform_file_exists(path) || player_save_export_missed_covers(snapshot);
 }
 
 /* Takes back what player_save_export_snapshot_mark changed, while the snapshot is the running
@@ -12642,7 +12651,9 @@ static bool player_save_export_copies_folder(bool make, char *out, size_t size) 
 }
 
 /* #4495 round 8 (High 3): whether the folder of the records is known to be absent (its
-   save-export root or copies folder is not there), as opposed to a look at it that failed. */
+   save-export root or copies folder is not there), as opposed to a look at it that failed.
+   Round 9: a root that is there but not a folder Nakagawa can look into is not an absent one
+   (a name under a file reads as missing). */
 static bool player_save_export_copies_absent(void) {
     char data[NK_MAX_PATH];
     char path[NK_MAX_PATH + 32];
@@ -12651,6 +12662,7 @@ static bool player_save_export_copies_absent(void) {
     int n = snprintf(path, sizeof(path), "%s%csave-export", data, sep);
     if (n <= 0 || (size_t)n >= sizeof(path)) return false;
     if (nk_platform_path_missing(path)) return true;
+    if (!nk_platform_dir_exists(path)) return false;
     n = snprintf(path, sizeof(path), "%s%csave-export%ccopies", data, sep, sep);
     return n > 0 && (size_t)n < sizeof(path) && nk_platform_path_missing(path);
 }
@@ -12868,13 +12880,17 @@ static bool player_save_export_record_write(const char *disc_id, const PlayerSav
 /* The record of a newer confirmed copy, whose own mark (copy->stale) covers every change after
    its snapshot: the older copy's "changed" mark goes with the older record. A mark that cannot
    be taken away leaves the new record out of date, which is never wrong in the safe way. */
-static bool player_save_export_record_replace(const char *disc_id,
+static void player_save_export_unmarked_forget(PlayerApp *app, const char *disc_id);
+
+static bool player_save_export_record_replace(PlayerApp *app, const char *disc_id,
                                               const PlayerSaveExportCopy *copy) {
     if (!player_save_export_record_write(disc_id, copy)) return false;
     if (!player_save_export_changed_clear(disc_id)) {
         fprintf(stderr, "SAVES_EXPORT: an older out-of-date mark of %s could not be removed, so "
                         "the newer copy is called out of date\n", disc_id);
     }
+    /* Round 9 (High 2): so does a mark the older record could not take. */
+    player_save_export_unmarked_forget(app, disc_id);
     return true;
 }
 
@@ -12963,66 +12979,14 @@ static bool player_save_export_record_mark(PlayerApp *launch, const char *disc_i
     return marked;
 }
 
-/* #4495 round 8 (High 3): the games whose last checked copy a change made out of date but
-   whose record could not be marked or removed (its folder could not be looked at), kept for as
-   long as Nakagawa runs: their copy reads out of date, and each later change tries again. */
-static bool player_save_export_unmarked(const PlayerApp *app, const char *disc_id) {
-    for (size_t i = 0; app && i < app->save_export_unmarked_count; ++i) {
-        if (nk_ascii_casecmp(app->save_export_unmarked[i], disc_id) == 0) return true;
-    }
-    return false;
-}
-
-static void player_save_export_unmarked_add(PlayerApp *app, const char *disc_id) {
-    if (player_save_export_unmarked(app, disc_id)) return;
-    size_t count = app->save_export_unmarked_count;
-    char (*grown)[NK_MAX_DISC_ID_LEN] =
-        count < PLAYER_SAVE_EXPORT_SHARERS_MAX
-            ? realloc(app->save_export_unmarked, (count + 1u) * sizeof(*grown)) : NULL;
-    if (!grown) {
-        fprintf(stderr, "SAVES_EXPORT: the copy of %s could not be kept out of date\n", disc_id);
-        return;
-    }
-    app->save_export_unmarked = grown;
-    snprintf(grown[count], sizeof(grown[count]), "%s", disc_id);
-    app->save_export_unmarked_count = count + 1u;
-}
-
-/* Tries the marks that could not be made again; a game whose record is now marked, or known to
-   be absent, leaves the list. */
-static void player_save_export_unmarked_retry(PlayerApp *app) {
-    size_t kept = 0u;
-    for (size_t i = 0; i < app->save_export_unmarked_count; ++i) {
-        PlayerSaveExportCopy copy;
-        PlayerSaveExportRecordState state =
-            player_save_export_record_load(app->save_export_unmarked[i], &copy);
-        bool done = state == PLAYER_SAVE_EXPORT_RECORD_NONE ||
-                    player_save_export_record_mark(NULL, app->save_export_unmarked[i], state,
-                                                   &copy);
-        free(copy.sharers);
-        if (!done) {
-            if (kept != i) {
-                memcpy(app->save_export_unmarked[kept], app->save_export_unmarked[i],
-                       sizeof(app->save_export_unmarked[kept]));
-            }
-            ++kept;
-        }
-    }
-    app->save_export_unmarked_count = kept;
-}
-
-/* player_save_export_record_read, and out of date too while its mark is still owed. */
-static bool player_save_export_record_read_app(const PlayerApp *app, const char *disc_id,
-                                               PlayerSaveExportCopy *copy) {
-    if (!player_save_export_record_read(disc_id, copy)) return false;
-    if (player_save_export_unmarked(app, disc_id)) copy->stale = true;
-    return true;
-}
-
+/* Names listed from a folder: each "<x><suffix>" file's x. A name the list could not take (its
+   cap, or no memory) sets incomplete, and the listing stops there: a list that is not whole is
+   never taken for one that is (#4495 round 9). */
 typedef struct {
     char (*names)[NK_MAX_DISC_ID_LEN + 48];
     size_t count, cap;
     const char *suffix;
+    bool incomplete;
 } PlayerSaveExportRecords;
 
 static bool player_save_export_records_add(PlayerSaveExportRecords *records, const char *name,
@@ -13032,7 +12996,10 @@ static bool player_save_export_records_add(PlayerSaveExportRecords *records, con
         size_t cap = records->cap ? records->cap * 2u : 16u;
         void *grown = cap > PLAYER_SAVE_EXPORT_SHARERS_MAX
                           ? NULL : realloc(records->names, cap * sizeof(records->names[0]));
-        if (!grown) return false;
+        if (!grown) {
+            records->incomplete = true;
+            return false;
+        }
         records->names = grown;
         records->cap = cap;
     }
@@ -13051,7 +13018,259 @@ static bool player_save_export_record_name(const char *name, bool folder, void *
     return player_save_export_records_add(records, name, n - s);
 }
 
-static void player_save_export_mark_notices(PlayerApp *app, const char *disc_id, bool started);
+/* #4495 round 9 (High 2 and High 3): "<data>/save-export-owed", beside the save-export root and
+   apart from it and its copies folder, holds what a change could not mark there, across
+   restarts, until the mark is made: "<disc>.owed" for a game whose last checked copy a change
+   made out of date while its record could not be marked or removed, and "reservations.missed"
+   (player_save_export_missed_note) when the copies not noted yet could not all be listed. */
+static bool player_save_export_owed_path(const char *name, bool make, char *out, size_t size) {
+    char data[NK_MAX_PATH];
+    char folder[NK_MAX_PATH + 32];
+    char sep = nk_platform_path_separator();
+    if (!nk_platform_get_path(NK_PATH_DATA, data, sizeof(data))) return false;
+    int n = snprintf(folder, sizeof(folder), "%s%csave-export-owed", data, sep);
+    if (n <= 0 || (size_t)n >= sizeof(folder)) return false;
+    if (make && !nk_platform_mkdir_p_private(folder)) return false;
+    n = name ? snprintf(out, size, "%s%c%s", folder, sep, name) : snprintf(out, size, "%s", folder);
+    return n > 0 && (size_t)n < size;
+}
+
+static bool player_save_export_owed_disc_path(const char *disc_id, bool make, char *out,
+                                              size_t size) {
+    char name[NK_MAX_DISC_ID_LEN + 8];
+    if (!player_removal_disc_id_ok(disc_id)) return false;
+    int n = snprintf(name, sizeof(name), "%s.owed", disc_id);
+    return n > 0 && (size_t)n < sizeof(name) &&
+           player_save_export_owed_path(name, make, out, size);
+}
+
+/* #4495 round 8 (High 3): the games whose last checked copy a change made out of date but
+   whose record could not be marked or removed (its folder could not be looked at): their copy
+   reads out of date, and each later change, and the next start, tries again. Round 9 (High 2):
+   kept in memory and on disk ("<disc>.owed"), so a restart before the mark is made, with no
+   change after it, still reads the copy out of date; a look at that file that fails counts. */
+static bool player_save_export_unmarked(const PlayerApp *app, const char *disc_id) {
+    char path[NK_MAX_PATH + 64];
+    for (size_t i = 0; app && i < app->save_export_unmarked_count; ++i) {
+        if (nk_ascii_casecmp(app->save_export_unmarked[i], disc_id) == 0) return true;
+    }
+    return player_save_export_owed_disc_path(disc_id, false, path, sizeof(path)) &&
+           !nk_platform_path_missing(path);
+}
+
+static void player_save_export_unmarked_add(PlayerApp *app, const char *disc_id) {
+    char path[NK_MAX_PATH + 64];
+    bool kept = player_save_export_owed_disc_path(disc_id, true, path, sizeof(path)) &&
+                player_save_export_touch(path);
+    if (!kept) {
+        fprintf(stderr, "SAVES_EXPORT: the copy of %s is out of date only until Nakagawa "
+                        "closes\n", disc_id);
+    }
+    for (size_t i = 0; i < app->save_export_unmarked_count; ++i) {
+        if (nk_ascii_casecmp(app->save_export_unmarked[i], disc_id) == 0) return;
+    }
+    size_t count = app->save_export_unmarked_count;
+    char (*grown)[NK_MAX_DISC_ID_LEN] =
+        count < PLAYER_SAVE_EXPORT_SHARERS_MAX
+            ? realloc(app->save_export_unmarked, (count + 1u) * sizeof(*grown)) : NULL;
+    if (!grown) {
+        if (!kept) {
+            fprintf(stderr, "SAVES_EXPORT: the copy of %s could not be kept out of date\n",
+                    disc_id);
+        }
+        return;
+    }
+    app->save_export_unmarked = grown;
+    snprintf(grown[count], sizeof(grown[count]), "%s", disc_id);
+    app->save_export_unmarked_count = count + 1u;
+}
+
+/* The mark is made (or there is no record to mark): the game leaves both lists. False when
+   the file that kept it cannot be removed, so the copy goes on reading out of date. */
+static bool player_save_export_unmarked_clear(const char *disc_id) {
+    char path[NK_MAX_PATH + 64];
+    if (!player_save_export_owed_disc_path(disc_id, false, path, sizeof(path))) return true;
+    return nk_platform_path_missing(path) || nk_remove_utf8(path) == 0;
+}
+
+/* A newer confirmed copy's record replaced the one the mark was owed to. */
+static void player_save_export_unmarked_forget(PlayerApp *app, const char *disc_id) {
+    if (!player_save_export_unmarked_clear(disc_id)) {
+        fprintf(stderr, "SAVES_EXPORT: an older out-of-date mark of %s could not be removed, so "
+                        "the newer copy is called out of date\n", disc_id);
+        return;
+    }
+    size_t kept = 0u;
+    for (size_t i = 0; app && i < app->save_export_unmarked_count; ++i) {
+        if (nk_ascii_casecmp(app->save_export_unmarked[i], disc_id) == 0) continue;
+        if (kept != i) {
+            memcpy(app->save_export_unmarked[kept], app->save_export_unmarked[i],
+                   sizeof(app->save_export_unmarked[kept]));
+        }
+        ++kept;
+    }
+    if (app) app->save_export_unmarked_count = kept;
+}
+
+/* Tries the marks that could not be made again, those of this run and those kept on disk by an
+   earlier one; a game whose record is now marked, or known to be absent, leaves the list. */
+static void player_save_export_unmarked_retry(PlayerApp *app) {
+    char owed[NK_MAX_PATH + 32];
+    PlayerSaveExportRecords kept_on_disk = {NULL, 0u, 0u, ".owed", false};
+    if (player_save_export_owed_path(NULL, false, owed, sizeof(owed)) &&
+        nk_platform_dir_exists(owed)) {
+        (void)nk_platform_list_dir(owed, player_save_export_record_name, &kept_on_disk);
+    }
+    for (size_t i = 0; i < kept_on_disk.count; ++i) {
+        bool listed = !player_removal_disc_id_ok(kept_on_disk.names[i]);  /* not one of ours */
+        for (size_t j = 0; j < app->save_export_unmarked_count && !listed; ++j) {
+            listed = nk_ascii_casecmp(app->save_export_unmarked[j], kept_on_disk.names[i]) == 0;
+        }
+        if (!listed) player_save_export_unmarked_add(app, kept_on_disk.names[i]);
+    }
+    free(kept_on_disk.names);
+    size_t kept = 0u;
+    for (size_t i = 0; i < app->save_export_unmarked_count; ++i) {
+        PlayerSaveExportCopy copy;
+        PlayerSaveExportRecordState state =
+            player_save_export_record_load(app->save_export_unmarked[i], &copy);
+        bool done = state == PLAYER_SAVE_EXPORT_RECORD_NONE ||
+                    player_save_export_record_mark(NULL, app->save_export_unmarked[i], state,
+                                                   &copy);
+        free(copy.sharers);
+        done = done && player_save_export_unmarked_clear(app->save_export_unmarked[i]);
+        if (!done) {
+            if (kept != i) {
+                memcpy(app->save_export_unmarked[kept], app->save_export_unmarked[i],
+                       sizeof(app->save_export_unmarked[kept]));
+            }
+            ++kept;
+        }
+    }
+    app->save_export_unmarked_count = kept;
+}
+
+/* #4495 round 9 (High 3): the copies not noted yet (their reservations under the save-export
+   root) could not all be listed when a change came, so some may have missed their mark.
+   "reservations.missed" keeps the last order number given out then (player_save_export_order_take,
+   "0" when none was): each copy reserved up to it, or with no order, counts as out of date
+   (player_save_export_snapshot_stale) until a whole listing marks each one beside it
+   (player_save_export_missed_settle). A counter that cannot be read covers every copy, and so
+   does a mark that cannot be read. */
+static bool player_save_export_missed_path(bool make, char *out, size_t size) {
+    return player_save_export_owed_path("reservations.missed", make, out, size);
+}
+
+/* The order up to which copies missed a mark, and *present whether any did. */
+static unsigned long long player_save_export_missed_order(bool *present) {
+    char path[NK_MAX_PATH + 48];
+    *present = false;
+    if (!player_save_export_missed_path(false, path, sizeof(path)) ||
+        nk_platform_path_missing(path)) {
+        return 0u;
+    }
+    *present = true;
+    char *text = player_save_export_read_small(path, 32u);
+    const char *end = NULL;
+    unsigned long long order = text ? player_save_export_order_parse(text, &end) : 0u;
+    bool none = text && strcmp(text, "0\n") == 0;
+    bool whole = order != 0u && end && *end == '\0';
+    free(text);
+    if (none) return 0u;
+    return whole ? order : ULLONG_MAX;
+}
+
+static bool player_save_export_missed_covers(const char *snapshot) {
+    bool present;
+    unsigned long long missed = player_save_export_missed_order(&present);
+    if (!present) return false;
+    unsigned long long order = player_save_export_order_read(snapshot);
+    return order == 0u || order <= missed;
+}
+
+/* A listing of the reservations under root (NULL: the root itself could not be looked at)
+   failed: every copy reserved so far counts as out of date. */
+static void player_save_export_missed_note(const char *root) {
+    char counter[NK_MAX_PATH + 16];
+    char path[NK_MAX_PATH + 48];
+    char temporary[NK_MAX_PATH + 56];
+    unsigned long long last = ULLONG_MAX;
+    bool present;
+    int n = root ? snprintf(counter, sizeof(counter), "%s%corder", root,
+                            nk_platform_path_separator()) : -1;
+    if (n > 0 && (size_t)n < sizeof(counter)) {
+        if (nk_platform_path_missing(counter)) {
+            last = 0u;
+        } else {
+            char *text = player_save_export_read_small(counter, 32u);
+            const char *end = NULL;
+            unsigned long long value = text ? player_save_export_order_parse(text, &end) : 0u;
+            if (value && end && *end == '\0') last = value;
+            free(text);
+        }
+    }
+    unsigned long long kept = player_save_export_missed_order(&present);
+    if (present && kept >= last) return;
+    bool ok = player_save_export_missed_path(true, path, sizeof(path));
+    n = snprintf(temporary, sizeof(temporary), "%s.tmp", path);
+    ok = ok && n > 0 && (size_t)n < sizeof(temporary);
+    FILE *file = ok ? nk_platform_fopen_private(temporary, "wb") : NULL;
+    ok = file && fprintf(file, "%llu\n", last) > 0;
+    if (file) ok = fclose(file) == 0 && ok;
+    ok = ok && nk_rename_utf8(temporary, path) == 0;
+    if (!ok) {
+        if (file) (void)nk_remove_utf8(temporary);
+        fprintf(stderr, "SAVES_EXPORT: the copies Nakagawa has not finished noting may not say "
+                        "they are out of date after it closes\n");
+    }
+}
+
+/* With a whole listing of the reservations under root: each copy the missed mark covers, other
+   than the running one (whose mark is the app's), is marked beside it, and once every one is,
+   the missed mark goes. */
+static void player_save_export_missed_settle(const PlayerApp *app, const char *root) {
+    char path[NK_MAX_PATH + 48];
+    bool present;
+    size_t skipped = 0u;
+    unsigned long long missed = player_save_export_missed_order(&present);
+    if (!present) return;
+    PlayerSaveExportRecords reserved = {NULL, 0u, 0u, ".reserve", false};
+    const char *running = strrchr(app->save_export_snapshot, nk_platform_path_separator());
+    running = running ? running + 1 : app->save_export_snapshot;
+    bool settled = nk_platform_list_dir_counted(root, player_save_export_record_name, &reserved,
+                                                &skipped) && !reserved.incomplete;
+    for (size_t i = 0; settled && i < reserved.count; ++i) {
+        char snapshot[NK_MAX_PATH + 64];
+        bool fresh_removed, stale_created;
+        int n = snprintf(snapshot, sizeof(snapshot), "%s%c%s", root, nk_platform_path_separator(),
+                         reserved.names[i]);
+        if (n <= 0 || (size_t)n >= sizeof(snapshot)) {
+            settled = false;
+            break;
+        }
+        if (running[0] && strcmp(reserved.names[i], running) == 0) continue;
+        unsigned long long order = player_save_export_order_read(snapshot);
+        if (order != 0u && order > missed) continue;
+        settled = player_save_export_snapshot_mark(snapshot, &fresh_removed, &stale_created);
+    }
+    free(reserved.names);
+    if (settled && player_save_export_missed_path(false, path, sizeof(path)) &&
+        !nk_platform_path_missing(path)) {
+        (void)nk_remove_utf8(path);
+    }
+}
+
+/* player_save_export_record_read, and out of date too while its mark is still owed. */
+static bool player_save_export_record_read_app(const PlayerApp *app, const char *disc_id,
+                                               PlayerSaveExportCopy *copy) {
+    if (!player_save_export_record_read(disc_id, copy)) return false;
+    if (player_save_export_unmarked(app, disc_id)) copy->stale = true;
+    return true;
+}
+
+static void player_save_export_mark_notices(PlayerApp *app, const char *disc_id, bool started,
+                                            bool by_launch);
+static void player_save_export_notices_settle_launch(PlayerApp *app, bool take_back);
 
 /* Marks out of date each copy that has not become a last confirmed copy yet: a snapshot whose
    reservation is still under <data>/save-export (one the next start finds committed becomes
@@ -13061,13 +13280,37 @@ static void player_save_export_mark_notices(PlayerApp *app, const char *disc_id,
 static void player_save_export_mark_reservations(const PlayerApp *app, const char *disc_id,
                                                  bool started, PlayerApp *launch) {
     char root[NK_MAX_PATH];
-    PlayerSaveExportRecords reserved = {NULL, 0u, 0u, ".reserve"};
+    size_t skipped = 0u;
+    PlayerSaveExportRecords reserved = {NULL, 0u, 0u, ".reserve", false};
     const char *running = strrchr(app->save_export_snapshot, nk_platform_path_separator());
     running = running ? running + 1 : app->save_export_snapshot;
-    if (!player_save_export_root(root, sizeof(root), false)) return;
-    if (!nk_platform_list_dir(root, player_save_export_record_name, &reserved)) {
+    if (!player_save_export_root(root, sizeof(root), false)) {
+        /* #4495 round 9 (High 3): a root that could not be looked at is not an absent one. */
+        char data[NK_MAX_PATH];
+        char path[NK_MAX_PATH + 16];
+        int n = nk_platform_get_path(NK_PATH_DATA, data, sizeof(data))
+                    ? snprintf(path, sizeof(path), "%s%csave-export", data,
+                               nk_platform_path_separator()) : -1;
+        if (n <= 0 || (size_t)n >= sizeof(path) || !nk_platform_path_missing(path)) {
+            player_save_export_missed_note(NULL);
+        }
+        return;
+    }
+    bool listed = nk_platform_list_dir_counted(root, player_save_export_record_name, &reserved,
+                                               &skipped) && !reserved.incomplete;
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (s_save_export_listing_fails) {
+        listed = false;  /* as a read error before the first name */
+        reserved.count = 0u;
+    }
+#endif
+    if (!listed) {
+        /* #4495 round 9 (High 3): the copies this listing did not reach are kept out of date. */
         fprintf(stderr, "SAVES_EXPORT: the copies Nakagawa has not finished noting could not all "
-                        "be read, so they may not say they are out of date\n");
+                        "be read, so they are kept out of date\n");
+        player_save_export_missed_note(root);
+    } else {
+        player_save_export_missed_settle(app, root);
     }
     for (size_t i = 0; i < reserved.count; ++i) {
         char disc[NK_MAX_DISC_ID_LEN];
@@ -13111,7 +13354,7 @@ static void player_save_export_mark_reservations(const PlayerApp *app, const cha
 static void player_save_export_mark_copies(PlayerApp *app, const char *disc_id, bool started,
                                            PlayerApp *launch, bool notices) {
     char copies[NK_MAX_PATH + 16];
-    PlayerSaveExportRecords records = {NULL, 0u, 0u, ".last"};
+    PlayerSaveExportRecords records = {NULL, 0u, 0u, ".last", false};
     player_save_export_unmarked_retry(app);
     /* The game's own record by name first, so one the listing cannot show as a file is still
        marked. */
@@ -13119,7 +13362,8 @@ static void player_save_export_mark_copies(PlayerApp *app, const char *disc_id, 
     /* #4495 round 8 (High 3): a records folder that could not be looked at is not an empty
        one. */
     bool found = player_save_export_copies_folder(false, copies, sizeof(copies));
-    if ((found && !nk_platform_list_dir(copies, player_save_export_record_name, &records)) ||
+    if ((found && (!nk_platform_list_dir(copies, player_save_export_record_name, &records) ||
+                   records.incomplete)) ||
         (!found && !player_save_export_copies_absent())) {
         fprintf(stderr, "SAVES_EXPORT: the notes of earlier copies could not all be read, so "
                         "they are marked by game\n");
@@ -13147,7 +13391,7 @@ static void player_save_export_mark_copies(PlayerApp *app, const char *disc_id, 
     }
     free(records.names);
     player_save_export_mark_reservations(app, disc_id, started, launch);
-    if (notices) player_save_export_mark_notices(app, disc_id, started);
+    if (notices) player_save_export_mark_notices(app, disc_id, started, false);
 }
 
 /* Whether a start of disc_id can change the running copy. */
@@ -13170,16 +13414,24 @@ void player_app_note_save_change(PlayerApp *app, const char *disc_id) {
     player_save_export_mark_copies(app, disc_id, false, NULL, true);
 }
 
-void player_app_note_game_started(PlayerApp *app, const char *disc_id) {
-    if (!app || !disc_id || !disc_id[0]) return;
+/* A start of disc_id; by_launch when it is the pending launch's, whose marks on waiting
+   results it can take back (#4495 round 9, Medium 1). */
+static void player_save_export_note_started(PlayerApp *app, const char *disc_id, bool by_launch) {
     /* N2: a copy holding shared saves can be changed by a start of a game that claims one of
        them; which games those are was listed with the snapshot, under the stick lock. */
     if (player_save_export_running_shares(app, disc_id)) player_save_export_mark_stale(app);
-    player_save_export_mark_copies(app, disc_id, true, NULL, true);
+    player_save_export_mark_copies(app, disc_id, true, NULL, false);
+    player_save_export_mark_notices(app, disc_id, true, by_launch);
+}
+
+void player_app_note_game_started(PlayerApp *app, const char *disc_id) {
+    if (!app || !disc_id || !disc_id[0]) return;
+    player_save_export_note_started(app, disc_id, false);
 }
 
 /* Forgets what the last launch marked, keeping every mark. */
 static void player_save_export_launch_forget(PlayerApp *app) {
+    player_save_export_notices_settle_launch(app, false);
     free(app->save_export_launch_marks);
     app->save_export_launch_marks = NULL;
     app->save_export_launch_mark_count = 0u;
@@ -13272,6 +13524,10 @@ static void player_save_export_launch_take_back(PlayerApp *app) {
             free(copy.sharers);
         }
     }
+    /* #4495 round 9 (Medium 1): and the waiting results the launch marked, a result that came
+       in while the launch ran with the running copy's launch mark among them. A result that was
+       out of date before the launch stays so. */
+    player_save_export_notices_settle_launch(app, true);
     player_save_export_launch_forget(app);
 }
 
@@ -13279,7 +13535,7 @@ void player_app_save_export_launch_settled(PlayerApp *app, const char *disc_id, 
     if (!app) return;
     if (started) {
         /* The marks stay, and the run's end decides (player_app_save_export_run_ended). */
-        if (disc_id) player_app_note_game_started(app, disc_id);
+        if (disc_id && disc_id[0]) player_save_export_note_started(app, disc_id, true);
         return;
     }
     player_save_export_launch_take_back(app);
@@ -13878,6 +14134,11 @@ typedef struct PlayerSaveExportNotice {
     char base[NK_MAX_DISC_ID_LEN + 40];
     bool recorded;
     bool stale;
+    /* #4495 round 9 (Medium 1): stale only because of the launch now pending, which takes it
+       back if its game never starts (player_save_export_launch_take_back). */
+    bool launch_marked;
+    /* Round 9 (Low 1): RECOVERED, not noted because the copy noted already is known newer. */
+    bool older;
     bool shared;  /* it holds shared saves: any game's start can make it old (not recorded) */
     unsigned files;
     char where[256];
@@ -13886,7 +14147,8 @@ typedef struct PlayerSaveExportNotice {
 
 /* #4495 round 7 (Medium 1): a confirmed copy Nakagawa could not note has no record to mark, so
    its waiting result is marked here when a change or start makes it old. */
-static void player_save_export_mark_notices(PlayerApp *app, const char *disc_id, bool started) {
+static void player_save_export_mark_notices(PlayerApp *app, const char *disc_id, bool started,
+                                            bool by_launch) {
     for (PlayerSaveExportNotice *notice = app->save_export_notices; notice; notice = notice->next) {
         if (notice->form != PLAYER_SAVE_EXPORT_NOTICE_DONE &&
             notice->form != PLAYER_SAVE_EXPORT_NOTICE_RECOVERED) {
@@ -13897,8 +14159,18 @@ static void player_save_export_mark_notices(PlayerApp *app, const char *disc_id,
            record alone decides for the other games that share its saves. */
         if (nk_ascii_casecmp(notice->disc_id, disc_id) == 0 ||
             (!notice->recorded && started && notice->shared)) {
+            /* Round 9 (Medium 1): what a launch turned, it can take back. */
+            if (by_launch && !notice->stale) notice->launch_marked = true;
             notice->stale = true;
         }
+    }
+}
+
+/* A launch is over or takes its marks back: no notice is the launch's any more. */
+static void player_save_export_notices_settle_launch(PlayerApp *app, bool take_back) {
+    for (PlayerSaveExportNotice *notice = app->save_export_notices; notice; notice = notice->next) {
+        if (notice->launch_marked && take_back) notice->stale = false;
+        notice->launch_marked = false;
     }
 }
 
@@ -14017,8 +14289,11 @@ static PlayerSaveExportNote player_save_export_notice_words(const PlayerApp *app
             free(last.sharers);
             player_save_export_copy_names(last.base, last_folder, sizeof(last_folder), last_when,
                                           sizeof(last_when));
-            snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_EXPORT_COMMITTED_OTHER_FORMAT), folder,
-                     when);
+            /* Round 9 (Low 1): "could not tell" only when the order was not known. */
+            snprintf(out, size,
+                     notice->older ? NK_UI_STR(ADAPTER_SAVES_EXPORT_COMMITTED_OLDER_FORMAT)
+                                   : NK_UI_STR(ADAPTER_SAVES_EXPORT_COMMITTED_OTHER_FORMAT),
+                     folder, when);
             used = strlen(out);
             if (used < size) {
                 snprintf(out + used, size - used,
@@ -14124,7 +14399,7 @@ static bool player_save_export_promote(PlayerApp *app, const char *disc_id, char
                 free(listed.sharers);
             }
         }
-        ok = player_save_export_record_replace(disc_id, &copy);
+        ok = player_save_export_record_replace(app, disc_id, &copy);
         free(copy.sharers);
     }
     if (!ok && player_save_export_record_path(disc_id, false, path, sizeof(path)) &&
@@ -14156,6 +14431,11 @@ void player_app_save_export_finish(PlayerApp *app, const char *disc_id,
             snprintf(notice->base, sizeof(notice->base), "%s", base);
             notice->recorded = recorded;
             notice->stale = report.stale;
+            /* #4495 round 9 (Medium 1): out of date only by the pending launch's mark on the
+               running copy, which that launch takes back if its game never starts. */
+            notice->launch_marked = report.stale && app->save_export_launch_marked &&
+                                    strcmp(app->save_export_launch_snapshot,
+                                           app->save_export_snapshot) == 0;
             notice->shared = app->save_export_shared;
             notice->files = report.files;
             snprintf(notice->where, sizeof(notice->where), "%s", report.where);
@@ -14258,6 +14538,7 @@ static bool player_save_export_recover_one(const char *name, bool folder, void *
        the list of games that share its saves, before the files beside it go. */
     bool recorded = false;
     bool shared = false;
+    bool older = false;
     if (was_committed) {
         PlayerSaveExportCopy copy;
         char sharers[NK_MAX_PATH + 16];
@@ -14289,10 +14570,13 @@ static bool player_save_export_recover_one(const char *name, bool folder, void *
         } else if (state == PLAYER_SAVE_EXPORT_RECORD_NONE ||
                    (state == PLAYER_SAVE_EXPORT_RECORD_OK && copy.order && last.order &&
                     copy.order > last.order)) {
-            recorded = player_save_export_record_replace(disc, &copy);
+            recorded = player_save_export_record_replace(recovery->app, disc, &copy);
         } else {
-            /* The notice reads the record and finds another copy there. */
+            /* The notice reads the record and finds another copy there; round 9 (Low 1): it
+               says whether that one is known to be newer or Nakagawa could not tell. */
             recorded = true;
+            older = state == PLAYER_SAVE_EXPORT_RECORD_OK && copy.order && last.order &&
+                    copy.order < last.order;
         }
         free(last.sharers);
         free(copy.sharers);
@@ -14322,6 +14606,7 @@ static bool player_save_export_recover_one(const char *name, bool folder, void *
                      (int)(n - (sizeof(suffix) - 1u)), name);
             notice->recorded = recorded;
             notice->stale = was_stale;
+            notice->older = older;
             notice->shared = shared;
         }
     }
@@ -14335,8 +14620,12 @@ static bool player_save_export_recover_one(const char *name, bool folder, void *
 
 void player_app_recover_save_exports(PlayerApp *app) {
     char root[NK_MAX_PATH];
-    if (!app || app->save_export_phase != PLAYER_SAVE_EXPORT_IDLE ||
-        !player_save_export_root(root, sizeof(root), false)) return;
+    if (!app || app->save_export_phase != PLAYER_SAVE_EXPORT_IDLE) return;
+    /* #4495 round 9 (High 2): a mark an earlier run could not make is made now if it can. */
+    player_save_export_unmarked_retry(app);
+    if (!player_save_export_root(root, sizeof(root), false)) return;
+    /* Round 9 (High 3): copies that may have missed a mark get it before any is noted. */
+    player_save_export_missed_settle(app, root);
     PlayerSaveExportRecovery recovery = {app, root, 0u, 0u};
     (void)nk_platform_list_dir_counted(root, player_save_export_recover_one, &recovery, NULL);
 }

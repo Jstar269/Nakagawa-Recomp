@@ -1064,14 +1064,16 @@ transfer (see **Backup** below), and there is no **Open save folder** on Android
   never in the folder you picked) until a newer copy is checked, so a later failed, cancelled or
   unconfirmed attempt, reading the result, or restarting Nakagawa does not lose it, and the
   starts and save changes above keep marking it out of date, also when its note cannot be read
-  at that moment, or when its folder cannot be looked at (then it reads out of date until
-  Nakagawa closes, and the next change marks it). A finished copy found at the next start
+  at that moment, or when its folder cannot be looked at (then a private file beside that folder
+  keeps it out of date, also across a restart, until the note can be marked). A finished copy found at the next start
   replaces it only when that copy is known to be newer, by the private order in which copies
   were started, not by the device clock; otherwise both are kept, and the notice of the copy
   found names the note Nakagawa keeps and calls the found copy out of date. A note that cannot
   be read is left as it is. A change made while that copy waited marks it, also when the mark
   cannot be written (a full disk): a copy counts as up to date only while a private file made
-  when it started proves so. A launch whose game never starts takes back the marks it made.
+  when it started proves so, and while no change found the private copies list unreadable (each
+  copy started by then is then out of date). A launch whose game never starts takes back the marks
+  it made, also on a result still waiting to be shown.
   If Nakagawa cannot keep the note of a copy, the result says it cannot warn you later. A
   finished copy's result says what the copy did ("This copy did not change your saves in
   Nakagawa"), never that the original saves are still there. After a failed or unconfirmed attempt, or one that could not take its
@@ -1090,10 +1092,12 @@ transfer (see **Backup** below), and there is no **Open save folder** on Android
   result on the game's **Saves** page tells you what was checked when it was copied. Cancel the picker
   and no destination is written. If the copy fails, retry in a writable folder with room. A
   failed copy keeps every file it wrote, in its folder marked `INCOMPLETE`: Android cannot prove
-  that another app did not replace or change one of them, so Nakagawa deletes none of them.
-- An interrupted attempt can leave a folder behind. Nakagawa writes an `INCOMPLETE.txt` marker
-  before it writes save data and removes it after verification. A missing marker alone does not
-  confirm a copy. Keep the app and its data until the **Saves** page confirms the copy. If
+  that another app did not replace or change one of them, so Nakagawa deletes none of them. A
+  finished copy deletes nothing either (see below).
+- An interrupted attempt can leave a folder behind. Nakagawa writes an `INCOMPLETE.txt` note
+  before it writes save data, and never removes it: it says the folder is not a usable copy unless
+  a `COMPLETE.txt` is beside it. Nakagawa writes `COMPLETE.txt`, as a new file, only after every
+  copied file read back as copied. `COMPLETE.txt` alone does not confirm a copy either. Keep the app and its data until the **Saves** page confirms the copy. If
   Nakagawa closed during a copy and the private reservation it keeps for that copy is still
   there, the next start names that copy's folder on the game's **Saves** page (and once in the
   library): marked INCOMPLETE if it was interrupted, or copied and checked if it had already
@@ -1106,8 +1110,12 @@ transfer (see **Backup** below), and there is no **Open save folder** on Android
   started and says anything played after that time is not in it; if Nakagawa knew a game was
   started or the saves changed during the copy, or after it but before the notice was shown, it
   says the copy is out of date. Either way, copy saves out again before you uninstall if you
-  played since then. Nakagawa never deletes a folder, and after a failure deletes no file in the
-  folder you picked; only the `INCOMPLETE.txt` marker of a copy that checked out is removed.
+  played since then. Nakagawa never deletes a folder or a file in the folder you picked, after a
+  failure or a success.
+- Nakagawa checks that each file it creates is new and empty. Android gives it no way to keep
+  that file to itself, so another app that writes into the new copy folder at the same time can
+  put its own bytes in a file between that check and Nakagawa's write, and the copy then writes
+  over them. Do not let another app write into the folder while a copy runs.
 
 Developer note: the worker checks each file's size and SHA-256 after read-back, then rechecks size
 and any last-modified value the provider supplies. The copy and check are host-tested

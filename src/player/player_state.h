@@ -1794,6 +1794,9 @@ void player_saves_test_fail_sync_dir(unsigned nth);
 /* While on, no out-of-date or up-to-date mark file of Copy saves out can be made, as on a full
    disk (#4495 round 8); removing one still works. */
 void player_saves_test_fail_export_marks(bool fail);
+/* While on, the list of the copies not noted yet (their reservations under the save-export
+   root) fails when a change of saves is marked, as a read error would (#4495 round 9). */
+void player_saves_test_fail_export_listing(bool fail);
 #endif
 
 struct NkKeystore;
@@ -1912,7 +1915,8 @@ PlayerSavesResult player_app_save_export_prepare(PlayerApp *app, int game_index,
  * snapshot root, with no trailing separator, that resolves to itself (no link or junction in
  * any component). False, and nothing removed, for any other path. */
 bool player_app_save_export_discard(const char *snapshot);
-/* Once at process startup, before there can be a live export. */
+/* Once at process startup, before there can be a live export. It first makes the out-of-date
+   marks an earlier run could not (kept in <data>/save-export-owed, #4495 round 9). */
 void player_app_recover_save_exports(PlayerApp *app);
 /* "YYYY-MM-DD HH:MM" from a save stamp ("YYYYMMDD-HHMMSS"); false for any other stamp. */
 bool player_save_export_stamp_text(const char *stamp, char *out, size_t size);
@@ -1934,8 +1938,9 @@ void player_app_save_export_launch_settled(PlayerApp *app, const char *disc_id, 
 /* The run of a started launch ended with exit_code. A run whose title never started (Android's
    title activity refused the library, 126, or could not load or enter it, 127; a desktop child
    whose program could not run gives the same codes), and that never said its window was
-   ready, changed no save: the launch's marks are taken back. Any other end keeps them.
-   player_app_monitor_game_session calls it. */
+   ready, changed no save: the launch's marks are taken back, also those on results still
+   waiting to be shown (a result that was out of date before the launch stays so). Any other
+   end keeps them. player_app_monitor_game_session calls it. */
 void player_app_save_export_run_ended(PlayerApp *app, int exit_code, bool window_ready);
 /* Bring in finished for games[game_index]: the copy is out of date when the brought-in save
    became the active one, also when Bring In failed after putting it on the stick. */

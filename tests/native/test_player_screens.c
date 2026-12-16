@@ -11267,6 +11267,26 @@ static void check_saves_export_last_copy_words_fit(void) {
                    NK_UI_STR(ADAPTER_SAVES_EXPORT_NOT_RECORDED));
     CHECK(saves_status_reads(text, "Copied and", "goes out of date."),
           "an unrecorded success reads whole at 960x540 and 150% text");
+    /* #4495 round 9 (Low 3): a copy found at the next start that is not the one noted: known
+       to be older, or not known, with the noted copy out of date; or the note unreadable. */
+    (void)snprintf(tail, sizeof(tail), NK_UI_STR(ADAPTER_SAVES_EXPORT_LAST_SHORT_STALE_FORMAT),
+                   "2026-12-14 10:01");
+    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_COMMITTED_OLDER_FORMAT),
+                   folder, "2026-12-14 10:01");
+    (void)snprintf(text + strlen(text), sizeof(text) - strlen(text), "%s", tail);
+    CHECK(saves_status_reads(text, "A Copy saves out", "is out of date."),
+          "an older copy found at the start reads whole at 960x540 and 150% text");
+    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_COMMITTED_OTHER_FORMAT),
+                   folder, "2026-12-14 10:01");
+    (void)snprintf(text + strlen(text), sizeof(text) - strlen(text), "%s", tail);
+    CHECK(saves_status_reads(text, "A Copy saves out", "is out of date."),
+          "a copy of unknown order found at the start reads whole at 960x540 and 150% text");
+    (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_EXPORT_COMMITTED_OTHER_FORMAT),
+                   folder, "2026-12-14 10:01");
+    (void)snprintf(text + strlen(text), sizeof(text) - strlen(text), "%s",
+                   NK_UI_STR(ADAPTER_SAVES_EXPORT_COMMITTED_UNREADABLE));
+    CHECK(saves_status_reads(text, "A Copy saves out", "last checked copy."),
+          "a copy found beside an unreadable note reads whole at 960x540 and 150% text");
 }
 
 /* #1883: the Saves dialog's controls say what they ask for, Restore and a
