@@ -10619,6 +10619,61 @@ static void write_bundle_state_file(const char *base, const char *relative, cons
     write_text_file(path, text);
 }
 
+/* #4562: the tools were moved outside the data root. Removing the link
+   leaves both the tools and anything else the player kept there. */
+static void test_remove_moved_build_tools(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app);
+    char sep = nk_platform_path_separator();
+    char link[NK_MAX_PATH], target[NK_MAX_PATH], folder[NK_MAX_PATH];
+    int n = snprintf(app->runtime_root, sizeof(app->runtime_root), "%s%cdata-4562",
+                     native_test_get_root(), sep);
+    assert(n > 0 && (size_t)n < sizeof(app->runtime_root));
+    assert(nk_platform_mkdir_p(app->runtime_root));
+    n = snprintf(link, sizeof(link), "%s%cprerequisites", app->runtime_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(link));
+    n = snprintf(target, sizeof(target), "%s%cMoved build tools", native_test_get_root(), sep);
+    assert(n > 0 && (size_t)n < sizeof(target));
+    write_bundle_state_file(target, "installed.json", "{}");
+    write_bundle_state_file(target, "notes.txt", "keep me");
+    assert(nk_platform_real_path(target, folder, sizeof(folder)));
+#ifdef _WIN32
+    native_test_set_env("NK_TEST_TOOLS_LINK", link);
+    native_test_set_env("NK_TEST_TOOLS_FOLDER", folder);
+    assert(system("mklink /J \"%NK_TEST_TOOLS_LINK%\" \"%NK_TEST_TOOLS_FOLDER%\" >NUL") == 0);
+    native_test_set_env("NK_TEST_TOOLS_LINK", NULL);
+    native_test_set_env("NK_TEST_TOOLS_FOLDER", NULL);
+#else
+    assert(symlink(folder, link) == 0);
+#endif
+    char resolved[NK_MAX_PATH];
+    assert(nk_platform_real_path(link, resolved, sizeof(resolved)) && !strcmp(resolved, folder));
+    app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
+    app->prerequisites.items.count = app->prerequisites.item_count = 1;
+    app->prerequisites.items.items[0].installed = true;
+    player_app_remove_prerequisites(app);
+    assert(nk_platform_path_missing(link));
+    const char *names[] = {"installed.json", "notes.txt"};
+    const char *expected[] = {"{}", "keep me"};
+    for (int i = 0; i < 2; ++i) {
+        char file[NK_MAX_PATH];
+        n = snprintf(file, sizeof(file), "%s%c%s", target, sep, names[i]);
+        assert(n > 0 && (size_t)n < sizeof(file));
+        assert(nk_platform_file_exists(file));
+        char *contents = read_text_file(file);
+        assert(contents && !strcmp(contents, expected[i]));
+        free(contents);
+    }
+    assert(!app->prerequisites.item_count && !app->prerequisites.items.items[0].installed);
+    assert(strstr(app->settings_notice, "Only the link was removed") != NULL);
+    assert(strstr(app->settings_notice, "build tools are still in") != NULL);
+    assert(strstr(app->settings_notice, folder) != NULL);
+    assert(strstr(app->settings_notice, "tools were removed") == NULL);
+    assert(app->active_view == VIEW_BUILD_CACHE);
+    free(app);
+    puts("[PLAYER_STATE_TEST] moved build tools kept and folder named");
+}
+
 /* #4447: a queued build runs behind Settings. Confirming removal must
    recheck the live session before touching the downloaded tools. */
 static void test_remove_tools_waits_for_package_build(void) {
@@ -23624,6 +23679,12 @@ int main(int argc, char **argv) {
         test_android_package_import_validates_before_publish();
         return 0;
     }
+    if (argc == 2 && strcmp(argv[1], "--remove-moved-tools") == 0) {
+        native_test_create_root("moved-tools");
+        native_test_isolate_user_data_roots();
+        test_remove_moved_build_tools();
+        return 0;
+    }
     if (argc == 3 && strcmp(argv[1], "--content-uri-import") == 0) {
         native_test_create_root("content-uri-import");
         native_test_isolate_user_data_roots();
@@ -23676,6 +23737,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    test_remove_moved_build_tools();
     test_versioned_user_data();
     test_psn_package_imports_as_its_iso();
     test_homebrew_package_becomes_a_private_disc();

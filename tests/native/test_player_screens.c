@@ -10,9 +10,8 @@
 #include "scr_shared.h"
 #include "player_enhanced_fixture.h"
 #include "nk_ui_image.h"
-#ifdef NK_UI_PSEUDO_LAYOUT_TEST
 #include "launcher_secret.h"
-#endif
+#include "launcher_themes.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -455,6 +454,8 @@ static void test_achievements_card_and_sign_in(void);
 static unsigned g_online_play_card_ports[2] = {0u, 0u};
 /* The server editor with a refused Done, and why (FLOW_NICKNAME_REFUSED). */
 static const char *g_server_refused_reason = NULL;
+/* The notice on Settings > Build tools and cache, or NULL for the shared-library one. */
+static const char *g_build_cache_notice = NULL;
 /* The notice New console ID leaves on the Online play page (#1139), or NULL for none. */
 static const char *g_online_play_note = NULL;
 /* The notice on Settings > Build tools and cache, or NULL for the shared library clear's. */
@@ -565,6 +566,17 @@ static PlayerUiAction draw_disc_case(NkUi *ui, FlowCase which) {
 }
 
 static const char *const k_font_lines[18];
+static bool g_fonts_missing;
+static const char k_no_fonts_summary[] =
+    "None of the 18 PSP fonts is your PSP's original yet, so games show a stand-in that looks different.";
+
+static const char *font_line(size_t i) {
+    if (g_fonts_missing && i == 0u)
+        return "Japanese: missing. Import a font from your PSP or install the project font.";
+    if (g_fonts_missing && i == 17u)
+        return "Korean: missing. Import a font from your PSP or install the project font.";
+    return k_font_lines[i];
+}
 
 static const char *const k_settings_tools[] = {
     "synthetic-compiler 14.2 \xC2\xB7 GPL-3.0-or-later",
@@ -868,12 +880,12 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     if (which == FLOW_SETTINGS_FONTS || which == FLOW_SETTINGS_FONTS_DEVICE) {
         if (which == FLOW_SETTINGS_FONTS_DEVICE) settings.host = NK_HOST_ANDROID;
         for (size_t i = 0u; i < sizeof(k_font_lines) / sizeof(k_font_lines[0]); ++i) {
-            settings.font_lines[settings.font_line_count++] = k_font_lines[i];
+            settings.font_lines[settings.font_line_count++] = font_line(i);
         }
-        settings.font_message = "Imported 3 fonts from C:/synthetic/psp-fonts.";
+        settings.font_message = g_fonts_missing ? NULL : "Imported 3 fonts from C:/synthetic/psp-fonts.";
         settings.font_message_kind = PLAYER_UI_NOTE_DONE;
-        settings.font_summary = "3 of the 18 PSP fonts are your PSP's originals; the rest show a "
-                                "stand-in that looks different.";
+        settings.font_summary = g_fonts_missing ? k_no_fonts_summary
+            : "3 of the 18 PSP fonts are your PSP's originals; the rest show a stand-in that looks different.";
     }
     settings.tools[0] = k_settings_tools[0];
     settings.tools[1] = k_settings_tools[1];
@@ -1120,10 +1132,9 @@ static PlayerUiAction draw_wizard_case(NkUi *ui, FlowCase which) {
             wizard.resolution_line = "Internal resolution: 2x (960x544)";
             wizard.controller_line = "Controller: keyboard and mouse";
             for (size_t i = 0u; i < sizeof(k_font_lines) / sizeof(k_font_lines[0]); ++i) {
-                wizard.font_lines[wizard.font_line_count++] = k_font_lines[i];
+                wizard.font_lines[wizard.font_line_count++] = font_line(i);
             }
-            wizard.font_summary = "None of the 18 PSP fonts is your PSP's original yet, so games "
-                                  "show a stand-in that looks different.";
+            wizard.font_summary = k_no_fonts_summary;
             break;
         case FLOW_WIZ_READY:
         case FLOW_WIZ_STAGED:
@@ -4157,8 +4168,12 @@ static void test_accessibility_settings_reach_the_design_system(void) {
 }
 
 static bool run_ends_in_ellipsis(const NkUiTextRun *run);
+static bool flow_case_text_whole_by_id(FlowCase which, int width, int height, NkUiId scroller,
+                                       const char *const *ends, size_t end_count, const NkUiId *ids);
 static bool flow_case_text_whole(FlowCase which, int width, int height, NkUiId scroller,
-                                 const char *const *ends, size_t end_count);
+                                 const char *const *ends, size_t end_count) {
+    return flow_case_text_whole_by_id(which, width, height, scroller, ends, end_count, NULL);
+}
 static bool online_play_card_reads(int width, int height, int text_pct, bool must_scroll);
 
 /* The tabs of Settings > Enhanced as a person reads them: each tab's name on the strip and its
@@ -5584,6 +5599,32 @@ static void test_psp_fonts_page(void) {
               strstr(dump, "Latin 16: synthetic fallback") != NULL &&
               strstr(dump, "Imported 3 fonts") != NULL,
           "the page says the fonts are optional, how to copy them, and every slot's status");
+
+    /* #4315: with no imports, the first and last slots carry nk_font's full instruction.
+       Read the scrolling card to the end and reject an ellipsis on either row. */
+    {
+        static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}, {640, 480}};
+        static const char *const words[] = {"Japanese:", "Import", "font.", "Korean:", "Import", "font."};
+        const NkUiId set = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x0010E0u);
+        const NkUiId wiz = NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x001060u);
+        const NkUiId settings[] = {set, set, set, set + 17u, set + 17u, set + 17u};
+        const NkUiId wizard[] = {wiz, wiz, wiz, wiz + 17u, wiz + 17u, wiz + 17u};
+        int saved = g_flow_text_size_pct;
+        g_fonts_missing = true;
+        for (int pct = 100; pct <= 150; pct += 25) {
+            g_flow_text_size_pct = pct;
+            for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+                CHECK(flow_case_text_whole_by_id(FLOW_SETTINGS_FONTS, sizes[s].w, sizes[s].h,
+                                                 FLOW_ID_CARD, words, 6u, settings),
+                      "Settings shows the Japanese and Korean font instructions whole");
+                CHECK(flow_case_text_whole_by_id(FLOW_WIZ_FONTS, sizes[s].w, sizes[s].h,
+                                                 FLOW_ID_CARD, words, 6u, wizard),
+                      "the wizard shows the Japanese and Korean font instructions whole");
+            }
+        }
+        g_fonts_missing = false;
+        g_flow_text_size_pct = saved;
+    }
 }
 
 static bool controller_op_is(PlayerUiAction action, PlayerUiControllerOp op, size_t control) {
@@ -8036,9 +8077,10 @@ static bool run_ends_in_ellipsis(const NkUiTextRun *run) {
 
 /* Lays a case out at width x height and reads its text runs from the top of the scrolling
    container `scroller` to its end, 120 px at a time, as the player scrolls: whether no run
-   ends in an ellipsis (each one found is named) and every needle in `ends` is drawn. */
-static bool flow_case_text_whole(FlowCase which, int width, int height, NkUiId scroller,
-                                 const char *const *ends, size_t end_count) {
+   ends in an ellipsis (each one found is named) and every needle in `ends` is drawn.
+   With ids, each needle must show unclipped in its own element, even for identical endings. */
+static bool flow_case_text_whole_by_id(FlowCase which, int width, int height, NkUiId scroller,
+                                       const char *const *ends, size_t end_count, const NkUiId *ids) {
     NkUi *ui = NULL;
     const NkUiDrawList *draw = flow_case_layout(which, width, height, &ui);
     NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
@@ -8062,6 +8104,9 @@ static bool flow_case_text_whole(FlowCase which, int width, int height, NkUiId s
                 whole = false;
             }
             for (size_t e = 0u; command_shows(&draw->cmd[i]) && e < end_count; ++e) {
+                const NkUiDrawCmd *cmd = &draw->cmd[i];
+                if (ids != NULL && (cmd->element_id != ids[e] ||
+                                    memcmp(cmd->clip, cmd->bounds, sizeof(cmd->clip)) != 0)) continue;
                 size_t n = strlen(ends[e]);
                 for (size_t at = 0u; !found[e] && at + n <= run->length; ++at) {
                     found[e] = memcmp(run->text + at, ends[e], n) == 0;
@@ -9367,6 +9412,63 @@ static void test_game_page_text_is_never_cut(void) {
     g_flow_text_size_pct = saved;
 }
 
+/* #4562: Remove build tools on a moved tools folder removes only the link, and the notice on
+   Build tools and cache ends with the folder the tools are still in, the part the player acts
+   on. It is never cut: at the 960 x 540 minimum and at 1280 x 720, at every text size, the
+   page fits the window; at 100% every folder of the path is on it, the last one included; and
+   from 125% (where the page's row sentences are whole too, as the sweep above has them; a
+   taller card scrolls) no run scrolled through ends in an ellipsis and each folder is drawn. The
+   path is one word wider than the card. The notice was clamped to two lines, which cut the
+   folder's end off with an ellipsis. */
+static void test_build_cache_moved_tools_folder_is_whole(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const struct { int w; int h; } sizes[] = {{960, 540}, {1280, 720}};
+    static const int text_sizes[] = {100, 125, 150};
+    /* No '-', '_' or '.' inside a folder name, so the path breaks only between folders
+       (nk_ui_text_break) and each name is found whole on one line. */
+    static const char notice[] =
+        "Only the link was removed. The build tools are still in "
+        "E:\\SyntheticToolsDrive\\MovedBuildTools\\KeptForLaterBuilds\\NakagawaRecomp\\"
+        "NakagawaPrerequisites\\SecondToolchainCopy\\FolderThatHoldsThem\\"
+        "PrerequisitesMovedHere";
+    static const char *const ends[] = {
+        "Only the link was removed.", "SyntheticToolsDrive", "MovedBuildTools",
+        "KeptForLaterBuilds", "NakagawaPrerequisites", "SecondToolchainCopy",
+        "FolderThatHoldsThem", "PrerequisitesMovedHere"
+    };
+    int saved = g_flow_text_size_pct;
+    g_build_cache_notice = notice;
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            char message[192];
+            bool every = flow_case_fits(FLOW_SETTINGS_BUILD_CACHE, sizes[s].w, sizes[s].h, dump,
+                                        sizeof(dump));
+            /* At 100% the page does not scroll, so the dump has all of it. */
+            for (size_t e = 1u; every && text_sizes[t] < 125 &&
+                                e < sizeof(ends) / sizeof(ends[0]); ++e) {
+                every = strstr(dump, ends[e]) != NULL;
+            }
+            (void)snprintf(message, sizeof(message),
+                           "Build tools and cache with a moved folder's notice fits %d x %d, "
+                           "%d%% text%s",
+                           sizes[s].w, sizes[s].h, text_sizes[t],
+                           text_sizes[t] < 125 ? ", and names every folder of its path" : "");
+            CHECK(every, message);
+            if (text_sizes[t] < 125) continue;
+            (void)snprintf(message, sizeof(message),
+                           "Build tools and cache shows the whole folder moved build tools are "
+                           "still in at %d x %d, %d%% text",
+                           sizes[s].w, sizes[s].h, text_sizes[t]);
+            CHECK(flow_case_text_whole(FLOW_SETTINGS_BUILD_CACHE, sizes[s].w, sizes[s].h,
+                                       FLOW_ID_CARD, ends, sizeof(ends) / sizeof(ends[0])),
+                  message);
+        }
+    }
+    g_build_cache_notice = NULL;
+    g_flow_text_size_pct = saved;
+}
+
 /* Texture scaling and the Smart 2D filter (contract 11.3.3) with the parts on, on Settings >
    Enhanced and on a game's own page: each row marks its value at every factor, and at the 960 x
    540 minimum window, at 960 x 544 (the PSP's picture at 2x) and at 1280 x 720, at every text
@@ -9705,6 +9807,69 @@ static const NkUiDrawCmd *find_command(const NkUiDrawList *list, NkUiId id, int 
         }
     }
     return NULL;
+}
+
+static void test_small_text_colours(void) {
+    const PlayerUiAchievementRow locked = {"First steps", "Finish a lap.", 5u, false, NULL};
+    PlayerUiTitleModel title = {
+        .title = &k_titles[3],
+        .achievements_status = "Set loaded",
+        .achievement_rows = &locked,
+        .achievement_count = 1u,
+        .achievement_total = 2u,
+        .achievements_more = "Showing 1 of 2."
+    };
+    PlayerUiLoveAllModel credits = {1280.0f, 800.0f, false, 1.0e6f};
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (size_t i = 0u; i < launcher_theme_count(); ++i) {
+        NkUiTheme theme;
+        launcher_theme_colors(launcher_theme_at(i), &theme);
+        config.theme = &theme;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create the small text colour test");
+        if (ui == NULL) return;
+        set_test_viewport(ui, 1280, 800);
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &title);
+        const NkUiDrawList *draw = end_frame(ui);
+        CHECK(find_command(draw, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x001005u),
+                           NK_UI_DRAW_TEXT, theme.muted) != NULL,
+              "locked achievement description uses muted text");
+        CHECK(find_command(draw, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x0000D0u),
+                           NK_UI_DRAW_TEXT, theme.muted) != NULL,
+              "achievement overflow note uses muted text");
+        CHECK(enhanced_contrast(theme.muted, theme.surface_raised) >= 4.5,
+              "achievement text reaches 4.5:1 on the card");
+
+        /* Love All opens after another page, as in the launcher, and the host asks for the
+           end of the credits on every frame after the first. After another page the list's
+           size is known only once the page has drawn twice, so the third frame shows the note
+           at the end. */
+        credits.scroll_set = false;
+        for (int frame = 0; frame < 3; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_love_all(ui, &credits);
+            draw = end_frame(ui);
+            credits.scroll_set = true;
+        }
+        NkUiScrollState list;
+        CHECK(nk_ui_scroll_state(ui, player_ui_love_all_list_id(), &list) && list.max_offset > 0.0f &&
+                  list.offset == list.max_offset,
+              "Love All's credits scroll to their end");
+        const NkUiDrawCmd *note = find_command(draw, NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x00A00Du),
+                                               NK_UI_DRAW_TEXT, 0u);
+        /* A missing note fails every check below: no colour reaches 4.5:1. */
+        uint32_t note_rgba = note != NULL ? note->rgba_pm : 0u;
+        CHECK(note != NULL, "Love All draws its credits note at the end of the credits");
+        CHECK(note_rgba == theme.paper, "Love All credits note uses paper text");
+        double wave = (enhanced_luminance(note_rgba) + 0.05) / (NK_UI_WAVES_LUMINANCE_MAX + 0.05);
+        CHECK(enhanced_contrast(note_rgba, theme.surface) >= 4.5 && wave >= 4.5,
+              "Love All credits note reaches 4.5:1 on the ground and the brightest wave");
+        nk_ui_destroy(ui);
+    }
 }
 
 static void test_wizard_summary_fits_the_card(void) {
@@ -11215,6 +11380,27 @@ static void test_remove_from_library(void) {
     CHECK(strstr(dump, "Built package") != NULL && strstr(dump, "3.0 MB") != NULL &&
               strstr(dump, "Build cache") != NULL && strstr(dump, "512.0 KB") != NULL,
           "the built files and their sizes still show beside the imported disc copies");
+    {
+        /* The longest name setup_staging accepts, with no spaces in the stem. */
+        char name[243 + 1], shown[320];
+        const NkUiId row = FLOW_ID_ITEMS + 0x41u;
+        const NkUiDrawList *draw;
+        NkUiRect card, lines;
+        bool clipped;
+        memset(name, 'W', sizeof(name) - sizeof(".iso"));
+        memcpy(name + sizeof(name) - sizeof(".iso"), ".iso", sizeof(".iso"));
+        remove.imported_discs[1] = name;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_remove(ui, &remove);
+        draw = end_frame(ui);
+        CHECK(draw_text_of(draw, row, shown, sizeof(shown)) && strstr(shown, name) != NULL,
+              "Remove shows the entire imported disc name including its extension");
+        CHECK(nk_ui_element_rect(ui, FLOW_ID_CARD, &card) &&
+                  drawn_text_rect(ui, draw, 1280, row, &lines, &clipped) && !clipped &&
+                  lines.x >= card.x + NK_UI_DIALOG_PAD_LEFT - 0.5f &&
+                  lines.x + lines.w <= card.x + card.w - NK_UI_DIALOG_PAD_RIGHT + 0.5f,
+              "Remove wraps the longest imported disc name inside the card padding");
+    }
     nk_ui_destroy(ui);
 }
 
@@ -14490,6 +14676,7 @@ int main(int argc, char **argv) {
     test_every_screen_fits_the_window();
     test_tall_title_page_scrolls();
     test_title_page_lists_256_achievements();
+    test_small_text_colours();
     test_enhanced_rows_stay_put();
     test_enhanced_target_sizes();
     test_font_note_target_sizes();
@@ -14507,6 +14694,7 @@ int main(int argc, char **argv) {
     test_prompt_bar_stays_whole();
     test_game_page_text_is_never_cut();
     test_online_play_text_is_never_cut();
+    test_build_cache_moved_tools_folder_is_whole();
     test_online_play_picker_rows();
     test_online_play_picker_cut_row_click();
     test_online_play_own_server_shown();

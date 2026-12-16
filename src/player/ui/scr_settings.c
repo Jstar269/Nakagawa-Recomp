@@ -3462,12 +3462,13 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 }
             }
             if (model->notice != NULL && model->notice[0] != '\0') {
-                /* Three lines: Remove build tools' notice with a game waiting in a paused queue
-                   says two things, and at 150% text in the smallest window two lines cut off
-                   the second (what the queue's next build will need). */
+                /* Shown whole, never cut: after Remove build tools on a moved tools folder the
+                   notice ends with the folder they are still in (#4562), the part the player
+                   acts on. A path wider than the card breaks across lines (nk_ui_text_break),
+                   and the card scrolls where the notice makes it taller than the window. */
                 NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);
                 nk_ui_text(ui, SET_ID_TEXT + 0xCCu,
-                           nk_ui_text_clamp(ui, model->notice, &text, inner - 32.0f, 3), &text);
+                           nk_ui_text_break(ui, model->notice, &text, inner - 32.0f), &text);
             }
             nk_ui_end_container(ui);
         }
@@ -3528,8 +3529,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                         NkUiTextStyle font = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
                         if (item >= model->font_line_count) break;
                         nk_ui_text(ui, (NkUiId)(SET_ID_TEXT + 0xE0u + (NkUiId)item),
-                                   nk_ui_text_clamp(ui, safe_text(model->font_lines[item], ""),
-                                                    &font, column, 1), &font);
+                                   safe_text(model->font_lines[item], ""), &font);
                     }
                     nk_ui_end_container(ui);
                 }

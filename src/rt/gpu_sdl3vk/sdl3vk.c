@@ -2440,9 +2440,137 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
     }
 }
 
+/* ---- a pump the window system holds (#4335) -------------------------------------------------
+ * On Windows, moving or resizing the window, or holding its title bar, keeps the pumping thread in
+ * the system's move/size loop until release, and the game's guest threads are fibers of that
+ * thread. The observer (sdl3vk_set_pump_observer: the scheduler) measures every pump and takes a
+ * held one out of the guest timeline. On Windows, SDL's native message hook reports entry to
+ * the move/size loop. The live-resize expose watch is a fallback and handles other SDL hosts.
+ * Both only mark the pump held and notify the observer once, which can stop audio. Neither
+ * draws: the last presented picture stays as the window system shows it until the pump returns. */
+static void (*s_pump_enter_fn)(void);
+static void (*s_pump_held_fn)(void);
+static void (*s_pump_leave_fn)(void);
+static unsigned s_pump_depth;
+static int s_pump_held;          /* the window system held the pump now running or last run */
+static int s_pump_watch_added;
+
+void sdl3vk_set_pump_observer(void (*enter)(void), void (*held)(void), void (*leave)(void)) {
+    s_pump_enter_fn = enter;
+    s_pump_held_fn = held;
+    s_pump_leave_fn = leave;
+}
+
+/* A native entry and an expose in the same pump are one hold. */
+static void pump_note_held(void) {
+    if (!s_pump_depth || s_pump_held) return;
+    s_pump_held = 1;
+    if (s_pump_held_fn) s_pump_held_fn();
+}
+
+#ifdef _WIN32
+static HWND s_pump_hook_window;
+
+static bool SDLCALL pump_hold_message(void *userdata, MSG *msg) {
+    /* The outermost pump's return ends the hold, not WM_EXITSIZEMOVE. */
+    if (msg->hwnd == (HWND)userdata && msg->message == WM_ENTERSIZEMOVE)
+        pump_note_held();
+    return true;
+}
+#endif
+
+/* The thread that pumps the window's events, the runtime thread, recorded before the watch is
+ * added. SDL calls a watch on whichever thread pushes an event, so the watch acts only on this
+ * one: there it runs inside a pump, where no guest thread runs (the runtime host-thread audit,
+ * docs/ARCHITECTURE.md). An event another thread pushes is left alone, whatever it is. */
+static SDL_ThreadID s_pump_thread;
+
+static bool SDLCALL pump_hold_watch(void *userdata, SDL_Event *ev) {
+    (void)userdata;
+    if (SDL_GetCurrentThreadID() != s_pump_thread) return true;
+    if (ev->type == SDL_EVENT_WINDOW_EXPOSED && ev->window.data1 == 1 && s_win &&
+        ev->window.windowID == SDL_GetWindowID(s_win))
+        pump_note_held();
+    return true;   /* a watch's return value is ignored; the event stays queued */
+}
+
+/* Selftest seams for a held pump, NULL in production; only sdl3vk_selftest.inc, included below,
+ * sets them. s_pump_test_inside_fn runs inside every pump (a poll, a wait, a window sync), where
+ * SDL's live-resize expose would come; s_mouse_buttons_fn stands in the system's own button state. */
+static void (*s_pump_test_inside_fn)(void) = NULL;
+static SDL_MouseButtonFlags (*s_mouse_buttons_fn)(void) = NULL;
+/* A held pump's input repair is owed to the next input poll: a hold can end inside a wait or a
+ * window sync, which read no input, and the next poll's pump starts unheld. */
+static int s_pump_input_repair_owed;
+
+static void pump_remove_hold_observers(void) {
+#ifdef _WIN32
+    if (s_pump_hook_window) {
+        SDL_SetWindowsMessageHook(NULL, NULL);
+        s_pump_hook_window = NULL;
+    }
+#endif
+    if (s_pump_watch_added) {
+        SDL_RemoveEventWatch(pump_hold_watch, NULL);
+        s_pump_watch_added = 0;
+    }
+}
+
+static void pump_begin(void) {
+#ifdef _WIN32
+    if (!s_pump_hook_window && s_win) {
+        s_pump_hook_window = SDL_GetPointerProperty(SDL_GetWindowProperties(s_win),
+                                                    SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+        if (s_pump_hook_window) SDL_SetWindowsMessageHook(pump_hold_message, s_pump_hook_window);
+    }
+#endif
+    if (!s_pump_watch_added && s_win) {
+        s_pump_thread = SDL_GetCurrentThreadID();   /* before the watch can run */
+        s_pump_watch_added = SDL_AddEventWatch(pump_hold_watch, NULL) ? 1 : 0;
+        static int watch_failure_reported;
+        if (!s_pump_watch_added && !watch_failure_reported) {
+            watch_failure_reported = 1;
+            fprintf(stderr, "sdl3vk: the window-hold expose watch could not be added: %s\n", SDL_GetError());
+        }
+    }
+    if (s_pump_depth++ == 0u) s_pump_held = 0;
+    if (s_pump_enter_fn) s_pump_enter_fn();
+    if (s_pump_test_inside_fn) s_pump_test_inside_fn();
+}
+
+static void pump_end(void) {
+    if (s_pump_leave_fn) s_pump_leave_fn();
+    if (s_pump_depth && --s_pump_depth == 0u && s_pump_held) s_pump_input_repair_owed = 1;
+}
+
+/* The clicks still held after a hold: of `held` (s_mouse_held), the buttons the system reports
+ * down now. The system's move/size loop can take a button's release for itself, so the release
+ * event that clears s_mouse_held may never come; a button still down stays held. */
+static uint32_t pump_held_mouse_buttons(uint32_t held, SDL_MouseButtonFlags down) {
+    for (Uint8 b = SDL_BUTTON_LEFT; b <= SDL_BUTTON_X2; b++) {
+        const int key = mouse_button_key(b);
+        if (key != NK_HOST_KEY_NONE && !(down & SDL_BUTTON_MASK(b)))
+            held &= ~(1u << (key - NK_HOST_KEY_MOUSE_FIRST));
+    }
+    return held;
+}
+
+/* After a held pump: the aim's accumulated motion starts over, and the clicks are what the system
+ * reports down now (SDL_GetGlobalMouseState asks the system, not SDL's event-fed state), so a
+ * click released during the hold is not held afterwards and one still down is. Keys and gamepad
+ * buttons are read from SDL's own state after every pump, so they need nothing here: a release SDL
+ * saw during the hold is a release, and a key still down is still down. */
+static void pump_held_release_input(void) {
+    aim_reset();
+    const SDL_MouseButtonFlags down =
+        s_mouse_buttons_fn ? s_mouse_buttons_fn() : SDL_GetGlobalMouseState(NULL, NULL);
+    s_mouse_held = pump_held_mouse_buttons(s_mouse_held, down);
+}
+
 static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
     SDL_Event ev;
+    pump_begin();
     sdl3vk_refresh_cutout();
     while (SDL_PollEvent(&ev)) {
         back_key_as_escape(&ev);
@@ -2610,6 +2738,7 @@ static void poll_input_on_this_stack(void *arg) {
         default: break;
         }
     }
+    pump_end();
 
     int key_count = 0;
     const bool *k = s_key_state_fn ? s_key_state_fn(&key_count) : SDL_GetKeyboardState(&key_count);
@@ -2617,6 +2746,10 @@ static void poll_input_on_this_stack(void *arg) {
      * (gui.c read_keys); SR_PADSCRIPT keeps the defaults, as it does for the gamepad. */
     const NkInputProfile *key_prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
     bool keys[NK_HOST_KEY_LIMIT];
+    if (s_pump_input_repair_owed && !s_pump_depth) {
+        s_pump_input_repair_owed = 0;
+        pump_held_release_input();
+    }
     host_key_state(k, key_count, s_mouse_held, keys);
     /* The on-screen keyboard's keys are its own (s_text_keys): neither its buttons nor its
      * stick keys reach the game while it is open, nor a key still held as it closes. */
@@ -4424,14 +4557,18 @@ int sdl3vk_set_fullscreen(int on) {
     }
     /* SDL applies the mode asynchronously; wait for it so the next overlay frame reads the
      * state the person chose. A window manager that never confirms only costs SDL's timeout. */
+    pump_begin();   /* the sync pumps the window's events while it waits (#4335) */
     (void)SDL_SyncWindow(s_win);
+    pump_end();
     fprintf(stderr, "sdl3vk: fullscreen %s\n", on ? "on" : "off");
     return 1;
 }
 
 static void wait_events_on_this_stack(void *arg) {
     uint32_t timeout_ms = *(const uint32_t *)arg;
+    pump_begin();
     (void)SDL_WaitEventTimeout(NULL, timeout_ms > (uint32_t)INT32_MAX ? INT32_MAX : (Sint32)timeout_ms);
+    pump_end();
 }
 
 /* Waiting pumps the events, which reaches Java on Android (poll_input). */
@@ -4846,6 +4983,7 @@ static void shutdown_on_this_stack(void *unused) {
     }
     if (s_pad)         { SDL_CloseGamepad(s_pad); s_pad = NULL; }
     touch_pad_follow_pad();
+    pump_remove_hold_observers();
     if (s_win)         { SDL_DestroyWindow(s_win); s_win = NULL; }
     s_mouse_captured = false;                      /* the window took its grab with it */
     s_mouse_held = 0;                              /* and no click outlives it */

@@ -9707,7 +9707,7 @@ void player_app_remove_prerequisites(PlayerApp *app) {
     }
     char data_root[NK_MAX_PATH];
     char code[48];
-    char message[512];
+    char message[sizeof(app->settings_notice)];
     if (!player_app_data_root(app, data_root, sizeof(data_root))) {
         snprintf(code, sizeof(code), "DATA_DIR_UNAVAILABLE");
         snprintf(message, sizeof(message), "%s. No files were removed.",
@@ -9717,6 +9717,12 @@ void player_app_remove_prerequisites(PlayerApp *app) {
         for (size_t i = 0; i < app->prerequisites.items.count; i++)
             app->prerequisites.items.items[i].installed = false;
         app->prerequisites.item_count = 0;
+        if (message[0]) {
+            snprintf(app->settings_notice, sizeof(app->settings_notice), "%s", message);
+            app->prerequisites.phase = PLAYER_PREREQ_IDLE;
+            player_app_set_view(app, VIEW_BUILD_CACHE);
+            return;
+        }
         app->prerequisites.phase = PLAYER_PREREQ_IDLE;
         /* No probe here of which tools the next build would use (that would start the
            bundle's Python on this thread): the sentence holds for the bundle, tools on
