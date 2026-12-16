@@ -75,13 +75,36 @@ values as a guide for the launcher only.
 - **Controllers** the operating system exposes through SDL3 (Xbox, PlayStation and Switch-style pads): D-pad to move,
   the bottom face button to select, the right face button to go back, shoulder buttons to switch tabs.
 - **Prompts match what you are using.** The prompt bar at the bottom of each screen shows keyboard keycaps, or the
-  button glyphs of your controller as it reports them (letters or shapes). It switches the moment a pad connects or
-  you use one, or you press one of the launcher's keys (such as an arrow key, Enter or Esc) or click or scroll with
-  the mouse, and falls back when the pad disconnects. The top bar names the active set. After you tap a touch
-  screen, the prompt bar shows its actions as buttons to tap instead, leaving out Confirm and Move (tapping a control
-  confirms it), the top bar says TOUCH, and the focus ring is hidden until you press one of the launcher's keys,
-  click or scroll with the mouse, or use a controller. Moving the mouse, or typing in the find box or the nickname
-  box, keeps it hidden. Android's back button is Back.
+  button glyphs of your controller as it reports them (letters or shapes), and the top bar names the active set. It
+  switches to keycaps when you click with the left mouse button, press the mouse's back button, scroll, or press one
+  of the launcher's keys: the arrow keys, Enter, Esc, Backspace, Space, Tab, Page Up, Page Down, Home, End, `Q`, `E`,
+  `D` or `F1`, with no Ctrl, Alt or Windows key held. Other keys switch nothing, the player's own shortcuts among them
+  (`S`, `O`, `/`, Ctrl+F, `F11` and Alt+Enter). It switches to your controller's glyphs when the controller connects
+  or you press its D-pad, a face button, a shoulder button, a trigger or Start, or move its left stick, and falls back
+  when that controller disconnects.
+- **Presses the player takes first.** The player handles some of those presses itself before the launcher's input
+  reads them, so they switch nothing until a later one reaches it. While the find box and the nickname box are
+  closed, these are:
+  - Esc, Backspace and the mouse's back button on the library page itself, where they ask whether to quit;
+  - Esc, Backspace, the mouse's back button and the controller's right face button on every screen that is not the
+    library or a page the library opens over itself (Settings and its pages, the setup wizard, the card a disc gets
+    when you add it and the error screen, for example), where the player goes back itself;
+  - the controller's Start anywhere in the library, which opens Settings;
+  - while *Settings > Controls* waits for an input to bind, every controller press and stick or trigger movement,
+    and every key when it waits for a key;
+  - the last two presses of the launcher's hidden code.
+
+  On a page the library opens over itself, such as a game's page, Esc, Backspace, the mouse's back button and the
+  right face button reach the launcher's input. In developer mode, the right shoulder button pressed while the
+  controller's Select is held opens the developer log and switches nothing, whether a box is open or not. While a
+  box is open, Esc, the mouse's back button, the right face button and Start reach the launcher's input, and what
+  you type into the box (letters, digits, punctuation, Space and Backspace) switches nothing.
+- **Touch.** After you tap a touch screen, the prompt bar shows its actions as buttons to tap instead, leaving out
+  Confirm and Move (tapping a control confirms it), the top bar says TOUCH, and the focus ring is hidden. Only an
+  input that switches the prompts, as above, brings the ring back with the matching prompts; a press the player takes
+  first does not. After you tap Settings, for example, Esc goes back to the library with the ring still hidden, and
+  the next arrow key brings it back. Moving the mouse and typing in a box keep it hidden. Android's back button is
+  Back, and it keeps the ring hidden too.
 - **Controller remapping for games.** *Settings > Controls* lets you rebind each PSP button to a gamepad input or a
   key, choose which stick is the PSP's analog stick, change the dead zones and trigger threshold, and calibrate the
   stick. A PSP button can have a main input and a second one. The input you press becomes the main input of the
