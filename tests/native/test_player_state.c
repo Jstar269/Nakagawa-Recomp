@@ -4422,7 +4422,7 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
         static const char fix[] =
             "Nothing was written there. Unset SR_MEMSTICK, or set it to a folder of its own on "
             "this computer's own disk, such as a new folder in your Documents.";
-        static const char profile[] = "/synthetic/home/player";
+        static const char profile[] = "/synthetic/profile-of-the-player";
         char reason[1200];
         char folder[640];
         size_t at = 0u;
