@@ -59,7 +59,8 @@ The SAS reverb controls (`__sceSasRevType`, `__sceSasRevParam`, `__sceSasRevEVOL
 the dry and wet switches; four-channel output gives the game its effect sends without
 reverb. The first request in either mode with an active effect type, wet output on and a
 positive wet volume on either side logs `SAS_REVERB_UNMODELED` once per process. The
-synthetic warning test exercises `RevType`, `RevEVOL` and `RevVON` in both output modes.
+synthetic warning test exercises `RevType`, `RevEVOL` and `RevVON` in stereo output and
+`RevType` in four-channel output.
 The mixer does not model reverb
 ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
