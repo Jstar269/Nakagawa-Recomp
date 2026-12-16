@@ -233,7 +233,10 @@ def project_root_documents() -> tuple[str, ...]:
 
 def _gradle_code_lines(text: str) -> list[tuple[int, str]]:
     """(line number, line) of each line of Kotlin or properties text that is not blank and not a
-    '//' comment line."""
+    '//' comment line, with the text of each '/* */' block comment taken out (a statement inside
+    one does not run)."""
+    text = re.sub(r"/\*.*?\*/", lambda comment: re.sub(r"[^\n]", " ", comment.group()), text,
+                  flags=re.S)
     return [(number, line) for number, line in enumerate(text.splitlines(), 1)
             if line.strip() and not line.lstrip().startswith("//")]
 
@@ -923,6 +926,25 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertEqual(gradle.count(wiring), 1)
         self.assertEqual(apk_gradle_problems(gradle.replace(wiring, ""), others),
                          [f"{APK_GRADLE}: missing {APK_STAGING_WIRING[2].strip()!r}"])
+
+    def test_the_gradle_check_needs_the_wiring_to_run(self) -> None:
+        """The asset source and the preBuild dependency the staging needs are checked as code that
+        runs: either one inside a block comment (the APK then builds with no app asset, #4541
+        review) is named missing, as one that is deleted is."""
+        gradle = (ROOT / APK_GRADLE).read_text(encoding="utf-8")
+        others = android_other_gradle_files()
+        self.assertEqual(apk_gradle_problems(gradle, others), [])
+        for wiring in APK_STAGING_WIRING[1:]:
+            line = wiring + "\n"
+            self.assertEqual(gradle.count(line), 1)
+            missing = [f"{APK_GRADLE}: missing {wiring.strip()!r}"]
+            for label, commented in (
+                    ("a block comment around the line", "/*\n" + line + "*/\n"),
+                    ("a block comment on the line", "/* " + wiring.strip() + " */\n"),
+                    ("a comment block over several lines", "/*\nthe wiring:\n" + line + "*/\n")):
+                with self.subTest(wiring=wiring.strip(), form=label):
+                    self.assertEqual(apk_gradle_problems(gradle.replace(line, commented), others),
+                                     missing)
 
     def test_the_asset_pattern_keeps_every_licence_text(self) -> None:
         """androidResources.ignoreAssetsPattern decides which staged files the asset merge keeps;
