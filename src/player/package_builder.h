@@ -499,7 +499,8 @@ void package_builder_request_prerequisite_cancel(
     PackageBuildSession *session, const char *cancel_file_path);
 /* Deletes the per-user download folder, <data_root>/prerequisites. Returns false, with
  * error_code and error_message set, when data_root is missing, the path is too long, or
- * some files could not be removed. */
+ * some files could not be removed. On success error_message is empty unless only
+ * a link was removed, in which case it tells the player where the tools remain. */
 bool package_builder_remove_downloaded_tools(const char *data_root,
                                             char *error_code, size_t error_code_size,
                                             char *error_message, size_t error_message_size);

@@ -1311,6 +1311,13 @@ static bool bootstrap_utf8_to_wide(const char *utf8, WCHAR *out_wide, size_t max
     return true;
 }
 
+static bool bootstrap_path_is_link(const char *path) {
+    WCHAR wide[NK_MAX_PATH];
+    if (!bootstrap_utf8_to_wide(path, wide, NK_MAX_PATH)) return false;
+    DWORD attributes = GetFileAttributesW(wide);
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
 static bool bootstrap_remove_tree_wide(const WCHAR *wpath) {
     DWORD attributes = GetFileAttributesW(wpath);
     if (attributes == INVALID_FILE_ATTRIBUTES) return GetLastError() == ERROR_FILE_NOT_FOUND ||
@@ -1499,6 +1506,11 @@ finished:
     return 0;
 }
 #else
+static bool bootstrap_path_is_link(const char *path) {
+    char byte;
+    return readlink(path, &byte, 1) > 0;
+}
+
 static bool bootstrap_remove_tree(const char *path) {
     /* Act first, then classify the failure: no stat precedes the removal.
      * unlink() removes a file or symlink as itself and fails on a directory
@@ -1551,6 +1563,17 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
         if (error_message && error_message_size) snprintf(error_message, error_message_size,
             "The downloaded build-tools path is too long. No files were removed.");
         return false;
+    } else if (error_message && error_message_size && bootstrap_path_is_link(path)) {
+        /* Resolve only the top-level link, for display before its name disappears.
+           Never pass the resolved folder to the remover. */
+        char folder[NK_MAX_PATH];
+        if (nk_platform_real_path(path, folder, sizeof(folder))) {
+            snprintf(error_message, error_message_size,
+                     "Only the link was removed. The build tools are still in %s", folder);
+        } else {
+            snprintf(error_message, error_message_size,
+                     "Only the link was removed. Nakagawa couldn't find the build tools folder.");
+        }
     }
     if (!bootstrap_remove_tree(path)) {
         if (error_code && error_code_size) snprintf(error_code, error_code_size, "TOOLS_REMOVE_FAILED");
