@@ -28,22 +28,29 @@ antivirus off.
 If your antivirus reports a detection or quarantines a file from the download, stop and don't run it, even if the
 checks below pass. Report it privately, as [`SECURITY.md`](../SECURITY.md#report-a-vulnerability) describes, and, if
 every check passed, also report it to your antivirus vendor as a possible false positive. Choose **More info** and
-then **Run anyway** only when every check below ends with `PASSED` and no antivirus has flagged the download.
+then **Run anyway** only when each of the three PowerShell checks below ends with `PASSED`, any signature check
+you run also succeeds, and no antivirus has flagged the download.
+
+To open PowerShell in a folder, open that folder in File Explorer, type `powershell` in the address bar and press
+Enter. Copy each check whole, from its first line to its last, paste it into that window, then press Enter if it has
+not run yet.
 
 1. From the release page, also download `nakagawa-recomp-0.1.0-windows-x64.zip.sha256`, published next to the
-   ZIP, into the same folder. Before you extract the ZIP, open PowerShell in that folder and run this. Its last
+   ZIP, into the same folder. Before you extract the ZIP, open PowerShell in that folder and run this check. Its last
    line starts with `PASSED` only when both files are there and the ZIP's SHA-256 matches the published one;
    otherwise it starts with `FAILED` and says why:
 
    ```powershell
-   $Zip = 'nakagawa-recomp-0.1.0-windows-x64.zip'
-   try {
-       $Expected = ((Get-Content -LiteralPath "$Zip.sha256" -Raw -ErrorAction Stop) -split '\s+')[0]
-       $Actual = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256 -ErrorAction Stop).Hash
-       if ($Expected -notmatch '^[0-9a-fA-F]{64}$') { "FAILED: $Zip.sha256 does not hold a SHA-256" }
-       elseif ($Actual -ne $Expected) { "FAILED: the SHA-256 of $Zip does not match $Zip.sha256" }
-       else { "PASSED: the SHA-256 of $Zip matches $Zip.sha256" }
-   } catch { "FAILED: $($_.Exception.Message)" }
+   & {
+       $Zip = 'nakagawa-recomp-0.1.0-windows-x64.zip'
+       try {
+           $Expected = ((Get-Content -LiteralPath "$Zip.sha256" -Raw -ErrorAction Stop) -split '\s+')[0]
+           $Actual = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256 -ErrorAction Stop).Hash
+           if ($Expected -notmatch '^[0-9a-fA-F]{64}$') { "FAILED: $Zip.sha256 does not hold a SHA-256" }
+           elseif ($Actual -ne $Expected) { "FAILED: the SHA-256 of $Zip does not match $Zip.sha256" }
+           else { "PASSED: the SHA-256 of $Zip matches $Zip.sha256" }
+       } catch { "FAILED: $($_.Exception.Message)" }
+   }
    ```
 
 2. Extract the ZIP into a new, empty folder. Before you run anything from it, open PowerShell in that folder (the
@@ -55,44 +62,48 @@ then **Run anyway** only when every check below ends with `PASSED` and no antivi
    that are not on the list, extract the ZIP again into a new, empty folder and run this again there:
 
    ```powershell
-   $Listed = 0
-   $Problems = @()
-   $Known = @{}
-   $Root = (Get-Location).ProviderPath
-   try { $Lines = @(Get-Content -LiteralPath .\SHA256SUMS.txt -Encoding UTF8 -ErrorAction Stop) }
-   catch { $Lines = @(); $Problems += 'SHA256SUMS.txt is missing or cannot be read' }
-   foreach ($Line in $Lines) {
-       if ($Line -notmatch '^([0-9a-f]{64})  (.+)$') { $Problems += "unreadable line in SHA256SUMS.txt: $Line"; continue }
-       $Hash = $Matches[1]
-       $Name = $Matches[2]
-       $Listed++
-       $Known[$Name] = $true
-       if (-not (Test-Path -LiteralPath $Name -PathType Leaf)) { $Problems += "missing: $Name"; continue }
-       try { $Actual = (Get-FileHash -LiteralPath $Name -Algorithm SHA256 -ErrorAction Stop).Hash }
-       catch { $Problems += "cannot be read: $Name"; continue }
-       if ($Actual -ne $Hash) { $Problems += "does not match: $Name" }
-   }
-   if ($Listed -eq 0) { $Problems += 'SHA256SUMS.txt lists no files' }
-   try {
-       foreach ($File in @(Get-ChildItem -LiteralPath $Root -Recurse -File -Force -ErrorAction Stop)) {
-           $Name = $File.FullName.Substring($Root.Length).TrimStart('\', '/').Replace('\', '/')
-           if ($Name -ne 'SHA256SUMS.txt' -and -not $Known.ContainsKey($Name)) { $Problems += "not on the list: $Name" }
+   & {
+       $Listed = 0
+       $Problems = @()
+       $Known = @{}
+       $Root = (Get-Location).ProviderPath
+       try { $Lines = @(Get-Content -LiteralPath .\SHA256SUMS.txt -Encoding UTF8 -ErrorAction Stop) }
+       catch { $Lines = @(); $Problems += 'SHA256SUMS.txt is missing or cannot be read' }
+       foreach ($Line in $Lines) {
+           if ($Line -notmatch '^([0-9a-f]{64})  (.+)$') { $Problems += "unreadable line in SHA256SUMS.txt: $Line"; continue }
+           $Hash = $Matches[1]
+           $Name = $Matches[2]
+           $Listed++
+           $Known[$Name] = $true
+           if (-not (Test-Path -LiteralPath $Name -PathType Leaf)) { $Problems += "missing: $Name"; continue }
+           try { $Actual = (Get-FileHash -LiteralPath $Name -Algorithm SHA256 -ErrorAction Stop).Hash }
+           catch { $Problems += "cannot be read: $Name"; continue }
+           if ($Actual -ne $Hash) { $Problems += "does not match: $Name" }
        }
-   } catch { $Problems += "the folder cannot be fully read: $($_.Exception.Message)" }
-   $Problems
-   if ($Problems.Count -eq 0) { "PASSED: all $Listed listed files were found and match, and there are no other files" }
-   else { "FAILED: $($Problems.Count) problem(s), listed above" }
+       if ($Listed -eq 0) { $Problems += 'SHA256SUMS.txt lists no files' }
+       try {
+           foreach ($File in @(Get-ChildItem -LiteralPath $Root -Recurse -File -Force -ErrorAction Stop)) {
+               $Name = $File.FullName.Substring($Root.Length).TrimStart('\', '/').Replace('\', '/')
+               if ($Name -ne 'SHA256SUMS.txt' -and -not $Known.ContainsKey($Name)) { $Problems += "not on the list: $Name" }
+           }
+       } catch { $Problems += "the folder cannot be fully read: $($_.Exception.Message)" }
+       $Problems
+       if ($Problems.Count -eq 0) { "PASSED: all $Listed listed files were found and match, and there are no other files" }
+       else { "FAILED: $($Problems.Count) problem(s), listed above" }
+   }
    ```
 
 3. With the [GitHub CLI](https://cli.github.com/), check that each file under `bin\` was built by this
    repository's release workflow. Each file carries a signed build attestation. The GitHub CLI needs you to sign
-   in once first (`gh auth login`). Set `$Commit` to the full 40-character commit that v0.1.0 was built from, the
+   in once first (`gh auth login`). You need the full 40-character commit that v0.1.0 was built from, the
    **Full source commit** in the [v0.1.0 release evidence](RELEASE_EVIDENCE_v0.1.0.md#the-files-tested). The
    `v0.1.0` tag on GitHub should point to the same commit. Don't use the newest commit on `main`. If you can't find
-   a full 40-character commit there, or the tag points to a different one, stop here. Then run this. It checks
-   every file under `bin\`, hidden files included. Its last line starts with `PASSED` only when it could list
-   every file there, there is at least one, and every one of them verified. Otherwise it starts with `FAILED` and
-   says why, naming each file that did not verify:
+   a full 40-character commit there, or the tag points to a different one, stop here. In the first line of the
+   check below, replace everything between the single quotes, including the angle brackets, with that commit, and
+   keep the quotes. Then run the whole check in PowerShell in the folder from step 2. It checks every file under
+   `bin\`, hidden files included. Its last line starts with `PASSED` only when it could list every file there,
+   there is at least one, and every one of them verified. Otherwise it starts with `FAILED` and says why, naming
+   each file that did not verify:
 
    <!-- Release day (owner): fill the release evidence's "Full source commit" row and check that the v0.1.0 tag points to
    the same commit before publishing; nothing else guarantees that the release names it. Delete this comment before
@@ -100,23 +111,25 @@ then **Run anyway** only when every check below ends with `PASSED` and no antivi
 
    ```powershell
    $Commit = '<the full 40-character commit>'
-   $Failed = @()
-   $Files = @()
-   if ($Commit -notmatch '^[0-9a-f]{40}$') { $Failed += 'Commit is not a full 40-character commit' }
-   elseif (-not (Get-Command gh -ErrorAction SilentlyContinue)) { $Failed += 'the GitHub CLI (gh) is not installed' }
-   else {
-       try { $Files = @(Get-ChildItem -LiteralPath .\bin -Recurse -File -Force -ErrorAction Stop) }
-       catch { $Failed += "the files under bin cannot all be listed: $($_.Exception.Message)" }
-       if ($Failed.Count -eq 0 -and $Files.Count -eq 0) { $Failed += 'there are no files under bin' }
-       foreach ($File in $Files) {
-           gh attestation verify $File.FullName --repo Jstar269/Nakagawa-Recomp `
-               --signer-workflow Jstar269/Nakagawa-Recomp/.github/workflows/provenance-attestation.yml `
-               --source-ref refs/heads/main --source-digest $Commit
-           if ($LASTEXITCODE -ne 0) { $Failed += $File.FullName }
+   & {
+       $Failed = @()
+       $Files = @()
+       if ($Commit -notmatch '^[0-9a-f]{40}$') { $Failed += 'Commit is not a full 40-character commit' }
+       elseif (-not (Get-Command gh -ErrorAction SilentlyContinue)) { $Failed += 'the GitHub CLI (gh) is not installed' }
+       else {
+           try { $Files = @(Get-ChildItem -LiteralPath .\bin -Recurse -File -Force -ErrorAction Stop) }
+           catch { $Failed += "the files under bin cannot all be listed: $($_.Exception.Message)" }
+           if ($Failed.Count -eq 0 -and $Files.Count -eq 0) { $Failed += 'there are no files under bin' }
+           foreach ($File in $Files) {
+               gh attestation verify $File.FullName --repo Jstar269/Nakagawa-Recomp `
+                   --signer-workflow Jstar269/Nakagawa-Recomp/.github/workflows/provenance-attestation.yml `
+                   --source-ref refs/heads/main --source-digest $Commit
+               if ($LASTEXITCODE -ne 0) { $Failed += $File.FullName }
+           }
        }
+       if ($Failed.Count -eq 0) { "PASSED: all $($Files.Count) files under bin verified" }
+       else { "FAILED: $($Failed -join '; ')" }
    }
-   if ($Failed.Count -eq 0) { "PASSED: all $($Files.Count) files under bin verified" }
-   else { "FAILED: $($Failed -join '; ')" }
    ```
 
 If any check fails, don't run the file. Report it privately, as [`SECURITY.md`](../SECURITY.md#report-a-vulnerability)
@@ -128,7 +141,10 @@ against. If the v0.1.0 release page also lists `nakagawa-recomp-0.1.0-windows-x6
 `nakagawa-recomp-0.1.0-windows-x64.zip.sha256.minisig2`, they are signatures of the checksum file from step 1, one
 with each update-signing key. You can check them with minisign 2.0.0 or later against `assets/update_signing_key.pub`
 and `assets/update_signing_key_pq.pub` at the commit from step 3, with the two commands in step 3 of
-[Sign a release](RELEASE_SIGNING.md#sign-a-release). If either check fails, don't run the file.
+[Sign a release](RELEASE_SIGNING.md#sign-a-release). These commands do not print `PASSED`: a check succeeds when
+minisign reports the signature verified and shows the trusted comment
+`nakagawa-recomp 0.1.0 windows-x64 zip checksum` that Sign a release gives both signatures. If either check fails,
+don't run the file.
 
 ## Android ARM64 (Experimental)
 

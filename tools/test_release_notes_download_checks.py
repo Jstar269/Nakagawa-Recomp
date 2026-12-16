@@ -12,19 +12,25 @@ missing list, a changed file, an extra file (hidden or not), a folder that canno
 attestation among later successes. ``gh`` is a stand-in on ``PATH`` that accepts a file only when its SHA-256 is one it
 was told was attested, so no network or GitHub sign-in is used.
 
+A block runs as a whole script (``-Command``) and, for some cases, also as prompt input (``-File -``), where
+PowerShell runs each complete statement as soon as it has read it, as a console does with pasted lines. A block that
+is not one statement can then print ``PASSED`` before its checks have run.
+
 Windows PowerShell 5.1 and PowerShell 7 each have their own three tests, so a shell that is not installed shows as
-three skipped tests, never as a pass. On Linux and macOS each shell starts with ``HOME`` and the XDG
-folders inside the test's temporary folder, so its startup cache stays there. Windows has no such switch: PowerShell
-keeps its startup cache in the user's local application data, as it does for any PowerShell window.
+three skipped tests, never as a pass. Finding a shell and running a block both start it without an inherited
+``PSModulePath`` and, on Linux and macOS, with ``HOME`` and the XDG folders pointed inside a temporary folder. Nothing
+changes where PowerShell keeps its caches on Windows.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from functools import cache
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -54,6 +60,8 @@ PACKAGE = {
     "README.txt": b"synthetic readme",
 }
 EXTRA = b"synthetic extra file"
+# What prompt input echoes back: the prompt with the statement it read, and each continuation line.
+ECHO = re.compile(r"^(PS .*?>( |$)|>>( |$))")
 
 # The stand-in for the GitHub CLI: it checks the exact arguments the notes pass and accepts a file only when its
 # SHA-256 is listed as attested in the state file, logging every call.
@@ -94,14 +102,31 @@ def notes_blocks() -> list[str]:
     return blocks
 
 
+def shell_env(base: Mapping[str, str], home: Path) -> dict[str, str]:
+    """``base`` for a new PowerShell window: no ``PSModulePath``, and on Linux and macOS a home inside ``home``.
+
+    Without PSModulePath each shell builds its own default, as a new window does; one inherited from PowerShell 7 would
+    make Windows PowerShell 5.1 load 7's modules.
+    """
+    child = {key: value for key, value in base.items() if key.casefold() != "psmodulepath"}
+    if os.name != "nt":
+        for key, sub in (("HOME", ""), ("XDG_CACHE_HOME", ".cache"), ("XDG_DATA_HOME", ".local/share"),
+                         ("XDG_CONFIG_HOME", ".config")):
+            (home / sub).mkdir(parents=True, exist_ok=True)
+            child[key] = str(home / sub)
+    return child
+
+
 @cache
 def find_shell(command: str, edition: str) -> tuple[str | None, str]:
     """The path of ``command`` when it is PowerShell of ``edition``, else ``None`` and the reason."""
     path = shutil.which(command)
     if path is None:
         return None, f"{command} is not on PATH"
-    done = subprocess.run([path, "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSEdition"],
-                          capture_output=True, text=True, timeout=120)
+    with tempfile.TemporaryDirectory() as home:
+        done = subprocess.run([path, "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSEdition"],
+                              env=shell_env(os.environ, Path(home) / "home"), capture_output=True, text=True,
+                              timeout=120)
     found = done.stdout.strip()
     if found != edition:
         return None, f"{path} reports PowerShell edition {found!r}, not {edition!r}"
@@ -202,19 +227,21 @@ class DownloadChecksTest(unittest.TestCase):
         self.use_shell(POWERSHELL_7)
         self.attestation_check()
 
-    def run_block(self, block: str, cwd: Path, env: dict | None = None) -> subprocess.CompletedProcess:
-        # A player opens a new PowerShell window. Without PSModulePath each shell builds its own default, as a new
-        # window does; one inherited from PowerShell 7 would make Windows PowerShell 5.1 load 7's modules.
-        child = {key: value for key, value in (os.environ if env is None else env).items()
-                 if key.casefold() != "psmodulepath"}
-        if os.name != "nt":
-            home = self.temp / "home"
-            for key, sub in (("HOME", ""), ("XDG_CACHE_HOME", ".cache"), ("XDG_DATA_HOME", ".local/share"),
-                             ("XDG_CONFIG_HOME", ".config")):
-                (home / sub).mkdir(parents=True, exist_ok=True)
-                child[key] = str(home / sub)
-        return subprocess.run([self.shell, "-NoProfile", "-NonInteractive", "-Command", block], cwd=cwd, env=child,
+    def run_block(self, block: str, cwd: Path, env: dict | None = None, *,
+                  prompt: bool = False) -> subprocess.CompletedProcess:
+        """Run ``block`` in a new shell: whole, or with ``prompt`` as prompt input, one statement at a time."""
+        child = shell_env(os.environ if env is None else env, self.temp / "home")
+        if prompt:
+            # A blank line ends the input, as Enter on an empty prompt does.
+            args, stdin = ["-File", "-"], block + "\n"
+        else:
+            args, stdin = ["-Command", block], None
+        done = subprocess.run([self.shell, "-NoProfile", "-NonInteractive", *args], cwd=cwd, env=child, input=stdin,
                               capture_output=True, encoding="utf-8", errors="replace", timeout=300)
+        if prompt:
+            # Keep only what the block printed, so its echoed source cannot count as its result.
+            done.stdout = "".join(line for line in done.stdout.splitlines(keepends=True) if not ECHO.match(line))
+        return done
 
     def assert_result(self, done: subprocess.CompletedProcess, verdict: str, *fragments: str) -> None:
         detail = f"stdout:\n{done.stdout}\nstderr:\n{done.stderr}"
@@ -254,6 +281,11 @@ class DownloadChecksTest(unittest.TestCase):
             with self.subTest(case=case):
                 folder = self.zip_folder(case, zip_bytes=zip_bytes, sums=sums_text)
                 self.assert_result(self.run_block(self.blocks[0], folder), verdict)
+        for case in ("good", "changed"):
+            with self.subTest(case=f"prompt-{case}"):
+                verdict, zip_bytes, sums_text = cases[case]
+                folder = self.zip_folder(f"prompt-{case}", zip_bytes=zip_bytes, sums=sums_text)
+                self.assert_result(self.run_block(self.blocks[0], folder, prompt=True), verdict)
 
     def fresh_package(self, case: str) -> Path:
         return make_package(self.temp / "list" / case)
@@ -270,6 +302,15 @@ class DownloadChecksTest(unittest.TestCase):
             stage = self.fresh_package("changed")
             (stage / "bin/SDL3.dll").write_bytes(b"changed")
             self.assert_result(self.run_block(block, stage), "FAILED", "does not match: bin/SDL3.dll")
+
+        with self.subTest(case="prompt-good"):
+            done = self.run_block(block, self.fresh_package("prompt-good"), prompt=True)
+            self.assert_result(done, "PASSED", f"all {len(PACKAGE)} listed files were found and match")
+
+        with self.subTest(case="prompt-extra-file"):
+            stage = self.fresh_package("prompt-extra")
+            (stage / "bin/extra.dll").write_bytes(EXTRA)
+            self.assert_result(self.run_block(block, stage, prompt=True), "FAILED", "not on the list: bin/extra.dll")
 
         with self.subTest(case="changed-non-ascii"):
             stage = self.fresh_package("changed-non-ascii")
@@ -372,6 +413,21 @@ class DownloadChecksTest(unittest.TestCase):
                 done = self.run_block(filled, stage, env)
                 # Windows PowerShell 5.1 prints in the console code page, so name a non-ASCII file by its ASCII tail.
                 self.assert_result(done, "FAILED", str(Path(failing)) if failing.isascii() else "chantillon.txt")
+                self.assertEqual(self.calls(log), len(digests))
+
+        # As prompt input: every file is still checked, and one that fails still fails the check (#4539 review).
+        prompt_cases: tuple[tuple[str, str | None], ...] = (("prompt-good", None),
+                                                            ("prompt-one-fails", "bin/SDL3.dll"))
+        for case, rejected in prompt_cases:
+            with self.subTest(case=case):
+                folder = self.temp / "gh" / case
+                stage = make_package(folder)
+                env, log = self.gh_env(folder, {d for n, d in digests.items() if n != rejected})
+                done = self.run_block(filled, stage, env, prompt=True)
+                if rejected is None:
+                    self.assert_result(done, "PASSED", f"all {len(digests)} files under bin verified")
+                else:
+                    self.assert_result(done, "FAILED", str(Path(rejected)))
                 self.assertEqual(self.calls(log), len(digests))
 
         with self.subTest(case="hidden-unattested-file"):
