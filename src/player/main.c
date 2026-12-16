@@ -8980,9 +8980,7 @@ static void player_frame_game_session(PlayerRun *run) {
     /* The launcher music follows the launch: a starting game fades it out, and
        the worker below waits until it has let go of the audio device (#2207). */
     player_ui_nk_update_music(run->next_ui, app);
-#if defined(__ANDROID__)
     player_ui_nk_update_inbox(run->next_ui, app);
-#endif
     /* A launch the worker finished becomes the running game, or its card. */
     run->launch_job = player_launch_job_poll(app, run->launch_job, false,
                                              player_ui_nk_launcher_audio_closed(run->next_ui),

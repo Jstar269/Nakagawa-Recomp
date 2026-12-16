@@ -115,7 +115,6 @@ static const PlayerUiCompatibilityRecord s_compatibility_records[] = {
 /* The graphics preset's note: room for both refusal paragraphs (player_app_graphics_preset_note). */
 #define PLAYER_UI_PRESET_NOTE_CAP 512
 
-#if defined(__ANDROID__)
 /* One title-page inbox check (#4498): its own copy of the game and its own stop. */
 typedef struct PlayerUiInboxJob {
     SDL_Thread *thread;
@@ -129,7 +128,6 @@ typedef struct PlayerUiInboxJob {
     NkAndroidInboxReport previous;
     NkAndroidInboxReport report;
 } PlayerUiInboxJob;
-#endif
 
 struct PlayerUiNk {
     SDL_Window *window;     /* the launcher window: Settings reads its display's refresh rate */
@@ -141,7 +139,6 @@ struct PlayerUiNk {
     NkUiTextBackend text;
     NkUiSdlInput input;
     NkUiRouter *router;
-#if defined(__ANDROID__)
     struct {
         struct PlayerUiInboxJob *job; /* the check running now, or NULL */
         GameRecord game;              /* the game `report` is for */
@@ -151,7 +148,6 @@ struct PlayerUiNk {
         bool visit;                   /* the title page is open */
         uint64_t next_ms;             /* when to look at the inbox again */
     } inbox_check;
-#endif
     NkUiViewport viewport;
     size_t library_page;
     int enhanced_tab;       /* session UI state; never serialized with player settings */
@@ -777,7 +773,6 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
 
 void player_ui_nk_destroy(PlayerUiNk *player) {
     if (player == NULL) return;
-#if defined(__ANDROID__)
     if (player->inbox_check.job) {
         /* Bounded: the cancel stops the check's hashing within one read (32 KiB for a
            package file, 1 MiB for a disc member). */
@@ -785,7 +780,6 @@ void player_ui_nk_destroy(PlayerUiNk *player) {
         SDL_WaitThread(player->inbox_check.job->thread, NULL);
         free(player->inbox_check.job);
     }
-#endif
     player_ui_sign_in_wipe(&player->ra_form);
     /* The editor's buffer may still hold a password typed into it. */
     {
@@ -4164,7 +4158,6 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
     }
 }
 
-#if defined(__ANDROID__)
 /* How often an open title page looks at the inbox again. A look whose file metadata
    matches the last finished check reuses it once every file it read opens again: it
    hashes only the inbox's identity record, and reads the library file. */
@@ -4192,7 +4185,8 @@ static int SDLCALL player_ui_nk_inbox_worker(void *userdata) {
  * different game's page, cancels the check; only a check of this visit's game is
  * ever shown. */
 void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
-    if (!player) return;
+    /* Only a host with a package inbox (nk_platform_android_package_inbox) checks one. */
+    if (!player || !nk_platform_android_package_inbox()) return;
     uint64_t now = SDL_GetTicks();
     int index = app->selected_game_index;
     bool on_page = nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_TITLE &&
@@ -4255,7 +4249,6 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     }
     player->inbox_check.job = job;
 }
-#endif
 
 static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
                                                    const PlayerApp *app,
@@ -5549,7 +5542,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             memset(&model, 0, sizeof(model));
             model.host = nk_platform_host_kind();
             model.title = &player->titles[index];
-#if defined(__ANDROID__)
             PlayerAndroidInboxNotice inbox_notice;
             if (player->inbox_check.checked_this_visit &&
                 player_android_inbox_notice(
@@ -5562,7 +5554,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.android_inbox_before = inbox_notice.before;
                 model.android_inbox_steps = inbox_notice.steps;
             }
-#endif
             model.title_index = (size_t)index;
             player_ui_title_cheats(player, app, index, &model);
             if (app->settings.achievements_enabled) {

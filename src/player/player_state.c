@@ -18,9 +18,7 @@
 #include "player_state.h"
 #include "setup_staging.h"
 #include "../ui/nk_ui_text.h"
-#if defined(__ANDROID__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
 #include "../rt/recomp.h"
-#endif
 #include "ace.h"
 #include "texrepl.h"
 #include "nk_font.h"
@@ -7402,7 +7400,6 @@ bool player_app_android_package_available(const PlayerApp *app, const GameRecord
            player_android_package_inbox(root, game) != NULL;
 }
 
-#if defined(__ANDROID__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
 /* Whether adding this game's disc image again, after Remove, makes the library entry this
  * check judged the inbox for: the same disc key (with the game's own entry gone, a disc
  * an older entry kept under its v1 key is keyed again by the image), the same catalog
@@ -7544,7 +7541,6 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
     if (report->installed_plays) out->plays = NK_UI_STR(TITLE_INBOX_PLAYS);
     return true;
 }
-#endif
 
 void player_launch_work_run(PlayerLaunchWork *work) {
     if (!work) return;

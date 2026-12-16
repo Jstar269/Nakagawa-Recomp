@@ -5057,6 +5057,7 @@ static bool android_inbox_cancel_now(void *user) {
     return true;
 }
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
 /* Rewrites a file with its own bytes between validation and the final check: the
    bytes match, the file's change value does not. */
 static void android_inbox_touch(void *ctx) {
@@ -5064,6 +5065,7 @@ static void android_inbox_touch(void *ctx) {
     assert(bytes && rewrite_preserving_size_and_mtime((const char *)ctx, bytes));
     free(bytes);
 }
+#endif
 
 /* The library file the checks read as Remove reads it; a test names its own. */
 static char g_inbox_library[NK_MAX_PATH * 2];
@@ -5304,12 +5306,14 @@ static void test_android_package_import_validates_before_publish(void) {
     marked.result = NK_ANDROID_INBOX_SAME;
     (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &marked,
                                           NK_ANDROID_INBOX_UNUSABLE);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
     /* A refused copy that changes while it is read is still arriving (#4498 R2-M3). */
     char touched[NK_MAX_PATH + 96];
     snprintf(touched, sizeof(touched), "%s/build-report.json", package);
     nk_title_manifest_test_set_android_inbox_checkpoint(android_inbox_touch, touched);
     assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_ARRIVING);
     nk_title_manifest_test_set_android_inbox_checkpoint(NULL, NULL);
+#endif
     fixture_sha_file(image, changed_image_hash);
     completion = read_text_file(path);
     assert(completion);
@@ -5321,12 +5325,14 @@ static void test_android_package_import_validates_before_publish(void) {
     assert(rewrite_preserving_size_and_mtime(path, completion));
     free(completion);
     assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
     /* A file that changes after it was validated is not compared (#4498 M3). */
     char report_path[NK_MAX_PATH + 96];
     snprintf(report_path, sizeof(report_path), "%s/build-report.json", package);
     nk_title_manifest_test_set_android_inbox_checkpoint(android_inbox_touch, report_path);
     assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_UNKNOWN);
     nk_title_manifest_test_set_android_inbox_checkpoint(NULL, NULL);
+#endif
     /* A different identity record: Import keeps the library's and refuses, so no steps. */
     char inbox_identity[NK_MAX_PATH + 96];
     snprintf(inbox_identity, sizeof(inbox_identity),
@@ -5339,6 +5345,7 @@ static void test_android_package_import_validates_before_publish(void) {
     write_text_file(inbox_identity, identity_bytes);
     free(identity_bytes);
     assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
     /* A damaged installed build (#4498 R2-M1): the first check hashes the inbox package,
        the two rechecks after it reuse that check and hash only the inbox's identity record. */
     char installed_image[NK_MAX_PATH + 128];
@@ -5365,6 +5372,7 @@ static void test_android_package_import_validates_before_publish(void) {
     damaged = assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &damaged,
                                               NK_ANDROID_INBOX_DIFFERENT);
     assert(damaged.installed_plays && nk_title_manifest_test_hashed_files() - hashed > 2u);
+#endif
     assert(nk_remove_utf8(path) == 0);
     assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_ARRIVING);
     puts("[PLAYER_STATE_TEST] Android inbox content, incomplete copy, title binding and unchanged files PASS");
@@ -5704,6 +5712,11 @@ static void test_android_inbox_reads_the_staged_package(void) {
     assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
 }
 
+/* These cases change files mid-check and count hashes through the title-manifest test seams
+   (NK_TITLE_MANIFEST_TEST_SEAMS). A build without them (contrib-check's strict compile,
+   tools/test_native_host_backends.py) skips them and says so; the Makefile's player-state
+   test build, which has the seams, runs them. */
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
 /* Denies this process read access to a file while its metadata stays readable, as
    another app holding it open without read sharing does. False where the host cannot
    deny it (a POSIX superuser reads any file). */
@@ -6098,6 +6111,12 @@ static void test_android_inbox_results_hold_only_while_read(void) {
     assert(nk_platform_remove_tree(destination, NULL));
     assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
 }
+#else
+static void test_android_inbox_results_hold_only_while_read(void) {
+    puts("[PLAYER_STATE_TEST] NOT_RUN: Android inbox results while read need "
+         "NK_TITLE_MANIFEST_TEST_SEAMS");
+}
+#endif /* NK_TITLE_MANIFEST_TEST_SEAMS */
 
 static bool android_demo_listed(const PlayerApp *app, const char *disc) {
     for (int i = 0; i < app->showcase_count; i++) {

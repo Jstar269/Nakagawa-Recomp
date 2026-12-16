@@ -2291,12 +2291,10 @@ static bool nk_manifest_json_escape(const char *source, char *out, size_t out_le
 
 static NkTitleManifestCancelFn s_manifest_cancel_check = NULL;
 static void *s_manifest_cancel_user = NULL;
-#if defined(__ANDROID__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
 /* The inbox comparison's own stop, for its thread only: leaving the title page
  * stops that comparison and nothing else. */
 static _Thread_local NkTitleManifestCancelFn s_thread_cancel_check = NULL;
 static _Thread_local void *s_thread_cancel_user = NULL;
-#endif
 
 void nk_title_manifest_set_cancel_check(NkTitleManifestCancelFn cancelled, void *user) {
     s_manifest_cancel_check = cancelled;
@@ -2304,9 +2302,7 @@ void nk_title_manifest_set_cancel_check(NkTitleManifestCancelFn cancelled, void 
 }
 
 static bool manifest_cancelled(void) {
-#if defined(__ANDROID__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
     if (s_thread_cancel_check != NULL && s_thread_cancel_check(s_thread_cancel_user)) return true;
-#endif
     return s_manifest_cancel_check != NULL && s_manifest_cancel_check(s_manifest_cancel_user);
 }
 
@@ -6621,7 +6617,6 @@ static PackageImportCheck package_import_check(
     return PACKAGE_IMPORT_OK;
 }
 
-#if defined(__ANDROID__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
 static bool package_comparison_still_current(const PackageComparisonSnapshot *snapshot,
                                              const char *root, const char *disc,
                                              const NkRuntimePackageInfo *info) {
@@ -7035,7 +7030,6 @@ done:
     }
     return out->result;
 }
-#endif
 
 static bool package_import_install_identity(const char *root, const char *disc,
                                             const char *source, const char *target,

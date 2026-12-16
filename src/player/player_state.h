@@ -2723,7 +2723,6 @@ typedef struct {
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
-#if defined(__ANDROID__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
 /* `library` is the library file Remove reads again (player_android_inbox_library_path);
    the steps are given only where it can be read. The rule the result follows is at
    player_android_package_recheck in player_state.c. */
@@ -2757,7 +2756,6 @@ typedef struct {
 bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *shown,
                                  const NkAndroidInboxReport *report, bool disc_id_shared,
                                  PlayerAndroidInboxNotice *out);
-#endif
 void player_launch_work_run(PlayerLaunchWork *work);
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work);
 /* Frees what player_app_launch_begin gave the work, for a work that never reaches
