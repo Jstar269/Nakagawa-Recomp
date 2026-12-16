@@ -2731,6 +2731,39 @@ typedef struct {
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
+/* `library` is the library file Remove reads again (player_android_inbox_library_path);
+   the steps are given only where it can be read. The rule the result follows is at
+   player_android_package_recheck in player_state.c. */
+NkAndroidInboxComparison player_android_package_probe(
+    const char *inbox, const char *root, const char *library, const GameRecord *game,
+    bool (*cancel)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
+/* The probe, calling `rechecking(cancel_user)` when it found a change since `previous`
+   and starts a new check. */
+NkAndroidInboxComparison player_android_package_recheck(
+    const char *inbox, const char *root, const char *library, const GameRecord *game,
+    bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
+bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t out_size);
+/* What the page shows while a check that found a change runs: a result that gave
+   steps or a refusal no longer holds, so it reads as being checked again, without
+   steps. True when it changed the report. */
+bool player_android_inbox_pending(NkAndroidInboxReport *report);
+bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown);
+/* What the title page says, in the order it is drawn; NULL lines are not drawn. The
+   steps (before, steps) are given only for DIFFERENT, where no other entry shares the
+   disc ID in this window (`disc_id_shared`) or in the library file (the report's
+   `library_shared`): Remove keeps a shared package. */
+typedef struct {
+    const char *state;
+    const char *plays;
+    const char *reason;
+    const char *before;
+    const char *steps;
+} PlayerAndroidInboxNotice;
+bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *shown,
+                                 const NkAndroidInboxReport *report, bool disc_id_shared,
+                                 PlayerAndroidInboxNotice *out);
 void player_launch_work_run(PlayerLaunchWork *work);
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work);
 /* Frees what player_app_launch_begin gave the work, for a work that never reaches

@@ -624,6 +624,55 @@ the game through the normal Play path. A different existing identity record is n
 disc before importing. Import installs the package without adding the disc or staging its game data; if required
 data is missing, the subsequent launch can still stop.
 
+While a game has an installed package, its title page checks the inbox copy for that game, without changing
+anything. **Play** always starts the installed build. The page says one of these:
+
+The page follows one rule. It tells you to remove an installed build only when every fact that advice
+depends on was read successfully, from the same files Remove and Import read; is still true after you follow
+the steps; and was read again rather than taken from an earlier check that skipped a file it could not open.
+Any doubt gives the "could not confirm" notice, which never asks you to delete anything.
+
+- **A different build is waiting, with steps.** The inbox build passes the checks **Import and play** runs,
+  judged only by the files its completion record lists, as Import copies only those. One shortcut: the page
+  matches the disc image against digests it remembered for the image's unchanged file, where Import reads the
+  image again in full. The steps are below. An installed build that fails its own checks counts as different
+  only when its completion record lists other files; a damaged copy of the same build gets no notice. The
+  steps are shown only when adding the disc again gives the game the same library entry (the same disc key,
+  catalogue title, executable and disc revision), and never for an experimental game, whose profile Remove
+  deletes and adding the disc writes again.
+- **A build is waiting, but it cannot replace the installed one from here.** Either its record of your disc
+  does not match the one the app keeps, even only in formatting (Import keeps the record already in the app),
+  or another library entry uses the same disc ID, in this app's library or in the library file Remove reads
+  again (Remove then keeps the package, and Import is not offered). No steps are shown.
+- **Some files are missing or still changing.** The copy is incomplete or still arriving. The page looks again
+  every two seconds while it is open.
+- **It cannot be used.** The copy did not change while it was checked but fails the checks: it may be damaged
+  or cut short, made from a different dump of the disc, built for another device, or built by a different
+  Nakagawa version. Copy it again, or build it again on the PC from this disc with the matching version.
+- **The app could not confirm that it can replace the installed build.** No steps are shown, and a second
+  line says why:
+  - a file the check reads (a listed file of either build, either identity record, an experimental game's
+    profile, the disc image or the library file) changed while it was checked, or is there but could not be
+    opened. The page checks again every two seconds. When the page sees a change after showing steps, it hides
+    them until the new check finishes;
+  - removing the game and adding the disc again would change what the check relied on: the game is
+    experimental, or the entry the disc image gives now differs from the one in the library;
+  - the installed build's completion record is missing or is not a valid list of files, so the two builds
+    cannot be compared.
+
+The steps, and what each one removes:
+
+1. **Stop the game.** Removes nothing.
+2. **Remove from library**, with every delete option left unticked. Removes the installed build, its enhanced
+   variants and build caches, the game's extracted files except its Memory Stick folder, the game's
+   `experimental/<DISC>` folder (its profile, written again when you add the disc), and the library entry.
+   It also removes the app's own copy of the disc image, if it made one when you added the disc, so keep the
+   original disc image file. It keeps your saves, the expanded disc copy, the decrypted files and the disc's
+   identity record.
+3. **Add the original disc image again.** Removes nothing.
+4. **Import and play.** Installs the inbox build after checking it again. The old build is already gone at
+   this point; if this check fails, the game has no build until a working one is in the inbox.
+
 A build on the phone also needs a C compiler, GNU Make and CPython in the APK. Android lets an
 app run only the programs it ships in its native library folder, so those would ship there as
 `lib*.so` files. `nk_platform_spawn_tool` starts only programs in that folder, and on Android the

@@ -29,6 +29,11 @@
 #define TITLE_ID_STATUS_EYEBROW TITLE_ID(0x000025u)
 #define TITLE_ID_STATUS_PILL TITLE_ID(0x000026u)
 #define TITLE_ID_STATUS_DETAIL TITLE_ID(0x00000Au)
+#define TITLE_ID_INBOX_NOTICE TITLE_ID(0x0000D1u)
+#define TITLE_ID_INBOX_STEPS TITLE_ID(0x0000D2u)
+#define TITLE_ID_INBOX_WARNING TITLE_ID(0x0000D3u)
+#define TITLE_ID_INBOX_PLAYS TITLE_ID(0x0000D4u)
+#define TITLE_ID_INBOX_REASON TITLE_ID(0x0000D5u)
 #define TITLE_ID_NOTE TITLE_ID(0x00000Bu)
 #define TITLE_ID_NOTE_TEXT TITLE_ID(0x00000Cu)
 #define TITLE_ID_CRUMB TITLE_ID(0x000002u)
@@ -890,6 +895,23 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
                     nk_ui_flow_end(ui, &flow);
+                }
+            }
+            /* The Android inbox notice (#4498) sits under the action row, so PLAY stays on
+               screen at rest whatever the notice says; the notice scrolls with the page. */
+            if (model->android_inbox_state != NULL) {
+                const struct { NkUiId id; const char *text; uint32_t rgba; } lines[] = {
+                    {TITLE_ID_INBOX_NOTICE, model->android_inbox_state, theme->paper},
+                    {TITLE_ID_INBOX_PLAYS, model->android_inbox_plays, theme->muted},
+                    {TITLE_ID_INBOX_REASON, model->android_inbox_reason, theme->muted},
+                    {TITLE_ID_INBOX_WARNING, model->android_inbox_before, theme->warning},
+                    {TITLE_ID_INBOX_STEPS, model->android_inbox_steps, theme->paper},
+                };
+                for (size_t i = 0u; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+                    if (lines[i].text != NULL) {
+                        nk_ui_text_role(ui, lines[i].id, lines[i].text, NK_UI_TYPE_BODY_S,
+                                        lines[i].rgba);
+                    }
                 }
             }
             if (scr_input_guide_present(&model->input_guide)) {

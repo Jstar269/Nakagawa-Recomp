@@ -18,6 +18,7 @@
 #include "player_state.h"
 #include "setup_staging.h"
 #include "../ui/nk_ui_text.h"
+#include "../rt/recomp.h"
 #include "ace.h"
 #include "texrepl.h"
 #include "nk_font.h"
@@ -7401,6 +7402,148 @@ bool player_app_android_package_available(const PlayerApp *app, const GameRecord
     return nk_platform_android_package_inbox() && app && !app->build_session.is_building &&
            player_app_data_root(app, root, sizeof(root)) &&
            player_android_package_inbox(root, game) != NULL;
+}
+
+/* Whether adding this game's disc image again, after Remove, makes the library entry this
+ * check judged the inbox for: the same disc key (with the game's own entry gone, a disc
+ * an older entry kept under its v1 key is keyed again by the image), the same catalog
+ * title, and an executable and disc revision that Import's identity check reads the same
+ * way (an empty value skips that check, so it can only accept more). */
+static bool player_android_readd_matches(const GameRecord *game) {
+    IsoInspectResult inspected;
+    if (!iso_inspect_file(game->iso_path, &inspected) || !inspected.success ||
+        !inspected.is_supported) return false;
+    (void)iso_inspect_result_for_library(&inspected, NULL, 0);
+    const char *exe = inspected.executables.selected_path;
+    return strcmp(inspected.disc_id, game->disc_id) == 0 &&
+           strcmp(inspected.matched_title_id, game->title_id) == 0 &&
+           (!exe[0] || strcmp(exe, game->selected_executable) == 0) &&
+           (!inspected.disc_version[0] ||
+            strcmp(inspected.disc_version, game->disc_version) == 0);
+}
+
+/* THE RULE for the inbox notice (#4498). The page may tell a player to remove an
+ * installed package only when every fact that advice depends on
+ *   1. was read successfully, from the sources Remove and Import themselves read: the
+ *      inbox as Import stages it, both packages, the library's identity record (and an
+ *      experimental game's profile), the disc image, and the library file Remove reads;
+ *   2. is still true after the player follows the steps: Remove deletes the installed
+ *      package (and an experimental game's profile), adding the disc again makes a new
+ *      library entry from the image, and Import then checks the inbox for that entry;
+ *   3. was not taken from a reused result that skipped the readability check.
+ * Any doubt gives UNKNOWN, which never shows steps. UNKNOWN depends only on files the
+ * decision reads. A cautious notice is acceptable; a wrong removal instruction is not.
+ * Clause 1 and 3 are kept by nk_title_manifest_compare_android_package, clause 2 and the
+ * library file here. */
+NkAndroidInboxComparison player_android_package_recheck(
+    const char *inbox, const char *root, const char *library, const GameRecord *game,
+    bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
+    memset(out, 0, sizeof(*out));
+    if (!inbox || !root || !game || game->is_sample || player_game_is_showcase(game) ||
+        game->is_showcase_package || !game->iso_path[0] || game->enhancement_package_id[0] ||
+        nk_platform_path_is_device(game->iso_path)) return NK_ANDROID_INBOX_NONE;
+    NkAndroidInboxComparison result = nk_title_manifest_compare_android_package(
+        inbox, root, game->disc_id, game->title_id, game->is_experimental,
+        game->selected_executable, game->disc_version, game->iso_path, SR_CPUSTATE_ABI_VERSION,
+        cancel, rechecking, cancel_user, previous, out);
+    out->library_shared = false;
+    if (result != NK_ANDROID_INBOX_DIFFERENT) return result;
+    /* Clause 2. An experimental game's profile is deleted by Remove and written again
+       from the image, and Import reads it: what Import would then do cannot be read
+       before the steps are followed (#4498 round 4 H1). A catalogued game's entry is
+       made again from the image; it was found to match for this stamp if this result
+       is the one reused. */
+    bool reused = previous && previous->result == NK_ANDROID_INBOX_DIFFERENT &&
+                  previous->stamp_ok && out->stamp_ok && strcmp(previous->stamp, out->stamp) == 0;
+    if (game->is_experimental || (!reused && !player_android_readd_matches(game))) {
+        out->result = NK_ANDROID_INBOX_UNKNOWN;
+        out->doubt = NK_ANDROID_INBOX_DOUBT_AFTER;
+        return out->result;
+    }
+    /* Clause 1 for Remove: it reads the library file again and keeps the package when
+       the file holds another image of this disc, and removes nothing when the file
+       cannot be read (player_app_remove_game_and_data). Not part of the stamp, so it is
+       read on every check (#4498 round 4 L1). */
+    PlayerLibraryFileImages images = library && library[0]
+        ? player_library_file_other_image(NULL, game, library) : PLAYER_LIBRARY_FILE_UNREADABLE;
+    if (images == PLAYER_LIBRARY_FILE_UNREADABLE) {
+        out->result = NK_ANDROID_INBOX_UNKNOWN;
+        out->doubt = NK_ANDROID_INBOX_DOUBT_READ;
+        out->stamp_ok = false;
+    } else if (images == PLAYER_LIBRARY_FILE_OTHER_IMAGE) {
+        out->library_shared = true;
+    }
+    return out->result;
+}
+
+NkAndroidInboxComparison player_android_package_probe(
+    const char *inbox, const char *root, const char *library, const GameRecord *game,
+    bool (*cancel)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
+    return player_android_package_recheck(inbox, root, library, game, cancel, NULL, cancel_user,
+                                          previous, out);
+}
+
+bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t out_size) {
+    return app && out && out_size && player_library_file_path(app, out, out_size);
+}
+
+bool player_android_inbox_pending(NkAndroidInboxReport *report) {
+    if (report->result != NK_ANDROID_INBOX_DIFFERENT && report->result != NK_ANDROID_INBOX_BLOCKED &&
+        report->result != NK_ANDROID_INBOX_UNUSABLE) return false;
+    report->result = NK_ANDROID_INBOX_UNKNOWN;
+    report->doubt = NK_ANDROID_INBOX_DOUBT_READ;
+    report->installed_plays = false;
+    report->stamp_ok = false;
+    return true;
+}
+
+bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown) {
+    return player_game_same_package(checked, shown) &&
+           strcmp(checked->iso_path, shown->iso_path) == 0 &&
+           strcmp(checked->title_id, shown->title_id) == 0 &&
+           strcmp(checked->selected_executable, shown->selected_executable) == 0 &&
+           strcmp(checked->disc_version, shown->disc_version) == 0;
+}
+
+bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *shown,
+                                 const NkAndroidInboxReport *report, bool disc_id_shared,
+                                 PlayerAndroidInboxNotice *out) {
+    memset(out, 0, sizeof(*out));
+    if (!player_android_inbox_same_game(checked, shown)) return false;
+    switch (report->result) {
+    case NK_ANDROID_INBOX_DIFFERENT:
+    case NK_ANDROID_INBOX_BLOCKED:
+        /* A refused identity record may differ only in its formatting: the build is not
+           called different. */
+        out->state = report->result == NK_ANDROID_INBOX_BLOCKED ? NK_UI_STR(TITLE_INBOX_BLOCKED)
+                                                                : NK_UI_STR(TITLE_INBOX_DIFFERENT);
+        if (report->result == NK_ANDROID_INBOX_BLOCKED) {
+            out->reason = NK_UI_STR(TITLE_INBOX_BLOCKED_RECORD);
+        } else if (disc_id_shared || report->library_shared) {
+            /* Remove keeps a package another entry of the disc ID uses, in this window's
+               library or in the library file it reads again. */
+            out->reason = NK_UI_STR(TITLE_INBOX_BLOCKED_SHARED);
+        } else {
+            out->before = NK_UI_STR(TITLE_INBOX_BEFORE);
+            out->steps = NK_UI_STR(TITLE_INBOX_STEPS);
+        }
+        break;
+    case NK_ANDROID_INBOX_ARRIVING: out->state = NK_UI_STR(TITLE_INBOX_ARRIVING); break;
+    case NK_ANDROID_INBOX_UNUSABLE: out->state = NK_UI_STR(TITLE_INBOX_UNUSABLE); break;
+    case NK_ANDROID_INBOX_UNKNOWN:
+        /* Any doubt: no steps, and why (THE RULE at player_android_package_recheck). */
+        out->state = NK_UI_STR(TITLE_INBOX_UNKNOWN);
+        out->reason = report->doubt == NK_ANDROID_INBOX_DOUBT_AFTER ? NK_UI_STR(TITLE_INBOX_UNKNOWN_AFTER)
+                    : report->doubt == NK_ANDROID_INBOX_DOUBT_INSTALLED
+                        ? NK_UI_STR(TITLE_INBOX_UNKNOWN_INSTALLED)
+                        : NK_UI_STR(TITLE_INBOX_UNKNOWN_READ);
+        break;
+    default: return false;
+    }
+    if (report->installed_plays) out->plays = NK_UI_STR(TITLE_INBOX_PLAYS);
+    return true;
 }
 
 void player_launch_work_run(PlayerLaunchWork *work) {
