@@ -93,17 +93,19 @@ to a label in the same C function. A direct call (`jal`) to another translated f
 a plain C call to it. A call or jump whose target is only known at run time (`jalr`, `jr`), or
 whose target was not translated, goes through the runtime's dispatch instead.
 
-The output is split into several `build/<game>/<game>_recomp_<n>.c` files, sized from the
-number of functions, plus `sr_register_all()`, which registers every translated function at
-start-up. The default output must stay byte-identical when an opt-in flag such as `--lle-cpu` is
-off.
+The output is split into several `build/<game>/<game>_recomp_<n>.c` files, plus
+`sr_register_all()`, which registers every translated function at start-up. A package build cuts
+the files at a budget of generated C (`CHUNK_TARGET_BYTES`, 4,000,000 bytes) with at most
+`FUNCS_PER_CHUNK` functions (2000) in each; a plain `make` sets no byte budget and cuts by function
+count alone. The default output must stay byte-identical when an opt-in flag such as `--lle-cpu`
+is off.
 
 `title_codegen_plan.py` then compiles the generated C together with the runtime in `src/rt/`
 using `make`. The result is the game's executable.
 
 ## 6. Starting the game
 
-When the user presses Play, the player starts the game on another worker thread
+When the user presses PLAY, the player starts the game on another worker thread
 (`player_launch_job_start()` in `main.c`). `src/core/nk_launch.c` checks the staged executable
 and the runtime package once more, then `nk_launch_start()` starts the game as a separate process,
 normally with `--gui` (`nk_platform_spawn_process()` in `src/core/nk_platform_win32.c` or
@@ -154,13 +156,13 @@ Handlers read arguments 1-4 from `$a0`-`$a3` and 5-8 from `$t0`-`$t3`, and retur
 `sr_hle_register(0x289d82fe, "sceDisplaySetFrameBuf", h_DisplaySetFrameBuf)`.
 
 The handlers live in one file per subsystem, `src/rt/hle_<subsystem>.c` (`hle_display.c`,
-`hle_io.c`, `hle_kernel_thread.c` and so on; `tools/hle_registry_meta.py` says which library
-belongs to which subsystem). Each file registers its own NIDs, and `sr_hle_init()` in `hle.c`
-calls those registrations in a fixed order. `hle.c` keeps the handler table, the kernel object
-UIDs and the user-memory allocator, the code two or more subsystems share, and the dispatch;
+`hle_io.c`, `hle_kernel_thread.c` and so on; `tools/hle_registry_meta.py` says which subsystem owns
+each registered function, by name prefix). Each file registers its own NIDs, and `sr_hle_init()` in
+`hle.c` calls those registrations in a fixed order. `hle.c` keeps the handler table, the kernel
+object UIDs and the user-memory allocator, the code two or more subsystems share, and the dispatch;
 `hle_internal.h` is the files' private header. `python tools/hle_sources.py --defining-file
-h_DisplaySetFrameBuf` names the file that defines a handler. An unknown NID is never answered
-with a made-up value: it is reported by name and the run stops.
+h_DisplaySetFrameBuf` names the file that defines a handler. An unknown NID is never answered with a
+made-up value: it is reported by name and the run stops.
 
 ## 11. Drawing: `src/rt/ge.c`
 
