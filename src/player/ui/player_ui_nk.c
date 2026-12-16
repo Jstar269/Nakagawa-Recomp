@@ -5896,9 +5896,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                                            : build->current_stage_name;
                 model.parts_done = build->parts_completed;
                 model.parts_total = build->parts_total;
-            } else if (player_app_android_export_blocked(app, index)) {
-                /* One build at a time: the PC build, or Android's for another game. */
-                model.blocked = NK_UI_STR(REMOVE_ANDROID_BUSY);
+            } else {
+                /* One build at a time; the dialog names what Build waits for (#4507). */
+                model.blocked = player_app_android_export_wait_text(app, index);
             }
             model.replaces_other_image = player_app_android_export_replaces_other_image(app, index);
             model.folder = export_state->folder;

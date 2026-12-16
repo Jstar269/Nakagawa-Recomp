@@ -653,6 +653,9 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                      NK_UI_SPACE_3);
         NkUiFlowRow flow;
+        /* Check again starts the build once the NDK is there, so while another job holds the
+           build session it waits too, and the screen says for what (#4507). */
+        const uint32_t check_flags = blocked ? NK_UI_BUTTON_DISABLED : NK_UI_BUTTON_PRIMARY;
         nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(REMOVE_ANDROID_NDK_HEADING), NK_UI_TYPE_TITLE,
                         theme->paper);
         nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(REMOVE_ANDROID_NDK_NOTE), NK_UI_TYPE_BODY_S,
@@ -664,11 +667,14 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
                             NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_end_container(ui);
         }
+        if (blocked) {
+            nk_ui_text_role(ui, FLOW_ID_NOTICE, model->blocked, NK_UI_TYPE_BODY_S, theme->warning);
+        }
         if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
             nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(REMOVE_ANDROID_CHECK_AGAIN),
-                                                          NK_UI_BUTTON_PRIMARY));
+                                                          check_flags));
             if (nk_ui_button(ui, PLAYER_UI_ID_ANDROID_CHECK_AGAIN,
-                             NK_UI_STR(REMOVE_ANDROID_CHECK_AGAIN), NK_UI_BUTTON_PRIMARY)) {
+                             NK_UI_STR(REMOVE_ANDROID_CHECK_AGAIN), check_flags)) {
                 result = action(PLAYER_UI_ACTION_ANDROID, model->title_index,
                                 (PlayerUiPrimaryAction)PLAYER_UI_ANDROID_OP_CHECK_AGAIN);
             }

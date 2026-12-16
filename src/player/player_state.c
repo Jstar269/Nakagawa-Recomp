@@ -5380,6 +5380,10 @@ const char *player_app_removal_blocker(const PlayerApp *app, int game_index) {
     if (!player_removal_disc_id_ok(game->disc_id)) return "This game's disc ID cannot name a folder.";
     if (app->is_game_running || app->launch_pending) return "Stop the game first.";
     if (app->build_session.is_building) return "Wait for the package build to finish first.";
+    /* The build queue's built game waits for its package check, which settles the queue's
+       entry by that game's card: a removal in between would leave the queue waiting for a
+       check with no card to report to, and every build refused behind it (#4507). */
+    if (player_app_rebuild_queue_owns_build(app)) return "Wait for the package check to finish first.";
     if (app->wizard.is_extracting) return "Wait for the disc copy to finish first.";
     return NULL;
 }
@@ -9150,11 +9154,42 @@ bool player_app_android_export_replaces_other_image(const PlayerApp *app, int ga
            !player_android_export_is_for(app, game_index);
 }
 
-/* Another job holds the build session: a PC build, another game's Build for Android, or
-   the build queue's built game whose package check has not reported yet (#4507). */
+/* Another job holds the build session: a PC build (this game's or another's), the build
+   tools download, another game's Build for Android, or the build queue's built game whose
+   package check has not reported yet (#4507). The dialog names which. */
+PlayerAndroidExportWait player_app_android_export_wait(const PlayerApp *app, int game_index) {
+    if (!app || player_app_android_export_state_for(app, game_index) ==
+                    PLAYER_ANDROID_EXPORT_BUILDING) {
+        return PLAYER_ANDROID_EXPORT_WAITS_NOTHING;
+    }
+    if (app->build_session.is_building) {
+        if (player_app_build_session_is_prerequisite_fetch(app)) {
+            return PLAYER_ANDROID_EXPORT_WAITS_TOOLS_DOWNLOAD;
+        }
+        if (!player_app_build_session_is_android_export(app) && game_index >= 0 &&
+            game_index < app->game_count && app->build_session.disc_id[0] &&
+            strcmp(app->build_session.disc_id, app->games[game_index].disc_id) == 0) {
+            return PLAYER_ANDROID_EXPORT_WAITS_OWN_PC_BUILD;
+        }
+        return PLAYER_ANDROID_EXPORT_WAITS_OTHER_BUILD;
+    }
+    return player_app_rebuild_queue_owns_build(app) ? PLAYER_ANDROID_EXPORT_WAITS_PACKAGE_CHECK
+                                                    : PLAYER_ANDROID_EXPORT_WAITS_NOTHING;
+}
+
 bool player_app_android_export_blocked(const PlayerApp *app, int game_index) {
-    return app && (app->build_session.is_building || player_app_rebuild_queue_owns_build(app)) &&
-           player_app_android_export_state_for(app, game_index) != PLAYER_ANDROID_EXPORT_BUILDING;
+    return player_app_android_export_wait(app, game_index) != PLAYER_ANDROID_EXPORT_WAITS_NOTHING;
+}
+
+const char *player_app_android_export_wait_text(const PlayerApp *app, int game_index) {
+    switch (player_app_android_export_wait(app, game_index)) {
+    case PLAYER_ANDROID_EXPORT_WAITS_OTHER_BUILD: return NK_UI_STR(REMOVE_ANDROID_BUSY);
+    case PLAYER_ANDROID_EXPORT_WAITS_OWN_PC_BUILD: return NK_UI_STR(REMOVE_ANDROID_BUSY_OWN);
+    case PLAYER_ANDROID_EXPORT_WAITS_TOOLS_DOWNLOAD: return NK_UI_STR(REMOVE_ANDROID_BUSY_TOOLS);
+    case PLAYER_ANDROID_EXPORT_WAITS_PACKAGE_CHECK: return NK_UI_STR(REMOVE_ANDROID_BUSY_CHECK);
+    case PLAYER_ANDROID_EXPORT_WAITS_NOTHING:
+    default: return NULL;
+    }
 }
 
 void player_app_android_export_leave_ndk(PlayerApp *app) {

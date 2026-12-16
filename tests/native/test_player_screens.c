@@ -11870,6 +11870,24 @@ static void test_build_for_android_dialog(void) {
           "Check again looks for the NDK again");
     action = activate_android_button(PLAYER_UI_ID_ANDROID_BACK, &android);
     CHECK(action.kind == PLAYER_UI_ACTION_BACK, "the NDK screen's Back leaves");
+    /* #4507 round 4 review P3: Check again starts the build, so while another job holds the
+       build session (here the build queue's package check) the NDK screen says what it waits
+       for and Check again waits too; Back has the focus. */
+    android.blocked = "The build queue is checking a game it has just built. Build for Android "
+                      "can start once the check has finished.";
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_android(ui, &android);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Android NDK needed") != NULL && strstr(dump, "The build queue is") != NULL,
+          "a blocked NDK screen says what Check again waits for");
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_CHECK_AGAIN, &android);
+    CHECK(action.kind == PLAYER_UI_ACTION_NONE, "a blocked NDK screen's Check again does nothing");
+    CHECK(android_default_focus(&android) == PLAYER_UI_ID_ANDROID_BACK,
+          "a blocked NDK screen gives Back the focus");
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_BACK, &android);
+    CHECK(action.kind == PLAYER_UI_ACTION_BACK, "a blocked NDK screen's Back leaves");
+    android.blocked = NULL;
     nk_ui_destroy(ui);
 
     {

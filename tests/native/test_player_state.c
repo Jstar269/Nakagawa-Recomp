@@ -6336,6 +6336,16 @@ static void test_android_export_waits_for_queue_check(PlayerApp *app, const char
     assert(player_app_rebuild_queue_owns_build(app));
     queue_banner(app, text, sizeof(text));
     assert(strcmp(text, "Building 1 of 5") == 0);
+    /* #4507 round 4 review P3: each game's Build for Android dialog names what it waits
+       for: this game's own PC build, or another game's build. */
+    assert(player_app_android_export_wait(app, 0) == PLAYER_ANDROID_EXPORT_WAITS_OWN_PC_BUILD);
+    assert(strcmp(player_app_android_export_wait_text(app, 0),
+                  "This game is building for this PC. Build for Android can start once that "
+                  "build has finished.") == 0);
+    assert(player_app_android_export_wait(app, 3) == PLAYER_ANDROID_EXPORT_WAITS_OTHER_BUILD);
+    assert(strcmp(player_app_android_export_wait_text(app, 3),
+                  "Another game is building. Build for Android can start once it has "
+                  "finished.") == 0);
     if (paused) assert(player_app_build_queue_pause(app));
     poll_player_package_build_to_terminal(app);
     assert(app->build_session.is_complete && !app->build_session.is_failed);
@@ -6343,10 +6353,32 @@ static void test_android_export_waits_for_queue_check(PlayerApp *app, const char
     /* Built; its check has not reported. */
     uint64_t queue_generation = app->build_session.session_generation;
     assert(player_app_rebuild_queue_owns_build(app));
+    /* #4507 round 4 review P2: no game leaves the library until the check reports, as during
+       any build: the built game's check settles the queue by its card, and with the card gone
+       the queue would wait for good and refuse every build behind it. The title page says
+       why its Remove waits. */
+    {
+        char error[256];
+        int count = app->game_count;
+        for (int game = 0; game <= 3; game += 3) {
+            const char *blocker = player_app_removal_blocker(app, game);
+            assert(blocker && strcmp(blocker, "Wait for the package check to finish first.") == 0);
+            assert(!player_app_remove_game_and_data(app, game, 0u, error, sizeof(error)));
+            assert(strcmp(error, blocker) == 0);
+        }
+        assert(app->game_count == count && queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+    }
 
     use_android_fixture_apk(app, user_root);
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "android");
     for (int game = 0; game <= 3; game += 3) {
+        /* The same game or another: the dialog says the queue is checking, not that a
+           game is building. */
+        assert(player_app_android_export_wait(app, game) ==
+               PLAYER_ANDROID_EXPORT_WAITS_PACKAGE_CHECK);
+        assert(strcmp(player_app_android_export_wait_text(app, game),
+                      "The build queue is checking a game it has just built. Build for Android "
+                      "can start once the check has finished.") == 0);
         assert(player_app_android_export_blocked(app, game));
         assert(!player_app_start_android_export(app, game));
         assert(player_app_android_export_state_for(app, game) == PLAYER_ANDROID_EXPORT_IDLE);
@@ -6374,6 +6406,10 @@ static void test_android_export_waits_for_queue_check(PlayerApp *app, const char
     assert(ok);
     player_app_rebuild_queue_build_checked(app, ok);
     assert(queue->entries[0].state == PLAYER_REBUILD_DONE && !player_app_rebuild_queue_owns_build(app));
+    /* Checked: Remove and Build for Android wait for nothing until the next build starts. */
+    assert(player_app_removal_blocker(app, 0) == NULL && player_app_removal_blocker(app, 3) == NULL);
+    assert(player_app_android_export_wait(app, 3) == PLAYER_ANDROID_EXPORT_WAITS_NOTHING);
+    assert(player_app_android_export_wait_text(app, 3) == NULL);
     if (paused) {
         /* The person's Pause holds the queue; the Build for Android may start now, and the
            queue still waits for Resume after it. */
@@ -21009,6 +21045,20 @@ static void test_prerequisite_resume_follows_the_title(void) {
     app->build_session.session_generation = 7u;
     app->prerequisite_session_generation = 7u;
     assert(player_app_build_session_is_prerequisite_fetch(app));
+    /* #4507 round 4 review P3: while the download runs, a Build for Android waits, and its
+       dialog names the download, also for the game the download is for. */
+    app->build_session.is_building = true;
+    snprintf(app->build_session.disc_id, sizeof(app->build_session.disc_id), "%s",
+             app->games[0].disc_id);
+    for (int game = 0; game < 2; game++) {
+        assert(player_app_android_export_wait(app, game) ==
+               PLAYER_ANDROID_EXPORT_WAITS_TOOLS_DOWNLOAD);
+        assert(strcmp(player_app_android_export_wait_text(app, game),
+                      "The build tools are downloading. Build for Android can start once the "
+                      "download has finished.") == 0);
+    }
+    app->build_session.is_building = false;
+    app->build_session.disc_id[0] = '\0';
     app->build_session.session_generation = 8u;
     assert(!player_app_build_session_is_prerequisite_fetch(app));
     free(app);

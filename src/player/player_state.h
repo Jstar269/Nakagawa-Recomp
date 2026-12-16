@@ -3218,9 +3218,24 @@ PlayerAndroidExportState player_app_android_export_state_for(const PlayerApp *ap
    Both use exports/android/<disc>, as the app keeps one package per disc ID, so building this
    image replaces it; the dialog says so. */
 bool player_app_android_export_replaces_other_image(const PlayerApp *app, int game_index);
-/* True when another build runs (a PC build, or Android's for another game or image), so
-   games[game_index]'s Build waits. */
+/* What games[game_index]'s Build for Android waits for, which its dialog names (#4507). */
+typedef enum PlayerAndroidExportWait {
+    PLAYER_ANDROID_EXPORT_WAITS_NOTHING = 0,
+    /* Another game's or image's build: a PC build, or a Build for Android. */
+    PLAYER_ANDROID_EXPORT_WAITS_OTHER_BUILD,
+    /* This game's own PC build. */
+    PLAYER_ANDROID_EXPORT_WAITS_OWN_PC_BUILD,
+    /* The build tools download. */
+    PLAYER_ANDROID_EXPORT_WAITS_TOOLS_DOWNLOAD,
+    /* The build queue's package check of a game it has just built, whose child has exited. */
+    PLAYER_ANDROID_EXPORT_WAITS_PACKAGE_CHECK
+} PlayerAndroidExportWait;
+PlayerAndroidExportWait player_app_android_export_wait(const PlayerApp *app, int game_index);
+/* True when another job holds the build session (player_app_android_export_wait is not
+   WAITS_NOTHING), so games[game_index]'s Build waits. */
 bool player_app_android_export_blocked(const PlayerApp *app, int game_index);
+/* The dialog's words for what Build waits for, or NULL when it waits for nothing. */
+const char *player_app_android_export_wait_text(const PlayerApp *app, int game_index);
 /* Back from the NDK screen: the export goes IDLE, so only the next build that needs the NDK
    shows that screen again. */
 void player_app_android_export_leave_ndk(PlayerApp *app);
