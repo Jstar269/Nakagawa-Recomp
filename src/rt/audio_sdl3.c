@@ -1200,6 +1200,48 @@ static void sr_audio_push_frames(int ch, const int16_t *lr, const int32_t *wide,
     }
 }
 
+/* A host pump the window system holds (#4335, SrPauseHost.audio_hold). The guest is not running,
+ * so nothing refills the queues: the device stops where it is, and the queued audio plays on
+ * from the same frame once the pump returns, with the same depth it had, so nothing drains into
+ * silence and nothing bursts. Called on the pumping thread from inside SDL's event watch: it takes
+ * only the device's own lock, which the device thread holds while it pulls, and the pull callback
+ * (sr_audio_pull_callback) takes no lock of the runtime's. A device already paused (the pause's
+ * fallback, a test) is left as it is and not resumed here. */
+static int s_host_hold_paused;
+
+/* 1: the device is stopped by the hold (now, or still from a hold whose restart failed); 0: it
+ * was not stopped (no active output, a device someone else paused, or SDL refused). */
+int sr_audio_host_hold(void) {
+    if (s_host_hold_paused) return 1;
+    if (s_audio_state != AUDIO_STATE_ACTIVE || SDL_AudioDevicePaused(s_device_id)) return 0;
+    if (SDL_PauseAudioDevice(s_device_id)) {
+        s_host_hold_paused = 1;
+        return 1;
+    }
+    static int reported;
+    if (!reported) {
+        reported = 1;
+        fprintf(stderr, "audio: the output could not stop while the window was held; queued audio "
+                        "plays on and may run dry: %s\n", SDL_GetError());
+    }
+    return 0;
+}
+
+/* 1: the device runs again (or was never stopped by a hold); 0: SDL refused the restart, and the
+ * hold's stop stands until the next try (the scheduler tries once more, sched_host_audio_restart). */
+int sr_audio_host_release(void) {
+    if (!s_host_hold_paused) return 1;
+    if (s_audio_state != AUDIO_STATE_ACTIVE) {
+        s_host_hold_paused = 0;
+        return 1;
+    }
+    if (!SDL_ResumeAudioDevice(s_device_id)) {
+        fprintf(stderr, "audio: the output could not restart after the window was held: %s\n", SDL_GetError());
+        return 0;
+    }
+    s_host_hold_paused = 0;
+    return 1;
+}
 static void sr_audio_pause_unlock(const int locked[SR_AUDIO_CHANNELS]) {
     for (int i = SR_AUDIO_CHANNELS - 1; i >= 0; i--)
         if (locked[i]) SDL_UnlockAudioStream(s_streams[i]);
