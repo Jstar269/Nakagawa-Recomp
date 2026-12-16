@@ -3839,6 +3839,25 @@ static void test_saved_strings_read_back(void) {
     printf("[INPUT_PROFILE_TEST] Saved bindings and device strings read back PASSED!\n");
 }
 
+/* Both SDL consumers use this policy, including when scanning surviving devices. */
+static void test_pad_selection(void) {
+    const NkPadCandidate none = {0};
+    const NkPadCandidate remote = {1, 0, 0}, single = {2, 1, 0};
+    const NkPadCandidate stick = {3, 2, 0}, hat = {4, 0, 1};
+    const NkPadCandidate invalid = {0, 6, 1};
+    assert(!nk_pad_is_controller(invalid));
+    assert(!nk_pad_should_select(none, invalid));
+    assert(nk_pad_should_select(none, remote));
+    assert(!nk_pad_should_select(remote, single));
+    assert(nk_pad_should_select(single, stick));
+    assert(nk_pad_should_select(remote, hat));
+    assert(!nk_pad_should_select(remote, invalid));
+    assert(!nk_pad_should_select(stick, remote));
+    assert(!nk_pad_should_select(hat, stick));
+    assert(!nk_pad_should_select(stick, hat));
+    assert(!nk_pad_should_select(remote, (NkPadCandidate){remote.id, 2, 0}));
+}
+
 int main(void) {
     /* Unbuffered: a failing case names itself on stdout, and the harness reads
      * that line even when the run aborts on the assert that follows. */
@@ -3848,6 +3867,7 @@ int main(void) {
     printf("Starting Nakagawa Host Input Profile & Calibration Test Suite\n");
     printf("=================================================================\n");
 
+    test_pad_selection();
     test_default_equals_current_mapping();
     test_deadzone_and_inversion_vectors();
     test_stick_byte_rounding_is_symmetric();
