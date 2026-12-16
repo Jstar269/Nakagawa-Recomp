@@ -128,6 +128,7 @@ static bool player_view_is_disc_card(PlayerView view) {
  * between the two keeps the reply unread (player_take_disc_pick), not lost. */
 typedef struct {
     bool asked;
+    int serial; /* this request's; its reply carries it (on_file_dialog_callback) */
     PlayerView view;
     int route;
     size_t depth;
@@ -135,10 +136,12 @@ typedef struct {
 } PlayerDiscPickAsker;
 static PlayerDiscPickAsker s_disc_pick_asker;
 static bool s_disc_pick_request_noted; /* the pending request's asker is noted */
+static int s_disc_pick_serial;        /* the newest request's serial */
 
 static void player_note_disc_pick_asker(const PlayerApp *app, const PlayerUiNk *next_ui) {
     PlayerDiscPickAsker *asker = &s_disc_pick_asker;
     asker->asked = true;
+    asker->serial = ++s_disc_pick_serial;
     asker->view = app->active_view;
     player_ui_nk_place(next_ui, &asker->route, &asker->depth);
     (void)snprintf(asker->card_disc, sizeof(asker->card_disc), "%s",
@@ -661,35 +664,73 @@ static void *s_disc_pick;
 static void *s_font_pick;
 static char s_pick_allocation_failed;
 
-static void player_queue_picked_path(void **slot, const char *path) {
-    size_t size = strlen(path) + 1u;
-    char *copy = (char *)malloc(size);
-    if (copy) memcpy(copy, path, size);
-    char *old = (char *)SDL_SetAtomicPointer(slot, copy ? copy : &s_pick_allocation_failed);
-    if (old != &s_pick_allocation_failed) free(old);
-}
+/* A picked disc and the serial of the request it answers (#4503 round 5): a reply to an
+   earlier request is never opened as the answer to a later one. */
+typedef struct {
+    int serial;
+    char path[];
+} PlayerDiscReply;
+/* The serial of the newest request the disc picker answered, with a disc or not. */
+static SDL_AtomicInt s_disc_pick_answered;
 
+/* userdata is the request's serial (player_disc_pick_userdata). */
 static void SDLCALL on_file_dialog_callback(void *userdata, const char * const *filelist, int filter) {
-    (void)userdata;
+    const int serial = (int)(intptr_t)userdata;
     (void)filter;
     if (!filelist) {
         fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", SDL_GetError());
     } else if (filelist[0]) {
-        player_queue_picked_path(&s_disc_pick, filelist[0]);
+        size_t size = strlen(filelist[0]) + 1u;
+        PlayerDiscReply *reply = (PlayerDiscReply *)malloc(sizeof(*reply) + size);
+        if (reply) {
+            reply->serial = serial;
+            memcpy(reply->path, filelist[0], size);
+        }
+        void *old = SDL_SetAtomicPointer(&s_disc_pick,
+                                         reply ? (void *)reply : (void *)&s_pick_allocation_failed);
+        if (old != &s_pick_allocation_failed) free(old);
     }
+    /* After the reply is stored: player_take_disc_pick reads this first. */
+    SDL_SetAtomicInt(&s_disc_pick_answered, serial);
 }
+
+static void *player_disc_pick_userdata(void) {
+    return (void *)(intptr_t)s_disc_pick_asker.serial;
+}
+
+/* A disc request still waits for its reply on the screen that asked (#4503 round 5): a
+   dropped disc waiting in the queue does not open over that screen first, so the disc the
+   player chose opens, then the queue goes on. A request answered without a disc
+   (cancelled, or the picker failed) stops waiting (player_take_disc_pick). */
+static bool player_disc_pick_waits_here(const PlayerApp *app, const PlayerUiNk *next_ui);
 
 static void player_take_disc_pick(PlayerApp *app, const PlayerUiNk *next_ui) {
     if (s_content_import) return;
     /* A reply that arrives while a question is on screen stays unread until it is
        answered (#4503): nothing opens over the question, and the reply is not lost. */
     if (player_question_open(app, next_ui)) return;
-    char *path = (char *)SDL_SetAtomicPointer(&s_disc_pick, NULL);
-    if (!path) return;
-    if (path == &s_pick_allocation_failed) {
+    const int answered = SDL_GetAtomicInt(&s_disc_pick_answered); /* before the reply */
+    PlayerDiscReply *reply = (PlayerDiscReply *)SDL_SetAtomicPointer(&s_disc_pick, NULL);
+    if (!reply) {
+        if (s_disc_pick_asker.asked && answered == s_disc_pick_asker.serial) {
+            s_disc_pick_asker.asked = false; /* answered without a disc */
+        }
+        return;
+    }
+    if ((void *)reply == (void *)&s_pick_allocation_failed) {
+        s_disc_pick_asker.asked = false;
         content_import_refused(app, false, "Out of memory retaining the picked file.");
         return;
     }
+    if (!s_disc_pick_asker.asked || reply->serial != s_disc_pick_asker.serial) {
+        /* A reply held while a question was up, to a request asked again since (#4503
+           round 5): the newer request's reply is the one the player chose. */
+        player_dev_log_add(app, "picker",
+                           "a disc picked for an earlier request was not opened");
+        free(reply);
+        return;
+    }
+    const char *path = reply->path;
     const bool here = player_take_disc_here(app, next_ui);
     s_disc_pick_asker.asked = false; /* the reply ends the request, opened or not */
     if (!here) {
@@ -704,7 +745,11 @@ static void player_take_disc_pick(PlayerApp *app, const PlayerUiNk *next_ui) {
             "The file you picked is too deep in other folders for Nakagawa to read, so it "
             "wasn't added. Move it somewhere shorter and choose it from there.");
     }
-    free(path);
+    free(reply);
+}
+
+static bool player_disc_pick_waits_here(const PlayerApp *app, const PlayerUiNk *next_ui) {
+    return s_disc_pick_asker.asked && player_take_disc_here(app, next_ui);
 }
 
 /* Opens the next dropped disc image the way the picker's choice opens, when the player
@@ -755,7 +800,7 @@ static const char *player_picker_start(const PlayerApp *app) {
 
 static void trigger_file_picker(SDL_Window *window, PlayerApp *app) {
     player_host_show_picker(PLAYER_HOST_PICK_DISC, window, player_picker_start(app),
-                            on_file_dialog_callback, app);
+                            on_file_dialog_callback, player_disc_pick_userdata());
 }
 
 /* On a desktop a picked PGF identifies the folder; a provider pick is a set
@@ -8846,7 +8891,8 @@ static void player_frame_requests(PlayerRun *run) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_file_picker = false;
             trigger_file_picker(run->window, app);
-        } else if (player_ui_test_answer_picker(on_file_dialog_callback, app)) {
+        } else if (player_ui_test_answer_picker(on_file_dialog_callback,
+                                                player_disc_pick_userdata())) {
             app->request_file_picker = false;
         }
         if (!app->request_file_picker) s_disc_pick_request_noted = false;
@@ -8863,9 +8909,12 @@ static void player_frame_requests(PlayerRun *run) {
     player_take_disc_pick(app, run->next_ui);
     /* The rest of a drop, one disc image whenever the library is showing again
        with no question on it, and only once the drop is whole (SDL may bracket
-       it across frames): the images a question held open then, in order. */
+       it across frames): the images a question held open then, in order. Not
+       while the library is waiting for a disc the player asked the picker for
+       there: that disc opens first (#4503 round 5). */
     if (player_view_is_library(app->active_view) && !app->drop_active &&
-        !player_question_open(app, run->next_ui) && app->drop_next < app->drop_count) {
+        !player_question_open(app, run->next_ui) && app->drop_next < app->drop_count &&
+        !player_disc_pick_waits_here(app, run->next_ui)) {
         player_open_next_dropped_disc(app);
     }
     if (app->request_font_folder_picker) {

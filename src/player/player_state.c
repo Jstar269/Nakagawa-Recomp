@@ -5896,6 +5896,14 @@ void player_app_drop_add(PlayerApp *app, const char *path) {
     }
 }
 
+/* Whether the library shows a drop's summary now, so that leaving it takes the summary
+   away: only once no dropped disc waits to open (#4503 round 5). While discs a question
+   held still wait, each opens from the library and would take a summary marked shown
+   before the library ever drew it; player_app_set_view marks it once they have opened. */
+static bool player_drop_notice_shown_now(const PlayerApp *app) {
+    return app->active_view == VIEW_LIBRARY && app->drop_next >= app->drop_count;
+}
+
 static const char *player_path_base_name(const char *path) {
     const char *name = path;
     for (const char *p = path; p && *p; p++) {
@@ -5921,7 +5929,7 @@ void player_app_drop_finish(PlayerApp *app) {
                        (unsigned)PLAYER_DROP_QUEUE_MAX, app->drop_seen,
                        app->drop_seen == 1u ? "" : "s", app->drop_seen == 1u ? "was" : "were",
                        app->drop_seen == 1u ? "it" : "them");
-        app->drop_notice_visible = app->active_view == VIEW_LIBRARY;
+        app->drop_notice_visible = player_drop_notice_shown_now(app);
         player_dev_log_add(app, "drop", "%llu dropped file%s not queued: the queue is full",
                            (unsigned long long)app->drop_seen, app->drop_seen == 1u ? "" : "s");
         return;
@@ -5976,8 +5984,9 @@ void player_app_drop_finish(PlayerApp *app) {
                            app->drop_seen - not_taken, not_taken);
         }
     }
-    /* Nothing to open: the summary shows where the user already is. */
-    app->drop_notice_visible = kept == 0 && app->active_view == VIEW_LIBRARY;
+    /* Nothing to open: the summary shows where the user already is, unless discs a
+       question held still wait to open. */
+    app->drop_notice_visible = kept == 0 && player_drop_notice_shown_now(app);
 }
 
 void player_app_drop_discard(PlayerApp *app, const char *reason) {

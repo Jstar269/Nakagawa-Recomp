@@ -4464,11 +4464,40 @@ static void test_dropped_files_are_queued_and_summarised(void) {
     player_app_drop_finish(app);
     assert(app->drop_count == PLAYER_DROP_QUEUE_MAX);
     assert(strstr(app->drop_notice, "the 1 file just dropped was not looked at") != NULL);
-    assert(app->drop_notice_visible);
+    /* The library has not shown it yet (#4503 round 5): each held disc opens from the
+       library, and leaving the library for its card must not take the notice away unseen.
+       It is the library's once the last of them has opened. */
+    assert(!app->drop_notice_visible);
     for (unsigned i = 0; i < PLAYER_DROP_QUEUE_MAX; i++) {
         assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, upper) == 0);
+        player_app_set_view(app, VIEW_SUPPORTED_TITLE);
+        assert(strstr(app->drop_notice, "just dropped was not looked at") != NULL);
+        player_app_set_view(app, VIEW_LIBRARY);
     }
     assert(!player_app_drop_take(app, path, sizeof(path)));
+    assert(app->drop_notice_visible && strstr(app->drop_notice, "not looked at") != NULL);
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(app->drop_notice[0] == '\0'); /* shown, then left: it goes, as always */
+    /* The same for a drop of no disc image behind held discs: its summary waits too. */
+    player_app_set_view(app, VIEW_LIBRARY);
+    player_app_drop_begin(app);
+    player_app_drop_add(app, one);
+    player_app_drop_add(app, two);
+    player_app_drop_finish(app);
+    app->drop_held_by_question = true;
+    player_app_drop_begin(app);
+    player_app_drop_add(app, "C:/synthetic/notes.txt");
+    player_app_drop_add(app, "C:/synthetic/readme.txt");
+    player_app_drop_finish(app);
+    assert(strstr(app->drop_notice, "None is a disc image") != NULL);
+    assert(!app->drop_notice_visible);
+    for (unsigned i = 0; i < 2u; i++) {
+        assert(player_app_drop_take(app, path, sizeof(path)));
+        player_app_set_view(app, VIEW_SUPPORTED_TITLE);
+        assert(strstr(app->drop_notice, "None is a disc image") != NULL);
+        player_app_set_view(app, VIEW_LIBRARY);
+    }
+    assert(app->drop_notice_visible);
     free(app);
     printf("[PLAYER_STATE_TEST] dropped files are queued and summarised PASS\n");
 }

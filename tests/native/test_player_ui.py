@@ -9549,6 +9549,41 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(self.selected_isos(run), ["bad.iso", "document.iso"], stdout)
                     self.assertEqual(frames[-1]["view"], "supported", stdout)
 
+    def test_the_disc_asked_for_opens_before_the_discs_queued_behind_it(self) -> None:
+        """#4503 round 5 MEDIUM: with a dropped disc still queued, an error card's Choose
+        another disc returned to the library, where the queued disc opened at once; the
+        disc the player then picked arrived on that disc's card and was not opened. The
+        library waits for the disc it asked for: the chosen disc opens, then the queue goes
+        on. A reply held while the error card was up, to the request before Choose
+        another, is not opened in place of the newer one (each request has its serial)."""
+        with self.synthetic_discs() as discs:
+            for name in ("chosen.iso", "old.iso", "new.iso"):
+                (discs / name).write_bytes((discs / "document.iso").read_bytes())
+            bad, good = f"DROP_FILE={discs / 'bad.iso'}", f"DROP_FILE={discs / 'document.iso'}"
+            with self.subTest(case="a disc queued behind the error card"):
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=300", "DROP_BEGIN", bad, good, "DROP_COMPLETE",
+                     "WAIT_VIEW=error,15000", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=600",
+                     f"PICK_FILE={discs / 'chosen.iso'}", "WAIT_VIEW=supported,15000",
+                     "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=600", "WAIT_VIEW=supported,15000",
+                     "WAIT_MS=100"),
+                    wait_background=True, timeout=120.0)
+                stdout = str(run["stdout"])
+                self.assertIn("pick_file answered", stdout)
+                self.assertEqual(self.selected_isos(run),
+                                 ["bad.iso", "chosen.iso", "document.iso"], stdout)
+            with self.subTest(case="an older reply held by the error card"):
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=300", "KEY_O", "WAIT_MS=300", bad, "WAIT_VIEW=error,15000",
+                     "WAIT_MS=300", f"PICK_FILE={discs / 'old.iso'}", "WAIT_MS=300",
+                     "KEY_RETURN", "WAIT_MS=600", f"PICK_FILE={discs / 'new.iso'}",
+                     "WAIT_VIEW=supported,15000", "WAIT_MS=300"),
+                    wait_background=True, timeout=120.0)
+                stdout = str(run["stdout"])
+                self.assertEqual(self.selected_isos(run), ["bad.iso", "new.iso"], stdout)
+
     def test_a_stale_disc_pick_never_replaces_another_disc_card(self) -> None:
         """#4503 round 4 MEDIUM: a picker opened at the library root, answered after a dropped
         disc's card opened, replaced that card (and its pending Add) with its own. A card
@@ -9648,21 +9683,36 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_a_disc_dropped_on_a_full_queue_is_named(self) -> None:
         """#4503 round 4 LOW: sixteen discs held behind Remove fill the queue; one more,
-        dropped alone, was lost without a word. The library names it."""
+        dropped alone, was lost without a word. The library names it.
+
+        Round 5 MEDIUM: the notice was marked shown while Remove covered the library, so
+        the first held disc whose card opened from the library took it away before the
+        library ever drew it. Through Remove's cancel, a supported first disc and every
+        held disc after it, the library draws the notice when the player is back at it."""
         open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
+        dismiss_error = ("WAIT_MS=300", "WAIT_VIEW=error,15000", "WAIT_MS=100", "KEY_ESCAPE")
         with self.synthetic_discs() as discs:
             bad = f"DROP_FILE={discs / 'bad.iso'}"
+            (discs / "extra.iso").write_bytes((discs / "document.iso").read_bytes())
             run = self.next_ui_run(
                 "library",
                 (*open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=300", "DROP_BEGIN",
-                 *(bad,) * 16, "DROP_COMPLETE", "WAIT_MS=300",
-                 f"DROP_FILE={discs / 'document.iso'}", "WAIT_MS=300"),
-                wait_background=True, timeout=120.0)
+                 f"DROP_FILE={discs / 'document.iso'}", *(bad,) * 15, "DROP_COMPLETE",
+                 "WAIT_MS=300", f"DROP_FILE={discs / 'extra.iso'}", "WAIT_MS=300",
+                 "KEY_ESCAPE", "WAIT_VIEW=supported,15000", "WAIT_MS=100", "KEY_ESCAPE",
+                 *dismiss_error * 15, "WAIT_MS=300", "WAIT_VIEW=library,15000", "WAIT_MS=300",
+                 "KEY_ESCAPE", "WAIT_MS=600"),
+                wait_background=True, timeout=240.0)
+        stdout = str(run["stdout"])
         frames = run["frames"]
         assert isinstance(frames, list)
-        self.assertIn(self.ROUTE_REMOVE, [frame["next_route"] for frame in frames])
-        self.assertEqual((frames[-1]["drop_pending"], frames[-1]["drop_notice"]),
-                         ("16", "summary"), run["stdout"])
+        under_remove = [frame for frame in frames if frame["next_route"] == self.ROUTE_REMOVE]
+        self.assertTrue(under_remove, stdout)
+        self.assertEqual((under_remove[-1]["drop_pending"], under_remove[-1]["drop_notice"]),
+                         ("16", "summary"), stdout)
+        self.assertEqual(self.selected_isos(run), ["document.iso"] + ["bad.iso"] * 15, stdout)
+        self.assertTrue(any("just dropped was not looked at" in notice
+                            for notice in self.library_notices(stdout)), stdout)
 
     def test_the_credits_code_leaves_view_questions_alone(self) -> None:
         """#4503 round 4 LOW: the hidden credits code, entered on an error card or the Online
