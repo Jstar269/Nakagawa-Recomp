@@ -211,6 +211,27 @@ static bool s_ui_test_pick_pending;
 static SDL_AtomicInt s_ui_test_cheat_db_background;
 static SDL_ThreadID s_ui_test_main_thread;
 
+/* CLIPBOARD_HEX=<bytes in hex>: what the launcher's paste reads (#4542) in place of the
+   system clipboard, so a run never reads or changes the clipboard of the person running
+   it. The bytes are any at all (a ';', a line break, a cut-off UTF-8 character), and are
+   never printed. Empty until a script sets it: then a paste finds no text. */
+static char s_ui_test_clipboard[512];
+static bool s_ui_test_clipboard_set;
+
+/* player_ui_nk.c's clipboard in a UI regression run: an SDL_malloc'd copy the caller wipes
+   and frees, as it does SDL_GetClipboardText's, or NULL while the script has set none. */
+char *player_ui_test_clipboard_text(void);
+char *player_ui_test_clipboard_text(void) {
+    return s_ui_test_clipboard_set ? SDL_strdup(s_ui_test_clipboard) : NULL;
+}
+
+static int player_ui_test_hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
 int player_ui_test_next_event(const char *script, size_t *cursor,
                                     SDL_Event *event) {
     if (!script || !cursor || !event) return -1;
@@ -515,6 +536,25 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.windowID = with_input ? 1u : 0u;
         return 1;
     }
+    if (strncmp(token, "CLIPBOARD_HEX=", 14) == 0) {
+        /* The harness's clipboard (player_ui_test_clipboard_text). A NUL byte, an odd
+           count or more than the buffer holds is a script error. */
+        const char *hex = token + 14;
+        size_t bytes = strlen(hex) / 2u;
+        if (strlen(hex) % 2u != 0u || bytes >= sizeof(s_ui_test_clipboard)) return -1;
+        for (size_t i = 0u; i < bytes; ++i) {
+            int high = player_ui_test_hex_digit(hex[2u * i]);
+            int low = player_ui_test_hex_digit(hex[2u * i + 1u]);
+            if (high < 0 || low < 0 || (high == 0 && low == 0)) return -1;
+            s_ui_test_clipboard[i] = (char)((high << 4) | low);
+        }
+        s_ui_test_clipboard[bytes] = '\0';
+        s_ui_test_clipboard_set = true;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_CLIPBOARD;
+        event->user.windowID = (Uint32)bytes;
+        return 1;
+    }
     if (strncmp(token, "PICK_FILES=", 11) == 0) {
         /* Several files from one picker, as a multi-select returns them. An empty entry or
            more than UI_TEST_PICK_MAX of them is a script error. */
@@ -601,6 +641,15 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         (void)snprintf(text, sizeof(text), "%s", token + 5);
         event->type = SDL_EVENT_TEXT_INPUT;
         event->text.text = text;
+        return 1;
+    }
+    if (strcmp(token, "KEY_CTRL_V") == 0) {
+        /* V with the left Ctrl held: paste (#4542). */
+        event->type = SDL_EVENT_KEY_DOWN;
+        event->key.key = SDLK_V;
+        event->key.scancode = SDL_SCANCODE_V;
+        event->key.mod = SDL_KMOD_LCTRL;
+        event->key.down = true;
         return 1;
     }
     if (strncmp(token, "KEY_", 4) == 0) {
@@ -1014,6 +1063,13 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
             }
             printf("\n");
         }
+        /* What the open box says of the last paste (#4542), each time it changes. */
+        static const char *last_paste;
+        const char *paste = player_ui_nk_test_paste(g_ui_test_next_ui);
+        if (paste != NULL && (last_paste == NULL || strcmp(paste, last_paste) != 0)) {
+            printf("[PLAYER_UI_TEST] paste frame=%d note=%s\n", frame_number, paste);
+        }
+        last_paste = paste;
         /* The library grid at its root, each time it changes: how many games it holds
            (the find box's matches while it is open), of how many, and the disc IDs of
            the titles the frame drew, in order (player_ui_nk_shown_titles). */
@@ -1815,6 +1871,10 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             scripted_event.user.code == PLAYER_UI_TEST_ACTION_PICK_FILE) {
             s_ui_test_pick_pending = true;
             printf("[PLAYER_UI_TEST] pick_file queued\n");
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_CLIPBOARD) {
+            /* Its length only: what it holds may stand for a password. */
+            printf("[PLAYER_UI_TEST] clipboard bytes=%u\n", scripted_event.user.windowID);
         } else if (scripted_event.type == SDL_EVENT_USER &&
             scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_PACKAGE_FAILURE) {
             g_ui_test_waiting_for_package_failure = true;
