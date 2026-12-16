@@ -168,6 +168,8 @@ typedef enum {
                                            (PlayerUiQueueOp), .title_index its game */
     PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS, /* the title page's font note: Get fonts from my PSP,
                                              which opens Settings > PSP fonts and looks for a PSP */
+    PLAYER_UI_ACTION_TURN_ON_ACE,
+    PLAYER_UI_ACTION_ACE_NOT_NOW,
     PLAYER_UI_ACTION_HIDE_FONT_NOTE,    /* the title page's font note: Hide, for .title_index's game */
     PLAYER_UI_ACTION_OPEN_LOVE_ALL,     /* About's Love All: the hidden credits */
     PLAYER_UI_ACTION_CANCEL_SAVES_MOVE, /* the start card's Cancel while the saves move (#2744) */
@@ -1300,6 +1302,8 @@ typedef struct {
     /* The font note (player_app_font_note): in Authentic, the sentence that the game's text uses
        stand-in fonts, with Get fonts from my PSP and Hide; NULL hides it. */
     const char *font_note_text;
+    bool mode_by_play;
+    bool offer_ace;
     /* Cheats (#2639) is offered: one of the user's own games with a disc ID, never a showcase
        demo. The button's words say how many cheats a start applies while the Cheats setting
        is on ("Cheats (2 on)"); NULL reads "Cheats". */
@@ -1364,7 +1368,9 @@ enum {
     PLAYER_UI_ID_TITLE_OPEN_INPUT_FOLDER = 0x2008u,
     PLAYER_UI_ID_TITLE_REPORT = 0x2020u,
     PLAYER_UI_ID_TITLE_60FPS = 0x2009u,
-    PLAYER_UI_ID_TITLE_ACE = 0x200Au,                /* the ENHANCEMENTS card's play mode */
+    PLAYER_UI_ID_TITLE_ACE = 0x200Au,                /* Play mode */
+    PLAYER_UI_ID_TITLE_TURN_ON_ACE = 0x2011u,
+    PLAYER_UI_ID_TITLE_ACE_NOT_NOW = 0x2012u,
     PLAYER_UI_ID_TITLE_PLAY_OPTIONS = 0x200Bu,       /* the ENHANCEMENTS card's Enhanced options */
     PLAYER_UI_ID_TITLE_STEAM = 0x200Cu,              /* Add to Steam (#2152) */
     PLAYER_UI_ID_TITLE_RENDER_NOTICE_HIDE = 0x200Du, /* the render notice's Hide (#2151) */

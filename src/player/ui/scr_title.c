@@ -55,6 +55,10 @@
 #define TITLE_ID_FONT_EYEBROW TITLE_ID(0x000079u)
 #define TITLE_ID_FONT_TEXT TITLE_ID(0x00007Au)
 #define TITLE_ID_FONT_ACTIONS TITLE_ID(0x00007Bu)
+#define TITLE_ID_OFFER_CARD TITLE_ID(0x00007Cu)
+#define TITLE_ID_OFFER_HEADING TITLE_ID(0x00007Du)
+#define TITLE_ID_OFFER_TEXT TITLE_ID(0x00007Eu)
+#define TITLE_ID_OFFER_ACTIONS TITLE_ID(0x00007Fu)
 #define TITLE_ID_START_CARD TITLE_ID(0x000039u)
 #define TITLE_ID_START_NAME TITLE_ID(0x00003Au)
 #define TITLE_ID_START_TEXT TITLE_ID(0x00003Bu)
@@ -569,6 +573,19 @@ void player_ui_title_report_achievement_rows(const NkUiDrawList *list, size_t co
 }
 #endif
 
+static bool title_mode_button(NkUi *ui, NkUiFlowRow *flow, const PlayerUiTitle *title,
+                              uint32_t size) {
+    const char *label = safe_text(title->ace_label, NK_UI_STR(TITLE_PLAY_MODE));
+    uint32_t flags = size | NK_UI_BUTTON_NOT_DEFAULT |
+        (title->ace_in_effect ? NK_UI_BUTTON_PRIMARY : 0u) |
+        (title->ace_enabled ? 0u : NK_UI_BUTTON_DISABLED);
+    float room = flow->width;
+    if (flow->used >= 0.0f) room -= flow->used + flow->layout.gap;
+    if (nk_ui_button_width(ui, label, flags) > room) label = NK_UI_STR(TITLE_PLAY_MODE);
+    nk_ui_flow_item(ui, flow, nk_ui_button_width(ui, label, flags));
+    return nk_ui_button(ui, PLAYER_UI_ID_TITLE_ACE, label, flags);
+}
+
 PlayerUiAction player_ui_screen_title(NkUi *ui,
                                       const PlayerUiTitleModel *model) {
     const NkUiTheme *theme;
@@ -766,12 +783,42 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 }
                 nk_ui_end_container(ui);
             }
+            /* One card in the font note's place, with PLAY still the default. */
+            if (model->offer_ace &&
+                nk_ui_card_begin(ui, TITLE_ID_OFFER_CARD, sizing_grow(), sizing_fit(),
+                                 NK_UI_SPACE_2)) {
+                nk_ui_eyebrow(ui, TITLE_ID_OFFER_HEADING, title->enhancement_released
+                    ? NK_UI_STR(TITLE_TRY_ACE) : NK_UI_STR(TITLE_TRY_ACE_EXPERIMENTAL));
+                nk_ui_text_role(ui, TITLE_ID_OFFER_TEXT, NK_UI_STR(TITLE_ACE_OFFER),
+                                NK_UI_TYPE_BODY_S, theme->paper);
+                NkUiFlowRow buttons;
+                const uint32_t flags = NK_UI_BUTTON_NOT_DEFAULT;
+                const char *accept = NK_UI_STR(TITLE_TURN_ON_ACE);
+                const char *later = NK_UI_STR(TITLE_ACE_NOT_NOW);
+                row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+                if (nk_ui_flow_begin(ui, &buttons, TITLE_ID_OFFER_ACTIONS, &row,
+                                     width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
+                                         2.0f * NK_UI_SPACE_5)) {
+                    nk_ui_flow_item(ui, &buttons, nk_ui_button_width(ui, accept, flags));
+                    if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_TURN_ON_ACE, accept, flags)) {
+                        result = action(PLAYER_UI_ACTION_TURN_ON_ACE, model->title_index,
+                                        PLAYER_UI_PRIMARY_NONE);
+                    }
+                    nk_ui_flow_item(ui, &buttons, nk_ui_button_width(ui, later, flags));
+                    if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ACE_NOT_NOW, later, flags)) {
+                        result = action(PLAYER_UI_ACTION_ACE_NOT_NOW, model->title_index,
+                                        PLAYER_UI_PRIMARY_NONE);
+                    }
+                    nk_ui_flow_end(ui, &buttons);
+                }
+                nk_ui_end_container(ui);
+            }
             /* The font note (owner request 2026-11-19): Authentic is the game as released, and
                stand-in or replacement fonts are not, so the page says so in one sentence, with
                the way to the PSP's own fonts and Hide. A fact in the page's own colours, never a
                warning: nothing stops the game from starting, and it is never the default focus,
                which stays on PLAY. */
-            if (model->font_note_text != NULL && model->font_note_text[0] != '\0' &&
+            if (!model->offer_ace && model->font_note_text != NULL && model->font_note_text[0] != '\0' &&
                 nk_ui_card_begin(ui, TITLE_ID_FONT_NOTE, sizing_grow(), sizing_fit(),
                                  NK_UI_SPACE_2)) {
                 nk_ui_eyebrow(ui, TITLE_ID_FONT_EYEBROW, NK_UI_STR(TITLE_FONTS_HEADING));
@@ -841,8 +888,13 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                             title->primary_action);
                         }
                     }
-                    /* An older Nakagawa built the package: PLAY stays first, and
-                       Rebuild sits beside it (the package card says why). */
+                    if (title->ace_shown && model->mode_by_play &&
+                        title_mode_button(ui, &flow, title, NK_UI_BUTTON_LARGE)) {
+                        result = action(PLAYER_UI_ACTION_CYCLE_PLAY_MODE, model->title_index,
+                                        PLAYER_UI_PRIMARY_NONE);
+                    }
+                    /* An older Nakagawa built the package: PLAY stays first,
+                       and the package card says why Rebuild appears. */
                     if (title->rebuild_offered) {
                         nk_ui_flow_item(ui, &flow,
                                         nk_ui_button_width(ui, NK_UI_STR(TITLE_REBUILD), NK_UI_BUTTON_LARGE));
@@ -1041,8 +1093,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     }
                     nk_ui_end_container(ui);
                 }
-                /* The play mode (#2055): library default, Authentic, Enhanced or Ace for this
-                   game; its Enhanced options; then Ace's 60 FPS switch on the same row. */
+                /* Play mode sits with PLAY on games with Ace. Enhanced options
+                   and Ace's own 60 FPS switch stay in this card. */
                 {
                     float inner = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
                                   2.0f * NK_UI_SPACE_5;
@@ -1052,17 +1104,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                    title->enhancement_on ? NK_UI_STR(TITLE_ON) : NK_UI_STR(TITLE_OFF));
                     row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
                     if (nk_ui_flow_begin(ui, &buttons, TITLE_ID_ACE_ROW, &row, inner)) {
-                        if (title->ace_shown) {
-                            const char *ace = safe_text(title->ace_label, NK_UI_STR(TITLE_PLAY_MODE));
-                            nk_ui_flow_item(ui, &buttons, nk_ui_button_width(ui, ace, 0u));
-                            if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ACE, ace,
-                                             NK_UI_BUTTON_NOT_DEFAULT |
-                                                 (title->ace_in_effect ? NK_UI_BUTTON_PRIMARY : 0u) |
-                                                 (title->ace_enabled ? 0u
-                                                                     : NK_UI_BUTTON_DISABLED))) {
-                                result = action(PLAYER_UI_ACTION_CYCLE_PLAY_MODE, model->title_index,
-                                                PLAYER_UI_PRIMARY_NONE);
-                            }
+                        if (title->ace_shown && !model->mode_by_play &&
+                            title_mode_button(ui, &buttons, title, 0u)) {
+                            result = action(PLAYER_UI_ACTION_CYCLE_PLAY_MODE, model->title_index,
+                                            PLAYER_UI_PRIMARY_NONE);
                         }
                         if (title->options_shown) {
                             const char *options = NK_UI_STR(TITLE_ENHANCED_OPTIONS);
