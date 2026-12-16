@@ -2108,7 +2108,7 @@ static void gui_texdump_at_start(void);   /* the texture dump, started with the 
 /* Set when gui_init found the display unable to show the game window (#4545); read by the
  * driver through gui_display_refused, which then ends the run before the game starts. */
 static int s_display_refused;
-static void gui_display_unsupported_line(int at_start);
+static void gui_display_unsupported_line(int at_start, int unsettled);
 #endif
 
 void gui_init(const char *title) {
@@ -2254,12 +2254,13 @@ void gui_init(const char *title) {
                 sr_gui_boot_event("BOOT_EVENT phase=window_ready backend=vulkan");
                 return;
             }
-            if (sdl3vk_display_unsupported()) {
+            if (sdl3vk_display_unsupported() || sdl3vk_display_unsettled()) {
                 /* The display offers no swapchain the presenter can draw the game, its pause
-                 * menu and its HUD into (#4545). The GDI window, or no window at all, would run
-                 * the game without the pause menu, so neither is taken: the refusal is named
-                 * and the driver ends the run before the game starts (gui_display_refused). */
-                gui_display_unsupported_line(1);
+                 * menu and its HUD into, or its format list grew on every read so that none
+                 * could be decided (#4545). The GDI window, or no window at all, would run the
+                 * game without the pause menu, so neither is taken: the refusal is named and
+                 * the driver ends the run before the game starts (gui_display_refused). */
+                gui_display_unsupported_line(1, sdl3vk_display_unsettled());
                 s_display_refused = 1;
                 return;
             }
@@ -3623,14 +3624,21 @@ static void gui_stop_event(const char *format, ...) {
 }
 
 /* The player-facing line for a display the presenter cannot draw into (sdl3vk printed the
- * technical one, naming every pair the surface offers), then the stop event. `at_start`: no
- * window opened and the game is not started; otherwise the running game stops. */
-static void gui_display_unsupported_line(int at_start) {
-    fprintf(stderr, "DISPLAY_UNSUPPORTED: %s: the display %s no standard (SDR) picture mode the "
-                    "game window can show the game, its pause menu and its HUD in (it may be set "
-                    "to HDR only); turn HDR off for this display or move the game window to "
-                    "another display, then start the game again; %s\n",
-            GUI_DISPLAY_UNSUPPORTED_BOUNDARY, at_start ? "offers" : "now offers",
+ * technical one, naming every pair the surface offers and the usages it allows), then the stop
+ * event. `at_start`: no window opened and the game is not started; otherwise the running game
+ * stops. `unsettled`: the display's list of picture modes grew on every read, so none could be
+ * chosen (sdl3vk_display_unsettled), rather than none being usable. */
+static void gui_display_unsupported_line(int at_start, int unsettled) {
+    fprintf(stderr, "DISPLAY_UNSUPPORTED: %s: %s; if HDR is on, turn it off for this display or "
+                    "move the game window to another display, then start the game again; %s\n",
+            GUI_DISPLAY_UNSUPPORTED_BOUNDARY,
+            unsettled ? "the display's list of picture modes kept changing while it was read, so "
+                        "no picture mode the game window can show the game, its pause menu and "
+                        "its HUD in could be chosen"
+                      : at_start ? "the display offers no picture mode the game window can show "
+                                   "the game, its pause menu and its HUD in"
+                                 : "the display now offers no picture mode the game window can "
+                                   "show the game, its pause menu and its HUD in",
             at_start ? "the game is not started" : "the run stops");
     fflush(stderr);
     gui_stop_event("BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s",
@@ -3640,8 +3648,8 @@ static void gui_display_unsupported_line(int at_start) {
 static void gui_renderer_lost_check(void) {
     if (s_renderer_lost_stopped || !s_sdl3 || !sdl3vk_renderer_terminal()) return;
     s_renderer_lost_stopped = 1;
-    if (sdl3vk_display_unsupported()) {
-        gui_display_unsupported_line(0);
+    if (sdl3vk_display_unsupported() || sdl3vk_display_unsettled()) {
+        gui_display_unsupported_line(0, sdl3vk_display_unsettled());
     } else {
         fprintf(stderr, "RENDERER_LOST: %s: the renderer is terminal and can show no more "
                         "frames; the run stops\n", GUI_RENDERER_LOST_BOUNDARY);
@@ -4436,6 +4444,9 @@ int sdl3vk_renderer_terminal(void) { return s_stub_terminal; }
 /* A terminal renderer whose cause is the display (#4545), when a run sets it. */
 static int s_stub_display_unsupported;
 int sdl3vk_display_unsupported(void) { return s_stub_display_unsupported; }
+/* A terminal renderer whose display's format list would not hold still (#4545). */
+static int s_stub_display_unsettled;
+int sdl3vk_display_unsettled(void) { return s_stub_display_unsettled; }
 
 void ace_smooth_size(const AceBetween *s, int *w, int *h) {
     (void)s;
@@ -6134,7 +6145,26 @@ static void selftest_display_unsupported_is_a_named_stop(const char *self) {
 
     /* At the start (gui_init): the same stop event, before any present. */
     (void)remove(path);
-    gui_display_unsupported_line(1);
+    gui_display_unsupported_line(1, 0);
+    assert(selftest_count_lines(path, stop) == 1);
+    assert(selftest_count_lines(path, lost) == 0);
+
+    /* A display whose format list grew on every read while the game ran (no pair could be
+     * decided, sdl3vk_display_unsettled) is the same display stop, never a lost device; at the
+     * start too. */
+    (void)remove(path);
+    s_renderer_lost_stopped = 0;
+    s_quit_requested = 0;
+    s_stub_stop_due_calls = 0;
+    s_stub_display_unsupported = 0;
+    s_stub_display_unsettled = 1;
+    gui_present_end(0, 0);
+    assert(gui_quit_requested());
+    assert(s_stub_stop_due_calls == 1u);
+    assert(selftest_count_lines(path, stop) == 1);
+    assert(selftest_count_lines(path, lost) == 0);
+    (void)remove(path);
+    gui_display_unsupported_line(1, 1);
     assert(selftest_count_lines(path, stop) == 1);
     assert(selftest_count_lines(path, lost) == 0);
 
@@ -6142,6 +6172,7 @@ static void selftest_display_unsupported_is_a_named_stop(const char *self) {
     (void)remove(path);
     s_stub_terminal = 0;
     s_stub_display_unsupported = 0;
+    s_stub_display_unsettled = 0;
     s_quit_requested = 0;
 }
 #endif

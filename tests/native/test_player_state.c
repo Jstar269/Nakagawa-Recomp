@@ -11297,8 +11297,13 @@ static void test_homebrew_stop_cards_name_their_limit(void) {
     player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", "display-unsupported", 0u,
                                    2, 900u, "ULUS10041", NULL);
     assert(strcmp(app->last_error.title, "Display not supported") == 0);
-    assert(strstr(app->last_error.message, "Turn HDR off for this display") != NULL);
+    assert(strstr(app->last_error.message, "If HDR is on, try turning it off") != NULL);
     assert(strstr(app->last_error.message, "another display") != NULL);
+    assert(strstr(app->last_error.message, "Restart game") != NULL);
+    assert(strstr(app->last_error.message, "since your last in-game save") != NULL);
+    /* The same card follows a missing image use or a list that would not hold still, so it
+       never says the display has no standard (SDR) mode. */
+    assert(strstr(app->last_error.message, "SDR") == NULL);
     assert(strstr(app->last_error.message, "graphics device") == NULL);
     assert(strstr(app->last_error.message, "can't run yet") == NULL);
     assert(strstr(app->last_error.boundary_text, "display-unsupported") != NULL);

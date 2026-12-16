@@ -787,21 +787,32 @@ static char *surface_pairs_line(const SurfacePairs *sp, int chosen, int recreate
  * sdl3vk_shutdown, so it outlives a failed sdl3vk_init's unwind for gui_init to name the refusal
  * (sdl3vk_display_unsupported); cleared when sdl3vk_init starts. */
 static int s_display_unsupported = 0;
+/* Set, and kept the same way, when no swapchain is made because the surface's format list grew
+ * on every one of SURFACE_FORMAT_READS reads and the part read holds no UNORM pair (-3): the
+ * display is not known to be unusable, but no pair could be decided (sdl3vk_display_unsettled). */
+static int s_display_unsettled = 0;
 
 int sdl3vk_display_unsupported(void) {
     return s_display_unsupported;
 }
 
+int sdl3vk_display_unsettled(void) {
+    return s_display_unsettled;
+}
+
 /* No swapchain is made: `line` and `detail` (without a newline) are printed with how that ends,
  * and the renderer is terminal. While sdl3vk_init makes the first swapchain, init fails and
- * unwinds; otherwise the running game is stopped (gui.c). `display` marks a surface the presenter
- * cannot draw into at all (s_display_unsupported), as opposed to a list that would not hold
- * still. */
+ * unwinds; otherwise the running game is stopped (gui.c). `display` says why, and both reasons
+ * outlive init's unwind for gui_init: SWAP_REFUSED_UNSUPPORTED, a surface the presenter cannot
+ * draw into at all (s_display_unsupported); SWAP_REFUSED_UNSETTLED, a list that would not hold
+ * still (s_display_unsettled). */
+enum { SWAP_REFUSED_UNSUPPORTED = 1, SWAP_REFUSED_UNSETTLED = 2 };
 static void swap_refused(const char *line, const char *detail, int display) {
     terminal_line("%s%s; %s\n", line, detail,
                   s_swapchain_in_init ? "the game window does not open"
                                       : "the renderer is terminal");
-    if (display) s_display_unsupported = 1;
+    if (display == SWAP_REFUSED_UNSUPPORTED) s_display_unsupported = 1;
+    if (display == SWAP_REFUSED_UNSETTLED) s_display_unsettled = 1;
     s_renderer_terminal = 1;
 }
 
@@ -868,7 +879,7 @@ static int create_swapchain(void) {
                        "in-game UI)", (unsigned)usage,
                        (unsigned)(SDL3VK_SWAP_IMAGE_USAGE & ~(unsigned)usage),
                        SDL3VK_SWAP_IMAGE_USAGE);
-        swap_refused(why, "", 1);
+        swap_refused(why, "", SWAP_REFUSED_UNSUPPORTED);
         return 0;
     }
 
@@ -910,7 +921,8 @@ static int create_swapchain(void) {
         swap_refused(format_line ? format_line
                                  : "sdl3vk: no swapchain: the surface's format list kept growing "
                                    "while it was read, and the part read holds no usable "
-                                   "B8G8R8A8_UNORM or R8G8B8A8_UNORM pair", reads, 0);
+                                   "B8G8R8A8_UNORM or R8G8B8A8_UNORM pair", reads,
+                     SWAP_REFUSED_UNSETTLED);
         free(format_line);
         surface_pairs_free(&sp);
         return 0;
@@ -918,7 +930,7 @@ static int create_swapchain(void) {
     if (pi < 0) {
         swap_refused(format_line ? format_line
                                  : "sdl3vk: no swapchain: the surface offers no format the "
-                                   "presenter can draw into", "", 1);
+                                   "presenter can draw into", "", SWAP_REFUSED_UNSUPPORTED);
         free(format_line);
         surface_pairs_free(&sp);
         return 0;
@@ -1849,7 +1861,8 @@ static void sdl3vk_set_app_identity(void) {
 int sdl3vk_init(const char *title) {
     s_init_steps = 0;
     s_init_found_device = 0;
-    s_display_unsupported = 0;   /* this init's own surface decides it (#4545) */
+    s_display_unsupported = 0;   /* this init's own surface decides them (#4545) */
+    s_display_unsettled = 0;
     memset(&s_feature_support, 0, sizeof(s_feature_support));
     s_requested_af = 0;
     s_interlock_asked = false;

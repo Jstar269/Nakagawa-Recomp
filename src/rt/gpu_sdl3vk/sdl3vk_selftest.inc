@@ -3904,8 +3904,10 @@ static int sdl3vk_present_completed_selftest(void) {
  * surface that offers only a 10-bit pair, or that does not allow TRANSFER_DST, asks for no
  * swapchain, fails after it found its device, and unwinds every object it made; and
  * sdl3vk_display_unsupported() still says so afterwards, which gui_init reads to stop the run by
- * name instead of falling back to a window without the pause menu (the GDI window, or none). The
- * next init on the real surface clears it. Returns 0, 77 when Vulkan is unavailable, or 1. */
+ * name instead of falling back to a window without the pause menu (the GDI window, or none). A
+ * surface whose format list grows on every read, with only an sRGB pair in the part read, fails
+ * the same way, kept as sdl3vk_display_unsettled() (not unsupported), which gui_init refuses too.
+ * The next init on the real surface clears both. Returns 0, 77 when Vulkan is unavailable, or 1. */
 static int sdl3vk_unsupported_display_selftest(void) {
     if (!sdl3vk_init("Nakagawa GPU display selftest")) return cap_test_init_failed();
     sdl3vk_shutdown();
@@ -3921,41 +3923,54 @@ static int sdl3vk_unsupported_display_selftest(void) {
 
     static const VkSurfaceFormatKHR only_10bit[] = {
         { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR } };
+    /* Every count misses the last entry, B8G8R8A8_UNORM, so every read is VK_INCOMPLETE. */
+    static const VkSurfaceFormatKHR srgb_then_grown[] = {
+        { VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+        { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR } };
     const struct {
         const char *what;
         const VkSurfaceFormatKHR *list;   /* NULL: the real list */
-        uint32_t n;
+        uint32_t n, grow, lag;
         VkImageUsageFlags usage;          /* nonzero: the surface's usages ANDed with it */
+        int unsupported, unsettled;       /* what is kept after the unwind */
     } cases[] = {
-        { "only a 10-bit pair", only_10bit, 1, 0 },
-        { "no TRANSFER_DST usage", NULL, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT },
+        { "only a 10-bit pair", only_10bit, 1, 0, 0, 0, 1, 0 },
+        { "no TRANSFER_DST usage", NULL, 0, 0, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, 0 },
+        { "a list that grows on every read", srgb_then_grown, 2, 1, 1000, 0, 0, 1 },
     };
     for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
         const unsigned creates = s_test_swap_creates;
         s_test_surface_pairs = cases[c].list;
         s_test_surface_pair_n = cases[c].n;
+        s_test_surface_pair_grow = cases[c].grow;
+        s_test_surface_pair_lag = cases[c].lag;
         s_test_surface_usage_mask = cases[c].usage;
         const int inited = sdl3vk_init("Nakagawa GPU display selftest");
         s_test_surface_pairs = NULL;
+        s_test_surface_pair_grow = 0;
+        s_test_surface_pair_lag = 0;
         s_test_surface_usage_mask = 0;
         const int display = sdl3vk_display_unsupported();
+        const int unsettled = sdl3vk_display_unsettled();
         const int status = cap_test_init_status();
         const int live = lifecycle_live_objects();
-        if (inited || !display || status != 1 || live != 0 || s_test_swap_creates != creates) {
-            fprintf(stderr, "display: %s at init: init returned %d, display unsupported %d after "
-                            "the unwind, selftest status %d, %d object(s) alive, %u swapchain "
-                            "creation(s) (want 0, 1, 1, 0, 0)\n", cases[c].what, inited, display,
-                    status, live, s_test_swap_creates - creates);
+        if (inited || display != cases[c].unsupported || unsettled != cases[c].unsettled ||
+            status != 1 || live != 0 || s_test_swap_creates != creates) {
+            fprintf(stderr, "display: %s at init: init returned %d, display unsupported %d and "
+                            "unsettled %d after the unwind, selftest status %d, %d object(s) "
+                            "alive, %u swapchain creation(s) (want 0, %d, %d, 1, 0, 0)\n",
+                    cases[c].what, inited, display, unsettled, status, live,
+                    s_test_swap_creates - creates, cases[c].unsupported, cases[c].unsettled);
             ok = 0;
         }
         if (inited) sdl3vk_shutdown();
     }
     {
         const int inited = sdl3vk_init("Nakagawa GPU display selftest");
-        const int display = sdl3vk_display_unsupported();
+        const int display = sdl3vk_display_unsupported() || sdl3vk_display_unsettled();
         if (!inited || display) {
             fprintf(stderr, "display: the real surface after a refusal: init returned %d, display "
-                            "unsupported %d (want 1, 0)\n", inited, display);
+                            "unsupported or unsettled %d (want 1, 0)\n", inited, display);
             ok = 0;
         }
         if (inited) sdl3vk_shutdown();
@@ -3971,8 +3986,8 @@ static int sdl3vk_unsupported_display_selftest(void) {
         ok = 0;
     }
     if (!ok) return 1;
-    puts("gpu capture selftest: an unsupported display is refused at init and named after the "
-         "unwind OK");
+    puts("gpu capture selftest: an unsupported or unsettled display is refused at init and named "
+         "after the unwind OK");
     return 0;
 }
 #endif
@@ -5298,8 +5313,15 @@ static int sdl3vk_capture_selftest_body(void) {
                         overlay, rcases[c].pick, rcases[c].display, (unsigned)rcases[c].counts);
                 ok = 0;
             }
+            /* Only the list that would not hold still is unsettled, and kept for gui.c. */
+            if (sdl3vk_display_unsettled() != (rcases[c].pick == -3)) {
+                fprintf(stderr, "surface pair: %s: display unsettled %d (want %d)\n",
+                        rcases[c].what, sdl3vk_display_unsettled(), rcases[c].pick == -3);
+                ok = 0;
+            }
             s_renderer_terminal = 0;
             s_display_unsupported = 0;
+            s_display_unsettled = 0;
             s_terminal_reported = saved_reported;
             s_terminal_lines = saved_lines;
         }

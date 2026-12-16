@@ -445,15 +445,19 @@ go on decides the transition:
   drawn over it as a render pass (dialogs, notices), so both look too light; the pause menu and
   the HUD are copied and look as drawn. Such a swapchain prints a line at every creation and
   recreation (`sdl3vk_surface_format_line`) naming the pair taken and every pair offered, with
-  why each other one was passed over.
+  why each one that cannot be taken was passed over; a pair the presenter could use, ranked below
+  the one taken, is listed without a reason.
 - A display the presenter cannot use (no usable pair in the whole list, such as a surface that
   offers only 10-bit, float or HDR pairs, or no `TRANSFER_DST` usage) gets no swapchain, and a
   line names why. The game never runs without its pause menu. When the window opens
   (`sdl3vk_init` fails and `sdl3vk_display_unsupported` stays set after the unwind), `gui_init`
   takes no other window, neither the GDI one nor none; it prints `DISPLAY_UNSUPPORTED`, and the
-  driver ends the run with status 2 before the game starts. While the game runs, the renderer
-  turns terminal, and the run stops the same way. Both stops are named
-  `display-unsupported`, and the launcher's card says to turn HDR off or use another display.
+  driver ends the run with status 2 before the game starts. A list that kept growing on every
+  read, with no `B8G8R8A8_UNORM` or `R8G8B8A8_UNORM` pair in the part read, is not known to be
+  unusable (`sdl3vk_display_unsettled`, not `sdl3vk_display_unsupported`), but it ends the same
+  way: no window, a named stop, status 2. While the game runs, the renderer turns terminal, and
+  the run stops the same way. Every such stop is named `display-unsupported`, and the launcher's
+  card says the game can't be shown on this display and to try HDR off or another display.
 - An armed capture's readback buffer is made before the acquire, so a failure to make it fails
   the capture and nothing else.
 - The present that turns the renderer terminal prints one line naming why

@@ -192,6 +192,11 @@ int sdl3vk_surface_format_line(const int *formats, const int *color_spaces,
  * failed init unwinds (sdl3vk_shutdown leaves it), so the caller can name the refusal instead of
  * falling back to a window without the pause menu; cleared when sdl3vk_init starts. */
 int sdl3vk_display_unsupported(void);
+/* 1 when no swapchain was made because the surface's format list grew on every read and the part
+ * read holds no B8G8R8A8_UNORM or R8G8B8A8_UNORM pair (#4545): the display is not known to be
+ * unusable, but no pair could be decided. Kept and cleared as sdl3vk_display_unsupported is, so
+ * gui_init refuses that window too instead of starting the game without one. */
+int sdl3vk_display_unsettled(void);
 
 /* How a game frame is scaled into the window (issue #1129), chosen by SR_PRESENT_SCALING:
  *   sharp    (default) fit the window keeping the 480:272 aspect; at a fractional scale the frame

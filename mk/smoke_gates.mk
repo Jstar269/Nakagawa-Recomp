@@ -108,6 +108,7 @@ display-smoke-run: display-smoke
 	$(MAKE) display-smoke-timing-package
 	$(MAKE) display-smoke-cheats-base0
 	$(MAKE) display-smoke-twin-refusal-run
+	$(MAKE) display-smoke-display-refusal-run
 
 # display-smoke-twin-refusal (#2150) links the display-smoke title's runtime objects, driver.c's
 # main included, with a C guest in place of the recompiled one (generate.py twin-refusal-title), and
@@ -138,6 +139,32 @@ endif
 display-smoke-twin-refusal-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
 	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) $(GPU_COHERENCE_WRAP_CALLOC_LDFLAGS) -o $(BUILD_DIR)/twin-refusal-title$(EXE_EXT) \
 		$(BUILD_DIR)/twin-refusal-title.c $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
+
+# display-smoke-display-refusal (#4545) links the display-smoke title's runtime objects, driver.c's
+# main included, with a C guest (generate.py display-refusal-title) and wraps
+# vkGetPhysicalDeviceSurfaceFormatsKHR so the game window's surface format list grows on every
+# read, and starts it in a window as the player does: the launch must end with status 2 and one
+# display-unsupported stop event before the game's first instruction, never in the GDI window or
+# with no window. It needs a Vulkan device and a window (NOT_RUN without them, as on hosted CI's
+# display-smoke legs); Apple's ld64 has no --wrap, so there it prints a named SKIP.
+# display-smoke-run ends with it.
+DISPLAY_SMOKE_DISPLAY_REFUSAL_TITLE = $(DISPLAY_SMOKE_DIR)/display-refusal-title
+display-smoke-display-refusal: display-smoke
+	$(MAKE) display-smoke-display-refusal-run
+
+display-smoke-display-refusal-run:
+ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
+	@echo "DISPLAY_SMOKE_DISPLAY_REFUSAL status=SKIP reason=no_link_wrap (Apple's ld64 has no --wrap)"
+else
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) display-refusal-title --out $(DISPLAY_SMOKE_DISPLAY_REFUSAL_TITLE).c
+	$(MAKE) $(DISPLAY_SMOKE_TITLE_ARGS) display-smoke-display-refusal-link
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) display-refusal --build-dir $(DISPLAY_SMOKE_DIR)
+endif
+
+# Only display-smoke-display-refusal-run calls it, with the display-smoke title's arguments.
+display-smoke-display-refusal-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) -Wl,--wrap=vkGetPhysicalDeviceSurfaceFormatsKHR -o $(BUILD_DIR)/display-refusal-title$(EXE_EXT) \
+		$(BUILD_DIR)/display-refusal-title.c $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
 
 # display-smoke-timing-package builds the same guest with a synthetic timing package (category
 # timing_frame_presentation) and runs the full runtime on the no-window presenter (#3946). A run
