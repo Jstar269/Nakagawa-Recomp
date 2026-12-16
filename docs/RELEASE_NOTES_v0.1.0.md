@@ -26,8 +26,10 @@ and Vulkan 1.1. To try a PSP game you own, build it on a PC with the Android Nat
    **IMPORT AND PLAY** if offered. An already installed, ready package shows **PLAY** instead.
 
 With a debug build of the app, four retail games have started from unchanged PC exports on one phone (a Pixel 11
-Pro Fold) and reached their first screens. Playing one has yet to be verified on a physical Android device, and
-the one title screen that was measured ran at about 12 frames per second, so expect low speed.
+Pro Fold) and reached their first screens. None of the four was played beyond those screens in this test, so
+gameplay from an unchanged PC export remains unverified. The one title screen measured ran at about 12 frames per
+second ([#4578](https://github.com/Jstar269/Nakagawa-Recomp/issues/4578)); gameplay speed remains unmeasured in
+these four tests.
 
 The Experimental Android game runtime adds an on-screen pad with matching touch zones. The pad is hidden while
 the runtime recognizes a game controller. This does not add games to the launcher APK.
