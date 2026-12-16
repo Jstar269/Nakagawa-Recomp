@@ -13620,9 +13620,10 @@ static size_t test_display_home(const char *in, char *out, size_t out_size) {
 }
 
 /* One Settings > Updates frame at `step`, with the folder or error message given,
-   drawn by a context that applies test_display_home. */
-static bool dump_update_page(PlayerUiUpdateStep step, const char *folder, const char *message,
-                             char *dump, size_t cap) {
+   drawn by a context that applies test_display_home. data_folder and portable say
+   where this copy keeps its data when a new version would not find it (#4583). */
+static bool dump_update_page_data(PlayerUiUpdateStep step, const char *folder, const char *message,
+                                  const char *data_folder, bool portable, char *dump, size_t cap) {
     NkUiConfig config;
     NkUiTextBackend text = screen_test_text_backend();
     PlayerUiSettingsModel settings;
@@ -13641,6 +13642,8 @@ static bool dump_update_page(PlayerUiUpdateStep step, const char *folder, const 
     settings.update_step = step;
     settings.update_version = "0.0.6";
     settings.update_folder = folder;
+    settings.update_data_folder = data_folder;
+    settings.update_data_portable = portable;
     settings.update_failed_step = PLAYER_UI_UPDATE_INSTALLING;
     settings.update_error_title = "Couldn't install the update";
     settings.update_error_message = message;
@@ -13654,6 +13657,51 @@ static bool dump_update_page(PlayerUiUpdateStep step, const char *folder, const 
     used = nk_ui_dump(ui, dump, cap);
     nk_ui_destroy(ui);
     return used > 0u;
+}
+
+static bool dump_update_page(PlayerUiUpdateStep step, const char *folder, const char *message,
+                             char *dump, size_t cap) {
+    return dump_update_page_data(step, folder, message, NULL, false, dump, cap);
+}
+
+/* #4583: a portable copy keeps its data in bin\data beside it, and a copy started with
+   --user-data-root in that folder; the new version's own folder has neither. Before and
+   after Install the page names the data folder and the step to take, and never says the
+   data carries over. The per-user copy's text is unchanged. The checks look for single
+   words: the text wraps, and each line is a run of its own. */
+static void test_update_page_names_the_data_that_stays(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char folder[] = "E:/Games/nakagawa_recomp-0.0.6-windows-x64";
+    static const char data[] = "E:/Games/nakagawa_recomp-0.0.5-windows-x64/bin/data";
+    static const char root[] = "F:/NakagawaData";
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL, NULL, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "portable.txt") == NULL && strstr(dump, "--user-data-root") == NULL,
+          "per-user data: before Install the page names no data folder to copy");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, NULL, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "carry") != NULL && strstr(dump, "portable.txt") == NULL,
+          "per-user data: after Install the library, saves and settings carry over");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL, data, true, dump,
+                                sizeof(dump)) &&
+              strstr(dump, data) != NULL && strstr(dump, "portable.txt") != NULL &&
+              strstr(dump, "carry") == NULL,
+          "portable: before Install the page names the data folder and the copy step");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, data, true, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "nakagawa_recomp-0.0.6-windows-x64.") != NULL && strstr(dump, data) != NULL &&
+              strstr(dump, "portable.txt") != NULL && strstr(dump, "carry") == NULL,
+          "portable: after Install the page names both folders and the copy step, not carry over");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL, root, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, root) != NULL && strstr(dump, "--user-data-root") != NULL &&
+              strstr(dump, "portable.txt") == NULL && strstr(dump, "carry") == NULL,
+          "--user-data-root: before Install the page names the folder and the option");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, root, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, root) != NULL && strstr(dump, "--user-data-root") != NULL &&
+              strstr(dump, "portable.txt") == NULL && strstr(dump, "carry") == NULL,
+          "--user-data-root: after Install the page names the folder and the option, not carry over");
 }
 
 /* Audit 2026-11-17: the Updates page names the update's folder whole, shows
@@ -14046,6 +14094,7 @@ int main(int argc, char **argv) {
     test_cheats_lead_bounds_the_file_name();
     test_saves_back_answers_the_question();
     test_update_page_folder_and_error_text();
+    test_update_page_names_the_data_that_stays();
     test_wizard_refused_pick_is_not_chosen();
     test_add_to_steam_dialog();
     test_build_for_android_dialog();

@@ -996,6 +996,11 @@ typedef struct {
     unsigned long long update_zip_bytes;
     unsigned long long update_received_bytes;
     const char *update_folder;      /* the downloads folder or the new version's folder */
+    /* Where this copy keeps the library, saves and settings when a new version started from
+       its own folder would not find them (#4583): the portable data folder beside it, or the
+       folder given with --user-data-root. NULL for the per-user folders every version finds. */
+    const char *update_data_folder;
+    bool update_data_portable;      /* update_data_folder is this copy's portable data folder */
     const char *update_error_title;
     const char *update_error_message;
     /* Problem report (VIEW_PROBLEM_REPORT): the files it would hold, then where it went */

@@ -862,6 +862,13 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_UPDATE_DOWNLOAD_INSTRUCTIONS_FORMAT "Download fetches %s (%s) and checks it against the " "release's signed SHA-256. Nothing is installed until you " "choose Install."
 #define NK_UI_EN_SETTINGS_UPDATE_DOWNLOADING_FORMAT "Downloading version %s…"
 #define NK_UI_EN_SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT "It is in %s. Close Nakagawa, then start bin\\nakagawa_player.exe " "from that folder. Your library, saves and settings stay where " "they are and carry over."
+/* A portable copy, or one started with --user-data-root, keeps its data where a new version
+ * started from its own folder doesn't look (#4583): the page names the data folder and the
+ * step to take before Install (the _DATA_ notes) and after it (the second %s is the data folder). */
+#define NK_UI_EN_SETTINGS_UPDATE_PORTABLE_DATA_FORMAT "This is a portable copy: your library, saves and settings are " "in %s. Install doesn't copy them. After it, copy portable.txt and " "the data folder from this copy's bin folder into the new version's " "bin folder."
+#define NK_UI_EN_SETTINGS_UPDATE_INSTALL_COMPLETE_PORTABLE_FORMAT "It is in %s. Close Nakagawa, copy portable.txt and the data " "folder from this copy's bin folder into that folder's bin folder, " "then start bin\\nakagawa_player.exe there. Your library, saves and " "settings are in %s; the new version starts without them until you " "copy them. Keep this copy until the new one shows your games."
+#define NK_UI_EN_SETTINGS_UPDATE_DATA_ROOT_FORMAT "Nakagawa was started with --user-data-root, so your library, " "saves and settings are in %s. Install doesn't change that: start " "the new version with the same option, or it starts without them."
+#define NK_UI_EN_SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT "It is in %s. Close Nakagawa, then start " "bin\\nakagawa_player.exe from that folder with the same " "--user-data-root option as this one. Your library, saves and " "settings are in %s; without that option, the new version starts " "without them."
 #define NK_UI_EN_SETTINGS_UPDATE_INSTALLED_FORMAT "Version %s is ready to start."
 #define NK_UI_EN_SETTINGS_UPDATE_INSTALLER_INSTRUCTIONS "This copy was installed with Setup. Download the new " "Setup from the release page on GitHub and run it: it " "updates this copy and keeps your games and saves."
 #define NK_UI_EN_SETTINGS_UPDATE_INSTALLING_FORMAT "Unpacking version %s…"

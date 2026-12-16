@@ -531,6 +531,12 @@ static void settings_update_text(NkUi *ui, NkUiId id, const char *content, NkUiT
     }
 }
 
+/* A portable copy, or one started with --user-data-root, keeps its library, saves and
+   settings where a new version started from its own folder doesn't look (#4583). */
+static bool settings_update_data_stays(const PlayerUiSettingsModel *model) {
+    return model->update_data_folder != NULL && model->update_data_folder[0] != '\0';
+}
+
 /* Settings > Updates: one card that says where the check is, with the next step
    first. Nothing here reaches the network on its own: every button is a click. */
 static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float inner,
@@ -663,17 +669,47 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                                NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_FORMAT), folder);
                 nk_ui_text(ui, SET_ID_TEXT + 0xD2u,
                            nk_ui_text_clamp(ui, summary, &text, inner - 32.0f, 4), &text);
+                if (settings_update_data_stays(model)) {
+                    /* Before Install: where the data is and what to do after it, whole. */
+                    char data[600];
+                    char note[sizeof(data) + sizeof(NK_UI_STR(SETTINGS_UPDATE_PORTABLE_DATA_FORMAT)) +
+                              sizeof(NK_UI_STR(SETTINGS_UPDATE_DATA_ROOT_FORMAT))];
+                    NkUiTextStyle step = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+                    settings_shorten_words(ui, model->update_data_folder, data, sizeof(data), 72u);
+                    (void)snprintf(note, sizeof(note),
+                                   model->update_data_portable ? NK_UI_STR(SETTINGS_UPDATE_PORTABLE_DATA_FORMAT)
+                                                               : NK_UI_STR(SETTINGS_UPDATE_DATA_ROOT_FORMAT),
+                                   data);
+                    nk_ui_text(ui, SET_ID_TEXT + 0xD6u, note, &step);
+                }
                 break;
             }
             case PLAYER_UI_UPDATE_INSTALLED: {
                 char folder[600];
-                char summary[sizeof(folder) + sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT))];
                 settings_shorten_words(ui, safe_text(model->update_folder, NK_UI_STR(SETTINGS_A_NEW_FOLDER)), folder,
                                        sizeof(folder), 72u);
-                (void)snprintf(summary, sizeof(summary),
-                               NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT), folder);
-                nk_ui_text(ui, SET_ID_TEXT + 0xD2u,
-                           nk_ui_text_clamp(ui, summary, &text, inner - 32.0f, 5), &text);
+                if (settings_update_data_stays(model)) {
+                    /* After Install: the step that brings the data along, whole, in
+                       place of the per-user copy's "carry over". */
+                    char data[600];
+                    char steps[sizeof(folder) + sizeof(data) +
+                               sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_PORTABLE_FORMAT)) +
+                               sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT))];
+                    NkUiTextStyle step = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+                    settings_shorten_words(ui, model->update_data_folder, data, sizeof(data), 72u);
+                    (void)snprintf(steps, sizeof(steps),
+                                   model->update_data_portable
+                                       ? NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_PORTABLE_FORMAT)
+                                       : NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT),
+                                   folder, data);
+                    nk_ui_text(ui, SET_ID_TEXT + 0xD2u, steps, &step);
+                } else {
+                    char summary[sizeof(folder) + sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT))];
+                    (void)snprintf(summary, sizeof(summary),
+                                   NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT), folder);
+                    nk_ui_text(ui, SET_ID_TEXT + 0xD2u,
+                               nk_ui_text_clamp(ui, summary, &text, inner - 32.0f, 5), &text);
+                }
                 break;
             }
             case PLAYER_UI_UPDATE_FAILED:

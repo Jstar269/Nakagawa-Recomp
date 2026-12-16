@@ -20,8 +20,10 @@
  * or invalid signature fails closed, and so does a build without both keys: it
  * still checks for updates but offers only the release page. Install only
  * unpacks the verified ZIP into a new folder; it never replaces the running
- * version and never touches the user's data, which lives in the per-user data
- * folders, not in the install folder.
+ * version and never touches the user's data. A new version finds data in the
+ * per-user data folders on its own. In portable mode the data is in the install
+ * folder (bin\data), and under --user-data-root it is in that folder, so the
+ * Updates page names the folder and the step to take instead (#4583).
  *
  * Every network call goes through a PackageHttpOpen transport (package_builder.h):
  * NULL selects the native WinHTTP one, and tests pass their own, so no test
