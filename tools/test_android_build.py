@@ -22,7 +22,7 @@ named by its environment variables.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 import contextlib
 import hashlib
 import io
@@ -137,11 +137,13 @@ def _unconditional_definitions(text: str, variable: str) -> set[str]:
     return definitions
 
 
-def kotlin_code_only(text: str) -> str:
+def kotlin_code_only(text: str, *, blank_strings: bool = False) -> str:
     """The Kotlin source with every comment blanked as Kotlin reads it: `//` to the end of the
     line, and `/* ... */` blocks, which nest. Strings, raw strings and their `${...}` templates
-    are kept, so a `//` or `/*` inside a literal is text. Newlines stay, so lines and indentation
-    are unchanged."""
+    are kept, so a `//` or `/*` inside a literal is text; with blank_strings, everything between
+    a literal's opening and closing quotes is blanked too (its templates included), which leaves
+    only the code outside every literal, for finding statements and counting braces. Newlines
+    stay, and so do the offsets of everything kept, so lines and indentation are unchanged."""
     out = list(text)
     size = len(text)
     # Each entry is a code level (with the depth of its own braces) or an open string literal.
@@ -155,6 +157,7 @@ def kotlin_code_only(text: str) -> str:
 
     while index < size:
         mode = stack[-1]
+        start, inside = index, len(stack) > 1
         if mode[0] == "code":
             if text.startswith("//", index):
                 end = text.find("\n", index)
@@ -201,6 +204,9 @@ def kotlin_code_only(text: str) -> str:
             stack.pop()
         else:
             index += 1
+        if blank_strings and inside and len(stack) > 1:
+            # Inside a literal or one of its templates; the outermost closing quotes stay.
+            blank(start, index)
     if len(stack) != 1:
         raise ValueError("unterminated string literal")
     return "".join(out)
@@ -236,17 +242,38 @@ def project_root_documents() -> tuple[str, ...]:
     return tuple(sorted(names))
 
 
+# A line that leaves the statement after it unfinished or conditional: a brace-free if, while or
+# for header, an else, or a line ending in an operator or an open argument list.
+_KOTLIN_UNFINISHED_LINE = re.compile(
+    r'(?:^\s*(?:if|while|for)\s*\(.*\)|\belse|[=.,(&|?:+\-*/]|->)\s*$')
+
+
 def apk_licence_steps(gradle: str) -> list[tuple[str, str, str]]:
-    """(root, source path, name in the APK) of each licence text stageBundledAssets copies, read
-    from the code the Kotlin compiler sees: a commented-out copy is no copy. Every copy into the
-    licence folder must be such a step, at the top level of the task (none under a condition)."""
+    """(root, source path, name in the APK) of each licence text stageBundledAssets copies.
+
+    This is a check of the staging's written form, not proof that Gradle runs it: each copy into
+    the licence folder must be a plain one-line step, in code (not a comment or a string literal),
+    at the task's own brace level and not the body of a brace-free if, while, for or else. A
+    later task that deletes or replaces a staged file is out of its reach; the decisive check is
+    AndroidApkLicenceTextTests on a built APK, against an inventory that does not come from this
+    script (apk_expected_licence_texts)."""
     code = kotlin_code_only(gradle)
+    bare = kotlin_code_only(gradle, blank_strings=True)
     stage = re.search(r'tasks\.register<Sync>\("stageBundledAssets"\) \{(.*?)\n\}\n', code, re.S)
     if stage is None:
         raise AssertionError("android/app/build.gradle.kts registers no stageBundledAssets Sync")
-    body = stage.group(1)
-    steps = [(root, source, rename or source.rsplit("/", 1)[-1])
-             for root, source, rename in _APK_LICENCE_STEP.findall(body)]
+    body, bare_body = stage.group(1), bare[stage.start(1):stage.end(1)]
+    steps: list[tuple[str, str, str]] = []
+    for match in _APK_LICENCE_STEP.finditer(body):
+        at = match.start()
+        if not bare_body.startswith("    from(File(", at):
+            continue  # the text of a string literal
+        depth = bare_body.count("{", 0, at) - bare_body.count("}", 0, at)
+        before = [line for line in bare_body[:at].splitlines() if line.strip()]
+        if depth or (before and _KOTLIN_UNFINISHED_LINE.search(before[-1])):
+            continue  # under a block or a condition
+        root, source, rename = match.groups()
+        steps.append((root, source, rename or source.rsplit("/", 1)[-1]))
     copies = len(re.findall(r'"app/assets/licenses', body))
     if copies != len(steps):
         raise AssertionError(f"{copies} copies into app/assets/licenses, {len(steps)} of them plain "
@@ -256,23 +283,59 @@ def apk_licence_steps(gradle: str) -> list[tuple[str, str, str]]:
 
 def apk_expected_licence_texts(deps_dir: Path | None) -> dict[str, bytes | None]:
     """Each licence text an APK built from this checkout must carry, by its name in the APK, with
-    the bytes it must hold: what the Gradle staging copies, and whatever it leaves out of the
-    project's root documents and the SDL3_ttf texts all the same. The project's documents are
-    the repository's bytes; the SDL3_ttf texts are the pinned checkout's (deps_dir, Gradle's
-    nk.depsDir), or None (present and not empty) without one."""
-    gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
-    sources = {name: (root, source) for root, source, name in apk_licence_steps(gradle)}
-    for name in project_root_documents():
-        sources.setdefault(name, ("repoRoot", name))
+    the bytes it must hold, independent of the Gradle script that stages them: the project's
+    root documents (project_root_documents), the repository's bytes, and the SDL3_ttf texts
+    (SDL3_TTF_LICENCE_TEXTS), the pinned checkout's bytes (deps_dir, Gradle's nk.depsDir), or
+    None (present and not empty) without one. A staging that copies the wrong file under a
+    right name, or stages a text not listed here, fails against it."""
+    expected: dict[str, bytes | None] = {name: (ROOT / name).read_bytes()
+                                         for name in project_root_documents()}
     for source, name in SDL3_TTF_LICENCE_TEXTS:
-        sources.setdefault(name, ("depsDir", source))
-    expected: dict[str, bytes | None] = {}
-    for name, (root, source) in sources.items():
-        if root == "repoRoot":
-            expected[name] = (ROOT / source).read_bytes()
-        else:
-            expected[name] = (deps_dir / source).read_bytes() if deps_dir is not None else None
+        expected[name] = (deps_dir / source).read_bytes() if deps_dir is not None else None
     return expected
+
+
+def aapt_ignores(name: str, is_dir: bool, pattern: str) -> bool:
+    """Whether the Android asset merge leaves out a file or folder of this name under the aapt
+    ignore pattern Gradle's androidResources.ignoreAssetsPattern sets: ':'-separated entries,
+    each optionally marked '!' (left out without a warning) and '<dir>' or '<file>' (folders or
+    files only), matching a whole name, a '<prefix>*' or a '*<suffix>', case-insensitively."""
+    if name in (".", ".."):
+        return True
+    folded = name.casefold()
+    for entry in pattern.split(":"):
+        entry = entry.removeprefix("!")
+        if entry.startswith("<dir>"):
+            if not is_dir:
+                continue
+            entry = entry[len("<dir>"):]
+        elif entry.startswith("<file>"):
+            if is_dir:
+                continue
+            entry = entry[len("<file>"):]
+        if not entry:
+            continue
+        entry = entry.casefold()
+        if len(entry) >= 2 and entry.startswith("*"):
+            if folded.endswith(entry[1:]):
+                return True
+        elif len(entry) >= 2 and entry.endswith("*"):
+            if folded.startswith(entry[:-1]):
+                return True
+        elif folded == entry:
+            return True
+    return False
+
+
+def aapt_ignored_paths(paths: Iterable[str], pattern: str) -> list[str]:
+    """The asset paths (relative to an asset folder, '/'-separated) the pattern leaves out of the
+    APK: a path goes when its file name or any folder above it matches."""
+    ignored = []
+    for path in paths:
+        parts = path.split("/")
+        if any(aapt_ignores(part, index < len(parts) - 1, pattern) for index, part in enumerate(parts)):
+            ignored.append(path)
+    return ignored
 
 
 def apk_licence_problems(apk: Path, expected: Mapping[str, bytes | None]) -> list[str]:
@@ -732,9 +795,9 @@ class AndroidAppContractTests(unittest.TestCase):
         """The APK conveys the program, so it carries the project's licence text (LICENSE, the GNU
         GPL version 3 the whole program is distributed under; the project's own files are
         GPL-3.0-or-later, NOTICE.md) and its notices and credits, as every Windows package does
-        (#4541). The staging copies exactly the project's root documents a package must hold and
-        the six SDL3_ttf texts, each once, read from the code Gradle runs: a step commented out,
-        put under a condition, renamed or filtered is a missing notice."""
+        (#4541). The staging is written to copy exactly the project's root documents a package
+        must hold and the six SDL3_ttf texts, each once, as plain steps (apk_licence_steps says
+        what that does and does not establish; a built APK's check is the decisive one)."""
         gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
         steps = apk_licence_steps(gradle)
         names = [name for _, _, name in steps]
@@ -749,8 +812,56 @@ class AndroidAppContractTests(unittest.TestCase):
         # Nothing in the task changes a staged file's name or bytes, or leaves one out.
         stage = kotlin_code_only(gradle).split('tasks.register<Sync>("stageBundledAssets") {', 1)[1]
         body = stage.split("\n}\n", 1)[0]
-        self.assertNotRegex(body, r"\b(filter|expand|filteringCharset|eachFile|filesMatching|exclude)\b")
+        self.assertNotRegex(body, r"\b(filter|expand|filteringCharset|eachFile|filesMatching|exclude"
+                                  r"|doFirst|doLast|delete)\b")
         self.assertEqual(re.findall(r"\brename\b(?! \{ \"[^\"]*\" \})", body), [])
+
+    def test_the_staging_check_counts_no_copy_gradle_would_not_run_as_written(self) -> None:
+        """A copy of a licence text inside a string literal, under a block, or after a brace-free
+        if or else is not a plain step, so the source check fails; the APK check stays the one
+        that proves what a build ships."""
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        apk_licence_steps(gradle)
+        step = '    from(File(repoRoot, "NOTICE.md")) { into("app/assets/licenses") }\n'
+        self.assertIn(step, gradle)
+        for label, replacement in (
+                ("raw string", '    description = """\n' + step + '    """\n'),
+                ("brace-free if", "    if (false)\n" + step),
+                ("brace-free else", "    if (true) dependsOn(fetchNativeDeps) else\n" + step),
+                ("block", "    if (false) {\n" + step + "    }\n"),
+                ("continued expression", "    val unused = false &&\n" + step)):
+            with self.subTest(label), self.assertRaises(AssertionError):
+                apk_licence_steps(gradle.replace(step, replacement))
+
+    def test_the_asset_pattern_keeps_every_licence_text(self) -> None:
+        """androidResources.ignoreAssetsPattern decides which staged files the asset merge keeps;
+        one that matches a licence text, a font's OFL text or a folder above one leaves it out of
+        every APK while the staging still copies it (#4541). Checked without the SDK, for every
+        licence text the APK must carry under the one pattern the script sets."""
+        code = kotlin_code_only((ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8"))
+        patterns = re.findall(r'\bignoreAssetsPattern\s*=\s*"([^"$]*)"', code)
+        self.assertEqual(len(patterns), 1, "build.gradle.kts sets one asset pattern")
+        self.assertEqual(len(re.findall(r"\bignoreAssetsPattern\b", code)), 1)
+        pattern = patterns[0]
+        fonts = re.search(r"val projectFonts: List<String> = listOf\((.*?)\)", code, flags=re.S)
+        assert fonts is not None
+        notices = [APK_LICENCE_DIR.removeprefix("assets/") + name
+                   for name in [*project_root_documents(), *(name for _, name in SDL3_TTF_LICENCE_TEXTS)]]
+        notices += [f"app/font/{name}-OFL.txt" for name in re.findall(r'"([a-z0-9]+)"', fonts.group(1))]
+        ui = ROOT / "assets" / "fonts" / "ui"
+        notices += ["app/assets/fonts/ui/" + path.relative_to(ui).as_posix()
+                    for path in sorted(ui.rglob("*")) if path.is_file()]
+        self.assertGreaterEqual(sum(path.endswith("OFL.txt") for path in notices), 22)
+        self.assertEqual(aapt_ignored_paths(notices, pattern), [])
+        # The check sees the patterns that would drop them (#4541 review): a folder above the
+        # licence texts, the OFL texts by suffix, one file by name, files only.
+        self.assertEqual(len(aapt_ignored_paths(notices, pattern + ":!LICENSE*")), 9)
+        self.assertEqual(len(aapt_ignored_paths(notices, pattern + ":!*OFL.txt")), 22)
+        self.assertEqual(aapt_ignored_paths(notices, pattern + ":notice.MD"),
+                         ["app/assets/licenses/NOTICE.md"])
+        self.assertEqual(aapt_ignored_paths(notices, pattern + ":<dir>CREDITS.md"), [])
+        self.assertEqual(aapt_ignored_paths(notices, pattern + ":<file>CREDITS.md"),
+                         ["app/assets/licenses/CREDITS.md"])
 
     def test_kotlin_code_only_blanks_comments_and_keeps_literals(self) -> None:
         source = ('val a = "x // y /* z" // gone\n'
@@ -761,6 +872,12 @@ class AndroidAppContractTests(unittest.TestCase):
             'val a = "x // y /* z"' + " " * 8,
             " " * 33 + " val b = '/'",
             'val c = """raw /* kept */""" + "${f("q")' + " " * 11 + '}"'])
+        bare = kotlin_code_only(source, blank_strings=True)
+        self.assertEqual(len(bare), len(source))
+        self.assertEqual(bare.splitlines(), [
+            'val a = "' + " " * 11 + '"' + " " * 8,
+            " " * 33 + " val b = '/'",
+            'val c = """' + " " * 14 + '""" + "' + " " * 20 + '"'])
         with self.assertRaises(ValueError):
             kotlin_code_only("val a = 1 /* open")
 
@@ -768,8 +885,14 @@ class AndroidAppContractTests(unittest.TestCase):
         """apk_licence_problems on a constructed APK: the check every built APK goes through
         (AndroidApkLicenceTextTests) passes a complete one and names each defect of one text."""
         unpinned = apk_expected_licence_texts(None)
-        for name in [*project_root_documents(), *(name for _, name in SDL3_TTF_LICENCE_TEXTS)]:
-            self.assertIn(name, unpinned)
+        # The inventory is the project's root documents and the SDL3_ttf texts, from their own
+        # files: nothing the Gradle script stages adds to it or changes its bytes.
+        self.assertEqual(set(unpinned), {*project_root_documents(),
+                                         *(name for _, name in SDL3_TTF_LICENCE_TEXTS)})
+        for name in project_root_documents():
+            self.assertEqual(unpinned[name], (ROOT / name).read_bytes(), name)
+        with mock.patch(f"{__name__}.apk_licence_steps", side_effect=AssertionError("read Gradle")):
+            self.assertEqual(apk_expected_licence_texts(None), unpinned)
         # The SDL3_ttf texts stand in for the pinned checkout's (a deps_dir).
         complete = {name: text if text is not None else f"{name}: a pinned licence text\n".encode()
                     for name, text in unpinned.items()}
@@ -806,6 +929,9 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertEqual(apk_licence_problems(apk(harfbuzz), unpinned), ["HarfBuzz-COPYING: 0 entries"])
         self.assertEqual(apk_licence_problems(apk(complete, extra=(("README", b"x"),)), complete),
                          ["README: not a licence text the build stages"])
+        # A staging that copies CREDITS.md under NOTICE.md's name ships the wrong notice.
+        swapped = {**complete, "NOTICE.md": complete["CREDITS.md"]}
+        self.assertEqual(apk_licence_problems(apk(swapped), complete), ["NOTICE.md: not the expected text"])
 
     @staticmethod
     def _sdl_orientation_request(hint: str, resizable: bool) -> str:
