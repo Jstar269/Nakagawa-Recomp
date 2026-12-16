@@ -153,14 +153,30 @@ bool nk_platform_available_disk_bytes(const char *path, uint64_t *available) {
     return true;
 }
 
-static bool tree_size_posix(const char *path, uint64_t *bytes) {
+static NkEntryKind inspect_entry_posix(const char *path, uint64_t *size, bool follow) {
     struct stat st;
-    if (lstat(path, &st) != 0) return errno == ENOENT || errno == ENOTDIR;
-    if (S_ISLNK(st.st_mode)) return true;
-    if (!S_ISDIR(st.st_mode)) {
-        if (S_ISREG(st.st_mode)) *bytes += (uint64_t)st.st_size;
-        return true;
-    }
+    if (!path || !*path || !size) return NK_ENTRY_UNKNOWN;
+    if ((follow ? stat(path, &st) : lstat(path, &st)) != 0)
+        return errno == ENOENT || errno == ENOTDIR ? NK_ENTRY_MISSING : NK_ENTRY_UNKNOWN;
+    if (S_ISDIR(st.st_mode)) return NK_ENTRY_DIRECTORY;
+    if (!S_ISREG(st.st_mode)) return NK_ENTRY_OTHER;
+    *size = (uint64_t)st.st_size;
+    return NK_ENTRY_FILE;
+}
+
+NkEntryKind nk_platform_inspect_entry(const char *path, uint64_t *size) {
+    return inspect_entry_posix(path, size, false);
+}
+
+NkEntryKind nk_platform_inspect_target(const char *path, uint64_t *size) {
+    return inspect_entry_posix(path, size, true);
+}
+
+static bool tree_size_posix(const char *path, uint64_t *bytes) {
+    uint64_t size;
+    NkEntryKind kind = nk_platform_inspect_entry(path, &size);
+    if (kind == NK_ENTRY_FILE) *bytes += size;
+    if (kind != NK_ENTRY_DIRECTORY) return kind != NK_ENTRY_UNKNOWN;
     DIR *dir = opendir(path);
     if (!dir) return false;
     struct dirent *ent;
