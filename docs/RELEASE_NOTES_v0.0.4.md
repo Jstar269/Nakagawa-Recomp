@@ -375,29 +375,46 @@ choose **More info** and then **Run anyway**, check that the download is the one
    ```
 
 2. After extracting, open PowerShell in the extracted folder (the one with `bin\` in it).
-   `SHA256SUMS.txt` there lists the SHA-256 of every file in the package. This checks each one and prints any
-   file that does not match, then the number of mismatches, which should be 0:
+   Check the files listed in `SHA256SUMS.txt`. Continue only if the last line starts with `PASS`.
 
    ```powershell
-   $Bad = 0
-   Get-Content .\SHA256SUMS.txt | ForEach-Object {
-       $Hash, $Name = $_ -split '  ', 2
-       if ((Get-FileHash -LiteralPath $Name -Algorithm SHA256).Hash.ToLower() -ne $Hash) { $Name; $Bad++ }
+   try {
+       $Lines = @(Get-Content -LiteralPath .\SHA256SUMS.txt -Encoding UTF8 -ErrorAction Stop)
+       if ($Lines.Count -eq 0) { throw 'SHA256SUMS.txt is empty.' }
+       foreach ($Line in $Lines) {
+           $Hash, $Name = $Line -split '  ', 2
+           if (!$Name -or $Hash -notmatch '^[0-9a-f]{64}$') { throw 'Invalid line in SHA256SUMS.txt.' }
+           $Actual = Get-FileHash -LiteralPath $Name -Algorithm SHA256 -ErrorAction Stop
+           if ($Actual.Hash -ne $Hash) { throw "File does not match: $Name" }
+       }
+       'PASS: All listed files match.'
+   } catch {
+       "FAILED: $_"
    }
-   "Mismatches: $Bad"
    ```
 
 3. With the [GitHub CLI](https://cli.github.com/), check that each executable and DLL under `bin\` was
    built by this repository's release workflow. Each file carries a signed build attestation (SLSA Build
    Level 2). The GitHub CLI needs you to sign in once first (`gh auth login`). Set `$Commit` to the full commit
-   the release page names (the commit the `v0.0.4` tag points at), then check every file under `bin\`:
+   the release page names (the commit the `v0.0.4` tag points at), then check every file under `bin\`.
+   Look for `PASS` on the last line. A single file can pass even if an earlier one failed.
 
    ```powershell
    $Commit = '<the 40-character commit from the release page>'
-   Get-ChildItem .\bin -Recurse -File | ForEach-Object {
-       gh attestation verify $_.FullName --repo Jstar269/Nakagawa-Recomp `
-           --signer-workflow Jstar269/Nakagawa-Recomp/.github/workflows/provenance-attestation.yml `
-           --source-ref refs/heads/main --source-digest $Commit
+   try {
+       $Files = @(Get-ChildItem -LiteralPath .\bin -Recurse -File -Force -ErrorAction Stop)
+       if ($Files.Count -eq 0) { throw 'No files found in bin.' }
+       $Failed = 0
+       foreach ($File in $Files) {
+           gh attestation verify $File.FullName --repo Jstar269/Nakagawa-Recomp `
+               --signer-workflow Jstar269/Nakagawa-Recomp/.github/workflows/provenance-attestation.yml `
+               --source-ref refs/heads/main --source-digest $Commit
+           if ($LASTEXITCODE -ne 0) { $Failed++ }
+       }
+       if ($Failed) { throw "Files that failed verification: $Failed of $($Files.Count)." }
+       'PASS: All files in bin verified.'
+   } catch {
+       "FAILED: $_"
    }
    ```
 

@@ -105,6 +105,15 @@ static const PlayerUiCompatibilityRecord s_compatibility_records[] = {
     {"UCUS-98701", "Boots to a named boundary", PLAYER_UI_TIER_PLAYABLE,
      NK_UI_STR(ADAPTER_COMPAT_HST_MATCHES_AND_STORY),
      NK_UI_STR(ADAPTER_COMPAT_HST_LOAD_AUDIO)},
+    /* These reports describe specific runs without assigning a player tier. */
+    {"ULUS10390", "Experimental", PLAYER_UI_TIER_NONE,
+     NK_UI_STR(ADAPTER_COMPAT_ELITE_BESPIN), NK_UI_STR(ADAPTER_COMPAT_ELITE_LIMITS)},
+    {"ULUS-10390", "Experimental", PLAYER_UI_TIER_NONE,
+     NK_UI_STR(ADAPTER_COMPAT_ELITE_BESPIN), NK_UI_STR(ADAPTER_COMPAT_ELITE_LIMITS)},
+    {"UCUS98744", "Experimental", PLAYER_UI_TIER_NONE,
+     NK_UI_STR(ADAPTER_COMPAT_LBP_TUTORIAL), NK_UI_STR(ADAPTER_COMPAT_LBP_SAVE)},
+    {"UCUS-98744", "Experimental", PLAYER_UI_TIER_NONE,
+     NK_UI_STR(ADAPTER_COMPAT_LBP_TUTORIAL), NK_UI_STR(ADAPTER_COMPAT_LBP_SAVE)},
     {"PAC-MAN Championship Edition", "Partially works", PLAYER_UI_TIER_NONE,
      NK_UI_STR(ADAPTER_COMPAT_PACMAN_FIRST_STAGE),
      ""}
@@ -1075,8 +1084,7 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
         case VIEW_INSPECTING: model.kind = PLAYER_UI_DISC_CHECKING; break;
         case VIEW_SUPPORTED_TITLE: model.kind = PLAYER_UI_DISC_SUPPORTED; break;
         case VIEW_EXPERIMENTAL_TITLE:
-            /* A disc on the compatibility list is found, not untested, as its
-               title page's PLAYABLE says. */
+            /* A disc with a recorded result is found even without a rating. */
             model.kind = blocking != NULL ? PLAYER_UI_DISC_BLOCKED
                 : player_ui_unrecorded_experimental(game) ? PLAYER_UI_DISC_UNTESTED
                 : PLAYER_UI_DISC_SUPPORTED;
@@ -1945,6 +1953,8 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
     }
     model.scope_title = input_settings_is_title_scope(input);
     model.offer_scope = player_app_selected_disc_id(app) != NULL;
+    model.offer_touch_pad = nk_platform_host_kind() == NK_HOST_ANDROID;
+    model.touch_pad_on = !input->profile.touch_pad_off;
     if (model.scope_title) {
         snprintf(player->pad_scope, sizeof(player->pad_scope), NK_UI_STR(ADAPTER_CONTROL_SCOPE_GAME),
                  input_settings_scope_label(input));
@@ -3958,17 +3968,9 @@ static const char *player_ui_compatibility_category_label(const char *category) 
     return category;
 }
 
-/* The title's compatibility record: its player tier, what to expect and its
-   known issues, in plain words. Returns the docs/COMPATIBILITY.md category for
-   the developer view. A title with no record gets a sentence for its general
-   state and the tier its category maps to. */
-static const char *player_ui_compatibility_words(const GameRecord *game, const char **expect,
-                                                 const char **known_issues,
-                                                 PlayerUiTier *record_tier) {
-    *expect = NK_UI_STR(ADAPTER_COMPAT_NO_TEST);
-    *known_issues = "";
-    *record_tier = PLAYER_UI_TIER_NONE;
-    if (game == NULL) return "Untested";
+/* A measured Experimental result can have a record without a player tier. */
+static const PlayerUiCompatibilityRecord *player_ui_compatibility_record(const GameRecord *game) {
+    if (game == NULL) return NULL;
     for (size_t i = 0u;
          i < sizeof(s_compatibility_records) / sizeof(s_compatibility_records[0]);
          ++i) {
@@ -3978,11 +3980,30 @@ static const char *player_ui_compatibility_words(const GameRecord *game, const c
              strcmp(game->disc_id, s_compatibility_records[i].key) == 0) ||
             (game->title_name[0] != '\0' &&
              strcmp(game->title_name, s_compatibility_records[i].key) == 0)) {
-            *expect = s_compatibility_records[i].expect;
-            *known_issues = s_compatibility_records[i].known_issues;
-            *record_tier = player_ui_record_tier(&s_compatibility_records[i]);
-            return s_compatibility_records[i].category;
+            return &s_compatibility_records[i];
         }
+    }
+    return NULL;
+}
+
+/* The title's compatibility record: its player tier, what to expect and its
+   known issues, in plain words. Returns the docs/COMPATIBILITY.md category for
+   the developer view. A title with no record gets a sentence for its general
+   state and the tier its category maps to. */
+static const char *player_ui_compatibility_words(const GameRecord *game,
+                                                 const PlayerUiCompatibilityRecord *record,
+                                                 const char **expect,
+                                                 const char **known_issues,
+                                                 PlayerUiTier *record_tier) {
+    *expect = NK_UI_STR(ADAPTER_COMPAT_NO_TEST);
+    *known_issues = "";
+    *record_tier = PLAYER_UI_TIER_NONE;
+    if (game == NULL) return "Untested";
+    if (record != NULL) {
+        *expect = record->expect;
+        *known_issues = record->known_issues;
+        *record_tier = player_ui_record_tier(record);
+        return record->category;
     }
     if (game->is_experimental) {
         if (game->status == NK_STATUS_BOOTS || game->status == NK_STATUS_PLAYABLE) {
@@ -4033,16 +4054,8 @@ static bool player_ui_has_seen_boot(const GameRecord *game) {
                             game->status == NK_STATUS_PLAYABLE);
 }
 
-/* An experimental entry nobody has recorded a result for. A disc with a
-   compatibility record (a catalogued game whose title settings are local,
-   such as Hot Shots Tennis) is not called Untested beside its PLAYABLE. */
 static bool player_ui_unrecorded_experimental(const GameRecord *game) {
-    const char *expect;
-    const char *known_issues;
-    PlayerUiTier record_tier;
-    if (game == NULL || !game->is_experimental) return false;
-    (void)player_ui_compatibility_words(game, &expect, &known_issues, &record_tier);
-    return record_tier == PLAYER_UI_TIER_NONE;
+    return game != NULL && game->is_experimental && player_ui_compatibility_record(game) == NULL;
 }
 
 /* `unrecorded`: the title is an experimental entry nobody has recorded a result for
@@ -4227,9 +4240,10 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     game = &app->games[index];
     /* One compatibility lookup for the title: its words and tier, and whether it is
        an experimental entry nobody has recorded (player_ui_unrecorded_experimental). */
+    const PlayerUiCompatibilityRecord *record = player_ui_compatibility_record(game);
     compatibility_category = player_ui_compatibility_words(
-        game, &out->compatibility_expect, &out->compatibility_known_issues, &record_tier);
-    unrecorded = game->is_experimental && record_tier == PLAYER_UI_TIER_NONE;
+        game, record, &out->compatibility_expect, &out->compatibility_known_issues, &record_tier);
+    unrecorded = game->is_experimental && record == NULL;
     package_status = player_app_cached_runtime_package_status(app, game);
     package_ready = player_app_cached_game_has_runtime(app, game);
     checking = player_app_runtime_package_check_pending(app, game);
