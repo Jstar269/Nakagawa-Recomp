@@ -10,8 +10,9 @@
 
 /* *
  * The PRX import table maps each .sceStub.text stub to a (library, NID); tools/imports.py
- * resolves it and the codegen emits sr_syscall(s, NID) in each stub. A handler reads its
- * arguments from $a0-$a3 (and the stack for further args) and returns the $v0 value.
+ * resolves it and the codegen emits sr_syscall(s, NID) in each stub. A handler reads arguments
+ * 1-4 from $a0-$a3, 5-8 from $t0-$t3 (MIPS EABI; stack_arg in hle_internal.h) and the ninth
+ * onward from the stack, and returns the $v0 value.
  *
  * The kernel object identifiers (thread/block UIDs) and allocation addresses PPSSPP returns
  * come from its own boot-time allocators, so they are not reproducible here without simulating
@@ -4860,7 +4861,8 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
         {
             const char *nm = sr_nid_name(nid);
             fprintf(stderr, "HLE: unimplemented nid 0x%08x (%s) (thread uid 0x%x)\n"
-                            "     -> add a handler in src/rt/hle.c: sr_hle_register(0x%08xu, \"%s\", h_...);\n",
+                            "     -> add a handler in its subsystem's src/rt/hle_<subsystem>.c: "
+                            "sr_hle_register(0x%08xu, \"%s\", h_...);\n",
                     nid, nm ? nm : "unknown", sched_current_uid(), nid, nm ? nm : "sceUnknown");
             hle_record_unsupported_import_stop(nid, nm);
         }
