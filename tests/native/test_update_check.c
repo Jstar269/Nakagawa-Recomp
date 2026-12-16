@@ -353,6 +353,11 @@ static void test_versions(void) {
        development build that calls itself 0.1.0-dev still ranks above it. */
     assert(compare("0.0.3", "0.0.4") < 0);
     assert(compare("0.1.0-dev", "0.0.4") > 0);
+    /* Older players and pre-release builds see the full release as newer. */
+    assert(compare("0.0.4", "v0.1.0") < 0);
+    assert(compare("0.1.0-dev", "v0.1.0") < 0);
+    assert(compare("0.1.0-rc.1", "v0.1.0") < 0);
+    assert(compare("0.1.0", "v0.1.0") == 0);
     printf("[UPDATE_CHECK_TEST] versions: PASS\n");
 }
 

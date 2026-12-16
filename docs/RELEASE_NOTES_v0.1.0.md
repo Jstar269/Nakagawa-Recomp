@@ -3,15 +3,118 @@
 
 # Nakagawa Recomp v0.1.0 Release Notes
 
-Status: DRAFT. v0.1.0 is not released. This draft records the player stability policy; the full change list and
-release qualification are tracked in [#2752](https://github.com/Jstar269/Nakagawa-Recomp/issues/2752).
-For the published release, see the [v0.0.4 release notes](RELEASE_NOTES_v0.0.4.md).
-The evidence the release must publish has its own unfilled form, the [v0.1.0 release evidence](RELEASE_EVIDENCE_v0.1.0.md).
+Status: CURRENT. These notes cover the first full release of Nakagawa Recomp. The
+[release checklist](https://github.com/Jstar269/Nakagawa-Recomp/issues/2752) and
+[evidence form](RELEASE_EVIDENCE_v0.1.0.md) track the checks on the frozen build.
+
+## What's new since v0.0.4
+
+Desktop games now share one Memory Stick. The player copies your old saves and keeps the originals.
+You can [bring in a save from an older version](#your-saves-on-desktop) and see which copies it kept.
+Queued builds can continue after the build tools finish downloading. The
+[player stability policy](#player-stability-policy) explains what happens to your files when you update.
+
+You supply your own games. To try the Windows player without a game, extract the ZIP, start
+`bin\nakagawa_player.exe` and pick a demo under **Test this PC**.
+[Your first game on Windows](FIRST_GAME.md) walks you through adding a disc and building a game.
+
+Nakagawa works offline by default. Checking for updates, fetching missing build tools, cover art, cheats,
+online play and RetroAchievements are opt-in. RetroAchievements supports Casual Mode (softcore) only.
+[Network use](SETUP.md#network-use) lists the connections and when they happen.
+
+## Updating from v0.0.4 or earlier
+
+**Download v0.1.0 by hand**, including if you use v0.0.3. Earlier players lack the key needed to download
+an update. Close the game and player, back up your data and extract the new ZIP into a new folder.
+A normal Windows install finds your profile. If you use `portable.txt`, follow the
+[portable update steps](FIRST_GAME.md#8-update-without-leaving-your-data-behind) before starting the new player.
+Use **Rebuild all** for older packages. Keep the old folder and backup until you have checked your saves.
+
+## Checking your download
+
+Windows code signing is planned for v0.2.0. The v0.1.0 Windows program has no publisher signature, so
+SmartScreen may say **Windows protected your PC**. Leave protection on. If your antivirus reports a
+detection, stop and report it. If a check below fails, do not run the file.
+
+1. Get `nakagawa-recomp-0.1.0-windows-x64.zip` and its `.sha256` file from the
+   [v0.1.0 release page](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.1.0).
+   In PowerShell in the download folder, run the following command. Compare the result with the first
+   value in the checksum file before extracting the ZIP.
+
+   ```powershell
+   (Get-FileHash -LiteralPath .\nakagawa-recomp-0.1.0-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+   ```
+
+2. In PowerShell in the extracted folder, check every listed file. Look for **PASS**.
+
+   ```powershell
+   & {
+       $ErrorActionPreference = 'Stop'
+       $Lines = @(Get-Content -LiteralPath .\SHA256SUMS.txt -Encoding UTF8)
+       if (!$Lines.Count) { throw 'Empty file list' }
+       foreach ($Line in $Lines) {
+           $Hash, $Name = $Line -split '  ', 2
+           if (!$Name -or $Hash -notmatch '^[0-9a-f]{64}$') { throw 'Invalid file list' }
+           if ((Get-FileHash -LiteralPath $Name -Algorithm SHA256).Hash -ne $Hash) { throw "Mismatch in $Name" }
+       }
+       'PASS'
+   }
+   ```
+
+3. To check the build record, sign in with the [GitHub CLI](https://cli.github.com/) and replace the
+   placeholder below with the full commit from the release page. Run this from the same folder.
+   It checks the player and the other files in `bin`. Look for **PASS** at the end.
+
+   ```powershell
+   & {
+       $ErrorActionPreference = 'Stop'
+       $Commit = '<40-character release commit>'
+       if ($Commit -notmatch '^[0-9a-f]{40}$') { throw 'Enter the release commit' }
+       $Files = @(Get-ChildItem -LiteralPath .\bin -Recurse -File -Force)
+       if (!$Files.Count) { throw 'Empty bin folder' }
+       foreach ($File in $Files) {
+           gh attestation verify $File.FullName --repo Jstar269/Nakagawa-Recomp `
+               --signer-workflow Jstar269/Nakagawa-Recomp/.github/workflows/provenance-attestation.yml `
+               --source-ref refs/heads/main --source-digest $Commit
+           if ($LASTEXITCODE) { throw "Build check failed for $File" }
+       }
+       'PASS'
+   }
+   ```
+
+## What works and known limits
+
+The [compatibility table](COMPATIBILITY.md#title-compatibility) records earlier play tests.
+The [performance baselines](COMPATIBILITY.md#release-performance-baselines) use timed sections of play on a PC.
+These figures describe those runs only.
+
+### Hot Shots Tennis: Get a Grip (UCUS-98701)
+
+**Playable.** Earlier tests covered full matches and Story Mode. Sound effects can drop out while the game
+loads. Ace targets 60 game updates a second and remains Experimental pending the timing checks.
+
+TODO(freeze): Report frames per second on the named PC from first serve through three points in the v0.1.0 Authentic run (#1296).
+
+TODO(freeze): Report pass or fail for sound gaps during loading in the v0.1.0 audio run (#1296).
+
+TODO(freeze): Give the v0.1.0 idle-PC Ace update rates for menus, title and matches, event timing and Experimental verdict (#1732).
+
+TODO(freeze): Give the v0.1.0 font comparison with the PPSSPP software renderer, labelled "PPSSPP-derived, not PSP-measured" (#1300).
+
+TODO(freeze): Count remaining title-specific code in the frozen source and confirm the patch count on the v0.1.0 game run (#363).
+
+### LittleBigPlanet (UCUS-98744)
+
+**Experimental.** Disc 2.00 reached the start of the first tutorial in an earlier test. Disc 1.00 stays on
+the loading screen with a save from 2.00. Whether a PSP behaves the same way is unknown.
+
+TODO(freeze): Record the v0.1.0 disc 2.00 launcher run's rating, furthest point, frame rate and actual `COMPAT_PATCH_REPORT: fired` count (#1892).
 
 ## Android ARM64 (Experimental)
 
-The APK includes only the launcher, with no games or demos. You need an ARM64 device with Android 10 or later
-and Vulkan 1.1. To try a PSP game you own, build it on a PC with the Android Native Development Kit (NDK).
+Android support is rough around the edges. The APK includes only the launcher, with no games or demos.
+You need an ARM64 device with Android 10 or later and Vulkan 1.1. To try a PSP game you own, build it on a PC
+with the Android Native Development Kit (NDK).
 
 1. Install the signed ARM64 APK from this release's assets if it is available. Check its SHA-256 against
    the adjacent checksum first. Do not uninstall an existing copy to get around an update error.
@@ -43,9 +146,9 @@ Local backups stay inside the app: there is no in-app export to a PC. The
 [Android handheld walkthrough](ANDROID_DEVELOPMENT.md#play-on-an-android-handheld-experimental) covers the two
 transfer folders, controller and touch controls, how to quit, and what to keep before changing installs.
 
-## Linux x64 archive (if published)
+## Linux x64 archive (Experimental)
 
-1. If the release includes `nakagawa-recomp-<version>-linux-x64.tar.gz`, check it against its `.sha256`.
+1. If the release includes `nakagawa-recomp-0.1.0-linux-x64.tar.gz`, check it against its `.sha256`.
    Extract it to a new folder on a Linux filesystem. In a desktop session, run `bin/nakagawa_player`
    from that folder. Use the player archive, not GitHub's source archive or a workflow bundle.
 2. This route needs x86_64 Linux, glibc 2.39 or newer and a working Vulkan 1.1-capable driver and loader.
