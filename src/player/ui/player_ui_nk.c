@@ -2238,6 +2238,11 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
     model.first_row = player->queue_first;
     model.total = total;
     model.paused = queue->active && queue->paused;
+    /* The queue can be reordered or emptied while it waits. Only promise a
+       retry for the same game if it still comes first. */
+    model.tools_cancelled = model.paused && total > 0u &&
+        app->prerequisites.phase == PLAYER_PREREQ_CANCELLED &&
+        player_app_prereq_resume_game(app) == list_games[0];
     model.held = player_app_build_queue_held(app);
     model.building = total > 0u && queue->entries[list[0]].state == PLAYER_REBUILD_ACTIVE;
     model.logical_width = scale.logical_w;

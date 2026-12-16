@@ -397,6 +397,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_BUILD_BUILD_HELP "The game is translated and compiled on this PC. The first build takes a while."
 #define NK_UI_EN_BUILD_MOVE "Move"
 #define NK_UI_EN_BUILD_QUEUE_HEADING "Build queue"
+#define NK_UI_EN_BUILD_QUEUE_TOOLS_CANCELLED "You cancelled the build tools request. Resume asks again for the same game."
 #define NK_UI_EN_BUILD_QUEUE_EMPTY_FORMAT "%s"
 #define NK_UI_EN_BUILD_QUEUE_EMPTY "Nothing is waiting to build"
 #define NK_UI_EN_BUILD_QUEUE_SINGLE_FORMAT "%s"
