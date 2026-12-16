@@ -11,9 +11,9 @@ builds exist for development (below), but a successful object compile is not the
 | Thread coroutines | Win32 fibers on Windows; `ucontext` plus `mmap` on glibc/musl POSIX; on Android (bionic has no `swapcontext`) and macOS (where it is deprecated) a stack-switch routine for x86-64 System V and AArch64, also selectable elsewhere with `SR_CORO_BACKEND_ASM` (`make coro-selftest-asm`); it is spelled for ELF and Mach-O, and `tools/test_native_host_backends.py` cross-assembles it for both | macOS still needs a stack-bounds query in place of `pthread_getattr_np`, and `_DARWIN_C_SOURCE` for the `mmap` flags, before the backend builds there (#329). Consoles need a supported platform backend behind `sr_coro`. |
 | Window, input, and presentation | The SDL3/Vulkan presenter is host-neutral and is the only presenter on a host without Win32/GDI; GDI, Win32 input and the message pump are `_WIN32`-only behind the same `gui_*` API | Keep the SDL path portable and the GDI path in the Windows backend. |
 | Audio | SDL3 audio stream | Portable in principle; validate device lifecycle, latency, and suspend/resume on each platform. |
-| Video decode | The common project-authored PSMF producer owns stream demux and AU boundaries; Windows uses Media Foundation; elsewhere the pinned, vendored FFmpeg n4.4 H.264 decoder subset (`src/rt/h264_ffmpeg_sub/`, LGPL-2.1-or-later, generic C, statically linked, no system FFmpeg) is the default `sr_h264` backend, and `H264_FFMPEG=0` keeps the fail-closed null backend | Android needs a build of the same subset for its ABI; validate decode speed on target devices (the C-only DSP paths are slower than SIMD). |
-| HLE host services | `hle.c`'s host-path layer has Win32 and POSIX branches; the remaining platform calls are moving onto `nk_platform` | Move the remaining filesystem, clock/timezone, sleep and process-exit services onto the platform layer; `tools/test_platform_seam.py` pins the branch counts. |
-| On-screen keyboard | `osk_win.c` (Win32 dialog, `wchar_t` interface) and the project-authored in-window `osk_overlay.c` SDL path | Change the seam to explicit UTF-16 code units and provide mobile/platform UI backends; `osk_overlay` already covers the SDL path. |
+| Video decode | The common project-authored PSMF producer owns stream demux and AU boundaries; Windows uses Media Foundation; elsewhere the pinned, vendored FFmpeg n4.4 H.264 decoder subset (`src/rt/h264_ffmpeg_sub/`, LGPL-2.1-or-later, generic C, statically linked, no system FFmpeg) is the default `sr_h264` backend, and `H264_FFMPEG=0` keeps the fail-closed null backend | Android already builds the same subset for its ABI inside each title runtime (`nk_add_title_runtime` in `CMakeLists.txt`); validate decode speed on target devices (the C-only DSP paths are slower than SIMD). |
+| HLE host services | `hle.c`'s host-path layer has Win32 and POSIX branches; the remaining platform calls are moving onto `nk_platform` | Move the remaining filesystem, clock/timezone, sleep and process-exit services onto the platform layer. `tools/test_platform_seam.py` pins branch counts only in `src/player`, `src/core` and `src/ui`, so the `src/rt/hle.c` layer is a manual-review item. |
+| On-screen keyboard | The project-authored in-window keyboard: `osk_overlay.c` is pure C (state machine and session; no host window, SDL or Win32) and `osk_overlay_paint.c` draws it over the SDL3/Vulkan window, on Windows too whenever that presenter can draw it. `osk_win.c` (modal Win32 dialog, `wchar_t` interface) is the Windows-only fallback where it cannot (`osk_text_entry.h`) | Change the seam to explicit UTF-16 code units and provide mobile/platform UI backends; the overlay already covers every host with the SDL3/Vulkan presenter. |
 | Savedata and ISO access | Already contain Windows/POSIX branches | Consolidate them into the same host filesystem layer and test path/case semantics. |
 | Build and packaging | GNU Make plus PowerShell is the canonical Windows build; `CMakeLists.txt` builds the player with `BUILD_PLAYER` and covers the Linux and Android flows. Windows library names, SDK paths, and `.exe`/DLL packaging remain. | Keep the Windows flow green while the CMake definition reaches equivalent targets. |
 | Diagnostic tooling | Some live process inspection is Windows-only | Keep it optional; ports need not block on debugger feature parity. |
@@ -28,7 +28,8 @@ caller:
 - `src/core/nk_platform.h`, with `nk_platform_win32.c`, `nk_platform_posix.c` and, on the New 3DS,
   `nk_platform_n3ds.c`, owns paths and the per-user folders, file primitives, process spawn and
   window fronting, the executable path, UTF-8 `main` arguments, the GUI program's standard streams,
-  the system UI font, the SDL3_ttf library names, path-name comparison, and `nk_platform_host_kind()`.
+  the system UI font lookup, path-name comparison, and `nk_platform_host_kind()`. The SDL3_ttf library
+  names are not on the seam: they live in `src/ui/nk_ui_ttf.c` and `src/rt/overlay/overlay_host.c`.
 - `src/player/player_host.h` and `player_host.c` own the launcher pieces that need SDL: the file
   pickers and their filters, showing a folder in the file manager, the window icon, and every
   message box, which `SR_WINDOW_HIDDEN` sends to standard error instead of the desktop
@@ -49,8 +50,11 @@ its reason.
 
 What the seam does not cover, by file: `package_builder.c` (tool discovery and the Windows
 prerequisite download), `setup_staging.c` (PPSSPP folder discovery and wide file calls), the
-`settings.json` and `library.json` writers' durable replace, and the file-local UTF-8 file
-primitives that `nk_platform.h` lists for units built without the platform layer.
+durable replace of `library.json` (`nk_library.c` calls Win32 `MoveFileExW` directly; the
+input-profile and title-manifest writers do the same), and the file-local UTF-8 file
+primitives that `nk_platform.h` lists for units built without the platform layer. The
+`settings.json` writer is on the seam: it uses `nk_platform_sync_file` and `nk_rename_utf8`.
+The `ALLOWLIST` in `tools/test_platform_seam.py` holds the complete list, with each reason.
 
 ## Port steps and status
 
@@ -67,7 +71,8 @@ primitives that `nk_platform.h` lists for units built without the platform layer
    canonical Windows build.
 2. Split portable SDL3 GUI code from the GDI fallback.
 3. Introduce host filesystem, time, sleep, and OSK interfaces; implement POSIX backends. The platform
-   layer and its POSIX backend exist (`src/core/nk_platform_posix.c`); the files listed above are not on it.
+   layer and its POSIX backend exist (`src/core/nk_platform_posix.c`); `package_builder.c`,
+   `setup_staging.c` and the `library.json` writer, listed above, are not on it.
 4. Validate the H.264 backend on Linux: the vendored FFmpeg decoder subset is the default off Windows
    (see the decision record below).
 5. Link and run headless smoke tests, then visually validate SDL3/Vulkan and audio on Linux. The headless
@@ -146,9 +151,13 @@ The Lite bring-up target compiles the pinned PSPSDK `gu-cube` sample to native A
 uses the software GE for the top screen. The sample source and its lock are described in
 [Homebrew corpus](COMPATIBILITY.md#homebrew-corpus). Build from the repository root in a
 POSIX shell with devkitARM, 3dstools and the pinned PSPDEV installed. The Make variables
-`LITE_CTRU` and `LITE_SDL_PREFIX` select the target SDK libraries. This build uses libctru
-2.7.1 and the 3DS build of SDL 3.4.20. Both prefixes need their `include` and `lib`
-directories. The libctru prefix also supplies the SMDH icon.
+`LITE_CTRU` and `LITE_SDL_PREFIX` select the target SDK libraries; `DEVKITPRO` locates devkitARM
+and the 3dstools. `mk/lite_3ds.mk` defaults them to the libctru 2.7.1 prefix and the 3DS build of
+SDL 3.4.22 (the `sdk/libctru-2.7.1-prefix` and `sdk/sdl3-3ds-3.4.22-ctru2.7.1` folders under
+`build/lite-3ds`). The SDL pins differ by host: the Windows MSYS2 package is 3.4.20-1
+(`assets/prereq_manifest.json`), and the Linux source builds and the 3DS prefix are 3.4.22.
+The SDL prefix needs its `include` and `lib` directories, and the libctru prefix supplies the
+SMDH icon (`default_icon.png`).
 
 ```sh
 make -j4 -f mk/lite_3ds.mk lite-3ds
@@ -259,8 +268,14 @@ build is Experimental and slow; speed is not a gate.
 
 ## Renderer seam (#3493)
 
-**Status: design.** This section describes the Vulkan implementation at `69362fdc2` and the
-sequence for adding a second renderer. The Vulkan route is the compatibility reference for
+**Status: R0 is implemented as an opt-in build (`GE_RENDERER_SEAM=1` for Make,
+`NK_GE_RENDERER_SEAM` for CMake; [#3532](https://github.com/Jstar269/nakagawa-recomp/pull/3532)),
+and the OpenGL presenter of stage 1 exists as a unit with its own tests but no caller
+(`src/rt/gpu_gl/gl_present.c`, [#3600](https://github.com/Jstar269/nakagawa-recomp/pull/3600)).
+R1, R2 and the later OpenGL stages are design.** This section describes the Vulkan
+implementation as it stood when the plan was written, and the sequence for adding a second
+renderer. Its code citations name functions, not line numbers, so they stay findable as the
+files change. The Vulkan route is the compatibility reference for
 the refactor. The software GE and measured PSP fixtures define the guest-visible contract.
 OpenGL support and fixed-function support have their own acceptance gates.
 
@@ -271,22 +286,30 @@ OpenGL support and fixed-function support have their own acceptance gates.
   and points to the selected GPU. The opt-in `tnl_prim` hook passes a separately admitted
   transform-mode PRIM. The Vulkan hooks read live `GeState` and use its serial to key cached
   state. `ge.c` supplies the texture and mip-level decoders for swizzled, indexed and compressed
-  guest textures. See `src/rt/ge_shared.h:312-371` and `src/rt/ge.c:833,3182,8526`.
+  guest textures. See `GeGpuHooks` in `src/rt/ge_shared.h` and `ge_set_gpu_hooks`,
+  `ge_state_serial`, `ge_decode_tex_rgba` and `ge_run_list` in `src/rt/ge.c`.
 - **Runtime to GE renderer.** The display HLE, GUI and replay call `gegpu_*` directly for
   guest flip accounting, image presentation, snapshot synchronization, capture and replay
   reset. The Vulkan implementation installs its hooks after initialization succeeds and
   unregisters them on teardown. Replay already drives software and GPU through the same GE
   list reader but names the Vulkan lifecycle and materialization functions. See
-  `src/rt/gpu_sdl3vk/ge_gpu.h:35-112`, `src/rt/gpu_sdl3vk/ge_gpu.c:10737,11402-11434`,
-  `src/rt/hle_display.c:148,371,425` and `src/rt/ge_replay.c:451-478,1179-1193`.
+  `gegpu_init`, `gegpu_shutdown`, `gegpu_sync_guest_fb` and `gegpu_note_guest_flip`
+  (declared in `src/rt/gpu_sdl3vk/ge_gpu.h`), the `k_hooks` table and its `ge_set_gpu_hooks`
+  calls in `src/rt/gpu_sdl3vk/ge_gpu.c`, `snapshot_sync_ok`, `display_present_active` and
+  `route_sync_fb` in `src/rt/hle_display.c` (its `DISPLAY_*` macros pick the renderer table),
+  and `fbd_pass` and the replay `main` in `src/rt/ge_replay.c`.
 - **Window host and presenter.** `sdl3vk.c` owns the SDL window, input and event pumping,
   the Vulkan surface/device/swapchain, CPU-image upload, GPU-image blits, capture and recording
   readbacks, and callbacks for Vulkan-specific UI and presentation effects. The window is
   created with graphics API-specific flags and the presenter owns surface and swapchain
   recovery. The window and renderer can have different lifetimes. The GUI also uses held
   frames, pause overlay, completion serials and a separate offscreen path. See
-  `src/rt/gpu_sdl3vk/sdl3vk.c:1064,2070-2172,3081-3223,3860-3960`,
-  `src/rt/gpu_sdl3vk/sdl3vk.h:179-205,243-292` and `src/rt/gui.c:2271,2364-2423,2995-3116`.
+  `sdl3vk_create_window`, `sdl3vk_init`, `sdl3vk_poll`, `present_common` and `sdl3vk_shutdown`
+  in `src/rt/gpu_sdl3vk/sdl3vk.c`; `sdl3vk_set_ui_pass`, `sdl3vk_set_show_pass`,
+  `sdl3vk_present_rgba_ex`, `sdl3vk_present_image`, `sdl3vk_wait_image`,
+  `sdl3vk_renderer_terminal` and `SDL3VK_PRESENT_DISPLAY_BUSY` in `sdl3vk.h`; and
+  `gui_ace_vblank`, `gui_present`, `gui_pause_enter`, `gui_pause_leave` and
+  `gui_pause_busy_reason` in `src/rt/gui.c`.
 
 ### R0. Dispatch through the selected GE renderer
 
@@ -367,8 +390,10 @@ software fallback. The decision also specifies destination access (none, snapsho
 named generation/rectangle or ordered read-modify-write) and depth-order guarantees. Use
 prepared triangles for supported sprite, line and point paths. For example, the current
 GE/Vulkan interface routes antialiased non-clear lines through software. Retain that behavior
-while any hardware equivalent remains unproved. See `src/rt/gpu_sdl3vk/ge_gpu.c:2777,8743,8954,9046`
-and `src/rt/gpu_sdl3vk/ge_gpu_selftest.inc:7532-7539`.
+while any hardware equivalent remains unproved. See `gpu_state_unsupported_reason`, `line_forced`,
+`batch_reads_dst`, `append_stencil_passes` and `software_fallback_handover` in
+`src/rt/gpu_sdl3vk/ge_gpu.c`, and `coherence_run_fallback_reasons` (its antialiased-line cases) in
+`src/rt/gpu_sdl3vk/ge_gpu_selftest.inc`.
 
 The driver supplies opaque images, upload/copy/blit, submission, and poll/wait for reads.
 Inputs and outputs use explicit dimensions, rectangles and row pitch. Authentic colour
@@ -385,27 +410,32 @@ affect admission for each draw.
   colour/depth identities. GE depth uses the canonical ZBP and effective stride, and the
   guest address XOR is applied after adding the byte offset. A hardware rectangle needs
   proof for a stride smaller than the draw extent. Only writes that can affect depth may
-  give the renderer a newer depth surface. See `src/rt/ge.c:1170-1318,1468-1593`.
+  give the renderer a newer depth surface. See `zbuf_stride`, `ge_zbuf_guest_span_bounds`,
+  `ge_zbuf_guest_address`, `ge_zbuf_prepare_current`, `ge_zbuf_materialize_current`,
+  `ge_zbuf_note_write`, `zbuf_write_px` and `ztest_compare_px` in `src/rt/ge.c`.
 - Core owns the latest usable guest or device copy, dirty spans, generation and readback
   obligations. A CPU partial store cannot replace unrelated newer GPU pixels. A delayed
   completion may commit only to the original image/generation and may not overwrite the
   later CPU write. Keep the only newer copy on failed readback, failed handover or eviction.
   Preserve the Vulkan rules across a stride or format change. Above 1x, authoritative guest
-  colour and depth use the top-left device sample of the guest pixel. See
-  `src/rt/gpu_sdl3vk/ge_gpu.c:1947-2057,3607-3657,4346-4388,10001-10146`.
+  colour and depth use the top-left device sample of the guest pixel. See `target_descriptor`,
+  `readback_discard_target`, `target_readback_span`, `target_submit_before_destroy`,
+  `target_rekey` and `hook_vram_read` in `src/rt/gpu_sdl3vk/ge_gpu.c`.
 - Submit preceding writes and synchronize destination colour and the current depth surface
   before handing a declined draw to software. Separate an admission decision from execution:
   a command refused before any write can use coherent fallback. A failed submission that
   might have written cannot safely replay the same primitive in software. Keep a named
   failure rather than show stale content or draw a blended primitive twice. Preserve the
-  current hook/result translation. See `src/rt/gpu_sdl3vk/ge_gpu.c:9046-9092`.
+  current hook/result translation. See `software_fallback_handover` in
+  `src/rt/gpu_sdl3vk/ge_gpu.c`.
 - Snapshot sampling follows ordered earlier writes. Split overlapping destination-reading
   primitives as required and let mutually exclusive passes of one primitive share its
   pre-primitive snapshot. Preserve texture feedback, stencil-in-alpha and depth alias rules.
   A GPU-authoritative D16 attachment needs exact upload and readback before admitting a
   depth-using draw. A later fallback, guest load/store, eviction or capture may need it before
-  the next present. Start colour-only if depth transfer has yet to qualify. See
-  `src/rt/gpu_sdl3vk/ge_gpu.c:2947,3448-3511,4477-4544,8743,8828-8843`.
+  the next present. Start colour-only if depth transfer has yet to qualify. See `snapshot_stale_for`,
+  `submit_range`, `batch_refuses_rmw`, `depth_from_cpu`, `depth_readback_to_guest`,
+  `append_stencil_passes` and `append` in `src/rt/gpu_sdl3vk/ge_gpu.c`.
 
 ### OpenGL and fixed-function stages
 
@@ -479,11 +509,16 @@ with exit zero. Capture and a missing default Vulkan test device fail the raw Ma
 The status wrapper classifies binary exit 77 as SKIP, but covers only default coherence and
 the capture legs. First-bad-draw defaults to a nonzero device skip when run separately and
 accepts it under the aggregate. Hosted texture scaling checks also reject its logged skips.
-See `mk/selftests.mk:1193-1414,1995-2013,2136-2199,2225-2315` and
-`.github/workflows/ci.yml:1298-1398`.
+See the `gpu-coherence-selftest`, `gpu-capture-selftest`, `gpu-texscale-selftest`,
+`ge-first-bad-draw-selftest` and `gpu-selftest-status` targets in `mk/selftests.mk`, and the
+`gpu` part of the hosted job in `.github/workflows/ci.yml` (the steps that select the lavapipe
+ICD and run the GPU capture, coherence and texture scaling selftests).
 
-The pinned SDL 3.4.20 Windows and Linux SDK probes established hidden Vulkan, desktop GL and
-GLES context creation on the development hosts. They establish context feasibility.
+The Windows and Linux SDK probes, run on SDL 3.4.20 (the pin on both hosts when they ran),
+established hidden Vulkan, desktop GL and GLES context creation on the development hosts. They
+establish context feasibility. The Linux pin has since moved to SDL 3.4.22
+([#3531](https://github.com/Jstar269/nakagawa-recomp/pull/3531)) and the Windows MSYS2 pin is
+still 3.4.20-1; this page records no repeat of the probes on 3.4.22.
 The local Vulkan control is revision-bound. Compare each seam candidate with its own unchanged base.
 A context, host-suite pass or emulator frame does not establish another backend's raster
 correctness, physical performance, or hosted acceptance.
@@ -561,7 +596,10 @@ The executable links no `libavcodec` shared library.
 
 2. **Cross-Platform CMake Build System (`CMakeLists.txt`):**
    - Targets `nakagawa_core` (STATIC), `test_core_catalog` (EXECUTABLE), and `nakagawa_player` (EXECUTABLE).
-   - Validated on Windows 11 with MinGW GCC 16.1.0 (`-Wall -Wextra -Werror` zero warnings).
+   - Validated on Windows 11 with MinGW GCC 16.1.0 (`-Wall -Wextra -Werror` zero warnings) when
+     this was added ([#168](https://github.com/Jstar269/nakagawa-recomp/pull/168)). The pinned
+     toolchain is now GCC 16.2.0-6 (`assets/prereq_manifest.json`); this line is a record of that
+     run, not of the current pin.
    - Validated on Ubuntu 24.04 via WSL (`gcc 13.3.0`, CTest 100% pass).
 
 ### Tracked title-catalog artifacts
@@ -583,16 +621,21 @@ The local inner loop on the Windows development host is mingw32 only, but hosted
 therefore pass every local gate and still fail hosted CI, and the failure arrives as a *compile*
 error inside unrelated-looking Python suites rather than as a portability complaint.
 
-Three modules compile the POSIX backend. They are the ones to run:
+Six modules compile `src/core/nk_platform_posix.c` with the host C compiler on a non-Windows
+host: `test_native_host_backends`, `test_iso_parity`, `test_second_title_ingest`,
+`test_nk_core`, `test_title_manifest_parity` and `test_app_identity` (its per-user folder
+harness). `test_android_build` checks that the Android plan lists the backend, without
+compiling it here. These are the ones to run:
 
 ```bash
-cd tools && python3 -m unittest test_native_host_backends test_iso_parity test_second_title_ingest
+cd tools && python3 -m unittest test_native_host_backends test_iso_parity test_second_title_ingest \
+    test_nk_core test_title_manifest_parity test_app_identity
 ```
 
 On this host WSL reproduces the runner closely (Ubuntu 24.04, gcc 13.3.0):
 
 ```bash
-wsl.exe -e bash -lc 'cd "$(wslpath "<workspace-root>/worktrees/<worktree>")/tools" && python3 -m unittest test_native_host_backends test_iso_parity test_second_title_ingest'
+wsl.exe -e bash -lc 'cd "$(wslpath "<workspace-root>/worktrees/<worktree>")/tools" && python3 -m unittest test_native_host_backends test_iso_parity test_second_title_ingest test_nk_core test_title_manifest_parity test_app_identity'
 ```
 
 The harness compiles with `gcc -std=c99 -Wall -Wextra -Werror`, so a missing declaration is a
