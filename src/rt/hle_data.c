@@ -264,6 +264,10 @@ static int s_data_test_pace_ms;                      /* per-directory pacing hoo
 /* Archive discovery calls this with each directory it is about to open, so a test can
  * remove one between the walk pushing it and opening it, as a concurrent delete would. */
 static void (*s_data_test_archive_walk_hook)(const wchar_t *dir);
+/* The Windows loose read's last refusal (#3744), so a test can tell a file proven outside the
+ * root from one whose final path could not be read; and a switch that makes that query fail. */
+static int s_data_test_loose_refusal;
+static int s_data_test_fail_final_path;
 #endif
 /* Per-phase wall time of the one-time index preparation, reported on one stderr line in
  * every build. The developer route has measured 77-270 s here on a real ~59k-file tree
@@ -1621,6 +1625,62 @@ char *data_loose_path_alloc(const char *root_utf8, const char *key) {
 }
 
 #ifdef _WIN32
+/* Why the Windows loose read refused an opened file; each has its own named stderr line. */
+enum {
+    SR_DATA_LOOSE_REFUSED_NONE = 0,
+    SR_DATA_LOOSE_REFUSED_NOT_REGULAR = 1,
+    SR_DATA_LOOSE_REFUSED_UNVERIFIED = 2,
+    SR_DATA_LOOSE_REFUSED_OUTSIDE = 3
+};
+
+/* The handle's final path, links and junctions resolved (malloc'd), or NULL. The size is asked
+ * first, so a long path is read whole, never judged on a truncated prefix. */
+static wchar_t *data_handle_final_path_alloc(HANDLE h) {
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_data_test_fail_final_path) return NULL;
+#endif
+    const DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    DWORD need = GetFinalPathNameByHandleW(h, NULL, 0, flags);
+    if (need == 0 || need > (DWORD)(SIZE_MAX / sizeof(wchar_t)) - 1u) return NULL;
+    wchar_t *out = (wchar_t *)malloc(((size_t)need + 1u) * sizeof(*out));
+    if (!out) return NULL;
+    DWORD got = GetFinalPathNameByHandleW(h, out, need + 1u, flags);
+    if (got == 0 || got > need) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+/* The data root's final path, without a trailing separator (a drive root's own '\'). The root
+ * may itself be reached through a link: its resolved target is the root a file must lie in. */
+static wchar_t *data_root_final_path_alloc(const char *root_utf8) {
+    wchar_t *wide = NULL;
+    if (!sr_wide_path_alloc(root_utf8, &wide)) return NULL;
+    HANDLE h = CreateFileW(wide, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(wide);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    wchar_t *root = data_handle_final_path_alloc(h);
+    CloseHandle(h);
+    if (!root) return NULL;
+    size_t n = wcslen(root);
+    while (n > 0 && root[n - 1u] == L'\\') root[--n] = L'\0';
+    return root;
+}
+
+/* Strictly below the root, on a component boundary, compared exactly. Both sides come from
+ * GetFinalPathNameByHandleW with FILE_NAME_NORMALIZED, which gives each folder its name as stored
+ * on disk, so one folder has one spelling in both, whatever case the root was configured in, and
+ * both carry the same \\?\ or \\?\UNC\ form. A case-insensitive match would be wrong on a folder
+ * with per-directory case sensitivity, where Data and data are two folders. A root renamed only in
+ * case between the two queries is refused, not let through. */
+static int data_final_path_inside(const wchar_t *root, const wchar_t *final) {
+    size_t n = wcslen(root);
+    if (n == 0 || wcslen(final) <= n + 1u) return 0;
+    return wmemcmp(final, root, n) == 0 && final[n] == L'\\';
+}
+
 static int data_loose_file_open_at(const char *root_utf8, const char *key,
                                    FILE **file_out, uint32_t *size_out) {
     if (file_out) *file_out = NULL;
@@ -1633,22 +1693,64 @@ static int data_loose_file_open_at(const char *root_utf8, const char *key,
         free(path);
         return -1;
     }
+    free(path);
     WIN32_FILE_ATTRIBUTE_DATA attributes;
     if (!GetFileAttributesExW(wide, GetFileExInfoStandard, &attributes)) {
         free(wide);
-        free(path);
         return 0;
     }
     if ((attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
         (attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
         free(wide);
-        free(path);
         return -1;
     }
-    FILE *file = sr_fopen_utf8(path, L"rb");
+    /* The name check above sees only the last part. A link in a middle folder is judged on the
+     * opened handle: its final path must lie inside the root's final path (#3744). */
+    HANDLE h = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                           NULL);
     free(wide);
-    free(path);
-    if (!file) return -1;
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    BY_HANDLE_FILE_INFORMATION info;
+    wchar_t *root = NULL, *final = NULL;
+    int refusal = SR_DATA_LOOSE_REFUSED_NONE;
+    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        refusal = SR_DATA_LOOSE_REFUSED_NOT_REGULAR;
+        fputs("host_data: LOOSE_DATA_NOT_REGULAR: a loose file is not a regular disk file; refused\n",
+              stderr);
+    } else if (!(root = data_root_final_path_alloc(root_utf8)) ||
+               !(final = data_handle_final_path_alloc(h))) {
+        /* Could not check is not proof of outside: its own line, the same fail-closed result. */
+        refusal = SR_DATA_LOOSE_REFUSED_UNVERIFIED;
+        fputs("host_data: LOOSE_DATA_PATH_UNVERIFIED: the final path of a loose file or of its data "
+              "root could not be read; refused\n", stderr);
+    } else if (!data_final_path_inside(root, final)) {
+        refusal = SR_DATA_LOOSE_REFUSED_OUTSIDE;
+        fputs("host_data: LOOSE_DATA_OUTSIDE_ROOT: a loose file's final path is not inside its data "
+              "root; refused\n", stderr);
+    }
+    free(root);
+    free(final);
+#ifdef SR_HLE_THREAD_SELFTEST
+    s_data_test_loose_refusal = refusal;
+#endif
+    if (refusal != SR_DATA_LOOSE_REFUSED_NONE) {
+        CloseHandle(h);
+        return -1;
+    }
+    /* The handle checked is the one read: no second open by name. */
+    int fd = _open_osfhandle((intptr_t)h, _O_RDONLY | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(h);
+        return -1;
+    }
+    FILE *file = _fdopen(fd, "rb");
+    if (!file) {
+        _close(fd);
+        return -1;
+    }
     uint32_t size = 0;
     if (!sr_stream_size_u32(file, &size)) {
         fclose(file);
@@ -1980,7 +2082,29 @@ void sr_hle_test_data_reset(int pace_ms) {
     s_data_test_guest_started = 0;
     s_data_test_pace_ms = pace_ms;
     s_data_test_archive_walk_hook = NULL;
+    s_data_test_loose_refusal = 0;
+    s_data_test_fail_final_path = 0;
     memset(s_data_test_phase_ms, 0, sizeof(s_data_test_phase_ms));
+}
+
+/* The Windows loose read's last refusal (SR_DATA_LOOSE_REFUSED_*; 0 after a checked read), a
+ * switch that makes its final-path query fail, and its containment rule on two given final
+ * paths. POSIX has no such check: -1 and 0. */
+int sr_hle_test_data_loose_refusal(void) {
+#ifdef _WIN32
+    return s_data_test_loose_refusal;
+#else
+    return -1;
+#endif
+}
+void sr_hle_test_data_fail_final_path(int fail) { s_data_test_fail_final_path = fail; }
+int sr_hle_test_data_final_path_inside(const wchar_t *root, const wchar_t *final) {
+#ifdef _WIN32
+    return data_final_path_inside(root, final);
+#else
+    (void)root; (void)final;
+    return 0;
+#endif
 }
 
 void sr_hle_test_data_set_archive_walk_hook(void (*hook)(const wchar_t *dir)) {

@@ -118,8 +118,10 @@ Nakagawa is an experimental pre-release with one playable retail game.
 
 ## Start here
 
+This page writes player labels in mixed case; on screen, buttons and some headings appear in capitals.
+
 **Try it without a game:** start with [Your first game on Windows](docs/FIRST_GAME.md). It checks the
-[download](#download) and walks you through the two demos in the library's **TEST THIS PC** row, a rotating 3D cube
+[download](#download) and walks you through the two demos in the library's **Test this PC** row, a rotating 3D cube
 and a small Breakout game that the project wrote and that need no game files.
 
 **To play a game you own:** follow the same guide. It uses the tested disc, *Hot Shots Tennis: Get a Grip*
@@ -210,10 +212,15 @@ Windows 11, 64-bit. It includes the build tools, so there is nothing else to ins
 and trying a demo to adding your disc and finding your saves.
 
 1. Extract the ZIP and start `bin\nakagawa_player.exe`.
-2. Drag your game's disc image or `EBOOT.PBP` into the player window, or choose **START SETUP WIZARD**.
-   Nakagawa decrypts your game on your PC. The current player does not import
-   [PSP system firmware](docs/SETUP.md#encrypted-executables).
-3. Press **BUILD PACKAGE**, then **PLAY**. A first build takes several minutes.
+2. If **Choose a nickname** opens, choose **Skip** to keep the default, or enter a name and choose **Done**.
+3. Drag your disc image or supported `EBOOT.PBP` into the library. Check the disc's page and choose
+   **Add to library** if offered; if the page asks for files, follow its instructions. On an empty library, you
+   can choose **Start setup wizard** instead and follow the first-game guide.
+4. Open the game's card. If it says **CHECKING PACKAGE**, wait. Choose **BUILD PACKAGE** or **REBUILD PACKAGE** if
+   offered, then choose **PLAY** when available.
+
+Nakagawa decrypts your game on your PC. This release does not import
+[PSP system firmware](docs/SETUP.md#encrypted-executables).
 
 The ZIP isn't code-signed, so Windows may warn you the first time. The
 [release notes](docs/RELEASE_NOTES_v0.0.4.md) say what works, what doesn't, and
@@ -224,12 +231,14 @@ the published checksum and verify the build attestation for `nakagawa_player.exe
 the detection as a possible false positive to your antivirus vendor.
 
 **Updating from v0.0.3 or older:** close the old player, then extract v0.0.4 into a new folder. It finds your
-library, saves and settings in your per-user data folder, and **Rebuild all** in the library rebuilds the games an
-older version built. A portable copy (one with `portable.txt` beside `nakagawa_player.exe`) keeps them in its own
-`data` folder instead, and a new folder does not find them: follow
-[portable mode](docs/SETUP.md#portable-mode-portabletxt) before you start the new version. Either way, keep the old
-folder until the new version shows your games and saves. **CHECK FOR UPDATES** (Settings > Updates) asks GitHub for
-a newer version when you select it and links to its release page.
+library, saves and settings in your per-user data folder, and **Rebuild all** queues games built by an older
+version. A portable copy (one with `portable.txt` beside `nakagawa_player.exe`) keeps them in its own `bin\data`
+folder instead. A new folder does not find them: follow [portable mode](docs/SETUP.md#portable-mode-portabletxt)
+before you start the new version. Keep the old folder and a separate backup until the new player can start your
+games without the old folder and load the saves you expect. To look for a newer release, open **Settings**. On the
+**Updates** row, choose **Check for updates** to open the Updates card and ask GitHub whether a newer release is
+available. Wait for the result. If the card says you have the newest version or the check failed, choose
+**Check again** to retry.
 
 You need:
 

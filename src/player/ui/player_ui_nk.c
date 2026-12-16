@@ -5340,6 +5340,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         player_ui_library_backdrop(player, app, count, now_s, &model);
         action = player_ui_screen_library(player->ui, &model);
         if (action.kind == PLAYER_UI_ACTION_OPEN_TITLE && action.title_index < count) {
+            if (app->request_launch && (size_t)app->request_launch_index != action.title_index)
+                player_app_discard_launch_request(app);
             app->selected_game_index = (int)action.title_index;
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
@@ -5581,7 +5583,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_CYCLE_PLAY_MODE) {
-                if (player->titles[index].ace_enabled) player_app_cycle_title_play_mode(app, index);
+                if (player->titles[index].ace_enabled) {
+                    player_app_cycle_title_play_mode(app, index);
+                    /* The Fonts card can appear above Play mode. Reveal the button
+                       again unless a later input has already moved focus away. */
+                    if (nk_ui_focused(player->ui) == PLAYER_UI_ID_TITLE_ACE) {
+                        nk_ui_focus(player->ui, PLAYER_UI_ID_TITLE_ACE);
+                    }
+                }
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_OPEN_PLAY_OPTIONS) {
                 if (player->titles[index].options_enabled) {
@@ -6003,6 +6012,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         nk_ui_focus(player->ui, PLAYER_UI_ID_TAB_LIBRARY);
         action.kind = PLAYER_UI_ACTION_NONE;
     }
+    if (app->request_launch && route == PLAYER_UI_ROUTE_TITLE &&
+        nk_ui_router_current(player->router) != route)
+        player_app_discard_launch_request(app);
     /* The action is handed back before the frame is finished: its route has
        already changed (a confirmation dialog closed, the rebuild prompt was
        answered), so a frame that cannot be drawn must not drop it. */
