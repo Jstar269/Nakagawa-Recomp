@@ -3185,11 +3185,14 @@ static void test_keep_run_log(const char *base, char sep) {
 }
 
 #if defined(NK_LAUNCH_TEST_SEAMS)
+/* usleep left POSIX in 2008, the edition this file asks for (_POSIX_C_SOURCE above), so a call is
+ * an implicit declaration: a warning in GCC 13, an error from GCC 14 on. nanosleep replaces it. */
 static void run_log_test_nap(void) {
 #if defined(_WIN32) || defined(_WIN64)
     Sleep(20);
 #else
-    usleep(20000);
+    const struct timespec nap = {0, 20L * 1000L * 1000L};
+    (void)nanosleep(&nap, NULL);
 #endif
 }
 
