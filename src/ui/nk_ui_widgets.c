@@ -171,11 +171,6 @@ bool nk_ui_button_between(NkUi *ui, NkUiId id, const char *label, uint32_t flags
     return activated;
 }
 
-float nk_ui_toggle_height(const NkUi *ui) {
-    float density = nk_ui_density(ui);
-    return density < 1.0f ? ceilf(NK_UI_CONTROL_HEIGHT / density) : NK_UI_CONTROL_HEIGHT;
-}
-
 float nk_ui_toggle_width(NkUi *ui, const char *label) {
     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_LABEL_S, 0u);
     const char *word = label ? nk_ui_caps(ui, label) : NK_UI_STR(OVERLAY_SETTINGS_TOGGLE_OFF);
@@ -188,16 +183,12 @@ bool nk_ui_toggle(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flag
     bool focused = nk_ui_button_focused(ui, id);
     NkUiSizing width = (flags & NK_UI_BUTTON_GROW) ? nk_ui_grow()
                                                   : nk_ui_fixed(nk_ui_toggle_width(ui, label));
-    float height = nk_ui_toggle_height(ui);
-    if ((flags & NK_UI_BUTTON_SMALL) != 0u) {
-        /* In place of a small button (a row of them on Settings): its box exactly, so the
-           page keeps its rows. */
-        NkUiLayout button;
-        NkUiStyle look;
-        nk_ui_button_configuration(ui, flags, &button, &look);
-        height = button.height.value;
-    }
-    NkUiLayout box = nk_ui_row(width, nk_ui_fixed(height), 0.0f);
+    /* A switch takes the place of a button: it keeps that button's box (its size from the
+       same flags, the label's line box included), so no page moves when one replaces one. */
+    NkUiLayout button;
+    NkUiStyle look;
+    nk_ui_button_configuration(ui, flags, &button, &look);
+    NkUiLayout box = nk_ui_row(width, nk_ui_fixed(button.height.value), 0.0f);
     NkUiStyle style = nk_ui_fill(disabled ? 0u : nk_ui_pressed(ui, id) ? theme->pressed
                                   : focused || nk_ui_hovered(ui, id) ? theme->surface_high : 0u,
                                   0u, NK_UI_RADIUS_CONTROL);

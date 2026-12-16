@@ -721,8 +721,8 @@ refused. A `LABEL_S` `muted` line counts the list ("CHEATS 1-4 OF 12"), with PRE
 the page, at its right, so paging stays on screen however long the reasons below are. A box then lists four at a time: each row
 shows the cheat's name in `paper` and the same switch. A cheat that cannot run also shows CANNOT RUN or
 ON, CANNOT RUN in `DATA` and the reason in `BODY_S`, both in `warning`. It can be switched off, but cannot be
-switched on. In a scaled-down window the card widens to put the status beside the controls and the reason
-under the name beside its switch. Scroll for longer explanations. Back closes the card. Prompt
+switched on. At the 960 x 540 minimum window a page whose four rows all carry reasons is taller than the
+card, which then scrolls; the buttons and every row's switch stay on screen before any scroll. Back closes the card. Prompt
 bar: MOVE, SELECT, BACK.
 
 ### About (built)
@@ -783,9 +783,11 @@ sits immediately before a 46 x 26 pill at the right of the control area. Its rou
 
 Both the word and the knob position identify the state without colour. The knob changes ends immediately,
 including with Reduce motion. Interface size scales the track and knob. Text size scales only the label.
-The full control area is a single target: at least 44 device pixels high where a switch stands on its own,
-and on the Settings page, where each switch takes the place of a small button, exactly that button's box, so
-the page keeps the rows, heading and page buttons it had. The focus ring encloses that area, including the
+The full control area is a single target, and it is exactly the box of the button the switch took the place
+of (`nk_ui_button_configuration` with the same flags: a control-height button's box on Controls, the wizard,
+the online and update settings, the game page and the developer log; a small button's on the Settings rows and
+the cheat rows), so no page moves when a switch replaces a button. Inside a row that owns its focus (Settings >
+Enhanced, the in-game overlay) the switch is drawn in the row, which keeps its height. The focus ring encloses that area, including the
 word. Held down, the control shows the `pressed` ground and its track answers as a held primary button does:
 an ON track turns `accent_pressed` and an OFF track's edge turns `muted`; the release changes the state once. High contrast (also Automatic with a Windows contrast theme) keeps the same
 switch colours and draws the 4 px white focus ring between 2 px black keylines. Touch hides the focus ring.

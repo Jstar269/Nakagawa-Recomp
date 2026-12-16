@@ -73,7 +73,6 @@ static bool row_begin(NkUi *ui, NkUiId id, unsigned row, const char *label,
                                           NK_UI_SPACE_4);
     NkUiLayout text = nk_overlay_layout(NK_UI_LAYOUT_COLUMN, nk_overlay_grow(),
                                         nk_overlay_fit(), 2.0f);
-    if (layout.height.value < nk_ui_toggle_height(ui)) layout.height.value = nk_ui_toggle_height(ui);
     layout.align_y = NK_UI_ALIGN_CENTER;
     layout.padding_left = layout.padding_right = NK_UI_SPACE_4;
     layout.padding_top = layout.padding_bottom = compact ? NK_UI_SPACE_1 : NK_UI_SPACE_2;

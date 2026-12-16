@@ -1642,10 +1642,10 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
     const NkUiTheme *theme = nk_ui_theme(ui);
     const bool title = model->enhanced_title != NULL;
     const bool has_notice = model->notice != NULL && model->notice[0] != '\0';
+    /* A switch sits in a row as the value boxes did, so every row keeps one height. */
     const float pinned_height = settings_enhanced_row_height(ui);
-    /* Only the library list contains switches. Its scroll math uses one pitch. */
-    const float row_height = title ? pinned_height : fmaxf(pinned_height, nk_ui_toggle_height(ui));
-    const float page_gap = row_height > pinned_height ? ENHANCED_BOX_GAP : ENHANCED_PAGE_GAP;
+    const float row_height = pinned_height;
+    const float page_gap = ENHANCED_PAGE_GAP;
     const float pitch = row_height + 1.0f;
     float detail_width;
     float left_width;

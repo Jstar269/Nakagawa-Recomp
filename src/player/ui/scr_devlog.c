@@ -45,7 +45,7 @@ static float dev_card_chrome(const NkUi *ui) {
     NkUiTextStyle sentence = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
     NkUiTextStyle label = nk_ui_type(NK_UI_TYPE_LABEL, 0u);
     return 34.0f + nk_ui_line_height(ui, &eyebrow) + nk_ui_line_height(ui, &sentence) +
-           nk_ui_line_box(ui, nk_ui_toggle_height(ui), &label) + 3.0f * NK_UI_SPACE_3 + 20.0f;
+           nk_ui_line_box(ui, NK_UI_CONTROL_HEIGHT, &label) + 3.0f * NK_UI_SPACE_3 + 20.0f;
 }
 
 static PlayerUiAction developer_log_op(PlayerUiDeveloperLogOp op) {
