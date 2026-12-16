@@ -7040,6 +7040,11 @@ class TestPublishedPackages(_SynthTimingElfFixture):
             self.assertEqual(generated["out_0.c"], authentic["out_0.c"])
             main = generated["out.c"].decode("utf-8")
             self.assertIn("sites=0", main)
+            # A timing activation and a registered zero alone do not prove an update boundary
+            # exists. The F3 runtime regression exercises this exact sequence without a begin.
+            self.assertIn("if (nk_enhancement_on()) sr_timing_package_activate(", main)
+            self.assertIn("sr_enhancement_register_updates(&nk_enhancement_updates);", main)
+            self.assertNotIn(b"sr_enhancement_update_begin();", b"\n".join(generated.values()))
             lines = main.splitlines()
             start = lines.index("int nk_enhancement_on(void) {")
             enabled = "\n".join(lines[start:lines.index("uint32_t nk_enhancement_updates;", start) + 1])
