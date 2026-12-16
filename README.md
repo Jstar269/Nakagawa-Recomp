@@ -23,12 +23,12 @@ a second against about 29.97 for the stock game. It isn't a steady 60 yet: in a 
 ([what was measured, and the known limits](docs/ENHANCEMENT_CONTRACT.md#9101-hot-shots-tennis-ucus98701-hsttimingnative_60hz)).
 LittleBigPlanet has an Experimental Ace package.
 
-Experimental pre-release. Windows 11 (64-bit) is the one released platform; Linux builds from source as a development
-setup. One retail game is playable so far, Hot Shots Tennis, tested on its North American edition (UCUS-98701),
+v0.1.0 is the first full release. Start with Windows 11 (64-bit). Linux and Android are Experimental.
+One retail game is playable so far, Hot Shots Tennis, tested on its North American edition (UCUS-98701),
 besides two demos the project wrote. You need your own copy of a game.
 [See what works, and the known limits](docs/COMPATIBILITY.md).
 
-**[Download](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.4) · [Website](https://jstar269.github.io/Nakagawa-Recomp/) · [Compatibility](docs/COMPATIBILITY.md) · [Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions)**
+**[Download](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.1.0) · [Website](https://jstar269.github.io/Nakagawa-Recomp/) · [Compatibility](docs/COMPATIBILITY.md) · [Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions)**
 
 [![CI](https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2F6FD0.svg)](LICENSE)
@@ -114,7 +114,7 @@ under the GPL 2.0 (and later), and its files carry their own notices. It works o
 ([network use](docs/SETUP.md#network-use)).
 
 For general PSP play on a PC, phone or handheld, especially if you want save states, **use PPSSPP.**
-Nakagawa is an experimental pre-release with one playable retail game.
+Nakagawa has one retail game rated Playable.
 
 ## Start here
 
@@ -145,7 +145,7 @@ has screenshots of Enhanced mode.
 
 ## What works today
 
-v0.0.4 is an experimental pre-release. *Hot Shots Tennis: Get a Grip* is playable, with full matches and Story Mode.
+*Hot Shots Tennis: Get a Grip* is rated Playable. Earlier tests covered full matches and Story Mode.
 It runs in **Authentic** mode, as released, or in **Enhanced** mode, which adds options such as texture filtering,
 Smooth motion and Widescreen. **Ace** mode adds a package with a game logic target of one update per guest VBLANK to
 Enhanced (nominally 60 updates per second, about 59.94, against about 29.97 stock). It ships for Hot Shots
@@ -166,13 +166,9 @@ some keep running on a black screen.
 level, and nothing past the start of that level has been checked. Its Ace package is off by default, and the version
 that ships hasn't been measured at 60 updates a second ([what is known](docs/COMPATIBILITY.md#title-compatibility)).
 
-**Linux and Steam Deck** aren't supported: the only player release is for Windows. On Linux, hosted CI builds the
-runtime and the player and smoke-tests them without a display, but interactive play isn't supported
-([#306](https://github.com/Jstar269/Nakagawa-Recomp/issues/306)). Wine and Proton aren't supported platforms either
+**Linux and Android** are Experimental. Check the [release notes](docs/RELEASE_NOTES_v0.1.0.md)
+for requirements and limits. Steam Deck, Wine and Proton remain unsupported
 ([details](docs/SETUP.md#wine-and-proton)).
-
-**Next:** `main` is the development line toward v0.1.0, and the
-[v0.1.0 milestone](https://github.com/Jstar269/Nakagawa-Recomp/milestone/3) lists the work planned for it.
 
 ## How it differs
 
@@ -206,8 +202,9 @@ your own copy of its game.
 
 ## Download
 
-[Download v0.0.4](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.4), the latest release: one ZIP for
-Windows 11, 64-bit. It includes the build tools, so there is nothing else to install.
+[Download v0.1.0](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.1.0).
+For Windows 11 (64-bit), choose `nakagawa-recomp-0.1.0-windows-x64.zip`. It includes the build tools.
+Linux x64 and Android ARM64 are Experimental. Android is rough around the edges and needs a PC to build games.
 [Your first game on Windows](docs/FIRST_GAME.md) walks through these steps one at a time, from checking the download
 and trying a demo to adding your disc and finding your saves.
 
@@ -223,17 +220,17 @@ Nakagawa decrypts your game on your PC. This release does not import
 [PSP system firmware](docs/SETUP.md#encrypted-executables).
 
 The ZIP isn't code-signed, so Windows may warn you the first time. The
-[release notes](docs/RELEASE_NOTES_v0.0.4.md) say what works, what doesn't, and
-[how to check the download](docs/RELEASE_NOTES_v0.0.4.md#checking-your-download).
+[release notes](docs/RELEASE_NOTES_v0.1.0.md) say what works, what doesn't, and
+[how to check the download](docs/RELEASE_NOTES_v0.1.0.md#checking-your-download).
 
 **If your antivirus flags the player**, use the commands in the release notes to compare the ZIP's SHA-256 with
 the published checksum and verify the build attestation for `nakagawa_player.exe`. If both checks pass, report
 the detection as a possible false positive to your antivirus vendor.
 
-**Updating from v0.0.3 or older:** close the old player, then extract v0.0.4 into a new folder. It finds your
-library, saves and settings in your per-user data folder, and **Rebuild all** queues games built by an older
-version. A portable copy (one with `portable.txt` beside `nakagawa_player.exe`) keeps them in its own `bin\data`
-folder instead. A new folder does not find them: follow [portable mode](docs/SETUP.md#portable-mode-portabletxt)
+**Updating from v0.0.4 or older?** Download v0.1.0 by hand. Close the old player and extract the ZIP into a new
+folder. It finds your library, saves and settings in your per-user data folder. **Rebuild all** queues games built
+by an older version. A portable copy (one with `portable.txt` beside `nakagawa_player.exe`) keeps them in its own
+`bin\data` folder instead. Follow [portable mode](docs/SETUP.md#portable-mode-portabletxt)
 before you start the new version. Keep the old folder and a separate backup until the new player can start your
 games without the old folder and load the saves you expect. To look for a newer release, open **Settings**. On the
 **Updates** row, choose **Check for updates** to open the Updates card and ask GitHub whether a newer release is
@@ -280,11 +277,8 @@ in for the PSP's system software, graphics and sound. The player is written in C
   own open fonts ([#313](https://github.com/Jstar269/nakagawa-recomp/issues/313)) unless you import the fonts from
   your own PSP in Settings > **PSP FONTS** (from a source checkout, `python tools/nk_cli.py fonts import <folder>`
   also works; [how to copy them](docs/SETUP.md#copying-the-fonts-from-your-psp)).
-- The player works offline, and every connection it can make is opt-in and off by default. In v0.0.4 those are
-  fetching build tools when they aren't already present, checking for a newer version when you ask, and the
-  features new since v0.0.3: achievements, cover art, online play and a cheat database download. v0.0.4 doesn't
-  download updates itself, and links to the release page instead. [Network use](docs/SETUP.md#network-use) lists
-  each connection, the host it reaches and when.
+- The player works offline by default. Downloads, update checks, achievements, cover art and online play are
+  opt-in. [Network use](docs/SETUP.md#network-use) lists each connection, the host it reaches and when.
 
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#pipeline) describes the pipeline, and
 [`docs/CODE_TOUR.md`](docs/CODE_TOUR.md) follows one game through the code.
@@ -294,10 +288,9 @@ in for the PSP's system software, graphics and sound. The player is written in C
 You need Windows 11 x64 with a Vulkan GPU, PowerShell 7.6+, MSYS2 UCRT64, CPython 3.15 (3.14 is also accepted), the
 Vulkan SDK and Git.
 [`docs/SETUP.md`](docs/SETUP.md#prerequisites) lists the exact packages and the setup steps. To develop on Linux,
-follow [`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md); interactive play isn't supported there.
+follow [`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md). Interactive play there is Experimental.
 
-A checkout of `main` is the development version, toward v0.1.0. To build the released version, check out the
-`v0.0.4` tag, whose player calls itself `0.0.4`.
+To build the release, check out the `v0.1.0` tag. Development continues on `main`.
 
 1. Get the source and build the player from its folder:
    `git clone https://github.com/Jstar269/Nakagawa-Recomp.git`, then `cd Nakagawa-Recomp`, then

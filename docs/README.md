@@ -6,7 +6,7 @@ for open work. Private run notes and legal review documents are kept outside thi
 public repository on purpose, while pages clearly marked as historical stay here
 as a record.
 
-> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.0.4`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.0.4/docs).
+> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.1.0`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.1.0/docs).
 
 ## For players
 
@@ -16,7 +16,7 @@ Start here if you want to play or try the project rather than change it:
 - [`FIRST_GAME.md`](FIRST_GAME.md): your first game on Windows, from the download to your saves.
 - [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md): playing a game you own.
 - [`COMPATIBILITY.md`](COMPATIBILITY.md): which games work.
-- [`RELEASE_NOTES_v0.0.4.md`](RELEASE_NOTES_v0.0.4.md): what the current release does, and how to check the download.
+- [`RELEASE_NOTES_v0.1.0.md`](RELEASE_NOTES_v0.1.0.md): what the current release does, and how to check the download.
 - [`SETUP.md`](SETUP.md#windows-host-pitfalls): troubleshooting on Windows.
 - [`SHOWCASE.md`](SHOWCASE.md): the two demo programs.
 - [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#10-play-modes-authentic-enhanced-and-ace): the three play
@@ -138,13 +138,11 @@ a target and what isn't built yet.
 - [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md) — scope, packaging and qualification
   guide for each release. Creating a tag or release needs the maintainer's
   explicit authorization in the current turn (`AGENTS.md` section 3).
-- [`RELEASE_NOTES_v0.1.0.md`](RELEASE_NOTES_v0.1.0.md) — draft notes for v0.1.0, which is not released;
-  the player stability policy entry is written, and the full release notes are tracked in
-  [#2752](https://github.com/Jstar269/Nakagawa-Recomp/issues/2752).
+- [`RELEASE_NOTES_v0.1.0.md`](RELEASE_NOTES_v0.1.0.md) — the first full release and how to check the download.
 - [`RELEASE_EVIDENCE_v0.1.0.md`](RELEASE_EVIDENCE_v0.1.0.md) — an unfilled DRAFT form for the evidence the v0.1.0
   release must publish (files tested, computer, route, measured quantities); it claims no result.
 - [`RELEASE_NOTES_v0.0.4.md`](RELEASE_NOTES_v0.0.4.md) — the notes of the
-  v0.0.4 release, the latest. `main` is the development version, toward v0.1.0.
+  v0.0.4 release, kept as released.
 - [`RELEASE_NOTES_v0.0.3.md`](RELEASE_NOTES_v0.0.3.md) — the notes of the
   v0.0.3 release, kept as released.
 - [`RELEASE_NOTES_v0.0.2.md`](RELEASE_NOTES_v0.0.2.md) — the notes of the
@@ -276,9 +274,9 @@ Every substantial document carries one status.
 | `NATIVE_UI_REGRESSION_MATRIX.md` | CURRENT | Authoritative capability disposition table plus the native slice functional checklist |
 | `NATIVE_PLAYER_IMPLEMENTATION_PROGRESS.md` | CURRENT | Native player implementation narrative and launch-path evidence; per-capability status is maintained in `NATIVE_UI_REGRESSION_MATRIX.md` |
 | `PREVIEW_RELEASE.md` | CURRENT | Release scope and qualification guide; tags and releases are maintainer-only |
-| `RELEASE_NOTES_v0.1.0.md` | DRAFT | Unreleased v0.1.0 notes: player stability policy; full release notes tracked in #2752 |
+| `RELEASE_NOTES_v0.1.0.md` | CURRENT | Notes of the v0.1.0 release |
 | `RELEASE_EVIDENCE_v0.1.0.md` | DRAFT | Unfilled form for the v0.1.0 release evidence; claims no result |
-| `RELEASE_NOTES_v0.0.4.md` | CURRENT | Notes of the v0.0.4 release |
+| `RELEASE_NOTES_v0.0.4.md` | HISTORICAL | Notes of the v0.0.4 release, kept as released |
 | `RELEASE_NOTES_v0.0.3.md` | HISTORICAL | Notes of the v0.0.3 release, kept as released |
 | `RELEASE_NOTES_v0.0.2.md` | HISTORICAL | Notes of the v0.0.2 release, kept as released |
 | `RELEASE_NOTES_v0.0.1.md` | HISTORICAL | Notes of the v0.0.1 release, kept as released |

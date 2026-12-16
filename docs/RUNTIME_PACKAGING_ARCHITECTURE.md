@@ -114,7 +114,7 @@ Roadmap items decided with the table:
   state homes. A Linux or macOS install from before
   [#324](https://github.com/Jstar269/nakagawa-recomp/issues/324) keeps its `nakagawa-recomp` or
   `NakagawaRecomp` folders while they exist; no move is offered.
-* **Code signing:** v0.0.1, v0.0.2, v0.0.3 and v0.0.4 ship unsigned. Until a build is signed, each
+* **Code signing:** Windows releases through v0.1.0 lack an Authenticode signature. Until a build is signed, each
   release publishes the ZIP's SHA-256 and GitHub build attestations for every binary, and the release notes
   explain the SmartScreen prompt. The signing procedure is prepared
   ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#sign-the-windows-binaries-authenticode)) and waits for the
@@ -866,7 +866,7 @@ existing contract in effect. The earliest removal is in a later release.
 
 Maintainers check the notice at release review. The player and the readers
 enforce the option parsing and file checks described in this section. The
-draft [v0.1.0 release notes](RELEASE_NOTES_v0.1.0.md#player-stability-policy) summarize this policy
+[v0.1.0 release notes](RELEASE_NOTES_v0.1.0.md#player-stability-policy) summarize this policy
 ([#2745](https://github.com/Jstar269/nakagawa-recomp/issues/2745)).
 
 ### The remaining contracts in detail
