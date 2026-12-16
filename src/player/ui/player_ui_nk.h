@@ -1281,6 +1281,12 @@ typedef struct {
 
 typedef struct {
     const PlayerUiTitle *title;
+    /* The Android inbox notice (#4498), in drawing order; NULL lines are not drawn. */
+    const char *android_inbox_state;
+    const char *android_inbox_plays;
+    const char *android_inbox_reason;
+    const char *android_inbox_before;
+    const char *android_inbox_steps;
     size_t title_index;
     const char *achievements_status; /* the signed-in game's achievement status, or NULL */
     /* Why nothing is earned now (cheats on, the 60 FPS game-logic package), or NULL: the card
@@ -2090,6 +2096,7 @@ void player_ui_nk_note_window_focus(PlayerUiNk *player, bool focused);
 /* Once per loop, whatever view shows: the launcher music follows its setting,
    whether a game is starting or running, and the window's focus (#2207). */
 void player_ui_nk_update_music(PlayerUiNk *player, PlayerApp *app);
+void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app);
 /* True when neither the launcher music, an open game page's clip nor the UI sounds
    hold an audio stream and no worker is decoding a track or clip: a game may start.
    True for a NULL player. */

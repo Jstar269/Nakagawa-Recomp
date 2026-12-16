@@ -2209,6 +2209,302 @@ static int sdl3vk_text_keys_selftest(void) {
 }
 #undef TKEY_CHECK
 
+/* ---- input across a held pump (#4335); no Vulkan needed ---------------------------------
+ * Drives the real poll (poll_input) through a pump the window system holds: the inside seam
+ * reports the hold from inside the pump, as SDL's live-resize expose does, and changes what the
+ * system and SDL report "during" it. A key or click released during the hold is not held
+ * afterwards, one still down across it is still held, and an ordinary pump leaves a click to
+ * its own release event. The SDL leg (Windows' real move/size loop) is not driven here. */
+#define HOLD_CHECK(cond, ...) do { if (!(cond)) { \
+    fprintf(stderr, "held_pump_input_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
+
+static SDL_MouseButtonFlags s_hold_test_system_buttons;
+static SDL_Scancode s_hold_test_release_key = SDL_SCANCODE_UNKNOWN;
+
+static SDL_MouseButtonFlags hold_test_system_buttons(void) { return s_hold_test_system_buttons; }
+
+static void hold_test_inside_held_pump(void) {
+    pump_note_held();
+    /* SDL saw this key's release while the system held the thread. */
+    if (s_hold_test_release_key != SDL_SCANCODE_UNKNOWN) s_tkey_state[s_hold_test_release_key] = false;
+}
+
+/* One poll whose pump the window system holds, then one game sample. */
+static uint32_t hold_test_held_sample(uint8_t *lx, uint8_t *ly) {
+    s_pump_test_inside_fn = hold_test_inside_held_pump;
+    const uint32_t seen = mbtn_test_sample(lx, ly);
+    s_pump_test_inside_fn = NULL;
+    return seen;
+}
+
+static int sdl3vk_held_pump_input_selftest(void) {
+    int ok = 1;
+    if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) {
+        fprintf(stderr, "held_pump_input_selftest: SDL events unavailable: %s\n", SDL_GetError());
+        return 0;
+    }
+    const char *tmp_profile = "selftest_held_pump_profile.json";
+    char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN] = {0};
+    const uint32_t cross = NK_PSP_BTN_CROSS_BIT;
+    uint8_t lx, ly;
+    uint32_t seen;
+    NkInputProfile custom;
+    memset(s_tkey_state, 0, sizeof s_tkey_state);
+    s_key_state_fn = tkey_state;
+    s_mouse_buttons_fn = hold_test_system_buttons;
+    s_aim_relative_mode = aim_test_grab;
+    s_mouse_held = 0;
+    /* The default keys (x is Cross), and the right button bound to R. */
+    nk_input_profile_init_default(&custom);
+    custom.psp_keys[NK_PSP_BTN_RTRIGGER].secondary = NK_HOST_KEY_MOUSE_RIGHT;
+    HOLD_CHECK(nk_input_profile_save(&custom, tmp_profile, diag, sizeof(diag)) == NK_OK,
+               "profile save failed: %s", diag);
+    profile_test_setenv("NK_INPUT_PROFILE", tmp_profile);
+    sdl3vk_reset_input_profile();
+    sdl3vk_init_input_profile();
+    (void)mbtn_test_sample(&lx, &ly);
+    const uint32_t rbit = NK_PSP_BTN_RTRIGGER_BIT;
+
+    /* A key held as the hold begins and released during it. */
+    tkey_set(SDL_SCANCODE_X, true);
+    (void)mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(mbtn_test_sample(&lx, &ly) & cross, "x held before the hold is not Cross");
+    s_hold_test_release_key = SDL_SCANCODE_X;
+    (void)hold_test_held_sample(&lx, &ly);
+    s_hold_test_release_key = SDL_SCANCODE_UNKNOWN;
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(!(seen & cross), "x released during the hold is still Cross (0x%x)", seen);
+
+    /* A key held across the whole hold. */
+    tkey_set(SDL_SCANCODE_X, true);
+    (void)mbtn_test_sample(&lx, &ly);
+    (void)hold_test_held_sample(&lx, &ly);
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(seen & cross, "x held across the hold is no longer Cross (0x%x)", seen);
+    tkey_set(SDL_SCANCODE_X, false);
+    (void)mbtn_test_sample(&lx, &ly);
+
+    /* A click held as the hold begins whose release the system's loop took for itself. */
+    mbtn_test_button(SDL_BUTTON_RIGHT, true);
+    (void)mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(mbtn_test_sample(&lx, &ly) & rbit, "right held before the hold is not R");
+    s_hold_test_system_buttons = 0;
+    (void)hold_test_held_sample(&lx, &ly);
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(!(seen & rbit), "right released during the hold is still R (0x%x)", seen);
+
+    /* A click held across the whole hold. */
+    mbtn_test_button(SDL_BUTTON_RIGHT, true);
+    (void)mbtn_test_sample(&lx, &ly);
+    s_hold_test_system_buttons = SDL_BUTTON_RMASK;
+    (void)hold_test_held_sample(&lx, &ly);
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(seen & rbit, "right held across the hold is no longer R (0x%x)", seen);
+
+    /* An ordinary pump does not ask the system: the click waits for its own release event. */
+    s_hold_test_system_buttons = 0;
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(seen & rbit, "an ordinary pump let go of a held click (0x%x)", seen);
+    mbtn_test_button(SDL_BUTTON_RIGHT, false);
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(!(seen & rbit), "right released is still R (0x%x)", seen);
+
+    /* A hold that ends inside a wait (the pause screen's, a minimised window's) owes its repair
+     * to the next poll, whose own pump starts unheld. */
+    mbtn_test_button(SDL_BUTTON_RIGHT, true);
+    (void)mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(mbtn_test_sample(&lx, &ly) & rbit, "right held before a hold in a wait is not R");
+    s_hold_test_system_buttons = 0;
+    s_pump_test_inside_fn = hold_test_inside_held_pump;
+    sdl3vk_wait_events(1u);
+    s_pump_test_inside_fn = NULL;
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(!(seen & rbit), "right released during a hold inside a wait is still R (0x%x)", seen);
+
+    profile_test_setenv("NK_INPUT_PROFILE", NULL);
+    profile_test_use_defaults();
+    remove(tmp_profile);
+    s_key_state_fn = NULL;
+    s_mouse_buttons_fn = NULL;
+    s_pump_test_inside_fn = NULL;
+    sdl3vk_reset_input_profile();
+    s_aim_relative_mode = aim_relative_mode_default;
+    s_mouse_captured = false;
+    s_mouse_held = 0;
+    nk_input_gate_init(&s_gate);
+    s_button_pulse = s_pad_pulse = 0;
+    s_buttons = 0;
+    s_lx = s_ly = 128;
+    SDL_QuitSubSystem(SDL_INIT_EVENTS);
+    if (ok) printf("held_pump_input_selftest: OK\n");
+    return ok;
+}
+#undef HOLD_CHECK
+
+/* ---- the registered watch sees SDL's live-resize expose (#4335); no Vulkan needed --------
+ * A hidden SDL window stands in for the game's. Exposes are pushed from inside a poll's pump,
+ * and SDL hands each to the registered watch as it is pushed, as it hands the live-resize expose
+ * on during Windows' move/size loop: an ordinary expose and another window's are not a hold, this
+ * window's is, and the observer hears enter, held, leave in that order with the pump marked held
+ * when it leaves. Windows' real move/size loop is not driven here. */
+static char s_watch_test_order[8];
+static int s_watch_test_n;
+static int s_watch_test_held_at_leave;
+static int s_watch_test_ignored_ok;
+
+static void watch_test_note(char c) {
+    if (s_watch_test_n < (int)sizeof s_watch_test_order - 1) s_watch_test_order[s_watch_test_n++] = c;
+}
+static void watch_test_enter(void) { watch_test_note('E'); }
+static void watch_test_held(void) { watch_test_note('H'); }
+static void watch_test_leave(void) {
+    watch_test_note('L');
+    s_watch_test_held_at_leave = s_pump_held;
+}
+
+static void watch_test_push_expose(SDL_WindowID id, Sint32 data1) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = SDL_EVENT_WINDOW_EXPOSED;
+    ev.window.windowID = id;
+    ev.window.data1 = data1;
+    (void)SDL_PushEvent(&ev);
+}
+
+static int SDLCALL watch_test_push_elsewhere(void *data) {
+    watch_test_push_expose(*(const SDL_WindowID *)data, 1);
+    return 0;
+}
+
+static void watch_test_inside(void) {
+    SDL_WindowID id = SDL_GetWindowID(s_win);
+    watch_test_push_expose(id, 0);        /* an ordinary expose */
+    watch_test_push_expose(id + 1000u, 1); /* another window's live resize */
+    /* This window's live resize, pushed by another thread: SDL runs the watch on that thread,
+     * which is not the pumping one, so it must change nothing. */
+    SDL_Thread *const other = SDL_CreateThread(watch_test_push_elsewhere, "hold watch pusher", &id);
+    if (other) SDL_WaitThread(other, NULL);
+    else fprintf(stderr, "held_pump_watch_selftest: could not start the pushing thread: %s\n", SDL_GetError());
+    s_watch_test_ignored_ok = other && !s_pump_held && s_watch_test_n == 1;
+    watch_test_push_expose(id, 1);        /* this window's live resize */
+}
+
+static void watch_test_reset(void) {
+    s_watch_test_n = 0;
+    memset(s_watch_test_order, 0, sizeof s_watch_test_order);
+    s_watch_test_held_at_leave = 0;
+    s_watch_test_ignored_ok = 0;
+}
+
+#ifdef _WIN32
+static HWND s_watch_test_hwnd, s_watch_test_other_hwnd;
+static int s_watch_test_markers, s_watch_test_held_at_entry;
+
+static bool SDLCALL watch_test_count_markers(void *userdata, SDL_Event *ev) {
+    const SDL_WindowID *id = userdata;
+    if (ev->type == SDL_EVENT_WINDOW_EXPOSED && ev->window.data1 == 1 && ev->window.windowID == *id)
+        s_watch_test_markers++;
+    return true;
+}
+
+static void watch_test_inside_native(void) {
+    SendMessageW(s_watch_test_other_hwnd, WM_ENTERSIZEMOVE, 0, 0);
+    SendMessageW(s_watch_test_other_hwnd, WM_EXITSIZEMOVE, 0, 0);
+    s_watch_test_ignored_ok = !s_pump_held && s_watch_test_n == 1;
+    SendMessageW(s_watch_test_hwnd, WM_ENTERSIZEMOVE, 0, 0);
+    s_watch_test_held_at_entry = s_pump_held && strcmp(s_watch_test_order, "EH") == 0;
+    SendMessageW(s_watch_test_hwnd, WM_EXITSIZEMOVE, 0, 0);
+}
+
+/* Send the two native notifications back to back, during the real pump bracket. No expose
+ * is injected: SDL must call the installed hook on entry, before the matching exit is sent. */
+static int watch_test_short_win32_hold(void) {
+    s_watch_test_hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(s_win),
+                                             SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+    if (!s_watch_test_hwnd) {
+        printf("held_pump_native_selftest: SKIP: SDL video is not using a Win32 window\n");
+        return 1;
+    }
+    SDL_Window *other = SDL_CreateWindow("hold watch other window", 64, 64, SDL_WINDOW_HIDDEN);
+    if (!other) {
+        fprintf(stderr, "held_pump_native_selftest: could not create the other window: %s\n", SDL_GetError());
+        return 0;
+    }
+    s_watch_test_other_hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(other),
+                                                   SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+    SDL_WindowID id = SDL_GetWindowID(s_win);
+    int ok = 0;
+    if (s_watch_test_other_hwnd && SDL_AddEventWatch(watch_test_count_markers, &id)) {
+        watch_test_reset();
+        s_watch_test_markers = s_watch_test_held_at_entry = 0;
+        s_pump_test_inside_fn = watch_test_inside_native;
+        int quit = 0;
+        poll_input(&quit);
+        s_pump_test_inside_fn = NULL;
+        SDL_RemoveEventWatch(watch_test_count_markers, &id);
+        ok = s_watch_test_ignored_ok && s_watch_test_held_at_entry && s_watch_test_held_at_leave &&
+             strcmp(s_watch_test_order, "EHL") == 0 && s_watch_test_markers == 0;
+        if (!ok)
+            fprintf(stderr, "held_pump_native_selftest: want only the game's native entry, no expose "
+                            "(other ignored=%d, held at entry=%d, order=%s, held at leave=%d, markers=%d)\n",
+                    s_watch_test_ignored_ok, s_watch_test_held_at_entry, s_watch_test_order,
+                    s_watch_test_held_at_leave, s_watch_test_markers);
+    } else {
+        fprintf(stderr, "held_pump_native_selftest: could not set up native hold checks: %s\n", SDL_GetError());
+    }
+    SDL_DestroyWindow(other);
+    if (ok) printf("held_pump_native_selftest: OK (entry reported without an expose)\n");
+    return ok;
+}
+#endif
+
+static int sdl3vk_held_pump_watch_selftest(void) {
+    int ok = 1;
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+        printf("held_pump_watch_selftest: SKIP: SDL video unavailable: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_Window *const w = SDL_CreateWindow("held pump watch selftest", 64, 64, SDL_WINDOW_HIDDEN);
+    if (!w) {
+        printf("held_pump_watch_selftest: SKIP: no SDL window: %s\n", SDL_GetError());
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        return 1;
+    }
+    SDL_Window *const saved_win = s_win;
+    s_win = w;
+    s_hold_test_system_buttons = 0;
+    s_mouse_buttons_fn = hold_test_system_buttons;
+    sdl3vk_set_pump_observer(watch_test_enter, watch_test_held, watch_test_leave);
+#ifdef _WIN32
+    ok = watch_test_short_win32_hold();
+#endif
+    watch_test_reset();
+    s_pump_test_inside_fn = watch_test_inside;
+    int quit = 0;
+    poll_input(&quit);
+    s_pump_test_inside_fn = NULL;
+    sdl3vk_set_pump_observer(NULL, NULL, NULL);
+    if (!s_watch_test_ignored_ok) {
+        fprintf(stderr, "held_pump_watch_selftest: an ordinary expose, another window's, or one another "
+                        "thread pushed marked the pump held\n");
+        ok = 0;
+    }
+    if (strcmp(s_watch_test_order, "EHL") != 0 || !s_watch_test_held_at_leave) {
+        fprintf(stderr, "held_pump_watch_selftest: the watch did not report this window's live-resize "
+                        "expose before leave (order %s, held at leave %d)\n",
+                s_watch_test_order, s_watch_test_held_at_leave);
+        ok = 0;
+    }
+    pump_remove_hold_observers();
+    s_win = saved_win;
+    SDL_DestroyWindow(w);
+    s_mouse_buttons_fn = NULL;
+    s_mouse_held = 0;
+    s_pump_input_repair_owed = 0;
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    if (ok) printf("held_pump_watch_selftest: OK\n");
+    return ok;
+}
 /* ---- touch controls selftest (#3444 stage 5, #360); no Vulkan needed --------------------
  * Drives the real event path (poll_input) with pushed finger events. A desktop build routes no
  * finger to the touch controls, so a tap on the Cross zone presses nothing. With the routing
@@ -4735,6 +5031,17 @@ static int sdl3vk_capture_selftest_body(void) {
         return 1;
     }
 
+    /* ---- input across a held window pump (#4335); no Vulkan needed --------------- */
+    if (!sdl3vk_held_pump_input_selftest()) {
+        fprintf(stderr, "gpu capture selftest: held pump input selftest failed\n");
+        return 1;
+    }
+
+    /* ---- the registered watch and SDL's live-resize expose (#4335); no Vulkan needed ---- */
+    if (!sdl3vk_held_pump_watch_selftest()) {
+        fprintf(stderr, "gpu capture selftest: held pump watch selftest failed\n");
+        return 1;
+    }
     /* ---- touch controls (#3444 stage 5); no Vulkan needed -------------------------- */
     if (!sdl3vk_touch_controls_selftest()) {
         fprintf(stderr, "gpu capture selftest: touch controls selftest failed\n");

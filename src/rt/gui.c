@@ -2209,6 +2209,10 @@ void gui_init(const char *title) {
                 s_sdl3 = 1;
                 s_last_ns = SDL_GetTicksNS();
                 s_on = 1;
+                /* Every pump the window makes, a present's included, is measured: one the window
+                 * system held (moving or resizing the window) is a pause for the guest (#4335). */
+                sdl3vk_set_pump_observer(sched_host_pump_enter, sched_host_pump_held,
+                                         sched_host_pump_leave);
                 if (s_headless_accept_requested) s_headless_accept_ready = 1;
                 /* The window draws the on-screen keyboard, so no native box is needed; a
                  * presenter that cannot draw keeps the box as the fallback (osk_text_entry.c). */
