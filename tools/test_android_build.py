@@ -975,7 +975,10 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("Sdl3VkPresentPlan plan = sdl3vk_window_plan(showw, showh, dw, dh);", present)
         self.assertNotIn("sdl3vk_present_plan(", present)
         gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
-        pause = gui[gui.index("static int gui_pause_compose_base(int w, int h, SDL_PixelFormat format) {"):]
+        # The pause base places the picture for the swapchain's w x h, also when it is composed
+        # on the smaller canvas the presenter scales up (#4621).
+        pause = gui[gui.index("static int gui_pause_compose_base(int cw, int ch, SDL_PixelFormat format, "
+                              "int w, int h) {"):]
         pause = pause[:pause.index("\n}\n")]
         self.assertIn("sdl3vk_present_plan_inset(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h,\n"
                       "                                                               "
