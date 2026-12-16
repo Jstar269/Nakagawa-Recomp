@@ -18,8 +18,8 @@ documentation, not what a game itself shows or plays.
 The launcher (the library, the setup wizard, Settings and its Controls page, the error screens and About) follows a
 written design system, [`docs/PLAYER_UI_DESIGN.md`](docs/PLAYER_UI_DESIGN.md). Its accessibility rules are:
 
-- **Controller first, keyboard and mouse equal.** Every launcher action is reachable with a D-pad (or arrow keys) and
-  two buttons, focus is always visible, and nothing needs a pointer or hover.
+- **Controller first, keyboard and mouse equal.** You should be able to reach every launcher action with a D-pad
+  (or arrow keys) and two buttons, see which control has focus and use the launcher without a pointer.
 - **Colour never carries meaning alone.** A game's status is a word and a shape (`●` ready, `▲` needs setup,
   `◆` experimental, `?` untested), then a colour.
 - **Contrast.** Text aims for at least 4.5:1 against its background. Some falls short today: the labels of disabled
@@ -59,7 +59,7 @@ values as a guide for the launcher only.
 
 ### Input
 
-- **Keyboard and mouse** in the launcher: arrow keys move, Enter selects, Esc or Backspace goes back, Space opens a
+- **Keyboard and mouse** in the launcher: arrow keys move, Enter selects, Esc is Back, Space opens a
   screen's extra options, `Q` and `E` switch tabs, Tab and Shift+Tab move focus in order, Home and End go to the
   first and last game in the library, `/` or Ctrl+F finds a game, `O` adds a disc image, `S` opens Settings, `F11` or
   Alt+Enter toggles full screen. The mouse works everywhere but is never required, and its back button goes back too.
@@ -74,37 +74,11 @@ values as a guide for the launcher only.
   types directly. Esc or the pad's right face button closes it without changing the nickname.
 - **Controllers** the operating system exposes through SDL3 (Xbox, PlayStation and Switch-style pads): D-pad to move,
   the bottom face button to select, the right face button to go back, shoulder buttons to switch tabs.
-- **Prompts match what you are using.** The prompt bar at the bottom of each screen shows keyboard keycaps, or the
-  button glyphs of your controller as it reports them (letters or shapes), and the top bar names the active set. It
-  switches to keycaps when you click with the left mouse button, press the mouse's back button, scroll, or press one
-  of the launcher's keys: the arrow keys, Enter, Esc, Backspace, Space, Tab, Page Up, Page Down, Home, End, `Q`, `E`,
-  `D` or `F1`, with no Ctrl, Alt or Windows key held. Other keys switch nothing, the player's own shortcuts among them
-  (`S`, `O`, `/`, Ctrl+F, `F11` and Alt+Enter). It switches to your controller's glyphs when the controller connects
-  or you press its D-pad, a face button, a shoulder button, a trigger or Start, or move its left stick, and falls back
-  when that controller disconnects.
-- **Presses the player takes first.** The player handles some of those presses itself before the launcher's input
-  reads them, so they switch nothing until a later one reaches it. While the find box and the nickname box are
-  closed, these are:
-  - Esc, Backspace and the mouse's back button on the library page itself, where they ask whether to quit;
-  - Esc, Backspace, the mouse's back button and the controller's right face button on every screen that is not the
-    library or a page the library opens over itself (Settings and its pages, the setup wizard, the card a disc gets
-    when you add it and the error screen, for example), where the player goes back itself;
-  - the controller's Start anywhere in the library, which opens Settings;
-  - while *Settings > Controls* waits for an input to bind, every controller press and stick or trigger movement,
-    and every key when it waits for a key;
-  - the last two presses of the launcher's hidden code.
-
-  On a page the library opens over itself, such as a game's page, Esc, Backspace, the mouse's back button and the
-  right face button reach the launcher's input. In developer mode, the right shoulder button pressed while the
-  controller's Select is held opens the developer log and switches nothing, whether a box is open or not. While a
-  box is open, Esc, the mouse's back button, the right face button and Start reach the launcher's input, and what
-  you type into the box (letters, digits, punctuation, Space and Backspace) switches nothing.
-- **Touch.** After you tap a touch screen, the prompt bar shows its actions as buttons to tap instead, leaving out
-  Confirm and Move (tapping a control confirms it), the top bar says TOUCH, and the focus ring is hidden. Only an
-  input that switches the prompts, as above, brings the ring back with the matching prompts; a press the player takes
-  first does not. After you tap Settings, for example, Esc goes back to the library with the ring still hidden, and
-  the next arrow key brings it back. Moving the mouse and typing in a box keep it hidden. Android's back button is
-  Back, and it keeps the ring hidden too.
+- **Touch and focus.** After a tap, the launcher hides the focus ring and shows buttons you can tap in the prompt
+  bar. Some shortcuts change screens without changing the prompts. For example, if you tap Settings in the library
+  and press Esc, you can return to the library with the ring still hidden.
+- **Bringing the focus ring back.** If *Settings > Controls* is waiting for you to choose a new key or button,
+  finish or cancel that change first. Press an arrow key on its own or a direction on the D-pad to show the ring again.
 - **Controller remapping for games.** *Settings > Controls* lets you rebind each PSP button to a gamepad input or a
   key, choose which stick is the PSP's analog stick, change the dead zones and trigger threshold, and calibrate the
   stick. A PSP button can have a main input and a second one. The input you press becomes the main input of the
