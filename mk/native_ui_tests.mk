@@ -219,6 +219,15 @@ define RELAY_CLIENT_SELFTEST_CMD
 	$(BUILD_ROOT_RUN)/test_nk_adhoc_relay_client$(EXE_EXT)
 endef
 
+# Local play's LAN host (src/core/nk_adhoc_lan_host.c, #4085): the lobby and data relay served on
+# 127.0.0.1 with system-picked ports, against the real relay client and hostile raw sockets.
+LAN_HOST_SELFTEST_SRCS := src/core/nk_adhoc_lan_host.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay.c tests/native/test_nk_adhoc_lan_host.c
+define LAN_HOST_SELFTEST_CMD
+	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/core $(LAN_HOST_SELFTEST_SRCS) \
+		$(RELAY_CLIENT_SELFTEST_LIBS) -o $(BUILD_ROOT)/test_nk_adhoc_lan_host$(EXE_EXT)
+	$(BUILD_ROOT_RUN)/test_nk_adhoc_lan_host$(EXE_EXT)
+endef
+
 .PHONY: adhoc-net-selftest
 adhoc-net-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
@@ -233,6 +242,11 @@ relay-codec-selftest:
 relay-client-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call RELAY_CLIENT_SELFTEST_CMD)
+
+.PHONY: lan-host-selftest
+lan-host-selftest:
+	@$(call nk_mkdir,$(BUILD_ROOT))
+	$(call LAN_HOST_SELFTEST_CMD)
 # The console nickname rule (#2197, src/core/nk_nickname.h) that the player's Nickname setting
 # and the runtime's SR_NICKNAME share: the default, the 32-byte cap and the refused values.
 define NK_NICKNAME_SELFTEST_CMD
@@ -687,6 +701,7 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 	$(call RELAY_CODEC_SELFTEST_CMD)
 	$(call ADHOC_NET_SELFTEST_CMD)
 	$(call RELAY_CLIENT_SELFTEST_CMD)
+	$(call LAN_HOST_SELFTEST_CMD)
 	$(call ACHIEVEMENTS_SELFTEST_CMD)
 	$(CC) $(NC_CFLAGS_CORE) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) \
 		tests/native/native_test_isolation.c tests/native/test_portable_mode.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_portable_mode$(EXE_EXT)
