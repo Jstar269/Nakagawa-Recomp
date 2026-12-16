@@ -1891,7 +1891,7 @@ NkResult nk_launch_prepare_session_with_declarations(
             if (forced_state > 0 &&
                 !launch_memstick_root_allowed(session, forced, NK_MEMSTICK_ROOT_EXPLICIT)) {
                 nk_title_catalog_snapshot_release(&title_snapshot);
-                return NK_ERROR_IO;
+                return NK_ERROR_MEMSTICK_ROOT_REFUSED;
             }
             if (forced_state < 0 ||
                 !launch_store_writable_dir(forced, session->memstick_root,
@@ -1911,7 +1911,7 @@ NkResult nk_launch_prepare_session_with_declarations(
                              cand_ms, sizeof(cand_ms))) {
             if (!launch_store_derived_memstick(session, cand_ms)) {
                 nk_title_catalog_snapshot_release(&title_snapshot);
-                return NK_ERROR_IO;
+                return NK_ERROR_MEMSTICK_ROOT_REFUSED;
             }
         }
     }
@@ -1922,7 +1922,7 @@ NkResult nk_launch_prepare_session_with_declarations(
                              cand_ms, sizeof(cand_ms))) {
             if (!launch_store_derived_memstick(session, cand_ms)) {
                 nk_title_catalog_snapshot_release(&title_snapshot);
-                return NK_ERROR_IO;
+                return NK_ERROR_MEMSTICK_ROOT_REFUSED;
             }
         }
     }
@@ -1944,7 +1944,7 @@ NkResult nk_launch_prepare_session_with_declarations(
             nk_memstick_layout_paths(saves, &paths) &&
             !launch_memstick_root_allowed(session, paths.stick, NK_MEMSTICK_ROOT_DERIVED)) {
             nk_title_catalog_snapshot_release(&title_snapshot);
-            return NK_ERROR_IO;
+            return NK_ERROR_MEMSTICK_ROOT_REFUSED;
         }
         if (nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) &&
             nk_platform_mkdir_p(saves) &&
@@ -1965,7 +1965,7 @@ NkResult nk_launch_prepare_session_with_declarations(
             if (launch_join_path(saves_root, slot, cand_ms, sizeof(cand_ms))) {
                 if (!launch_store_derived_memstick(session, cand_ms)) {
                     nk_title_catalog_snapshot_release(&title_snapshot);
-                    return NK_ERROR_IO;
+                    return NK_ERROR_MEMSTICK_ROOT_REFUSED;
                 }
             }
         }

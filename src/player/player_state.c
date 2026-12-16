@@ -6177,6 +6177,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"PACKAGE_BUILD_REFUSED", "Build not started"},
     {"STICK_IN_USE", "Memory Stick in use"},
     {"HOMEBREW_FOLDER_TAKEN", "Homebrew folder in use"},
+    {"MEMSTICK_ROOT_REFUSED", "Save folder needed"},
     {"SAVES_NOT_MOVED", "Saves not moved"},
     {"PACKAGE_BUILD_IN_PROGRESS", "Build running"},
     {"PACKAGE_DISK_FULL", "Disk full"},
@@ -7801,6 +7802,14 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     app->stick_move_cancel_requested = false;
     if (work->failed_step == PLAYER_LAUNCH_STEP_PREPARE) {
         if (app->boot_event_file_path[0]) (void)nk_remove_utf8(app->boot_event_file_path);
+        if (work->result == NK_ERROR_MEMSTICK_ROOT_REFUSED) {
+            player_app_set_error(app, "MEMSTICK_ROOT_REFUSED",
+                                 NK_UI_STR(ERROR_STICK_FOLDER_TITLE),
+                                 NK_UI_STR(ERROR_STICK_FOLDER_MESSAGE),
+                                 "Back to library", VIEW_LIBRARY);
+            player_set_boundary_text(app, app->launch_session.last_error);
+            return false;
+        }
         const char *err_code = "RUNTIME_NOT_FOUND";
         const char *err_title = "Recompiled game not available";
         if (work->result == NK_ERROR_INVALID_EXECUTABLE) {
