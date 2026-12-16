@@ -22216,10 +22216,16 @@ static void test_memstick_refusal_cards(const char *self) {
 
     /* The folder-specific cards keep their route: the named folder and Start without. */
     static const struct {
-        const char *raw, *format;
+        const char *raw, *message;
     } named[] = {
-        {"SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE", NK_UI_STR(ERROR_SAVES_UNREADABLE_FORMAT)},
-        {"SAVES_NOT_MOVED: MIGRATION_SOURCE_CHANGING", NK_UI_STR(ERROR_SAVES_CHANGING_FORMAT)},
+        {"SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE",
+         "Can't read these old save folders: TEST01234, TEST05555. Need these saves? "
+         "Choose Back to library. Start without these saves retries the copy and may skip them. "
+         "The originals stay. Use Bring in later if offered."},
+        {"SAVES_NOT_MOVED: MIGRATION_SOURCE_CHANGING",
+         "These old save folders changed: TEST01234, TEST05555. Need these saves? "
+         "Choose Back to library. Start without these saves retries the copy and may skip them. "
+         "The originals stay. Use Bring in later if offered."},
     };
     for (size_t i = 0; i < sizeof(named) / sizeof(named[0]); ++i) {
         memset(work, 0, sizeof(*work));
@@ -22232,22 +22238,20 @@ static void test_memstick_refusal_cards(const char *self) {
         snprintf(work->session.last_error, sizeof(work->session.last_error), "%s",
                  named[i].raw);
         assert(!player_app_launch_finish(app, work));
-        char expected[1536];
-        snprintf(expected, sizeof(expected), named[i].format, "TEST01234, TEST05555");
         const ErrorState *card = &app->last_error;
         assert(strcmp(card->error_code, "SAVES_NOT_MOVED") == 0);
         assert(strcmp(card->title, NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE)) == 0);
-        assert(strcmp(card->message, expected) == 0);
         assert(strcmp(card->boundary_text, named[i].raw) == 0);
         assert(card->retry == PLAYER_ERROR_RETRY_WITHOUT_SAVES);
         assert(strcmp(card->leave_out_saves, "TEST01234\nTEST05555") == 0);
-        /* Leaving out a retired game's folder is persistent. A later import is not guaranteed. */
+        /* A retry can replan. The original folders stay; skipping one is not certain. */
         assert(strstr(card->message, "Back to library") != NULL);
-        assert(strstr(card->message, "keeps the originals") != NULL);
-        /* True after the move has finished too: a listed folder is left out for good. */
-        assert(strstr(card->message, "leaves the listed folders out of the move") != NULL);
+        assert(strstr(card->message, "The originals stay.") != NULL);
+        assert(strstr(card->message, "retries the copy and may skip them") != NULL);
+        assert(strstr(card->message, "leaves the listed folders out of the move") == NULL);
         assert(strstr(card->message, "unless they change") == NULL);
         assert(strstr(card->message, "if offered") != NULL);
+        assert(strcmp(card->message, named[i].message) == 0);
 
         /* More names than fit on the card must not hide the decision or any copied IDs. */
         memset(work, 0, sizeof(*work));

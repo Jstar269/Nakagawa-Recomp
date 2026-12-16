@@ -10840,9 +10840,11 @@ static void test_setting_label_holds_a_long_value(void) {
 
 /* #1304: Remove from library sits on a disc's title page, never a showcase
    demo's, and asks first: the dialog lists what Nakagawa built with sizes,
-   says the disc image stays, and keeps the saves unless their box is ticked. */
+   warns that disc images can be deleted, and keeps the saves unless their box is ticked. */
 static void test_remove_from_library(void) {
     static char dump[CASE_DUMP_CAP];
+    static const char disc_warning[] = "Removing this game can delete disc images. "
+                                       "Back up any image you want to keep before removing the game.";
     static const PlayerUiRemoveItem items[] = {
         {"Built package", 3u * 1024u * 1024u}, {"Build cache", 512u * 1024u},
         {"Disc files Nakagawa copied", 40u * 1024u * 1024u}
@@ -10904,11 +10906,12 @@ static void test_remove_from_library(void) {
               strstr(dump, "Disc files Nakagawa copied") != NULL &&
               strstr(dump, "40.0 MB") != NULL,
           "the dialog lists each item with its size");
-    CHECK(strstr(dump, "FREES 43.5 MB") != NULL, "the dialog says how much it frees");
-    CHECK(strstr(dump, "Your original disc image stays.") != NULL,
-          "the dialog says the disc image stays");
+    CHECK(strstr(dump, "LISTED FILE SIZE: 43.5 MB") != NULL, "the dialog totals the files listed");
+    CHECK(dump_says(dump, disc_warning),
+          "the dialog warns to back up disc images before removing the game");
     CHECK(strstr(dump, "Your saves stay.") != NULL &&
-              strstr(dump, "will be deleted too") == NULL,
+              !dump_says(dump, "backs up saves before deleting them") &&
+              !dump_says(dump, "will be deleted too"),
           "the saves box starts unticked and the saves stay");
     action = activate_remove_button(PLAYER_UI_ID_REMOVE_CONFIRM, &remove);
     CHECK(action.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM && action.title_index == 3u &&
@@ -10931,8 +10934,9 @@ static void test_remove_from_library(void) {
     (void)player_ui_screen_remove(ui, &remove);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "Your saves for this game will be deleted too.") != NULL,
-          "a ticked box says the saves go too");
+    CHECK(dump_says(dump, "Nakagawa backs up saves before deleting them. "
+                         "Shared saves and saves it cannot match to this game can stay."),
+          "a ticked saves box explains the backup and which saves can stay");
     action = activate_remove_button(PLAYER_UI_ID_REMOVE_CONFIRM, &remove);
     CHECK(action.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM &&
               (unsigned)action.primary == PLAYER_UI_REMOVE_ALSO_SAVES,
@@ -10943,20 +10947,23 @@ static void test_remove_from_library(void) {
     (void)player_ui_screen_remove(ui, &remove);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "They go too, with any decrypted files you added yourself.") != NULL &&
-              strstr(dump, "Your disc image stays.") != NULL,
-          "a ticked disc copy box says what goes and that the disc image stays");
+    CHECK(strstr(dump, "This can remove the copied disc and decrypted files,") != NULL &&
+              strstr(dump, "including files you added.") != NULL,
+          "a ticked disc copy box warns about manually added files too");
+    CHECK(dump_says(dump, disc_warning),
+          "the disc-image backup warning still shows with the disc copy box ticked");
     /* Audit F-7ec512c1: the ticked disc copy (5.0 MB) is freed too, so the total counts
        it. Failing-before: the total stayed at the built files' 43.5 MB. */
-    CHECK(strstr(dump, "FREES 48.5 MB") != NULL && strstr(dump, "FREES 43.5 MB") == NULL,
+    CHECK(strstr(dump, "LISTED FILE SIZE: 48.5 MB") != NULL &&
+              strstr(dump, "LISTED FILE SIZE: 43.5 MB") == NULL,
           "the total counts the ticked disc copy");
     remove.item_count = 0u;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
     (void)nk_ui_end(ui);
     (void)nk_ui_dump(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "FREES 5.0 MB") != NULL,
-          "with nothing built, a ticked disc copy still says what it frees");
+    CHECK(strstr(dump, "LISTED FILE SIZE: 5.0 MB") != NULL,
+          "with nothing built, the listed size still includes the selected disc copy");
     remove.item_count = sizeof(items) / sizeof(items[0]);
     action = activate_remove_button(PLAYER_UI_ID_REMOVE_CONFIRM, &remove);
     CHECK(action.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM &&
@@ -10984,10 +10991,10 @@ static void test_remove_from_library(void) {
     (void)player_ui_screen_remove(ui, &remove);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "Nakagawa has not built anything for it yet.") != NULL &&
-              strstr(dump, "This game has no saves.") != NULL &&
-              strstr(dump, "Your original disc image stays.") != NULL,
-          "a game with nothing built says so and still promises the disc image");
+    CHECK(strstr(dump, "no built files listed for removal.") != NULL &&
+              strstr(dump, "No saves are listed for removal.") != NULL &&
+              dump_says(dump, disc_warning),
+          "a game with nothing listed says so and keeps the disc-image warning");
     remove.imported_discs[0] = "first.iso";
     remove.imported_discs[1] = "second.iso";
     remove.item_count = sizeof(items) / sizeof(items[0]);
@@ -10997,8 +11004,8 @@ static void test_remove_from_library(void) {
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Imported disc copy to delete: first.iso") != NULL &&
               strstr(dump, "Imported disc copy to delete: second.iso") != NULL &&
-              strstr(dump, "Your original disc image stays.") != NULL,
-          "each imported disc copy Remove deletes is named, and the original stays");
+              dump_says(dump, disc_warning),
+          "each imported disc copy Remove deletes is named, beside the disc-image warning");
     CHECK(strstr(dump, "Built package") != NULL && strstr(dump, "3.0 MB") != NULL &&
               strstr(dump, "Build cache") != NULL && strstr(dump, "512.0 KB") != NULL,
           "the built files and their sizes still show beside the imported disc copies");
@@ -11210,8 +11217,10 @@ static void test_saves_dialog(void) {
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Restore the backup from 2026-11-04 13:58:44?") != NULL &&
-              strstr(dump, "backed up first") != NULL && strstr(dump, "BACK UP SAVES") == NULL,
-          "Restore asks first, says the saves now are kept, and holds the card");
+              dump_says(dump, "Nakagawa backs up this game's current saves before restoring. "
+                              "On the shared Memory Stick, it skips existing saves that another game uses.") &&
+              strstr(dump, "BACK UP SAVES") == NULL,
+          "Restore asks first, explains backup before restore and the shared-save skip, and holds the card");
     action = activate_saves_button(PLAYER_UI_ID_SAVES_CONFIRM, &saves);
     CHECK(saves_op(action) == PLAYER_UI_SAVES_CONFIRM, "the question's Restore confirms");
     action = activate_saves_button(PLAYER_UI_ID_SAVES_CANCEL, &saves);
@@ -11287,7 +11296,7 @@ static void test_saves_dialog(void) {
     (void)player_ui_screen_saves(ui, &saves);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "No saves yet.") != NULL && strstr(dump, "NO BACKUPS YET") != NULL,
+    CHECK(strstr(dump, "No current saves found here.") != NULL && strstr(dump, "NO BACKUPS YET") != NULL,
           "a game with nothing saved says so");
     action = activate_saves_button(PLAYER_UI_ID_SAVES_BACK_UP, &saves);
     CHECK(action.kind == PLAYER_UI_ACTION_NONE, "no saves keeps Back up saves off");
@@ -12754,8 +12763,10 @@ static void test_disc_verify_line_badge_and_note(void) {
         (void)end_frame(ui);
         (void)dump_frame(ui, dump, sizeof(dump));
         CHECK(strstr(dump, "image of this disc in your library uses them.") != NULL &&
-                  strstr(dump, "This game has no saves.") == NULL &&
-                  strstr(dump, "has not built anything") == NULL,
+                  !dump_says(dump, "No saves are listed for removal.") &&
+                  !dump_says(dump, "no built files listed for removal") &&
+                  !dump_says(dump, "This game has no saves.") &&
+                  !dump_says(dump, "has not built anything"),
               "the dialog says the shared files and saves stay");
         nk_ui_destroy(ui);
     }
