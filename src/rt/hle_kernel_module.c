@@ -1060,15 +1060,17 @@ static int populate_guest_module(const char *file, uint32_t base, int required) 
  * A module the title manifest places at run time was translated ahead of time without a
  * load address (tools/codegen.py, position-independent in its link space). When the game
  * loads it, the module gets memory from the user partition by the Low policy the
- * kernel's loader uses by default, the project's PRX loader (prx_loader.c) relocates the
- * image to that address, and the translation is bound there (sr_module_code_bind).
- * Unload unbinds it and returns the memory, so overlays that never fit together run one
- * after another.
+ * kernel's loader uses by default, or by the High policy when the load option asks for
+ * position 1; the project's PRX loader (prx_loader.c) relocates the image to that address,
+ * and the translation is bound there (sr_module_code_bind). Unload unbinds it and returns
+ * the memory, so overlays that never fit together run one after another.
  *
  * What this loader cannot reproduce faithfully is refused by name and fails closed with
  * SCE_KERNEL_ERROR_NOTIMP: a module the build did not translate, a file that is not the
- * one that was translated, a second live instance of one translation, and a placement
- * request outside the user partition's Low policy. */
+ * one that was translated, a second live instance of one translation, a partition other
+ * than the user partition, a placement position other than Low or High, and High
+ * placement of a relocatable image in a user partition based below the runtime's stacks
+ * (partition_high_modelled in hle.c). */
 
 /* SceKernelLMOption, from the public PSPSDK pspmodulemgr.h: size, mpidtext, mpiddata,
  * flags, position, access, reserved[2]. Fields past `size` are absent and default. */
