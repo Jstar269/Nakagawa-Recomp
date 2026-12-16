@@ -65,27 +65,31 @@ values as a guide for the launcher only.
   Alt+Enter toggles full screen. The mouse works everywhere but is never required, and its back button goes back too.
 - **Finding a game.** The library's FIND button, Space or the pad's west button opens a find box that narrows the
   library to the games whose name or disc ID holds what you type. A controller types with an on-screen keyboard; a
-  hardware keyboard, and the system's input methods, type directly. Esc or B clears it. The SORT button orders the
-  library by recently played, name or recently added.
+  hardware keyboard, and the system's input methods, type directly. Esc or the pad's right face button clears it.
+  The SORT button orders the library by recently played, name or recently added.
 - **Choosing a nickname.** The first-launch nickname prompt and *Settings > Online and developer > Nickname* have an
   on-screen keyboard for controllers and the mouse: the D-pad or stick moves, the bottom face button types the focused
   key, and its count shows how many of the 32 bytes are used. A key that cannot type now (the 32 bytes are full, or
   the character is not allowed) is dimmed and loses its outline, so the cue is not colour alone. A hardware keyboard
-  types directly. B or Esc cancels.
+  types directly. Esc or the pad's right face button cancels.
 - **Controllers** the operating system exposes through SDL3 (Xbox, PlayStation and Switch-style pads): D-pad to move,
   the bottom face button to select, the right face button to go back, shoulder buttons to switch tabs.
 - **Prompts match what you are using.** The prompt bar at the bottom of each screen shows keyboard keycaps, or the
   button glyphs of your controller as it reports them (letters or shapes). It switches the moment a pad connects or
   you press a key, and falls back when the pad disconnects. The top bar names the active set. After you tap a touch
   screen, the prompt bar shows its actions as buttons to tap instead (a tap on a control selects it), the top bar
-  says TOUCH, and the focus ring is hidden until you use a key, the mouse or a controller again; Android's back
-  button is Back.
+  says TOUCH, and the focus ring is hidden until you press a navigation key, click or scroll with the mouse, or use
+  a controller. Moving the mouse or typing characters keeps it hidden. Android's back button is Back.
 - **Controller remapping for games.** *Settings > Controls* lets you rebind each PSP button to a gamepad input or a
   key, choose which stick is the PSP's analog stick, change the dead zones and trigger threshold, and calibrate the
   stick. The PSP button you chose gets the input you press. If another PSP button already used that input, that
-  button gets your chosen button's previous input in exchange, and the page says which button now has what.
-- The setup wizard works with keyboard, mouse or controller alone, and its default focus is the safe action (Enter
-  on the first screen never flips a switch).
+  button gets your chosen button's previous input in exchange, and the page says which button now has what. If your
+  chosen button had no input before, the other button keeps only its other input, if it has one. If it is left with
+  none, the page says so in its error colour, shows that button's name in the same colour, and asks you to choose an
+  input for it.
+- The setup wizard's own screens work with keyboard, mouse or controller alone, and their default focus is the safe
+  action (Enter on the first screen never flips a switch). Choosing a disc image opens your operating system's file
+  picker, which the player does not draw.
 - Game text-entry prompts (the PSP on-screen keyboard) open a keyboard the player draws in the game window: the
   D-pad or arrow keys move, Cross or Enter types the highlighted key, Start or Tab is OK and Circle or Esc is CANCEL,
   and a hardware keyboard types directly. Like the launcher, it exposes nothing to a screen reader. Only where the
@@ -159,7 +163,7 @@ We know about each of these. They are open work, not a promise of dates. Each is
 
 | Limitation | What it means for you | Workaround |
 | --- | --- | --- |
-| **No screen-reader support.** The launcher draws its own interface with SDL3 and Vulkan and does not expose an accessibility tree to NVDA, JAWS or Narrator. | A screen reader cannot read the library, wizard, settings or error screens. | None inside the player. The documentation is plain Markdown. From a source checkout, `python tools/nk_cli.py --help` lists text commands for parts of setup, such as importing fonts and building a game's package ([`docs/SETUP.md`](docs/SETUP.md)). No complete route from setup to play has been tested with a screen reader, and `nk_cli.py launch` prints how a game would be started without starting it. |
+| **No screen-reader support.** The launcher draws its own interface with SDL3 and does not expose an accessibility tree to NVDA, JAWS or Narrator. | A screen reader cannot read the library, wizard, settings or error screens. | None inside the player. The documentation is plain Markdown. From a source checkout, `python tools/nk_cli.py --help` lists text commands for parts of setup, such as importing fonts and building a game's package ([`docs/SETUP.md`](docs/SETUP.md)). No complete route from setup to play has been tested with a screen reader, and `nk_cli.py launch` prints how a game would be started without starting it. |
 | **Interface size needs room.** Interface size scales text and controls together, and the launcher keeps its 1280 x 720 layout, so it cannot grow beyond what the window holds. | In a 1280 x 720 window every interface size looks the same. | Use *Text size*, which works in any window, or maximise the window. |
 | **Text size stops at 150% and leaves the game alone.** *Text size* covers the launcher's screens; the in-game overlay and the game's own text stay as they are. Some dense rows, such as the Controls page's names and bindings, are cut short with an ellipsis at the larger sizes. | Very low vision may need more than 150%. | Combine it with a larger Interface size in a larger window, or with Windows' Magnifier. |
 | **Windows' contrast themes change only the focus ring.** A contrast theme turns on the high-contrast focus ring, but the launcher keeps its own colours. | The rest of the launcher does not take a contrast theme's colours. | None. |
