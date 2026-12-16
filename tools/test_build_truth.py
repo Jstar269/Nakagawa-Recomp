@@ -1404,6 +1404,28 @@ class BuildIdentityTests(unittest.TestCase):
                 self.assertTrue(any("/.player-identity-0123456-1700000000" in line for line in rules),
                                 f"{exe} does not relink when the commit or date it embeds changes")
 
+    def test_a_commit_only_change_relinks_the_player_once(self) -> None:
+        # Stand in for the two files left by a link. Ask for the real player goal:
+        # requesting the missing stamp directly hides Make's .SECONDARY behavior.
+        self.build_root.mkdir(parents=True, exist_ok=True)
+        player = self.build_root / "nakagawa_player"
+        stamp = self.build_root / ".player-identity-aaaaaaa-1700000000"
+        stamp.touch()
+        player.touch()
+
+        def link_planned(commit: str) -> bool:
+            proc = _run_scratch_make(
+                cast(str, self.make), "-n", "-o", "player-vulkan-check", "-o", "sdl3-check",
+                "GAME_NAME=probe", f"PLAYER_EXE={player.as_posix()}", "SOURCE_DATE_EPOCH=1700000000",
+                f"SR_SOURCE_COMMIT={commit}", "player",
+                build_root=self.build_root, log_dir=self.build_root.parent / "logs",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return f"@{self.build_root.as_posix()}/player-link.rsp" in proc.stdout
+
+        self.assertFalse(link_planned("aaaaaaa1"), "the unchanged player would relink")
+        self.assertTrue(link_planned("bbbbbbb2"), "the player would still report aaaaaaa")
+
     def test_the_identity_stamp_replaces_the_previous_one(self) -> None:
         for commit in ("aaaaaaa1", "bbbbbbb2"):
             stamp = self.build_root / f".player-identity-{commit[:7]}-1700000000"

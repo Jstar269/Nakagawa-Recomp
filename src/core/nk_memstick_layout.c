@@ -2980,7 +2980,7 @@ static NkMemstickCollisionResult move_load_plan(const NkMemstickPaths *paths,
     char immutable[NK_MAX_PATH];
     if (!layout_join(paths->migration, SAVEDATA_MOVE_JOURNAL, directory) ||
         !layout_join(directory, SAVEDATA_MOVE_PLAN, immutable))
-        return NK_MEMSTICK_COLLISION_IO;
+        return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
     if (nk_platform_path_missing(directory)) return NK_MEMSTICK_COLLISION_JOURNAL_MISSING;
     if (!unit_plain_directory(paths->migration) || !unit_plain_directory(directory))
         return NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
@@ -3265,7 +3265,12 @@ static NkMemstickSharedResult shared_prepare(const char *saves_root,
         else if (move_promote(&paths, &plan, directory, hash, &layout, err, err_size))
             result = NK_MEMSTICK_SHARED_READY;
     } else if (result == NK_MEMSTICK_SHARED_REFUSED && (!err || !err_size || !err[0])) {
-        layout_error(err, err_size, "MIGRATION_JOURNAL_DAMAGED");
+        if (journal == NK_MEMSTICK_COLLISION_PATH_TOO_LONG)
+            layout_error(err, err_size, "SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG");
+        else if (journal == NK_MEMSTICK_COLLISION_IO)
+            layout_error(err, err_size, "SAVES_NOT_MOVED: MIGRATION_PLAN_IO");
+        else
+            layout_error(err, err_size, "MIGRATION_JOURNAL_DAMAGED");
     }
 done:
     nk_memstick_save_plan_free(&plan);

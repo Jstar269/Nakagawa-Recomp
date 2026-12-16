@@ -1,15 +1,15 @@
 # Linux development
 
-Status: the runtime and the player build on Linux and hosted CI runs the showcase demos without a display. The
-player archive is Experimental; a window, sound and controllers on a real desktop are unreported.
+Status: Linux x64 has a development player and runtime. The recorded showcase checks below are
+headless. They do not qualify interactive play on arbitrary Linux systems or Steam Deck. The player
+archive is Experimental; a window, sound and controllers on a real desktop are unreported.
 
-This guide covers developing Nakagawa Recomp on Linux, either natively or under
-WSL 2. To use the player archive instead, see
-[Linux x64 archive](SETUP.md#linux-x64-archive-experimental). Hosted CI covers the project's own showcase
-demos without a window; one title has been built and run from the archive without a display, and interactive
-play on a real desktop is unreported.
-See [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md) for the port status.
-The supported desktop baseline remains Windows 11 x64 (see [`SETUP.md`](SETUP.md)).
+This guide covers developing Nakagawa Recomp on Linux, either natively or under WSL 2. Windows 11
+x64 is the main player route of the published releases. An Experimental Linux x64 archive, when a
+release includes one, is a separate route and needs its own [release checks](PREVIEW_RELEASE.md#linux-archive).
+To use the player archive instead, see [Linux x64 archive](SETUP.md#linux-x64-archive-experimental). Hosted CI
+covers the project's own showcase demos without a window; one title has been built and run from the archive
+without a display, and interactive play on a real desktop is unreported.
 
 ## Supported setup
 
@@ -31,7 +31,9 @@ The supported desktop baseline remains Windows 11 x64 (see [`SETUP.md`](SETUP.md
 Install with `sudo apt update && sudo apt install`:
 
 - `build-essential`, `pkg-config`, `cmake`, `ninja-build`, `git`, `curl`
-- `gcc-mipsel-linux-gnu` (AOT test targets that emit MIPS objects)
+- `gcc-mipsel-linux-gnu` (compiles the synthetic MIPS microtest programs: hosted `native_tools` builds
+  them for its translation gate, and `python -m unittest tools.test_codegen_gate_b_encoding` skips
+  without it)
 - `python3.15`, `python3.15-venv`, `python3.15-dev`. CPython 3.15.x is
   the supported version (3.14.x is also accepted, `>=3.14,<3.16`), and Ubuntu 24.04's own
   archive does not carry 3.15: enable the deadsnakes PPA first (`sudo add-apt-repository ppa:deadsnakes/ppa`). Create a
@@ -39,23 +41,50 @@ Install with `sudo apt update && sudo apt install`:
   `python3.15 -m venv ~/.venvs/nakagawa`, then `source ~/.venvs/nakagawa/bin/activate`, then check with
   `python --version`. Keep `ruff`, `pre-commit` and the hash-locked tools
   ([`CONTRIBUTING.md`](../CONTRIBUTING.md#dependencies)) in it.
-- `libvulkan-dev`, `vulkan-tools`, `glslc`, `spirv-tools` (Vulkan headers and shader tools)
+- `libvulkan-dev`, `vulkan-tools` (Vulkan headers and tools). `glslc` is needed only to regenerate
+  the embedded shaders (the opt-in `make shaders` target). The committed shaders record the Vulkan
+  SDK 1.4.363.0 `glslc` (`GLSLC_RELEASE` in `tools/shader_embed.py`), and
+  `make shader-repro-verify` checks them byte for byte only with that `glslc`; any other is a SKIP.
+- The development packages SDL3 needs to open a window, play sound and find controllers on a
+  desktop, installed before SDL3 is built from source (the release job's list, in
+  [`provenance-attestation.yml`](../.github/workflows/provenance-attestation.yml)): `libegl-dev`,
+  `libgl-dev`, `libgles-dev`, `libdrm-dev`, `libgbm-dev`, `libx11-dev`, `libxext-dev`,
+  `libxcursor-dev`, `libxfixes-dev`, `libxi-dev`, `libxinerama-dev`, `libxrandr-dev`, `libxss-dev`,
+  `libxtst-dev`, `libxkbcommon-dev`, `libwayland-dev`, `libdecor-0-dev`, `libpipewire-0.3-dev`,
+  `libpulse-dev`, `libasound2-dev`, `libudev-dev`, `libdbus-1-dev`, `libibus-1.0-dev`
 - SDL3 3.4.22. When the distribution does not package SDL3, build the pinned
   3.4.22 source revision into `/usr/local`:
 
-SDL3 from source (when `libsdl3-dev` is unavailable):
+On Debian or Ubuntu releases that provide it, install libsdl3-dev.
+On Fedora, `sudo dnf install SDL3-devel` installs the
+[Fedora SDL3 development package](https://packages.fedoraproject.org/pkgs/SDL3/SDL3-devel/).
+Check the installed version with `pkg-config --modversion sdl3`. If the packaged version does
+not match the pin above for development, use the source build below.
+
+SDL3 from source (when the distribution package is unavailable or does not match the pin):
 
 ```bash
 git init SDL
 git -C SDL remote add origin https://github.com/libsdl-org/SDL.git
 git -C SDL fetch --depth 1 origin 4efb4a0d95e8187a77f2574d197e6843e483c5bf
 git -C SDL checkout --detach FETCH_HEAD
-cmake -S SDL -B SDL/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_VULKAN=ON -DCMAKE_INSTALL_PREFIX=/usr/local
+cmake -S SDL -B SDL/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+  -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_INSTALL_TESTS=OFF \
+  -DSDL_VULKAN=ON -DSDL_OPENGL=ON -DSDL_OPENGLES=ON -DSDL_OFFSCREEN=ON \
+  -DSDL_X11=ON -DSDL_WAYLAND=ON -DSDL_WAYLAND_LIBDECOR=ON \
+  -DSDL_PIPEWIRE=ON -DSDL_PULSEAUDIO=ON -DSDL_ALSA=ON -DSDL_LIBUDEV=ON -DSDL_DBUS=ON
 cmake --build SDL/build
 sudo cmake --install SDL/build
 sudo ldconfig
 pkg-config --modversion sdl3   # should print 3.4.22
 ```
+
+These are the release job's flags. SDL3 builds each backend only when its development package is
+installed when it is configured, and the configure step stops when it can build neither X11 nor
+Wayland. `-DSDL_UNIX_CONSOLE_BUILD=ON` lets it finish without them, but the SDL3 it builds then opens
+no window and plays no sound: enough for the headless checks below, not for the player.
+`python3 tools/stage_runtime_dlls.py --target <folder>/bin --verify-desktop-backends` refuses such an
+SDL3 in a staged install (`RUNTIME_LIBRARY_BACKEND_MISSING`).
 
 SDL3_ttf 3.2.2, which the player's launcher needs, after SDL3 is installed. These are the commands hosted CI
 builds it with ([`CI.md`](CI.md)): the pinned upstream commit, with its own FreeType and HarfBuzz built in.
@@ -88,9 +117,14 @@ does not check SDL3, Vulkan or PSPDEV. The `run` and `all` scopes still need Win
 
 ## What works today
 
-Last verified on Ubuntu 24.04 with gcc 13.3.0, SDL tag `release-3.4.20`, Vulkan 1.3.275, CMake
-3.28, Ninja, glslc, and Python 3.14.6, before Python 3.15 became the requirement; this manual check has not
-been repeated with 3.15.
+The headless checks below ran on Ubuntu 24.04.5 under WSL 2 with Python 3.15.2, gcc 13.3.0,
+GNU Make 4.3 and CMake 3.28.3. CTest passed 38 tests and skipped `player_state_test`.
+Both showcase demos passed their smoke tests, and the player staged TEST00007 successfully.
+
+On that host CMake found version 3.4.18 of the system SDL3 package. For CTest and the player smoke checks,
+`LD_LIBRARY_PATH` pointed to a separate SDL3 3.4.22 build. The staged install included
+SDL3 3.4.22 and the system's SDL3_ttf 3.2.2.
+See [the no-disc checks](../CONTRIBUTING.md#contributing-without-a-game-disc) for timings.
 
 Linux `ms0:` file opens, reads, writes, renames, directory creation, and removal
 use the descriptor-relative containment seam. Absolute paths, traversal, symlinks,
@@ -109,7 +143,7 @@ The player binary builds, and its CLI help works without opening a display:
 
 ```bash
 SDL_VIDEODRIVER=offscreen ./build/cmake-linux/nakagawa_player --help
-# Usage: nakagawa_player [--user-data-root=<folder>] [--iso=<path> [--stage|--stage-only|--launch-now]] ...
+# Usage: nakagawa_player [options]
 ```
 
 The bounded headless staging smoke uses the source-owned TEST00007 showcase ISO. It needs
@@ -148,10 +182,19 @@ make CC=gcc GAME_NAME=ci BUILD_DIR=build/slt-check \
   psmf-media-selftest atrac3p-selftest atrac3p-bridge-selftest cosim-selftest
 ```
 
+When Make finds no SDL3 on Linux, the same `native-core-tests` command runs the **Linux no-SDL3
+subset**. It prints `SKIP psmf-media-focused-selftest` because that test links the runtime's SDL3
+audio backend. The core, player and other selftests still run. `tex-scale-selftest`,
+`nk-ui-overlay-host-selftest`, `nk-ui-sdlr-selftest` and the SDL translation part of
+`nk-ui-focus-selftest` report their own skips. Install SDL3 and set `NK_REQUIRE_SDL3=1` to make
+missing SDL3 a failure. Setting `SDL3_DIR` or `SDL3_PATH` also keeps the full suite, even if
+the path is wrong. Naming `psmf-media-focused-selftest` alongside `native-core-tests` runs
+the media test once. Run `clean` separately so Make checks for SDL3.
+
 On a Linux host with no SDL3 installed, `NK_HEADLESS_SDL3=1` builds the selftests that open no
 window and touch no GPU or audio device against a test-only stand-in for the SDL3 thread, timer and
 atomic calls (`tests/native/sdl3_headless.h`). It covers `sched-selftest` and `hle-thread-selftest`;
-`native-core-tests` and `psmf-media-selftest` still need SDL3. `heap-selftest`, `profiler-selftest`,
+`psmf-media-focused-selftest` and `psmf-media-selftest` still need SDL3. `heap-selftest`, `profiler-selftest`,
 `vfpu-tables-selftest`, `vfpu-interp-selftest`, `watchpoints-file-selftest` and
 `dispatch-isolation-selftest` link neither SDL3 nor Vulkan, so they build and run without the switch. Make refuses the switch when it finds SDL3, when
 `NK_REQUIRE_SDL3=1` is set, and beside a clean goal (which skips the search for SDL3; run it on its
@@ -178,18 +221,30 @@ rebuild with SDL3_ttf installed.
   3.14 as `python3.14`, `python3` or `python`; each is version-checked. `PYTHON` picks the
   interpreter instead, by a name looked up on `PATH` (`PYTHON=python3.15`) or by its path. Nothing is downloaded on Linux: the pinned prerequisite download is Windows-only. When a
   tool is missing, the card names it and the Ubuntu package that provides it
-  (`BUILD_TOOLCHAIN_MISSING`). The player's checks are tested on Linux; a whole game package
-  built and launched on Linux has not been tested.
+  (`BUILD_TOOLCHAIN_MISSING`). These checks do not qualify an end-to-end retail build, launch or play session.
 - **Open folder** buttons (saves, build inputs, updates) go through `xdg-open`. Without it, as in a
   minimal WSL distribution, the player shows a `FOLDER_OPEN_FAILED` card with the folder's path.
 - **Add to Steam** finds the current user's Steam library under `$HOME/.local/share/Steam` or
   `$HOME/.steam/steam`. Exit Steam first. The player checks `$HOME/.steam/steam.pid`; a missing
   PID file is treated as closed, while a live PID or an unreadable or malformed file blocks the
   write. Steam shortcuts and artwork stay in that user's Steam account folders.
-- **Check for updates** shows the release page only; downloading and installing an update works on
-  Windows only (`UPDATE_PLATFORM_UNSUPPORTED`).
+- **Check for updates** works on Windows only for now, and so do downloading and installing an
+  update. On Linux the check stops at once (`UPDATE_PLATFORM_UNSUPPORTED`) and says that the release
+  page on GitHub lists every version.
 - The launcher does not bring the game window to the front: X11 and Wayland leave focus to the
   window manager.
+
+### If a qualified Linux archive is available
+
+Use the Linux x64 archive listed in that release's notes, not a workflow bundle or source archive.
+Verify its checksum, extract into a new folder on the Linux filesystem, and run `bin/nakagawa_player`
+from the extracted folder. The archive includes SDL3 and SDL3_ttf, not the host Vulkan loader
+or driver. It targets glibc 2.39 or newer. The system CPython, GCC and Make are needed to build a game,
+not to open the bundled player. For startup failures, check the
+[Linux archive requirements](PREVIEW_RELEASE.md#linux-archive).
+Do not treat the source build steps above as download instructions.
+Steam Deck is unverified. Before switching an existing profile, read
+[where your data lives](SETUP.md#switching-to-the-new-data-folder) and back up its saves.
 
 ### Run paths and moving an install (#306)
 
@@ -261,7 +316,7 @@ python tools/lint_docs.py
 | Gate | Status | Issue |
 | --- | --- | --- |
 | Consumer ISO compatibility | The automated Linux CMake/player and runtime gates use only the source-owned TEST00007/TEST00008 showcase fixtures. One title has been imported, built and run through its scripted route from the player archive without a display; other games are untested. | #306 |
-| Interactive SDL3/Vulkan presentation | The showcase smoke uses dummy video/audio drivers and checks headless output. A window, GPU presentation, sound and controllers on a real desktop are unreported, so the player archive is Experimental ([what to check](SETUP.md#linux-x64-archive-experimental)). | #306 |
+| Interactive SDL3/Vulkan presentation | The showcase smoke uses dummy video/audio drivers and checks headless output. It does not establish a Linux device, desktop session or display support matrix. A window, GPU presentation, sound and controllers on a real desktop are unreported, so the player archive is Experimental ([what to check](SETUP.md#linux-x64-archive-experimental)). | #306 |
 | Python suites that call `git` | `tools/test_lint_docs.py`, `tools/test_publication_policy_gate.py`, and `tools/publish_audit.py` use `git` on the checkout. They work in an ordinary Linux clone; they fail in a Windows checkout opened from WSL, because its worktree paths are Windows paths. Never set `GIT_DIR` to work around it. | #306 |
 | Full `python -m unittest discover -s tools` | Takes over an hour on one machine ([`CONTRIBUTING.md`](../CONTRIBUTING.md#contributing-without-a-game-disc)); CI splits it into shards. Run the focused suites above while developing. | #306 |
 

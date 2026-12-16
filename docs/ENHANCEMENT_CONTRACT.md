@@ -302,7 +302,7 @@ The declaration schema is kept lean and focused on core metadata and capability 
 
 - **Required root properties:** `schema_version` (must be 1; 2 is the rescale format of section 9.11, which has its own fields), `id` (package identifier), `display_name`, `version` (semver), `category` (one of the 6 recognized categories), `target_title_id` (title ID or `*`), and `capabilities` (non-empty array of symbolic capability names).
 - **Optional root properties:** `experimental` (`true` or `false`; a package without it is experimental, section 9.10), `min_runtime_version` (semver), `hooks` (array of hook objects with `symbol` and `type` only), and—for declarative frame-rate rescale packages (category `timing_frame_presentation`, and the `game_version`, `executable_sha256` and `sites` of a `guest_memory_code_hook` package, section 11.3.6)—`game_version` (exact title version string), `executable_sha256` (64-char lowercase hex SHA-256 of the stock guest ELF), `rng_policy` (`mode` and `reason`), and `sites` (non-empty array of symbolic instruction-site transform descriptors).
-- **Symbolic site descriptors (`sites`):** Each site entry declares `id` (site identifier), `function` (symbolic function name, never a raw hex address or `FUN_`/`sub_`/`loc_`/`func_` stem), `insn_offset` (non-negative 4-byte-aligned byte offset inside the function), `stock_digest` (64-char lowercase hex SHA-256 of the expected little-endian stock MIPS instruction word or words), optional `word_count` (an integer from 1 to 16, default `1`, the number of words `stock_digest` covers; only `1` has a defined rewrite, so a larger value refuses the package), and `transform` (one of the site transforms of section 9.2). A `gate_30hz_alt` site also declares `alternates`, a list of 1 to 4 distinct function symbols; every other transform refuses that field. A `clip_x_widen` site (category `guest_memory_code_hook`, section 11.3.6) also declares `clip_register` (`v0` or `v1`) and `clip_offsets` (1 to 4 distinct 16-byte-aligned byte offsets from 0 to 65536); no other transform takes them, and a `guest_memory_code_hook` package takes no other transform and carries only `game_version`, `executable_sha256` and `sites` of the timing fields.
+- **Symbolic site descriptors (`sites`):** Each site entry declares `id` (site identifier), `function` (symbolic function name, never a raw hex address or `FUN_`/`sub_`/`loc_`/`func_` stem), `insn_offset` (non-negative 4-byte-aligned byte offset inside the function), `stock_digest` (64-char lowercase hex SHA-256 of the expected little-endian stock MIPS instruction word or words), optional `word_count` (the number of words `stock_digest` covers, either `1` (the default) or `2` for a `lui`/`ori` float pair supported by the transform), and `transform` (one of the site transforms of section 9.2). A `gate_30hz_alt` site also declares `alternates`, a list of 1 to 4 distinct function symbols; every other transform refuses that field. A `clip_x_widen` site (category `guest_memory_code_hook`, section 11.3.6) also declares `clip_register` (`v0` or `v1`) and `clip_offsets` (1 to 4 distinct 16-byte-aligned byte offsets from 0 to 65536); no other transform takes them, and a `guest_memory_code_hook` package takes no other transform and carries only `game_version`, `executable_sha256` and `sites` of the timing fields.
 - **Published packages (section 5.1):** a published package adds `published_package` (must be 1), `disc_id`, `disc_version`, `digest_scheme` (`hmac-sha256-executable-key-v1`) and `site_map` (each symbolic name the package uses and its `0x%08x` address, and no other: 4-byte aligned for a name a code site, alternate, ace part site, update boundary or hook uses, otherwise aligned to the largest element type of the data sites that use it), and requires `executable_sha256`. Its stock digests (`stock_digest`, `low_stock_digest`, a data site's `stock_digest`, a data file's `sha256`) are HMAC-SHA-256 under `published_digest_key()`, SHA-256 of a fixed tag and the whole executable. It may not declare `stock_values`: a store site declares `stock_value_digests` instead, the keyed digests (`keyed_stock_value_digest()`) of the tag `stock value`, the site id and each stock value's 32 bits. Codegen embeds the key in the user's own build, and the store-site check (`nk_enh_store`) digests each value the game stores, compares it, and scales the observed value as the builder scales a stock value; a mismatch, or a result outside the f32 or s32 range, stops the run with `ENHANCEMENT_DATA_MISMATCH`, naming the site. `python tools/enhancement_package.py --publish <package> --elf <selected.elf> --base <hex> --disc-id <ID> --disc-version <n.nn> --out <disc_id>-<kind>.json` writes one from a private package and its `.symbols.json`, after checking that it resolves back to the same declaration. Its names come only from that symbol map, and it refuses any name the executable's own symbol table holds. A function without a decompilation name may carry a project-assigned name ending in its own address (`hst_fn_0001ea64`); a name whose 8-hex suffix differs from its site-map address is refused. A published package's `version` has no build metadata and a pre-release tag of at most 16 characters, and its `rng_policy.reason` is at most 1024 characters. Codegen resolves a published package only through `resolve_published_package()`, which refuses `modified_executable` and `site_mismatch`; build-package refuses `other_disc`, `other_revision` and `modified_executable` first, from the disc's PARAM.SFO. `tools/publish_audit.py` (`check_enhancement_packages`) refuses any package outside `assets/enhancements/`, any `.symbols.json`, and any file there, whatever its extension, that is not a valid published package named `<disc id, lowercase>-<kind>.json`. It also refuses a package in which any string or key, outside the digest slots and the site map's addresses, holds an address literal, an 8-hex-digit token delimited by anything but a letter or digit (an instruction word, or an address; a site-map name's own-address suffix is the one exception), a run of more than 8 hex digits, a base64-like run of 32 or more characters, an escaped byte or a control character. A regular-expression gate cannot stop text encoded on purpose: shorter base64 runs, or hex in chunks of 7 digits or fewer, pass it. Bounded fields (`rng_policy.reason` at 1024 characters) limit that, and review covers the rest. The audit checks only a digest's shape: it cannot tell a keyed digest from 32 raw bytes without the executable, so the export command, which computes every digest from the executable, is what makes it a digest.
 - **No speculative payloads:** Unimplemented category payloads (`assets`, `presentation`, `timing`, `camera`, `save_data`) remain forbidden in the schema until their respective runtime loaders land.
 
@@ -364,6 +364,7 @@ Many PSP titles run a 30 Hz game-logic loop by waiting two VBLANK intervals per 
 1. **Authentic mode is untouched.** Without `--enhancement-package` (the default), `tools/codegen.py` output and the codegen options in the AOT cache key are byte-identical to a build without this feature. A package build records `enhancement_package_epoch` (`aot-enhancement-package-v1`), the package id and digest in its codegen options, and `nk_cli.py build-package` writes it to its own directory (`packages/<disc_id>-enhanced-<pkg_id>`), never over the authentic package. `build-package` applies a package only when its command names one; it refuses to build while the environment names one on its own (`ENHANCEMENT_PACKAGE`, also through `MAKEFLAGS`, or `--enhancement-package` in `CODEGEN_USER_ARGS`), because the Makefile would apply it.
 2. **Off at run time unless opted in.** Every rewritten site is emitted twice: the stock statement and its rewrite. The rewrite runs only when the process starts with `SR_EXPERIMENTAL_60HZ=1`; any other value runs the stock statements, so a package build with the toggle off executes the authentic instruction stream. The player sets it per title: "60 FPS game logic" on the title page, shown only for a title with a usable enhancement package, is off by default and saved as the list `enhancement_60hz_discs` in the player's settings file (no other key turns it on). A title with it on launches its enhanced package with `SR_EXPERIMENTAL_60HZ=1`; with it off, the player launches the authentic `packages/<disc_id>` with `SR_EXPERIMENTAL_60HZ=0`, even when an enhanced package exists. Started with `--experimental-60hz`, the player turns it on for every title that has an enhancement package and does not resolve to Authentic (section 10.5), for that session only; the flag is never written to the settings file.
 3. **No faster guest clock.** System time, RTC and audio sample clocks are untouched. Only the sites the package lists change.
+4. **The target rate.** "60" is the nominal label. The guest VBLANK clock is 60000/1001 Hz (`src/rt/sched.c` carries the rational remainder, so the period does not drift) and a package changes how many VBLANKs one main update waits, from two to one (`vblank_wait_2_to_1`). At normal speed the target is therefore one main update per guest VBLANK: 60000/1001, about 59.94 updates per real second, against 30000/1001, about 29.97, for the stock game. These are arithmetic from the clock ratio, not measurements. The rate achieved depends on the host keeping up (item 4 of section 9.5), and the measured figures of section 9.10 are results, not this target.
 
 The build snapshots the selected declaration before computing its package key and generating code.
 An enhanced package records a versioned source fingerprint alongside its validated declaration
@@ -698,8 +699,15 @@ declares.
   is an artifact of the private test route, not of the package: the route as it was reproduces it (52 vertical
   blanks in the authentic game, 288 to 292 at 60 Hz), and the same route with a 12-vertical-blank delay after its
   menu checkpoint takes 0.88 s in the authentic game and 0.82 s at 60 Hz.
-- **Not run.** A run on a fully idle host; a side-by-side check of 15.0.0-pre1 itself; and a measurement of
-  whether 15.0.0-pre1 costs more per update than 13.0.0-pre1.
+- **Side-by-side comparison, 15.0.0-pre1.** The [November 14 report in #1732][hst-pre1-comparison] records
+  three pairs of authentic and 60 Hz runs on the shipped package, on the side-serve route. The 60 Hz runs
+  measured 58.99 to 59.20 logic updates per second on a host with 14 to 20 % background load. None of the
+  compared events differed, but the tool returned exit code 1 because it could not resolve 74 to 76
+  random-number generator steps in each pair. The comparison ran; it did not pass.
+- **Not run.** A run on a fully idle host, and a measurement of whether 15.0.0-pre1 costs more per update
+  than 13.0.0-pre1.
+
+[hst-pre1-comparison]: https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-6883247775
 
 #### 9.10.2. *LittleBigPlanet* (UCUS98744): `lbp.timing.native_60hz`
 
@@ -1677,12 +1685,15 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     read (a later one is noted). `[options]` takes `hash = quick | xxh32 | xxh64` (required), `ignoreAddress`,
     `reduceHash`, `skipLastDXT1Blocks128x64`, `skipLastDXT1Blocks128x128`, `ignoreMipmap` (which PPSSPP uses only
     when dumping) and `version`; the first line of each counts, and a value that is not a bool or a number leaves
-    the option at its default, as PPSSPP's reader does, with a note. `[hashranges]` (`addr,w,h = newW,newH`; a
-    range larger than its texture or empty is not read) and `[reducehashranges]` (`w,h = fraction`; 0 or a value
-    that is not a finite number is not read) are read as PPSSPP read them at the revision `texrepl.c` was translated
-    from (PPSSPP 2.0's later range rules are not followed: *PPSSPP 2.0's `[hashranges]` rules*, below), a later
-    line for the same texture replacing an earlier one. The lines are sorted once at open and looked up by binary
-    search, so any number the 4 MiB `textures.ini` holds is read.
+    the option at its default, as PPSSPP's reader does, with a note. The two skip counts are held to the number
+    of 4x4 blocks of the texture (512 and 1024), and a skip that would take all of the hashed bytes is not
+    applied, as in PPSSPP 2.0. `[hashranges]` (`addr,w,h = newW,newH`; a range larger than its texture or empty
+    is not read, nor is one whose source is larger than 1024 in either direction, with a note) and
+    `[reducehashranges]` (`w,h = fraction`; 0 or a value that is not a finite number is not read) are read as
+    PPSSPP reads them, a later line for the same texture replacing an earlier one. With `ignoreAddress`, a range
+    at address 0 applies to every texture of that size that has no range at its own address, as in PPSSPP 2.0;
+    without it only the texture's own address is looked up. The lines are sorted once at open and looked up by
+    binary search, so any number the 4 MiB `textures.ini` holds is read.
   - *`[hashes]` keys* are read as PPSSPP reads them, with the C library's `sscanf("%16llx%8x_%d")` and at least
     its first field matched: up to 16 hex digits of key, up to 8 of data hash, then `_<level>`; a field not
     matched is 0. So every form PPSSPP takes is taken: the full `<16><8>` name, `<16><8>_<level>`, a 16-digit
@@ -1743,12 +1754,13 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     loads them at the same address, so on the same disc version and with the same memory layout; this project's
     HLE allocator has not been checked against PPSSPP's placement, so a pack made in PPSSPP without
     `ignoreAddress` may miss textures here that PPSSPP finds.
-  - *PPSSPP 2.0's `[hashranges]` rules.* `texrepl.c` follows PPSSPP at the revision it was translated from, not the
-    range rules PPSSPP 2.0 added. With `ignoreAddress`, PPSSPP 2.0 applies a range at address 0 to every texture of
-    that size that has no range of its own; `find_range` looks up the texture's own address only, so such a range is
-    not applied here and the texture is hashed whole. The issue also lists PPSSPP 2.0's new checks on malformed
-    ranges, aliases and `skipLastDXT1Blocks` values
-    ([#4137](https://github.com/Jstar269/nakagawa-recomp/issues/4137)).
+  - *PPSSPP 2.0's `[hashranges]` rules.* `texrepl.c` follows the range rules PPSSPP 2.0 added: with `ignoreAddress`,
+    a range at address 0 applies to every texture of that size that has no range of its own (not under a quick
+    hash, where 2.0 clears `ignoreAddress`); a range whose source is larger than 1024 in either direction is not
+    read; and the two `skipLastDXT1Blocks` counts are held to the texture's block count and applied only when they
+    leave bytes to hash. What is not followed is 2.0's refusal of a `|` in a `[hashes]` value, which names several
+    mip levels here as in the PPSSPP this reader was translated from; whether to accept it stays the maintainer's
+    open decision ([#4137](https://github.com/Jstar269/nakagawa-recomp/issues/4137)).
   - *Render targets and unreadable sources.* A texture the game renders to, or whose bytes the renderer cannot
     read directly (`tex_source_ptr`), is never hashed or replaced.
   - *Case in a folder.* PPSSPP's folder reader ignores case on every system; this reader opens a folder pack's
@@ -1858,11 +1870,19 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   noted at its first use, when it is found, not only counted), and at exit `TEX_REPLACE: exit
   (lookups=, hits=, misses=, left_alone=, queued=, bound_draws=, loaded=, load_failed=, skipped=, over_budget=, evicted=,
   bad_factor=, cache_peak_mb=, decode_ms=)`. Section 10.4 applies: the run is an Ace run.
-- **Not yet.** Decoding a PNG (and unpacking it from a ZIP) runs on the renderer thread the first time an image is
-  needed (a worker thread, as scaling has, and DDS or KTX2 files come after); the tallest row a game draws is not
-  tracked, so a 512-high texture is hashed whole; the renderer's use of mip levels, same-size, larger or uneven
-  images and a `[hashranges]` image drawn over its range, `[filtering]`, `[indexed]` images, `[games]` overrides,
-  and choosing a ZIP file itself in the player (a folder that holds a `textures.zip` works) are not done.
+- **Current limits.** When the Vulkan renderer first needs a replacement PNG, it loads and decodes it on the
+  same thread that draws the game. If the PNG is in a ZIP, that thread unpacks it too. DDS and KTX2 replacements
+  are not supported.
+  For a texture 512 pixels tall, Nakagawa does not use the rows the game draws to decide how much to hash.
+  A matching `[hashranges]` entry can limit which pixels go into the hash. Nakagawa first looks for the texture's
+  address and size. If there is no match and `ignoreAddress` is on, it tries address `0` for the same size.
+  This fallback works with `xxh32` and `xxh64`, not with `quick`. The range affects how Nakagawa identifies the
+  texture. The replacement image is still sized from the full texture.
+  The width and height must each be 2 to 6 times the original, with the same whole-number multiplier and no
+  side over 2,048 pixels. Textures that use more than one mip level and textures marked `[indexed]` are not
+  replaced. The renderer does not apply `[filtering]` settings or load per-game settings files named in
+  `[games]`. The player picks a texture-pack folder, not a ZIP file. If your pack has a `textures.zip`, choose
+  the folder containing it.
 - **Dump.** A player who wants a pack for their own game makes it from the game itself: in an Enhanced or Ace run
   on the Vulkan renderer, the pause menu's **Settings > Dump textures** (`gegpu_texdump_start`, started from
   `gui.c`) writes every texture the Vulkan renderer's texture cache takes from then on (not one drawn only by the

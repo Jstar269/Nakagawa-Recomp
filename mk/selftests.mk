@@ -973,8 +973,17 @@ psmf-media-focused-selftest: native-core-objects-core $(PSMF_MEDIA_FOCUSED_RT_OB
 	$(BUILD_DIR)/psmf_media_focused_selftest.exe --videorec-audio $(BUILD_DIR)/videorec_audio_output2 output2
 	$(BUILD_DIR)/psmf_media_focused_selftest.exe --videorec-audio $(BUILD_DIR)/videorec_audio_src src
 
-# The hosted gate for the focused link (#307): native-core-tests runs on every pull request.
+# The focused link (#307) builds the runtime scheduler and SDL3 audio backend. Only the
+# Linux aggregate can omit it, and only after discovery. A clean goal bypasses discovery.
+# An explicit media goal must never be announced as skipped, even in a mixed invocation.
+NATIVE_CORE_NO_SDL3 := $(filter posix-Linux-none,$(NK_TARGET_OS)-$(HOST_KIND)-$(SDL3_PROVIDER))
+ifneq ($(strip $(SDL3_EXPLICIT_REQUEST) $(filter 1,$(NK_REQUIRE_SDL3)) \
+    $(filter clean distclean clean-preview psmf-media-focused-selftest,$(MAKECMDGOALS))),)
+NATIVE_CORE_NO_SDL3 :=
+endif
+ifeq ($(NATIVE_CORE_NO_SDL3),)
 native-core-tests: psmf-media-focused-selftest
+endif
 
 audio-selftest:
 	$(CC) $(CFLAGS) -Isrc/rt -DSR_AUDIO_SELFTEST \
@@ -1037,7 +1046,8 @@ hle-dialog-render-selftest-build: $(BUILD_DIR)/gui_dialog_render_selftest.o
 # The record (compile.cmd) holds the compiler command, the runtime profile (which names the
 # compiler's identity) and the input list: a run whose record differs deletes the folder's objects
 # first, so an object compiled without a define, a flag, a harness copy or a compiler the run
-# names is never linked. The link runs on every build, as before.
+# names is never linked. The executable's command record and the object prerequisites
+# decide whether its link can be reused.
 
 # The shared inputs, in link order: every runtime source, then the objects other rules build.
 HLE_SELFTEST_LINK_INPUTS := $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
@@ -1060,8 +1070,10 @@ NK_SELFTEST_RECORD_PY := import os, sys, pathlib; record = pathlib.Path(sys.argv
 
 # nk_selftest_rules(folder, flags variable, inputs, what every compile waits for, configure
 # variable, configured header): the compile record, one compile rule per .c input and the
-# dependency files the compiles wrote. Two inputs that would share one object stop the build by
-# name. The configure variable, if named, is a command the record runs first: it writes the
+# dependency files the compiles wrote. A missing dependency file forces just its object to
+# rebuild so absent header prerequisites cannot make stale inputs look current.
+# Two inputs that would share one object stop the build by name. The configure variable,
+# if named, is a command the record runs first: it writes the
 # configured header, whose text the record holds, so every object is compiled after it and a
 # changed configuration recompiles them all. (A rule of its own for that header would clash with
 # the runtime's $(TITLE_CONFIG_HEADER) rule when a caller names the same file.)
@@ -1073,7 +1085,8 @@ $(1)/compile.cmd: FORCE
 	$(if $(5),$$($(5)))
 	$(if $(filter-out $(words $(call nk_selftest_objs,$(1),$(3))),$(words $(sort $(call nk_selftest_objs,$(1),$(3))))),$$(error two selftest inputs compile to one object in $(1)))"$$(PYTHON)" -c "$$(NK_SELFTEST_RECORD_PY)" "$$@" $(sort $(dir $(filter $(1)/%,$(call nk_selftest_objs,$(1),$(3)))))
 $(foreach source,$(filter %.c,$(3)),
-$(call nk_selftest_obj,$(1),$(source)): $(source) $(1)/compile.cmd | $(4)
+$(call nk_selftest_obj,$(1),$(source)): $(source) $(1)/compile.cmd \
+	$(if $(wildcard $(basename $(call nk_selftest_obj,$(1),$(source))).d),,FORCE) | $(4)
 	$$(CC) $$($(2)) $$(DEPFLAGS) -c $(source) -o $$@
 )
 -include $(patsubst %.o,%.d,$(filter $(1)/%,$(call nk_selftest_objs,$(1),$(3))))
@@ -1088,12 +1101,34 @@ HLE_THREAD_SELFTEST_INPUTS := $(HLE_THREAD_SELFTEST_SOURCE) $(HLE_THREAD_SELFTES
 HLE_THREAD_SELFTEST_OBJS := $(call nk_selftest_objs,$(HLE_THREAD_SELFTEST_OBJ_DIR),$(HLE_THREAD_SELFTEST_INPUTS))
 $(eval $(call nk_selftest_rules,$(HLE_THREAD_SELFTEST_OBJ_DIR),HLE_THREAD_SELFTEST_CFLAGS,$(HLE_THREAD_SELFTEST_INPUTS),$(GENERIC_TITLE_CONFIG_HEADER)))
 
-# The objects' compile record wrote the link's response file (link.rsp).
-hle-thread-selftest-build: $(HLE_THREAD_SELFTEST_OBJS)
-	$(CC) $(HLE_THREAD_SELFTEST_CFLAGS) $(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_THREAD_SELFTEST_BIN) @$(HLE_THREAD_SELFTEST_OBJ_DIR)/link.rsp $(LIBS)
+# The objects' compile record writes link.rsp, and the executable depends on every
+# object the response file names. The recorded signature also names the ordered inputs
+# and compiler profile, so falling back to an older variant's objects still relinks.
+HLE_THREAD_SELFTEST_LINK = $(CC) $(HLE_THREAD_SELFTEST_CFLAGS) $(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_THREAD_SELFTEST_BIN) @$(HLE_THREAD_SELFTEST_OBJ_DIR)/link.rsp $(LIBS)
+HLE_THREAD_SELFTEST_SIGNATURE = $(HLE_THREAD_SELFTEST_LINK) $(RUNTIME_PROFILE_HASH) $(HLE_THREAD_SELFTEST_INPUTS)
+# A dialog sub-make printed by make -n has not built the parent's extra object yet.
+HLE_THREAD_SELFTEST_EXTRA_FILES := $(filter-out %.c,$(HLE_THREAD_SELFTEST_EXTRA))
+HLE_THREAD_SELFTEST_DRY_RUN := $(findstring n,$(firstword -$(MAKEFLAGS)))
+HLE_THREAD_SELFTEST_MISSING = $(filter-out $(wildcard $(HLE_THREAD_SELFTEST_EXTRA_FILES)),$(HLE_THREAD_SELFTEST_EXTRA_FILES))
+HLE_THREAD_SELFTEST_LINK_OBJS := $(if $(HLE_THREAD_SELFTEST_DRY_RUN),$(filter-out $(HLE_THREAD_SELFTEST_MISSING),$(HLE_THREAD_SELFTEST_OBJS)),$(HLE_THREAD_SELFTEST_OBJS))
+-include $(HLE_THREAD_SELFTEST_BIN).link-record
+ifneq ($(or $(call nk_command_stale,$(HLE_THREAD_SELFTEST_RECORDED),$(HLE_THREAD_SELFTEST_SIGNATURE),$(HLE_THREAD_SELFTEST_BIN).link-record),$(HLE_THREAD_SELFTEST_MISSING)),)
+$(HLE_THREAD_SELFTEST_BIN) $(HLE_THREAD_SELFTEST_BIN).recorded: FORCE
+endif
+
+hle-thread-selftest-build: $(HLE_THREAD_SELFTEST_BIN).recorded
+
+$(HLE_THREAD_SELFTEST_BIN): $(HLE_THREAD_SELFTEST_LINK_OBJS)
+	$(if $(HLE_THREAD_SELFTEST_DRY_RUN),,$(if $(HLE_THREAD_SELFTEST_MISSING),$(error missing selftest link input(s): $(HLE_THREAD_SELFTEST_MISSING))))
+	$(HLE_THREAD_SELFTEST_LINK)
+
+# The record is written only after the prerequisite link succeeds.
+$(HLE_THREAD_SELFTEST_BIN).recorded: $(HLE_THREAD_SELFTEST_BIN)
+	$(call nk_record_command,$(HLE_THREAD_SELFTEST_BIN).link-record,HLE_THREAD_SELFTEST_RECORDED,$(HLE_THREAD_SELFTEST_SIGNATURE))
+	$(call nk_record_command,$(HLE_THREAD_SELFTEST_BIN).recorded,HLE_THREAD_SELFTEST_LINKED,$(HLE_THREAD_SELFTEST_SIGNATURE))
 
 hle-thread-selftest: hle-thread-selftest-build
-	$(BUILD_DIR)/hle_thread_selftest.exe
+	$(call nk_run,$(BUILD_DIR)/hle_thread_selftest.exe)
 
 # hle-thread-compact-selftest -- the same fixture in Lite's compact 32 MiB layout (#3492). It
 # builds under a build root of its own, because LITE_COMPACT_MEMORY changes every runtime object,
@@ -1105,14 +1140,14 @@ HLE_COMPACT_BUILD_DIR = $(HLE_COMPACT_BUILD_ROOT)/$(GAME_NAME)
 hle-thread-compact-selftest:
 	$(MAKE) --no-print-directory LITE_COMPACT_MEMORY=1 BUILD_ROOT=$(HLE_COMPACT_BUILD_ROOT) \
 		BUILD_DIR=$(HLE_COMPACT_BUILD_DIR) hle-thread-selftest-build
-	$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe
-	$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe --compact-partition-bounds
-	$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe --compact-exit-dump
+	$(call nk_run,$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe)
+	$(call nk_run,$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe) --compact-partition-bounds
+	$(call nk_run,$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe) --compact-exit-dump
 
 aot-return-boundary-thread-selftest:
 	$(MAKE) --no-print-directory hle-thread-selftest-build HLE_AOT_BOUNDARY_SELFTEST=1
-	$(BUILD_DIR)/hle_thread_selftest.exe --aot-return-boundary
-	$(BUILD_DIR)/hle_thread_selftest.exe --resume-describe
+	$(call nk_run,$(BUILD_DIR)/hle_thread_selftest.exe) --aot-return-boundary
+	$(call nk_run,$(BUILD_DIR)/hle_thread_selftest.exe) --resume-describe
 
 # hle-title-selftest — run the same production-HLE executable against the generic
 # profile and both public fixture profiles, then the fixture in Lite's compact layout,
@@ -1147,9 +1182,31 @@ HLE_TITLE_SELFTEST_OBJS := $(call nk_selftest_objs,$(HLE_TITLE_SELFTEST_OBJ_DIR)
 HLE_TITLE_SELFTEST_CONFIGURE = "$(PYTHON)" $(TITLE_CONFIG_TOOL) $(HLE_TITLE_SELFTEST_CONFIG_ARG) --output $(HLE_TITLE_SELFTEST_HEADER)
 $(eval $(call nk_selftest_rules,$(HLE_TITLE_SELFTEST_OBJ_DIR),HLE_TITLE_SELFTEST_CFLAGS,$(HLE_TITLE_SELFTEST_INPUTS),,HLE_TITLE_SELFTEST_CONFIGURE,$(HLE_TITLE_SELFTEST_HEADER)))
 
-hle-title-selftest-one: $(HLE_TITLE_SELFTEST_OBJS)
-	$(CC) $(HLE_TITLE_SELFTEST_CFLAGS) $(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_TITLE_SELFTEST_EXE) @$(HLE_TITLE_SELFTEST_OBJ_DIR)/link.rsp $(LIBS)
-	$(HLE_TITLE_SELFTEST_EXE) --title-config
+# With a stock thread harness and no title manifest or title output override, the
+# generic configuration runs the same executable. The separate title object rules
+# remain addressable, and a configured title build always uses its own objects.
+HLE_TITLE_SELFTEST_REUSES_THREAD_BIN := $(and $(filter generic,$(HLE_TITLE_CONFIG)),$(if $(strip $(HLE_TITLE_MANIFEST)),,yes),$(if $(filter-out file,$(origin HLE_TITLE_SELFTEST_DIR) $(origin HLE_TITLE_SELFTEST_HEADER) $(origin HLE_TITLE_SELFTEST_EXE) $(origin HLE_TITLE_SELFTEST_CFLAGS) $(origin HLE_TITLE_SELFTEST_INPUTS) $(origin HLE_SELFTEST_DEFINES) $(origin HLE_THREAD_SELFTEST_CFLAGS) $(origin HLE_THREAD_SELFTEST_INPUTS) $(origin GENERIC_TITLE_CONFIG_DIR) $(origin GENERIC_TITLE_CONFIG_HEADER)),,yes),$(filter tests/native/hle_thread_selftest.c,$(HLE_THREAD_SELFTEST_SOURCE)),$(if $(strip $(HLE_AOT_BOUNDARY_DEFINE)$(HLE_THREAD_SELFTEST_FLAGS)$(HLE_THREAD_SELFTEST_EXTRA)),,yes))
+ifneq ($(HLE_TITLE_SELFTEST_REUSES_THREAD_BIN),)
+hle-title-selftest-one: hle-thread-selftest-build
+	$(call nk_run,$(HLE_THREAD_SELFTEST_BIN)) --title-config
+else
+hle-title-selftest-one: $(HLE_TITLE_SELFTEST_EXE).recorded
+	$(call nk_run,$(HLE_TITLE_SELFTEST_EXE)) --title-config
+endif
+
+HLE_TITLE_SELFTEST_LINK = $(CC) $(HLE_TITLE_SELFTEST_CFLAGS) $(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_TITLE_SELFTEST_EXE) @$(HLE_TITLE_SELFTEST_OBJ_DIR)/link.rsp $(LIBS)
+HLE_TITLE_SELFTEST_SIGNATURE = $(HLE_TITLE_SELFTEST_LINK) $(RUNTIME_PROFILE_HASH) $(HLE_TITLE_SELFTEST_INPUTS)
+-include $(HLE_TITLE_SELFTEST_EXE).link-record
+ifneq ($(call nk_command_stale,$(HLE_TITLE_SELFTEST_RECORDED),$(HLE_TITLE_SELFTEST_SIGNATURE),$(HLE_TITLE_SELFTEST_EXE).link-record),)
+$(HLE_TITLE_SELFTEST_EXE) $(HLE_TITLE_SELFTEST_EXE).recorded: FORCE
+endif
+
+$(HLE_TITLE_SELFTEST_EXE): $(HLE_TITLE_SELFTEST_OBJS)
+	$(HLE_TITLE_SELFTEST_LINK)
+
+$(HLE_TITLE_SELFTEST_EXE).recorded: $(HLE_TITLE_SELFTEST_EXE)
+	$(call nk_record_command,$(HLE_TITLE_SELFTEST_EXE).link-record,HLE_TITLE_SELFTEST_RECORDED,$(HLE_TITLE_SELFTEST_SIGNATURE))
+	$(call nk_record_command,$(HLE_TITLE_SELFTEST_EXE).recorded,HLE_TITLE_SELFTEST_LINKED,$(HLE_TITLE_SELFTEST_SIGNATURE))
 
 # Emit one scalar production-HLE comparison stream. Keep this target separate from the normal
 # selftest so a deliberate FAIL remains visible in the record without turning the build recipe

@@ -1232,6 +1232,51 @@ class LibrarySweepTests(unittest.TestCase):
         self.assertEqual(private["rows"][0]["disc_id"], "UCUS99993")
         self.assertEqual(private["rows"][0]["first_missing_nids"][0]["nid"], "0x12345678")
 
+    def test_saved_import_report_issues_reach_sweep_tracking(self) -> None:
+        _write_iso(self.iso_dir, "import-stop.iso", "UCUS99993", "Import Stop Fixture")
+        # The CLI smoke test owns producing these reports from the runtime output. Here the
+        # input boundary is the saved JSON. Matching issue sets use the same consumer path.
+        cases = (
+            ("infrastructure", [4323], "#4323"),
+            ("adhoc", [1139], "#1139"),
+            ("unrelated-or-legacy", [308], "#308"),
+            ("mixed", [308, 1139, 4323], "#308, #1139, #4323"),
+        )
+        for case, issues, tracking in cases:
+            with self.subTest(case=case):
+                report = nk_cli.new_bringup_report()
+                for stage in report["stages"].values():
+                    stage["status"] = "PASS"
+                report["stages"]["launch"]["status"] = "FAIL"
+                report.update(reached_stage="launch", failure_class="UNSUPPORTED_IMPORT",
+                              issue_numbers=issues, process_exit_code=7,
+                              exit_classification="EXITED_NONZERO")
+                nk_cli.validate_bringup_report(report)
+
+                def completed_bringup(command, *, saved_report=report, **_kwargs):
+                    self.assertEqual(command[2], "bringup")
+                    path = Path(command[command.index("--report") + 1])
+                    nk_cli.write_bringup_file(saved_report, path)
+                    return mock.Mock(returncode=1, communicate=mock.Mock(return_value=("", "")))
+
+                public_output = self.public_output.with_name(f"{case}.json")
+                with (
+                    mock.patch.object(library_sweep, "_source_fingerprint", return_value=SOURCE_FINGERPRINT),
+                    mock.patch.object(library_sweep.subprocess, "Popen", side_effect=completed_bringup),
+                ):
+                    library_sweep.run_sweep(
+                        self.iso_dir, self.private_dir / case, public_output, **self._run_kwargs()
+                    )
+
+                aggregate = json.loads(public_output.read_text(encoding="utf-8"))
+                self.assertEqual(library_sweep._validate_public_aggregate(aggregate), aggregate)
+                self.assertEqual(aggregate["top_blocker_classes"], [{
+                    "boundary_code": "UNSUPPORTED_IMPORT",
+                    "title_count": 1,
+                    "issue_numbers": issues,
+                    "tracking": tracking,
+                }])
+
     def test_public_aggregate_starts_a_title_free_ratchet(self) -> None:
         aggregate = library_sweep._public_aggregate(
             [_sweep_row("launch")], SOURCE_COMMIT, SOURCE_FINGERPRINT, 120, 1

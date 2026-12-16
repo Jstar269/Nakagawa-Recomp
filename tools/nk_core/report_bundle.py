@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import stat
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Sequence
@@ -297,6 +298,7 @@ class BundleEntry:
     arcname: str
     data: bytes
     note: str = ""
+    log_mtime_ns: int | None = None
 
 
 @dataclass
@@ -319,6 +321,8 @@ class ReportInputs:
     title_name: str = ""
     region: str = ""
     flight_recorder: Path | None = None
+    #: The source commit the player was built from (its About page shows it); "" when unknown.
+    build_commit: str = ""
 
 
 def resolve_layout(user_data_root: Path, logs_dir: Path | None = None,
@@ -335,6 +339,8 @@ def resolve_layout(user_data_root: Path, logs_dir: Path | None = None,
 
 
 _ID_OK = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
+#: The build commit the player's About page shows: a short or full hex object id.
+_COMMIT_OK = re.compile(r"^[0-9a-f]{4,64}$")
 
 
 def _slug(text: str, fallback: str) -> str:
@@ -351,9 +357,10 @@ def _read_allowed(path: Path, limit: int, plan: BundlePlan, label: str,
         plan.skipped.append((label, reason))
         return None
     try:
-        size = path.stat().st_size
-        start = max(0, size - limit - _LOG_TAIL_MARGIN)
         with path.open("rb") as stream:
+            # A log may rotate. Take the size and time from the file we actually read.
+            info = os.fstat(stream.fileno())
+            start = max(0, info.st_size - limit - _LOG_TAIL_MARGIN)
             # Remember the byte order even when the retained window omits the BOM.
             encoding = {b"\xff\xfe": "utf-16-le", b"\xfe\xff": "utf-16-be"}.get(stream.read(2))
             if encoding:
@@ -374,7 +381,7 @@ def _read_allowed(path: Path, limit: int, plan: BundlePlan, label: str,
     note = f"first {cut} bytes left out" if cut else ""
     if cut:
         text = f"[{cut} earlier bytes left out]\n" + text
-    return BundleEntry(label, text.encode("utf-8"), note)
+    return BundleEntry(label, text.encode("utf-8"), note, info.st_mtime_ns if label.startswith("logs/") else None)
 
 
 # A key naming a secret, or the console nickname the user chose (#2197), which can be a real
@@ -435,18 +442,49 @@ def settings_files(config_dir: Path) -> list[Path]:
     return sorted(p for p in config_dir.glob("*.json") if p.is_file())
 
 
-def run_doctor(project_root: Path, timeout: float = 90.0) -> str:
-    """``tools/nk_doctor.py --json`` output, or a line saying why there is none."""
+def run_doctor(project_root: Path, timeout: float = 90.0, *, include_failure_detail: bool = False) -> str:
+    """Run ``tools/nk_doctor.py --json``. Raw failure details are for local diagnostics only."""
     script = project_root / "tools" / "nk_doctor.py"
     if not script.is_file():
         return "nk_doctor is not installed beside this player; no results."
+    # The player runs this Python as an embeddable distribution, which does not put the script's
+    # folder on sys.path, so nk_doctor could not import its own modules (#4316). The folder is
+    # added here.
+    launcher = ("import runpy, sys; sys.path.insert(0, sys.argv[1]); sys.argv = sys.argv[2:]; "
+                "runpy.run_path(sys.argv[0], run_name='__main__')")
     try:
-        done = subprocess.run([sys.executable, str(script), "--json"], capture_output=True,
-                              text=True, timeout=timeout, cwd=str(project_root), check=False)
+        done = subprocess.run([sys.executable, "-c", launcher, str(script.parent), str(script), "--json"],
+                              capture_output=True, encoding="utf-8", errors="replace",
+                              timeout=timeout, cwd=str(project_root), check=False)
     except (OSError, subprocess.SubprocessError) as exc:
-        return f"nk_doctor could not run: {exc}"
+        if include_failure_detail:
+            return f"nk_doctor could not run: {exc}"
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return "nk_doctor timed out."
+        return "nk_doctor could not run."
     text = done.stdout.strip()
-    return text if text else f"nk_doctor printed nothing (exit {done.returncode})."
+    if text:
+        return text
+    status = f"nk_doctor printed nothing (exit {done.returncode})"
+    if include_failure_detail:
+        reason = next((line.strip() for line in reversed(done.stderr.splitlines()) if line.strip()), "")
+        if reason:
+            status += f": {reason}"
+    return status + "."
+
+
+#: The region a disc id states, named as the player's disc check names it (tools/nk_core/iso_inspect.py).
+_REGION_BY_PREFIX = (("UCUS", "NA"), ("ULUS", "NA"), ("UCES", "EU"), ("ULES", "EU"),
+                     ("UCJS", "JP"), ("ULJS", "JP"), ("UCAS", "ASIA"), ("ULAS", "ASIA"))
+
+
+def disc_region(title_id: str) -> str:
+    """The region a PSP disc id states, or "" when it states none."""
+    upper = title_id.upper()
+    for prefix, region in _REGION_BY_PREFIX:
+        if upper.startswith(prefix):
+            return region
+    return ""
 
 
 def _memory_bytes() -> int | None:
@@ -499,16 +537,27 @@ def _gpu_lines() -> list[str]:
     return lines[:4]
 
 
-def _project_identity(project_root: Path) -> tuple[str, str]:
-    """The Nakagawa version and source commit, best effort."""
+def _project_identity(project_root: Path, build_commit: str = "") -> tuple[str, str]:
+    """The Nakagawa version and source commit, best effort. The commit is the player's own
+    (the About page's) when it was given; an installed copy has no git folder to ask (#4316)."""
     version = "unknown"
     header = project_root / "src" / "player" / "ui" / "player_ui_nk.h"
     try:
-        match = re.search(r'#define\s+NK_PLAYER_VERSION\s+"([^"]+)"', header.read_text(encoding="utf-8"))
-        if match:
-            version = match.group(1)
+        # Match make_app_icon.read_version without importing its build-time app identity checks.
+        # C joins adjacent literals, so the first one alone could mislabel a development build.
+        definitions = re.findall(r"^[ \t]*#[ \t]*define[ \t]+NK_PLAYER_VERSION\b.*$",
+                                 header.read_text(encoding="utf-8"), re.M)
+        if len(definitions) == 1:
+            number = r"(?:0|[1-9][0-9]*)"
+            match = re.fullmatch(
+                rf'#define[ \t]+NK_PLAYER_VERSION[ \t]+"({number}\.{number}\.{number}(?:-(?:dev|rc\.[1-9][0-9]*))?)"'
+                r'[ \t]*(?://.*|/\*(?:[^*]|\*(?!/))*\*/[ \t]*)?', definitions[0])
+            if match:
+                version = match.group(1)
     except OSError:
         pass
+    if build_commit:
+        return version, build_commit
     commit = "unknown"
     try:
         done = subprocess.run(["git", "-C", str(project_root), "rev-parse", "--short=12", "HEAD"],
@@ -532,7 +581,7 @@ def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_ro
                 now: _dt.datetime, gpu: Callable[[], list[str]] = _gpu_lines,
                 memory: Callable[[], int | None] = _memory_bytes) -> str:
     """``about.txt``: versions, machine, title, package state and the file list with times."""
-    version, commit = _project_identity(project_root)
+    version, commit = _project_identity(project_root, inputs.build_commit)
     ram = memory()
     lines = [
         "Nakagawa Recomp problem report",
@@ -552,26 +601,74 @@ def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_ro
     adapters = gpu()
     lines.append("GPU and driver: " + (adapters[0] if adapters else "unknown"))
     lines.extend("                " + extra for extra in adapters[1:])
+    state, package_times = _package_state(inputs)
     lines += [
         f"Title id: {inputs.title_id or 'none chosen'}",
         f"Title name: {inputs.title_name or 'none chosen'}",
-        f"Region: {inputs.region or 'unknown'}",
-        f"Package state: {package_state(inputs)}",
+        f"Region: {inputs.region or disc_region(inputs.title_id) or 'unknown'}",
+        f"Package state: {state}",
         "",
         "Files in this report:",
     ]
-    lines.extend(f"  {e.arcname}  ({len(e.data)} bytes){('  ' + e.note) if e.note else ''}" for e in entries)
+    for entry in entries:
+        line = f"  {entry.arcname}  ({len(entry.data)} bytes)"
+        if entry.log_mtime_ns is not None:
+            try:
+                written = _dt.datetime.fromtimestamp(entry.log_mtime_ns // 1_000_000_000, _dt.timezone.utc)
+                line += f"  last written {written:%Y-%m-%d %H:%M:%SZ}"
+            except (OSError, OverflowError, ValueError):
+                line += "  last written time unknown"
+            # A game log names the title, not the variant that ran.
+            if (entry.arcname.startswith("logs/game-") and package_times
+                    and entry.log_mtime_ns < min(package_times)):
+                which = "the package" if len(package_times) == 1 else "all installed packages"
+                line += f"  (older than {which})"
+        lines.append(line + ("  " + entry.note if entry.note else ""))
     return "\n".join(lines) + "\n"
 
 
-def package_state(inputs: ReportInputs) -> str:
-    """Whether the title has a built package and a staged game, by name only."""
+def _package_for_title(name: str, title_id: str) -> bool:
+    """Match nk_title_manifest_package_dir_name, including a timing and hook pair."""
+    if os.path.normcase(name[:len(title_id)]) != os.path.normcase(title_id):
+        return False
+    suffix = name[len(title_id):]
+    if not suffix:
+        return True
+    if not suffix.startswith("-enhanced-"):
+        return False
+    variant = suffix.removeprefix("-enhanced-")
+    ids = variant.split("+")
+    return (len(variant) <= 64 and len(ids) <= 2 and len(set(ids)) == len(ids)
+            and all(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", item) for item in ids))
+
+
+def _package_state(inputs: ReportInputs) -> tuple[str, list[int]]:
+    """Report the selected title's state and package times in ns, only if all are known."""
     if not inputs.title_id:
-        return "no title chosen"
+        return "no title chosen", []
     root = inputs.user_data_root
-    built = any((root / "packages").glob(f"{inputs.title_id}*")) if (root / "packages").is_dir() else False
+    times: list[int] = []
+    unknown = False
+    try:
+        for folder in (root / "packages").iterdir():
+            if not _package_for_title(folder.name, inputs.title_id):
+                continue
+            try:
+                marker = (folder / "package.json").stat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                unknown = True
+                continue
+            if stat.S_ISREG(marker.st_mode):
+                times.append(marker.st_mtime_ns)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        unknown = True
+    state = "built" if times else "unknown" if unknown else "not built"
     staged = (root / "titles" / inputs.title_id).is_dir()
-    return f"package {'built' if built else 'not built'}; game {'staged' if staged else 'not staged'}"
+    return f"package {state}; game {'staged' if staged else 'not staged'}", [] if unknown else times
 
 
 def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,
@@ -583,6 +680,8 @@ def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,
     now = now or _dt.datetime.now(_dt.timezone.utc)
     if inputs.title_id and not _ID_OK.match(inputs.title_id):
         raise ReportError("The title id may hold only letters, digits, '-' and '_' (at most 32).")
+    if inputs.build_commit and not _COMMIT_OK.match(inputs.build_commit):
+        raise ReportError("The build commit may hold only lowercase hex digits (4 to 64).")
     stamp = now.strftime("%Y%m%dT%H%M%SZ")
     slug = _slug(inputs.title_name or inputs.title_id, "launcher")
     plan = BundlePlan(archive_name=f"{stamp}-{slug}.zip")

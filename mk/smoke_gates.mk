@@ -529,13 +529,6 @@ override RECOMP_FLAGS += -DSR_VERIFY
 endif
 export NK_RUNTIME_PROFILE_ENTRIES := CFLAGS=$(CFLAGS)$(NEWLINE)GE_CFLAGS=$(GE_CFLAGS)$(NEWLINE)TITLE_CONFIG_DIGEST=$(TITLE_CONFIG_DIGEST)$(NEWLINE)SDL3_PROVIDER=$(SDL3_PROVIDER)$(NEWLINE)SDL3_VERSION=$(SDL3_VERSION)$(NEWLINE)SDL3_DIR=$(SDL3_DIR)$(NEWLINE)SDL3_TTF=$(SDL3_TTF_AVAILABLE)$(NEWLINE)SDL3_TTF_CFLAGS=$(SDL3_TTF_CFLAGS)$(NEWLINE)PERF_AOT_INSTRUCTIONS=$(PERF_AOT_INSTRUCTIONS)
 
-# profile_hash(ENTRIES_VAR, COMPILER): the parse-time hash of a build profile whose
-# entries are the newline-separated value of the exported ENTRIES_VAR, read from the
-# environment (--entries-env). Only a parse that creates no build directory (a clean
-# preview or an info-only parse) calls it; a build parse hashes every profile at once
-# below.
-profile_hash = $(shell "$(PYTHON)" $(BUILD_PROFILE_TOOL) hash --compiler "$(2)" --entries-env $(1) --file "$(CPU_STATE_ABI_HEADER)")
-
 # The codegen profile's entries never travel on a command line: EXTRA_ELF_ARGS names
 # every guest module, and a title with a hundred modules under a long private path
 # overruns the command line a shell will accept. The entries and their order are the
@@ -554,8 +547,6 @@ _PROFILE_HASHES := $(shell "$(PYTHON)" $(BUILD_PROFILE_TOOL) hash-profiles --cod
 CODEGEN_PROFILE_HASH := $(word 1,$(_PROFILE_HASHES))
 RUNTIME_PROFILE_HASH := $(word 2,$(_PROFILE_HASHES))
 RECOMP_PROFILE_HASH := $(word 3,$(_PROFILE_HASHES))
-else
-CODEGEN_PROFILE_HASH := $(call profile_hash,NK_CODEGEN_PROFILE_ENTRIES,$(PYTHON))
 endif
 CODEGEN_PROFILE_STAMP := $(BUILD_DIR)/.codegen-profile-$(CODEGEN_PROFILE_HASH)
 

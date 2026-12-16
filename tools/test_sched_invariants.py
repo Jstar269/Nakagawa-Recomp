@@ -377,17 +377,18 @@ class LifecycleInstrumentationIsMandatoryTests(unittest.TestCase):
         if cc is None:
             self.skipTest("TOOLCHAIN_MISSING: no native GCC or Clang on PATH")
         macro = "SR_CORO_LIFECYCLE_TEST"
-        for target, instrumented in (
-            ("hle-thread-selftest-build", True),
-            ("hle-title-selftest-one", True),
-            ("coro-selftest", False),
+        for target, extra, instrumented in (
+            ("hle-thread-selftest-build", (), True),
+            ("hle-title-selftest-one", (), True),
+            ("hle-title-selftest-one", ("HLE_TITLE_CONFIG=fixture-a",), True),
+            ("coro-selftest", (), False),
         ):
-            with self.subTest(target=target), TemporaryDirectory(prefix="nakagawa_coro_flags_") as scratch:
+            with self.subTest(target=target, extra=extra), TemporaryDirectory(prefix="nakagawa_coro_flags_") as scratch:
                 # Ask Make to resolve inherited flags in the real recipes. The marker
                 # identifies compiler invocations in the dry-run output.
                 result = subprocess.run(
                     [make, "--no-print-directory", "-n", "CC=nk-probe-cc", "GAME_NAME=ci",
-                     f"BUILD_ROOT={Path(scratch).as_posix()}", target],
+                     f"BUILD_ROOT={Path(scratch).as_posix()}", target, *extra],
                     cwd=ROOT, capture_output=True, text=True, timeout=120,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout[-4000:])
@@ -941,6 +942,11 @@ class HostCallbackEntryAuditTests(unittest.TestCase):
         # no guest memory, and leaves its results in host atomics that the guest's audio
         # calls read on the scheduler thread, as they read the queue depth.
         ("src/rt/audio_sdl3.c", "SDL_SetAudioStreamGetCallback"),
+        # The window-hold watch (#4335) acts only on the thread that pumps the window's events,
+        # the runtime thread, where it runs inside a pump and no guest thread runs. It reads no
+        # guest memory: it marks the pump held and stops the audio device, and the scheduler
+        # takes the hold out of the guest timeline when the pump returns, on that same thread.
+        ("src/rt/gpu_sdl3vk/sdl3vk.c", "SDL_AddEventWatch"),
     }
 
     def _registrations(self):

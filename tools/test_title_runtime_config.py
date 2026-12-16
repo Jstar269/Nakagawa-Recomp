@@ -930,20 +930,13 @@ class GenericRuntimeCarriesNoTitleAddress(unittest.TestCase):
 
     def test_makefile_binds_the_configuration_into_the_runtime_profile(self) -> None:
         makefile = read_makefile(ROOT)
-        # Normal build parses write the exported entries once and hash all profiles
-        # in one helper process. Keep the individual profile_hash path for parses
-        # where the build directory is not ready yet.
+        # Build parses write the exported entries once and hash all profiles
+        # in one helper process.
         hash_lines = [
             line for line in makefile.splitlines()
             if line.startswith("RUNTIME_PROFILE_HASH :=")
         ]
-        self.assertIn(
-            "RUNTIME_PROFILE_HASH := $(word 2,$(_PROFILE_HASHES))", hash_lines
-        )
-        self.assertTrue(any(
-            "$(call profile_hash,NK_RUNTIME_PROFILE_ENTRIES," in line
-            for line in hash_lines
-        ))
+        self.assertEqual(hash_lines, ["RUNTIME_PROFILE_HASH := $(word 2,$(_PROFILE_HASHES))"])
         self.assertIn(
             "$(file >$(BUILD_DIR)/.runtime-profile-entries,$(NK_RUNTIME_PROFILE_ENTRIES))",
             makefile,
@@ -1017,7 +1010,7 @@ class GenericRuntimeCarriesNoTitleAddress(unittest.TestCase):
         self.assertIn("GENERIC_TITLE_CONFIG_HEADER", makefile)
         # The thread selftest compiles and links with HLE_THREAD_SELFTEST_CFLAGS (#4169).
         thread_flags = makefile.split("\nHLE_THREAD_SELFTEST_CFLAGS =", 1)[1].split("\n\n", 1)[0]
-        thread_link = makefile.split("\nhle-thread-selftest-build:", 1)[1].split("\n\n", 1)[0]
+        thread_link = makefile.split("\nHLE_THREAD_SELFTEST_LINK =", 1)[1].split("\n", 1)[0]
         self.assertIn("$(HLE_THREAD_SELFTEST_CFLAGS)", thread_link)
         for target, recipe in (("hle-thread-selftest-build", thread_flags),
                                ("$(PSP_ORACLE_SMOKE_EXE)",

@@ -39,6 +39,11 @@ Definitions
   the GE HLE handlers in ``src/rt/hle.c`` call. The final partial second is never printed to
   stderr, so the telemetry shares cover whole seconds. The whole-run shares come from the summary.
 
+Release baseline (--flip-baseline FRAMES.csv)
+With verified benchmark evidence, report flips per wall second and the median and nearest-rank
+p95 wall milliseconds between consecutive flips within each guarded window. One complete
+interval suffices here. A refused baseline exits with status 2 without writing a report.
+
 Malformed lines
 A line that carries the ``HOST_PRESENT_SUBMITTED`` tag, or starts with a telemetry tag, but does
 not match the emitter's format is counted as malformed and listed with its line number. It is
@@ -56,9 +61,11 @@ import argparse
 import hashlib
 import json
 import re
+import statistics
 import sys
 from collections import Counter
 from collections.abc import Iterator
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -80,6 +87,12 @@ MAX_LINE_CHARS = 4096
 MAX_EXAMPLES = 5
 UINT32_MAX = 0xFFFFFFFF
 PRESENT_TAG = "HOST_PRESENT_SUBMITTED"
+FRAMES_HEADER = (
+    "vcount,vblanks,work_ms,wall_ms,guest_ms,aot_ms,interp_ms,ge_cpu_ms,ge_cpu_calls,ge_wait_ms,ge_waits,"
+    "readback_waits,vk_submit_ms,vk_wait_ms,vk_readback_ms,vk_pipeline_ms,vk_pipeline_creations,"
+    "texture_decode_ms,texture_decodes,storage_ms,atrac_ms,h264_ms,audio_mix_ms,present_ms,sched_switches"
+)
+GPU_HEADER = ",gpu_ms,gpu_render_ms,gpu_snapshot_ms,gpu_upload_ms,gpu_readback_ms,gpu_other_ms,gpu_present_ms"
 PERF_TAG = "PERF vblank_total="
 ATTRIB_TAG = "PERF_ATTRIB aot_ms="
 
@@ -231,7 +244,8 @@ def _note(bucket: list[str], line_no: int, text: str) -> None:
 class _Scan:
     """One pass over a stderr log. Each line is counted in exactly one bucket."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, trace_frames: bool = False) -> None:
+        self.trace: list[tuple[int, bool]] | None = [] if trace_frames else None
         self.lines = 0
         self.ignored = 0
         self.presents = 0
@@ -335,6 +349,9 @@ class _Scan:
             self.benchmark_error = f"{tag} counter exceeds 64 bits"
             return
         if tag == "PERF_LOAD":
+            if self.trace is not None:
+                fields["present_index"] = self.presents
+                fields["flip_index"] = self.new_frames
             fields["auto_load_starts"] = self.auto_load_starts
             fields["auto_load_stops"] = self.auto_load_stops
             fields["auto_load_active"] = self.auto_load_active
@@ -380,7 +397,10 @@ class _Scan:
         if self._prev_f is not None and f < self._prev_f:
             self.non_monotonic += 1
             _note(self.monotonic_notes, line_no, f"f={f} is below the previous present's f={self._prev_f}")
-        if self._prev_buf is None or buf != self._prev_buf:
+        flip = self._prev_buf is None or buf != self._prev_buf
+        if self.trace is not None:
+            self.trace.append((f, flip))
+        if flip:
             self.new_frames += 1
             if self._base_f is not None:
                 if f >= self._base_f:
@@ -397,12 +417,12 @@ class _Scan:
         self._prev_buf = buf
 
 
-def scan_log(path: Path) -> _Scan:
+def scan_log(path: Path, *, trace_frames: bool = False) -> _Scan:
     try:
         handle = path.open(encoding="utf-8")
     except OSError as exc:
         raise PerfAttributionError(f"{path}: cannot read stderr log: {exc.strerror or exc}") from exc
-    scan = _Scan()
+    scan = _Scan(trace_frames=trace_frames)
     with handle:
         for line_no, text, overlong in _read_lines(handle, path):
             scan.feed(line_no, text, overlong)
@@ -603,7 +623,7 @@ def _file_sha256(path: Path) -> str:
 
 def _require_benchmark_evidence(
         path: Path, benchmark: dict[str, Any], runtime: Path | None, route: Path | None,
-        launcher: Path | None) -> None:
+        launcher: Path | None, *, captures: tuple[Path, Path] | None = None) -> None:
     try:
         with path.open(encoding="utf-8") as file:
             text = file.read(BENCHMARK_EVIDENCE_LIMIT + 1)
@@ -620,6 +640,10 @@ def _require_benchmark_evidence(
         raise PerfAttributionError("measured runtime executable does not match the candidate")
     if route is None or _file_sha256(route) != benchmark["route_sha256"]:
         raise PerfAttributionError("measured route bytes do not match the expected route")
+    if captures is not None:
+        for key, capture in zip(("present_trace_sha256", "perf_frames_sha256"), captures, strict=True):
+            if evidence.get(key) != _file_sha256(capture):
+                raise PerfAttributionError(f"missing or mismatched capture digest: {key}")
     launch = evidence.get("launch")
     if (not isinstance(launch, dict) or type(launch.get("runtime_pid")) is not int
             or launch["runtime_pid"] != benchmark["runtime_pid"]):
@@ -676,13 +700,153 @@ def _require_benchmark_evidence(
     benchmark["guard"] = "PASS"
 
 
+def _work_matches(work: Any, samples: list[int]) -> bool:
+    """Can one set of exact CPU readings produce both the CSV and the summary?"""
+    if not isinstance(work, dict) or _count(work.get("frames"), "frames.work.frames") != len(samples):
+        return False
+    total = _count(work.get("ns"), "frames.work.ns")
+    maximum = _count(work.get("max_ns"), "frames.work.max_ns")
+    if not samples:
+        return total == maximum == 0
+    # One largest printed sample must be the exact maximum. Every other sample
+    # lies within half a printed microsecond and cannot exceed that maximum.
+    largest = max(samples)
+    if abs(largest - maximum) > 500:
+        return False
+    samples.remove(largest)
+    low = sum(max(0, ns - 500) for ns in samples)
+    high = sum(min(maximum, ns + 500) for ns in samples)
+    return low <= total - maximum <= high
+
+
+def _frame_rows(path: Path, summary: dict[str, Any], first: int) -> list[tuple[int, int]]:
+    """Match perf.c's whole-run frame counters. The first frame starts the clock without a CSV row."""
+    rows = [(first, 0)]  # (VCOUNT, wall microseconds since the previous runtime frame)
+    bins = [0] * 5
+    work_ns: list[int] = []
+    try:
+        with path.open(encoding="utf-8") as file:
+            lines = _read_lines(file, path)
+            _, header, _ = next(lines, (0, "", False))
+            if header not in (FRAMES_HEADER, FRAMES_HEADER + GPU_HEADER):
+                raise PerfAttributionError("invalid SR_PERF_FRAMES header")
+            columns = header.split(",")
+            for number, text, overlong in lines:
+                fields = text.split(",")
+                error = f"SR_PERF_FRAMES line {number}"
+                if overlong or len(fields) != len(columns):
+                    raise PerfAttributionError(f"{error}: incomplete or oversized row")
+                # work_ms can be empty. With GPU queries unavailable all seven GPU fields are empty.
+                empty_gpu = text.endswith(",,,,,,,")
+                for name, value in zip(columns, fields, strict=True):
+                    if not value and (name == "work_ms" or (empty_gpu and name.startswith("gpu_"))):
+                        continue
+                    pattern = r"[0-9]{1,14}\.[0-9]{3}" if name.endswith("_ms") else r"[0-9]{1,20}"
+                    if (not re.fullmatch(pattern, value)
+                            or (not name.endswith("_ms") and int(value) > 0xFFFFFFFFFFFFFFFF)):
+                        raise PerfAttributionError(f"{error}: invalid {name}")
+                if fields[2]:
+                    work_ns.append(int(fields[2].replace(".", "")) * 1000)
+                f, step = int(fields[0]), int(fields[1])
+                us = int(fields[3].replace(".", ""))
+                if f > UINT32_MAX or f - rows[-1][0] != step or not us:
+                    raise PerfAttributionError(f"{error}: inconsistent present VBlank or wall time")
+                bins[min(step, 4)] += 1
+                rows.append((f, us))
+    except OSError as exc:
+        raise PerfAttributionError(f"cannot read SR_PERF_FRAMES: {exc}") from exc
+    frames = summary.get("frames")
+    expected = {"new": len(rows), "intervals": len(rows) - 1, "interval_vblanks": rows[-1][0] - first}
+    if (not isinstance(frames, dict)
+            or any(type(frames.get(k)) is not int or frames[k] != v for k, v in expected.items())
+            or frames.get("intervals_by_vblanks") != bins
+            or any(type(n) is not int for n in frames["intervals_by_vblanks"])):
+        raise PerfAttributionError("SR_PERF_FRAMES and summary frames counters disagree")
+    if not _work_matches(frames.get("work"), work_ns):
+        raise PerfAttributionError("SR_PERF_FRAMES and summary frame work disagree")
+    return rows
+
+
+def _flip_times(scan: _Scan, path: Path, summary: dict[str, Any], edges: list[dict[str, Any]]) -> list[int]:
+    """Align frame rows with ordered presents and guard edges, returning each flip's elapsed microseconds."""
+    trace = scan.trace
+    if not trace:
+        raise PerfAttributionError("no present trace for the flip baseline")
+    rows = _frame_rows(path, summary, trace[0][0])
+    # sr_perf_present_frame records every flip and any same-address redraw. Vulkan
+    # submissions and completions count different events. A redraw needs a matching
+    # repeat in the log. If several repeats could own its row, refuse to guess.
+    required = Counter(f for f, flip in trace if flip)
+    available = Counter(f for f, _ in trace)
+    recorded = Counter(f for f, _ in rows)
+    if not required <= recorded <= available:
+        raise PerfAttributionError("SR_PERF_FRAMES and present trace do not match")
+    if any(required[f] < n < available[f] for f, n in recorded.items()):
+        raise PerfAttributionError("ambiguous SR_PERF_FRAMES redraw at a shared VBlank")
+
+    # The CSV has no absolute origin. Carry the possible range of times for
+    # the last frame, allowing half a microsecond of rounding per printed row.
+    earliest, latest = 0, summary["wall_ns"]
+    lower = elapsed = 0
+    times: list[int] = []
+    frames = iter(rows)
+    start = 0
+    for edge in [*edges, {"present_index": len(trace), "vblank": UINT32_MAX, "wall_ns": summary["wall_ns"]}]:
+        stop = edge["present_index"]
+        if not stop and edge.get("edge") == "begin" and trace[0][0] == edge["vblank"]:
+            # A lost pre-edge first present would turn an in-window repeat into a flip.
+            raise PerfAttributionError("ambiguous first present on the begin VBlank")
+        if ((stop and trace[stop - 1][0] > edge["vblank"])
+                or (stop < len(trace) and trace[stop][0] < edge["vblank"])):
+            raise PerfAttributionError("present VBlank contradicts a benchmark edge")
+        for f, flip in trace[start:stop]:
+            if not flip and recorded[f] == required[f]:
+                continue
+            _, us = next(frames)
+            elapsed += us
+            if us:
+                earliest += us * 1000 - 500
+                latest += us * 1000 + 500
+            earliest = max(earliest, lower)
+            if earliest > latest:
+                raise PerfAttributionError("SR_PERF_FRAMES wall times contradict the preceding edge")
+            if flip:
+                times.append(elapsed)
+        if stop:  # Before the first present there is no frame clock to constrain.
+            latest = min(latest, edge["wall_ns"])
+        if earliest > latest:
+            raise PerfAttributionError("SR_PERF_FRAMES wall times contradict the guarded run")
+        lower, start = edge["wall_ns"], stop
+    return times
+
+
+def _flip_baseline(scan: _Scan, path: Path, summary: dict[str, Any],
+                   benchmark: dict[str, Any]) -> list[dict[str, Any]]:
+    edges = [fields for tag, fields in scan.benchmarks if tag == "PERF_LOAD"]
+    times = _flip_times(scan, path, summary, edges)
+    results = []
+    for window, begin, end in zip(benchmark["windows"], edges[::2], edges[1::2], strict=True):
+        if window["clock_changes"] or window["automatic_loads"]:
+            raise PerfAttributionError("flip baseline requires normal pacing throughout the window")
+        flips = times[begin["flip_index"]:end["flip_index"]]
+        intervals = sorted(b - a for a, b in pairwise(flips))
+        if not intervals:
+            raise PerfAttributionError(f"window {window['id']}: no complete interval between flips")
+        results.append({"id": window["id"], "flips": len(flips), "fps": len(flips) * 1e9 / window["wall_ns"],
+                        "intervals": len(intervals), "median_ms": statistics.median(intervals) / 1000,
+                        "p95_ms": intervals[(95 * len(intervals) - 1) // 100] / 1000})
+    return results
+
+
 def analyze(perf_path: Path, stderr_path: Path, evidence_path: Path | None = None, *,
             runtime: Path | None = None, route: Path | None = None,
-            launcher: Path | None = None) -> dict[str, Any]:
+            launcher: Path | None = None, flip_baseline: Path | None = None) -> dict[str, Any]:
     """Read one run and return the attribution as a JSON-ready dict."""
     document = load_summary(perf_path)
     summary = _summary_block(document)
-    scan = scan_log(stderr_path)
+    if flip_baseline is not None and evidence_path is None:
+        raise PerfAttributionError("--flip-baseline requires --benchmark-evidence")
+    scan = scan_log(stderr_path, trace_frames=flip_baseline is not None)
     intervals = _interval_stats(scan.intervals)
     telemetry, cost = _cost_block(scan.perf_rows, scan.attrib_rows)
     telemetry["malformed_lines"] = scan.malformed_telemetry
@@ -713,7 +877,10 @@ def analyze(perf_path: Path, stderr_path: Path, evidence_path: Path | None = Non
             if evidence_path is not None:
                 if scan.malformed_presents or scan.malformed_telemetry or scan.non_monotonic or telemetry["unpaired_lines"]:
                     raise PerfAttributionError("measurement log contains malformed or incomplete telemetry")
-                _require_benchmark_evidence(evidence_path, benchmark, runtime, route, launcher)
+                captures = (stderr_path, flip_baseline) if flip_baseline is not None else None
+                _require_benchmark_evidence(evidence_path, benchmark, runtime, route, launcher, captures=captures)
+                if flip_baseline is not None:
+                    result["flip_baseline"] = _flip_baseline(scan, flip_baseline, document, benchmark)
             result["benchmark"] = benchmark
         except PerfAttributionError as exc:
             if evidence_path is not None:
@@ -820,6 +987,10 @@ def render_markdown(result: dict[str, Any]) -> str:
                                                   for row in benchmark["windows"]]))
         if "guard" in benchmark:
             lines.extend(["", f"Benchmark guard: **{benchmark['guard']}**."])
+    if "flip_baseline" in result:
+        columns = ["id", "flips", "fps", "intervals", "median_ms", "p95_ms"]
+        lines.extend(["", "## Guarded framebuffer flips", ""])
+        lines.extend(_table(columns, [[str(row[key]) for key in columns] for row in result["flip_baseline"]]))
     lines.extend(_warning_lines(result["warnings"]))
     return "\n".join(lines)
 
@@ -875,12 +1046,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="expected exact bytes of the loaded route for strict benchmark validation")
     parser.add_argument("--benchmark-launcher", type=Path,
                         help="expected parent executable for launcher-started benchmarks")
+    parser.add_argument("--flip-baseline", type=Path, metavar="FRAMES.csv",
+                        help="compute guarded flip FPS and intervals from the same run's SR_PERF_FRAMES CSV")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     args = parser.parse_args(argv)
     if args.diff is not None:
         if any(value is not None for value in (args.perf, args.stderr, args.benchmark_evidence,
                                                args.benchmark_runtime, args.benchmark_route,
-                                               args.benchmark_launcher)):
+                                               args.benchmark_launcher, args.flip_baseline)):
             parser.error("--diff takes four paths and cannot be combined with a single-run input")
     elif args.perf is None or args.stderr is None:
         parser.error("--perf and --stderr are both required unless --diff is given")
@@ -894,7 +1067,7 @@ def main(argv: list[str] | None = None) -> int:
             assert args.perf is not None and args.stderr is not None  # parser.error above exits otherwise
             result = analyze(args.perf, args.stderr, args.benchmark_evidence,
                              runtime=args.benchmark_runtime, route=args.benchmark_route,
-                             launcher=args.benchmark_launcher)
+                             launcher=args.benchmark_launcher, flip_baseline=args.flip_baseline)
     except (PerfAttributionError, PerfSummaryError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

@@ -313,7 +313,9 @@ class Fixture:
         (self.data / "titles" / "TEST00001" / "decrypted" / "boot.bin").write_bytes(b"GAME-MARKER")
         (self.data / "discs").mkdir()
         (self.data / "discs" / "TEST00001.iso").write_bytes(b"GAME-MARKER")
-        (self.data / "packages" / "TEST00001-authentic").mkdir(parents=True)
+        self.package = self.data / "packages" / "TEST00001" / "package.json"
+        self.package.parent.mkdir(parents=True)
+        self.package.write_text("{}", encoding="utf-8")
         (self.logs / "flight-recorder.json").write_text(json.dumps({
             "schema": 7, "reason": "fault", "build": f"{home}\\build", "events": [{"pc": 1}] * 500,
             "memory": {"0x1000": "MEMORY-MARKER"}}), encoding="utf-8")
@@ -412,11 +414,90 @@ class BundleTests(unittest.TestCase):
         with self.written(plan) as archive:
             self.assertEqual({i.filename: i.file_size for i in archive.infolist()}, preview)
 
+    def test_about_dates_logs_in_utc_and_flags_only_game_logs_older_than_the_package(self) -> None:
+        stamp = int(NOW.timestamp())
+        for name, seconds in (("game-TEST00001-last.txt", 10), ("game-TEST00001-prev.txt", 70),
+                              ("player-output.txt", 80), ("developer-log.txt", 90)):
+            os.utime(self.fx.logs / name, (stamp, stamp - seconds))
+        for age in (5, 10, 20):
+            with self.subTest(package_age=age):
+                os.utime(self.fx.package, (stamp, stamp - age))
+                with self.written(build(self.fx.inputs())) as archive:
+                    about = archive.read("about.txt").decode()
+                self.assertIn("Made: 2026-11-02 12:30:44Z", about)
+                last = next(line for line in about.splitlines() if "game-TEST00001-last.txt" in line)
+                self.assertIn("last written 2026-11-02 12:30:34Z", last)
+                self.assertEqual("older than the package" in last, age < 10)
+                self.assertRegex(about, r"game-TEST00001-prev.txt .*last written 2026-11-02 12:29:34Z"
+                                        r".*older than the package")
+                self.assertRegex(about, r"player-output.txt .*last written 2026-11-02 12:29:24Z")
+                self.assertRegex(about, r"developer-log.txt .*last written 2026-11-02 12:29:14Z")
+                self.assertEqual(about.count("older than the package"), 2 if age < 10 else 1)
+
+    def test_about_does_not_infer_age_from_a_directory_or_another_title(self) -> None:
+        self.fx.package.unlink()
+        for suffix in ("0", "-backup", "0-enhanced-fast", "-enhanced-", "-enhanced-.bad",
+                       "-enhanced-a+a", "-enhanced-a+b+c", "-enhanced-" + "a" * 65):
+            other = self.fx.package.parent.with_name("TEST00001" + suffix)
+            other.mkdir()
+            (other / "package.json").touch()
+        os.utime(self.fx.logs / "game-TEST00001-last.txt", (1, 1))
+        with self.written(build(self.fx.inputs())) as archive:
+            about = archive.read("about.txt").decode()
+        self.assertIn("package not built", about)
+        self.assertNotIn("older than the package", about)
+
+    def test_about_compares_game_logs_with_every_installed_variant(self) -> None:
+        def about() -> str:
+            with self.written(build(self.fx.inputs())) as archive:
+                text = archive.read("about.txt").decode()
+            self.assertIn("package built", text)
+            return next(line for line in text.splitlines() if "game-TEST00001-last.txt" in line)
+
+        os.utime(self.fx.logs / "game-TEST00001-last.txt", (80, 80))
+        self.fx.package.unlink()
+        for variant in ("fast", "fast+hook"):
+            with self.subTest(variant=variant):
+                folder = self.fx.package.parent.with_name("TEST00001-enhanced-" + variant)
+                folder.mkdir()
+                enhanced = folder / "package.json"
+                enhanced.touch()
+                os.utime(enhanced, (100, 100))
+                self.assertIn("older than the package", about())
+                self.fx.package.touch()
+                os.utime(self.fx.package, (60, 60))
+                self.assertNotIn("older than", about())
+                os.utime(self.fx.package, (100, 100))
+                self.assertIn("older than all installed packages", about())
+                os.utime(enhanced, (60, 60))
+                self.assertNotIn("older than", about())
+                enhanced.unlink()
+                self.fx.package.unlink()
+
+    def test_about_skips_age_if_one_package_time_is_unavailable(self) -> None:
+        folder = self.fx.package.parent.with_name("TEST00001-enhanced-fast")
+        folder.mkdir()
+        os.utime(self.fx.logs / "game-TEST00001-last.txt", (80, 80))
+        original = Path.stat
+
+        def unavailable(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if path == folder / "package.json":
+                raise PermissionError()
+            return original(path, follow_symlinks=follow_symlinks)
+
+        with mock.patch.object(Path, "stat", unavailable), self.written(build(self.fx.inputs())) as archive:
+            about = archive.read("about.txt").decode()
+        self.assertIn("package built", about)
+        self.assertNotIn("older than", about)
+
     def test_without_a_title_the_newest_runtime_logs_are_taken(self) -> None:
         os.utime(self.fx.logs / "game-TEST00001-last.txt", (1, 1))
         plan = build(self.fx.inputs(title_id="", title_name=""))
         names = {e.arcname for e in plan.entries}
         self.assertIn("logs/game-TEST00002-last.txt", names)
+        about = next(e.data for e in plan.entries if e.arcname == "about.txt")
+        self.assertIn(b"last written 1970-01-01 00:00:01Z", about)
+        self.assertNotIn(b"older than the package", about)
         self.assertEqual(plan.archive_name, "20261102T123044Z-launcher.zip")
 
     def test_settings_that_are_not_json_are_left_out(self) -> None:
@@ -794,6 +875,120 @@ class BundleTests(unittest.TestCase):
             for info in infos:
                 self.assertEqual(info.date_time[0], 1980)
                 self.assertEqual(info.compress_type, zipfile.ZIP_DEFLATED)
+
+
+class InstalledCopyGapTests(unittest.TestCase):
+    """#4316: a report from an installed copy (no .git, no --region) and nk_doctor under embeddable Python."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.fx = Fixture(self.base)
+        # The staged layout: a folder with tools/ and no .git, as tools/stage_install.py exports it.
+        self.staged = self.base / "staged"
+        (self.staged / "tools").mkdir(parents=True)
+        (self.staged / "tools" / "nk_cli.py").write_text("# staged\n", encoding="utf-8")
+
+    def about_for(self, **kwargs: object) -> str:
+        plan = rb.build_plan(self.fx.inputs(**kwargs), IDENTITY, self.staged, now=NOW, doctor=no_doctor,
+                             gpu=no_gpu, memory=lambda: 16 * 1024 ** 3)
+        data: bytes = next(e for e in plan.entries if e.arcname == "about.txt").data
+        return data.decode("utf-8")
+
+    def test_about_requires_one_plain_player_version_literal(self) -> None:
+        header = self.staged / "src" / "player" / "ui" / "player_ui_nk.h"
+        header.parent.mkdir(parents=True)
+        for value, expected in (
+            ('"0.1.0" "-dev"', "unknown"),
+            ('"0.1.0" /* suffix */ "-dev"', "unknown"),
+            ('"0.1.0" NK_SUFFIX', "unknown"),
+            ('"0.1.0"\n#define NK_PLAYER_VERSION "0.2.0"', "unknown"),
+            ('"0.1.0-beta.1"', "unknown"),
+            ('"0.1.0"', "0.1.0"),
+            ('"0.1.0-dev" /* next */', "0.1.0-dev"),
+            ('"0.1.0-rc.2" // candidate', "0.1.0-rc.2"),
+        ):
+            with self.subTest(value=value):
+                header.write_text(f"#define NK_PLAYER_VERSION {value}\n", encoding="utf-8")
+                about = self.about_for(build_commit="0123abc")
+                self.assertIn(f"Nakagawa version: {expected}\n", about)
+                self.assertIn("Source commit: 0123abc\n", about)
+
+    def test_about_names_the_build_commit_and_the_region_of_the_disc_id(self) -> None:
+        """about.txt takes the commit the player was built from, and the region the disc id states."""
+        about = self.about_for(title_id="ULUS10041", region="", build_commit="0123abc")
+        self.assertIn("Source commit: 0123abc\n", about)
+        self.assertIn("Region: NA\n", about)
+
+    def test_a_region_given_by_the_caller_wins_over_the_disc_id(self) -> None:
+        self.assertIn("Region: EU\n", self.about_for(title_id="ULUS10041", region="EU"))
+
+    def test_an_unlisted_disc_id_region_stays_unknown(self) -> None:
+        self.assertIn("Region: unknown\n", self.about_for(title_id="TEST00001", region=""))
+
+    def test_a_missing_build_commit_without_git_stays_unknown(self) -> None:
+        self.assertIn("Source commit: unknown\n", self.about_for(build_commit=""))
+
+    def test_the_player_hands_the_report_the_commit_its_about_page_shows(self) -> None:
+        """Source-shape check (the repo's pattern for main.c, which has no unit seam): the player's report
+        thread passes NK_PLAYER_BUILD_COMMIT, the macro the About page shows, as --build-commit."""
+        main = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        start = main.index("static int SDLCALL player_report_thread_main(")
+        body = main[start:main.index("\n}\n", start)]
+        self.assertIn('argv[argc++] = "--build-commit";\n'
+                      "        argv[argc++] = NK_PLAYER_BUILD_COMMIT;\n", body)
+
+    def test_run_doctor_starts_when_the_script_folder_is_not_on_the_path(self) -> None:
+        """The player's embeddable Python does not put the script's folder on sys.path (PYTHONSAFEPATH
+        models that): nk_doctor must still import its own modules beside it."""
+        root = self.base / "doctor-root"
+        (root / "tools").mkdir(parents=True)
+        (root / "tools" / "doctor_helper_4316.py").write_text("ANSWER = '{\"ok\": true}'\n", encoding="utf-8")
+        (root / "tools" / "nk_doctor.py").write_text(
+            "import doctor_helper_4316\nprint(doctor_helper_4316.ANSWER)\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"PYTHONSAFEPATH": "1"}):
+            self.assertEqual(rb.run_doctor(root), '{"ok": true}')
+
+    def test_run_doctor_says_why_it_printed_nothing(self) -> None:
+        root = self.base / "crash-doctor-root"
+        (root / "tools").mkdir(parents=True)
+        (root / "tools" / "nk_doctor.py").write_text(
+            "import sys\nsys.exit('the check could not start')\n", encoding="utf-8")
+        self.assertEqual(rb.run_doctor(root, include_failure_detail=True),
+                         "nk_doctor printed nothing (exit 1): the check could not start.")
+
+    def test_doctor_failure_does_not_export_stderr(self) -> None:
+        private_path = r"Q:\SyntheticLibrary\example.iso"
+        diagnostic = f"Cannot open {private_path}"
+        (self.staged / "tools" / "nk_doctor.py").write_text(
+            f"import sys\nsys.exit({diagnostic!r})\n", encoding="utf-8")
+        plan = rb.build_plan(self.fx.inputs(), IDENTITY, self.staged, now=NOW,
+                             gpu=no_gpu, memory=lambda: None)
+        written = rb.write_bundle(plan, self.base / "reports", now=NOW)
+        with zipfile.ZipFile(written) as archive:
+            doctor = archive.read("nk_doctor.txt").decode("utf-8")
+        self.assertNotIn(private_path, doctor)
+        self.assertEqual(doctor, "nk_doctor printed nothing (exit 1).\n")
+
+    def bundled_doctor_failure(self, error: Exception) -> str:
+        (self.staged / "tools" / "nk_doctor.py").touch()
+        with mock.patch.object(rb.subprocess, "run", side_effect=error) as launch:
+            plan = rb.build_plan(self.fx.inputs(build_commit="0123abc"), IDENTITY, self.staged, now=NOW,
+                                 gpu=no_gpu, memory=lambda: None)
+        launch.assert_called_once()
+        written = rb.write_bundle(plan, self.base / "reports", now=NOW)
+        with zipfile.ZipFile(written) as archive:
+            return archive.read("nk_doctor.txt").decode("utf-8")
+
+    def test_doctor_launch_failure_does_not_export_exception(self) -> None:
+        error = OSError("synthetic doctor launch diagnostic")
+        self.assertEqual(self.bundled_doctor_failure(error), "nk_doctor could not run.\n")
+
+    def test_doctor_timeout_does_not_export_command(self) -> None:
+        command = [r"Q:\SyntheticInstall\python.exe", r"Q:\SyntheticInstall\tools\nk_doctor.py", "--json"]
+        error = subprocess.TimeoutExpired(command, timeout=90)
+        self.assertEqual(self.bundled_doctor_failure(error), "nk_doctor timed out.\n")
 
 
 class NoNetworkTests(unittest.TestCase):

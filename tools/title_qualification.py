@@ -834,8 +834,8 @@ def build_parser() -> argparse.ArgumentParser:
         "validate", help="validate public manifests, input profiles and reports",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Exit status: 0 when every candidate passes; 2 when at least one candidate\n"
-               "fails validation (the first problem of each failing candidate is printed).\n"
-               "Nothing is built or launched.")
+               "fails validation (every problem of a failing candidate is printed, the first\n"
+               "on its FAIL line). Nothing is built or launched.")
     validate.add_argument("--manifest", type=Path, action="append",
                           help="manifest to validate (default: every assets/titles/*.json)")
     validate.add_argument("--input-profile", type=Path, action="append",

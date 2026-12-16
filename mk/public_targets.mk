@@ -334,7 +334,7 @@ HELP_DESCRIPTION_clean-fixtures := remove smoke, cosimulation, and oracle artifa
 HELP_DESCRIPTION_tidy := remove intermediates while preserving linked binaries
 HELP_DESCRIPTION_distclean := remove intermediates and ephemeral build logs
 HELP_DESCRIPTION_clean-all := remove all build and fixture outputs
-HELP_DESCRIPTION_clean-preview := preview allowlisted workspace clean (CONFIRM=1 to apply)
+HELP_DESCRIPTION_clean-preview := preview allowlisted workspace clean alone or with help (CONFIRM=1 to apply)
 HELP_DESCRIPTION_verify := compare generated output against external oracle data
 HELP_DESCRIPTION_selftest := run the runtime selftest
 HELP_DESCRIPTION_strbuf-selftest := run the checked-formatting selftest
@@ -453,7 +453,7 @@ HELP_DESCRIPTION_gpu-line-mutants := prove the GPU coherence lines and fallback-
 HELP_DESCRIPTION_gpu-snapsync-selftest := run the GPU snapshot-sync selftest
 HELP_DESCRIPTION_gpu-ace-selftest := run Ace Mode's texture filtering selftest on a real Vulkan device (SKIPs without one)
 HELP_DESCRIPTION_gpu-mips-selftest := run the host-built mip chain selftest (Enhanced mips=on) on a real Vulkan device (SKIPs without one)
-HELP_DESCRIPTION_gpu-mips-mutant := prove the host mip chain selftest kills a late build that records its barrier before a command buffer begins, and an eager build at every decode
+HELP_DESCRIPTION_gpu-mips-mutant := prove the host mip chain selftest kills five broken variants (a barrier before the command buffer begins, a build at every decode, chain levels with mips off, a texel budget reset on host presents, and a chain bound during a colour test)
 HELP_DESCRIPTION_tex-mips-selftest := run the host-built mip chain builder's CPU selftest (linear-light box filter, alpha weighting, colour-key fill; no GPU)
 HELP_DESCRIPTION_tex-mips-mutant := build tex-mips-selftest without the colour-key fill and require its key-edge cell to fail
 HELP_DESCRIPTION_tex-scale-selftest := run the xBRZ texture scaling selftest against the pinned upstream goldens (no GPU)
