@@ -331,15 +331,16 @@ def synthetic_art_iso(
 
 
 def write_large_library(scratch: Path, data: Path, count: int,
-                        first_title_name: str | None = None) -> None:
+                        first_title_name: str | None = None,
+                        first_disc_id: str | None = None) -> None:
     """A saved library of `count` experimental titles, each on its own synthetic
     disc with its own one-pixel ICON0.PNG, in the player's data folder `data`.
-    `first_title_name`, when given, names the first title instead of its number."""
+    The first title can have a specific name and disc ID for compatibility checks."""
     discs = scratch / "large-library"
     discs.mkdir()
     games = []
     for index in range(count):
-        disc_id = f"SCAL{index:05d}"
+        disc_id = first_disc_id if index == 0 and first_disc_id else f"SCAL{index:05d}"
         iso = discs / f"{disc_id}.iso"
         synthetic_art_iso(iso, include_picture=False,
                           icon_bytes=png_pixel(index % 251, (index * 7) % 251, 90))
@@ -2126,6 +2127,7 @@ class NativePlayerUiTests(unittest.TestCase):
         timeout: float | None = None,
         library_titles: int = 0,
         library_first_title_name: str | None = None,
+        library_first_disc_id: str | None = None,
         dedicated_data_root: bool = False,
         settings: dict[str, object] | None = None,
         package_built_by: str | None = None,
@@ -2362,6 +2364,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     else userprofile / "data" / "Nakagawa" / "data",
                     library_titles,
                     library_first_title_name,
+                    library_first_disc_id,
                 )
             if settings is not None:
                 # A settings.json saved before this run, where the player reads it.
@@ -10153,8 +10156,45 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertTrue(enhanced.startswith("Enhanced for this game: "), enhanced)
         self.assertNotIn("Wider culling does nothing", enhanced)
 
+    def test_focus_disc_import_recognizes_results_without_a_tier(self) -> None:
+        """#4320: the Add game card uses the same recorded results as the library."""
+        for disc, kind in (("ULUS10390", "1"), ("UCUS98744", "1"), ("SCAL00000", "2")):
+            with self.subTest(disc=disc), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                iso = Path(tmp) / "synthetic.iso"
+                create_test_iso_with_executables(
+                    iso, build_plain_mips_elf(), disc_id=disc, title="Synthetic Disc",
+                )
+                run = self.next_ui_run(
+                    "library", ("WAIT_VIEW=experimental|unsupported|supported|error,15000",
+                                "WAIT_MS=100"),
+                    drop_bytes=(iso.name, iso.read_bytes()),
+                )
+                card, _ = self.disc_card(run)
+                self.assertEqual((card.get("kind"), card.get("add")), (kind, "1"), card)
+
+    def test_focus_disc_reports_are_distinct_from_untested_games(self) -> None:
+        """#4320: use the real library and title models with synthetic, unbuilt discs."""
+        for disc, evidence in (
+            ("ULUS10390", "Bespin"), ("ULUS-10390", "Bespin"),
+            ("UCUS98744", "tutorial"), ("UCUS-98744", "tutorial"),
+            ("UCUS98701", "Story Mode"), ("UCUS-98701", "Story Mode"),
+            ("SCAL00000", "No one has tried"),
+        ):
+            with self.subTest(disc=disc):
+                run = self.run_player(
+                    "library", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=100"),
+                    library_titles=1, library_first_disc_id=disc, wait_background=True,
+                )
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn(evidence, frames[-1]["next_expect"].replace("_", " "))
+                statuses = re.findall(r"next_ui_library_status index=0 status=([^\r\n]+)",
+                                      str(run["stdout"]))
+                self.assertTrue(statuses)
+                self.assertEqual("Untested" in statuses, disc == "SCAL00000", statuses)
+
     def test_compatibility_records_carry_a_player_tier(self) -> None:
-        """#1297: every title record maps to a player tier; Hot Shots Tennis is Playable.
+        """#1297, #4320: recorded Experimental results have no tier. Tennis is Playable.
 
         The category -> tier table itself is pinned against docs/COMPATIBILITY.md
         by test_player_screens.c; this checks the per-title records the
@@ -10172,6 +10212,8 @@ class NativePlayerUiTests(unittest.TestCase):
             if match:
                 records[match.group(1)] = (match.group(2), match.group(3))
         self.assertIn("UCUS98701", records, run["stdout"])
+        for key in ("ULUS10390", "ULUS-10390", "UCUS98744", "UCUS-98744"):
+            self.assertEqual(records.pop(key, None), ("none", "none"), key)
         tiers = {"Perfect", "Playable", "In-game", "Menu", "Title screen", "Won't boot"}
         for key, (category_tier, tier) in records.items():
             with self.subTest(key=key):
@@ -11720,6 +11762,7 @@ class PlayerUiStringSourceTests(unittest.TestCase):
         '"display-smoke-v1"', '"synthetic-allegrex-v1"', '"pspdev-phase5-v1"',
         '"synthetic-title2-v1"', '"showcase-scene-v1"', '"showcase-breakout-v1"',
         '"UCUS98701"', '"UCUS-98701"', '"PAC-MAN Championship Edition"',
+        '"ULUS10390"', '"ULUS-10390"', '"UCUS98744"', '"UCUS-98744"',
     })
     OVERLAY_KEY_NAMES = frozenset({
         '"up"', '"down"', '"left"', '"right"', '"lshift"', '"rshift"',
