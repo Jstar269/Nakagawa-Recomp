@@ -13,10 +13,10 @@
  * resolves it and the codegen emits sr_syscall(s, NID) in each stub. Arguments follow the MIPS
  * EABI the PSP uses. The 32-bit integer and pointer slots are $a0-$a3, then $t0-$t3
  * (stack_arg in hle_internal.h), then the stack from $sp+0. A 64-bit argument takes an aligned
- * register pair, low word first, and skips a slot to reach one: sceIoLseek reads fd from $a0,
- * the offset from $a2/$a3 and whence from $t0. Float arguments arrive in $f12 onward and take
- * no integer slot (sceFontSetResolution). A handler returns the $v0 value; it writes the high
- * word of a 64-bit result to $v1, and a float result to $f0, itself.
+ * register pair, low word first, skipping a slot only when alignment needs it: sceIoLseek reads
+ * fd from $a0, the offset from $a2/$a3 and whence from $t0. Float arguments arrive in $f12
+ * onward and take no integer slot (sceFontSetResolution). A handler returns the $v0 value; it
+ * writes the high word of a 64-bit result to $v1, and a float result to $f0, itself.
  *
  * The kernel object identifiers (thread/block UIDs) and allocation addresses PPSSPP returns
  * come from its own boot-time allocators, so they are not reproducible here without simulating

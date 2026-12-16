@@ -1075,7 +1075,8 @@ At a PSP import/HLE boundary:
 
 1. the runtime identifies the NID/registered handler;
 2. the host implementation executes;
-3. the PSP-visible result is returned through `$v0` (`r[2]`);
+3. the PSP-visible integer result is returned through `$v0` (`r[2]`), the high word of a 64-bit result
+   through `$v1`, and a floating-point result through `$f0`;
 4. scheduler/HLE-specific state transitions occur according to that operation's semantics.
 
 Do not infer PSP correctness merely because a handler returns zero or because a route advances.

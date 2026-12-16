@@ -150,8 +150,9 @@ A game calls the PSP's system libraries through import stubs. Code generation tu
 into a call to `sr_syscall()` with the function's NID, the number that identifies it.
 `sr_syscall()` at the end of `src/rt/hle.c` finds the NID's handler (`hle_find()`) and calls it.
 Handlers read 32-bit integer and pointer arguments 1-4 from `$a0`-`$a3` and 5-8 from `$t0`-`$t3`
-(a 64-bit argument takes an aligned register pair, a float argument `$f12` onward), and return the
-result in `$v0`. Each handler is registered by name with `sr_hle_register()`, for example
+(a 64-bit argument takes an aligned register pair, a float argument `$f12` onward), and return an
+integer result in `$v0` (`$v1` holds the high word of a 64-bit result, `$f0` a floating-point
+result). Each handler is registered by name with `sr_hle_register()`, for example
 `sr_hle_register(0x289d82fe, "sceDisplaySetFrameBuf", h_DisplaySetFrameBuf)`.
 
 The handlers live in one file per subsystem, `src/rt/hle_<subsystem>.c` (`hle_display.c`,
