@@ -4274,7 +4274,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     out->rebuild_offered = false;
     if (older) {
         bool queued = !rebuild.rebuilding && rebuild.queue_place > 0;
-        if (rebuild.rebuilding && rebuild.fraction >= 0.0f) {
+        if ((rebuild.rebuilding || rebuild.other_building) && rebuild.fraction >= 0.0f) {
             snprintf(player->rebuild_word[index], sizeof(player->rebuild_word[index]),
                      NK_UI_STR(ADAPTER_LIBRARY_ACTIVITY_PROGRESS), rebuild.word,
                      (int)(rebuild.fraction * 100.0f + 0.5f));
@@ -4295,7 +4295,8 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
             out->library_status_detail = player->queue_detail[index];
         }
         /* A first build that waits or runs is news, not a warning. */
-        bool calm = rebuild.rebuilding || (queued && rebuild.kind == PLAYER_QUEUE_BUILD);
+        bool calm = rebuild.rebuilding || rebuild.other_building ||
+                    (queued && rebuild.kind == PLAYER_QUEUE_BUILD);
         out->status_rgba = calm ? PLAYER_UI_INFO : PLAYER_UI_WARNING;
         out->status_marker = calm ? "◆" : "▲";
         if (rebuild.rebuilding) out->package_state = PLAYER_UI_PACKAGE_BUILDING;
@@ -4394,6 +4395,13 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         /* 60 FPS game logic is on but its package is gone: neither variant
            builds or plays until the user turns it off or brings it back. */
         out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_ACE_UNAVAILABLE);
+    } else if (package_ready && player_app_game_build_running(app, game)) {
+        /* Its package is ready, but a build of this game runs (the queue
+           rebuilds its other package, or its Android export): the game does
+           not launch until it ends (player_app_request_play), so PLAY is off.
+           The card, or the Android dialog, says why. */
+        out->primary_action_label = player_app_build_session_is_android_export(app)
+            ? NK_UI_STR(ADAPTER_TITLE_ACTION_BUILDING) : NK_UI_STR(ADAPTER_TITLE_ACTION_REBUILDING);
     } else if (package_ready) {
         out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_PLAY);
         out->primary_action_enabled = true;

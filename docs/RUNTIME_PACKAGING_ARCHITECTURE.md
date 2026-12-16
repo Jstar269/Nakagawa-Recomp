@@ -568,9 +568,10 @@ What the player does (it suggests a rebuild and never forces one):
   the finished ones first, so the game behind "Rebuilding 2 of 5" is followed
   by "Queued 3 of 5". A queued game that turns out to need no build (it was
   rebuilt on its own in the meantime) leaves the run and is not counted. A
-  game can be
-  played until its own rebuild starts; while it runs, that game cannot launch
-  and its card says why. A game whose disc image is missing is skipped and its
+  game can be played until a rebuild of one of its packages starts. While any
+  of them rebuilds, that game cannot launch, even when the package PLAY starts
+  is another one and is ready: PLAY shows REBUILDING… and the card says why.
+  A game whose disc image is missing is skipped and its
   card asks for the disc again; a failed or cancelled build is noted on its
   card and the queue moves on.
 * The same queue takes first builds: a game with no package offers Add to

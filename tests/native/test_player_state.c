@@ -6529,8 +6529,24 @@ static void test_rebuild_package_choice(PlayerApp *app, const char *user_root, c
         previous = queue->build_generation;
         assert(strcmp(app->build_session.enhancement_package_id, expected) == 0 &&
                "queued package must not follow a later PLAY selection");
+        {
+            /* One package rebuilds while PLAY selects the other, ready one. The game must
+               not launch, and the title page must not offer a PLAY that does nothing:
+               the same predicate turns PLAY off and refuses the launch, and the card
+               of PLAY's package says why. */
+            PlayerRebuildCard card;
+            assert(player_app_game_build_running(app, game) &&
+                   "a build of another package must keep the game from launching");
+            assert(player_app_rebuild_card(app, game, &card) && card.other_building &&
+                   !card.rebuilding && !card.can_rebuild && card.queue_place == 0 &&
+                   strstr(card.detail, "Another version of this game is rebuilding") &&
+                   "the card of PLAY's package must say another version rebuilds");
+            app->request_launch = false;
+            assert(!player_app_request_play(app, 0) && !app->request_launch);
+        }
         poll_player_package_build_to_terminal(app);
         assert(app->build_session.is_complete && !app->build_session.is_failed);
+        assert(!player_app_game_build_running(app, game));
         /* An export of this same game cannot settle the PC build. */
         snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
                  "fixture.apk");

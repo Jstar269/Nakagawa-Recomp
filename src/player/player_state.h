@@ -3093,8 +3093,12 @@ bool player_app_set_nickname(PlayerApp *app, const char *nickname);
 /* PLAY for a game. An outdated game whose disc is in place asks first (the
    reminder: Rebuild now or Play anyway) unless Play anyway was chosen for it
    this session; anything else asks the event loop to launch. Returns true when
-   the launch was asked for. A game whose own rebuild runs never launches. */
+   the launch was asked for. A game never launches while a build of it runs. */
 bool player_app_request_play(PlayerApp *app, int game_index);
+/* A build of this game runs: any of its packages (the one PLAY starts or
+   another the build queue rebuilds) or its Android export. The game does not
+   launch until it ends, so the title page offers no PLAY meanwhile. */
+bool player_app_game_build_running(const PlayerApp *app, const GameRecord *game);
 bool player_app_rebuild_reminder_visible(const PlayerApp *app);
 void player_app_rebuild_reminder_play_anyway(PlayerApp *app);
 void player_app_rebuild_reminder_rebuild_now(PlayerApp *app);
@@ -3155,13 +3159,18 @@ const PlayerRebuildEntry *player_app_rebuild_entry(const PlayerApp *app,
                                                    const GameRecord *game);
 
 /* What a game's cards say about an older build: the library card's status
-   word, the title page's package sentence, and whether its rebuild runs (it
-   cannot launch then). fraction is the rebuild's compile share, or -1. Returns
-   false for a game with nothing to say (not outdated, not in the queue). */
+   word, the title page's package sentence, and whether its rebuild, or one of
+   its other packages', runs (it cannot launch then). fraction is the rebuild's
+   compile share, or -1. Returns false for a game with nothing to say (not
+   outdated, not in the queue, no other package rebuilding). */
 typedef struct {
     const char *word;
     const char *detail;
     bool rebuilding;
+    /* Another package of this game rebuilds (the build queue's Ace or
+       Authentic one). The package PLAY starts is untouched, but the game
+       waits for that build: the card says so and PLAY is off. */
+    bool other_building;
     /* Rebuild is offered on the title page: not while the game waits in the
        queue or rebuilds, and not without its disc. */
     bool can_rebuild;

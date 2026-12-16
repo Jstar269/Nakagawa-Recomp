@@ -7979,8 +7979,7 @@ void player_app_request_launch(PlayerApp *app, int game_index) {
     if (game_index < 0 || game_index >= app->game_count) return;
     /* A package that is being rebuilt is about to be replaced: its game waits
        until the rebuild ends (its card says so). */
-    if (app->build_session.is_building &&
-        strcmp(app->build_session.disc_id, app->games[game_index].disc_id) == 0) {
+    if (player_app_game_build_running(app, &app->games[game_index])) {
         player_dev_log_add(app, "launch", "%s: not started while its package rebuilds",
                            app->games[game_index].disc_id);
         return;
@@ -16725,11 +16724,24 @@ static bool player_played_anyway(const PlayerApp *app, const char *disc_id) {
     return false;
 }
 
+bool player_app_game_build_running(const PlayerApp *app, const GameRecord *game) {
+    return app && game && app->build_session.is_building &&
+           strcmp(app->build_session.disc_id, game->disc_id) == 0;
+}
+
+/* The build that runs is for another package of this game: the build queue
+   rebuilds its Ace or Authentic package while PLAY selects the other one. */
+static bool player_rebuild_other_package_builds(const PlayerApp *app, const GameRecord *game) {
+    return player_app_game_build_running(app, game) &&
+           !player_app_build_session_is_android_export(app) &&
+           !player_app_build_session_is_prerequisite_fetch(app) &&
+           strcmp(app->build_session.enhancement_package_id, game->enhancement_package_id) != 0;
+}
+
 bool player_app_request_play(PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count) return false;
     const GameRecord *game = &app->games[game_index];
-    if (app->build_session.is_building &&
-        strcmp(app->build_session.disc_id, game->disc_id) == 0) {
+    if (player_app_game_build_running(app, game)) {
         player_app_discard_launch_request(app);
         player_dev_log_add(app, "launch", "%s: not started while its package rebuilds",
                            game->disc_id);
@@ -17561,6 +17573,16 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
     memset(out, 0, sizeof(*out));
     out->fraction = -1.0f;
     if (!app || !game) return false;
+    if (player_rebuild_other_package_builds(app, game)) {
+        /* Its own package is ready, and may wait in the queue too, but the
+           game does not launch until the other build ends. */
+        out->other_building = true;
+        out->word = "Rebuilding";
+        out->detail = "Another version of this game is rebuilding. You can play it when that "
+                      "rebuild ends.";
+        out->fraction = package_builder_compile_fraction(&app->build_session);
+        return true;
+    }
     const PlayerRebuildEntry *entry = player_app_rebuild_entry(app, game);
     if (entry) {
         out->kind = entry->kind;
