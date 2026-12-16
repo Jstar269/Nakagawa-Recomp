@@ -532,10 +532,12 @@ and Enhanced and Ace pages have no such card.
 After a game with a usable Ace package shows a frame and exits normally for the first time, its page offers Ace
 in place of the font note. PLAY keeps the default focus. TURN ON ACE selects Ace, checks its package and requests
 a build only if needed. NOT NOW leaves the mode alone. The offer is remembered per disc across restarts. A game
-already played in Ace needs no offer. The offer counts as shown only once a frame on a window the player can see
+already played in Ace needs no offer: a clean play in Ace also retires an offer still waiting to be seen, while a
+failed play keeps it. The offer counts as shown only once a frame on a window the player can see
 draws the whole card inside the page's visible area, with the page at rest and nothing floating over it
-(`player_ui_title_offer_seen`): until then it stays pending, so a page scrolled past it, a card that passes through
-the view for one frame, a dialog over the page or a minimised window does not use it up.
+(`player_ui_title_offer_seen`), and SDL presents that frame: until then it stays pending, so a page scrolled past
+it, a card that passes through the view for one frame, a dialog over the page, a minimised window or a frame SDL
+refused to present does not use it up.
 
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it

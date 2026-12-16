@@ -67,7 +67,9 @@ enum {
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN = -20261211,
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT = -20261215,
     PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES = -20261216,
-    PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED = -20261217
+    PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED = -20261217,
+    PLAYER_UI_TEST_ACTION_PRESENT_FAILS = -20261218,
+    PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK = -20261219
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -133,6 +135,9 @@ typedef struct PlayerUiTest {
     bool waiting_for_update;     /* WAIT_UPDATE: until app->update.phase is the target */
     PlayerUpdatePhase wait_update_target;
     bool waiting_for_layout;     /* WAIT_LAID_OUT: until a frame after it is laid out */
+    /* WAIT_DISC_CHECK: until no disc check runs or waits and a frame after the last one
+       ended is laid out; wait_layout_frame is the frame count when one last ran */
+    bool waiting_for_disc_check;
     bool waiting_for_music;      /* WAIT_MUSIC: until the launcher music is in a state */
     int wait_music_state;        /* the PlayerUiMusicState that ends the wait */
     int wait_layout_frame;       /* the frame count when WAIT_LAID_OUT began */

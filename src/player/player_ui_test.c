@@ -260,6 +260,31 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.timestamp = timeout;
         return 1;
     }
+    /* WAIT_DISC_CHECK=<timeout ms>: until no disc check runs or waits, and a frame drawn after
+       the last one ended is laid out, so the check's library synchronization has been read
+       and drawn. The check hashes the image on a worker; a fixed wait raced a slow one. */
+    if (strncmp(token, "WAIT_DISC_CHECK=", 16) == 0) {
+        uint64_t timeout = 0;
+        if (!player_ui_test_parse_positive_u64(token + 16, &timeout) ||
+            timeout > UINT32_MAX) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK;
+        event->user.timestamp = timeout;
+        return 1;
+    }
+    /* PRESENT_FAILS=<n>: SDL refuses to present the next n frames the launcher draws, as a
+       window's frame can be refused (player_ui_nk_present); 0 ends the refusals. */
+    if (strncmp(token, "PRESENT_FAILS=", 14) == 0) {
+        uint64_t count = 0;
+        if (strcmp(token + 14, "0") != 0 &&
+            (!player_ui_test_parse_positive_u64(token + 14, &count) || count > UINT32_MAX)) {
+            return -1;
+        }
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_PRESENT_FAILS;
+        event->user.windowID = (Uint32)count;
+        return 1;
+    }
     /* WAIT_OUTDATED_SCAN=<timeout ms>: until the scan for games an older Nakagawa built has
        been applied, with none still running or asked for. The scan hashes the source tree
        on a worker, so it takes as long as the machine does; a fixed wait raced it. */
@@ -1767,6 +1792,24 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             ui_test_block_script = true;
         }
     }
+    if (t->waiting_for_disc_check) {
+        const bool idle = !app->disc_check.running && app->disc_check.count == 0;
+        if (!idle) t->wait_layout_frame = t->frame;
+        if (idle && t->frame > t->wait_layout_frame && g_ui_test_next_ui != NULL &&
+            player_ui_nk_test_laid_out(g_ui_test_next_ui)) {
+            printf("[PLAYER_UI_TEST] wait_disc_check result=PASS frame=%d\n", t->frame);
+            t->waiting_for_disc_check = false;
+        } else if (ui_test_now >= t->wait_deadline) {
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_disc_check result=FAIL running=%d "
+                    "waiting=%d frame=%d\n", app->disc_check.running ? 1 : 0,
+                    app->disc_check.count, t->frame);
+            t->failed = true;
+            t->quit_queued = true;
+            *running = false;
+        } else {
+            ui_test_block_script = true;
+        }
+    }
     if (t->waiting_for_outdated_scan) {
         const bool applied = app->outdated.scanned && !app->outdated.scan_running &&
                              !app->outdated.scan_requested;
@@ -1928,6 +1971,15 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             t->wait_layout_frame = t->frame;
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
             t->waiting_for_layout = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK) {
+            t->wait_layout_frame = t->frame;
+            t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
+            t->waiting_for_disc_check = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_PRESENT_FAILS) {
+            player_ui_nk_test_fail_presents(scripted_event.user.windowID);
+            printf("[PLAYER_UI_TEST] present_fails count=%u\n", scripted_event.user.windowID);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN) {
             t->wait_started_ms = ui_test_now;

@@ -9967,8 +9967,10 @@ class NativePlayerUiTests(unittest.TestCase):
             shots = {arrives: Path(tmp) / f"arrives-{arrives}.bmp" for arrives in (False, True)}
             runs = {}
             for arrives, shot in shots.items():
+                # Until the check has ended and a frame after it is drawn, however long the
+                # check takes, then time for the page's scroll to settle before the capture.
                 events = opened + (("ENHANCEMENT_ARRIVES=TEST00043",) if arrives else ()) + (
-                    "WAIT_MS=3000",)
+                    "WAIT_DISC_CHECK=30000", "WAIT_MS=1500")
                 runs[arrives] = self.next_ui_run(
                     "library", events, drop_bytes=("synthetic.iso", iso), disc_list=disc_list,
                     env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "arrival" if arrives
@@ -10049,7 +10051,9 @@ class NativePlayerUiTests(unittest.TestCase):
         before = ("PAD_DPAD_UP", pause, "PAD_DPAD_DOWN", pause, "PAD_DPAD_UP", pause)
         # The declaration arrives; the held disc check reads it and the offer replaces the
         # Fonts card while focus sits on GET FONTS. Then down the whole page and back up.
-        change = ("ENHANCEMENT_ARRIVES=TEST00043", "WAIT_MS=3000")
+        # The wait is on the check's end and a frame drawn after it, however long the check
+        # takes; the pause after it is the walk's own, for the page's scroll to settle.
+        change = ("ENHANCEMENT_ARRIVES=TEST00043", "WAIT_DISC_CHECK=30000", pause)
         after = ("PAD_DPAD_DOWN", pause) * 8 + ("PAD_DPAD_UP", pause) * 12
         for width, height, size in ((640, 480, 150), (960, 540, 150), (1280, 720, 100)):
             label = f"{width}x{height} {size}%"
@@ -10079,13 +10083,15 @@ class NativePlayerUiTests(unittest.TestCase):
                         if int(frame["script_step"]) < arrives and frame["next_route"] == "2"]
                 self.assertEqual(held[-1:], [fonts_get],
                                  f"{label}: GET FONTS had focus when the declaration arrived")
+                self.assertIn("wait_disc_check result=PASS", stdout, label)
+                # The steps of `change` after the arrival: the wait on the check, then the pause.
                 settled = [frame for frame in frames
-                           if int(frame["script_step"]) == arrives + 1]
+                           if arrives < int(frame["script_step"]) <= arrives + 2]
                 self.assertTrue(settled, label)
                 self.assertNotIn(settled[-1]["next_focus"], (fonts_get, "0"),
                                  f"{label}: focus left the Fonts card the offer replaced")
                 walked = [frame["next_focus"] for frame in frames
-                          if int(frame["script_step"]) > arrives + 1]
+                          if int(frame["script_step"]) > arrives + 2]
                 self.assertTrue(offer & set(walked), f"{label}: offer unreachable: {walked}")
                 rests = self.focus_rests(run, "2")
                 self.assertTrue(rests, label)
@@ -10163,6 +10169,98 @@ class NativePlayerUiTests(unittest.TestCase):
                                      **common)  # type: ignore[arg-type]
         self.assertIn("window minimized=1", str(minimised["stdout"]))
         counted_after(minimised, len(away) - 1, "the window came back")
+
+        # SDL refuses to present every frame drawn while the game ends (the run's capture
+        # target makes SDL_RenderPresent fail for real): none reaches the window, so the offer
+        # stays pending, and no refused frame is taken as the one the window shows. The first
+        # frame SDL presents afterwards counts it, once, and is itself presented.
+        refused = opened + ("PRESENT_FAILS=100000",) + ended
+        failing = self.next_ui_run("ready", refused, settings=settings,
+                                   **common)  # type: ignore[arg-type]
+        self.assertIn("game_exit code=0 result=PASS", str(failing["stdout"]))
+        self.assertNotIn("next_ui_ace_offer", str(failing["stdout"]), "a refused frame is seen")
+        self.assertIn("The launcher's frame could not be shown", str(failing["stderr"]))
+        self.assertEqual(self.title_play(failing)["TEST00006"],
+                         {"mode": "library", "ace_offer": "pending"})
+        frames = failing["frames"]
+        assert isinstance(frames, list)
+        after = [frame["presented"] for frame in frames
+                 if int(frame["script_step"]) > len(opened) + 1]
+        self.assertTrue(after, "frames were drawn while SDL refused them")
+        self.assertEqual(set(after), {"0"}, "a refused frame counted as presented")
+        shown = refused + ("PRESENT_FAILS=0", "WAIT_MS=400")
+        presented = self.next_ui_run("ready", shown, settings=settings,
+                                     **common)  # type: ignore[arg-type]
+        counted_after(presented, len(refused) + 1, "SDL presents again")
+        self.assertIn("frames are shown again", str(presented["stderr"]))
+        lines = str(presented["stdout"]).splitlines()
+        at = next(i for i, line in enumerate(lines) if "next_ui_ace_offer disc=" in line)
+        counting = next(parse_frames(line)[0] for line in lines[at:]
+                        if line.startswith("[PLAYER_UI_TEST] frame="))
+        self.assertEqual(counting["presented"], "1",
+                         "the offer was counted by a frame the window did not get")
+
+    def test_next_ui_ace_offer_retired_by_a_clean_ace_play(self) -> None:
+        """#4505 review: an offer still pending when the player chooses Ace (the page was
+        scrolled past it when the game ended) is retired by the next clean play in Ace, so it
+        never appears once the game has been played in Ace. A failed Ace play keeps it
+        pending. Each run starts from the settings the one before saved."""
+        package = {"TEST00006": "display-smoke-v1"}
+        common = dict(post_build_ready=True, wait_background=True,
+                      enhancement_packages=package)
+        running = {"NK_UI_TEST_GAME_RUNNING": "TEST00006"}
+        # 960x540 at 150 %: the game ends with REPORT A PROBLEM focused, the offer above the
+        # view (test_next_ui_ace_offer_counts_only_once_seen); then up to the primary action,
+        # right to Play mode, which steps Library default to Authentic, Enhanced and Ace.
+        deep = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 6 + (
+            "GAME_EXIT=0", "WAIT_MS=600")
+        to_ace = ("KEY_UP", "WAIT_MS=150") * 4 + ("KEY_RIGHT", "WAIT_MS=150") + (
+            "KEY_RETURN", "WAIT_MS=300") * 3
+        chose = self.next_ui_run(
+            "ready", deep + to_ace, width=960, height=540,
+            settings={"fps_cap": -1, "text_size": 150, **self.LIBRARY_ENHANCED},
+            env_extra=running, **common)  # type: ignore[arg-type]
+        self.assertIn("game_exit code=0 result=PASS", str(chose["stdout"]))
+        self.assertNotIn("next_ui_ace_offer", str(chose["stdout"]))
+        self.assertEqual(self.title_play(chose)["TEST00006"],
+                         {"mode": "ace", "ace_offer": "pending"},
+                         f"Ace chosen with the offer unseen: {self.focus_trail(chose)}")
+        saved = chose["settings"]
+        assert isinstance(saved, dict)
+
+        def play_ace(code: int) -> dict[str, object]:
+            """A play in Ace from the saved choice, from the library, ending with `code` once it
+            has lasted the second GAME_EXIT needs to count a code of 0 as a clean exit."""
+            return self.next_ui_run("ready", ("WAIT_MS=1200", f"GAME_EXIT={code}", "WAIT_MS=600"),
+                                    settings=saved, env_extra=running,
+                                    **common)  # type: ignore[arg-type]
+
+        failed = play_ace(7)
+        self.assertNotIn("next_ui_ace_offer", str(failed["stdout"]))
+        self.assertEqual(self.title_play(failed)["TEST00006"],
+                         {"mode": "ace", "ace_offer": "pending"}, "a failed play retires nothing")
+        played = play_ace(0)
+        self.assertIn("game_exit code=0 result=PASS", str(played["stdout"]))
+        self.assertNotIn("next_ui_ace_offer", str(played["stdout"]))
+        self.assertEqual(self.title_play(played)["TEST00006"],
+                         {"mode": "ace", "ace_offer": "shown"}, "the Ace play retired the offer")
+        after = played["settings"]
+        assert isinstance(after, dict)
+        # Back on the page with no game running: with Ace chosen, three Tabs reach Play mode
+        # (one fewer than TITLE_TO_PLAY_MODE, which starts from Library default), which steps
+        # Ace to Library default, and Up leaves it for the page above, never for an offer.
+        back = self.next_ui_run(
+            "ready", (*self.OPEN_TITLE, *(("KEY_TAB", "WAIT_MS=80") * 3), "KEY_RETURN", "WAIT_MS=600",
+                      "KEY_UP", "WAIT_MS=300"),
+            settings=after, **common)  # type: ignore[arg-type]
+        self.assertNotIn("next_ui_ace_offer", str(back["stdout"]))
+        trail = self.focus_trail(back)
+        self.assertIn(self.TITLE_PLAY_MODE, trail, "Tab reaches Play mode")
+        self.assertEqual([mode for _, mode in self.play_badges(back, "TEST00006")][-1],
+                         "Library default", f"Play mode stepped from Ace: {trail}")
+        self.assertNotIn(trail[-1], (str(0x2011), str(0x2012)), f"the offer came back: {trail}")
+        self.assertEqual(self.title_play(back)["TEST00006"],
+                         {"mode": "library", "ace_offer": "shown"})
 
     def test_next_ui_title_play_mode_button_steps_its_modes(self) -> None:
         """#2055: the title page's Play mode button steps Library default, Authentic, Enhanced

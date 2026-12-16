@@ -8819,15 +8819,25 @@ bool (*g_player_state_test_stick_move_step)(void *context, size_t done, size_t t
 #endif
 
 /* The launcher stays navigable during play. Remember the running disc even
-   if another page is open, and keep its offer pending across restarts. */
+   if another page is open, and keep its offer pending across restarts. A clean
+   play in Ace retires the offer, one still pending from an earlier play too: the
+   game has been played in Ace and needs no introduction to it. */
 static void player_offer_ace_after_play(PlayerApp *app) {
     int index = player_app_find_built_game(app, app->launch_session.disc_id,
                                            app->running_iso_path);
     PlayerTitlePlay entry;
     if (index < 0 || !app->title_enhancements[index].available ||
-        !title_play_entry(app, index, &entry) || entry.ace_offer) return;
-    entry.ace_offer = app->running_play_mode == PLAYER_PLAY_ACE || entry.mode == PLAYER_PLAY_ACE
-        ? PLAYER_ACE_OFFER_SHOWN : PLAYER_ACE_OFFER_PENDING;
+        !title_play_entry(app, index, &entry)) return;
+    bool played_ace = app->running_play_mode == PLAYER_PLAY_ACE ||
+                      entry.mode == PLAYER_PLAY_ACE;
+    PlayerAceOffer offer = entry.ace_offer;
+    if (offer == PLAYER_ACE_OFFER_NONE) {
+        offer = played_ace ? PLAYER_ACE_OFFER_SHOWN : PLAYER_ACE_OFFER_PENDING;
+    } else if (offer == PLAYER_ACE_OFFER_PENDING && played_ace) {
+        offer = PLAYER_ACE_OFFER_SHOWN;
+    }
+    if (offer == entry.ace_offer) return;
+    entry.ace_offer = offer;
     if (player_app_title_play_store(app, &entry)) maybe_persist_settings(app);
 }
 

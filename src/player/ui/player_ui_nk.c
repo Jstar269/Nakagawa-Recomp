@@ -281,6 +281,7 @@ struct PlayerUiNk {
     bool present_requested;
     bool last_presented;
     uint32_t presented_count;        /* frames presented since the window opened */
+    uint32_t present_failures;       /* frames SDL refused to present since the last shown */
     /* Remove from library (#1304): the title the dialog is for, what it lists,
        and the saves box, which every dialog opens unticked. */
     PlayerRemovalPlan remove_plan;
@@ -4924,6 +4925,32 @@ static uint64_t player_ui_frame_key(uint64_t list_digest, int pixel_w, int pixel
     return key;
 }
 
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+/* PRESENT_FAILS=<n> (player_ui_test.c): how many of the next frames SDL refuses to present. */
+static unsigned s_ui_test_present_failures;
+
+void player_ui_nk_test_fail_presents(unsigned count) {
+    s_ui_test_present_failures = count;
+}
+#endif
+
+/* Puts the drawn frame on the window; false when SDL could not (its error says why). A frame
+   drawn into a texture target (a --screenshot capture, a UI regression run) is complete
+   there and is read back by the caller: SDL refuses to present one, as its documentation
+   says, so it is not handed to SDL_RenderPresent. */
+static bool player_ui_nk_present(SDL_Renderer *renderer) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    /* The run's capture target is set, so SDL itself refuses each of these frames: a real
+       failed presentation, as a window's frame meets one. */
+    if (s_ui_test_present_failures > 0u) {
+        s_ui_test_present_failures--;
+        return SDL_RenderPresent(renderer);
+    }
+#endif
+    if (SDL_GetRenderTarget(renderer) != NULL) return true;
+    return SDL_RenderPresent(renderer);
+}
+
 /* The pending Ace offer the frame now on the window showed whole (player_ui_title_offer_seen)
    has been seen: it is recorded, and it stays up for the rest of this visit. */
 static void player_ui_nk_note_offer_seen(PlayerUiNk *player, PlayerApp *app) {
@@ -6250,7 +6277,22 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         if (inset) (void)SDL_SetRenderViewport(renderer, NULL);
         if (!drawn) return false;
     }
-    SDL_RenderPresent(renderer);
+    if (!player_ui_nk_present(renderer)) {
+        /* The window does not show this frame: nothing it drew counts as shown (the Ace
+           offer stays pending), and the next pass presents again whatever it shows. Said
+           once for each run of refusals. */
+        if (player->present_failures++ == 0u) {
+            fprintf(stderr, "[PLAYER] The launcher's frame could not be shown: %s\n",
+                    SDL_GetError());
+        }
+        player->present_requested = true;
+        return false;
+    }
+    if (player->present_failures != 0u) {
+        fprintf(stderr, "[PLAYER] The launcher's frames are shown again, after %u refused\n",
+                (unsigned)player->present_failures);
+        player->present_failures = 0u;
+    }
     player_launcher_note_presented(&player->shown, frame_key, now_ms);
     player->present_requested = false;
     player->last_presented = true;

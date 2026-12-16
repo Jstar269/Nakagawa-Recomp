@@ -2090,6 +2090,8 @@ int player_ui_nk_test_backdrop(const PlayerUiNk *player, bool *shown);
 size_t player_ui_nk_test_font_bytes(const PlayerUiNk *player);
 /* Test only: print each compatibility record's category tier and tier. */
 void player_ui_nk_test_report_compatibility(void);
+/* Test only: SDL refuses to present the next `count` frames drawn; 0 ends the refusals. */
+void player_ui_nk_test_fail_presents(unsigned count);
 #endif
 bool player_ui_nk_handle_event(PlayerUiNk *player,
                                const union SDL_Event *event);
@@ -2130,8 +2132,10 @@ bool player_ui_nk_last_presented(const PlayerUiNk *player);
 uint32_t player_ui_nk_presented_count(const PlayerUiNk *player);
 /* Lays out one launcher frame and presents it when something changed
    (player_launcher_present_due); an unchanged frame is laid out, not drawn, and still
-   counts as drawn. False when it could not be drawn; *out_action still holds an action the
-   frame committed, which the caller applies either way. */
+   counts as drawn. False when it could not be drawn, or SDL could not present it (nothing
+   it drew counts as shown, and the next frame is presented whatever it shows);
+   *out_action still holds an action the frame committed, which the caller applies either
+   way. */
 bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                          struct SDL_Renderer *renderer,
                          struct SDL_Window *window,
