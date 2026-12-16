@@ -204,6 +204,9 @@ static int      s_surface_lost = 0;
 static int      s_app_background = 0;
 /* Away periods that began and ended within one poll (sdl3vk_take_away_ns). */
 static uint64_t s_away_missed_ns = 0;
+/* When the last poll finished (SDL_GetTicksNS). The game polls every frame, so it cannot have
+ * run unobserved for longer than the gap since then. */
+static uint64_t s_poll_end_ns = 0;
 /* 1 while the current surface may be replaced when it is lost: a frame was shown on it, or the
  * platform took the window away since it was made (the background, or no window surface), or it
  * is the surface init made. A surface made by replace_surface starts at 0, so one lost again
@@ -2328,8 +2331,9 @@ static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
     SDL_Event ev;
     /* A background edge seen in this poll, and when the app left: the event's time, but never
-     * before this poll began, because the game ran until then. */
-    const uint64_t poll_start_ns = SDL_GetTicksNS();
+     * before the last poll ended, because the game ran until then. Events queued while the game
+     * did not poll (the app returned before this poll began) keep their own times. */
+    const uint64_t last_poll_end_ns = s_poll_end_ns;
     int away_in_poll = 0;
     uint64_t away_since_ns = 0;
     sdl3vk_refresh_cutout();
@@ -2350,8 +2354,8 @@ static void poll_input_on_this_stack(void *arg) {
                 s_mouse_held = 0;
                 aim_reset();
                 away_in_poll = 1;
-                away_since_ns = ev.common.timestamp > poll_start_ns ? ev.common.timestamp
-                                                                    : poll_start_ns;
+                away_since_ns = ev.common.timestamp > last_poll_end_ns ? ev.common.timestamp
+                                                                       : last_poll_end_ns;
             }
             s_app_background = 1;
             s_surface_lost = 1;
@@ -2598,6 +2602,7 @@ static void poll_input_on_this_stack(void *arg) {
     s_buttons = b;
     s_lx = lx; s_ly = ly;
     if (s_quit_requested) *quit = 1;
+    s_poll_end_ns = SDL_GetTicksNS();
 }
 
 /* Event pumping reaches Java on Android (SDL's device polling, text input, rumble), and the JVM

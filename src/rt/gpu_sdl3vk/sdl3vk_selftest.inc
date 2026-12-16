@@ -1181,7 +1181,8 @@ int sdl3vk_pause_input_selftest(void) {
 
     /* #4515: both edges in one poll, as Android delivers a Home trip once SDL's blocking pump
      * returns. The background state never shows, so the time away is reported, once. It runs
-     * from the later of the background event and the poll's start to the foreground event. */
+     * from the later of the background event and the end of the last poll to the foreground
+     * event. */
     const uint64_t left_ns = SDL_GetTicksNS();
     bg.common.timestamp = left_ns;
     bg.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
@@ -1202,6 +1203,34 @@ int sdl3vk_pause_input_selftest(void) {
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
                 "a finished away period left a pause request");
     bg.common.timestamp = 0;
+
+    /* #4515: both edges were queued and the app was already back before this poll began (the
+     * game did not poll while away). Both event times are before the poll's start and after
+     * the last poll's end, so the whole interval between them is the time away, not zero. */
+    {
+        const uint64_t left_before_poll_ns = SDL_GetTicksNS();
+        bg.common.timestamp = left_before_poll_ns;
+        bg.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+        SDL_PushEvent(&bg);
+        bg.type = SDL_EVENT_DID_ENTER_BACKGROUND;
+        SDL_PushEvent(&bg);
+        bg.common.timestamp = left_before_poll_ns + 20000000ull;
+        bg.type = SDL_EVENT_WILL_ENTER_FOREGROUND;
+        SDL_PushEvent(&bg);
+        bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+        SDL_PushEvent(&bg);
+        /* Real time passes before the game polls again, as it does while the app is away. */
+        SDL_Delay(60);
+        (void)pause_test_sample();
+        const uint64_t late_away_ns = sdl3vk_take_away_ns();
+        PAUSE_CHECK(!sdl3vk_app_backgrounded() && late_away_ns > 15000000ull &&
+                    late_away_ns <= 20000000ull,
+                    "both edges queued before the poll reported %llu ns away (want about 20 ms)",
+                    (unsigned long long)late_away_ns);
+        PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                    "a finished away period queued before the poll left a pause request");
+        bg.common.timestamp = 0;
+    }
 
     /* Home under a menu has no request edge. Back while away must neither
      * resume it nor reach the game, even during the return transition. */
