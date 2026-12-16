@@ -7,9 +7,10 @@ Plain Python data module on purpose, matching tools/compat_overrides.py: this
 file is meant to be read and reviewed by humans in diffs, without a
 serialization round-trip. tools/hle_manifest.py cross-checks every
 entry here against the registrations actually extracted from every runtime HLE
-source file (tools/hle_sources.py: src/rt/hle.c and the per-subsystem
-src/rt/hle_<subsystem>.c files), so stale handler names or NIDs fail the gate
-instead of rotting silently.
+source file (the src/rt/hle*.c files tools/hle_sources.py lists: src/rt/hle.c,
+one src/rt/hle_<subsystem>.c per subsystem, and hle_host.c, hle_data.c and
+hle_route.c), so stale handler names or NIDs fail the gate instead of rotting
+silently.
 
 Classification model (per registered NID):
   fake_success           -- routed to a generic always-success handler (h_ok
