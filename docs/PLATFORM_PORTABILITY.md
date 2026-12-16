@@ -75,8 +75,10 @@ primitives that `nk_platform.h` lists for units built without the platform layer
 
 ### 3. Android
 
-Android is Experimental. The launcher and the showcase demos have run in the emulator. Retail play from an
-unchanged PC export is not verified on a physical device. Building the user's own game needs a C toolchain,
+Android is Experimental. The launcher and the showcase demos have run in the emulator. Three retail games have
+started from unchanged PC exports on one phone
+([what was seen](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental)); retail play is not verified
+on a physical device. Building the user's own game needs a C toolchain,
 because the project never publishes recompiled game code; a user may build on their PC and move the result
 to their own device (`AGENTS.md`, section 5).
 
