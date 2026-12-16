@@ -56,10 +56,11 @@ Controlled refusals already log their own line once.
 
 The SAS reverb controls (`__sceSasRevType`, `__sceSasRevParam`, `__sceSasRevEVOL` and
 `__sceSasRevVON`) store settings. Stereo output still plays only the dry mix and ignores
-the dry and wet switches. The first stereo request with an active effect type, wet output
-on and a positive wet volume on either side logs `SAS_REVERB_UNMODELED` once per process.
-Four-channel output carries the raw sends. The synthetic warning test exercises
-`RevType`, `RevEVOL`, `RevVON` and `SetOutputmode`. The mixer does not model reverb
+the dry and wet switches; four-channel output gives the game its effect sends without
+reverb. The first request in either mode with an active effect type, wet output on and a
+positive wet volume on either side logs `SAS_REVERB_UNMODELED` once per process. The
+synthetic warning test exercises `RevType`, `RevEVOL` and `RevVON` in both output modes.
+The mixer does not model reverb
 ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 VFPU forms are reported by word pattern, because a census form is not a word range. For each

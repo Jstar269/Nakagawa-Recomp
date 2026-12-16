@@ -1860,23 +1860,26 @@ static uint32_t h_SasGetGrain(CpuState *s) {
     return e ? e : (uint32_t)s_sas_core.grain;
 }
 
-/* Any of the four setters below can complete a stereo effect request. Raw mode
- * already returns the sends on its two extra planes (#3413). */
+/* Any of the three effect setters below can complete an effect request (an effect type, the
+ * wet switch on and a wet volume above 0), in either output mode (#4575): the mixer models no
+ * reverb, and four-channel output hands the game its effect sends unprocessed (#3413). */
 static void sas_report_missing_reverb(void) {
     const SasCoreState *core = &s_sas_core;
-    if (s_sas_reverb_noted || core->output_mode != 0 || core->effect_type == -1 ||
-        !core->effect_wet || (core->effect_l == 0 && core->effect_r == 0)) return;
+    if (s_sas_reverb_noted || core->effect_type == -1 || !core->effect_wet ||
+        (core->effect_l == 0 && core->effect_r == 0)) return;
     s_sas_reverb_noted = 1;
-    fputs("HLE: SAS_REVERB_UNMODELED: SAS reverb is not played yet. You hear the original sound.\n", stderr);
+    fputs(core->output_mode == 0
+              ? "HLE: SAS_REVERB_UNMODELED: SAS reverb is not played yet. You hear the original sound.\n"
+              : "HLE: SAS_REVERB_UNMODELED: SAS reverb is not played yet. Four-channel output gives "
+                "the game its effect sends without reverb.\n",
+          stderr);
 }
 
 static uint32_t h_SasSetOutputmode(CpuState *s) {
     uint32_t e = sas_require_core(A0);
     if (e) return e;
     if (A1 > 1u) return SAS_ERROR_INVALID_STATE;
-    s_sas_core.output_mode = (int)A1;
-    sas_report_missing_reverb();
-    return 0;
+    s_sas_core.output_mode = (int)A1; return 0;
 }
 
 static uint32_t h_SasGetOutputmode(CpuState *s) {

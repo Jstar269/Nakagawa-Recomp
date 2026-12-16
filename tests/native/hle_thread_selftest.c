@@ -53744,9 +53744,10 @@ static uint32_t sas_with_mix_note_call(CpuState *cpu, uint32_t core, uint32_t ou
     return sr_syscall(cpu, NID_SAS_CORE_WITH_MIX);
 }
 
-/* Capture each setter separately so a late note cannot pass for the first active request. */
-static void sas_check_reverb_call(CpuState *cpu, uint32_t core, uint32_t nid, uint32_t a1, uint32_t a2,
-                                  uint32_t result, int notes, const char *description) {
+/* Capture each setter separately so a late note cannot pass for the first active request. A
+ * note names the missing reverb and what the output mode carries instead (`text`). */
+static void sas_check_reverb_text(CpuState *cpu, uint32_t core, uint32_t nid, uint32_t a1, uint32_t a2,
+                                  uint32_t result, int notes, const char *text, const char *description) {
     FILE *capture = NULL;
     int saved_fd = -1;
     char log[2048];
@@ -53758,7 +53759,13 @@ static void sas_check_reverb_call(CpuState *cpu, uint32_t core, uint32_t nid, ui
     uint32_t rc = sr_syscall(cpu, nid);
     (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
     expect(rc == result && count_occurrences(log, "SAS_REVERB_UNMODELED") == notes &&
-           (!notes || strstr(log, "SAS reverb is not played yet")), description);
+           (!notes || (strstr(log, "SAS reverb is not played yet") && strstr(log, text))), description);
+}
+
+static void sas_check_reverb_call(CpuState *cpu, uint32_t core, uint32_t nid, uint32_t a1, uint32_t a2,
+                                  uint32_t result, int notes, const char *description) {
+    sas_check_reverb_text(cpu, core, nid, a1, a2, result, notes, "You hear the original sound.",
+                          description);
 }
 
 static void test_sas_reverb_first_active_request(void) {
@@ -53793,9 +53800,14 @@ static void test_sas_reverb_first_active_request(void) {
                           "SAS reverb: invalid wet volume rejected without a note");
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 1, 0, 0, 1, "SAS reverb: RevEVOL activates left only");
 
+    /* Four-channel output asks for the effect too (#4575): the note says the sends come
+     * without reverb, and changing the output mode afterwards does not repeat it. */
     sas_test_init(&cpu, core, 1);
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 2, 0, 0, 0, "SAS reverb: raw sends stay quiet");
-    sas_check_reverb_call(&cpu, core, NID_SAS_SET_OUTPUTMODE, 0, 0, 0, 1, "SAS reverb: switching to stereo activates");
+    sas_check_reverb_text(&cpu, core, NID_SAS_REV_TYPE, 2, 0, 0, 1,
+                          "Four-channel output gives the game its effect sends without reverb.",
+                          "SAS reverb: four-channel output reports the missing reverb");
+    sas_check_reverb_call(&cpu, core, NID_SAS_SET_OUTPUTMODE, 0, 0, 0, 0, "SAS reverb: switching to stereo stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 3, 0, 0, 0, "SAS reverb: stereo after the note stays quiet");
     sr_hle_test_sas_reset();
 }
 
