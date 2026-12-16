@@ -4807,6 +4807,49 @@ static int sdl3vk_capture_selftest_body(void) {
         }
     }
 
+    /* ---- pause overlay on a smaller canvas (#4621) ------------------------------------
+     * An image composed at two thirds of the window is uploaded at that size, not the
+     * window's, and shown scaled up by a linear blit the validation layer accepts; the same
+     * image is shown again without an upload; one larger than the extent asks to be composed
+     * again; one at the extent's size is still copied as it is. */
+    {
+        int ow = 0, oh = 0, orgba = 0, have = 0;
+        int scaled = -9, again = -9, stale = -9, full = -9;
+        uint32_t up_w = 0, up_h = 0, full_w = 0, full_h = 0;
+        const int verr0 = sdl3vk_validation_error_count();
+        int cw = 0, ch = 0;
+        if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 && ow >= 3 && oh >= 3) {
+            uint32_t *opx = (uint32_t *)malloc((size_t)(ow + 1) * (size_t)oh * 4u);
+            cw = ow * 2 / 3;
+            ch = oh * 2 / 3;
+            if (opx) {
+                have = 1;
+                for (size_t i = 0; i < (size_t)(ow + 1) * (size_t)oh; i++) opx[i] = 0xFF4080C0u;
+                scaled = sdl3vk_present_overlay_scaled(opx, cw * 4, cw, ch);
+                up_w = s_ovl_w;
+                up_h = s_ovl_h;
+                again = sdl3vk_present_overlay_scaled(NULL, 0, 0, 0);
+                stale = sdl3vk_present_overlay_scaled(opx, (ow + 1) * 4, ow + 1, oh);
+                full = sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
+                full_w = s_ovl_w;
+                full_h = s_ovl_h;
+            }
+            free(opx);
+            sdl3vk_overlay_release();
+        }
+        const int verrors = sdl3vk_validation_error_count() - verr0;
+        if (!have || scaled != 1 || up_w != (uint32_t)cw || up_h != (uint32_t)ch || again != 1 ||
+            stale != 2 || full != 1 || full_w != (uint32_t)ow || full_h != (uint32_t)oh ||
+            verrors != 0) {
+            fprintf(stderr, "overlay canvas: a %dx%d window: image %dx%d shown=%d (want 1), "
+                            "uploaded %ux%u (want %dx%d), shown again=%d (want 1), larger than "
+                            "the extent=%d (want 2), full size shown=%d (want 1) uploaded %ux%u, "
+                            "%d validation error(s)\n", ow, oh, cw, ch, scaled, up_w, up_h, cw,
+                    ch, again, stale, full, full_w, full_h, verrors);
+            ok = 0;
+        }
+    }
+
     /* ---- filter selection policy (issue #68) --------------------------------------- */
     /* Exact integer scaling must select VK_FILTER_NEAREST */
     if (sdl3vk_present_filter(480, 272, 960, 544) != VK_FILTER_NEAREST) {

@@ -2948,12 +2948,15 @@ static int gui_pause_freeze(void) {
     return 1;
 }
 
-/* Composes the base at the swapchain's size: the frozen frame placed where a game frame
- * would be (with the scaling in force), then the scrim over all of it. */
-static int gui_pause_compose_base(int w, int h, SDL_PixelFormat format) {
-    if (!s_pause_base || s_pause_base->w != w || s_pause_base->h != h || s_pause_base->format != format) {
+/* Composes the base at the overlay image's size (cw x ch, the swapchain's w x h or the smaller
+ * canvas the GPU scales up to it, #4621): the frozen frame placed where a game frame would be
+ * on the swapchain (with the scaling in force), then the scrim over all of it. In a smaller
+ * canvas the frame is placed in proportion and filtered linearly, since it is scaled again. */
+static int gui_pause_compose_base(int cw, int ch, SDL_PixelFormat format, int w, int h) {
+    if (!s_pause_base || s_pause_base->w != cw || s_pause_base->h != ch ||
+        s_pause_base->format != format) {
         if (s_pause_base) SDL_DestroySurface(s_pause_base);
-        s_pause_base = SDL_CreateSurface(w, h, format);
+        s_pause_base = SDL_CreateSurface(cw, ch, format);
         if (!s_pause_base) return 0;
     }
     SDL_Renderer *ren = SDL_CreateSoftwareRenderer(s_pause_base);
@@ -2971,8 +2974,13 @@ static int gui_pause_compose_base(int w, int h, SDL_PixelFormat format) {
             Sdl3VkPresentPlan plan = sdl3vk_present_plan_inset(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h,
                                                                sdl3vk_present_inset(w, h), INT32_MAX);
             if (plan.w > 0 && plan.h > 0) {
-                SDL_FRect dst = { (float)plan.x, (float)plan.y, (float)plan.w, (float)plan.h };
-                SDL_SetTextureScaleMode(tex, plan.nearest ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);
+                const int same = cw == w && ch == h;
+                const float sx = same ? 1.0f : (float)cw / (float)w;
+                const float sy = same ? 1.0f : (float)ch / (float)h;
+                SDL_FRect dst = { (float)plan.x * sx, (float)plan.y * sy, (float)plan.w * sx,
+                                  (float)plan.h * sy };
+                SDL_SetTextureScaleMode(tex, plan.nearest && same ? SDL_SCALEMODE_NEAREST
+                                                                  : SDL_SCALEMODE_LINEAR);
                 SDL_RenderTexture(ren, tex, NULL, &dst);
             }
         }
@@ -3240,13 +3248,19 @@ static void gui_pause_act(NkOverlayAction action) {
     }
 }
 
-/* Draws the overlay image at the swapchain's size: the base, then the pages over it. */
+/* Draws the overlay image for a w x h swapchain: the base, then the pages over it. The pages
+ * are composed on the canvas nk_overlay_canvas_for picks, which the presenter scales up to the
+ * swapchain (#4621); the notice shown without them is composed at the swapchain's size. */
 static int gui_pause_compose(int w, int h, int rgba) {
     SDL_PixelFormat format = rgba ? SDL_PIXELFORMAT_RGBA32 : SDL_PIXELFORMAT_BGRA32;
-    if (!s_pause_surface || s_pause_surface->w != w || s_pause_surface->h != h ||
+    float display_scale = 1.0f, pixels_per_point = 1.0f;
+    (void)sdl3vk_window_scales(&display_scale, &pixels_per_point);
+    NkOverlayCanvas canvas = { w, h, display_scale, 1.0f };
+    if (s_pause_host) canvas = nk_overlay_canvas_for(w, h, display_scale);
+    if (!s_pause_surface || s_pause_surface->w != canvas.w || s_pause_surface->h != canvas.h ||
         s_pause_surface->format != format) {
         gui_pause_free_canvas();
-        s_pause_surface = SDL_CreateSurface(w, h, format);
+        s_pause_surface = SDL_CreateSurface(canvas.w, canvas.h, format);
         s_pause_ren = s_pause_surface ? SDL_CreateSoftwareRenderer(s_pause_surface) : NULL;
         if (!s_pause_ren) {
             gui_pause_free_canvas();
@@ -3255,7 +3269,7 @@ static int gui_pause_compose(int w, int h, int rgba) {
         s_pause_base_dirty = 1;
     }
     if (s_pause_base_dirty) {
-        if (!gui_pause_compose_base(w, h, format)) return 0;
+        if (!gui_pause_compose_base(canvas.w, canvas.h, format, w, h)) return 0;
         s_pause_base_dirty = 0;
     }
     SDL_SetSurfaceBlendMode(s_pause_base, SDL_BLENDMODE_NONE);
@@ -3264,8 +3278,6 @@ static int gui_pause_compose(int w, int h, int rgba) {
         NkOverlayModel model;
         NkOverlayAction action;
         char game_title[SR_WINDOW_TITLE_GAME_MAX + 1];
-        float display_scale = 1.0f, pixels_per_point = 1.0f;
-        (void)sdl3vk_window_scales(&display_scale, &pixels_per_point);
         gui_pause_describe_controls();
         memset(&model, 0, sizeof(model));
         /* The launcher's SR_GAME_TITLE, cleaned as the window caption cleans it. */
@@ -3311,16 +3323,14 @@ static int gui_pause_compose(int w, int h, int rgba) {
         /* The host consumed this frame's events to make its choice, whether or not the frame
          * could then be drawn (overlay_host.h), so the choice is carried out either way: a
          * Resume or Quit chosen on a failed frame is never lost. */
-        bool drawn = nk_overlay_host_draw(s_pause_host, s_pause_ren, display_scale,
-                                          pixels_per_point, &model, &action);
+        bool drawn = nk_overlay_host_draw(s_pause_host, s_pause_ren, canvas.display_scale,
+                                          pixels_per_point * canvas.share, &model, &action);
         if (drawn) SDL_RenderPresent(s_pause_ren);
         gui_pause_act(action);
         if (!drawn) return 0;
     } else {
         /* No pages: the notice says why and how to resume (#3403). */
         PauseNotice notice;
-        float display_scale = 1.0f, pixels_per_point = 1.0f;
-        (void)sdl3vk_window_scales(&display_scale, &pixels_per_point);
         if (!pause_notice_layout(&notice, w, h, display_scale, s_pause_host_error)) {
             if (!s_pause_notice_unfit_reported) {
                 s_pause_notice_unfit_reported = 1;
@@ -3456,7 +3466,7 @@ SrPauseFrame gui_pause_frame(void) {
     if (extent < 0) return SR_PAUSE_FRAME_RESUME;
     if (extent == 0) return SR_PAUSE_FRAME_CONTINUE;
     const void *px = NULL;
-    int pitch = 0;
+    int pitch = 0, pw = 0, ph = 0;
     if (s_pause_dirty) {
         s_pause_dirty = 0;
         if (!gui_pause_compose(w, h, rgba)) {
@@ -3472,8 +3482,10 @@ SrPauseFrame gui_pause_frame(void) {
         if (s_pause_resume) return SR_PAUSE_FRAME_RESUME;
         px = s_pause_surface->pixels;
         pitch = s_pause_surface->pitch;
+        pw = s_pause_surface->w;
+        ph = s_pause_surface->h;
     }
-    int presented = sdl3vk_present_overlay(px, pitch);
+    int presented = sdl3vk_present_overlay_scaled(px, pitch, pw, ph);
     if (presented == 0) return gui_pause_quit();
     if (presented == 2) {
         s_pause_dirty = 1;

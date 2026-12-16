@@ -4365,11 +4365,14 @@ int sdl3vk_wait_image(void *vk_image) {
 }
 
 /* ---- pause overlay (#1159) ----------------------------------------------------------
- * While the game is stopped the pause presenter shows one image the size of the swapchain,
- * composed on the CPU (the frozen game frame, the scrim and the overlay screens). It is
- * uploaded once per change into a device-local image and copied to each acquired swapchain
- * image, so a present that shows the same image again costs no upload. None of this is a
- * game frame: it never serves a capture or counts as a present. */
+ * While the game is stopped the pause presenter shows one image, composed on the CPU (the
+ * frozen game frame, the scrim and the overlay screens) at the swapchain's size or smaller
+ * (#4621). It is uploaded once per change into a device-local image and copied, or scaled
+ * with a linear blit, to each acquired swapchain image, so a present that shows the same
+ * image again costs no upload. The four formats overlay_format_order accepts must support
+ * that blit (blit source and destination, linear filtering) in optimal tiling on every
+ * Vulkan device, as the game's own present blit relies on. None of this is a game frame:
+ * it never serves a capture or counts as a present. */
 
 static VkImage        s_ovl_img;
 static VkDeviceMemory s_ovl_img_mem;
@@ -4377,6 +4380,7 @@ static VkBuffer       s_ovl_buf;
 static VkDeviceMemory s_ovl_buf_mem;
 static void          *s_ovl_buf_map;
 static uint32_t       s_ovl_w, s_ovl_h;
+static uint32_t       s_ovl_for_w, s_ovl_for_h;   /* the swapchain extent it was composed for */
 static VkFormat       s_ovl_fmt = VK_FORMAT_UNDEFINED;
 static int            s_ovl_valid;
 
@@ -4499,6 +4503,7 @@ void sdl3vk_overlay_release(void) {
     s_ovl_img = VK_NULL_HANDLE;
     s_ovl_img_mem = VK_NULL_HANDLE;
     s_ovl_w = s_ovl_h = 0;
+    s_ovl_for_w = s_ovl_for_h = 0;
     s_ovl_fmt = VK_FORMAT_UNDEFINED;
     s_ovl_valid = 0;
 }
@@ -4553,8 +4558,12 @@ static int overlay_upload(const void *px, int pitch) {
     const size_t row = (size_t)s_ovl_w * 4u;
     if (pitch < 0 || (size_t)pitch < row) return 0;
     if (!wait_all_present_frames()) return 0;
-    for (uint32_t y = 0; y < s_ovl_h; y++)
-        memcpy((uint8_t *)s_ovl_buf_map + y * row, (const uint8_t *)px + (size_t)y * (size_t)pitch, row);
+    if ((size_t)pitch == row)
+        memcpy(s_ovl_buf_map, px, row * s_ovl_h);   /* rows without padding: one copy */
+    else
+        for (uint32_t y = 0; y < s_ovl_h; y++)
+            memcpy((uint8_t *)s_ovl_buf_map + y * row, (const uint8_t *)px + (size_t)y * (size_t)pitch,
+                   row);
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vkResetCommandBuffer(s_cmd, 0) != VK_SUCCESS) return 0;
@@ -4587,6 +4596,10 @@ static int overlay_upload(const void *px, int pitch) {
 }
 
 int sdl3vk_present_overlay(const void *px, int pitch) {
+    return sdl3vk_present_overlay_scaled(px, pitch, (int)s_swap_ext.width, (int)s_swap_ext.height);
+}
+
+int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
     if (s_renderer_terminal || !s_dev) return -1;
     if (s_quit_requested) return 0;
     /* A window surface replaced here means a new swapchain: the image is composed again. None
@@ -4596,12 +4609,17 @@ int sdl3vk_present_overlay(const void *px, int pitch) {
     const uint32_t w = s_swap_ext.width, h = s_swap_ext.height;
     if (!overlay_format_order(s_swap_fmt, &order)) return -1;
     if (px) {
-        if (!overlay_ensure(w, h) || !overlay_upload(px, pitch)) {
+        /* An image larger than the extent was composed for another one: composed again. */
+        if (iw <= 0 || ih <= 0) return -1;
+        if ((uint32_t)iw > w || (uint32_t)ih > h) return 2;
+        if (!overlay_ensure((uint32_t)iw, (uint32_t)ih) || !overlay_upload(px, pitch)) {
             s_ovl_valid = 0;
             return -1;
         }
+        s_ovl_for_w = w;
+        s_ovl_for_h = h;
     }
-    if (!s_ovl_valid || s_ovl_w != w || s_ovl_h != h || s_ovl_fmt != s_swap_fmt) return 2;
+    if (!s_ovl_valid || s_ovl_for_w != w || s_ovl_for_h != h || s_ovl_fmt != s_swap_fmt) return 2;
 
     PresentFrame *f = &s_frame[s_frame_cursor];
     if (!wait_present_frame(f)) return -1;
@@ -4648,13 +4666,27 @@ int sdl3vk_present_overlay(const void *px, int pitch) {
     barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             0, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    VkImageCopy ic = {0};
-    ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    ic.srcSubresource.layerCount = 1;
-    ic.dstSubresource = ic.srcSubresource;
-    ic.extent.width = w; ic.extent.height = h; ic.extent.depth = 1;
-    vkCmdCopyImage(cmd, s_ovl_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    if (s_ovl_w == w && s_ovl_h == h) {
+        VkImageCopy ic = {0};
+        ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ic.srcSubresource.layerCount = 1;
+        ic.dstSubresource = ic.srcSubresource;
+        ic.extent.width = w; ic.extent.height = h; ic.extent.depth = 1;
+        vkCmdCopyImage(cmd, s_ovl_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    } else {
+        /* A smaller canvas (#4621): scaled up over the whole swapchain image. */
+        VkImageBlit ib = {0};
+        ib.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ib.srcSubresource.layerCount = 1;
+        ib.dstSubresource = ib.srcSubresource;
+        ib.srcOffsets[1].x = (int32_t)s_ovl_w; ib.srcOffsets[1].y = (int32_t)s_ovl_h;
+        ib.srcOffsets[1].z = 1;
+        ib.dstOffsets[1].x = (int32_t)w; ib.dstOffsets[1].y = (int32_t)h; ib.dstOffsets[1].z = 1;
+        vkCmdBlitImage(cmd, s_ovl_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ib,
+                       VK_FILTER_LINEAR);
+    }
     barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
             VK_ACCESS_TRANSFER_WRITE_BIT, 0,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);

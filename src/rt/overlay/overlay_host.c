@@ -15,6 +15,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -442,6 +443,40 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
     }
     if (list == NULL) return false;
     return nk_ui_sdlr_render(host->backend, list);
+}
+
+NkOverlayCanvas nk_overlay_canvas_for(int window_w, int window_h, float display_scale) {
+    NkOverlayCanvas canvas;
+    NkUiViewport viewport;
+    NkUiScale scale;
+    double logical;
+    double density;
+    double share;
+    canvas.w = window_w;
+    canvas.h = window_h;
+    canvas.display_scale = display_scale;
+    canvas.share = 1.0f;
+    if (window_w <= 0 || window_h <= 0) return canvas;
+    /* The window's layout, as nk_overlay_host_draw makes it. */
+    memset(&viewport, 0, sizeof(viewport));
+    viewport.pixel_w = window_w;
+    viewport.pixel_h = window_h;
+    viewport.display_scale = display_scale > 0.0f ? display_scale : 1.0f;
+    viewport.text_size_pct = 100;
+    scale = nk_ui_scale_for_viewport(&viewport);
+    logical = (double)scale.logical_w * (double)scale.logical_h;
+    if (!(logical > 0.0)) return canvas;
+    density = sqrt((double)NK_OVERLAY_CANVAS_PIXELS / logical);
+    if (density < 1.0) density = 1.0;
+    if (density >= (double)scale.density) return canvas;
+    share = density / (double)scale.density;
+    canvas.w = (int)floor((double)window_w * share + 0.5);
+    canvas.h = (int)floor((double)window_h * share + 0.5);
+    if (canvas.w < 1) canvas.w = 1;
+    if (canvas.h < 1) canvas.h = 1;
+    canvas.display_scale = (float)density;
+    canvas.share = (float)share;
+    return canvas;
 }
 
 void nk_overlay_host_unbind(NkOverlayHost *host) {

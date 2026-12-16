@@ -247,6 +247,132 @@ static void test_pad_lost_and_resize(void) {
     nk_overlay_host_close(g_host);
 }
 
+/* #4621: the pause pages on a handheld (a 1920x1080 window at display scale 2.625, as on a
+   1080p Android handheld at 420 dpi, or at 2) and a 4K window at display scale 2 are composed
+   on a canvas the GPU scales up, not at the window's size: fewer pixels composed and uploaded per
+   changed menu frame, with the window's own layout. A window at display scale 1 keeps its own
+   size. Each case draws the menu, moves the highlight and draws again, at the window's size (as
+   before #4621) and on the canvas, and prints both frames' time; the checks are on pixels, which
+   do not depend on the machine. Failing-before: composed at the window's size, every case at a
+   display scale above 1 composes at least twice the pixels the checks allow. */
+static void set_test_env(const char *name, const char *value);
+
+typedef struct {
+    int frame_x0, frame_y0, frame_x1, frame_y1;   /* the box the pages drew in, base excluded */
+    double changed_ms;                            /* one changed menu frame: base, pages, flush */
+    float logical_w, logical_h;
+} CanvasFrame;
+
+static bool canvas_frame(int w, int h, float display_scale, float share, CanvasFrame *out) {
+    Canvas canvas = {NULL, NULL};
+    NkOverlayModel model;
+    NkOverlayAction action;
+    SDL_Surface *base;
+    Uint64 t0;
+    bool ok = canvas_make(&canvas, w, h);
+    base = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_RGBA32);
+    memset(&model, 0, sizeof(model));
+    model.title_name = "Overlay Host Fixture";
+    model.disc_id = "TEST00001";
+    ok = ok && base != NULL &&
+         SDL_FillSurfaceRect(base, NULL, SDL_MapSurfaceRGBA(base, (Uint8)(BASE_RGBA >> 24),
+                                                            (Uint8)(BASE_RGBA >> 16),
+                                                            (Uint8)(BASE_RGBA >> 8),
+                                                            (Uint8)BASE_RGBA));
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    /* Two frames lay the page out and fill the glyph atlas; the third is a changed frame. */
+    for (int i = 0; ok && i < 3; ++i) {
+        if (i == 2) (void)key(SDLK_DOWN);
+        t0 = SDL_GetTicksNS();
+        ok = SDL_BlitSurface(base, NULL, canvas.surface, NULL) &&
+             nk_overlay_host_draw(g_host, canvas.renderer, display_scale, display_scale * share,
+                                  &model, &action) &&
+             SDL_RenderPresent(canvas.renderer);
+        out->changed_ms = (double)(SDL_GetTicksNS() - t0) / 1e6;
+    }
+    nk_overlay_host_close(g_host);
+    out->logical_w = model.logical_width;
+    out->logical_h = model.logical_height;
+    out->frame_x0 = w;
+    out->frame_y0 = h;
+    out->frame_x1 = -1;
+    out->frame_y1 = -1;
+    for (int y = 0; ok && y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            if (pixel(&canvas, x, y) == BASE_RGBA) continue;
+            if (x < out->frame_x0) out->frame_x0 = x;
+            if (y < out->frame_y0) out->frame_y0 = y;
+            if (x > out->frame_x1) out->frame_x1 = x;
+            if (y > out->frame_y1) out->frame_y1 = y;
+        }
+    }
+    SDL_DestroySurface(base);
+    canvas_free(&canvas);
+    return ok && out->frame_x1 >= out->frame_x0;
+}
+
+static void test_canvas_composes_fewer_pixels(void) {
+    static const struct {
+        int w, h;
+        float scale;
+        int canvas_w, canvas_h;   /* what the canvas must be */
+    } cases[] = {
+        {1920, 1080, 2.625f, 1280, 720},
+        {1920, 1080, 2.0f, 1280, 720},
+        {3840, 2160, 2.0f, 1920, 1080},
+        {1920, 1080, 1.0f, 1920, 1080},   /* one pixel per layout unit: its own size */
+        {3840, 2160, 1.0f, 3840, 2160},
+    };
+    set_test_env("SR_REDUCE_MOTION", "on");   /* a move is one changed frame, not an ease */
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const int w = cases[i].w, h = cases[i].h;
+        const float scale = cases[i].scale;
+        const NkOverlayCanvas canvas = nk_overlay_canvas_for(w, h, scale);
+        const long long window_px = (long long)w * h;
+        const long long canvas_px = (long long)canvas.w * canvas.h;
+        CanvasFrame full, small;
+        char what[160];
+        snprintf(what, sizeof(what), "%dx%d at display scale %.3g", w, h, (double)scale);
+        if (canvas.w != cases[i].canvas_w || canvas.h != cases[i].canvas_h) {
+            CHECK(false, "canvas: the image has the size the case wants");
+            fprintf(stderr, "  (%s: %dx%d, want %dx%d)\n", what, canvas.w, canvas.h,
+                    cases[i].canvas_w, cases[i].canvas_h);
+        }
+        if (scale > 1.0f && canvas_px * 2 > window_px) {
+            CHECK(false, "canvas: at a display scale above 1, at most half the window's pixels");
+            fprintf(stderr, "  (%s: %lld of %lld)\n", what, canvas_px, window_px);
+        }
+        CHECK(canvas.display_scale >= 1.0f && canvas.display_scale <= scale,
+              "canvas: never below one pixel per layout unit, never above the window's density");
+        if (!canvas_frame(w, h, scale, 1.0f, &full) ||
+            !canvas_frame(canvas.w, canvas.h, canvas.display_scale, canvas.share, &small)) {
+            CHECK(false, "canvas: the menu draws at the window's size and on the canvas");
+            fprintf(stderr, "  (%s)\n", what);
+            continue;
+        }
+        /* The window's layout: the same logical size, and the pages where they are in the
+           window, scaled (within two canvas pixels for the rounding of each edge). */
+        if (SDL_fabsf(small.logical_w - full.logical_w) > 1.0f ||
+            SDL_fabsf(small.logical_h - full.logical_h) > 1.0f ||
+            SDL_abs((int)((float)full.frame_x0 * canvas.share + 0.5f) - small.frame_x0) > 2 ||
+            SDL_abs((int)((float)full.frame_y0 * canvas.share + 0.5f) - small.frame_y0) > 2 ||
+            SDL_abs((int)((float)full.frame_x1 * canvas.share + 0.5f) - small.frame_x1) > 2 ||
+            SDL_abs((int)((float)full.frame_y1 * canvas.share + 0.5f) - small.frame_y1) > 2) {
+            CHECK(false, "canvas: the window's layout, scaled");
+            fprintf(stderr, "  (%s: logical %.1fx%.1f vs %.1fx%.1f; pages %d,%d-%d,%d vs %d,%d-%d,%d "
+                            "on the canvas)\n", what, (double)small.logical_w,
+                    (double)small.logical_h, (double)full.logical_w, (double)full.logical_h,
+                    full.frame_x0, full.frame_y0, full.frame_x1, full.frame_y1, small.frame_x0,
+                    small.frame_y0, small.frame_x1, small.frame_y1);
+        }
+        printf("overlay canvas: %s: a changed menu frame composes %lld pixels (%.2f ms) on a "
+               "%dx%d canvas, %lld pixels (%.2f ms) at the window's size; %lld bytes uploaded, "
+               "%lld before\n", what, canvas_px, small.changed_ms, canvas.w, canvas.h, window_px,
+               full.changed_ms, canvas_px * 4, window_px * 4);
+    }
+    set_test_env("SR_REDUCE_MOTION", NULL);
+}
+
 /* NULL removes the variable. */
 static void set_test_env(const char *name, const char *value) {
 #ifdef _WIN32
@@ -555,6 +681,7 @@ int main(int argc, char **argv) {
     test_render_device_reset_drops_the_textures();
     test_pad_lost_and_resize();
     test_reduce_motion_follows_the_player();
+    test_canvas_composes_fewer_pixels();
     {
         /* #4027: the pages above, for a Latin title, never needed the Japanese face, so it was
            never read: the host holds every other face's bytes and not its. */
