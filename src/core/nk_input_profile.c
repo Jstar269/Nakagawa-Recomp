@@ -2852,11 +2852,6 @@ static NkTouchZone touch_stick_zone(void) {
     return z[NK_TOUCH_ZONE_STICK];
 }
 
-static bool touch_in_stick_zone(float x, float y) {
-    const NkTouchZone stick = touch_stick_zone();
-    return touch_in_zone(&stick, x, y);
-}
-
 /* One stick axis: a drag of the zone's radius from its middle is full deflection, and a
  * longer one stays there. 128 is the middle, so the low side has one step more. */
 static uint8_t touch_stick_byte(float delta, float radius) {
@@ -2894,9 +2889,9 @@ static void touch_place(NkTouchFinger *f, float x, float y, float aspect) {
     f->buttons = f->is_stick ? 0u : touch_map_buttons(f->x, f->y, aspect);
 }
 
-void nk_touch_controls_finger_down(NkTouchControls *tc, int64_t finger_id, float x, float y,
+bool nk_touch_controls_finger_down(NkTouchControls *tc, int64_t finger_id, float x, float y,
                                    float aspect) {
-    if (!tc) return;
+    if (!tc) return false;
     /* A finger already down lost its UP. It starts over in its own slot, which is let go
      * first so that it does not count as the stick finger it may have been. */
     int slot = touch_find_slot(tc, finger_id);
@@ -2906,14 +2901,19 @@ void nk_touch_controls_finger_down(NkTouchControls *tc, int64_t finger_id, float
         for (int i = 0; i < NK_TOUCH_MAX_FINGERS && slot < 0; i++) {
             if (!tc->fingers[i].active) slot = i;
         }
-        if (slot < 0) return;   /* every slot has a finger: this one is ignored */
+        if (slot < 0) return false;   /* every slot has a finger: this one is ignored */
     }
-    NkTouchFinger *f = &tc->fingers[slot];
+    NkTouchZone z[NK_TOUCH_ZONE_COUNT];
     aspect = touch_aspect(aspect);
+    touch_zones_for(aspect, z);
+    /* Leave the slot free so a slide from Pause cannot press a game button. */
+    if (touch_in_zone(&z[NK_TOUCH_ZONE_PAUSE], x * aspect, y)) return true;
+    NkTouchFinger *f = &tc->fingers[slot];
     f->finger_id = finger_id;
-    f->is_stick = !touch_stick_claimed(tc) && touch_in_stick_zone(x * aspect, y);
+    f->is_stick = !touch_stick_claimed(tc) && touch_in_zone(&z[NK_TOUCH_ZONE_STICK], x * aspect, y);
     touch_place(f, x, y, aspect);
     f->active = true;
+    return false;
 }
 
 void nk_touch_controls_finger_motion(NkTouchControls *tc, int64_t finger_id, float x, float y,
