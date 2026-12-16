@@ -2328,12 +2328,11 @@ static void run_failed_build_fixture(PackageBuildSession *session, const char *m
     assert(strstr(boundary, "No space left") == NULL && strstr(boundary, "Errno") == NULL);
 }
 
-/* #4202 round 6: only the free space measured on the build's drive when it fails says
- * the disk is full, never the text of the log. Every log fixture of rounds 1 to 5 runs
+/* #4202 round 6: the text of the log never becomes the reason, and the free space of
+ * the build's drive is measured when it fails. Every log fixture of rounds 1 to 5 runs
  * with a limit of 1 byte, which no drive with any free space is under: each one, whatever
  * its log says, gets the generic reason. With a limit no drive reaches (UINT64_MAX) the
- * same helpers are measured as nearly full: a helper without a reason gets the disk-full
- * reason with the measured megabytes, and a structured reason is kept. */
+ * same helpers are measured as nearly full, and every reason is kept as it was. */
 static void test_failed_build_reason(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest: failed helper keeps the command in the log\n");
     static const char *const modes[] = {
@@ -2385,20 +2384,18 @@ static void test_failed_build_reason(void) {
         run_failed_build_fixture(&session, full_modes[i], UINT64_MAX);
         const char *boundary = session.failure_boundary;
         bool ok = session.disk_free_measured && session.disk_nearly_full;
+        /* Round 7: the measurement never rewrites the reason (the card adds its own line,
+           test_build_card_disk_rule in test_player_state.c), so the reason is the same
+           as on a drive that is not full. */
+        char expected[200];
         if (strcmp(full_modes[i], "--reported-failure") == 0) {
-            ok = ok && strcmp(boundary, "Compiler missing.") == 0;
+            snprintf(expected, sizeof(expected), "Compiler missing.");
         } else {
-            char prefix[120];
-            snprintf(prefix, sizeof(prefix),
-                     "The build helper ended unexpectedly during compile (exit %d), with ",
-                     session.exit_code);
-            char tail[160];
-            snprintf(tail, sizeof(tail), "%llu MB free on the drive that holds Nakagawa's "
-                     "data. Free space, then try again.",
-                     (unsigned long long)(session.disk_free_bytes / (1024u * 1024u)));
-            ok = ok && strncmp(boundary, prefix, strlen(prefix)) == 0 &&
-                 strcmp(boundary + strlen(prefix), tail) == 0;
+            snprintf(expected, sizeof(expected),
+                     "The build helper ended unexpectedly during compile (exit %d). "
+                     "Run setup again to continue.", session.exit_code);
         }
+        ok = ok && strcmp(boundary, expected) == 0;
         if (!ok) {
             fprintf(stderr, "  FAIL %s (drive nearly full): boundary \"%s\"; measured %d, "
                     "nearly full %d\n", full_modes[i], boundary,
@@ -2423,6 +2420,106 @@ static void test_failed_build_reason(void) {
         nk_remove_utf8(session.log_file_path);
     }
     assert(wrong == 0);
+}
+
+/* Stand in for nk_cli.py for the round-7 reuse check: one progress line (the mode's),
+ * then the mode's exit status. */
+static int run_one_event_build(int argc, char *argv[]) {
+    const char *line = NULL;
+    int status = 0;
+    if (strcmp(argv[1], "--typed-disk-full-build") == 0) {
+        line = "{\"stage\":\"package\",\"status\":\"FAIL\",\"message\":\"PACKAGE_DISK_FULL: "
+               "The package needs at least 8 bytes for its files; 7 bytes are free.\","
+               "\"code\":\"PACKAGE_DISK_FULL\"}\n";
+        status = 1;
+    } else if (strcmp(argv[1], "--pass-then-exit-three-build") == 0) {
+        line = "{\"stage\":\"package\",\"status\":\"PASS\",\"message\":\"Package ready.\"}\n";
+        status = 3;
+    } else {
+        return 2;
+    }
+    for (int i = 2; i + 1 < argc; ++i) {
+        if (strcmp(argv[i], "--progress-json") != 0) continue;
+        FILE *progress = nk_fopen_utf8(argv[i + 1], "wb");
+        if (!progress) return 2;
+        fputs(line, progress);
+        return fclose(progress) == 0 ? status : 2;
+    }
+    return 2;
+}
+
+static void run_session_to_end(PackageBuildSession *session, const char *mode) {
+    assert(package_builder_start(session, s_self_executable, mode, native_test_get_root(),
+                                 native_test_get_root()) == NK_OK);
+    uint64_t deadline = route_now_ms() + 30000u;
+    while (session->is_building && route_now_ms() < deadline) {
+        package_builder_poll(session, route_now_ms());
+        if (session->is_building) route_pause_ms(10);
+    }
+    assert(!session->is_building);
+}
+
+/* #4202 round 7: a reused session starts without the previous run's reason or code. A
+ * helper failing with the driver's typed disk-full code, then in the same session one
+ * that reports the package PASS and exits 3: the second reason is its own, and no code
+ * is left to make its card the disk-full card. */
+static void test_reused_session_forgets_the_last_failure(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a reused session forgets the last failure\n");
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80010", "Reused Failure");
+    session.disk_full_limit_bytes = 1u;
+    run_session_to_end(&session, "--typed-disk-full-build");
+    assert(session.is_failed && session.exit_code == 1);
+    assert(strcmp(session.failure_code, "PACKAGE_DISK_FULL") == 0);
+    assert(strncmp(session.failure_boundary, "PACKAGE_DISK_FULL: ", 19u) == 0);
+
+    run_session_to_end(&session, "--pass-then-exit-three-build");
+    assert(session.is_failed && !session.is_complete && session.exit_code == 3);
+    if (strcmp(session.failure_boundary,
+               "The build helper ended unexpectedly during package (exit 3). "
+               "Run setup again to continue.") != 0 || session.failure_code[0]) {
+        fprintf(stderr, "  FAIL reused session: reason \"%s\", code \"%s\"\n",
+                session.failure_boundary, session.failure_code);
+        assert(!"a reused session keeps no earlier reason or code");
+    }
+    nk_remove_utf8(session.progress_file_path);
+    nk_remove_utf8(session.log_file_path);
+}
+
+/* #4202 round 7: the failure code is read from the FAIL event's "code" only: never from
+ * the message, quoted or leading, and never from an event that reports no failure. */
+static void test_failure_code_is_typed(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: the failure code is the event's typed code\n");
+    static const struct { const char *line; const char *code; } cases[] = {
+        {"{\"stage\":\"package\",\"status\":\"FAIL\",\"message\":\"x\","
+         "\"code\":\"PACKAGE_DISK_FULL\"}", "PACKAGE_DISK_FULL"},
+        {"{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"PACKAGE_BUILD_FAILED: "
+         "../tag.c:1:2: error: #error PACKAGE_DISK_FULL: deliberate test (exit code 2)\"}", ""},
+        {"{\"stage\":\"package\",\"status\":\"FAIL\",\"message\":\"PACKAGE_DISK_FULL: x\"}", ""},
+        {"{\"stage\":\"package\",\"status\":\"START\",\"message\":\"x\","
+         "\"code\":\"PACKAGE_DISK_FULL\"}", ""},
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        PackageBuildSession session;
+        package_builder_init_session(&session, "TEST80011", "Typed Code");
+        PackageProgressEvent event;
+        assert(package_builder_parse_progress_line(cases[i].line, strlen(cases[i].line),
+                                                   &event));
+        package_builder_apply_event(&session, &event);
+        if (strcmp(session.failure_code, cases[i].code) != 0) {
+            fprintf(stderr, "  FAIL %s: code \"%s\"\n", cases[i].line, session.failure_code);
+            assert(!"the failure code is the FAIL event's typed code only");
+        }
+    }
+    /* A later FAIL without a code names none, whatever came before. */
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80011", "Typed Code");
+    snprintf(session.failure_code, sizeof(session.failure_code), "PACKAGE_DISK_FULL");
+    PackageProgressEvent event;
+    static const char plain[] = "{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"y\"}";
+    assert(package_builder_parse_progress_line(plain, strlen(plain), &event));
+    package_builder_apply_event(&session, &event);
+    assert(session.failure_code[0] == '\0');
 }
 
 /* Audit 2026-11-17: nk_cli.py reports the package PASS line before it has finished (it
@@ -3087,6 +3184,10 @@ int main(int argc, char *argv[]) {
             if (strcmp(argv[1], failed_build_modes[m]) == 0) return run_failed_build(argc, argv);
         }
     }
+    if (argc > 2 && (strcmp(argv[1], "--typed-disk-full-build") == 0 ||
+                     strcmp(argv[1], "--pass-then-exit-three-build") == 0)) {
+        return run_one_event_build(argc, argv);
+    }
     if (argc > 2 && strcmp(argv[1], "--build-speed-probe") == 0) {
         return run_build_speed_probe(argc, argv);
     }
@@ -3134,6 +3235,8 @@ int main(int argc, char *argv[]) {
     test_clean_exit_without_completion_is_a_failure();
     test_poll_ends_a_session_whose_child_was_already_reaped();
     test_failed_build_reason();
+    test_reused_session_forgets_the_last_failure();
+    test_failure_code_is_typed();
     test_pass_then_failed_exit_is_not_complete();
     test_install_complete_is_not_a_package_build();
     test_long_progress_lines_are_consumed();

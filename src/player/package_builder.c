@@ -1939,6 +1939,12 @@ bool package_builder_parse_progress_line(
         if (notice) safe_str_copy(out_event->notice, sizeof(out_event->notice), notice);
         const char *speed = nk_json_get_string(nk_json_obj_get(root, "speed"));
         if (speed) safe_str_copy(out_event->speed, sizeof(out_event->speed), speed);
+        /* A failure's typed code (nk_cli.py writes "code" on a FAIL event only): the one
+           place a code is read from, never the words of the message (#4202). */
+        const char *code = nk_json_get_string(nk_json_obj_get(root, "code"));
+        if (code && strcmp(out_event->status, "FAIL") == 0) {
+            safe_str_copy(out_event->error_code, sizeof(out_event->error_code), code);
+        }
     }
     nk_json_free(root);
 
@@ -2128,6 +2134,8 @@ void package_builder_apply_event(
         session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
         session->is_failed = true;
         safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary), event->message);
+        /* The failure that ended the build names its own code, or none. */
+        safe_str_copy(session->failure_code, sizeof(session->failure_code), event->error_code);
     } else if (event->stage_enum == PACKAGE_BUILD_STAGE_PACKAGE &&
                event->status_enum == PACKAGE_PROGRESS_STATUS_PASS) {
         session->current_stage = PACKAGE_BUILD_STAGE_COMPLETE;
@@ -2918,6 +2926,11 @@ static void package_builder_reset_run_state(PackageBuildSession *session) {
     session->disk_free_measured = false;
     session->disk_nearly_full = false;
     session->disk_free_bytes = 0u;
+    /* Why the previous run ended is not this run's reason (#4202): a kept reason
+       stopped the new run's own fallback from being written. */
+    session->failure_boundary[0] = '\0';
+    session->failure_code[0] = '\0';
+    session->prerequisite_install_complete = false;
 }
 
 NkResult package_builder_start(
@@ -3189,9 +3202,8 @@ static void read_new_progress_lines(PackageBuildSession *session) {
 }
 
 /* When a build fails, the free space of the drive it writes to is measured once
-   (#4202). Only that measurement, never the text of the log or of a reason, lets the
-   card say the disk is full: a compiler that dies of a full disk prints free text,
-   and so does any other error that merely quotes the words. */
+   (#4202). The card shows a low measurement as a fact on a line of its own, never as
+   the reason: low space says the drive is nearly full, not why the build stopped. */
 static void package_builder_measure_disk_at_failure(PackageBuildSession *session) {
     session->disk_free_measured = false;
     session->disk_nearly_full = false;
@@ -3248,25 +3260,17 @@ void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms
             if (session->current_stage != PACKAGE_BUILD_STAGE_FAILED) {
                 session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
             }
-            package_builder_measure_disk_at_failure(session);
             if (!session->failure_boundary[0]) {
                 /* Only a progress event gives a reason. The log stays the place to read
-                   what happened: whatever it says, nothing is taken from it here. */
+                   what happened: whatever it says, nothing is taken from it here. The
+                   drive's free space is no reason either: it is measured below and the
+                   card shows it on a line of its own. */
                 const char *stage = session->current_stage_name;
                 const char *stage_name = stage[0] && strcmp(stage, "idle") != 0 ? stage : "the build";
-                if (session->disk_nearly_full) {
-                    snprintf(session->failure_boundary, sizeof(session->failure_boundary),
-                             "The build helper ended unexpectedly during %s (exit %d), with "
-                             "%llu MB free on the drive that holds Nakagawa's data. Free "
-                             "space, then try again.",
-                             stage_name, session->exit_code,
-                             (unsigned long long)(session->disk_free_bytes / (1024u * 1024u)));
-                } else {
-                    snprintf(session->failure_boundary, sizeof(session->failure_boundary),
-                             "The build helper ended unexpectedly during %s (exit %d). "
-                             "Run setup again to continue.",
-                             stage_name, session->exit_code);
-                }
+                snprintf(session->failure_boundary, sizeof(session->failure_boundary),
+                         "The build helper ended unexpectedly during %s (exit %d). "
+                         "Run setup again to continue.",
+                         stage_name, session->exit_code);
             }
         } else if (!session->is_complete && !session->prerequisite_install_complete &&
                    !session->is_failed) {
@@ -3280,10 +3284,9 @@ void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms
                           "The build process ended without confirming a package. "
                           "Check the build log.");
         }
-        /* A failed build that exited 0 (a FAIL event, or no package PASS) is measured too. */
-        if (session->is_failed && session->exit_code == 0) {
-            package_builder_measure_disk_at_failure(session);
-        }
+        /* Every failed end is measured here, once the child has exited, in the same
+           call that ends the session: no caller sees it ended before its measurement. */
+        if (session->is_failed) package_builder_measure_disk_at_failure(session);
     }
 }
 
@@ -3309,5 +3312,8 @@ void package_builder_cancel(PackageBuildSession *session) {
         safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name), "cancelled");
         safe_str_copy(session->current_message, sizeof(session->current_message), "Build cancelled.");
         package_builder_add_output_line(session, "[build] CANCEL: Process terminated by user");
+        /* A build that had already reported its failure still shows it: measured here
+           too, as when it ends on its own. */
+        if (session->is_failed) package_builder_measure_disk_at_failure(session);
     }
 }

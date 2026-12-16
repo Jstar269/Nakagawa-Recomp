@@ -12206,11 +12206,16 @@ void player_app_set_build_error(
     /* A preflight refusal is not a failed build: the build never started and
        the reason says what the user needs to do (#1286). */
     bool refused = failed_stage && strcmp(failed_stage, "preflight") == 0;
-    bool disk_full = reason && strstr(reason, "PACKAGE_DISK_FULL:") != NULL;
-    /* Disk full only on the drive measured when the build failed, never on words in the
-       reason: a compiler error can quote them (#4552). */
-    bool compile_disk_full = app->build_session.is_failed &&
-                             app->build_session.disk_nearly_full;
+    /* The rule (#4202, #4552): the card says the disk is full only when the build's own
+       driver reported that, in its structured result (the FAIL event's "code", kept as
+       failure_code). A low-space measurement adds a separate, factual line and never
+       replaces or rewrites the failure. No text is ever searched to decide either: a
+       compiler diagnostic can quote any code or any words. */
+    const PackageBuildSession *session = &app->build_session;
+    bool disk_full = session->is_failed &&
+                     strcmp(session->failure_code, "PACKAGE_DISK_FULL") == 0;
+    bool drive_low = session->is_failed && session->disk_free_measured &&
+                     session->disk_nearly_full;
     char msg[512];
     if (refused) {
         snprintf(msg, sizeof(msg), "%.400s The build did not start.",
@@ -12218,11 +12223,10 @@ void player_app_set_build_error(
         player_app_set_error(app, "PACKAGE_BUILD_REFUSED", "Build not started",
                              msg, "Back to library", VIEW_LIBRARY);
     } else if (disk_full) {
-        const char *disk_detail = reason ? strstr(reason, "PACKAGE_DISK_FULL: ") : NULL;
-        if (disk_detail) {
-            disk_detail += strlen("PACKAGE_DISK_FULL: ");
+        /* The driver's message, shown without its leading code (player_plain_reason). */
+        if (reason) {
             snprintf(msg, sizeof(msg), "%.300s Free space on the drive that holds Nakagawa's "
-                     "data folder, then press Try again.", disk_detail);
+                     "data folder, then press Try again.", player_plain_reason(reason));
         } else {
             snprintf(msg, sizeof(msg), "The build ran out of disk space. Free some space on "
                      "the drive that holds Nakagawa's data folder, then press Try again.");
@@ -12230,10 +12234,18 @@ void player_app_set_build_error(
         player_app_set_error(app, "PACKAGE_DISK_FULL", "Not enough disk space",
                              msg, "Back to library", VIEW_LIBRARY);
     } else {
-        if (compile_disk_full) {
-            snprintf(msg, sizeof(msg), "Compilation ran out of disk space before the package "
-                     "size could be measured. Free space, then press Try again. If it stops "
-                     "again, use Copy details and include the report when you ask for help.");
+        if (drive_low) {
+            char free_text[48];
+            uint64_t free_mb = session->disk_free_bytes / (1024u * 1024u);
+            if (free_mb == 0u) {
+                snprintf(free_text, sizeof(free_text), "less than 1 MB");
+            } else {
+                snprintf(free_text, sizeof(free_text), "%llu MB", (unsigned long long)free_mb);
+            }
+            snprintf(msg, sizeof(msg), "The build stopped before the game was ready. When it "
+                     "stopped, the drive that holds Nakagawa's data had %s free. Free some "
+                     "space, then press Try again. If it stops again, use Copy details and "
+                     "include the report when you ask for help.", free_text);
         } else {
             snprintf(msg, sizeof(msg), "The build stopped before the game was ready. Press Try "
                      "again. If it stops again, use Copy details and include the report when "
@@ -12298,6 +12310,11 @@ bool player_app_apply_build_outcome(PlayerApp *app) {
     if (!app) return false;
     const PackageBuildSession *session = &app->build_session;
     if (!session->is_failed && !session->is_cancelled) return false;
+    /* A FAIL event arrives before its child exits: the outcome waits for the end of the
+       session (package_builder_poll or package_builder_cancel), where the drive is
+       measured, so the card is never built before what it says about the drive (#4202).
+       Nothing is consumed meanwhile. */
+    if (session->is_building) return false;
     /* A build for Android reports in its own dialog (player_app_apply_android_export_outcome). */
     if (player_app_build_session_is_android_export(app)) return false;
     if (session->session_generation == 0 ||

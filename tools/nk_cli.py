@@ -392,6 +392,17 @@ class PackageBuildError(ValueError):
         self.status = status
 
 
+class PackageDiskFullError(PackageBuildError):
+    """The package files did not fit on the destination drive (#4202).
+
+    Its failure event carries ``"code": "PACKAGE_DISK_FULL"``: the player says the disk
+    is full only from that field, never from the words of a message, which a compiler
+    diagnostic can quote.
+    """
+
+    code = "PACKAGE_DISK_FULL"
+
+
 class ExperimentalProfileBuildError(PackageBuildError):
     """A package-build refusal with a player-safe sentence and local detail."""
 
@@ -2793,7 +2804,7 @@ def _require_package_staging_space(package_dir: Path, destination_dir: Path) -> 
     needed_bytes = _package_tree_file_bytes(package_dir)
     free_bytes = shutil.disk_usage(destination_dir).free
     if not _same_volume(package_dir, destination_dir) and needed_bytes > free_bytes:
-        raise PackageBuildError(_package_disk_space_message(needed_bytes, free_bytes))
+        raise PackageDiskFullError(_package_disk_space_message(needed_bytes, free_bytes))
     return needed_bytes
 
 
@@ -2865,7 +2876,7 @@ def _copy_package_tree_with_space_diagnostics(
             0, copy_stats["fallback_bytes"] - copy_stats["copied_bytes"]
         )
         free_bytes = shutil.disk_usage(destination_dir).free
-        raise PackageBuildError(
+        raise PackageDiskFullError(
             _package_disk_space_message(remaining_bytes, free_bytes, remaining=True)
         ) from exc
 
@@ -2884,7 +2895,7 @@ def _promote_cache_entry(entry_package: Path, target_dir: Path, cache_dir: Path,
         if not _is_disk_full_error(exc):
             raise
         free_bytes = shutil.disk_usage(target_dir.parent).free
-        raise PackageBuildError(
+        raise PackageDiskFullError(
             _package_disk_space_message(needed_bytes, free_bytes)
         ) from exc
     shutil.rmtree(staging)
@@ -2946,13 +2957,17 @@ class _BuildProgressReporter:
     def report(self, stage: str, status: str, message: str,
                detail: str | None = None, *, completed: int | None = None,
                total: int | None = None, notice: str | None = None,
-               speed: str | None = None) -> None:
+               speed: str | None = None, code: str | None = None) -> None:
         self.current_stage = stage
         if status == "FAIL":
             self._failed = True
         payload: dict[str, str | int] = {"stage": stage, "status": status, "message": message}
         if detail:
             payload["detail"] = detail
+        # A failure's typed code (PackageDiskFullError.code): the only place the player
+        # reads why a build failed from, since a message can quote any code (#4202).
+        if code and status == "FAIL":
+            payload["code"] = code
         if completed is not None and total is not None:
             payload["completed"] = completed
             payload["total"] = total
@@ -2970,9 +2985,10 @@ class _BuildProgressReporter:
                 self._log_stream.write(f"DETAIL: {detail}\n")
             self._log_stream.flush()
 
-    def report_failure(self, message: str, detail: str | None = None) -> None:
+    def report_failure(self, message: str, detail: str | None = None,
+                       code: str | None = None) -> None:
         if not self._failed:
-            self.report(self.current_stage, "FAIL", message, detail=detail)
+            self.report(self.current_stage, "FAIL", message, detail=detail, code=code)
 
     def log(self, text: str) -> None:
         if self._log_stream is not None:
@@ -4761,7 +4777,7 @@ def _package_promote(st: Any) -> int:
         if _is_disk_full_error(exc):
             needed_bytes = _package_tree_file_bytes(build_dir)
             free_bytes = shutil.disk_usage(user_root).free
-            raise PackageBuildError(
+            raise PackageDiskFullError(
                 _package_disk_space_message(needed_bytes, free_bytes)
             ) from exc
         raise
@@ -4773,7 +4789,7 @@ def _package_promote(st: Any) -> int:
     except OSError as exc:
         if _is_disk_full_error(exc):
             free_bytes = shutil.disk_usage(packages_root).free
-            raise PackageBuildError(
+            raise PackageDiskFullError(
                 _package_disk_space_message(needed_bytes, free_bytes)
             ) from exc
         raise
@@ -4854,7 +4870,10 @@ def _build_package(args: argparse.Namespace, stage_observer,
             reporter.report_failure(exc.user_message, detail=exc.detail)
             stderr_message = exc.user_message
         else:
-            reporter.report_failure(str(exc))
+            reporter.report_failure(
+                str(exc),
+                code=exc.code if isinstance(exc, PackageDiskFullError) else None,
+            )
             stderr_message = str(exc)
         reporter.close()
         sys.stderr.write(f"Package build refused: {stderr_message}\n")
