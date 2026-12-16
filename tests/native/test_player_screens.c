@@ -450,6 +450,8 @@ static bool g_online_play_list_shipped = false;
 static const char *g_online_play_card_host = NULL;
 /* RetroAchievements' sign-in form (#1316): empty instead of filled in. */
 static bool g_ra_form_empty = false;
+/* The Online play card's page shows Local play's card (#4085), with this line, or none. */
+static const char *g_local_play_card_line = NULL;
 static void test_achievements_card_and_sign_in(void);
 static unsigned g_online_play_card_ports[2] = {0u, 0u};
 /* The server editor with a refused Done, and why (FLOW_NICKNAME_REFUSED). */
@@ -786,6 +788,11 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.online_play_card_data_port = g_online_play_card_ports[1];
     }
     if (g_online_play_note != NULL) settings.online_play_console_note = g_online_play_note;
+    if (g_local_play_card_line != NULL) {
+        settings.local_play_card = true;
+        settings.local_play_card_line = g_local_play_card_line;
+        settings.local_play_card_ready = g_local_play_card_line[0] != '\0';
+    }
     {
         /* The picker: the five shipped servers, the longest shipped name and host among them,
            then two from a (synthetic) downloaded list, one with a name too long for one line
@@ -4630,6 +4637,8 @@ static void test_settings_pages(void) {
          "the Discord status switch toggles it"},
         {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
          PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY, "Online play opens its page"},
+        {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE,
+         PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY, "the Local play switch asks for its card"},
         {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_TOGGLE,
          PLAYER_UI_SETTINGS_TOGGLE_ONLINE_PLAY, "the Online play switch asks for its card"},
         {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PRESET,
@@ -5207,6 +5216,43 @@ static void test_settings_pages(void) {
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 1280, 800, NULL, 0u) &&
               online_play_card_reads(1280, 800, 100, false),
           "the Online play card offers TURN ON, NOT NOW and CHANGE SERVER");
+    {
+        /* #4085: Local play's card names the address and the subnet that may join, what the
+           others receive, and offers TURN ON, NOT NOW, HOST HERE and JOIN ANOTHER DEVICE at the
+           smallest window, at both text sizes; with no usable address TURN ON is disabled. */
+        const int saved_text = g_flow_text_size_pct;
+        g_local_play_card_line =
+            "This device hosts the room at 192.168.1.20. Devices on 192.168.1.0/24 can join, "
+            "up to 16 players.";
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, dump, sizeof(dump)) &&
+                  dump_says(dump, "Devices on 192.168.1.0/24 can join") &&
+                  strstr(dump, "\"TURN ON\"") != NULL && strstr(dump, "\"NOT NOW\"") != NULL &&
+                  strstr(dump, "\"HOST HERE\"") != NULL &&
+                  strstr(dump, "\"JOIN ANOTHER DEVICE\"") != NULL &&
+                  strstr(dump, "CHANGE SERVER") == NULL,
+              "the Local play card names the host's subnet and offers its four buttons at 960 x 540");
+        /* At Larger text it scrolls, as Online play's card does; nothing runs off the window. */
+        g_flow_text_size_pct = 150;
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, NULL, 0u),
+              "the Local play card fits 960 x 540 at 150% text");
+        g_flow_text_size_pct = saved_text;
+        CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_LOCAL_PLAY_HOST_HERE,
+                                                  FLOW_SETTINGS_ONLINE_PLAY_CARD),
+                             PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE) &&
+                  settings_op_is(activate_flow_button(PLAYER_UI_ID_LOCAL_PLAY_JOIN,
+                                                      FLOW_SETTINGS_ONLINE_PLAY_CARD),
+                                 PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN) &&
+                  settings_op_is(activate_flow_button(PLAYER_UI_ID_ONLINE_PLAY_TURN_ON,
+                                                      FLOW_SETTINGS_ONLINE_PLAY_CARD),
+                                 PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON),
+              "the Local play card's HOST HERE, JOIN ANOTHER DEVICE and TURN ON ask for theirs");
+        g_local_play_card_line = "";
+        CHECK(!settings_op_is(activate_flow_button(PLAYER_UI_ID_ONLINE_PLAY_TURN_ON,
+                                                   FLOW_SETTINGS_ONLINE_PLAY_CARD),
+                              PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON),
+              "with no usable address the Local play card's TURN ON does nothing");
+        g_local_play_card_line = NULL;
+    }
     test_achievements_card_and_sign_in();
     {
         /* The picker scrolls once it lists more than a few servers: each of these shows
@@ -5228,6 +5274,10 @@ static void test_settings_pages(void) {
               strstr(dump, "\"DOWNLOAD COVER ART: OFF\"") != NULL &&
               strstr(dump, "thumbnails.libretro.com") != NULL,
           "Online and developer offers Discord status and opt-in cover art, off by default");
+    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
+              strstr(dump, "\"LOCAL PLAY: OFF\"") != NULL &&
+              dump_says(dump, "Off: nothing listens or connects."),
+          "Online and developer offers Local play (#4085), off by default");
     {
         /* Focus reaches every active row in order, including Cheat database. */
         static const NkUiId expected_order[] = {
@@ -5235,6 +5285,7 @@ static void test_settings_pages(void) {
             PLAYER_UI_ID_SETTINGS_DISCORD,
             PLAYER_UI_ID_SETTINGS_NICKNAME,
             PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
+            PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE,
             PLAYER_UI_ID_SETTINGS_COVER_ART,
             PLAYER_UI_ID_SETTINGS_CHEATS,
             PLAYER_UI_ID_SETTINGS_CHEAT_DB,
@@ -5275,6 +5326,7 @@ static void test_settings_pages(void) {
             PLAYER_UI_ID_SETTINGS_DISCORD,
             PLAYER_UI_ID_SETTINGS_NICKNAME,
             PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
+            PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE,
             PLAYER_UI_ID_SETTINGS_COVER_ART,
             PLAYER_UI_ID_SETTINGS_CHEATS,
             PLAYER_UI_ID_SETTINGS_CHEAT_DB,

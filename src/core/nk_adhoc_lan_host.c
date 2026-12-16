@@ -41,11 +41,16 @@
  * The data relay (data_*) is this project's own, written from the wire format of
  * nk_adhoc_relay.h as nk_adhoc_relay_client.c implements it: no aemu_postoffice code is used. Its
  * rules are this file's: a data connection belongs to the logged-in player at its source address
- * whose MAC it names, and datagrams and PTP connects reach only players of the same game. */
+ * whose MAC it names, and datagrams and PTP connects reach only players of the same game. The
+ * list of this device's addresses for the Local play card (nk_lan_host_local_addresses) is this
+ * project's own too; the address rules it and the host apply are in nk_adhoc_relay.c. */
 
 #ifndef _WIN32
 #  ifndef _POSIX_C_SOURCE
 #    define _POSIX_C_SOURCE 200809L
+#  endif
+#  ifndef _DEFAULT_SOURCE
+#    define _DEFAULT_SOURCE /* glibc: IFF_UP and IFF_LOOPBACK in <net/if.h> */
 #  endif
 #endif
 
@@ -100,9 +105,31 @@ static long host_recv(HostSock fd, uint8_t *p, size_t n) {
     const int want = n > 0x7fffffffu ? 0x7fffffff : (int)n;
     return (long)recv(fd, (char *)p, want, 0);
 }
+/* Each IPv4 interface that is up and not loopback, with its netmask (host order). */
+static void host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx), void *ctx) {
+    if (!host_net_ref()) return;
+    const SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s != INVALID_SOCKET) {
+        INTERFACE_INFO list[32];
+        DWORD bytes = 0u;
+        if (WSAIoctl(s, SIO_GET_INTERFACE_LIST, NULL, 0u, list, (DWORD)sizeof list, &bytes, NULL,
+                     NULL) == 0) {
+            const DWORD count = bytes / (DWORD)sizeof list[0];
+            for (DWORD i = 0u; i < count && i < 32u; i++) {
+                if (!(list[i].iiFlags & IFF_UP) || (list[i].iiFlags & IFF_LOOPBACK)) continue;
+                fn((uint32_t)ntohl(list[i].iiAddress.AddressIn.sin_addr.s_addr),
+                   (uint32_t)ntohl(list[i].iiNetmask.AddressIn.sin_addr.s_addr), ctx);
+            }
+        }
+        closesocket(s);
+    }
+    host_net_unref();
+}
 #else
 #  include <errno.h>
 #  include <fcntl.h>
+#  include <ifaddrs.h>
+#  include <net/if.h>
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
 #  include <sys/socket.h>
@@ -147,6 +174,19 @@ static long host_send(HostSock fd, const uint8_t *p, size_t n) {
     return (long)send(fd, p, n, HOST_SEND_FLAGS);
 }
 static long host_recv(HostSock fd, uint8_t *p, size_t n) { return (long)recv(fd, p, n, 0); }
+static void host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx), void *ctx) {
+    struct ifaddrs *all = NULL;
+    if (getifaddrs(&all) != 0) return;
+    for (const struct ifaddrs *i = all; i; i = i->ifa_next) {
+        if (!i->ifa_addr || !i->ifa_netmask || i->ifa_addr->sa_family != AF_INET) continue;
+        if (!(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+        struct sockaddr_in a, m;
+        memcpy(&a, i->ifa_addr, sizeof a);
+        memcpy(&m, i->ifa_netmask, sizeof m);
+        fn((uint32_t)ntohl(a.sin_addr.s_addr), (uint32_t)ntohl(m.sin_addr.s_addr), ctx);
+    }
+    freeifaddrs(all);
+}
 #endif
 
 #define LAN_HOST_LOBBY_RX 512u                 /* the largest lobby packet is 144 bytes */
@@ -177,7 +217,7 @@ enum {
 
 typedef struct Link {
     HostSock fd;
-    uint32_t addr; /* host order, as nk_lan_host_peer_ok judged it */
+    uint32_t addr; /* host order, as nk_relay_lan_peer_ok judged it */
     uint16_t port;
     uint64_t opened_ms;
     uint64_t last_rx_ms;
@@ -269,81 +309,60 @@ struct NkLanHost {
 };
 
 static unsigned s_listeners_opened;
-static NkLanHostPeerAddrHook s_addr_hook;
-static void *s_addr_hook_ctx;
 
 unsigned nk_lan_host_listeners_opened(void) { return s_listeners_opened; }
+
+#ifdef NK_LAN_HOST_TEST_HOOKS
+static NkLanHostPeerAddrHook s_addr_hook;
+static void *s_addr_hook_ctx;
 
 void nk_lan_host_set_peer_addr_hook_for_test(NkLanHostPeerAddrHook fn, void *ctx) {
     s_addr_hook = fn;
     s_addr_hook_ctx = ctx;
 }
+#endif
 
 /* ---- addresses ----------------------------------------------------------------------------- */
 
-bool nk_lan_host_parse_ipv4(const char *text, uint32_t *out) {
-    if (!text || !out) return false;
-    uint32_t value = 0u;
-    const char *p = text;
-    for (int part = 0; part < 4; part++) {
-        if (*p < '0' || *p > '9') return false;
-        unsigned n = 0u;
-        const char *start = p;
-        while (*p >= '0' && *p <= '9') {
-            n = n * 10u + (unsigned)(*p - '0');
-            if (n > 255u || p - start >= 3) return false;
-            p++;
-        }
-        if (p - start > 1 && *start == '0') return false; /* no leading zero */
-        value = (value << 8) | n;
-        if (part < 3) {
-            if (*p != '.') return false;
-            p++;
-        }
-    }
-    if (*p != '\0') return false;
-    *out = value;
-    return true;
-}
-
 static bool ip_loopback(uint32_t a) { return (a >> 24) == 127u; }
-static bool ip_private_or_link_local(uint32_t a) {
-    return (a >> 24) == 10u || (a >> 20) == 0xac1u /* 172.16/12 */ ||
-           (a >> 16) == 0xc0a8u /* 192.168/16 */ || (a >> 16) == 0xa9feu /* 169.254/16 */;
-}
 static uint32_t prefix_mask(unsigned prefix) {
     return prefix == 0u ? 0u : (prefix >= 32u ? 0xffffffffu : ~(0xffffffffu >> prefix));
-}
-
-bool nk_lan_host_address_ok(uint32_t address, unsigned prefix_len, const char **why) {
-    const char *reason = NULL;
-    if (ip_loopback(address)) {
-        reason = NULL;
-    } else if (!ip_private_or_link_local(address)) {
-        reason = "it is not a home-network address (those start 10., 172.16. to 172.31., 192.168. "
-                 "or 169.254.)";
-    } else if (prefix_len < 8u || prefix_len > 32u) {
-        reason = "its subnet prefix is not from 8 to 32";
-    } else if (prefix_len < 31u && (address & ~prefix_mask(prefix_len)) == 0u) {
-        reason = "it is the subnet's network address, not a device's";
-    } else if (prefix_len < 31u && (address | prefix_mask(prefix_len)) == 0xffffffffu) {
-        reason = "it is the subnet's broadcast address, not a device's";
-    }
-    if (why) *why = reason;
-    return reason == NULL;
-}
-
-bool nk_lan_host_peer_ok(uint32_t served, unsigned prefix_len, uint32_t peer) {
-    if (ip_loopback(peer)) return true;
-    if (!ip_private_or_link_local(peer)) return false;
-    if (prefix_len < 8u || prefix_len > 32u) return false;
-    const uint32_t mask = prefix_mask(prefix_len);
-    return (peer & mask) == (served & mask);
 }
 
 static void fmt_ip(char out[16], uint32_t a) {
     snprintf(out, 16, "%u.%u.%u.%u", (unsigned)(a >> 24), (unsigned)((a >> 16) & 0xffu),
              (unsigned)((a >> 8) & 0xffu), (unsigned)(a & 0xffu));
+}
+
+typedef struct AddrList {
+    NkLanHostAddress *out;
+    size_t cap;
+    size_t n;
+} AddrList;
+
+/* One interface address from host_list_ipv4: kept when it may host and is not loopback. */
+static void addr_collect(uint32_t address, uint32_t mask, void *ctx) {
+    AddrList *list = (AddrList *)ctx;
+    unsigned prefix = 0u;
+    while (prefix < 32u && (mask & (0x80000000u >> prefix))) prefix++;
+    if (mask != prefix_mask(prefix) || ip_loopback(address) ||
+        !nk_relay_lan_address_ok(address, prefix, NULL) || list->n >= list->cap)
+        return;
+    for (size_t i = 0u; i < list->n; i++)
+        if (list->out[i].address == address) return;
+    NkLanHostAddress *a = &list->out[list->n++];
+    char ip[16];
+    fmt_ip(ip, address);
+    a->address = address;
+    a->prefix_len = prefix;
+    snprintf(a->text, sizeof a->text, "%s/%u", ip, prefix);
+}
+
+size_t nk_lan_host_local_addresses(NkLanHostAddress *out, size_t cap) {
+    if (!out || cap == 0u) return 0u;
+    AddrList list = {out, cap, 0u};
+    host_list_ipv4(addr_collect, &list);
+    return list.n;
 }
 
 /* ---- logging and counting ------------------------------------------------------------------ */
@@ -1102,8 +1121,10 @@ static HostSock accept_one(NkLanHost *h, HostSock lfd, const char *what, uint32_
     *again = true;
     uint32_t addr = sa.sin_family == AF_INET ? (uint32_t)ntohl(sa.sin_addr.s_addr) : 0u;
     const uint16_t port = (uint16_t)ntohs(sa.sin_port);
+#ifdef NK_LAN_HOST_TEST_HOOKS
     if (s_addr_hook) addr = s_addr_hook(addr, port, s_addr_hook_ctx);
-    if (sa.sin_family != AF_INET || !nk_lan_host_peer_ok(h->served, h->prefix, addr)) {
+#endif
+    if (sa.sin_family != AF_INET || !nk_relay_lan_peer_ok(h->served, h->prefix, addr)) {
         note_why(h, WHY_NOT_LOCAL, what, addr, port);
         host_close_sock(fd);
         return HOST_BAD_SOCK;
@@ -1298,11 +1319,11 @@ NkLanHost *nk_lan_host_start(const NkLanHostConfig *cfg, char *err, size_t err_c
     set_err(err, err_cap, "%s", "");
     uint32_t addr = 0u;
     const char *why = NULL;
-    if (!cfg || !nk_lan_host_parse_ipv4(cfg->address, &addr)) {
+    if (!cfg || !nk_relay_parse_ipv4(cfg->address, &addr)) {
         set_err(err, err_cap, "%s", "the address to host on is not an IPv4 address such as 192.168.1.20");
         return NULL;
     }
-    if (!nk_lan_host_address_ok(addr, cfg->prefix_len, &why)) {
+    if (!nk_relay_lan_address_ok(addr, cfg->prefix_len, &why)) {
         set_err(err, err_cap, "cannot host on %s: %s", cfg->address, why);
         return NULL;
     }

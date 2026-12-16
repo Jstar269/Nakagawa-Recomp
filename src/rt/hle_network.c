@@ -20,6 +20,9 @@
 #include "nk_adhoc_net.h"
 #include "nk_adhoc_relay.h"
 #include "nk_adhoc_relay_client.h"
+#ifndef __3DS__
+#include "nk_adhoc_lan_host.h"
+#endif
 
 /* sceWlanGetEtherAddr(u8 *addr): the 6-byte MAC address of the console profile. The whole
  * output span must be guest memory; NULL or an unwritable span answers ILLEGAL_ADDR and writes
@@ -660,6 +663,63 @@ static int adhoc_online_mode(void) {
     return nk_adhoc_relay_parse_server(srv, NULL, 0u, NULL, NULL) ? 1 : 0;
 }
 
+/* Local play's host (#4085). When the launcher starts a game that hosts Local play, it sets
+ * SR_LOCAL_PLAY_HOST to this device's address and subnet prefix ("192.168.1.20/24") and
+ * SR_ADHOC_SERVER to that address, beside SR_ADHOC_ENABLED=1. The host (nk_adhoc_lan_host.c)
+ * starts when the game opens its ad hoc session, just before the game's own relay client joins
+ * it at that address, and stops when that session ends (Term, the end of the run, or Local play
+ * turned off in the launcher). It is pumped with the relay client, from the game's own ad hoc
+ * threads, so it stands still while the game is paused: its clock advances at most 250 ms a
+ * pump, so a pause counts as no one's silence. Without SR_ADHOC_ENABLED=1, or with
+ * SR_LOCAL_PLAY_HOST empty or unset, nothing listens. */
+static NkLanHost *s_lan_host;
+
+static void adhoc_lan_host_log(void *ctx, const char *line) {
+    (void)ctx;
+    fprintf(stderr, "HLE: %s\n", line);
+}
+
+static void adhoc_lan_host_stop(const char *why) {
+    if (!s_lan_host) return;
+    nk_lan_host_stop(s_lan_host);
+    s_lan_host = NULL;
+    fprintf(stderr, "HLE: Local play stopped hosting (%s)\n", why);
+}
+
+/* 1 when this run does not host, or hosts already, or the host has just started on `address`
+ * (SR_ADHOC_SERVER's host part) with the given ports; 0, with the reason logged, when
+ * SR_LOCAL_PLAY_HOST does not name that address or the ports cannot be bound. */
+static int adhoc_lan_host_ensure(const char *address, uint16_t lobby_port, uint16_t data_port) {
+    const char *spec = getenv("SR_LOCAL_PLAY_HOST");
+    if (!spec || !spec[0] || s_lan_host) return 1;
+    uint32_t hosted = 0u, served = 0u;
+    unsigned prefix = 0u;
+    if (!nk_relay_parse_ipv4_prefix(spec, &hosted, &prefix) || !nk_relay_parse_ipv4(address, &served) ||
+        hosted != served) {
+        fprintf(stderr, "HLE: Local play refused SR_LOCAL_PLAY_HOST: it must be address/prefix and "
+                        "name the address in SR_ADHOC_SERVER\n");
+        return 0;
+    }
+    NkLanHostConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.address = address;
+    cfg.prefix_len = prefix;
+    cfg.lobby_port = lobby_port;
+    cfg.data_port = data_port;
+    cfg.log = adhoc_lan_host_log;
+    char err[192];
+    s_lan_host = nk_lan_host_start(&cfg, err, sizeof(err));
+    if (!s_lan_host) {
+        fprintf(stderr, "HLE: Local play could not host: %s\n", err);
+        return 0;
+    }
+    return 1;
+}
+
+static void adhoc_lan_host_pump(void) {
+    if (s_lan_host) nk_lan_host_pump(s_lan_host);
+}
+
 #endif
 
 static uint32_t hle_adhoc_refuse_offline(CpuState *s) {
@@ -791,6 +851,7 @@ static void adhoc_apply_turn_off(void) {
     nk_relay_client_shutdown(s_adhoc_relay_client, "online play turned off in the launcher");
     if (s_adhoc_active_transport == nk_relay_client_transport(s_adhoc_relay_client))
         adhoc_detach_transport_slots();
+    adhoc_lan_host_stop("turned off in the launcher");
     fprintf(stderr, "HLE: online play turned off: every ad hoc connection of this run is closed, "
                     "the game's sockets answer DISCONNECTED and no new one is opened\n");
 }
@@ -808,6 +869,9 @@ static void adhoc_release_transport(void) {
         nk_relay_client_destroy(s_adhoc_relay_client);
         s_adhoc_relay_client = NULL;
     }
+    /* The room ends with the hosting game's ad hoc session, as it ends on a PSP whose host
+     * leaves; the others' games see their lobby close. */
+    adhoc_lan_host_stop("the game ended its ad hoc session");
 #endif
     s_adhoc_active_transport = NULL;
     memset(s_adhoc_peers, 0, sizeof(s_adhoc_peers));
@@ -980,6 +1044,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops) return;
     adhoc_apply_turn_off();
+    adhoc_lan_host_pump();
     if (t->ops->pump) t->ops->pump(t);
     NkLobbyEvent ev[16];
     size_t n = t->ops->take_events ? t->ops->take_events(t, ev, 16u) : 0u;
@@ -1277,10 +1342,12 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
             fprintf(stderr, "HLE: online ad hocctl refused invalid SR_ADHOC_PORT_OFFSET\n");
             return 0;
         }
+        if (!adhoc_lan_host_ensure(host, lp, dp)) return 0;
         NkAdhocRelayConfig cfg = {host, lp, dp, off};
         s_adhoc_relay_client = nk_relay_client_create(&cfg);
         if (!s_adhoc_relay_client) {
             fprintf(stderr, "HLE: online ad hocctl failed to initialize relay client\n");
+            adhoc_lan_host_stop("the game's own client could not start");
             if (out_err) *out_err = SCE_NET_ERROR_NO_SPACE;
             return 0;
         }
@@ -2175,6 +2242,9 @@ static void adhoc_close_slot_internal(int id) {
 
 static void adhoc_pump_all(void) {
     adhoc_apply_turn_off();
+#ifndef __3DS__
+    adhoc_lan_host_pump();
+#endif
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops) return;
     if (t->ops->pump) t->ops->pump(t);

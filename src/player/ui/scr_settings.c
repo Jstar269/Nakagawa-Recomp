@@ -2416,6 +2416,71 @@ static bool settings_online_play_card_scroll(NkUi *ui) {
     return settings_card_scroll(ui, FLOW_ID_CARD);
 }
 
+/* Local play's consent card (#4085, Experimental), on Online play's card page and built as its
+   card is: it names the exact role and address each time, says what the others receive and
+   what the network can see, and is the only way Local play turns on. JOIN ANOTHER DEVICE opens
+   the address editor; HOST HERE names this device's next home-network address. */
+static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *model, float inner,
+                                     PlayerUiAction *result) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    const NkUiTextStyle line_style = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
+    const bool scrolls = settings_online_play_card_scroll(ui);
+    char data_line[sizeof(NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT)) + NK_NICKNAME_MAX_BYTES];
+    snprintf(data_line, sizeof(data_line), NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT),
+             safe_text(model->nickname, NK_NICKNAME_DEFAULT));
+    scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_LOCAL_CONSENT_EYEBROW), theme->info);
+    nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_LOCAL_PLAY), NK_UI_TYPE_TITLE, theme->paper);
+    nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_LOCAL_CONSENT_LEAD), NK_UI_TYPE_BODY_S,
+                    theme->paper);
+    if (scr_wizard_box_begin(ui, 0u)) {
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x780u,
+                        nk_ui_text_break(ui, safe_text(model->local_play_card_line, ""), &line_style,
+                                         inner - 32.0f),
+                        NK_UI_TYPE_BODY_S, model->local_play_card_ready ? theme->paper : theme->warning);
+        {
+            NkUiLayout pick = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+            if (nk_ui_begin_container(ui, SET_ID_TEXT + 0x790u, &pick, NULL)) {
+                if (nk_ui_button(ui, PLAYER_UI_ID_LOCAL_PLAY_HOST_HERE, NK_UI_STR(SETTINGS_HOST_HERE),
+                                 0u)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE);
+                }
+                if (nk_ui_button(ui, PLAYER_UI_ID_LOCAL_PLAY_JOIN,
+                                 NK_UI_STR(SETTINGS_JOIN_ANOTHER_DEVICE), 0u)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN);
+                }
+                nk_ui_end_container(ui);
+            }
+        }
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x782u, data_line, NK_UI_TYPE_BODY_S, theme->paper);
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x787u, NK_UI_STR(SETTINGS_LOCAL_CONSENT_NETWORK),
+                        NK_UI_TYPE_BODY_S, theme->paper);
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x788u, NK_UI_STR(SETTINGS_LOCAL_CONSENT_PAUSE),
+                        NK_UI_TYPE_BODY_S, theme->paper);
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x78Cu, NK_UI_STR(SETTINGS_LOCAL_CONSENT_OPT_IN),
+                        NK_UI_TYPE_BODY_S, theme->paper);
+        nk_ui_end_container(ui);
+    }
+    if (scrolls) {
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x78Du, NK_UI_STR(SETTINGS_CONSENT_SCROLL_HINT),
+                        NK_UI_TYPE_CAPTION, theme->muted);
+    }
+    {
+        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+        row.padding_top = NK_UI_SPACE_1;
+        if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_TURN_ON, NK_UI_STR(SETTINGS_TURN_ON),
+                             NK_UI_BUTTON_PRIMARY |
+                                 (model->local_play_card_ready ? 0u : NK_UI_BUTTON_DISABLED))) {
+                *result = settings_op(PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON);
+            }
+            if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW, NK_UI_STR(SETTINGS_NOT_NOW), 0u)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW);
+            }
+            nk_ui_end_container(ui);
+        }
+    }
+}
+
 /* The most a consent card's scrolling text may take: what the card, at most the room between
    the bars (scr_flow_begin), leaves after its fixed lines and buttons, as the last layout
    measured them (the card's content less the text's own height). Before a first layout, half
@@ -2506,7 +2571,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             /* Cheats (#2639): the user's own CWCheat file; the game marks a run that applies one. */
             static const char k_cheats_sentence[] =
                 NK_UI_STR(SETTINGS_CHEATS_EXPLANATION);
-            WizardRow rows[10];
+            /* Local play (#4085, Experimental): its own switch under Online play's row; Off
+               opens its card, as Online play's switch does. */
+            const char *local_play_sentence =
+                safe_text(model->local_play_sentence, NK_UI_STR(SETTINGS_LOCAL_PLAY_OFF_SENTENCE));
+            WizardRow rows[11];
             size_t row_count = 0u;
             if (model->online_mode) {
                 rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_ONLINE_MODE), NK_UI_STR(SETTINGS_ON),
@@ -2523,6 +2592,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_NICKNAME), "", SCR_NICKNAME_SENTENCE};
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_ONLINE_PLAY), online_play_value,
                                             online_play_sentence};
+            rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_LOCAL_PLAY),
+                                            settings_on_off(model->local_play), local_play_sentence};
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART),
                                             settings_on_off(model->download_cover_art),
                                             k_cover_art_sentence};
@@ -2591,6 +2662,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                  NK_UI_STR(SETTINGS_ONLINE_PLAY), online_play_value, online_play_sentence,
                                  model->online_play, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY);
+            }
+            if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE, SET_ID_TEXT + 0x618u,
+                                  NK_UI_STR(SETTINGS_LOCAL_PLAY), local_play_sentence,
+                                  model->local_play, inner - 32.0f, &column)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY);
             }
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_COVER_ART, SET_ID_TEXT + 0xB8u,
                                   NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART), k_cover_art_sentence,
@@ -2843,6 +2919,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         break;
     }
     case PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD: {
+        if (model->local_play_card) {
+            settings_local_play_card(ui, model, inner, result);
+            break;
+        }
         /* The consent card (owner's wording of 2026-11-19 and 2026-11-20): it names the exact
            server each time, and it is the only way Online play turns on. */
         char server_line[NK_ADHOC_SERVER_MAX_LEN +

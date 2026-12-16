@@ -20,7 +20,7 @@
  *     private (10/8, 172.16/12, 192.168/16) or link-local (169.254/16) address; never every
  *     interface, never a public address;
  *   - a connection is closed before any byte is read unless its source is a loopback address, or
- *     a private or link-local address inside the served address's subnet (nk_lan_host_peer_ok);
+ *     a private or link-local address inside the served address's subnet (nk_relay_lan_peer_ok);
  *   - connections, groups, buffers and per-second packet and byte rates are bounded; a peer that
  *     goes over a bound is disconnected, and its slot is freed;
  *   - each connection has a state machine; a packet with an unknown opcode or type, a length over
@@ -41,6 +41,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#include "nk_adhoc_relay.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -108,19 +110,8 @@ typedef struct NkLanHostStats {
 
 typedef struct NkLanHost NkLanHost;
 
-/* Parses dotted-decimal IPv4 (four parts 0-255, no leading zero, nothing else) into a host-order
- * value. False for anything else, NULL included. */
-bool nk_lan_host_parse_ipv4(const char *text, uint32_t *out);
-
-/* Whether the host may serve on this address with this subnet prefix: a loopback address (any
- * prefix), or a private or link-local address with a prefix of 8 to 32 that is neither the
- * subnet's network nor its broadcast address (prefixes below 31). When false, *why (if not NULL)
- * gets a static reason a player can read. */
-bool nk_lan_host_address_ok(uint32_t address, unsigned prefix_len, const char **why);
-
-/* Whether a peer at `peer` may connect to a host serving on `served`/`prefix_len`: a loopback
- * peer, or a private or link-local peer inside the served subnet. Host-order IPv4. */
-bool nk_lan_host_peer_ok(uint32_t served, unsigned prefix_len, uint32_t peer);
+/* The address rules (nk_relay_parse_ipv4, nk_relay_parse_ipv4_prefix, nk_relay_lan_address_ok,
+ * nk_relay_lan_peer_ok) are in nk_adhoc_relay.h, which the player also links. */
 
 /* Starts serving. Returns NULL, with a reason in err (if not NULL), when the configuration is
  * refused (no socket is opened then) or a port cannot be bound. */
@@ -138,11 +129,27 @@ void nk_lan_host_stats(const NkLanHost *host, NkLanHostStats *out);
  * nothing listens when Local play is off. */
 unsigned nk_lan_host_listeners_opened(void);
 
-/* Tests: replaces the source address the host sees for each accepted connection (host-order IPv4
- * in, host-order IPv4 out, with the connection's source port), so a test on 127.0.0.1 can stand
- * in for a peer elsewhere. NULL restores the real address. */
+/* One of this device's home-network addresses, as the Local play card offers them. */
+typedef struct NkLanHostAddress {
+    uint32_t address;    /* host order */
+    unsigned prefix_len;
+    char text[20];       /* "192.168.1.20/24" */
+} NkLanHostAddress;
+#define NK_LAN_HOST_MAX_ADDRESSES 8u
+
+/* This device's IPv4 addresses that may host (nk_relay_lan_address_ok, loopback left out), on
+ * interfaces that are up, at most `cap`. It reads the interface list only: nothing is sent and
+ * nothing listens. */
+size_t nk_lan_host_local_addresses(NkLanHostAddress *out, size_t cap);
+
+#ifdef NK_LAN_HOST_TEST_HOOKS
+/* Tests only (built with -DNK_LAN_HOST_TEST_HOOKS; absent from the runtime and the player):
+ * replaces the source address the host sees for each accepted connection (host-order IPv4 in,
+ * host-order IPv4 out, with the connection's source port), so a test on 127.0.0.1 can stand in
+ * for a peer elsewhere. NULL restores the real address. */
 typedef uint32_t (*NkLanHostPeerAddrHook)(uint32_t real_addr, uint16_t real_port, void *ctx);
 void nk_lan_host_set_peer_addr_hook_for_test(NkLanHostPeerAddrHook fn, void *ctx);
+#endif
 
 #ifdef __cplusplus
 }

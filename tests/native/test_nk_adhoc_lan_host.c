@@ -397,40 +397,68 @@ static uint32_t ip(unsigned a, unsigned b, unsigned c, unsigned d) {
 
 static void test_address_rules(void) {
     uint32_t v = 0u;
-    CHECK(nk_lan_host_parse_ipv4("192.168.1.20", &v) && v == ip(192, 168, 1, 20), "parses a dotted address");
-    CHECK(nk_lan_host_parse_ipv4("0.0.0.0", &v) && v == 0u, "parses zeros");
+    CHECK(nk_relay_parse_ipv4("192.168.1.20", &v) && v == ip(192, 168, 1, 20), "parses a dotted address");
+    CHECK(nk_relay_parse_ipv4("0.0.0.0", &v) && v == 0u, "parses zeros");
     static const char *const bad[] = {"", "1.2.3", "1.2.3.4.5", "256.1.1.1", "01.2.3.4", "1.2.3.4 ",
                                       "1..2.3", "a.b.c.d", "1.2.3.-4", "1.2.3.4:27312", "1234.1.1.1"};
     for (size_t i = 0u; i < sizeof bad / sizeof bad[0]; i++)
-        CHECK(!nk_lan_host_parse_ipv4(bad[i], &v), "refuses \"%s\"", bad[i]);
-    CHECK(!nk_lan_host_parse_ipv4(NULL, &v), "refuses NULL");
+        CHECK(!nk_relay_parse_ipv4(bad[i], &v), "refuses \"%s\"", bad[i]);
+    CHECK(!nk_relay_parse_ipv4(NULL, &v), "refuses NULL");
 
     const char *why = NULL;
-    CHECK(nk_lan_host_address_ok(ip(127, 0, 0, 1), 0u, &why) && why == NULL, "loopback may host");
-    CHECK(nk_lan_host_address_ok(ip(192, 168, 1, 20), 24u, NULL), "192.168/16 may host");
-    CHECK(nk_lan_host_address_ok(ip(10, 1, 2, 3), 8u, NULL), "10/8 may host");
-    CHECK(nk_lan_host_address_ok(ip(172, 20, 0, 5), 16u, NULL), "172.16/12 may host");
-    CHECK(nk_lan_host_address_ok(ip(169, 254, 7, 9), 16u, NULL), "link-local may host");
-    CHECK(!nk_lan_host_address_ok(ip(8, 8, 8, 8), 24u, &why) && why != NULL, "a public address may not host");
-    CHECK(!nk_lan_host_address_ok(ip(172, 32, 0, 5), 16u, NULL), "172.32 is not private");
-    CHECK(!nk_lan_host_address_ok(ip(0, 0, 0, 0), 8u, NULL), "every interface (0.0.0.0) may not host");
-    CHECK(!nk_lan_host_address_ok(ip(192, 168, 1, 20), 7u, NULL), "prefix below 8 refused");
-    CHECK(!nk_lan_host_address_ok(ip(192, 168, 1, 20), 33u, NULL), "prefix above 32 refused");
-    CHECK(!nk_lan_host_address_ok(ip(192, 168, 1, 0), 24u, NULL), "the network address refused");
-    CHECK(!nk_lan_host_address_ok(ip(192, 168, 1, 255), 24u, NULL), "the broadcast address refused");
-    CHECK(nk_lan_host_address_ok(ip(192, 168, 1, 255), 32u, NULL), "a /32 has no broadcast address");
+    CHECK(nk_relay_lan_address_ok(ip(127, 0, 0, 1), 0u, &why) && why == NULL, "loopback may host");
+    CHECK(nk_relay_lan_address_ok(ip(192, 168, 1, 20), 24u, NULL), "192.168/16 may host");
+    CHECK(nk_relay_lan_address_ok(ip(10, 1, 2, 3), 8u, NULL), "10/8 may host");
+    CHECK(nk_relay_lan_address_ok(ip(172, 20, 0, 5), 16u, NULL), "172.16/12 may host");
+    CHECK(nk_relay_lan_address_ok(ip(169, 254, 7, 9), 16u, NULL), "link-local may host");
+    CHECK(!nk_relay_lan_address_ok(ip(8, 8, 8, 8), 24u, &why) && why != NULL, "a public address may not host");
+    CHECK(!nk_relay_lan_address_ok(ip(172, 32, 0, 5), 16u, NULL), "172.32 is not private");
+    CHECK(!nk_relay_lan_address_ok(ip(0, 0, 0, 0), 8u, NULL), "every interface (0.0.0.0) may not host");
+    CHECK(!nk_relay_lan_address_ok(ip(192, 168, 1, 20), 7u, NULL), "prefix below 8 refused");
+    CHECK(!nk_relay_lan_address_ok(ip(192, 168, 1, 20), 33u, NULL), "prefix above 32 refused");
+    CHECK(!nk_relay_lan_address_ok(ip(192, 168, 1, 0), 24u, NULL), "the network address refused");
+    CHECK(!nk_relay_lan_address_ok(ip(192, 168, 1, 255), 24u, NULL), "the broadcast address refused");
+    CHECK(nk_relay_lan_address_ok(ip(192, 168, 1, 255), 32u, NULL), "a /32 has no broadcast address");
 
     const uint32_t served = ip(192, 168, 1, 20);
-    CHECK(nk_lan_host_peer_ok(served, 24u, ip(192, 168, 1, 77)), "a peer in the subnet is local");
-    CHECK(nk_lan_host_peer_ok(served, 24u, ip(127, 0, 0, 1)), "a loopback peer is local");
-    CHECK(!nk_lan_host_peer_ok(served, 24u, ip(192, 168, 2, 77)), "another subnet is not local");
-    CHECK(!nk_lan_host_peer_ok(served, 24u, ip(8, 8, 8, 8)), "a public peer is not local");
-    CHECK(!nk_lan_host_peer_ok(ip(10, 0, 0, 5), 8u, ip(11, 0, 0, 5)), "outside 10/8 is not local");
-    CHECK(!nk_lan_host_peer_ok(served, 0u, ip(192, 168, 1, 77)), "a bad prefix accepts nobody but loopback");
-    CHECK(!nk_lan_host_peer_ok(ip(127, 0, 0, 1), 8u, ip(192, 168, 1, 77)),
+    CHECK(nk_relay_lan_peer_ok(served, 24u, ip(192, 168, 1, 77)), "a peer in the subnet is local");
+    CHECK(nk_relay_lan_peer_ok(served, 24u, ip(127, 0, 0, 1)), "a loopback peer is local");
+    CHECK(!nk_relay_lan_peer_ok(served, 24u, ip(192, 168, 2, 77)), "another subnet is not local");
+    CHECK(!nk_relay_lan_peer_ok(served, 24u, ip(8, 8, 8, 8)), "a public peer is not local");
+    CHECK(!nk_relay_lan_peer_ok(ip(10, 0, 0, 5), 8u, ip(11, 0, 0, 5)), "outside 10/8 is not local");
+    CHECK(!nk_relay_lan_peer_ok(served, 0u, ip(192, 168, 1, 77)), "a bad prefix accepts nobody but loopback");
+    CHECK(!nk_relay_lan_peer_ok(ip(127, 0, 0, 1), 8u, ip(192, 168, 1, 77)),
           "a loopback host accepts no network peer");
-    CHECK(nk_lan_host_peer_ok(ip(169, 254, 1, 1), 16u, ip(169, 254, 200, 3)), "link-local peers are local");
-    CHECK(!nk_lan_host_peer_ok(ip(100, 64, 0, 1), 10u, ip(100, 64, 0, 2)), "carrier NAT space is not local");
+    CHECK(nk_relay_lan_peer_ok(ip(169, 254, 1, 1), 16u, ip(169, 254, 200, 3)), "link-local peers are local");
+    CHECK(!nk_relay_lan_peer_ok(ip(100, 64, 0, 1), 10u, ip(100, 64, 0, 2)), "carrier NAT space is not local");
+
+    unsigned prefix = 99u;
+    CHECK(nk_relay_parse_ipv4_prefix("192.168.1.20/24", &v, &prefix) && v == ip(192, 168, 1, 20) && prefix == 24u,
+          "parses an address with its prefix");
+    CHECK(nk_relay_parse_ipv4_prefix("10.0.0.1/0", &v, &prefix) && prefix == 0u, "prefix 0 parses");
+    CHECK(nk_relay_parse_ipv4_prefix("10.0.0.1/32", &v, &prefix) && prefix == 32u, "prefix 32 parses");
+    static const char *const bad_cidr[] = {"192.168.1.20", "192.168.1.20/", "/24", "192.168.1.20/33",
+                                           "192.168.1.20/024", "192.168.1.20/24x", "192.168.1.256/24",
+                                           "192.168.1.20/24/8", "192.168.001.20/24", " 192.168.1.20/24"};
+    for (size_t i = 0u; i < sizeof bad_cidr / sizeof bad_cidr[0]; i++)
+        CHECK(!nk_relay_parse_ipv4_prefix(bad_cidr[i], &v, &prefix), "refuses \"%s\"", bad_cidr[i]);
+    CHECK(!nk_relay_parse_ipv4_prefix(NULL, &v, &prefix), "refuses NULL");
+
+    /* This machine's own list: whatever it holds, each entry may host and none is loopback. */
+    NkLanHostAddress mine[NK_LAN_HOST_MAX_ADDRESSES];
+    const size_t n = nk_lan_host_local_addresses(mine, NK_LAN_HOST_MAX_ADDRESSES);
+    CHECK(n <= NK_LAN_HOST_MAX_ADDRESSES, "the address list stays in its bounds");
+    for (size_t i = 0u; i < n; i++) {
+        uint32_t a = 0u;
+        unsigned pl = 0u;
+        CHECK(nk_relay_lan_address_ok(mine[i].address, mine[i].prefix_len, NULL) &&
+                  (mine[i].address >> 24) != 127u && nk_relay_parse_ipv4_prefix(mine[i].text, &a, &pl) &&
+                  a == mine[i].address && pl == mine[i].prefix_len,
+              "local address %s may host and reads back", mine[i].text);
+    }
+    CHECK(nk_lan_host_local_addresses(mine, 0u) == 0u && nk_lan_host_local_addresses(NULL, 4u) == 0u,
+          "no room, no addresses");
+    printf("test_nk_adhoc_lan_host: this machine offers %u home-network address(es)\n", (unsigned)n);
 }
 
 /* A refused configuration opens no socket. */

@@ -1894,6 +1894,7 @@ runtime can make is listed below, and each is opt-in and off by default.
 | Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc not yet cached | That switch, and **Refresh cover art** (Settings > Build tools and cache) |
 | Online play (ad hoc relay) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
 | Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh list** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
+| Local play (home network, Experimental) | No internet host. Hosting: this device listens on the one home-network address you chose (`27312` lobby, `27313` data, plain TCP) and accepts only devices on that address's subnet. Joining: the hosting device's address you typed, same ports | Only after you select **TURN ON** on the Local play card, which names that exact address and role, and only while a game that starts PSP ad hoc networking runs; a hosting game listens from its ad hoc start to its end | The Local play card; the **Local play** switch on **Settings > Online and developer > Online play** (`local_play` in `settings.json`, off by default) turns it off and ends the running game's room |
 | Download cheat database | `raw.githubusercontent.com` (HTTPS) | Only when you select **DOWNLOAD** on **Cheat database** (Settings > Online and developer): one request for the project's list of sources, then, after you confirm the source it names, one for that database | That button and its confirmation, per download |
 
 **RetroAchievements** is off by default. Its consent card, a launcher page, names `retroachievements.org` and
@@ -1985,6 +1986,28 @@ entries of PPSSPP's list at revision `3bc60270`: `socom.cc`, `psp.mgn.pub`, `eah
 any host (a maintainer decision of 2026-11-20 on #1139), so these are only its shipped copy. No entry
 ever connects by itself: a server from either list is reached only after you pick it and select
 **TURN ON** on the card that names it.
+
+**Local play** (Experimental; the **Local play** switch on Settings > Online and developer, under
+Online play, off by default; [#4085](https://github.com/Jstar269/nakagawa-recomp/issues/4085)) plays the
+same ad hoc multiplayer between devices on one home network, with no server on the internet. One
+device hosts the room: its game serves the lobby and data relay (`src/core/nk_adhoc_lan_host.c`) on
+the one address its card names, and its own game joins it there; the others choose **Join another
+device** on their card and type that address. The card is the only way to turn it on: it names the
+exact address and role (host, with the subnet it accepts, or join), what the other players'
+devices receive (the same items Online play sends a server), and that the traffic is unencrypted
+plain TCP on ports `27312` and `27313`, so devices on the network can read it and any program that
+speaks this protocol can join the room. **Host here** names this device's next private or link-local
+IPv4 address; there is no broadcast discovery. The host listens on that address only, never on
+every interface, and only while the hosting game's ad hoc session runs; it accepts only loopback and
+private or link-local devices inside that address's subnet, at most 16 players, with bounded
+buffers, rates and timeouts, and it never opens an outbound connection. A player whose game stays
+paused for more than 15 seconds leaves the room; while the hosting game is paused the room waits,
+since the host's clock advances only while its game runs. Local play and Online play are never on
+together: turning either on turns the other off. Turning Local play off ends a running game's room
+the same way as Online play's turn-off. The launcher exports `SR_LOCAL_PLAY_HOST` (the hosting
+address and prefix) beside `SR_ADHOC_ENABLED` and `SR_ADHOC_SERVER`, empty unless this launch
+hosts, so an inherited value never makes a game listen. `network_mode` stays `"offline"`; Local play has its own
+`settings.json` keys (`local_play`, `local_play_address`, `local_play_consent`).
 
 The disc check needs no connection either: Redump's PSP list ships beside the player
 (`assets/redump/`), and a newer list is one you download yourself and import

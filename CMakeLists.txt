@@ -354,6 +354,7 @@ add_executable(test_player_state
     src/player/iso_reader.c
     src/player/package_builder.c
     src/player/setup_staging.c
+    src/core/nk_adhoc_lan_host.c
     # The white-box seams (subtest 19b, the member-path and whole-backup tests, the platform
     # that cannot hand the stick lock to the title, a set-aside stopped part way, the font
     # manifest failure) are compiled into this test's own copies of the five core files that
@@ -380,7 +381,7 @@ target_compile_definitions(test_player_state PRIVATE
 )
 target_link_libraries(test_player_state PRIVATE nakagawa_core)
 if(WIN32)
-    target_link_libraries(test_player_state PRIVATE winhttp bcrypt)
+    target_link_libraries(test_player_state PRIVATE winhttp bcrypt ws2_32)
 endif()
 add_test(NAME player_state_test COMMAND test_player_state)
 # The sample player state uses a source-relative fixture path, so this CTest
@@ -1052,6 +1053,7 @@ if(BUILD_PLAYER)
         ${NK_RCHEEVOS_PLAYER_SOURCES}
         src/player/cover_art.c
         src/player/adhoc_servers.c
+        src/core/nk_adhoc_lan_host.c
         src/player/cheat_db.c
         ${NK_UI_CORE_SOURCES}
         ${NK_UI_EDGE_SOURCES}
@@ -1142,7 +1144,7 @@ if(BUILD_PLAYER)
         VERBATIM
     )
     if(WIN32)
-        target_link_libraries(nakagawa_player PRIVATE winhttp bcrypt)
+        target_link_libraries(nakagawa_player PRIVATE winhttp bcrypt ws2_32)
     else()
         target_link_libraries(nakagawa_player PRIVATE m)
     endif()
@@ -1345,6 +1347,7 @@ set(NK_RUNTIME_SOURCES
     src/core/nk_adhoc_relay.c
     src/core/nk_adhoc_net.c
     src/core/nk_adhoc_relay_client.c
+    src/core/nk_adhoc_lan_host.c
     src/rt/prx_loader.c
     src/rt/sched.c
     src/rt/sr_coro.c
