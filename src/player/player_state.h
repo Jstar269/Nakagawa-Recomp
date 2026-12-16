@@ -2091,6 +2091,48 @@ void player_app_runtime_package_cache_store(
     bool identity_valid, const char *package_identity,
     NkRuntimePackageStatus status, bool runtime_available,
     uint64_t checked_ms);
+
+/* ---- Which package check the launcher runs next (main.c's package-status worker runs one
+   at a time). The requests are by card index for the cache generation they were made in:
+   a library change renumbers the cards and invalidates the cache, and the launcher then
+   starts the requests again. ---- */
+/* Asks for a title's package check. A forced request is a full check, and it goes even when
+   the title is not on screen. A title whose worker could not start waits for its backoff,
+   unless the request is forced. */
+void player_app_package_check_request(PlayerApp *app, int game_index, bool force,
+                                      bool requested[MAX_LIBRARY_GAMES],
+                                      bool forced[MAX_LIBRARY_GAMES], uint64_t now_ms);
+void player_app_package_check_request_all(PlayerApp *app, bool requested[MAX_LIBRARY_GAMES],
+                                          bool forced[MAX_LIBRARY_GAMES], uint64_t now_ms);
+/* Clears the requests, which name cards of an older cache generation; with rescan, asks for
+   every title again. */
+void player_app_package_check_reset(PlayerApp *app, bool requested[MAX_LIBRARY_GAMES],
+                                    bool forced[MAX_LIBRARY_GAMES], bool rescan,
+                                    uint64_t now_ms);
+/* The card a finished build's package check is owed to (#4507): found again from the build
+   session each time, by its disc ID and image (player_app_find_built_game), never kept as an
+   index, so no library change can leave the check without its title. The owed check is the
+   launcher's latch: pending, the build session's disc ID and generation. -1 when no check is
+   owed to the current session, PLAYER_PACKAGE_CHECK_NO_CARD when the built image has no card
+   now. */
+#define PLAYER_PACKAGE_CHECK_NO_CARD (-2)
+int player_app_package_check_owed(const PlayerApp *app, bool pending, const char *disc_id,
+                                  uint64_t session_generation);
+/* A finished build whose title has no card to check: the build queue's entry ends as not
+   built and the queue goes on; a build of the user's own says so on its card. */
+void player_app_post_build_title_left(PlayerApp *app);
+/* The next title to check: the selected one, then the ones shown (when shown_only, the
+   launcher draws a view and a title off screen waits until it is shown), then a forced one.
+   First the owed check is asked for again, forced, whenever it is not (a library change
+   cleared it, or its worker could not start and its backoff has run out), and an owed check
+   whose title has no card settles it (player_app_post_build_title_left) and clears
+   *owed_pending. *owed_index is the owed card or -1: only its check settles the build.
+   -1 when nothing is requested. */
+int player_app_package_check_next(PlayerApp *app, bool shown_only, const int *shown,
+                                  size_t shown_count, bool requested[MAX_LIBRARY_GAMES],
+                                  bool forced[MAX_LIBRARY_GAMES], bool *owed_pending,
+                                  const char *owed_disc_id, uint64_t owed_generation,
+                                  uint64_t now_ms, int *owed_index);
 /* Records the validator's reason for the entry stored at game_index. An empty
  * reason leaves the stored one in place: a warm cache hit does not re-validate,
  * so it has no new reason to give. */
@@ -3223,7 +3265,8 @@ typedef enum PlayerAndroidExportWait {
     PLAYER_ANDROID_EXPORT_WAITS_NOTHING = 0,
     /* Another game's or image's build: a PC build, or a Build for Android. */
     PLAYER_ANDROID_EXPORT_WAITS_OTHER_BUILD,
-    /* This game's own PC build. */
+    /* This game's own PC build: of this image (player_app_find_built_game), not of another
+       image with its disc ID. */
     PLAYER_ANDROID_EXPORT_WAITS_OWN_PC_BUILD,
     /* The build tools download. */
     PLAYER_ANDROID_EXPORT_WAITS_TOOLS_DOWNLOAD,

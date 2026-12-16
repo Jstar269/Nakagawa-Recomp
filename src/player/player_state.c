@@ -1099,6 +1099,107 @@ int player_app_error_subject_index(const PlayerApp *app, const ErrorState *error
     return player_app_find_built_game(app, error->subject_disc_id, error->subject_iso_path);
 }
 
+/* ---- which package check the launcher runs next ---- */
+
+void player_app_package_check_request(PlayerApp *app, int game_index, bool force,
+                                      bool requested[MAX_LIBRARY_GAMES],
+                                      bool forced[MAX_LIBRARY_GAMES], uint64_t now_ms) {
+    if (!app || !requested || !forced || game_index < 0 || game_index >= app->game_count) return;
+    const PlayerRuntimePackageCacheEntry *cached = &app->runtime_package_cache[game_index];
+    const GameRecord *game = &app->games[game_index];
+    bool same_game = player_runtime_package_cache_entry_is_for(cached, game);
+    /* Worker creation failures recover on a bounded title-keyed backoff. Explicit retries
+       bypass the deadline; ordinary selection and periodic scans can re-arm only after it
+       expires. */
+    bool worker_start_failed = player_app_runtime_package_worker_start_failed(app, game);
+    bool retry_due = player_app_runtime_package_worker_start_failed_retry_due(app, game, now_ms);
+    if (!force && worker_start_failed && !retry_due) return;
+    if (!force && same_game && cached->validation_failed && !worker_start_failed) return;
+    requested[game_index] = true;
+    if (force) forced[game_index] = true;
+    /* A queued-but-not-yet-started title has no status of its own. Claiming it as checking
+       keeps the card from offering a build for a package that may already be prepared; a
+       title that already has a status keeps it, so the BUILD/REBUILD actions do not blink
+       away on every rescan. */
+    if (!same_game || !cached->status_valid) {
+        player_app_runtime_package_cache_mark_pending(app, game_index);
+    }
+}
+
+void player_app_package_check_request_all(PlayerApp *app, bool requested[MAX_LIBRARY_GAMES],
+                                          bool forced[MAX_LIBRARY_GAMES], uint64_t now_ms) {
+    for (int i = 0; app && i < app->game_count; i++) {
+        player_app_package_check_request(app, i, false, requested, forced, now_ms);
+    }
+}
+
+void player_app_package_check_reset(PlayerApp *app, bool requested[MAX_LIBRARY_GAMES],
+                                    bool forced[MAX_LIBRARY_GAMES], bool rescan,
+                                    uint64_t now_ms) {
+    if (!requested || !forced) return;
+    memset(requested, 0, sizeof(bool) * MAX_LIBRARY_GAMES);
+    memset(forced, 0, sizeof(bool) * MAX_LIBRARY_GAMES);
+    if (rescan) player_app_package_check_request_all(app, requested, forced, now_ms);
+}
+
+int player_app_package_check_owed(const PlayerApp *app, bool pending, const char *disc_id,
+                                  uint64_t session_generation) {
+    if (!app || !pending || !disc_id || !disc_id[0] || session_generation == 0 ||
+        app->build_session.session_generation != session_generation ||
+        strcmp(app->build_session.disc_id, disc_id) != 0) {
+        return -1;
+    }
+    /* The image built, not another image with its disc ID. */
+    int index = player_app_find_built_game(app, disc_id, app->build_session.iso_path);
+    return index >= 0 ? index : PLAYER_PACKAGE_CHECK_NO_CARD;
+}
+
+void player_app_post_build_title_left(PlayerApp *app) {
+    if (!app) return;
+    if (player_app_rebuild_queue_owns_build(app)) {
+        player_app_rebuild_queue_build_checked(app, false);
+    } else {
+        player_app_set_build_error(app, "package", "Package completed without its library title.",
+                                   app->build_session.log_file_path);
+    }
+}
+
+int player_app_package_check_next(PlayerApp *app, bool shown_only, const int *shown,
+                                  size_t shown_count, bool requested[MAX_LIBRARY_GAMES],
+                                  bool forced[MAX_LIBRARY_GAMES], bool *owed_pending,
+                                  const char *owed_disc_id, uint64_t owed_generation,
+                                  uint64_t now_ms, int *owed_index) {
+    if (owed_index) *owed_index = -1;
+    if (!app || !requested || !forced) return -1;
+    /* #4507: the check a finished build is owed is asked for from the build's own identity
+       every time, so a library change that cleared the requests (an add, a disc check's
+       result, a reload that renumbers the cards) or a worker that could not start never
+       leaves it waiting for its card to be shown. */
+    int owed = player_app_package_check_owed(app, owed_pending && *owed_pending, owed_disc_id,
+                                             owed_generation);
+    if (owed == PLAYER_PACKAGE_CHECK_NO_CARD) {
+        *owed_pending = false;
+        player_app_post_build_title_left(app);
+        owed = -1;
+    } else if (owed >= 0 && !forced[owed]) {
+        const GameRecord *game = &app->games[owed];
+        if (!player_app_runtime_package_worker_start_failed(app, game) ||
+            player_app_runtime_package_worker_start_failed_retry_due(app, game, now_ms)) {
+            player_app_package_check_request(app, owed, true, requested, forced, now_ms);
+        }
+    }
+    if (owed_index) *owed_index = owed;
+    int selected = app->selected_game_index;
+    if (selected >= 0 && selected < app->game_count && requested[selected]) return selected;
+    for (size_t i = 0; shown_only && shown && i < shown_count; i++) {
+        if (shown[i] >= 0 && shown[i] < app->game_count && requested[shown[i]]) return shown[i];
+    }
+    for (int i = 0; i < app->game_count; i++) {
+        if (requested[i] && (!shown_only || forced[i])) return i;
+    }
+    return -1;
+}
+
 int player_app_find_package_card(const PlayerApp *app, const GameRecord *game) {
     int first = -1;
     for (int i = 0; app && game && i < app->game_count; i++) {
@@ -9166,9 +9267,12 @@ PlayerAndroidExportWait player_app_android_export_wait(const PlayerApp *app, int
         if (player_app_build_session_is_prerequisite_fetch(app)) {
             return PLAYER_ANDROID_EXPORT_WAITS_TOOLS_DOWNLOAD;
         }
+        /* This game's own image, not another with its disc ID (a translation is another
+           game; review of #4507 round 5). */
         if (!player_app_build_session_is_android_export(app) && game_index >= 0 &&
             game_index < app->game_count && app->build_session.disc_id[0] &&
-            strcmp(app->build_session.disc_id, app->games[game_index].disc_id) == 0) {
+            player_app_find_built_game(app, app->build_session.disc_id,
+                                       app->build_session.iso_path) == game_index) {
             return PLAYER_ANDROID_EXPORT_WAITS_OWN_PC_BUILD;
         }
         return PLAYER_ANDROID_EXPORT_WAITS_OTHER_BUILD;

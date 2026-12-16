@@ -3414,70 +3414,37 @@ static void player_package_status_queue_game(PlayerApp *app, int game_index,
                                              bool force,
                                              bool requested[MAX_LIBRARY_GAMES],
                                              bool force_requested[MAX_LIBRARY_GAMES]) {
-    if (!app || game_index < 0 || game_index >= app->game_count) return;
-    const PlayerRuntimePackageCacheEntry *cached =
-        &app->runtime_package_cache[game_index];
-    const GameRecord *game = &app->games[game_index];
-    bool same_game = player_runtime_package_cache_entry_is_for(cached, game);
-    /* Worker creation failures recover on a bounded title-keyed backoff.
-       Explicit retries bypass the deadline; ordinary selection and periodic
-       scans can re-arm only after it expires. */
-    bool worker_start_failed =
-        player_app_runtime_package_worker_start_failed(app, game);
-    bool retry_due = player_app_runtime_package_worker_start_failed_retry_due(
-        app, game, SDL_GetTicks());
-    if (!force && worker_start_failed && !retry_due) return;
-    if (!force && same_game && cached->validation_failed &&
-        !worker_start_failed) return;
-    requested[game_index] = true;
-    if (force) force_requested[game_index] = true;
-    /* A queued-but-not-yet-started title has no status of its own. Claiming it
-       as checking keeps the card from offering a build for a package that may
-       already be prepared; a title that already has a status keeps it, so the
-       BUILD/REBUILD actions do not blink away on every rescan. */
-    if (!same_game || !cached->status_valid) {
-        player_app_runtime_package_cache_mark_pending(app, game_index);
-    }
+    player_app_package_check_request(app, game_index, force, requested, force_requested,
+                                     SDL_GetTicks());
 }
 
 static void player_package_status_queue_all(PlayerApp *app,
                                             bool requested[MAX_LIBRARY_GAMES],
                                             bool force_requested[MAX_LIBRARY_GAMES]) {
-    if (!app) return;
-    for (int i = 0; i < app->game_count; i++) {
-        player_package_status_queue_game(app, i, false, requested,
-                                         force_requested);
-    }
+    player_app_package_check_request_all(app, requested, force_requested, SDL_GetTicks());
 }
 
-/* Picks the next queued title to check: the selected one, then the titles the
-   launcher shows, then one a build or staging asked for. A title off screen
-   waits until it is shown: a full check hashes the disc's executable and
-   modules, and checking every title of a large library at every start read
-   every disc. While no launcher view is drawn, any queued title goes, in
-   library order. */
-static int player_package_status_pick(const PlayerApp *app, const PlayerUiNk *next_ui,
-                                      const bool requested[MAX_LIBRARY_GAMES],
-                                      const bool force_requested[MAX_LIBRARY_GAMES]) {
-    int selected = app->selected_game_index;
+/* Picks the next queued title to check (player_app_package_check_next): the selected one,
+   then the titles the launcher shows, then one a build or staging asked for. A title off
+   screen waits until it is shown: a full check hashes the disc's executable and modules,
+   and checking every title of a large library at every start read every disc. While no
+   launcher view is drawn, any queued title goes, in library order. The check a finished
+   build is owed is asked for again from the build's identity each time (#4507). */
+static int player_package_status_pick(PlayerApp *app, const PlayerUiNk *next_ui,
+                                      bool requested[MAX_LIBRARY_GAMES],
+                                      bool force_requested[MAX_LIBRARY_GAMES],
+                                      bool *build_check_pending,
+                                      const char *build_check_disc_id,
+                                      uint64_t build_check_session_generation,
+                                      int *owed_index) {
     bool shown_only = player_ui_nk_view_active(next_ui, app);
-    if (selected >= 0 && selected < app->game_count && requested[selected]) {
-        return selected;
-    }
-    if (shown_only) {
-        int shown[PLAYER_UI_SHOWN_TITLES_MAX];
-        size_t shown_count = player_ui_nk_shown_titles(next_ui, shown,
-                                                       PLAYER_UI_SHOWN_TITLES_MAX);
-        for (size_t i = 0; i < shown_count; i++) {
-            if (shown[i] >= 0 && shown[i] < app->game_count && requested[shown[i]]) {
-                return shown[i];
-            }
-        }
-    }
-    for (int i = 0; i < app->game_count; i++) {
-        if (requested[i] && (!shown_only || force_requested[i])) return i;
-    }
-    return -1;
+    int shown[PLAYER_UI_SHOWN_TITLES_MAX];
+    size_t shown_count = shown_only
+        ? player_ui_nk_shown_titles(next_ui, shown, PLAYER_UI_SHOWN_TITLES_MAX) : 0u;
+    return player_app_package_check_next(app, shown_only, shown, shown_count, requested,
+                                         force_requested, build_check_pending,
+                                         build_check_disc_id, build_check_session_generation,
+                                         SDL_GetTicks(), owed_index);
 }
 
 static bool player_package_status_start_next(
@@ -3489,7 +3456,10 @@ static bool player_package_status_start_next(
     bool *build_check_pending) {
     if (!app || !job_slot || *job_slot) return false;
     (void)build_check_cache_generation;
-    int index = player_package_status_pick(app, next_ui, requested, force_requested);
+    int owed_index = -1;
+    int index = player_package_status_pick(app, next_ui, requested, force_requested,
+                                           build_check_pending, build_check_disc_id,
+                                           build_check_session_generation, &owed_index);
     if (index < 0) return false;
 
     PlayerPackageStatusJob *job =
@@ -3502,11 +3472,9 @@ static bool player_package_status_start_next(
     if (job->game.enhancement_package_id[0]) {
         player_app_enhancement_sources(app, &job->enhancement_sources);
     }
-    if (build_check_pending && *build_check_pending &&
-        build_check_disc_id &&
-        strcmp(build_check_disc_id, job->game.disc_id) == 0 &&
-        build_check_session_generation != 0 &&
-        app->build_session.session_generation == build_check_session_generation) {
+    /* Only the built image's own card settles its build: another image with its disc ID
+       is another game (#4507). */
+    if (index == owed_index) {
         job->build_session_generation = build_check_session_generation;
     }
     player_ui_test_catalog_begin(&job->catalog_test);
@@ -8848,14 +8816,11 @@ static void player_frame_requests(PlayerRun *run) {
     }
     if (app->runtime_package_cache_generation !=
         run->last_package_cache_generation) {
-        memset(run->package_status_requested, 0,
-               sizeof(run->package_status_requested));
-        memset(run->package_status_force_requested, 0,
-               sizeof(run->package_status_force_requested));
-        if (!player_ui_test_take_cache_rescan_deferral())
-            player_package_status_queue_all(
-                app, run->package_status_requested,
-                run->package_status_force_requested);
+        /* The requests name cards of the older generation. A build's owed check is asked
+           for again from its own identity (player_app_package_check_next). */
+        player_app_package_check_reset(
+            app, run->package_status_requested, run->package_status_force_requested,
+            !player_ui_test_take_cache_rescan_deferral(), SDL_GetTicks());
         run->last_package_cache_generation =
             app->runtime_package_cache_generation;
     }
@@ -8941,15 +8906,8 @@ static void player_frame_requests(PlayerRun *run) {
             run->build_check_session_generation =
                 app->build_session.session_generation;
             run->build_check_cache_generation = 0;
-            if (player_app_rebuild_queue_owns_build(app)) {
-                /* Its title left the library during the rebuild. */
-                player_app_rebuild_queue_build_checked(app, false);
-            } else {
-                player_app_set_build_error(
-                    app, "package",
-                    "Package completed without its library title.",
-                    app->build_session.log_file_path);
-            }
+            /* Its title left the library during the build. */
+            player_app_post_build_title_left(app);
         }
     } else {
         /* Once per session, like the completion branch above (#1277). */

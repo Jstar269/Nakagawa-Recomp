@@ -6453,6 +6453,278 @@ static void test_android_export_waits_for_queue_check(PlayerApp *app, const char
            paused ? " (queue paused)" : "");
 }
 
+/* #4507 round 5 review P2: every way the library list can change, or the requests start
+   again, while the build queue's built game waits for its package check. */
+typedef enum {
+    QUEUE_CHECK_ROUTE_ADD,           /* another game is added (player_app_add_game) */
+    QUEUE_CHECK_ROUTE_DISC_CHECK,    /* a disc verification's result is recorded */
+    QUEUE_CHECK_ROUTE_CACHE_ONLY,    /* the package results are dropped; no card moves */
+    QUEUE_CHECK_ROUTE_RENUMBER,      /* the library is read again with a title ahead of it */
+    QUEUE_CHECK_ROUTE_OTHER_IMAGE,   /* another image of its disc ID ahead of it, selected */
+    QUEUE_CHECK_ROUTE_MOVED_IMAGE,   /* its image moved and is added again from there */
+    QUEUE_CHECK_ROUTE_TITLE_LEFT,    /* the library no longer holds it */
+    QUEUE_CHECK_ROUTE_WORKER_FAILED, /* its check's worker could not start */
+    QUEUE_CHECK_ROUTE_COUNT
+} QueueCheckRoute;
+
+static const char *const k_queue_check_route_names[QUEUE_CHECK_ROUTE_COUNT] = {
+    "a game added", "a disc check recorded", "the package results dropped",
+    "the cards renumbered", "another image of its disc ID first", "its image moved",
+    "its title gone", "its check's worker not started",
+};
+
+/* main.c's package-check loop over the production functions it calls
+   (player_app_package_check_*), with main.c's latch for a finished build's check
+   (run->build_check_*). A frame runs the check it picks at once; a check of the owed card
+   settles the queue's build, as player_package_status_finish does. */
+typedef struct {
+    bool requested[MAX_LIBRARY_GAMES];
+    bool forced[MAX_LIBRARY_GAMES];
+    uint64_t cache_generation;
+    bool owed_pending;
+    char owed_disc_id[MAX_DISC_ID_LEN];
+    uint64_t owed_generation;
+    uint64_t now_ms;
+    int shown[1];
+    bool fail_owed_once;     /* the owed check's worker does not start, once */
+    uint64_t owed_failed_at;
+    int owed_checks;         /* starts of the owed card's check, the failed one included */
+    int settled_by;          /* the card whose check settled the build; -1 for none */
+} QueueCheckLoop;
+
+static int queue_check_frame(PlayerApp *app, QueueCheckLoop *loop) {
+    char reason[2048];
+    loop->now_ms += 500u;
+    if (app->runtime_package_cache_generation != loop->cache_generation) {
+        player_app_package_check_reset(app, loop->requested, loop->forced, true, loop->now_ms);
+        loop->cache_generation = app->runtime_package_cache_generation;
+    }
+    int owed = -1;
+    int index = player_app_package_check_next(app, true, loop->shown, 1u, loop->requested,
+                                              loop->forced, &loop->owed_pending,
+                                              loop->owed_disc_id, loop->owed_generation,
+                                              loop->now_ms, &owed);
+    if (index < 0) {
+        /* Nothing to check: the periodic rescan asks for every title again. */
+        player_app_package_check_request_all(app, loop->requested, loop->forced, loop->now_ms);
+        return -1;
+    }
+    loop->requested[index] = false;
+    loop->forced[index] = false;
+    if (index == owed) loop->owed_checks++;
+    if (index == owed && loop->fail_owed_once) {
+        /* main.c: the worker could not start; the latch stays, for a retry. */
+        loop->fail_owed_once = false;
+        loop->owed_failed_at = loop->now_ms;
+        player_app_runtime_package_cache_mark_failed(app, index, loop->now_ms);
+        return index;
+    }
+    bool ok = player_app_validate_runtime_package(app, &app->games[index], NULL, reason,
+                                                  sizeof(reason)) == NK_RUNTIME_PACKAGE_OK;
+    player_app_runtime_package_worker_start_failed_clear(app, &app->games[index]);
+    if (index == owed && loop->owed_pending) {
+        loop->owed_pending = false;
+        loop->settled_by = index;
+        if (player_app_rebuild_queue_owns_build(app)) player_app_rebuild_queue_build_checked(app, ok);
+    }
+    return index;
+}
+
+/* Games A and B wait in the build queue and C is another game. A's build has ended and its
+   package check has not started: B's page is open, and A is off screen (as when the
+   library is filtered, searched or scrolled). Then the library changes by one route. A's
+   check still runs (or, with its title gone, the queue's entry ends), and B builds next
+   without anyone showing A again. The requests are by card index, and a library change
+   resets them unforced, so A's check used to wait for good, and with it every build,
+   Build for Android and removal. */
+static void test_queue_check_follows_its_game(const PlayerApp *shared, const char *user_root,
+                                              QueueCheckRoute route) {
+    static const char *const discs[] = { "ULUS99981", "ULUS99982", "ULUS99983", "ULUS99984" };
+    const char sep = nk_platform_path_separator();
+    char root[NATIVE_TEST_PATH_MAX + 64];
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    QueueCheckLoop *loop = (QueueCheckLoop *)calloc(1, sizeof(*loop));
+    GameRecord *games = (GameRecord *)calloc(4, sizeof(*games));
+    assert(app && loop && games);
+    memcpy(app->runtime_root, shared->runtime_root, sizeof(app->runtime_root));
+    memcpy(app->install_root, shared->install_root, sizeof(app->install_root));
+    int n = snprintf(root, sizeof(root), "%s%cqueue-check-%d", user_root, sep, (int)route);
+    assert(n > 0 && (size_t)n < sizeof(root));
+    if (nk_platform_dir_exists(root)) assert(test_remove_tree(root));
+    assert(nk_platform_mkdir_p(root));
+    nk_library_init(&app->library);
+    n = snprintf(app->library.library_path, sizeof(app->library.library_path),
+                 "%s%clibrary.json", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(app->library.library_path));
+    n = snprintf(app->settings_path, sizeof(app->settings_path), "%s%csettings.json", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(app->settings_path));
+    for (int i = 0; i < 4; i++) {
+        GameRecord *game = &games[i];
+        snprintf(game->disc_id, sizeof(game->disc_id), "%s", discs[i]);
+        snprintf(game->title_id, sizeof(game->title_id), "experimental-ulus%s", discs[i] + 4);
+        snprintf(game->title_name, sizeof(game->title_name), "Queue check fixture %d", i + 1);
+        snprintf(game->selected_executable, sizeof(game->selected_executable), "EBOOT.BIN");
+        snprintf(game->disc_version, sizeof(game->disc_version), "1.00");
+        n = snprintf(game->iso_path, sizeof(game->iso_path), "%s%cgame%d.iso", root, sep, i);
+        assert(n > 0 && (size_t)n < sizeof(game->iso_path));
+        game->is_experimental = true;
+        write_player_package_preflight_iso(game->iso_path, game->disc_id, game->title_name, false);
+        game->iso_size_bytes = (uint64_t)nk_platform_get_file_size(game->iso_path);
+        game->executable_eboot_kind = NK_ISO_EXEC_MIPS_ELF32;
+        game->executable_selection = NK_ISO_EXEC_SELECTION_EBOOT;
+        write_experimental_profile_fixture(user_root, game->disc_id, game->title_id,
+                                           game->selected_executable, FIXTURE_SHA256);
+        if (i < 3) assert(player_app_add_game(app, game));
+    }
+    assert(app->game_count == 3 && player_app_find_added_game(app, &games[0]) == 0 &&
+           player_app_find_added_game(app, &games[1]) == 1);
+
+    /* A's build, the queue's. */
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    app->active_view = VIEW_LIBRARY;
+    assert(player_app_build_queue_add(app, 0) && player_app_build_queue_add(app, 1));
+    player_app_rebuild_queue_step(app);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(strcmp(app->build_session.disc_id, discs[0]) == 0);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    assert(!player_app_apply_build_outcome(app));
+    /* main.c as the build ends: the latch names the session, and A's check is asked for,
+       forced. */
+    loop->now_ms = UINT64_C(100000);
+    loop->cache_generation = app->runtime_package_cache_generation;
+    loop->settled_by = -1;
+    snprintf(loop->owed_disc_id, sizeof(loop->owed_disc_id), "%s", app->build_session.disc_id);
+    loop->owed_generation = app->build_session.session_generation;
+    loop->owed_pending = true;
+    player_app_package_check_request(app, 0, true, loop->requested, loop->forced, loop->now_ms);
+    app->selected_game_index = 1;
+    loop->shown[0] = 1;
+
+    /* The library changes before A's check starts. */
+    int other_image = -1;
+    switch (route) {
+    case QUEUE_CHECK_ROUTE_ADD:
+        assert(player_app_add_game(app, &games[3]));
+        break;
+    case QUEUE_CHECK_ROUTE_DISC_CHECK: {
+        PlayerDiscCheckItem item;
+        bool verified_elsewhere = false;
+        NkDiscVerification result;
+        assert(player_app_disc_check_take(app, &item, &verified_elsewhere));
+        memset(&result, 0, sizeof(result));
+        result.tier = NK_DISC_TIER_UNKNOWN;
+        player_app_disc_check_finish(app, &result);
+        break;
+    }
+    case QUEUE_CHECK_ROUTE_CACHE_ONLY: {
+        char install_root[sizeof(app->install_root)];
+        memcpy(install_root, app->install_root, sizeof(install_root));
+        player_app_set_install_root(app, install_root);
+        break;
+    }
+    case QUEUE_CHECK_ROUTE_RENUMBER:
+    case QUEUE_CHECK_ROUTE_OTHER_IMAGE: {
+        /* What a commit under the library lock reads from a file another writer changed. */
+        GameRecord first = games[3];
+        if (route == QUEUE_CHECK_ROUTE_OTHER_IMAGE) {
+            /* A translation: A's disc ID, another image. */
+            snprintf(first.disc_id, sizeof(first.disc_id), "%s", discs[0]);
+            snprintf(first.title_id, sizeof(first.title_id), "%s", games[0].title_id);
+            snprintf(first.content_sha1, sizeof(first.content_sha1), "%s",
+                     "2222222222222222222222222222222222222222");
+        }
+        NkLibrary *lib = &app->library;
+        memmove(&lib->entries[1], &lib->entries[0], (size_t)lib->count * sizeof(lib->entries[0]));
+        lib->entries[0] = first;
+        lib->count++;
+        player_app_sync_library(app);
+        if (route == QUEUE_CHECK_ROUTE_OTHER_IMAGE) {
+            other_image = 0;
+            app->selected_game_index = 0;
+            loop->shown[0] = 0;
+        } else {
+            app->selected_game_index = 2;
+            loop->shown[0] = 2;
+        }
+        break;
+    }
+    case QUEUE_CHECK_ROUTE_MOVED_IMAGE: {
+        GameRecord moved = games[0];
+        n = snprintf(moved.iso_path, sizeof(moved.iso_path), "%s%cmoved.iso", root, sep);
+        assert(n > 0 && (size_t)n < sizeof(moved.iso_path));
+        assert(rename(games[0].iso_path, moved.iso_path) == 0);
+        assert(player_app_add_game(app, &moved));
+        assert(app->game_count == 3 && strcmp(app->games[0].iso_path, moved.iso_path) == 0);
+        break;
+    }
+    case QUEUE_CHECK_ROUTE_TITLE_LEFT:
+        assert(nk_library_remove_by_file(&app->library, discs[0], games[0].iso_path) == NK_OK);
+        player_app_sync_library(app);
+        app->selected_game_index = 0;
+        loop->shown[0] = 0;
+        break;
+    case QUEUE_CHECK_ROUTE_WORKER_FAILED:
+        loop->fail_owed_once = true;
+        break;
+    case QUEUE_CHECK_ROUTE_COUNT:
+    default:
+        assert(false);
+    }
+    assert(strcmp(app->games[app->selected_game_index].disc_id,
+                  route == QUEUE_CHECK_ROUTE_OTHER_IMAGE ? discs[0] : discs[1]) == 0);
+    int a = player_app_find_built_game(app, discs[0], app->build_session.iso_path);
+    assert((a >= 0) == (route != QUEUE_CHECK_ROUTE_TITLE_LEFT));
+    /* A is neither selected nor shown. */
+    assert(a < 0 || (a != loop->shown[0] && a != app->selected_game_index));
+
+    for (int frame = 0; frame < 60 && loop->owed_pending; frame++) {
+        int checked = queue_check_frame(app, loop);
+        if (checked >= 0 && checked == other_image) {
+            /* The other image's check is not A's: the queue still waits for A's. */
+            assert(loop->owed_pending && player_app_rebuild_queue_owns_build(app));
+            assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+            other_image = -2;
+        }
+    }
+    if (!(!loop->owed_pending && !player_app_rebuild_queue_owns_build(app))) {
+        fprintf(stderr, "queue check route '%s': owed check still pending=%d owned=%d "
+                "owed checks=%d\n", k_queue_check_route_names[route], loop->owed_pending ? 1 : 0,
+                player_app_rebuild_queue_owns_build(app) ? 1 : 0, loop->owed_checks);
+    }
+    assert(!loop->owed_pending && !player_app_rebuild_queue_owns_build(app));
+    /* The reuse child wrote no package: A's check fails and its entry says so. */
+    assert(queue->entries[0].state == PLAYER_REBUILD_FAILED);
+    if (route == QUEUE_CHECK_ROUTE_TITLE_LEFT) {
+        assert(loop->settled_by == -1 && loop->owed_checks == 0);
+    } else {
+        assert(loop->settled_by == a);
+        assert(loop->owed_checks == (route == QUEUE_CHECK_ROUTE_WORKER_FAILED ? 2 : 1));
+    }
+    if (route == QUEUE_CHECK_ROUTE_OTHER_IMAGE) assert(other_image == -2);
+    if (route == QUEUE_CHECK_ROUTE_WORKER_FAILED) {
+        /* Retried when its backoff ran out, not at once. */
+        assert(loop->owed_failed_at != 0 && loop->now_ms >= loop->owed_failed_at + 5000u);
+    }
+
+    /* B builds next, without anyone showing A again. */
+    player_app_rebuild_queue_step(app);
+    assert(queue->entries[1].state == PLAYER_REBUILD_ACTIVE);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(strcmp(app->build_session.disc_id, discs[1]) == 0);
+    poll_player_package_build_to_terminal(app);
+    player_app_rebuild_queue_build_checked(app, false);
+    assert(!queue->active);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    assert(test_remove_tree(root));
+    free(games);
+    free(loop);
+    free(app);
+    printf("[PLAYER_STATE_TEST] the queue's package check follows its game: %s PASS\n",
+           k_queue_check_route_names[route]);
+}
+
 /* #4507 round 3 review P2 and P3: five games wait in the build queue and the fourth's
    Build for Android runs. BUILD PACKAGE on that game's page is refused by a card whose
    recovery goes back to the library, never to the PC build card, whose Back would stop
@@ -6893,6 +7165,9 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     test_android_export_releases_queued_start(app, user_root);
     test_android_export_waits_for_queue_check(app, user_root, false);
     test_android_export_waits_for_queue_check(app, user_root, true);
+    for (int route = 0; route < (int)QUEUE_CHECK_ROUTE_COUNT; route++) {
+        test_queue_check_follows_its_game(app, user_root, (QueueCheckRoute)route);
+    }
     test_android_export_screen_and_banner(app, user_root);
 #if defined(_WIN32) || defined(_WIN64)
     snprintf(path, sizeof(path), "%s%cassets%cprereq_manifest.json", app->install_root, sep, sep);
@@ -19506,6 +19781,27 @@ static void test_android_export_follows_its_host_and_image(void) {
     app->build_session.android_apk_path[0] = '\0';
     assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_IDLE);
     assert(player_app_android_export_blocked(app, 1));
+    /* Review of #4507 round 5 (P3): the dialog of the image the PC build builds says it is
+       this game's build; the translation, another image with its disc ID, and another game
+       wait for another build. From each side. */
+    assert(!app->build_session.disc_id[0] && !app->build_session.iso_path[0]);
+    snprintf(app->build_session.disc_id, sizeof(app->build_session.disc_id), "ULUS10002");
+    for (int built = 1; built <= 2; built++) {
+        snprintf(app->build_session.iso_path, sizeof(app->build_session.iso_path),
+                 "synthetic-%d.iso", built);
+        const int other = built == 1 ? 2 : 1;
+        assert(player_app_android_export_wait(app, built) ==
+               PLAYER_ANDROID_EXPORT_WAITS_OWN_PC_BUILD);
+        assert(player_app_android_export_wait(app, other) ==
+               PLAYER_ANDROID_EXPORT_WAITS_OTHER_BUILD);
+        assert(strcmp(player_app_android_export_wait_text(app, other),
+                      "Another game is building. Build for Android can start once it has "
+                      "finished.") == 0);
+        assert(player_app_android_export_wait(app, 0) ==
+               PLAYER_ANDROID_EXPORT_WAITS_OTHER_BUILD);
+    }
+    app->build_session.disc_id[0] = '\0';
+    app->build_session.iso_path[0] = '\0';
     app->build_session.is_building = false;
     /* A build for Android that has stopped, its outcome not yet applied: no longer building
        (review of #3996, mutant B1). */
