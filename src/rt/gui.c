@@ -62,7 +62,7 @@ void flash0_user_data_root(char *dst, size_t capacity);
 #ifdef SR_GUI_PRESENT_SELFTEST
 #include "overlay/nk_overlay.h"  /* the pause display rows' actions and pacing choices */
 #ifdef SR_SDL3VK
-bool nk_overlay_reduce_motion(const char *choice, bool system);
+bool nk_overlay_system_choice(const char *choice, bool system);
 #endif
 #endif
 #ifdef _WIN32
@@ -1493,9 +1493,11 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
         (void)sdl3vk_window_scales(&f.display_scale, &pixels_per_point);
     }
     f.now_s = (double)now / 1e9;
-    /* The player's Reduce motion choice, as the pause overlay reads it. */
-    f.reduce_motion = nk_overlay_reduce_motion(getenv("SR_REDUCE_MOTION"),
+    /* The same accessibility choices as the pause overlay. */
+    f.reduce_motion = nk_overlay_system_choice(getenv("SR_REDUCE_MOTION"),
                                                nk_platform_prefers_reduced_motion());
+    f.high_contrast = nk_overlay_system_choice(getenv("SR_HIGH_CONTRAST_FOCUS"),
+                                               nk_platform_high_contrast());
     /* The readout steps aside while the developer HUD shows. A UI made only for the render
      * notice is not Ace Mode's: it shows no readout and no launch notice. */
     if (s_ace_ui_ready && ace->readout && sdl3vk_hud_mode() == SDL3VK_HUD_OFF &&
@@ -5652,8 +5654,9 @@ const char *sdl3vk_logic_notice_text(char *buf, size_t cap, unsigned rate) {
     if (buf && cap) buf[0] = '\0';
     return NULL;
 }
+bool nk_platform_high_contrast(void) { return true; }
 bool nk_platform_prefers_reduced_motion(void) { return false; }
-bool nk_overlay_reduce_motion(const char *choice, bool system) { (void)choice; return system; }
+bool nk_overlay_system_choice(const char *choice, bool system) { (void)choice; return system; }
 int ace_ui_frame_wants(const AceUiFrame *frame) {
     return frame && (frame->dialog != NULL || frame->save_list != NULL ||
                      frame->host_notice != NULL || frame->cheats_marker != NULL);
@@ -5661,6 +5664,7 @@ int ace_ui_frame_wants(const AceUiFrame *frame) {
 int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame, int *dialog_drawn) {
     (void)ui;
     (void)target;
+    assert(frame && frame->high_contrast);
     s_stub_ace_ui_record_calls++;
     s_stub_ace_ui_last_had_dialog = frame && frame->dialog != NULL;
     s_stub_ace_ui_last_had_list = frame && frame->save_list != NULL;
