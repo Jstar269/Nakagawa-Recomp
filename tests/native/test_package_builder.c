@@ -1080,6 +1080,31 @@ static const char *toolchain_child_log(const char *prerequisites_root, const cha
     return text;
 }
 
+/* The [build] NOTE line the player shows: the build view reads the session's output
+ * lines through package_builder_get_output_line (player_ui_nk.c). Empty when there is
+ * no note; otherwise the last note line, copied out before the session goes away. */
+static const char *toolchain_child_note(const char *data_root, const char *log_dir) {
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80010", "Synthetic Toolchain Path Fixture");
+    assert(package_builder_start(&session, s_self_executable, "--print-child-path", data_root,
+                                 log_dir) == NK_OK);
+    uint64_t deadline = route_now_ms() + 30000u;
+    while (session.is_building && route_now_ms() < deadline) {
+        package_builder_poll(&session, route_now_ms());
+        if (session.is_building) route_pause_ms(10);
+    }
+    assert(!session.is_building);
+    static char note[PACKAGE_BUILD_LINE_LEN];
+    note[0] = '\0';
+    for (int i = 0; i < session.output_line_count; i++) {
+        const char *line = package_builder_get_output_line(&session, i);
+        if (strstr(line, "[build] NOTE:") != NULL) {
+            snprintf(note, sizeof(note), "%s", line);
+        }
+    }
+    return note;
+}
+
 /* The value after `marker` on its line of a child log. */
 static void toolchain_child_value(const char *text, const char *marker, char *out,
                                   size_t out_size) {
@@ -1235,9 +1260,32 @@ static void test_build_path_leads_with_ucrt64(void) {
     free(saved_path);
 }
 
-static void test_bundle_build_uses_only_the_bundled_vulkan(void) {
-    printf("[PACKAGE_BUILDER_TEST] Subtest 7c: a release-bundle build names the bundle's "
-           "Vulkan, never an installed SDK (#4199)\n");
+/* Check both the compiler selection and SDK in the same spawned child. A NULL
+ * pin means the developer's environment must pass through unchanged. */
+static void check_build_vulkan(const char *bundle, const char *data_root, const char *log_dir,
+                               const char *bin, const char *pin, const char *sdk) {
+    const char *inherited = sdk ? sdk : "(unset)";
+    nk_tb_set_env("VULKAN_SDK", sdk);
+    nk_tb_set_env("VK_SDK_PATH", sdk);
+    const char *log = toolchain_child_log(bundle, data_root, log_dir);
+    char value[NK_MAX_PATH * 4];
+    toolchain_child_value(log, "CHILD_PATH=", value, sizeof(value));
+    assert(strncmp(value, bin, strlen(bin)) == 0);
+    assert(value[strlen(bin)] == nk_platform_path_list_separator());
+    toolchain_child_value(log, "CHILD_VULKAN_SDK=", value, sizeof(value));
+    printf("[PACKAGE_BUILDER_VULKAN] child VULKAN_SDK=%s\n", value);
+    assert(strcmp(value, pin ? pin : inherited) == 0);
+    toolchain_child_value(log, "CHILD_VK_SDK_PATH=", value, sizeof(value));
+    assert(strcmp(value, pin ? "(unset)" : inherited) == 0);
+    assert(sdk ? getenv("VULKAN_SDK") && strcmp(getenv("VULKAN_SDK"), sdk) == 0
+               : getenv("VULKAN_SDK") == NULL);
+    assert(sdk ? getenv("VK_SDK_PATH") && strcmp(getenv("VK_SDK_PATH"), sdk) == 0
+               : getenv("VK_SDK_PATH") == NULL);
+}
+
+static void test_build_vulkan_selection(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest 7c: Vulkan follows the selected build tools "
+           "(#4199, #4205)\n");
     const char sep = nk_platform_path_separator();
     char root[200];
     int root_len = snprintf(root, sizeof(root), "%s%cvulkan-pin", native_test_get_root(), sep);
@@ -1248,7 +1296,7 @@ static void test_bundle_build_uses_only_the_bundled_vulkan(void) {
        named by VULKAN_SDK and VK_SDK_PATH. */
     char bundle[NK_MAX_PATH / 2], bundle_prefix[NK_MAX_PATH], bundle_bin[NK_MAX_PATH + 8];
     char sdk[NK_MAX_PATH / 2], sdk_include[NK_MAX_PATH], sdk_lib[NK_MAX_PATH];
-    char data_root[NK_MAX_PATH], log_dir[NK_MAX_PATH];
+    char data_root[NK_MAX_PATH / 2], log_dir[NK_MAX_PATH];
     snprintf(bundle, sizeof(bundle), "%s%cprereqs", root, sep);
     snprintf(bundle_prefix, sizeof(bundle_prefix), "%s%cmsys64%cucrt64", bundle, sep, sep);
     snprintf(bundle_bin, sizeof(bundle_bin), "%s%cbin", bundle_prefix, sep);
@@ -1264,45 +1312,59 @@ static void test_bundle_build_uses_only_the_bundled_vulkan(void) {
 
     char *saved_vulkan = copy_env_value("VULKAN_SDK");
     char *saved_vk_path = copy_env_value("VK_SDK_PATH");
-    char value[NK_MAX_PATH * 2];
-    const char *log;
+    char *saved_path = copy_env_value("PATH");
+    char dev_bin[NK_MAX_PATH], dev_headers[NK_MAX_PATH];
+    snprintf(dev_bin, sizeof(dev_bin), "%s%cdev%cucrt64%cbin", root, sep, sep, sep);
+    snprintf(dev_headers, sizeof(dev_headers), "%s%cdev%cucrt64%cinclude%cSDL3",
+             root, sep, sep, sep, sep);
+    toolchain_path_touch(dev_bin, "gcc.exe");
+    toolchain_path_touch(dev_headers, "SDL.h");
+    nk_tb_set_env("PATH", dev_bin);
 
-    /* The installed SDK is named in the player's environment: the bundle build's
-       child gets the bundle's UCRT64 prefix as VULKAN_SDK instead, and no VK_SDK_PATH,
-       so neither Make's discovery nor the runtime DLL staging can reach the SDK. */
-    nk_tb_set_env("VULKAN_SDK", sdk);
-    nk_tb_set_env("VK_SDK_PATH", sdk);
-    log = toolchain_child_log(bundle, data_root, log_dir);
-    toolchain_child_value(log, "CHILD_VULKAN_SDK=", value, sizeof(value));
-    printf("[PACKAGE_BUILDER_VULKAN] bundle, SDK in the environment: VULKAN_SDK=%s\n", value);
-    assert(strcmp(value, bundle_prefix) == 0);
-    toolchain_child_value(log, "CHILD_VK_SDK_PATH=", value, sizeof(value));
-    assert(strcmp(value, "(unset)") == 0);
+    /* With no download, or one missing gcc, a checkout still uses the developer's SDK. */
+    char prefix[NK_MAX_PATH], bin[NK_MAX_PATH + 8];
+    snprintf(prefix, sizeof(prefix), "%s%cprerequisites%cmsys64%cucrt64", data_root, sep, sep, sep);
+    snprintf(bin, sizeof(bin), "%s%cbin", prefix, sep);
+    check_build_vulkan(NULL, data_root, log_dir, dev_bin, NULL, sdk);
+    toolchain_path_touch(bin, "mingw32-make.exe");
+    check_build_vulkan(NULL, data_root, log_dir, dev_bin, NULL, sdk);
+    check_build_vulkan(NULL, data_root, log_dir, dev_bin, NULL, NULL);
 
-    /* Neither variable set, the case where Make's own discovery would otherwise pick
-       the newest C:\VulkanSDK installation: the child is pinned the same way. */
-    nk_tb_set_env("VULKAN_SDK", NULL);
-    nk_tb_set_env("VK_SDK_PATH", NULL);
-    log = toolchain_child_log(bundle, data_root, log_dir);
-    toolchain_child_value(log, "CHILD_VULKAN_SDK=", value, sizeof(value));
-    assert(strcmp(value, bundle_prefix) == 0);
-    toolchain_child_value(log, "CHILD_VK_SDK_PATH=", value, sizeof(value));
-    assert(strcmp(value, "(unset)") == 0);
-
-    /* Any other install (a source checkout, the per-user download) keeps the
-       environment it was given: the developer's SDK choice is theirs. */
-    nk_tb_set_env("VULKAN_SDK", sdk);
-    nk_tb_set_env("VK_SDK_PATH", sdk);
-    log = toolchain_child_log(NULL, data_root, log_dir);
-    toolchain_child_value(log, "CHILD_VULKAN_SDK=", value, sizeof(value));
-    assert(strcmp(value, sdk) == 0);
-    toolchain_child_value(log, "CHILD_VK_SDK_PATH=", value, sizeof(value));
-    assert(strcmp(value, sdk) == 0);
-    nk_tb_set_env("VULKAN_SDK", NULL);
-    nk_tb_set_env("VK_SDK_PATH", NULL);
-    log = toolchain_child_log(NULL, data_root, log_dir);
-    toolchain_child_value(log, "CHILD_VULKAN_SDK=", value, sizeof(value));
-    assert(strcmp(value, "(unset)") == 0);
+    /* The bundle still wins over the download. Only Windows pins the download. */
+    toolchain_path_touch(bin, "gcc.exe");
+    check_build_vulkan(bundle, data_root, log_dir, bundle_bin, bundle_prefix, sdk);
+    check_build_vulkan(bundle, data_root, log_dir, bundle_bin, bundle_prefix, NULL);
+#if defined(_WIN32) || defined(_WIN64)
+    const char *pin = prefix;
+#else
+    const char *pin = NULL;
+#endif
+    check_build_vulkan(NULL, data_root, log_dir, bin, pin, sdk);
+    check_build_vulkan(NULL, data_root, log_dir, bin, pin, NULL);
+#if defined(_WIN32) || defined(_WIN64)
+    /* #4205: a download path with the PATH separator cannot be one PATH entry.
+       It is not selected; the developer's gcc and both inherited SDK variables stay. */
+    char semi_data_root[NK_MAX_PATH / 2], semi_prefix[NK_MAX_PATH], semi_bin[NK_MAX_PATH + 8];
+    snprintf(semi_data_root, sizeof(semi_data_root), "%s%csemi;colon%cdata", root, sep, sep);
+    snprintf(semi_prefix, sizeof(semi_prefix), "%s%cprerequisites%cmsys64%cucrt64",
+             semi_data_root, sep, sep, sep);
+    snprintf(semi_bin, sizeof(semi_bin), "%s%cbin", semi_prefix, sep);
+    toolchain_path_touch(semi_bin, "gcc.exe");
+    assert(nk_platform_mkdir_p(semi_data_root));
+    check_build_vulkan(NULL, semi_data_root, log_dir, dev_bin, NULL, sdk);
+    check_build_vulkan(NULL, semi_data_root, log_dir, dev_bin, NULL, NULL);
+    /* #4205: the fallback note the build view shows (the session's output lines, read
+       through package_builder_get_output_line as player_ui_nk.c does). It names the
+       cause and says how to make the downloaded tools usable again. */
+    const char *note = toolchain_child_note(semi_data_root, log_dir);
+    assert(strstr(note, "[build] NOTE: the data folder's path contains ';'") != NULL);
+    assert(strstr(note, "using the developer's tools") != NULL);
+    assert(strstr(note, "To use the download again, move the data folder to a path "
+                        "without ';' (or use portable mode), then build again.") != NULL);
+#endif
+    assert(strcmp(getenv("PATH"), dev_bin) == 0);
+    restore_env_value("PATH", saved_path);
+    free(saved_path);
 
     restore_env_value("VULKAN_SDK", saved_vulkan);
     restore_env_value("VK_SDK_PATH", saved_vk_path);
@@ -2837,7 +2899,7 @@ int main(int argc, char *argv[]) {
         const char *child_vulkan = getenv("VULKAN_SDK");
         const char *child_vk_path = getenv("VK_SDK_PATH");
         printf("CHILD_PATH=%s\n", child_path ? child_path : "");
-        /* test_bundle_build_uses_only_the_bundled_vulkan (#4199). */
+        /* test_build_vulkan_selection (#4199, #4205). */
         printf("CHILD_VULKAN_SDK=%s\n", child_vulkan ? child_vulkan : "(unset)");
         printf("CHILD_VK_SDK_PATH=%s\n", child_vk_path ? child_vk_path : "(unset)");
         fflush(stdout);
@@ -2894,7 +2956,7 @@ int main(int argc, char *argv[]) {
     test_cli_search_order_and_guidance();
     test_toolchain_preflight();
     test_build_path_leads_with_ucrt64();
-    test_bundle_build_uses_only_the_bundled_vulkan();
+    test_build_vulkan_selection();
     test_pinned_prerequisite_manifest();
     test_remove_downloaded_tools_preserves_other_app_data();
     test_clear_shared_library_cache_keeps_other_caches();
