@@ -4892,6 +4892,48 @@
         "reset": "one PRX launch; a fresh boot before the next launch"
       },
       {
+        "id": "PSP-HLE-AUDIO-REST-002",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "Built as case 206 (hle-audio-rest-short). Never run on a console; no hardware run is cited.",
+        "group": "audio",
+        "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
+        "prx": "hle_audio_rest_short.prx",
+        "apis": [
+          "sceAudioChReserve",
+          "sceAudioOutputBlocking",
+          "sceAudioGetChannelRestLen",
+          "sceAudioGetChannelRestLength",
+          "sceAudioChRelease",
+          "sceAudioOutput2Reserve",
+          "sceAudioOutput2OutputBlocking",
+          "sceAudioOutput2GetRestSample",
+          "sceAudioOutput2Release",
+          "sceAudioSRCChReserve",
+          "sceAudioSRCOutputBlocking",
+          "sceAudioSRCChRelease",
+          "sceKernelGetSystemTimeLow",
+          "sceKernelDelayThread"
+        ],
+        "diagnostic_case_ids": [
+          "hle-audio-rest-short"
+        ],
+        "case_ids": [
+          "audio-short-ch256-*",
+          "audio-short-ch768-*",
+          "audio-short-out2-256-*",
+          "audio-short-out2-768-*",
+          "audio-short-src768-*",
+          "hle-audio-rest-short-done"
+        ],
+        "invariant": "#2361: case 159's measurement for short periods. For a regular stereo channel of 256 and 768 frames (sceAudioChReserve(-1, F, stereo)), the Output2 slot of 256 and 768 samples (sceAudioOutput2Reserve(F)) and the SRC channel of 768 samples at 44100 Hz stereo (sceAudioSRCChReserve), the return of each of 32 back-to-back blocking outputs at volume 0x8000, the call's duration and the time since the previous return, two rest reads right after each return (RestLen and RestLength for a channel, sceAudioOutput2GetRestSample twice for Output2 and SRC), and the drain (1 ms polls to 0) and release afterwards, a refused release tried again every 1 ms; nothing is written to host0 between the reserve and the release",
+        "issues": [
+          2361
+        ],
+        "risk": "low; one probe-owned channel or slot at a time, a quiet project-written ramp (amplitude 64), every wait bounded (at most 500 drain polls and 500 release tries of 1 ms per section), and each section drained and released before the next",
+        "reset": "one PRX launch; a fresh boot before the next launch"
+      },
+      {
         "id": "PSP-MEMEDGE-001",
         "status": "implemented",
         "hardware_evidence": "CAPTURED",

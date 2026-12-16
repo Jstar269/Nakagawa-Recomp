@@ -4036,7 +4036,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         )
         # Sequential probe.c and HLE cases use distinct numbered ranges. The count and
         # the id set are exact: a probe PR bumps both, and an accidental removal fails here.
-        self.assertEqual(len(routes), 180)
+        self.assertEqual(len(routes), 181)
         names = [name for name, _ in routes]
         ids = [int(case_id) for _, case_id in routes]
         self.assertEqual(len(names), len(set(names)))
@@ -4047,7 +4047,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204},
+                         | {204, 206},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -7313,6 +7313,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #279: 102 records named in a literal table, k_hle_arest_names.
         ("hle-audio-rest", 159, "hle_audio_rest", None,
          "HLE_CASE_AUDIO_REST", "PSP-HLE-AUDIO-REST-001"),
+        # #2361: 170 records named in a literal table, k_hle_ashort_names.
+        ("hle-audio-rest-short", 206, "hle_audio_rest_short", None,
+         "HLE_CASE_AUDIO_REST_SHORT", "PSP-HLE-AUDIO-REST-002"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -7504,6 +7507,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         "sceKernelStdin", "sceKernelStdout", "sceKernelStderr",
         "sceAudioChReserve", "sceAudioChRelease", "sceAudioOutputBlocking",
         "sceAudioGetChannelRestLen", "sceAudioGetChannelRestLength",
+        # hle-audio-rest-short: the Output2 blocking output and its rest query.
+        "sceAudioOutput2OutputBlocking", "sceAudioOutput2GetRestSample",
         # hle-nickname-limit: the seven read-only registry calls, linked from -lpspreg and
         # pinned by the Makefile's --exact-library sceReg gate.
         "sceRegOpenRegistry", "sceRegCloseRegistry", "sceRegOpenCategory",
@@ -7893,6 +7898,19 @@ class HleMeasureProbeTests(unittest.TestCase):
             self.assertNotIn(writer, arest[reserve:release])
         arest_lines = (probe.count("\n", 0, arest_start + reserve),
                        probe.count("\n", 0, arest_start + release))
+        # hle-audio-rest-short (#2361) does the same for each of its sections, with blocks of
+        # 5.8 ms: one step before the first reserve, nothing written until the last release.
+        ashort_start = probe.index("static void hle_ashort_section(")
+        ashort_end = probe.index("\n}\n", ashort_start)
+        ashort = probe[ashort_start:ashort_end]
+        ashort_reserve = ashort.index("sceAudioChReserve(")
+        ashort_release = ashort.rindex("sceAudioSRCChRelease(")
+        self.assertIn("hle_step(step);", ashort[:ashort_reserve])
+        self.assertEqual(ashort[:ashort_reserve].count("hle_step("), 1)
+        for writer in ("hle_step(", "hle_write(", "hle_record(", "hle_skip("):
+            self.assertNotIn(writer, ashort[ashort_reserve:ashort_release])
+        ashort_lines = (probe.count("\n", 0, ashort_start + ashort_reserve),
+                        probe.count("\n", 0, ashort_start + ashort_release))
         # hle-io-trunc's it_st() is a sceIoGetstat helper; every call to it runs inside a cell
         # that has already written its step.
         it_st_start = probe.index("static uint32_t it_st(void)")
@@ -7909,6 +7927,8 @@ class HleMeasureProbeTests(unittest.TestCase):
                 continue  # the callback samples time; host logging is unsafe there
             if arest_lines[0] <= index <= arest_lines[1]:
                 continue  # covered by the run's one step (above)
+            if ashort_lines[0] <= index <= ashort_lines[1]:
+                continue  # covered by the section's one step (above)
             if it_st_lines[0] <= index <= it_st_lines[1]:
                 continue  # called only inside a stepped hle-io-trunc cell (above)
             checked += 1
@@ -8131,6 +8151,42 @@ class HleMeasureProbeTests(unittest.TestCase):
         for name in names:
             expected = 3 if name.endswith("-reserve") else 4 if name.endswith("-drain") else 5
             self.assertEqual(counts[name], expected, name)
+
+    def test_audio_rest_short_table_follows_the_registry(self) -> None:
+        """hle-audio-rest-short (#2361) names its records in k_hle_ashort_names: the table is the
+        registry's order, five sections of a reserve, 32 blocks and a drain, and the reserve, block
+        and drain records carry 3, 5 and 5 out words."""
+        section = self._section("HLE_CASE_AUDIO_REST_SHORT")
+        table = section[section.index(
+            "k_hle_ashort_names[HLE_ASHORT_SECTIONS][HLE_ASHORT_BLOCKS + 2u] = {"):]
+        names = re.findall(r'"(audio-short-[a-z0-9-]+)"', table[:table.index("};")])
+        spec, counts = CAMPAIGN_PROBE_CASES["hle-audio-rest-short"]
+        self.assertEqual(names, list(spec.semantic_cases))
+        self.assertEqual(len(names), 170)
+        self.assertEqual(spec.terminal_case, "hle-audio-rest-short-done")
+        self.assertIn("#define HLE_ASHORT_SECTIONS 5u", section)
+        self.assertIn("#define HLE_ASHORT_BLOCKS 32u", section)
+        for call, words in (('hle_record(names[0], reserved < 0 ? "FAIL" : "PASS", (uint32_t)reserved, reserve, 3);', 3),
+                            ('hle_record(names[1u + b], "PASS", s_hle_ashort_rc[b], out, 5);', 5),
+                            ('hle_skip(names[1u + b], 5);', 5),
+                            ('hle_record(names[1u + HLE_ASHORT_BLOCKS], "PASS", (uint32_t)release_rc, drain, 5);', 5),
+                            ('hle_skip(names[1u + HLE_ASHORT_BLOCKS], 5);', 5)):
+            with self.subTest(call=call):
+                self.assertIn(call, section)
+                self.assertTrue(call.endswith(f", {words});"), call)
+        for name in names:
+            expected = 3 if name.endswith("-reserve") else 5
+            self.assertEqual(counts[name], expected, name)
+        # The sections run in the table's order, each with the shape its records name.
+        self.assertEqual(
+            re.findall(r'hle_ashort_section\((\d)u, "([a-z0-9-]+)", (HLE_ASHORT_\w+), (\d+)u\);', section),
+            [("0", "ch256", "HLE_ASHORT_REGULAR", "256"), ("1", "ch768", "HLE_ASHORT_REGULAR", "768"),
+             ("2", "out2-256", "HLE_ASHORT_OUTPUT2", "256"), ("3", "out2-768", "HLE_ASHORT_OUTPUT2", "768"),
+             ("4", "src768", "HLE_ASHORT_SRC", "768")])
+        # Every wait is bounded: the drain and the release retry are capped loops of 1 ms delays.
+        self.assertIn("polls < HLE_ASHORT_DRAIN_POLLS; polls++)", section)
+        self.assertIn("tries < HLE_ASHORT_RELEASE_TRIES;", section)
+        self.assertNotIn("while (", section)
 
     def test_a_count_mutant_is_refused_by_the_same_comparison(self) -> None:
         """Mutant: the no-slot create record declares one out word where it writes two."""
