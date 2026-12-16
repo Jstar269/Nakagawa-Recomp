@@ -5864,9 +5864,19 @@ bool player_path_looks_like_disc_image(const char *path) {
     return player_path_is_pbp_package(path) || nk_disc_image_format(path) != NK_DISC_FORMAT_NONE;
 }
 
+/* A new drop keeps the images an earlier one left unopened while a question held them
+   (#4503), in order and ahead of the new files: a drop behind a question never discards
+   the one before it. Otherwise a new drop replaces the queue, as it always has. */
 void player_app_drop_begin(PlayerApp *app) {
     if (!app) return;
-    app->drop_count = 0;
+    size_t held = app->drop_held_by_question && app->drop_next < app->drop_count
+        ? app->drop_count - app->drop_next : 0u;
+    if (held > 0u && app->drop_next > 0u) {
+        memmove(app->drop_paths[0], app->drop_paths[app->drop_next],
+                held * sizeof(app->drop_paths[0]));
+    }
+    app->drop_count = held;
+    app->drop_held = held;
     app->drop_next = 0;
     app->drop_seen = 0;
     app->drop_active = true;
@@ -5895,15 +5905,17 @@ static const char *player_path_base_name(const char *path) {
 }
 
 void player_app_drop_finish(PlayerApp *app) {
-    size_t kept = 0;
+    size_t kept;
     size_t skipped;
     size_t not_taken;
     char first_skipped[96] = "";
     if (!app || !app->drop_active) return;
     app->drop_active = false;
     if (app->drop_seen <= 1u) return; /* a lone file takes the path it always has */
-    /* Keep the disc images in drop order; name the first file that is not one. */
-    for (size_t i = 0; i < app->drop_count; i++) {
+    /* Keep the disc images in drop order; name the first file that is not one. The
+       images held from an earlier drop are disc images already and stay first. */
+    kept = app->drop_held;
+    for (size_t i = app->drop_held; i < app->drop_count; i++) {
         if (player_path_looks_like_disc_image(app->drop_paths[i])) {
             if (kept != i) {
                 memcpy(app->drop_paths[kept], app->drop_paths[i], sizeof(app->drop_paths[0]));
@@ -5914,10 +5926,11 @@ void player_app_drop_finish(PlayerApp *app) {
                      player_path_base_name(app->drop_paths[i]));
         }
     }
-    not_taken = app->drop_seen - app->drop_count; /* past the queue's limit */
+    not_taken = app->drop_seen - (app->drop_count - app->drop_held); /* past the queue's limit */
     skipped = app->drop_count - kept;
     app->drop_count = kept;
     app->drop_next = 0;
+    kept -= app->drop_held; /* this drop's own images, which the summary counts */
     {
         char *out = app->drop_notice;
         const size_t cap = sizeof(app->drop_notice);
@@ -5959,7 +5972,8 @@ void player_app_drop_discard(PlayerApp *app, const char *reason) {
                            reason ? reason : "not taken");
     }
     bool on_library = app->active_view == VIEW_LIBRARY && app->drop_seen > 0;
-    app->drop_count = 0;
+    /* Only this drop's files: images an earlier drop left queued stay (#4503). */
+    app->drop_count = app->drop_held;
     app->drop_next = 0;
     app->drop_seen = 0;
     app->drop_active = false;
@@ -5977,6 +5991,8 @@ bool player_app_drop_take(PlayerApp *app, char *out, size_t out_size) {
     if (!app || !out || out_size == 0 || app->drop_next >= app->drop_count) return false;
     snprintf(out, out_size, "%s", app->drop_paths[app->drop_next]);
     app->drop_next++;
+    app->drop_held = 0; /* the queue moved on: only the next drop_begin counts it again */
+    app->drop_held_by_question = false; /* no question holds it now */
     return true;
 }
 

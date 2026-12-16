@@ -2026,9 +2026,12 @@ bool player_ui_nk_nickname_open(const PlayerUiNk *player);
    there asks to quit, as in the existing UI). */
 bool player_ui_nk_at_library_root(const PlayerUiNk *player);
 
-/* The next UI is showing a router question (Remove confirmation, a Saves
-   replace ask, the Rebuild modal): nothing may open over or behind it. */
+/* The next UI is showing one of its own questions (Remove or Stop Game, the
+   Rebuild modal, a Saves card's question, the first-launch nickname prompt):
+   nothing may open over or behind it (#4503). */
 bool player_ui_nk_asking(const PlayerUiNk *player);
+/* The Build for Android dialog that asked for an APK still shows, for its game. */
+bool player_ui_nk_holds_apk_pick(const PlayerUiNk *player, const PlayerApp *app);
 /* The most titles one frame shows: a library page's cards and its demos. */
 #define PLAYER_UI_SHOWN_TITLES_MAX 256u
 /* The library indices of the titles the last frame showed (the cards of the

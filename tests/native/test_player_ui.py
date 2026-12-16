@@ -9222,6 +9222,304 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(last["picker"], "0",
                          "O on the game page requested the picker")
 
+    # --- #4503, round 3: the rule's two halves, entry point by entry point. -----------
+    # (a) While a question is on screen, every other entry point is held (a drop stays
+    #     queued, a picker reply stays unread, a finished import keeps its staged copy) or
+    #     refused, and opens once the question is answered. (b) With no question on screen,
+    #     the library page's keys and buttons do what they do on main.
+
+    DOCUMENT_URI = "content://com.example.documents/document/primary%3ADiscs%2Fdocument.iso"
+    # From the first tile: Up to the Library tab, then Right past the other tabs to FIND.
+    TO_FIND_BUTTON = ("KEY_UP", "WAIT_MS=100", *(("KEY_RIGHT", "WAIT_MS=100") * 3))
+
+    @contextmanager
+    def synthetic_discs(self) -> Iterator[Path]:
+        """A folder with a supported synthetic disc (TEST00002, document.iso, the name the
+        document above imports under) and an invalid one (bad.iso)."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from test_iso_parity import create_test_iso
+        with tempfile.TemporaryDirectory(prefix=".question-discs-", dir=ROOT) as tmp:
+            folder = Path(tmp)
+            create_test_iso(folder / "document.iso", disc_id="TEST00002",
+                            title="Synthetic Document Disc", volume_id="TEST00001")
+            (folder / "bad.iso").write_bytes(b"synthetic invalid PSP disc image\n")
+            yield folder
+
+    @staticmethod
+    def selected_isos(run: dict[str, object]) -> list[str]:
+        """The file name of each disc the player inspected, in order."""
+        return [Path(line.split("ISO Selected: ", 1)[1].strip()).name
+                for line in str(run["stdout"]).splitlines() if "ISO Selected: " in line]
+
+    def test_document_import_keeps_its_copy_while_its_card_shows(self) -> None:
+        """#4503 round 3 HIGH: a document import that reached its disc card was given up on
+        the next frame, so ADD TO LIBRARY failed. The card keeps it over several frames, and
+        Add stores the game with the imported copy. The import runs its whole production
+        path: picker, worker, verified staging, completion, card, Add (the UI tests'
+        document provider stands in for Android's)."""
+        with self.synthetic_discs() as discs:
+            run = self.next_ui_run(
+                "library",
+                ("WAIT_MS=300", "KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT_URI}",
+                 "WAIT_VIEW=supported,15000", "WAIT_MS=500", "KEY_RETURN",
+                 "WAIT_VIEW=library,15000", "WAIT_MS=200"),
+                env_extra={"NK_UI_TEST_DOCUMENTS": str(discs)}, timeout=120.0)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        views = [frame["view"] for frame in frames]
+        self.assertIn("supported", views, run["stdout"])
+        card = [frame for frame in frames if frame["view"] == "supported"]
+        self.assertGreater(len(card), 5, "the card stayed up for several frames")
+        self.assertNotIn("error", views, run["stdout"])
+        self.assertEqual(frames[-1]["view"], "library", run["stdout"])
+        library = run["library"]
+        assert isinstance(library, dict)
+        added = [game for game in library["games"] if game["disc_id"] == "TEST00002"]
+        self.assertEqual(len(added), 1, "Add stored the imported game")
+        imported = Path(added[0]["iso_path"]).name
+        self.assertEqual(imported, "document.iso")
+        self.assertIn(f"imports/{imported}", run["data_folder_files"],
+                      "the imported copy the library names is kept")
+
+    def test_a_finished_document_import_waits_behind_remove(self) -> None:
+        """#4503 round 3 MEDIUM: an import that finished while Remove from library was
+        asking opened an error card over it and dropped the import. It waits: Remove stays
+        up with Cancel focused, no card opens, and once Remove is answered (Cancel) the
+        import's card opens and Add stores the game."""
+        open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
+        with self.synthetic_discs() as discs:
+            run = self.next_ui_run(
+                "library",
+                ("WAIT_MS=300", "KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT_URI}",
+                 "WAIT_MS=200", *open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                 "RELEASE_DOCUMENT", "WAIT_MS=800", "ASSERT_VIEW=library",
+                 "KEY_ESCAPE", "WAIT_VIEW=supported,15000", "WAIT_MS=200", "KEY_RETURN",
+                 "WAIT_VIEW=library,15000", "WAIT_MS=200"),
+                wait_background=True, timeout=120.0,
+                env_extra={"NK_UI_TEST_DOCUMENTS": str(discs), "NK_UI_TEST_DOCUMENT_HOLD": "1"})
+        stdout = str(run["stdout"])
+        self.assertIn("document held name=document.iso", stdout)
+        self.assertIn("document released", stdout)
+        self.assertNotIn("DISC_IMPORT_FAILED", stdout + str(run["stderr"]))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        asked = [i for i, frame in enumerate(frames) if frame["next_route"] == self.ROUTE_REMOVE]
+        self.assertTrue(asked, stdout)
+        card = [i for i, frame in enumerate(frames) if frame["view"] == "supported"]
+        self.assertTrue(card, stdout)
+        self.assertGreater(card[0], asked[-1], "the card opened only after Remove was answered")
+        self.assertNotIn("error", [frame["view"] for frame in frames], stdout)
+        self.assertEqual(frames[asked[-1]]["next_focus"], self.REMOVE_CANCEL)
+        library = run["library"]
+        assert isinstance(library, dict)
+        self.assertIn("TEST00002", [game["disc_id"] for game in library["games"]])
+
+    def test_library_page_keys_work_as_on_main_on_both_library_views(self) -> None:
+        """#4503 round 3 HIGH, half (b): with no question on screen the library page's
+        keys and buttons do what they did before #4503, on the library and on the library a
+        finished setup shows (ready_library): '/' and the pad's West open Find, which O and
+        its text type into (no picker); Enter on the heading's FIND opens it; O opens the
+        picker; S and Start open Settings; F12 opens the developer log."""
+        for view, options in (("library", {"library_titles": 4}), ("ready", {})):
+            def run(events: tuple[str, ...], view: str = view,
+                    options: dict[str, object] = options, **extra: object) -> dict[str, object]:
+                result = self.next_ui_run(view, ("WAIT_MS=1000", *events),
+                                          timeout=120.0, **options, **extra)
+                frames = result["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[0]["view"],
+                                 "library" if view == "library" else "ready_library")
+                return result
+            with self.subTest(view=view, entry="slash then O"):
+                typed = run(("KEY_SLASH", "WAIT_MS=100", "KEY_O", "TEXT=o", "WAIT_MS=100"))
+                self.assertEqual(self.find_states(typed), ["", "o"], typed["stdout"])
+                self.assertEqual(typed["frames"][-1]["picker"], "0")
+            with self.subTest(view=view, entry="pad West then O"):
+                typed = run(("PAD_WEST", "WAIT_MS=100", "KEY_O", "TEXT=o", "WAIT_MS=100"))
+                self.assertEqual(self.find_states(typed), ["", "o"], typed["stdout"])
+                self.assertEqual(typed["frames"][-1]["picker"], "0")
+            with self.subTest(view=view, entry="FIND button"):
+                pressed = run((*self.TO_FIND_BUTTON, "KEY_RETURN", "WAIT_MS=100", "TEXT=o",
+                               "WAIT_MS=100"))
+                trail = self.focus_trail(pressed)
+                self.assertIn(self.FIND, trail, "FIND had the focus")
+                self.assertNotIn(str(0x1006), trail, "Enter went to FIND, not to SORT")
+                self.assertEqual(self.find_states(pressed)[-1:], ["o"], pressed["stdout"])
+            with self.subTest(view=view, entry="O"):
+                self.assertEqual(run(("KEY_O", "WAIT_MS=100"))["frames"][-1]["picker"], "1")
+            for key in ("KEY_S", "PAD_START"):
+                with self.subTest(view=view, entry=key):
+                    self.assertEqual(run((key, "WAIT_MS=200"))["frames"][-1]["view"], "settings")
+            with self.subTest(view=view, entry="F12"):
+                log = run(("KEY_F12", "WAIT_MS=200"), settings={"developer_mode": True})
+                self.assertEqual(log["frames"][-1]["view"], "developer_log")
+
+    def test_s_and_start_open_settings_from_a_game_page(self) -> None:
+        """#4503 round 3 LOW, half (b): S and controller Start open Settings from a game's
+        page with no question on it, as before #4503 (F1 does too)."""
+        open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
+        for key in ("KEY_S", "PAD_START"):
+            with self.subTest(key=key):
+                frames = self.remove_run((*open_first, key, "WAIT_MS=300"))
+                self.assertIn("2", [frame["next_route"] for frame in frames])
+                self.assertEqual(frames[-1]["view"], "settings", str(frames[-3:]))
+
+    def test_an_error_card_holds_a_later_drop_and_pick_until_answered(self) -> None:
+        """#4503 round 3 MEDIUM: an error card on screen is a question. A disc dropped on it,
+        or a picker reply that arrives while it shows, waits: the card and its code stay, and
+        once Back answers it the disc opens on the library (nothing is lost)."""
+        with self.synthetic_discs() as discs:
+            bad, good = discs / "bad.iso", discs / "document.iso"
+            for entry, events in (
+                    ("drop", (f"DROP_FILE={bad}", "WAIT_MS=500", f"DROP_FILE={good}")),
+                    ("pick", ("KEY_O", "WAIT_MS=100", f"DROP_FILE={bad}", "WAIT_MS=500",
+                              f"PICK_FILE={good}"))):
+                with self.subTest(entry=entry):
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_MS=300", *events, "WAIT_MS=500", "ASSERT_VIEW=error",
+                         "KEY_ESCAPE", "WAIT_VIEW=supported,15000", "WAIT_MS=100"),
+                        timeout=120.0)
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    views = [frame["view"] for frame in frames]
+                    first_error = views.index("error")
+                    card = views.index("supported")
+                    self.assertTrue(all(frame["view"] == "error" and frame["error"] == "ISO_CORRUPT"
+                                        for frame in frames[first_error:card]), run["stdout"])
+                    self.assertIn("assert_view result=PASS actual=error", str(run["stdout"]),
+                                  "the card was still up when Back answered it")
+                    self.assertEqual(self.selected_isos(run), ["bad.iso", "document.iso"])
+
+    def test_back_answers_an_error_card_over_a_find_box(self) -> None:
+        """#4503 round 3 MEDIUM: a find box left open behind an error card took the first
+        Escape, so the card needed two. The box behind it takes no key: one Escape answers
+        the card, and the box is there again with its text on the library."""
+        with self.synthetic_discs() as discs:
+            run = self.next_ui_run(
+                "library",
+                ("WAIT_MS=1000", "KEY_SLASH", "WAIT_MS=100", "TEXT=abc", "WAIT_MS=100",
+                 f"DROP_FILE={discs / 'bad.iso'}", "WAIT_MS=500", "ASSERT_VIEW=error",
+                 "KEY_ESCAPE", "WAIT_MS=300"),
+                library_titles=4, timeout=120.0)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn("error", [frame["view"] for frame in frames])
+        self.assertEqual(frames[-1]["view"], "library", run["stdout"])
+        self.assertEqual(self.find_states(run)[-1], "abc", "the box kept its text")
+
+    def test_first_launch_nickname_question_holds_drops_and_the_log(self) -> None:
+        """#4503 round 3 MEDIUM: the first-launch nickname question is a question. A disc
+        dropped while it asks waits, and F12 (developer mode) opens no log behind it; once
+        Skip answers it, the dropped disc opens."""
+        with self.synthetic_discs() as discs:
+            run = self.next_ui_run(
+                "nickname-prompt",
+                ("WAIT_MS=300", f"DROP_FILE={discs / 'document.iso'}", "WAIT_MS=500",
+                 "KEY_F12", "WAIT_MS=300", "ASSERT_VIEW=library", "KEY_ESCAPE",
+                 "WAIT_VIEW=supported,15000", "WAIT_MS=100"),
+                settings={"developer_mode": True}, timeout=120.0)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        views = [frame["view"] for frame in frames]
+        self.assertNotIn("developer_log", views, run["stdout"])
+        skipped = run["settings"]
+        assert isinstance(skipped, dict)
+        self.assertIs(skipped.get("nickname_asked"), True)
+        self.assertEqual(views[-1], "supported", "the held disc opened after Skip")
+        self.assertEqual(self.selected_isos(run), ["document.iso"])
+
+    def test_a_late_apk_reply_never_replaces_another_card(self) -> None:
+        """#4503 round 3 MEDIUM: Build for Android's Choose APK answered after the dialog
+        closed, while an error card asked, replaced that card with its own. The reply waits
+        behind the card, and once the dialog that asked is gone it is not used."""
+        long_apk = "C:/" + "a" * 600 + ".apk"  # longer than NK_MAX_PATH: the picker's error
+        to_android = ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300",
+                      "KEY_DOWN", "WAIT_MS=80", "KEY_DOWN", "WAIT_MS=80")
+        with self.synthetic_discs() as discs:
+            run = self.next_ui_run(
+                "library",
+                (*to_android, "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200",
+                 "KEY_ESCAPE", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=300",
+                 f"DROP_FILE={discs / 'bad.iso'}", "WAIT_MS=500", f"PICK_FILE={long_apk}",
+                 "WAIT_MS=500", "ASSERT_VIEW=error", "KEY_ESCAPE", "WAIT_MS=500"),
+                wait_background=True, library_titles=1, timeout=120.0)
+        stdout = str(run["stdout"])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(self.ROUTE_ANDROID, [frame["next_route"] for frame in frames])
+        self.assertIn("pick_file answered", stdout)
+        errors = {frame["error"] for frame in frames if frame["view"] == "error"}
+        self.assertEqual(errors, {"ISO_CORRUPT"}, stdout)
+        self.assertEqual(frames[-1]["view"], "library", stdout)
+
+    def test_function_keys_and_the_credits_code_leave_router_questions_alone(self) -> None:
+        """#4503 round 3 LOWs: F12 opens no developer log over Stop Game or a Saves card's
+        Restore question, and the hidden credits code opens no Love All over Remove from
+        library, from the keyboard or a pad."""
+        with self.subTest(question="stop"):
+            run = self.run_player(
+                "ready",
+                ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300",
+                 "KEY_F12", "WAIT_MS=300", "ASSERT_VIEW=ready_library", "CLOSE", "CLOSE"),
+                post_build_ready=True, wait_background=True, settings={"developer_mode": True},
+                env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006",
+                           "NK_UI_TEST_MESSAGEBOX_FAIL": "1"})
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            self.assertIn(self.STOP_ROUTE, [frame["next_route"] for frame in frames])
+            self.assertNotIn("developer_log", [frame["view"] for frame in frames])
+        with self.subTest(question="saves restore"):
+            run = self.next_ui_run(
+                "library",
+                ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200",
+                 "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200", "KEY_F12",
+                 "WAIT_MS=300", "ASSERT_VIEW=library"),
+                save_backups={"TEST00005": ("TEST00005-saves-20261104-140501.zip",)},
+                settings={"developer_mode": True})
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            self.assertEqual(frames[-1]["next_route"], "8")
+            self.assertNotIn("developer_log", [frame["view"] for frame in frames])
+        open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
+        for name, code in (("keys", self.SECRET_KEYS), ("pad", self.SECRET_PAD)):
+            with self.subTest(question="remove", code=name):
+                frames = self.remove_run((*open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN",
+                                          "WAIT_MS=200", *code, "WAIT_MS=500"))
+                routes = [frame["next_route"] for frame in frames]
+                self.assertIn(self.ROUTE_REMOVE, routes)
+                self.assertNotIn(self.LOVE_ALL_ROUTE, routes, "Love All opened over Remove")
+
+    def test_drops_held_by_a_question_all_open_in_order(self) -> None:
+        """#4503 round 3 LOW: a second drop while Remove from library asked replaced the
+        first one, which never opened. Both wait, and open in order once Remove is
+        answered. A drop SDL brackets across frames opens each file once, after the
+        drop is whole."""
+        open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
+        with self.synthetic_discs() as discs:
+            good, bad = discs / "document.iso", discs / "bad.iso"
+            with self.subTest(drop="two drops behind Remove"):
+                run = self.next_ui_run(
+                    "library",
+                    (*open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                     f"DROP_FILE={good}", "WAIT_MS=300", f"DROP_FILE={bad}", "WAIT_MS=300",
+                     "ASSERT_VIEW=library", "KEY_ESCAPE", "WAIT_VIEW=supported,15000",
+                     "WAIT_MS=100", "KEY_ESCAPE", "WAIT_VIEW=error,15000", "WAIT_MS=100"),
+                    wait_background=True, timeout=120.0)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn(self.ROUTE_REMOVE, [frame["next_route"] for frame in frames])
+                self.assertEqual(self.selected_isos(run), ["document.iso", "bad.iso"])
+                self.assertEqual(frames[-1]["error"], "ISO_CORRUPT")
+            with self.subTest(drop="bracketed across frames"):
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=300", "DROP_BEGIN", f"DROP_FILE={bad}", "WAIT_MS=300",
+                     f"DROP_FILE={good}", "DROP_COMPLETE", "WAIT_VIEW=error,15000",
+                     "WAIT_MS=100", "KEY_ESCAPE", "WAIT_VIEW=supported,15000", "WAIT_MS=100"),
+                    timeout=120.0)
+                self.assertEqual(self.selected_isos(run), ["bad.iso", "document.iso"])
+
     def test_next_ui_wizard_options_step_switches_and_skip(self) -> None:
         # The one switch sits above the buttons: Up from Continue reaches Developer
         # mode. Online mode has no switch until the feature exists (#2007).

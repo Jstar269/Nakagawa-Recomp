@@ -64,7 +64,8 @@ enum {
     PLAYER_UI_TEST_ACTION_ASSERT_DEVICE_RESETS = -20261120,
     PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN = -20261204,
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE = -20261208,
-    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN = -20261211
+    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN = -20261211,
+    PLAYER_UI_TEST_ACTION_RELEASE_DOCUMENT = -20261215
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -213,6 +214,14 @@ void player_ui_test_report_post_build_validation(int status, const char *reason,
 void player_ui_test_report_post_build_transition(PlayerApp *app, const char *disc_id,
                                                  int current_index);
 void player_ui_test_hold_disc_check(void);
+/* The UI tests' document provider (#4503). With NK_UI_TEST_DOCUMENTS=<folder>, a picked
+   content:// document whose import name is <name> is read from <folder>/<name>, so a desktop
+   test drives a whole document import: its worker, the verified staging, its completion, the
+   disc card and Add. With NK_UI_TEST_DOCUMENT_HOLD=1 the worker first waits until the script's
+   RELEASE_DOCUMENT, or until the import is cancelled. False when no folder is set: the
+   document is opened as the host opens it. */
+bool player_ui_test_document(const char *name, char *out, size_t out_size,
+                             bool (*cancelled)(void *ctx), void *ctx);
 /* The host file picker, answered by the script's PICK_FILE=<path> the way SDL answers it: the
    callback runs on a thread of its own, as SDL's dialog thread calls it on Windows. False, and
    the picker stays open, until the script has picked a file. */
@@ -338,6 +347,11 @@ static inline void player_ui_test_report_post_build_transition(PlayerApp *app,
     (void)app; (void)disc_id; (void)current_index;
 }
 static inline void player_ui_test_hold_disc_check(void) {}
+static inline bool player_ui_test_document(const char *name, char *out, size_t out_size,
+                                           bool (*cancelled)(void *ctx), void *ctx) {
+    (void)name; (void)out; (void)out_size; (void)cancelled; (void)ctx;
+    return false;
+}
 static inline bool player_ui_test_answer_picker(SDL_DialogFileCallback callback,
                                                 void *userdata) {
     (void)callback; (void)userdata;

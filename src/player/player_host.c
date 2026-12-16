@@ -7,6 +7,7 @@
 
 #include "player_host.h"
 #include "player_state.h"
+#include "player_ui_test.h"
 #include "setup_staging.h"
 #include "nk_launch.h"
 #include "nk_platform.h"
@@ -337,7 +338,14 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
     if (!named) return false;
     if (options.cancelled && options.cancelled(options.callback_ctx)) return false;
 
-    SDL_IOStream *io = SDL_IOFromFile(uri, "rb");
+    /* The UI tests' document provider stands in for the host's (player_ui_test.h); the
+       shipped player opens the document itself. */
+    char test_document[NK_MAX_PATH];
+    const char *open_path = player_ui_test_document(filename, test_document,
+                                                    sizeof(test_document), options.cancelled,
+                                                    options.callback_ctx)
+        ? test_document : uri;
+    SDL_IOStream *io = SDL_IOFromFile(open_path, "rb");
     if (!io) {
         if (error && error_size) {
             snprintf(error, error_size, "Nakagawa could not open the picked file (%s).", SDL_GetError());

@@ -1417,6 +1417,8 @@ struct PlayerApp {
     size_t drop_count;       /* queued disc images, in drop order */
     size_t drop_next;        /* the next queued image to open */
     size_t drop_seen;        /* every file this batch has seen */
+    size_t drop_held;        /* images an earlier drop left unopened, kept ahead of this batch */
+    bool drop_held_by_question; /* a question held the queue open: the next drop keeps it */
     bool drop_active;        /* between player_app_drop_begin and player_app_drop_finish */
     char drop_notice[256];
     bool drop_notice_visible; /* the library has shown it; leaving the library clears it */

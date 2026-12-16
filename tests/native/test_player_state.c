@@ -4416,6 +4416,40 @@ static void test_dropped_files_are_queued_and_summarised(void) {
     player_app_drop_finish(app);
     player_app_drop_discard(app, "a game is being set up");
     assert(app->drop_notice[0] == '\0' && !player_app_drop_take(app, path, sizeof(path)));
+
+    /* A question held a drop (#4503): the next drop keeps its images first, in order, adds
+       its own after them up to the queue's limit, and names the rest as not taken. */
+    app->active_view = VIEW_LIBRARY;
+    player_app_drop_begin(app);
+    player_app_drop_add(app, one);
+    player_app_drop_add(app, two);
+    player_app_drop_finish(app);
+    app->drop_held_by_question = true; /* main.c's player_finish_drop, a question up */
+    player_app_drop_begin(app);
+    for (unsigned i = 0; i < PLAYER_DROP_QUEUE_MAX; i++) player_app_drop_add(app, upper);
+    player_app_drop_finish(app);
+    assert(app->drop_count == PLAYER_DROP_QUEUE_MAX);
+    assert(strstr(app->drop_notice, "16 files were dropped") != NULL);
+    assert(strstr(app->drop_notice, "drop the other 2 again") != NULL);
+    assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, one) == 0);
+    assert(!app->drop_held_by_question);
+    assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, two) == 0);
+    for (unsigned i = 2; i < PLAYER_DROP_QUEUE_MAX; i++) {
+        assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, upper) == 0);
+    }
+    assert(!player_app_drop_take(app, path, sizeof(path)));
+    /* With no question holding it, a new drop replaces what is left, as it always has. */
+    player_app_drop_begin(app);
+    player_app_drop_add(app, one);
+    player_app_drop_add(app, two);
+    player_app_drop_finish(app);
+    assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, one) == 0);
+    player_app_drop_begin(app);
+    player_app_drop_add(app, upper);
+    player_app_drop_add(app, upper);
+    player_app_drop_finish(app);
+    assert(app->drop_count == 2u);
+    assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, upper) == 0);
     free(app);
     printf("[PLAYER_STATE_TEST] dropped files are queued and summarised PASS\n");
 }

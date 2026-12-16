@@ -208,6 +208,8 @@ static int player_ui_test_music_state(const char *name) {
 static char s_ui_test_pick[1024];
 static int s_ui_test_pick_count;
 static bool s_ui_test_pick_pending;
+/* RELEASE_DOCUMENT: a held document import may go on (player_ui_test_document). */
+static SDL_AtomicInt s_ui_test_document_released;
 static SDL_AtomicInt s_ui_test_cheat_db_background;
 static SDL_ThreadID s_ui_test_main_thread;
 
@@ -491,6 +493,12 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_ASSERT_CONSENT;
         event->user.windowID = (Uint32)item_count;
         event->user.timestamp = total_bytes;
+        return 1;
+    }
+    if (strcmp(token, "RELEASE_DOCUMENT") == 0) {
+        /* A held document import (NK_UI_TEST_DOCUMENT_HOLD) may read its document now. */
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_RELEASE_DOCUMENT;
         return 1;
     }
     if (strcmp(token, "DROP_BEGIN") == 0 || strcmp(token, "DROP_COMPLETE") == 0) {
@@ -1816,6 +1824,10 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                    g_ui_test_wait_package_failure_disc,
                    g_ui_test_wait_package_failure_target);
         } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_RELEASE_DOCUMENT) {
+            SDL_SetAtomicInt(&s_ui_test_document_released, 1);
+            printf("[PLAYER_UI_TEST] document released\n");
+        } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_INVALIDATE_PACKAGE_CACHE) {
             player_app_runtime_package_cache_invalidate(app);
             printf("[PLAYER_UI_TEST] invalidate_package_cache generation=%llu\n",
@@ -2290,6 +2302,28 @@ bool player_ui_test_answer_picker(SDL_DialogFileCallback callback, void *userdat
 void player_ui_test_report_pick_taken(const char *what) {
     printf("[PLAYER_UI_TEST] pick_taken what=%s main_thread=%d\n", what ? what : "none",
            SDL_GetCurrentThreadID() == s_ui_test_main_thread ? 1 : 0);
+}
+
+bool player_ui_test_document(const char *name, char *out, size_t out_size,
+                             bool (*cancelled)(void *ctx), void *ctx) {
+    const char *folder = getenv("NK_UI_TEST_DOCUMENTS");
+    const char *hold = getenv("NK_UI_TEST_DOCUMENT_HOLD");
+    if (!folder || !folder[0] || !name || !out || out_size == 0) return false;
+    int n = snprintf(out, out_size, "%s/%s", folder, name);
+    if (n < 0 || (size_t)n >= out_size) {
+        out[0] = '\0'; /* nothing to open: the import fails as an unreadable document */
+        return true;
+    }
+    if (hold && strcmp(hold, "1") == 0) {
+        printf("[PLAYER_UI_TEST] document held name=%s\n", name);
+        fflush(stdout);
+        /* The script's RELEASE_DOCUMENT, or the import's own cancel, ends the hold. */
+        while (!SDL_GetAtomicInt(&s_ui_test_document_released) &&
+               !(cancelled && cancelled(ctx))) {
+            SDL_Delay(5);
+        }
+    }
+    return true;
 }
 
 void player_ui_test_hold_disc_check(void) {
