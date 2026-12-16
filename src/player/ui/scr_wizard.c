@@ -374,7 +374,8 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                         nk_ui_text(ui, base + 3u,
                                    nk_ui_text_clamp(ui, safe_text(check->message, ""), &msg,
                                                     inner - 32.0f - status_w - name_w -
-                                                        2.0f * NK_UI_SPACE_3, 1), &msg);
+                                                        2.0f * NK_UI_SPACE_3,
+                                                    model->logical_height >= 720.0f ? 2 : 1), &msg);
                         nk_ui_end_container(ui);
                     }
                 }

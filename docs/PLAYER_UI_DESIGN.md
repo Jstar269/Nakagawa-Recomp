@@ -749,10 +749,11 @@ in the dialog card the wizard and error screens use, 820 px wide. A status pill 
 `info`, CAN'T PLAY YET or NOT ON THE LIST YET `error`) with the disc ID and YOUR DISC (or BETA / UNOFFICIAL) tags; the game's name in
 `TITLE` ("PSP game" when the disc has none); one `BODY` lead saying what Nakagawa can do with it; then the checks in an
 inset box, one row each: the status word in its colour (132 px), what was checked (124 px), and the sentence in
-`muted`, two lines of it from a 680 px tall window and one below that. Every row is a player sentence from
-`player_preflight_plain_message`, never the developer message, which stays in the log. Only a check that keeps the disc
-out of the library is `error`; anything still to do (not built yet, PSP fonts missing) is `warning`, so nothing red
-sits beside ADD TO LIBRARY. A disc this version cannot use is not offered to the library: its reason replaces the
+`muted`, two lines of it from a 680 px tall window and one below that. Verify allows two lines from 720 px.
+On both screens, NOT BUILT YET, CHECKED LATER and missing or stand-in fonts use `muted`. Fonts shows the game
+page's short note. Settings > PSP fonts keeps the full list. A check the player can act on, such as an unreadable
+font import, uses `warning`. Only a check that keeps the disc out of the library uses `error`.
+A disc this version cannot use is not offered to the library: its reason replaces the
 lead's second line and the card offers CHOOSE ANOTHER DISC and BACK. While the disc is read, the card shows its path,
 an indeterminate bar and CANCEL. The whole card fits the 960 x 540 minimum window.
 
