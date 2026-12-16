@@ -93,22 +93,22 @@ These figures describe those runs only.
 **Playable.** Earlier tests covered full matches and Story Mode. Sound effects can drop out while the game
 loads. Ace targets 60 game updates a second and remains Experimental pending the timing checks.
 
-TODO(freeze): Report frames per second on the named PC from first serve through three points in the v0.1.0 Authentic run (#1296).
+**Pending measurement (fill before the freeze lands):** Report frames per second on the named PC from first serve through three points in the v0.1.0 Authentic run (#1296).
 
-TODO(freeze): Report pass or fail for sound gaps during loading in the v0.1.0 audio run (#1296).
+**Pending measurement (fill before the freeze lands):** Report pass or fail for sound gaps during loading in the v0.1.0 audio run (#1296).
 
-TODO(freeze): Give the v0.1.0 idle-PC Ace update rates for menus, title and matches, event timing and Experimental verdict (#1732).
+**Pending measurement (fill before the freeze lands):** Give the v0.1.0 idle-PC Ace update rates for menus, title and matches, event timing and Experimental verdict (#1732).
 
-TODO(freeze): Give the v0.1.0 font comparison with the PPSSPP software renderer, labelled "PPSSPP-derived, not PSP-measured" (#1300).
+**Pending measurement (fill before the freeze lands):** Give the v0.1.0 font comparison with the PPSSPP software renderer, labelled "PPSSPP-derived, not PSP-measured" (#1300).
 
-TODO(freeze): Count remaining title-specific code in the frozen source and confirm the patch count on the v0.1.0 game run (#363).
+**Pending measurement (fill before the freeze lands):** Count remaining title-specific code in the frozen source and confirm the patch count on the v0.1.0 game run (#363).
 
 ### LittleBigPlanet (UCUS-98744)
 
 **Experimental.** Disc 2.00 reached the start of the first tutorial in an earlier test. Disc 1.00 stays on
 the loading screen with a save from 2.00. Whether a PSP behaves the same way is unknown.
 
-TODO(freeze): Record the v0.1.0 disc 2.00 launcher run's rating, furthest point, frame rate and actual `COMPAT_PATCH_REPORT: fired` count (#1892).
+**Pending measurement (fill before the freeze lands):** Record the v0.1.0 disc 2.00 launcher run's rating, furthest point, frame rate and actual `COMPAT_PATCH_REPORT: fired` count (#1892).
 
 ## Android ARM64 (Experimental)
 
