@@ -1951,6 +1951,8 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
     }
     model.scope_title = input_settings_is_title_scope(input);
     model.offer_scope = player_app_selected_disc_id(app) != NULL;
+    model.offer_touch_pad = nk_platform_host_kind() == NK_HOST_ANDROID;
+    model.touch_pad_on = !input->profile.touch_pad_off;
     if (model.scope_title) {
         snprintf(player->pad_scope, sizeof(player->pad_scope), NK_UI_STR(ADAPTER_CONTROL_SCOPE_GAME),
                  input_settings_scope_label(input));

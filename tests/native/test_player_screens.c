@@ -927,6 +927,10 @@ static const PlayerUiBindingGlyph k_stick_key_glyphs[PLAYER_UI_CONTROLLER_STICK_
 #undef GLYPH
 #undef NO_GLYPH
 
+/* The Android touch pad button on the Controls page (#4239): -1 not offered (a desktop host),
+   0 offered and Off, 1 offered and On. */
+static int g_flow_touch_pad = -1;
+
 static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     PlayerUiControllerModel pad;
     /* The keyboard keys: a game's own with Start waiting, or the global ones with aiming on. */
@@ -1011,6 +1015,14 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     } else if (which == FLOW_CALIBRATE_RESULT) {
         pad.live_count = 3u;
     }
+    int touch_pad = g_flow_touch_pad;
+#ifdef NK_UI_PSEUDO_LAYOUT_TEST
+    /* Both Android button labels, Off with its hint in the widest row (with mouse aim). */
+    if (which == FLOW_CONTROLLER_GAME) touch_pad = 1;
+    if (which == FLOW_CONTROLLER_KEYS) touch_pad = 0;
+#endif
+    pad.offer_touch_pad = touch_pad >= 0;
+    pad.touch_pad_on = touch_pad == 1;
     pad.logical_width = g_flow_width;
     pad.logical_height = g_flow_height;
     return player_ui_screen_controller(ui, &pad);
@@ -5841,12 +5853,116 @@ static NkUiId flow_focus_after_moves(FlowCase which, NkUiId from, const NkUiNavD
     return focused;
 }
 
+/* #4239: the Android touch pad button. A desktop Controls page has none; on Android it names
+   the state, sits next to the device choices, returns the op that flips the setting, and with
+   the pad Off the page says how
+   to turn it back on from a game, whole at 960 x 540 with 150 % text. */
+static void test_controller_touch_pad(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const NkUiNavDir right[] = {NK_UI_DIR_RIGHT};
+    static const NkUiNavDir left[] = {NK_UI_DIR_LEFT};
+    static const NkUiNavDir down[] = {NK_UI_DIR_DOWN};
+    const NkUiId pad_id = PLAYER_UI_ID_CONTROLLER_TOUCH_PAD;
+    int saved_text_size_pct = g_flow_text_size_pct;
+
+    g_flow_touch_pad = -1;
+    CHECK(activate_flow_button(pad_id, FLOW_CONTROLLER_GAME).kind == PLAYER_UI_ACTION_NONE &&
+              !flow_case_shows(FLOW_CONTROLLER_GAME, 960, 540, "TOUCH PAD"),
+          "a desktop Controls page offers the touch pad button");
+    for (int on = 0; on <= 1; ++on) {
+        g_flow_touch_pad = on;
+        CHECK(controller_op_is(activate_flow_button(pad_id, FLOW_CONTROLLER_GAME),
+                               PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD, 0u),
+              "the touch pad button does not return the op that flips it");
+        CHECK(flow_case_shows(FLOW_CONTROLLER_GAME, 960, 540,
+                              on ? "TOUCH PAD: ON" : "TOUCH PAD: OFF") &&
+                  !flow_case_shows(FLOW_CONTROLLER_GAME, 960, 540,
+                                   on ? "TOUCH PAD: OFF" : "TOUCH PAD: ON"),
+              "the touch pad button does not say On or Off as the model does");
+        CHECK(flow_focus_after_moves(FLOW_CONTROLLER_GAME, PLAYER_UI_ID_CONTROLLER_SHOW_KEYBOARD,
+                                     right, 1u) ==
+                  pad_id &&
+                  flow_focus_after_moves(FLOW_CONTROLLER_GAME, pad_id, left, 1u) ==
+                      PLAYER_UI_ID_CONTROLLER_SHOW_KEYBOARD,
+              "Left and Right do not move between Keyboard and the touch pad");
+        CHECK(flow_focus_after_moves(FLOW_CONTROLLER_GAME, PLAYER_UI_ID_CONTROLLER_CALIBRATE, down,
+                                     1u) == PLAYER_UI_ID_CONTROLLER_BACK,
+              "Down from Calibrate no longer reaches Back with the touch pad button shown");
+        CHECK(flow_case_shows(FLOW_CONTROLLER_GAME, 960, 540, "Quit to library, then Settings > Controls.") == !on,
+              "the touch pad hint does not show exactly when the pad is Off");
+    }
+    g_flow_touch_pad = 0;
+    g_flow_text_size_pct = 150;
+    CHECK(flow_case_fits(FLOW_CONTROLLER_GAME, 960, 540, dump, sizeof(dump)) &&
+              flow_case_fits(FLOW_CONTROLLER_KEYS, 960, 540, dump, sizeof(dump)) &&
+              flow_case_shows(FLOW_CONTROLLER_GAME, 960, 540,
+                              NK_UI_EN_CONTROLLER_TOUCH_PAD_OFF_HINT),
+          "the touch pad Off page does not fit 960 x 540 at 150% text");
+
+    /* The button takes no room from what the page has to say: a binding conflict names both
+       controls, and a key capture says how to stop, whole beside or under the button. With
+       the pad Off the hint is whole too, and in every launcher window and at every height
+       just above where the page takes its tall layout, nothing runs off the window. */
+    {
+        static const struct { int w; int h; } windows[] = {
+            {1280, 720}, {960, 540}, {1366, 705}, {853, 480}, {1920, 1080}
+        };
+        static const struct { int w; int from; int to; } bands[] = {
+            {960, 540, 600}, {1280, 700, 860}
+        };
+        static const int text_sizes[] = {100, 125, 150};
+        static const struct { FlowCase which; const char *status; } pages[] = {
+            {FLOW_CONTROLLER_GAME, "Conflict: Y (Triangle) bound to both Triangle and Square"},
+            {FLOW_CONTROLLER_KEYS, "Press the key for Start. 5 s left; Esc stops."}
+        };
+        char message[240];
+        for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+            g_flow_text_size_pct = text_sizes[t];
+            for (int on = 0; on <= 1; ++on) {
+                g_flow_touch_pad = on;
+                for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+                    for (size_t s = 0u; s < sizeof(windows) / sizeof(windows[0]); ++s) {
+                        const int w = windows[s].w, h = windows[s].h;
+                        (void)snprintf(message, sizeof(message),
+                                       "touch pad %s: \"%s\" is not whole, or the page does not "
+                                       "fit, at %d x %d with %d%% text",
+                                       on ? "On" : "Off", pages[p].status, w, h, text_sizes[t]);
+                        CHECK(flow_case_fits(pages[p].which, w, h, dump, sizeof(dump)) &&
+                                  dump_says(dump, pages[p].status) &&
+                                  (on ||dump_says(dump, NK_UI_EN_CONTROLLER_TOUCH_PAD_OFF_HINT)) &&
+                                  hint_bar_whole(pages[p].which, w, h),
+                              message);
+                    }
+                    for (size_t b = 0u; b < sizeof(bands) / sizeof(bands[0]); ++b) {
+                        int misfit = 0;
+                        for (int h = bands[b].from; h <= bands[b].to && misfit == 0; ++h) {
+                            if (!flow_case_fits(pages[p].which, bands[b].w, h, NULL, 0u) ||
+                                !hint_bar_whole(pages[p].which, bands[b].w, h)) {
+                                misfit = h;
+                            }
+                        }
+                        (void)snprintf(message, sizeof(message),
+                                       "touch pad %s: the %s page runs off a %d x %d window at "
+                                       "%d%% text",
+                                       on ? "On" : "Off",
+                                       pages[p].which == FLOW_CONTROLLER_KEYS ? "keyboard"
+                                                                              : "controller",
+                                       bands[b].w, misfit, text_sizes[t]);
+                        CHECK(misfit == 0, message);
+                    }
+                }
+            }
+        }
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+    g_flow_touch_pad = -1;
+}
+
 /* #1791: mouse aiming on the Controls page. With the keyboard keys shown, a button under
    the stick card says whether it is on and opens its settings, which replace the cards: the
-   switch, the speed and the
-   smoothing in steps, each direction's inversion, and Done. Every control returns the op
-   main.c runs through input_settings, a move reaches every control, and each page shows
-   every word whole in every launcher window at every text size. */
+   switch, the speed and the smoothing in steps, each direction's inversion, and Done.
+   Every control returns the op main.c runs through input_settings, a move reaches every
+   control, and each page shows every word whole in every launcher window at every text size. */
 static void test_controller_mouse_aim(void) {
     static char dump[CASE_DUMP_CAP];
     static const struct { NkUiId id; PlayerUiControllerOp op; const char *what; } controls[] = {
@@ -14377,6 +14493,7 @@ int main(int argc, char **argv) {
     test_controller_and_developer_log_pages();
     test_controller_keyboard_page();
     test_controller_mouse_aim();
+    test_controller_touch_pad();
     test_controller_binding_glyphs();
     test_version_line();
     test_design_system_layout();

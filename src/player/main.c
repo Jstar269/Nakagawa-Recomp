@@ -2890,6 +2890,9 @@ static void player_ui_controller_apply(PlayerApp *app, PlayerUiControllerOp op,
                 (void)input_settings_toggle_scope(input, player_app_selected_disc_id(app));
             }
             break;
+        case PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD:
+            input_settings_toggle_touch_pad(input);
+            break;
         case PLAYER_UI_CONTROLLER_CALIBRATION_FINISH:
             (void)input_settings_finish_calibration_extremes(input);
             break;

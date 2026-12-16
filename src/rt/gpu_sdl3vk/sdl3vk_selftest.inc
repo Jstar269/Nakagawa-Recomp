@@ -2276,6 +2276,105 @@ static int sdl3vk_touch_controls_selftest(void) {
 #endif
     s_touch_routed = 1;
 
+    /* Like the launcher, hand the runtime a flattened mapping for this game and the global
+     * mapping for a different game. The window and SDL event path must agree about each. */
+    {
+        static NkInputProfileFile doc;
+        const char *path = "selftest_touch_profile.json";
+        const char *game_off = "TEST00001";
+        char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
+        nk_input_profile_file_init_default(&doc);
+        NkInputProfile off = doc.global;
+        off.touch_pad_off = true;
+        TOUCH_CHECK(nk_input_profile_file_set_title(&doc, game_off, &off, diag, sizeof(diag)) == NK_OK,
+                    "cannot set up this game's touch pad Off: %s", diag);
+        profile_test_setenv("NK_INPUT_PROFILE", path);
+        for (int on = 0; on <= 1; on++) {
+            const char *disc = on ? "TEST00002" : game_off;
+            const NkInputProfile *profile = nk_input_profile_file_resolve(&doc, disc, diag, sizeof(diag));
+            TOUCH_CHECK(nk_input_profile_save(profile, path, diag, sizeof(diag)) == NK_OK,
+                        "cannot save the touch profile for %s: %s", disc, diag);
+            sdl3vk_reset_input_profile();
+            sdl3vk_init_input_profile();
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 15, cross_x, cross_y);
+            seen = mbtn_test_sample(&lx, &ly);
+            NkTouchPadView view;
+            const int drawn = sdl3vk_touch_pad_view(960, 544, &view);
+            TOUCH_CHECK(drawn == on && (!drawn || (view.pressed & cross) != 0),
+                        "saved touch pad %s for %s: drawing was %s", on ? "On" : "Off", disc,
+                        drawn ? "on" : "off");
+            TOUCH_CHECK(seen == (on ? cross : 0u) && lx == 128 && ly == 128,
+                        "saved touch pad %s for %s: PSP got 0x%x, stick %u,%u",
+                        on ? "On" : "Off", disc, seen, (unsigned)lx, (unsigned)ly);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 15, cross_x, cross_y);
+            (void)mbtn_test_sample(&lx, &ly);
+            if (!on) {
+                /* The mouse SDL makes of a finger stays out of mouse aiming with the pad Off
+                 * too: Off stops the pad, it does not turn fingers into a mouse. Aiming is on
+                 * here, so a finger's motion that got through would move the PSP stick; a real
+                 * mouse's motion moving it shows aiming is live. The aim test's clock and grab
+                 * seams make the step one reference poll and keep the pointer free. */
+                NkInputProfile aiming = *profile;
+                aiming.aim.mouse = true;
+                TOUCH_CHECK(nk_input_profile_save(&aiming, path, diag, sizeof(diag)) == NK_OK,
+                            "cannot save the touch pad Off profile with aiming on: %s", diag);
+                sdl3vk_reset_input_profile();
+                sdl3vk_init_input_profile();
+                s_aim_clock_ns = aim_test_clock;
+                s_aim_relative_mode = aim_test_grab;
+                aim_test_now = 1000000000ull;
+                aim_test_step = AIM_REFERENCE_POLL_NS;
+                aim_test_grab_result = true;
+                aim_reset();
+                aim_test_stick(&lx, &ly);
+                TOUCH_CHECK(sdl3vk_get_input_profile()->touch_pad_off &&
+                                sdl3vk_get_input_profile()->aim.mouse,
+                            "the runtime did not load the touch pad Off profile with aiming on");
+                SDL_Event motion;
+                SDL_zero(motion);
+                motion.type = SDL_EVENT_MOUSE_MOTION;
+                motion.motion.which = SDL_TOUCH_MOUSEID;
+                motion.motion.xrel = 40.0f;
+                motion.motion.yrel = -25.0f;
+                const bool queued = SDL_PushEvent(&motion);
+                aim_test_stick(&lx, &ly);
+                TOUCH_CHECK(queued && lx == 128 && ly == 128,
+                            "touch-made mouse motion moved the PSP stick to %u,%u with the pad Off "
+                            "(queued=%d)", (unsigned)lx, (unsigned)ly, queued);
+                aim_test_motion(16.0f, 0.0f);
+                aim_test_stick(&lx, &ly);
+                TOUCH_CHECK(lx == 128 + 127 && ly == 128,
+                            "a real mouse did not aim with the pad Off: stick %u,%u, expected %d,128",
+                            (unsigned)lx, (unsigned)ly, 128 + 127);
+                TOUCH_CHECK(nk_input_profile_save(profile, path, diag, sizeof(diag)) == NK_OK,
+                            "cannot restore the touch pad Off profile: %s", diag);
+                sdl3vk_reset_input_profile();
+                sdl3vk_init_input_profile();
+                aim_test_stick(&lx, &ly);   /* aiming off again: the pointer is given back */
+                aim_reset();
+                s_aim_clock_ns = aim_clock_ns_default;
+                s_aim_relative_mode = aim_relative_mode_default;
+                s_mouse_captured = false;
+                pause_test_back(false);
+                (void)mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_USER,
+                            "Android Back did not reach Pause with the touch pad Off");
+                sdl3vk_set_input_claim(pause_test_sink, &sink);
+                const int before = sink.events;
+                touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 16, cross_x, cross_y);
+                touch_test_finger(SDL_EVENT_FINGER_UP, screen, 16, cross_x, cross_y);
+                (void)mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(sink.events >= before + 2,
+                            "touch did not reach the pause menu with the pad Off");
+                sdl3vk_set_input_claim(NULL, NULL);
+            }
+        }
+        remove(path);
+        profile_test_use_defaults();
+        sdl3vk_reset_input_profile();
+        sdl3vk_init_input_profile();
+    }
+
     /* A touch SDL makes up from a mouse click or a pen is not a finger. */
     {
         const SDL_TouchID made_up[2] = { SDL_MOUSE_TOUCHID, SDL_PEN_TOUCHID };
