@@ -10,9 +10,8 @@
 #include "scr_shared.h"
 #include "player_enhanced_fixture.h"
 #include "nk_ui_image.h"
-#ifdef NK_UI_PSEUDO_LAYOUT_TEST
 #include "launcher_secret.h"
-#endif
+#include "launcher_themes.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -9719,6 +9718,69 @@ static const NkUiDrawCmd *find_command(const NkUiDrawList *list, NkUiId id, int 
     return NULL;
 }
 
+static void test_small_text_colours(void) {
+    const PlayerUiAchievementRow locked = {"First steps", "Finish a lap.", 5u, false, NULL};
+    PlayerUiTitleModel title = {
+        .title = &k_titles[3],
+        .achievements_status = "Set loaded",
+        .achievement_rows = &locked,
+        .achievement_count = 1u,
+        .achievement_total = 2u,
+        .achievements_more = "Showing 1 of 2."
+    };
+    PlayerUiLoveAllModel credits = {1280.0f, 800.0f, false, 1.0e6f};
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (size_t i = 0u; i < launcher_theme_count(); ++i) {
+        NkUiTheme theme;
+        launcher_theme_colors(launcher_theme_at(i), &theme);
+        config.theme = &theme;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create the small text colour test");
+        if (ui == NULL) return;
+        set_test_viewport(ui, 1280, 800);
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &title);
+        const NkUiDrawList *draw = end_frame(ui);
+        CHECK(find_command(draw, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x001005u),
+                           NK_UI_DRAW_TEXT, theme.muted) != NULL,
+              "locked achievement description uses muted text");
+        CHECK(find_command(draw, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x0000D0u),
+                           NK_UI_DRAW_TEXT, theme.muted) != NULL,
+              "achievement overflow note uses muted text");
+        CHECK(enhanced_contrast(theme.muted, theme.surface_raised) >= 4.5,
+              "achievement text reaches 4.5:1 on the card");
+
+        /* Love All opens after another page, as in the launcher, and the host asks for the
+           end of the credits on every frame after the first. After another page the list's
+           size is known only once the page has drawn twice, so the third frame shows the note
+           at the end. */
+        credits.scroll_set = false;
+        for (int frame = 0; frame < 3; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_love_all(ui, &credits);
+            draw = end_frame(ui);
+            credits.scroll_set = true;
+        }
+        NkUiScrollState list;
+        CHECK(nk_ui_scroll_state(ui, player_ui_love_all_list_id(), &list) && list.max_offset > 0.0f &&
+                  list.offset == list.max_offset,
+              "Love All's credits scroll to their end");
+        const NkUiDrawCmd *note = find_command(draw, NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x00A00Du),
+                                               NK_UI_DRAW_TEXT, 0u);
+        /* A missing note fails every check below: no colour reaches 4.5:1. */
+        uint32_t note_rgba = note != NULL ? note->rgba_pm : 0u;
+        CHECK(note != NULL, "Love All draws its credits note at the end of the credits");
+        CHECK(note_rgba == theme.paper, "Love All credits note uses paper text");
+        double wave = (enhanced_luminance(note_rgba) + 0.05) / (NK_UI_WAVES_LUMINANCE_MAX + 0.05);
+        CHECK(enhanced_contrast(note_rgba, theme.surface) >= 4.5 && wave >= 4.5,
+              "Love All credits note reaches 4.5:1 on the ground and the brightest wave");
+        nk_ui_destroy(ui);
+    }
+}
+
 static void test_wizard_summary_fits_the_card(void) {
     static const int widths[] = {960, 1280};
     static const int text_sizes[] = {90, 100, 125, 150};
@@ -14523,6 +14585,7 @@ int main(int argc, char **argv) {
     test_every_screen_fits_the_window();
     test_tall_title_page_scrolls();
     test_title_page_lists_256_achievements();
+    test_small_text_colours();
     test_enhanced_rows_stay_put();
     test_enhanced_target_sizes();
     test_font_note_target_sizes();
