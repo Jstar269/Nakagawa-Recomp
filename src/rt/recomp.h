@@ -2711,6 +2711,14 @@ typedef struct SrPauseHost {
     void (*enter)(void);
     SrPauseFrame (*frame)(void);
     void (*leave)(void);
+    /* A host pump the window system holds (#4335, sched_host_pump_held): audio_hold stops the
+     * output device where it is, from inside the held pump, and audio_release restarts it once
+     * the pump returns. Each returns 1 when the device did stop (is running again), 0 when it did
+     * not; release is called only after a hold that stopped it, and a failed restart is tried once
+     * more. Neither touches the queued audio or any guest state. Both or neither: a host that
+     * supplies only one gets neither called. */
+    int (*audio_hold)(void);
+    int (*audio_release)(void);
 } SrPauseHost;
 extern const SrPauseHost *sr_sched_pause_host;
 /* The window's pause presenter (src/rt/gui.c, C9b). gui_pause_presenter is 1 when the
@@ -2737,7 +2745,14 @@ int      sched_pause_active(void);
 SrPauseSource sched_pause_source(void);
 int      sched_pause_pending(void);
 uint64_t sched_pause_total_ns(void);
-uint64_t sched_pause_count(void);                  /* pauses that have ended */
+uint64_t sched_pause_count(void);                  /* pauses that have ended, window holds included */
+/* Host event pumps (#4335): every call that pumps the window's events is bracketed by enter and
+ * leave. held is called from inside a pump when the window system reports it holds the thread.
+ * Guest pause accounting then runs from the outermost pump's entry to its return; audio can only
+ * stop when the report arrives (SrPauseHost.audio_hold). A pump with no report is guest time. */
+void     sched_host_pump_enter(void);
+void     sched_host_pump_held(void);
+void     sched_host_pump_leave(void);
 uint32_t sr_display_vcount(void);
 
 typedef uint32_t (*HleFn)(CpuState *s);

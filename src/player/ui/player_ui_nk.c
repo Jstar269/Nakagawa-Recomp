@@ -105,6 +105,15 @@ static const PlayerUiCompatibilityRecord s_compatibility_records[] = {
     {"UCUS-98701", "Boots to a named boundary", PLAYER_UI_TIER_PLAYABLE,
      NK_UI_STR(ADAPTER_COMPAT_HST_MATCHES_AND_STORY),
      NK_UI_STR(ADAPTER_COMPAT_HST_LOAD_AUDIO)},
+    /* These reports describe specific runs without assigning a player tier. */
+    {"ULUS10390", "Experimental", PLAYER_UI_TIER_NONE,
+     NK_UI_STR(ADAPTER_COMPAT_ELITE_BESPIN), NK_UI_STR(ADAPTER_COMPAT_ELITE_LIMITS)},
+    {"ULUS-10390", "Experimental", PLAYER_UI_TIER_NONE,
+     NK_UI_STR(ADAPTER_COMPAT_ELITE_BESPIN), NK_UI_STR(ADAPTER_COMPAT_ELITE_LIMITS)},
+    {"UCUS98744", "Experimental", PLAYER_UI_TIER_NONE,
+     NK_UI_STR(ADAPTER_COMPAT_LBP_TUTORIAL), NK_UI_STR(ADAPTER_COMPAT_LBP_SAVE)},
+    {"UCUS-98744", "Experimental", PLAYER_UI_TIER_NONE,
+     NK_UI_STR(ADAPTER_COMPAT_LBP_TUTORIAL), NK_UI_STR(ADAPTER_COMPAT_LBP_SAVE)},
     {"PAC-MAN Championship Edition", "Partially works", PLAYER_UI_TIER_NONE,
      NK_UI_STR(ADAPTER_COMPAT_PACMAN_FIRST_STAGE),
      ""}
@@ -114,6 +123,20 @@ static const PlayerUiCompatibilityRecord s_compatibility_records[] = {
 #define PLAYER_UI_SAVES_LIST_CAP 64u
 /* The graphics preset's note: room for both refusal paragraphs (player_app_graphics_preset_note). */
 #define PLAYER_UI_PRESET_NOTE_CAP 512
+
+/* One title-page inbox check (#4498): its own copy of the game and its own stop. */
+typedef struct PlayerUiInboxJob {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancel;
+    SDL_AtomicInt rechecking; /* the check found a change since `previous` */
+    GameRecord game;
+    char root[NK_MAX_PATH];
+    char library[NK_MAX_PATH]; /* the library file Remove reads again */
+    const char *inbox;
+    NkAndroidInboxReport previous;
+    NkAndroidInboxReport report;
+} PlayerUiInboxJob;
 
 struct PlayerUiNk {
     SDL_Window *window;     /* the launcher window: Settings reads its display's refresh rate */
@@ -125,6 +148,15 @@ struct PlayerUiNk {
     NkUiTextBackend text;
     NkUiSdlInput input;
     NkUiRouter *router;
+    struct {
+        struct PlayerUiInboxJob *job; /* the check running now, or NULL */
+        GameRecord game;              /* the game `report` is for */
+        NkAndroidInboxReport report;
+        bool report_valid;            /* `report` is a finished check of `game` */
+        bool checked_this_visit;      /* a check started on this title-page visit finished */
+        bool visit;                   /* the title page is open */
+        uint64_t next_ms;             /* when to look at the inbox again */
+    } inbox_check;
     NkUiViewport viewport;
     size_t library_page;
     int enhanced_tab;       /* session UI state; never serialized with player settings */
@@ -750,6 +782,13 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
 
 void player_ui_nk_destroy(PlayerUiNk *player) {
     if (player == NULL) return;
+    if (player->inbox_check.job) {
+        /* Bounded: the cancel stops the check's hashing within one read (32 KiB for a
+           package file, 1 MiB for a disc member). */
+        SDL_SetAtomicInt(&player->inbox_check.job->cancel, 1);
+        SDL_WaitThread(player->inbox_check.job->thread, NULL);
+        free(player->inbox_check.job);
+    }
     player_ui_sign_in_wipe(&player->ra_form);
     /* The editor's buffer may still hold a password typed into it. */
     {
@@ -1073,8 +1112,7 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
         case VIEW_INSPECTING: model.kind = PLAYER_UI_DISC_CHECKING; break;
         case VIEW_SUPPORTED_TITLE: model.kind = PLAYER_UI_DISC_SUPPORTED; break;
         case VIEW_EXPERIMENTAL_TITLE:
-            /* A disc on the compatibility list is found, not untested, as its
-               title page's PLAYABLE says. */
+            /* A disc with a recorded result is found even without a rating. */
             model.kind = blocking != NULL ? PLAYER_UI_DISC_BLOCKED
                 : player_ui_unrecorded_experimental(game) ? PLAYER_UI_DISC_UNTESTED
                 : PLAYER_UI_DISC_SUPPORTED;
@@ -1943,6 +1981,8 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
     }
     model.scope_title = input_settings_is_title_scope(input);
     model.offer_scope = player_app_selected_disc_id(app) != NULL;
+    model.offer_touch_pad = nk_platform_host_kind() == NK_HOST_ANDROID;
+    model.touch_pad_on = !input->profile.touch_pad_off;
     if (model.scope_title) {
         snprintf(player->pad_scope, sizeof(player->pad_scope), NK_UI_STR(ADAPTER_CONTROL_SCOPE_GAME),
                  input_settings_scope_label(input));
@@ -3883,17 +3923,9 @@ static const char *player_ui_compatibility_category_label(const char *category) 
     return category;
 }
 
-/* The title's compatibility record: its player tier, what to expect and its
-   known issues, in plain words. Returns the docs/COMPATIBILITY.md category for
-   the developer view. A title with no record gets a sentence for its general
-   state and the tier its category maps to. */
-static const char *player_ui_compatibility_words(const GameRecord *game, const char **expect,
-                                                 const char **known_issues,
-                                                 PlayerUiTier *record_tier) {
-    *expect = NK_UI_STR(ADAPTER_COMPAT_NO_TEST);
-    *known_issues = "";
-    *record_tier = PLAYER_UI_TIER_NONE;
-    if (game == NULL) return "Untested";
+/* A measured Experimental result can have a record without a player tier. */
+static const PlayerUiCompatibilityRecord *player_ui_compatibility_record(const GameRecord *game) {
+    if (game == NULL) return NULL;
     for (size_t i = 0u;
          i < sizeof(s_compatibility_records) / sizeof(s_compatibility_records[0]);
          ++i) {
@@ -3903,11 +3935,30 @@ static const char *player_ui_compatibility_words(const GameRecord *game, const c
              strcmp(game->disc_id, s_compatibility_records[i].key) == 0) ||
             (game->title_name[0] != '\0' &&
              strcmp(game->title_name, s_compatibility_records[i].key) == 0)) {
-            *expect = s_compatibility_records[i].expect;
-            *known_issues = s_compatibility_records[i].known_issues;
-            *record_tier = player_ui_record_tier(&s_compatibility_records[i]);
-            return s_compatibility_records[i].category;
+            return &s_compatibility_records[i];
         }
+    }
+    return NULL;
+}
+
+/* The title's compatibility record: its player tier, what to expect and its
+   known issues, in plain words. Returns the docs/COMPATIBILITY.md category for
+   the developer view. A title with no record gets a sentence for its general
+   state and the tier its category maps to. */
+static const char *player_ui_compatibility_words(const GameRecord *game,
+                                                 const PlayerUiCompatibilityRecord *record,
+                                                 const char **expect,
+                                                 const char **known_issues,
+                                                 PlayerUiTier *record_tier) {
+    *expect = NK_UI_STR(ADAPTER_COMPAT_NO_TEST);
+    *known_issues = "";
+    *record_tier = PLAYER_UI_TIER_NONE;
+    if (game == NULL) return "Untested";
+    if (record != NULL) {
+        *expect = record->expect;
+        *known_issues = record->known_issues;
+        *record_tier = player_ui_record_tier(record);
+        return record->category;
     }
     if (game->is_experimental) {
         if (game->status == NK_STATUS_BOOTS || game->status == NK_STATUS_PLAYABLE) {
@@ -3958,16 +4009,8 @@ static bool player_ui_has_seen_boot(const GameRecord *game) {
                             game->status == NK_STATUS_PLAYABLE);
 }
 
-/* An experimental entry nobody has recorded a result for. A disc with a
-   compatibility record (a catalogued game whose title settings are local,
-   such as Hot Shots Tennis) is not called Untested beside its PLAYABLE. */
 static bool player_ui_unrecorded_experimental(const GameRecord *game) {
-    const char *expect;
-    const char *known_issues;
-    PlayerUiTier record_tier;
-    if (game == NULL || !game->is_experimental) return false;
-    (void)player_ui_compatibility_words(game, &expect, &known_issues, &record_tier);
-    return record_tier == PLAYER_UI_TIER_NONE;
+    return game != NULL && game->is_experimental && player_ui_compatibility_record(game) == NULL;
 }
 
 /* `unrecorded`: the title is an experimental entry nobody has recorded a result for
@@ -4128,6 +4171,98 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
     }
 }
 
+/* How often an open title page looks at the inbox again. A look whose file metadata
+   matches the last finished check reuses it once every file it read opens again: it
+   hashes only the inbox's identity record, and reads the library file. */
+#define PLAYER_UI_INBOX_RECHECK_MS 2000u
+
+static bool player_ui_nk_inbox_cancelled(void *user) {
+    return SDL_GetAtomicInt(&((PlayerUiInboxJob *)user)->cancel) != 0;
+}
+
+static void player_ui_nk_inbox_rechecking(void *user) {
+    SDL_SetAtomicInt(&((PlayerUiInboxJob *)user)->rechecking, 1);
+}
+
+static int SDLCALL player_ui_nk_inbox_worker(void *userdata) {
+    PlayerUiInboxJob *job = userdata;
+    (void)player_android_package_recheck(job->inbox, job->root, job->library, &job->game,
+                                         player_ui_nk_inbox_cancelled,
+                                         player_ui_nk_inbox_rechecking, job,
+                                         &job->previous, &job->report);
+    SDL_SetAtomicInt(&job->done, 1);
+    return 0;
+}
+
+/* Called by the event loop, outside layout and painting. Leaving the page, or a
+ * different game's page, cancels the check; only a check of this visit's game is
+ * ever shown. */
+void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
+    /* Only a host with a package inbox (nk_platform_android_package_inbox) checks one. */
+    if (!player || !nk_platform_android_package_inbox()) return;
+    uint64_t now = SDL_GetTicks();
+    int index = app->selected_game_index;
+    bool on_page = nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_TITLE &&
+                   index >= 0 && index < app->game_count;
+    const GameRecord *game = on_page ? &app->games[index] : NULL;
+    PlayerUiInboxJob *job = player->inbox_check.job;
+    if (!on_page) {
+        player->inbox_check.visit = false;
+        player->inbox_check.checked_this_visit = false;
+    }
+    if (job) {
+        if (!on_page || !player_android_inbox_same_game(&job->game, game))
+            SDL_SetAtomicInt(&job->cancel, 1);
+        if (!SDL_GetAtomicInt(&job->done)) {
+            /* The running check found a change: the steps shown so far may no longer
+               hold, so they go until it finishes. */
+            if (SDL_GetAtomicInt(&job->rechecking) && player->inbox_check.report_valid &&
+                player_android_inbox_same_game(&player->inbox_check.game, &job->game) &&
+                player_android_inbox_pending(&player->inbox_check.report))
+                player_ui_nk_request_present(player);
+            return;
+        }
+        SDL_WaitThread(job->thread, NULL);
+        if (!SDL_GetAtomicInt(&job->cancel) && job->report.result != NK_ANDROID_INBOX_CANCELLED) {
+            player->inbox_check.game = job->game;
+            player->inbox_check.report = job->report;
+            player->inbox_check.report_valid = true;
+            player->inbox_check.checked_this_visit = true;
+            player_ui_nk_request_present(player);
+        }
+        free(job);
+        player->inbox_check.job = NULL;
+    }
+    if (!on_page) return;
+    bool same = player->inbox_check.report_valid &&
+                player_android_inbox_same_game(&player->inbox_check.game, game);
+    if (!same) player->inbox_check.checked_this_visit = false;
+    if (player->inbox_check.visit && player->inbox_check.checked_this_visit &&
+        now < player->inbox_check.next_ms) return;
+    player->inbox_check.visit = true;
+    player->inbox_check.next_ms = now + PLAYER_UI_INBOX_RECHECK_MS;
+    job = (PlayerUiInboxJob *)calloc(1, sizeof(*job));
+    if (!job) return;
+    job->game = *game;
+    job->inbox = nk_platform_android_package_inbox();
+    if (same) job->previous = player->inbox_check.report;
+    if (!job->inbox || !player_app_data_root(app, job->root, sizeof(job->root)) ||
+        !player_android_inbox_library_path(app, job->library, sizeof(job->library))) {
+        free(job);
+        return;
+    }
+    SDL_SetAtomicInt(&job->done, 0);
+    SDL_SetAtomicInt(&job->cancel, 0);
+    SDL_SetAtomicInt(&job->rechecking, 0);
+    job->thread = SDL_CreateThread(player_ui_nk_inbox_worker, NULL, job);
+    if (!job->thread) {
+        fprintf(stderr, "[PLAYER] Could not start inbox check.\n");
+        free(job);
+        return;
+    }
+    player->inbox_check.job = job;
+}
+
 static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
                                                    const PlayerApp *app,
                                                    int index, bool on_title_page,
@@ -4152,9 +4287,10 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     game = &app->games[index];
     /* One compatibility lookup for the title: its words and tier, and whether it is
        an experimental entry nobody has recorded (player_ui_unrecorded_experimental). */
+    const PlayerUiCompatibilityRecord *record = player_ui_compatibility_record(game);
     compatibility_category = player_ui_compatibility_words(
-        game, &out->compatibility_expect, &out->compatibility_known_issues, &record_tier);
-    unrecorded = game->is_experimental && record_tier == PLAYER_UI_TIER_NONE;
+        game, record, &out->compatibility_expect, &out->compatibility_known_issues, &record_tier);
+    unrecorded = game->is_experimental && record == NULL;
     package_status = player_app_cached_runtime_package_status(app, game);
     package_ready = player_app_cached_game_has_runtime(app, game);
     checking = player_app_runtime_package_check_pending(app, game);
@@ -5422,6 +5558,18 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             memset(&model, 0, sizeof(model));
             model.host = nk_platform_host_kind();
             model.title = &player->titles[index];
+            PlayerAndroidInboxNotice inbox_notice;
+            if (player->inbox_check.checked_this_visit &&
+                player_android_inbox_notice(
+                    &player->inbox_check.game, game, &player->inbox_check.report,
+                    player_app_count_games_with_disc_id(app, game->disc_id) > 1,
+                    &inbox_notice)) {
+                model.android_inbox_state = inbox_notice.state;
+                model.android_inbox_plays = inbox_notice.plays;
+                model.android_inbox_reason = inbox_notice.reason;
+                model.android_inbox_before = inbox_notice.before;
+                model.android_inbox_steps = inbox_notice.steps;
+            }
             model.title_index = (size_t)index;
             player_ui_title_cheats(player, app, index, &model);
             if (app->settings.achievements_enabled) {
