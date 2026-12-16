@@ -2300,8 +2300,8 @@ static void back_key_as_escape(SDL_Event *ev) {
 /* Touch controls (#3444 stage 5, #360; nk_input_profile.h). Fingers press PSP buttons and move
  * the stick on Android only, where the in-game UI draws the pad (sdl3vk_touch_pad_view, #4211).
  * On a desktop a touchscreen or a pen does what it did before (nothing the game reads); the
- * selftests turn the routing on there to test it. SR_TOUCH_PAD=0 turns the pad off on Android,
- * the routing and the drawing both. While a game controller is open (touch_pad_follow_pad) the
+ * selftests turn the routing on there to test it. The Controls profile or SR_TOUCH_PAD=0 can
+ * turn the pad off on Android, routing and drawing both. While a game controller is open the
  * pad is neither drawn nor pressed: a finger held as it connects lets go, and once the last one
  * goes fingers press the pad again at once. Every finger is let go when the window stops getting the
  * touches: a focus loss, the background, the overlay or the on-screen keyboard taking the
@@ -2311,6 +2311,7 @@ static void back_key_as_escape(SDL_Event *ev) {
 #else
 #define SDL3VK_TOUCH_ROUTED_DEFAULT 0
 #endif
+/* The platform and legacy environment gate also govern SDL's synthesized mouse motion. */
 static int             s_touch_routed = SDL3VK_TOUCH_ROUTED_DEFAULT;
 static NkTouchControls s_touch;
 /* Test seam, set only by the touch selftest: a window of this many pixels, with the pad in
@@ -2385,7 +2386,9 @@ static void touch_area_point(const SDL_TouchFingerEvent *t, float *x, float *y, 
     nk_touch_area_point(&area, ww, wh, t->x, t->y, x, y, aspect);
 }
 
-int sdl3vk_touch_routed(void) { return s_touch_routed; }
+int sdl3vk_touch_routed(void) {
+    return s_touch_routed && !sdl3vk_get_input_profile()->touch_pad_off;
+}
 
 int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
     float ww = 0.0f, wh = 0.0f;
@@ -2393,7 +2396,7 @@ int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
     if (!out || pixel_w <= 0 || pixel_h <= 0) return 0;
     /* Drawn only where fingers reach the game: not with a controller to play with, nor while
      * the overlay or the on-screen keyboard has the input, nor in the background. */
-    if (!s_touch_routed || s_touch_pad_yields || s_text_claim || s_claim_sink || s_app_background)
+    if (!sdl3vk_touch_routed() || s_touch_pad_yields || s_text_claim || s_claim_sink || s_app_background)
         return 0;
     touch_window_area(&ww, &wh, &area);
     if (ww <= 0.0f || wh <= 0.0f || area.w <= 0.0f || area.h <= 0.0f) return 0;
@@ -2602,7 +2605,7 @@ static void poll_input_on_this_stack(void *arg) {
         case SDL_EVENT_FINGER_MOTION:
         case SDL_EVENT_FINGER_UP:
         case SDL_EVENT_FINGER_CANCELED:
-            if (s_touch_routed) touch_route(&ev.tfinger);
+            if (sdl3vk_touch_routed()) touch_route(&ev.tfinger);
             break;
         default: break;
         }

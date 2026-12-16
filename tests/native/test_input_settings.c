@@ -573,8 +573,13 @@ static void test_mouse_aim_page(void) {
     assert(input_settings_set_aim_mouse(&state, true));
     assert(input_settings_toggle_aim_invert(&state, NK_PSP_AXIS_ANALOG_X));
     assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_START, left_stick));
+    /* The Android touch pad (#4239) is no device's mapping: neither reset turns it back on. */
+    input_settings_toggle_touch_pad(&state);
+    assert(state.profile.touch_pad_off);
     input_settings_set_device(&state, INPUT_DEVICE_CONTROLLER);
     input_settings_reset_device_to_defaults(&state);
+    assert(state.profile.touch_pad_off && state.file.global.touch_pad_off &&
+           "resetting the controller turned the touch pad back on");
     assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_START].primary.index == NK_HOST_BUTTON_START);
     assert(state.profile.aim.mouse && state.profile.aim.sensitivity == 150 &&
            state.profile.aim.smoothing == 40 && state.profile.aim.invert_x &&
@@ -584,6 +589,8 @@ static void test_mouse_aim_page(void) {
     input_settings_reset_device_to_defaults(&state);
     assert(!state.profile.aim.mouse && state.profile.aim.sensitivity == NK_AIM_SENSITIVITY_DEFAULT &&
            state.profile.aim.smoothing == 0 && !state.profile.aim.invert_x);
+    assert(state.profile.touch_pad_off && "resetting the keyboard turned the touch pad back on");
+    input_settings_toggle_touch_pad(&state);
     assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_START].primary.index ==
            NK_HOST_BUTTON_LEFT_STICK);
 
@@ -695,6 +702,8 @@ static void test_save_load_roundtrip(void) {
     input_settings_assign_binding(&state, INPUT_CONTROL_BTN_TRIANGLE, src_south);
     input_settings_set_deadzone(&state, -1, 14000);
     input_settings_set_trigger_threshold(&state, 10000);
+    assert(!state.profile.touch_pad_off);
+    input_settings_toggle_touch_pad(&state);
 
     NkResult save_res = input_settings_save(&state, tmp_file);
     assert(save_res == NK_OK);
@@ -714,13 +723,16 @@ static void test_save_load_roundtrip(void) {
     assert(loaded.profile.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == 14000);
     assert(loaded.profile.axes[NK_PSP_AXIS_ANALOG_Y].deadzone_inner == 14000);
     assert(loaded.profile.trigger_threshold == 10000);
+    assert(loaded.profile.touch_pad_off && "global touch pad Off did not round-trip");
 
     /* A second save must replace the existing file, not fail on it. */
     input_settings_set_trigger_threshold(&loaded, 12000);
+    input_settings_toggle_touch_pad(&loaded);
     assert(input_settings_save(&loaded, tmp_file) == NK_OK);
     InputSettingsState reloaded;
     assert(input_settings_load(&reloaded, tmp_file) == NK_OK);
     assert(reloaded.profile.trigger_threshold == 12000);
+    assert(!reloaded.profile.touch_pad_off);
 
     remove(tmp_file);
     printf("[INPUT_SETTINGS_TEST] Subtest 7 PASSED!\n");
@@ -952,6 +964,7 @@ static void test_guided_calibration_and_resting_extremes(void) {
 
     InputSettingsState legacy_loaded;
     assert(input_settings_load(&legacy_loaded, legacy_file) == NK_OK);
+    assert(!legacy_loaded.profile.touch_pad_off && "an older mapping must default to On");
     /* Should have defaulted cleanly */
     assert(legacy_loaded.profile.axes[NK_PSP_AXIS_ANALOG_X].rest == 0);
     assert(legacy_loaded.profile.axes[NK_PSP_AXIS_ANALOG_X].min_val == -32768);
@@ -1037,6 +1050,7 @@ static void test_per_title_scope_and_atomic_save(void) {
     rebind.index = NK_HOST_BUTTON_LEFT_STICK;
     assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_CROSS, rebind));
     input_settings_set_deadzone(&state, NK_PSP_AXIS_ANALOG_X, 5000);
+    input_settings_toggle_touch_pad(&state);
     assert(input_settings_save(&state, file_path) == NK_OK);
     assert(input_settings_save(&state, file_path) == NK_OK); /* atomic overwrite */
 
@@ -1051,8 +1065,10 @@ static void test_per_title_scope_and_atomic_save(void) {
     assert(resolved != NULL);
     assert(resolved->psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_LEFT_STICK);
     assert(resolved->axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == 5000);
+    assert(resolved->touch_pad_off && "this game's touch pad Off did not round-trip");
     resolved = input_settings_resolve_for_disc(&reloaded, "TEST80001", diag, sizeof(diag));
     assert(resolved == &reloaded.file.global);
+    assert(!resolved->touch_pad_off && "another game must keep the global On");
 
     /* An interrupted write leaves the previous file intact: the temporary file
      * cannot be opened, so the rename never happens and the saved document on
@@ -1098,6 +1114,7 @@ static void test_per_title_scope_and_atomic_save(void) {
     assert(nk_input_profile_load(&handed, path, diag, sizeof(diag)) == NK_OK);
     assert(handed.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_LEFT_STICK);
     assert(handed.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == 1234);
+    assert(handed.touch_pad_off && "the file handed to the runtime must carry this game's Off");
 
     /* An unsafe disc ID never produces a path at all. */
     char bad_path[NK_MAX_PATH];

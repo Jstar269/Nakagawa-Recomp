@@ -65,7 +65,9 @@ unchanged PC export has not yet been verified on a physical Android device.
 6. **Play and pause.** In the game, use the on-screen pad: L and R at the top, D-pad and stick on the left,
    face buttons on the right, and Select and Start below. A gamepad recognized by the runtime takes over.
    The touch pad hides as long as a game controller recognized by the runtime is connected, even when you are
-   not pressing its buttons. During play, use Android’s **Back** button or gesture. If Android delivers it
+   not pressing its buttons. In **Settings → Controls**, set **On-screen touch pad** to **Off** to hide it
+   and stop its buttons from responding to touch, for all games or just the game whose mapping you're editing.
+   During play, use Android’s **Back** button or gesture. If Android delivers it
    to the game and the game’s keyboard is closed, it opens the pause menu. If Back dismisses a keyboard first,
    use Back again after the keyboard closes. The touch pad has no Pause button. A controller's **Guide** button
    also opens the menu if Android delivers it to the game. A controller's **Back** button is PSP Select by
