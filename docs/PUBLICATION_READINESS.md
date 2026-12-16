@@ -578,9 +578,9 @@ all of these hold:
   from" or "courtesy of" before a capitalised name; and, in any case, "based on", "from", "same cases as", "port
   of" or "courtesy of" before PPSSPP, JPCSP, uofw, PSPSDK, pspdev, FFmpeg, MAME, RPCS3, Dolphin, libretro or
   PSPLINK), matched across comment markers and line breaks;
-* it passes the encoded-data screen: no run of 200 or more base64 or hex alphabet characters, no run of 128 or more
-  `\x`, octal, `\u` or `\U` escapes, no list of 256 or more numbers (comments between them do not break the list),
-  no 400 characters without whitespace, and at most 8192 characters in all the encoded-looking runs together
+* it passes the encoded-data screen: no run of more than 200 base64 or hex alphabet characters, no run of more than
+  128 `\x`, octal, `\u` or `\U` escapes, no list of more than 256 numbers (comments between them do not break the
+  list), no 400 characters without whitespace, and at most 8192 characters in all the encoded-looking runs together
   (alphabet runs of 24 or more with a digit, `+` or `/`, runs of 32 or more letters, escape runs of 8 or more,
   number lists of 16 or more);
 * it is a plain `unittest` module, decided by parsing it (nothing runs). At module level it holds only a
