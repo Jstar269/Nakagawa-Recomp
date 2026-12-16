@@ -296,7 +296,8 @@ public class LauncherActivity extends SDLActivity {
     }
 
     /** Copy the private snapshot to a new folder. Read every file back through the provider
-     * and check the final tree. On failure remove only documents we can account for. */
+     * and check the final tree. On failure keep everything, marked INCOMPLETE: the provider
+     * offers no way to prove a file still holds only what this attempt wrote. */
     static final class SaveExport {
         interface Target {
             String root() throws IOException;
@@ -347,7 +348,6 @@ public class LauncherActivity extends SDLActivity {
         private volatile boolean cancelled;
         private String result;
         private String item = "";
-        private boolean unconfirmedCreate;
         private boolean committing;
         private Made marker;
 
@@ -437,9 +437,11 @@ public class LauncherActivity extends SDLActivity {
                     finish("unknown");
                     return;
                 }
+                // Nothing is deleted after a failure. Another app can replace or edit a file this
+                // attempt wrote, keeping its name and document ID, between our last check and a
+                // delete, so no listing or read-back can make a delete safe. The INCOMPLETE marker
+                // and the failure message tell the player the folder is not a usable copy.
                 String incomplete = incompleteFolder(target);
-                if (!incomplete.isEmpty() && !unconfirmedCreate) cleanupFiles(target);
-                incomplete = incompleteFolder(target);
                 finish(incomplete.isEmpty() ? "unknown" : "failed\t" + field(item) + "\t" + incomplete);
             }
         }
@@ -470,11 +472,9 @@ public class LauncherActivity extends SDLActivity {
             for (Entry entry : before.values()) {
                 if (name.equalsIgnoreCase(entry.name)) throw new IOException("Name already exists");
             }
-            unconfirmedCreate = true;
             String id = target.create(parent.id, name, folder);
             Made entry = remember(target, before, parent.id, id, name, target.name(id), path, folder);
             if (entry == null) throw new IOException("Provider did not create a new document");
-            unconfirmedCreate = false;
             return entry;
         }
 
@@ -589,21 +589,6 @@ public class LauncherActivity extends SDLActivity {
                         ? field(shown.name) : "";
             } catch (IOException | RuntimeException unavailable) {
                 return "";
-            }
-        }
-
-        private void cleanupFiles(Target target) {
-            // SAF directory deletes can be recursive. A listing cannot make one safe.
-            for (int i = made.size() - 1; i >= 0; i--) {
-                Made entry = made.get(i);
-                if (entry.folder || entry == marker) continue;
-                try {
-                    if (entry.matches(target.children(entry.parent).get(entry.id))) {
-                        target.delete(entry.id);
-                    }
-                } catch (IOException | RuntimeException ignored) {
-                    // The final listing, not the provider's delete reply, determines the result.
-                }
             }
         }
     }
@@ -1059,7 +1044,7 @@ public class LauncherActivity extends SDLActivity {
         synchronized (mSaveLock) {
             if (mSave != null) mSave.close();
             mSave = null;
-            // The worker can attempt file cleanup if the provider returns and the copy is uncommitted.
+            // The worker stops at its next check; an uncommitted copy stays marked INCOMPLETE.
             if (mExport != null) mExport.copy.cancel();
             mExport = null;
         }

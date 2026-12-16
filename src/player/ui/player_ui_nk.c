@@ -2738,7 +2738,6 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
         NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_ADD), NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_REMOVE),
         NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_LAUNCH)
     };
-    char folder[NK_MAX_PATH];
     uint64_t bytes = 0u;
     PlayerSaveUnit units[PLAYER_UI_SAVES_UNIT_CAP];
     PlayerSaveUnitSummary summary;
@@ -2796,9 +2795,9 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
     } else if (summary.place == PLAYER_SAVES_REFUSED) {
         (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
                        NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);
-    } else if (player_app_save_folder(&app->games[index], folder, sizeof(folder)) &&
-               !nk_platform_path_missing(folder) && nk_platform_tree_size(folder, NULL, &bytes) &&
-               bytes > 0u) {
+    } else if (player_app_save_folder_has_saves(&app->games[index], &bytes)) {
+        /* #4495 round 8 (Low 1): a folder of only empty files or folders still holds saves
+           a game made, so Copy saves out and Back up can take it. */
         player->saves_has = true;
         player->saves_bytes = bytes;
     }

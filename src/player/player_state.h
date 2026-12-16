@@ -1340,17 +1340,24 @@ struct PlayerApp {
     bool save_export_stale;
     /* The copy holds shared saves on the shared Memory Stick, which other games can change. */
     bool save_export_shared;
-    /* The running copy's private snapshot, for its "<snapshot>.stale" mark. */
+    /* The running copy's private snapshot, for its "<snapshot>.fresh" and ".stale" marks. */
     char save_export_snapshot[NK_MAX_PATH];
     /* A launch that passed its refusals marked the running copy out of date (the snapshot it
        marked); player_app_save_export_launch_settled keeps or takes back that mark. */
     bool save_export_launch_marked;
     char save_export_launch_snapshot[NK_MAX_PATH];
+    /* What that mark changed beside the snapshot (#4495 round 8), so it can be taken back. */
+    bool save_export_launch_fresh_removed;
+    bool save_export_launch_stale_created;
     /* The last confirmed copies that launch marked out of date before its game could write
        (#4495 round 7), kept until the run is known to have started or not; taken back only
        when it did not. */
     struct PlayerSaveExportLaunchMark *save_export_launch_marks;
     size_t save_export_launch_mark_count;
+    /* Games whose last checked copy a change made out of date when its record could not be
+       marked (#4495 round 8): it reads out of date while Nakagawa runs. */
+    char (*save_export_unmarked)[NK_MAX_DISC_ID_LEN];
+    size_t save_export_unmarked_count;
     /* One pending result per disc, until that game's Saves page shows it. */
     struct PlayerSaveExportNotice *save_export_notices;
     bool saves_pick_ready;
@@ -1784,6 +1791,9 @@ void player_saves_test_fail_renames_from(unsigned nth);
 /* The same for the folder syncs the saves code makes (not nk_zip's own): the nth from now
    fails, as a folder that cannot be put on the disk would; 0 turns it off. */
 void player_saves_test_fail_sync_dir(unsigned nth);
+/* While on, no out-of-date or up-to-date mark file of Copy saves out can be made, as on a full
+   disk (#4495 round 8); removing one still works. */
+void player_saves_test_fail_export_marks(bool fail);
 #endif
 
 struct NkKeystore;
@@ -1797,6 +1807,9 @@ bool player_disc_keys_load(struct NkKeystore *keys, bool module, char *error, si
  * when the saves folder has no layout record (PLAYER_SAVES_OLD_FOLDER), and while the first move
  * runs; Bring In reads it on a READY stick. */
 bool player_app_save_folder(const GameRecord *game, char *out, size_t out_size);
+/* Whether that folder holds saves the Saves page can back up or copy out, and their bytes:
+ * any file or folder in it counts, empty ones too (#4495 round 8). */
+bool player_app_save_folder_has_saves(const GameRecord *game, uint64_t *bytes);
 /* Where the Saves page works now (PlayerSavesPlace above). For REFUSED, *code (when given) is
    the record's code; otherwise NULL. */
 PlayerSavesPlace player_app_saves_place(const char **code);

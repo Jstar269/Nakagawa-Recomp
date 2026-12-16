@@ -1064,10 +1064,17 @@ transfer (see **Backup** below), and there is no **Open save folder** on Android
   never in the folder you picked) until a newer copy is checked, so a later failed, cancelled or
   unconfirmed attempt, reading the result, or restarting Nakagawa does not lose it, and the
   starts and save changes above keep marking it out of date, also when its note cannot be read
-  at that moment. A finished copy found at the next start replaces it only when that copy is
-  newer, and a change made while that copy waited marks it. If Nakagawa cannot keep the note of
-  a copy, the result says it cannot warn you later and does not say your original saves are
-  still in Nakagawa. After a failed or unconfirmed attempt, or one that could not take its
+  at that moment, or when its folder cannot be looked at (then it reads out of date until
+  Nakagawa closes, and the next change marks it). A finished copy found at the next start
+  replaces it only when that copy is known to be newer, by the private order in which copies
+  were started, not by the device clock; otherwise both are kept, and the notice of the copy
+  found names the note Nakagawa keeps and calls the found copy out of date. A note that cannot
+  be read is left as it is. A change made while that copy waited marks it, also when the mark
+  cannot be written (a full disk): a copy counts as up to date only while a private file made
+  when it started proves so. A launch whose game never starts takes back the marks it made.
+  If Nakagawa cannot keep the note of a copy, the result says it cannot warn you later. A
+  finished copy's result says what the copy did ("This copy did not change your saves in
+  Nakagawa"), never that the original saves are still there. After a failed or unconfirmed attempt, or one that could not take its
   snapshot, the result names the last checked copy by its time.
 - On another Android install, add the same game, then choose **Saves > Add a save**. Pick one of
   the exported folders in `Saves/PSP/SAVEDATA`, the one that contains `PARAM.SFO`. Load a save
@@ -1081,7 +1088,9 @@ transfer (see **Backup** below), and there is no **Open save folder** on Android
   a folder on local storage that you know is not synced. Nakagawa does not send the copy to a server.
 - Before reporting success, Nakagawa reads each copied file back to check that it matches. The
   result on the game's **Saves** page tells you what was checked when it was copied. Cancel the picker
-  and no destination is written. If the copy fails, retry in a writable folder with room.
+  and no destination is written. If the copy fails, retry in a writable folder with room. A
+  failed copy keeps every file it wrote, in its folder marked `INCOMPLETE`: Android cannot prove
+  that another app did not replace or change one of them, so Nakagawa deletes none of them.
 - An interrupted attempt can leave a folder behind. Nakagawa writes an `INCOMPLETE.txt` marker
   before it writes save data and removes it after verification. A missing marker alone does not
   confirm a copy. Keep the app and its data until the **Saves** page confirms the copy. If
@@ -1097,8 +1106,8 @@ transfer (see **Backup** below), and there is no **Open save folder** on Android
   started and says anything played after that time is not in it; if Nakagawa knew a game was
   started or the saves changed during the copy, or after it but before the notice was shown, it
   says the copy is out of date. Either way, copy saves out again before you uninstall if you
-  played since then. Nakagawa never deletes a folder, and never deletes a file this attempt did
-  not write.
+  played since then. Nakagawa never deletes a folder, and after a failure deletes no file in the
+  folder you picked; only the `INCOMPLETE.txt` marker of a copy that checked out is removed.
 
 Developer note: the worker checks each file's size and SHA-256 after read-back, then rechecks size
 and any last-modified value the provider supplies. The copy and check are host-tested
