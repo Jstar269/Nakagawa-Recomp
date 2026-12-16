@@ -142,6 +142,15 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   `nk_android_title_main`) ends the process with exit status 127, so the player never waits for
   a run that did not begin.
 
+## Online play (Experimental)
+
+The app declares one permission, `android.permission.INTERNET`, so the game in `:title` can connect to the relay you choose.
+
+[Online play](ONLINE_FEATURES.md#online-play) is off by default. Android grants the permission to the whole app
+at install time. The player still asks you to approve each server. The relay uses unencrypted TCP through
+native sockets, so it needs no exception to Android's [cleartext policy](https://developer.android.com/reference/android/security/NetworkSecurityPolicy).
+The manifest keeps `usesCleartextTraffic="false"` for components that enforce it.
+
 ## Prerequisites
 
 Command-line tools from the Android SDK are enough; Android Studio is not needed. The versions

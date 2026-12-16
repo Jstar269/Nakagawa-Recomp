@@ -34,6 +34,9 @@ these four tests.
 The Experimental Android game runtime adds an on-screen pad with matching touch zones. The pad is hidden while
 the runtime recognizes a game controller. This does not add games to the launcher APK.
 
+[Online play](ONLINE_FEATURES.md#online-play) on Android is Experimental and off by default. To try it, go to
+**Settings > Online and developer > Online play** and choose a server. The connection is unencrypted.
+
 In the Experimental Android app, if the save-folder picker can't open, choose **Back** and try **Add a save**
 again. The **Saves** page does not offer a desktop save-folder button.
 
