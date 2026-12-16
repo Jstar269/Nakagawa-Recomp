@@ -487,8 +487,9 @@ class DownloadChecksTest(unittest.TestCase):
 class PromptInputOutputTest(unittest.TestCase):
     """Prompt input's echo is removed whatever terminal control PowerShell writes around it; needs no shell."""
 
-    # PowerShell 7's prompt-input output on a hosted Ubuntu runner, as the failing run of pull request #4579 shows it.
-    HOSTED_LINUX = ("\x1b[?1lPS /tmp/t/nakagawa-recomp-0.1.0-windows-x64> \x1b[?1h& {\n"
+    # PowerShell 7's prompt-input output on a hosted Ubuntu runner, as the failing run of pull request #4579 shows it
+    # (the prompt's folder shortened to its last part).
+    HOSTED_LINUX = ("\x1b[?1lPS nakagawa-recomp-0.1.0-windows-x64> \x1b[?1h& {\n"
                     "\x1b[?1l>> \x1b[?1h    $Failed = @()\n"
                     "\x1b[?1l>> \x1b[?1h    Write-Output \"PASSED: all $($Files.Count) files under bin verified\"\n"
                     "\x1b[?1lPASSED: all 4 files under bin verified\n")
@@ -500,7 +501,7 @@ class PromptInputOutputTest(unittest.TestCase):
         self.assertEqual(printed.count("PASSED"), 1, "an echoed PASSED in the source does not count")
 
     def test_output_without_terminal_control_keeps_its_bytes(self) -> None:
-        plain = "PS /tmp/t> & {\n>>     $Zip = 'a.zip'\nFAILED: the SHA-256 of a.zip does not match\n"
+        plain = "PS zip> & {\n>>     $Zip = 'a.zip'\nFAILED: the SHA-256 of a.zip does not match\n"
         self.assertEqual(printed_by_prompt_input(plain), "FAILED: the SHA-256 of a.zip does not match\n")
 
 
