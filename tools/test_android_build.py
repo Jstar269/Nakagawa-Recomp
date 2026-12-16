@@ -3865,7 +3865,7 @@ class AndroidExportArchiveTests(unittest.TestCase):
             {"compile_flags": "@flags.rsp"},
             {"compile_flags": "-Wl,@build/flags.rsp"},
             {"compile_flags": "-I assets"},
-            {"compile_flags": "-I assets/home/shaders"},
+            {"compile_flags": f"-I assets{self.HOME}/shaders"},
             {"compile_flags": "-Wl,-rpath,$ORIGIN"},
             {"compile_flags": "-Wl,--gc-sections,-z,now"},
             {"argv": ["-I", "include", "-o", "out.o"]},
