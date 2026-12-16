@@ -13,6 +13,23 @@
 extern "C" {
 #endif
 
+/* SDL may present a keyboard or TV remote as a gamepad. Keep the first usable
+ * device until a controller can replace a remote, without displacing a peer. */
+typedef struct NkPadCandidate {
+    uint32_t id;
+    int axes;
+    int hats;
+} NkPadCandidate;
+
+static inline bool nk_pad_is_controller(NkPadCandidate pad) {
+    return pad.id != 0 && (pad.axes >= 2 || pad.hats >= 1);
+}
+
+static inline bool nk_pad_should_select(NkPadCandidate current, NkPadCandidate candidate) {
+    return candidate.id && current.id != candidate.id &&
+           (!current.id || (!nk_pad_is_controller(current) && nk_pad_is_controller(candidate)));
+}
+
 /* Schema 1 was the single global mapping written to <config>/input_profile.json.
  * Schema 2 adds the optional per_title map keyed by disc ID, so one session can
  * give two discs different host mappings without editing a global file (#520).

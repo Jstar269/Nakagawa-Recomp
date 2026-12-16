@@ -28,6 +28,7 @@
 #include "iso_reader.h"
 #include "ui/player_ui_nk.h"
 #include "ui/launcher_secret.h" /* Settings' launcher theme row (player_ui_cycle_launcher_theme) */
+#include "nk_input_profile.h"
 #include "nk_title_manifest.h"
 #include "nk_ui_widgets.h"
 #include "nk_disc_chd.h"
@@ -8452,6 +8453,28 @@ static int player_capture_screenshot(PlayerRun *run) {
     return PLAYER_RUN_CONTINUE;
 }
 
+static NkPadCandidate player_pad_candidate(SDL_Gamepad *pad) {
+    SDL_Joystick *joy = pad ? SDL_GetGamepadJoystick(pad) : NULL;
+    return (NkPadCandidate){pad ? SDL_GetGamepadID(pad) : 0,
+                            joy ? SDL_GetNumJoystickAxes(joy) : 0,
+                            joy ? SDL_GetNumJoystickHats(joy) : 0};
+}
+
+/* A failed open must leave both the working device and its Settings label intact.
+ * Only publish the final selection after a scan, so prompts never show a transient pad. */
+static void player_pad_consider(PlayerRun *run, SDL_JoystickID id) {
+    const NkPadCandidate current = player_pad_candidate(run->gamepad);
+    if (!id || current.id == id || nk_pad_is_controller(current)) return;
+    SDL_Gamepad *next = SDL_OpenGamepad(id);
+    if (!next) return;
+    if (!nk_pad_should_select(current, player_pad_candidate(next))) {
+        SDL_CloseGamepad(next);
+        return;
+    }
+    if (run->gamepad) SDL_CloseGamepad(run->gamepad);
+    run->gamepad = next;
+}
+
 static void player_controller_connected(PlayerSettings *settings, SDL_Gamepad *gamepad) {
     const char *name = input_settings_controller_name(SDL_GetGamepadName(gamepad),
                                                       SDL_GetGamepadVendor(gamepad),
@@ -8460,30 +8483,63 @@ static void player_controller_connected(PlayerSettings *settings, SDL_Gamepad *g
     settings->controller_connected = true;
 }
 
-/* Opens the first controller, starts the background jobs and draws the first frame. */
+/* The final selection's recognised name (#4481) labels Settings; no pad clears it. */
+static void player_pad_publish(PlayerRun *run) {
+    PlayerSettings *settings = &run->app.settings;
+    if (!run->gamepad) {
+        settings->controller_connected = false;
+        settings->controller_name[0] = '\0';
+        return;
+    }
+    player_controller_connected(settings, run->gamepad);
+    player_ui_nk_note_gamepad(run->next_ui, SDL_GetGamepadID(run->gamepad), true);
+}
+
+static void player_pad_rescan(PlayerRun *run, SDL_JoystickID removed) {
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    for (int i = 0; ids && i < count; i++) {
+        if (ids[i] != removed) player_pad_consider(run, ids[i]);
+        if (nk_pad_is_controller(player_pad_candidate(run->gamepad))) break;
+    }
+    SDL_free(ids);
+    player_pad_publish(run);
+}
+
+static void player_pad_event(PlayerRun *run, const SDL_Event *event) {
+    const SDL_JoystickID id = event->gdevice.which;
+    if (event->type == SDL_EVENT_GAMEPAD_ADDED) {
+        const SDL_JoystickID previous = run->gamepad ? SDL_GetGamepadID(run->gamepad) : 0;
+        if (previous == id) return;
+        player_pad_consider(run, id);
+        if (run->gamepad && SDL_GetGamepadID(run->gamepad) == id) {
+            /* Closing a remote need not deliver button-up events. Retire its
+             * repeats and Select chord before handing prompts to the new pad. */
+            if (previous) {
+                player_ui_nk_note_gamepad(run->next_ui, previous, false);
+                s_pad_select_held = false;
+            }
+            player_pad_publish(run);
+            printf("[PLAYER] Gamepad connected%s%s\n",
+                   run->app.settings.controller_name[0] ? ": " : "",
+                   run->app.settings.controller_name);
+        }
+    } else if (event->type == SDL_EVENT_GAMEPAD_REMOVED) {
+        player_ui_nk_note_gamepad(run->next_ui, id, false);
+        if (run->gamepad && SDL_GetGamepadID(run->gamepad) == id) {
+            s_pad_select_held = false;
+            SDL_CloseGamepad(run->gamepad);
+            run->gamepad = NULL;
+            printf("[PLAYER] Gamepad disconnected\n");
+            player_pad_rescan(run, id);
+        }
+    }
+}
+
+/* Select a controller, start the background jobs and draw the first frame. */
 static void player_loop_start(PlayerRun *run) {
     PlayerApp *app = &run->app;
-    /* Interactive Event Loop */
-    /* SDL_INIT_GAMEPAD was requested and the UI has always had a controller
-       badge and a Controller settings tab, but nothing ever opened a pad or
-       set settings.controller_connected -- the badge could only ever say
-       KEYBOARD READY, and the "gamepad input" the progress document claimed
-       did not exist. Open the first pad that appears, report its real name,
-       and map the d-pad and shoulders onto the same library selection the
-       arrow keys drive. */
-    if (SDL_HasGamepad()) {
-        int npads = 0;
-        SDL_JoystickID *ids = SDL_GetGamepads(&npads);
-        if (ids && npads > 0) {
-            run->gamepad = SDL_OpenGamepad(ids[0]);
-            if (run->gamepad) {
-                player_controller_connected(&app->settings, run->gamepad);
-                /* A pad present at start switches the prompt glyphs to it. */
-                player_ui_nk_note_gamepad(run->next_ui, ids[0], true);
-            }
-        }
-        SDL_free(ids);
-    }
+    player_pad_rescan(run, 0);
     player_package_status_queue_all(app, run->package_status_requested,
                                    run->package_status_force_requested);
     run->last_package_cache_generation =
@@ -8670,29 +8726,8 @@ static void player_frame_events(PlayerRun *run) {
                launcher also takes these events for its prompts, and a consumed
                event left Settings and the wizard saying "keyboard and mouse"
                with a controller attached. */
-            if (event.type == SDL_EVENT_GAMEPAD_ADDED) {
-                if (!run->gamepad) {
-                    run->gamepad = SDL_OpenGamepad(event.gdevice.which);
-                    if (run->gamepad) {
-                        player_controller_connected(&app->settings, run->gamepad);
-                        printf("[PLAYER] Gamepad connected%s%s\n",
-                               app->settings.controller_name[0] ? ": " : "",
-                               app->settings.controller_name);
-                    }
-                }
-                if (run->gamepad && event.gdevice.which == SDL_GetGamepadID(run->gamepad)) {
-                    player_ui_nk_note_gamepad(run->next_ui, event.gdevice.which, true);
-                }
-            } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
-                player_ui_nk_note_gamepad(run->next_ui, event.gdevice.which, false);
-                if (run->gamepad && event.gdevice.which == SDL_GetGamepadID(run->gamepad)) {
-                    SDL_CloseGamepad(run->gamepad);
-                    run->gamepad = NULL;
-                    app->settings.controller_name[0] = '\0';
-                    app->settings.controller_connected = false;
-                    printf("[PLAYER] Gamepad disconnected\n");
-                }
-            }
+            if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED)
+                player_pad_event(run, &event);
             if (!player_dispatch_ui_event(app, run->next_ui, run->window, &run->running,
                                           &close_request_handled_in_batch,
                                           &event)) {

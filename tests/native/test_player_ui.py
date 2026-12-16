@@ -1345,6 +1345,53 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
                          "gui.c sets the play-paused state outside enter and leave")
 
 
+class LauncherControllerSelectionWiringSourceTests(unittest.TestCase):
+    """#4287 with #4481: the launcher chooses a controller over a remote and labels the pad it
+    chose with its recognised name. No harness attaches SDL devices to the launcher, so these
+    pins read src/player/main.c. The rules are tested elsewhere: nk_pad_should_select in
+    test_input_profile.c and input_settings_controller_name in test_input_settings.c."""
+
+    def assert_has(self, body: str, pattern: str, message: str) -> None:
+        if re.search(pattern, body) is None:
+            self.fail(message)
+
+    def test_the_chosen_pad_carries_the_recognised_name(self) -> None:
+        main = _c_code("src/player/main.c")
+        named = _c_function_body(main, "player_controller_connected")
+        self.assert_has(named, r"input_settings_controller_name\(SDL_GetGamepadName\(gamepad\),\s*"
+                               r"SDL_GetGamepadVendor\(gamepad\),\s*SDL_GetGamepadProduct\(gamepad\)\)",
+                        "the launcher no longer names a pad from its name, vendor and product")
+        publish = _c_function_body(main, "player_pad_publish")
+        self.assert_has(publish, r"player_controller_connected\(settings, run->gamepad\);",
+                        "the chosen pad is not published with its recognised name (#4481)")
+        self.assertNotIn("SDL_GetGamepadName(", publish,
+                         "the chosen pad is labelled with SDL's raw name, not the recognised one")
+        self.assert_has(publish, r"if \(!run->gamepad\) \{\s*settings->controller_connected = false;"
+                                 r"\s*settings->controller_name\[0\] = '\\0';\s*return;",
+                        "losing every pad no longer clears the controller badge and name")
+        self.assertEqual(main.count("player_controller_connected("), 2,
+                         "a pad is named outside the one publication of the final choice")
+
+    def test_every_pad_change_goes_through_the_controller_choice(self) -> None:
+        main = _c_code("src/player/main.c")
+        events = _c_function_body(main, "player_frame_events")
+        self.assert_has(events, r"if \(event\.type == SDL_EVENT_GAMEPAD_ADDED \|\| "
+                                r"event\.type == SDL_EVENT_GAMEPAD_REMOVED\)\s*"
+                                r"player_pad_event\(run, &event\);",
+                        "the launcher's events no longer reach the controller choice")
+        start = _c_function_body(main, "player_loop_start")
+        self.assert_has(start, r"player_pad_rescan\(run, 0\);",
+                        "the launcher no longer chooses among the pads present at start")
+        for name, body in (("player_frame_events", events), ("player_loop_start", start)):
+            self.assertNotIn("SDL_OpenGamepad(", body,
+                             f"{name} opens a pad itself, so a remote can hold a controller off")
+        added = _c_function_body(main, "player_pad_event")
+        self.assert_has(added, r"player_pad_consider\(run, id\);",
+                        "a pad that connects while a remote is open is not considered")
+        self.assert_has(added, r"player_pad_rescan\(run, id\);",
+                        "losing the chosen pad no longer chooses among the pads left")
+
+
 class LegacyRendererSourceTests(unittest.TestCase):
     """The old renderer is gone (#2071): nk_ui is the launcher, with no switch back."""
 
