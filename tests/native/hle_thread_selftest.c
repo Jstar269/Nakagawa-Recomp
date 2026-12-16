@@ -16830,6 +16830,10 @@ static void d7_all39_main_fn(CpuState *cpu) {
     expect(mid2 > 0, "d7: MatchingCreate #2");
     for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_P2_OPT + i, (uint8_t)"STR2"[i]);
     MEM_W32(cpu->r[29], ADH_P2_OPT);
+    /* Start2 keeps its stack size rule (pspautotests net/adhoc/matching); Start has none. */
+    expect(adh_call_full(0xe8454c65u /* MatchingStart2 */, cpu->r[29], (uint32_t)mid2, 0x30u, 0x2000u, 1u,
+                         0x30u, 0u, 1u, 4u) == 0x80410815u,
+           "d7: MatchingStart2 with an input-thread stack size of 0 is STACKSIZE_TOO_SHORT");
     const uint32_t s2rc = adh_call_full(0xe8454c65u /* MatchingStart2 */, cpu->r[29],
                                         (uint32_t)mid2, 0x30u, 0x2000u, 1u,
                                         0x30u, 0x2000u, 1u, 4u);
@@ -77432,10 +77436,14 @@ static void adh2p_main_fn(CpuState *cpu) {
     expect(mid > 0, msg);
     const char *hello = "NKHELLO";
     for (uint32_t i = 0u; i < 7u; i++) MEM_W8(ADH_P2_OPT + i, (uint8_t)hello[i]);
-    snprintf(msg, sizeof(msg), "%s: MatchingStart returns 0", tag);
-    expect(adh_call_full(0x93ef3843u /* MatchingStart */, cpu->r[29], (uint32_t)mid, 0x30u, 0x2000u,
-                         0x30u, 0x2000u, role == ADH2P_ROLE_HOST ? 7u : 0u, ADH_P2_OPT, 0u) == 0u,
-           msg);
+    /* As Hot Shots Tennis calls it: an input-thread stack size of 0. sceNetAdhocMatchingStart
+     * takes no stack size check (only Start2 does), so the game's lobby starts. */
+    const uint32_t started = adh_call_full(0x93ef3843u /* MatchingStart */, cpu->r[29], (uint32_t)mid,
+                                           0x11u, 0x2000u, 0x11u, 0u,
+                                           role == ADH2P_ROLE_HOST ? 7u : 0u, ADH_P2_OPT, 0u);
+    snprintf(msg, sizeof(msg), "%s: MatchingStart with an input-thread stack size of 0 returns 0 "
+             "(got 0x%08x)", tag, started);
+    expect(started == 0u, msg);
     if (role == ADH2P_ROLE_HOST) {
         const int asked = adh2p_wait(cpu, adh2p_match_seen, 2 /* REQUEST */);
         snprintf(msg, sizeof(msg), "%s: the matching handler gets the joiner's REQUEST (2)", tag);
@@ -77647,9 +77655,12 @@ static void test_adhoc_two_process_loopback(const char *self) {
     expect(host_rc == 0, msg);
     snprintf(msg, sizeof(msg), "two-process: the joining process passes every check (exit %d)", join_rc);
     expect(join_rc == 0, msg);
-    snprintf(msg, sizeof(msg), "two-process: the relay answered both group joins (answers=%d) and saw "
-             "both leave (leaves=%d)", atomic_load(&relay.joins_answered), relay.leaves_seen);
-    expect(atomic_load(&relay.joins_answered) == 2 && relay.leaves_seen == 2, msg);
+    /* Only the joins are counted: a child that exits with lobby bytes still unread closes with a
+     * reset, which may take its DISCONNECT frame with it on Windows, so the leave count
+     * (each child's own Disconnect returned 0 above) is timing and stays informational. */
+    snprintf(msg, sizeof(msg), "two-process: the relay answered both group joins (answers=%d; "
+             "DISCONNECT frames read: %d)", atomic_load(&relay.joins_answered), relay.leaves_seen);
+    expect(atomic_load(&relay.joins_answered) == 2, msg);
 
     /* Online play off: the same binary, the same relay address, and nothing reaches the relay. */
     relay.last_login_ok = 0;

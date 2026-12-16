@@ -3839,9 +3839,12 @@ static uint32_t h_NetAdhocMatchingCreate(CpuState *s) {
 static uint32_t matching_start_impl(int id, int evth_pri, int evth_stack, int inth_pri,
                                     int inth_stack, int32_t optlen, uint32_t opt_ptr) {
     if (!s_matching.inited) return SCE_NET_ADHOC_MATCHING_ERROR_NOT_INIT;
-    if (evth_stack < 0x100 || inth_stack < 0x100)
-        return SCE_NET_ADHOC_MATCHING_ERROR_STACKSIZE_TOO_SHORT;
-    (void)evth_pri;
+    /* No stack size check here: sceNetAdhocMatchingStart takes the sizes as given (Hot Shots
+     * Tennis passes an input-thread stack of 0); only Start2 refuses a small one, before this.
+     * The one matching thread delivers the events, so it takes the event thread's priority and
+     * stack, as PPSSPP's does; the input thread's are not used. */
+    (void)inth_pri;
+    (void)inth_stack;
     MatchContext *ctx = match_find_ctx(id);
     if (!ctx) return SCE_NET_ADHOC_MATCHING_ERROR_INVALID_ID;
     if (ctx->running) return SCE_NET_ADHOC_MATCHING_ERROR_IS_RUNNING;
@@ -3872,7 +3875,7 @@ static uint32_t matching_start_impl(int id, int evth_pri, int evth_stack, int in
     ctx->last_hello = 0u;
     ctx->last_ping = sched_vtime_us();
     const uint64_t packed = ((uint64_t)(ctx - s_matching.ctx) << 32) | (uint64_t)ctx->ctx_gen;
-    ctx->thread_uid = sched_create_service_thread("SceNetAdhocMatch", inth_pri, (uint32_t)inth_stack,
+    ctx->thread_uid = sched_create_service_thread("SceNetAdhocMatch", evth_pri, (uint32_t)evth_stack,
                                                   matching_thread_body, (void *)(uintptr_t)packed);
     if (ctx->thread_uid >= 0x80000000u) {
         adhoc_close_slot_internal(ctx->pdp_id);
