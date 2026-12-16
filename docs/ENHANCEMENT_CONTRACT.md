@@ -709,12 +709,20 @@ declares.
   `vblank_wait_test_first` site (section 11.3.2.8) of the title's flip wait, whose compare is P001. The rate the
   60 Hz logic can reach is one update per VBLANK, 60000/1001 = 59.94 updates a second; the 57.1 above is measured
   against that. In 15.0.0-pre1 the flip wait is a do-while that waits before it tests the title's VBLANK count, so
-  every update that took longer than one VBLANK of host time waited a whole extra VBLANK: 3.4 % of the match's
-  updates in the 14.0.0-pre1 run above, enough on their own to hold it near 57.
+  an update that ends after a VBLANK waits a whole extra VBLANK. In the 14.0.0-pre1 run above 3.4 % of the match's
+  updates took longer than one VBLANK of host time. If each of them cost exactly one extra period, they alone would
+  hold the match at about 57.97 updates a second (59.94 / 1.034). The 57.1 measured needs about 5.0 % of updates to
+  cost one (59.94 / 57.1 = 1.050), so those waits are part of the shortfall, not all of it.
 - **Measured, 16.0.0-pre1** (recorded in #4278). Private runs of one match route (the maintainer's copy) on a host
   loaded by other builds, a different load in each run, so not a same-load comparison: without the site 31.2 to
   34.5 logic updates a second in the match (3 runs), with it 41.9 to 54.5 (3 runs). Every run with the site is above
-  every run without it; what is left is guest and GE work over the VBLANK budget on that host, not the wait.
+  every run without it. The runs do not show where the rest of the shortfall goes. The site skips the wait only when
+  the title's count already shows the VBLANK, that is, once the runtime has delivered it: its VBLANK handler runs at
+  a scheduler service point. A VBLANK whose time has passed but that still waits for service is not in the count
+  yet. The update then waits, the wait delivers that VBLANK before the thread registers, and the thread waits for
+  the next one (`sched_vblank_block`, PSP-DISPLAY-002): a whole extra period, as before the site. The runs do not
+  separate those updates from updates whose own guest and GE work overran the period; putting the rest down to
+  either needs a measurement that counts each case.
 - **Not run.** A run on a fully idle host, a measurement of whether 15.0.0-pre1 costs more per update
   than 13.0.0-pre1, and the side-by-side check of section 9.7 on 16.0.0-pre1.
 
@@ -3444,11 +3452,13 @@ A section 9 transform admitted under this section by its own entry, as section 1
   A package leaves the transform out for its title by not naming it; its wait loop then waits before every test, as
   before.
 - **What it changes.** At the `jal` of a title's frame-pacing wait, a do-while loop around `sceDisplayWaitVblankStart`
-  whose compare is a `vblank_wait_2_to_1` site, the compare is tested before the wait as well as after it. When a
-  VBLANK has already come while the logic update ran, the wait is skipped and the next update begins at once. Before,
-  every update that took longer than one VBLANK of host time waited for a further VBLANK, so its frame took two
-  VBLANKs (33.4 ms) and the logic fell toward 30 updates a second on a slow or busy host; now it takes as long as the
-  update took.
+  whose compare is a `vblank_wait_2_to_1` site, the compare is tested before the wait as well as after it. When the
+  title's VBLANK count already shows a VBLANK that came while the logic update ran, the wait is skipped and the next
+  update begins at once. Before, every update that ended after a VBLANK waited for a further VBLANK, so its frame
+  took two VBLANKs (33.4 ms) and the logic fell toward 30 updates a second on a slow or busy host; now it takes as
+  long as the update took. The count rises when the runtime delivers a VBLANK, at a scheduler service point: a
+  VBLANK whose time has passed but that is not delivered yet is not in it, and the update then waits a whole extra
+  period, as before (the wait delivers that VBLANK first and waits for the next one, `sched_vblank_block`).
 - **What does not change.** Never more than one update per VBLANK, and so never more than 59.94 updates a second: a
   skip needs the title's own VBLANK count to have reached 1 since the loop last cleared it, and a second visit in the
   same logic update always waits. Each update still advances the game by the 60 Hz step, so game time per update is
@@ -3817,7 +3827,12 @@ so the pad sample it reads is younger when its frame reaches the screen.
 - **Mechanism.** The package's `update_boundary` (section 9.5) calls `sr_enhancement_update_begin()` on every update
   while 60 FPS game logic is on. Only in a run whose line carries `pad=late` does the call do anything: the runtime
   keeps the host cost of the last 64 updates, measured from the end of the update's hold (its boundary when it was not
-  held) to its next display wait (`sched_vblank_block`), and may hold an update. Once 30 updates in a row were
+  held) to its next display wait, and may hold an update. A display wait ends the update whether it blocks
+  (`sched_vblank_block`) or not: a `sceDisplayWaitVblank` inside the VBLANK interval, a callback wait whose callback
+  ran across a VBLANK, and a wait the runtime skips (`vblank_wait_test_first`, section 11.3.2.8, and `load=fast`,
+  section 11.3.10) end it too. A skip ends it before its 1 µs block lets another thread run, so the cost is the
+  update's own and a late update keeps its verdict (`test_a_skipped_wait_ends_the_late_pad_update_with_its_verdict`
+  in `tools/test_enhancement_package.py`). Once 30 updates in a row were
   measured, an update reaching the boundary with more than its reserve left before the next VBLANK deadline waits there.
   The reserve is the largest of those costs, a quarter of it again, and a 2 ms margin. The deadline is the next VBLANK
   on the host clock: the paced time left until it, moved to the host clock at the current speed, so it stays exact after

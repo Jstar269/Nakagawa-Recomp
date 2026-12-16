@@ -764,8 +764,9 @@ void ace_smooth_aux_report(const AceSmoothAuxStats *s);
  * (hle_input.c) leaves it as it was.
  *
  * The plan decides how long to hold. An update's work is the time from the end of its hold to
- * its thread's first VBLANK wait. The hold leaves room for the longest work of the last
- * ACE_PAD_COSTS updates, a quarter of it again and ACE_PAD_MARGIN_NS, and holds only once
+ * its thread's first VBLANK wait, whether that wait blocks, returns at once or is skipped
+ * (sr_enhancement_update_waits, from each of those paths). The hold leaves room for the longest
+ * work of the last ACE_PAD_COSTS updates, a quarter of it again and ACE_PAD_MARGIN_NS, and holds only once
  * ACE_PAD_WARM updates in a row were measured. An update whose work ends after the deadline it
  * was held for is late: holding stops for ACE_PAD_BACKOFF_UPDATES updates and the margin grows
  * by ACE_PAD_MARGIN_STEP_NS, the added part up to ACE_PAD_MARGIN_MAX_NS. An update whose

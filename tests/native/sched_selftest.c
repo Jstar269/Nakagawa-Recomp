@@ -3218,6 +3218,8 @@ static struct {
                             * is dispatching callbacks -- state is not TH_WAIT_OBJ yet, so
                             * the wakeup banks into t->wakeups instead of taking the fast
                             * path). Exercises the banked-wakeup re-check in sleep_cb. */
+    int vblank_once;      /* if set, a VBLANK is delivered the first time it runs (a callback
+                            * that blocked across an edge before it returned) */
 } s_test_callbacks[2];
 
 int sr_thread_has_pending_callbacks(uint32_t thread_uid) {
@@ -3260,6 +3262,10 @@ static void capture_dispatch_fn(CpuState *s, uint32_t target) {
         if (s_test_callbacks[s_dispatching_index].wake_owner_once) {
             s_test_callbacks[s_dispatching_index].wake_owner_once = 0;
             sched_thread_wakeup(s_test_callbacks[s_dispatching_index].owner);
+        }
+        if (s_test_callbacks[s_dispatching_index].vblank_once) {
+            s_test_callbacks[s_dispatching_index].vblank_once = 0;
+            s_vbl_count++;
         }
     }
 }
@@ -5292,11 +5298,18 @@ static void test_display_wait_nid_split(void) {
 
     TCB *t = &s_tcb[mk(0x300u, TH_RUNNING, 32)];
     s_cur = (int)(t - s_tcb);
+    g_test_update_waits = 0u;
+    g_test_update_waits_uid = 0u;
     expect(sched_wait_vblank() == 1,
            "sceDisplayWaitVblank returns 1 without blocking inside the interval");
     expect(t->state == TH_RUNNING,
            "the in-vblank fast return does not park the caller");
     expect(t->wait_obj == 0u, "the in-vblank fast return touches no wait object");
+    /* The caller reached its display wait: late pad sampling's hook ends its update there, as at
+     * a wait that blocks (ace.h), or the next boundary would drop the update unmeasured.
+     * MUTANT: drop the hook from the fast return. */
+    expect(g_test_update_waits == 1u && g_test_update_waits_uid == 0x300u,
+           "the in-vblank fast return reached the update-waits hook once, from its caller");
 
     /* The same interval, the other NID: hardware waited a FULL period here
      * (PSP-DISPLAY-002 `invblank-waitvblankstart`, 48/48 blocked). The fast
@@ -5324,6 +5337,33 @@ static void test_display_wait_nid_split(void) {
            "sceDisplayWaitVblank blocks and returns 0 outside the interval");
     expect(o->state == TH_WAIT_OBJ && o->wait_obj == VBLANK_WAIT_OBJ,
            "the blocked sceDisplayWaitVblank parked on the VBLANK object");
+}
+
+/* A CB display wait whose caller's pending callback ran across a VBLANK returns 0 without
+ * blocking (the condition was met). Its caller reached its display wait all the same, so late
+ * pad sampling's hook ends the update there, once, as sched_vblank_block does for a CB wait that
+ * blocks (test_threads_that_never_idle_still_reach_the_next_vblank pins that path).
+ *
+ * MUTANT: drop the hook from the early return -- the first half counts 0. */
+static void test_display_cb_wait_met_by_a_callback_ends_the_update(void) {
+    reset_sched();
+    memset(s_test_callbacks, 0, sizeof(s_test_callbacks));
+    s_vbl_count = 1;
+    s_vbl_next_us = UINT64_MAX;
+    TCB *t = &s_tcb[mk(0x310u, TH_RUNNING, 32)];
+    s_cur = (int)(t - s_tcb);
+    s_test_callbacks[0].entry = 0x8888u;
+    s_test_callbacks[0].owner = 0x310u;
+    s_test_callbacks[0].used = 1;
+    s_test_callbacks[0].pending = 1;
+    s_test_callbacks[0].vblank_once = 1;
+    g_test_update_waits = 0u;
+    g_test_update_waits_uid = 0u;
+    expect(sched_wait_vblank_cb(1) == 0, "CB wait met by its callback: returns 0");
+    expect(s_test_callbacks[0].executed == 1 && t->state == TH_RUNNING && t->wait_obj == 0u,
+           "CB wait met by its callback: the callback ran and the caller never blocked");
+    expect(g_test_update_waits == 1u && g_test_update_waits_uid == 0x310u,
+           "CB wait met by its callback: the update-waits hook ran once, from its caller");
 }
 
 /* C) READY-thread independence -- the assertion that kills the rejected design.
@@ -7749,6 +7789,7 @@ int main(int argc, char **argv) {
     /* PSP display-wait semantics (hardware-pinned; see the block above these). */
     test_waitvblankstart_always_blocks();
     test_display_wait_nid_split();
+    test_display_cb_wait_met_by_a_callback_ends_the_update();
     test_display_wait_late_owes_no_edges();
     test_display_vcount_observation_latches_due_edge();
     test_ace_readout_display_service(READOUT_STALE_IDLE);
