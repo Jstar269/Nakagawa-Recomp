@@ -5835,6 +5835,8 @@ struct PlayerRun {
     /* A UI action a redraw from the expose watch produced (#4308); the frame loop applies it,
        since the watch runs inside SDL's event dispatch. */
     PlayerUiAction expose_action;
+    unsigned expose_flow_serial;
+    char expose_enhanced_disc[PLAYER_DISC_ID_KEY_LEN];
     bool expose_action_pending;
     /* Entries at or after this index were not loaded from library.json: they are
        the bundled demo samples (or prepared showcase demos). */
@@ -8685,6 +8687,10 @@ static void player_redraw_from_expose(PlayerRun *run) {
        event dispatch, so a UI action the draw produces (a dialog, a launch) is not applied
        here: it waits for the frame loop (player_frame_render). */
     PlayerUiAction action = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+    /* Mode and part indices refer to the page that produced them. A redraw can
+       itself change the view, so remember that page before rendering. */
+    run->expose_flow_serial = app->content_flow_serial;
+    memcpy(run->expose_enhanced_disc, app->enhanced_page_disc, sizeof(run->expose_enhanced_disc));
     player_ui_nk_request_present(run->next_ui);
     if (player_ui_nk_view_active(run->next_ui, app)) {
         (void)player_ui_nk_render(run->next_ui, app, run->renderer, run->window, &action);
@@ -8695,6 +8701,23 @@ static void player_redraw_from_expose(PlayerRun *run) {
         run->expose_action_pending = true;
     }
     redrawing = false;
+}
+
+/* Leaving and reopening even the same page starts a new flow. Switching games
+   within Enhanced options can instead change only the disc (#4478). */
+static bool player_expose_action_current(const PlayerRun *run) {
+    if (run->expose_action.kind != PLAYER_UI_ACTION_SETTINGS) return true;
+    switch ((PlayerUiSettingsOp)run->expose_action.primary) {
+        case PLAYER_UI_SETTINGS_SET_PLAY_MODE:
+        case PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE:
+        case PLAYER_UI_SETTINGS_SET_ENHANCED_PART:
+        case PLAYER_UI_SETTINGS_CYCLE_ENHANCED_PART:
+            return run->app.active_view == VIEW_ACE_SETTINGS &&
+                   run->app.content_flow_serial == run->expose_flow_serial &&
+                   strcmp(run->app.enhanced_page_disc, run->expose_enhanced_disc) == 0;
+        default:
+            return true;
+    }
 }
 
 static bool player_window_expose_watch(void *userdata, SDL_Event *event) {
@@ -9176,10 +9199,11 @@ static void player_frame_game_session(PlayerRun *run) {
    after a pass that drew nothing is. */
 static void player_frame_render(PlayerRun *run) {
     PlayerApp *app = &run->app;
-    player_ui_test_begin_frame(&run->ui_test, run->window);
+    player_ui_test_begin_frame(&run->ui_test, run->window, app);
     if (run->expose_action_pending) {
         run->expose_action_pending = false;
-        player_ui_nk_apply_action(run, app, &run->expose_action);
+        if (player_expose_action_current(run))
+            player_ui_nk_apply_action(run, app, &run->expose_action);
     }
     if (player_run_pace(run, 0u).draw)
         player_render_active_ui(run, run->next_ui, app, run->renderer, run->window);
