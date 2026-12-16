@@ -10,12 +10,16 @@ boundary.
 ## Scope
 
 The active public source tree, and any candidate derived from it, contains
-generic recompiler/runtime source, synthetic fixtures, and reviewed third-party
-notices. It must not contain game binaries or assets,
-decrypted modules, generated retail translation units, saves, keys, captures,
+generic recompiler/runtime source, synthetic fixtures, reviewed third-party
+notices, title configuration that holds no game bytes (`assets/titles/*.json`,
+the HST manifest `hst-ucus98701.json` among them), and the curated presentation
+media that [AGENTS.md section 5](../AGENTS.md#5-private-and-public-boundaries)
+allows (`docs/media/`). It must not contain game binaries or assets,
+decrypted modules, generated retail translation units, saves, keys, raw captures,
 oracle traces, private routes, private repository metadata, or derived bytes.
-Title-specific HST configuration and private engineering/review documents are
-excluded by `assets/public_source_profile.json`.
+Private engineering/review documents are listed in the `exclude_paths` of
+`assets/public_source_profile.json`, so the publication audit fails any tree
+that tracks one.
 
 The current public source profile also excludes the lineage-sensitive PGF/font and PGD/amctrl
 surfaces, plus the sal063-derived ISO/VFS and SDL audio implementations. Public builds link the
@@ -97,15 +101,16 @@ python tools/provenance_refresh.py \
     --implementation-ledger <private-authority>/docs/provenance/IMPLEMENTATION_PROVENANCE.json
 ```
 
-It stages the worktree before generating (the generator reads the **index**,
-never the worktree), stages the regenerated ledger before rebuilding the export
-(`PUBLIC_EXPORT.json` takes `provenance_ledger_sha256` from the **worktree**
-ledger and `included_content_sha256` from the index), and then audits both legs.
-Doing these out of order produces a stale-export or hash-mismatch finding that
-looks like a content problem, so the natural response is to re-run the same wrong
-sequence; `--export-output` in particular is **silently ignored** in full-build
-mode, because it belongs to the `refresh-reviewed` / `admit-new-reviewed`
-subcommands.
+The generator reads the **index** (`git write-tree`), never the worktree, so the
+helper refuses unstaged edits to tracked files (`CANDIDATE_INDEX_STALE`): stage
+your changes first. It then generates the ledger and the export together from
+that staged tree, writes both in one atomic step, stages them, and audits both
+legs (the index, then the worktree). The committed `PUBLIC_EXPORT.json` records
+no ledger or content digest: the fields its `tree_derived_fields` names, such as
+`provenance_ledger_sha256` and `included_content_sha256`, are recomputed at
+verification, so the export does not depend on the ledger's bytes.
+`provenance_ledger.py --export-output` is **silently ignored** in full-build
+mode, because only the `refresh-reviewed` subcommand reads it.
 
 The helper deliberately does not create provenance records or attest new paths:
 admission is not a hash refresh, and path authority lives in the
@@ -170,10 +175,14 @@ refused); a hashed ledger's hashes are still checked.
 ### Out-of-band private root detection
 
 The publication audit checks for local user-profile and absolute paths (`LOCAL_PATH`).
-To prevent leaking developer workspace roots without publishing the sensitive path
-in tracked code, private roots are supplied out of band via `--private-root <path>`
-or the `PUBLISH_AUDIT_PRIVATE_ROOTS` environment variable (semicolon, comma, or newline
-separated). When no out-of-band root is configured, this specific rule remains inert;
+It also reports as `LOCAL_PATH` any file that names a developer workspace root listed in
+the `private_roots` of `assets/public_source_profile.json`, the one file allowed to name
+them. That list is tracked, so every audit applies it, hosted CI included, and
+`tools/history_audit.py` checks every reachable blob and commit message against it.
+Further roots that should not be published in tracked code are supplied out of band via
+`--private-root <path>` or the `PUBLISH_AUDIT_PRIVATE_ROOTS` environment variable
+(semicolon, comma, or newline separated). When no out-of-band root is configured, the
+out-of-band rule remains inert;
 hosted CI gates only enforce out-of-band roots if the corresponding secret or environment
 variable is supplied to the runner.
 
@@ -242,10 +251,13 @@ covers the path, that is the finding.
 
 Every tracked file in this repository is inside the published surface: it needs
 a publication-policy decision and a ledger claim, and the trusted attestation
-binds its bytes by regenerating every hash. A change that adds, removes or
-reclassifies any path — including a documentation-only one — therefore
-invalidates the profile, the ledger and `PUBLIC_EXPORT.json` until they are
-regenerated. That is why the publication audit runs ungated in the CI hygiene
+binds its bytes by regenerating every hash. A change that adds or removes any
+path — including a documentation-only one — therefore invalidates the profile
+and the ledger until they are regenerated, and one that reclassifies a path
+invalidates the ledger. `PUBLIC_EXPORT.json` records no per-path or content
+digest, so it changes only when the profile's name, version or exclusion lists
+do (step 1 of [Step by step](#step-by-step-a-pull-request-that-adds-a-public-path)).
+That is why the publication audit runs ungated in the CI hygiene
 job on every event rather than being path-routed, and why a cheap docs-only
 classification is nonetheless safe.
 
@@ -262,8 +274,9 @@ mingw32-make --no-print-directory provenance-refresh
 ```
 
 Stage the intended candidate changes first. This command calls the same
-`generate_ephemeral_controls()` implementation as hosted attestation, reads the
-public ledger from the exact base commit, checks every changed existing public
+`generate_ephemeral_controls()` implementation as hosted attestation, generates
+the exact base commit's baseline from the trusted authority (the base commit's
+committed ledger is not an input), checks every changed existing public
 path against the trusted authority, and generates both controls in one pass. It
 stages the generated ledger and export, plus the profile when `--apply-policy`
 is selected. The committed ledger stays a per-path claims document (schema 2):
@@ -421,7 +434,7 @@ reviewed policy change unrefreshable by the plain route. That is correct for an
 unreviewed substitution, but it is not the same as an **independently blessed
 delta**: the baseline was reviewed under the old policy, and a maintainer or
 independent reviewer has separately reviewed the new policy's exact bytes and
-the exact semantic difference. Issue #156 is the first real case (removing the
+the exact semantic difference. Pull request #156 is the first real case (removing the
 phantom `TODO.md` include entry -- the file was never tracked).
 
 To cross such a delta the executor supplies the external

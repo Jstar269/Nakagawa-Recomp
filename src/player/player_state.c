@@ -5823,6 +5823,8 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
 
 void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!app) return;
+    if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY && app->request_launch)
+        player_app_discard_launch_request(app);
     if (app->active_view != view) app->content_flow_serial++;
     /* The summary of dropped files is for the library, once: it goes when the library is
        left after showing it, and not while more dropped images still wait to open. */
@@ -5983,6 +5985,7 @@ bool player_app_drop_take(PlayerApp *app, char *out, size_t out_size) {
 
 void player_app_set_error(PlayerApp *app, const char *code, const char *title, const char *msg, const char *recovery_label, PlayerView return_view) {
     if (!app) return;
+    player_app_discard_launch_request(app);
     snprintf(app->last_error.error_code, sizeof(app->last_error.error_code), "%s", code ? code : "ERROR_UNKNOWN");
     snprintf(app->last_error.title, sizeof(app->last_error.title), "%s", title ? title : "Operation failed");
     snprintf(app->last_error.message, sizeof(app->last_error.message), "%s", msg ? msg : "An unexpected error occurred.");
@@ -6316,11 +6319,13 @@ bool player_app_retry_from_error(PlayerApp *app) {
            those as left-by-choice before it plans the first move again (#2744). */
         char key[PLAYER_DISC_ID_KEY_LEN];
         if (!player_disc_id_key(app->games[index].disc_id, key)) return false;
+        const bool unreadable = app->last_error.leave_out_unreadable;
         char folders[sizeof(app->launch_leave_out_saves)];
         snprintf(folders, sizeof(folders), "%s", app->last_error.leave_out_saves);
         player_app_request_launch(app, index);
         if (app->request_launch && app->request_launch_index == index) {
             memcpy(app->launch_leave_out_key, key, sizeof(app->launch_leave_out_key));
+            app->launch_leave_out_unreadable = unreadable;
             snprintf(app->launch_leave_out_saves, sizeof(app->launch_leave_out_saves), "%s",
                      folders);
         }
@@ -7247,15 +7252,14 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     const bool have_key = player_disc_id_key(game->disc_id, game_key);
     const bool without_pack = have_key && app->launch_without_pack[0] &&
                               strcmp(app->launch_without_pack, game_key) == 0;
-    app->launch_without_pack[0] = '\0';
     /* "Start without these saves" also covers this launch only. */
     if (have_key && app->launch_leave_out_key[0] &&
         strcmp(app->launch_leave_out_key, game_key) == 0) {
+        work->stick_leave_out_unreadable = app->launch_leave_out_unreadable;
         snprintf(work->stick_leave_out, sizeof(work->stick_leave_out), "%s",
                  app->launch_leave_out_saves);
     }
-    app->launch_leave_out_key[0] = '\0';
-    app->launch_leave_out_saves[0] = '\0';
+    player_app_discard_launch_request(app);
     snprintf(work->stick_written_by, sizeof(work->stick_written_by), "%s", app->player_version);
     if (app->headless_accept_presented_frames == 0u &&
         player_app_title_60hz_blocked(app, game_index)) {
@@ -7689,6 +7693,7 @@ void player_launch_work_run(PlayerLaunchWork *work) {
     /* The shared stick's first move runs inside the start, on this worker (#2744). */
     snprintf(session->stick_written_by, sizeof(session->stick_written_by), "%s",
              work->stick_written_by);
+    session->stick_leave_out_unreadable = work->stick_leave_out_unreadable;
     snprintf(session->stick_leave_out, sizeof(session->stick_leave_out), "%s",
              work->stick_leave_out);
     session->stick_move_step = work->stick_move_step;
@@ -7887,6 +7892,8 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
                  work->game.iso_path);
         snprintf(app->last_error.leave_out_saves, sizeof(app->last_error.leave_out_saves), "%s",
                  folders);
+        app->last_error.leave_out_unreadable =
+            player_stick_reason_names(reason, "MIGRATION_SOURCE_UNREADABLE");
         app->last_error.retry = PLAYER_ERROR_RETRY_WITHOUT_SAVES;
     }
     return true;
@@ -8053,11 +8060,32 @@ bool player_app_launch_game(PlayerApp *app, int game_index) {
     return started;
 }
 
-void player_app_request_launch(PlayerApp *app, int game_index) {
-    if (!app || game_index < 0 || game_index >= app->game_count) return;
-    /* Every request starts with the pack in: only "Play without the pack" arms its own request
-       (player_app_retry_from_error), and an earlier one that never started takes nothing along. */
+void player_app_discard_launch_request(PlayerApp *app) {
+    app->request_launch = false;
     app->launch_without_pack[0] = '\0';
+    app->launch_leave_out_key[0] = '\0';
+    app->launch_leave_out_saves[0] = '\0';
+    app->launch_leave_out_unreadable = false;
+}
+
+int player_app_take_launch_request(PlayerApp *app, bool launch_job_outstanding) {
+    if (!app->request_launch) return -1;
+    int index = app->request_launch_index;
+    app->request_launch = false;
+    if (launch_job_outstanding || app->launch_pending || app->is_game_running ||
+        index < 0 || index >= app->game_count) {
+        player_app_discard_launch_request(app);
+        return -1;
+    }
+    /* Leave the choices for launch_begin to copy into the work. */
+    return index;
+}
+
+void player_app_request_launch(PlayerApp *app, int game_index) {
+    if (!app) return;
+    /* Only a refusal card arms choices, after it has queued its own retry. */
+    player_app_discard_launch_request(app);
+    if (game_index < 0 || game_index >= app->game_count) return;
     /* A package that is being rebuilt is about to be replaced: its game waits
        until the rebuild ends (its card says so). */
     if (app->build_session.is_building &&
@@ -8196,6 +8224,11 @@ bool player_app_register_staged_game(PlayerApp *app) {
 }
 
 void player_app_stop_game(PlayerApp *app) {
+    player_app_stop_game_with_log(app, NULL, 0);
+}
+
+void player_app_stop_game_with_log(PlayerApp *app, char *path, size_t size) {
+    if (path && size) path[0] = '\0';
     if (!app) return;
     if (!app->is_game_running) {
         app->close_confirmation_pending = false;
@@ -8217,6 +8250,7 @@ void player_app_stop_game(PlayerApp *app) {
                                    kept_log, sizeof(kept_log))) {
             player_dev_log_add(app, "runtime", "game output kept in %s", kept_log);
             (void)nk_remove_utf8(app->boot_event_file_path);
+            if (path && size) snprintf(path, size, "%s", kept_log);
         } else {
             /* The cache file is then the run's only output: it stays, as on the
                other stop paths (audit 2026-11-17). */
@@ -9426,6 +9460,33 @@ void player_app_cancel_package_build(PlayerApp *app) {
     package_builder_cancel(&app->build_session);
 }
 
+void player_app_back_from_build(PlayerApp *app) {
+    if (!app) return;
+    /* Back follows the visible button, even while the child finishes after PASS. */
+    if (!app->build_session.is_complete || app->build_session.is_failed)
+        player_app_cancel_package_build(app);
+    player_app_set_view(app, VIEW_LIBRARY);
+}
+
+bool player_app_build_ready_for_check(const PlayerApp *app) {
+    return app && app->build_session.is_complete && !app->build_session.is_building &&
+           !app->build_session.is_failed && !app->build_session.is_cancelled;
+}
+
+bool player_app_take_build_check(const PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
+                                 uint64_t *generation, int *game_index) {
+    if (!player_app_build_ready_for_check(app) || player_app_build_session_is_prerequisite_fetch(app))
+        return false;
+    const PackageBuildSession *build = &app->build_session;
+    if (*generation != 0 && *generation == build->session_generation &&
+        disc_id[0] && strcmp(disc_id, build->disc_id) == 0) return false;
+
+    snprintf(disc_id, MAX_DISC_ID_LEN, "%s", build->disc_id);
+    *generation = build->session_generation;
+    *game_index = player_app_find_built_game(app, build->disc_id, build->iso_path);
+    return true;
+}
+
 bool player_app_prereq_begin(PlayerApp *app, int game_index,
                              bool python_missing, bool toolchain_missing) {
     if (!app || game_index < 0 || game_index >= app->game_count ||
@@ -9503,12 +9564,18 @@ void player_app_prereq_fail(PlayerApp *app, const char *code,
     }
 }
 
+static void player_rebuild_queue_retry_tools(PlayerApp *app);
+
 void player_app_prereq_retry(PlayerApp *app) {
     if (!app || app->prerequisites.phase != PLAYER_PREREQ_FAILED ||
         app->last_error.return_view != VIEW_PREREQ_CONSENT) return;
     app->prerequisites.phase = PLAYER_PREREQ_CONSENT;
     app->prerequisites.cancel_requested = false;
     app->prerequisite_cancel_sent = false;
+    if (app->prerequisites.queue_retry) {
+        app->prerequisites.queue_retry = false;
+        player_rebuild_queue_retry_tools(app);
+    }
     player_app_set_view(app, VIEW_PREREQ_CONSENT);
 }
 
@@ -9569,13 +9636,19 @@ bool player_app_prereq_resume_build(PlayerApp *app) {
         }
         return player_app_start_android_export(app, game_index);
     }
-    /* The queue adopts the build generation on its next step, after this fetch.
-       A pending entry for the same game can still be built from its own page. */
+    /* The queue's build when its entry waits on this fetch with no build yet. A pending
+       entry for the same game can still be built from its own page, and stays the person's. */
     const PlayerRebuildEntry *entry = player_app_rebuild_entry(app, &app->games[game_index]);
     bool queued = app->rebuild_queue.active && entry && entry->state == PLAYER_REBUILD_ACTIVE &&
                   app->rebuild_queue.build_generation == 0 &&
                   player_app_build_session_is_prerequisite_fetch(app);
-    return player_app_start_package_build_view(app, game_index, !queued, NULL);
+    bool started = player_app_start_package_build_view(app, game_index, !queued, NULL);
+    /* As the queue's own start does: the build is the queue's from here, so one that ends
+       before the queue's next step still reaches the queue, not an error card. */
+    if (started && queued && app->build_session.is_building) {
+        app->rebuild_queue.build_generation = app->build_session.session_generation;
+    }
+    return started;
 }
 
 bool player_app_build_session_is_prerequisite_fetch(const PlayerApp *app) {
@@ -12553,8 +12626,10 @@ bool player_app_apply_build_outcome(PlayerApp *app) {
             session->failure_boundary[0] ? session->failure_boundary
                                          : "Package build failed.",
             session->log_file_path);
-    } else {
+    } else if (app->active_view == VIEW_BUILDING_PACKAGE) {
         player_app_set_view(app, VIEW_LIBRARY);
+    } else {
+        return false;
     }
     return true;
 }
@@ -16745,6 +16820,7 @@ bool player_app_request_play(PlayerApp *app, int game_index) {
     const GameRecord *game = &app->games[game_index];
     if (app->build_session.is_building &&
         strcmp(app->build_session.disc_id, game->disc_id) == 0) {
+        player_app_discard_launch_request(app);
         player_dev_log_add(app, "launch", "%s: not started while its package rebuilds",
                            game->disc_id);
         return false;
@@ -16757,6 +16833,7 @@ bool player_app_request_play(PlayerApp *app, int game_index) {
        already waiting its turn. */
     if (!queued && !player_played_anyway(app, game->disc_id) && game->iso_path[0] &&
         nk_platform_file_exists(game->iso_path) && player_app_selected_package_outdated(app, game)) {
+        player_app_discard_launch_request(app);
         app->outdated.reminder_visible = true;
         snprintf(app->outdated.reminder_disc_id, sizeof(app->outdated.reminder_disc_id),
                  "%s", game->disc_id);
@@ -17269,6 +17346,8 @@ void player_app_rebuild_queue_build_checked(PlayerApp *app, bool ok) {
     int active = player_rebuild_active_index(queue);
     if (active < 0) return;
     PlayerRebuildEntry *entry = &queue->entries[active];
+    if (player_app_rebuild_queue_owns_build(app) && app->build_session.is_cancelled)
+        ok = false;
     entry->state = ok ? PLAYER_REBUILD_DONE : PLAYER_REBUILD_FAILED;
     queue->build_generation = 0;
     if (entry->kind == PLAYER_QUEUE_BUILD) {
@@ -17281,6 +17360,24 @@ void player_app_rebuild_queue_build_checked(PlayerApp *app, bool ok) {
                            entry->disc_id);
     }
     player_rebuild_queue_settle(app);
+}
+
+/* Retry download on the card of the tools download the queue's own start opened, which
+   paused the queue when it failed: its game is the queue's build again, so after the
+   install it builds behind the library and the queue goes on by itself, as after a first
+   install (#4470). A cancelled retry pauses the queue again in its next step. */
+static void player_rebuild_queue_retry_tools(PlayerApp *app) {
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    int index = player_rebuild_find(queue, app->prerequisites.disc_id);
+    if (!queue->active || index < 0 || player_rebuild_active_index(queue) >= 0 ||
+        queue->entries[index].state != PLAYER_REBUILD_PENDING ||
+        app->build_session.is_building) return;
+    queue->entries[index].state = PLAYER_REBUILD_ACTIVE;
+    queue->build_generation = 0;
+    queue->paused = false;
+    player_dev_log_add(app, "rebuild", "%s: the build tools download is retried; the queue "
+                       "goes on", queue->entries[index].disc_id);
+    (void)player_app_rebuild_queue_save(app);
 }
 
 static bool player_prerequisite_flow_active(const PlayerApp *app) {
@@ -17320,6 +17417,9 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         entry->state = PLAYER_REBUILD_PENDING;
         queue->paused = true;
         queue->build_generation = 0;
+        /* Its build tools download failed: that card's Retry download goes on with it. */
+        app->prerequisites.queue_retry = app->prerequisites.phase == PLAYER_PREREQ_FAILED &&
+                                         strcmp(app->prerequisites.disc_id, entry->disc_id) == 0;
         player_dev_log_add(app, "rebuild", "%s: its build did not start; the queue waits",
                            entry->disc_id);
         (void)player_app_rebuild_queue_save(app);

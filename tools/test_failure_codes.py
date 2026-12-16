@@ -125,8 +125,11 @@ def _module_dict(tree: ast.Module, name: str) -> ast.Dict:
 
 
 def _c_function(relative: str, name: str) -> str:
-    text = (ROOT / relative).read_text(encoding="utf-8")
-    start = re.search(rf"^[^\n;]*\b{re.escape(name)}\s*\([^;{{]*\)\s*\{{", text, re.M)
+    return _c_body((ROOT / relative).read_text(encoding="utf-8"), name, relative)
+
+
+def _c_body(text: str, name: str, relative: str) -> str:
+    start = re.search(rf"^[A-Za-z_][\w \t*]*\b{re.escape(name)}\s*\([^;{{]*\)\s*\{{", text, re.M)
     assert start, f"{name} not found in {relative}"
     depth, index = 0, start.end() - 1
     for index in range(start.end() - 1, len(text)):
@@ -170,7 +173,8 @@ PLAYER_NOT_CODES = {
     "AC_BACK", "TOUCH_DOWN", "TOUCH_UP",
     "ASSERT_GAME_RUNNING", "DROP_BEGIN", "DROP_COMPLETE", "FOCUS_GAINED", "FOCUS_LOST",
     "INVALIDATE_PACKAGE_CACHE", "RENDER_DEVICE_RESET", "WINDOW_EXPOSED", "MODAL_EXPOSE",
-    "DISPLAY_SCALE_CHANGED", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN",
+    "DISPLAY_SCALE_CHANGED", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
+    "MODAL_EXPOSE_AFTER_RIGHT",
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
     # one it removes from a release-bundle build's environment (#4199)
     "MSYS_PATH", "VK_SDK_PATH",
@@ -409,7 +413,490 @@ class DiscTests(unittest.TestCase):
         self.assertEqual(sorted(found - codes_in("disc")), [])
 
 
+# Tokenize comments separately so a description (or a commented-out call) is not an emitter.
+_C_PART = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[A-Za-z_]\w*|[^\s]')
+_C_DETAIL = re.compile(r'^"(?:Guest modules: %u of %u ready; )?([A-Z][A-Z0-9_]+):\s')
+_C_SPLICE = re.compile(r"\\(?:\r\n|\n|\r)")
+# The old, broad scans are retained for older registry entries. These reviewed
+# entries must be proven by the dedicated player routes, even if another string
+# happens to contain the same literal.
+_PLAYER_ROUTE_REQUIRED = {
+    "ARCHIVE_INVALID",
+    "ARCHIVE_LINK_REJECTED",
+    "ARCHIVE_LINK_UNRESOLVED",
+    "ARCHIVE_PATH_REJECTED",
+    "ARCHIVE_SPECIAL_FILE_REJECTED",
+    "ARCHIVE_UNSUPPORTED",
+    "DISC_MODULE_CANDIDATE_LIMIT",
+    "DISC_MODULE_DIRECTORY_LIMIT",
+    "DISC_MODULE_EMBEDDED_OVERLAP",
+    "DISC_MODULE_PATH_LIMIT",
+    "DISC_MODULE_SCAN_ALLOCATION_FAILED",
+    "DISC_MODULE_TREE_INVALID",
+    "DISC_MODULE_TREE_OPEN_FAILED",
+    "DUPLICATE_DISC_MODULE_BASENAME",
+    "ENCRYPTED_EXECUTABLE",
+    "ENCRYPTED_MODULE",
+    "INSTALL_PATH_CONFLICT",
+    "INSTALL_ROOT_REJECTED",
+    "INSTALL_WRITE_FAILED",
+    "LINUX_BUNDLED_SDL3_UNUSABLE",
+    "PACKAGE_FOLDER_LOCKED",
+    "PACKAGE_METADATA_MISMATCH",
+    "PACKAGE_RESTORE_UNREADABLE",
+    "PREREQUISITE_MANIFEST_NOT_FOUND",
+    "REMOVE_PLAN_FAILED",
+    "SELECTED_EXECUTABLE_CHANGED",
+    "SOURCE_ISO_IDENTITY_MISMATCH",
+    "SOURCE_ISO_MISSING",
+    "SOURCE_ISO_SFO_MISSING",
+    "SOURCE_ISO_UNREADABLE",
+    "TITLE_PROFILE_DATA_ROOT_UNAVAILABLE",
+    "TITLE_PROFILE_IDENTITY_MISMATCH",
+    "TITLE_PROFILE_IDENTITY_MISSING",
+}
+# Deliberate non-player-facing candidates: defensive scanner statuses without
+# a reachable check, an unexposed wizard detail, and an impossible ISO selection.
+_PLAYER_ROUTE_NOT_VISIBLE = {
+    "DISC_MODULE_SCAN_CALLBACK_STOPPED",
+    "DISC_MODULE_SCAN_FAILED",
+    "DISC_MODULE_SCAN_INVALID_ARGUMENT",
+    "DISC_MODULE_SCAN_STATUS_UNKNOWN",
+    "SELECTED_EXECUTABLE_MISSING",
+    "SOURCE_ISO_CHANGED",
+}
+
+
+# This is a source scan, not proof of runtime reachability. It handles comments
+# (including spliced lines), literal-zero C if arms (blocks and simple statements),
+# literal #if 0 / #elif 0 arms, macro definition bodies, and nested or uncalled
+# Python functions outside the supported routes. It does not expand macros,
+# evaluate other conditions, or parse nested unbraced control flow.
+_C_DIRECTIVE = re.compile(r"[ \t]*#[ \t]*(\w+)([^\r\n]*)")
+_C_COMMENT_OR_LITERAL = re.compile(
+    r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
+)
+
+
+def _c_evidence_source(text: str) -> str:
+    """Splice lines, replace comments, and remove directives and literal #if 0 arms."""
+    def uncomment(match: re.Match[str]) -> str:
+        token = match[0]
+        if token.startswith(("//", "/*")):
+            return "".join("\n" if ch == "\n" else " " for ch in token)
+        return token
+
+    text = _C_COMMENT_OR_LITERAL.sub(uncomment, _C_SPLICE.sub("", text))
+    dead: list[bool] = []
+    lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        directive = _C_DIRECTIVE.match(line)
+        if directive:
+            kind, value = directive.groups()
+            if kind in {"if", "ifdef", "ifndef"}:
+                dead.append(kind == "if" and value.strip() == "0")
+            elif kind in {"else", "elif"} and dead:
+                dead[-1] = kind == "elif" and value.strip() == "0"
+            elif kind == "endif" and dead:
+                dead.pop()
+            # No directive body is a direct C call; this also excludes continued #defines.
+        elif not any(dead):
+            lines.append(line)
+    return "".join(lines)
+
+
+def _c_tokens(text: str) -> list[str]:
+    tokens = _C_PART.findall(_c_evidence_source(text))
+    visible: list[str] = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i:i + 4] == ["if", "(", "0", ")"]:
+            body = i + 4
+            end = body
+            if tokens[body:body + 1] == ["{"]:
+                end += 1
+                depth = 1
+                while end < len(tokens) and depth:
+                    depth += {"{": 1, "}": -1}.get(tokens[end], 0)
+                    end += 1
+            elif tokens[body:body + 1] and tokens[body] not in {
+                "if", "for", "while", "do", "switch",
+            }:
+                # An unbraced simple statement ends at its first top-level semicolon.
+                # Give up at a scope/arm boundary rather than skip unrelated text.
+                depth = 0
+                for pos in range(body, len(tokens)):
+                    part = tokens[pos]
+                    if depth == 0:
+                        if part == ";":
+                            end = pos + 1
+                            break
+                        if part in {"{", "}", "else"}:
+                            break
+                    if part in {"(", "[", "{"}:
+                        depth += 1
+                    elif part in {")", "]", "}"}:
+                        depth -= 1
+                    if depth < 0:
+                        break
+            if end > body:
+                # Keep a separator for formatter-to-sink matching. A following else stays visible.
+                visible.append(";")
+                i = end
+                continue
+        visible.append(tokens[i])
+        i += 1
+    return visible
+
+
+def _c_call_sites(tokens: list[str], name: str):
+    """Split calls into top-level arguments and keep their token positions."""
+    for start, token in enumerate(tokens[:-1]):
+        if token != name or tokens[start + 1] != "(":
+            continue
+        args: list[list[str]] = [[]]
+        depth = 0
+        for end in range(start + 2, len(tokens)):
+            part = tokens[end]
+            if part == ")" and depth == 0:
+                yield start, end + 1, args
+                break
+            if part in ("(", "[", "{"):
+                depth += 1
+            if part in (")", "]", "}"):
+                depth -= 1
+            if part == "," and depth == 0:
+                args.append([])
+            else:
+                args[-1].append(part)
+
+
+def _c_calls(tokens: list[str], name: str):
+    for _, _, args in _c_call_sites(tokens, name):
+        yield args
+
+
+def _c_details(text: str, function: str) -> set[str]:
+    """Follow each supported native format to its actual forwarded argument."""
+    tokens = _c_tokens(text)
+    found: set[str] = set()
+
+    def add(token: str) -> None:
+        if match := _C_DETAIL.match(token):
+            found.add(match[1])
+
+    sinks = {"player_preflight_add": 3, "player_package_preflight_set_blocker": 2}
+    forwarding: dict[int, list[str]] = {}
+    for sink, index in sinks.items():
+        for start, _, args in _c_call_sites(tokens, sink):
+            if len(args) > index and args[index]:
+                value = args[index]
+                forwarding[start] = value
+                add(value[0])
+
+    output_buffers = {
+        "player_scan_module_entry": ("context->boundary_message", "context->boundary_message_size"),
+        "player_scan_disc_modules": ("boundary_message", "boundary_message_size"),
+        "player_assign_module_host_names": ("boundary_message", "boundary_message_size"),
+        "package_builder_load_prerequisites": ("error", "error_size"),
+    }
+    for _, end, args in _c_call_sites(tokens, "snprintf"):
+        if len(args) < 3 or not args[2]:
+            continue
+        target, capacity = ("".join(arg) for arg in args[:2])
+        if output_buffers.get(function) == (target, capacity):
+            name = target.split("->")[0]
+            body = tokens[tokens.index("{") + 1:] if "{" in tokens else tokens
+            # The callback's context is the userdata alias, not an arbitrary
+            # local with the same name. The other sinks take output parameters.
+            if name == "context":
+                binding = ["PlayerModuleScanContext", "*", "context", "=", "(",
+                           "PlayerModuleScanContext", "*", ")", "userdata", ";"]
+                if body[:len(binding)] != binding:
+                    continue
+                body = body[len(binding):]
+            types = {"char", "PlayerModuleScanContext"}
+            shadowed = any(part == name and i > 0 and i + 1 < len(body)
+                           and body[i + 1] in {"[", "=", ";"}
+                           and (body[i - 1] in types or (
+                               i > 1 and body[i - 1] == "*" and body[i - 2] in types))
+                           for i, part in enumerate(body))
+            if not shadowed:
+                add(args[2][0])
+        if (target == "message" and tokens[end:end + 1] == [";"]
+                and forwarding.get(end + 1) == ["message"]):
+            add(args[2][0])
+        if (function == "player_assign_module_host_names" and target == "diagnostic"
+                and args[2] == ["format"] and tokens[end:end + 2] == [";", "nk_shared_text_copy"]):
+            forwards = any(i == end + 1 and a[:3] == [
+                ["boundary_message"], ["boundary_message_size"], ["diagnostic"]
+            ] for i, _, a in _c_call_sites(tokens, "nk_shared_text_copy"))
+            if forwards:
+                for i in range(len(tokens) - 7):
+                    if tokens[i:i + 7] == ["static", "const", "char", "format", "[", "]", "="]:
+                        add(tokens[i + 7])
+    return found - _PLAYER_ROUTE_NOT_VISIBLE
+
+
+def _ui_error_codes(text: str) -> set[str]:
+    """Count only the code argument of a nested UI error-card call."""
+    return {args[1][0][1:-1] for name in ("player_app_set_error", "player_app_set_error_with_details")
+            for args in _c_calls(_c_tokens(text), name)
+            if len(args) > 1 and len(args[1]) == 1 and C_CODE.fullmatch(args[1][0])}
+
+
+def _message_prefix(node: ast.AST) -> str | None:
+    if isinstance(node, ast.JoinedStr) and node.values:
+        node = node.values[0]
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        prefix, sep, rest = node.value.partition(":")
+        if sep and rest.startswith(" ") and CODE.fullmatch(prefix):
+            return prefix
+    return None
+
+
+def _scope_nodes(node: ast.AST):
+    """Walk one executable scope, not bodies of nested definitions."""
+    pending = list(ast.iter_child_nodes(node))
+    while pending:
+        child = pending.pop()
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        yield child
+        if isinstance(child, ast.If) and isinstance(child.test, ast.Constant):
+            pending.extend(child.body if child.test.value else child.orelse)
+        else:
+            pending.extend(ast.iter_child_nodes(child))
+
+
+def _functions(tree: ast.Module) -> dict[str, ast.FunctionDef]:
+    return {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+
+
+def _reachable_scopes(functions: dict[str, ast.FunctionDef], start: str):
+    """Follow direct calls between top-level functions, starting at a real route."""
+    pending = [start]
+    seen: set[str] = set()
+    while pending:
+        name = pending.pop()
+        if name in seen or name not in functions:
+            continue
+        seen.add(name)
+        scope = functions[name]
+        yield scope
+        pending.extend(n.func.id for n in _scope_nodes(scope) if isinstance(n, ast.Call)
+                       and isinstance(n.func, ast.Name))
+
+
+def _raised_codes(functions: dict[str, ast.FunctionDef], start: str, exception: str) -> set[str]:
+    """Count raised exception prefixes, including a factory only at an actual raise call."""
+    def code_in(call: ast.AST | None) -> str | None:
+        if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                and call.func.id == exception and call.args):
+            return _message_prefix(call.args[0])
+        return None
+
+    found: set[str] = set()
+    for scope in _reachable_scopes(functions, start):
+        for node in _scope_nodes(scope):
+            if not isinstance(node, ast.Raise):
+                continue
+            if code := code_in(node.exc):
+                found.add(code)
+            elif (isinstance(node.exc, ast.Call) and isinstance(node.exc.func, ast.Name)
+                  and node.exc.func.id in functions):
+                factory = functions[node.exc.func.id]
+                found |= {code for n in _scope_nodes(factory) if isinstance(n, ast.Return)
+                          and (code := code_in(n.value))}
+    return found
+
+
+def _build_failure_codes(tree: ast.Module) -> set[str]:
+    return _raised_codes(_functions(tree), "cmd_build_package", "PackageBuildError")
+
+
+def _install_failure_codes(tree: ast.Module) -> set[str]:
+    """Read the actual install-failed JSON code; follow the exception-prefix arm into install helpers."""
+    functions = _functions(tree)
+    main = functions.get("main")
+    if main is None:
+        return set()
+    found: set[str] = set()
+    for handler in (n for n in _scope_nodes(main) if isinstance(n, ast.ExceptHandler)):
+        writes = (n.args[0] for n in _scope_nodes(handler)
+                  if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                  and n.func.attr == "write" and isinstance(n.func.value, ast.Name)
+                  and n.func.value.id == "progress_stream" and n.args)
+        for expr in writes:
+            call = expr.left if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add) else expr
+            if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute)
+                    or call.func.attr != "dumps" or not isinstance(call.func.value, ast.Name)
+                    or call.func.value.id != "json" or not call.args
+                    or not isinstance(call.args[0], ast.Dict)):
+                continue
+            data = {k.value: v for k, v in zip(call.args[0].keys, call.args[0].values, strict=True)
+                    if isinstance(k, ast.Constant)}
+            event, value = data.get("event"), data.get("code")
+            if not isinstance(event, ast.Constant) or event.value != "install-failed":
+                continue
+            found |= _values(value)
+            if not isinstance(value, ast.Name):
+                continue
+            for assignment in _scope_nodes(handler):
+                if isinstance(assignment, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == value.id for t in assignment.targets
+                ):
+                    found |= _values(assignment.value)
+            if (not isinstance(handler.type, ast.Name) or handler.type.id != "PrerequisiteFetchError"
+                    or not any(isinstance(n, ast.Assign) and any(
+                        isinstance(t, ast.Name) and t.id == value.id for t in n.targets
+                    ) and isinstance(n.value, ast.Subscript)
+                        and ast.unparse(n.value) == f"str({handler.name}).partition(':')[0]"
+                        for n in _scope_nodes(handler))):
+                continue
+            # Bundle/source-archive commands also construct these exceptions, but
+            # they do not run as part of install and do not emit install-failed.
+            if any(n.func.id == "install_items" for n in _scope_nodes(main)
+                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)):
+                found |= _raised_codes(functions, "install_items", "PrerequisiteFetchError")
+    return found
+
+
+def _additional_player_codes() -> set[str]:
+    codes = set()
+    relative = "src/player/player_state.c"
+    source = _c_evidence_source((ROOT / relative).read_text(encoding="utf-8"))
+    for function in (
+        "player_scan_module_entry", "player_assign_module_host_names",
+        "player_scan_disc_modules", "player_check_guest_modules",
+        "player_build_compatibility_preflight_for_game", "player_app_build_package_preflight",
+    ):
+        codes |= _c_details(_c_body(source, function, relative), function)
+    loader = "package_builder_load_prerequisites"
+    builder_file = "src/player/package_builder.c"
+    builder_source = (ROOT / builder_file).read_text(encoding="utf-8")
+    codes |= _c_details(_c_body(_c_evidence_source(builder_source), loader, builder_file), loader)
+    for path in (ROOT / "src/player/ui").rglob("*.c"):
+        codes |= _ui_error_codes(path.read_text(encoding="utf-8"))
+    builder = (ROOT / "src/player/package_builder.c").read_text(encoding="utf-8")
+    main = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
+    assert 'strcmp(event_name, "install-failed")' in builder
+    assert 'safe_str_copy(out_event->error_code, sizeof(out_event->error_code), code);' in builder
+    assert 'player_app_prereq_fail(app,' in main and 'app->build_session.failure_code[0]' in main
+    codes |= _install_failure_codes(_tree("tools/nk_core/prereq_fetcher.py"))
+    # These build errors are printed for the player by nk_cli's build route.
+    codes |= _build_failure_codes(_tree("tools/nk_cli.py"))
+    return codes
+
+
+def _player_route_evidence(legacy: set[str], dedicated: set[str]) -> set[str]:
+    return (legacy - _PLAYER_ROUTE_REQUIRED) | dedicated
+
+
 class PlayerTests(unittest.TestCase):
+    def test_discarded_c_buffer_is_not_a_diagnostic(self) -> None:
+        self.assertEqual(_c_details(
+            '{ char message[16]; snprintf(message, sizeof(message), "FAKE_NO_ROUTE: discard"); }',
+            "player_scan_disc_modules"), set())
+        self.assertEqual(_c_details(
+            '{ char boundary_message[16]; '
+            'snprintf(boundary_message, boundary_message_size, "FAKE_NO_ROUTE: shadow"); }',
+            "player_scan_disc_modules"), set())
+        self.assertEqual(_c_details(
+            'snprintf(boundary_message, boundary_message_size, "SYNTHETIC_DETAIL_CODE: summary");',
+            "player_scan_disc_modules"), {"SYNTHETIC_DETAIL_CODE"})
+
+    def test_c_spliced_comment_does_not_forward_a_diagnostic(self) -> None:
+        body = "// comment " + "\\" + "\n" + (
+            'snprintf(boundary_message, boundary_message_size, "FAKE_NO_ROUTE: comment");')
+        self.assertEqual(_c_details(body, "player_scan_disc_modules"), set())
+
+    def test_c_spliced_comment_does_not_open_a_card(self) -> None:
+        ui = "// comment " + "\\" + "\r\n" + (
+            'player_app_set_error(app, "FAKE_NO_ROUTE", title);')
+        self.assertEqual(_ui_error_codes(ui), set())
+        self.assertEqual(_ui_error_codes(
+            'player_app_set_error(app, "SYNTHETIC_CARD_CODE", "FAKE_NO_ROUTE");'),
+            {"SYNTHETIC_CARD_CODE"})
+
+    def test_literal_dead_c_block_is_not_a_diagnostic(self) -> None:
+        def detail(code: str) -> str:
+            return f'snprintf(boundary_message, boundary_message_size, "{code}: example");'
+        text = ("if ( /* literal */ 0 ) { if (1) {" + detail("FAKE_NO_ROUTE") + "} } else {"
+                + detail("SYNTHETIC_DETAIL_CODE") + "}")
+        self.assertEqual(_c_details(text, "player_scan_disc_modules"), {"SYNTHETIC_DETAIL_CODE"})
+
+    def test_literal_dead_unbraced_c_statement_is_not_a_diagnostic(self) -> None:
+        dead = 'snprintf(boundary_message, boundary_message_size, "FAKE_NO_ROUTE: dead; code")'
+        for statement in (dead + ";", "(sizeof(struct { int member; }), " + dead + ");"):
+            with self.subTest(statement=statement):
+                self.assertEqual(_c_details("if (0) " + statement, "player_scan_disc_modules"), set())
+
+    def test_literal_zero_unbraced_c_else_is_a_diagnostic(self) -> None:
+        text = ('if (0) snprintf(boundary_message, boundary_message_size, "FAKE_NO_ROUTE: dead"); '
+                'else snprintf(boundary_message, boundary_message_size, "SYNTHETIC_DETAIL_CODE: live");')
+        self.assertEqual(_c_details(text, "player_scan_disc_modules"), {"SYNTHETIC_DETAIL_CODE"})
+
+    def test_literal_dead_preprocessor_arm_is_not_an_emitter(self) -> None:
+        text = """
+#if 0
+# if OTHER_SETTING
+player_app_set_error(app, "FAKE_NESTED_ROUTE", title);
+# endif
+#elif 0
+player_app_set_error(app, "FAKE_OTHER_ROUTE", title);
+#else
+player_app_set_error(app, "SYNTHETIC_CARD_CODE", title);
+#endif
+"""
+        self.assertEqual(_ui_error_codes(text), {"SYNTHETIC_CARD_CODE"})
+
+    def test_unused_macro_replacement_is_not_a_card(self) -> None:
+        ui = ('#define UNUSED(app) player_app_set_error(app, "FAKE_NO_ROUTE", title)\n'
+              '#define UNUSED_MULTILINE(app) ' + "\\" + '\n'
+              'player_app_set_error(app, "FAKE_OTHER_ROUTE", title);\n'
+              'player_app_set_error(app, "SYNTHETIC_CARD_CODE", title);')
+        self.assertEqual(_ui_error_codes(ui), {"SYNTHETIC_CARD_CODE"})
+
+    def test_nested_installer_factory_is_not_executed(self) -> None:
+        tree = ast.parse("""
+def factory():
+    return PrerequisiteFetchError("SYNTHETIC_INSTALL_CODE: real factory")
+
+def install_items():
+    def never_called():
+        return PrerequisiteFetchError("FAKE_NO_ROUTE: nested")
+    unused = PrerequisiteFetchError("FAKE_NO_ROUTE: not raised")
+    raise factory()
+
+def main():
+    try:
+        install_items()
+    except PrerequisiteFetchError as exc:
+        code = str(exc).partition(":")[0]
+        progress_stream.write(json.dumps({"event": "install-failed", "code": code}))
+        progress_stream.write(json.dumps({"event": "install-complete", "code": "FAKE_NO_ROUTE"}))
+""")
+        self.assertEqual(_install_failure_codes(tree), {"SYNTHETIC_INSTALL_CODE"})
+
+    def test_unreferenced_cli_factory_is_not_a_build_diagnostic(self) -> None:
+        tree = ast.parse("""
+def never_called():
+    return PackageBuildError("FAKE_NO_ROUTE: uncalled")
+
+def build():
+    raise PackageBuildError("SYNTHETIC_BUILD_CODE: actual build")
+
+def cmd_build_package():
+    build()
+""")
+        self.assertEqual(_build_failure_codes(tree), {"SYNTHETIC_BUILD_CODE"})
+
+    def test_reviewed_route_cannot_fall_back_to_arbitrary_literal(self) -> None:
+        self.assertIn("REMOVE_PLAN_FAILED", _PLAYER_ROUTE_REQUIRED)
+        self.assertEqual(_player_route_evidence({"REMOVE_PLAN_FAILED", "LEGACY_CODE"}, set()),
+                         {"LEGACY_CODE"})
+
     def test_a_single_word_literal_is_a_census_candidate(self) -> None:
         # The registry allows a code with no underscore (CANCELLED is one), so the census must
         # see one in both directions.
@@ -425,6 +912,9 @@ class PlayerTests(unittest.TestCase):
                       if literal not in PLAYER_NOT_CODES
                       and not literal.startswith(PLAYER_NOT_CODE_PREFIXES)
                       and not PLAYER_NOT_CODE_PATTERN.match(literal)}
+        additional = _additional_player_codes()
+        literals = _player_route_evidence(literals, additional)
+        candidates |= additional - PLAYER_NOT_CODES
         shown = codes_in("player", "disc", "decrypt")
         self.assertEqual(sorted(candidates - shown), [],
                          "a new uppercase literal is a registered code or a listed non-code")
@@ -496,6 +986,7 @@ class LiveCodeTests(unittest.TestCase):
             if path.name.startswith("test_") or "selftest" in path.name:
                 continue
             quoted |= _emitted_literals(path, path.read_text(encoding="utf-8", errors="replace"))
+        quoted = _player_route_evidence(quoted, _additional_player_codes())
         self.assertEqual(sorted(set(REGISTRY["codes"]) - quoted), [],
                          "move a code no emitter uses to \"retired\"")
 

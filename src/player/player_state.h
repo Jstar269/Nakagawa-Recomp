@@ -658,6 +658,9 @@ typedef struct {
     bool cancel_requested;
     bool bootstrap_python;
     bool resume_build_pending;
+    /* The build queue's own start opened this download, and the queue paused when it
+       failed: Retry download makes the queue's game its build again (#4470). */
+    bool queue_retry;
     /* The verified release bundle (#1285) the About screen listed, or empty
        when it listed the per-user download; licence texts open from here. */
     char bundle_root[NK_MAX_PATH];
@@ -751,7 +754,8 @@ typedef struct {
     char launch_runtime_source[192];  /* as PlayerRuntimePackageCacheEntry.runtime_source */
     /* The old save folders a SAVES_NOT_MOVED card names, one per line, for its "Start without
        these saves"; "" for any other card. Folder names only, never a path. */
-    char leave_out_saves[1024];
+    char leave_out_saves[NK_LAUNCH_STICK_FOLDERS_CAPACITY];
+    bool leave_out_unreadable;
 } ErrorState;
 
 typedef enum {
@@ -1303,7 +1307,8 @@ struct PlayerApp {
        request_launch and taken by that launch alone, like launch_without_pack: the game's key
        and the old folders the user chose to leave out of the first move, one per line. */
     char launch_leave_out_key[PLAYER_DISC_ID_KEY_LEN];
-    char launch_leave_out_saves[1024];
+    char launch_leave_out_saves[NK_LAUNCH_STICK_FOLDERS_CAPACITY];
+    bool launch_leave_out_unreadable;
     /* The player's version, recorded in the shared stick's layout record when a launch writes
        it first (set by the event loop at start). */
     char player_version[32];
@@ -2615,6 +2620,8 @@ void player_app_select_launch_game(const PlayerApp *app, const GameRecord *game,
                                    GameRecord *launch_game);
 bool player_app_launch_game(PlayerApp *app, int game_index);
 void player_app_stop_game(PlayerApp *app);
+/* Like Stop, returning the path actually kept for a command-line launch, or an empty string. */
+void player_app_stop_game_with_log(PlayerApp *app, char *path, size_t size);
 void player_app_stop_stalled_game(PlayerApp *app);
 void player_app_keep_waiting_for_stalled_game(PlayerApp *app);
 
@@ -2715,7 +2722,8 @@ typedef struct {
        folders "Start without these saves" leaves out, and the step the worker calls between
        groups (progress, and false to cancel). Copied into the session before it starts. */
     char stick_written_by[64];
-    char stick_leave_out[1024];
+    char stick_leave_out[NK_LAUNCH_STICK_FOLDERS_CAPACITY];
+    bool stick_leave_out_unreadable;
     bool (*stick_move_step)(void *context, size_t groups_done, size_t groups_total);
     void *stick_move_context;
     NkLaunchSession session;
@@ -2764,6 +2772,10 @@ void player_launch_work_release(PlayerLaunchWork *work);
 
 /* Ask the event loop to start game `game_index` (see request_launch). */
 void player_app_request_launch(PlayerApp *app, int game_index);
+/* Take a queued launch index, or discard the request and its choices if it cannot start. */
+int player_app_take_launch_request(PlayerApp *app, bool launch_job_outstanding);
+/* End the request and clear both of its one-launch choices. */
+void player_app_discard_launch_request(PlayerApp *app);
 
 /* Copy the launch-relevant player settings into a prepared session's runtime
  * configuration (resolution, frame cap, vsync, fullscreen, master volume).
@@ -3192,7 +3204,7 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
    library is saved. Returns true when the entry changed (#1276). */
 bool player_app_adopt_profile_executable(PlayerApp *app, int game_index);
 /* Show a failed or cancelled build session once per session: a failure opens
-   the build error card, a cancel returns to the Library. Later calls for the
+   the build error card, a cancel leaves the build screen only. Later calls for the
    same session do nothing, so the card can be dismissed and the Library left
    (#1277). Returns true when it changed the view. */
 bool player_app_apply_build_outcome(PlayerApp *app);
@@ -3205,6 +3217,11 @@ void player_app_set_package_revalidation_error(PlayerApp *app, const char *reaso
    of which view is currently visible. */
 void player_app_poll_package_build(PlayerApp *app, uint64_t current_time_ms);
 void player_app_cancel_package_build(PlayerApp *app);
+void player_app_back_from_build(PlayerApp *app);
+bool player_app_build_ready_for_check(const PlayerApp *app);
+/* Record a finished session once, even if its library entry has gone away. */
+bool player_app_take_build_check(const PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
+                                 uint64_t *generation, int *game_index);
 /* Per-build consent and progress state. Consent is never persisted. */
 bool player_app_prereq_begin(PlayerApp *app, int game_index,
                              bool python_missing, bool toolchain_missing);

@@ -1,7 +1,8 @@
 # Getting help
 
 Nakagawa Recomp is a small, early project run by one maintainer. This page tells you where to take each kind of
-question. Please don't share game files, decrypted files, private paths or personal data anywhere public.
+question. If a report or log is needed, review it and paste only the relevant, sanitized lines. Do not post
+full reports, full logs, saves, game files, decrypted files, private paths or personal data.
 
 ## Ask the community
 
