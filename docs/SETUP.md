@@ -2026,8 +2026,10 @@ The update check asks GitHub's public Releases API which versions of
 Updates page then shows this version, the newest one (pre-releases count), the release page link and the
 first lines of its notes. **DOWNLOAD** first fetches the release's `.sha256` file and its two signatures,
 `.sha256.minisig` and the post-quantum `.sha256.minisig2` (three small files from the same hosts), and checks
-both signatures with the project's two update-signing public keys, which are built into the player
-([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)). Only then does it fetch the Windows ZIP, and it keeps the
+both signatures with the project's two update-signing public keys ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)),
+which a build embeds from `assets/update_signing_key.pub` and `assets/update_signing_key_pq.pub` when those files
+are present at build time (committing them is an owner step, tracked in
+[#2743](https://github.com/Jstar269/nakagawa-recomp/issues/2743)). Only then does it fetch the Windows ZIP, and it keeps the
 ZIP in the `downloads` folder of Nakagawa's data folder (`%LOCALAPPDATA%\Nakagawa\data\downloads`) only
 if its SHA-256 matches that signed checksum file, and GitHub's own checksum of the ZIP when GitHub lists
 one; on any mismatch the file is deleted. A release without both signatures, a signature that doesn't
