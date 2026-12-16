@@ -1080,6 +1080,7 @@ static const char *toolchain_child_log(const char *prerequisites_root, const cha
     return text;
 }
 
+#if defined(_WIN32) || defined(_WIN64)
 /* The [build] NOTE line the player shows: the build view reads the session's output
  * lines through package_builder_get_output_line (player_ui_nk.c). Empty when there is
  * no note; otherwise the last note line, copied out before the session goes away. */
@@ -1104,6 +1105,7 @@ static const char *toolchain_child_note(const char *data_root, const char *log_d
     }
     return note;
 }
+#endif
 
 /* The value after `marker` on its line of a child log. */
 static void toolchain_child_value(const char *text, const char *marker, char *out,
