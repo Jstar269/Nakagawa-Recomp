@@ -563,6 +563,17 @@ static PlayerUiAction draw_disc_case(NkUi *ui, FlowCase which) {
 }
 
 static const char *const k_font_lines[18];
+static bool g_fonts_missing;
+static const char k_no_fonts_summary[] =
+    "None of the 18 PSP fonts is your PSP's original yet, so games show a stand-in that looks different.";
+
+static const char *font_line(size_t i) {
+    if (g_fonts_missing && i == 0u)
+        return "Japanese: missing. Import a font from your PSP or install the project font.";
+    if (g_fonts_missing && i == 17u)
+        return "Korean: missing. Import a font from your PSP or install the project font.";
+    return k_font_lines[i];
+}
 
 static const char *const k_settings_tools[] = {
     "synthetic-compiler 14.2 \xC2\xB7 GPL-3.0-or-later",
@@ -864,12 +875,12 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     if (which == FLOW_SETTINGS_FONTS || which == FLOW_SETTINGS_FONTS_DEVICE) {
         if (which == FLOW_SETTINGS_FONTS_DEVICE) settings.host = NK_HOST_ANDROID;
         for (size_t i = 0u; i < sizeof(k_font_lines) / sizeof(k_font_lines[0]); ++i) {
-            settings.font_lines[settings.font_line_count++] = k_font_lines[i];
+            settings.font_lines[settings.font_line_count++] = font_line(i);
         }
-        settings.font_message = "Imported 3 fonts from C:/synthetic/psp-fonts.";
+        settings.font_message = g_fonts_missing ? NULL : "Imported 3 fonts from C:/synthetic/psp-fonts.";
         settings.font_message_kind = PLAYER_UI_NOTE_DONE;
-        settings.font_summary = "3 of the 18 PSP fonts are your PSP's originals; the rest show a "
-                                "stand-in that looks different.";
+        settings.font_summary = g_fonts_missing ? k_no_fonts_summary
+            : "3 of the 18 PSP fonts are your PSP's originals; the rest show a stand-in that looks different.";
     }
     settings.tools[0] = k_settings_tools[0];
     settings.tools[1] = k_settings_tools[1];
@@ -1116,10 +1127,9 @@ static PlayerUiAction draw_wizard_case(NkUi *ui, FlowCase which) {
             wizard.resolution_line = "Internal resolution: 2x (960x544)";
             wizard.controller_line = "Controller: keyboard and mouse";
             for (size_t i = 0u; i < sizeof(k_font_lines) / sizeof(k_font_lines[0]); ++i) {
-                wizard.font_lines[wizard.font_line_count++] = k_font_lines[i];
+                wizard.font_lines[wizard.font_line_count++] = font_line(i);
             }
-            wizard.font_summary = "None of the 18 PSP fonts is your PSP's original yet, so games "
-                                  "show a stand-in that looks different.";
+            wizard.font_summary = k_no_fonts_summary;
             break;
         case FLOW_WIZ_READY:
         case FLOW_WIZ_STAGED:
@@ -4153,8 +4163,12 @@ static void test_accessibility_settings_reach_the_design_system(void) {
 }
 
 static bool run_ends_in_ellipsis(const NkUiTextRun *run);
+static bool flow_case_text_whole_by_id(FlowCase which, int width, int height, NkUiId scroller,
+                                       const char *const *ends, size_t end_count, const NkUiId *ids);
 static bool flow_case_text_whole(FlowCase which, int width, int height, NkUiId scroller,
-                                 const char *const *ends, size_t end_count);
+                                 const char *const *ends, size_t end_count) {
+    return flow_case_text_whole_by_id(which, width, height, scroller, ends, end_count, NULL);
+}
 static bool online_play_card_reads(int width, int height, int text_pct, bool must_scroll);
 
 /* The tabs of Settings > Enhanced as a person reads them: each tab's name on the strip and its
@@ -5552,6 +5566,32 @@ static void test_psp_fonts_page(void) {
               strstr(dump, "Latin 16: synthetic fallback") != NULL &&
               strstr(dump, "Imported 3 fonts") != NULL,
           "the page says the fonts are optional, how to copy them, and every slot's status");
+
+    /* #4315: with no imports, the first and last slots carry nk_font's full instruction.
+       Read the scrolling card to the end and reject an ellipsis on either row. */
+    {
+        static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}, {640, 480}};
+        static const char *const words[] = {"Japanese:", "Import", "font.", "Korean:", "Import", "font."};
+        const NkUiId set = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x0010E0u);
+        const NkUiId wiz = NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x001060u);
+        const NkUiId settings[] = {set, set, set, set + 17u, set + 17u, set + 17u};
+        const NkUiId wizard[] = {wiz, wiz, wiz, wiz + 17u, wiz + 17u, wiz + 17u};
+        int saved = g_flow_text_size_pct;
+        g_fonts_missing = true;
+        for (int pct = 100; pct <= 150; pct += 25) {
+            g_flow_text_size_pct = pct;
+            for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+                CHECK(flow_case_text_whole_by_id(FLOW_SETTINGS_FONTS, sizes[s].w, sizes[s].h,
+                                                 FLOW_ID_CARD, words, 6u, settings),
+                      "Settings shows the Japanese and Korean font instructions whole");
+                CHECK(flow_case_text_whole_by_id(FLOW_WIZ_FONTS, sizes[s].w, sizes[s].h,
+                                                 FLOW_ID_CARD, words, 6u, wizard),
+                      "the wizard shows the Japanese and Korean font instructions whole");
+            }
+        }
+        g_fonts_missing = false;
+        g_flow_text_size_pct = saved;
+    }
 }
 
 static bool controller_op_is(PlayerUiAction action, PlayerUiControllerOp op, size_t control) {
@@ -8004,9 +8044,10 @@ static bool run_ends_in_ellipsis(const NkUiTextRun *run) {
 
 /* Lays a case out at width x height and reads its text runs from the top of the scrolling
    container `scroller` to its end, 120 px at a time, as the player scrolls: whether no run
-   ends in an ellipsis (each one found is named) and every needle in `ends` is drawn. */
-static bool flow_case_text_whole(FlowCase which, int width, int height, NkUiId scroller,
-                                 const char *const *ends, size_t end_count) {
+   ends in an ellipsis (each one found is named) and every needle in `ends` is drawn.
+   With ids, each needle must show unclipped in its own element, even for identical endings. */
+static bool flow_case_text_whole_by_id(FlowCase which, int width, int height, NkUiId scroller,
+                                       const char *const *ends, size_t end_count, const NkUiId *ids) {
     NkUi *ui = NULL;
     const NkUiDrawList *draw = flow_case_layout(which, width, height, &ui);
     NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
@@ -8030,6 +8071,9 @@ static bool flow_case_text_whole(FlowCase which, int width, int height, NkUiId s
                 whole = false;
             }
             for (size_t e = 0u; command_shows(&draw->cmd[i]) && e < end_count; ++e) {
+                const NkUiDrawCmd *cmd = &draw->cmd[i];
+                if (ids != NULL && (cmd->element_id != ids[e] ||
+                                    memcmp(cmd->clip, cmd->bounds, sizeof(cmd->clip)) != 0)) continue;
                 size_t n = strlen(ends[e]);
                 for (size_t at = 0u; !found[e] && at + n <= run->length; ++at) {
                     found[e] = memcmp(run->text + at, ends[e], n) == 0;
