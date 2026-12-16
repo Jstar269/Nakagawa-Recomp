@@ -2831,10 +2831,14 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         envp[env_count++] = env_adhoc_offset;
         envp[env_count++] = env_adhoc_off_file;
     }
-    /* And Reduce motion: the pause overlay eases or cuts as the launcher does. */
+    /* The overlay resolves Automatic against the system as it draws, just like the launcher. */
     envp[env_count++] = session->config.reduce_motion == NK_REDUCE_MOTION_ON ? "SR_REDUCE_MOTION=on"
         : session->config.reduce_motion == NK_REDUCE_MOTION_OFF ? "SR_REDUCE_MOTION=off"
         : "SR_REDUCE_MOTION=system";
+    envp[env_count++] = session->config.high_contrast_focus == NK_HIGH_CONTRAST_FOCUS_ON
+        ? "SR_HIGH_CONTRAST_FOCUS=on"
+        : session->config.high_contrast_focus == NK_HIGH_CONTRAST_FOCUS_OFF
+            ? "SR_HIGH_CONTRAST_FOCUS=off" : "SR_HIGH_CONTRAST_FOCUS=system";
     /* And Ace Mode (src/rt/ace.h): "off" unless the player resolved it on for this title. The
        acceptance route needs an authentic run, so a session with it refuses an Ace line. */
     {
