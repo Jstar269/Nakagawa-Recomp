@@ -17,7 +17,7 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | `hardware-measured` | HLE: a `MEASURED` row of `tools/psp_oracle/manifest.json` whose committed citation names the API (the `HARDWARE_MEASURED` tier of `tools/hle_manifest.py --evidence-chain`). VFPU: census evidence tier `H`, or a selftest that compares the form with words a `MEASURED` oracle row recorded (`VFPU_MEASURED_SELFTESTS`). |
 | `ppsspp-derived` | HLE: PPSSPP is named in the handler's body or in the comment directly above it (except for the handlers `PPSSPP_MENTIONS_NOT_A_SOURCE` lists, whose comment names PPSSPP for another reason), in its `tools/hle_registry_meta.py` notes, or in a block comment that `PPSSPP_BLOCKS` ties to a family of handlers. VFPU: the form's AOT body calls a kernel from the `src/rt/recomp.c` section derived from PPSSPP's table-based kernels (`assets/vfpu/PROVENANCE.json`). |
 | `game-route` | No public, title-free record of the NIDs or forms a qualified title route exercised exists. |
-| `synthetic` | HLE: an executable host test enters the NID (`src/rt/intr_conformance.h` cells or `tests/native/hle_thread_selftest.c` dispatch), or the handler's notes cite a `tests/native` selftest that the Makefile builds, a `tools/test_*.py` module, a Makefile target or a synthetic fixture. VFPU: the census lists a differential test (synthetic corpus, fuzz or interpreter selftest). |
+| `synthetic` | HLE: an executable host test enters the NID (`src/rt/intr_conformance.h` cells or `tests/native/hle_thread_selftest.c` dispatch), or the handler's notes cite a `tools/test_*.py` module, a Makefile target, a synthetic fixture or a `tests/native` selftest function that enters that NID in a call an assertion checks, in a file a Makefile selftest target builds (see Limits). VFPU: the census lists a differential test (synthetic corpus, fuzz or interpreter selftest). |
 | `unverified` | None of the above, or the NID routes to a generic success handler. |
 
 ## Summary
@@ -27,8 +27,8 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | `hardware-measured` | 64 | 77 |
 | `ppsspp-derived` | 201 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 432 | 187 |
-| `unverified` | 32 | 22 |
+| `synthetic` | 430 | 187 |
+| `unverified` | 34 | 22 |
 | total | 729 | 374 |
 
 The VFPU census also lists 301 forms the runtime refuses at the
@@ -49,6 +49,17 @@ the rows with those dispositions.
   `tools/psp_oracle/manifest.json` links them (its `case_apis` cells); a row ending `unlinked hardware
   note` carries such a note, and a row ending `PSP-measured cells only` names the exact cells measured,
   not the whole function.
+- A `tests/native` citation in `tools/hle_registry_meta.py` counts for a NID only when it names one
+  function (`path:function`) that `main` reaches and that enters that NID itself: it hands the NID to
+  `sr_syscall` or a helper that passes it on, or calls a `sr_hle_test_*` entry that only returns the
+  handler's result when no other NID routes to that handler. The call has to sit in the checked
+  argument of a `CHECK` or `expect` assertion (or a helper that passes it to one), or store its result in
+  a variable such an argument reads later. A Makefile rule with a recipe must name the file, directly
+  or through the variables it reads, and a target whose name contains `selftest` and that has a
+  recipe must reach that rule through prerequisites. A registration table, a call no assertion
+  checks, an unrelated function, another NID of the same handler, an unused variable and a comment
+  earn nothing. The ledger does not judge what an assertion compares, does not follow a NID
+  through a coroutine or a callback, and does not prove that the recipe runs the binary it builds.
 - Measured VFPU oracle rows that no census form cites yet: `PSP-VFPU-CONSTANTS-001`, `PSP-VFPU-MFVMTV-001`, `PSP-VFPU-ROUNDSEP-001`, `PSP-VFPU-UNMODELED-001`. Their forms keep the class
   their census row gives until the census links them.
 
@@ -292,7 +303,7 @@ a title that translates none has generated code unchanged.
 | `0x4571cc64` | `sceMpegAvcDecodeFlush` | mpeg | `ppsspp-derived` | handler comment names PPSSPP; sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x469989ad` | `scePowerSetClockFrequency630` | power | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0x46ebb729` | `sceUmdCheckMedium` | umd | `synthetic` | HLE selftest dispatch; unlinked hardware note |
-| `0x46f186c3` | `sceDisplayWaitVblankStartCB` | display | `synthetic` | registry evidence `tests/native/hle_thread_selftest.c:test_wc_display_getmode_and_start_cb` |
+| `0x46f186c3` | `sceDisplayWaitVblankStartCB` | display | `unverified` | no recorded evidence |
 | `0x46f61f8b` | `scePsmfPlayerGetVideoData` | mpeg | `synthetic` | HLE selftest dispatch |
 | `0x472694cd` | `sceFontPointToPixelH` | font | `synthetic` | HLE selftest dispatch |
 | `0x472e3825` | `sceAtracSetMOutDataAndGetID` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
@@ -438,7 +449,7 @@ a title that translates none has generated code unchanged.
 | `0x7ac0321a` | `sceMpegBaseYCrCbCopy` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_copy_range` |
 | `0x7c0dc2a0` | `sceKernelCreateMsgPipe` | kernel_sync | `ppsspp-derived` | handler comment names PPSSPP |
 | `0x7c41f2c2` | `sceKernelSendMsgPipeCB` | kernel_sync | `synthetic` | HLE selftest dispatch |
-| `0x7cff8cf3` | `_sceKernelLockLwMutex` | kernel_sync | `synthetic` | registry evidence `tests/native/hle_thread_selftest.c:test_lwmutex_hardware_codes`; unlinked hardware note |
+| `0x7cff8cf3` | `_sceKernelLockLwMutex` | kernel_sync | `unverified` | no recorded evidence; unlinked hardware note |
 | `0x7db31251` | `sceAtracAddStreamData` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0x7de6711b` | `sceRtcFormatRFC2822LocalTime` | rtc | `ppsspp-derived` | handler comment names PPSSPP |
 | `0x7e65b999` | `sceKernelCancelAlarm` | kernel_time | `hardware-measured` | PSP oracle PSP-HLE-TIMER-ORDER-001 |

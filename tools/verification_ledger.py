@@ -32,6 +32,7 @@ Outputs, both pinned by ``python tools/regen_all.py --check``:
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
@@ -72,9 +73,11 @@ CLASS_SOURCES = {
     "game-route": "No public, title-free record of the NIDs or forms a qualified title route exercised exists.",
     "synthetic": (
         "HLE: an executable host test enters the NID (`src/rt/intr_conformance.h` cells or "
-        "`tests/native/hle_thread_selftest.c` dispatch), or the handler's notes cite a `tests/native` "
-        "selftest that the Makefile builds, a `tools/test_*.py` module, a Makefile target or a synthetic "
-        "fixture. VFPU: the census lists a differential test (synthetic corpus, fuzz or interpreter selftest)."
+        "`tests/native/hle_thread_selftest.c` dispatch), or the handler's notes cite a `tools/test_*.py` "
+        "module, a Makefile target, a synthetic fixture or a `tests/native` selftest function that "
+        "enters that NID in a call an assertion checks, in a file a Makefile selftest target builds "
+        "(see Limits). VFPU: the census lists a differential test (synthetic corpus, fuzz or interpreter "
+        "selftest)."
     ),
     "unverified": "None of the above, or the NID routes to a generic success handler.",
 }
@@ -218,13 +221,49 @@ RECOMP_C = ROOT / "src" / "rt" / "recomp.c"
 VFPU_REFUSED_DISPOSITIONS = vfpu_coverage_report.REFUSED_DISPOSITIONS
 
 #: Evidence citations in hle_registry_meta that name an executable project-built test. A
-#: `tests/native` selftest also has to be a file a build rule names (`built_native_selftests`).
+#: `tests/native` citation counts only through `native_selftest_citation` (#4591).
 SYNTHETIC_EVIDENCE_RE = re.compile(
     r"^(?:tests/native/\w*selftest\w*\.c|tools/test_\w+\.py|Makefile|tests/fixtures/(?:display_smoke|production_smoke)/[\w./]+)"
     r"(?=$|[:\s])"
 )
 NATIVE_SELFTEST_DIR = "tests/native/"
-_NATIVE_SELFTEST_SOURCE_RE = re.compile(r"(?<![\w./-])tests/native/\w*selftest\w*\.c\b")
+_NATIVE_SELFTEST_SOURCE_RE = re.compile(r"(?<![\w./-])tests/native/\w*selftest\w*\.c(?![\w.-])")
+#: A `tests/native` citation that names one test function: `tests/native/<file>.c:<function>`.
+_NATIVE_CITATION_RE = re.compile(r"(?P<path>tests/native/\w*selftest\w*\.c):(?P<function>[A-Za-z_]\w*)")
+#: The assertions the cited native selftests check a result with: a false first argument counts
+#: a failure and the selftest exits nonzero (`CHECK` in the media selftests, `expect` in the
+#: thread and scheduler selftests). A call that no checked argument holds or reads asserts nothing.
+NATIVE_ASSERTIONS = ("CHECK", "expect")
+#: A runtime test entry that only returns one handler's result:
+#: `uint32_t sr_hle_test_io_sync(CpuState *s) { return h_IoSync(s); }`.
+_FORWARDER_RE = re.compile(
+    r"^uint32_t[ \t]+(?P<wrapper>sr_hle_test_\w+)[ \t]*\([ \t]*CpuState[ \t]*\*[ \t]*(?P<arg>\w+)[ \t]*\)"
+    r"\s*\{\s*return[ \t]+(?P<handler>h_\w+)[ \t]*\([ \t]*(?P=arg)[ \t]*\)[ \t]*;\s*\}",
+    re.MULTILINE,
+)
+_FORWARDER_CALL_RE = re.compile(r"\b(?P<wrapper>sr_hle_test_\w+)[ \t]*\(")
+#: The start of a statement that stores a call's result: `uint32_t r = ` or `r = (uint32_t)`.
+_RESULT_STORE_RE = re.compile(
+    r"\s*(?:(?:const\s+)?[A-Za-z_]\w*[\s*]+)?(?P<var>[A-Za-z_]\w*)\s*=\s*(?:\(\s*[A-Za-z_]\w*\s*\)\s*)?"
+)
+_C_WORD_RE = re.compile(r"[A-Za-z_]\w*")
+
+#: GNU Make text the build-rule reader needs: an assignment, a `define`, a conditional, a
+#: variable reference (`$(NAME)`, `${NAME}`, `$(NAME:%.c=%.o)`), a rule head, a target-specific
+#: assignment after a rule's colon, and a line that only calls a Make function.
+_MAKE_ASSIGNMENT_RE = re.compile(
+    r"^(?:(?:override|export|private|unexport)[ \t]+)*(?P<name>[A-Za-z_][\w.-]*)[ \t]*"
+    r"(?::::=|::=|:=|\?=|\+=|!=|=)(?P<value>.*)$"
+)
+_MAKE_DEFINE_RE = re.compile(r"^(?:(?:override|export|private)[ \t]+)*define[ \t]+(?P<name>[A-Za-z_][\w.-]*)")
+_MAKE_CONDITIONAL_RE = re.compile(r"^[ \t]*(?:ifeq|ifneq|ifdef|ifndef|else|endif)\b")
+_MAKE_REFERENCE_RE = re.compile(r"\$[({](?P<name>[A-Za-z_][\w.-]*)(?::[^(){}]*)?[)}]")
+_MAKE_WHOLE_REFERENCE_RE = re.compile(r"\$[({](?P<name>[A-Za-z_][\w.-]*)[)}]")
+_MAKE_RULE_RE = re.compile(r"^(?P<targets>[^:=#;\t][^:=#;]*?)[ \t]*::?(?!=)(?P<rest>.*)$")
+_MAKE_TARGET_ASSIGNMENT_RE = re.compile(
+    r"^[ \t]*(?:(?:override|export|private)[ \t]+)*[A-Za-z_][\w.-]*[ \t]*(?::::=|::=|:=|\?=|\+=|!=|=)"
+)
+_MAKE_FUNCTION_LINE_RE = re.compile(r"^\$[({](?:eval|call|info|warning|error|foreach|if|shell|file)[ \t]")
 #: Evidence citations that describe a hardware run in prose or point at the oracle docs.
 HARDWARE_NOTE_RE = re.compile(r"hardware|HARDWARE_ORACLE|psp_oracle", re.IGNORECASE)
 
@@ -345,29 +384,377 @@ def _meta_text(handler: str) -> str:
     return "\n".join(parts)
 
 
+class _MakeRule:
+    """One explicit rule of the build text: its target words, prerequisite text and recipe lines."""
+
+    def __init__(self, targets: list[str], prerequisites: str) -> None:
+        self.targets = targets
+        self.prerequisites = prerequisites
+        self.recipe: list[str] = []
+
+
+def _make_logical_lines(text: str) -> list[str]:
+    """`text` with each backslash-newline continuation joined into one line."""
+    lines: list[str] = []
+    pending = ""
+    for line in text.split("\n"):
+        line = line.rstrip("\r")
+        trailing = len(line) - len(line.rstrip("\\"))
+        if trailing % 2:
+            pending += line[:-1] + " "
+            continue
+        lines.append(pending + line)
+        pending = ""
+    if pending:
+        lines.append(pending)
+    return lines
+
+
+def _make_model(text: str) -> tuple[dict[str, list[str]], list[_MakeRule]]:
+    """The variables (every value any assignment or `define` gives each name) and explicit rules of `text`.
+
+    Both arms of every conditional are read, and a comment is dropped (in a recipe too, which can
+    only lose a name). Target-specific assignments, pattern rules' patterns and Make functions
+    are read as plain text.
+    """
+    variables: dict[str, list[str]] = {}
+    rules: list[_MakeRule] = []
+    rule: _MakeRule | None = None
+    define: str | None = None
+    depth = 0
+    body: list[str] = []
+    for line in _make_logical_lines(text):
+        if define is not None:
+            stripped = line.strip()
+            if _MAKE_DEFINE_RE.match(stripped):
+                depth += 1
+            elif stripped == "endef" or stripped.startswith("endef "):
+                if depth == 0:
+                    variables.setdefault(define, []).append("\n".join(body))
+                    define, body = None, []
+                    continue
+                depth -= 1
+            body.append(line.split("#", 1)[0])
+            continue
+        if line.startswith("\t") and rule is not None:
+            rule.recipe.append(line.split("#", 1)[0])
+            continue
+        code = line.split("#", 1)[0].rstrip()
+        if not code.strip() or _MAKE_CONDITIONAL_RE.match(code):
+            continue
+        rule = None
+        heading = _MAKE_DEFINE_RE.match(code.strip())
+        if heading:
+            define, depth = heading.group("name"), 0
+            continue
+        assignment = _MAKE_ASSIGNMENT_RE.match(code.strip())
+        if assignment:
+            variables.setdefault(assignment.group("name"), []).append(assignment.group("value"))
+            continue
+        if _MAKE_FUNCTION_LINE_RE.match(code.strip()):
+            continue
+        head = _MAKE_RULE_RE.match(code)
+        if head is None or _MAKE_TARGET_ASSIGNMENT_RE.match(head.group("rest")):
+            continue
+        prerequisites, _, inline = head.group("rest").partition(";")
+        rule = _MakeRule(head.group("targets").split(), prerequisites.replace("|", " "))
+        if inline.strip():
+            rule.recipe.append(inline)
+        rules.append(rule)
+    return variables, rules
+
+
+def _make_holders(variables: dict[str, list[str]], token: re.Pattern[str]) -> set[str]:
+    """The variables whose value holds `token`, directly or through a variable it references."""
+    holders = {name for name, values in variables.items() if any(token.search(v) for v in values)}
+    refs = {name: {m.group("name") for v in values for m in _MAKE_REFERENCE_RE.finditer(v)}
+            for name, values in variables.items()}
+    changed = True
+    while changed:
+        changed = False
+        for name, referenced in refs.items():
+            if name not in holders and referenced & holders:
+                holders.add(name)
+                changed = True
+    return holders
+
+
+def _make_keys(word: str, variables: dict[str, list[str]], seen: frozenset[str] = frozenset()) -> set[str]:
+    """`word` and, when it is one whole `$(NAME)` reference, every word NAME's values expand to."""
+    keys = {word}
+    whole = _MAKE_WHOLE_REFERENCE_RE.fullmatch(word)
+    if whole and whole.group("name") not in seen:
+        name = whole.group("name")
+        for value in variables.get(name, []):
+            for part in value.split():
+                keys |= _make_keys(part, variables, seen | {name})
+    return keys
+
+
+def _make_selftest_rules(variables: dict[str, list[str]], rules: list[_MakeRule]) -> set[int]:
+    """The indexes of the rules a selftest target reaches.
+
+    A selftest target is a literal target whose name contains `selftest` and whose rule has a
+    recipe; it reaches each rule of every target its prerequisites name, transitively.
+    """
+    cache: dict[str, set[str]] = {}
+
+    def keys(word: str) -> set[str]:
+        if word not in cache:
+            cache[word] = _make_keys(word, variables)
+        return cache[word]
+
+    by_target: dict[str, list[int]] = {}
+    for index, rule in enumerate(rules):
+        for target in rule.targets:
+            for key in keys(target):
+                by_target.setdefault(key, []).append(index)
+    todo = [
+        index for index, rule in enumerate(rules)
+        if rule.recipe and any("selftest" in t and "$" not in t for t in rule.targets)
+    ]
+    reached = set(todo)
+    while todo:
+        rule = rules[todo.pop()]
+        for word in rule.prerequisites.split():
+            for key in keys(word):
+                for index in by_target.get(key, []):
+                    if index not in reached:
+                        reached.add(index)
+                        todo.append(index)
+    return reached
+
+
 def built_native_selftests(root: Path = ROOT) -> frozenset[str]:
-    """The `tests/native` selftest sources that exist and that a build rule names.
+    """The `tests/native` selftest sources that exist and that a selftest target builds.
 
     The build text is the root Makefile with its `mk/*.mk` fragments inlined
-    (`makefile_text.read_makefile`); a name in a comment does not count. A registry citation
-    of any other `tests/native` path earns no credit, so a moved, deleted or never-built file
-    is not evidence. A selftest that only a `tools/test_*.py` module compiles counts through
-    that module's own citation.
+    (`makefile_text.read_makefile`). A source counts when a rule with a recipe names it in its
+    prerequisites or recipe, directly or through the variables those read, and a selftest target
+    (`_make_selftest_rules`) reaches that rule. A name in a comment, or in a variable no such
+    rule reads, does not count, so a moved, deleted, never-built or orphaned file is not
+    evidence. A selftest that only a `tools/test_*.py` module compiles counts through that
+    module's own citation.
     """
-    named: set[str] = set()
-    for line in makefile_text.read_makefile(root).split("\n"):
-        named.update(_NATIVE_SELFTEST_SOURCE_RE.findall(line.split("#", 1)[0]))
-    return frozenset(path for path in named if (root / path).is_file())
+    text = makefile_text.read_makefile(root)
+    variables, rules = _make_model(text)
+    reads = []
+    for index in sorted(_make_selftest_rules(variables, rules)):
+        rule = rules[index]
+        if rule.recipe:
+            read = "\n".join([rule.prerequisites, *rule.recipe])
+            reads.append((read, {m.group("name") for m in _MAKE_REFERENCE_RE.finditer(read)}))
+    built: set[str] = set()
+    for path in sorted(set(_NATIVE_SELFTEST_SOURCE_RE.findall(text))):
+        if not (root / path).is_file():
+            continue
+        token = re.compile(r"(?<![\w./-])" + re.escape(path) + r"(?![\w.-])")
+        holders = _make_holders(variables, token)
+        if any(token.search(read) or referenced & holders for read, referenced in reads):
+            built.add(path)
+    return frozenset(built)
 
 
-def registry_test_citations(evidence: list[str], built_selftests: frozenset[str]) -> list[str]:
-    """The citations in `evidence` that name an executable project-built test."""
+@dataclass(frozen=True)
+class NativeEntries:
+    """What one native selftest function enters in an asserted call.
+
+    `nids` are the NIDs it hands to `sr_syscall` or a dispatch helper
+    (`hle_manifest.selftest_dispatches`); `handlers` are the handlers whose
+    `sr_hle_test_*` forwarder it calls.
+    """
+
+    nids: frozenset[int]
+    handlers: frozenset[str]
+
+
+def production_test_forwarders(sources: list[tuple[str, str]]) -> dict[str, str]:
+    """`sr_hle_test_*` entry -> handler, for each runtime entry whose whole body returns one handler's result."""
+    forwarders: dict[str, str] = {}
+    for _path, raw in sources:
+        for m in _FORWARDER_RE.finditer(hle_manifest.selftest_code(raw)):
+            forwarders[m.group("wrapper")] = m.group("handler")
+    return forwarders
+
+
+def _argument_spans(code: str, open_paren: int) -> list[tuple[int, int]]:
+    """(start, end) of each top-level argument of the call whose `(` is at `open_paren`."""
+    spans: list[tuple[int, int]] = []
+    depth, start = 0, open_paren + 1
+    for i in range(open_paren, len(code)):
+        c = code[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                spans.append((start, i))
+                return spans
+        elif c == "," and depth == 1:
+            spans.append((start, i))
+            start = i + 1
+    return spans
+
+
+def _assertion_helpers(code: str, functions: list[hle_manifest.SelftestFunction]) -> dict[str, set[int]]:
+    """Assertion -> the indexes of the arguments it checks.
+
+    `NATIVE_ASSERTIONS` check their first argument. A function that hands one of its own
+    parameters to a checked argument of an assertion checks that parameter too
+    (`b1_expect(got, want, what)` calls `expect(got == want, what)`), found to a fixed point.
+    """
+    checked: dict[str, set[int]] = {name: {0} for name in NATIVE_ASSERTIONS}
+    bodies = [(f, code.index("{", f.start)) for f in functions if any(p and p != "void" for p in f.params)]
+    changed = True
+    while changed:
+        changed = False
+        call = re.compile(r"\b(" + "|".join(map(re.escape, sorted(checked))) + r")[ \t]*\(")
+        for f, body in bodies:
+            for m in call.finditer(code, body, f.end):
+                args = _argument_spans(code, m.end() - 1)
+                for index in checked[m.group(1)]:
+                    if index >= len(args):
+                        continue
+                    for position, param in enumerate(f.params):
+                        if (param and param != "void" and position not in checked.get(f.name, set())
+                                and re.search(r"\b" + re.escape(param) + r"\b", code[args[index][0]:args[index][1]])):
+                            checked.setdefault(f.name, set()).add(position)
+                            changed = True
+    return checked
+
+
+def _asserted(code: str, start: int, end: int, stop: int, assertions: list[tuple[int, int]]) -> bool:
+    """Whether the call at `code[start:end]` sits in a checked argument of an assertion, or
+    stores its result in a variable that a checked argument after it (before `stop`, the end of
+    its function) reads."""
+    if any(a <= start and end <= b for a, b in assertions):
+        return True
+    statement = max(code.rfind(c, 0, start) for c in ";{}") + 1
+    store = _RESULT_STORE_RE.fullmatch(code, statement, start)
+    if store is None:
+        return False
+    variable = re.compile(r"\b" + re.escape(store.group("var")) + r"\b")
+    return any(end <= a < stop and variable.search(code, a, b) for a, b in assertions)
+
+
+def native_selftest_entries(raw: str, forwarders: dict[str, str]) -> dict[str, NativeEntries]:
+    """Test function -> what it enters in an asserted call, for each function `main` reaches in `raw`.
+
+    A function enters a NID when `hle_manifest.selftest_dispatches` finds a dispatch of it in the
+    function's own body, and enters a handler when its body calls that handler's forwarder. The
+    call counts only inside an argument an assertion checks (`_assertion_helpers`), or when it
+    stores its result in a variable that such an argument later in the function reads. A NID
+    that only a table, a registration check or an unasserted call names is not entered.
+    """
+    code = hle_manifest.selftest_code(raw)
+    functions = hle_manifest.selftest_functions(code)
+    checked = _assertion_helpers(code, functions)
+    assertion_call = re.compile(r"\b(" + "|".join(map(re.escape, sorted(checked))) + r")[ \t]*\(")
+    names = {f.name for f in functions}
+    calls: dict[str, set[str]] = {}
+    for f in functions:
+        calls.setdefault(f.name, set()).update(set(_C_WORD_RE.findall(code, f.start, f.end)) & names)
+    reached = {"main"} if "main" in names else set()
+    todo = list(reached)
+    while todo:
+        for callee in calls.get(todo.pop(), set()) - reached:
+            reached.add(callee)
+            todo.append(callee)
+    dispatches = hle_manifest.selftest_dispatches(raw)
+    entries: dict[str, NativeEntries] = {}
+    for f in functions:
+        if f.name not in reached or f.name == "main":
+            continue
+        assertions = []
+        for m in assertion_call.finditer(code, code.index("{", f.start), f.end):
+            args = _argument_spans(code, m.end() - 1)
+            assertions += [args[i] for i in checked[m.group(1)] if i < len(args)]
+        nids = {
+            nid
+            for d in dispatches
+            if f.start <= d.start < f.end and _asserted(code, d.start, d.end, f.end, assertions)
+            for nid in d.nids
+        }
+        handlers = {
+            forwarders[m.group("wrapper")]
+            for m in _FORWARDER_CALL_RE.finditer(code, f.start, f.end)
+            if m.group("wrapper") in forwarders
+            and _asserted(code, m.start(), hle_manifest.selftest_call_end(code, m.end() - 1), f.end, assertions)
+        }
+        if nids or handlers:
+            old = entries.get(f.name)
+            if old is not None:
+                nids |= old.nids
+                handlers |= old.handlers
+            entries[f.name] = NativeEntries(frozenset(nids), frozenset(handlers))
+    return entries
+
+
+def native_selftest_evidence(
+    root: Path = ROOT,
+    sources: list[tuple[str, str]] | None = None,
+    cited: set[str] | None = None,
+) -> dict[tuple[str, str], NativeEntries]:
+    """(`tests/native` path, function) -> what it enters, for the cited selftests a selftest target builds.
+
+    `cited` defaults to the files `tools/hle_registry_meta.py` evidence cites; `sources` to the
+    runtime HLE sources, read for the `sr_hle_test_*` forwarders.
+    """
+    if cited is None:
+        cited = {
+            m.group("path")
+            for evidence in meta.HANDLER_EVIDENCE.values()
+            for citation in evidence
+            if (m := _NATIVE_CITATION_RE.match(citation))
+        }
+    forwarders = production_test_forwarders(hle_manifest.runtime_hle_sources() if sources is None else sources)
+    evidence: dict[tuple[str, str], NativeEntries] = {}
+    for path in sorted(cited & built_native_selftests(root)):
+        raw = (root / path).read_text(encoding="utf-8")
+        for function, entered in native_selftest_entries(raw, forwarders).items():
+            evidence[(path, function)] = entered
+    return evidence
+
+
+def native_selftest_citation(
+    citation: str,
+    native: dict[tuple[str, str], NativeEntries],
+    nid: int,
+    handler: str,
+    sole_route: bool,
+) -> bool:
+    """Whether a `tests/native` citation is evidence for `nid` (#4591).
+
+    It must name one function of a built selftest (`native_selftest_evidence`) that enters
+    `nid` itself, or that calls `handler`'s forwarder when `nid` is the only NID routed to
+    `handler`. A NID that shares its handler with another, such as an alias the registry does
+    not declare, needs a test that enters that NID.
+    """
+    match = _NATIVE_CITATION_RE.fullmatch(citation)
+    if match is None:
+        return False
+    entered = native.get((match.group("path"), match.group("function")))
+    if entered is None:
+        return False
+    return nid in entered.nids or (sole_route and handler in entered.handlers)
+
+
+def registry_test_citations(
+    evidence: list[str],
+    native: dict[tuple[str, str], NativeEntries],
+    nid: int,
+    handler: str,
+    sole_route: bool,
+) -> list[str]:
+    """The citations in `evidence` that name an executable project-built test of `nid`."""
     tests = []
     for citation in evidence:
         match = SYNTHETIC_EVIDENCE_RE.match(citation)
         if match is None:
             continue
-        if match.group(0).startswith(NATIVE_SELFTEST_DIR) and match.group(0) not in built_selftests:
+        if match.group(0).startswith(NATIVE_SELFTEST_DIR) and not native_selftest_citation(
+            citation, native, nid, handler, sole_route
+        ):
             continue
         tests.append(citation)
     return tests
@@ -439,10 +826,12 @@ def classify_hle(
     chain: dict,
     mentions: dict[str, set[str]],
     blocks: dict[str, list[str]],
-    built_selftests: frozenset[str] | None = None,
+    native: dict[tuple[str, str], NativeEntries] | None = None,
 ) -> list[dict]:
-    built = built_native_selftests() if built_selftests is None else built_selftests
     subsystems = {r["nid"]: r["subsystem"] for r in chain["_manifest"]["registrations"]}
+    routes: dict[str, int] = {}
+    for e in chain["entries"]:
+        routes[e["registration"]["handler"]] = routes.get(e["registration"]["handler"], 0) + 1
     rows = []
     for e in chain["entries"]:
         reg = e["registration"]
@@ -454,7 +843,10 @@ def classify_hle(
         ppsspp += blocks.get(handler, [])
         if "PPSSPP" in _meta_text(handler):
             ppsspp.append("registry notes name PPSSPP")
-        tests = registry_test_citations(meta.HANDLER_EVIDENCE.get(handler, []), built)
+        evidence = meta.HANDLER_EVIDENCE.get(handler, [])
+        if native is None and any(c.startswith(NATIVE_SELFTEST_DIR) for c in evidence):
+            native = native_selftest_evidence()
+        tests = registry_test_citations(evidence, native or {}, int(e["nid"], 16), handler, routes[handler] == 1)
         if reg["classification"] == "fake_success":
             cls, basis = "unverified", "generic success handler; performs none of the API contract"
         elif e["evidence_tier"] == "HARDWARE_MEASURED":
@@ -642,7 +1034,7 @@ def build_ledger() -> dict:
     mentions = ppsspp_handler_comments(sources)
     validate_ppsspp_exclusions(registered, mentions)
     blocks = ppsspp_block_handlers(sources, registered)
-    hle_rows = classify_hle(chain, mentions, blocks, built_native_selftests())
+    hle_rows = classify_hle(chain, mentions, blocks, native_selftest_evidence(sources=sources))
 
     import vfpu_coverage_report
 
@@ -736,6 +1128,17 @@ def render_markdown(ledger: dict) -> str:
         "  `tools/psp_oracle/manifest.json` links them (its `case_apis` cells); a row ending `unlinked hardware",
         "  note` carries such a note, and a row ending `PSP-measured cells only` names the exact cells measured,",
         "  not the whole function.",
+        "- A `tests/native` citation in `tools/hle_registry_meta.py` counts for a NID only when it names one",
+        "  function (`path:function`) that `main` reaches and that enters that NID itself: it hands the NID to",
+        "  `sr_syscall` or a helper that passes it on, or calls a `sr_hle_test_*` entry that only returns the",
+        "  handler's result when no other NID routes to that handler. The call has to sit in the checked",
+        "  argument of a `CHECK` or `expect` assertion (or a helper that passes it to one), or store its result in",
+        "  a variable such an argument reads later. A Makefile rule with a recipe must name the file, directly",
+        "  or through the variables it reads, and a target whose name contains `selftest` and that has a",
+        "  recipe must reach that rule through prerequisites. A registration table, a call no assertion",
+        "  checks, an unrelated function, another NID of the same handler, an unused variable and a comment",
+        "  earn nothing. The ledger does not judge what an assertion compares, does not follow a NID",
+        "  through a coroutine or a callback, and does not prove that the recipe runs the binary it builds.",
     ]
     if ledger["vfpu_measured_rows_not_linked"]:
         ids = ", ".join(f"`{i}`" for i in ledger["vfpu_measured_rows_not_linked"])
