@@ -3171,7 +3171,7 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
    library is saved. Returns true when the entry changed (#1276). */
 bool player_app_adopt_profile_executable(PlayerApp *app, int game_index);
 /* Show a failed or cancelled build session once per session: a failure opens
-   the build error card, a cancel returns to the Library. Later calls for the
+   the build error card, a cancel leaves the build screen only. Later calls for the
    same session do nothing, so the card can be dismissed and the Library left
    (#1277). Returns true when it changed the view. */
 bool player_app_apply_build_outcome(PlayerApp *app);
@@ -3184,6 +3184,11 @@ void player_app_set_package_revalidation_error(PlayerApp *app, const char *reaso
    of which view is currently visible. */
 void player_app_poll_package_build(PlayerApp *app, uint64_t current_time_ms);
 void player_app_cancel_package_build(PlayerApp *app);
+void player_app_back_from_build(PlayerApp *app);
+bool player_app_build_ready_for_check(const PlayerApp *app);
+/* Record a finished session once, even if its library entry has gone away. */
+bool player_app_take_build_check(const PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
+                                 uint64_t *generation, int *game_index);
 /* Per-build consent and progress state. Consent is never persisted. */
 bool player_app_prereq_begin(PlayerApp *app, int game_index,
                              bool python_missing, bool toolchain_missing);

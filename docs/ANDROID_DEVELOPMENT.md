@@ -65,7 +65,9 @@ unchanged PC export has not yet been verified on a physical Android device.
 6. **Play and pause.** In the game, use the on-screen pad: L and R at the top, D-pad and stick on the left,
    face buttons on the right, and Select and Start below. A gamepad recognized by the runtime takes over.
    The touch pad hides as long as a game controller recognized by the runtime is connected, even when you are
-   not pressing its buttons. To pause, tap the two bars between L and R. Android’s **Back** button or gesture
+   not pressing its buttons. In **Settings → Controls**, set **On-screen touch pad** to **Off** to hide it
+   and stop its buttons from responding to touch, for all games or just the game whose mapping you're editing.
+   To pause, tap the two bars between L and R. Android’s **Back** button or gesture
    also opens the pause menu if it reaches the game. If Back dismisses a keyboard first, use Back again
    after the keyboard closes. A controller's **Guide** button also opens the menu if Android delivers it to
    the game. A controller's **Back** button is PSP Select by default. Choose **Resume** to continue, or save
@@ -277,6 +279,34 @@ Android installs no unsigned APK: it is the file the owner signs offline, by
 [`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#android-apk), and the one two builds of a commit are
 compared by. Its version is the player's, as above. Unlike a debug build it keeps `TitleActivity`
 private and is not debuggable.
+
+Some newer phones use 16 KB memory pages, and on them a library whose loadable segments are aligned
+to only 4 KB may fail to load, which can keep the app from starting
+([#4544](https://github.com/Jstar269/Nakagawa-Recomp/issues/4544)). Android's
+[16 KB compatibility mode](https://developer.android.com/guide/practices/page-sizes#16-kb-backcompat-mode)
+lets some such apps run, but the release APK is held to 16 KB all the same. Check the APK before
+it is signed or published:
+
+```bash
+NK_ANDROID_APK=android/app/build/outputs/apk/release/app-release-unsigned.apk \
+NK_ANDROID_ALIGNMENT_REQUIRED=1 \
+python -m unittest -v tools.test_android_build.AndroidApkPageAlignmentTests
+```
+
+It reads every `lib/arm64-v8a/*.so` in the APK and fails on any `LOAD` segment aligned to less
+than 0x4000 (the Align column of `llvm-readelf -lW`), and runs `zipalign -c -P 16 -v 4` on the APK
+from the build-tools under `ANDROID_HOME`. It prints how many libraries and `LOAD` segments it
+checked and zipalign's verdict. The APK compresses its libraries (`useLegacyPackaging`), so the zip
+check guards a later switch to libraries loaded from the APK itself. Without
+`NK_ANDROID_ALIGNMENT_REQUIRED=1` a missing APK or `zipalign` is only a `NOT_RUN` skip and the
+command still exits 0, so the release check always sets it; with it, a missing APK or tool, or an
+APK with no arm64 library, fails.
+
+`AndroidJniLibsPageAlignmentTests` checks a staged `jniLibs/arm64-v8a` folder before a build, such
+as the toolchain's under `nk.toolchain`, named by `NK_ANDROID_JNILIBS`. The release APK above is
+built without `nk.toolchain`, so that folder is not part of the release check; requiring the whole
+module (`NK_ANDROID_ALIGNMENT_REQUIRED=1` on `tools.test_android_build`) also requires the folder
+and the LLVM tools of the link test.
 
 Gradle signs the release APK itself only when the builder names all four settings below, from
 outside the repository; the APK is then `app-release.apk`. This is for the owner's own signing
