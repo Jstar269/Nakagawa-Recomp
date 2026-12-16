@@ -7107,6 +7107,39 @@ static void test_build_failure_reason_reaches_copy_details_whole(void) {
     printf("[PLAYER_STATE_TEST] a compiler failure's whole reason reaches Copy details PASS\n");
 }
 
+/* The review of 93d9ed634 (#4530 round 3): the card's sentence for a refused build kept the
+   first 400 bytes of its reason, and a disk-full card the first 300 of its detail, each cut at
+   a byte, so an e-acute across the cut left half a character on the card. The cut now falls
+   between characters and shows itself with "…"; the whole reason stays in the details. */
+static void test_build_error_sentence_is_cut_at_a_character(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    static char reason[600];
+    size_t used = 0u;
+    assert(app != NULL);
+    package_builder_init_session(&app->build_session, "ULUS99996", "Sentence fixture");
+    while (used < 399u) reason[used++] = 'r';
+    snprintf(reason + used, sizeof(reason) - used, "\xC3\xA9 and the rest of the reason.");
+    player_app_set_build_error(app, "preflight", reason, NULL);
+    assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_REFUSED") == 0);
+    assert(nk_json_validate_utf8((const uint8_t *)app->last_error.message,
+                                 strlen(app->last_error.message)));
+    assert(strstr(app->last_error.message, "\xE2\x80\xA6 The build did not start.") != NULL);
+    assert(strncmp(app->last_error.message, reason, 300u) == 0);
+    assert(strcmp(app->last_error.boundary_text, reason) == 0);
+
+    used = (size_t)snprintf(reason, sizeof(reason), "PACKAGE_DISK_FULL: ");
+    while (used < 19u + 299u) reason[used++] = 'd';
+    snprintf(reason + used, sizeof(reason) - used, "\xC3\xA9 bytes are needed.");
+    player_app_set_build_error(app, "package", reason, NULL);
+    assert(strcmp(app->last_error.error_code, "PACKAGE_DISK_FULL") == 0);
+    assert(nk_json_validate_utf8((const uint8_t *)app->last_error.message,
+                                 strlen(app->last_error.message)));
+    assert(strstr(app->last_error.message, "\xE2\x80\xA6 Free space on the drive") != NULL);
+    assert(strcmp(app->last_error.boundary_text, reason) == 0);
+    free(app);
+    printf("[PLAYER_STATE_TEST] a build error's sentence is cut at a character PASS\n");
+}
+
 /* #3956: a build for Android ends in the Build for Android dialog's state, never in the PC
    build's card, error screen or package status: written gives the export's folder, a
    refusal nk_cli.py named gives its code and words (the NDK screen for the NDK's two), and a
@@ -22899,6 +22932,7 @@ int main(int argc, char **argv) {
     test_android_generic_package_uses_its_build_manifest();
     test_build_outcome_is_shown_once_per_session();
     test_build_failure_reason_reaches_copy_details_whole();
+    test_build_error_sentence_is_cut_at_a_character();
     test_android_export_outcome();
     test_display_path_hides_profile_folder();
     test_report_this_game();

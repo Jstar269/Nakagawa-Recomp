@@ -9995,6 +9995,151 @@ static void test_build_log_following_is_the_players(void) {
     }
 }
 
+/* The review of 93d9ed634 (#4530 round 3): the newest line, a 2047-byte reason with no
+   space to break at, is taller than the card. Page Down to the end of the card shows its end
+   above the card's own controls, which the following rule did not count as showing it, so
+   the player's own move to the end of the output turned following off and the lines that
+   came next fell below the card. Paged to the end, the card follows again: a short warning
+   and then two longer lines come in with no input (the older lines they push out are short, so
+   the content grows and only a card that follows keeps the newest line in view), and each
+   is whole in view. */
+static void test_build_log_follows_again_at_the_end(void) {
+    static const struct { int w, h, pct; } sizes[] = {{1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
+    static const char *const older[] = {
+        "[preflight] PASS: Files in order",
+        "[extract] PASS: Program files ready",
+        "[compile] START: Compiling",
+    };
+    static const char warning[] = "[compile] WARN: SHORT_WARNING";
+    static const char last[] =
+        "[package] FAIL: A line that comes in after the player paged to the end of the card "
+        "is followed, as every line is while the card follows the newest one. TAIL";
+    static const char after_last[] =
+        "[package] FAIL: And the line after that one is followed too, with no input from the "
+        "player, while the card follows the newest line it shows. TAIL2";
+    static char tall[2048];
+    static const char head[] = "[compile] FAIL: ";
+    memcpy(tall, head, sizeof(head) - 1u);
+    memset(tall + sizeof(head) - 1u, 'x', sizeof(tall) - sizeof(head));
+    tall[sizeof(tall) - 1u] = '\0';
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        NkUiViewport vp = launcher_viewport(sizes[i].w, sizes[i].h, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&vp);
+        NkUiTextBackend text = screen_test_text_backend();
+        NkUiConfig config = {0};
+        PlayerUiBuildModel model = {0};
+        PlayerUiBuildScroll keep = {0.0f, false, false};
+        NkUiScrollState state;
+        NkUiRect row;
+        NkUiRect card;
+        NkUiEvent page;
+        const NkUiDrawList *draw = NULL;
+        double clock_s = 0.0;
+        char what[200];
+        text.measure = screen_test_wide_measure;
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create the build log end-of-card UI");
+        if (!ui) continue;
+        vp.text_size_pct = sizes[i].pct;
+        nk_ui_set_viewport(ui, &vp);
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        model.title_line = "Synthetic Showcase Scene (TEST00007)";
+        model.stage = 2;
+        model.fraction = -1.0f;
+        model.message = "Compiling the translated game for this PC.";
+        model.speed_line = "Build speed: Balanced. 6 parts at a time, as many as the free "
+                           "memory allows (14.2 GB free).";
+        model.queue_line = "Then 2 more games from the build queue.";
+        model.scroll = &keep;
+        model.lines[0] = older[0];
+        model.lines[1] = older[1];
+        model.lines[2] = older[2];
+        model.lines[3] = tall;
+        model.marks[3] = PLAYER_UI_BUILD_LINE_FAILED;
+        model.sentences[3] = tall + sizeof(head) - 1u;
+        model.line_count = 4u;
+        draw = build_frames(ui, &model, &clock_s);
+        /* The newest line's row (scr_build.c's BUILD_LOG_ROW(3)): taller than the card at
+           150 % text; at 1280x720 with 100 % the card still scrolls. */
+        snprintf(what, sizeof(what), "%dx%d at %d %%: the 2047-byte newest line makes the card "
+                 "scroll (taller than the card at 150 %% text)", sizes[i].w, sizes[i].h,
+                 sizes[i].pct);
+        CHECK(nk_ui_element_rect(ui, (NkUiId)(FLOW_ID_LOG + 9u + 3u), &row) &&
+                  nk_ui_element_rect(ui, FLOW_ID_CARD, &card) &&
+                  (sizes[i].pct == 100 || row.h > card.h) &&
+                  nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) && state.max_offset > 0.5f,
+              what);
+
+        /* Page Down until the card is at its end. */
+        memset(&page, 0, sizeof(page));
+        page.type = NK_UI_EV_PAGE;
+        page.down = true;
+        page.dir = NK_UI_DIR_RIGHT;
+        for (int press = 0; press < 40 && nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) &&
+                            state.offset < state.max_offset - 0.5f;
+             ++press) {
+            nk_ui_push_event(ui, &page);
+            draw = build_frames(ui, &model, &clock_s);
+        }
+        snprintf(what, sizeof(what), "%dx%d at %d %%: Page Down reaches the end of the card "
+                 "(%.1f of %.1f)", sizes[i].w, sizes[i].h, sizes[i].pct, (double)state.offset,
+                 (double)state.max_offset);
+        CHECK(nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) &&
+                  state.offset >= state.max_offset - 0.5f, what);
+        snprintf(what, sizeof(what), "%dx%d at %d %%: paged to the end of the card, the card "
+                 "follows the newest line again", sizes[i].w, sizes[i].h, sizes[i].pct);
+        CHECK(!keep.held, what);
+
+        /* A short warning comes in, then a longer line: no input, each followed. */
+        model.lines[0] = older[1];
+        model.lines[1] = older[2];
+        model.lines[2] = tall;
+        model.lines[3] = warning;
+        model.marks[2] = PLAYER_UI_BUILD_LINE_FAILED;
+        model.sentences[2] = tall + sizeof(head) - 1u;
+        model.marks[3] = PLAYER_UI_BUILD_LINE_RAW;
+        model.sentences[3] = NULL;
+        for (int frame = 0; frame < 4; ++frame) draw = build_frame(ui, &model, &clock_s);
+        snprintf(what, sizeof(what), "%dx%d at %d %%: a short warning after the end of the card "
+                 "is whole in view (offset %.1f)", sizes[i].w, sizes[i].h, sizes[i].pct,
+                 (double)build_card_offset(ui));
+        CHECK(build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)), what);
+        model.lines[0] = older[2];
+        model.lines[1] = tall;
+        model.lines[2] = warning;
+        model.lines[3] = last;
+        model.marks[1] = PLAYER_UI_BUILD_LINE_FAILED;
+        model.sentences[1] = tall + sizeof(head) - 1u;
+        model.marks[2] = PLAYER_UI_BUILD_LINE_RAW;
+        model.sentences[2] = NULL;
+        for (int frame = 0; frame < 4; ++frame) draw = build_frame(ui, &model, &clock_s);
+        snprintf(what, sizeof(what), "%dx%d at %d %%: the line after it, ending in TAIL, is "
+                 "whole in view (offset %.1f)", sizes[i].w, sizes[i].h, sizes[i].pct,
+                 (double)build_card_offset(ui));
+        CHECK(build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)), what);
+        /* One more long line: the content has now grown past the room the card's controls
+           took at its end, so only a card that follows shows it. */
+        model.lines[0] = tall;
+        model.lines[1] = warning;
+        model.lines[2] = last;
+        model.lines[3] = after_last;
+        model.marks[0] = PLAYER_UI_BUILD_LINE_FAILED;
+        model.sentences[0] = tall + sizeof(head) - 1u;
+        model.marks[1] = PLAYER_UI_BUILD_LINE_RAW;
+        model.sentences[1] = NULL;
+        for (int frame = 0; frame < 4; ++frame) draw = build_frame(ui, &model, &clock_s);
+        snprintf(what, sizeof(what), "%dx%d at %d %%: a second long line, ending in TAIL2, is "
+                 "whole in view (offset %.1f)", sizes[i].w, sizes[i].h, sizes[i].pct,
+                 (double)build_card_offset(ui));
+        CHECK(build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)), what);
+        CHECK(!keep.held, "nothing the player did since turned following off");
+        nk_ui_destroy(ui);
+    }
+}
+
 static void test_wizard_summary_fits_the_card(void) {
     static const int widths[] = {960, 1280};
     static const int text_sizes[] = {90, 100, 125, 150};
@@ -14558,6 +14703,7 @@ int main(int argc, char **argv) {
     test_build_output_lines();
     test_build_log_follows_newest_line();
     test_build_log_following_is_the_players();
+    test_build_log_follows_again_at_the_end();
     test_build_bar_shows_compiled_parts();
     test_library_demos();
     test_library_render_notices();

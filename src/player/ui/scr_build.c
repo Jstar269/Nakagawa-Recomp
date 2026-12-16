@@ -50,11 +50,12 @@ static const char *build_display_line(const char *raw, PlayerUiBuildLineMark kin
    (PlayerUiBuildScroll.held), and only the player's input changes it: Page Up or Down
    (the keys, the pad's triggers), the wheel, or a drag and its momentum
    (nk_ui_scrolled_by_player). A move that leaves the newest line out of view holds the
-   card where the player put it, frame after frame; one that brings it into view
-   follows again. Nothing else turns following off: not the card pulled back inside
-   content that got shorter, a new size or text size, a line that wraps differently,
-   several lines in one frame, focus brought into view, or the card opened again. Page
-   Up and Page Down move it a view less one line, with no control to focus first.
+   card where the player put it, frame after frame; one that brings it into view, or
+   reaches the end of the card, follows again. Nothing else turns following off: not the
+   card pulled back inside content that got shorter, a new size or text size, a line that
+   wraps differently, several lines in one frame, focus brought into view, or the card
+   opened again. Page Up and Page Down move it a view less one line, with no control to
+   focus first.
    Called before the card opens, so a scroll shows this frame; the rects are the last
    layout's, laid out where the last frame left the card, so a new line's own room is
    followed a frame later, as the developer log does. */
@@ -107,7 +108,20 @@ static void build_card_scroll(NkUi *ui, PlayerUiBuildScroll *keep, size_t line_c
         float low = lowest < highest ? lowest : highest;
         float high = lowest < highest ? highest : lowest;
         bool shown = offset >= low - 0.5f && offset <= high + 0.5f;
-        if (input) s->held = !shown;
+        /* At the end of the card nothing newer lies below, so the player who scrolls
+           there follows again, whatever the newest line's height, and the card stays at
+           the end the player chose, frame after frame, until something else moves it (a
+           new line grows the content, and the card follows that line from there). The
+           newest line is in view there while its end is: one taller than the card, or
+           than the room above the card's own controls, shows its end above them. A card
+           that something else put at the end (pulled back inside shorter content) follows
+           the newest line as before. */
+        bool at_end = offset >= state.max_offset - 0.5f;
+        if (at_end && (input || fabsf(offset - laid) < 0.5f) &&
+            top + row.h >= view.y + margin - 0.5f) {
+            shown = true;
+        }
+        if (input) s->held = !shown && !at_end;
         if (!s->held && !shown) offset = offset < low ? low : high;
     }
     if (offset > state.max_offset) offset = state.max_offset;
