@@ -4,8 +4,8 @@ Status: Linux x64 has a development player and runtime. The recorded showcase ch
 headless. They do not qualify interactive play on arbitrary Linux systems or Steam Deck.
 
 This guide covers developing Nakagawa Recomp on Linux, either natively or under WSL 2. Windows 11
-x64 remains the published v0.0.4 player route. The planned Experimental Linux x64 archive is a
-separate route and needs its own [release checks](PREVIEW_RELEASE.md#linux-archive).
+x64 is the main player route of the published releases. An Experimental Linux x64 archive, when a
+release includes one, is a separate route and needs its own [release checks](PREVIEW_RELEASE.md#linux-archive).
 
 ## Supported setup
 
@@ -27,7 +27,9 @@ separate route and needs its own [release checks](PREVIEW_RELEASE.md#linux-archi
 Install with `sudo apt update && sudo apt install`:
 
 - `build-essential`, `pkg-config`, `cmake`, `ninja-build`, `git`, `curl`
-- `gcc-mipsel-linux-gnu` (AOT test targets that emit MIPS objects)
+- `gcc-mipsel-linux-gnu` (compiles the synthetic MIPS microtest programs: hosted `native_tools` builds
+  them for its translation gate, and `python -m unittest tools.test_codegen_gate_b_encoding` skips
+  without it)
 - `python3.15`, `python3.15-venv`, `python3.15-dev`. CPython 3.15.x is
   the supported version (3.14.x is also accepted, `>=3.14,<3.16`), and Ubuntu 24.04's own
   archive does not carry 3.15: enable the deadsnakes PPA first (`sudo add-apt-repository ppa:deadsnakes/ppa`). Create a
@@ -35,7 +37,17 @@ Install with `sudo apt update && sudo apt install`:
   `python3.15 -m venv ~/.venvs/nakagawa`, then `source ~/.venvs/nakagawa/bin/activate`, then check with
   `python --version`. Keep `ruff`, `pre-commit` and the hash-locked tools
   ([`CONTRIBUTING.md`](../CONTRIBUTING.md#dependencies)) in it.
-- `libvulkan-dev`, `vulkan-tools`, `glslc`, `spirv-tools` (Vulkan headers and shader tools)
+- `libvulkan-dev`, `vulkan-tools` (Vulkan headers and tools). `glslc` is needed only to regenerate
+  the embedded shaders (the opt-in `make shaders` target). The committed shaders record the Vulkan
+  SDK 1.4.363.0 `glslc` (`GLSLC_RELEASE` in `tools/shader_embed.py`), and
+  `make shader-repro-verify` checks them byte for byte only with that `glslc`; any other is a SKIP.
+- The development packages SDL3 needs to open a window, play sound and find controllers on a
+  desktop, installed before SDL3 is built from source (the release job's list, in
+  [`provenance-attestation.yml`](../.github/workflows/provenance-attestation.yml)): `libegl-dev`,
+  `libgl-dev`, `libgles-dev`, `libdrm-dev`, `libgbm-dev`, `libx11-dev`, `libxext-dev`,
+  `libxcursor-dev`, `libxfixes-dev`, `libxi-dev`, `libxinerama-dev`, `libxrandr-dev`, `libxss-dev`,
+  `libxtst-dev`, `libxkbcommon-dev`, `libwayland-dev`, `libdecor-0-dev`, `libpipewire-0.3-dev`,
+  `libpulse-dev`, `libasound2-dev`, `libudev-dev`, `libdbus-1-dev`, `libibus-1.0-dev`
 - SDL3 3.4.22. When the distribution does not package SDL3, build the pinned
   3.4.22 source revision into `/usr/local`:
 
@@ -52,12 +64,23 @@ git init SDL
 git -C SDL remote add origin https://github.com/libsdl-org/SDL.git
 git -C SDL fetch --depth 1 origin 4efb4a0d95e8187a77f2574d197e6843e483c5bf
 git -C SDL checkout --detach FETCH_HEAD
-cmake -S SDL -B SDL/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_VULKAN=ON -DCMAKE_INSTALL_PREFIX=/usr/local
+cmake -S SDL -B SDL/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+  -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_INSTALL_TESTS=OFF \
+  -DSDL_VULKAN=ON -DSDL_OPENGL=ON -DSDL_OPENGLES=ON -DSDL_OFFSCREEN=ON \
+  -DSDL_X11=ON -DSDL_WAYLAND=ON -DSDL_WAYLAND_LIBDECOR=ON \
+  -DSDL_PIPEWIRE=ON -DSDL_PULSEAUDIO=ON -DSDL_ALSA=ON -DSDL_LIBUDEV=ON -DSDL_DBUS=ON
 cmake --build SDL/build
 sudo cmake --install SDL/build
 sudo ldconfig
 pkg-config --modversion sdl3   # should print 3.4.22
 ```
+
+These are the release job's flags. SDL3 builds each backend only when its development package is
+installed when it is configured, and the configure step stops when it can build neither X11 nor
+Wayland. `-DSDL_UNIX_CONSOLE_BUILD=ON` lets it finish without them, but the SDL3 it builds then opens
+no window and plays no sound: enough for the headless checks below, not for the player.
+`python3 tools/stage_runtime_dlls.py --target <folder>/bin --verify-desktop-backends` refuses such an
+SDL3 in a staged install (`RUNTIME_LIBRARY_BACKEND_MISSING`).
 
 SDL3_ttf 3.2.2, which the player's launcher needs, after SDL3 is installed. These are the commands hosted CI
 builds it with ([`CI.md`](CI.md)): the pinned upstream commit, with its own FreeType and HarfBuzz built in.
@@ -201,8 +224,9 @@ rebuild with SDL3_ttf installed.
   `$HOME/.steam/steam`. Exit Steam first. The player checks `$HOME/.steam/steam.pid`; a missing
   PID file is treated as closed, while a live PID or an unreadable or malformed file blocks the
   write. Steam shortcuts and artwork stay in that user's Steam account folders.
-- **Check for updates** shows the release page only; downloading and installing an update works on
-  Windows only (`UPDATE_PLATFORM_UNSUPPORTED`).
+- **Check for updates** works on Windows only for now, and so do downloading and installing an
+  update. On Linux the check stops at once (`UPDATE_PLATFORM_UNSUPPORTED`) and says that the release
+  page on GitHub lists every version.
 - The launcher does not bring the game window to the front: X11 and Wayland leave focus to the
   window manager.
 
@@ -210,7 +234,7 @@ rebuild with SDL3_ttf installed.
 
 Use the Linux x64 archive listed in that release's notes, not a workflow bundle or source archive.
 Verify its checksum, extract into a new folder on the Linux filesystem, and run `bin/nakagawa_player`
-from the extracted folder. The planned archive includes SDL3 and SDL3_ttf, not the host Vulkan loader
+from the extracted folder. The archive includes SDL3 and SDL3_ttf, not the host Vulkan loader
 or driver. It targets glibc 2.39 or newer. The system CPython, GCC and Make are needed to build a game,
 not to open the bundled player. For startup failures, check the
 [Linux archive requirements](PREVIEW_RELEASE.md#linux-archive).
