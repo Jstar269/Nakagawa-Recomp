@@ -59,11 +59,12 @@ and launches nothing. Commit or set aside the changes first; untracked files do 
 count.
 
 Exit status 2 means different things per command. For `validate` it means at least
-one candidate failed validation, and the first problem in each failing candidate is
-printed. For `smoke` it means the candidate was refused before any launch, and no
-report is written. `validate` exits 0 when every candidate passes. `smoke` exits 0 for
-a launch that passes, and 1 for a launch that runs and fails or whose staged build is
-missing; in both cases the report names the stage. `--help` states the same codes.
+one candidate failed validation, and every problem of a failing candidate is printed:
+the first on its `FAIL` line, the rest indented below it. For `smoke` it means the
+candidate was refused before any launch, and no report is written. `validate` exits 0
+when every candidate passes. `smoke` exits 0 for a launch that passes, and 1 for a
+launch that runs and fails or whose staged build is missing; in both cases the report
+names the stage. `--help` states the same codes.
 
 ## Refusals
 
@@ -124,8 +125,12 @@ Stage mapping, from the bring-up report to the library sweep's furthest-stage na
 | Report state | Sweep stage |
 | --- | --- |
 | `inspect` FAIL (`ENTRY_NOT_COMPILED`) | `identify` |
-| `launch` FAIL or TIMED_OUT | `launch` |
-| `launch` PASS with `presentation.frame_submissions` above 0 | `first presented frame` |
+| `launch` FAIL or TIMED_OUT, with `presentation.frame_submissions` 0 | `launch` |
+| `presentation.frame_submissions` above 0, whatever the `launch` status | `first presented frame` |
+
+The sweep stage is the furthest stage a run reached, not a verdict. A launch that
+presented frames and then failed or timed out sweeps as `first presented frame`, and
+its `failure_class` names what stopped it.
 
 The report keeps these signals distinct:
 
@@ -350,10 +355,11 @@ child exit or unavailable window presenter reports FAIL and exits 8; the default
 acceptance deadline is 900 seconds, and a timeout reports FAIL and exits 7. Set
 `--headless-timeout-ms=N` to use a different positive deadline.
 
-This mode rejects `SR_VIDEO=offscreen` and clears inherited SDL video-driver
-overrides for the child. It does not claim that the title screen or any game
-behavior is correct. Choose the frame count for the checkpoint being reviewed,
-then inspect the corresponding private snapshot or window evidence separately.
+This mode clears an inherited `SR_VIDEO` and the SDL video-driver overrides for the
+child, so the checkpoint counts only frames presented in a real window. It does not
+claim that the title screen or any game behavior is correct. Choose the frame count
+for the checkpoint being reviewed, then inspect the corresponding private snapshot or
+window evidence separately.
 Keep title inputs, captures, logs, and detailed measurements outside the public
 repository; report only a verdict, timings, and counts.
 
