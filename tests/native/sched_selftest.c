@@ -7974,6 +7974,123 @@ static void test_ace_readout_auto_load_detached_backlog(void) {
     reset_sched();
 }
 
+/* The report's pc_limited_seconds: the count of judged windows the readout warned about. */
+static unsigned long long hold_test_pc_limited_seconds(void) {
+    static char report[16384];
+    if (!ace_report_json(report, sizeof(report))) return ~0ull;
+    const char *at = strstr(report, "\"pc_limited_seconds\": ");
+    return at ? strtoull(at + strlen("\"pc_limited_seconds\": "), NULL, 10) : ~0ull;
+}
+
+/* A window hold is a pause for the speed readout too (docs/ENHANCEMENT_CONTRACT.md, "A pause
+ * resets the readout window"): the readout window open when the hold began is discarded, and the
+ * first flip after it starts a fresh one. Judged across the hold, the window would set three
+ * seconds of wall time against half a second of display periods and warn PC LIMITED. */
+static void test_hold_h12_hold_resets_the_readout_window(void) {
+    static const char line[] =
+        "v1;tier=enhanced;af=16;text=on;readout=on;notice=on;wide=off;"
+        "smooth=off;sas=off;tess=off;twin=off";
+    AceReadoutView view = {0};
+    AceCounters before = {0}, after = {0};
+    hold_test_reset();
+    begin_clock_fixture(1, 0u);
+    (void)ace_init_spec(line, NULL);
+    g_test_vblank_handler = 0x00001234u;
+    g_test_vblank_no = 0u;
+    uint64_t edge_ns = 0u;
+    for (unsigned edge = 0; edge <= 30u; ++edge) {
+        edge_ns = (uint64_t)edge * 1001000000ull / 60u;
+        g_test_host_ns = edge_ns;
+        scheduler_progress_time();
+        scheduler_service_pending();
+        vblank_pace();
+        ace_note_target_draw(0u);
+        (void)ace_flip(0u, 0x22000u, g_test_vcount, host_now_ns());
+    }
+    expect(!ace_readout_view(&view), "H12 half a second of display periods judges no window yet");
+    ace_counters(&before);
+    const unsigned long long limited0 = hold_test_pc_limited_seconds();
+    g_test_pump_block_ns = 3000000000ull;
+    g_test_pump_block_held = 1;
+    s_host_pump_valid = 0;
+    sched_pump_host_window();
+    expect(s_host_block_count == 1u, "H12 the three-second hold is counted");
+    const uint64_t resume_ns = g_test_host_ns;
+    g_test_host_ns = resume_ns + 1001000000ull / 60u;
+    scheduler_progress_time();
+    scheduler_service_pending();
+    vblank_pace();
+    ace_note_target_draw(0u);
+    (void)ace_flip(0u, 0x22000u, g_test_vcount, host_now_ns());
+    ace_counters(&after);
+    const int judged = ace_readout_view(&view);
+    fprintf(stderr, "H12 the first flip after the hold: %s\n", judged ? view.text : "no window judged");
+    expect(!judged && after.windows == before.windows,
+           "H12 the first flip after a hold starts a fresh readout window and judges nothing");
+    expect(!(judged && view.pc_limited) && hold_test_pc_limited_seconds() == limited0,
+           "H12 a window hold gives no PC LIMITED warning and adds no limited second to the report");
+    for (unsigned edge = 2u; edge <= 62u; ++edge) {
+        g_test_host_ns = resume_ns + (uint64_t)edge * 1001000000ull / 60u;
+        scheduler_progress_time();
+        scheduler_service_pending();
+        vblank_pace();
+        ace_note_target_draw(0u);
+        (void)ace_flip(0u, 0x22000u, g_test_vcount, host_now_ns());
+    }
+    expect(ace_readout_view(&view) && !view.pc_limited && hold_test_pc_limited_seconds() == limited0,
+           "H12 the first full window after the hold is judged at full speed");
+    (void)ace_init_spec("off", NULL);
+    g_test_vblank_handler = 0u;
+    hold_test_done();
+}
+
+/* Automatic fast forward ended by live input inside the held pump (sync_sdl_input, before the
+ * outermost leave). The readout's previous-speed cutoff is a guest time on the clock the hold is
+ * then taken out of; the next normal-speed VBLANK is a 1x edge and qualifies for the readout. */
+static void hold_test_live_input(void) { sched_auto_load_host_input(0u, 190u, 128u); }
+
+static void test_hold_h13_auto_load_ended_inside_a_hold(void) {
+    static const char line[] =
+        "v1;tier=enhanced;af=0;text=off;readout=on;notice=off;wide=off;"
+        "smooth=off;sas=off;tess=off;twin=off;load=auto";
+    hold_test_reset();
+    auto_load_clock_fixture(1, 0);
+    s_vbl_next_us = 0u;
+    g_auto_load_silent = 1;
+    (void)ace_init_spec(line, NULL);
+    sched_auto_load_disc_read();
+    scheduler_progress_time();
+    scheduler_service_pending();
+    expect(sched_auto_load_active() && sched_fast_forward_speed() == SCHED_AUTO_LOAD_SPEED &&
+               s_pending_vblanks == 0u && s_readout_old_vblanks == 0u,
+           "H13 automatic load runs at its speed with nothing owed");
+    const uint64_t vtime_entry = host_us();
+    g_test_gui_on = 1;
+    g_test_pump_block_ns = 3000000000ull;
+    g_test_pump_block_held = 1;
+    g_test_pump_after_fn = hold_test_live_input;
+    s_host_pump_valid = 0;
+    sched_pump_host_window();
+    g_test_pump_after_fn = NULL;
+    expect(!sched_auto_load_active() && sched_fast_forward_speed() == 1u &&
+               s_host_block_count == 1u && host_us() == vtime_entry,
+           "H13 input inside the hold ended automatic load and the hold left guest time standing");
+    expect(s_readout_old_clock_us <= vtime_entry,
+           "H13 the previous-speed cutoff is not ahead of the resumed guest clock");
+    g_test_host_ns += 1001000000ull / 60u;
+    scheduler_progress_time();
+    expect(s_pending_vblanks == 1u && s_readout_old_vblanks == 0u,
+           "H13 the next normal latch is a 1x edge, not one of the old speed");
+    scheduler_service_pending();
+    expect(s_readout_old_vblanks == 0u && s_readout_old_clock_us < s_vbl_next_us,
+           "H13 no previous-speed debt remains, and no later edge falls under the cutoff");
+    sched_auto_load_reset();
+    sched_auto_load_audio_hooks(NULL, NULL);
+    (void)ace_init_spec("off", NULL);
+    ff_reset();
+    hold_test_done();
+}
+
 static void test_compact_display_math(void) {
     const uint64_t boundary[] = {
         0, 1, 16682, 16683, 16684, 50049, 50050, 50051,
@@ -8222,6 +8339,8 @@ int main(int argc, char **argv) {
     test_hold_h9_speed_change_as_the_hold_ends();
     test_hold_h10_hold_counts_from_the_pump_entry();
     test_hold_h11_audio_summary_and_restart();
+    test_hold_h12_hold_resets_the_readout_window();
+    test_hold_h13_auto_load_ended_inside_a_hold();
     test_pause_s7_forces_lone_busy_thread_switch();
     test_pause_s8_defers_illegal_switch_windows();
     test_pause_s9_loop_does_no_guest_work();

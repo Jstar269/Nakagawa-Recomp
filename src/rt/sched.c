@@ -6587,6 +6587,12 @@ void sched_host_pump_leave(void) {
     const uint64_t p1 = pace_ns_at(t1);
     const uint64_t held_ns = t1 >= s_host_pump_entry_host_ns ? t1 - s_host_pump_entry_host_ns : 0u;
     const uint64_t held_pace_ns = p1 >= s_host_pump_entry_pace_ns ? p1 - s_host_pump_entry_pace_ns : 0u;
+    /* A fast-forward end inside the hold (input read as the held pump returns) recorded the
+     * readout's previous-speed cutoff at a guest time inside the interval taken out below. Every
+     * guest time in the hold maps to the guest time at its entry, so the cutoff moves there. */
+    const uint64_t entry_us = s_host_pump_entry_pace_ns >= s_clock_epoch_ns
+        ? (s_host_pump_entry_pace_ns - s_clock_epoch_ns) / 1000u : 0u;
+    if (s_readout_old_clock_us > entry_us) s_readout_old_clock_us = entry_us;
     sched_pause_exclude(held_ns, held_pace_ns);
     if (s_pause_count == UINT64_MAX) {
         fprintf(stderr, "SR_PAUSE: pause diagnostics overflow\n");
@@ -6595,6 +6601,8 @@ void sched_host_pump_leave(void) {
     }
     s_pause_count++;
     if (s_host_block_count < UINT64_MAX) s_host_block_count++;
+    /* A hold is a pause for the speed readout too: the window open across it is discarded. */
+    if (g_ace_on) ace_pause_readout();
     fprintf(stderr, "SR_PAUSE: the window system held the event pump for %llu ms; the guest was "
                     "paused for it (vcount=%u vtime_us=%llu holds=%llu audio=%s)\n",
             (unsigned long long)(held_ns / 1000000u), (unsigned)sr_display_vcount(),
