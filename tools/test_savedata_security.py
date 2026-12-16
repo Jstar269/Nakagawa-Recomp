@@ -46,6 +46,107 @@ UNSAFE_WRITE_OPEN = (
 )
 
 
+# Shared by the two host harnesses. The test runs in a temporary directory with
+# two synthetic saves. Only SLOT00's lookup fails.
+LISTDELETE_CASES = r"""
+#if defined(_WIN32) || (defined(LOAD_LOOKUP_FAULT) && defined(SR_CD_BACKEND_POSIX_AT))
+#define DELETE_SLOT "ms-listdelete/PSP/SAVEDATA/ULUS99999SLOT00"
+static void delete_lookup_fault(int on) {
+#ifdef _WIN32
+    if (on) {
+        CHECK(rename(DELETE_SLOT, "held") == 0, "hold SLOT00 aside");
+        FILE *file = fopen(DELETE_SLOT, "wb");
+        CHECK(file != NULL, "obstruct SLOT00");
+        if (file) fclose(file);
+    } else {
+        CHECK(remove(DELETE_SLOT) == 0 && rename("held", DELETE_SLOT) == 0, "restore SLOT00");
+    }
+#else
+    g_load_lookup_fault = on;
+#endif
+}
+
+static void select_delete(const char *name) {
+#ifdef _WIN32
+    _putenv_s("SR_SAVEDATA_LIST_SELECT", name);
+#else
+    setenv("SR_SAVEDATA_LIST_SELECT", name, 1);
+#endif
+}
+
+static void check_listdelete_lookup(void) {
+    uint8_t block[0x600], list[3 * SAVEDATA_LIST_ENTRY];
+    SaveListEntry rows[2];
+    uint32_t mode = 0, result;
+    int focus = -1;
+    sr_w32(PARAM + SDP_mode, SD_LISTDELETE);
+    set_guest_string(PARAM + SDP_gameName, "ULUS99999");
+    set_guest_string(PARAM + SDP_saveName, "SLOT00");
+    sr_w32(PARAM + SDP_dataBuf, DATA);
+    sr_w32(PARAM + SDP_dataBufSize, 8u);
+    set_guest_string(DATA, "SENTINEL");
+    delete_lookup_fault(1);
+    select_delete("");
+    CHECK(sr_savedata_execute(PARAM) == 0x80110345u, "list-less LISTDELETE keeps its lookup error");
+    CHECK(sr_savedata_list_rows(PARAM, sizeof(block), &mode, rows, 2, &focus) == 1 &&
+              !strcmp(rows[0].name, "SLOT00") && !strcmp(rows[0].when, "Unavailable"),
+          "LISTDELETE window without a list shows the unavailable saveName");
+    CHECK(sr_savedata_execute_list_choice(PARAM, sizeof(block), NULL) == 1u, "LISTDELETE window cancel");
+    select_delete("CANCEL");
+    CHECK(sr_savedata_execute(PARAM) == 1u, "list-less LISTDELETE honors an explicit cancel");
+    sr_w32(PARAM + SDP_saveNameList, LIST_NAMES);
+    select_delete("SLOT00");
+    CHECK(sr_savedata_execute(PARAM) == 0x80110345u, "LISTDELETE empty list refuses unavailable saveName");
+    set_guest_string(LIST_NAMES, "MISSING");
+    CHECK(sr_savedata_execute(PARAM) == 0x80110347u, "LISTDELETE missing save returns no data");
+#ifndef _WIN32
+    /* Only the POSIX fault leaves a directory for "<>" to find. */
+    set_guest_string(LIST_NAMES, "<>");
+    CHECK(sr_savedata_execute(PARAM) == 0x80110345u, "LISTDELETE refuses unavailable first directory");
+#endif
+    set_guest_string(LIST_NAMES, "SLOT00");
+    result = sr_savedata_execute(PARAM);
+    CHECK(result == 0x80110345u, "LISTDELETE inaccessible singleton returns access error (0x%08x)", result);
+    set_guest_string(LIST_NAMES + SAVEDATA_LIST_ENTRY, "SLOT01");
+    memcpy(block, SR_HOST(PARAM), sizeof(block));
+    memcpy(list, SR_HOST(LIST_NAMES), sizeof(list));
+    result = sr_savedata_execute(PARAM);
+    CHECK(result == 0x80110345u, "LISTDELETE inaccessible choice in mixed list (0x%08x)", result);
+    select_delete("");
+    CHECK(sr_savedata_execute(PARAM) == 1u, "LISTDELETE without a choice cancels");
+
+    int count = sr_savedata_list_rows(PARAM, sizeof(block), &mode, rows, 2, &focus);
+    CHECK(count == 2 && mode == SD_LISTDELETE && focus == 0 && !strcmp(rows[0].name, "SLOT00") &&
+              rows[0].exists && !strcmp(rows[0].when, "Unavailable") && !rows[0].title[0] &&
+              rows[1].exists && !strcmp(rows[1].name, "SLOT01"),
+          "LISTDELETE shows unavailable SLOT00 before healthy SLOT01 (%d rows)", count);
+    sr_w8(LIST_NAMES, 'X');
+    CHECK(sr_savedata_execute_list_choice(PARAM, sizeof(block), "SLOT00") == 1u,
+          "LISTDELETE changed list cancels before refusing an unavailable choice");
+    sr_w8(LIST_NAMES, 'S');
+
+    /* A newly accessible save was still unavailable in the list the person confirmed. */
+    sr_savedata_list_rows(PARAM, sizeof(block), &mode, rows, 2, &focus);
+    delete_lookup_fault(0);
+    result = sr_savedata_execute_list_choice(PARAM, sizeof(block), "SLOT00");
+    CHECK(result == 0x80110345u, "LISTDELETE refuses a recovered unavailable row (0x%08x)", result);
+    CHECK(!memcmp(block, SR_HOST(PARAM), sizeof(block)) && !memcmp(list, SR_HOST(LIST_NAMES), sizeof(list)) &&
+              !memcmp(SR_HOST(DATA), "SENTINEL", 8u), "LISTDELETE refusals leave guest bytes unchanged");
+
+    /* A fresh list sees the save. Its lookup may still fail before the delete. */
+    count = sr_savedata_list_rows(PARAM, sizeof(block), &mode, rows, 2, &focus);
+    CHECK(count == 2 && strcmp(rows[0].when, "Unavailable"), "LISTDELETE reopened row is available");
+    delete_lookup_fault(1);
+    CHECK(sr_savedata_execute_list_choice(PARAM, sizeof(block), "SLOT00") == 0x80110345u,
+          "LISTDELETE rechecks a previously available row");
+    select_delete("SLOT01");
+    CHECK(sr_savedata_execute(PARAM) == 0, "LISTDELETE can still delete the healthy sibling");
+    delete_lookup_fault(0);
+}
+#endif
+"""
+
+
 SECURITY_HARNESS = r"""
 #include <dirent.h>
 #include <errno.h>
@@ -345,12 +446,13 @@ int __wrap_futimens(int fd, const struct timespec times[2]) {
 #define SR_HLE_THREAD_SELFTEST 1
 #endif
 #if defined(LOAD_LOOKUP_FAULT) && !defined(_WIN32)
-/* One failed descriptor lookup of an existing save, independent of the runner's uid. */
-static int g_load_lookup_fault;
+/* Refuse all lookups of SLOT00, or just the first one, independent of the runner's uid. */
+static int g_load_lookup_fault, g_load_lookup_once;
 int __real_openat(int dirfd, const char *path, int flags, ...);
 int __wrap_openat(int dirfd, const char *path, int flags, ...) {
-    if (g_load_lookup_fault && (flags & O_DIRECTORY) &&
+    if ((g_load_lookup_fault || g_load_lookup_once) && (flags & O_DIRECTORY) &&
         !strcmp(path, "ULUS99999SLOT00")) {
+        g_load_lookup_once = 0;
         errno = EACCES;
         return -1;
     }
@@ -1350,6 +1452,58 @@ static void check_edge_cases(const char *base) {
 #endif
 }
 
+/* A save appears while the in-window list is open. The person chose an empty
+ * row and never confirmed replacing that save, even if the recheck fails. */
+static void check_listsave_recheck(const char *root) {
+#if defined(LOAD_LOOKUP_FAULT) && defined(SR_CD_BACKEND_POSIX_AT)
+    char slot[600], held[600];
+    snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/ULUS99999SLOT00", root);
+    snprintf(held, sizeof(held), "%s/held", root);
+    unsetenv("SR_SAVEDATA_LIST_SELECT");
+    CHECK(run_save(root, "DATA.BIN", "ORIGINAL") == 0, "create the intervening save");
+    CHECK(rename(slot, held) == 0, "leave SLOT00 empty until the list opens");
+    set_save_request(root, SD_SAVE, "DATA.BIN");
+    set_guest_string(PARAM + SDP_saveName, "SLOT01");
+    sr_w32(PARAM + SDP_dataSize, sizeof("SECOND") - 1u);
+    set_guest_string(DATA, "SECOND");
+    CHECK(sr_savedata_execute(PARAM) == 0, "save the other row SLOT01");
+
+    set_save_request(root, SD_LISTSAVE, "DATA.BIN");
+    sr_w32(PARAM + SDP_dataSize, sizeof("NEWDATA") - 1u);
+    set_guest_string(DATA, "NEWDATA");
+    sr_w32(PARAM + SDP_saveNameList, LIST_NAMES);
+    set_guest_string(LIST_NAMES, "SLOT00");
+    set_guest_string(LIST_NAMES + SAVEDATA_LIST_ENTRY, "SLOT01");
+    SaveListEntry rows[2];
+    uint32_t mode = 0;
+    int focus = -1;
+    /* A reserved member stops SAVE before its own directory lookup. Only
+     * the list confirmation can consume this first fault. */
+    set_guest_string(PARAM + SDP_fileName, "PARAM.SFO");
+    CHECK(sr_savedata_list_rows(PARAM, 0x600u, &mode, rows, 2, &focus) == 2 &&
+              !rows[0].exists, "open the empty row for the confirmation check");
+    g_load_lookup_once = 1;
+    CHECK(sr_savedata_execute_list_choice(PARAM, 0x600u, "SLOT00") == 0x80110388u,
+          "the reserved member must stop SAVE before its directory lookup");
+    CHECK(!g_load_lookup_once, "LISTSAVE skipped the confirmation lookup");
+
+    set_guest_string(PARAM + SDP_fileName, "DATA.BIN");
+    int count = sr_savedata_list_rows(PARAM, 0x600u, &mode, rows, 2, &focus);
+    CHECK(mode == SD_LISTSAVE && count == 2 &&
+              !strcmp(rows[0].name, "SLOT00") && !rows[0].exists &&
+              !strcmp(rows[1].name, "SLOT01") && rows[1].exists,
+          "LISTSAVE must show SLOT00 empty and SLOT01 occupied (%d rows)", count);
+    CHECK(rename(held, slot) == 0, "restore SLOT00 while the list is open");
+    g_load_lookup_once = 1;
+    uint32_t result = sr_savedata_execute_list_choice(PARAM, 0x600u, "SLOT00");
+    CHECK(!g_load_lookup_once, "expected a failed SLOT00 recheck");
+    CHECK(result == 0, "LISTSAVE must publish the new save (0x%08x)", result);
+#else
+    (void)root;
+    printf("SKIP: LISTSAVE recheck requires the POSIX descriptor backend\n");
+#endif
+}
+
 static void check_load_lookup_cases(const char *base) {
 #if defined(LOAD_LOOKUP_FAULT) && defined(SR_CD_BACKEND_POSIX_AT)
     static const uint32_t modes[] = { SD_LOAD, SD_AUTOLOAD, SD_LISTLOAD, SD_READDATA };
@@ -1876,6 +2030,42 @@ static void check_fat_rollback(const char *root) {
 }
 #endif
 
+""" + LISTDELETE_CASES + r"""
+#if defined(LOAD_LOOKUP_FAULT) && defined(SR_CD_BACKEND_POSIX_AT)
+/* The selector and the window both return a name, so a later occurrence cannot authorize
+ * deleting the first unavailable row. A healthy repeated name still gives two choices. */
+static void check_repeated_delete(int window) {
+    sr_w32(PARAM + SDP_mode, SD_LISTDELETE);
+    set_guest_string(PARAM + SDP_gameName, "ULUS99999");
+    sr_w32(PARAM + SDP_saveNameList, LIST_NAMES);
+    g_load_lookup_once = 1;
+    for (int healthy = 0; healthy <= 1; healthy++) {
+        const char *name = healthy ? "SLOT01" : "SLOT00";
+        set_guest_string(LIST_NAMES, name);
+        set_guest_string(LIST_NAMES + SAVEDATA_LIST_ENTRY, name);
+        select_delete(window ? "" : name);
+        uint32_t result;
+        if (window) {
+            SaveListEntry rows[2];
+            uint32_t mode = 0;
+            int focus = -1;
+            int count = sr_savedata_list_rows(PARAM, 0x600u, &mode, rows, 2, &focus);
+            CHECK(count == 2, "LISTDELETE keeps both occurrences of %s", name);
+            for (int i = 0; i < count; i++) {
+                int unavailable = !strcmp(rows[i].when, "Unavailable");
+                CHECK(!strcmp(rows[i].name, name) && rows[i].exists && unavailable == !healthy,
+                      "LISTDELETE occurrence %d of %s shows the expected state", i, name);
+            }
+            result = sr_savedata_execute_list_choice(PARAM, 0x600u, name);
+        } else {
+            result = sr_savedata_execute(PARAM);
+        }
+        CHECK(!g_load_lookup_once && result == (healthy ? 0u : 0x80110345u),
+              "LISTDELETE repeated %s after one failed lookup (0x%08x)", name, result);
+    }
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc < 2 || argc > 3) return 2;
     uint8_t *arena = (uint8_t *)calloc(1, ARENA);
@@ -1889,6 +2079,7 @@ int main(int argc, char **argv) {
     else
 #endif
     if (!strcmp(argv[1], "open") && argc == 3) check_open_cases(argv[2]);
+    else if (!strcmp(argv[1], "listsave-recheck") && argc == 3) check_listsave_recheck(argv[2]);
     else if (!strcmp(argv[1], "order") && argc == 3) check_write_order_cases(argv[2]);
     else if (!strcmp(argv[1], "atomic") && argc == 3) check_atomic_cases(argv[2]);
     else if (!strcmp(argv[1], "preempt") && argc == 3) check_preempt_cases(argv[2]);
@@ -1896,6 +2087,11 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "edges") && argc == 3) check_edge_cases(argv[2]);
     else if (!strcmp(argv[1], "load-lookup") && argc == 3) check_load_lookup_cases(argv[2]);
     else if (!strcmp(argv[1], "listing-lookup") && argc == 3) check_listing_lookup_cases(argv[2]);
+#if defined(LOAD_LOOKUP_FAULT) && defined(SR_CD_BACKEND_POSIX_AT)
+    else if (!strcmp(argv[1], "listdelete-lookup")) check_listdelete_lookup();
+    else if (!strcmp(argv[1], "repeat-selector")) check_repeated_delete(0);
+    else if (!strcmp(argv[1], "repeat-window")) check_repeated_delete(1);
+#endif
     else if (!strcmp(argv[1], "bounds") && argc == 3) check_bounds_cases(argv[2]);
     else if (!strcmp(argv[1], "sfoalloc") && argc == 3) check_sfo_alloc_cases(argv[2]);
     else if (!strcmp(argv[1], "getsize")) check_getsize_cases();
@@ -2314,6 +2510,43 @@ static void check_listing_lookup_windows(void) {
           (unsigned)MEM_R32(IDLIST + 4u));
 }
 
+/* LIST may report an absent SAVEDATA folder as empty. It must leave the
+ * caller's count and both output rows alone if the stick cannot be read. */
+static void check_list_root_windows(void) {
+    static const struct { const wchar_t *leaf; int refused; } cases[] = {
+        {L"fresh", 0}, {L"no-savedata", 0}, {L"empty", 0}, {L"missing-parent\\stick", 1},
+        {L"file-root", 1}, {L"file-psp", 1}, {L"file-savedata", 1},
+    };
+    wchar_t root[MAX_PATH];
+    uint8_t sentinel[2 * 72];
+    memset(sentinel, 0xa5, sizeof(sentinel));
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        set_root(cases[i].leaf, root, MAX_PATH);
+        begin_request(SD_LIST, "");
+        sr_w32(PARAM + SDP_idList, IDLIST);
+        sr_w32(IDLIST, 2u);
+        sr_w32(IDLIST + 4u, 0xa5a5a5a5u);
+        sr_w32(IDLIST + 8u, ENTRIES);
+        memcpy(SR_HOST(ENTRIES), sentinel, sizeof(sentinel));
+        uint32_t result = sr_savedata_execute(PARAM);
+        CHECK(result == (cases[i].refused ? 0x80110305u : 0u) &&
+                  MEM_R32(IDLIST + 4u) == (cases[i].refused ? 0xa5a5a5a5u : 0u) &&
+                  !memcmp(SR_HOST(ENTRIES), sentinel, sizeof(sentinel)),
+              "Windows LIST root %ls (result 0x%08x, count %u)", cases[i].leaf, result,
+              (unsigned)MEM_R32(IDLIST + 4u));
+    }
+    /* A successful retry must still be able to return actual entries. */
+    set_root(L"empty", root, MAX_PATH);
+    CHECK(save_slot("SLOT00", "RECOVERED") == 0, "Windows LIST recovery fixture");
+    begin_request(SD_LIST, "");
+    sr_w32(PARAM + SDP_idList, IDLIST);
+    sr_w32(IDLIST, 2u);
+    sr_w32(IDLIST + 8u, ENTRIES);
+    uint32_t result = sr_savedata_execute(PARAM);
+    CHECK(result == 0 && MEM_R32(IDLIST + 4u) == 1u && !memcmp(SR_HOST(ENTRIES + 52u), "SLOT00", 7u),
+          "Windows LIST recovers after root error (0x%08x)", result);
+}
+
 static void check_refused_deletions(void) {
     wchar_t root[MAX_PATH], path[MAX_PATH];
     char content[64];
@@ -2365,6 +2598,7 @@ static void check_mkdirs_short_path(void) {
     VirtualFree(pages, 0, MEM_RELEASE);
 }
 
+""" + LISTDELETE_CASES + r"""
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     uint8_t *arena = (uint8_t *)calloc(1, ARENA);
@@ -2373,8 +2607,10 @@ int main(int argc, char **argv) {
     if (!GetCurrentDirectoryW(MAX_PATH, g_base)) return 2;
     if (!strcmp(argv[1], "unicode")) check_unicode_root();
     else if (!strcmp(argv[1], "trailing")) check_trailing_separator_root();
+    else if (!strcmp(argv[1], "list-root")) check_list_root_windows();
     else if (!strcmp(argv[1], "load-lookup")) check_load_lookup_windows();
     else if (!strcmp(argv[1], "listing-lookup")) check_listing_lookup_windows();
+    else if (!strcmp(argv[1], "listdelete-lookup")) check_listdelete_lookup();
     else if (!strcmp(argv[1], "deletions")) check_refused_deletions();
     else if (!strcmp(argv[1], "mkdirs")) check_mkdirs_short_path();
     else { free(arena); return 2; }
@@ -2585,6 +2821,24 @@ class TestSavedataSecurityProduction(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr[-4000:])
                     self.assertIn("security_selftest: OK", result.stdout)
 
+    @unittest.skipIf(os.name == "nt", "the one-shot openat fault runs in the WSL POSIX lane")
+    def test_listsave_keeps_the_intervening_save_when_confirmation_lookup_fails(self):
+        with scratch_dir.TemporaryDirectory(prefix="savedata_listsave_") as tmp:
+            exe = _build(tmp, load_lookup=True)
+            root = Path(tmp) / "stick"
+            run = _run(exe, "listsave-recheck", str(root))
+            self.assertIsNotNone(run, "LISTSAVE recheck timed out")
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertNotIn("SKIP", run.stdout)
+            saves = root / "PSP" / "SAVEDATA"
+            slot = saves / "ULUS99999SLOT00"
+            kept = ".nakagawa-kept-replaced-DATA.BIN"
+            self.assertEqual((slot / "DATA.BIN").read_bytes(), b"NEWDATA")
+            self.assertEqual((saves / "ULUS99999SLOT01" / "DATA.BIN").read_bytes(), b"SECOND")
+            self.assertTrue((slot / kept).is_file(), "LISTSAVE lost the intervening save")
+            self.assertEqual((slot / kept).read_bytes(), b"ORIGINAL")
+            self.assertIn(f"as {kept} (the version an automatic list overwrite replaced)", run.stderr)
+
     @unittest.skipIf(os.name == "nt", "POSIX descriptor cases run in the WSL POSIX lane")
     def test_posix_open_and_symlink_regressions(self):
         with scratch_dir.TemporaryDirectory(prefix="savedata_open_") as tmp:
@@ -2692,6 +2946,35 @@ class TestSavedataSecurityProduction(unittest.TestCase):
             self.assertNotIn("SKIP", run.stdout)
             _assert_listing_lookup_logged(self, run.stderr)
 
+    def _run_listdelete_case(self, exe, root, case):
+        saves = root / "PSP" / "SAVEDATA"
+        first, second = saves / "ULUS99999SLOT00", saves / "ULUS99999SLOT01"
+        for slot, data in ((first, b"ORIGINAL"), (second, b"SECOND")):
+            slot.mkdir(parents=True)
+            (slot / "DATA.BIN").write_bytes(data)
+        run = subprocess.run([exe, case], cwd=root.parent, capture_output=True, text=True,
+                             env=dict(os.environ, SR_MEMSTICK=str(root)), timeout=30)
+        self.assertTrue((first / "DATA.BIN").is_file(), run.stdout + run.stderr)
+        self.assertEqual((first / "DATA.BIN").read_bytes(), b"ORIGINAL")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertFalse(second.exists())
+        return run
+
+    def test_listdelete_keeps_but_refuses_an_unavailable_row(self):
+        with scratch_dir.TemporaryDirectory(prefix="savedata_listdelete_") as tmp:
+            exe = _build_windows(tmp) if os.name == "nt" else _build(tmp, load_lookup=True)
+            run = self._run_listdelete_case(exe, Path(tmp) / "ms-listdelete", "listdelete-lookup")
+            refusal = "LISTDELETE refused: PSP/SAVEDATA/ULUS99999SLOT00 was unavailable"
+            self.assertGreaterEqual(run.stderr.count(refusal), 5, run.stderr)
+
+    @unittest.skipIf(os.name == "nt", "the one-shot descriptor lookup fault runs in the WSL POSIX lane")
+    def test_listdelete_repeated_name_after_one_failed_lookup(self):
+        with scratch_dir.TemporaryDirectory(prefix="savedata_repeat_") as tmp:
+            exe = _build(tmp, load_lookup=True)
+            for case in ("repeat-selector", "repeat-window"):
+                with self.subTest(case=case):
+                    self._run_listdelete_case(exe, Path(tmp) / case, case)
+
     @unittest.skipIf(os.name == "nt", "the POSIX savedata bounds cases run in the WSL POSIX lane")
     def test_guest_bounds_name_sizes_list_links_and_large_sfo(self):
         """fileName stops at its 13-byte field, SIZES does not wrap near 4 GiB, LIST leaves out a
@@ -2782,6 +3065,21 @@ class TestSavedataSecurityProduction(unittest.TestCase):
 
         run = self._run_windows_case("listing-lookup", junction_root)
         _assert_listing_lookup_logged(self, run.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "the Windows host cases run on Windows")
+    def test_windows_list_distinguishes_missing_from_unusable_root(self):
+        def layout(tmp):
+            (tmp / "no-savedata" / "PSP").mkdir(parents=True)
+            (tmp / "empty" / "PSP" / "SAVEDATA").mkdir(parents=True)
+            for name in ("file-root", "file-psp/PSP", "file-savedata/PSP/SAVEDATA"):
+                path = tmp / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"ordinary file")
+
+        run = self._run_windows_case("list-root", layout)
+        self.assertEqual(run.stderr.count("savedata: LIST refused:"), 4)
+        self.assertEqual(run.stderr.count("could not resolve the Memory Stick folder"), 2)
+        self.assertIn("could not resolve the save folder", run.stderr)
 
     @unittest.skipUnless(os.name == "nt", "the Windows host cases run on Windows")
     def test_windows_refused_deletions_are_access_errors(self):

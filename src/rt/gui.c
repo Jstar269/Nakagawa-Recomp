@@ -1029,7 +1029,8 @@ static void sr_gui_feed_keyboard(void) {
         sdl3vk_set_text_area_rows(OSK_PAINT_OK_ROW_TOP, PSP_H);
     else
         sdl3vk_set_text_area_rows(0, 0);
-    sdl3vk_set_text_claim(sr_osk_overlay_active() || sr_dialog_ui_active());
+    sdl3vk_set_text_claim(sr_osk_overlay_active() ? SDL3VK_TEXT_OSK :
+                         sr_dialog_ui_active() ? SDL3VK_TEXT_DIALOG : SDL3VK_TEXT_NONE);
     Sdl3VkKeyEvent ev[32];
     int n = sdl3vk_take_key_events(ev, 32);
     for (int i = 0; i < n; i++) {
@@ -1053,6 +1054,7 @@ static void sr_gui_feed_keyboard(void) {
             continue;
         }
         switch (ev[i].key) {
+        case SDL3VK_KEY_CASE:      sr_osk_overlay_key(OSK_KEY_CASE); break;
         case SDL3VK_KEY_UP:        sr_osk_overlay_key(OSK_KEY_UP); break;
         case SDL3VK_KEY_DOWN:      sr_osk_overlay_key(OSK_KEY_DOWN); break;
         case SDL3VK_KEY_LEFT:      sr_osk_overlay_key(OSK_KEY_LEFT); break;
@@ -1479,6 +1481,7 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     const AceConfig *ace = ace_effective();
     AceUiFrame f;
     AceReadoutView view;
+    NkTouchPadView touch_pad;
     char logic[64];
     uint64_t now = SDL_GetTicksNS();
     s_ui_dialog_asked = 0;
@@ -1564,6 +1567,9 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
         if (!f.reduce_motion && s_host_toast_until_ns - now < 300000000ull)
             f.host_toast_alpha = (float)(s_host_toast_until_ns - now) / 300000000.0f;
     }
+    /* The on-screen touch pad (#4211), in any mode, while fingers reach the game and no
+     * controller is open: drawn from the zones the fingers are pressed by. */
+    if (sdl3vk_touch_pad_view(f.pixel_w, f.pixel_h, &touch_pad)) f.touch_pad = &touch_pad;
     s_ui_dialog_asked = f.dialog != NULL || f.save_list != NULL;
     if (!ace_ui_frame_wants(&f)) return 0;
     AceUiTarget t;
@@ -1693,6 +1699,18 @@ static void gui_ace_ui_init(void) {
     ace_confirm(ACE_FEATURE_TEXT);
     ace_confirm(ACE_FEATURE_READOUT);
     ace_confirm(ACE_FEATURE_NOTICE);
+}
+
+/* The on-screen touch pad (#4211) is drawn by the same UI pass, in an authentic run too, where
+ * fingers reach the game (Android). The UI is made here, at start, unless an earlier step made
+ * it, whether or not a controller is open now. A window that cannot make it says so once: the
+ * fingers still press the zones, unseen. */
+static void gui_touch_pad_init(void) {
+    char error[256] = "";
+    if (s_ui_ready || !sdl3vk_touch_routed()) return;
+    if (!gui_ui_create(error, sizeof(error)))
+        fprintf(stderr, "TOUCH_PAD: the on-screen pad cannot be drawn (%s); touch still reaches "
+                        "the game\n", error[0] ? error : "unknown");
 }
 
 /* The cheats marker (cheats.h, #2639) is drawn by the same UI pass, in an authentic run too. The
@@ -2191,6 +2209,10 @@ void gui_init(const char *title) {
                 s_sdl3 = 1;
                 s_last_ns = SDL_GetTicksNS();
                 s_on = 1;
+                /* Every pump the window makes, a present's included, is measured: one the window
+                 * system held (moving or resizing the window) is a pause for the guest (#4335). */
+                sdl3vk_set_pump_observer(sched_host_pump_enter, sched_host_pump_held,
+                                         sched_host_pump_leave);
                 if (s_headless_accept_requested) s_headless_accept_ready = 1;
                 /* The window draws the on-screen keyboard, so no native box is needed; a
                  * presenter that cannot draw keeps the box as the fallback (osk_text_entry.c). */
@@ -2199,6 +2221,7 @@ void gui_init(const char *title) {
                 gui_ace_ui_init();
                 gui_host_toast_init();
                 gui_cheats_marker_init();
+                gui_touch_pad_init();
                 gui_ace_smooth_init();
                 gui_wide_init();   /* after smooth motion, which it steps aside for */
                 gui_upscale_init();
@@ -2949,7 +2972,8 @@ static int gui_pause_compose_base(int w, int h, SDL_PixelFormat format) {
         if (!tex || !SDL_UpdateTexture(tex, NULL, s_px, PSP_W * 4)) {
             ok = 0;
         } else {
-            Sdl3VkPresentPlan plan = sdl3vk_present_plan(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h, INT32_MAX);
+            Sdl3VkPresentPlan plan = sdl3vk_present_plan_inset(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h,
+                                                               sdl3vk_present_inset(w, h), INT32_MAX);
             if (plan.w > 0 && plan.h > 0) {
                 SDL_FRect dst = { (float)plan.x, (float)plan.y, (float)plan.w, (float)plan.h };
                 SDL_SetTextureScaleMode(tex, plan.nearest ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);
@@ -4102,7 +4126,7 @@ static int      s_stub_dialog_keys[8];
 static int      s_stub_dialog_key_count;
 void sdl3vk_set_text_claim(int on) {
     if (on && !s_stub_text_claim_expected) selftest_unexpected("sdl3vk_set_text_claim(1)");
-    s_stub_text_claim = on;
+    s_stub_text_claim = on != SDL3VK_TEXT_NONE;
 }
 void sdl3vk_set_text_area_rows(int y0, int y1) {
     s_stub_text_rows[0] = y0;
@@ -5623,6 +5647,12 @@ int sdl3vk_window_scales(float *display_scale, float *pixels_per_point) {
     return 1;
 }
 int sdl3vk_hud_mode(void) { return SDL3VK_HUD_OFF; }
+int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
+    (void)pixel_w;
+    (void)pixel_h;
+    (void)out;
+    return 0;
+}
 const char *sdl3vk_logic_notice_text(char *buf, size_t cap, unsigned rate) {
     (void)rate;
     if (buf && cap) buf[0] = '\0';

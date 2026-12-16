@@ -540,7 +540,10 @@ class BuildSystemParityTests(unittest.TestCase):
                      force: bool = False) -> subprocess.CompletedProcess:
         goals = [f"{build_root}/player-objects/{folder}/src/ui/nk_ui_waves.o"
                  for folder in ("ui", "ui-test", "ui-pseudo")]
+        # A commit between Make invocations changes the player identity stamp
+        # and would rebuild all three objects even with identical flags (#4421).
         command = [make, "--no-print-directory", "-o", "player-vulkan-check", "-o", "sdl3-check",
+                   "SR_SOURCE_COMMIT=0123456789abcdef0123456789abcdef01234567", "SOURCE_DATE_EPOCH=1700000000",
                    "GAME_NAME=probe", f"BUILD_ROOT={build_root}", f"BUILD_DIR={build_root}/title",
                    *(["-n"] if dry else []), *(["-B"] if force else []),
                    *[item.replace("@ROOT@", build_root) for item in assignments], *goals]

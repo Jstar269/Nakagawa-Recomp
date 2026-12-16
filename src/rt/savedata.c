@@ -136,10 +136,10 @@ enum {
  *
  * LIMITATION (#1387): the *SECURE modes store and read the same unencrypted files as their
  * ordinary twins, and PARAM.SFO's SAVEDATA_PARAMS stays zero, which marks the save as not
- * encrypted. The game's key (offset 0x5dc) is not applied: savedata encryption needs keys only
- * the PSP's firmware holds, which this project never carries. So a save written here loads here
- * and in PPSSPP but not on a PSP, and a save a PSP (or PPSSPP, with a key) encrypted is refused
- * rather than handed back as ciphertext (savedata_encrypted). */
+ * encrypted. This project does not implement save encryption, so it does not use the game's
+ * key at offset 0x5dc. If the save is encrypted, savedata_encrypted refuses the operation
+ * and leaves the save unchanged.
+ */
 enum { SD_AUTOLOAD=0, SD_AUTOSAVE=1, SD_LOAD=2, SD_SAVE=3, SD_LISTLOAD=4, SD_LISTSAVE=5,
        SD_LISTDELETE=6, SD_LISTALLDELETE=7, SD_SIZES=8, SD_AUTODELETE=9, SD_DELETE=10,
        SD_LIST=11, SD_FILES=12, SD_MAKEDATASECURE=13, SD_MAKEDATA=14, SD_READDATASECURE=15,
@@ -2165,8 +2165,8 @@ static int savedata_encrypted(const char *dir, const char *what) {
     }
     if (!mode) return SD_CRYPT_PLAIN;
     fprintf(stderr, "savedata: %s refused: %s is an encrypted save (SAVEDATA_PARAMS mode 0x%02x); "
-            "decrypting it needs keys only the PSP's firmware holds, which this runtime does not "
-            "carry, so it is left exactly as it is\n", what, dir, (unsigned)mode);
+            "this project does not implement save encryption, so the save is "
+            "left unchanged\n", what, dir, (unsigned)mode);
     return SD_CRYPT_REFUSED;
 }
 
@@ -2773,7 +2773,20 @@ static uint32_t do_list(uint32_t param, uint32_t size, const char *game) {
 #ifdef _WIN32
     wchar_t canonical_root[MAX_PATH * 2];
     if (!ms_canonical_root(canonical_root, sizeof(canonical_root)/sizeof(wchar_t)) ||
-        !sr_vfs_dir_is_contained(root, canonical_root)) {
+        !sd_host_is_dir(ms_root())) {
+        fprintf(stderr, "savedata: LIST refused: could not resolve the Memory Stick folder\n");
+        return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
+    }
+    if (!sr_vfs_dir_is_contained(root, canonical_root)) {
+        /* Windows also reports PATH_NOT_FOUND below a regular file. Only a
+         * missing PSP directory or a missing child of a real PSP directory
+         * means there are no saves. */
+        char psp[PATH_MAX];
+        if (!path_join(psp, sizeof(psp), ms_root(), "PSP") ||
+            save_dir_state(psp) < 0 || save_dir_state(root) != 0) {
+            fprintf(stderr, "savedata: LIST refused: could not resolve the save folder\n");
+            return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
+        }
         MEM_W32(idList + 4, 0);
         return 0;
     }
@@ -3242,10 +3255,10 @@ typedef struct {
     int64_t time;
 } SaveListRow;
 
-static int save_list_has(const SaveListRow *rows, size_t count, const char *name) {
+static const SaveListRow *save_list_find(const SaveListRow *rows, size_t count, const char *name) {
     for (size_t i = 0; i < count; i++)
-        if (!strcmp(rows[i].name, name)) return 1;
-    return 0;
+        if (!strcmp(rows[i].name, name)) return &rows[i];
+    return NULL;
 }
 
 /* One row: whether this game's save of that name exists, and its time ("save times"). An
@@ -3261,11 +3274,13 @@ static void save_list_add(SaveListRow *row, const char *game, const char *name) 
         fprintf(stderr, "savedata: list row PSP/SAVEDATA/%s%s lookup failed\n", game, name);
 }
 
-/* Whether a row is listed. LISTLOAD keeps a row that cannot be looked up, so choosing it
- * reports the access error rather than "no save" (do_load); LISTDELETE lists only saves that
- * are there. Every LISTSAVE row is listed (save_list_rows). */
-static int save_list_keeps(const SaveListRow *row, uint32_t mode) {
-    return mode == SD_LISTDELETE ? row->exists > 0 : row->exists != 0;
+/* A save that cannot be looked up stays on the list as unavailable. A choice of that row
+ * cannot authorize deleting a save that became accessible after the list opened (#4362).
+ * For a row that was available, do_delete still checks the directory at deletion time. */
+static uint32_t save_list_choice_error(uint32_t mode, const char *game, const SaveListRow *row) {
+    if (mode != SD_LISTDELETE || row->exists >= 0) return 0;
+    fprintf(stderr, "savedata: LISTDELETE refused: PSP/SAVEDATA/%s%s was unavailable\n", game, row->name);
+    return ERR_DELETE_ACCESS_ERROR_UNMEASURED;
 }
 
 /* The row the cursor starts on (PPSSPP PSPSaveDialog::Init). LATEST and OLDEST compare the
@@ -3356,15 +3371,20 @@ static uint32_t save_list_rows(uint32_t list, uint32_t mode, const char *game, S
                 if (strncmp(name, game, gl) != 0 || !path_sanitize(name)) continue;
                 if (!path_join(path, sizeof(path), root, name)) continue;
                 if (!sd_host_is_dir(path)) continue;
-                if (strlen(name + gl) > 20u || save_list_has(rows, count, name + gl)) continue;
+                if (strlen(name + gl) > 20u || save_list_find(rows, count, name + gl)) continue;
                 save_list_add(&rows[count], game, name + gl);
-                if (save_list_keeps(&rows[count], mode)) count++;
+                if (rows[count].exists != 0) count++;
                 break;
             }
             continue;
         }
-        save_list_add(&rows[count], game, ent);
-        if (save_list_keeps(&rows[count], mode) || mode == SD_LISTSAVE) count++;
+        /* Both the window and the selector identify a choice by name alone. Keep repeated
+         * LISTDELETE rows in place, but never let a second lookup make an unavailable
+         * choice deletable while building the same list. */
+        const SaveListRow *prior = mode == SD_LISTDELETE ? save_list_find(rows, count, ent) : NULL;
+        if (prior) rows[count] = *prior;
+        else save_list_add(&rows[count], game, ent);
+        if (rows[count].exists != 0 || mode == SD_LISTSAVE) count++;
     }
     free_names(names, name_count);
     *count_out = count;
@@ -3391,9 +3411,8 @@ static uint32_t save_list_rows(uint32_t list, uint32_t mode, const char *game, S
  *  - LISTDELETE cancels: no save is deleted that nobody chose.
  * Every selection is logged. LISTLOAD or LISTSAVE whose list is absent or empty, or a LISTSAVE
  * list that yields no row, uses saveName. A LISTDELETE whose list is absent or empty lists
- * saveName's save as its one row, so it too cancels unless SR_SAVEDATA_LIST_SELECT names that
- * save. Returns 0 or a result code: LISTLOAD/LISTDELETE with no listed save (the dialog's "There
- * is no data"), or an unreadable list. */
+ * saveName's save as its one row. With no selector, that fallback still reports an access
+ * error if the lookup failed, or cancels if the save exists (#3473). */
 static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const char *game,
                              char *save, int cap, SaveChoice *choice) {
     memset(choice, 0, sizeof(*choice));
@@ -3418,7 +3437,7 @@ static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const
          * shows it (sr_savedata_list_rows), and the rules below decide it like any listed row
          * (#3473). With no save directory there, the delete runs and finds nothing to delete. */
         save_list_add(&rows[0], game, save);
-        if (!save_list_keeps(&rows[0], mode)) return 0;
+        if (rows[0].exists == 0) return 0;
         count = 1;
     }
 
@@ -3447,6 +3466,7 @@ static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const
         }
         pick = chosen;
     } else if (mode == SD_LISTDELETE) {
+        if (!entries && rows[0].exists < 0) return save_list_choice_error(mode, game, &rows[0]);
         fprintf(stderr, "savedata: LISTDELETE of %zu rows cancelled: there is no list UI and no save "
                 "is deleted that nobody chose (SR_SAVEDATA_LIST_SELECT=<saveName> chooses one)\n", count);
         choice->cancel = 1;
@@ -3458,7 +3478,7 @@ static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const
     fprintf(stderr, "savedata: %s list of %zu rows, focus %" PRIu32 ": %s row %zu '%s'%s\n",
             mode_name, count, focus, select && *select ? "SR_SAVEDATA_LIST_SELECT chose" : "selects",
             pick, save, choice->keep_previous ? "; the save it replaces is kept" : "");
-    return 0;
+    return save_list_choice_error(mode, game, &rows[pick]);
 }
 
 /* The access-error result of each mode family, for a busy lock or a directory recovery left
@@ -3605,8 +3625,8 @@ static int save_list_unchanged(const SaveListSnapshot *snap) {
  * the same rows, in the same order, with the cursor on the same row as the operation itself
  * would use (resolve_save). A list dialog whose saveNameList is absent or empty would act on
  * saveName; with a person at the window it shows that one save as its only row, so a delete or
- * an overwrite there is asked about like any other (LISTLOAD and LISTDELETE only when the save
- * exists). Returns the number of rows written to `out` (at most `max`), with the mode in
+ * an overwrite there is asked about like any other (LISTLOAD and LISTDELETE omit a known
+ * absent save). Returns the number of rows written to `out` (at most `max`), with the mode in
  * *mode_out (4 LISTLOAD, 5 LISTSAVE, 6 LISTDELETE) and the focus row in *focus_out, and keeps
  * the snapshot the choice will act on. 0 when there is nothing to choose and the operation
  * should simply run: another mode, no row, an unreadable block or list, SR_SAVEDATA_LIST_SELECT
@@ -3634,7 +3654,7 @@ int sr_savedata_list_rows(uint32_t param, uint32_t size, uint32_t *mode_out, Sav
     if (!refused && !entries) {
         /* No list: the one save the operation would act on is the list. */
         save_list_add(&snap->rows[0], game, save);
-        count = save_list_keeps(&snap->rows[0], mode) || mode == SD_LISTSAVE ? 1u : 0u;
+        count = snap->rows[0].exists != 0 || mode == SD_LISTSAVE ? 1u : 0u;
     }
     if (refused || !count) {
         savedata_unlock(lock);
@@ -3789,6 +3809,8 @@ uint32_t sr_savedata_execute_list_choice(uint32_t param, uint32_t size, const ch
             snap.count, chosen, snap.rows[chosen].name,
             snap.mode == SD_LISTSAVE && snap.rows[chosen].exists ? " and confirmed the overwrite"
                 : snap.mode == SD_LISTDELETE ? " and confirmed the delete" : "");
+    const uint32_t refused = save_list_choice_error(snap.mode, snap.game, &snap.rows[chosen]);
+    if (refused) return refused;
     /* The operation can hand the CPU to another thread (savedata_preempt_point): it works on
      * its own copies, not on the static snapshot. */
     char game[16], save[24];

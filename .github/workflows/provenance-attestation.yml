@@ -1407,7 +1407,7 @@ jobs:
           retention-days: 90
 
   candidate_linux_start:
-    name: Candidate Linux bundle starts without a system SDL3
+    name: Staged Linux bundle starts offscreen without system SDL3 (dummy audio, no controller test)
     # A fresh runner that never installed SDL3: the downloaded bundle must start
     # from its own bin/ alone, which is what a user's machine has. It builds and
     # attests nothing and has no OIDC permission.

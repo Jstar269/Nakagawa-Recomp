@@ -14,24 +14,24 @@ A game the maintainer has tested on a documented route keeps exactly the status 
 - **Experimental**, if someone has seen it start or run but the maintainer hasn't checked it; or
 - **Untested**, if no one has reported on it.
 
-Importing a disc doesn't change its status. The **EXPERIMENTAL** badge on the game card only means no one knows yet how well it runs.
+Importing a disc doesn't change its status. On the library card and the title page, a game no one has reported on reads **UNTESTED** and one someone has seen start reads **EXPERIMENTAL**; the **Game found** card says **NOT TESTED YET** for both. Neither word means anyone knows yet how well it runs, and once the game's package is built its card reads **READY**.
 
 ## What you need
 
-- **Windows 11 x64** with a Vulkan-capable graphics card and current GPU
-  drivers. Windows is the only supported player platform; other platforms
-  are not supported ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306), [#329](https://github.com/Jstar269/nakagawa-recomp/issues/329), [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)).
+- **Windows 11 x64** with a Vulkan-capable graphics card and current GPU drivers is the published player route.
+  The [Linux x64 development player](LINUX_DEVELOPMENT.md#the-player-on-linux) and the
+  [Experimental Android app](ANDROID_DEVELOPMENT.md) have their own setup and limits. A Windows disc result
+  does not establish compatibility on those platforms.
 - **A disc image of a game you own, as an uncompressed `.iso`, or the**
   **`EBOOT.PBP` of a PSN release of a UMD game.** The player also takes
   a compressed `.cso`, `.zso` or `.chd` image. The project doesn't make or supply images. Whether you may make an image of
   a disc, or of a digital purchase, depends on where you live and on the terms
   you accepted. Check both. Nakagawa Recomp never downloads games and contains no
   game data. Don't use copies you don't own.
-- **Nothing else, for most commercial games.** Nakagawa turns the game's own
-  program code into a native program on your computer, so it has to be able to
-  read that code. Most retail PSP programs (`EBOOT.BIN` and some `.prx` modules)
-  are encrypted, and Nakagawa decrypts them from your own disc on your PC when it
-  checks the disc (see [Encrypted games](#supplying-unencrypted-files)).
+- **For supported encrypted discs, the player can decrypt the game's program files locally.** If the
+  built-in check stops, follow the reason shown by the player. If the player cannot handle the file's
+  encryption, you can supply a usable decrypted copy from your own disc (see
+  [Encrypted games](#supplying-unencrypted-files)).
 - **PSP system fonts (optional, recommended for in-game text).** To see a
   game's text in the PSP's own lettering, copy the Sony font files (`.pgf`)
   from your own PSP's `flash0:/font/`. They are plain files; Nakagawa reads them
@@ -59,9 +59,9 @@ Adding an image identifies the disc and prepares it; the
 how far a game is known to run. **BUILD PACKAGE** recompiles the game while you
 watch, and **PLAY** starts it once the package checks out. For most retail discs the
 player first decrypts the game's program from your own disc, on your PC. Building needs a
-C toolchain (Python, GCC and GNU Make). The release ZIP carries the exact versions
-it needs. A player built from source can download them after you agree once, or
-you can install them yourself ([`SETUP.md`](SETUP.md)). Many games still stop at a
+toolchain: CPython, GCC and GNU Make. The full Windows release ZIP carries its pinned tools.
+On Windows, a build that supports the optional tool download can ask for consent when tools are missing.
+Linux uses the system tools instead ([`SETUP.md`](SETUP.md)). Many games still stop at a
 named limit, when the package is built or when the game first starts ([whole library](COMPATIBILITY.md#whole-library),
 [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)).
 
@@ -69,9 +69,8 @@ named limit, when the package is built or when the game first starts ([whole lib
 
 1. Add the ISO: drag it into the player window, or click **START SETUP WIZARD**
    (on an empty library) or the **Add a disc image you own** card at the end of
-   your games. If the disc is already in your library, adding it again keeps the
-   files already unpacked from it, as long as
-   the disc ID, version and image size match.
+   your games. Re-adding the same image can reuse the files already unpacked from it.
+   A different image with the same disc ID, revision and size is not necessarily the same copy.
 2. The player reads the disc's own `PARAM.SFO` to find the game's title and disc ID.
    When it starts, the player also loads every title manifest in `<user data>/manifests`
    (up to 8, in alphabetical order), so a game described by a manifest you added
@@ -91,7 +90,7 @@ named limit, when the package is built or when the game first starts ([whole lib
      provide a separate header file.
    - The finished package carries the decrypted modules it was built against in
      `<package>/modules`, and the launcher sets `SR_MODULE_DIR` to point there,
-     so the package has everything it needs to start.
+     so it can find those modules. Keep the game's source image and any prepared files the library still uses.
    - A run starts at the game's declared fallback entry when it has one
      (`runtime_bindings.fallback_entry`), or else at the program's entry point.
    - The player recompiles the game, shows each stage, and turns on **PLAY** when the
@@ -244,15 +243,19 @@ PGD-protected data aren't supported.
 ### Homebrew
 
 PSP homebrew (programs the community wrote, with no game from a shop in them) is added the same way: pick its
-`EBOOT.PBP`. A homebrew program is not encrypted, so it needs no keys. The player writes a small disc image
+`EBOOT.PBP`. The player accepts unencrypted homebrew, which needs no keys. The player writes a small disc image
 from the package once, on this PC, in `<user data>/discs/<key>/<key>.iso`, holding the program and its icon, and
 adds that image as if you had picked it. The folder the `EBOOT.PBP` is in comes with it, copied beside the image
-(`<key>.ms0`): the program runs from `ms0:/PSP/GAME/<folder>/` on its own Memory Stick, as on a PSP, so it finds
-the files it keeps beside itself. Each start copies the files the Memory Stick lacks from that copy, so what
-the program writes there stays. When a release changes only the files beside the program, copy it over the
-folder and pick its `EBOOT.PBP` again: the next start replaces each file the program left as it was, and
-keeps each one it changed or wrote. A release whose program changed is another title, with its own key and
-its own Memory Stick. A program added before its folder came along stops with a message asking you to pick it again.
+(`<key>.ms0`): the program runs from `ms0:/PSP/GAME/<folder>/` on the launch's Memory Stick, so it finds its files.
+Desktop packages normally use the [shared Memory Stick](SETUP.md#your-saves-the-shared-memory-stick).
+On that stick, Nakagawa refuses to start if the same `PSP/GAME` folder is identified as another program's or
+its ownership check fails. The player can copy in missing files from the sidecar on a start.
+If a release changes only files beside the program, first back up the original program folder and its saves.
+Then copy the changed files into the program folder and pick its `EBOOT.PBP` again. The next start can replace
+files it seeded that the program left unchanged, while keeping the files the program changed or wrote.
+A release whose program changed is another title, with its own key and
+its own library entry. On a shared stick, an existing program can still own the same folder name. A program added
+before its folder came along stops with a message asking you to pick it again.
 Keep each program in its own folder, as `PSP/GAME/<folder>/` on a PSP's Memory Stick has it, and named
 `EBOOT.PBP` in capitals, the one name a PSP starts a program from; a package with another name is refused with
 a message saying so. The key is made from the program and its title, so the same homebrew is
@@ -448,7 +451,7 @@ not always: some games end without naming a cause, and some keep running on
 a black screen.
 
 - **Game not in the built-in list:** a valid PSP disc with no profile yet is
-  imported with the **EXPERIMENTAL** badge (see [Status of retail games](#status-of-retail-games)).
+  imported, and its card reads **UNTESTED** (see [Status of retail games](#status-of-retail-games)).
   The card says compatibility is unknown, the checklist shows what is missing,
   and **PLAY** stays unavailable until a matching runtime package exists.
   Most games stop early, usually at a named limit
@@ -470,14 +473,15 @@ a black screen.
   refuses PBP inputs. It reports `PBP_PACKAGE_UNSUPPORTED` if the package header and metadata pass its
   checks, or a specific error such as `PBP_HEADER_TRUNCATED` if the header is incomplete.
 - **Encrypted program:** the player decrypts it from your own disc
-  ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). If that stops, the checklist
-  reports `ENCRYPTED_EXECUTABLE` or `ENCRYPTED_MODULE` with the reason and names
-  the game's folder. An unencrypted `BOOT.BIN` on the disc, or a valid
+  ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). If that stops, the checklist's
+  **Game program** or **Game modules** row says why in plain words and names the
+  game's folder; [What an encrypted file reports](#what-an-encrypted-file-reports)
+  has the named reason behind it. An unencrypted `BOOT.BIN` on the disc, or a valid
   `EBOOT.elf` already in that folder, is used as it is. PGD-protected data files are
   not supported; the PSN release of a UMD game ([What you need](#what-you-need)) is a separate route and is.
 - **No package built yet:** if a game has been identified and set up but there
   is no valid package for it in `<user data>/packages/<DISC_ID>/`, the
-  checklist marks `RUNTIME_PACKAGE` as missing and the card offers
+  checklist's **Game build** row reads **NOT BUILT YET** and the card offers
   **BUILD PACKAGE**. Play stays off until a valid package is built
   ([#465](https://github.com/Jstar269/nakagawa-recomp/pull/465)). The one
   exception is a non-experimental catalogued game whose developer runtime the
@@ -488,8 +492,8 @@ a black screen.
   for the same consent and shows the same progress as a first build, and puts
   the old package back if it fails
   ([#1147](https://github.com/Jstar269/nakagawa-recomp/issues/1147)). If the
-  package check can't start, the card shows `PACKAGE CHECK FAILED` with a
-  `RETRY PACKAGE CHECK` button; background checks try again after a short,
+  package check can't start, the title page says *Check failed:* and a reason,
+  and offers **RETRY PACKAGE CHECK**; background checks try again after a short,
   limited wait.
 - **Missing firmware fonts:** if the player reports a missing system font, use
   the import step in [What you need](#what-you-need) and the font notes there.
@@ -519,7 +523,7 @@ every part of the PSP, with the issues that track them.
 | --- | --- | --- |
 | Encrypted programs and PRX modules | The player decrypts UMD disc images (`.iso`) with built-in tables, and turns PSN releases of UMD games (`EBOOT.PBP`) into their disc image first. A file it can't decrypt is named, and a decrypted copy from your own disc can stand in. Other PSN packages and PGD data aren't decrypted. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
 | Commercial-game packages in public builds | Packages build with the public runtime, and public builds draw imported PGF fonts through the project-authored reader for supported inputs (PR [#474](https://github.com/Jstar269/nakagawa-recomp/pull/474)). The reader draws supported composite glyphs and uses ranges for glyph lookup when the first compressed character-map subtable has ranges ([#521](https://github.com/Jstar269/nakagawa-recomp/issues/521)). A populated shadow map requires 16-bit entries. An empty shadow map allows a declared entry width of 0 or 16 bits. | [PGF_SPEC.md §4](cleanroom/PGF_SPEC.md#4-non-requirements-and-named-boundaries) |
-| Games other than the maintainer-tested ones | Other games import with the **EXPERIMENTAL** badge and stay Untested unless someone has seen them start. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
+| Games other than the maintainer-tested ones | Other games import as **UNTESTED**, and read **EXPERIMENTAL** only once someone has seen them start. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
 
 See [`SETUP.md`](SETUP.md) for developer setup and the command-line tools.
 

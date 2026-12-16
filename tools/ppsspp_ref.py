@@ -38,13 +38,13 @@ A scene file is private JSON next to the title's other private inputs:
                "threshold": 36, "max_percent": 0.5}]}
 
 Relative paths resolve against the scene file's folder. ``pad`` is the legacy
-``SR_PADSCRIPT`` table (``<frame> <mask> <width> [<lx> <ly>]``); a route program waits on guest
-state that PPSSPP cannot report, so it is refused. ``rtc`` (Unix seconds) pins PPSSPP's clock;
-the default is the date Nakagawa's deterministic clock uses (2012-01-01 00:00:00 UTC).
+``SR_PADSCRIPT`` table (``<frame> <mask> <width> [<lx> <ly>]``). The driver refuses route
+programs because it cannot evaluate their conditions. ``rtc`` (Unix seconds) pins PPSSPP's clock.
+The default is the date Nakagawa's deterministic clock uses (2012-01-01 00:00:00 UTC).
 
 How a frame number maps to PPSSPP. The driver resets the game with the CPU stopped at boot,
-then runs with ``cpu.runUntilTime`` from one event to the next, so every stop is at an exact
-emulated microsecond, independent of host speed. Frame ``n`` is the display period that starts
+then runs with ``cpu.runUntilTime`` from one event to the next, scheduling stops in emulated
+microseconds. The driver checks each stop against its timing window. Frame ``n`` starts
 at vblank ``n`` (59.94 Hz, 1001/60 ms per period, counted from boot): a capture is taken half
 a period after vblank ``n``, and a scripted press for frame ``n`` is set half a period before
 it, so the controller sample at vblank ``n`` is the first to see it. Nakagawa's scripted input
@@ -52,9 +52,10 @@ also waits for the guest to read each press (docs/DEBUGGING.md); PPSSPP does not
 whose presses only land because of that wait can disagree, and that disagreement is a FAIL,
 not a tolerance.
 
-The driver needs a PPSSPP build whose WebSocket debugger has ``cpu.runUntilTime`` and reports
-its process id in ``version`` (both landed after v1.20.4). With an older build it reports
-NOT_RUN and captures nothing.
+For capture, use PPSSPP 2.0 or later. The driver checks debugger features, regardless of the
+version string. It needs the process id (``pid``) in ``version``, emulated time (``us``) in
+``cpu.status`` and the ``cpu.runUntilTime`` request. A missing feature gives NOT_RUN and
+no new reference.
 
 PPSSPP's debugger web server reports this machine's local IP address and port to
 report.ppsspp.org while it runs (its remote-disc discovery; PPSSPP behaviour, not
@@ -243,9 +244,8 @@ def parse_padscript(text: str, label: str = "pad") -> list[PadRow]:
         if not tokens or tokens[0].startswith("#"):
             continue
         if not _decimal(tokens[0][0]):
-            raise RefError(f"{label}:{lineno}: '{tokens[0]}' starts a route program; PPSSPP cannot "
-                           "report guest state, so only the legacy '<frame> <mask> <width>' table "
-                           "is accepted")
+            raise RefError(f"{label}:{lineno}: '{tokens[0]}' starts a route program. The driver cannot "
+                           "evaluate route conditions. Use the legacy '<frame> <mask> <width>' table")
         cut = next((i for i, t in enumerate(tokens) if t.startswith("#")), len(tokens))
         tokens = tokens[:cut]
         if len(tokens) not in (3, 5):
@@ -907,8 +907,8 @@ def drive(dbg: Debugger, plan: Sequence[Action], pid: int | None, rtc: int, time
     info = dbg.request("version", name=TOOL_NAME, version=TOOL_VERSION)
     version = str(info.get("version", "?"))
     if "pid" not in info:
-        raise NotRun("ppsspp-too-old", f"PPSSPP {version} does not report its process id; the "
-                     "driver needs a build newer than v1.20.4")
+        raise NotRun("ppsspp-too-old", f"PPSSPP {version} does not report its process id. "
+                     "Use PPSSPP 2.0 or later")
     try:
         reported_pid = int(info["pid"])
     except (TypeError, ValueError):
@@ -931,7 +931,8 @@ def drive(dbg: Debugger, plan: Sequence[Action], pid: int | None, rtc: int, time
         raise CaptureFailed(f"PPSSPP refused to pin the clock ({exc})") from None
     status = dbg.request("cpu.status")
     if "us" not in status:
-        raise NotRun("ppsspp-too-old", f"PPSSPP {version} reports no emulated time in cpu.status")
+        raise NotRun("ppsspp-too-old", f"PPSSPP {version} reports no emulated time in cpu.status. "
+                     "Use PPSSPP 2.0 or later")
     base_us = int(status["us"])
     result = DriveResult(version, base_us)
     current_us = base_us
@@ -949,7 +950,8 @@ def drive(dbg: Debugger, plan: Sequence[Action], pid: int | None, rtc: int, time
                 dbg.request("cpu.runUntilTime", us=target)
             except DebuggerError as exc:
                 if _unknown_event(exc):
-                    raise NotRun("ppsspp-too-old", f"PPSSPP {version} has no cpu.runUntilTime") from None
+                    raise NotRun("ppsspp-too-old", f"PPSSPP {version} has no cpu.runUntilTime. "
+                                                   "Use PPSSPP 2.0 or later") from None
                 raise CaptureFailed(f"cpu.runUntilTime {target} refused ({exc})") from None
             dbg.wait_event("cpu.stepping", left())
             reached = int(dbg.request("cpu.status").get("us", -1))

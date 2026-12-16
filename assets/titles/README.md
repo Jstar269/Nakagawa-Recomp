@@ -6,6 +6,7 @@ They must not contain:
 
 - retail executable or asset bytes;
 - hashes or inventories derived from private game inputs;
+- `executable_sha256` build digests (`disc.builds` is for local manifests only);
 - keys, decrypted output, local absolute paths, or private workspace bindings;
 - decompiler output, recovered source, oracle traces, savedata, screenshots, or route evidence.
 
@@ -155,12 +156,13 @@ them private.
 
 ## Recording executable builds
 
-A disc ID names a release, not an executable: a reprint, a budget re-release or a patched copy can
-carry a different `EBOOT.BIN` under the same ID, and a title's `runtime_bindings` are addresses
-inside one exact executable. A retail manifest may therefore list the builds it knows in
-`disc.builds`, each named by the SHA-256 of the executable file exactly as the disc image holds it
-(an encrypted executable stays encrypted, so no key is involved). Like a redump checksum, a digest
-names a build and is not game data.
+Reprints and patched copies can carry different versions of `EBOOT.BIN` under the same disc ID.
+A title's `runtime_bindings` refer to addresses in one exact executable. To identify that build,
+use the SHA-256 of the executable file exactly as the disc image holds it. If the file is encrypted,
+hash it without decrypting it.
+
+This example shows the optional `builds` list inside the `disc` object of a **local manifest**.
+Replace each placeholder with the digest of the corresponding build.
 
 ```json
 "builds": [
@@ -193,9 +195,8 @@ The same check runs where the build happens and where the user looks:
   `nk_title_manifest_identify_build`): Ready with the build's label, "Not recorded" for an unlisted
   build, and "Can't use" (it blocks Play) for a known-bad one. A title that lists no builds gets no row.
 
-For an unlisted build, `tools/binding_carry.py` (above) can propose bindings for review; once they
-are reviewed, the build becomes a new entry. Adding the entry for a title the maintainer owns is a
-private step.
+For an unlisted build, `tools/binding_carry.py` (above) can propose bindings for review.
+After reviewing them, you can add the build to your local manifest.
 
 ## Qualification
 

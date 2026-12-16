@@ -105,6 +105,15 @@ static const PlayerUiCompatibilityRecord s_compatibility_records[] = {
     {"UCUS-98701", "Boots to a named boundary", PLAYER_UI_TIER_PLAYABLE,
      NK_UI_STR(ADAPTER_COMPAT_HST_MATCHES_AND_STORY),
      NK_UI_STR(ADAPTER_COMPAT_HST_LOAD_AUDIO)},
+    /* These reports describe specific runs without assigning a player tier. */
+    {"ULUS10390", "Experimental", PLAYER_UI_TIER_NONE,
+     NK_UI_STR(ADAPTER_COMPAT_ELITE_BESPIN), NK_UI_STR(ADAPTER_COMPAT_ELITE_LIMITS)},
+    {"ULUS-10390", "Experimental", PLAYER_UI_TIER_NONE,
+     NK_UI_STR(ADAPTER_COMPAT_ELITE_BESPIN), NK_UI_STR(ADAPTER_COMPAT_ELITE_LIMITS)},
+    {"UCUS98744", "Experimental", PLAYER_UI_TIER_NONE,
+     NK_UI_STR(ADAPTER_COMPAT_LBP_TUTORIAL), NK_UI_STR(ADAPTER_COMPAT_LBP_SAVE)},
+    {"UCUS-98744", "Experimental", PLAYER_UI_TIER_NONE,
+     NK_UI_STR(ADAPTER_COMPAT_LBP_TUTORIAL), NK_UI_STR(ADAPTER_COMPAT_LBP_SAVE)},
     {"PAC-MAN Championship Edition", "Partially works", PLAYER_UI_TIER_NONE,
      NK_UI_STR(ADAPTER_COMPAT_PACMAN_FIRST_STAGE),
      ""}
@@ -950,9 +959,15 @@ static size_t player_ui_font_lines(const PlayerApp *app, const char **lines, siz
     return count;
 }
 
-/* The setup wizard's model, from the player's wizard state. */
+static const char *player_ui_controller_label(const PlayerSettings *settings) {
+    if (!settings->controller_connected) return NK_UI_STR(ADAPTER_KEYBOARD_AND_MOUSE);
+    return settings->controller_name[0] ? settings->controller_name
+                                        : NK_UI_STR(ADAPTER_CONTROLLER_CONNECTED);
+}
+
 static bool player_ui_unrecorded_experimental(const GameRecord *game);
 
+/* The setup wizard's model, from the player's wizard state. */
 static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app,
                                               NkUiScale scale) {
     const NkUiTheme *theme = nk_ui_theme(player->ui);
@@ -1026,8 +1041,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
                      player_ui_resolution_word(app->settings.resolution_scale));
             snprintf(player->wizard_controller, sizeof(player->wizard_controller),
                      NK_UI_STR(ADAPTER_DISC_CONTROLLER),
-                     app->settings.controller_connected ? app->settings.controller_name
-                                                        : NK_UI_STR(ADAPTER_KEYBOARD_AND_MOUSE));
+                     player_ui_controller_label(&app->settings));
             model.resolution_line = player->wizard_resolution;
             model.controller_line = player->wizard_controller;
             model.font_line_count = player_ui_font_lines(
@@ -1068,8 +1082,7 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
         case VIEW_INSPECTING: model.kind = PLAYER_UI_DISC_CHECKING; break;
         case VIEW_SUPPORTED_TITLE: model.kind = PLAYER_UI_DISC_SUPPORTED; break;
         case VIEW_EXPERIMENTAL_TITLE:
-            /* A disc on the compatibility list is found, not untested, as its
-               title page's PLAYABLE says. */
+            /* A disc with a recorded result is found even without a rating. */
             model.kind = blocking != NULL ? PLAYER_UI_DISC_BLOCKED
                 : player_ui_unrecorded_experimental(game) ? PLAYER_UI_DISC_UNTESTED
                 : PLAYER_UI_DISC_SUPPORTED;
@@ -1573,10 +1586,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.system_reduced_motion = app->system_reduced_motion;
     model.launcher_theme = player_ui_launcher_theme_name(app);
     snprintf(player->settings_controller, sizeof(player->settings_controller), "%s",
-             app->settings.controller_connected
-                 ? (app->settings.controller_name[0] != '\0' ? app->settings.controller_name
-                                                             : NK_UI_STR(ADAPTER_CONTROLLER_CONNECTED))
-                 : NK_UI_STR(ADAPTER_KEYBOARD_AND_MOUSE));
+             player_ui_controller_label(&app->settings));
     model.controller_line = player->settings_controller;
     /* nk_platform_get_path creates the folder, and it cannot change while the
        player runs, so it is looked up once. */
@@ -1941,6 +1951,8 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
     }
     model.scope_title = input_settings_is_title_scope(input);
     model.offer_scope = player_app_selected_disc_id(app) != NULL;
+    model.offer_touch_pad = nk_platform_host_kind() == NK_HOST_ANDROID;
+    model.touch_pad_on = !input->profile.touch_pad_off;
     if (model.scope_title) {
         snprintf(player->pad_scope, sizeof(player->pad_scope), NK_UI_STR(ADAPTER_CONTROL_SCOPE_GAME),
                  input_settings_scope_label(input));
@@ -3172,6 +3184,33 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
 /* Add a save with the folder picked: a save of that name already there asks
    before it is replaced, and on a READY shared stick a name that is not the
    game's asks before it is added (#2744). */
+bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app) {
+    int index = app->saves_pick_index;
+    return player && nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES &&
+           !player_ui_nk_flow_view(app->active_view) && player->saves_index == index &&
+           (player->saves_waiting_pick || player->saves_ask == PLAYER_UI_SAVES_ASK_REPLACE ||
+            player->saves_ask == PLAYER_UI_SAVES_ASK_OTHER_NAME) &&
+           player_app_saves_blocker(app, index) == NULL &&
+           strcmp(app->games[index].disc_id, player->saves_disc) == 0;
+}
+
+void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app) {
+    app->request_save_folder_picker = false;
+    app->saves_pick_ready = false;
+    app->saves_picked[0] = '\0';
+    if (!player) return;
+    if (player->saves_waiting_pick) {
+        player->saves_waiting_pick = false;
+        player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
+    }
+    if (player->saves_ask == PLAYER_UI_SAVES_ASK_REPLACE ||
+        player->saves_ask == PLAYER_UI_SAVES_ASK_OTHER_NAME) {
+        player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+    }
+    player->saves_ask_path[0] = '\0';
+    player->saves_ask_other_name = false;
+}
+
 static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
                                 const char *picked, bool replace, bool other_name) {
     char stamp[24];
@@ -3304,7 +3343,8 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
         app->saves_pick_index = index;
         app->request_save_folder_picker = true;
         player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL,
-                               NK_UI_STR(ADAPTER_SAVES_PICK_FOLDER));
+                               nk_platform_host_kind() == NK_HOST_ANDROID
+                                   ? "" : NK_UI_STR(ADAPTER_SAVES_PICK_FOLDER));
     } else if (op == PLAYER_UI_SAVES_BRING_IN && !blocked && player->saves_bring_in.name[0]) {
         player->saves_ask = PLAYER_UI_SAVES_ASK_BRING_IN;
         player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
@@ -3853,17 +3893,9 @@ static const char *player_ui_compatibility_category_label(const char *category) 
     return category;
 }
 
-/* The title's compatibility record: its player tier, what to expect and its
-   known issues, in plain words. Returns the docs/COMPATIBILITY.md category for
-   the developer view. A title with no record gets a sentence for its general
-   state and the tier its category maps to. */
-static const char *player_ui_compatibility_words(const GameRecord *game, const char **expect,
-                                                 const char **known_issues,
-                                                 PlayerUiTier *record_tier) {
-    *expect = NK_UI_STR(ADAPTER_COMPAT_NO_TEST);
-    *known_issues = "";
-    *record_tier = PLAYER_UI_TIER_NONE;
-    if (game == NULL) return "Untested";
+/* A measured Experimental result can have a record without a player tier. */
+static const PlayerUiCompatibilityRecord *player_ui_compatibility_record(const GameRecord *game) {
+    if (game == NULL) return NULL;
     for (size_t i = 0u;
          i < sizeof(s_compatibility_records) / sizeof(s_compatibility_records[0]);
          ++i) {
@@ -3873,11 +3905,30 @@ static const char *player_ui_compatibility_words(const GameRecord *game, const c
              strcmp(game->disc_id, s_compatibility_records[i].key) == 0) ||
             (game->title_name[0] != '\0' &&
              strcmp(game->title_name, s_compatibility_records[i].key) == 0)) {
-            *expect = s_compatibility_records[i].expect;
-            *known_issues = s_compatibility_records[i].known_issues;
-            *record_tier = player_ui_record_tier(&s_compatibility_records[i]);
-            return s_compatibility_records[i].category;
+            return &s_compatibility_records[i];
         }
+    }
+    return NULL;
+}
+
+/* The title's compatibility record: its player tier, what to expect and its
+   known issues, in plain words. Returns the docs/COMPATIBILITY.md category for
+   the developer view. A title with no record gets a sentence for its general
+   state and the tier its category maps to. */
+static const char *player_ui_compatibility_words(const GameRecord *game,
+                                                 const PlayerUiCompatibilityRecord *record,
+                                                 const char **expect,
+                                                 const char **known_issues,
+                                                 PlayerUiTier *record_tier) {
+    *expect = NK_UI_STR(ADAPTER_COMPAT_NO_TEST);
+    *known_issues = "";
+    *record_tier = PLAYER_UI_TIER_NONE;
+    if (game == NULL) return "Untested";
+    if (record != NULL) {
+        *expect = record->expect;
+        *known_issues = record->known_issues;
+        *record_tier = player_ui_record_tier(record);
+        return record->category;
     }
     if (game->is_experimental) {
         if (game->status == NK_STATUS_BOOTS || game->status == NK_STATUS_PLAYABLE) {
@@ -3928,16 +3979,8 @@ static bool player_ui_has_seen_boot(const GameRecord *game) {
                             game->status == NK_STATUS_PLAYABLE);
 }
 
-/* An experimental entry nobody has recorded a result for. A disc with a
-   compatibility record (a catalogued game whose title settings are local,
-   such as Hot Shots Tennis) is not called Untested beside its PLAYABLE. */
 static bool player_ui_unrecorded_experimental(const GameRecord *game) {
-    const char *expect;
-    const char *known_issues;
-    PlayerUiTier record_tier;
-    if (game == NULL || !game->is_experimental) return false;
-    (void)player_ui_compatibility_words(game, &expect, &known_issues, &record_tier);
-    return record_tier == PLAYER_UI_TIER_NONE;
+    return game != NULL && game->is_experimental && player_ui_compatibility_record(game) == NULL;
 }
 
 /* `unrecorded`: the title is an experimental entry nobody has recorded a result for
@@ -4122,9 +4165,10 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     game = &app->games[index];
     /* One compatibility lookup for the title: its words and tier, and whether it is
        an experimental entry nobody has recorded (player_ui_unrecorded_experimental). */
+    const PlayerUiCompatibilityRecord *record = player_ui_compatibility_record(game);
     compatibility_category = player_ui_compatibility_words(
-        game, &out->compatibility_expect, &out->compatibility_known_issues, &record_tier);
-    unrecorded = game->is_experimental && record_tier == PLAYER_UI_TIER_NONE;
+        game, record, &out->compatibility_expect, &out->compatibility_known_issues, &record_tier);
+    unrecorded = game->is_experimental && record == NULL;
     package_status = player_app_cached_runtime_package_status(app, game);
     package_ready = player_app_cached_game_has_runtime(app, game);
     checking = player_app_runtime_package_check_pending(app, game);
@@ -5310,6 +5354,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         player_ui_library_backdrop(player, app, count, now_s, &model);
         action = player_ui_screen_library(player->ui, &model);
         if (action.kind == PLAYER_UI_ACTION_OPEN_TITLE && action.title_index < count) {
+            if (app->request_launch && (size_t)app->request_launch_index != action.title_index)
+                player_app_discard_launch_request(app);
             app->selected_game_index = (int)action.title_index;
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
@@ -5551,7 +5597,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_CYCLE_PLAY_MODE) {
-                if (player->titles[index].ace_enabled) player_app_cycle_title_play_mode(app, index);
+                if (player->titles[index].ace_enabled) {
+                    player_app_cycle_title_play_mode(app, index);
+                    /* The Fonts card can appear above Play mode. Reveal the button
+                       again unless a later input has already moved focus away. */
+                    if (nk_ui_focused(player->ui) == PLAYER_UI_ID_TITLE_ACE) {
+                        nk_ui_focus(player->ui, PLAYER_UI_ID_TITLE_ACE);
+                    }
+                }
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_OPEN_PLAY_OPTIONS) {
                 if (player->titles[index].options_enabled) {
@@ -5722,16 +5775,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         } else {
             PlayerUiSavesModel model;
             const char *blocked = player_app_saves_blocker(app, index);
-            if (app->saves_pick_ready) {
-                /* The folder Add a save picked (main.c takes it from the picker). */
-                bool ours = player->saves_waiting_pick && app->saves_pick_index == index;
-                app->saves_pick_ready = false;
-                player->saves_waiting_pick = false;
-                player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-                if (ours && blocked == NULL) {
-                    player_ui_saves_add(player, app, index, app->saves_picked, false, false);
-                }
-            }
             if (blocked != NULL) player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
             if (player->saves_focus != 0u) {
                 nk_ui_focus(player->ui, player->saves_focus);
@@ -5740,6 +5783,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             memset(&model, 0, sizeof(model));
             model.title = app->games[index].title_name;
             model.title_index = (size_t)index;
+            model.host = nk_platform_host_kind();
             model.has_saves = player->saves_has;
             model.saves_bytes = player->saves_bytes;
             model.rows = player->saves_rows;
@@ -5768,6 +5812,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.status = player->saves_status;
             model.status_kind = player->saves_status_kind;
             model.blocked = blocked;
+            if (!blocked && player->saves_waiting_pick && nk_platform_host_kind() == NK_HOST_ANDROID) {
+                model.blocked = NK_UI_STR(ADAPTER_SAVES_READING);
+                model.status = "";
+            }
             model.logical_width = scale.logical_w;
             model.logical_height = scale.logical_h;
             action = player_ui_screen_saves(player->ui, &model);
@@ -5776,12 +5824,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                     /* Back answers the question with Cancel first. */
                     player_ui_saves_op(player, app, index, PLAYER_UI_SAVES_CANCEL, NULL);
                 } else {
-                    player->saves_waiting_pick = false;
+                    player_ui_nk_cancel_save_pick(player, app);
                     (void)nk_ui_router_pop(player->router);
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_SAVES) {
-                player_ui_saves_op(player, app, index, (unsigned)action.primary, out_action);
+                if (!player->saves_waiting_pick) {
+                    player_ui_saves_op(player, app, index, (unsigned)action.primary, out_action);
+                }
                 action.kind = PLAYER_UI_ACTION_NONE;
             }
         }
@@ -5976,6 +6026,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         nk_ui_focus(player->ui, PLAYER_UI_ID_TAB_LIBRARY);
         action.kind = PLAYER_UI_ACTION_NONE;
     }
+    if (app->request_launch && route == PLAYER_UI_ROUTE_TITLE &&
+        nk_ui_router_current(player->router) != route)
+        player_app_discard_launch_request(app);
     /* The action is handed back before the frame is finished: its route has
        already changed (a confirmation dialog closed, the rebuild prompt was
        answered), so a frame that cannot be drawn must not drop it. */
@@ -5986,7 +6039,22 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
     player_ui_secret_draw(player, scale, now_s);
     draw_list = nk_ui_end(player->ui);
-    if (nk_ui_take_prompt_back(player->ui)) player_ui_push_system_back(player);
+    if (nk_ui_take_prompt_back(player->ui)) {
+        if (player->saves_waiting_pick) player_ui_nk_cancel_save_pick(player, app);
+        player_ui_push_system_back(player);
+    } else if (app->saves_pick_ready) {
+        /* Consume a completed save only after the card and prompt bar have both
+           handled this frame's input. Back must beat a simultaneous completion,
+           and Enter cannot also answer a new question or start another pick. */
+        if (player->saves_waiting_pick && player_ui_nk_holds_save_pick(player, app)) {
+            app->saves_pick_ready = false;
+            player->saves_waiting_pick = false;
+            player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
+            player_ui_saves_add(player, app, player->saves_index, app->saves_picked, false, false);
+        } else {
+            player_ui_nk_cancel_save_pick(player, app);
+        }
+    }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     if (g_title_achievement_count) {
         player_ui_title_report_achievement_rows(draw_list, g_title_achievement_count,
@@ -6013,6 +6081,25 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     if (draw_list == NULL) return false;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     player_ui_report_enhanced_panel(player, draw_list);
+    /* The showcase cards draw their own status line (child 5). Observe its
+       actual text and the package check behind it, including on --screenshot. */
+    if (route == PLAYER_UI_ROUTE_LIBRARY) {
+        for (int i = 0; i < app->game_count; ++i) {
+            const GameRecord *game = &app->games[i];
+            if (!game->is_showcase_package) continue;
+            NkUiId status = nk_ui_child_id(PLAYER_UI_ID_LIBRARY_ITEM(i), 5u);
+            for (uint32_t j = 0; j < draw_list->ncmd; ++j) {
+                const NkUiDrawCmd *cmd = &draw_list->cmd[j];
+                if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != status) continue;
+                const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+                if (run && run->text) {
+                    printf("[PLAYER_UI_TEST] demo_status disc=%s pending=%d text=%.*s\n",
+                           game->disc_id, player_app_runtime_package_check_pending(app, game),
+                           (int)run->length, run->text);
+                }
+            }
+        }
+    }
 #endif
     {
         NkUiId focus_now = nk_ui_focused(player->ui);

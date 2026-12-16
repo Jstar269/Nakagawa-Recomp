@@ -1311,6 +1311,13 @@ static bool bootstrap_utf8_to_wide(const char *utf8, WCHAR *out_wide, size_t max
     return true;
 }
 
+static bool bootstrap_path_is_link(const char *path) {
+    WCHAR wide[NK_MAX_PATH];
+    if (!bootstrap_utf8_to_wide(path, wide, NK_MAX_PATH)) return false;
+    DWORD attributes = GetFileAttributesW(wide);
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
 static bool bootstrap_remove_tree_wide(const WCHAR *wpath) {
     DWORD attributes = GetFileAttributesW(wpath);
     if (attributes == INVALID_FILE_ATTRIBUTES) return GetLastError() == ERROR_FILE_NOT_FOUND ||
@@ -1499,6 +1506,11 @@ finished:
     return 0;
 }
 #else
+static bool bootstrap_path_is_link(const char *path) {
+    char byte;
+    return readlink(path, &byte, 1) > 0;
+}
+
 static bool bootstrap_remove_tree(const char *path) {
     /* Act first, then classify the failure: no stat precedes the removal.
      * unlink() removes a file or symlink as itself and fails on a directory
@@ -1551,6 +1563,17 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
         if (error_message && error_message_size) snprintf(error_message, error_message_size,
             "The downloaded build-tools path is too long. No files were removed.");
         return false;
+    } else if (error_message && error_message_size && bootstrap_path_is_link(path)) {
+        /* Resolve only the top-level link, for display before its name disappears.
+           Never pass the resolved folder to the remover. */
+        char folder[NK_MAX_PATH];
+        if (nk_platform_real_path(path, folder, sizeof(folder))) {
+            snprintf(error_message, error_message_size,
+                     "Only the link was removed. The build tools are still in %s", folder);
+        } else {
+            snprintf(error_message, error_message_size,
+                     "Only the link was removed. Nakagawa couldn't find the build tools folder.");
+        }
     }
     if (!bootstrap_remove_tree(path)) {
         if (error_code && error_code_size) snprintf(error_code, error_code_size, "TOOLS_REMOVE_FAILED");
@@ -3225,21 +3248,7 @@ static void package_builder_measure_disk_at_failure(PackageBuildSession *session
     session->disk_nearly_full = free_bytes < limit;
 }
 
-void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms) {
-    if (!session || !session->is_building) return;
-
-    /* The clock starts at the first poll of a running build: the start routines
-     * reset start_time_ms to 0 and nothing else set it, so Elapsed stayed 0.0 s. */
-    if (session->start_time_ms == 0) {
-        session->start_time_ms = current_time_ms ? current_time_ms : 1u;
-        session->elapsed_ms = 0;
-    }
-    if (current_time_ms >= session->start_time_ms) {
-        session->elapsed_ms = (uint32_t)(current_time_ms - session->start_time_ms);
-    }
-
-    read_new_progress_lines(session);
-
+static void poll_build_exit(PackageBuildSession *session) {
     /* No child yet: nothing to reap. A child another caller's wait already reaped
        (is_active cleared, the handle still open) has exited, and ends the session
        below like any other exit; returning here left is_building set for good. */
@@ -3297,8 +3306,28 @@ void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms
     }
 }
 
+void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms) {
+    if (!session || !session->is_building) return;
+
+    /* The clock starts at the first poll of a running build: the start routines
+     * reset start_time_ms to 0 and nothing else set it, so Elapsed stayed 0.0 s. */
+    if (session->start_time_ms == 0) {
+        session->start_time_ms = current_time_ms ? current_time_ms : 1u;
+        session->elapsed_ms = 0;
+    }
+    if (current_time_ms >= session->start_time_ms) {
+        session->elapsed_ms = (uint32_t)(current_time_ms - session->start_time_ms);
+    }
+
+    read_new_progress_lines(session);
+    poll_build_exit(session);
+}
+
 void package_builder_cancel(PackageBuildSession *session) {
-    if (!session) return;
+    if (!session || !session->is_building) return;
+    /* Input precedes the frame poll. A child that already exited owns its
+       result, including any final progress lines we have not read yet. */
+    poll_build_exit(session);
     if (session->is_building) {
         /* Terminate waits a bounded time for the build to end (nk_platform.h), so a
            cancelled build is not still writing once its caller goes on or the player
@@ -3314,6 +3343,7 @@ void package_builder_cancel(PackageBuildSession *session) {
         }
         nk_platform_close_process(&session->process);
         session->is_building = false;
+        session->is_complete = false;
         session->is_cancelled = true;
         /* A build that had already reported its failure keeps it (#4202): Cancel only
            stopped a child that was still ending, so the failed stage and message stay

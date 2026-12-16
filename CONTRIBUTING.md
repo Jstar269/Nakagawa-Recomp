@@ -123,8 +123,9 @@ is all of these:
 - carrying no other licence or copyright notice, `(C)`, licence text or licence name, no `author:`, `@author` or
   "Written by" line, and no wording that says the code came from elsewhere ("ported from", "adapted from", "based
   on", "a port of", "same cases as", a project name such as PPSSPP after "from", and the like);
-- not carrying encoded data: no base64 or hex run of 200 characters, no run of 128 escapes, no list of 256 numbers,
-  no 400 characters without a space, and no more than 8192 characters of such runs in all;
+- not carrying encoded data: no base64 or hex run longer than 200 characters, no run of more than 128 escapes, no
+  list of more than 256 numbers, no 400 characters without a space, and no more than 8192 characters of such runs in
+  all;
 - a plain `unittest` module: a `unittest.TestCase` subclass (written `unittest.TestCase`, not through an alias
   such as `ut`) with a `test` method, and at module level only imports, definitions, simple assignments,
   `sys.path` set-up and an `if __name__ == "__main__":` block that only runs `unittest.main()`, with nothing run at
@@ -177,8 +178,8 @@ files could not be staged.
 
 **What a provenance failure means for you.** When the only findings are
 `TRUSTED_PATH_MISSING`, `TRUSTED_PATH_UNQUALIFIED`, or a new path the publication scope has not
-admitted yet, the job summary says so in one line: *a maintainer will admit these N new files;
-nothing for you to do*. That is the gate's real answer, not a reprieve — the check still fails
+admitted yet, the job summary says so in its heading, `Provenance: a maintainer admits N new
+file(s) -- nothing for you to do`. That is the gate's real answer, not a reprieve — the check still fails
 closed until the admission lands. Any other finding (`CONTENT_MISMATCH`, `CLAIM_UNBACKED`,
 `EXPORT_FIELD_MISMATCH`, a policy or CI finding) is about your change and is yours to fix. The
 summary distinguishes the two so a new file never reads as a mistake you made.
@@ -194,18 +195,21 @@ approves the new bytes, or re-admits a file that has not landed yet.
 
 ### What the pull-request checks mean
 
-A pull request from a fork runs every check below on each push; a Draft runs only the quick checks (the first two
-rows, the public export audit, `Generated files and repository lints` and `CI quick checks`), and the Python,
-native, Windows and Android jobs and `CI required` then show as skipped. The maintainer's own branches follow the
+A pull request from a fork runs the checks below that its changed files route, on each push; a Draft runs only the
+quick checks (the first two rows, the public export audit, `Generated files and repository lints` and `CI quick
+checks`), and the Python, native, canary, Windows, installer, guest-fixture, coverage and Android jobs and `CI
+required` then show as skipped. The maintainer's own branches follow the
 tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 
 | Check | What it verifies | If it fails |
 | --- | --- | --- |
 | Classify change | Which areas your change touches, so only relevant jobs run | Rarely fails; ask a maintainer |
-| Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; then, as later steps of the same job, markdownlint when Markdown changed and, on pushes to `main`, manual runs and merge-queue groups, the main smoke | Run `python -m pre_commit run --files <your files>` locally; for the Markdown step, `npx --yes markdownlint-cli2@0.24.1 <file>` |
+| Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; the tracked-tree reference ratchet (`tools/tree_lint.py --check`), the core runtime purity gate (`tools/purity_gate.py`), a Betterleaks scan of the commits the pull request adds, and the Betterleaks canaries; then, as later steps of the same job, markdownlint when Markdown changed and, on pushes to `main`, manual runs and merge-queue groups, the main smoke | Run `python -m pre_commit run --files <your files>` locally; for the ratchet or purity step, `python tools/tree_lint.py --check` or `python tools/purity_gate.py`; for the Markdown step, `npx --yes markdownlint-cli2@0.24.1 <file>` |
 | Python tooling gates (0–5) | The `tools/` unit tests, split into six shards (five for a recipe-only `Makefile` edit) | Run the failing test module with `python -m unittest tools.<module>` |
 | Native and translation gates | Strict C builds (`-std=c99`/`c11 -Werror`) and runtime selftests on Linux | Compile the changed C file with the flags shown in the log |
+| Linux GCC 16 canary, Linux arm64 canary | When the native gates run: the native core suite and the display smoke built with GCC 16 in a pinned Fedora container, and the native core suite, the FPU conversion and media selftests and the display smoke on an arm64 runner. Neither is required, so a red canary does not block a merge | Read the failing step; [GCC 16 canary](docs/CI.md#gcc-16-canary) and [Linux arm64 canary](docs/CI.md#linux-arm64-canary) say what each runs |
 | Windows runtime compile gate (smoke-ladder-fuzz, player, homebrew, routes, cosim, selftests) | The runtime builds with MSYS2 UCRT64 on Windows; each of the six jobs runs its parts one after another | Check Windows-only APIs and headers; the failing step names the part |
+| Windows installer build and install check | When the change routes the installer and the Windows runtime gate passed: the installer tests with a hash-pinned Inno Setup, then the installer built twice from the Windows player package, verified, and checked byte-identical | Read the failing step; `python -m unittest tools.test_installer` runs the installer tests locally |
 | Trusted provenance attestation | Your change against the private trusted ledger | Provenance mismatches are handled by a maintainer |
 | Fork provenance check | Runs only in a fork, in place of the attestation: the trusted publication audit and public-ledger self-consistency on your exact tree ([docs/FORKING.md](docs/FORKING.md)) | Read the listed findings; the fork's maintainer admits new paths |
 | dependency-review, OSV, CodeQL | Dependency and static security scans | Read the finding; ask if unsure |
@@ -214,9 +218,13 @@ tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | Guest fixtures built from source | When the Python or Windows gates run: the profile-zero fixture built from source and checked against its digests, its HLE import gate, Nakagawa Font Copy, and the homebrew fixtures the Windows homebrew part runs | Read the failing step in the job log |
 | Main smoke steps of Hygiene and security | The compact import and publication smoke (`tools/import_audit_gate.py`) and the provenance record gap check. They run on pushes to `main`, manual runs and merge-queue groups, and are skipped on pull requests | Run `python tools/import_audit_gate.py` and `python tools/provenance_record_gap.py --check` |
 | Android launcher build | The Android launcher builds into an APK with Gradle and the pinned NDK, and the APK carries its native libraries | Read the failing step in the log; [`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md) has the local build |
+| C coverage (informational), Upload coverage to Codecov (informational) | Coverage measurement only: the upload sends the Python tooling gates' coverage to Codecov when they ran; C coverage runs only nightly and on a manual run, so a pull request shows it skipped. Neither is required, and an upload failure or a Codecov outage never fails a gate | Nothing in your change to fix ([Coverage](docs/CI.md#coverage)) |
+| nk_json parser (AddressSanitizer) | Only when the change touches `src/core/nk_json.c`, `src/core/nk_json.h`, `tests/fuzzers/`, `.clusterfuzzlite/` or its workflow: ClusterFuzzLite fuzzes the changed parser code under AddressSanitizer. Not required | Read the crash in the log ([ClusterFuzzLite C fuzzing](docs/CI.md#clusterfuzzlite-c-fuzzing)) |
+| Build site | Only when the change touches the project website (`docs/index.html`, its share card, screenshots or clip, `tools/test_site_mobile.py`) or its workflow: the site is assembled and rendered at phone and desktop widths | Run `python -m unittest tools.test_site_mobile` (its browser half reports SKIP without Playwright and its Chromium) |
 | Generated files and repository lints | On a quick run: every generated file is current, the documentation lints and the README image tests pass, format specifiers in the portable core are 32-bit clean, and the tools mypy baseline holds | Run `python tools/regen_all.py --check`, `python -m unittest tools.test_lint_docs`, `python -m unittest tools.test_readme_images`, `python tools/format_portability_check.py` or `python tools/mypy_baseline.py`, whichever the log names |
 | CI quick checks | The aggregate of the quick checks | Fix the failing job it names |
 | CI required | The aggregate of the full checks; skipped on a quick run | Fix the failing job it names |
+| Trusted CI verdict | The status the `main` ruleset requires: the default branch's copy of the verdict checks that each job your change routes ran once at your exact head and passed, and refuses a change to a workflow, an action or a CI tool until a maintainer approves it | Fix the job it names; a CI change waits for the maintainer ([Trusted CI verdict](docs/CI.md#trusted-ci-verdict)) |
 
 Automated reviewers' comments are advisory, but every review thread must be resolved before a merge (the branch
 ruleset requires it).
@@ -253,7 +261,7 @@ On Linux, activate the [Python 3.15 environment](docs/LINUX_DEVELOPMENT.md#prere
 | --- | --- | --- | --- |
 | Build tools | `python tools/nk_doctor.py --scope build` · seconds | `python tools/nk_doctor.py --scope build` · under 1 s | On Linux, checks Python, gcc and Make. Check SDL3, Vulkan and PSPDEV separately. |
 | Display | `mingw32-make --no-print-directory display-smoke` · a few minutes | `make CC=gcc GAME_NAME=ci BUILD_DIR=build/ds-check display-smoke` · 4 min | Builds a synthetic fixture through the generator, compiler and runtime and checks the presented frame. |
-| Native core | `mingw32-make --no-print-directory native-core-tests` · a few minutes | `make CC=gcc GAME_NAME=ci BUILD_DIR=build/nt-check native-core-tests` · 20 min first run, 16 min on repeat | Exercises the scheduler, memory, GE and UI core. |
+| Native core | `mingw32-make --no-print-directory native-core-tests` · a few minutes | `make CC=gcc GAME_NAME=ci BUILD_DIR=build/nt-check native-core-tests` · 20 min first run, 16 min on repeat | Exercises CPU LLE, dispatch, memory, GE and the UI core; scheduler changes run `sched-selftest` ([below](#the-full-gates)). |
 | One Python module | `python -m unittest tools.test_lint_docs` · seconds to a minute | `python -m unittest tools.test_lint_docs` · 10–13 s | Replace `tools.test_lint_docs` with the module that matches your change. |
 | Documentation | `python -m unittest tools.test_lint_docs tools.test_dco_policy` · seconds | `python -m unittest tools.test_lint_docs tools.test_dco_policy` · 10–14 s | Checks the documentation and DCO policy. |
 | Changes since the base | `mingw32-make contrib-check` · about a minute for docs | `make CC=gcc contrib-check` · 7 min for changes to this file and the Linux guide | Runs the gates selected for your changed files (see below). |
@@ -357,10 +365,10 @@ shards are (one lane per 300 measured seconds at most). The modules that change 
 file's `separate` groups) then run afterwards, one at a time. Parallel lanes share your checkout and
 memory, so use them only when nothing else is running.
 
-Narrowing is opt-in, module by module. A module on the list in `NARROWABLE_MODULES`
-(`tools/contrib_check.py`; today `tools/test_build_truth.py` and `tools/test_player_package_route.py`)
-records a review of each of its test classes. When such a module is selected only because it names a
-changed file under `src/` or `tests/native/`, a class the review lets it drop is left out unless its
+Narrowing is opt-in, module by module. Each entry in `NARROWABLE_MODULES` in
+`tools/contrib_check.py` records a review of the module's test classes. When a module on
+that list is selected only because it names a changed file under `src/` or `tests/native/`, a
+class the review lets it drop is left out unless its
 own body names that file, it subclasses a class that runs, or it names one. Every other class runs:
 the ones the review keeps (they list or compile sources at run time), any class added since the
 review, and any dropped class whose run-time reads (a directory listing, a started process, a parsed
@@ -371,9 +379,10 @@ class that starts make still runs when the change touches a file a parse of the 
 
 A change to prose documents is narrowed the same way, by a separate list in the review
 (`document_drop`). The prose documents are `AGENTS.md`, `CONTRIBUTING.md` and `README.md` at the top
-of the checkout and the pages directly in `docs/` (not `docs/cleanroom/` or any deeper folder): no
-build, package step or Makefile parse reads them, and `TestNarrowableModuleReviews` fails if a
-Makefile line other than an error message, a package notice or a listed third-party file becomes one.
+of the checkout and the pages directly in `docs/`. Deeper folders such as `docs/cleanroom/` are
+excluded. `TestNarrowableModuleReviews` checks direct Makefile inputs, package notices and listed
+third-party files. A class review also checks indirect reads by tools and subprocesses. For
+example, building an HLE manifest reads the hardware evidence page.
 A class on that list is left out unless a string in its code names the changed page, it subclasses a
 class that runs, or it names one; a page named only in a comment selects the module as before, but
 then only the classes not on that list run. The player package route's build class is the one on
@@ -381,6 +390,12 @@ that list there, so a change to `README.md` or a release page no longer rebuilds
 never widens what a source change may leave out: when the change also touches a file under `src/` or
 `tests/native/`, a class on the document list stays out only if the source review lets that change
 drop it too, so a page beside a player source still rebuilds the player.
+
+Some reviews cover just one page. When only `docs/SETUP.md` changes, the production smoke module
+runs its player text checks without building packages. When only `AGENTS.md` changes, the HLE
+manifest module keeps its evidence and triage checks that can follow citations. Both modules
+run in full when selected alongside any other changed file. A helper can read another page
+without the test naming it directly.
 
 Every module not on the list runs whole, and so does a listed module when it names the file outside
 a class, when it defines `load_tests`, when a module-level statement names a class that runs, when a
@@ -542,9 +557,10 @@ file's origin: its class and, for imported code, the upstream project, revision 
 a file you wrote need no new admission, as long as that claim still holds. The exception is a file imported
 byte-identical from another project: the admission binds its exact bytes. To change one, ask first. Its row in that
 directory's `PROVENANCE.md` must move to LOCAL DELTA, which needs a new admission. Before admitting, the maintainer's
-tool checks the new files against the whitespace, end-of-file, line-ending and byte-order-mark hook rules. It
-refuses if a hook would change a byte. Run `python -m pre_commit run --files <new files>` and commit what it
-changes before asking for admission. The
+tool checks the new files against the rewriting hooks the base branch's `.pre-commit-config.yaml` declares (today
+trailing whitespace and end of file) and against Git's LF line-ending normalization. It refuses if either would
+change a byte. Run `python -m pre_commit run --files <new files>`, convert any CRLF line endings to LF yourself
+(pre-commit does not), and commit the result before asking for admission. The
 maintainer then runs or asks you to run `make contrib-refresh` and commit what it stages. The **Trusted provenance
 attestation** and **Hygiene and security** checks stay red until the admission, which is expected: a pull request
 that is otherwise green with only these two red is ready for review. Edits to existing files need no admission. Until

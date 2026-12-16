@@ -3000,6 +3000,39 @@ class ReleaseAssetContractTests(unittest.TestCase):
                 self.assertEqual(self._codes(_GOOD_ASSETS + [archive, f"{archive}.sha256"]),
                                  ["ASSET_FILTER_MISMATCH", "ASSET_NAME_UNKNOWN", "ASSET_SECOND_ARCHIVE"])
 
+    def test_android_apk_alongside_desktop_downloads_before_and_after_signing(self):
+        apk = f"nakagawa-recomp-{_V}-android-arm64.apk"
+        linux = f"nakagawa-recomp-{_V}-linux-x64.tar.gz"
+        names = [n for n in _GOOD_ASSETS if "minisig" not in n] + _SETUP_ASSETS
+        names += [linux, f"{linux}.sha256", apk, f"{apk}.sha256"]
+        self.assertEqual(stage_install.main(["--check-assets", *names]), 0)
+        names += [f"{asset}.sha256.{sig}" for asset in (_PLAYER, apk) for sig in ("minisig", "minisig2")]
+        self.assertEqual(stage_install.main(["--check-assets", *names]), 0)
+
+    def test_two_apk_paths_with_the_same_release_name_fail(self):
+        apk = f"nakagawa-recomp-{_V}-android-arm64.apk"
+        paths = [f"one/{apk}", f"two/{apk}", f"{apk}.sha256"]
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(stage_install.main(["--check-assets", *_GOOD_ASSETS, *paths]), 1)
+        self.assertIn("ASSET_PLATFORM_DUPLICATE: android-arm64", errors.getvalue())
+
+    def test_android_apk_requires_its_own_checksum_and_matching_version(self):
+        apk = f"nakagawa-recomp-{_V}-android-arm64.apk"
+        pair = [apk, f"{apk}.sha256"]
+        self.assertEqual(self._codes(_GOOD_ASSETS + [apk]), ["ASSET_CHECKSUM_MISSING"])
+        self.assertEqual(self._codes(_GOOD_ASSETS + [pair[1]]), ["ASSET_ORPHAN"])
+        self.assertEqual(self._codes(_GOOD_ASSETS + [apk, f"{apk}.sha256.minisig2"]),
+                         ["ASSET_CHECKSUM_MISSING", "ASSET_ORPHAN"])
+        self.assertEqual(self._codes(_GOOD_ASSETS[3:] + pair), ["ASSET_PLAYER_MISSING"])
+        self.assertEqual(self._codes(_GOOD_ASSETS[:3] + pair), ["ASSET_SOURCE_MISSING"])
+        other = "nakagawa-recomp-0.0.1-android-arm64.apk"
+        self.assertEqual(self._codes(_GOOD_ASSETS + [other, f"{other}.sha256"]), ["ASSET_VERSION_MIXED"])
+        self.assertEqual(self._codes(_GOOD_ASSETS + pair + [other, f"{other}.sha256"]),
+                         ["ASSET_PLATFORM_DUPLICATE", "ASSET_VERSION_MIXED"])
+        for extra in ("app-debug.apk", f"nakagawa-recomp-{_V}-android-x86.apk", f"{apk}.sha256.minisig3"):
+            with self.subTest(extra=extra):
+                self.assertEqual(self._codes(_GOOD_ASSETS + pair + [extra]), ["ASSET_NAME_UNKNOWN"])
+
     def test_the_recipe_names_what_the_contract_accepts(self):
         recipe = (TOOLS.parent / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
         for template in ("nakagawa-recomp-$Version-windows-x64.zip", "nakagawa-recomp-$Version-prerequisite-sources.zip"):

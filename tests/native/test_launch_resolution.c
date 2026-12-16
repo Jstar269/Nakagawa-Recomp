@@ -1421,6 +1421,43 @@ static void test_no_iso_child_environment(const char *test_executable,
         snprintf(hb_file, sizeof(hb_file), "%s%cDATA.TXT.nkcopy", hb_stick_folder, sep);
         write_file(hb_file, "the program's own");
         copy_field(session.iso_path, sizeof(session.iso_path), hb_iso);
+        /* #3511: on the shared stick another program's EBOOT must stop the launch
+           before even missing files from the import are copied into its folder. */
+        {
+            NkMemstickPaths shared;
+            NkMemstickLayout ready;
+            char saves[NK_MAX_PATH], boot[NK_MAX_PATH], data[NK_MAX_PATH];
+            launch_join_path(saves, sizeof(saves), root, sep, "hb-saves");
+            assert(nk_memstick_layout_paths(saves, &shared));
+            assert(nk_memstick_layout_init(&ready, NK_MEMSTICK_STATE_READY, "test"));
+            assert(nk_platform_mkdir_p(shared.stick));
+            assert(nk_memstick_layout_write(saves, &ready, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+            nk_memstick_layout_free(&ready);
+            snprintf(hb_file, sizeof(hb_file), "%s%cPSP%cGAME%cMYHB", shared.stick, sep, sep, sep);
+            assert(nk_platform_mkdir_p(hb_file));
+            launch_join_path(boot, sizeof(boot), hb_file, sep, "EBOOT.PBP");
+            launch_join_path(data, sizeof(data), hb_file, sep, "DATA.TXT");
+            write_file(boot, "another program");
+            assert(nk_pbp_homebrew_stick_owner(hb_iso, "MYHB", shared.stick) ==
+                   NK_PBP_HB_STICK_OTHER_PROGRAM);
+            copy_field(session.shared_stick_saves, sizeof(session.shared_stick_saves), saves);
+            copy_field(session.memstick_root, sizeof(session.memstick_root), shared.stick);
+            assert(remove(report_path) == 0);
+            assert(nk_launch_start(&session) == NK_ERROR_ALREADY_EXISTS);
+            assert(strcmp(session.last_error, "HOMEBREW_FOLDER_TAKEN: PSP/GAME/MYHB") == 0);
+            assert(!session.is_running && !session.shared_stick_lock.held);
+            assert(nk_platform_path_missing(report_path));
+            assert_file_text(boot, "another program");
+            assert(nk_platform_path_missing(data));
+
+            /* The same launch with the folder free seeds it and starts the child. */
+            assert(remove(boot) == 0);
+            run_probe(&session, report_path, observed, sizeof(observed));
+            assert(strstr(observed, "SR_BOOT_PATH=ms0:/PSP/GAME/MYHB/EBOOT.PBP\n") != NULL);
+            assert_file_text(boot, "PBP program");
+            assert_file_text(data, "shipped with the program");
+            session.shared_stick_saves[0] = '\0';
+        }
         copy_field(session.memstick_root, sizeof(session.memstick_root), hb_stick);
 
         run_probe(&session, report_path, observed, sizeof(observed));
@@ -5539,12 +5576,31 @@ static void test_memstick_bring_in_after_full_move(const char *base) {
     assert(nk_platform_mkdir_p(path));
     memstick_fixture_path(file, path, "DATA.BIN");
     write_file_utf8(file, "later save");
-    assert(nk_memstick_savedata_bring_in_offer(saves, "TEST02001", &offer) ==
-           NK_MEMSTICK_COLLISION_COPIED);
+    /* The receipt is this STAGE leg's deepest path. The offer must name it even before
+       Bring In checks whether the host can publish it (#4227). */
+    size_t deepest;
+    const bool fits = memstick_bring_in_fits(&paths, "TEST02001", "BETA00001", "DATA.BIN",
+                                            false, &deepest);
+    const NkMemstickCollisionResult offered =
+        nk_memstick_savedata_bring_in_offer(saves, "TEST02001", &offer);
+    if (deepest >= NK_MAX_PATH) {
+        assert(offered == NK_MEMSTICK_COLLISION_PATH_TOO_LONG);
+        assert(!strcmp(nk_memstick_bring_in_result_code(offered), "BRING_IN_PATH_TOO_LONG"));
+        assert_file_text(file, "later save");
+        memstick_fixture_path(path, paths.stick, "PSP/SAVEDATA/BETA00001");
+        assert(nk_platform_path_missing(path));
+        memstick_fixture_path(path, paths.migration, "bring-in/test02001");
+        assert(nk_platform_path_missing(path));
+        ++s_path_limit_legs_not_run;
+        printf("[LAUNCH_TEST] SKIP memstick-bring-in-full: the offer returned BRING_IN_PATH_TOO_LONG "
+               "for a %lu-character receipt (#4227). Rerun with a shorter TEMP or TMPDIR\n",
+               (unsigned long)deepest);
+        return;
+    }
+    assert(offered == NK_MEMSTICK_COLLISION_COPIED);
     assert(!strcmp(offer.name, "BETA00001") && offer.decision == NK_MEMSTICK_PLAN_STAGE &&
            offer.kind == NK_MEMSTICK_UNIT_TREE && !strcmp(offer.parent, "PSP/SAVEDATA"));
-    size_t deepest;
-    if (!memstick_bring_in_fits(&paths, "TEST02001", "BETA00001", "DATA.BIN", false, &deepest)) {
+    if (!fits) {
         memstick_bring_in_skip_leg("memstick-bring-in-full", saves, "TEST02001", &paths, &offer,
                                    deepest);
         return;

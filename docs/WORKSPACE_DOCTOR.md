@@ -211,6 +211,9 @@ mingw32-make clean-preview
 python tools/nk_clean.py
 ```
 
+Run `clean-preview` on its own or with `help`. Make rejects other goals in the same invocation
+because preparing a build can change the files the cleaner is about to inspect.
+
 Deletion requires an explicit confirmation: `.\nk.ps1 Clean -Yes`, `CONFIRM=1` on the make
 command line (which makes `make clean-preview` pass `--yes`; a `CONFIRM` inherited from the
 environment does not count), or `python tools/nk_clean.py --yes`. Title build directories
