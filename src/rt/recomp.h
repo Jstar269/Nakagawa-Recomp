@@ -1747,7 +1747,8 @@ void sr_timing_package_activate(const char *package_id);
 void sr_enhancement_update_begin(void);
 /* From each display wait a thread reaches, before it blocks (sched_vblank_block), where it returns
  * at once (sched_wait_vblank in the VBLANK interval, sched_wait_vblank_cb met by a callback) and
- * where the runtime skips it (sr_enhancement_wait_skip, nk_ace_load_skip_wait): the update's work
+ * where the runtime skips it (sr_enhancement_wait_skip, nk_ace_load_skip_wait) or rejects the
+ * flip wait (h_DisplayWaitVblankStart returning CAN_NOT_WAIT): the update's work
  * is done if it is the thread that passed the boundary. Only the first call per update counts. */
 void sr_enhancement_update_waits(void);
 int sr_enhancement_logic_slowed(unsigned *rate);

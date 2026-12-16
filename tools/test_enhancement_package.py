@@ -10074,8 +10074,8 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
     @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: needs a host C compiler")
     def test_a_late_update_starts_at_once_and_never_more_than_one_per_vblank(self) -> None:
         """Fake-clock pacing over 600 VBLANKs (10 s at 59.94 Hz). Before this transform, the 60 Hz
-        loop (bound 1) with the stock wait call drops to one update per two VBLANKs as soon as an
-        update overruns a period; with it, a late update starts at once."""
+        loop (bound 1) waits for the next edge even when work has crossed one or more periods.
+        Here each edge is delivered during the work, so test-first can skip that wait."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             tested, authentic = self._pacing_exe(Path(tmp_dir))
 
@@ -10092,6 +10092,9 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
             self.assertEqual(ahead, 0)                    # never more than one update per VBLANK
             self.assertGreaterEqual(updates, 588)         # 600 * 16683 / 17000 = 588.8
             self.assertEqual(skips + waits, updates)      # one wait or one skip per update
+            # 35 ms crosses two edges. The ordinary wait resumes at the third.
+            self.assertEqual(run(authentic, "1", "1", "35000"), [200, 200, 0, 0])
+            self.assertEqual(run(tested, "1", "1", "35000"), [286, 0, 286, 0])
             # 3 % of updates overrun (20 ms; the rest 10 ms). Before: each costs a whole extra period.
             mixed = ["20000"] + ["10000"] * 32
             before = run(authentic, "1", "1", *mixed)[0]
@@ -10128,140 +10131,156 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
                 out = _run([str(tested), "1", "1", "negative"], check=True, capture_output=True, text=True).stdout
                 self.assertEqual([int(v) for v in out.split()], expected)
 
+    def _late_pad_source(self, tmp: Path) -> str:
+        """Exercise the generated site, stock handler, scheduler wait entry and pad plan together.
+        Only clock, thread execution, input and logging are controlled by the harness."""
+        tested = self.site_statement(tmp, "tf", self.tf_package())
+        callee = re.search(r"(f_[0-9a-f]{8})\(s\); SR_TAIL_DRAIN", tested)
+        assert callee is not None, tested
+        sched = (ROOT / "src" / "rt" / "sched.c").read_text(encoding="utf-8")
+        wanted = {"sched_wait_permitted", "VBLANK_WAIT_OBJ", "sched_vblank_block", "sched_wait_vblank_start"}
+        wait_source = "\n".join(item.text for item in hle_sources.split_items(sched)
+                                if item.kind in ("func", "macro") and wanted.intersection(item.names))
+        return (
+            '#include "recomp.h"\n#include "ace.h"\n#include "sce_kernel_errors.h"\n'
+            f"#define COUNTER_ADDR 0x{_TF_COUNTER:08x}u\n"
+            r"""
+#undef SR_TAIL_DRAIN
+#define SR_TAIL_DRAIN(s) ((void)0)
+#define sr_aot_return_boundary_begin(s, r, c, k) 0
+#define sr_aot_return_boundary_end(s) 0
+#undef MEM_R32
+#define MEM_R32(a) guest_word(a)
+#define PERIOD_NS 16683000ull
+SrGuestLaneHold sr_guest_lane_hold;
+SrTailTransfer sr_tail_transfer;
+int nk_enhancement_on(void) { return 1; }
+uint32_t nk_enhancement_updates;
+static uint32_t s_pad_update_uid, s_pad_update_speed, counter, s_vcount;
+static uint64_t s_pad_update_pauses, now, next_vblank = PERIOD_NS, last_hold;
+static unsigned calls, blocks, skips;
+static int s_dispatch_enabled = 1, s_interrupts_enabled = 1;
+
+static uint32_t guest_word(uint32_t a) { if (a != COUNTER_ADDR) abort(); return counter; }
+static int ge_log_on(void) { return 0; }
+uint32_t sched_current_uid(void) { return 0x101u; }
+int sched_is_intr_context(void) { return 0; }
+int sched_pause_pending(void) { return 0; }
+uint64_t sched_pause_count(void) { return 0; }
+int sched_fast_forward_on(void) { return 0; }
+uint32_t sched_fast_forward_speed(void) { return 1; }
+uint64_t sched_host_now_ns(void) { return now; }
+uint64_t sched_vblank_deadline_ns(void) { return next_vblank; }
+uint64_t sched_vblank_period_ns(void) { return PERIOD_NS; }
+static int pad_refresh_possible(void) { return 1; }
+static int pad_refresh_live(void) { return 1; }
+static void vtime_refresh(void) {}
+static void scheduler_service_pending(void) {
+    while (next_vblank <= now) { counter++; next_vblank += PERIOD_NS; }
+}
+void sched_block_on(uint32_t obj) {
+    (void)obj;
+    blocks++;
+    now = next_vblank;
+    scheduler_service_pending();
+}
+void sched_delay_current(uint64_t us) { last_hold = us * 1000u; now += last_hold; }
+void sched_delay_current_dispatching(uint64_t us) {
+    if (us != 1u) abort();
+    skips++;
+    now += 2000000u;  /* Another thread runs for 2 ms. */
+    scheduler_service_pending();
+}
+"""
+            f"{wait_source}\n"
+            f"{hle_sources.function_text('void sr_enhancement_update_begin(void)')}\n"
+            f"{hle_sources.function_text('void sr_enhancement_update_waits(void)')}\n"
+            f"{hle_sources.function_text('static uint32_t h_DisplayWaitVblankStart(')}\n"
+            f"{self._skip_helper_source()}\n"
+            f"{hle_sources.function_text('int nk_ace_load_skip_wait(')}\n"
+            f"static void {callee.group(1)}(CpuState *s) {{ calls++; s->r[2] = h_DisplayWaitVblankStart(s); }}\n"
+            f"static void site(CpuState *s) {{\n{tested}\n}}\n"
+            r"""
+static uint64_t update(CpuState *s, uint64_t cost, const char *mode) {
+    nk_enhancement_updates++;
+    last_hold = 0;
+    sr_enhancement_update_begin();
+    now += cost;
+    if (strcmp(mode, "pending") != 0) scheduler_service_pending();
+    /* Permission changes only after the hold and the title's VBLANK handler. */
+    s_dispatch_enabled = strcmp(mode, "dispatch-off") != 0;
+    s_interrupts_enabled = strcmp(mode, "interrupts-off") != 0;
+    const uint64_t arrival = now;
+    if (strcmp(mode, "load") == 0) {
+        if (!nk_ace_load_skip_wait(s, "SYNTH_LOAD_WAIT", 0x08800000u))
+"""
+            f"            {callee.group(1)}(s);\n"
+            r"""
+    } else {
+        site(s);
+    }
+    s_dispatch_enabled = s_interrupts_enabled = 1;
+    if (!counter) abort();  /* The loop must be able to leave after this visit. */
+    counter = 0;
+    return now - arrival;
+}
+
+int main(int argc, char **argv) {
+    CpuState st = {0};
+    if (argc != 2) return 2;
+    if (!ace_init_spec("v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;"
+                       "sas=off;tess=off;twin=off;tier=ace;pad=late;load=fast", NULL)) return 3;
+    AcePadPlan *p = ace_pad_plan();
+    for (unsigned i = 0; i < 30u; i++) update(&st, 5000000u, "warm");
+    calls = blocks = skips = 0;
+    const uint64_t elapsed = update(&st, 10000000u, argv[1]);
+    if (!p->held) return 4;
+    printf("%u %u %u %u %llu %d ", (unsigned)st.r[2], calls, blocks, skips,
+           (unsigned long long)elapsed, (int)p->open);
+    printf("%llu %u %llu %llu ", (unsigned long long)p->late_held, (unsigned)p->backoff,
+           (unsigned long long)p->extra_margin_ns,
+           (unsigned long long)p->cost[(p->next + ACE_PAD_COSTS - 1u) % ACE_PAD_COSTS]);
+    const uint64_t held = p->held_updates;
+    for (unsigned i = 0; i < 300u; i++) update(&st, 5000000u, "normal");
+    const uint64_t holds_after = p->held_updates - held;
+    update(&st, 5000000u, "normal");
+    printf("%llu %llu %llu\n", (unsigned long long)p->unmeasured,
+           (unsigned long long)holds_after, (unsigned long long)last_hold);
+    return 0;
+}
+"""
+        )
+
     @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: needs a host C compiler")
     def test_a_skipped_wait_ends_the_late_pad_update_with_its_verdict(self) -> None:
-        """60 FPS game logic with Late Pad Sampling (contract sections 11.3.2.8 and 11.3.9). An update
-        held by the pad plan that then overruns its VBLANK reaches the site with the VBLANK already
-        come, so the wait is skipped. The skip must end the update's measurement as the ordinary wait
-        does (sched_vblank_block), before the 1 us block runs another thread: the miss is counted,
-        holding stops for 300 updates and the margin grows by 1 ms. A refused skip runs the stock call,
-        whose wait measures it, and the Ace load skip (load=fast, contract 11.3.10) shares the accepted
-        skip's path. The harness compiles the package's generated statement with the
-        production skip helper (hle_display.c), wait hook (hle_route.c) and plan (ace.c) on a fake
-        host clock; the boundary drives the plan as sr_enhancement_update_begin does."""
+        """The first flip wait ends measurement even when the stock handler rejects the call."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp = Path(tmp_dir)
-            tested = self.site_statement(tmp, "tf", self.tf_package())
-            callee = re.search(r"(f_[0-9a-f]{8})\(s\); SR_TAIL_DRAIN", tested)
-            assert callee is not None, tested
-            ace_c = (ROOT / "src" / "rt" / "ace.c").read_text(encoding="utf-8")
-            plan_source = ace_c[ace_c.index("void ace_pad_plan_reset(AcePadPlan *p) {"):
-                                ace_c.index("AcePadPlan *ace_pad_plan(void)")]
-            harness = tmp / "pad.c"
-            harness.write_text(
-                "#include \"recomp.h\"\n#include \"ace.h\"\n"
-                "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-                "#undef SR_TAIL_DRAIN\n#define SR_TAIL_DRAIN(s) ((void)0)\n"
-                "#define sr_aot_return_boundary_begin(s, r, c, k) 0\n"
-                "#define sr_aot_return_boundary_end(s) 0\n"
-                "#undef MEM_R32\n#define MEM_R32(a) guest_word(a)\n"
-                "#define PERIOD_NS 16683000ull\n#define UID 0x101u\n"
-                "int nk_enhancement_on(void) { return 1; }\n"
-                "uint32_t nk_enhancement_updates;\n"
-                "static int wait_permitted = 1;\n"
-                "static unsigned long long now, next_vblank = PERIOD_NS, last_hold;\n"
-                "static uint32_t counter;\n"
-                "static unsigned waits, skips;\n"
-                "static AcePadPlan plan;\n"
-                "static uint32_t s_pad_update_uid;\n"
-                "static uint64_t s_pad_update_pauses;\n"
-                "static uint32_t s_pad_update_speed;\n"
-                "int ace_pad_requested(void) { return 1; }\n"
-                "AcePadPlan *ace_pad_plan(void) { return &plan; }\n"
-                "uint32_t sched_current_uid(void) { return UID; }\n"
-                "uint64_t sched_pause_count(void) { return 0u; }\n"
-                "uint32_t sched_fast_forward_speed(void) { return 1u; }\n"
-                "uint64_t sched_host_now_ns(void) { return now; }\n"
-                "int sched_wait_permitted(void) { return wait_permitted; }\n"
-                "int nk_ace_load_fast(const char *site, uint32_t pc) { (void)site; (void)pc; return 1; }\n"
-                f"static uint32_t guest_word(uint32_t a) {{ if (a != 0x{_TF_COUNTER:08x}u) abort(); return counter; }}\n"
-                "/* The VBLANK handler counts each VBLANK start the host clock passes. */\n"
-                "static void advance(unsigned long long t) {\n"
-                "    while (next_vblank <= t) { counter++; next_vblank += PERIOD_NS; }\n"
-                "    now = t;\n"
-                "}\n"
-                f"{plan_source}\n"
-                f"{hle_sources.function_text('void sr_enhancement_update_waits(void)')}\n"
-                "/* The stock call: sched_vblank_block ends the update's measurement, then the thread\n"
-                " * blocks to the next VBLANK. */\n"
-                f"static void {callee.group(1)}(CpuState *s) {{\n"
-                "    sr_enhancement_update_waits(); s->r[2] = 0u; waits++; advance(next_vblank);\n"
-                "}\n"
-                "/* The skip's 1 us block runs another thread, here for 2 ms of host time. */\n"
-                "void sched_delay_current_dispatching(uint64_t usec) {\n"
-                "    if (usec != 1u) abort();\n"
-                "    skips++; advance(now + 2000000ull);\n"
-                "}\n"
-                f"{self._skip_helper_source()}\n"
-                f"{hle_sources.function_text('int nk_ace_load_skip_wait(')}\n"
-                f"static void site(CpuState *s) {{\n{tested}\n}}\n"
-                "/* A declared load wait (contract 9.8) with load=fast in effect, in place of the site. */\n"
-                "static int load_wait;\n"
-                "/* The boundary drives the plan as sr_enhancement_update_begin does; the hold is a delay. */\n"
-                "static void update(CpuState *s, unsigned long long cost) {\n"
-                "    nk_enhancement_updates++;\n"
-                "    last_hold = ace_pad_plan_begin(&plan, now, next_vblank, PERIOD_NS, 1);\n"
-                "    s_pad_update_uid = UID; s_pad_update_pauses = 0u; s_pad_update_speed = 1u;\n"
-                "    if (last_hold >= 1000u) advance(now + last_hold);\n"
-                "    ace_pad_plan_release(&plan, now);\n"
-                "    advance(now + cost);\n"
-                "    if (load_wait) {\n"
-                f"        if (!nk_ace_load_skip_wait(s, \"SYNTH_LOAD_WAIT\", 0x08800000u)) {callee.group(1)}(s);\n"
-                "    } else {\n"
-                "        do { site(s); } while (counter < 1u);\n"
-                "    }\n"
-                "    counter = 0u;\n"
-                "}\n"
-                "/* argv[1]: skip, refuse (waits are not permitted at the late update) or load (the late\n"
-                " * update reaches a load wait that load=fast skips). Prints the late held updates, the\n"
-                " * back-off and added margin right after the late update, its measured cost, the updates\n"
-                " * left unmeasured, the holds in the 300 updates after it, the hold of the update after\n"
-                " * those, and the skips at the late update. */\n"
-                "int main(int argc, char **argv) {\n"
-                "    CpuState st; memset(&st, 0, sizeof st);\n"
-                "    if (argc != 2) return 2;\n"
-                "    unsigned warm = 0u;\n"
-                "    while (plan.held_updates == 0u) { if (++warm > 100u) return 3; update(&st, 5000000ull); }\n"
-                "    wait_permitted = strcmp(argv[1], \"refuse\") != 0;\n"
-                "    load_wait = strcmp(argv[1], \"load\") == 0;\n"
-                "    const unsigned skips_before = skips;\n"
-                "    const uint64_t held_before = plan.held_updates;\n"
-                "    update(&st, 10000000ull);   /* held, then 10 ms of work: past its VBLANK */\n"
-                "    wait_permitted = 1; load_wait = 0;\n"
-                "    if (plan.held_updates != held_before + 1u) return 4;\n"
-                "    const unsigned miss_skips = skips - skips_before;\n"
-                "    const uint32_t backoff = plan.backoff;\n"
-                "    const uint64_t margin = plan.extra_margin_ns;\n"
-                "    const uint64_t miss_cost = plan.cost[(plan.next + ACE_PAD_COSTS - 1u) % ACE_PAD_COSTS];\n"
-                "    const uint64_t held_after_miss = plan.held_updates;\n"
-                "    for (unsigned i = 0; i < 300u; i++) update(&st, 5000000ull);\n"
-                "    const uint64_t holds_after = plan.held_updates - held_after_miss;\n"
-                "    update(&st, 5000000ull);\n"
-                "    printf(\"%llu %u %llu %llu %llu %llu %llu %u\\n\", (unsigned long long)plan.late_held,\n"
-                "           (unsigned)backoff, (unsigned long long)margin, (unsigned long long)miss_cost,\n"
-                "           (unsigned long long)plan.unmeasured, (unsigned long long)holds_after, last_hold,\n"
-                "           miss_skips);\n"
-                "    return 0;\n"
-                "}\n",
-                encoding="utf-8",
-            )
-            exe = tmp / "pad.exe"
+            harness, exe = tmp / "pad.c", tmp / "pad.exe"
+            harness.write_text(self._late_pad_source(tmp), encoding="utf-8")
             assert GCC is not None, "skipUnless(GCC) runs this test only with a compiler"
             built = _run([GCC, "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function",
                           "-Wno-misleading-indentation", "-Wno-unused-variable",
-                          f"-I{ROOT / 'src' / 'rt'}", "-o", str(exe), str(harness)],
+                          f"-I{ROOT / 'src' / 'rt'}", "-o", str(exe), str(harness), str(ROOT / "src" / "rt" / "ace.c")],
                          capture_output=True, text=True)
             self.assertEqual(built.returncode, 0, built.stderr)
-            # The plan holds once 30 updates of 5 ms were measured: 16.683 ms less a reserve of
-            # 5 * 1.25 + 2 ms. The late update ends 10 ms after that hold, 1.75 ms past its VBLANK.
-            # Its verdict: late, 300 updates of back-off, 1 ms more margin, so the first hold after
-            # the back-off is 1 ms shorter (16.683 - 9.25 ms). Nothing is left unmeasured, and the
-            # cost is the update's own work, not the 2 ms another thread ran in the skip's block.
-            for mode, skips in (("skip", 1), ("refuse", 0), ("load", 1)):
+            # The hold leaves 5 * 1.25 + 2 = 8.25 ms. Work ends 1.75 ms late, so a pending
+            # edge leaves another 16.683 - 1.75 ms until the next one. Rejection takes no time.
+            for mode, v0, calls, blocks, skips, elapsed in (
+                ("skip", 0, 0, 0, 1, 2000000),
+                ("load", 0, 0, 0, 1, 2000000),
+                ("pending", 0, 1, 1, 0, 14933000),
+                ("dispatch-off", 0x800201A7, 1, 0, 0, 0),
+                ("interrupts-off", 0x800201A7, 1, 0, 0, 0),
+            ):
                 with self.subTest(mode=mode):
                     out = _run([str(exe), mode], check=True, capture_output=True, text=True).stdout
-                    self.assertEqual([int(v) for v in out.split()],
-                                     [1, 300, 1000000, 10000000, 0, 0, 7433000, skips])
+                    result = [int(v) for v in out.split()]
+                    self.assertEqual(result[:5], [v0, calls, blocks, skips, elapsed], "flip wait result")
+                    self.assertEqual(result[5], 0, "pad measurement still open")
+                    # One late hold, 300 updates of back-off, 1 ms more margin, only our own work.
+                    # No unmeasured update or early hold. The next hold is 16.683 - 9.25 ms.
+                    self.assertEqual(result[6:], [1, 300, 1000000, 10000000, 0, 0, 7433000], "pad verdict")
 
     def test_package_refusals(self) -> None:
         def refused(pkg: dict[str, Any]) -> str:

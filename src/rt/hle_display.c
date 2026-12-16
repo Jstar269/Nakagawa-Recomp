@@ -1141,7 +1141,12 @@ static void dump_fb_fmt(const char *path, uint32_t fbaddr, int fmt, uint32_t str
 static uint32_t h_DisplayWaitVblankStart(CpuState *s) {
     (void)s;
     if (ge_log_on()) fprintf(stderr, "HLE: WaitVblankStart (vcount=%u)\n", s_vcount);
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    if (!sched_wait_permitted()) {
+        /* Both flip-wait skips fall back here when waiting is forbidden. Reaching the call
+         * ends the caller's pad measurement even though it never enters sched_vblank_block. */
+        sr_enhancement_update_waits();
+        return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    }
     sched_wait_vblank_start();
     return 0;
 }
@@ -1175,8 +1180,8 @@ int nk_ace_load_skip_wait(CpuState *s, const char *site, uint32_t pc) {
 /* An accepted skip of either kind (above and below). The caller has reached its display wait, so
  * its logic update ends here as at a wait that blocks: late pad sampling (ace.h) measures it now,
  * as sched_vblank_block does, and before the block, which can run another thread, so the cost is
- * the update's own and a late update keeps its verdict (back-off and margin). A refused skip never
- * gets here: the stock call runs and its wait measures the update. */
+ * the update's own. A late verdict triggers back-off and margin growth even when the skip avoids
+ * waiting for another edge. A refused skip leaves accounting to h_DisplayWaitVblankStart. */
 static int display_wait_skipped(CpuState *s) {
     sr_enhancement_update_waits();
     sched_delay_current_dispatching(1u);
@@ -1185,8 +1190,9 @@ static int display_wait_skipped(CpuState *s) {
 }
 
 /* vblank_wait_test_first (docs/ENHANCEMENT_CONTRACT.md section 9.2): the generated site has found
- * that a VBLANK already came while the logic update ran, so the title's wait loop would leave after
- * this wait anyway; the update starts now instead of one whole period later. The block is the load
+ * a delivered VBLANK in the title's counter. An edge still pending service cannot trigger this
+ * skip. The ordinary wait services it before registering for the next edge. For example, 17 ms
+ * of work from a VBLANK then takes two periods (33.4 ms) including the wait. The block is the load
  * skip's (above), for the same reason: a title may release a lock just before this wait (Hot Shots
  * Tennis signals a semaphore there), and a thread waiting on it, of any priority, must run as it
  * would during the stock wait. */
