@@ -664,6 +664,60 @@ NkTwinRefusal nk_twin_refusal_event_parse(const char *line) {
 }
 #undef NK_TWIN_REFUSAL_PREFIX
 
+#define NK_SAVEDATA_REFUSED_PREFIX "BOOT_EVENT phase=savedata_recovery_refused save="
+#define NK_SAVEDATA_RECOVERED_PREFIX "BOOT_EVENT phase=savedata_recovered save="
+/* A byte a save name may carry in an event as it is: printable ASCII, not a separator. */
+static bool savedata_event_name_byte(unsigned char c) {
+    return c > ' ' && c < 0x7fu && c != '=' && c != '/' && c != '\\';
+}
+
+size_t nk_savedata_event_format(NkSavedataEvent kind, const char *name, char *out,
+                                size_t out_size) {
+    if (!out || out_size == 0u) return 0u;
+    out[0] = '\0';
+    const char *prefix = kind == NK_SAVEDATA_EVENT_REFUSED ? NK_SAVEDATA_REFUSED_PREFIX
+                       : kind == NK_SAVEDATA_EVENT_RECOVERED ? NK_SAVEDATA_RECOVERED_PREFIX : NULL;
+    if (!prefix || !name || !name[0]) return 0u;
+    const size_t name_len = strlen(name), prefix_len = strlen(prefix);
+    if (name_len >= NK_SAVEDATA_EVENT_NAME_MAX || prefix_len + name_len >= out_size) return 0u;
+    memcpy(out, prefix, prefix_len);
+    for (size_t i = 0; i < name_len; ++i) {
+        const unsigned char c = (unsigned char)name[i];
+        out[prefix_len + i] = savedata_event_name_byte(c) ? (char)c : '?';
+    }
+    out[prefix_len + name_len] = '\0';
+    return prefix_len + name_len;
+}
+
+NkSavedataEvent nk_savedata_event_parse(const char *line, char *name, size_t name_size) {
+    if (name && name_size) name[0] = '\0';
+    if (!line || !name || name_size == 0u) return NK_SAVEDATA_EVENT_NONE;
+    NkSavedataEvent kind = NK_SAVEDATA_EVENT_NONE;
+    size_t prefix = 0u;
+    if (strncmp(line, NK_SAVEDATA_REFUSED_PREFIX, sizeof(NK_SAVEDATA_REFUSED_PREFIX) - 1u) == 0) {
+        kind = NK_SAVEDATA_EVENT_REFUSED;
+        prefix = sizeof(NK_SAVEDATA_REFUSED_PREFIX) - 1u;
+    } else if (strncmp(line, NK_SAVEDATA_RECOVERED_PREFIX,
+                       sizeof(NK_SAVEDATA_RECOVERED_PREFIX) - 1u) == 0) {
+        kind = NK_SAVEDATA_EVENT_RECOVERED;
+        prefix = sizeof(NK_SAVEDATA_RECOVERED_PREFIX) - 1u;
+    } else {
+        return NK_SAVEDATA_EVENT_NONE;
+    }
+    const char *value = line + prefix;
+    const size_t length = strcspn(value, " \r\n");
+    if (length == 0u || length >= NK_SAVEDATA_EVENT_NAME_MAX || length >= name_size)
+        return NK_SAVEDATA_EVENT_NONE;
+    for (size_t i = 0; i < length; ++i) {
+        if (!savedata_event_name_byte((unsigned char)value[i])) return NK_SAVEDATA_EVENT_NONE;
+    }
+    memcpy(name, value, length);
+    name[length] = '\0';
+    return kind;
+}
+#undef NK_SAVEDATA_REFUSED_PREFIX
+#undef NK_SAVEDATA_RECOVERED_PREFIX
+
 static const char *const k_render_effect_names[NK_RENDER_EFFECT_COUNT] = {
     "stencil", "color_test", "logic_op", "write_mask", "ram_fb", "wide_stride", "mips", "line",
     "point"

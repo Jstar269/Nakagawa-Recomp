@@ -21649,11 +21649,11 @@ static const char *const k_sdt_member[6] = {
     "DATA.BIN", "PARAM.SFO", "ICON0.PNG", "ICON1.PMF", "PIC1.PNG", "SND0.AT3"
 };
 
-/* A SAVE of all six members of NKFAULTSLOT. Member i holds "<tag>-<name>"; PARAM.SFO carries
+/* A SAVE of all six members of <game><save>. Member i holds "<tag>-<name>"; PARAM.SFO carries
  * <tag> as its SAVEDATA_TITLE. */
-static uint32_t sdt_full_save(const char *tag) {
+static uint32_t sdt_full_save_as(const char *game, const char *save, const char *tag) {
     char text[64];
-    sdt_param(3u /* SAVE */, "NKFAULT", "SLOT", "DATA.BIN");
+    sdt_param(3u /* SAVE */, game, save, "DATA.BIN");
     fd_guest_copy(SDT_PARAM + 0x100u, tag, strlen(tag) + 1u);
     int n = snprintf(text, sizeof(text), "%s-DATA.BIN", tag);
     fd_guest_copy(SDT_BUF, text, (size_t)n);
@@ -21668,6 +21668,9 @@ static uint32_t sdt_full_save(const char *tag) {
     }
     return sr_savedata_execute(SDT_PARAM);
 }
+
+/* The same SAVE of NKFAULTSLOT. */
+static uint32_t sdt_full_save(const char *tag) { return sdt_full_save_as("NKFAULT", "SLOT", tag); }
 
 /* Member i: 1 = the whole OLD version, 2 = the whole NEW version, 0 = torn, missing or mixed. */
 static int sdt_member_state(const char *slot, int i) {
@@ -21688,11 +21691,14 @@ static int sdt_all(const char *slot, int v) {
     return 1;
 }
 
-/* A LOAD of the data file, which first settles the directory; its result. */
-static uint32_t sdt_fault_load(void) {
-    sdt_param(2u /* LOAD */, "NKFAULT", "SLOT", "DATA.BIN");
+/* A LOAD of the data file of <game><save>, which first settles the directory; its result. */
+static uint32_t sdt_load_as(const char *game, const char *save) {
+    sdt_param(2u /* LOAD */, game, save, "DATA.BIN");
     return sr_savedata_execute(SDT_PARAM);
 }
+
+/* The same LOAD of NKFAULTSLOT. */
+static uint32_t sdt_fault_load(void) { return sdt_load_as("NKFAULT", "SLOT"); }
 
 /* #3745: a SAVE counts against the card as sceIoWrite does. With an eight-cluster card (the test
  * seam) that another file fills to one free cluster, a six-member SAVE needs more: it fails with
@@ -21893,6 +21899,217 @@ static void test_savedata_commit_faults(void) {
                    "a data file named like a save's own file is refused with SAVE_PARAM");
         }
     }
+    sdt_root_end(root, old);
+}
+
+/* Every entry of a save directory, sorted, as "name size hash" lines: what a LOAD or SAVE that
+ * must change nothing is compared by. 0 when the directory cannot be read or does not fit. */
+static int sdt_cmp_names(const void *a, const void *b) {
+    return strcmp((const char *)a, (const char *)b);
+}
+
+static int sdt_dir_snapshot(const char *dir, char *out, size_t cap) {
+    char names[32][256];
+    size_t count = 0, used = 0;
+    DIR *d = opendir(dir);
+    if (!d || cap == 0u) {
+        if (d) closedir(d);
+        return 0;
+    }
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        if (count == 32u || strlen(de->d_name) >= sizeof(names[0])) {
+            closedir(d);
+            return 0;
+        }
+        snprintf(names[count++], sizeof(names[0]), "%s", de->d_name);
+    }
+    closedir(d);
+    qsort(names, count, sizeof(names[0]), sdt_cmp_names);
+    out[0] = 0;
+    for (size_t i = 0; i < count; i++) {
+        char path[800];
+        unsigned char buf[4096];
+        uint64_t hash = 1469598103934665603ull;
+        size_t size = 0, n;
+        snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+        FILE *f = fopen(path, "rb");
+        if (!f) return 0;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            for (size_t k = 0; k < n; k++) hash = (hash ^ buf[k]) * 1099511628211ull;
+            size += n;
+        }
+        fclose(f);
+        int w = snprintf(out + used, cap - used, "%s %zu %016llx\n", names[i], size,
+                         (unsigned long long)hash);
+        if (w < 0 || (size_t)w >= cap - used) return 0;
+        used += (size_t)w;
+    }
+    return 1;
+}
+
+/* The lines of a text file that are exactly `line` (a CR before the newline allowed). */
+static int sdt_count_lines(const char *path, const char *line) {
+    char buf[16384];
+    if (!sdt_read(path, buf, sizeof(buf))) return 0;
+    int n = 0;
+    const size_t len = strlen(line);
+    for (const char *at = buf; *at;) {
+        const size_t span = strcspn(at, "\n");
+        size_t end = span;
+        if (end > 0 && at[end - 1] == '\r') end--;
+        if (end == len && !memcmp(at, line, len)) n++;
+        at += span + (at[span] ? 1u : 0u);
+    }
+    return n;
+}
+
+/* #4584: a power loss on FAT32 or exFAT, which do not order metadata, can leave a save directory
+ * recovery refuses: it keeps every file, and every later LOAD and SAVE of the slot fails with an
+ * access error the game can only show as a broken save. Here a SAVE stops part way (the fault
+ * seam fails that step and every later one, as a process that lost power), and the journal's
+ * directory entry is lost (removed by hand): a previous copy with no record. The run names the
+ * save once in its boot-event file, the file the player reads after the run, by the save's own
+ * folder name and never its host path, and names nothing about a save it can use; every file
+ * stays exactly as it was. Once the save works again (the folder is replaced, as a Restore on the
+ * Saves page does), the next recovery names it as recovered, once.
+ *
+ * MUTANT: sd_recover never calls sd_note_verdict -- no line names the refused save.
+ * MUTANT: sd_note_verdict names d->dir instead of its last component -- the line carries the
+ * host path. */
+static void test_savedata_recovery_refused_named(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_refused";
+    static const char events[] = HLE_BUILD_ROOT "/hle_savedata_refused.events";
+    static const char refused[] = "BOOT_EVENT phase=savedata_recovery_refused save=NKREFUSESLOT";
+    static const char recovered[] = "BOOT_EVENT phase=savedata_recovered save=NKREFUSESLOT";
+    char *old = sdt_root_begin(root);
+    const char *old_events_value = getenv("SR_BOOT_EVENT_FILE");
+    char *old_events = old_events_value ? (char *)malloc(strlen(old_events_value) + 1u) : NULL;
+    if (old_events) memcpy(old_events, old_events_value, strlen(old_events_value) + 1u);
+    char scan[512], slot[512], scan_journal[600], slot_journal[600], what[256];
+    snprintf(scan, sizeof(scan), "%s/PSP/SAVEDATA/NKREFUSESCAN", root);
+    snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/NKREFUSESLOT", root);
+    snprintf(scan_journal, sizeof(scan_journal), "%s/.nakagawa-journal", scan);
+    snprintf(slot_journal, sizeof(slot_journal), "%s/.nakagawa-journal", slot);
+    hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
+    remove(events);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+
+    /* Where the cut falls: the first step after which a stopped SAVE leaves its journal and a
+     * previous copy of a member, found on a slot of its own so the slot below is seen only once. */
+    expect(sdt_full_save_as("NKREFUSE", "SCAN", "OLDSAVE") == 0u && sdt_all(scan, 1),
+           "the scan slot's previous SAVE succeeds");
+    sr_savedata_test_fault(SDT_FAULT_ONCE, 1 << 30);            /* count the steps, fail none */
+    expect(sdt_full_save_as("NKREFUSE", "SCAN", "NEWSAVE") == 0u && sdt_all(scan, 2),
+           "an unfaulted SAVE over it succeeds");
+    const int total = sr_savedata_test_fault_ops();
+    sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+    int cut = 0;
+    for (int k = 1; k <= total && !cut; k++) {
+        if (sdt_full_save_as("NKREFUSE", "SCAN", "OLDSAVE") != 0u) break;
+        sr_savedata_test_fault(SDT_FAULT_FROM, k);
+        (void)sdt_full_save_as("NKREFUSE", "SCAN", "NEWSAVE");
+        sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+        char prev[600];
+        snprintf(prev, sizeof(prev), "%s/.nakagawa-prev-DATA.BIN", scan);
+        if (nk_platform_file_exists(scan_journal) && nk_platform_file_exists(prev)) cut = k;
+        (void)sdt_load_as("NKREFUSE", "SCAN");                   /* settle it for the next step */
+    }
+    snprintf(what, sizeof(what), "a SAVE stopped at some step of %d leaves its journal and the "
+             "data file's previous copy (step %d)", total, cut);
+    expect(cut > 0, what);
+
+    /* The power loss on the slot under test, with the run's boot-event file set from the start:
+     * the SAVE stops at the cut, then the file system loses the journal's directory entry. */
+    hle_test_setenv("SR_BOOT_EVENT_FILE", events);
+    expect(sdt_full_save_as("NKREFUSE", "SLOT", "OLDSAVE") == 0u && sdt_all(slot, 1) &&
+               sdt_load_as("NKREFUSE", "SLOT") == 0u && !strcmp(sdt_loaded(), "OLDSAVE-DATA.BIN"),
+           "the slot's previous SAVE and its LOAD succeed");
+    expect(sdt_count_lines(events, refused) == 0 && !sdt_file_has(events, "savedata_recover"),
+           "a save the runtime can use is named nowhere in the boot events");
+    if (cut > 0) {
+        sr_savedata_test_fault(SDT_FAULT_FROM, cut);
+        (void)sdt_full_save_as("NKREFUSE", "SLOT", "NEWSAVE");
+        sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+    }
+    expect(remove(slot_journal) == 0, "the stopped SAVE left its journal, whose entry is then lost");
+    static char before[8192], after[8192];
+    expect(sdt_dir_snapshot(slot, before, sizeof(before)) &&
+               strstr(before, ".nakagawa-prev-DATA.BIN") != NULL,
+           "the slot holds a previous copy with no transaction record");
+
+    const uint32_t load1 = sdt_load_as("NKREFUSE", "SLOT");
+    const uint32_t save1 = sdt_full_save_as("NKREFUSE", "SLOT", "NEWSAVE");
+    const uint32_t load2 = sdt_load_as("NKREFUSE", "SLOT");
+    snprintf(what, sizeof(what), "every LOAD of the refused slot fails closed (0x%08x, 0x%08x) and "
+             "a SAVE over it is refused (0x%08x)", (unsigned)load1, (unsigned)load2, (unsigned)save1);
+    expect(load1 == 0x80110305u && load2 == 0x80110305u && save1 == 0x80110385u, what);
+    expect(sdt_dir_snapshot(slot, after, sizeof(after)) && !strcmp(before, after),
+           "and every file in the slot is left exactly as it was");
+    snprintf(what, sizeof(what), "the run names the refused save once in its boot-event file (%d)",
+             sdt_count_lines(events, refused));
+    expect(sdt_count_lines(events, refused) == 1, what);
+    expect(!sdt_file_has(events, "hle_savedata_refused") && !sdt_file_has(events, "PSP/SAVEDATA") &&
+               !sdt_file_has(events, "save=NKREFUSESCAN"),
+           "by the save's folder name, never its host path, and only the save that stays refused");
+    expect(sdt_count_lines(events, recovered) == 0, "and does not name it as recovered");
+
+    /* The save works again: the folder is replaced by a whole save, as a Restore does. */
+    nk_platform_remove_tree(slot, NULL);
+    expect(sdt_full_save_as("NKREFUSE", "SLOT", "OLDSAVE") == 0u && sdt_all(slot, 1) &&
+               sdt_load_as("NKREFUSE", "SLOT") == 0u,
+           "a replaced slot saves and loads again");
+    expect(sdt_count_lines(events, recovered) == 1 && sdt_count_lines(events, refused) == 1,
+           "the next recovery names the save as recovered, once");
+
+    /* A LOAD that works is no proof that saving works again. A stage file with no record that
+     * recovery cannot remove (the fault seam fails every delete, as when another program holds
+     * the file) is tolerated by a LOAD's recovery and refused by a SAVE's. The run names the
+     * save at the refused SAVE, does not name it as recovered at the LOAD that works beside it,
+     * and names it as recovered once the stage file is gone.
+     *
+     * MUTANT: sd_note_verdict ignores what the LOAD's recovery left unfinished -- the LOAD
+     * names the save as recovered while every SAVE of it is still refused. */
+    {
+        static const char held_refused[] =
+            "BOOT_EVENT phase=savedata_recovery_refused save=NKREFUSEHELD";
+        static const char held_recovered[] = "BOOT_EVENT phase=savedata_recovered save=NKREFUSEHELD";
+        char held[512], stage[600];
+        snprintf(held, sizeof(held), "%s/PSP/SAVEDATA/NKREFUSEHELD", root);
+        snprintf(stage, sizeof(stage), "%s/.nakagawa-stage-DATA.BIN", held);
+        expect(sdt_full_save_as("NKREFUSE", "HELD", "OLDSAVE") == 0u && sdt_all(held, 1),
+               "the held slot's first SAVE succeeds");
+        FILE *f = fopen(stage, "wb");
+        const int wrote = f != NULL && fputs("stray", f) >= 0;
+        expect(f != NULL && fclose(f) == 0 && wrote, "a stage file with no record is left in it");
+        sr_savedata_test_fault(SDT_FAULT_FROM, 1);               /* every delete fails */
+        const uint32_t held_save = sdt_full_save_as("NKREFUSE", "HELD", "NEWSAVE");
+        const uint32_t held_load = sdt_load_as("NKREFUSE", "HELD");
+        sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+        snprintf(what, sizeof(what), "with the stage file held, the SAVE is refused (0x%08x) and the "
+                 "LOAD works (0x%08x)", (unsigned)held_save, (unsigned)held_load);
+        expect(held_save == 0x80110385u && held_load == 0u &&
+                   !strcmp(sdt_loaded(), "OLDSAVE-DATA.BIN") && nk_platform_file_exists(stage),
+               what);
+        snprintf(what, sizeof(what), "the refused SAVE names the save (%d), and the LOAD that works "
+                 "does not name it as recovered (%d)", sdt_count_lines(events, held_refused),
+                 sdt_count_lines(events, held_recovered));
+        expect(sdt_count_lines(events, held_refused) == 1 &&
+                   sdt_count_lines(events, held_recovered) == 0,
+               what);
+        expect(sdt_load_as("NKREFUSE", "HELD") == 0u && !nk_platform_file_exists(stage) &&
+                   sdt_count_lines(events, held_recovered) == 1,
+               "once recovery removes the stage file, the save is named as recovered, once");
+        expect(sdt_full_save_as("NKREFUSE", "HELD", "NEWSAVE") == 0u && sdt_all(held, 2) &&
+                   sdt_count_lines(events, held_refused) == 1,
+               "and it saves again");
+    }
+
+    hle_test_setenv("SR_BOOT_EVENT_FILE", old_events);
+    free(old_events);
+    remove(events);
     sdt_root_end(root, old);
 }
 
@@ -81250,6 +81467,13 @@ static int hle_selftest_main(int argc, char **argv) {
         return s_failures ? 1 : 0;
     }
 
+    if (argc > 1 && strcmp(argv[1], "--savedata-recovery-refused") == 0) {
+        test_savedata_recovery_refused_named();
+        fprintf(stderr, "savedata-recovery-refused: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
+
     if (argc > 1 && strcmp(argv[1], "--auto-load") == 0) {
         test_auto_load_disc_and_silent_audio();
         test_pad_vblank_deadline(); /* the next fixture must see its own clock */
@@ -81630,6 +81854,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_empty_stick_and_broken_saves();
     test_savedata_save_respects_the_card();
     test_savedata_commit_faults();
+    test_savedata_recovery_refused_named();
     test_savedata_nested_outputs();
     test_savedata_directory_read_error();
     test_utility_dialog_measured_states();

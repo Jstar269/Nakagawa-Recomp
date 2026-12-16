@@ -200,6 +200,31 @@ typedef enum {
 const char *nk_twin_refusal_event(NkTwinRefusal reason);
 NkTwinRefusal nk_twin_refusal_event_parse(const char *line);
 
+/* A save directory the runtime's save recovery refused (#4584): it kept every file but cannot
+ * use the directory, so every later load and save of it fails until it is repaired. The runtime
+ * writes one line when a directory is first refused in a run, and one when a later recovery of
+ * that directory in the same run succeeds:
+ *   BOOT_EVENT phase=savedata_recovery_refused save=<name>
+ *   BOOT_EVENT phase=savedata_recovered save=<name>
+ * <name> is the save's own folder under PSP/SAVEDATA (the game's gameName and saveName), never a
+ * host path. It is one token: a byte outside printable ASCII, '=', '/' or '\' is written as '?'.
+ * The player names, after the run, each save still refused at its end. */
+#define NK_SAVEDATA_EVENT_NAME_MAX 64u
+typedef enum {
+    NK_SAVEDATA_EVENT_NONE = 0,
+    NK_SAVEDATA_EVENT_REFUSED,
+    NK_SAVEDATA_EVENT_RECOVERED,
+} NkSavedataEvent;
+
+/* The line for kind and name, without a newline, in out; its length, or 0 (out empty) when
+ * kind is NONE, name is empty or not shorter than NK_SAVEDATA_EVENT_NAME_MAX, or out is too
+ * small. */
+size_t nk_savedata_event_format(NkSavedataEvent kind, const char *name, char *out,
+                                size_t out_size);
+/* The kind of a savedata event line, with its name in name (NONE, name empty, for any other
+ * line, or for a name that is empty, too long or not one token as written above). */
+NkSavedataEvent nk_savedata_event_parse(const char *line, char *name, size_t name_size);
+
 
 /* What the GPU GE renderer, while it runs, hands to the software renderer instead of drawing it
  * (#2151), in the order of ge_gpu.h's GEGPU_FALLBACK_* reasons (ge_gpu.h checks that they
