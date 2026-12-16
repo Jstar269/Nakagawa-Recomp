@@ -4289,6 +4289,57 @@ static void test_every_error_code_has_a_friendly_card(void) {
             assert(player_error_leads_with_message(&app->last_error));
         }
     }
+    /* The install's own codes, through the failure the install raises (player_app_prereq_fail):
+       the CPython bootstrap's archive errors (package_builder.c) and the player's own fallbacks
+       (main.c) are install failures, not a family's "Build tools problem"; a code with its own
+       card keeps it. */
+    {
+        static const struct { const char *code; const char *badge; } raised[] = {
+            {"PYTHON_ARCHIVE_EXTRACT_FAILED", "Install failed"},
+            {"PYTHON_ARCHIVE_INVALID", "Install failed"},
+            {"PYTHON_BOOTSTRAP_FAILED", "Install failed"},
+            {"PYTHON_BOOTSTRAP_START_FAILED", "Install failed"},
+            {"PREREQUISITE_INSTALL_FAILED", "Install failed"},
+            {"PREREQUISITE_FETCH_START_FAILED", "Install failed"},
+            {"DISK_WRITE_FAILED", "Install failed"},
+            {"DISK_FULL", "Disk full"},
+            {"PREREQUISITE_MANIFEST_INVALID", "Build tools damaged"},
+            {"PREREQUISITE_BUNDLE_INVALID", "Build tools damaged"},
+            {"OFFLINE_OR_NETWORK_ERROR", "Download failed"},
+            {"CLI_NOT_FOUND", "Build tools needed"},
+        };
+        for (size_t i = 0; i < sizeof(raised) / sizeof(raised[0]); i++) {
+            player_app_prereq_fail(app, raised[i].code, "A plain sentence.");
+            assert(strcmp(app->last_error.error_code, raised[i].code) == 0);
+            assert(app->last_error.return_view == VIEW_PREREQ_CONSENT);
+            if (strcmp(player_error_badge(&app->last_error), raised[i].badge) != 0) {
+                fprintf(stderr, "[PLAYER_STATE_TEST] %s: badge %s, want %s\n", raised[i].code,
+                        player_error_badge(&app->last_error), raised[i].badge);
+                assert(false);
+            }
+            assert(player_error_leads_with_message(&app->last_error));
+        }
+        /* Outside the install, the families still name the build tools. */
+        player_app_set_error(app, "PYTHON_BOOTSTRAP_FAILED", "Title", "x", "Back", VIEW_LIBRARY);
+        assert(strcmp(player_error_badge(&app->last_error), "Build tools problem") == 0);
+    }
+    /* A package the conversion refused: every result it forwards from nk_psp_status_name
+       (player_psn_package_convert, the homebrew conversion) has a badge. CANCELLED opens no
+       card. */
+    for (int rc = NK_PSP_ERR_CANCELLED; rc <= NK_PSP_ERR_INPUT; rc++) {
+        if (rc == NK_PSP_ERR_CANCELLED) continue;
+        player_app_set_error(app, nk_psp_status_name(rc), "Package not converted", "x",
+                             "Choose another disc", VIEW_LIBRARY);
+        if (strcmp(player_error_badge(&app->last_error), "Problem") == 0) {
+            fprintf(stderr, "[PLAYER_STATE_TEST] conversion result %s has no badge\n",
+                    nk_psp_status_name(rc));
+            assert(false);
+        }
+        assert(player_error_leads_with_message(&app->last_error));
+    }
+    player_app_set_error(app, nk_psp_status_name(NK_PSP_ERR_FORMAT), "Package not converted",
+                         "x", "Choose another disc", VIEW_LIBRARY);
+    assert(strcmp(player_error_badge(&app->last_error), "File damaged") == 0);
     player_app_set_error(app, "SOMETHING_NEW", "Title", "x", "Back", VIEW_LIBRARY);
     assert(strcmp(player_error_badge(&app->last_error), "Problem") == 0);
     assert(!player_error_leads_with_message(&app->last_error));
@@ -4327,8 +4378,13 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
         {NK_ERROR_FILE_NOT_FOUND,
          "Runtime binary not found for title TEST00042 under root: /synthetic/root",
          "RUNTIME_NOT_FOUND"},
+        /* nk_launch.c: a staged title with no EBOOT.BIN is a missing file, and a boot
+           executable name that does not fit its field an invalid executable. */
+        {NK_ERROR_FILE_NOT_FOUND, "Staged title TEST00042 has no EBOOT.BIN under prepared_root",
+         "RUNTIME_NOT_FOUND"},
         {NK_ERROR_INVALID_EXECUTABLE,
-         "Staged title TEST00042 has no EBOOT.BIN under prepared_root", "STAGED_EXECUTABLE_INVALID"},
+         "boot_executable exceeds the supported 255-byte limit or is not NUL-terminated.",
+         "STAGED_EXECUTABLE_INVALID"},
         {NK_ERROR_GENERIC, "Title TEST00042 is not in the catalogue manifest.",
          "MANIFEST_MISMATCH"},
     };
@@ -4357,6 +4413,46 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
                                                  sizeof(report));
         assert(strstr(report, prepare[i].code) != NULL);
         assert(strstr(report, prepare[i].reason) != NULL);
+    }
+    /* A long reason keeps the step that fixes it, past byte 511 (nk_launch.c's Memory Stick
+       refusal names the folder, why and what to change), on the card's details and in Copy
+       details after the user's folder is redacted. The card's sentence blames no moved file:
+       the stop can be a save folder that may not be used. */
+    {
+        static const char fix[] =
+            "Nothing was written there. Unset SR_MEMSTICK, or set it to a folder of its own on "
+            "this computer's own disk, such as a new folder in your Documents.";
+        static const char profile[] = "/synthetic/home/player";
+        char reason[1200];
+        char folder[640];
+        size_t at = 0u;
+        at += (size_t)snprintf(folder, sizeof(folder), "%s/", profile);
+        while (at + 16u < 600u) {
+            at += (size_t)snprintf(folder + at, sizeof(folder) - at, "saves-folder-%02u/",
+                                   (unsigned)(at % 97u));
+        }
+        snprintf(reason, sizeof(reason),
+                 "Emulated Memory Stick folder refused: %.600s. SR_MEMSTICK names a folder on a "
+                 "removable drive: a USB stick, or a card such as a PSP Memory Stick or an SD "
+                 "card. Nakagawa never uses a real card as its emulated Memory Stick. %s",
+                 folder, fix);
+        assert(strlen(reason) > 700u && strstr(reason, fix) - reason > 511);
+        memset(work, 0, sizeof(*work));
+        work->game_index = -1;
+        work->failed_step = PLAYER_LAUNCH_STEP_PREPARE;
+        work->result = NK_ERROR_GENERIC;
+        snprintf(work->session.last_error, sizeof(work->session.last_error), "%s", reason);
+        assert(!player_app_launch_finish(app, work));
+        assert(strcmp(player_error_badge(&app->last_error), "Game not ready") == 0);
+        assert(strcmp(app->last_error.boundary_text, reason) == 0);
+        assert(strstr(app->last_error.message, "moved") == NULL);
+        assert(strstr(app->last_error.message, "put it back") == NULL);
+        assert(strstr(app->last_error.message, "Copy details") != NULL);
+        (void)player_app_format_error_report_for(app, "0.0.0", profile, NULL, report,
+                                                 sizeof(report));
+        assert(strstr(report, fix) != NULL);
+        assert(strstr(report, profile) == NULL);
+        assert(strstr(report, "saves-folder-") != NULL);
     }
     memset(work, 0, sizeof(*work));
     work->game_index = -1;
@@ -12913,6 +13009,76 @@ static void test_psn_package_imports_as_its_iso(void) {
     assert(nk_platform_set_app_data_dir_override(NULL));
     free(iso);
     assert(test_remove_tree(base));
+}
+
+/* A package whose disc image cannot be read: it passes the check of what it is, then the
+   conversion stops with the result it names (MALFORMED_INPUT), and the card for that result
+   has its own badge, not the plain "Problem". */
+static void test_damaged_psn_package_card_has_a_badge(void) {
+    const char sep = nk_platform_path_separator();
+    char cache_root[NK_MAX_PATH];
+    char base[NATIVE_TEST_PATH_MAX + 64];
+    char data_root[NATIVE_TEST_PATH_MAX + 96];
+    char source_iso[NATIVE_TEST_PATH_MAX + 96];
+    char pbp_path[NATIVE_TEST_PATH_MAX + 96];
+    char key_error[160];
+    char code[64];
+    char message[512];
+    uint8_t *iso;
+    uint8_t *pbp;
+    size_t iso_len = 0, pbp_len = 0;
+    uint32_t psar;
+    NkKeystore *keys;
+    NkPspCtx ctx;
+    PlayerPsnPackage package;
+    PlayerPsnConvertCallbacks hooks = { NULL, psn_test_never, NULL };
+    PlayerApp *app;
+
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(base, sizeof(base), "%s%cpsn-damaged-package", cache_root, sep);
+    assert(test_remove_tree(base));
+    snprintf(data_root, sizeof(data_root), "%s%cdata", base, sep);
+    assert(nk_platform_mkdir_p(data_root));
+    snprintf(source_iso, sizeof(source_iso), "%s%csource.iso", base, sep);
+    snprintf(pbp_path, sizeof(pbp_path), "%s%cEBOOT.PBP", base, sep);
+    write_player_package_preflight_iso(source_iso, "TEST80902", "Damaged PSN Game", false);
+    iso = psn_test_read_file(source_iso, &iso_len);
+    keys = nk_keystore_create();
+    assert(keys != NULL);
+    assert(nk_keystore_load_builtin(keys, key_error, sizeof(key_error)) == NK_PSP_OK);
+    nk_psp_ctx_init(&ctx, keys);
+    pbp = psp_seal_npumdimg_pbp(&ctx, "TEST80902", iso, iso_len, 4u, &pbp_len);
+    nk_keystore_free(keys);
+    /* The package keeps its header and PARAM.SFO; its disc image (DATA.PSAR, the eighth
+       offset) is an NPUMDIMG header cut short after its magic. */
+    psar = (uint32_t)pbp[0x24] | (uint32_t)pbp[0x25] << 8 | (uint32_t)pbp[0x26] << 16 |
+           (uint32_t)pbp[0x27] << 24;
+    assert((size_t)psar + 16u <= pbp_len && memcmp(pbp + psar, "NPUMDIMG", 8) == 0);
+    memset(pbp + psar + 8u, 0, 8u);
+    write_binary_file(pbp_path, pbp, (size_t)psar + 16u);
+    free(pbp);
+    assert(nk_platform_set_app_data_dir_override(data_root));
+
+    assert(player_psn_package_inspect(pbp_path, &package, code, sizeof(code), message,
+                                      sizeof(message)));
+    assert(!player_psn_package_convert(&package, &hooks, code, sizeof(code), message,
+                                       sizeof(message)));
+    assert(strcmp(code, "MALFORMED_INPUT") == 0);
+    assert(nk_platform_path_missing(package.iso_path));
+    /* The card the player opens for it (main.c, player_show_picked_refusal). */
+    app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    player_app_set_error(app, code, "Package not converted", message, "Choose another disc",
+                         VIEW_LIBRARY);
+    assert(strcmp(player_error_badge(&app->last_error), "File damaged") == 0);
+    assert(player_error_leads_with_message(&app->last_error));
+    assert(strstr(app->last_error.message, "MALFORMED_INPUT") == NULL);
+    free(app);
+
+    assert(nk_platform_set_app_data_dir_override(NULL));
+    free(iso);
+    assert(test_remove_tree(base));
+    printf("[PLAYER_STATE_TEST] a damaged PSN package's card has a badge PASS\n");
 }
 
 static void expect_input(const PlayerInputReport *input, PlayerInputClass input_class,
@@ -23175,6 +23341,7 @@ int main(int argc, char **argv) {
 
     test_versioned_user_data();
     test_psn_package_imports_as_its_iso();
+    test_damaged_psn_package_card_has_a_badge();
     test_homebrew_package_becomes_a_private_disc();
     test_homebrew_stop_cards_name_their_limit();
     test_stage_discard_removes_a_deep_tree();

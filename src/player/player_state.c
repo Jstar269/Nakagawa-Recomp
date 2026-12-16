@@ -6226,14 +6226,23 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"EXPERIMENTAL_PROFILE_FAILED", "Not saved"},
     {"HOMEBREW_ALREADY_ADDED", "Already added"},
     {"HOMEBREW_KEPT_COPY_NOT_DELETED", "Not deleted"},
-    /* A picked package or disc image refused by name (player_psn_package_inspect, the
-       conversion worker, player_disc_image_expand); the DISC_ and PBP_ families cover the rest.
-       CANCELLED never opens a card. */
+    /* A picked package or disc image refused by name (player_psn_package_inspect,
+       player_disc_image_expand), where the DISC_ and PBP_ families cover the rest; and every
+       result the conversion worker forwards from nk_psp_status_name (player_psn_package_convert,
+       the homebrew conversion). CANCELLED never opens a card. */
     {"HOMEBREW_KEY_TAKEN", "Not added"},
     {"HOMEBREW_FOLDER_UNSUPPORTED", "Not added"},
     {"HOMEBREW_KERNEL_MODE_UNSUPPORTED", "Package not supported"},
     {"PSONE_CLASSIC_UNSUPPORTED", "Package not supported"},
     {"FIRMWARE_OUT_OF_SCOPE", "Package not supported"},
+    {"KEY_REQUIRED", "Package not supported"},
+    {"UNSUPPORTED_SCHEME", "Package not supported"},
+    {"CONTEXT_REQUIRED", "Package not supported"},
+    {"MALFORMED_INPUT", "File damaged"},
+    {"INTEGRITY_FAILURE", "File damaged"},
+    {"DECOMPRESS_FAILURE", "File damaged"},
+    /* The built-in key tables did not load: a defect in the player, as INTERNAL_ERROR. */
+    {"KEY_FILE_INVALID", "Player problem"},
     {"IO_FAILURE", "Not added"},
     {"FACTORY_RESET_BUSY", "Reset waiting"},
     {"FACTORY_RESET_FAILED", "Reset stopped"},
@@ -6266,6 +6275,12 @@ const char *player_error_badge(const ErrorState *error) {
             return k_error_badges[i].badge;
         }
     }
+    /* Any other code from the build tools install (the downloader, the CPython bootstrap) is
+       not a download problem: a file could not be written, the list or an archive was refused.
+       The download problems, and the install's own named cards (Disk full, Build tools
+       damaged), are named above. Before the families: an install code such as
+       PYTHON_ARCHIVE_EXTRACT_FAILED or PREREQUISITE_INSTALL_FAILED is an install failure. */
+    if (error->return_view == VIEW_PREREQ_CONSENT) return "Install failed";
     for (size_t i = 0; i < sizeof(k_error_badge_families) / sizeof(k_error_badge_families[0]);
          i++) {
         if (strncmp(error->error_code, k_error_badge_families[i].prefix,
@@ -6273,10 +6288,6 @@ const char *player_error_badge(const ErrorState *error) {
             return k_error_badge_families[i].badge;
         }
     }
-    /* Any other code from the build tools install (the downloader, the CPython bootstrap) is
-       not a download problem: a file could not be written, the list or an archive was refused.
-       The download problems are named above. */
-    if (error->return_view == VIEW_PREREQ_CONSENT) return "Install failed";
     /* The code itself goes to the developer log and the copied details. */
     return "Problem";
 }
@@ -7231,9 +7242,11 @@ void player_launcher_note_presented(PlayerLauncherShown *shown, uint64_t key, ui
     shown->at_ms = now_ms;
 }
 
-/* Copies a boundary reason into the error card. A reason longer than the
- * card's buffer is shortened there and written whole to stderr, so it is
- * never silently lost. */
+/* Copies a boundary reason into the error card. The card holds a whole launcher reason; a
+ * longer one is shortened there and written whole to stderr, so it is never silently lost. */
+_Static_assert(sizeof(((ErrorState *)0)->boundary_text) >=
+                   sizeof(((NkLaunchSession *)0)->last_error),
+               "the error card keeps the launcher's whole reason");
 static void player_set_boundary_text(PlayerApp *app, const char *reason) {
     int n = snprintf(app->last_error.boundary_text,
                      sizeof(app->last_error.boundary_text), "%s", reason);
@@ -7838,9 +7851,8 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
             err_code,
             err_title,
             "Nakagawa couldn't get this game ready to start, so it was not started. The details "
-            "say what was missing or didn't match. If you moved the game's disc image or "
-            "Nakagawa's data folder, put it back and try again; otherwise use Copy details when "
-            "you report it.",
+            "say what was missing, didn't match or couldn't be used, and what to change. If they "
+            "don't help, use Copy details when you report it.",
             "Back to library",
             VIEW_LIBRARY
         );
