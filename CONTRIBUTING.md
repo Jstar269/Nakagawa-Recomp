@@ -28,7 +28,10 @@ your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.
    label and a milestone: pick the open milestone that fits; each milestone's description says what it holds. If
    GitHub won't let you set them, say in the issue which fit and a maintainer sets them.
 3. **Agree the approach.** For anything bigger than a small fix, comment on the issue first.
-4. **Make your change.** Fork the repository to your personal account and create a branch. One pull request
+4. **Make your change.** Fork the repository to your personal account. Before you branch, bring your fork's `main`
+   up to date (GitHub's **Sync fork** button, then `git fetch origin`): this guide and `AGENTS.md` write
+   `origin/main` for the project's `main`, and in a clone of your fork that is only true after a sync. Then create
+   a branch from `origin/main`. One pull request
    may group related changes, for example several fixes in the same area or a feature with its tests and docs.
    Put unrelated changes in separate pull requests, and say in the description what each change does. Leave
    **Allow edits by maintainers** enabled on the pull request. Maintainers bring your branch
@@ -38,13 +41,13 @@ your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.
 5. **Check it.** Run `make contrib-check` (Linux) or `mingw32-make contrib-check` (Windows, MSYS2 UCRT64 on
    `PATH`). It runs the gates that apply to the files you changed. Add a test for any behaviour you changed,
    and paste the exact commands and results into the pull request.
-6. **Refresh provenance controls.** If you changed files that already have public entries, run
-   `python tools/contrib_refresh.py` (or `make contrib-refresh`) and commit what it stages; usually it
-   stages nothing, because an edit changes no claim. Never hand-edit the three provenance controls:
-   `PUBLIC_EXPORT.json`, `assets/public_provenance_ledger.json` and `assets/public_source_profile.json`. A new test file the [test-file class rule](#new-test-files) covers,
-   or a deleted one the ledger lists under that rule, needs nothing more: the tool publishes it (or drops it) and
-   stages the profile and the ledger. Adding or removing any other file is a new public path: the tool refuses it,
-   so say so in the pull request and a maintainer admits it. The table below lists each refusal.
+6. **Refresh provenance controls.** If you changed files that already have public entries, stage your change
+   (`git add`), run `python tools/contrib_refresh.py` and commit what it stages; usually it stages nothing, because
+   an edit changes no claim. Never hand-edit the three [provenance controls](#provenance-controls). A new test file
+   the [test-file class rule](#new-test-files) covers, or a deleted one the ledger lists under that rule, needs
+   nothing more: the tool publishes it (or drops it) and stages the profile and the ledger. Adding or removing any
+   other file changes the set of public paths: the tool refuses it, so say so in the pull request and a maintainer
+   admits it. [Provenance controls](#provenance-controls) lists each refusal.
 7. **Disclose AI help.** End each commit an AI tool helped produce with one `Assisted-by:` line per tool
    ([how](docs/AI_USAGE.md#disclosing-ai-help-in-commits)), and say so in the pull request. If you work
    with an AI agent, point it at [AGENTS.md](AGENTS.md): its "Where to start" section is written for your agent.
@@ -52,7 +55,7 @@ your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.
    ([Contribution rights](#contribution-rights)).
 9. **Open the pull request.** Fill in the template. Use a draft only while the change is unfinished, and say what is
    left; mark it **Ready for review** as soon as it is finished, with its tests and checks run.
-   A pull request from a fork runs the full checks on every push.
+   Once it is Ready, a pull request from a fork runs the full checks on every push.
    Ask questions in the [Help](https://github.com/Jstar269/nakagawa-recomp/discussions/categories/help) category
    of GitHub Discussions, or comment on the issue you are working on.
 
@@ -74,18 +77,20 @@ you know exactly where it came from and under which licence ([Importing compatib
 ### Importing compatible source
 
 Read this before vendoring or adapting upstream source ([AGENTS.md section 4](AGENTS.md#4-provenance-and-publication)).
-Source under a GPL-3.0-or-later compatible licence (such as FFmpeg, uofw, PPSSPP, JPCSP, MIT, BSD, Apache-2.0, zlib or
-CC0) may be vendored or adapted without a per-import decision only when it is: pinned to an exact upstream revision,
+Source from a project such as FFmpeg, uofw, PPSSPP or JPCSP, or under a licence such as MIT, BSD, Apache-2.0, zlib
+or CC0, when that licence is compatible with GPL-3.0-or-later, may be vendored or adapted without a per-import
+decision only when it is: pinned to an exact upstream revision,
 listed in a `PROVENANCE.md` manifest as byte-identical or LOCAL DELTA, notices kept (adapted files add a modification
 note), credited in `CREDITS.md`, and admitted.
 
 ## Provenance controls
 
-Run `make contrib-refresh`, or leave this to a maintainer. Never edit the three provenance controls by hand. Two of
-them, `PUBLIC_EXPORT.json` and `assets/public_provenance_ledger.json`, are generated from a private trusted ledger
-that contributors don't have; the third, `assets/public_source_profile.json`, changes only through an admission or the
-[test-file class rule](#new-test-files). For each published file, the
-ledger records where it came from and the evidence for that (its classification and evidence). It
+Run `python tools/contrib_refresh.py`, or leave this to a maintainer. Never edit the three provenance controls by
+hand. At landing the maintainer's attestation derives two of them, `PUBLIC_EXPORT.json` and
+`assets/public_provenance_ledger.json`, from a private trusted ledger that contributors don't have; the refresh
+reproduces them from the public controls for an ordinary edit. The third, `assets/public_source_profile.json`,
+changes only through an admission or the [test-file class rule](#new-test-files). For each published file, the
+ledger records its classification (where it came from) and the evidence for it. It
 carries no content hash: the maintainer's **Trusted provenance attestation** regenerates every file's
 SHA-256 from the private authority at landing and compares the committed claims with it, so editing an
 existing file does not change the ledger. The export records what the publication policy decides: the profile, its
@@ -96,14 +101,16 @@ For the ordinary case — you changed the contents of paths that already have pu
 added and removed nothing — run:
 
 ```bash
-make contrib-refresh          # Linux
-mingw32-make contrib-refresh  # Windows (MSYS2 UCRT64 on PATH)
+git add <the files you changed>
+python tools/contrib_refresh.py
 ```
 
-`contrib-refresh` runs `tools/contrib_refresh.py` with `CONTRIB_BASE` as its base ref, which defaults to
-`origin/main`. The base must be an ancestor of HEAD. The script's own default, when run without
-`--base`, is the merge base of HEAD and `origin/main`. On a successful refresh it reports retained claims,
-regenerates the ledger and export, and stages the three controls. Add `CONTRIB_REFRESH_CHECK=--check` to preview changes.
+Run the script directly: without `--base` it measures from the merge base of HEAD and `origin/main`. Stage your
+changes first; with anything unstaged it refuses with `CANDIDATE_INDEX_STALE`. On a successful refresh it reports
+retained claims, regenerates the ledger and export, and stages the three controls. Add `--check` to preview
+changes. The Make target `contrib-refresh` runs the same script with `--base origin/main` (`CONTRIB_BASE`), and the
+base must be an ancestor of HEAD, so the target refuses with `TRUSTED_BASE_NOT_ANCESTOR` once `origin/main` has
+moved past the commit you branched from; use the script then.
 
 The refresh uses the repository's public controls. **Trusted provenance attestation** uses private
 authority records to verify the public provenance controls for the exact candidate.
@@ -125,19 +132,19 @@ is all of these:
   on", "a port of", "same cases as", a project name such as PPSSPP after "from", and the like);
 - not carrying encoded data: no base64 or hex run of 200 characters, no run of 128 escapes, no list of 256 numbers,
   no 400 characters without a space, and no more than 8192 characters of such runs in all;
-- a plain `unittest` module: a `unittest.TestCase` subclass (written `unittest.TestCase`, not through an alias
-  such as `ut`) with a `test` method, and at module level only imports, definitions, simple assignments,
+- a plain `unittest` module: a subclass of `unittest.TestCase` or `IsolatedAsyncioTestCase` (not through a
+  renamed import such as `import unittest as ut`) with a `test` method, and at module level only imports, definitions, simple assignments,
   `sys.path` set-up and an `if __name__ == "__main__":` block that only runs `unittest.main()`, with nothing run at
   import time that calls a helper the module defines, prints, or runs other code;
-- used only by tests: no file other than a test or a document (Markdown, reStructuredText, or plain text under
-  `docs/`) names its module in any letter case (an import, a string, a build or CI line, `CMakeLists.txt`
+- used only by tests: no file other than a test, a document (Markdown, reStructuredText, or plain text under
+  `docs/`), the three provenance controls or `tools/ci_test_weights.json` names its module in any letter case (an import, a string, a build or CI line, `CMakeLists.txt`
   included).
 
 The rule is narrow: it covers a plain new test, not most existing ones. A test a Makefile or workflow runs by
 name, one with an older header, or one that calls its own helpers at import time keeps the per-path route.
 
 The [full rule](docs/PUBLICATION_READINESS.md#the-test-file-class-rule) lists each condition exactly. For such a
-file, stage it and run `make contrib-refresh`: it adds the path to `assets/public_source_profile.json`, writes its
+file, stage it and run `python tools/contrib_refresh.py`: it adds the path to `assets/public_source_profile.json`, writes its
 ledger entry (class `synthetic_fixture`, evidence `test-file class rule`) and stages both. You do not need a
 provenance record, an admission or a policy delta, and **Trusted provenance attestation** passes once the rest of
 the pull request does. Deleting a test the ledger lists under the rule works the same way; deleting a test with a
@@ -149,7 +156,7 @@ rule refuse it, the attestation reports `TEST_RULE_REFUSED`: either that change 
 
 Anything the rule does not cover keeps the per-path route below: native C tests, a test inherited from or ported
 from another project (it keeps that project's notices, so the rule refuses it), test data under `tests/fixtures/`,
-headers, helpers and harnesses. `contrib-refresh` names the rule's reason in its `NEW_PUBLIC_PATH` refusal. The
+headers, helpers and harnesses. The refresh names the rule's reason in its `NEW_PUBLIC_PATH` refusal. The
 rule is part of the trusted attestation, which runs the default branch's copy of it, so a pull request cannot
 change the rule it is judged by. It is a screen, not a proof, and review still applies
 ([what it cannot see](docs/PUBLICATION_READINESS.md#the-test-file-class-rule)).
@@ -164,14 +171,16 @@ refusal.
 | `REMOVED_PUBLIC_PATH` | Your change deletes a path that has a public entry other than a test the ledger lists under the rule (one with no record of its own). | That the path is gone and why; a maintainer withdraws the record. |
 | `POLICY_CHANGED` | The source policy profile itself changed (`assets/public_source_profile.json`) beyond the tests the rule covers. | That you changed the profile and why; profile edits are a maintainer decision. |
 | `UNRESOLVED_ENTRY` | A changed path's public entry still carries no resolved claim. | Which path it is; a maintainer resolves the record. |
-| `CHANGED_PATH_NOT_PUBLIC` | A changed path has no committed public entry in either direction. | Which path it is and where its content came from. |
+| `CHANGED_PATH_NOT_PUBLIC` | A path that exists before and after your change has no entry in the committed ledger. | Which path it is and where its content came from. |
 
 The other codes are about the invocation, not about a path: `CANDIDATE_INDEX_STALE` means you
 have unstaged edits (run `git add`); `TRUSTED_BASE_REQUIRED`, `TRUSTED_BASELINE_MISSING` and
 `TRUSTED_BASE_NOT_ANCESTOR` mean the base commit could not be resolved or is not an ancestor of
-your head (pass `--base <commit>`); `CANDIDATE_TREE_INVALID` means the staged tree could not be
+your head (run the script without `--base`, or pass the merge base as `--base <commit>`); `CANDIDATE_TREE_INVALID` means the staged tree could not be
 read; `GENERATED_LEDGER_INVALID` means the regenerated ledger failed the public ledger's own
-validator, which is a bug in the tool rather than in your change, so report it. Exit codes: 0
+validator, which is a bug in the tool rather than in your change, so report it;
+`CANDIDATE_POLICY_MISSING`, `CANDIDATE_POLICY_INVALID` and `BASE_POLICY_MISSING` mean
+`assets/public_source_profile.json` is absent or unreadable in your tree or in the base, so restore it. Exit codes: 0
 refreshed (or `--check` reported), 1 refused, 2 the verifier rejected an input, 3 the refreshed
 files could not be staged.
 
@@ -202,21 +211,23 @@ tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | Check | What it verifies | If it fails |
 | --- | --- | --- |
 | Classify change | Which areas your change touches, so only relevant jobs run | Rarely fails; ask a maintainer |
-| Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; then, as later steps of the same job, markdownlint when Markdown changed and, on pushes to `main`, manual runs and merge-queue groups, the main smoke | Run `python -m pre_commit run --files <your files>` locally; for the Markdown step, `npx --yes markdownlint-cli2@0.24.1 <file>` |
+| Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; then, as later steps of the same job, markdownlint when Markdown changed and, on pushes to `main`, manual and nightly runs and merge-queue groups, the main smoke | Run `python -m pre_commit run --files <your files>` locally; for the Markdown step, `npx --yes markdownlint-cli2@0.24.1 <file>`. A new file keeps this check red until a maintainer admits it ([What admission means](#what-admission-means-for-your-pull-request)); locally the same finding is only an `ADMISSION_PENDING` warning |
 | Python tooling gates (0–5) | The `tools/` unit tests, split into six shards (five for a recipe-only `Makefile` edit) | Run the failing test module with `python -m unittest tools.<module>` |
-| Native and translation gates | Strict C builds (`-std=c99`/`c11 -Werror`) and runtime selftests on Linux | Compile the changed C file with the flags shown in the log |
+| Native and translation gates (core, translation, gpu, player, routes) | Strict C builds (`-std=c99`/`c11 -Werror`) and runtime selftests on Linux | Compile the changed C file with the flags shown in the log |
 | Windows runtime compile gate (smoke-ladder-fuzz, player, homebrew, routes, cosim, selftests) | The runtime builds with MSYS2 UCRT64 on Windows; each of the six jobs runs its parts one after another | Check Windows-only APIs and headers; the failing step names the part |
 | Trusted provenance attestation | Your change against the private trusted ledger | Provenance mismatches are handled by a maintainer |
 | Fork provenance check | Runs only in a fork, in place of the attestation: the trusted publication audit and public-ledger self-consistency on your exact tree ([docs/FORKING.md](docs/FORKING.md)) | Read the listed findings; the fork's maintainer admits new paths |
-| dependency-review, OSV, CodeQL | Dependency and static security scans | Read the finding; ask if unsure |
-| CodeQL (waiting) | CodeQL runs when a maintainer batches or dispatches the pull request | Nothing: a waiting CodeQL check is not a failure |
+| dependency-review, OSV | Dependency scans | Read the finding; ask if unsure |
+| CodeQL | The static security scan. It runs when a maintainer batches or dispatches the pull request; until then GitHub shows it as expected and waiting | Nothing while it waits: that is not a failure. When it reports, read the finding; ask if unsure |
+| Windows installer build and install check | The Windows installer builds and installs, when the change touches what the installer is built from | Read the failing step in the job log |
 | Public export audit | The publication gates and the public-safe export candidate, which must fail closed without the trusted ledger and leave nothing at the requested path | Read the failing step in the job log. A provenance finding in the publication audit (a missing or unresolved claim) stops the job before the candidate audit, so the step then says it failed for a reason other than the named fail-closed candidate audit; fix that finding first |
 | Guest fixtures built from source | When the Python or Windows gates run: the profile-zero fixture built from source and checked against its digests, its HLE import gate, Nakagawa Font Copy, and the homebrew fixtures the Windows homebrew part runs | Read the failing step in the job log |
-| Main smoke steps of Hygiene and security | The compact import and publication smoke (`tools/import_audit_gate.py`) and the provenance record gap check. They run on pushes to `main`, manual runs and merge-queue groups, and are skipped on pull requests | Run `python tools/import_audit_gate.py` and `python tools/provenance_record_gap.py --check` |
+| Main smoke steps of Hygiene and security | The compact import and publication smoke (`tools/import_audit_gate.py`) and the provenance record gap check. They run on pushes to `main`, manual and nightly runs and merge-queue groups, and are skipped on pull requests | Run `python tools/import_audit_gate.py` and `python tools/provenance_record_gap.py --check` |
 | Android launcher build | The Android launcher builds into an APK with Gradle and the pinned NDK, and the APK carries its native libraries | Read the failing step in the log; [`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md) has the local build |
 | Generated files and repository lints | On a quick run: every generated file is current, the documentation lints and the README image tests pass, format specifiers in the portable core are 32-bit clean, and the tools mypy baseline holds | Run `python tools/regen_all.py --check`, `python -m unittest tools.test_lint_docs`, `python -m unittest tools.test_readme_images`, `python tools/format_portability_check.py` or `python tools/mypy_baseline.py`, whichever the log names |
 | CI quick checks | The aggregate of the quick checks | Fix the failing job it names |
 | CI required | The aggregate of the full checks; skipped on a quick run | Fix the failing job it names |
+| Trusted CI verdict | The status the `main` ruleset requires: `success` only when `CI required` passed on this exact head | Fix the check it names; `pending` after a quick run is expected |
 
 Automated reviewers' comments are advisory, but every review thread must be resolved before a merge (the branch
 ruleset requires it).
@@ -225,7 +236,7 @@ ruleset requires it).
 
 A contribution to Nakagawa Recomp is provided under the project's license, GPL-3.0-or-later (GitHub's Terms of Service, "inbound = outbound"). Every pull request confirms, with a box in the template, that its author wrote the change or has the right to submit it under that license.
 
-A **Developer Certificate of Origin (DCO 1.1)** sign-off is welcome but optional. If you add one, put a sign-off line in every commit of the pull request:
+A **Developer Certificate of Origin (DCO 1.1)** sign-off is welcome but optional. If you add one, sign off each commit as you make it:
 
 ```text
 Signed-off-by: Real Name <email@example.com>
@@ -240,7 +251,7 @@ Signed-off-by: Real Name <email@example.com>
 ## Development setup
 
 Follow the [authoritative development baseline in docs/SETUP.md](docs/SETUP.md), which lists the toolchain. The
-native player is the repository's only user interface.
+native player is the repository's only graphical interface; the command-line tools are for development.
 
 ## Contributing without a game disc
 
@@ -256,7 +267,7 @@ On Linux, activate the [Python 3.15 environment](docs/LINUX_DEVELOPMENT.md#prere
 | Native core | `mingw32-make --no-print-directory native-core-tests` · a few minutes | `make CC=gcc GAME_NAME=ci BUILD_DIR=build/nt-check native-core-tests` · 20 min first run, 16 min on repeat | Exercises the scheduler, memory, GE and UI core. |
 | One Python module | `python -m unittest tools.test_lint_docs` · seconds to a minute | `python -m unittest tools.test_lint_docs` · 10–13 s | Replace `tools.test_lint_docs` with the module that matches your change. |
 | Documentation | `python -m unittest tools.test_lint_docs tools.test_dco_policy` · seconds | `python -m unittest tools.test_lint_docs tools.test_dco_policy` · 10–14 s | Checks the documentation and DCO policy. |
-| Changes since the base | `mingw32-make contrib-check` · about a minute for docs | `make CC=gcc contrib-check` · 7 min for changes to this file and the Linux guide | Runs the gates selected for your changed files (see below). |
+| Changes since the base | `mingw32-make contrib-check` · about a minute for docs | `make contrib-check` · 7 min for changes to this file and the Linux guide | Runs the gates selected for your changed files (see below). |
 
 Windows times are estimates. The Linux times are individual runs on Ubuntu 24.04 under WSL 2
 with a Ryzen 9 5900X (12 cores, 24 threads), Python 3.15.2 and serial Make. Other work was
@@ -277,21 +288,20 @@ landing batch, and on a pull request that runs the full checks. So run only the 
 changed.
 
 What does need your own copy of a game: building or running a title (`tools/nk_manager.ps1 -Action BuildFull` with a
-title manifest, the library sweep, `make verify` and the private-title routes) and matching work in a
+title manifest, the [library sweep](docs/COMPATIBILITY.md#library-sweep-scoreboard), `make verify` and the private-title routes) and matching work in a
 decompilation project. What needs a physical PSP is labelled `needs-psp-hardware` and you can skip it. Issues
 labelled [`no-disc-needed`](https://github.com/Jstar269/nakagawa-recomp/labels/no-disc-needed) are written to be done entirely with the commands above.
 
 ## Make a focused change
 
-- Runtime C: follow `.clang-format`, use the prefix of the directory you work in for public symbols (`sr_` in `src/rt`, `nk_` in `src/core` and `src/ui`) and `s_` for file-static state, and preserve the `CpuState` ABI.
+- Runtime C: follow `.clang-format`, use the prefix of the directory you work in for public symbols (`sr_` in `src/rt`, `nk_` in `src/core` and `src/ui`), `h_` for an HLE handler and `s_` for file-static state, and preserve the `CpuState` ABI.
 - Python: follow `pyproject.toml`; update or add a focused test when changing codegen/tooling behavior.
 - Documentation: update the maintained document, not an archived investigation. Keep `docs/STATUS.md`
   concise and link the canonical GitHub issue. When adding a confirmed defect or known limitation,
-  update the canonical issue and its `docs/STATUS.md` status entry in the same change when applicable;
+  update the canonical issue, and `docs/STATUS.md` when that page names the area, in the same change;
   label hypotheses and informational notes explicitly.
 - Preserve existing SPDX, copyright, and provenance notices. For a new file, use an SPDX identifier only when its origin/license are actually known; do not invent a copyright owner or provenance claim.
-- For project-authored source, use `GPL-3.0-or-later`; for inherited/upstream-derived source, preserve the SPDX identifier and notices required by its provenance record.
-- Prefer general behavior/correctness fixes over address-specific compatibility overrides. Any unavoidable game-specific behavior needs evidence, a regression/route, and a retirement criterion.
+- Keep the core generic ([AGENTS.md section 6](AGENTS.md#6-correctness-and-evidence)): no title-specific branch, title-keyed override or guest address in `src/rt/` or generic `tools/` code. Behavior one game needs goes in its manifest, with evidence, a regression or route, and a retirement criterion.
 
 ### Launcher strings
 
@@ -328,8 +338,8 @@ A changed C file that a vendored folder's
 `PROVENANCE.md` lists as imported upstream code (byte-identical or a LOCAL DELTA, in the FFmpeg
 subsets under `src/rt/` or in libchdr) is compiled with the flags the build uses for that folder
 instead, so upstream's own warnings do not fail it; project files in those folders keep the strict
-line. It finishes in minutes, and a documentation
-change usually takes seconds. It is a *subset*: `make check` and `make readiness` remain the
+line. It finishes in minutes; a documentation
+change takes about a minute. It is a *subset*: `make check` and `make readiness` remain the
 authoritative gates, and CI still runs the hosted matrix.
 
 For Markdown, `contrib-check` runs the version of `markdownlint-cli2` pinned in the hosted workflow.
@@ -378,7 +388,7 @@ example, building an HLE manifest reads the hardware evidence page.
 A class on that list is left out unless a string in its code names the changed page, it subclasses a
 class that runs, or it names one; a page named only in a comment selects the module as before, but
 then only the classes not on that list run. The player package route's build class is the one on
-that list there, so a change to `README.md` or a release page no longer rebuilds the player. A page
+that list there, so a change to `README.md` or a release page does not rebuild the player. A page
 never widens what a source change may leave out: when the change also touches a file under `src/` or
 `tests/native/`, a class on the document list stays out only if the source review lets that change
 drop it too, so a page beside a player source still rebuilds the player.
@@ -429,7 +439,7 @@ What the Python step does not stop or catch:
   ends normally is not reported; and on Linux and macOS that stop signals the module's process group
   after its first process has exited, so it could in principle reach a new group that reused the id.
 
-It is a local pre-push helper with its own smaller gate set — not a representation of the hosted
+`contrib-check` is a local pre-push helper with its own smaller gate set — not a representation of the hosted
 matrix, and not evidence that a pull request is ready to merge. A green `contrib-check` does **not**
 stand in for:
 
@@ -461,14 +471,14 @@ In `contrib-check`'s output, every gate reports one of these outcomes, and they 
 
 The helper uses the hosted classifier in `tools/ci_paths.py` and selects its own local gates and Python
 test modules. Set `CONTRIB_BASE` to measure against a different base
-(`CONTRIB_BASE=upstream/main make contrib-check`).
+(`make contrib-check CONTRIB_BASE=upstream/main`; `mingw32-make` on Windows).
 
 ### The full gates
 
 Run checks proportional to the change:
 
 ```powershell
-.\tools\nk_manager.ps1 -Action Test  # uses the public synthetic manifest by default
+.\tools\nk_manager.ps1 -Action Test  # Windows only (PowerShell); uses the public synthetic manifest by default
 mingw32-make --no-print-directory native-core-tests  # runtime change
 mingw32-make --no-print-directory display-smoke      # codegen/pipeline change: full build of a synthetic fixture, no game needed
 python -m unittest tools.test_<name>                 # each Python test module that matches a file you changed
@@ -489,7 +499,7 @@ focused gate for each changed surface first:
 | FPU/VFPU conversion | relevant `tools/test_*fpu*.py` plus `fp-convert-selftest`/`vfpu-interp-selftest` |
 | publication/provenance | `tools/policy_sync.py`, both publication-audit legs (the command above, with and without `--worktree`), and `tools/modified_file_notice_audit.py` |
 | docs and agent policy | `python -m unittest tools.test_lint_docs tools.test_dco_policy`, markdownlint (below), and `python tools/audit_public_issue_links.py` |
-| workflow/configuration | `tools/test_ci_paths.py`, pre-commit, and the full applicable hosted matrix on its own head; while `NK_CI_TIERS` is `on`, its reviewer adds the `ci-full-matrix` label for that |
+| workflow/configuration | `tools/test_ci_paths.py`, pre-commit, and the full applicable hosted matrix on its own head: a fork's pull request runs it on every push once Ready, and for a branch of this repository a maintainer adds the `ci-full-matrix` label ([Quick and full checks](docs/CI.md#quick-and-full-checks)). A change to a CI-protected file (workflows, `.pre-commit-config.yaml`, `tools/requirements-lock.txt`, the CI and publication-gate tools; the `CI_CHANGE_UNAPPROVED` row in [Trusted CI verdict](docs/CI.md#trusted-ci-verdict) is the list) fails `Trusted CI verdict` until the maintainer approves it ("Approving a CI change" in that section): say in the pull request that it needs that approval |
 | LLE CPU / domain modes | `tools/test_cpu_lle.py`, `tools/test_domain_mode.py`, then `mingw32-make native-core-tests` |
 
 The whole Python suite
@@ -501,8 +511,8 @@ when hosted CI cannot
 To rebuild a game you own, pass its local title manifest:
 `.\tools\nk_manager.ps1 -Action BuildFast -TitleManifest <your manifest> -GameName <name>` for a runtime-only change, or
 `-Action BuildFull` after a codegen or pipeline change ([docs/SETUP.md](docs/SETUP.md#3-build)). The repository
-carries one retail manifest, Hot Shots Tennis (`assets/titles/hst-ucus98701.json`); a manifest for any other
-retail game stays local unless a maintainer admits it as a public path.
+carries a retail manifest only where a maintainer admitted one (Hot Shots Tennis,
+`assets/titles/hst-ucus98701.json`); a manifest for any other retail game stays local.
 
 Pass `--worktree` when auditing by hand: it reads the bytes on disk. The bare `--tracked-only`
 form reads staged Git blobs, which is correct for the pre-commit hook (it stashes unstaged
@@ -537,8 +547,7 @@ audits the index, not each pushed commit, and a pushed branch is public, so only
 checks every commit before it can leave the machine.
 
 The external-oracle `make verify` path requires inputs that are intentionally not in the repository.
-When those inputs are unavailable, report the gate as blocked/unavailable rather than treating it as
-a pass.
+When those inputs are unavailable, report the gate as `BLOCKED` or `NOT_RUN`, never as a pass.
 
 ### What admission means for your pull request
 
@@ -552,7 +561,7 @@ directory's `PROVENANCE.md` must move to LOCAL DELTA, which needs a new admissio
 tool checks the new files against the whitespace, end-of-file, line-ending and byte-order-mark hook rules. It
 refuses if a hook would change a byte. Run `python -m pre_commit run --files <new files>` and commit what it
 changes before asking for admission. The
-maintainer then runs or asks you to run `make contrib-refresh` and commit what it stages. The **Trusted provenance
+maintainer then runs or asks you to run `python tools/contrib_refresh.py` and commit what it stages. The **Trusted provenance
 attestation** and **Hygiene and security** checks stay red until the admission, which is expected: a pull request
 that is otherwise green with only these two red is ready for review. Edits to existing files need no admission. Until
 the admission, the local commit and push hooks let the commit and the push go ahead and print an `ADMISSION_PENDING`
@@ -590,8 +599,9 @@ is no longer used.
 - **Selecting.** A new dependency must be maintained, under a licence compatible with GPL-3.0-or-later, and
   worth more than writing the code; prefer the standard library and existing dependencies. Upstream code is
   vendored only under [Importing compatible source](#importing-compatible-source) (pinned revision, `PROVENANCE.md`, licence kept).
-- **Obtaining.** Python packages come from the hash-pinned
-  [`tools/requirements-lock.txt`](tools/requirements-lock.txt) (`pip install --require-hashes`); the PSP
+- **Obtaining.** The project's Python build and lint packages come from the hash-pinned
+  [`tools/requirements-lock.txt`](tools/requirements-lock.txt) (`python -m pip install --require-hashes -r tools/requirements-lock.txt`); `pre-commit`
+  itself is installed separately ([The full gates](#the-full-gates)), and hosted CI pins it in the workflow; the PSP
   toolchain from the release and SHA-256 pinned in
   [`assets/upstream/pspdev.lock.json`](assets/upstream/pspdev.lock.json); GitHub Actions by full commit SHA.
 - **Tracking.** Dependabot, GitHub dependency review and OSV-Scanner flag outdated or vulnerable
@@ -600,9 +610,11 @@ is no longer used.
 ## Pull requests
 
 Use a descriptive branch and commit message, and fill in the
-[pull request template](.github/PULL_REQUEST_TEMPLATE.md): it is the checklist. A pull request that finishes its
-issue says `Closes #123` in its body; `Tracks #123` is only for an issue that stays open after it lands, such as an
-umbrella. Update the linked `docs/STATUS.md` status when the current milestone materially changes.
+[pull request template](.github/PULL_REQUEST_TEMPLATE.md): it is the checklist. Whether the body says `Closes #123`
+or `Tracks #123` is [AGENTS.md section 10](AGENTS.md#10-pr-and-integration-authorization)'s rule
+([why the body](#after-your-pull-request-lands)). Update `docs/STATUS.md` only when your change alters something it
+states (a work area, the execution-contract state or a record of a past closure); issue and milestone state live on
+GitHub.
 
 A partial PR does not close an issue merely because CI is green. Record which acceptance criteria
 remain unresolved in the issue/PR discussion.
@@ -612,13 +624,14 @@ remain unresolved in the issue/PR discussion.
 [AGENTS.md section 10](AGENTS.md#10-pr-and-integration-authorization) points here; these rules bind every pull request.
 
 - Open a Draft after the first valid commit and mark it Ready once it is finished, with its tests and checks run and
-  its template filled. A finished pull request never stays a Draft, and a Draft is never batched. Hosted CI runs the
+  its template filled. A contributor's agent leaves Ready to the person. A finished pull request never stays a Draft, and a Draft is never batched. Hosted CI runs the
   quick checks on a Draft and the full checks before a head lands
   ([Quick and full checks](docs/CI.md#quick-and-full-checks)).
 - Ready means finished, not approved. A correction after Ready is pushed to the same pull request, which stays Ready:
-  the new head needs its hosted checks passing again for its tier and, when the correction is substantive (resolving
-  a real conflict in content that is not generated included), a fresh review of that head; a pull request already
-  handed to integration is taken back until then. A clean merge of `main`, or one whose conflicts are only generated
+  the new head needs its hosted checks passing again (the quick checks, or the full checks if it ran them:
+  [Quick and full checks](docs/CI.md#quick-and-full-checks)) and, when the correction is substantive (resolving
+  a real conflict in content that is not generated included), a fresh review of that head; a pull request the
+  maintainer has already queued for landing is taken out of the queue until then. A clean merge of `main`, or one whose conflicts are only generated
   content, by the author or the integrator, is not a substantive correction.
 
 ### After your pull request lands
@@ -634,7 +647,8 @@ file already matches. Do not open one: it would only repeat what landed.
   alone is merged, and the integrator closes it after a batch landing, which leaves the pull request closed rather
   than merged.
 - To check that your change is in, look for its commit on `main`, whose subject ends with the pull request's
-  number: `git fetch origin`, then `git log origin/main --oneline --grep "(#123)"` with your number.
+  number: `git fetch origin` (in a clone of your fork, sync the fork first), then
+  `git log origin/main --oneline --grep "(#123)"` with your number.
 - Delete the branch, and start your next change from freshly fetched `origin/main`.
 
 Follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) in all project spaces, including Discussions. Report

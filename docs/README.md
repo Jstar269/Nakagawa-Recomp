@@ -40,13 +40,13 @@ Each row is something you are about to do. Find yours and read what it points to
 | Compare GCC and Clang on the synthetic generated-C corpus | [`COMPILER_COMPARISON.md`](COMPILER_COMPARISON.md) |
 | Qualify a public title through the native player | [`TITLE_TESTING.md`](TITLE_TESTING.md) |
 | Find out what a failure code means, or add one | [`FAILURE_CODES.md`](FAILURE_CODES.md) — every code a report, tool or the player emits, by pipeline stage |
-| Change what the launcher or the in-game overlay draws (a colour, size, screen or message) | [`PLAYER_UI_DESIGN.md`](PLAYER_UI_DESIGN.md) — the tokens with their source symbols, the contrast pairs and the checklist; `tests/native/test_player_ui.py` keeps its token record and the source in step |
+| Change what the launcher or the in-game overlay draws (a colour, size, screen or message) | [`PLAYER_UI_DESIGN.md`](PLAYER_UI_DESIGN.md) — the tokens with their source symbols, the contrast pairs and the checklist; `tests/native/test_player_ui.py` keeps its token record and the source in step; [`../ACCESSIBILITY.md`](../ACCESSIBILITY.md#contributing-accessibly) lists what to check, and which tables to update when a change adds or removes a barrier |
 | Find your way around the code for the first time | [`CODE_TOUR.md`](CODE_TOUR.md) — one game from disc image to a frame on screen, file by file |
 | Change runtime, codegen, or the two-phase build | [`ARCHITECTURE.md`](ARCHITECTURE.md) |
 | Pick up work, or check whether something is already known | [`STATUS.md`](STATUS.md) (live GitHub Issues win) |
 | Check what may be committed (game titles and disc IDs yes; game data, keys and firmware no) or how firmware and the user's own console files are handled | [`../AGENTS.md`](../AGENTS.md) — Hard limits and section 5; [`SETUP.md`](SETUP.md#system-fonts) for the user-supplied fonts and [`SETUP.md`](SETUP.md#your-own-firmware) for the user's own firmware |
 | Reopen a design choice that looks settled | [`decisions/README.md`](decisions/README.md) — one-page records of decisions already made, with their reasons |
-| **Add a tracked file that did not exist before** | [`PROVENANCE_MERGE_GATE.md`](PROVENANCE_MERGE_GATE.md) — a new implementation path needs its *own* record; blanket records such as `tools/*` are deliberately inert and will not cover it |
+| **Add a tracked file that did not exist before** | [What admission means for your pull request](../CONTRIBUTING.md#what-admission-means-for-your-pull-request) — what to write in the pull request and which checks stay red until the maintainer admits the file; [`PROVENANCE_MERGE_GATE.md`](PROVENANCE_MERGE_GATE.md) says why: a new implementation path needs its *own* record, and blanket records such as `tools/*` are deliberately inert |
 | **Change a `*_posix.c` / `*_win32.c` pair, or code behind a `!_WIN32` guard** | [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md) — hosted CI compiles the POSIX backend on Linux; a Windows-green change can still fail there |
 | Change what the public tree ships | [`PUBLICATION_READINESS.md`](PUBLICATION_READINESS.md), [`PUBLIC_SOURCE_PROFILE.md`](PUBLIC_SOURCE_PROFILE.md) |
 | Touch provenance, notices, or attribution | [`NOTICE.md`](../NOTICE.md), [`../assets/public_provenance_ledger.json`](../assets/public_provenance_ledger.json), [`provenance/INDEPENDENCE_MODEL.md`](provenance/INDEPENDENCE_MODEL.md) |
@@ -151,8 +151,8 @@ a target and what isn't built yet.
   v0.0.2 release, kept as released.
 - [`RELEASE_NOTES_v0.0.1.md`](RELEASE_NOTES_v0.0.1.md) — the notes of the
   v0.0.1 release, kept as released.
-- [`RELEASE_SIGNING.md`](RELEASE_SIGNING.md) — the owner's update-signing key and
-  how each release's checksum file is signed for the player's update download.
+- [`RELEASE_SIGNING.md`](RELEASE_SIGNING.md) — the two update-signing keys and
+  how the maintainer signs each release's checksum file for the player's update download.
 
 ## Archive
 
@@ -168,7 +168,7 @@ history lives in git, so nothing is deleted.
   retained as historical evidence.
 - [`archive/TITLE_MANAGER_DECOUPLING.md`](archive/TITLE_MANAGER_DECOUPLING.md) —
   the completed decoupling of `nk_manager` from legacy HST entry points
-  (issues #196/#338, both closed).
+  (issues #196 and #338).
 - [`archive/TOOLCHAIN_BASELINE_2026-08.md`](archive/TOOLCHAIN_BASELINE_2026-08.md) —
   dated August 2026 toolchain capture; live manifests, `SETUP.md` and the
   environment doctor are authoritative for current versions.
@@ -188,7 +188,7 @@ history lives in git, so nothing is deleted.
   code is no longer rewritten only to make it original.
 - [`cleanroom/SCHED_SPEC.md`](cleanroom/SCHED_SPEC.md) specifies scheduler
   behaviour. It was written for a rewrite that is no longer planned
-  ([#340](https://github.com/Jstar269/nakagawa-recomp/issues/340) was closed as not planned); it stays as a behaviour reference, and the
+  ([#340](https://github.com/Jstar269/nakagawa-recomp/issues/340)); it stays as a behaviour reference, and the
   derived scheduler is the shipped code.
 - [`cleanroom/PRX_LOADER_SPEC.md`](cleanroom/PRX_LOADER_SPEC.md) specifies the
   runtime PSP module (PRX) loader. It was written for rewrite unit G3,
@@ -282,10 +282,10 @@ Every substantial document carries one status.
 | `RELEASE_NOTES_v0.0.3.md` | HISTORICAL | Notes of the v0.0.3 release, kept as released |
 | `RELEASE_NOTES_v0.0.2.md` | HISTORICAL | Notes of the v0.0.2 release, kept as released |
 | `RELEASE_NOTES_v0.0.1.md` | HISTORICAL | Notes of the v0.0.1 release, kept as released |
-| `RELEASE_SIGNING.md` | CURRENT | Update-signing key procedure (minisign, offline) and what the player checks before an update download |
+| `RELEASE_SIGNING.md` | CURRENT | Update-signing procedure for the two keys (minisign, offline) and what the player checks before an update download |
 | `NATIVE_PLAYER_ARCHITECTURE.md` | CURRENT | Maintained native-shell architecture; the wizard's bounded ISO/XB staging exists and the player decrypts the user's own disc locally and checks it against Redump's PSP list, while one-click play without compiling on the user's PC is not built and is marked inline |
 | `PLAYER_UI_DESIGN.md` | CURRENT | Player UI design system for the default launcher: tokens, components, states, messages, contrast with its known shortfalls, the screen specs C6-C8 build against, and a machine-readable token record the player UI tests check against the source |
-| `ONLINE_FEATURES.md` | DRAFT | Design for the launcher's opt-in online mode (update check, news, user-sent reports) and developer mode, asked in the setup wizard; the switches, the wizard step, the developer log panel, the update check and Discord status are built; news and in-player reports are not |
+| `ONLINE_FEATURES.md` | DRAFT | Design for the launcher's opt-in online mode (update check, news, user-sent reports) and developer mode, asked in the setup wizard; its Status line says which parts are built |
 | `AOT_PRODUCTIZATION_ARCHITECTURE.md` | CURRENT | Maintained evaluation of end-user recompilation routes A-G; the zero-toolchain recommended routes remain unimplemented |
 | `RUNTIME_PACKAGING_ARCHITECTURE.md` | CURRENT | Maintained process-isolation decision record; installers and one-click end-user preparation remain unbuilt |
 | `ISO_ONLY_GAP_ANALYSIS.md` | CURRENT | Maintained LLE gap analysis; existing bounded ISO helpers and the remaining retail-preparation stages are distinguished inline |
@@ -324,10 +324,11 @@ read it for intent, never cite it as capability or as built state.
 These facts must not be hand-maintained in prose — Generate, Link, or Remove,
 preferring removal when the duplicate adds no value:
 
-- issue open/closed state: link the live issue, never restate its state
-  (`STATUS.md` carries no state labels; `audit_public_issue_links.py`
+- issue open/closed state: link the live issue and never restate its state as
+  current. `STATUS.md` names a closed item only under "Records of past closures",
+  to say what the closure established; `audit_public_issue_links.py`
   fails a Live work areas clause that says work remains but cites a closed
-  item, and a `STATUS.md` without that section);
+  item, and a `STATUS.md` without that section;
 - HLE address/site/bucket and compatibility-override counts: cite
   `tools/test_compat_manifest.py` over `tools/compat_overrides.py`;
 - HLE registration-class and semantic-status counts (dedicated, fake-success,

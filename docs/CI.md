@@ -1243,8 +1243,11 @@ run in a fixed order:
 | recomp helper inventory | `tools/recomp_helper_inventory.py` | `docs/RECOMP_HELPER_INVENTORY.md` |
 | NID name table | `tools/gen_nidnames.py` | `src/rt/nid_names.h` |
 | HLE baseline and census block | `tools/hle_manifest.py` | `tools/import_audit_baseline.json`, the generated block in `docs/HLE_AND_WORKAROUND_INVENTORY.md` |
+| HLE and VFPU verification ledger | `tools/verification_ledger.py` | `docs/HLE_COVERAGE.md`, `src/rt/hle_evidence.h` |
 | waits census | `tools/waits_census.py` | `docs/PSP_INTR_WAITS_CENSUS.md` |
 | public title catalog | `tools/title_catalog_codegen.py` | `src/core/generated/nk_title_catalog.{h,c}` |
+| nk_ui embedded assets | `tools/gen_ui_assets.py` | `src/ui/nk_ui_assets.c` |
+| Love All credits table | `tools/gen_credits_table.py` | `src/player/ui/love_all_credits.c` |
 | PGF golden vectors | `tools/test_pgf_validate_parity.py --regenerate` | `tests/native/pgf_golden_vectors.h` |
 | provenance controls (last) | `tools/contrib_refresh.py` | `assets/public_provenance_ledger.json`, `PUBLIC_EXPORT.json` |
 
@@ -2010,7 +2013,10 @@ have their own route below.
 ## Merging regenerated files
 
 [`AGENTS.md` section 10](../AGENTS.md#10-pr-and-integration-authorization) sends anyone about to merge `main`, or to
-resolve a conflict in generated content, here; it holds the rules, and this section the mechanics. The integrator may
+resolve a conflict in generated content, here. These rules are part of that policy. Generated content is the three
+provenance controls (section 4 of `AGENTS.md`) and what `python tools/regen_all.py --list` names; the outputs it marks
+skipped stay the author's. A merge of `main` preserves newer-main behavior, regenerates only the controls it requires,
+reruns the affected gates and freezes the exact head. The rest of this section is the mechanics. The integrator may
 merge `main` into a handed-off pull request, resolve its generated-content conflicts and refresh its controls to
 produce a head hosted CI can test. It lands only a head, a landing batch's or the pull request's own, whose full
 required hosted CI is green. GitHub runs no CI on a conflicting pull request, so until then the evidence is the

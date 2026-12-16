@@ -1,6 +1,6 @@
 # Public title manifests
 
-Files in this directory are source-owned configuration. They may identify a supported title or fixture and describe load policy, module names, public runtime requirements, and synthetic verification profiles.
+Files in this directory are source-owned configuration. They may identify a supported title or fixture and describe load policy, module names, addresses in the title's executable (load addresses, extra executable spans, runtime bindings), public runtime requirements, and synthetic verification profiles.
 
 They must not contain:
 

@@ -4,7 +4,7 @@ Nakagawa Recomp turns a PSP game into a native Windows program you play with the
 people with disabilities, and people who use assistive technology, to be able to set the player up, use it and
 contribute to it. This page says what is true today, including what is missing, and how to tell us about a barrier.
 
-It describes the `main` branch. The v0.0.4 release is older, so a change made since may not be in it.
+It describes the `main` branch. The latest release is older, so a change made since may not be in it.
 The code and tests are the authority: where this page and the code disagree, the code is current, and a report that
 says so is welcome.
 
@@ -22,7 +22,8 @@ written design system, [`docs/PLAYER_UI_DESIGN.md`](docs/PLAYER_UI_DESIGN.md). I
   `◆` experimental, `?` untested), then a colour.
 - **Contrast.** Text is at least 4.5:1 against its background, except text marked disabled and fine print, which the
   design reserves for non-essential use.
-- **Targets.** Buttons and rows are at least 44 pixels high.
+- **Targets.** Buttons and rows are at least 44 pixels high, except the small controls the design names (34 pixels:
+  the library's heading-row buttons and the on-screen keyboard's keys).
 - **Nothing needs motion to be understood.**
 - **Plain words.** Messages say what happened and what to do, and the player names what it cannot do instead of
   pretending.
@@ -143,9 +144,11 @@ If you change the launcher, please:
 2. Keep every action reachable with the D-pad and two buttons, keep focus visible, and register new controls with the
    focus system.
 3. Never use colour as the only signal: add a word or a shape.
-4. Keep targets at least 44 pixels high and text at least 4.5:1, except text the design marks disabled.
+4. Keep targets at least 44 pixels high (the design's small controls, 34 pixels, are the only exception) and text at
+   least 4.5:1, except text the design marks disabled or fine print.
 5. Make motion optional: honour *Reduce motion* and never require an animation to be understood.
-6. Run `mingw32-make nk-ui-player-screens-selftest`, and say in the pull request why any golden file changed.
+6. Run `mingw32-make nk-ui-player-screens-selftest` (Linux: `make CC=gcc nk-ui-player-screens-selftest`), and say in
+   the pull request why any golden file under `tests/fixtures/nk_ui/` changed.
 7. Look at the screen with the keyboard alone, then with a controller alone, before you ask for review.
 
 If you change documentation: keep heading levels in order, give links descriptive text, give images alternative

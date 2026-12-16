@@ -712,10 +712,11 @@ line to `PATH`; see [PATH order](#path-order).
 
 Some folders hold a second copy of a tool that the build also calls, so the order of `PATH` matters.
 
-- **MSYS2's Python.** `C:\msys64\ucrt64\bin` may contain Python 3.14.8, which the tooling accepts but
+- **MSYS2's Python.** `C:\msys64\ucrt64\bin` may contain MSYS2's own Python, a version the tooling may accept but
   CI does not use; the default is CPython 3.15.x. Run Python tooling with the Windows CPython installed
   from python.org. Before building from a UCRT64 shell, set `PYTHON` to that interpreter's full path
-  (for example, `C:/path/to/Python315/python.exe`); Make recipes and the player package builder use
+  (`export PYTHON=C:/path/to/Python315/python.exe`, or `mingw32-make PYTHON=C:/path/to/Python315/python.exe <target>`
+  for one build); Make recipes and the player package builder use
   that explicit path even when MSYS2 is first on `PATH`. Run direct tooling commands through the
   same `PYTHON` path. Install the declared Python tooling dependencies before adding MSYS2 to `PATH`.
 - **The player's package build.** BUILD PACKAGE puts one UCRT64 toolchain's `bin` in front of the build
@@ -938,7 +939,11 @@ A PSN release of a UMD game (an `EBOOT.PBP` whose `DATA.PSAR` is an NPUMDIMG dis
 
 Not available yet. Until [#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143) lands, the player has no firmware route and refuses PSP system software as [Encrypted executables](#encrypted-executables) describes. The first slice will be Experimental and opt-in.
 
-The rule is in [AGENTS.md section 5](../AGENTS.md#5-private-and-public-boundaries). In short, as PPSSPP 2.0 does: firmware you obtain yourself, from your own PSP updater file or the update folder of a game disc you added, may be decrypted on your PC into your own firmware folder and kept there, and its modules may run as guest code; the code built from them stays in your build folder, like the code built from your game. You start an install yourself with **Add firmware**, and that includes taking only the fonts from a disc's updater. An automatic install or font extraction from a game disc would be a separate setting, documented here if the maintainer enables it. Nakagawa never downloads firmware and never bundles, uploads or shares it or anything made from it. A value tied to your console, such as its Fuse ID, comes only from you. The boot loader (IPL) is never decrypted or run: an install skips the updater's IPL entries. Nothing writes to a real PSP's NAND or idStorage.
+[AGENTS.md section 5](../AGENTS.md#5-private-and-public-boundaries) holds the firmware rule and points here for what it covers; the next paragraph is part of that policy and binds every firmware change.
+
+The line is PPSSPP 2.0's own line, and no further. For firmware the user obtains, from the user's own updater file or the update folder of a game disc the user added, the project may: decrypt it locally into a private per-user firmware folder, where it stays, as PPSSPP 2.0 keeps an installed firmware in a folder of its own; run its modules as guest code, the firmware's own idStorage driver among them when the user's XMB starts, with the code generated from them kept in the user's private build folder like a game's; carry in public source the key tables of the classes PPSSPP 2.0 carries (the firmware's, and the DRM BB and DNAS keys of a game's own patches), and no key PPSSPP 2.0 does not carry; read a dump that needs the user's own Fuse ID, which only the user supplies; run custom-firmware modules the user supplies; and run the user's own XMB, PS1 games through the firmware's emulator, and UMD video and music. An install never decrypts or runs the updater's boot-loader (IPL) entries. An install, a fonts-only extraction from a disc's updater included, starts from an explicit user action (**Add firmware**). Installing or extracting from a game disc automatically is a separate opt-in, documented on its own, that the maintainer enables.
+
+In short, as PPSSPP 2.0 does: firmware you obtain yourself, from your own PSP updater file or the update folder of a game disc you added, may be decrypted on your PC into your own firmware folder and kept there, and its modules may run as guest code; the code built from them stays in your build folder, like the code built from your game. You start an install yourself with **Add firmware**, and that includes taking only the fonts from a disc's updater. An automatic install or font extraction from a game disc would be a separate setting, documented here if the maintainer enables it. Nakagawa never downloads firmware and never bundles, uploads or shares it or anything made from it. A value tied to your console, such as its Fuse ID, comes only from you. The boot loader (IPL) is never decrypted or run: an install skips the updater's IPL entries. Nothing writes to a real PSP's NAND or idStorage.
 
 When the firmware route lands, this section becomes its boundary, as [Encrypted executables](#encrypted-executables) is the game route's.
 
@@ -2042,7 +2047,7 @@ errors. Failures returned by the startup check worker go to the developer log.
 
 There is no telemetry or crash upload. The `network_mode` entry in
 `settings.json` is reserved and always reads `"offline"`; a build treats any other value as
-offline. `tools/test_prereq_fetcher.py` fails if shipped code outside the explicit egress allowlist
+offline. `tools/test_prereq_fetcher.py` fails if C code under `src/` or Python under `tools/` outside the explicit egress allowlist
 (`package_builder.c`, `prereq_fetcher.py`, opt-in `nk_adhoc_relay_client.c` and the other modules it
 names) uses a network API, if a pinned download, update check, cover art host, shipped relay preset or
 other opt-in feature names a host or port not listed in this section, or if new code calls the native
@@ -2060,16 +2065,24 @@ never passes those options.
 #### Adding an opt-in host or feature
 
 This is the checklist [AGENTS.md section 5](../AGENTS.md#5-private-and-public-boundaries) points to; it binds every
-network change to the player or runtime. The maintainer approves opt-in network features in principle
-(#1139, #1316, #2632); that does not authorize an upload, or any connection before the player has opted in to the
-feature, each of which needs its own maintainer decision. A host that an approved opt-in feature needs may be
-added without a separate decision when all of this holds: it is contacted only after that feature's opt-in; it
-receives nothing beyond what the feature's consent text names; and the pull request names the host and lists it
-in the feature's public issue, its consent text, `docs/SETUP.md` Network use and the allowlist test
-`tools/test_prereq_fetcher.py`. A first-run question may offer a documented opt-in feature: nothing connects
-before the player answers, and no answer means off. Each feature's public issue must name its hosts, payload,
-consent and data boundaries; before it ships it is off by default, listed in `docs/SETUP.md` Network use and in
-the allowlist test. Anything outside this checklist needs a maintainer decision.
+network change to the player or runtime.
+
+- `AGENTS.md` section 5 names what nothing uploads (game code or data, decrypted modules, packages, saves, guest
+  memory, anything built from a user's game) and allows no telemetry. No decision under this checklist allows
+  one of those.
+- The maintainer approves opt-in network features in principle (#1139, #1316, #2632). That does not authorize
+  any other upload, or any connection before the player has opted in to the feature: each needs its own
+  maintainer decision.
+- A host that an approved opt-in feature needs may be added without a separate decision when all of this holds:
+  it is contacted only after that feature's opt-in; it receives nothing beyond what the feature's consent text
+  names; and the pull request names the host and lists it in the feature's public issue, its consent text,
+  `docs/SETUP.md` Network use and the allowlist test `tools/test_prereq_fetcher.py`.
+- A first-run question may offer a documented opt-in feature: nothing connects before the player answers, and no
+  answer means off.
+- Each feature's public issue must name its hosts, payload, consent and data boundaries; before it ships it is
+  off by default, listed in `docs/SETUP.md` Network use and in the allowlist test.
+- Tests make no network connection.
+- Anything outside this checklist needs a maintainer decision.
 
 ### Build lifecycle and cleanup targets
 

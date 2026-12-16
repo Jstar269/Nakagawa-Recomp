@@ -93,5 +93,5 @@ reports the modelled scheduler state, but its run clock is the host scheduler's 
 thread-preemption and release counters are not measured PSP behaviour yet. The profile-zero production
 ladder and its second-title checks are described under #309.
 
-PSPDEV/PSPSDK is BSD-licensed. Any demo image or package you share that contains linked PSPSDK library code must carry
+PSPSDK is BSD-licensed (BSD-3-Clause). Any demo image or package you share that contains linked PSPSDK library code must carry
 the applicable copyright and licence notice; generated build output does not replace that notice.

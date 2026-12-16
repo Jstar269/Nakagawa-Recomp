@@ -6,18 +6,19 @@ licensing and provenance.
 
 ## Information boundaries
 
-- Never send proprietary game or firmware files, decrypted modules, extracted assets, oracle
-  traces, raw memory/framebuffer dumps, credentials, private keys, private vulnerability reports,
-  or embargoed material to any AI service other than the agent doing the authorized task in your
-  private workspace ([AGENTS.md](../AGENTS.md#hard-limits): the clause under the first two limits, and
-  Section 3).
+- Nothing the first two [hard limits](../AGENTS.md#hard-limits) name (game data, keys and credentials, private
+  captures such as oracle traces and memory or framebuffer dumps), no firmware file, and no private vulnerability
+  report or embargoed material, goes to any AI service other than the agent doing the authorized task in your private
+  workspace (the clause under those two limits, and Section 3).
 - Keep authorized game inputs local. When assistance is needed, provide the smallest sanitized
   source excerpt or diagnostic message that demonstrates the problem.
 - Remove usernames, absolute paths, account details, tokens, and unrelated log content before
   sharing a diagnostic excerpt.
 - Diagnostic bundles that contain local databases, execution telemetry, extracted game inventory, or similar title-derived information are PRIVATE DIAGNOSTIC DATA. Do not upload them to public AI services, issue trackers, or public repositories.
-- Follow the provider and organization policies that apply to the chosen tool. Prefer approved
-  local or private processing when the task necessarily touches non-public inputs.
+- Follow the provider and organization policies that apply to the chosen tool; this repository's contribution and
+  disclosure rules ([AGENTS.md](../AGENTS.md), [CONTRIBUTING.md](../CONTRIBUTING.md), [NOTICE.md](../NOTICE.md),
+  [SECURITY.md](../SECURITY.md)) apply as well. Prefer approved local or private processing when the task
+  necessarily touches non-public inputs.
 
 ## Review and provenance
 
@@ -27,10 +28,8 @@ licensing and provenance.
 - Preserve SPDX identifiers, attribution, notices, and exact upstream hashes. Record any new
   third-party source or material AI-assisted translation in the pull request.
 - Provenance notes an AI helped write are engineering evidence, not legal conclusions.
-- Do not let an automated tool disclose a vulnerability (a security advisory, or its details in an
-  issue, pull request or commit) without the maintainer's explicit review and authorization.
-  Security advisories are the maintainer's; report a vulnerability privately as
-  [SECURITY.md](../SECURITY.md) says.
+- No tool discloses a vulnerability: `AGENTS.md` section 3 is the rule, and
+  [SECURITY.md](../SECURITY.md#report-a-vulnerability) says how to report one privately.
 - Releases, merges and security settings follow `AGENTS.md` sections 3 and 10.
 
 ## Evidence and completion claims
@@ -59,8 +58,8 @@ AI-generated summaries must describe what the exact diff and tests actually prov
 
 ### The final report
 
-[AGENTS.md section 11](../AGENTS.md#11-reporting-and-cleanup) points here. End an implementation task with exact
-facts, not a play-by-play. Fields that do not apply say `N/A`; a contributor's agent puts its branch name in `LANE`.
+[AGENTS.md section 11](../AGENTS.md#11-reporting-and-cleanup) points here. Fields that do not apply say `N/A`; a
+contributor's agent puts its branch name in `LANE`.
 
 ```text
 LANE:
@@ -83,8 +82,15 @@ NOT_PERFORMED:
 READY_QUALITY: YES/NO
 ```
 
-`NOT_PERFORMED` names each tag, release, asset, version, hardware or private-input operation intentionally not
-performed, or says `none`.
+- `BASE_SHA`: the `origin/main` commit the branch started from (`AGENTS.md` section 1).
+- `NEW_PATH_PROVENANCE`: for each new file, who wrote it and with which tool, or its project, exact revision and
+  licence (section 4).
+- `FAILING_BEFORE`: the test that failed before the change and passes after it.
+- `TESTS`: each exact command with `PASS`, `FAIL`, `SKIP`, `BLOCKED` or `NOT_RUN` (section 9).
+- `PRIVATE_ACCEPTANCE`, `HARDWARE`: the private title route or PSP run and its result, or `NOT_RUN` when none ran
+  (section 6).
+- `NOT_PERFORMED`: each tag, release, asset, version, hardware or private-input operation intentionally not
+  performed, or `none`.
 
 ## DCO and commit identity
 
@@ -108,8 +114,7 @@ Assisted-by: Example Tool (example-model-name)
   the point: it lets anyone see which changes had AI help without inferring it.
 - `Assisted-by:` is a disclosure, not authorship. Do not add `Co-Authored-By:` for an AI
   tool: an AI is not a contributor of record and cannot certify anything.
-- `Assisted-by:` never replaces DCO. A sign-off is optional; a human contributor who wants one
-  adds their own `Signed-off-by:` after reviewing the final diff, and no tool adds it for them.
+- `Assisted-by:` never replaces a sign-off ([DCO policy](DCO_POLICY.md) section 4).
 - A commit written entirely by a person carries no `Assisted-by:` line.
 
 This rule dates from 2026-10-08 ([#758](https://github.com/Jstar269/Nakagawa-Recomp/pull/758)). Every commit since
@@ -118,12 +123,25 @@ This rule dates from 2026-10-08 ([#758](https://github.com/Jstar269/Nakagawa-Rec
 
 ## How each tool reads these rules
 
-[`AGENTS.md`](../AGENTS.md) holds the rules. Codex, Cursor, Jules and most other agents read it on
-their own. Claude Code reaches it through `CLAUDE.md`, and Copilot through
-`.github/copilot-instructions.md`. Gemini CLI reads only `GEMINI.md` unless told otherwise: set
-`"context": {"fileName": ["AGENTS.md"]}` in your own `.gemini/settings.json`. With Aider, pass
-`--read AGENTS.md`.
+[`AGENTS.md`](../AGENTS.md) holds the rules. Codex, Cursor, Jules, Antigravity, OpenCode and most other agents read
+it on their own, and so do Copilot's coding agent, code review and command line. Claude Code reads `CLAUDE.md`, which
+imports it. Copilot Chat on github.com reads only `.github/copilot-instructions.md`, which points to it; Zed uses the
+first instruction file it finds and looks for that Copilot file before `AGENTS.md`
+([its page](https://zed.dev/docs/ai/instructions)), so in Zed, open `AGENTS.md` yourself. Gemini CLI
+reads only `GEMINI.md` unless told otherwise: set `"context": {"fileName": ["AGENTS.md"]}` in your own
+`.gemini/settings.json`. With Aider, pass `--read AGENTS.md`. Copilot also applies
+`.github/instructions/c-generated.instructions.md` to the files its `applyTo` pattern names.
 
-Repository-specific contribution and disclosure rules remain authoritative:
-[AGENTS.md](../AGENTS.md), [CONTRIBUTING.md](../CONTRIBUTING.md), [NOTICE.md](../NOTICE.md), and
-[SECURITY.md](../SECURITY.md).
+A tool loads the text of `AGENTS.md`, not the pages it links to: an agent reads a linked section only when it follows
+the link. So a rule that must hold in every session is stated in `AGENTS.md` itself, and a rule for one kind of change
+sits behind a line there that says when to read it. A subagent may start without the file: Claude Code's built-in
+Explore and Plan agents do, and so does a Copilot command-line subagent unless its definition sets
+`include-custom-instructions: true`. Put the rules a subagent needs in its prompt.
+
+Some tools cut a long file. Antigravity cuts a rules file after 24,000 bytes
+([its rules page](https://antigravity.google/docs/rules)) and gives all always-on rule files together, a user's own
+global file included, a 20,000-token budget. Codex reads instruction files from the repository
+root down to the working folder until they reach 32 KiB, cutting the file that crosses the line
+([its guide](https://learn.chatgpt.com/docs/agent-configuration/agents-md)). `AGENTS.md` therefore stays under 24,000 bytes,
+and `tools/test_dco_policy.py` checks it. When the file is full, move a rule that only one kind of change needs to the
+document that change already reads, and leave the line that says when to read it. Never delete a rule to make room.
