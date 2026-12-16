@@ -2513,9 +2513,46 @@ class AndroidPackageExportTests(unittest.TestCase):
             with self.subTest(path=other.relative_to(self.user).as_posix()):
                 self.assertFalse(self.nk_cli._is_android_export_package(other))
 
-    def test_a_configured_toolchain_and_sdl3_are_used_as_given(self) -> None:
-        """The developer route: CC, ANDROID_SDL3_INCLUDE and ANDROID_SDL3_LIBDIR set in the
-        environment are used, and nothing is copied over them."""
+    def test_a_configured_ndk_driver_uses_its_cmd_sibling_only_on_windows(self) -> None:
+        driver = self.root / "aarch64-linux-android29-clang"
+        driver.touch()
+        wrapper = driver.with_suffix(".cmd")
+        wrapper.touch()
+        (self.root / "libSDL3.so").touch()
+        environ = {"CC": str(driver), "CC_TARGET": "aarch64-unknown-linux-android29",
+                   "ANDROID_SDL3_INCLUDE": str(self._host_include()), "ANDROID_SDL3_LIBDIR": str(self.root)}
+        args = mock.Mock(android_ndk=None, android_apk=None)
+        for platform in ("win32", "linux", "darwin"):
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform):
+                overrides = self.nk_cli._android_export_environment(args, self.user, environ)
+                self.assertEqual(overrides.get("CC"), wrapper.as_posix() if platform == "win32" else None)
+        with mock.patch.object(self.nk_cli, "sys", mock.Mock(platform="win32")):
+            environ.update(CC=driver.name, PATH=str(driver.parent))
+            self.assertEqual(self.nk_cli._android_export_environment(args, self.user, environ).get("CC"),
+                             wrapper.as_posix())
+            environ["CC"] = str(wrapper)
+            self.assertNotIn("CC", self.nk_cli._android_export_environment(args, self.user, environ))
+
+    def test_windows_refuses_a_configured_ndk_driver_without_its_cmd_sibling(self) -> None:
+        with mock.patch.object(sys, "platform", "win32"):
+            wrapper = _fake_ndk(self.root / "configured")
+            wrapper.unlink()
+            other_ndk = self.root / "other"
+            other = _fake_ndk(other_ndk)
+        (self.root / "libSDL3.so").touch()
+        environ = {"ANDROID_NDK_HOME": str(other_ndk), "PATH": f"{wrapper.parent}{os.pathsep}{other.parent}",
+                   "ANDROID_SDL3_INCLUDE": str(self._host_include()), "ANDROID_SDL3_LIBDIR": str(self.root)}
+        args = mock.Mock(android_ndk=None, android_apk=None)
+        driver = wrapper.with_suffix("")
+        for cc in (str(driver), driver.name):
+            environ["CC"] = cc
+            with self.subTest(cc=cc), mock.patch.object(self.nk_cli, "sys", mock.Mock(platform="win32")), \
+                    mock.patch.object(self.nk_cli.package_cache, "compiler_target", return_value="unavailable"):
+                with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_NDK_UNUSABLE") as error:
+                    self.nk_cli._android_export_environment(args, self.user, environ)
+                self.assertIn(str(wrapper), str(error.exception))
+
+    def test_a_custom_android_compiler_and_sdl3_are_used_as_given(self) -> None:
         headers = self.root / "android-headers"
         (headers / "SDL3").mkdir(parents=True)
         (headers / "SDL3" / "SDL_version.h").write_text("#define SDL_MAJOR_VERSION 3\n",
@@ -2523,11 +2560,12 @@ class AndroidPackageExportTests(unittest.TestCase):
         libdir = self.root / "apk-libs"
         libdir.mkdir()
         (libdir / "libSDL3.so").write_bytes(b"\x7fELF synthetic")
-        environ = {"CC": str(self.root / "aarch64-linux-android29-clang"),
+        environ = {"CC": str(self.root / "custom-android-clang"),
                    "ANDROID_SDL3_INCLUDE": str(headers),
                    "ANDROID_SDL3_LIBDIR": str(libdir)}
-        with mock.patch.object(self.nk_cli.package_cache, "compiler_target",
-                               return_value="aarch64-unknown-linux-android29"):
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(self.nk_cli.package_cache, "compiler_target",
+                                  return_value="aarch64-unknown-linux-android29"):
             overrides = self.nk_cli._android_export_environment(
                 mock.Mock(android_ndk=None, android_apk=None), self.user, environ)
         self.assertEqual(overrides, {})
