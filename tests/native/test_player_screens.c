@@ -454,6 +454,8 @@ static void test_achievements_card_and_sign_in(void);
 static unsigned g_online_play_card_ports[2] = {0u, 0u};
 /* The server editor with a refused Done, and why (FLOW_NICKNAME_REFUSED). */
 static const char *g_server_refused_reason = NULL;
+/* The notice on Settings > Build tools and cache, or NULL for the shared-library one. */
+static const char *g_build_cache_notice = NULL;
 /* The notice New console ID leaves on the Online play page (#1139), or NULL for none. */
 static const char *g_online_play_note = NULL;
 /* The server picker with Online play off (#1139): no list, and its line saying so. */
@@ -819,7 +821,9 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.system_name = "Windows";
     settings.system_scale_pct = 150;
     if (which == FLOW_SETTINGS_BUILD_CACHE) {
-        settings.notice = "Shared library cache cleared. The next build compiles its libraries again.";
+        settings.notice = g_build_cache_notice != NULL
+            ? g_build_cache_notice
+            : "Shared library cache cleared. The next build compiles its libraries again.";
     }
     settings.current_version = "0.0.4";
     if (which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_NO_KEY ||
@@ -9378,6 +9382,63 @@ static void test_game_page_text_is_never_cut(void) {
     g_flow_text_size_pct = saved;
 }
 
+/* #4562: Remove build tools on a moved tools folder removes only the link, and the notice on
+   Build tools and cache ends with the folder the tools are still in, the part the player acts
+   on. It is never cut: at the 960 x 540 minimum and at 1280 x 720, at every text size, the
+   page fits the window; at 100% every folder of the path is on it, the last one included; and
+   from 125% (where the page's row sentences are whole too, as the sweep above has them; a
+   taller card scrolls) no run scrolled through ends in an ellipsis and each folder is drawn. The
+   path is one word wider than the card. The notice was clamped to two lines, which cut the
+   folder's end off with an ellipsis. */
+static void test_build_cache_moved_tools_folder_is_whole(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const struct { int w; int h; } sizes[] = {{960, 540}, {1280, 720}};
+    static const int text_sizes[] = {100, 125, 150};
+    /* No '-', '_' or '.' inside a folder name, so the path breaks only between folders
+       (nk_ui_text_break) and each name is found whole on one line. */
+    static const char notice[] =
+        "Only the link was removed. The build tools are still in "
+        "E:\\SyntheticToolsDrive\\MovedBuildTools\\KeptForLaterBuilds\\NakagawaRecomp\\"
+        "NakagawaPrerequisites\\SecondToolchainCopy\\FolderThatHoldsThem\\"
+        "PrerequisitesMovedHere";
+    static const char *const ends[] = {
+        "Only the link was removed.", "SyntheticToolsDrive", "MovedBuildTools",
+        "KeptForLaterBuilds", "NakagawaPrerequisites", "SecondToolchainCopy",
+        "FolderThatHoldsThem", "PrerequisitesMovedHere"
+    };
+    int saved = g_flow_text_size_pct;
+    g_build_cache_notice = notice;
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            char message[192];
+            bool every = flow_case_fits(FLOW_SETTINGS_BUILD_CACHE, sizes[s].w, sizes[s].h, dump,
+                                        sizeof(dump));
+            /* At 100% the page does not scroll, so the dump has all of it. */
+            for (size_t e = 1u; every && text_sizes[t] < 125 &&
+                                e < sizeof(ends) / sizeof(ends[0]); ++e) {
+                every = strstr(dump, ends[e]) != NULL;
+            }
+            (void)snprintf(message, sizeof(message),
+                           "Build tools and cache with a moved folder's notice fits %d x %d, "
+                           "%d%% text%s",
+                           sizes[s].w, sizes[s].h, text_sizes[t],
+                           text_sizes[t] < 125 ? ", and names every folder of its path" : "");
+            CHECK(every, message);
+            if (text_sizes[t] < 125) continue;
+            (void)snprintf(message, sizeof(message),
+                           "Build tools and cache shows the whole folder moved build tools are "
+                           "still in at %d x %d, %d%% text",
+                           sizes[s].w, sizes[s].h, text_sizes[t]);
+            CHECK(flow_case_text_whole(FLOW_SETTINGS_BUILD_CACHE, sizes[s].w, sizes[s].h,
+                                       FLOW_ID_CARD, ends, sizeof(ends) / sizeof(ends[0])),
+                  message);
+        }
+    }
+    g_build_cache_notice = NULL;
+    g_flow_text_size_pct = saved;
+}
+
 /* Texture scaling and the Smart 2D filter (contract 11.3.3) with the parts on, on Settings >
    Enhanced and on a game's own page: each row marks its value at every factor, and at the 960 x
    540 minimum window, at 960 x 544 (the PSP's picture at 2x) and at 1280 x 720, at every text
@@ -14603,6 +14664,7 @@ int main(int argc, char **argv) {
     test_prompt_bar_stays_whole();
     test_game_page_text_is_never_cut();
     test_online_play_text_is_never_cut();
+    test_build_cache_moved_tools_folder_is_whole();
     test_online_play_picker_rows();
     test_online_play_picker_cut_row_click();
     test_online_play_own_server_shown();
