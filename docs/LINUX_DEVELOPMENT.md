@@ -1,13 +1,11 @@
 # Linux development
 
-Status: the runtime builds and runs the showcase demos headlessly on Linux; games and an interactive
-window are not supported.
+Status: Linux x64 has a development player and runtime. The recorded showcase checks below are
+headless. They do not qualify interactive play on arbitrary Linux systems or Steam Deck.
 
-This guide covers developing Nakagawa Recomp on Linux, either natively or under
-WSL 2. The runtime builds and runs the project's own showcase demos without a
-window; retail games and interactive play are not supported on Linux.
-See [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md) for the port status.
-The supported desktop baseline remains Windows 11 x64 (see [`SETUP.md`](SETUP.md)).
+This guide covers developing Nakagawa Recomp on Linux, either natively or under WSL 2. Windows 11
+x64 remains the published v0.0.4 player route. The planned Experimental Linux x64 archive is a
+separate route and needs its own [release checks](PREVIEW_RELEASE.md#linux-archive).
 
 ## Supported setup
 
@@ -196,8 +194,7 @@ rebuild with SDL3_ttf installed.
   3.14 as `python3.14`, `python3` or `python`; each is version-checked. `PYTHON` picks the
   interpreter instead, by a name looked up on `PATH` (`PYTHON=python3.15`) or by its path. Nothing is downloaded on Linux: the pinned prerequisite download is Windows-only. When a
   tool is missing, the card names it and the Ubuntu package that provides it
-  (`BUILD_TOOLCHAIN_MISSING`). The player's checks are tested on Linux; a whole game package
-  built and launched on Linux has not been tested.
+  (`BUILD_TOOLCHAIN_MISSING`). These checks do not qualify an end-to-end retail build, launch or play session.
 - **Open folder** buttons (saves, build inputs, updates) go through `xdg-open`. Without it, as in a
   minimal WSL distribution, the player shows a `FOLDER_OPEN_FAILED` card with the folder's path.
 - **Add to Steam** finds the current user's Steam library under `$HOME/.local/share/Steam` or
@@ -208,6 +205,18 @@ rebuild with SDL3_ttf installed.
   Windows only (`UPDATE_PLATFORM_UNSUPPORTED`).
 - The launcher does not bring the game window to the front: X11 and Wayland leave focus to the
   window manager.
+
+### If a qualified Linux archive is available
+
+Use the Linux x64 archive listed in that release's notes, not a workflow bundle or source archive.
+Verify its checksum, extract into a new folder on the Linux filesystem, and run `bin/nakagawa_player`
+from the extracted folder. The planned archive includes SDL3 and SDL3_ttf, not the host Vulkan loader
+or driver. It targets glibc 2.39 or newer. The system CPython, GCC and Make are needed to build a game,
+not to open the bundled player. For startup failures, check the
+[Linux archive requirements](PREVIEW_RELEASE.md#linux-archive).
+Do not treat the source build steps above as download instructions.
+Steam Deck is unverified. Before switching an existing profile, read
+[where your data lives](SETUP.md#switching-to-the-new-data-folder) and back up its saves.
 
 ### Run paths and moving an install (#306)
 
@@ -279,7 +288,7 @@ python tools/lint_docs.py
 | Gate | Status | Issue |
 | --- | --- | --- |
 | Consumer ISO compatibility | The automated Linux CMake/player and runtime gates use only the source-owned TEST00007/TEST00008 showcase fixtures. Compatibility across consumer ISOs and title-specific semantics is not supported. | #306 |
-| Interactive SDL3/Vulkan presentation | The showcase smoke uses dummy video/audio drivers and checks headless output. Interactive desktop presentation and a broader Linux device/display matrix are not supported. | #306 |
+| Interactive SDL3/Vulkan presentation | The showcase smoke uses dummy video/audio drivers and checks headless output. It does not establish a Linux device, desktop session or display support matrix. | #306 |
 | Python suites that call `git` | `tools/test_lint_docs.py`, `tools/test_publication_policy_gate.py`, and `tools/publish_audit.py` use `git` on the checkout. They work in an ordinary Linux clone; they fail in a Windows checkout opened from WSL, because its worktree paths are Windows paths. Never set `GIT_DIR` to work around it. | #306 |
 | Full `python -m unittest discover -s tools` | Takes over an hour on one machine ([`CONTRIBUTING.md`](../CONTRIBUTING.md#contributing-without-a-game-disc)); CI splits it into shards. Run the focused suites above while developing. | #306 |
 

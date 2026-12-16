@@ -9661,6 +9661,136 @@ class NativePlayerUiTests(unittest.TestCase):
                          "with its package, Ace follows Enhanced and the badge says Ace")
         self.assertEqual(self.title_play(packaged), {}, "back to the library: nothing is kept")
 
+    def test_next_ui_play_mode_stays_visible_after_ace_returns_to_authentic(self) -> None:
+        """#4268. Switching to Authentic inserts the Fonts card above the same focus."""
+        # With 60 FPS off, PLAY starts enabled and one Down reaches Play mode.
+        ace = {"mode": "ace", "logic_60": "off"}
+        settings = {"text_size": 125, "title_play": {"TEST00006": ace}}
+        down = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300")
+        with tempfile.TemporaryDirectory(prefix=".title-focus-", dir=ROOT) as tmp:
+            for activate in (False, True):
+                with self.subTest(activate=activate):
+                    shot = Path(tmp) / ("activated.bmp" if activate else "down.bmp")
+                    events = down + (("KEY_RETURN", "WAIT_MS=4000") if activate else ())
+                    run = self.next_ui_run(
+                        "ready", events, width=1280, height=720, screenshot_path=shot,
+                        post_build_ready=True, wait_background=True, settings=settings,
+                        enhancement_packages={"TEST00006": "display-smoke-v1"})
+                    self.assertEqual(self.focus_trail(run)[-2:],
+                                     [self.TITLE_PRIMARY, self.TITLE_PLAY_MODE])
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual(frames[-1]["next_primary_label"], "PLAY")
+                    self.assertEqual(self.play_badges(run, "TEST00006"),
+                                     [("Ace", "Ace")] + ([("none", "Library default")]
+                                                         if activate else []))
+
+                    width, height, bits, pixels = read_bmp(shot)
+                    self.assertEqual((width, height), (1280, 720))
+                    step = bits // 8
+                    stride = width * step  # already aligned at this width
+                    rows = [pixels[i:i + stride] for i in range(0, height * stride, stride)]
+                    if struct.unpack_from("<i", shot.read_bytes(), 22)[0] > 0:
+                        rows.reverse()  # positive BMP height stores the bottom row first
+
+                    # The bar starts at the full-width divider, above its fill.
+                    divider = height - 56
+                    self.assertGreater(rows[divider].count(bytes.fromhex("2d231c")), width * .95)
+                    self.assertGreater(rows[divider + 1].count(bytes.fromhex("211812")), width * .95)
+                    # Look for BOTH horizontal strokes in the right column. With
+                    # the bottom clipped, the top alone still clears the divider.
+                    # The 44 px button has a 3 px gap and a 3 px ring on each side.
+                    blue = bytes.fromhex("f09f6b")
+                    bands = {y for y in range(height // 2, divider)
+                             if rows[y][width // 2 * step:].count(blue) >= 80}
+                    strokes = {y for y in bands if {y + 1, y + 2} <= bands}
+                    self.assertTrue(any(y + 53 in strokes for y in strokes),
+                                    f"Missing full PLAY MODE ring above {divider}: {sorted(bands)}")
+
+        # The step above must bring the Fonts card (player_app_font_note), the layout change
+        # this test is about: two Ups from Play mode pass PLAY and land on one of its buttons.
+        fonts = {str(0x200E), str(0x200F)}  # PLAYER_UI_ID_TITLE_FONT_NOTE_GET / _HIDE
+        run = self.next_ui_run(
+            "ready", down + ("KEY_RETURN", "WAIT_MS=300", "KEY_UP", "WAIT_MS=120", "KEY_UP",
+                             "WAIT_MS=300"),
+            width=1280, height=720, post_build_ready=True, wait_background=True,
+            settings=settings, enhancement_packages={"TEST00006": "display-smoke-v1"})
+        trail = self.focus_trail(run)
+        self.assertEqual(self.play_badges(run, "TEST00006"),
+                         [("Ace", "Ace"), ("none", "Library default")])
+        self.assertIn(trail[-1], fonts, f"no Fonts card above PLAY: {trail}")
+
+    def test_next_ui_play_mode_step_keeps_a_later_move(self) -> None:
+        """#4268. A move right after Enter on Play mode wins over the reveal that the step asks
+        for: the mode steps once, focus stays on Enhanced options, and the next Enter opens
+        them instead of stepping the mode again."""
+        # Right in the very next frame, with no wait: the harness sends one scripted step per
+        # main-loop pass (player_ui_test_step_script) and draws every pass, so a key and the
+        # next one meet in one frame only when nk_ui holds input for a new layout (the
+        # held-release case, test_next_ui_play_mode_step_in_a_frame_with_a_later_move).
+        settings = {"text_size": 125,
+                    "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
+        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300",
+                  "KEY_RETURN", "KEY_RIGHT", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=500")
+        run = self.next_ui_run(
+            "ready", events, width=1280, height=720, post_build_ready=True,
+            wait_background=True, settings=settings,
+            enhancement_packages={"TEST00006": "display-smoke-v1"})
+        trail = self.focus_trail(run)
+        self.assertEqual(self.play_badges(run, "TEST00006"),
+                         [("Ace", "Ace"), ("none", "Library default")],
+                         "Enter stepped the mode once; the second Enter did not step it again")
+        self.assertIn(self.TITLE_PLAY_OPTIONS, trail, trail)
+        moved = trail.index(self.TITLE_PLAY_OPTIONS)
+        self.assertEqual(trail[moved - 1], self.TITLE_PLAY_MODE, trail)
+        self.assertNotIn(self.TITLE_PLAY_MODE, trail[moved:], "focus went back to Play mode")
+        modes = [page.get("mode") for page in self.enhanced_pages(run)
+                 if page.get("title") == "TEST00006"]
+        self.assertTrue(modes and all(str(mode).startswith("Library") for mode in modes),
+                        f"Enter on Enhanced options opens them in the new mode: {modes}")
+
+    def test_next_ui_play_mode_step_in_a_frame_with_a_later_move(self) -> None:
+        """#4268. A click on Play mode and a move away taken in the same frame: the mode
+        steps, focus stays where the move took it, and the next Enter opens Enhanced
+        options instead of stepping the mode again."""
+        # Enter steps Ace to Library default, which brings the Fonts card the frame after. A
+        # press on Play mode in that frame registers the card's buttons before their first
+        # layout, so nk_ui_begin holds the release one frame and takes it with the Down
+        # that follows: release and move share a frame. At 150 % text Play mode overlaps
+        # (700, 616) in both layouts, and Enhanced options sits below it; Right finds
+        # nothing beside Play mode while its label reads Library default.
+        settings = {"text_size": 150,
+                    "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
+        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300",
+                  "MOUSE_MOVE=700,616", "WAIT_MS=100", "KEY_RETURN", "MOUSE_DOWN", "MOUSE_UP",
+                  "KEY_DOWN", "WAIT_MS=350", "KEY_RETURN", "WAIT_MS=350")
+        run = self.next_ui_run(
+            "ready", events, width=1280, height=720, post_build_ready=True,
+            wait_background=True, settings=settings,
+            enhancement_packages={"TEST00006": "display-smoke-v1"})
+        self.assertEqual([mode for _, mode in self.play_badges(run, "TEST00006")],
+                         ["Ace", "Library default", "Authentic"],
+                         "Enter and the click each stepped the mode; the last Enter did not")
+        # The badge shows a step in the frame after it. The click's step must show after the
+        # Down's frame, so the release was held and taken with the Down.
+        step = 0
+        down = events.index("MOUSE_UP") + 2  # script_step counts steps from 1
+        for line in str(run["stdout"]).splitlines():
+            frame = re.search(r"\] frame=\d+ .* script_step=(\d+) ", line)
+            if frame:
+                step = int(frame.group(1))
+            elif "disc=TEST00006 badge=none chosen=Authentic" in line:
+                break
+        self.assertEqual(step, down, "the click's release and the Down share one frame")
+        trail = self.focus_trail(run)
+        self.assertIn(self.TITLE_PLAY_OPTIONS, trail, trail)
+        moved = trail.index(self.TITLE_PLAY_OPTIONS)
+        self.assertEqual(trail[moved - 1], self.TITLE_PLAY_MODE, trail)
+        self.assertNotIn(self.TITLE_PLAY_MODE, trail[moved:], "focus went back to Play mode")
+        self.assertEqual([page.get("mode") for page in self.enhanced_pages(run)
+                          if page.get("title") == "TEST00006"], ["Authentic"],
+                         "Enter on Enhanced options opens them in the mode the click chose")
+
     def test_next_ui_enhanced_page_mode_cycles_without_unavailable_ace(self) -> None:
         """Review #2644 D3: on the page of a game with no package of its own, the Play mode row
         steps Library default, Authentic and Enhanced and never stops at Ace, which that game
@@ -10908,6 +11038,289 @@ class FirstRunRouteTests(unittest.TestCase):
                                             "--launch-index=0"])
             self.assertEqual(both.returncode, 2, both.stdout + both.stderr)
             self.assertIn("not both", both.stderr)
+
+    # A synthetic stand-in for a game's runtime: it reads "<token> <exit code> <sleep ms>" from
+    # child-say.txt beside itself, writes the token to stdout and stderr, then exits.
+    COMMAND_LINE_CHILD_SOURCE = r"""
+#include <stdio.h>
+#include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#define CHILD_NAP(ms) Sleep((DWORD)(ms))
+#else
+#include <unistd.h>
+#define CHILD_NAP(ms) usleep((useconds_t)(ms) * 1000u)
+#endif
+int main(int argc, char **argv) {
+    char path[4096];
+    char token[128] = "";
+    int code = 0, sleep_ms = 0;
+    (void)argc;
+    snprintf(path, sizeof(path), "%s", argv[0]);
+    char *cut = strrchr(path, '/');
+    char *back = strrchr(path, '\\');
+    if (back && (!cut || back > cut)) cut = back;
+    if (cut) cut[1] = '\0'; else path[0] = '\0';
+    strncat(path, "child-say.txt", sizeof(path) - strlen(path) - 1);
+    FILE *say = fopen(path, "r");
+    if (!say) return 99;
+    int got = fscanf(say, "%127s %d %d", token, &code, &sleep_ms);
+    fclose(say);
+    if (got != 3) return 98;
+    printf("CHILD_STDOUT %s\n", token);
+    fflush(stdout);
+    fprintf(stderr, "CHILD_STDERR %s\n", token);
+    fflush(stderr);
+    if (sleep_ms > 0) CHILD_NAP(sleep_ms);
+    return code;
+}
+"""
+
+    def command_line_fixture(self, scratch: Path) -> tuple[Path, Path]:
+        """Library entry TEST00006 whose runtime is the synthetic child, and a last log holding
+        an earlier run. Returns (user data root, runtime layout folder)."""
+        compiler = shutil.which("gcc") or shutil.which("cc")
+        if compiler is None:
+            self.skipTest("no C compiler for the synthetic runtime child")
+        create_test_iso_with_executables(scratch / "display.iso", build_plain_mips_elf(),
+                                         disc_id="TEST00006",
+                                         title="Synthetic Display Smoke")
+        user_root = scratch / "user data"
+        user_root.mkdir()
+        (user_root / "library.json").write_text(json.dumps({"schema_version": 1, "games": [
+            {"disc_id": "TEST00006", "title_name": "Synthetic Display Smoke",
+             "iso_path": str(scratch / "display.iso"), "title_id": "display-smoke-v1"},
+        ]}), encoding="utf-8")
+        runtime_root = scratch / "runtime"
+        layout = runtime_root / "build" / "display-smoke-v1"
+        layout.mkdir(parents=True)
+        (runtime_root / "tests" / "fixtures" / "display_smoke").mkdir(parents=True)
+        (layout / "display-smoke-v1_image.bin").write_bytes(b"")
+        source = scratch / "child.c"
+        source.write_text(self.COMMAND_LINE_CHILD_SOURCE, encoding="utf-8")
+        child = layout / "display-smoke-v1.exe"
+        built = subprocess.run([compiler, "-O1", "-o", str(child), str(source)],
+                               capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        # The developer layout's two names (nk_launch.c): the same child under both.
+        shutil.copy2(child, layout / "display-smoke-v1")
+        (user_root / "logs").mkdir()
+        (user_root / "logs" / "game-TEST00006-last.txt").write_bytes(b"EARLIER RUN BYTES\n")
+        return user_root, layout
+
+    def command_line_args(self, scratch: Path, user_root: Path, layout: Path, token: str,
+                          code: int, sleep_ms: int, route: Sequence[str],
+                          headless: bool) -> tuple[list[str], dict[str, str]]:
+        """The player's command line and environment for one run of the synthetic child. Boxes
+        are hidden (SR_WINDOW_HIDDEN), so a box the player asks for is a stderr line."""
+        (layout / "child-say.txt").write_text(f"{token} {code} {sleep_ms}\n", encoding="utf-8")
+        env = self.scratch_env(scratch)
+        env["SR_WINDOW_HIDDEN"] = "1"
+        args = [str(PLAYER_EXE), f"--user-data-root={user_root}",
+                *(["--headless-launch"] if headless else []), *route,
+                f"--runtime-root={scratch / 'runtime'}"]
+        return args, env
+
+    def test_command_line_launch_keeps_its_output_as_the_last_log(self) -> None:
+        """#4201: a game started from the command line (a Steam shortcut's --launch-title, or
+        --launch-index) keeps its output as logs/game-<disc>-last.txt once it ends, the
+        earlier run moves to -prev.txt, and the cache file goes. Each run rotates once. When
+        the log cannot be written, the cache file stays as the run's only output and the exit
+        status is the child's; a windowed --launch-title also shows the warning in a box.
+        Failing before: the route only waited for the child, so the last log kept an earlier
+        run and every start left a player-boot-*.events file."""
+        with tempfile.TemporaryDirectory(prefix=".cli-run-log-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            user_root, layout = self.command_line_fixture(scratch)
+            logs = user_root / "logs"
+            cache = user_root / "cache"
+            last = logs / "game-TEST00006-last.txt"
+            prev = logs / "game-TEST00006-prev.txt"
+
+            def run(token: str, code: int, sleep_ms: int, route: Sequence[str],
+                    headless: bool = True) -> subprocess.CompletedProcess:
+                args, env = self.command_line_args(scratch, user_root, layout, token, code,
+                                                   sleep_ms, route, headless)
+                return subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True,
+                                      timeout=120, check=False)
+
+            def boot_files() -> list[Path]:
+                return sorted(cache.glob("player-boot-*.events"))
+
+            # 1. A shortcut's start: the new run is the last log, the earlier one the previous.
+            first = run("RUN-ONE", 0, 0, ["--launch-title=TEST00006"])
+            output = first.stdout + first.stderr
+            self.assertEqual(first.returncode, 0, output)
+            self.assertIn("[PLAYER] Headless launch child exited with code 0.", first.stdout)
+            kept = last.read_text(encoding="utf-8")
+            self.assertIn("CHILD_STDOUT RUN-ONE", kept, output)
+            self.assertIn("CHILD_STDERR RUN-ONE", kept)
+            self.assertEqual(prev.read_bytes(), b"EARLIER RUN BYTES\n")
+            self.assertEqual(boot_files(), [], output)
+
+            # 2. --launch-index with the child's own exit status: one rotation per run.
+            second = run("RUN-TWO", 5, 0, ["--launch-index=0"])
+            output = second.stdout + second.stderr
+            self.assertEqual(second.returncode, 5, output)
+            self.assertIn("[PLAYER] Headless launch child exited with code 5.", second.stdout)
+            self.assertIn("CHILD_STDOUT RUN-TWO", last.read_text(encoding="utf-8"))
+            self.assertNotIn("RUN-ONE", last.read_text(encoding="utf-8"))
+            self.assertIn("CHILD_STDOUT RUN-ONE", prev.read_text(encoding="utf-8"))
+            self.assertNotIn("RUN-TWO", prev.read_text(encoding="utf-8"))
+            self.assertEqual(boot_files(), [], output)
+
+            # 2b. The Steam shortcut itself: a windowed --launch-title. The child's own nonzero
+            #     status is the result, the new run is the last log, RUN-TWO moves to the
+            #     previous one exactly once, the cache file goes and no box opens.
+            shortcut = run("RUN-SHORTCUT", 11, 0, ["--launch-title=TEST00006"], headless=False)
+            output = shortcut.stdout + shortcut.stderr
+            self.assertEqual(shortcut.returncode, 11, output)
+            self.assertIn("[PLAYER] Launch argv contains --gui: yes", shortcut.stdout)
+            self.assertIn("[PLAYER] --launch-title child exited with code 11.", shortcut.stdout)
+            self.assertIn("CHILD_STDOUT RUN-SHORTCUT", last.read_text(encoding="utf-8"), output)
+            self.assertIn("CHILD_STDOUT RUN-TWO", prev.read_text(encoding="utf-8"), output)
+            self.assertNotIn("RUN-SHORTCUT", prev.read_text(encoding="utf-8"))
+            self.assertEqual(boot_files(), [], output)
+            self.assertNotIn("DIALOG_HIDDEN", shortcut.stderr)
+
+            # 3. A frame checkpoint the child reports reached (exit 42, NK_LAUNCH_EXIT_ACCEPTANCE_REACHED).
+            third = run("RUN-THREE", 42, 0,
+                        ["--launch-index=0", "--headless-accept-presented-frames=1"])
+            output = third.stdout + third.stderr
+            self.assertEqual(third.returncode, 0, output)
+            self.assertIn("HEADLESS_ACCEPTANCE status=PASS presented_frames=1 child_exit=42",
+                          third.stdout)
+            self.assertIn("CHILD_STDOUT RUN-THREE", last.read_text(encoding="utf-8"))
+            self.assertIn("CHILD_STDOUT RUN-SHORTCUT", prev.read_text(encoding="utf-8"))
+            self.assertEqual(boot_files(), [], output)
+
+            # 4. A checkpoint that times out: the player stops the child and keeps its output once.
+            fourth = run("RUN-FOUR", 0, 60000,
+                         ["--launch-index=0", "--headless-accept-presented-frames=1",
+                          "--headless-timeout-ms=3000"])
+            output = fourth.stdout + fourth.stderr
+            self.assertEqual(fourth.returncode, 7, output)
+            self.assertIn("HEADLESS_ACCEPTANCE status=FAIL reason=timeout", fourth.stderr)
+            self.assertNotIn("could not be kept", fourth.stderr)
+            self.assertIn("Game output kept in ", fourth.stdout)
+            self.assertIn(last.name, fourth.stdout)
+            self.assertIn("CHILD_STDOUT RUN-FOUR", last.read_text(encoding="utf-8"))
+            self.assertIn("CHILD_STDOUT RUN-THREE", prev.read_text(encoding="utf-8"))
+            self.assertEqual(boot_files(), [], output)
+
+            # 5. The log cannot be written (its temporary name is taken by a folder): nothing
+            #    rotates, the cache file stays as the run's only output, the status is the child's.
+            (logs / "game-TEST00006-last.txt.part").mkdir()
+            fifth = run("RUN-FIVE", 3, 0, ["--launch-title=TEST00006"])
+            output = fifth.stdout + fifth.stderr
+            self.assertEqual(fifth.returncode, 3, output)
+            self.assertIn("[PLAYER] Headless launch child exited with code 3.", fifth.stdout)
+            self.assertIn("could not be kept in the logs folder", fifth.stderr)
+            self.assertNotIn("DIALOG_HIDDEN", fifth.stderr)  # a headless run opens no box
+            self.assertIn("CHILD_STDOUT RUN-FOUR", last.read_text(encoding="utf-8"))
+            self.assertIn("CHILD_STDOUT RUN-THREE", prev.read_text(encoding="utf-8"))
+            left = boot_files()
+            self.assertEqual(len(left), 1, output)
+            self.assertIn("CHILD_STDOUT RUN-FIVE", left[0].read_text(encoding="utf-8"))
+
+            # A stopped run also identifies its own surviving output without rotating twice.
+            before = (last.read_bytes(), prev.read_bytes())
+            sixth = run("RUN-SIX", 0, 60000,
+                        ["--launch-index=0", "--headless-accept-presented-frames=1",
+                         "--headless-timeout-ms=3000"])
+            self.assertEqual(sixth.returncode, 7, sixth.stdout + sixth.stderr)
+            self.assertIn("reason=timeout", sixth.stderr)
+            self.assertIn("could not be kept in the logs folder", sixth.stderr)
+            remaining = set(boot_files()) - set(left)
+            self.assertEqual(len(remaining), 1)
+            saved = remaining.pop()
+            self.assertIn(saved.name, sixth.stderr)
+            self.assertIn("CHILD_STDOUT RUN-SIX", saved.read_text(encoding="utf-8"))
+            self.assertEqual((last.read_bytes(), prev.read_bytes()), before)
+
+            # 7. The same failure on a windowed --launch-title, a shortcut with no console:
+            #    stderr may be the unusable logs folder itself, so a box names the cache file.
+            boxed = run("RUN-BOXED", 12, 0, ["--launch-title=TEST00006"], headless=False)
+            output = boxed.stdout + boxed.stderr
+            self.assertEqual(boxed.returncode, 12, output)
+            self.assertIn("could not be kept in the logs folder", boxed.stderr)
+            fresh = set(boot_files()) - set(left) - {saved}
+            self.assertEqual(len(fresh), 1, output)
+            boxed_file = fresh.pop()
+            self.assertIn("CHILD_STDOUT RUN-BOXED", boxed_file.read_text(encoding="utf-8"))
+            dialog = [line for line in boxed.stderr.splitlines() if "DIALOG_HIDDEN" in line]
+            self.assertEqual(len(dialog), 1, boxed.stderr)
+            self.assertIn("Nakagawa Recomp could not keep the game's log: ", dialog[0])
+            self.assertIn(boxed_file.name, dialog[0])
+            self.assertEqual((last.read_bytes(), prev.read_bytes()), before)
+
+    def test_command_line_headless_timeout_names_where_its_output_went(self) -> None:
+        """#4201: a --headless-launch run without a frame checkpoint that has not ended inside
+        the player's fixed 120 s bound is stopped and exits 7, and the player names where the
+        run's output went: the kept last log, or, when the log cannot be written, the cache
+        file that still holds it. The two runs use separate data folders and run side by
+        side, so the test waits out the bound once."""
+        with tempfile.TemporaryDirectory(prefix=".cli-timeout-kept-", dir=ROOT) as kept_tmp, \
+                tempfile.TemporaryDirectory(prefix=".cli-timeout-blocked-", dir=ROOT) as blocked_tmp:
+            folders = {"kept": Path(kept_tmp), "blocked": Path(blocked_tmp)}
+            roots: dict[str, Path] = {}
+            procs: dict[str, subprocess.Popen] = {}
+            results: dict[str, tuple[int, str, str]] = {}
+            try:
+                for name, scratch in folders.items():
+                    user_root, layout = self.command_line_fixture(scratch)
+                    roots[name] = user_root
+                    if name == "blocked":
+                        # The log's temporary name is taken by a folder, so it cannot be kept.
+                        (user_root / "logs" / "game-TEST00006-last.txt.part").mkdir()
+                    # The child outlives the bound; the player ends it.
+                    args, env = self.command_line_args(scratch, user_root, layout,
+                                                       f"RUN-{name.upper()}", 0, 180000,
+                                                       ["--launch-title=TEST00006"], True)
+                    procs[name] = subprocess.Popen(args, cwd=ROOT, env=env, text=True,
+                                                   stdout=subprocess.PIPE,
+                                                   stderr=subprocess.PIPE)
+                for name, proc in procs.items():
+                    out, err = proc.communicate(timeout=300)
+                    results[name] = (proc.returncode, out, err)
+            finally:
+                for proc in procs.values():
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate()
+
+            for name, (code, out, err) in results.items():
+                with self.subTest(run=name):
+                    self.assertEqual(code, 7, out + err)
+                    self.assertIn("[PLAYER] Headless launch did not finish within 120000 ms; "
+                                  "stopping the child.", err)
+
+            code, out, err = results["kept"]
+            logs = roots["kept"] / "logs"
+            kept_lines = [line for line in out.splitlines()
+                          if line.startswith("[PLAYER] Game output kept in ")]
+            self.assertEqual(len(kept_lines), 1, out + err)
+            self.assertTrue(kept_lines[0].endswith("game-TEST00006-last.txt"), kept_lines[0])
+            self.assertNotIn("could not be kept", err)
+            self.assertIn("CHILD_STDOUT RUN-KEPT",
+                          (logs / "game-TEST00006-last.txt").read_text(encoding="utf-8"))
+            self.assertEqual((logs / "game-TEST00006-prev.txt").read_bytes(),
+                             b"EARLIER RUN BYTES\n")
+            self.assertEqual(sorted((roots["kept"] / "cache").glob("player-boot-*.events")), [])
+
+            code, out, err = results["blocked"]
+            logs = roots["blocked"] / "logs"
+            left = sorted((roots["blocked"] / "cache").glob("player-boot-*.events"))
+            self.assertEqual(len(left), 1, out + err)
+            self.assertIn("CHILD_STDOUT RUN-BLOCKED", left[0].read_text(encoding="utf-8"))
+            warning = [line for line in err.splitlines()
+                       if "Game output could not be kept in the logs folder; it stays in " in line]
+            self.assertEqual(len(warning), 1, out + err)
+            self.assertTrue(warning[0].endswith(left[0].name), warning[0])
+            self.assertNotIn("Game output kept in ", out)
+            self.assertEqual((logs / "game-TEST00006-last.txt").read_bytes(),
+                             b"EARLIER RUN BYTES\n")
+            self.assertFalse((logs / "game-TEST00006-prev.txt").exists())
 
     def test_hidden_window_keeps_the_launch_title_box_off_the_desktop(self) -> None:
         """SR_WINDOW_HIDDEN (set for every test and agent run) opens no message box. A refused
