@@ -2092,7 +2092,14 @@ void package_builder_apply_event(
 ) {
     if (!session || !event) return;
 
-    if (event->stage[0]) {
+    /* A recorded failure is the session's outcome, and its stage says where the build
+       failed: the card (a preflight refusal is "Build not started") and Copy details read
+       it. The child still runs after its FAIL event, and its card waits for it to end
+       (#4202), so a later event that is no failure does not move the stage; a later FAIL
+       replaces the failure with its own stage, reason and code. */
+    const bool keeps_failed_stage =
+        session->is_failed && event->status_enum != PACKAGE_PROGRESS_STATUS_FAIL;
+    if (event->stage[0] && !keeps_failed_stage) {
         safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name), event->stage);
         session->current_stage = event->stage_enum;
     }
@@ -2136,7 +2143,7 @@ void package_builder_apply_event(
         safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary), event->message);
         /* The failure that ended the build names its own code, or none. */
         safe_str_copy(session->failure_code, sizeof(session->failure_code), event->error_code);
-    } else if (event->stage_enum == PACKAGE_BUILD_STAGE_PACKAGE &&
+    } else if (!keeps_failed_stage && event->stage_enum == PACKAGE_BUILD_STAGE_PACKAGE &&
                event->status_enum == PACKAGE_PROGRESS_STATUS_PASS) {
         session->current_stage = PACKAGE_BUILD_STAGE_COMPLETE;
         session->is_complete = true;
@@ -3308,9 +3315,16 @@ void package_builder_cancel(PackageBuildSession *session) {
         nk_platform_close_process(&session->process);
         session->is_building = false;
         session->is_cancelled = true;
-        session->current_stage = PACKAGE_BUILD_STAGE_CANCELLED;
-        safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name), "cancelled");
-        safe_str_copy(session->current_message, sizeof(session->current_message), "Build cancelled.");
+        /* A build that had already reported its failure keeps it (#4202): Cancel only
+           stopped a child that was still ending, so the failed stage and message stay
+           for the card and Copy details, as when the child ends on its own. */
+        if (!session->is_failed) {
+            session->current_stage = PACKAGE_BUILD_STAGE_CANCELLED;
+            safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name),
+                          "cancelled");
+            safe_str_copy(session->current_message, sizeof(session->current_message),
+                          "Build cancelled.");
+        }
         package_builder_add_output_line(session, "[build] CANCEL: Process terminated by user");
         /* A build that had already reported its failure still shows it: measured here
            too, as when it ends on its own. */

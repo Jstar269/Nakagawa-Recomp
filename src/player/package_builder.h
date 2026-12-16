@@ -122,6 +122,9 @@ typedef struct {
     /* Monotonic process-local identity for this build invocation. Disc IDs
        can be reused after a cache invalidation, so they are not a session key. */
     uint64_t session_generation;
+    /* The stage the build is in; once a failure is recorded, the stage it failed in, which
+       later events that are no failure and Cancel leave alone (#4202): the card and Copy
+       details read it. */
     PackageBuildStage current_stage;
     char current_stage_name[32];
     char current_message[512];

@@ -4002,6 +4002,14 @@ static int player_state_package_builder_child(int argc, char **argv) {
                      "\"message\":\"Compiler missing.\"}\n", 1},
         {"fail-held", "{\"stage\":\"compile\",\"status\":\"FAIL\","
                       "\"message\":\"Compiler missing.\"}\n", 1},
+        /* The package driver's build-lock refusal (nk_cli.py), its child still running. */
+        {"refuse-held", "{\"stage\":\"preflight\",\"status\":\"FAIL\","
+                        "\"message\":\"Build refused: another build in progress.\"}\n", 2},
+        /* A refusal followed by an event that is no failure, before the child exits. */
+        {"refuse-then-event", "{\"stage\":\"preflight\",\"status\":\"FAIL\","
+                              "\"message\":\"Build refused: another build in progress.\"}\n"
+                              "{\"stage\":\"compile\",\"status\":\"START\","
+                              "\"message\":\"Cleaning up.\"}\n", 2},
         /* The reviewer's GCC diagnostic, as nk_cli.py's compile failure quotes it. */
         {"fail-quoted-code", "{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":"
                              "\"PACKAGE_BUILD_FAILED: ../tag.c:1:2: error: #error "
@@ -4023,7 +4031,7 @@ static int player_state_package_builder_child(int argc, char **argv) {
     for (size_t i = 0; mode && i < sizeof(ends) / sizeof(ends[0]); i++) {
         if (strcmp(mode, ends[i].mode) != 0) continue;
         write_text_file(progress_path, ends[i].events);
-        if (strcmp(mode, "fail-held") == 0) {
+        if (strcmp(mode, "fail-held") == 0 || strcmp(mode, "refuse-held") == 0) {
             /* The FAIL event is written and closed; the child stays until the test has
                polled it (the test makes the release file), as nk_cli.py still runs after
                its FAIL event. */
@@ -6882,27 +6890,69 @@ static void test_build_card_disk_rule(const char *self_executable) {
     }
     (void)nk_remove_utf8(release);
 
-    /* Cancelled after its FAIL event: measured before its card too. */
-    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_RELEASE_FILE", release);
-    start_disk_rule_build(app, self_executable, "fail-held", UINT64_MAX);
-    for (unsigned i = 0; i < 6000 && !app->build_session.is_failed; i++) {
-        player_app_poll_package_build(app, UINT64_C(9000) + i);
+    /* Cancelled after its FAIL event: measured before its card too, and the card and Copy
+       details keep the stage that failed, not "cancelled": a compile failure stays a failed
+       build at compile, the driver's preflight refusal stays "Build not started". The
+       desktop Cancel action, then the main loop's outcome call. */
+    static const struct {
+        const char *mode, *code, *stage, *reason;
+    } held[] = {
+        {"fail-held", "PACKAGE_BUILD_FAILED", "compile", "Compiler missing."},
+        {"refuse-held", "PACKAGE_BUILD_REFUSED", "preflight",
+         "Build refused: another build in progress."},
+    };
+    for (size_t h = 0; h < sizeof(held) / sizeof(held[0]); h++) {
+        (void)nk_remove_utf8(release);
+        nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_RELEASE_FILE", release);
+        start_disk_rule_build(app, self_executable, held[h].mode, UINT64_MAX);
+        for (unsigned i = 0; i < 6000 && !app->build_session.is_failed; i++) {
+            player_app_poll_package_build(app, UINT64_C(9000) + i);
 #if defined(_WIN32) || defined(_WIN64)
-        if (!app->build_session.is_failed) Sleep(10);
+            if (!app->build_session.is_failed) Sleep(10);
 #else
-        if (!app->build_session.is_failed) {
-            const struct timespec delay = { 0, 10000000L };
-            (void)nanosleep(&delay, NULL);
-        }
+            if (!app->build_session.is_failed) {
+                const struct timespec delay = { 0, 10000000L };
+                (void)nanosleep(&delay, NULL);
+            }
 #endif
+        }
+        assert(app->build_session.is_failed && app->build_session.is_building);
+        assert(!player_app_apply_build_outcome(app));
+        player_app_cancel_package_build(app);
+        player_app_set_view(app, VIEW_LIBRARY);
+        assert(!app->build_session.is_building && app->build_session.disk_free_measured);
+        assert(player_app_apply_build_outcome(app));
+        assert(strcmp(app->last_error.boundary_text, held[h].reason) == 0);
+        assert(card_has_drive_line(app) == (strcmp(held[h].stage, "compile") == 0));
+        char report[8192];
+        char stage_line[64];
+        snprintf(stage_line, sizeof(stage_line), "Stage: %s", held[h].stage);
+        assert(player_app_format_error_report(app, "test", report, sizeof(report)) > 0);
+        bool kept = strcmp(app->last_error.error_code, held[h].code) == 0 &&
+                    strcmp(app->last_error.failed_stage, held[h].stage) == 0 &&
+                    strstr(report, stage_line) != NULL &&
+                    strstr(report, "Stage: cancelled") == NULL;
+        if (!kept) {
+            fprintf(stderr, "  %s cancelled: code %s, stage \"%s\", message \"%s\"\n",
+                    held[h].mode, app->last_error.error_code, app->last_error.failed_stage,
+                    app->last_error.message);
+        }
+        assert(kept && "Cancel after a failure keeps its stage on the card and in Copy details");
     }
-    assert(app->build_session.is_failed && app->build_session.is_building);
-    assert(!player_app_apply_build_outcome(app));
-    player_app_cancel_package_build(app);
-    assert(!app->build_session.is_building && app->build_session.disk_free_measured);
-    assert(player_app_apply_build_outcome(app));
-    assert(strcmp(app->last_error.boundary_text, "Compiler missing.") == 0);
-    assert(card_has_drive_line(app));
+
+    /* An event that is no failure, after the refusal and before the child exits, does not
+       turn the refusal into a failed build either. */
+    start_disk_rule_build(app, self_executable, "refuse-then-event", UINT64_MAX);
+    apply_disk_rule_outcome(app, "refuse-then-event");
+    if (strcmp(app->last_error.error_code, "PACKAGE_BUILD_REFUSED") != 0 ||
+        strcmp(app->last_error.failed_stage, "preflight") != 0) {
+        fprintf(stderr, "  refuse-then-event: code %s, stage \"%s\"\n",
+                app->last_error.error_code, app->last_error.failed_stage);
+    }
+    assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_REFUSED") == 0);
+    assert(strcmp(app->last_error.failed_stage, "preflight") == 0);
+    assert(strcmp(app->last_error.boundary_text,
+                  "Build refused: another build in progress.") == 0);
 
     restore_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", mode_before, mode_was_set);
     restore_environment_value("NAKAGAWA_TEST_PACKAGE_RELEASE_FILE", release_before,

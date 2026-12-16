@@ -400,6 +400,66 @@ static void test_session_cancellation(void) {
     assert(session.is_cancelled);
     assert(session.current_stage == PACKAGE_BUILD_STAGE_CANCELLED);
     assert(strcmp(session.current_stage_name, "cancelled") == 0);
+    assert(strcmp(session.current_message, "Build cancelled.") == 0);
+
+    /* #4202: a child that has reported its failure still runs until it ends; neither its
+       later events nor Cancel move the failed stage, which the card (a preflight refusal
+       is "Build not started") and Copy details read. A later FAIL is the failure. */
+    static const struct { const char *stage; const char *fail; } kept[] = {
+        {"preflight", "{\"stage\":\"preflight\",\"status\":\"FAIL\","
+                      "\"message\":\"Build refused: another build in progress.\"}"},
+        {"compile", "{\"stage\":\"compile\",\"status\":\"FAIL\","
+                    "\"message\":\"Compiler missing.\",\"code\":\"PACKAGE_BUILD_FAILED\"}"},
+    };
+    static const char *const later[] = {
+        "{\"stage\":\"package\",\"status\":\"START\",\"message\":\"Cleaning up.\"}",
+        "{\"stage\":\"package\",\"status\":\"PASS\",\"message\":\"Package ready.\"}",
+    };
+    for (size_t i = 0; i < sizeof(kept) / sizeof(kept[0]); i++) {
+        PackageBuildSession failed;
+        PackageProgressEvent ev;
+        package_builder_init_session(&failed, "TEST80003", "Cancel After Failure");
+        failed.is_building = true;
+        assert(package_builder_parse_progress_line(kept[i].fail, strlen(kept[i].fail), &ev));
+        package_builder_apply_event(&failed, &ev);
+        char reason[sizeof(failed.failure_boundary)];
+        char code[sizeof(failed.failure_code)];
+        snprintf(reason, sizeof(reason), "%s", failed.failure_boundary);
+        snprintf(code, sizeof(code), "%s", failed.failure_code);
+        for (size_t j = 0; j < sizeof(later) / sizeof(later[0]); j++) {
+            assert(package_builder_parse_progress_line(later[j], strlen(later[j]), &ev));
+            package_builder_apply_event(&failed, &ev);
+        }
+        bool after_events = failed.current_stage == PACKAGE_BUILD_STAGE_FAILED &&
+                            strcmp(failed.current_stage_name, kept[i].stage) == 0 &&
+                            failed.is_failed && !failed.is_complete;
+        package_builder_cancel(&failed);
+        bool after_cancel = !failed.is_building && failed.is_cancelled && failed.is_failed &&
+                            failed.current_stage == PACKAGE_BUILD_STAGE_FAILED &&
+                            strcmp(failed.current_stage_name, kept[i].stage) == 0 &&
+                            strcmp(failed.failure_boundary, reason) == 0 &&
+                            strcmp(failed.failure_code, code) == 0;
+        if (!after_events || !after_cancel) {
+            fprintf(stderr, "[PACKAGE_BUILDER_TEST] %s failure: stage \"%s\" (%d), complete %d, "
+                    "reason \"%s\", code \"%s\"\n", kept[i].stage,
+                    failed.current_stage_name, (int)failed.current_stage, failed.is_complete ? 1 : 0,
+                    failed.failure_boundary, failed.failure_code);
+        }
+        assert(after_events && "a later event keeps the failed stage");
+        assert(after_cancel && "Cancel after a failure keeps its stage, reason and code");
+    }
+
+    /* A later FAIL replaces the failure, its stage with it. */
+    PackageBuildSession twice;
+    PackageProgressEvent ev;
+    package_builder_init_session(&twice, "TEST80004", "Two Failures");
+    assert(package_builder_parse_progress_line(kept[0].fail, strlen(kept[0].fail), &ev));
+    package_builder_apply_event(&twice, &ev);
+    assert(package_builder_parse_progress_line(kept[1].fail, strlen(kept[1].fail), &ev));
+    package_builder_apply_event(&twice, &ev);
+    assert(strcmp(twice.current_stage_name, "compile") == 0);
+    assert(strcmp(twice.failure_boundary, "Compiler missing.") == 0);
+    assert(strcmp(twice.failure_code, "PACKAGE_BUILD_FAILED") == 0);
 }
 
 /* Bounded wait for a real package build (#509). The child's own exit status is
