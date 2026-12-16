@@ -1921,7 +1921,10 @@ _ANDROID_ARCHIVE_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 # kept out of this comment on purpose: tools/publish_audit.py refuses them in source files.
 # In free text a POSIX path needs a second `/` (/opt/x),
 # so the "and /or" of a licence is not one; the value of a path option or of `name=` is a path
-# with one segment too (-I/opt, --sysroot=/opt).
+# with one segment too (-I/opt, --sysroot=/opt). A compiler argument's value is a path argument
+# in each form it takes: joined to its option (-I/opt), as the next word after it (-I /opt, so
+# the context carries from word to word, and from item to item of a JSON list), named by a
+# response file (@file, -Wl,@file) or passed through a -Wl, -Wa or -Wp comma list.
 _ANDROID_ARCHIVE_WORD_SEPARATORS_RE = re.compile(r"[\s|\"'`]+")
 _ANDROID_ARCHIVE_WORD_OPENERS = "<([{"
 _ANDROID_ARCHIVE_WORD_CLOSERS = ">)]},.;:"
@@ -1935,8 +1938,16 @@ _ANDROID_ARCHIVE_HOME_PATH_RE = re.compile(r"~(?:[A-Za-z0-9._-]*[\\/]|$)")
 _ANDROID_ARCHIVE_PATH_OPTIONS = tuple(sorted((
     "-I", "-L", "-B", "-F", "-o", "-MF", "-MT", "-MQ", "-isystem", "-iquote", "-idirafter",
     "-imacros", "-include", "-isysroot", "-iprefix", "-iwithprefix", "-iwithprefixbefore",
-    "--sysroot", "-specs", "-T",
+    "--sysroot", "-specs", "-T", "-include-pch", "-iframework", "-cxx-isystem", "-ivfsoverlay",
+    "-resource-dir",
 ), key=len, reverse=True))
+# Options whose value may also be the next word (-I /opt): the path options above, and the
+# options that pass the next word on to another tool or name a linker path.
+_ANDROID_ARCHIVE_SEPARATE_VALUE_OPTIONS = frozenset(_ANDROID_ARCHIVE_PATH_OPTIONS) | frozenset((
+    "-Xlinker", "-Xassembler", "-Xpreprocessor", "-Xclang", "-rpath", "-rpath-link", "-Map",
+))
+# Comma lists passed through to the linker, assembler and preprocessor (-Wl,-rpath,/opt).
+_ANDROID_ARCHIVE_PASS_THROUGH_LISTS = ("-Wl,", "-Wa,", "-Wp,")
 
 
 def _android_archive_is_metadata_path(rel: str) -> bool:
@@ -1960,10 +1971,16 @@ def _android_archive_piece_names_the_pc(piece: str, *, path_argument: bool) -> b
     )
 
 
-def _android_archive_pc_path_in_word(word: str) -> str | None:
-    """The piece of one word that is an absolute path naming the PC, or None."""
-    word = word.lstrip(_ANDROID_ARCHIVE_WORD_OPENERS).rstrip(_ANDROID_ARCHIVE_WORD_CLOSERS)
-    pending = [(word, False)]
+def _android_archive_bare_word(word: str) -> str:
+    return word.lstrip(_ANDROID_ARCHIVE_WORD_OPENERS).rstrip(_ANDROID_ARCHIVE_WORD_CLOSERS)
+
+
+def _android_archive_pc_path_in_word(word: str, *, path_argument: bool = False) -> str | None:
+    """The piece of one word that is an absolute path naming the PC, or None.
+
+    ``path_argument``: the word is the value of the option word before it (-I /opt)."""
+    word = _android_archive_bare_word(word)
+    pending = [(word, path_argument)]
     while pending:
         piece, path_argument = pending.pop()
         if not piece:
@@ -1975,6 +1992,13 @@ def _android_archive_pc_path_in_word(word: str) -> str | None:
             continue  # any other URL names a host on the network, not this PC
         if _android_archive_piece_names_the_pc(piece, path_argument=path_argument):
             return piece
+        if piece.startswith("@"):
+            # A response file: @file, or -Wl,@file once the list is taken apart.
+            pending.append((piece[1:], True))
+            continue
+        if piece[:4] in _ANDROID_ARCHIVE_PASS_THROUGH_LISTS:
+            pending.extend((part, True) for part in piece[4:].split(","))
+            continue
         if piece.startswith("-"):
             for option in _ANDROID_ARCHIVE_PATH_OPTIONS:
                 if piece.startswith(option) and len(piece) > len(option):
@@ -1991,12 +2015,24 @@ def _android_archive_pc_path_in_word(word: str) -> str | None:
     return None
 
 
-def _android_archive_pc_path_in_text(text: str) -> str | None:
-    for word in _ANDROID_ARCHIVE_WORD_SEPARATORS_RE.split(text):
-        found = _android_archive_pc_path_in_word(word)
+def _android_archive_pc_path_in_words(
+    words: Any, expects_value: bool = False,
+) -> tuple[str | None, bool]:
+    """The first word piece naming the PC, and whether the word after the last one is an
+    option's value (-I then /opt), to carry on to the words that follow."""
+    for word in words:
+        if not word:
+            continue
+        found = _android_archive_pc_path_in_word(word, path_argument=expects_value)
         if found is not None:
-            return found
-    return None
+            return found, expects_value
+        expects_value = _android_archive_bare_word(word) in _ANDROID_ARCHIVE_SEPARATE_VALUE_OPTIONS
+    return None, expects_value
+
+
+def _android_archive_pc_path_in_text(text: str, expects_value: bool = False) -> str | None:
+    return _android_archive_pc_path_in_words(
+        _ANDROID_ARCHIVE_WORD_SEPARATORS_RE.split(text), expects_value)[0]
 
 
 def _android_archive_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -2022,11 +2058,30 @@ def _android_archive_pc_path_in_json(document: Any) -> str | None:
             pending.extend(value.keys())
             pending.extend(value.values())
         elif isinstance(value, list):
-            pending.extend(value)
+            # An argument list (["-I", "/opt"]): an option's value may be the next item.
+            expects_value = False
+            for item in value:
+                if isinstance(item, str):
+                    found, expects_value = _android_archive_pc_path_in_words(
+                        _ANDROID_ARCHIVE_WORD_SEPARATORS_RE.split(item), expects_value)
+                    if found is not None:
+                        return found
+                else:
+                    expects_value = False
+                    pending.append(item)
     return None
 
 
+# The name the runtime gives a recorded code capture (src/rt/recomp.c; title_code_captures).
+_ANDROID_ARCHIVE_CODE_CAPTURE_NAME_RE = re.compile(r"code_capture_[0-9a-f]{8}_[0-9a-f]{16}\.nkcap$")
+
+
 def _android_archive_local_path_error(rel: str, found: str) -> AndroidArchiveError:
+    if _ANDROID_ARCHIVE_CODE_CAPTURE_NAME_RE.search(found) is not None:
+        return AndroidArchiveError(
+            f"cannot make the archive: {rel} names a recorded code capture by its path on this "
+            f"PC ({found}); a package built with recorded code captures cannot be archived yet. "
+            "Copy the two folders packages/ and title-input-identities/ instead")
     return AndroidArchiveError(
         f"cannot make the archive: {rel} contains a local path or user name "
         f"({found}); rebuild without local filesystem paths in package metadata")
@@ -2070,36 +2125,48 @@ def _android_export_redirect_refusal(user_root: Path, path: Path) -> str | None:
     return None
 
 
+_IO_REPARSE_TAG_NAME_SURROGATE = 0x20000000
+
+
+def _is_redirect(item: Path | os.DirEntry[str], *, any_reparse_point: bool = True) -> bool:
+    """True for a symlink, a junction or another reparse point, judged where it is, unfollowed.
+
+    With ``any_reparse_point`` False, a reparse point counts only when its tag marks it as
+    standing for another file system entry (a name surrogate, as a symlink or junction is), so
+    a cloud-sync placeholder or a compressed file in place is a plain file; this is the test a
+    check that applies to every build uses. An archive's checks keep the stricter default.
+    Raises OSError when the entry cannot be examined."""
+    if item.is_symlink():
+        return True
+    is_junction = getattr(item, "is_junction", None)
+    if callable(is_junction) and is_junction():
+        return True
+    status = item.lstat() if isinstance(item, Path) else item.stat(follow_symlinks=False)
+    attributes = getattr(status, "st_file_attributes", 0)
+    if not attributes & _ANDROID_ARCHIVE_FILE_ATTRIBUTE_REPARSE_POINT:
+        return False
+    if any_reparse_point:
+        return True
+    tag = getattr(status, "st_reparse_tag", None)
+    return tag is None or bool(tag & _IO_REPARSE_TAG_NAME_SURROGATE)
+
+
 def _android_archive_path_is_redirect(path: Path, rel_label: Path | str) -> bool:
     """True for a symlink, junction, or other redirecting directory entry."""
     try:
-        if path.is_symlink():
-            return True
-        is_junction = getattr(path, "is_junction", None)
-        if callable(is_junction) and is_junction():
-            return True
-        status = path.lstat()
+        return _is_redirect(path)
     except OSError as exc:
         raise AndroidArchiveError(
             f"cannot make the archive: {rel_label} cannot be read: {exc}") from exc
-    attributes = getattr(status, "st_file_attributes", 0)
-    return bool(attributes & _ANDROID_ARCHIVE_FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def _android_archive_entry_is_redirect(entry: os.DirEntry[str], rel: str) -> bool:
     """True when one directory entry redirects out of the export tree."""
     try:
-        if entry.is_symlink():
-            return True
-        is_junction = getattr(entry, "is_junction", None)
-        if callable(is_junction) and is_junction():
-            return True
-        status = entry.stat(follow_symlinks=False)
+        return _is_redirect(entry)
     except OSError as exc:
         raise AndroidArchiveError(
             f"cannot make the archive: {rel} cannot be read: {exc}") from exc
-    attributes = getattr(status, "st_file_attributes", 0)
-    return bool(attributes & _ANDROID_ARCHIVE_FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def _android_archive_path_within(root_resolved: Path, candidate: Path) -> bool:
@@ -2262,6 +2329,7 @@ def _android_archive_scan_metadata_source(
     digest = hashlib.sha256()
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     carried = ""
+    expects_value = False  # the word before was an option whose value is the next word
     remaining = size
     with stream:
         try:
@@ -2275,15 +2343,15 @@ def _android_archive_scan_metadata_source(
                 words = _ANDROID_ARCHIVE_WORD_SEPARATORS_RE.split(
                     carried + decoder.decode(chunk, final=False))
                 carried = words.pop()  # the last word may go on in the next chunk
-                for word in words:
-                    found = _android_archive_pc_path_in_word(word)
-                    if found is not None:
-                        raise _android_archive_local_path_error(rel, found)
+                found, expects_value = _android_archive_pc_path_in_words(words, expects_value)
+                if found is not None:
+                    raise _android_archive_local_path_error(rel, found)
                 if len(carried) > _ANDROID_ARCHIVE_METADATA_WORD_MAX_CHARS:
                     raise AndroidArchiveError(
                         f"cannot make the archive: {rel} has a word too long to check for "
                         "local paths")
-            found = _android_archive_pc_path_in_text(carried + decoder.decode(b"", final=True))
+            found = _android_archive_pc_path_in_text(
+                carried + decoder.decode(b"", final=True), expects_value)
             if found is not None:
                 raise _android_archive_local_path_error(rel, found)
             if stream.read(1):
@@ -2589,6 +2657,7 @@ def write_android_export_archive(
     export_root: Path, disc_id: str, *,
     title_input_identity: Mapping[str, Any] | None = None,
     cache_key: Mapping[str, Any] | None = None,
+    completion_manifest_sha256: str | None = None,
     user_root: Path | None = None,
     max_entry_bytes: int | None = None,
     max_total_bytes: int | None = None,
@@ -2603,6 +2672,10 @@ def write_android_export_archive(
       title identity is the one in title-input-identities/<disc>/ (and `title_input_identity`
       and `cache_key`, when the caller gives them); every package file must be one the
       manifest lists, with the digest it lists, read through a handle whose size is checked;
+    - `completion_manifest_sha256`, which every build route gives, is the digest of the
+      manifest the package validation accepted (package_cache.validate_package_cache's
+      expected_completion_sha256): the manifest archived must be those very bytes, so a
+      record written after the validation, even one with the same cache key, is refused;
     - the export folder, every folder from `user_root` down to it, and everything inside the
       two export folders must be a plain folder or file, never a link, junction or other
       reparse point, judged on the path as spelled, not as resolved;
@@ -2699,6 +2772,10 @@ def write_android_export_archive(
         manifest_entry[1], manifest_rel, manifest_entry[2], max_entry_bytes,
         package_cache.MAX_CACHE_JSON_BYTES, package_root_resolved,
     )
+    if completion_manifest_sha256 is not None and manifest_digest != completion_manifest_sha256:
+        raise AndroidArchiveError(
+            f"cannot make the archive: {manifest_rel} is not the completion manifest the "
+            "package was checked with; it changed after the check, so build the package again")
     manifest_document = _android_archive_check_metadata(manifest_rel, manifest_bytes)
     identity_bytes, identity_digest = _android_archive_read_metadata(
         identity_entries[0][1], identity_rel, identity_entries[0][2], max_entry_bytes,
@@ -3808,8 +3885,11 @@ def _copy_package_tree_with_space_diagnostics(
         staging_dir.mkdir(parents=True)
         directories.append((package_dir, staging_dir))
         for source in sorted(package_dir.rglob("*")):
-            if source.is_symlink():
-                raise PackageBuildError("Package copy source contains a symlink.")
+            # A junction (any reparse point that stands for another entry) redirects like a
+            # symlink (#4212): sorted, it comes before anything listed through it, so nothing
+            # behind it is copied.
+            if _is_redirect(source, any_reparse_point=False):
+                raise PackageBuildError("Package copy source contains a symlink or junction.")
             relative = source.relative_to(package_dir)
             destination = staging_dir / relative
             if source.is_dir():
@@ -3833,10 +3913,17 @@ def _copy_package_tree_with_space_diagnostics(
 
 
 def _promote_cache_entry(entry_package: Path, target_dir: Path, cache_dir: Path,
-                         cache_key: dict, user_root: Path, disc_id: str) -> None:
-    """Copy a validated cache entry into place, re-validating the copy before promotion."""
+                         cache_key: dict, user_root: Path, disc_id: str, *,
+                         bind_completion: bool = False) -> str | None:
+    """Copy a validated cache entry into place, re-validating the copy before promotion.
+
+    With ``bind_completion`` (an archive build), returns the digest of the completion manifest
+    the copy's validation accepted (_validate_package_bound); otherwise None."""
     if target_dir.parent.is_symlink():
         raise PackageBuildError("Package destination root is a symlink; refusing to write outside per-user data.")
+    # Checked again before the copy: the copy reads the entry's folders as they are now.
+    _refuse_redirected_cache_entry(user_root, cache_dir, entry_package,
+                                   write_archive=bind_completion)
     target_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     _require_child(user_root, target_dir.parent, "Package destination root")
     needed_bytes = _require_package_staging_space(entry_package, target_dir.parent)
@@ -3850,13 +3937,13 @@ def _promote_cache_entry(entry_package: Path, target_dir: Path, cache_dir: Path,
             _package_disk_space_message(needed_bytes, free_bytes)
         ) from exc
     shutil.rmtree(staging)
+    completion: str | None = None
     try:
         _copy_package_tree_with_space_diagnostics(
             entry_package, staging, target_dir.parent, needed_bytes
         )
-        staged_valid, staged_reason = package_cache.validate_package_cache(
-            staging, expected_key=cache_key
-        )
+        staged_valid, staged_reason, completion = _validate_package_bound(
+            staging, cache_key, bind=bind_completion)
         if not staged_valid:
             raise PackageBuildError(
                 f"Copied package cache entry failed validation ({staged_reason}); refusing to promote it."
@@ -3867,6 +3954,7 @@ def _promote_cache_entry(entry_package: Path, target_dir: Path, cache_dir: Path,
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
+    return completion
 
 
 def _report_reused_package_stages(stage_observer) -> None:
@@ -5042,13 +5130,14 @@ def _package_cache_check(st):
     )
     previous_key = package_cache.package_cache_key(target_dir) if target_dir.is_dir() else None
     decision = package_cache.compare_cache_keys(previous_key, cache_key)
+    write_archive = bool(getattr(args, "android_archive", False))
     target_valid = False
     target_reason = "package is missing"
+    # An archive is bound to the completion manifest this validation accepts (#4212).
+    target_completion: str | None = None
     if target_dir.is_dir() and not target_dir.is_symlink():
-        target_valid, target_reason = package_cache.validate_package_cache(
-            target_dir,
-            expected_key=cache_key,
-        )
+        target_valid, target_reason, target_completion = _validate_package_bound(
+            target_dir, cache_key, bind=write_archive)
     target_schema = (
         package_cache.package_manifest_schema_version(target_dir)
         if target_valid else None
@@ -5059,7 +5148,8 @@ def _package_cache_check(st):
         _prune_package_cache(cache_dir)
         _record_title_input_identity(
             user_root, title_input_identity, target_dir, reporter,
-            write_archive=bool(getattr(args, "android_archive", False)), cache_key=cache_key)
+            write_archive=write_archive, cache_key=cache_key,
+            completion_manifest_sha256=target_completion)
         if not reporter.is_json_stdout:
             print(f"PACKAGE_REUSED: {target_dir}")
             print("CACHE: unchanged key; AOT and native objects reused")
@@ -5080,6 +5170,10 @@ def _package_cache_check(st):
     entry_package = entry_root / "package"
     if entry_root.is_symlink():
         raise PackageBuildError("Package cache entry is a symlink; refusing to reuse it.")
+    # A junction is a redirect too (for an archive build, so is any reparse point), anywhere from
+    # the data folder down to and inside the entry: judged before it is validated or copied (#4212).
+    _refuse_redirected_cache_entry(user_root, cache_dir, entry_package,
+                                   write_archive=write_archive)
     if entry_package.is_dir() and not entry_package.is_symlink():
         entry_valid, _entry_reason = package_cache.validate_package_cache(
             entry_package,
@@ -5087,12 +5181,14 @@ def _package_cache_check(st):
         )
         entry_schema = package_cache.package_manifest_schema_version(entry_package)
         if entry_valid and entry_schema in {2, 3}:
-            _promote_cache_entry(entry_package, target_dir, cache_dir, cache_key, user_root, disc_id)
+            entry_completion = _promote_cache_entry(
+                entry_package, target_dir, cache_dir, cache_key, user_root, disc_id,
+                bind_completion=write_archive)
             _prune_package_cache(cache_dir, entry_root)
             _record_title_input_identity(
                 user_root, title_input_identity, target_dir, reporter,
-                write_archive=bool(getattr(args, "android_archive", False)),
-                cache_key=cache_key)
+                write_archive=write_archive, cache_key=cache_key,
+                completion_manifest_sha256=entry_completion)
             if not reporter.is_json_stdout:
                 print(f"PACKAGE: {target_dir}")
                 print("CACHE: content-addressed entry reused")
@@ -5794,8 +5890,12 @@ def _install_title_input_identity(user_root: Path, identity: Mapping[str, Any],
 
 def _publish_android_export(user_root: Path, identity: Mapping[str, Any], target_dir: Path,
                             reporter: Any, *, write_archive: bool,
-                            cache_key: Mapping[str, Any] | None) -> None:
-    """After the identity is installed: write the archive if asked, then tell the player."""
+                            cache_key: Mapping[str, Any] | None,
+                            completion_manifest_sha256: str | None = None) -> None:
+    """After the identity is installed: write the archive if asked, then tell the player.
+
+    ``completion_manifest_sha256`` is the digest of the completion manifest the route's own
+    package validation accepted (_validate_package_bound); every build route passes it."""
     if not _is_android_export_package(target_dir):
         return
     export_root = target_dir.parents[1]
@@ -5806,7 +5906,7 @@ def _publish_android_export(user_root: Path, identity: Mapping[str, Any], target
         # hide a junction or link that replaced it since (#4212).
         archive_path = write_android_export_archive(
             export_root, target_dir.name, title_input_identity=identity, cache_key=cache_key,
-            user_root=user_root)
+            completion_manifest_sha256=completion_manifest_sha256, user_root=user_root)
     else:
         _report_unrefreshed_android_archive(export_root, target_dir.name, reporter)
     message = (f"ANDROID_EXPORT: {export_root} holds packages/ and title-input-identities/; "
@@ -5823,12 +5923,82 @@ def _publish_android_export(user_root: Path, identity: Mapping[str, Any], target
 def _record_title_input_identity(user_root: Path, identity: Mapping[str, Any],
                                  target_dir: Path, reporter: Any, *,
                                  write_archive: bool = False,
-                                 cache_key: Mapping[str, Any] | None = None) -> None:
+                                 cache_key: Mapping[str, Any] | None = None,
+                                 completion_manifest_sha256: str | None = None) -> None:
     """Record the title's input identity, then publish an Android export (and its archive)."""
     _refuse_unusable_archive_request(user_root, target_dir, write_archive)
     _install_title_input_identity(user_root, identity, target_dir)
     _publish_android_export(user_root, identity, target_dir, reporter,
-                            write_archive=write_archive, cache_key=cache_key)
+                            write_archive=write_archive, cache_key=cache_key,
+                            completion_manifest_sha256=completion_manifest_sha256)
+
+
+def _validate_package_bound(package_dir: Path, cache_key: Mapping[str, Any], *,
+                            bind: bool) -> tuple[bool, str, str | None]:
+    """validate_package_cache, and for an archive build the manifest it accepted (#4212).
+
+    With ``bind``, the completion manifest's bytes are digested first and the validation must
+    accept exactly those bytes (expected_completion_sha256); the digest returned is then the
+    one the archive is bound to. A manifest that cannot be read is a failed validation here,
+    as it is in the validator. Without ``bind`` this is validate_package_cache, unchanged."""
+    if not bind:
+        valid, reason = package_cache.validate_package_cache(package_dir, expected_key=cache_key)
+        return valid, reason, None
+    digest = package_cache.completion_manifest_sha256(package_dir)
+    if digest is None:
+        return False, "completion manifest is missing or unreadable", None
+    valid, reason = package_cache.validate_package_cache(
+        package_dir, expected_key=cache_key, expected_completion_sha256=digest)
+    return valid, reason, (digest if valid else None)
+
+
+def _cache_entry_redirect_refusal(user_root: Path, cache_dir: Path, entry_package: Path, *,
+                                  any_reparse_point: bool) -> str | None:
+    """Why a content-addressed cache entry may not supply a package, or None (#4212).
+
+    The entry is trusted because it is the cache's own folder: every folder from the data
+    folder down to the entry's package folder, and every folder and file inside it, must be a
+    plain one as spelled (never a link or a junction; for an archive build, never any reparse
+    point, as the export's own checks require), and the package must resolve inside the cache
+    folder. Judged before the entry is validated or copied."""
+    # From the data folder when the entry is spelled below it (the cache folder is resolved,
+    # so it is below it as spelled); otherwise from the cache folder itself.
+    base = user_root if entry_package.is_relative_to(user_root) else cache_dir
+    try:
+        relative = entry_package.relative_to(base)
+    except ValueError:
+        return "it is not inside the package cache"
+    try:
+        current = base
+        for part in relative.parts:
+            current = current / part
+            if not os.path.lexists(current):
+                return None  # no entry: nothing is reused from it
+            if _is_redirect(current, any_reparse_point=any_reparse_point):
+                return f"{current} is a link or junction, not a plain folder"
+        if not _android_archive_path_within(cache_dir, entry_package):
+            return "it resolves outside the package cache"
+        pending = [entry_package]
+        while pending:
+            with os.scandir(pending.pop()) as iterator:
+                for item in iterator:
+                    if _is_redirect(item, any_reparse_point=any_reparse_point):
+                        return f"{item.path} is a link or junction, not a plain file or folder"
+                    if item.is_dir(follow_symlinks=False):
+                        pending.append(Path(item.path))
+    except OSError as exc:
+        return f"it cannot be read: {exc}"
+    return None
+
+
+def _refuse_redirected_cache_entry(user_root: Path, cache_dir: Path, entry_package: Path, *,
+                                   write_archive: bool) -> None:
+    reason = _cache_entry_redirect_refusal(user_root, cache_dir, entry_package,
+                                           any_reparse_point=write_archive)
+    if reason is not None:
+        raise PackageBuildError(
+            f"Package cache entry {entry_package.parent.name} cannot be reused: {reason}. "
+            "Remove that entry folder from the package cache, then build again.")
 
 
 def _package_promote(st: Any) -> int:
@@ -5879,15 +6049,15 @@ def _package_promote(st: Any) -> int:
         raise
     backup: Path | None = None
     identity_installed = False
+    completion: str | None = None
     try:
         _copy_package_tree_with_space_diagnostics(
             build_dir, staging, packages_root, needed_bytes
         )
         _require_child(user_root, staging, "Package staging directory")
-        valid_staging, staging_reason = package_cache.validate_package_cache(
-            staging,
-            expected_key=cache_key,
-        )
+        # An archive is bound to the completion manifest this validation accepts (#4212).
+        valid_staging, staging_reason, completion = _validate_package_bound(
+            staging, cache_key, bind=write_archive)
         if not valid_staging:
             raise PackageBuildError(f"Package staging verification failed: {staging_reason}")
         _refuse_unusable_archive_request(user_root, target_dir, write_archive)
@@ -5906,7 +6076,8 @@ def _package_promote(st: Any) -> int:
     # The archive comes last, after the backup is gone: a failure in any earlier step,
     # cleanup included, has not touched an earlier archive.
     _publish_android_export(user_root, title_input_identity, target_dir, reporter,
-                            write_archive=write_archive, cache_key=cache_key)
+                            write_archive=write_archive, cache_key=cache_key,
+                            completion_manifest_sha256=completion)
     _prune_package_cache(cache_dir, entry_root)
     if not reporter.is_json_stdout:
         print(f"PACKAGE: {target_dir}")
@@ -6005,12 +6176,34 @@ def _package_code_captures(st: Any, user_root: Path) -> list[Path]:
             captures = title_code_captures(user_root, st.disc_id)
         except title_codegen_plan.PackageRouteError as exc:
             raise PackageBuildError(f"{exc.code}: {exc}") from exc
+    # Before anything is built: an archive cannot carry a capture's path (#4212).
+    _refuse_archive_of_code_captures(st.args, st.disc_id, captures)
     if captures:
         st.reporter.log(
             f"CODE_CAPTURES: translating {len(captures)} recorded code capture(s) of "
             f"{st.disc_id} (Experimental: not yet measured on a retail title)"
         )
     return captures
+
+
+ANDROID_ARCHIVE_CODE_CAPTURES = "ANDROID_ARCHIVE_CODE_CAPTURES"
+
+
+def _refuse_archive_of_code_captures(args: Any, disc_id: str, captures: list[Path]) -> None:
+    """--android-archive cannot carry a title built with recorded code captures yet (#4212).
+
+    The build names each capture by its path on this PC in its codegen arguments, which the
+    package's cache metadata records (package.json, build-report.json), and an archive never
+    carries a local path. Refused by name in the preflight, before anything is built, rather
+    than after a full build; the two folders of an export without the option are unchanged."""
+    if not captures or not getattr(args, "android_archive", False):
+        return
+    raise PackageBuildError(
+        f"{ANDROID_ARCHIVE_CODE_CAPTURES}: --android-archive cannot be used for {disc_id} yet. "
+        f"The build translates {len(captures)} recorded code capture(s), and the package "
+        "records each one by its path on this PC, which the archive must not carry. Build "
+        "again without --android-archive and copy the two folders packages/ and "
+        "title-input-identities/ instead.")
 
 
 def _run_package_build_stages(st: Any) -> int:

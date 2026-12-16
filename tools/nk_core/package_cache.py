@@ -674,7 +674,22 @@ def read_bounded_json(
     """
     if type(max_bytes) is not int or max_bytes < 1:
         raise ValueError("max_bytes must be a positive integer")
-    data = _bounded_json_bytes(path, max_bytes)
+    return _bounded_json_document(
+        path, _bounded_json_bytes(path, max_bytes),
+        max_depth=max_depth, max_members=max_members, max_items=max_items, max_nodes=max_nodes,
+    )
+
+
+def _bounded_json_document(
+    path: Path,
+    data: bytes,
+    *,
+    max_depth: int = MAX_CACHE_JSON_DEPTH,
+    max_members: int = MAX_CACHE_JSON_MEMBERS,
+    max_items: int = MAX_CACHE_JSON_ITEMS,
+    max_nodes: int = MAX_CACHE_JSON_NODES,
+) -> Any:
+    """Parse bytes read by _bounded_json_bytes, as read_bounded_json does."""
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -1930,6 +1945,7 @@ def validate_completion_manifest(
     expected_key: Mapping[str, Any] | None = None,
     required_paths: set[str] | None = None,
     file_digests: dict[Path, str] | None = None,
+    expected_sha256: str | None = None,
 ) -> tuple[bool, str, dict[str, Any] | None]:
     """Validate the completion manifest.
 
@@ -1939,12 +1955,30 @@ def validate_completion_manifest(
     The comparison therefore reflects the bytes as that validation read them: a file
     rewritten between the package-level check and this one, inside the same call, is
     not read a second time. A caller that wants a fresh read passes no digests.
+
+    ``expected_sha256``, when given, is the SHA-256 of the manifest bytes the caller read
+    (completion_manifest_sha256): the manifest validated here must be those bytes, so a
+    caller that goes on to use the package (#4212, its export archive) is bound to the one
+    record this validation accepted, never to a record written after it.
     """
     failure, reason, document = _check_completion_manifest(
         package_dir, expected_key=expected_key, required_paths=required_paths,
-        file_digests=file_digests,
+        file_digests=file_digests, expected_sha256=expected_sha256,
     )
     return failure == _COMPLETION_OK, reason, document
+
+
+def completion_manifest_sha256(package_dir: Path) -> str | None:
+    """SHA-256 of the package's completion manifest bytes, or None when it cannot be read.
+
+    Read under the same byte ceiling as the validation, for its ``expected_sha256``."""
+    path = package_dir.resolve(strict=False) / COMPLETION_MANIFEST
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None
+        return sha256_bytes(_bounded_json_bytes(path, MAX_CACHE_JSON_BYTES))
+    except (OSError, ValueError):
+        return None
 
 
 def _check_completion_manifest(
@@ -1953,15 +1987,21 @@ def _check_completion_manifest(
     expected_key: Mapping[str, Any] | None = None,
     required_paths: set[str] | None = None,
     file_digests: dict[Path, str] | None = None,
+    expected_sha256: str | None = None,
 ) -> tuple[str, str, dict[str, Any] | None]:
     package_dir = package_dir.resolve(strict=False)
     path = package_dir / COMPLETION_MANIFEST
     if not path.is_file() or path.is_symlink():
         return _COMPLETION_MISSING, "completion manifest is missing or not a regular file", None
     try:
-        document = _read_json(path)
+        # One read: the bytes digested below are the bytes parsed and checked.
+        data = _bounded_json_bytes(path, MAX_CACHE_JSON_BYTES)
+        document = _bounded_json_document(path, data)
     except (OSError, ValueError) as exc:
         return _COMPLETION_INVALID, f"completion manifest is unreadable: {exc}", None  # includes BoundedJsonError
+    if expected_sha256 is not None and sha256_bytes(data) != expected_sha256:
+        return (_COMPLETION_INVALID,
+                "completion manifest is not the one read before this check; it changed", None)
     if not isinstance(document, dict):
         return _COMPLETION_INVALID, "completion manifest must be a JSON object", None
     allowed = {"format", "schema_version", "status", "cache_key", "title_input_identity", "artifacts", "backends", "limits"}
@@ -2054,8 +2094,12 @@ def validate_package_cache(
     expected_key: Mapping[str, Any] | None = None,
     expected_title_identity: Mapping[str, Any] | None = None,
     require_authentic: bool = False,
+    expected_completion_sha256: str | None = None,
 ) -> tuple[bool, str]:
-    """Check a built package and any input or authentic-folder binding its caller requires."""
+    """Check a built package and any input or authentic-folder binding its caller requires.
+
+    ``expected_completion_sha256`` binds the check to one completion manifest: see
+    validate_completion_manifest's ``expected_sha256``."""
     package_dir = package_dir.resolve(strict=False)
     try:
         package = _read_json(package_dir / "package.json")
@@ -2223,6 +2267,7 @@ def validate_package_cache(
         expected_key=key,
         required_paths=required,
         file_digests=file_digests,
+        expected_sha256=expected_completion_sha256,
     )
     if not valid:
         return False, reason
