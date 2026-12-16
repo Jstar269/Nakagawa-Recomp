@@ -11227,6 +11227,27 @@ static void test_remove_from_library(void) {
     CHECK(strstr(dump, "Built package") != NULL && strstr(dump, "3.0 MB") != NULL &&
               strstr(dump, "Build cache") != NULL && strstr(dump, "512.0 KB") != NULL,
           "the built files and their sizes still show beside the imported disc copies");
+    {
+        /* The longest name setup_staging accepts, with no spaces in the stem. */
+        char name[243 + 1], shown[320];
+        const NkUiId row = FLOW_ID_ITEMS + 0x41u;
+        const NkUiDrawList *draw;
+        NkUiRect card, lines;
+        bool clipped;
+        memset(name, 'W', sizeof(name) - sizeof(".iso"));
+        memcpy(name + sizeof(name) - sizeof(".iso"), ".iso", sizeof(".iso"));
+        remove.imported_discs[1] = name;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_remove(ui, &remove);
+        draw = end_frame(ui);
+        CHECK(draw_text_of(draw, row, shown, sizeof(shown)) && strstr(shown, name) != NULL,
+              "Remove shows the entire imported disc name including its extension");
+        CHECK(nk_ui_element_rect(ui, FLOW_ID_CARD, &card) &&
+                  drawn_text_rect(ui, draw, 1280, row, &lines, &clipped) && !clipped &&
+                  lines.x >= card.x + NK_UI_DIALOG_PAD_LEFT - 0.5f &&
+                  lines.x + lines.w <= card.x + card.w - NK_UI_DIALOG_PAD_RIGHT + 0.5f,
+              "Remove wraps the longest imported disc name inside the card padding");
+    }
     nk_ui_destroy(ui);
 }
 
