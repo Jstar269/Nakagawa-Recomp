@@ -5,9 +5,9 @@ and what still needs work, with the issue that tracks it. When a game needs some
 it usually stops and names the missing piece. Some games end without naming a cause, and some keep running on a
 black screen ([whole library](#whole-library)). This page lists those stopping points.
 
-Games can also keep running with a missing effect. Nakagawa accepts the PSP's SAS reverb settings but plays
-only the dry mix in stereo, even if the game turns that mix off. The first active stereo reverb request logs
-`SAS_REVERB_UNMODELED` ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
+Nakagawa accepts the PSP's SAS reverb settings. In stereo you hear the original sound without reverb,
+even if the game asked for reverb alone. The first time a game turns on stereo reverb, Nakagawa logs
+`SAS_REVERB_UNMODELED` once for that run ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 ## Status words
 

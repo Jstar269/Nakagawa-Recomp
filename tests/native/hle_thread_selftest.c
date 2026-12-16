@@ -53758,7 +53758,7 @@ static void sas_check_reverb_call(CpuState *cpu, uint32_t core, uint32_t nid, ui
     uint32_t rc = sr_syscall(cpu, nid);
     (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
     expect(rc == result && count_occurrences(log, "SAS_REVERB_UNMODELED") == notes &&
-           (!notes || strstr(log, "stereo reverb is not played")), description);
+           (!notes || strstr(log, "SAS reverb is not played yet")), description);
 }
 
 static void test_sas_reverb_first_active_request(void) {
@@ -53774,6 +53774,13 @@ static void test_sas_reverb_first_active_request(void) {
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 0, 0, 0, "SAS reverb: disable wet output");
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 1, 0, 0, "SAS reverb: reactivation stays quiet");
 
+    /* LoadExec resets the guest's audio state within the same run. Do not use
+     * sas_test_init here: its test-only reset starts a new set of notes. */
+    sr_hle_loadexec_reset_guest_state();
+    cpu.r[7] = 0; cpu.r[8] = 44100;
+    sas_check_reverb_call(&cpu, core, NID_SAS_INIT, SAS_TEST_GRAIN, 32, 0, 0, "SAS reverb: init after LoadExec");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 1, 0, 0, 0, "SAS reverb: same run after LoadExec stays quiet");
+
     sas_test_init(&cpu, core, 0);
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 0, 0, 0, "SAS reverb: request dry only");
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 8, 0, 0, 0, "SAS reverb: wet disabled stays quiet");
@@ -53782,6 +53789,8 @@ static void test_sas_reverb_first_active_request(void) {
     sas_test_init(&cpu, core, 0);
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 0, 0, 0, 0, "SAS reverb: mute both sides");
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 1, 0, 0, 0, "SAS reverb: zero wet volumes stay quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 1, 0x1001, 0x80420023u, 0,
+                          "SAS reverb: invalid wet volume rejected without a note");
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 1, 0, 0, 1, "SAS reverb: RevEVOL activates left only");
 
     sas_test_init(&cpu, core, 1);

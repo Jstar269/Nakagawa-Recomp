@@ -445,10 +445,9 @@ When a game needs something Nakagawa doesn't support, it usually stops and
 names the missing piece. Some games end without naming a cause, and some
 keep running on a black screen.
 
-If you see `SAS_REVERB_UNMODELED`, the game asked for the PSP's reverb
-effect in stereo. Nakagawa tells the game the request succeeded and lets
-it continue. You hear only the dry mix, even if the game asked to turn it off.
-The warning appears once per process
+If you see `SAS_REVERB_UNMODELED`, the game asked for reverb in stereo.
+You hear the original sound without the echo, even if the game asked for
+the echo alone. The game keeps running. The warning appears once per run
 ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 - **Game not in the built-in list:** a valid PSP disc with no profile yet is

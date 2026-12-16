@@ -1867,7 +1867,7 @@ static void sas_report_missing_reverb(void) {
     if (s_sas_reverb_noted || core->output_mode != 0 || core->effect_type == -1 ||
         !core->effect_wet || (core->effect_l == 0 && core->effect_r == 0)) return;
     s_sas_reverb_noted = 1;
-    fputs("HLE: SAS_REVERB_UNMODELED: stereo reverb is not played and the dry switch is ignored\n", stderr);
+    fputs("HLE: SAS_REVERB_UNMODELED: SAS reverb is not played yet. You hear the original sound.\n", stderr);
 }
 
 static uint32_t h_SasSetOutputmode(CpuState *s) {
