@@ -167,12 +167,20 @@ int sr_aot_return_boundary_scope_end(CpuState *s,
 static int g_test_gui_on;
 static unsigned g_test_pumps;
 static uint64_t g_test_pump_last_ns, g_test_pump_max_gap_ns;
+/* #4515: a pump that blocks while the app is away, as SDL's pump does on Android, then
+ * returns with both lifecycle edges. The presenter reports the time away (S17). */
+static uint64_t g_test_pump_away_ns, g_test_away_reported_ns;
 int gui_on(void) { return g_test_gui_on; }
 void gui_pump(void) {
     uint64_t gap = g_test_host_ns - g_test_pump_last_ns;
     if (gap > g_test_pump_max_gap_ns) g_test_pump_max_gap_ns = gap;
     g_test_pump_last_ns = g_test_host_ns;
     g_test_pumps++;
+    if (g_test_pump_away_ns) {
+        g_test_host_ns += g_test_pump_away_ns;
+        g_test_away_reported_ns += g_test_pump_away_ns;
+        g_test_pump_away_ns = 0;
+    }
 }
 int gui_headless_acceptance_complete(void) { return 0; }
 static uint32_t g_test_vblank_handler;
@@ -7016,6 +7024,112 @@ static void test_pause_s16_background_ownership(void) {
     }
 }
 
+/* #4515 W1: on Android SDL blocks in its event pump while the app is paused, so the
+ * background and foreground edges arrive in one poll and the background state never shows.
+ * The presenter reports the time away instead. Whether that poll is a present's (in the guest's
+ * slice), the scheduler's own pump, or a pause-menu frame, the time away is one hold: no guest
+ * time, VBLANK or alarm across it, one audio hold, and never counted twice.
+ *
+ * MUTANT: drop the s_away_pending_ns subtraction in host_now_ns -- the guest clock read
+ *   before the boundary takes the two seconds, and this fails.
+ * MUTANT: drop the sched_away_pending() term in sched_pause_pending -- no hold runs, and
+ *   this fails. */
+static uint64_t pause_test_take_away(void) {
+    const uint64_t ns = g_test_away_reported_ns;
+    g_test_away_reported_ns = 0;
+    return ns;
+}
+
+static void pause_test_away_in_present(CpuState *s) {
+    g_test_body = pause_test_alarm_body;   /* the next guest call is the alarm */
+    g_test_pump_away_ns = 2000000000ull;
+    gui_pump();   /* a present's poll inside the slice returns two seconds later */
+    vtime_refresh();   /* the guest reads the clock before any scheduler boundary */
+    expect(s_vtime_us == 1000u && !s_vbl_count && !g_pause_test_alarm_calls &&
+           sched_pause_count() == 0,
+           "S17 a clock read in the same slice leaves the time away out");
+    sr_yield(s);
+    expect(sched_pause_count() == 1, "S17 the slice ends in the hold");
+    g_pause_test_stop = 1;
+}
+
+static void pause_test_away_in_sched_pump(CpuState *s) {
+    g_test_body = pause_test_alarm_body;
+    g_test_pump_away_ns = 2000000000ull;
+    s_host_pump_valid = 0;   /* sr_yield's own pump is due */
+    sr_yield(s);
+    expect(sched_pause_count() == 1 && !g_test_pump_away_ns,
+           "S17 the scheduler's pump returned with the time away and the guest got no slice "
+           "before the hold");
+    g_pause_test_stop = 1;
+}
+
+static SrPauseFrame pause_test_away_in_menu_frame(void) {
+    g_pause_test_frame_calls++;
+    g_test_host_ns += 2000000000ull;   /* the menu frame's poll blocked while away */
+    g_test_away_reported_ns += 2000000000ull;
+    return SR_PAUSE_FRAME_RESUME;
+}
+
+static void test_pause_s17_both_edges_in_one_poll(void) {
+    enum { IN_PRESENT, IN_SCHED_PUMP, IN_MENU };
+    for (int mode = IN_PRESENT; mode <= IN_MENU; mode++) {
+        pause_test_reset(1, 2000u);
+        SrPauseHost host = s_pause_test_host;
+        host.take_away_ns = pause_test_take_away;   /* backgrounded() never reports it */
+        if (mode == IN_MENU) host.frame = pause_test_away_in_menu_frame;
+        sr_sched_pause_host = &host;
+        g_test_gui_on = 1;
+        g_test_pump_away_ns = 0;
+        g_test_away_reported_ns = 0;
+        s_clock_epoch_ns = 1000000u;
+        s_vtime_us = 1000u;
+        s_vbl_next_ns = 18000000u;
+        s_vbl_latch_ns = 2000000u;
+        s_vbl_next_us = s_vtime_us + 16683u;
+        s_alarms[0].uid = 0x77u;
+        s_alarms[0].handler = 0x6600u;
+        s_alarms[0].deadline = s_vtime_us + 8000u;
+        s_alarms[0].seq = 1u;
+        s_alarm_seq = 1u;
+        s_alarm_live = 1;
+        g_test_body = pause_test_alarm_body;
+        if (mode == IN_MENU) {
+            expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_ACCEPTED,
+                   "S17 the player opens the menu");
+            expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S17 the menu hold ends on Resume");
+        } else {
+            g_test_body = mode == IN_PRESENT ? pause_test_away_in_present
+                                             : pause_test_away_in_sched_pump;
+            sr_sched_stop_requested = pause_test_stop_requested;
+            expect(sched_run(QP_ENTRY, 0u, 0u) == 0 && g_pause_test_stop,
+                   "S17 the lone runner finishes after the hold");
+            sr_sched_stop_requested = NULL;
+        }
+        expect(!sched_pause_pending() && !g_test_away_reported_ns,
+               "S17 the reported time away was taken and no hold is left pending");
+        expect(g_pause_test_audio_enters == 1 && g_pause_test_audio_leaves == 1 &&
+               sched_pause_total_ns() == 2000000000ull && sched_pause_count() == 1,
+               mode == IN_MENU ? "S17 the menu hold already covers the time away; not counted twice"
+                               : "S17 one audio hold excludes exactly the two seconds away");
+        expect(g_pause_test_enters == (unsigned)(mode == IN_MENU) &&
+               g_pause_test_leaves == g_pause_test_enters,
+               "S17 only the player's own menu opens");
+        scheduler_progress_time();
+        scheduler_service_pending();
+        expect(s_vtime_us == 1000u && !g_test_vblank_delivered && !s_vbl_count &&
+               !g_test_vcount && !s_pending_vblanks && !g_pause_test_alarm_calls,
+               "S17 no time, VBLANK or alarm catches up after the return");
+        g_test_host_ns += 8000000u;
+        scheduler_progress_time();
+        scheduler_service_pending();
+        expect(g_pause_test_alarm_calls == 1 && !s_vbl_count,
+               "S17 the alarm still fires at its original remainder");
+        sr_sched_pause_host = NULL;
+        g_test_gui_on = 0;
+    }
+}
+
 #define LOAD_EXEC_RESET_PARENT_ENTRY 0x08ffde00u
 #define LOAD_EXEC_RESET_CHILD_ENTRY 0x08ffde10u
 #define LOAD_EXEC_RESET_NEXT_ENTRY 0x08ffde20u
@@ -7907,6 +8021,7 @@ int main(int argc, char **argv) {
     test_pause_s14_idle_vblank_request_enters_before_guest_resumes();
     test_pause_s15_scripted_length_with_presenter_frame();
     test_pause_s16_background_ownership();
+    test_pause_s17_both_edges_in_one_poll();
     test_loadexec_retires_scheduler_world();
     test_paced_host_threads_ask_for_high_priority();   /* last: leaves a parked timer thread */
 

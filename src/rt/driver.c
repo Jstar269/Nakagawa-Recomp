@@ -990,6 +990,7 @@ have_image:;
 #ifdef SR_SDL3VK
         s_driver_pause_host.backgrounded = sdl3vk_app_backgrounded;
         s_driver_pause_host.drain = gui_pump;
+        s_driver_pause_host.take_away_ns = sdl3vk_take_away_ns;
 #endif
     }
     sr_sched_pause_host = &s_driver_pause_host;

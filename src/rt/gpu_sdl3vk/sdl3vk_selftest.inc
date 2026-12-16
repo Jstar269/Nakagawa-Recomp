@@ -1176,6 +1176,32 @@ int sdl3vk_pause_input_selftest(void) {
     PAUSE_CHECK(sdl3vk_window_minimized() == 0,
                 "returning to foreground left window minimized");
     PAUSE_CHECK(!sdl3vk_app_backgrounded(), "foreground left the background hold set");
+    PAUSE_CHECK(sdl3vk_take_away_ns() == 0,
+                "a background seen in its own poll was also reported as missed time");
+
+    /* #4515: both edges in one poll, as Android delivers a Home trip once SDL's blocking pump
+     * returns. The background state never shows, so the time away is reported, once. It runs
+     * from the later of the background event and the poll's start to the foreground event. */
+    const uint64_t left_ns = SDL_GetTicksNS();
+    bg.common.timestamp = left_ns;
+    bg.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+    SDL_PushEvent(&bg);
+    bg.type = SDL_EVENT_DID_ENTER_BACKGROUND;
+    SDL_PushEvent(&bg);
+    bg.common.timestamp = left_ns + 2000000000ull;
+    bg.type = SDL_EVENT_WILL_ENTER_FOREGROUND;
+    SDL_PushEvent(&bg);
+    bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+    SDL_PushEvent(&bg);
+    (void)pause_test_sample();
+    const uint64_t away_ns = sdl3vk_take_away_ns();
+    PAUSE_CHECK(!sdl3vk_app_backgrounded() && away_ns > 1900000000ull && away_ns <= 2000000000ull,
+                "both edges in one poll reported %llu ns away (want about 2 s)",
+                (unsigned long long)away_ns);
+    PAUSE_CHECK(sdl3vk_take_away_ns() == 0, "the time away was reported twice");
+    PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                "a finished away period left a pause request");
+    bg.common.timestamp = 0;
 
     /* Home under a menu has no request edge. Back while away must neither
      * resume it nor reach the game, even during the return transition. */

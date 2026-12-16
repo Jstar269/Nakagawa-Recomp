@@ -2711,6 +2711,10 @@ typedef struct SrPauseHost {
      * once before releasing the menu's input claim, then recheck the state. */
     int (*backgrounded)(void);
     void (*drain)(void);
+    /* Returns once, then 0, the host nanoseconds of away periods whose
+     * background and foreground edges came in one poll, so backgrounded()
+     * never reported them. The scheduler holds for that long (#4515). */
+    uint64_t (*take_away_ns)(void);
 } SrPauseHost;
 extern const SrPauseHost *sr_sched_pause_host;
 /* The window's pause presenter (src/rt/gui.c, C9b). gui_pause_presenter is 1 when the

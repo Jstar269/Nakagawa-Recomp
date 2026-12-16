@@ -202,6 +202,8 @@ static uint64_t s_present_busy_surface = 0;  /* the window had no surface (Andro
  * stay 0 unless a surface is lost. */
 static int      s_surface_lost = 0;
 static int      s_app_background = 0;
+/* Away periods that began and ended within one poll (sdl3vk_take_away_ns). */
+static uint64_t s_away_missed_ns = 0;
 /* 1 while the current surface may be replaced when it is lost: a frame was shown on it, or the
  * platform took the window away since it was made (the background, or no window surface), or it
  * is the surface init made. A surface made by replace_surface starts at 0, so one lost again
@@ -2325,6 +2327,11 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
 static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
     SDL_Event ev;
+    /* A background edge seen in this poll, and when the app left: the event's time, but never
+     * before this poll began, because the game ran until then. */
+    const uint64_t poll_start_ns = SDL_GetTicksNS();
+    int away_in_poll = 0;
+    uint64_t away_since_ns = 0;
     sdl3vk_refresh_cutout();
     while (SDL_PollEvent(&ev)) {
         back_key_as_escape(&ev);
@@ -2342,6 +2349,9 @@ static void poll_input_on_this_stack(void *arg) {
                 if (!s_claim_sink) nk_input_gate_claim(&s_gate);
                 s_mouse_held = 0;
                 aim_reset();
+                away_in_poll = 1;
+                away_since_ns = ev.common.timestamp > poll_start_ns ? ev.common.timestamp
+                                                                    : poll_start_ns;
             }
             s_app_background = 1;
             s_surface_lost = 1;
@@ -2350,6 +2360,15 @@ static void poll_input_on_this_stack(void *arg) {
         case SDL_EVENT_DID_ENTER_FOREGROUND:
             if (s_app_background && !s_claim_sink)
                 nk_input_gate_release(&s_gate, s_raw_buttons, s_raw_lx, s_raw_ly);
+            /* Both edges in this poll: Android's usual return, after SDL's pump blocked while
+             * the app was paused. Nothing outside saw the background state, so report how long
+             * the app was away; the scheduler holds for that long (#4515). */
+            if (s_app_background && away_in_poll && ev.common.timestamp > away_since_ns) {
+                const uint64_t away = ev.common.timestamp - away_since_ns;
+                s_away_missed_ns = away > UINT64_MAX - s_away_missed_ns ? UINT64_MAX
+                                                                        : s_away_missed_ns + away;
+            }
+            away_in_poll = 0;
             s_app_background = 0;
             if (s_pause_request == SDL3VK_PAUSE_REQUEST_BACKGROUND)
                 s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
@@ -2699,6 +2718,12 @@ int sdl3vk_take_pause_request(void) {
 }
 
 int sdl3vk_app_backgrounded(void) { return s_app_background; }
+
+uint64_t sdl3vk_take_away_ns(void) {
+    const uint64_t away = s_away_missed_ns;
+    s_away_missed_ns = 0;
+    return away;
+}
 
 void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
     if (sink) {
@@ -4723,6 +4748,7 @@ static void shutdown_on_this_stack(void *unused) {
     s_surface_lost = 0;
     s_swapchain_resize_pending = 0;
     s_app_background = 0;
+    s_away_missed_ns = 0;
     s_play_paused = 0;
     s_display_kept_awake = -1;
     s_surface_proven = 1;

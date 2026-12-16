@@ -492,6 +492,11 @@ enum {
 int sdl3vk_take_pause_request(void);
 /* Unlike a pause request, this survives polling and an overlay's input claim. */
 int sdl3vk_app_backgrounded(void);
+/* Nanoseconds the app spent away when the background and foreground events came in one poll
+ * (Android delivers both once SDL's blocking pump returns), so sdl3vk_app_backgrounded() never
+ * showed it. Measured from the later of the background event and the poll's start to the
+ * foreground event. Returns the total once, then 0. */
+uint64_t sdl3vk_take_away_ns(void);
 
 /* Input claim. While a sink is set every input and window event goes to it (sdl_event is a
  * const SDL_Event *), and the game reads every button released with the stick centred.

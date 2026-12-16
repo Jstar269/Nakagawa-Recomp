@@ -303,6 +303,12 @@ static uint64_t s_pause_requested_duration_ms;
 static int s_pause_script_timed;
 static uint64_t s_pause_total_ns;
 static uint64_t s_pause_count;
+/* #4515: an away period whose background and foreground edges came in one
+ * host poll, so the scheduler never saw the background level. On Android this
+ * is the usual case: SDL blocks inside its event pump while the app is paused
+ * and then delivers both edges together. Every clock read leaves the period
+ * out until the next scheduler boundary turns it into one ordinary hold. */
+static uint64_t s_away_pending_ns;
 static int s_pause_exit_reason;
 static int s_pause_refusal_reported[SR_PAUSE_REFUSED_STOPPING + 1];
 static int s_pause_clock_regression_reported;
@@ -973,6 +979,7 @@ void sched_init(CpuState *cpu) {
     s_pause_script_timed = 0;
     s_pause_total_ns = 0;
     s_pause_count = 0;
+    s_away_pending_ns = 0;
     s_pause_exit_reason = SR_PAUSE_EXIT_NONE;
     memset(s_pause_refusal_reported, 0, sizeof(s_pause_refusal_reported));
     s_pause_clock_regression_reported = 0;
@@ -1698,8 +1705,25 @@ static void sched_host_delay_ns(uint64_t ns) {
  * outside this translation unit can redirect the runtime clock, and the production
  * path is the NULL branch (a plain sched_host_clock_ns call). */
 static uint64_t (*s_host_ns_fn)(void) = NULL;
+
+/* Takes the presenter's report of a missed away period. Inside a hold the
+ * hold's own interval already covers it, so it is dropped. */
+static void sched_away_take(void) {
+    if (!sr_sched_pause_host || !sr_sched_pause_host->take_away_ns) return;
+    const uint64_t ns = sr_sched_pause_host->take_away_ns();
+    if (!ns || s_pause_active) return;
+    s_away_pending_ns = ns > UINT64_MAX - s_away_pending_ns ? UINT64_MAX : s_away_pending_ns + ns;
+}
+
+static int sched_away_pending(void) {
+    sched_away_take();
+    return s_away_pending_ns != 0u;
+}
+
 static uint64_t host_now_ns(void) {
-    return s_host_ns_fn ? s_host_ns_fn() : sched_host_clock_ns();
+    const uint64_t now = s_host_ns_fn ? s_host_ns_fn() : sched_host_clock_ns();
+    sched_away_take();
+    return now > s_away_pending_ns ? now - s_away_pending_ns : 0u;
 }
 
 /* ---- fast forward (recomp.h) -----------------------------------------------------------
@@ -5128,6 +5152,7 @@ int sched_reset_for_loadexec(void) {
     s_pause_script_timed = 0;
     s_pause_total_ns = 0u;
     s_pause_count = 0u;
+    s_away_pending_ns = 0u;
     s_pause_exit_reason = SR_PAUSE_EXIT_NONE;
     memset(s_pause_refusal_reported, 0, sizeof(s_pause_refusal_reported));
     s_pause_clock_regression_reported = 0;
@@ -6252,7 +6277,7 @@ SrPauseVerdict sched_pause_request(SrPauseSource source) {
     /* The edge only shortens the current slice. The host state itself asks
      * for the hold, even when a menu owns input and there was no edge. */
     if (source == SR_PAUSE_SRC_BACKGROUND) {
-        if (!sched_backgrounded()) return SR_PAUSE_REFUSED_NO_PRESENTER;
+        if (!sched_backgrounded() && !sched_away_pending()) return SR_PAUSE_REFUSED_NO_PRESENTER;
         atomic_store_explicit(&sr_timeslice, 1, memory_order_relaxed);
         return SR_PAUSE_ACCEPTED;
     }
@@ -6261,10 +6286,12 @@ SrPauseVerdict sched_pause_request(SrPauseSource source) {
 
 int sched_pause_active(void) { return s_pause_active; }
 SrPauseSource sched_pause_source(void) {
-    return !s_pause_requested && !s_pause_active && sched_backgrounded()
+    return !s_pause_requested && !s_pause_active && (sched_backgrounded() || sched_away_pending())
         ? SR_PAUSE_SRC_BACKGROUND : s_pause_source;
 }
-int sched_pause_pending(void) { return s_pause_requested || s_pause_active || sched_backgrounded(); }
+int sched_pause_pending(void) {
+    return s_pause_requested || s_pause_active || sched_backgrounded() || sched_away_pending();
+}
 uint64_t sched_pause_total_ns(void) { return s_pause_total_ns; }
 uint64_t sched_pause_count(void) { return s_pause_count; }
 
@@ -6416,10 +6443,13 @@ static uint64_t sched_pause_begin(void) {
     s_auto_load_disc_ticks = 0u;
     sched_auto_load_set(0);
     pace_set_speed(1u);
+    /* A missed away period is still left out of this reading, so the hold
+     * starts where that period did and its end shifts every anchor past it. */
     const uint64_t t0 = host_now_ns();
     const uint64_t latency_us = t0 >= s_pause_request_ns
         ? (t0 - s_pause_request_ns) / 1000u : 0u;
     s_pause_active = 1;
+    s_away_pending_ns = 0u;
     if (g_ace_on) ace_pause_readout();
     s_pause_exit_reason = SR_PAUSE_EXIT_NONE;
     sr_rt_phase = SR_RT_PHASE_HOST_WAIT;
@@ -6513,7 +6543,7 @@ static int sched_pause_run(void) {
         if (s_pause_exit_reason == SR_PAUSE_EXIT_STOP) return s_pause_exit_reason;
     }
     if (!s_pause_requested) {
-        if (!sched_backgrounded()) return SR_PAUSE_EXIT_NONE;
+        if (!sched_backgrounded() && !sched_away_pending()) return SR_PAUSE_EXIT_NONE;
         s_pause_source = SR_PAUSE_SRC_BACKGROUND;
         s_pause_request_ns = host_now_ns();
     }
@@ -6604,7 +6634,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         if (sr_sched_stop_requested && sr_sched_stop_requested()) break;
         if (sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_STOP) break;
         sched_pump_host_window();   /* every pass, so a guest that only waits still pumps */
-        if (sched_backgrounded()) continue;
+        if (sched_backgrounded() || sched_away_pending()) continue;
         if (sched_dump && (++iters % 400000) == 0) {
             fprintf(stderr, "--- sched dump (tick=%llu) ---\n", (unsigned long long)s_tick);
             for (int i = 0; i < s_ntcb; i++)
