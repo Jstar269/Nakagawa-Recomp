@@ -23,7 +23,9 @@
  * version and never touches the user's data. A new version finds data in the
  * per-user data folders on its own. In portable mode the data is in the install
  * folder (bin\data), and under --user-data-root it is in that folder, so the
- * Updates page names the folder and the step to take instead (#4583).
+ * Updates page names the folder and the step to take instead (#4583). A portable
+ * copy's new version is unpacked beside it, never inside the data folder the
+ * player then copies into it (nk_update_portable_install_folder).
  *
  * Every network call goes through a PackageHttpOpen transport (package_builder.h):
  * NULL selects the native WinHTTP one, and tests pass their own, so no test
@@ -194,6 +196,16 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
    downloads_dir. The folder is named after the ZIP without ".zip". */
 bool nk_update_install_folder(const char *exe_dir, const char *downloads_dir,
                               const char *zip_name, char *out, size_t out_size);
+
+/* The folder Install unpacks zip_name into for a portable copy (#4583). Its data is
+   in its own folder (bin\data, #1850) and the downloads folder is inside that data, so
+   a new version unpacked there would sit inside the folder the player is told to copy
+   into it. It goes beside this copy instead: beside the folder that holds bin (the
+   release layout, with or without START HERE.txt), or beside the executable's own
+   folder in any other layout. False, and never the downloads folder, when this copy
+   has no folder beside it (it sits at a drive root) or the path does not fit. */
+bool nk_update_portable_install_folder(const char *exe_dir, const char *zip_name,
+                                       char *out, size_t out_size);
 
 /* The file nk_update_claim_staging writes into a staging folder: it says the folder is
    Nakagawa's own unpack in progress, so a later try may remove it. */

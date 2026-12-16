@@ -5451,6 +5451,10 @@ static bool player_removal_variant_entry(const char *name, bool is_dir, void *ct
     return true;
 }
 
+bool player_app_uses_portable_data(const PlayerApp *app) {
+    return app != NULL && app->user_data_root[0] == '\0' && nk_portable_root_in_effect();
+}
+
 bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
                                   PlayerRemovalPlan *plan) {
     if (!plan) return false;

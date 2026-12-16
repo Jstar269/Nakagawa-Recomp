@@ -2074,6 +2074,9 @@ int player_ui_nk_test_device_resets(const PlayerUiNk *player);
 int player_ui_nk_test_backdrop(const PlayerUiNk *player, bool *shown);
 /* Test only: the font file bytes the launcher has read so far (nk_ui_ttf_loaded_bytes). */
 size_t player_ui_nk_test_font_bytes(const PlayerUiNk *player);
+/* Test only: the last drawn frame's draw list as nk_ui_dump writes it, so a run can
+   read the text the page showed (#4583). */
+size_t player_ui_nk_test_dump(const PlayerUiNk *player, char *out, size_t cap);
 /* Test only: print each compatibility record's category tier and tier. */
 void player_ui_nk_test_report_compatibility(void);
 #endif

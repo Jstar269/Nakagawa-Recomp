@@ -2047,9 +2047,62 @@ void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window) {
         ? player_app_ui_test_validation_calls() : 0;
 }
 
+/* #4583: once an update is downloaded or installed, the text the frame drew, each line
+   of text a run joined by one space, printed when it changes: a run asserts what the
+   Updates page told the player about the data, through the real adapter. */
+static void player_ui_test_report_update_text(const PlayerApp *app) {
+    static char dump[256u * 1024u];
+    static char text[64u * 1024u];
+    static PlayerUpdatePhase last_phase = PLAYER_UPDATE_IDLE;
+    static uint64_t last_hash = 0u;
+    uint64_t hash = UINT64_C(1469598103934665603);
+    size_t used = 0u;
+    const char *line;
+    if (g_ui_test_next_ui == NULL ||
+        (app->update.phase != PLAYER_UPDATE_DOWNLOADED &&
+         app->update.phase != PLAYER_UPDATE_INSTALLED)) {
+        return;
+    }
+    (void)player_ui_nk_test_dump(g_ui_test_next_ui, dump, sizeof(dump));
+    /* nk_ui_dump: `<id> <KIND> <x> <y> <w> <h> <rgba> "<escaped text>"` per command. */
+    for (line = dump; *line != '\0';) {
+        const char *end = strchr(line, '\n');
+        const char *open;
+        const char *close;
+        if (end == NULL) end = line + strlen(line);
+        open = memchr(line, '"', (size_t)(end - line));
+        close = end;
+        while (close > line && close[-1] != '"') --close;
+        if (end - line > 14 && strncmp(line + 9, "TEXT ", 5) == 0 && open != NULL &&
+            close - 1 > open) {
+            if (used > 0u && used + 1u < sizeof(text)) text[used++] = ' ';
+            for (const char *c = open + 1; c < close - 1 && used + 1u < sizeof(text); ++c) {
+                char value = *c;
+                if (value == '\\' && c + 1 < close - 1) {
+                    ++c;
+                    value = *c == 'n' || *c == 'r' || *c == 't' ? ' ' : *c;
+                }
+                text[used++] = value;
+            }
+        }
+        line = *end == '\n' ? end + 1 : end;
+    }
+    text[used] = '\0';
+    for (size_t i = 0u; i < used; ++i) {
+        hash = (hash ^ (unsigned char)text[i]) * UINT64_C(1099511628211);
+    }
+    if (app->update.phase == last_phase && hash == last_hash) return;
+    last_phase = app->update.phase;
+    last_hash = hash;
+    printf("[PLAYER_UI_TEST] update_text phase=%s text=%s\n",
+           player_update_phase_name(app->update.phase), text);
+    fflush(stdout);
+}
+
 void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Renderer *renderer,
                               bool running, const char *invalid_disc_message) {
     if (t->mode) {
+        player_ui_test_report_update_text(app);
         t->frame++;
         uint64_t validations = player_app_ui_test_validation_calls();
         validations = validations >= t->frame_validation_count

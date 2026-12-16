@@ -1009,6 +1009,40 @@ bool nk_update_install_folder(const char *exe_dir, const char *downloads_dir,
     return true;
 }
 
+bool nk_update_portable_install_folder(const char *exe_dir, const char *zip_name,
+                                       char *out, size_t out_size) {
+    size_t name_length;
+    size_t copy_end;
+    size_t copy_start;
+    int n;
+    if (!exe_dir || !exe_dir[0] || !zip_name || !out || out_size == 0) return false;
+    out[0] = '\0';
+    name_length = strlen(zip_name);
+    if (name_length <= 4 || strcmp(zip_name + name_length - 4, ".zip") != 0 ||
+        strchr(zip_name, '/') || strchr(zip_name, '\\')) {
+        return false;
+    }
+    name_length -= 4;
+    /* The copy's own folder: the one that holds bin, or the executable's folder. */
+    copy_end = trimmed_length(exe_dir);
+    {
+        size_t bin_start = last_component(exe_dir, copy_end);
+        if (copy_end - bin_start == 3 && strncmp(exe_dir + bin_start, "bin", 3) == 0 &&
+            bin_start > 1) {
+            copy_end = bin_start - 1;
+        }
+    }
+    copy_start = last_component(exe_dir, copy_end);
+    /* "E:\bin" or "/bin": the copy is a drive or file-system root, with nothing beside it. */
+    if (copy_start <= 1 || copy_start >= copy_end) return false;
+    n = snprintf(out, out_size, "%.*s%.*s", (int)copy_start, exe_dir, (int)name_length, zip_name);
+    if (n < 0 || (size_t)n >= out_size) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
 #if defined(_WIN32) || defined(_WIN64)
 /* name has a path component of dots alone ("..", "..."), with either separator; dots
    inside a file name ("notes..txt") are not one. */

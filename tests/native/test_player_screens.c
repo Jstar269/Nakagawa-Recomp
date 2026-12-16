@@ -13702,6 +13702,55 @@ static void test_update_page_names_the_data_that_stays(void) {
               strstr(dump, root) != NULL && strstr(dump, "--user-data-root") != NULL &&
               strstr(dump, "portable.txt") == NULL && strstr(dump, "carry") == NULL,
           "--user-data-root: after Install the page names the folder and the option, not carry over");
+    /* The option names the whole folder, quoted, so a relative --user-data-root reused from
+       another folder can't open an empty profile; and both pages tell the player to keep
+       the old copy until the saves are checked and nothing the library uses is inside it. */
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL, root, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "--user-data-root=\\\"F:/NakagawaData\\\"") != NULL &&
+              strstr(dump, "whole") != NULL,
+          "--user-data-root: before Install the option names the whole folder");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, root, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "--user-data-root=\\\"F:/NakagawaData\\\"") != NULL &&
+              strstr(dump, "relative") != NULL && strstr(dump, "saves") != NULL &&
+              strstr(dump, "prepared") != NULL,
+          "--user-data-root: after Install the option names the whole folder; keep the old copy");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, data, true, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "checked") != NULL && strstr(dump, "prepared") != NULL &&
+              strstr(dump, "shows your games") == NULL,
+          "portable: keep the old copy until the saves are checked and nothing it uses is in it");
+}
+
+/* #4583: a data folder longer than a line is drawn whole on both pages, broken across
+   lines, never cut with an ellipsis: the player copies it or types it after
+   --user-data-root. Failing-before: the page shortened any word over 72 characters to
+   its first 12 and last 57, so the middle folders were missing. */
+static void test_update_page_shows_a_long_data_folder_whole(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char folder[] = "E:/Games/nakagawa_recomp-0.0.6-windows-x64";
+    static const char long_root[] =
+        "F:/Profiles/SharedFamilyComputer/NakagawaRecompData/SecondProfileForTheLivingRoomTV/"
+        "SavesAndLibrary/KeepThisFolderSafe";
+    static const char *const parts[] = {
+        "Profiles", "SharedFamilyComputer", "NakagawaRecompData",
+        "SecondProfileForTheLivingRoomTV", "SavesAndLibrary", "KeepThisFolderSafe"
+    };
+    static const PlayerUiUpdateStep steps[] = {PLAYER_UI_UPDATE_DOWNLOADED,
+                                                PLAYER_UI_UPDATE_INSTALLED};
+    for (size_t s = 0u; s < sizeof(steps) / sizeof(steps[0]); ++s) {
+        for (int portable = 0; portable < 2; ++portable) {
+            bool whole = dump_update_page_data(steps[s], folder, NULL, long_root, portable != 0,
+                                               dump, sizeof(dump));
+            for (size_t p = 0u; whole && p < sizeof(parts) / sizeof(parts[0]); ++p) {
+                whole = strstr(dump, parts[p]) != NULL;
+            }
+            CHECK(whole, steps[s] == PLAYER_UI_UPDATE_DOWNLOADED
+                             ? "a long data folder is whole before Install"
+                             : "a long data folder is whole after Install");
+        }
+    }
 }
 
 /* Audit 2026-11-17: the Updates page names the update's folder whole, shows
@@ -14095,6 +14144,7 @@ int main(int argc, char **argv) {
     test_saves_back_answers_the_question();
     test_update_page_folder_and_error_text();
     test_update_page_names_the_data_that_stays();
+    test_update_page_shows_a_long_data_folder_whole();
     test_wizard_refused_pick_is_not_chosen();
     test_add_to_steam_dialog();
     test_build_for_android_dialog();
