@@ -657,7 +657,9 @@ and Microsoft ends support for both 7.4 and 7.5 on 2026-11-10.
 [Issue #337](https://github.com/Jstar269/nakagawa-recomp/issues/337) records the
 source inventory and the cross-version test evidence (every PowerShell-backed test passed on
 7.4, 7.5 and 7.6). Scripts treat empty and absent environment values alike. The doctor and each
-script's `#requires -Version 7.6` header refuse an older line.
+script's `#requires -Version 7.6` header refuse an older line. The one exception is
+`tools/copy_build_assets.ps1`, which requires only 5.1 because the build runs it under Windows
+PowerShell 5.1 ([Which PowerShell](#prerequisites)).
 
 The environment doctor is the executable form of this contract:
 
@@ -1192,7 +1194,7 @@ Nakagawa Font Copy is a small PSP app built from this project's source in `src/p
 Before you connect the PSP by USB for any step below, make sure your firmware's USB device setting (if it has one) is on **Memory Stick**.
 
 1. Build the app with the PSPSDK (`make -C src/psp_companion`; see [PSPDEV integration](PSPDEV_LOCAL_VERIFICATION.md)), then copy `src/psp_companion/build/EBOOT.PBP` to `PSP/GAME/NAKAGAWAFONTS/EBOOT.PBP` on the Memory Stick. Releases do not include the app.
-2. On the PSP, open **Game > Memory Stick > Nakagawa Font Copy** and press **X**. The app copies every `.pgf` file in `flash0:/font` and checks each copy against the original, then says how many fonts it copied. Running it again replaces the copies.
+2. On the PSP, open **Game > Memory Stick > Nakagawa Font Copy** and press **X**. The app copies every `.pgf` file in `flash0:/font` and checks each copy against the original, then says how many fonts it copied. Running it again keeps each copy that still matches the PSP's file (same size and SHA-256) and copies the rest again.
 3. Leave the app, connect the PSP to your PC with a USB cable, and turn on **Settings > USB Connection** on the PSP. The Memory Stick appears on the PC as a drive. If the drive shows folders such as `font`, `kd` and `vsh` instead of `PSP`, it is the PSP's system storage, not the Memory Stick: don't change anything on it. Eject it, press **O** on the PSP, and set the USB device setting back to **Memory Stick**.
 4. In the player, open **Settings**, then **PSP FONTS**, and choose **GET FONTS FROM MY PSP**: the player finds the Memory Stick's `NAKAGAWA\fonts` folder and imports it. You can instead choose **CHOOSE FONT FILES**, open that folder and pick its `.pgf` files. From a terminal, `python tools/nk_cli.py fonts import <drive>:\NAKAGAWA\fonts` does the same, with your PSP's drive letter in place of `<drive>`.
 5. When the import is done, eject the drive on the PC (right-click it in File Explorer, or select it and press Shift+F10, then choose **Eject**). Then press **O** on the PSP to end the USB connection.
@@ -1778,11 +1780,9 @@ it needs all of the following:
   even to check its version ([#3749](https://github.com/Jstar269/nakagawa-recomp/issues/3749)).
   Without one of their own, BUILD PACKAGE offers the download and **Report a problem**
   says that Python isn't available. A source checkout keeps the full search.
-- PowerShell. The unpacking of the downloaded Python archive (`Expand-Archive`)
-  uses PowerShell 7 (`pwsh`) when it is installed and otherwise the built-in
-  Windows PowerShell 5.1, so nothing needs installing; `NK_POWERSHELL` names a
-  specific one. The asset-copy step uses `powershell.exe` (5.1) through
-  `POWERSHELL` in the `Makefile`.
+- PowerShell for the asset-copy step, which uses `powershell.exe` (5.1) through
+  `POWERSHELL` in the `Makefile`. Windows' own `tar.exe` (in `System32`) unpacks the
+  downloaded Python archive, so nothing needs installing for either.
 
 A release folder can carry the pinned prerequisites itself, in `prereqs/` beside `bin/` and
 `source/` ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)). BUILD PACKAGE
@@ -2179,10 +2179,9 @@ which Git for Windows rejects, so that mode scanned nothing on Windows. C format
 `.clang-format` but is not currently an automatic pre-commit hook. Mypy 2.4.1 is a shared check for
 the issue #1391 import/VFPU scope. Before this work, the full `tools/` scan used
 `python -m mypy --no-incremental --no-error-summary --no-pretty --python-version 3.15 --platform linux --explicit-package-bases tools`
-and reported 353 errors in 120 modules. The full-tree per-module ratchet remains in
-`tools/mypy_baseline.json`; its entries outside the clean scope are existing typing debt, not
-suppressed errors. The current full-tree residual is 133 errors in 48 modules; their per-module
-counts are listed in `tools/mypy_baseline.json` and remain guarded by that ratchet. The clean scope
+and reported 353 errors in 120 modules. The full-tree per-module ratchet in
+`tools/mypy_baseline.json` now records zero errors, so `python tools/mypy_baseline.py` fails on any
+new error in `tools/`. The clean scope
 directly checks `tools/verify_vfpu_provenance.py`,
 `tools/hle_manifest.py`, `tools/psp_import_table.py`, `tools/import_audit_gate.py`,
 `tools/vfpu_fuzz_gen.py`, `tools/test_import_audit.py`, `tools/test_hle_manifest.py`,
