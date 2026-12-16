@@ -7851,8 +7851,8 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
             err_code,
             err_title,
             "Nakagawa couldn't get this game ready to start, so it was not started. The details "
-            "say what was missing, didn't match or couldn't be used, and what to change. If they "
-            "don't help, use Copy details when you report it.",
+            "say what the launcher found. If they don't help, use Copy details when you report "
+            "it.",
             "Back to library",
             VIEW_LIBRARY
         );

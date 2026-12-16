@@ -4408,6 +4408,8 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
         assert(player_error_leads_with_message(&app->last_error));
         assert(strstr(app->last_error.message, "TEST00042") == NULL);
         assert(strstr(app->last_error.message, "Copy details") != NULL);
+        /* The launcher's reasons do not all say what to change: the card does not promise it. */
+        assert(strstr(app->last_error.message, "what to change") == NULL);
         assert(strcmp(app->last_error.boundary_text, prepare[i].reason) == 0);
         (void)player_app_format_error_report_for(app, "0.0.0", NULL, NULL, report,
                                                  sizeof(report));
