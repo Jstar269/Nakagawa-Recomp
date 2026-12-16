@@ -5998,6 +5998,7 @@ void player_app_set_error(PlayerApp *app, const char *code, const char *title, c
     app->last_error.subject_iso_path[0] = '\0';
     app->last_error.retry = PLAYER_ERROR_RETRY_NONE;
     app->last_error.details_copied = false;
+    app->last_error.details_cut = false;
     app->last_error.stop_boundary[0] = '\0';
     app->last_error.stop_exit_code = 0;
     app->last_error.stop_has_exit_code = false;
@@ -6017,6 +6018,18 @@ void player_app_set_error_with_details(PlayerApp *app, const char *code, const c
     player_app_set_error(app, code, title, msg, recovery_label, return_view);
     snprintf(app->last_error.details, sizeof(app->last_error.details), "%s",
              details ? details : "");
+}
+
+void player_app_set_error_with_buffer_details(PlayerApp *app, const char *code,
+                                              const char *title, const char *msg,
+                                              const char *details, size_t details_size,
+                                              const char *recovery_label,
+                                              PlayerView return_view) {
+    if (!app) return;
+    player_app_set_error_with_details(app, code, title, msg, details, recovery_label,
+                                      return_view);
+    app->last_error.details_cut = details && details_size > 0 &&
+                                  memchr(details, '\0', details_size - 1u) == NULL;
 }
 
 void player_app_set_cli_not_found_error(PlayerApp *app,
@@ -6610,6 +6623,7 @@ static size_t player_redact_prefixes(const char *s, bool icase, bool slash, size
 
 static bool player_redact_outside_start(const char *t, size_t i, size_t *end);
 static bool player_redact_error_suffix(const char *t, size_t from, size_t at);
+static bool player_redact_escaped_break(const char *t, size_t i);
 
 /* ---- One rule ends every path component (#4489) ----
    A profile or home folder's name and an unquoted outside path are read to the same end:
@@ -6650,20 +6664,41 @@ static bool player_redact_name_stop(const char *t, size_t from, size_t k) {
     return player_redact_outside_start(t, k, &ignored);
 }
 
-/* The length of the profile or home folder name at t+from (`posix`: a Linux or macOS home,
-   where a backslash is a name character and a comma a delimiter); 0 when there is none. */
-static size_t player_redact_name_len(const char *t, size_t from, bool posix) {
-    const char *soft = posix ? "\"'<>|:*?,;(){}[]" : "\"'<>|:*?;(){}[]";
+/* The length of the folder name at t+from (`comma`: a comma is a delimiter, as in a Linux or
+   macOS home; `backslash`: a backslash ends it); 0 when there is none. */
+static size_t player_redact_name_len_in(const char *t, size_t from, bool comma, bool backslash) {
+    const char *soft = comma ? "\"'<>|:*?,;(){}[]" : "\"'<>|:*?;(){}[]";
     size_t last = from;
     for (size_t k = from;; ++k) {
         char c = t[k];
-        if (c == '\0' || c == '\r' || c == '\n' || c == '\t' || c == '/' || (!posix && c == '\\'))
+        if (c == '\0' || c == '\r' || c == '\n' || c == '\t' || c == '/' || (backslash && c == '\\'))
             break;
         if (player_redact_name_stop(t, from, k)) break;
         if (strchr(soft, c) != NULL && player_redact_soft_end(t, k)) break;
         if (c != ' ') last = k + 1u;
     }
     return last - from;
+}
+
+/* The profile or home folder name at t+from (`posix`: a Linux or macOS home, where a
+   backslash is a name character and a comma a delimiter). */
+static size_t player_redact_name_len(const char *t, size_t from, bool posix) {
+    return player_redact_name_len_in(t, from, posix, !posix);
+}
+
+/* Whether the root of a UNC share (two or four backslashes and a server name, as
+   _OUTSIDE_PATH_START reads one) ends at t+i. A Users folder right after it is the share, not
+   a profile folder: the whole path stays for the outside-path pass to mask (#4489), so the
+   server and the file name are never left beside a "~". */
+static bool player_redact_unc_root_before(const char *t, size_t i) {
+    size_t k = i;
+    while (k > 0 && (player_redact_alnum(t[k - 1]) || strchr("._$-", t[k - 1]) != NULL)) --k;
+    if (k == i || !(player_redact_alnum(t[k]) || t[k] == '_' || t[k] == '$')) return false;
+    size_t run = k;
+    while (k > 0 && t[k - 1] == '\\') --k;
+    if (run - k != 2u && run - k != 4u) return false;
+    return k == 0 || !(player_redact_alnum(t[k - 1]) || strchr("_.-", t[k - 1]) != NULL) ||
+           player_redact_escaped_break(t, k);
 }
 
 static bool player_redact_generic_profile(const char *name, size_t n) {
@@ -6707,8 +6742,11 @@ static bool player_redact_users_dir(const char *t, size_t i, size_t *end, bool *
             q += seps;
             size_t name = player_redact_name_len(t, (size_t)(q - t), false);
             if (name == 0) continue;
-            *generic = player_redact_generic_profile(q, name);
             *end = (size_t)(q + name - t);
+            /* Kept as it is, like a generic profile: the share's whole path is masked later. */
+            bool share = prefixes[p] == 0 && drives[d] == 0 &&
+                         player_redact_unc_root_before(t, i);
+            *generic = share || player_redact_generic_profile(q, name);
             return true;
         }
     }
@@ -6910,6 +6948,15 @@ static bool player_redact_home_rest(const PlayerRedactHome *h, size_t at, const 
     return true;
 }
 
+/* A known home's last folder is read to its end by the one rule above, so another profile
+   folder whose name starts with the home's ("name Smith", "name.OTHER") is masked whole, never
+   left as "~ Smith" (#4489). A separator always ends it, so a file under the home keeps its
+   own name after the "~". */
+static size_t player_redact_home_end(const char *t, const char *q_end, const PlayerRedactHome *h) {
+    size_t at = (size_t)(q_end - t);
+    return at + player_redact_name_len_in(t, at, !h->drive, true);
+}
+
 static bool player_redact_home_at(const char *t, size_t i, const PlayerRedactHome *h, size_t *end) {
     const char *q_end = NULL;
     if (h->drive) {
@@ -6926,7 +6973,7 @@ static bool player_redact_home_at(const char *t, size_t i, const PlayerRedactHom
                 size_t letter = player_redact_lit(q, h->text, 1, true);
                 if (!letter || q[letter] != ':') continue;
                 if (player_redact_home_rest(h, 2, q + letter + 1u, true, true, &q_end)) {
-                    *end = (size_t)(q_end - t);
+                    *end = player_redact_home_end(t, q_end, h);
                     return true;
                 }
             }
@@ -6936,7 +6983,7 @@ static bool player_redact_home_at(const char *t, size_t i, const PlayerRedactHom
     if (player_redact_word_before(t, i)) return false;
     if (!player_redact_home_rest(h, 0, t + i, false, player_redact_sep(h->text[0]), &q_end))
         return false;
-    *end = (size_t)(q_end - t);
+    *end = player_redact_home_end(t, q_end, h);
     return true;
 }
 
@@ -7221,44 +7268,72 @@ static void player_report_add_redacted(PlayerRedactBuf *report, const char *labe
     free(safe);
 }
 
-/* Whether s, to its end, is the start of `value` (n bytes) as the redactor matches it: case
-   folded, and any run of separators for any run. */
-static bool player_report_starts_value(const char *s, const char *value, size_t n) {
+/* How far `value` (n bytes) reaches in the text at s, which ends at `end`, as the redactor
+   matches it: case folded, and any run of separators for any run. 0 when it does not match
+   there. When the text ends inside the value (inside one of its characters included: a
+   character cut short could be any character), *open is set and the rest of the text is the
+   reach: the value may go on past the cut. */
+static size_t player_report_value_reach(const char *s, const char *end, const char *value,
+                                        size_t n, bool *open) {
+    const char *p = s;
     size_t v = 0;
-    while (*s) {
-        if (v >= n) return false;
-        if (player_redact_sep(*s)) {
-            if (!player_redact_sep(value[v])) return false;
-            s += player_redact_seps(s);
+    *open = false;
+    while (v < n) {
+        if (p >= end) {
+            *open = true;
+            return (size_t)(end - s);
+        }
+        if (player_redact_sep(value[v])) {
+            if (!player_redact_sep(*p)) return 0;
+            while (p < end && player_redact_sep(*p)) ++p;
             while (v < n && player_redact_sep(value[v])) ++v;
             continue;
         }
+        unsigned char lead = (unsigned char)*p;
+        size_t need = lead >= 0xF0u ? 4u : lead >= 0xE0u ? 3u : lead >= 0xC0u ? 2u : 1u;
+        if ((size_t)(end - p) < need) {
+            *open = true;
+            return (size_t)(end - s);
+        }
         size_t s_len, v_len;
-        uint32_t a = player_redact_cp(s, &s_len);
+        uint32_t a = player_redact_cp(p, &s_len);
         uint32_t b = player_redact_cp(value + v, &v_len);
-        if (v + v_len > n || player_redact_fold(a) != player_redact_fold(b)) return false;
-        s += s_len;
+        if (v + v_len > n || player_redact_fold(a) != player_redact_fold(b)) return 0;
+        p += s_len;
         v += v_len;
     }
-    return true;
+    return (size_t)(p - s);
 }
 
 /* How much of a value that may have been cut short before it reached the report is safe to
    show (#4489). A home folder, account or machine name cut in two no longer matches whole, and
-   a cut path may no longer look like one, so the last token goes, and so does any tail that
-   could be the start of one of the identity's values (a name with a space in it included). */
+   a cut path may no longer look like one, so the last token goes. No cut may then fall inside
+   one of the identity's values: the cut moves back to the start of any value that crosses it
+   or that the end of the text cuts short, wherever the value ends (a name with a space in it,
+   one followed by a comma or a colon, and one cut inside a character included), and again
+   until none does. */
 static size_t player_report_safe_cut(const char *value, const PlayerReportIdentity *id) {
-    size_t keep = strlen(value);
+    size_t len = strlen(value);
+    size_t keep = len;
     while (keep > 0 && strchr(" \t\r\n", value[keep - 1]) == NULL) --keep;
     const char *const *lists[3] = {id->home_dirs, id->user_names, id->host_names};
     const size_t counts[3] = {id->home_count, id->user_count, id->host_count};
-    for (size_t p = 0; p < keep; ++p) {
-        if (((unsigned char)value[p] & 0xC0u) == 0x80u) continue;
-        for (size_t l = 0; l < 3; ++l) {
-            for (size_t k = 0; k < counts[l]; ++k) {
-                size_t n;
-                const char *name = player_redact_trim(lists[l][k], &n);
-                if (n > 0 && player_report_starts_value(value + p, name, n)) return p;
+    for (bool moved = true; moved;) {
+        moved = false;
+        for (size_t p = 0; p < keep && !moved; ++p) {
+            if (((unsigned char)value[p] & 0xC0u) == 0x80u) continue;
+            for (size_t l = 0; l < 3 && !moved; ++l) {
+                for (size_t k = 0; k < counts[l] && !moved; ++k) {
+                    size_t n;
+                    bool open;
+                    const char *name = player_redact_trim(lists[l][k], &n);
+                    size_t reach = n > 0 ? player_report_value_reach(value + p, value + len,
+                                                                     name, n, &open) : 0;
+                    if (reach > 0 && (open || p + reach > keep)) {
+                        keep = p;
+                        moved = true;
+                    }
+                }
             }
         }
     }
@@ -7266,13 +7341,14 @@ static size_t player_report_safe_cut(const char *value, const PlayerReportIdenti
 }
 
 /* A report line from a fixed-size text field of `size` bytes. A field that fills its buffer
-   may have been cut where it was copied, or anywhere upstream from a buffer at least as large,
-   so it is shown only up to player_report_safe_cut, with a note; any other is shown whole. */
+   may have been cut where it was copied, or anywhere upstream from a buffer at least as large;
+   `cut` says a smaller buffer upstream was filled. Either is shown only up to
+   player_report_safe_cut, with a note; any other is shown whole. */
 static void player_report_add_field(PlayerRedactBuf *report, const char *label,
-                                    const char *value, size_t size,
+                                    const char *value, size_t size, bool cut,
                                     const PlayerReportIdentity *identity, bool names) {
     if (!value || !value[0]) return;
-    if (memchr(value, '\0', size - 1u) != NULL) {
+    if (!cut && memchr(value, '\0', size - 1u) != NULL) {
         player_report_add_redacted(report, label, value, identity, names);
         return;
     }
@@ -7303,7 +7379,7 @@ static void player_report_add_field(PlayerRedactBuf *report, const char *label,
 }
 
 #define PLAYER_REPORT_FIELD(report, label, field, identity, names) \
-    player_report_add_field((report), (label), (field), sizeof(field), (identity), (names))
+    player_report_add_field((report), (label), (field), sizeof(field), false, (identity), (names))
 
 /* Match the DISC_VERSION token accepted by tools/enhancement_package.py. The ISO
    reader also accepts arbitrary text; only the token may bypass name masking. */
@@ -7457,7 +7533,8 @@ size_t player_app_format_error_report_with(const PlayerApp *app, const char *ver
     }
     PLAYER_REPORT_FIELD(&report, "Stage: ", error->failed_stage, identity, true);
     PLAYER_REPORT_FIELD(&report, "Reason: ", error->boundary_text, identity, true);
-    PLAYER_REPORT_FIELD(&report, "Details: ", error->details, identity, true);
+    player_report_add_field(&report, "Details: ", error->details, sizeof(error->details),
+                            error->details_cut, identity, true);
     /* The launch card summarizes long lists. Copy the same stock IDs the retry would use. */
     PLAYER_REPORT_FIELD(&report, "Save folders: ", error->leave_out_saves, identity, true);
     PLAYER_REPORT_FIELD(&report, "Log file: ", error->log_file_path, identity, true);
@@ -10019,12 +10096,12 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     PackageBundleStatus bundle_status =
         package_builder_resolve_bundled_tools(app->install_root, cli_path, &bundled);
     if (bundle_status == PACKAGE_BUNDLE_INVALID) {
-        player_app_set_error_with_details(
+        player_app_set_error_with_buffer_details(
             app, "PREREQUISITE_BUNDLE_INVALID", "Bundled build tools are damaged",
             "The build tools that came with Nakagawa Recomp are damaged or incomplete. "
             "Extract the download again, keeping every folder, then start the player "
             "from the extracted folder.",
-            bundled.error, "Back to library", VIEW_LIBRARY);
+            bundled.error, sizeof(bundled.error), "Back to library", VIEW_LIBRARY);
         return false;
     }
     bool have_python;
@@ -10070,11 +10147,11 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         char manifest_error[512];
         if (!package_builder_load_prerequisites(cli_path, &list,
                                                 manifest_error, sizeof(manifest_error))) {
-            player_app_set_error_with_details(
+            player_app_set_error_with_buffer_details(
                 app, "PREREQUISITE_MANIFEST_INVALID", "Build tools could not be loaded",
                 "Nakagawa Recomp couldn't read its list of build tools. Install it again, "
                 "keeping its folder together.",
-                manifest_error, "Back to library", VIEW_LIBRARY);
+                manifest_error, sizeof(manifest_error), "Back to library", VIEW_LIBRARY);
             return false;
         }
         if (!player_app_prereq_begin(app, game_index, !have_python,
@@ -10532,11 +10609,11 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
         return false;
     }
     if (!package_builder_load_prerequisites(cli_path, &list, error, sizeof(error))) {
-        player_app_set_error_with_details(
+        player_app_set_error_with_buffer_details(
             app, "PREREQUISITE_MANIFEST_INVALID", "Build tools could not be loaded",
             "Nakagawa Recomp couldn't read its list of build tools. Install it again, "
             "keeping its folder together.",
-            error, "Back to settings", VIEW_SETTINGS);
+            error, sizeof(error), "Back to settings", VIEW_SETTINGS);
         return false;
     }
     /* A verified release bundle (#1285) is what BUILD PACKAGE uses, so list it

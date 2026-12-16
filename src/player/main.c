@@ -692,7 +692,7 @@ static void trigger_font_folder_picker(SDL_Window *window, PlayerApp *app) {
    folder's path is too long to hold. */
 typedef struct {
     char path[NK_MAX_PATH];
-    char error[256];
+    char error[PLAYER_PICKER_ERROR_MAX];
     SDL_AtomicInt state;
 } PlayerFolderPick;
 
@@ -748,11 +748,11 @@ static void player_take_texpack_folder_pick(PlayerApp *app) {
         (void)player_app_take_texpack_pick(app, s_texpack_pick.path);
     } else if (state == 3) {
         fprintf(stderr, "[PLAYER] The folder picker could not open: %s\n", s_texpack_pick.error);
-        player_app_set_error_with_details(
+        player_app_set_error_with_buffer_details(
             app, "TEXTURE_PACK_PICKER_FAILED", "The folder picker didn't open",
             "Nakagawa couldn't show a folder picker, so no texture pack was chosen.",
-            s_texpack_pick.error, "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
-                                                                        : app->active_view);
+            s_texpack_pick.error, sizeof(s_texpack_pick.error),
+            "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
     } else if (state == 4) {
         player_app_set_error(
             app, "TEXTURE_PACK_PICKER_FAILED", "Texture pack not used",
@@ -779,12 +779,12 @@ static void player_take_apk_pick(PlayerApp *app) {
         app->android_export.apk_pick_ready = true;
     } else if (state == 3) {
         fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", s_apk_pick.error);
-        player_app_set_error_with_details(
+        player_app_set_error_with_buffer_details(
             app, "ANDROID_APK_PICKER_FAILED", "The file picker didn't open",
             "Nakagawa couldn't show a file picker, so no APK was chosen. Try again; if it "
             "keeps happening, copy the details and report it.",
-            s_apk_pick.error, "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
-                                                                    : app->active_view);
+            s_apk_pick.error, sizeof(s_apk_pick.error),
+            "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
     } else if (state == 4) {
         player_app_set_error(
             app, "ANDROID_APK_PICKER_FAILED", "APK not chosen",
@@ -842,15 +842,15 @@ static void player_take_save_folder_pick(PlayerUiNk *ui, PlayerApp *app) {
         app->saves_pick_ready = true;
     } else if (state == 3) {
         fprintf(stderr, "[PLAYER] The folder picker could not open: %s\n", s_save_pick.error);
-        player_app_set_error_with_details(
+        player_app_set_error_with_buffer_details(
             app, "SAVES_PICKER_FAILED", "The folder picker didn't open",
             nk_platform_host_kind() == NK_HOST_ANDROID
                 ? "No save was added. Choose Back to return to your saves. If you report "
                   "the problem, use Copy details to include the picker error."
                 : "Nakagawa couldn't show a folder picker, so no save was added. Copy the save's "
                   "folder into PSP/SAVEDATA in the save folder yourself: Open save folder shows it.",
-            s_save_pick.error, "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
-                                                                     : app->active_view);
+            s_save_pick.error, sizeof(s_save_pick.error),
+            "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
     } else if (state == 4) {
         player_app_set_error(
             app, "SAVES_ADD_FAILED", "Save not added",

@@ -4632,6 +4632,21 @@ static const struct {
     {"open D:\\a;b\\c.iso", "open <path>"},
     /* A JSON-escaped line break ends the word before a name or a home folder. */
     {"error:\\nastervale\\n/ho" "me/otheruser/x", "error:\\n<user>\\n~/x"},
+    /* A share named Users is a share: its server and file are masked with the whole path,
+       never left beside a "~". */
+    {"\\\\OtherNAS\\Us" "ers\\otheruser\\secret.iso", "<path>"},
+    {"open \\\\server\\Us" "ers\\astervale\\disc.iso now", "open <path>"},
+    {"copy \\\\\\\\OtherNAS\\\\Us" "ers\\\\otheruser\\\\secret.iso", "copy <path>"},
+    {"\\\\OtherNAS/Us" "ers/otheruser/secret.iso", "<path>"},
+    /* A known home's last folder is read to its end: another profile whose name starts with
+       the home's is masked whole, not left as "~ Smith". */
+    {"C:\\Us" "ers\\astervale Smith\\disc.iso", "~\\disc.iso"},
+    {"C:\\Us" "ers\\astervale.OTHER\\disc.iso", "~\\disc.iso"},
+    {"C:\\Us" "ers\\astervale;Smith\\disc.iso", "~\\disc.iso"},
+    {"C:\\Us" "ers\\astervale-Jones\\file.iso", "~\\file.iso"},
+    {"E:\\Profiles\\astervale.OTHER\\games", "~\\games"},
+    {"/ho" "me/astervale Smith/disc.iso and /ho" "me/astervale.old/x", "~/disc.iso and ~/x"},
+    {"open C:\\Us" "ers\\astervale: denied", "open ~: denied"},
 };
 /* END report redaction parity vectors */
 
@@ -4893,17 +4908,24 @@ static void test_report_identity_overflow_withholds(void) {
    the fragments may be copied, and the report says the rest was left out. */
 static void test_report_cut_build_reason(void) {
     static const char *const homes[] = {"C:\\Us" "ers\\astervale"};
-    static const char *const users[] = {"astervale", "Nova Quill"};
+    static const char *const users[] = {"astervale", "Nova Quill", "Kristina S\xC3\xB8rensen"};
     static const char *const hosts[] = {"ORBIT-PC7"};
-    const PlayerReportIdentity identity = {homes, 1u, users, 2u, hosts, 1u};
+    const PlayerReportIdentity identity = {homes, 1u, users, 3u, hosts, 1u};
     static const struct {
         const char *tail;
         const char *leak;
-        size_t keep;   /* characters of the tail kept from the leak's start */
+        size_t keep;   /* bytes of the tail kept from the leak's start */
     } cases[] = {
         {" host=ORBIT-PC7 done", "ORBIT", 5u},
         {" user Nova Quill done", "Nova", 7u},
         {" mirror \\\\NASBOX7\\share\\x", "NASB", 4u},
+        /* The cut right after a whole name, after a name and a comma or a colon, and inside
+           a character of a name: the cut moves before the whole name (round 6). */
+        {" user Nova Quill done", "Nova", 10u},
+        {" user Nova Quill, more", "Nova", 11u},
+        {" user Nova Quill: more", "Nova", 11u},
+        {" user Kristina S\xC3\xB8rensen more", "Kristina", 11u},
+        {" host=ORBIT-PC7, more", "ORBIT", 10u},
     };
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
     assert(app != NULL);
@@ -4945,6 +4967,49 @@ static void test_report_cut_build_reason(void) {
     free(report);
     free(app);
     printf("[PLAYER_STATE_TEST] a build reason cut before Copy details copies no fragment PASS\n");
+}
+
+/* A picker's error waits in a PLAYER_PICKER_ERROR_MAX buffer (main.c) before its card takes
+   it, so a long SDL error is cut there, well inside the card's larger details field (#4489).
+   Copied as main.c copies it and handed over as main.c hands it over, the cut host name must
+   not be copied; an error that fits is copied whole. */
+static void test_report_cut_picker_error(void) {
+    static const char *const homes[] = {"C:\\Us" "ers\\astervale"};
+    static const char *const users[] = {"astervale"};
+    static const char *const hosts[] = {"ORBIT-PC7"};
+    const PlayerReportIdentity identity = {homes, 1u, users, 1u, hosts, 1u};
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    nk_library_init(&app->library);
+    char *report = malloc(PLAYER_ERROR_DETAILS_MAX + 4096);
+    assert(report != NULL);
+    for (int fits = 0; fits <= 1; ++fits) {
+        char sdl_error[PLAYER_PICKER_ERROR_MAX + 64];
+        size_t pad = PLAYER_PICKER_ERROR_MAX - 1u - (fits ? 16u : 11u);
+        memset(sdl_error, 'x', pad);
+        snprintf(sdl_error + pad, sizeof(sdl_error) - pad, " host=ORBIT-PC7");
+        char error[PLAYER_PICKER_ERROR_MAX];
+        (void)snprintf(error, sizeof(error), "%s", sdl_error);   /* main.c's callback */
+        assert((strlen(sdl_error) >= sizeof(error)) == !fits);
+        player_app_set_error_with_buffer_details(
+            app, "SAVES_PICKER_FAILED", "The folder picker didn't open", "Plain words.",
+            error, sizeof(error), "Back", VIEW_LIBRARY);
+        assert(player_app_format_error_report_with(app, "v0.0.1", &identity, report,
+                                                   PLAYER_ERROR_DETAILS_MAX + 4096) > 0);
+        if (strstr(report, "ORBIT") != NULL)
+            fprintf(stderr, "cut picker error copied a fragment:\n%s", report);
+        assert(strstr(report, "ORBIT") == NULL);
+        assert(strstr(report, "Details: xxxxxxxx") != NULL);
+        assert((strstr(report, " host=<host>\n") != NULL) == (fits != 0));
+        assert((strstr(report, " [the rest was left out]\n") != NULL) == !fits);
+    }
+    /* A new card forgets the cut. */
+    player_app_set_error_with_details(app, "SOME_INTERNAL_CODE", "Something Went Wrong",
+                                      "Plain words.", "host=ORBIT-PC7", "Back", VIEW_LIBRARY);
+    assert(!app->last_error.details_cut);
+    free(report);
+    free(app);
+    printf("[PLAYER_STATE_TEST] a picker error cut before its card copies no fragment PASS\n");
 }
 
 static void test_error_cards_are_plain(void) {
@@ -23665,6 +23730,7 @@ int main(int argc, char **argv) {
     test_report_identity_account_database_fallback();
     test_report_identity_overflow_withholds();
     test_report_cut_build_reason();
+    test_report_cut_picker_error();
     test_error_cards_are_plain();
     test_every_error_code_has_a_friendly_card();
     test_link_and_library_failures_are_cards();

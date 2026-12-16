@@ -737,6 +737,9 @@ typedef struct {
     PlayerErrorRetry retry;
     /* Copy details has put this card's report on the clipboard. */
     bool details_copied;
+    /* The details came from a smaller buffer they filled, so they may have been cut before
+       they got here; Copy details then shows them only up to a safe cut (#4489). */
+    bool details_cut;
     /* A game that ended on its own (player_app_set_game_stop_error): the named
        stop boundary, [a-z0-9-] only, "" for none, and the child's exit code.
        Report this game names them; they never hold a path. */
@@ -1854,6 +1857,17 @@ void player_app_set_error(PlayerApp *app, const char *code, const char *title, c
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
                                        const char *msg, const char *details,
                                        const char *recovery_label, PlayerView return_view);
+/* The size of the buffer a file or folder picker's error waits in (main.c) until the main
+   thread shows it. */
+#define PLAYER_PICKER_ERROR_MAX 256
+/* player_app_set_error_with_details for details read from a buffer of `details_size` bytes:
+   text that fills it may have been cut there, so Copy details treats it as cut and copies no
+   fragment of a name the cut split (#4489). */
+void player_app_set_error_with_buffer_details(PlayerApp *app, const char *code,
+                                              const char *title, const char *msg,
+                                              const char *details, size_t details_size,
+                                              const char *recovery_label,
+                                              PlayerView return_view);
 void player_app_set_cli_not_found_error(PlayerApp *app,
                                         const char *recovery_label,
                                         PlayerView return_view);

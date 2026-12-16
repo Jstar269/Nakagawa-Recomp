@@ -28,6 +28,7 @@ from pathlib import Path
 import platform
 import re
 import stat
+import string
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Sequence
@@ -111,18 +112,23 @@ _DELIMITER_KEPT = (rf"(?:(?-i:(?<={_LETTER}')(?={_LETTER}))"
 _NAME_STOP = rf"(?![ ,;]*{_START}|{_ERROR_SUFFIX})"
 
 
-def _folder_name(hard: str, soft: str) -> str:
-    """The pattern of a profile or home folder name under the rule above: `hard` characters
-    always end it, `soft` ones (a character class body) only as a delimiter."""
+def _folder_chars(hard: str, soft: str) -> str:
+    """The pattern of a folder name under the rule above: `hard` characters always end it,
+    `soft` ones (a character class body) only as a delimiter."""
     char = rf"{_NAME_STOP}(?:[^{hard}{soft}]|[{soft}]{_DELIMITER_KEPT})"
     last = rf"{_NAME_STOP}(?:[^{hard}{soft} ]|[{soft}]{_DELIMITER_KEPT})"
-    return rf"(?P<name>(?:{char})*{last})"
+    return rf"(?:{char})*{last}"
+
+
+def _folder_name(hard: str, soft: str) -> str:
+    """A profile or home folder name, as the group ``name``."""
+    return rf"(?P<name>{_folder_chars(hard, soft)})"
 
 
 _NAME_DELIMITERS = r"\"'<>|:*?;(){}\[\]"
 _USERS_DIR = re.compile(
-    r"(?:\\\\\?\\|\\\\\.\\|file:/+)?"
-    r"(?:(?:/mnt/[A-Za-z]|[A-Za-z]:))?"
+    r"(?P<prefix>\\\\\?\\|\\\\\.\\|file:/+)?"
+    r"(?P<drive>/mnt/[A-Za-z]|[A-Za-z]:)?"
     r"[\\/]+(?:Users|Documents and Settings)[\\/]+"
     # Spaces belong to a profile name; line breaks and tabs end it.
     + _folder_name(r"\\/\r\n\t", _NAME_DELIMITERS),
@@ -203,7 +209,12 @@ def _path_regex(path: str) -> re.Pattern[str] | None:
     if not parts:
         return None
     body = _SEP.join(re.escape(p) for p in parts)
-    return re.compile(head + body + (_DRIVE_HOME_AFTER if drive else _WORD_AFTER), flags)
+    # The last folder is read to its end by the rule above, so another profile folder whose
+    # name starts with the home's ("name Smith", "name.OTHER") is masked whole, never left as
+    # "~ Smith" (#4489). A separator always ends it, so a file under the home keeps its name.
+    rest = _folder_chars(r"\\/\r\n\t", _NAME_DELIMITERS + ("" if drive else ","))
+    return re.compile(head + body + (_DRIVE_HOME_AFTER if drive else _WORD_AFTER) +
+                      rf"(?:{rest})?", flags)
 
 
 def _name_regex(name: str) -> re.Pattern[str] | None:
@@ -215,6 +226,29 @@ def _name_regex(name: str) -> re.Pattern[str] | None:
                           r"(?![A-Za-z0-9])", re.IGNORECASE)
     return re.compile(rf"(?:(?<![A-Za-z0-9_])|{_ESCAPED_BREAK})" + re.escape(name) +
                       r"(?![A-Za-z0-9_])", re.IGNORECASE)
+
+
+_SERVER_CHARS = frozenset(string.ascii_letters + string.digits + "._$-")
+_WORD_BEFORE_PATH = frozenset(string.ascii_letters + string.digits + "_.-")
+
+
+def _unc_root_ends_at(text: str, at: int) -> bool:
+    """Whether the root of a UNC share (two or four backslashes and a server name, as
+    _OUTSIDE_PATH_START reads one) ends at `at`. A Users folder right after it is the share, not
+    a profile folder: the whole path stays for the outside-path scan to mask (#4489), so the
+    server and the file name are never left beside a ``~``."""
+    k = at
+    while k > 0 and text[k - 1] in _SERVER_CHARS:
+        k -= 1
+    if k == at or text[k] in ".-":
+        return False
+    run = k
+    while k > 0 and text[k - 1] == "\\":
+        k -= 1
+    if run - k not in (2, 4):
+        return False
+    return (k == 0 or text[k - 1] not in _WORD_BEFORE_PATH or
+            (k >= 2 and text[k - 2] == "\\" and text[k - 1] in "nrt"))
 
 
 def _outside_path_end(text: str, start: re.Match[str]) -> int:
@@ -273,7 +307,13 @@ def redact_text(text: str, identity: Identity) -> str:
     def users_dir(match: re.Match[str]) -> str:
         return match.group(0) if match.group("name").lower() in GENERIC_PROFILE_NAMES else "~"
 
-    text = _USERS_DIR.sub(users_dir, text)
+    def profile_dir(match: re.Match[str]) -> str:
+        if (match.group("prefix") is None and match.group("drive") is None and
+                _unc_root_ends_at(match.string, match.start())):
+            return match.group(0)
+        return users_dir(match)
+
+    text = _USERS_DIR.sub(profile_dir, text)
     text = _POSIX_HOME.sub(users_dir, text)
     text = _redact_outside_paths(text)
     for name in sorted(identity.user_names, key=len, reverse=True):
