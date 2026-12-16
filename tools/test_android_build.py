@@ -3995,13 +3995,16 @@ class AndroidDeviceFacingResourceTests(unittest.TestCase):
         self.assertEqual(application.get(f"{self.NS}allowBackup"), "false")
         rules = self._resource(application.get(f"{self.NS}dataExtractionRules"), "xml")
         self.assertEqual(rules.tag, "data-extraction-rules")
+        # Android 12+ distinguishes the storage domains in each transfer section.
+        domains = (
+            "root", "file", "database", "sharedpref", "external",
+            "device_root", "device_file", "device_database", "device_sharedpref",
+        )
         for section in ("cloud-backup", "device-transfer"):
-            element = rules.find(section)
-            self.assertIsNotNone(element, section)
-            assert element is not None
-            self.assertEqual(element.findall("include"), [], section)
-            excluded = {(rule.get("domain"), rule.get("path")) for rule in element.findall("exclude")}
-            self.assertEqual(excluded, {("root", "."), ("device_root", "."), ("external", ".")}, section)
+            sections = rules.findall(section)
+            self.assertEqual(len(sections), 1, section)
+            entries = [(rule.tag, rule.get("domain"), rule.get("path")) for rule in sections[0]]
+            self.assertCountEqual(entries, [("exclude", domain, ".") for domain in domains], section)
         # The store text promises exactly this.
         self.assertIn("Android's backup and device transfer copy none of your games, packages or saves",
                       (self.STORE / "full_description.txt").read_text(encoding="utf-8"))
