@@ -2940,8 +2940,11 @@ class TestPresenterContract(unittest.TestCase):
                      "DISPLAY_SMOKE_DISPLAY_REFUSAL status=SKIP reason=no_link_wrap"):
             self.assertIn(part, run)
         link = makefile.split("\ndisplay-smoke-display-refusal-link:", 1)[1].split("\n\n", 1)[0]
-        self.assertIn("-Wl,--wrap=vkGetPhysicalDeviceSurfaceFormatsKHR ", link)
-        self.assertEqual(link.count("--wrap"), 1)
+        # The wrap is a host-conditional option (no --wrap in Apple's ld64), and the only one.
+        self.assertIn("$(DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS) ", link)
+        self.assertNotIn("--wrap", link)
+        self.assertIn("DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS := "
+                      "-Wl,--wrap=vkGetPhysicalDeviceSurfaceFormatsKHR\n", makefile)
         self.assertIn("$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS)", link)
         self.assertNotIn("filter-out", link)
         source = display_generator.display_refusal_title_source()

@@ -149,6 +149,11 @@ display-smoke-twin-refusal-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_D
 # display-smoke legs); Apple's ld64 has no --wrap, so there it prints a named SKIP.
 # display-smoke-run ends with it.
 DISPLAY_SMOKE_DISPLAY_REFUSAL_TITLE = $(DISPLAY_SMOKE_DIR)/display-refusal-title
+ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
+DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS :=
+else
+DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS := -Wl,--wrap=vkGetPhysicalDeviceSurfaceFormatsKHR
+endif
 display-smoke-display-refusal: display-smoke
 	$(MAKE) display-smoke-display-refusal-run
 
@@ -163,7 +168,7 @@ endif
 
 # Only display-smoke-display-refusal-run calls it, with the display-smoke title's arguments.
 display-smoke-display-refusal-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
-	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) -Wl,--wrap=vkGetPhysicalDeviceSurfaceFormatsKHR -o $(BUILD_DIR)/display-refusal-title$(EXE_EXT) \
+	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) $(DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS) -o $(BUILD_DIR)/display-refusal-title$(EXE_EXT) \
 		$(BUILD_DIR)/display-refusal-title.c $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
 
 # display-smoke-timing-package builds the same guest with a synthetic timing package (category
