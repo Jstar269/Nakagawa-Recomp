@@ -967,6 +967,15 @@ uint32_t mpeg_delete(uint32_t mpegAddr) {
     return 0;
 }
 int sr_perf_enabled;
+#ifdef SR_SDL3VK
+/* Observe what the guest thread publishes to the presenter, with profiling off. */
+static int hud_updates_active;
+static uint64_t hud_updates_begun;
+void sr_perf_hud_publish_updates(int active, uint64_t count) {
+    hud_updates_active = active;
+    hud_updates_begun = count;
+}
+#endif
 int sr_perf_windows_enabled;
 static unsigned s_perf_route_edges, s_perf_route_done;
 static uint32_t s_perf_route_observable;
@@ -1056,6 +1065,7 @@ void sr_perf_vulkan_readback(uint32_t bytes) { (void)bytes; }
 void sr_perf_texture_cache(int hit) { (void)hit; }
 #ifdef SR_GUI_DIALOG_RENDER_SELFTEST
 /* The renderer fixture exercises dialog draws with the optional performance HUD off. */
+int sr_perf_hud_updates_text(char *out, size_t cap) { (void)out; (void)cap; return 0; }
 void sr_perf_enable_counters(void) {}
 int sr_perf_gpu_timestamps_requested(void) { return 0; }
 void sr_perf_gpu_present_time(uint64_t ns) { (void)ns; }
@@ -3670,8 +3680,33 @@ static void test_runtime_placed_modules(void) {
             extern void sr_hle_test_loadexec_program_reset(void);
             extern uint32_t s_loadexec_boot_uid;
             uint32_t exec_entry = 0u, exec_gp = 0u;
+#ifdef SR_SDL3VK
+            extern void sr_hle_test_enhancement_speed_vblank(uint32_t vcount);
+            volatile uint32_t updates = 16u;
+            sr_timing_package_activate("synth.loadexec.timing");
+            sr_enhancement_register_updates(&updates);
+            updates++;
+            sr_enhancement_update_begin();
+            sr_hle_test_enhancement_speed_vblank(sr_display_vcount() + 60u);
+            sr_hle_test_enhancement_speed_vblank(sr_display_vcount() + 120u);
+            expect(hud_updates_active && hud_updates_begun == 17u,
+                   "F3: a quiet interval in the same program retains its update count");
+#endif
+            sr_hle_loadexec_reset_guest_state();
             int booted = sr_hle_loadexec_boot_module(alpha_guest, &exec_entry, &exec_gp);
             uint32_t exec_uid = s_loadexec_boot_uid;
+#ifdef SR_SDL3VK
+            RecompFn entry = booted ? sr_lookup(exec_entry) : NULL;
+            CpuState root = {0};
+            root.r[28] = exec_gp;
+            if (entry) entry(&root);
+            expect(entry == rt_alpha_start && MEM_R32(s_rt_alpha_base + RT_BSS_MARK) == RT_START_MARK &&
+                       !hud_updates_active && updates == 17u && g_timing_package_on,
+                   "F3: LoadExec replacement has no sample from the retired program");
+            sr_enhancement_register_updates(NULL);
+            sr_flight_set_timing_package(NULL);
+            g_timing_package_on = 0;
+#endif
             uid = rt_load(undeclared_guest, 0u);
             expect(booted && exec_entry != 0u && uid != 0u && (uid & 0x80000000u) == 0u &&
                        rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
@@ -4659,9 +4694,64 @@ static void test_timing_package_activation(void) {
     remove(output);
     sr_flight_test_disable();
 
+#ifdef SR_SDL3VK
+    volatile uint32_t updates = 0u;
+    sr_enhancement_register_updates(&updates);
+    sr_enhancement_update_begin();
+    expect(!hud_updates_active, "F3: registration without a timing package stays hidden");
+    sr_enhancement_register_updates(NULL);
+#endif
     hle_test_setenv("SR_BOOT_EVENT_FILE", events_path);
     sr_timing_package_activate("synth.timing.60hz");
     hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
+#ifdef SR_SDL3VK
+    expect(!hud_updates_active, "F3: timing without a registered counter stays hidden");
+    /* Data-only timing packages activate and register a zero but never begin an update. */
+    sr_enhancement_register_updates(&updates);
+    expect(!hud_updates_active, "F3: data-only timing has no updates to display");
+    updates = 41u;
+    sr_enhancement_register_updates(&updates);
+    expect(!hud_updates_active, "F3: registration alone is not an observed update");
+    updates++;
+    sr_enhancement_update_begin();
+    expect(hud_updates_active && hud_updates_begun == 42u, "F3: publish at update start without a wait");
+    sr_enhancement_register_updates(&updates);
+    expect(hud_updates_active && hud_updates_begun == 42u, "F3: re-registration does not invent a reset");
+    updates = 0u;
+    sr_enhancement_register_updates(&updates);
+    expect(hud_updates_active && hud_updates_begun == 0u, "F3: actual zero is visible");
+    sr_enhancement_register_updates(NULL);
+    expect(!hud_updates_active, "F3: unregister removes the sample");
+    sr_enhancement_register_updates(&updates);
+    expect(!hud_updates_active, "F3: a fresh registration cannot inherit an observed boundary");
+    /* The displayed count never decreases within one program: one update across the generated
+     * counter's UINT32_MAX -> 0 adds one, and re-registration keeps the wider count. */
+    updates = UINT32_MAX - 1u;
+    sr_enhancement_register_updates(&updates);
+    updates++;
+    sr_enhancement_update_begin();
+    expect(hud_updates_active && hud_updates_begun == UINT32_MAX, "F3: the count reaches the counter's top");
+    updates++;
+    sr_enhancement_update_begin();
+    expect(hud_updates_active && hud_updates_begun == (uint64_t)UINT32_MAX + 1u,
+           "F3: the count keeps rising across the counter's wrap");
+    updates++;
+    sr_enhancement_update_begin();
+    sr_enhancement_register_updates(&updates);
+    expect(hud_updates_active && hud_updates_begun == (uint64_t)UINT32_MAX + 2u,
+           "F3: re-registration after the wrap keeps the wider count");
+    sr_enhancement_update_begin();   /* a boundary call without an increment begins no update */
+    expect(hud_updates_active && hud_updates_begun == (uint64_t)UINT32_MAX + 2u,
+           "F3: an unchanged counter adds nothing after the wrap");
+    updates = 0u;
+    sr_enhancement_register_updates(&updates);
+    expect(hud_updates_active && hud_updates_begun == 0u, "F3: a genuine reset after the wrap is shown");
+    updates = 7u;                    /* written outside the boundary, then one update */
+    updates++;
+    sr_enhancement_update_begin();
+    expect(hud_updates_active && hud_updates_begun == 8u, "F3: a write outside the boundary is a reset");
+    sr_enhancement_register_updates(NULL);
+#endif
     expect(g_timing_package_on == 1, "timing package: activation sets the run's timing switch");
     expect(timing_selftest_read(events_path, text, sizeof(text)) &&
                strstr(text, "BOOT_EVENT phase=timing_active package=synth.timing.60hz") == text,

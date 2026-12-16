@@ -1029,7 +1029,8 @@ static void sr_gui_feed_keyboard(void) {
         sdl3vk_set_text_area_rows(OSK_PAINT_OK_ROW_TOP, PSP_H);
     else
         sdl3vk_set_text_area_rows(0, 0);
-    sdl3vk_set_text_claim(sr_osk_overlay_active() || sr_dialog_ui_active());
+    sdl3vk_set_text_claim(sr_osk_overlay_active() ? SDL3VK_TEXT_OSK :
+                         sr_dialog_ui_active() ? SDL3VK_TEXT_DIALOG : SDL3VK_TEXT_NONE);
     Sdl3VkKeyEvent ev[32];
     int n = sdl3vk_take_key_events(ev, 32);
     for (int i = 0; i < n; i++) {
@@ -1053,6 +1054,7 @@ static void sr_gui_feed_keyboard(void) {
             continue;
         }
         switch (ev[i].key) {
+        case SDL3VK_KEY_CASE:      sr_osk_overlay_key(OSK_KEY_CASE); break;
         case SDL3VK_KEY_UP:        sr_osk_overlay_key(OSK_KEY_UP); break;
         case SDL3VK_KEY_DOWN:      sr_osk_overlay_key(OSK_KEY_DOWN); break;
         case SDL3VK_KEY_LEFT:      sr_osk_overlay_key(OSK_KEY_LEFT); break;
@@ -4120,7 +4122,7 @@ static int      s_stub_dialog_keys[8];
 static int      s_stub_dialog_key_count;
 void sdl3vk_set_text_claim(int on) {
     if (on && !s_stub_text_claim_expected) selftest_unexpected("sdl3vk_set_text_claim(1)");
-    s_stub_text_claim = on;
+    s_stub_text_claim = on != SDL3VK_TEXT_NONE;
 }
 void sdl3vk_set_text_area_rows(int y0, int y1) {
     s_stub_text_rows[0] = y0;

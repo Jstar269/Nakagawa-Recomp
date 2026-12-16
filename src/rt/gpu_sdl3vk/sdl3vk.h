@@ -423,6 +423,7 @@ int      sdl3vk_pad_present(void);
  * queued here instead of reaching the guest. Keys are neutral codes, not SDL keycodes. */
 typedef enum {
     SDL3VK_KEY_NONE = 0,
+    SDL3VK_KEY_CASE,
     SDL3VK_KEY_UP,
     SDL3VK_KEY_DOWN,
     SDL3VK_KEY_LEFT,
@@ -441,7 +442,9 @@ typedef struct {
     uint32_t codepoint;    /* SDL3VK_KEY_TEXT only */
 } Sdl3VkKeyEvent;
 
-void sdl3vk_set_text_claim(int on);
+/* Only the OSK interprets the active profile's keyboard bindings as pad actions. */
+enum { SDL3VK_TEXT_NONE, SDL3VK_TEXT_DIALOG, SDL3VK_TEXT_OSK };
+void sdl3vk_set_text_claim(int mode);
 /* The rows of the PSP frame, y0 (inclusive) to y1 (exclusive), that a system screen keyboard
  * must leave in view while the text input is claimed (#4003): the in-window keyboard's OK row
  * and controls line. They become SDL's text input area as the claim starts, so Android pans the
