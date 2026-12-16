@@ -171,6 +171,7 @@
     X("SR_HEAP_DIAG", "flag-presence", "off", "recomp.c", "When set, prints live heap blocks and rejected foreign frees to stderr.") \
     X("SR_HEAP_REUSE_OFF", "flag-presence", "off (heap free-list reuse enabled)", "recomp.c", "Disables guest heap block reuse so free is a no-op, restoring bump-only allocation.") \
     X("SR_HEAP_WATCH", "flag-presence", "off", "recomp.c", "Tracks first writes to freed allocator headers and reports them to stderr.") \
+    X("SR_HIGH_CONTRAST_FOCUS", "string", "Automatic (system setting)", "gui.c,overlay/overlay_host.c", "Player's high-contrast focus choice for the in-game UI, falling back to the platform preference.") \
     X("SR_HLELOG", "flag-presence", "off", "debug.h,hle.c", "Enables general HLE call logging.") \
     X("SR_HLE_DIAGNOSTICS", "flag-presence", "off", "title_config.c", "When set, enables HLE diagnostics if the title config has a valid diagnostics profile.") \
     X("SR_HOST_TIME_ZONE", "string", "unset (time zone keeps its seed)", "hle.c", "Host time zone as <minutes>,<0|1> (offset and daylight flag); invalid values are ignored with a message.") \
