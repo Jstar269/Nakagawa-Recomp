@@ -1911,43 +1911,40 @@ _ANDROID_ARCHIVE_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 # Which metadata words name the PC (#4212). Text is split into words at white space, quotes
 # and the list separator `|` of the cache key's flag strings, and brackets around a word are
-# dropped; each word is then taken apart as a command-line argument is (an option that carries
-# a path, `name=value`, and `,`/`;` lists). A piece names the PC when it is absolute in any
-# form: a drive path (C:/ or C:\), a UNC or extended-length path (two backslashes and a server
-# name, \\?\C:\, //server/share, //?/C:/), a POSIX absolute path (/opt/x), a home-relative path
-# (~, ~/x, ~user/x) or a file: URL. Only the start of a piece decides, never a substring inside
-# it, so an ordinary relative path (assets/x, even with a folder named like a home folder;
-# $(BUILD_DIR)/x.o) and any other URL (https://host/x) are accepted. The literal examples are
+# dropped. No option is known by name: inside each word an absolute path is looked for at every
+# place one can begin, whatever option, list or prefix it rides on. The literal examples are
 # kept out of this comment on purpose: tools/publish_audit.py refuses them in source files.
-# In free text a POSIX path needs a second `/` (/opt/x),
-# so the "and /or" of a licence is not one; the value of a path option or of `name=` is a path
-# with one segment too (-I/opt, --sysroot=/opt). A compiler argument's value is a path argument
-# in each form it takes: joined to its option (-I/opt), as the next word after it (-I /opt, so
-# the context carries from word to word, and from item to item of a JSON list), named by a
-# response file (@file, -Wl,@file) or passed through a -Wl, -Wa or -Wp comma list.
+#
+# - Anywhere in the word: a drive path (C:/, C:\, also joined to an option, as in -RC:/x), any
+#   backslash before another character (\\server, \x, a relative Windows path too) and a
+#   URL-encoded slash or backslash (%2F, %5C), each outside a network URL.
+# - Where a path can begin: at the start of the word, after any of = , ; : @ ( [ { <, and
+#   after an option-shaped lead (one dash or two, then one letter, two or three capitals, or a
+#   lowercase name, as in -I, -R, -MF, -isystem, -include-pch). There a home-relative path
+#   (~, ~/x, ~user/x) names the PC, and so does a POSIX absolute path: one segment is enough
+#   for a value (-I/opt, --sysroot=/opt, @/opt, -Wl,-R/opt; the next word after an option-
+#   shaped word, -I /opt, which carries from word to word and from item to item of a JSON
+#   list), while a free-standing word needs two segments, a home folder root (/home, /Users,
+#   /root) or two leading slashes, so the "and /or" of a licence is not one.
+# - Not a place where a path begins: inside an ordinary relative path (assets/x, even with a
+#   folder named like a home folder; $(BUILD_DIR)/x.o; -Iassets/x, whose lead is not option-
+#   shaped), a network URL up to the next , or ; (https://host/x?next=/x; a file: URL is local
+#   and is judged as a path), and a PSP device path (disc0:/x, ms0:/x).
 _ANDROID_ARCHIVE_WORD_SEPARATORS_RE = re.compile(r"[\s|\"'`]+")
 _ANDROID_ARCHIVE_WORD_OPENERS = "<([{"
 _ANDROID_ARCHIVE_WORD_CLOSERS = ">)]},.;:"
-_ANDROID_ARCHIVE_URL_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]+)://")
-_ANDROID_ARCHIVE_DRIVE_PATH_RE = re.compile(r"[A-Za-z]:[\\/]")
-_ANDROID_ARCHIVE_UNC_PATH_RE = re.compile(r"\\\\[^\\\s]")
-_ANDROID_ARCHIVE_POSIX_PATH_RE = re.compile(r"/+[^/\\*\s]+[/\\]")
-_ANDROID_ARCHIVE_POSIX_ARGUMENT_RE = re.compile(r"/+[^/\\*\s]")
+_ANDROID_ARCHIVE_URL_RE = re.compile(
+    r"(?:^|(?<=[=,;:@(\[{<]))([A-Za-z][A-Za-z0-9+.-]+)://[^,;]*")
+_ANDROID_ARCHIVE_ANYWHERE_RE = re.compile(r"[A-Za-z]:[\\/]|\\(?=\S)|%(?:2[Ff]|5[Cc])")
+_ANDROID_ARCHIVE_BOUNDARY_RE = re.compile(r"[=,;:@(\[{<]")
+_ANDROID_ARCHIVE_OPTION_LEAD_RE = re.compile(
+    r"-{1,2}(?:[A-Za-z]|[A-Z]{2,3}|[a-z][a-z0-9_-]*)(?=[/~])")
+_ANDROID_ARCHIVE_OPTION_WORD_RE = re.compile(r"-{1,2}[A-Za-z][A-Za-z0-9_+.-]*")
+_ANDROID_ARCHIVE_PSP_DEVICE_RE = re.compile(r"[A-Za-z]+[0-9]+")
 _ANDROID_ARCHIVE_HOME_PATH_RE = re.compile(r"~(?:[A-Za-z0-9._-]*[\\/]|$)")
-# Compiler and linker options that take a path joined to the option (-I/opt/x, -isystemC:\x).
-_ANDROID_ARCHIVE_PATH_OPTIONS = tuple(sorted((
-    "-I", "-L", "-B", "-F", "-o", "-MF", "-MT", "-MQ", "-isystem", "-iquote", "-idirafter",
-    "-imacros", "-include", "-isysroot", "-iprefix", "-iwithprefix", "-iwithprefixbefore",
-    "--sysroot", "-specs", "-T", "-include-pch", "-iframework", "-cxx-isystem", "-ivfsoverlay",
-    "-resource-dir",
-), key=len, reverse=True))
-# Options whose value may also be the next word (-I /opt): the path options above, and the
-# options that pass the next word on to another tool or name a linker path.
-_ANDROID_ARCHIVE_SEPARATE_VALUE_OPTIONS = frozenset(_ANDROID_ARCHIVE_PATH_OPTIONS) | frozenset((
-    "-Xlinker", "-Xassembler", "-Xpreprocessor", "-Xclang", "-rpath", "-rpath-link", "-Map",
-))
-# Comma lists passed through to the linker, assembler and preprocessor (-Wl,-rpath,/opt).
-_ANDROID_ARCHIVE_PASS_THROUGH_LISTS = ("-Wl,", "-Wa,", "-Wp,")
+_ANDROID_ARCHIVE_POSIX_VALUE_RE = re.compile(r"/+[^/\\*\s]")
+_ANDROID_ARCHIVE_POSIX_WORD_RE = re.compile(
+    r"/+[^/\\*\s]+/|//+[^/\\*\s]|/(?:home|Users|root)(?:/|$)")
 
 
 def _android_archive_is_metadata_path(rel: str) -> bool:
@@ -1959,74 +1956,68 @@ def _android_archive_is_metadata_path(rel: str) -> bool:
     return ("." + name.rsplit(".", 1)[1].lower()) in _ANDROID_ARCHIVE_METADATA_SUFFIXES
 
 
-def _android_archive_piece_names_the_pc(piece: str, *, path_argument: bool) -> bool:
-    """True when one argument piece, from its first character, is an absolute path."""
-    posix = _ANDROID_ARCHIVE_POSIX_ARGUMENT_RE if path_argument else _ANDROID_ARCHIVE_POSIX_PATH_RE
-    return (
-        _ANDROID_ARCHIVE_DRIVE_PATH_RE.match(piece) is not None
-        or _ANDROID_ARCHIVE_UNC_PATH_RE.match(piece) is not None
-        or posix.match(piece) is not None
-        or _ANDROID_ARCHIVE_HOME_PATH_RE.match(piece) is not None
-        or piece[:5].lower() == "file:"
-    )
-
-
 def _android_archive_bare_word(word: str) -> str:
     return word.lstrip(_ANDROID_ARCHIVE_WORD_OPENERS).rstrip(_ANDROID_ARCHIVE_WORD_CLOSERS)
 
 
-def _android_archive_pc_path_in_word(word: str, *, path_argument: bool = False) -> str | None:
-    """The piece of one word that is an absolute path naming the PC, or None.
+def _android_archive_path_begins(text: str, *, value: bool) -> bool:
+    """True when an absolute path naming the PC begins at the start of `text`."""
+    if _ANDROID_ARCHIVE_HOME_PATH_RE.match(text) is not None:
+        return True
+    posix = _ANDROID_ARCHIVE_POSIX_VALUE_RE if value else _ANDROID_ARCHIVE_POSIX_WORD_RE
+    return posix.match(text) is not None
 
-    ``path_argument``: the word is the value of the option word before it (-I /opt)."""
+
+def _android_archive_url_mask(url: re.Match[str]) -> str:
+    # A network URL names a host, never this PC; a file: URL is judged as the path it is.
+    return url.group(0) if url.group(1).lower() == "file" else "_" * len(url.group(0))
+
+
+def _android_archive_pc_path_in_word(word: str, *, path_argument: bool = False) -> str | None:
+    """The word, when an absolute path naming the PC begins anywhere in it, or None.
+
+    ``path_argument``: the word is the value of the option-shaped word before it (-I /opt)."""
     word = _android_archive_bare_word(word)
-    pending = [(word, path_argument)]
-    while pending:
-        piece, path_argument = pending.pop()
-        if not piece:
-            continue
-        url = _ANDROID_ARCHIVE_URL_RE.match(piece)
-        if url is not None:
-            if url.group(1).lower() == "file":
-                return piece
-            continue  # any other URL names a host on the network, not this PC
-        if _android_archive_piece_names_the_pc(piece, path_argument=path_argument):
-            return piece
-        if piece.startswith("@"):
-            # A response file: @file, or -Wl,@file once the list is taken apart.
-            pending.append((piece[1:], True))
-            continue
-        if piece[:4] in _ANDROID_ARCHIVE_PASS_THROUGH_LISTS:
-            pending.extend((part, True) for part in piece[4:].split(","))
-            continue
-        if piece.startswith("-"):
-            for option in _ANDROID_ARCHIVE_PATH_OPTIONS:
-                if piece.startswith(option) and len(piece) > len(option):
-                    pending.append((piece[len(option):], True))
-                    break
-        if "=" in piece:
-            name, _, value = piece.partition("=")
-            pending.extend(((name, path_argument), (value, True)))
-            continue
-        for separator in (",", ";"):
-            if separator in piece:
-                pending.extend((part, path_argument) for part in piece.split(separator))
-                break
+    if not word:
+        return None
+    text = _ANDROID_ARCHIVE_URL_RE.sub(_android_archive_url_mask, word)
+    if _ANDROID_ARCHIVE_ANYWHERE_RE.search(text) is not None:
+        return word
+    # The word in segments, each with the boundary before it ("" for the first).
+    segments: list[tuple[str, str]] = []
+    boundary, start = "", 0
+    for found in _ANDROID_ARCHIVE_BOUNDARY_RE.finditer(text):
+        segments.append((boundary, text[start:found.start()]))
+        boundary, start = found.group(0), found.end()
+    segments.append((boundary, text[start:]))
+    previous = ""
+    for boundary, segment in segments:
+        guest_device = (boundary == ":"
+                        and _ANDROID_ARCHIVE_PSP_DEVICE_RE.fullmatch(previous) is not None)
+        if not guest_device:
+            if _android_archive_path_begins(segment, value=path_argument or bool(boundary)):
+                return word
+            lead = _ANDROID_ARCHIVE_OPTION_LEAD_RE.match(segment)
+            if lead is not None and _android_archive_path_begins(
+                    segment[lead.end():], value=True):
+                return word
+        previous = segment
     return None
 
 
 def _android_archive_pc_path_in_words(
     words: Any, expects_value: bool = False,
 ) -> tuple[str | None, bool]:
-    """The first word piece naming the PC, and whether the word after the last one is an
-    option's value (-I then /opt), to carry on to the words that follow."""
+    """The first word naming the PC, and whether the word after the last one is an option's
+    value (an option-shaped word, -I, then /opt), to carry on to the words that follow."""
     for word in words:
         if not word:
             continue
         found = _android_archive_pc_path_in_word(word, path_argument=expects_value)
         if found is not None:
             return found, expects_value
-        expects_value = _android_archive_bare_word(word) in _ANDROID_ARCHIVE_SEPARATE_VALUE_OPTIONS
+        expects_value = _ANDROID_ARCHIVE_OPTION_WORD_RE.fullmatch(
+            _android_archive_bare_word(word)) is not None
     return None, expects_value
 
 
@@ -2073,11 +2064,15 @@ def _android_archive_pc_path_in_json(document: Any) -> str | None:
 
 
 # The name the runtime gives a recorded code capture (src/rt/recomp.c; title_code_captures).
-_ANDROID_ARCHIVE_CODE_CAPTURE_NAME_RE = re.compile(r"code_capture_[0-9a-f]{8}_[0-9a-f]{16}\.nkcap$")
+_ANDROID_ARCHIVE_CODE_CAPTURE_NAME_RE = re.compile(
+    r"code_capture_[0-9a-f]{8}_[0-9a-f]{16}\.nkcap(?![A-Za-z0-9])")
 
 
 def _android_archive_local_path_error(rel: str, found: str) -> AndroidArchiveError:
-    if _ANDROID_ARCHIVE_CODE_CAPTURE_NAME_RE.search(found) is not None:
+    capture = _ANDROID_ARCHIVE_CODE_CAPTURE_NAME_RE.search(found) is not None
+    if len(found) > 400:  # the word that names the PC may be long; the message shows its start
+        found = found[:400] + "..."
+    if capture:
         return AndroidArchiveError(
             f"cannot make the archive: {rel} names a recorded code capture by its path on this "
             f"PC ({found}); a package built with recorded code captures cannot be archived yet. "
@@ -2123,6 +2118,49 @@ def _android_export_redirect_refusal(user_root: Path, path: Path) -> str | None:
         if _android_archive_path_is_redirect(current, current):
             return f"{current} is a link or junction, not a plain folder"
     return None
+
+
+def _archive_plain_path_check(user_root: Path, spelled: Path) -> tuple[Path | None, str | None]:
+    """The one redirect rule of an archive build (#4212), for the package's source and its
+    destination alike: the package cache, a cache entry, a copy's source and target, and the
+    export folder. Returns (the resolved path every later check, validation and copy uses,
+    None), or (None, why the path is refused).
+
+    `spelled` is the path as the build names it below the data folder `user_root`, never an
+    already resolved spelling, in which a junction above it would have vanished. Every
+    existing component from the data folder down to it must be a plain folder or file (no
+    link, junction or other reparse point), judged unfollowed; the path is then resolved once,
+    and that resolution must be the spelled path itself, so nothing on the way stands in for
+    another folder."""
+    spelled = Path(spelled)
+    try:
+        reason = _android_export_redirect_refusal(Path(user_root), spelled)
+    except AndroidArchiveError as exc:  # a component that cannot be examined
+        return None, str(exc).removeprefix("cannot make the archive: ")
+    if reason is not None:
+        return None, reason
+    try:
+        # The data folder itself may be reached any way the user likes (a short 8.3 name,
+        # a link to another drive): only what is below it is judged.
+        expected = Path(user_root).resolve(strict=False) / spelled.relative_to(user_root)
+        resolved = spelled.resolve(strict=False)
+    except OSError as exc:
+        return None, f"{spelled} cannot be read: {exc}"
+    if os.path.normcase(str(resolved)) != os.path.normcase(str(expected)):
+        return None, f"{spelled} leads to {resolved}, another folder"
+    return resolved, None
+
+
+def _archive_plain_path(user_root: Path, spelled: Path, what: str) -> Path:
+    """_archive_plain_path_check, raising AndroidArchiveError naming the component and what
+    to do."""
+    resolved, reason = _archive_plain_path_check(user_root, spelled)
+    if resolved is not None:
+        return resolved
+    raise AndroidArchiveError(
+        f"cannot make the archive: {reason}; {what} must be a plain folder in the Nakagawa "
+        "data folder. Put the folder itself there in place of the link, or build without "
+        "--android-archive and copy the two folders packages/ and title-input-identities/")
 
 
 _IO_REPARSE_TAG_NAME_SURROGATE = 0x20000000
@@ -2693,9 +2731,7 @@ def write_android_export_archive(
     max_entry_bytes, max_total_bytes = _android_archive_limits(
         max_entry_bytes, max_total_bytes)
     if user_root is not None:
-        redirect = _android_export_redirect_refusal(Path(user_root), export_root)
-        if redirect is not None:
-            raise AndroidArchiveError(f"cannot make the archive: {redirect}")
+        _archive_plain_path(Path(user_root), export_root, "the Android export folder")
     if (_android_archive_path_is_redirect(export_root, export_root)
             or not export_root.is_dir()):
         raise AndroidArchiveError(
@@ -3876,6 +3912,25 @@ def _hardlink_or_copy(
     return destination
 
 
+def _copy_package_for_promotion(
+    package_dir: Path, staging_dir: Path, destination_dir: Path, needed_bytes: int, *,
+    archive_user_root: Path | None,
+) -> None:
+    """The package copy of both promotion routes (a fresh build, a cache entry).
+
+    ``archive_user_root`` (an archive build, #4212): the copy's source and the folder that
+    receives it are held to the one redirect rule (_archive_plain_path) from that data folder,
+    the copy reads the path the rule returns, and the source is judged again once the copy is
+    done, so a link swapped in while it ran is refused too."""
+    if archive_user_root is not None:
+        package_dir = _archive_plain_path(archive_user_root, package_dir, "the copied package")
+        _archive_plain_path(archive_user_root, staging_dir.parent, "the package destination")
+    _copy_package_tree_with_space_diagnostics(
+        package_dir, staging_dir, destination_dir, needed_bytes)
+    if archive_user_root is not None:
+        _archive_plain_path(archive_user_root, package_dir, "the copied package")
+
+
 def _copy_package_tree_with_space_diagnostics(
     package_dir: Path, staging_dir: Path, destination_dir: Path, needed_bytes: int
 ) -> None:
@@ -3939,8 +3994,9 @@ def _promote_cache_entry(entry_package: Path, target_dir: Path, cache_dir: Path,
     shutil.rmtree(staging)
     completion: str | None = None
     try:
-        _copy_package_tree_with_space_diagnostics(
-            entry_package, staging, target_dir.parent, needed_bytes
+        _copy_package_for_promotion(
+            entry_package, staging, target_dir.parent, needed_bytes,
+            archive_user_root=user_root if bind_completion else None,
         )
         staged_valid, staged_reason, completion = _validate_package_bound(
             staging, cache_key, bind=bind_completion)
@@ -4931,8 +4987,12 @@ def _package_extract(st):
         st.uses_decrypted_eboot,
     )
     reporter.report("extract", "START", "Preparing the game's program files")
-    cache_dir = _require_child(user_root, user_root / "cache" / "packages" / disc_id,
-                               "Package cache")
+    spelled_cache_dir = user_root / "cache" / "packages" / disc_id
+    if getattr(args, "android_archive", False):
+        # Judged as spelled before anything is written: once resolved below, a junction at
+        # the cache folder or above it would vanish from every later check (#4212).
+        _archive_plain_path(user_root, spelled_cache_dir, "the package cache")
+    cache_dir = _require_child(user_root, spelled_cache_dir, "Package cache")
     cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     marker = cache_dir / PACKAGE_CACHE_MARKER
     if not marker.exists():
@@ -5168,6 +5228,20 @@ def _package_cache_check(st):
 
     entry_root = package_cache.cache_entry_root(cache_dir, cache_key)
     entry_package = entry_root / "package"
+    if write_archive:
+        # The entry as spelled from the data folder, never from the resolved cache folder; the
+        # path the rule returns is the one validated and copied (#4212).
+        spelled_entry = package_cache.cache_entry_root(
+            user_root / "cache" / "packages" / disc_id, cache_key) / "package"
+        checked_entry, reason = _archive_plain_path_check(user_root, spelled_entry)
+        if checked_entry is None:
+            raise PackageBuildError(
+                f"Package cache entry {spelled_entry.parent.name} cannot be reused for an "
+                f"archive: {reason}. The package cache must be plain folders in the Nakagawa "
+                "data folder: put the folder itself there in place of the link (or remove "
+                "that entry folder from the package cache), then build again.")
+        entry_package = checked_entry
+        entry_root = entry_package.parent
     if entry_root.is_symlink():
         raise PackageBuildError("Package cache entry is a symlink; refusing to reuse it.")
     # A junction is a redirect too (for an archive build, so is any reparse point), anywhere from
@@ -5837,7 +5911,10 @@ def _report_unrefreshed_android_archive(export_root: Path, disc_id: str, reporte
     try:
         difference = _android_archive_difference(export_root, disc_id)
     except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile,
-            zipfile.LargeZipFile) as exc:
+            zipfile.LargeZipFile, zlib.error, NotImplementedError, RuntimeError) as exc:
+        # Any file the comparison cannot read, a damaged compressed entry (zlib.error), an
+        # unsupported compression method or an encrypted entry included, is only reported:
+        # the earlier file is kept and the export goes on (#4212).
         message = (f"WARNING: {archive_path.name} was not rewritten by this export and could not "
                    f"be compared with the current export folders ({exc}), so it may be stale. "
                    + replace)
@@ -5869,11 +5946,7 @@ def _refuse_unusable_archive_request(user_root: Path, target_dir: Path,
             "--android-archive writes the single file only for an Android export folder.")
     identity_dir = target_dir.parents[1] / "title-input-identities" / target_dir.name
     for path in (target_dir, identity_dir):
-        redirect = _android_export_redirect_refusal(user_root, path)
-        if redirect is not None:
-            raise AndroidArchiveError(
-                f"cannot make the archive: {redirect}; the export must be a plain folder in "
-                "the Nakagawa data folder")
+        _archive_plain_path(user_root, path, "the export")
 
 
 def _install_title_input_identity(user_root: Path, identity: Mapping[str, Any],
@@ -5961,8 +6034,11 @@ def _cache_entry_redirect_refusal(user_root: Path, cache_dir: Path, entry_packag
     plain one as spelled (never a link or a junction; for an archive build, never any reparse
     point, as the export's own checks require), and the package must resolve inside the cache
     folder. Judged before the entry is validated or copied."""
-    # From the data folder when the entry is spelled below it (the cache folder is resolved,
-    # so it is below it as spelled); otherwise from the cache folder itself.
+    # From the data folder when the entry is spelled below it; otherwise (a PC build whose
+    # cache folder the user moved elsewhere) from the cache folder itself. An archive build
+    # spells its entry from the data folder (_archive_plain_path), so it is always below it.
+    if any_reparse_point and not entry_package.is_relative_to(user_root):
+        return "it is not inside the Nakagawa data folder"
     base = user_root if entry_package.is_relative_to(user_root) else cache_dir
     try:
         relative = entry_package.relative_to(base)
@@ -6051,8 +6127,9 @@ def _package_promote(st: Any) -> int:
     identity_installed = False
     completion: str | None = None
     try:
-        _copy_package_tree_with_space_diagnostics(
-            build_dir, staging, packages_root, needed_bytes
+        _copy_package_for_promotion(
+            build_dir, staging, packages_root, needed_bytes,
+            archive_user_root=user_root if write_archive else None,
         )
         _require_child(user_root, staging, "Package staging directory")
         # An archive is bound to the completion manifest this validation accepts (#4212).

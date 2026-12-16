@@ -504,15 +504,17 @@ above are unchanged. Opening the file on the handheld is not in the player yet.
 
 The archive is a snapshot of the two folders at the moment it is written, and it is written only
 from a complete package: the package's completion manifest must be there, name the title being
-built, and be the very manifest the build's own package check accepted (one written after that
-check is refused, even for the same build), every file must be one the manifest lists with the
-content it lists, the export folder and every folder on the way to it must be a plain folder (not a
-link or junction), and no package metadata may hold an absolute path of the PC (a drive, network
-share, `/`-rooted or `~` path, including the value of a compiler option given as its own argument
-and a response file named with `@`); relative paths are fine. A package reused from the build
-cache must come from the cache's own folders: a link or junction there stops the build. If any of
-this fails, or writing the new archive fails, the build stops with the reason and an earlier
-archive, if present, is kept unchanged.
+built, and be the very manifest the build's own package check accepted (one written after that check
+is refused, even for the same build), every file must be one the manifest lists with the content it
+lists, and no package metadata may hold a path of the PC: a drive, network share, `/`-rooted or `~`
+path, or any path written with backslashes, wherever it sits in an argument (joined to any option,
+after `=`, `,`, `:` or `@`, or as the word after an option). Relative paths written with `/`, web
+addresses and PSP paths such as `disc0:/` are fine. The package's way to the archive must be plain
+folders too: the package cache (`cache/packages/<disc-id>/` and the folders above it in the Nakagawa
+data folder), the cache entry or build folder the package is copied from, and the export folder,
+each judged from the data folder down; a link or junction anywhere on that way stops the build
+before the package is copied or written. If any of this fails, or writing the new archive fails, the
+build stops with the reason and an earlier archive, if present, is kept unchanged.
 
 A title with recorded code captures cannot be archived yet: the package names each capture by its
 path on the PC. A build with `--android-archive` stops before it starts and says so; build without

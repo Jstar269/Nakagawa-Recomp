@@ -26,6 +26,7 @@ from collections.abc import Mapping
 import contextlib
 import copy
 import errno
+import functools
 import hashlib
 import io
 import json
@@ -2925,8 +2926,9 @@ class AndroidExportArchiveTests(unittest.TestCase):
         disc = self.DISC
         export = self.nk_cli.android_export_root(user_root, disc)
         target = export / "packages" / disc
-        build_dir = self.root / f"build-{user_root.name}"
-        build_dir.mkdir()
+        # As in every real build, the build folder is in the data folder (the cache entry's).
+        build_dir = user_root / f"build-{user_root.name}"
+        build_dir.mkdir(parents=True)
         (build_dir / "package.json").write_text('{"schema_version": 3}\n', encoding="utf-8")
         args = types.SimpleNamespace(
             target="android", android_archive=android_archive,
@@ -3252,7 +3254,8 @@ class AndroidExportArchiveTests(unittest.TestCase):
         archive_path.write_bytes(b"earlier good archive")
         cache_dir = user_root / "cache" / "packages" / self.DISC
         cache_dir.mkdir(parents=True)
-        build_dir = self.root / "promotion-build"
+        # As in every real build, the build folder is in the data folder (the cache entry's).
+        build_dir = user_root / "promotion-build"
         build_dir.mkdir()
         (build_dir / "package.json").write_bytes(b'{"schema_version": 3, "new": true}\n')
         reporter = mock.Mock(is_json_stdout=True)
@@ -3942,6 +3945,436 @@ class AndroidExportArchiveTests(unittest.TestCase):
             self.nk_cli.write_android_export_archive(self.export, self.DISC)
         self.assertIn("recorded code capture", str(caught.exception))
         self.assertIn("Copy the two folders", str(caught.exception))
+
+    # Round 5 (#4212, R4.1): the extract stage resolves the disc cache folder, so a link or
+    # junction at that folder or above it vanished from every later check and the build archived
+    # whatever stood behind it. One rule (_archive_plain_path) now judges each path of the
+    # package's way to the archive as spelled from the data folder, before validation and copy.
+    _CACHE_PATH_LEVELS = ("cache root", "packages folder", "disc cache folder",
+                          "entry package folder")
+    _REDIRECT_MARKER = b"unrelated cache marker"
+
+    def _link_kinds(self) -> tuple[str, ...]:
+        return (("junction",) if os.name == "nt" else ()) + ("symlink",)
+
+    def _plant_marked_entry(self, real: types.SimpleNamespace) -> Path:
+        """Move the installed package aside and make the cache entry a valid package that holds
+        one file more than the archived one, as the reviewer's reproduction does."""
+        package_cache = self.nk_cli.package_cache
+        parked = real.user_root / "parked"
+        real.state.target_dir.rename(parked)
+        entry = package_cache.cache_entry_root(real.cache_dir, real.key) / "package"
+        shutil.copytree(parked, entry)
+        (entry / "extra-marker.bin").write_bytes(self._REDIRECT_MARKER)
+        package_cache.write_completion_manifest(entry, real.key)
+        self.assertEqual(package_cache.validate_package_cache(entry, expected_key=real.key),
+                         (True, ""))
+        return entry
+
+    def _redirect_level(self, real: types.SimpleNamespace, kind: str, level: str) -> Path:
+        """Move the folder at `level` elsewhere in the data folder and link it back in place."""
+        entry = self.nk_cli.package_cache.cache_entry_root(real.cache_dir, real.key) / "package"
+        spelled = {
+            "cache root": real.user_root / "cache",
+            "packages folder": real.user_root / "cache" / "packages",
+            "disc cache folder": real.cache_dir,
+            "entry package folder": entry,
+        }[level]
+        elsewhere = real.user_root / "unrelated" / level.replace(" ", "-")
+        elsewhere.parent.mkdir(exist_ok=True)
+        spelled.rename(elsewhere)
+        self._make_link(kind, spelled, elsewhere)
+        self.addCleanup(self._remove_link, spelled)
+        return spelled
+
+    def _assert_refused_and_kept(self, real: types.SimpleNamespace, status: Any,
+                                 error: BaseException | None, earlier: bytes) -> None:
+        self.assertIsNone(status)
+        self.assertIsInstance(error, (self.nk_cli.PackageBuildError,
+                                      self.nk_cli.AndroidArchiveError))
+        self.assertIn("link or junction", str(error))
+        self.assertFalse(real.state.target_dir.exists())
+        self.assertEqual(real.archive.read_bytes(), earlier)
+        self.assertNotIn(self._REDIRECT_MARKER, real.archive.read_bytes())
+        self._assert_no_success(real)
+        self.assertFalse(any("content-addressed entry reused" in str(call.args[0])
+                             for call in real.state.reporter.log.call_args_list))
+
+    def test_a_redirect_anywhere_on_the_cache_path_never_supplies_the_archive(self) -> None:
+        for kind in self._link_kinds():
+            for level in self._CACHE_PATH_LEVELS:
+                with self.subTest(kind=kind, level=level):
+                    real = self._real_export()
+                    self.assertEqual(self._run_stage(real, self.nk_cli._package_promote),
+                                     (0, None))
+                    earlier = real.archive.read_bytes()
+                    self._plant_marked_entry(real)
+                    self._redirect_level(real, kind, level)
+                    # What the extract stage hands on: the cache folder as it resolves it.
+                    real.state.cache_dir = self.nk_cli._require_child(
+                        real.user_root, real.cache_dir, "Package cache")
+                    status, error = self._run_stage(real, self.nk_cli._package_cache_check)
+                    self._assert_refused_and_kept(real, status, error, earlier)
+
+    def test_an_archive_build_judges_the_cache_folder_before_it_writes_there(self) -> None:
+        for kind in self._link_kinds():
+            for level in self._CACHE_PATH_LEVELS[:3]:
+                with self.subTest(kind=kind, level=level):
+                    real = self._real_export()
+                    self._redirect_level(real, kind, level)
+                    behind = real.cache_dir.resolve()
+                    state = types.SimpleNamespace(
+                        args=types.SimpleNamespace(android_archive=True, psp_header=None,
+                                                   module_dir=None),
+                        decrypted_eboot=None, disc_id=real.disc, entry={}, expected_hash=None,
+                        iso_path=None, manifest={}, manifest_selected=None,
+                        manifest_source=None, preflight=None,
+                        reporter=mock.Mock(is_json_stdout=True), selected=None,
+                        user_root=real.user_root, uses_decrypted_eboot=False)
+                    with self.assertRaises(self.nk_cli.AndroidArchiveError) as caught:
+                        self.nk_cli._package_extract(state)
+                    self.assertIn("link or junction", str(caught.exception))
+                    self.assertIn("the package cache", str(caught.exception))
+                    self.assertEqual(sorted(path.name for path in behind.iterdir()), [])
+
+    def test_a_redirect_swapped_in_after_the_entry_is_checked_is_refused(self) -> None:
+        package_cache = self.nk_cli.package_cache
+        validate = package_cache.validate_package_cache
+        copy_tree = self.nk_cli._copy_package_tree_with_space_diagnostics
+        for kind in self._link_kinds():
+            for moment in ("after the entry's validation", "while the entry is copied"):
+                with self.subTest(kind=kind, moment=moment):
+                    real = self._real_export()
+                    self.assertEqual(self._run_stage(real, self.nk_cli._package_promote),
+                                     (0, None))
+                    earlier = real.archive.read_bytes()
+                    entry = self._plant_marked_entry(real)
+                    swapped: list[Path] = []
+
+                    def swap(_real: Any = real, _kind: str = kind,
+                             _swapped: list[Path] = swapped) -> None:
+                        if not _swapped:
+                            _swapped.append(self._redirect_level(
+                                _real, _kind, "disc cache folder"))
+
+                    def validate_then_swap(package_dir: Path, *args: Any,
+                                           _entry: Path = entry, **kwargs: Any) -> Any:
+                        result = validate(package_dir, *args, **kwargs)
+                        if Path(package_dir) == _entry:
+                            swap()
+                        return result
+
+                    def copy_then_swap(*args: Any, **kwargs: Any) -> None:
+                        copy_tree(*args, **kwargs)
+                        swap()
+
+                    patched = (mock.patch.object(package_cache, "validate_package_cache",
+                                                 side_effect=validate_then_swap)
+                               if moment.startswith("after") else
+                               mock.patch.object(self.nk_cli,
+                                                 "_copy_package_tree_with_space_diagnostics",
+                                                 side_effect=copy_then_swap))
+                    with patched:
+                        status, error = self._run_stage(real, self.nk_cli._package_cache_check)
+                    self.assertEqual(len(swapped), 1)
+                    self._assert_refused_and_kept(real, status, error, earlier)
+
+    def test_the_build_command_refuses_a_redirected_cache_and_local_link_paths(self) -> None:
+        # The reviewer's route (#4212 round 4): the real build command, its extract, cache,
+        # planner (which records LDFLAGS in package.json, build-report.json and the completion
+        # manifest), promotion and archive stages; only the native compile and the APK are
+        # synthetic.
+        import test_player_package_route as route  # noqa: PLC0415
+        import title_codegen_plan as plan  # noqa: PLC0415
+
+        nk_cli = self.nk_cli
+        package_cache = nk_cli.package_cache
+        work = self.root / "cli"
+        fixture = types.SimpleNamespace(root=work, fixture_dir=work / "fixture",
+                                        user_root=work / "user", assertEqual=self.assertEqual)
+        fixture.user_root.mkdir(parents=True)
+        fixture.stage_library = lambda *a: route.TestPlayerPackageRoute.stage_library(fixture, *a)
+        manifest = route.TestPlayerPackageRoute.generate_fixture(fixture)
+        disc = route.DISC_ID
+        game = plan._package_game_name(manifest, None)
+        headers = work / "headers" / "SDL3"
+        headers.mkdir(parents=True)
+        (headers / "SDL_version.h").write_text("/* fixture */", encoding="ascii")
+        library = _arm64_library()
+        apk = _fake_apk(work / "synthetic.apk", {nk_cli.ANDROID_APK_SDL3_MEMBER: library})
+        environment = {"CC": "gcc", "ANDROID_SDL3_INCLUDE": str(headers.parent),
+                       "NK_BUILD_ROOT": str(work / "make"), "BUILD_ROOT": str(work / "make")}
+
+        def compile_package(st: Any) -> int | None:
+            def phase(*_args: Any, build_dir: Any, **_kwargs: Any) -> int:
+                output = Path(build_dir)
+                output.mkdir(parents=True, exist_ok=True)
+                commands = plan.build_plan(
+                    st.manifest, game_name=game, game_elf=st.elf_path, build_dir=output,
+                    module_dir=st.module_dir, psp_header=st.cached_header,
+                    python_command=sys.executable)["commands"]
+                for name in ("prxload", "imports", "codegen"):
+                    completed = subprocess.run(commands[name], cwd=ROOT, capture_output=True,
+                                               text=True, check=False)
+                    self.assertEqual(completed.returncode, 0,
+                                     (completed.stdout + completed.stderr)[-2000:])
+                (output / f"lib{game}.so").write_bytes(library)
+                (output / f"{game}.map").write_text("object.o", encoding="ascii")
+                (output / "h264sub_test.o").write_bytes(b"obj")
+                return 0
+
+            progress = {plan.COMPILE_PROGRESS_FILE_ENV: str(work / "compile.jsonl")}
+            with mock.patch.dict(os.environ, dict(st.build_environment, **progress)), \
+                    mock.patch.object(plan, "_make_build_targets", return_value=("compile",)), \
+                    mock.patch.object(plan, "_run_compile_phase", side_effect=phase):
+                return plan.main(st.command[2:]) or None
+
+        export = nk_cli.android_export_root(fixture.user_root, disc)
+        archive = nk_cli.android_export_archive_path(export, disc)
+
+        def build(log_name: str) -> tuple[int, str]:
+            log = work / f"{log_name}.log"
+            command = ["nk_cli.py", "build-package", disc, "--user-data-root",
+                       str(fixture.user_root), "--target", "android", "--android-apk", str(apk),
+                       "--log-file", str(log), "--android-archive"]
+            output = io.StringIO()
+            with mock.patch.object(sys, "argv", command), \
+                    contextlib.redirect_stdout(output), \
+                    contextlib.redirect_stderr(output):
+                status = nk_cli.main()
+            text = output.getvalue() + (log.read_text(encoding="utf-8") if log.exists() else "")
+            return status, text
+
+        with mock.patch.dict(os.environ, environment), \
+                mock.patch.object(package_cache, "compiler_target",
+                                  return_value="aarch64-linux-android29"), \
+                mock.patch.object(package_cache, "compiler_identity", return_value="clang:test"), \
+                mock.patch.object(nk_cli, "_package_compile", side_effect=compile_package):
+            os.environ.pop("LDFLAGS", None)
+            status, text = build("fresh")
+            self.assertEqual(status, 0, text[-3000:])
+            earlier = archive.read_bytes()
+            package = export / "packages" / disc
+            fresh = work / "fresh-package"
+            shutil.copytree(package, fresh)
+            # LDFLAGS lands in all three metadata records through the planner's own cache key.
+            user = "SyntheticReviewer"
+            os.environ["LDFLAGS"] = f"-Wl,-R{self.HOME}/{user}/sdk"
+            with self.subTest(LDFLAGS=os.environ["LDFLAGS"]):
+                try:
+                    status, text = build("linkflag")
+                finally:
+                    os.environ.pop("LDFLAGS", None)
+                self.assertNotEqual(status, 0)
+                self.assertIn("local path", text)
+                for record in ("package.json", "build-report.json", "completion-manifest.json"):
+                    self.assertIn(user.encode(), (package / record).read_bytes(), record)
+                self.assertEqual(archive.read_bytes(), earlier)
+                files = nk_cli.read_android_export_archive(archive, disc)
+                self.assertFalse([name for name, data in files.items() if user.encode() in data])
+            # The fresh build's cache entry, with one file more, behind a link at the cache
+            # folder or above it: the next build would reuse it for the archive.
+            key = package_cache.package_cache_key(fresh)
+            cache_dir = fixture.user_root / "cache" / "packages" / disc
+            entry = package_cache.cache_entry_root(cache_dir, key) / "package"
+            if not entry.exists():
+                shutil.copytree(fresh, entry)
+            (entry / "extra-marker.bin").write_bytes(self._REDIRECT_MARKER)
+            package_cache.write_completion_manifest(entry, key)
+            self.assertEqual(package_cache.validate_package_cache(entry, expected_key=key),
+                             (True, ""))
+            installed = (package / "completion-manifest.json").read_bytes()
+            for kind in self._link_kinds():
+                for spelled in (fixture.user_root / "cache",
+                                fixture.user_root / "cache" / "packages", cache_dir):
+                    with self.subTest(kind=kind, level=spelled.name):
+                        elsewhere = work / "user" / "unrelated" / spelled.name
+                        elsewhere.parent.mkdir(exist_ok=True)
+                        spelled.rename(elsewhere)
+                        self._make_link(kind, spelled, elsewhere)
+                        try:
+                            status, text = build(f"redirect-{kind}-{spelled.name}")
+                        finally:
+                            self._remove_link(spelled)
+                            elsewhere.rename(spelled)
+                        self.assertNotEqual(status, 0)
+                        self.assertIn("link or junction", text)
+                        self.assertNotIn("entry reused", text)
+                        self.assertNotIn("PACKAGE_REUSED", text)
+                        self.assertEqual(archive.read_bytes(), earlier)
+                        self.assertFalse((package / "extra-marker.bin").exists())
+                        self.assertEqual((package / "completion-manifest.json").read_bytes(),
+                                         installed)
+
+    # Round 5 (#4212, R4.2): no option is known by name any more; an absolute path is found
+    # wherever it begins in an argument. The shapes the review found, and more.
+    _USER = "SyntheticReviewer"
+
+    def _user_folder_shapes(self) -> tuple[str, ...]:
+        user, home, users = self._USER, self.HOME, self.USERS
+        return (
+            f"-Wl,-R{home}/{user}/sdk", f"-Wl,-RC:/{users}/{user}/lib",
+            f"@\\{users}\\{user}\\args.rsp", f"-I\\{users}\\{user}\\sdk",
+            f"@C:/{users}/{user}/args.rsp", f"-Wl,@{home}/{user}/flags.rsp",
+            f"-include-pch{home}/{user}/inputs.pch", f"-Xlinker -R{home}/{user}/lib",
+            f"-Wl,-rpath={home}/{user}/lib", f"-Wl,-rpath,{home}/{user}/lib",
+            f"-L {home}/{user}/lib", f"-fdebug-prefix-map={home}/{user}/src=.",
+            f"-ffile-prefix-map=/{users}/{user}=.", f"PATH=/usr/bin:{home}/{user}/bin",
+            f"-B{home}/{user}/bin", f"-MF{home}/{user}/x.d", f"-Wl,-Map,{home}/{user}/x.map",
+            f"-Wl,--sysroot,C:\\{users}\\{user}", f"-I\\\\server\\{user}\\sdk",
+            f"-I//server/{user}/sdk", f"-R~{user}/sdk", f"-I~/{user}",
+            f'-DROOT=\\"{home}/{user}\\"', f"-isystemC:{users}\\{user}\\sdk",
+            f"x%2F{users}%2F{user}", f"file:///C:/{users}/{user}", f"-Wl,-R,{home}/{user}",
+            f"-Wl,-rpath-link={home}/{user}/lib", f"--sysroot {home}/{user}/ndk",
+            f"-Wl,--dynamic-linker={home}/{user}/ld.so", f"-T{home}/{user}/link.ld",
+            f"-specs={home}/{user}/nano.specs", f"-Xclang -load -Xclang {home}/{user}/x.so",
+        )
+
+    def test_no_user_folder_survives_in_any_archived_metadata_record(self) -> None:
+        records = ("package.json", "build-report.json", "completion-manifest.json")
+        for shape in self._user_folder_shapes():
+            with self.subTest(link_flags=shape):
+                real = self._real_export()
+                self.assertEqual(self._run_stage(real, self.nk_cli._package_promote), (0, None))
+                earlier = real.archive.read_bytes()
+                fixture = real.fixture
+                fixture.key = functools.partial(type(fixture).key, fixture, link_flags=shape)
+                flagged, flagged_key = fixture._completed_package("flagged")
+                for record in records:  # the shape reached all three records
+                    self.assertIn(self._USER.encode(), (flagged / record).read_bytes(), record)
+                real.state.build_dir = flagged
+                real.state.cache_key = flagged_key
+                status, error = self._run_stage(real, self.nk_cli._package_promote)
+                self.assertIsNone(status)
+                self.assertIsInstance(error, self.nk_cli.AndroidArchiveError)
+                self.assertIn("local path", str(error))
+                self.assertEqual(real.archive.read_bytes(), earlier)
+                files = self.nk_cli.read_android_export_archive(real.archive, real.disc)
+                for record in records:
+                    self.assertNotIn(self._USER.encode(),
+                                     files[f"packages/{real.disc}/{record}"], record)
+
+    def test_every_generated_join_of_a_user_folder_is_refused(self) -> None:
+        user, home, users = self._USER, self.HOME, self.USERS
+        forms = (
+            f"{home}/{user}/x", f"/{users}/{user}/x", f"/opt/{user}/x", f"C:/{users}/{user}/x",
+            f"C:\\{users}\\{user}\\x", f"\\{users}\\{user}\\x", f"\\\\host\\{user}\\x",
+            f"//host/{user}/x", f"~{user}/x", f"D:{user}\\x",
+        )
+        # Joined with no separator, an option's value starts right after its name: one letter,
+        # two or three capitals, or a lowercase name (as compilers and linkers read them).
+        joined = tuple(f"-{letter}" for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") + (
+            "-MF", "-MT", "-MQ", "-MMD", "-isystem", "-iquote", "-idirafter", "-include",
+            "-include-pch", "-isysroot", "-imacros", "-iframework", "-rpath", "-resource-dir",
+            "--sysroot", "-specs", "-fprofile-use", "-fdebug-prefix-map", "--include-directory")
+        # With a separator, any option at all, whatever its spelling.
+        separated = joined + ("-Xlinker", "-Wl", "-Map", "-Xclang", "--Output", "-zNow")
+        wrappers = ("{}", "-Wl,{}", "-Xlinker {}", "-O2 {} -g")
+        check_text = self.nk_cli._android_archive_pc_path_in_text
+        check_json = self.nk_cli._android_archive_pc_path_in_json
+        missed = []
+        for form in forms:
+            arguments = [option + form for option in joined]
+            arguments += [option + separator + form for option in separated
+                          for separator in ("=", ",", ":", " ")]
+            arguments += ["@" + form, form]
+            for argument in arguments:
+                for wrapper in wrappers:
+                    text = wrapper.format(argument)
+                    if check_text(text) is None or check_json(text.split(" ")) is None \
+                            or check_json({"flags": text}) is None:
+                        missed.append(text)
+        self.assertEqual(missed, [])
+        # The controls: relative paths, web addresses, PSP paths and licence text stay accepted.
+        relative = (f"assets{home}/x", f"assets/{users}/readme", "$(BUILD_DIR)/x.o",
+                    "../shared/include", "include", f"https://example.invalid{home}/x",
+                    "disc0:/PSP_GAME/USRDIR/x.prx")
+        accepted = [option + separator + path for path in relative
+                    for option in separated for separator in ("=", ",", " ")]
+        # One capital joined to a relative path; a lowercase letter could be the start of a
+        # lowercase option name, so -oassets/x is read as -oassets then /x (refused: fail closed).
+        accepted += [f"-{letter}{path}" for path in relative[:5] for letter in "ILRBFT"]
+        accepted += ["sublicense, and /or sell", "~5 MiB", "and/or", "/*", "*/",
+                     "contact: team@example.invalid", "[LICENSE](../../LICENSE)",
+                     "-Wl,-rpath,$ORIGIN", "-Wl,--gc-sections,-z,now", "ms0:/PSP/GAME"]
+        refused = [text for text in accepted if check_text(text) is not None]
+        self.assertEqual(refused, [])
+
+    # Round 5 (#4212, R4.3): an earlier archive the comparison cannot read, whatever the reason,
+    # is reported and kept; the ordinary export goes on.
+    def test_an_unreadable_earlier_archive_never_stops_an_ordinary_export(self) -> None:
+        self._invented_tree()
+        package = self.export / "packages" / self.DISC
+        identity = self._valid_identity()
+        self.nk_cli._record_title_input_identity(
+            self.root, identity, package, mock.Mock(is_json_stdout=True), write_archive=True)
+        archive_path = self.nk_cli.android_export_archive_path(self.export, self.DISC)
+        member = f"packages/{self.DISC}/completion-manifest.json"
+        stored = archive_path.read_bytes()
+
+        def recompressed() -> bytearray:
+            source = io.BytesIO(stored)
+            target = io.BytesIO()
+            with zipfile.ZipFile(source) as old, \
+                    zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as new:
+                for info in old.infolist():
+                    new.writestr(info.filename, old.read(info), zipfile.ZIP_DEFLATED)
+            return bytearray(target.getvalue())
+
+        def headers(data: bytearray) -> tuple[int, int, int]:
+            """The local header, its data start, and the central header of the member."""
+            with zipfile.ZipFile(io.BytesIO(bytes(data))) as archive:
+                info = archive.getinfo(member)
+            local = info.header_offset
+            name_length, extra_length = struct.unpack_from("<HH", data, local + 26)
+            name = member.encode()
+            central = data.find(b"PK\x01\x02")
+            while data[central + 46:central + 46 + len(name)] != name:
+                central = data.find(b"PK\x01\x02", central + 4)
+            return local, local + 30 + name_length + extra_length, central
+
+        def damaged_deflate() -> bytearray:
+            data = recompressed()
+            _local, start, _central = headers(data)
+            data[start:start + 5] = b"\x00\x01\x00\x01\x00"  # a stored block of wrong length
+            return data
+
+        def unsupported_method() -> bytearray:
+            data = recompressed()
+            local, _start, central = headers(data)
+            struct.pack_into("<H", data, local + 8, 99)
+            struct.pack_into("<H", data, central + 10, 99)
+            return data
+
+        def encrypted() -> bytearray:
+            data = recompressed()
+            local, _start, central = headers(data)
+            struct.pack_into("<H", data, local + 6, struct.unpack_from("<H", data, local + 6)[0] | 1)
+            struct.pack_into("<H", data, central + 8,
+                             struct.unpack_from("<H", data, central + 8)[0] | 1)
+            return data
+
+        # A readable recompressed archive still compares as the same export.
+        archive_path.write_bytes(bytes(recompressed()))
+        same = mock.Mock(is_json_stdout=True)
+        self.nk_cli._record_title_input_identity(
+            self.root, identity, package, same, write_archive=False)
+        self.assertIn("are the same as in the current export folders",
+                      "\n".join(call.args[0] for call in same.log.call_args_list))
+        for name, make in (("damaged deflate data", damaged_deflate),
+                           ("unsupported compression", unsupported_method),
+                           ("encrypted entry", encrypted)):
+            with self.subTest(earlier=name):
+                data = bytes(make())
+                archive_path.write_bytes(data)
+                reporter = mock.Mock(is_json_stdout=True)
+                self.nk_cli._record_title_input_identity(
+                    self.root, identity, package, reporter, write_archive=False)
+                messages = "\n".join(call.args[0] for call in reporter.log.call_args_list)
+                self.assertIn("could not be compared", messages)
+                self.assertIn("may be stale", messages)
+                self.assertIn("ANDROID_EXPORT:", messages)
+                self.assertEqual(archive_path.read_bytes(), data)
 
     def test_a_plain_export_says_only_what_it_compared(self) -> None:
         self._invented_tree()
