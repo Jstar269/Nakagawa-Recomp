@@ -4047,6 +4047,38 @@ static int test_ui_pass(const Sdl3VkUiPass *p) {
     return 1;
 }
 
+/* Check text on the actual HUD surface, including the separate slowdown notice. */
+static int cap_test_hud_ink(int x0, int x1, int top, Uint8 red, Uint8 green, Uint8 blue) {
+    for (int y = top; y < top + 8; y++) {
+        for (int x = x0; x < x1; x++) {
+            Uint8 r, g, b, a;
+            if (SDL_ReadSurfacePixel(s_hud_surf, x, y, &r, &g, &b, &a) &&
+                r == red && g == green && b == blue) return 1;
+        }
+    }
+    return 0;
+}
+
+static int cap_test_update_ink(int x0, int x1, int top) {
+    return cap_test_hud_ink(x0, x1, top, 120, 220, 255);
+}
+
+/* Same 43-character layout twice. Only the final 's' may put ink in its cell; with
+ * scaling removed the earlier digits still reach the edge but the unit is clipped. */
+static int cap_test_update_unit(void) {
+    char sample[] = "Updates begun 4294967295  18446744073.709 s";
+    const SDL_FRect row = { 1, 90, HUD_W - 2, 8 };
+    for (int unit = 0; unit <= 1; unit++) {
+        sample[sizeof(sample) - 2] = unit ? 's' : ' ';
+        SDL_SetRenderDrawColor(s_hud_ren, 20, 24, 32, 230);
+        SDL_RenderFillRect(s_hud_ren, &row);
+        draw_hud_updates(HUD_W, 90, sample);
+        SDL_RenderPresent(s_hud_ren);
+        if (cap_test_update_ink(HUD_W - 10, HUD_W - 4, 90) != unit) return 0;
+    }
+    return 1;
+}
+
 /* The slowed-logic notice's route: a pass that records nothing, answers `s_test_logic_drew`, and
  * keeps what the presenter asked of it. */
 static int s_test_logic_drew, s_test_logic_asked, s_test_logic_calls;
@@ -4910,6 +4942,7 @@ static int sdl3vk_capture_selftest_body(void) {
                 ok = 0;
             }
         }
+        sr_perf_hud_publish_updates(1, UINT32_MAX);
         hud_set_mode(SDL3VK_HUD_OFF);
         {
             const unsigned before = s_hud_last.copies;
@@ -4917,6 +4950,54 @@ static int sdl3vk_capture_selftest_body(void) {
                 fprintf(stderr, "hud: with the HUD off a present still copied a HUD\n");
                 ok = 0;
             }
+        }
+        int (*saved_slowed)(unsigned *) = s_logic_slowed_cb;
+        s_logic_slowed_cb = test_logic_slowed;
+#ifdef SR_VIDEOREC_SELFTEST
+        sr_perf_test_force_report();   /* close the earlier presents' mixed interval */
+        sr_perf_test_force_report();   /* a pure idle bar, without fractional segments */
+#endif
+        for (int m = 0; m < 2; m++) {
+            const int y = m ? 158 : 90;
+            hud_set_mode(sdl3vk_hud_next_mode(s_hud_enabled, s_developer));
+            if (sdl3vk_present_rgba(px) != 1 || s_hud_last.w != want_w[m] ||
+                s_hud_last.h != want_h[m] + LOGIC_NOTICE_H || !cap_test_update_ink(4, 64, y) ||
+                !cap_test_hud_ink(12, 64, want_h[m] + 6, 255, 90, 80)) {
+                fprintf(stderr, "hud: timing sample or slowdown notice missing in mode %d\n", modes[m]);
+                ok = 0;
+            } else if (!m && !cap_test_update_unit()) {
+                fprintf(stderr, "hud: elapsed seconds unit clipped or obscured in a long sample\n");
+                ok = 0;
+            }
+        }
+#ifdef SR_VIDEOREC_SELFTEST
+        /* The newest 36-pixel bar belongs above the notice, even when all rows are in use. */
+        for (int y = PROFILE_HUD_H - 44; y < PROFILE_HUD_H + LOGIC_NOTICE_H - 1; y++) {
+            Uint8 r, g, b, a;
+            const int bar = y < PROFILE_HUD_H - 8;
+            if (!SDL_ReadSurfacePixel(s_hud_surf, PROFILE_HUD_W - 14, y, &r, &g, &b, &a) ||
+                (bar ? (r != 70 || g != 80 || b != 95) : (r != 20 || g != 24 || b != 32))) {
+                fprintf(stderr, "hud: graph displaced into slowdown notice at y=%d\n", y);
+                ok = 0;
+                break;
+            }
+        }
+#endif
+        s_logic_slowed_cb = saved_slowed;
+        sr_perf_hud_publish_updates(0, 0);
+        if (sdl3vk_present_rgba(px) != 1 || cap_test_update_ink(4, 64, 158)) {
+            fprintf(stderr, "hud: stale updates after timing package removal\n");
+            ok = 0;
+        }
+        /* A replacement can retire the old counter while F3 is off as well. */
+        hud_set_mode(SDL3VK_HUD_OFF);
+        sr_perf_hud_publish_updates(1, 17u);
+        sr_perf_hud_publish_updates(0, 0);
+        hud_set_mode(sdl3vk_hud_next_mode(s_hud_enabled, s_developer));
+        if (sdl3vk_present_rgba(px) != 1 || s_hud_last.w != HUD_W || s_hud_last.h != HUD_H ||
+            cap_test_update_ink(4, 64, 90)) {
+            fprintf(stderr, "hud: opening F3 after program replacement revived the old count\n");
+            ok = 0;
         }
         /* A swapchain that is not 8-bit RGBA or BGRA (a 10-bit or a half-float surface, which
          * create_swapchain takes when the surface offers no B8G8R8A8_UNORM) gets no HUD: the
