@@ -537,6 +537,16 @@ static bool settings_update_data_stays(const PlayerUiSettingsModel *model) {
     return model->update_data_folder != NULL && model->update_data_folder[0] != '\0';
 }
 
+/* A --user-data-root folder under the user's own folder is shown from "~" (the display
+   rule keeps the user name off the page), which no command line reads: the note then
+   says what to type in its place, so the whole folder can be given again (#4583). */
+static void settings_update_tilde_note(const PlayerUiSettingsModel *model, char *text, size_t cap) {
+    size_t used = strlen(text);
+    if (!model->update_data_portable && model->update_data_folder[0] == '~' && used < cap) {
+        (void)snprintf(text + used, cap - used, "%s", NK_UI_STR(SETTINGS_UPDATE_TILDE_IS_HOME));
+    }
+}
+
 /* Settings > Updates: one card that says where the check is, with the next step
    first. Nothing here reaches the network on its own: every button is a click. */
 static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float inner,
@@ -676,7 +686,8 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                        data or to type it after --user-data-root (#4583). */
                     const char *data = model->update_data_folder;
                     char note[2u * NK_MAX_PATH + sizeof(NK_UI_STR(SETTINGS_UPDATE_PORTABLE_DATA_FORMAT)) +
-                              sizeof(NK_UI_STR(SETTINGS_UPDATE_DATA_ROOT_FORMAT))];
+                              sizeof(NK_UI_STR(SETTINGS_UPDATE_DATA_ROOT_FORMAT)) +
+                              sizeof(NK_UI_STR(SETTINGS_UPDATE_TILDE_IS_HOME))];
                     NkUiTextStyle step = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
                     if (model->update_data_portable) {
                         (void)snprintf(note, sizeof(note), NK_UI_STR(SETTINGS_UPDATE_PORTABLE_DATA_FORMAT),
@@ -684,6 +695,7 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                     } else {
                         (void)snprintf(note, sizeof(note), NK_UI_STR(SETTINGS_UPDATE_DATA_ROOT_FORMAT), data,
                                        data);
+                        settings_update_tilde_note(model, note, sizeof(note));
                     }
                     nk_ui_text(ui, SET_ID_TEXT + 0xD6u, nk_ui_text_break(ui, note, &step, inner - 32.0f),
                                &step);
@@ -698,13 +710,15 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                     const char *folder = safe_text(model->update_folder, NK_UI_STR(SETTINGS_A_NEW_FOLDER));
                     char steps[2u * NK_MAX_PATH +
                                sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_PORTABLE_FORMAT)) +
-                               sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT))];
+                               sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT)) +
+                               sizeof(NK_UI_STR(SETTINGS_UPDATE_TILDE_IS_HOME))];
                     NkUiTextStyle step = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
                     (void)snprintf(steps, sizeof(steps),
                                    model->update_data_portable
                                        ? NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_PORTABLE_FORMAT)
                                        : NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT),
                                    folder, model->update_data_folder);
+                    settings_update_tilde_note(model, steps, sizeof(steps));
                     nk_ui_text(ui, SET_ID_TEXT + 0xD2u, nk_ui_text_break(ui, steps, &step, inner - 32.0f),
                                &step);
                 } else {

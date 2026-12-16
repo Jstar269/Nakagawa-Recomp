@@ -874,6 +874,9 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_UPDATE_INSTALL_COMPLETE_PORTABLE_FORMAT "It is in %s. Close Nakagawa, copy portable.txt and the data " "folder from this copy's bin folder into that folder's bin folder, " "then start bin\\nakagawa_player.exe there. Your library, saves and " "settings are in %s; the new version starts without them until you " "copy them. Keep this copy until you have checked your saves in the " "new one and no game or prepared file it uses is still inside this copy."
 #define NK_UI_EN_SETTINGS_UPDATE_DATA_ROOT_FORMAT "Nakagawa was started with --user-data-root, so your library, " "saves and settings are in %s. Install doesn't change that: start " "the new version with --user-data-root=\"%s\", this whole folder, " "or it starts without them."
 #define NK_UI_EN_SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT "It is in %s. Close Nakagawa, then start " "bin\\nakagawa_player.exe from that folder with " "--user-data-root=\"%s\", this whole folder, not a shorter or " "relative one: without it, the new version starts without your " "library, saves and settings. Keep this copy until you have checked " "your saves in the new one and no game or prepared file it uses is " "still inside this copy."
+/* The page shows the user's own folder as "~" (player_display_text), which a command line
+ * doesn't read: after a data folder under it, the data-root notes say so (#4583). */
+#define NK_UI_EN_SETTINGS_UPDATE_TILDE_IS_HOME " Here ~ stands for your user folder: type its full path in its place."
 #define NK_UI_EN_SETTINGS_UPDATE_INSTALLED_FORMAT "Version %s is ready to start."
 #define NK_UI_EN_SETTINGS_UPDATE_INSTALLER_INSTRUCTIONS "This copy was installed with Setup. Download the new " "Setup from the release page on GitHub and run it: it " "updates this copy and keeps your games and saves."
 #define NK_UI_EN_SETTINGS_UPDATE_INSTALLING_FORMAT "Unpacking version %s…"

@@ -13721,6 +13721,20 @@ static void test_update_page_names_the_data_that_stays(void) {
               strstr(dump, "checked") != NULL && strstr(dump, "prepared") != NULL &&
               strstr(dump, "shows your games") == NULL,
           "portable: keep the old copy until the saves are checked and nothing it uses is in it");
+    /* A root under the user's own folder is shown from "~", which a command line doesn't
+       read: the note says what to type in its place; a root elsewhere has no such note. */
+    for (int installed = 0; installed < 2; ++installed) {
+        PlayerUiUpdateStep step = installed ? PLAYER_UI_UPDATE_INSTALLED : PLAYER_UI_UPDATE_DOWNLOADED;
+        CHECK(dump_update_page_data(step, folder, NULL, "~/NakagawaData", false, dump, sizeof(dump)) &&
+                  strstr(dump, "stands") != NULL,
+              "--user-data-root under the user's folder: the page says what ~ stands for");
+        CHECK(dump_update_page_data(step, folder, NULL, root, false, dump, sizeof(dump)) &&
+                  strstr(dump, "stands") == NULL,
+              "--user-data-root elsewhere: no note about ~");
+        CHECK(dump_update_page_data(step, folder, NULL, "~/Nakagawa/bin/data", true, dump, sizeof(dump)) &&
+                  strstr(dump, "stands") == NULL,
+              "portable: the copy steps name no folder to type, so no note about ~");
+    }
 }
 
 /* #4583: a data folder longer than a line is drawn whole on both pages, broken across
