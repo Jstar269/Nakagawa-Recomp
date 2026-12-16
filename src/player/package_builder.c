@@ -3181,21 +3181,7 @@ static void read_new_progress_lines(PackageBuildSession *session) {
     fclose(f);
 }
 
-void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms) {
-    if (!session || !session->is_building) return;
-
-    /* The clock starts at the first poll of a running build: the start routines
-     * reset start_time_ms to 0 and nothing else set it, so Elapsed stayed 0.0 s. */
-    if (session->start_time_ms == 0) {
-        session->start_time_ms = current_time_ms ? current_time_ms : 1u;
-        session->elapsed_ms = 0;
-    }
-    if (current_time_ms >= session->start_time_ms) {
-        session->elapsed_ms = (uint32_t)(current_time_ms - session->start_time_ms);
-    }
-
-    read_new_progress_lines(session);
-
+static void poll_build_exit(PackageBuildSession *session) {
     /* No child yet: nothing to reap. A child another caller's wait already reaped
        (is_active cleared, the handle still open) has exited, and ends the session
        below like any other exit; returning here left is_building set for good. */
@@ -3263,8 +3249,28 @@ void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms
     }
 }
 
+void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms) {
+    if (!session || !session->is_building) return;
+
+    /* The clock starts at the first poll of a running build: the start routines
+     * reset start_time_ms to 0 and nothing else set it, so Elapsed stayed 0.0 s. */
+    if (session->start_time_ms == 0) {
+        session->start_time_ms = current_time_ms ? current_time_ms : 1u;
+        session->elapsed_ms = 0;
+    }
+    if (current_time_ms >= session->start_time_ms) {
+        session->elapsed_ms = (uint32_t)(current_time_ms - session->start_time_ms);
+    }
+
+    read_new_progress_lines(session);
+    poll_build_exit(session);
+}
+
 void package_builder_cancel(PackageBuildSession *session) {
-    if (!session) return;
+    if (!session || !session->is_building) return;
+    /* Input precedes the frame poll. A child that already exited owns its
+       result, including any final progress lines we have not read yet. */
+    poll_build_exit(session);
     if (session->is_building) {
         /* Terminate waits a bounded time for the build to end (nk_platform.h), so a
            cancelled build is not still writing once its caller goes on or the player
@@ -3280,6 +3286,7 @@ void package_builder_cancel(PackageBuildSession *session) {
         }
         nk_platform_close_process(&session->process);
         session->is_building = false;
+        session->is_complete = false;
         session->is_cancelled = true;
         session->current_stage = PACKAGE_BUILD_STAGE_CANCELLED;
         safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name), "cancelled");
