@@ -28,8 +28,9 @@ SHIMS = r"""
 #include <unistd.h>
 
 static const char *scenario;
-static int test_chmod(const char *path, mode_t mode) {
-    return mode ? chmod(path, mode) : 0;
+/* The probes change modes through a handle (fchmod), never by name. */
+static int test_fchmod(int fd, mode_t mode) {
+    return mode ? fchmod(fd, mode) : 0;
 }
 static FILE *test_fopen(const char *path, const char *mode) {
     if (!strcmp(scenario, "io") && !strcmp(path, "overlay")) {
@@ -45,7 +46,7 @@ static char *test_mkdtemp(char *name) {
     }
     return mkdtemp(name);
 }
-#define chmod test_chmod
+#define fchmod test_fchmod
 #define fopen test_fopen
 #define mkdtemp test_mkdtemp
 """

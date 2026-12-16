@@ -1536,6 +1536,9 @@ static void expect(int condition, const char *description) {
 }
 
 #ifndef _WIN32
+/* Both helpers below set and restore a mode through a handle opened before the mode
+ * changes, never by a name an earlier call has checked (CodeQL cpp/toctou-race-condition). */
+
 /* Confirm a readable fixture on a fresh sibling of the same kind. A failed setup or
  * cleanup is a test error, never a cached permission result for another location. */
 static int sdt_confirm_readable(const char *path, int directory) {
@@ -1545,20 +1548,23 @@ static int sdt_confirm_readable(const char *path, int directory) {
     int result = -1;
     int created = 0;
     const char *target = folder;
-    if (!directory) {
+    int handle;
+    if (directory) {
+        handle = open(folder, O_RDONLY | O_DIRECTORY);
+    } else {
         snprintf(file, sizeof(file), "%s/f", folder);
-        int fd = open(file, O_CREAT | O_EXCL | O_WRONLY, 0600);
-        if (fd < 0) goto cleanup;
-        created = 1;
-        if (close(fd) != 0) goto cleanup;
+        handle = open(file, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        created = handle >= 0;
         target = file;
     }
-    if (chmod(target, 0) == 0) {
+    if (handle < 0) goto cleanup;
+    if (fchmod(handle, 0) == 0) {
         int fd = open(target, O_RDONLY);
         if (fd >= 0) result = close(fd) == 0 ? 1 : -1;
         else if (errno == EACCES || errno == EPERM) result = 0;
-        if (chmod(target, directory ? 0700 : 0600) != 0) result = -1;
+        if (fchmod(handle, directory ? 0700 : 0600) != 0) result = -1;
     }
+    if (close(handle) != 0) result = -1;
 cleanup:
     if (created && unlink(file) != 0) result = -1;
     if (rmdir(folder) != 0) result = -1;
@@ -1568,18 +1574,28 @@ cleanup:
 /* Leave only a genuinely inaccessible fixture locked for its production checks.
  * A readable fixture is restored before the independent confirmation and named skip. */
 static int sdt_lock_fixture(const char *path, int directory) {
-    if (chmod(path, 0) != 0) {
+    const int handle = open(path, directory ? O_RDONLY | O_DIRECTORY : O_RDONLY);
+    if (handle < 0) {
+        expect(0, "the permission fixture opens before its mode changes");
+        return 0;
+    }
+    if (fchmod(handle, 0) != 0) {
         expect(0, "chmod 0 on the permission fixture succeeds");
+        (void)close(handle);
         return 0;
     }
     DIR *dir = directory ? opendir(path) : NULL;
     FILE *file = directory ? NULL : fopen(path, "rb");
     const int open_errno = errno;
     const int readable = dir != NULL || file != NULL;
-    if (!readable && (open_errno == EACCES || open_errno == EPERM)) return 1;
+    if (!readable && (open_errno == EACCES || open_errno == EPERM)) {
+        (void)close(handle);
+        return 1;
+    }
     if (dir) closedir(dir);
     if (file) fclose(file);
-    if (chmod(path, directory ? 0755 : 0644) != 0) {
+    const int restored = fchmod(handle, directory ? 0755 : 0644) == 0;
+    if (close(handle) != 0 || !restored) {
         expect(0, "the permission fixture's mode is restored");
         return 0;
     }
