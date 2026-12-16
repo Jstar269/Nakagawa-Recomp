@@ -458,8 +458,6 @@ static const char *g_server_refused_reason = NULL;
 static const char *g_build_cache_notice = NULL;
 /* The notice New console ID leaves on the Online play page (#1139), or NULL for none. */
 static const char *g_online_play_note = NULL;
-/* The notice on Settings > Build tools and cache, or NULL for the shared library clear's. */
-static const char *g_build_cache_notice = NULL;
 /* The server picker with Online play off (#1139): no list, and its line saying so. */
 static bool g_online_play_picker_off = false;
 
