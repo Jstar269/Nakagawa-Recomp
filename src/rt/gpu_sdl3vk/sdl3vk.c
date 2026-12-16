@@ -21,6 +21,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#define SR_PERF_HUD_CLIENT 1   /* request the timing HUD declarations even in a standalone compile */
 #include "../ace.h"   /* Ace Mode: texture filtering asks for samplerAnisotropy */
 #include "sdl3vk.h"
 #include "nk_platform.h"
@@ -96,12 +97,51 @@ static SDL_JoystickID   s_pad_filter_ids[4];
 static int              s_pad_filter_count;
 
 /* Whether the input layer may open this pad: always, unless the pad filter is on and the pad is
- * not one it allows. Calls no SDL function; each caller opens the pad itself. */
+ * not one it allows. Check before opening even a temporary candidate. */
 static int pad_allowed(SDL_JoystickID id) {
     if (!s_pad_filter_on) return 1;
     for (int i = 0; i < s_pad_filter_count; i++)
         if (s_pad_filter_ids[i] == id) return 1;
     return 0;
+}
+
+static NkPadCandidate pad_candidate(SDL_Gamepad *pad) {
+    SDL_Joystick *joy = pad ? SDL_GetGamepadJoystick(pad) : NULL;
+    return (NkPadCandidate){pad ? SDL_GetGamepadID(pad) : 0,
+                            joy ? SDL_GetNumJoystickAxes(joy) : 0,
+                            joy ? SDL_GetNumJoystickHats(joy) : 0};
+}
+
+/* SDL opens Android HID devices through Java. Keep a working remote until a
+ * controller actually opens, and never displace a controller for a peer. */
+static void pad_consider_on_this_stack(void *arg) {
+    const SDL_JoystickID id = *(const SDL_JoystickID *)arg;
+    if (!id || !pad_allowed(id)) return;
+    const NkPadCandidate current = pad_candidate(s_pad);
+    if (current.id == id || nk_pad_is_controller(current)) return;
+    SDL_Gamepad *next = SDL_OpenGamepad(id);
+    if (!next) return;
+    if (!nk_pad_should_select(current, pad_candidate(next))) {
+        SDL_CloseGamepad(next);
+        return;
+    }
+    if (s_pad) SDL_CloseGamepad(s_pad);
+    s_pad = next;
+}
+
+static void pad_consider(SDL_JoystickID id) {
+    sr_coro_call_on_thread_stack(pad_consider_on_this_stack, &id);
+}
+
+/* An earlier remote must not mask a controller at startup or after a loss. */
+static void pad_rescan(SDL_JoystickID removed) {
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    for (int i = 0; ids && i < count; i++) {
+        if (ids[i] != removed) pad_consider(ids[i]);
+        if (nk_pad_is_controller(pad_candidate(s_pad))) break;
+    }
+    SDL_free(ids);
 }
 
 static VkInstance       s_inst;
@@ -1764,13 +1804,8 @@ int sdl3vk_init(const char *title) {
     touch_apply_setting();
 
     sdl3vk_init_input_profile();
-    if (SDL_HasGamepad()) {
-        int npads = 0;
-        SDL_JoystickID *ids = SDL_GetGamepads(&npads);
-        if (ids && npads > 0 && pad_allowed(ids[0])) s_pad = SDL_OpenGamepad(ids[0]);
-        touch_pad_follow_pad();
-        SDL_free(ids);
-    }
+    pad_rescan(0);
+    touch_pad_follow_pad();
     fprintf(stderr, "sdl3vk: init ok (%ux%u swapchain, fmt %d, gamepad=%s)\n",
             s_swap_ext.width, s_swap_ext.height, (int)s_swap_fmt, s_pad ? "yes" : "no");
     return 1;
@@ -1934,6 +1969,7 @@ static uint32_t s_button_pulse;
  * from s_button_pulse, which the guest's sample consumes, so both see every press. */
 static uint32_t s_pad_pulse;
 static int      s_text_claim;
+static bool     s_text_composing;
 /* Keyboard keys the on-screen keyboard has (sdl3vk.h, text entry): every key held while it
  * is open, and once it closes each key still held, until that key is let go or pressed anew.
  * The game sees none of them, so a key typed into the field, or the Enter that confirmed it,
@@ -1983,8 +2019,8 @@ static int screen_keyboard_shown(void) {
 }
 
 /* The editing keys the keyboard uses. Auto-repeat is kept for the movement and backspace
- * keys, as on a real keyboard; typing is not repeated. Enter on a physical keyboard types the
- * highlighted key, as Cross does; the system screen keyboard's Enter (Android's soft keyboard
+ * keys, as on a real keyboard. An unbound physical Enter types the highlighted key,
+ * as Cross does; the system screen keyboard's Enter (Android's soft keyboard
  * sends its Enter or Done as SDLK_RETURN) is that keyboard's "finished", so it is DONE (#4003):
  * a touch-only player has no other way to answer, and the grid's own OK row is under it. */
 static int text_entry_key(SDL_Keycode k, int screen_keyboard, int *repeats) {
@@ -2048,6 +2084,87 @@ uint32_t sdl3vk_map_key(const NkInputProfile *profile, int scancode) {
 static uint32_t keyboard_button(SDL_Scancode sc) {
     const NkInputProfile *prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
     return sdl3vk_map_key(prof, (int)sc);
+}
+
+/* Match the OSK's pad actions. A bound button with no OSK action still owns its key. */
+static void queue_osk_buttons(uint32_t buttons, bool repeat) {
+    static const struct { uint32_t bit; int key; bool repeats; } map[] = {
+        { NK_PSP_BTN_UP_BIT,       SDL3VK_KEY_UP,     true },
+        { NK_PSP_BTN_DOWN_BIT,     SDL3VK_KEY_DOWN,   true },
+        { NK_PSP_BTN_LEFT_BIT,     SDL3VK_KEY_LEFT,   true },
+        { NK_PSP_BTN_RIGHT_BIT,    SDL3VK_KEY_RIGHT,  true },
+        { NK_PSP_BTN_CROSS_BIT,    SDL3VK_KEY_ENTER,  false },
+        { NK_PSP_BTN_CIRCLE_BIT,   SDL3VK_KEY_ESCAPE, false },
+        { NK_PSP_BTN_START_BIT,    SDL3VK_KEY_TAB,    false },
+        { NK_PSP_BTN_LTRIGGER_BIT, SDL3VK_KEY_CASE,   false },
+        { NK_PSP_BTN_RTRIGGER_BIT, SDL3VK_KEY_CASE,   false },
+    };
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) {
+        if ((buttons & map[i].bit) && (!repeat || map[i].repeats))
+            key_queue_push(map[i].key, 0);
+    }
+}
+
+/* The character a bound key types under the current layout and modifiers, or 0 when it types
+ * none or its text is not known. The keypad keys have keycodes of their own: its operators
+ * type their sign; its digits and point type only with NumLock on, and with Shift held as well
+ * the platform may turn them into the navigation keys, so their text is not known then. The
+ * point is armed as '.', so a layout whose keypad point types ',' still types it. */
+static uint32_t osk_key_echo(const SDL_KeyboardEvent *key) {
+    const SDL_Keycode ch = SDL_GetKeyFromScancode(key->scancode, key->mod, false);
+    switch (ch) {
+    case SDLK_KP_DIVIDE:   return '/';
+    case SDLK_KP_MULTIPLY: return '*';
+    case SDLK_KP_MINUS:    return '-';
+    case SDLK_KP_PLUS:     return '+';
+    default: break;
+    }
+    if (ch >= SDLK_KP_1 && ch <= SDLK_KP_PERIOD) {
+        if ((key->mod & (SDL_KMOD_NUM | SDL_KMOD_SHIFT)) != SDL_KMOD_NUM) return 0;
+        return ch == SDLK_KP_PERIOD ? '.' : ch == SDLK_KP_0 ? '0' : '1' + (uint32_t)(ch - SDLK_KP_1);
+    }
+    return ch >= 0x20 && ch != 0x7F && ch <= 0x10FFFF ? ch : 0;
+}
+
+/* Modifiers under which a key types or edits instead of acting (paste, AltGr, menu keys). */
+#define OSK_TYPING_MODS (SDL_KMOD_CTRL | SDL_KMOD_GUI | SDL_KMOD_ALT | SDL_KMOD_MODE)
+
+/* A bound key while the on-screen keyboard is open (#4234). A key a person pressed carries its
+ * platform key code in raw (a Windows scan code, an X11 keycode, an Android keycode); a key SDL
+ * makes up for a soft keyboard's character carries raw 0 (SDL_SendKeyboardUnicodeKey), and only
+ * types. A pressed key acts on its key-down, and the character it types is dropped: every SDL
+ * path sends that text before the key's key-up (WM_CHAR, X11_HandleKeyEvent,
+ * SDLActivity.handleKeyEvent's commitText), however many polls later. So the drop waits for the
+ * first text event, and ends at the key's key-up, the next key-down, a focus loss or a claim
+ * change; a different character is never dropped. */
+static struct {
+    bool         armed;
+    SDL_Scancode scancode;
+    char         text[5];
+    SDL_WindowID window;
+} s_osk_drop;
+
+static void osk_key_reset(void) {
+    s_osk_drop.armed = false;
+    s_text_composing = false;
+}
+
+static void osk_bound_key(const SDL_KeyboardEvent *key, uint32_t buttons) {
+    const uint32_t ch = osk_key_echo(key);
+    queue_osk_buttons(buttons, key->repeat);
+    s_osk_drop.armed = ch != 0;
+    if (!ch) return;
+    *SDL_UCS4ToUTF8(ch, s_osk_drop.text) = '\0';
+    s_osk_drop.scancode = key->scancode;
+    s_osk_drop.window = key->windowID;
+}
+
+/* The first text after a pressed bound key: its own character is dropped, anything else types.
+ * Returns 1 when the text was dropped. */
+static int osk_key_text(const SDL_TextInputEvent *t) {
+    if (!s_osk_drop.armed) return 0;
+    s_osk_drop.armed = false;
+    return s_osk_drop.window == t->windowID && strcmp(s_osk_drop.text, t->text) == 0;
 }
 
 static uint32_t gamepad_button(Uint8 button) {
@@ -2183,8 +2300,8 @@ static void back_key_as_escape(SDL_Event *ev) {
 /* Touch controls (#3444 stage 5, #360; nk_input_profile.h). Fingers press PSP buttons and move
  * the stick on Android only, where the in-game UI draws the pad (sdl3vk_touch_pad_view, #4211).
  * On a desktop a touchscreen or a pen does what it did before (nothing the game reads); the
- * selftests turn the routing on there to test it. SR_TOUCH_PAD=0 turns the pad off on Android,
- * the routing and the drawing both. While a game controller is open (touch_pad_follow_pad) the
+ * selftests turn the routing on there to test it. The Controls profile or SR_TOUCH_PAD=0 can
+ * turn the pad off on Android, routing and drawing both. While a game controller is open the
  * pad is neither drawn nor pressed: a finger held as it connects lets go, and once the last one
  * goes fingers press the pad again at once. Every finger is let go when the window stops getting the
  * touches: a focus loss, the background, the overlay or the on-screen keyboard taking the
@@ -2194,6 +2311,7 @@ static void back_key_as_escape(SDL_Event *ev) {
 #else
 #define SDL3VK_TOUCH_ROUTED_DEFAULT 0
 #endif
+/* The platform and legacy environment gate also govern SDL's synthesized mouse motion. */
 static int             s_touch_routed = SDL3VK_TOUCH_ROUTED_DEFAULT;
 static NkTouchControls s_touch;
 /* Test seam, set only by the touch selftest: a window of this many pixels, with the pad in
@@ -2210,10 +2328,8 @@ static int             s_touch_pad_yields;
  * actually a controller". The same test here keeps the touch pad for such a device and leaves
  * it the gamepad it is, so a remote still plays as SDL makes it. */
 static void touch_pad_follow_pad(void) {
-    int yields = 0;
-    SDL_Joystick *joystick = s_pad ? SDL_GetGamepadJoystick(s_pad) : NULL;
-    if (joystick)
-        yields = SDL_GetNumJoystickAxes(joystick) >= 2 || SDL_GetNumJoystickHats(joystick) >= 1;
+    /* The same rule picks the pad (nk_pad_is_controller), so selection and touch agree. */
+    const int yields = nk_pad_is_controller(pad_candidate(s_pad));
     if (yields && !s_touch_pad_yields) nk_touch_controls_init(&s_touch);
     s_touch_pad_yields = yields;
 }
@@ -2270,7 +2386,9 @@ static void touch_area_point(const SDL_TouchFingerEvent *t, float *x, float *y, 
     nk_touch_area_point(&area, ww, wh, t->x, t->y, x, y, aspect);
 }
 
-int sdl3vk_touch_routed(void) { return s_touch_routed; }
+int sdl3vk_touch_routed(void) {
+    return s_touch_routed && !sdl3vk_get_input_profile()->touch_pad_off;
+}
 
 int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
     float ww = 0.0f, wh = 0.0f;
@@ -2278,7 +2396,7 @@ int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
     if (!out || pixel_w <= 0 || pixel_h <= 0) return 0;
     /* Drawn only where fingers reach the game: not with a controller to play with, nor while
      * the overlay or the on-screen keyboard has the input, nor in the background. */
-    if (!s_touch_routed || s_touch_pad_yields || s_text_claim || s_claim_sink || s_app_background)
+    if (!sdl3vk_touch_routed() || s_touch_pad_yields || s_text_claim || s_claim_sink || s_app_background)
         return 0;
     touch_window_area(&ww, &wh, &area);
     if (ww <= 0.0f || wh <= 0.0f || area.w <= 0.0f || area.h <= 0.0f) return 0;
@@ -2328,6 +2446,7 @@ static void poll_input_on_this_stack(void *arg) {
     sdl3vk_refresh_cutout();
     while (SDL_PollEvent(&ev)) {
         back_key_as_escape(&ev);
+        if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) osk_key_reset();
         /* Device bookkeeping and quit are the window's own, claimed or not. */
         switch (ev.type) {
         case SDL_EVENT_QUIT: s_quit_requested = 1; break;
@@ -2355,26 +2474,21 @@ static void poll_input_on_this_stack(void *arg) {
             break;
 #endif
         case SDL_EVENT_GAMEPAD_ADDED:
-            if (!s_pad && pad_allowed(ev.gdevice.which)) {
-                s_pad = SDL_OpenGamepad(ev.gdevice.which);
-                /* A game controller takes over from the touch pad: a finger held as it
-                 * connects lets go, so no touch button stays held (#4211). */
-                touch_pad_follow_pad();
-            }
+            /* Considered even while a remote is open (#4287). A game controller that is
+             * selected takes over from the touch pad: a finger held as it connects lets go,
+             * so no touch button stays held (#4211). */
+            pad_consider(ev.gdevice.which);
+            touch_pad_follow_pad();
             break;
         case SDL_EVENT_GAMEPAD_REMOVED:
             if (s_pad && SDL_GetGamepadID(s_pad) == ev.gdevice.which) {
+                /* Remember whether this was a controller while it was still attached. The
+                 * touch flag records that classification even when touch is disabled. */
+                const bool lost_controller = s_touch_pad_yields;
                 SDL_CloseGamepad(s_pad); s_pad = NULL;
-                /* A gamepad still connected takes over, so the player can answer the pause
-                 * with it: its own ADDED event came while this one was open, and was passed by. */
-                int npads = 0;
-                SDL_JoystickID *ids = SDL_GetGamepads(&npads);
-                for (int i = 0; ids && i < npads && !s_pad; i++)
-                    if (ids[i] != ev.gdevice.which && pad_allowed(ids[i])) s_pad = SDL_OpenGamepad(ids[i]);
-                SDL_free(ids);
+                pad_rescan(ev.gdevice.which);
                 touch_pad_follow_pad();
-                /* The controller in use went away mid-game either way: the game pauses. */
-                pause_request_latch(SDL3VK_PAUSE_REQUEST_PAD_LOST);
+                if (lost_controller) pause_request_latch(SDL3VK_PAUSE_REQUEST_PAD_LOST);
             }
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
@@ -2399,6 +2513,20 @@ static void poll_input_on_this_stack(void *arg) {
         }
         switch (ev.type) {
         case SDL_EVENT_KEY_DOWN:
+            s_osk_drop.armed = false;
+            /* While an input method composes, every key is the composition's. A made-up key
+             * (raw 0) types, or edits as its key does. */
+            if (s_text_claim == SDL3VK_TEXT_OSK && !s_text_composing && ev.key.raw != 0) {
+                const bool soft_enter = (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) &&
+                                        screen_keyboard_shown();
+                if (!soft_enter && !(ev.key.mod & OSK_TYPING_MODS)) {
+                    const uint32_t buttons = keyboard_button(ev.key.scancode);
+                    if (buttons) {
+                        osk_bound_key(&ev.key, buttons);
+                        break;
+                    }
+                }
+            }
             /* Esc and F1 ask for the pause and are consumed. While the on-screen keyboard is
              * open Esc cancels it instead; F1 still asks, and the scheduler refuses with the
              * keyboard reason. */
@@ -2432,8 +2560,16 @@ static void poll_input_on_this_stack(void *arg) {
                     key_queue_push(key, 0);
             }
             break;
+        case SDL_EVENT_KEY_UP:
+            /* The key's text would have come by now: a later one is not its. */
+            if (s_osk_drop.armed && ev.key.scancode == s_osk_drop.scancode) s_osk_drop.armed = false;
+            break;
+        case SDL_EVENT_TEXT_EDITING:
+            if (s_text_claim == SDL3VK_TEXT_OSK) s_text_composing = ev.edit.text && *ev.edit.text;
+            break;
         case SDL_EVENT_TEXT_INPUT:
-            if (s_text_claim) queue_text_utf8(ev.text.text);
+            if (s_text_claim && !osk_key_text(&ev.text)) queue_text_utf8(ev.text.text);
+            s_text_composing = false;
             break;
         case SDL_EVENT_MOUSE_MOTION:
             /* Where fingers are touch controls, the mouse SDL also makes of a finger is not
@@ -2469,7 +2605,7 @@ static void poll_input_on_this_stack(void *arg) {
         case SDL_EVENT_FINGER_MOTION:
         case SDL_EVENT_FINGER_UP:
         case SDL_EVENT_FINGER_CANCELED:
-            if (s_touch_routed) touch_route(&ev.tfinger);
+            if (sdl3vk_touch_routed()) touch_route(&ev.tfinger);
             break;
         default: break;
         }
@@ -2808,10 +2944,13 @@ static void set_text_input_on_this_stack(void *arg) {
 
 /* Start or stop the window's text input with the keyboard. Claiming also clears any queued
  * keys, so a keyboard opened now does not act on keys pressed before it. */
-void sdl3vk_set_text_claim(int on) {
-    on = on != 0;
-    if (on == s_text_claim) return;
-    s_text_claim = on;
+void sdl3vk_set_text_claim(int mode) {
+    if (mode == s_text_claim) return;
+    const int was_on = s_text_claim != SDL3VK_TEXT_NONE;
+    int on = mode != SDL3VK_TEXT_NONE;
+    s_text_claim = mode;
+    osk_key_reset();
+    if (on == was_on) return;     /* a dialog handing over to the keyboard keeps the claim */
     if (on) {
         s_key_head = 0;
         s_key_count = 0;
@@ -3504,6 +3643,17 @@ static void draw_profile_hud(SDL_Renderer *ren, int w, int h, double game_fps, d
 
 static int overlay_format_order(VkFormat fmt, int *rgba);
 
+static void draw_hud_updates(int hud_w, float y, const char *updates) {
+    /* Long runs can outgrow the 29 full-width glyphs inside the performance HUD's border. */
+    const float width = (float)strlen(updates) * SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE;
+    const float scale = width > hud_w - 8 ? (hud_w - 8) / width : 1.0f;
+    const float x = width <= hud_w - 24 ? 12.0f : 4.0f;
+    SDL_SetRenderDrawColor(s_hud_ren, 120, 220, 255, 255);
+    SDL_SetRenderScale(s_hud_ren, scale, 1.0f);
+    SDL_RenderDebugText(s_hud_ren, x / scale, y, updates);
+    SDL_SetRenderScale(s_hud_ren, 1.0f, 1.0f);
+}
+
 /* With `with_hud` the HUD, else the slowed-logic notice alone in a box of its own (`slowed`,
  * at `slow_rate` updates/s), copied at the top left. Its surface is 8-bit RGBA or BGRA, so a
  * swapchain in any other format (10-bit, half float) gets no HUD, as it gets no pause overlay.
@@ -3555,9 +3705,13 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
     SDL_SetRenderDrawColor(s_hud_ren, 70, 90, 130, 255);
     SDL_RenderRect(s_hud_ren, &bg);
 
+    char updates[64];
+    const int show_updates = with_hud && sr_perf_hud_updates_text(updates, sizeof(updates));
     if (profile) {
-        draw_profile_hud(s_hud_ren, hud_w, hud_h, game_fps, per_frame, vblank_hz);
+        /* The graph ends inside the profile panel, above any slowdown notice. */
+        draw_profile_hud(s_hud_ren, hud_w, PROFILE_HUD_H, game_fps, per_frame, vblank_hz);
     } else {
+        const float step = show_updates ? 16.0f : 20.0f;
         /* -1: no backend query registered, so the status is unknown. */
         int audio_active = s_audio_active_cb ? (s_audio_active_cb() ? 1 : 0) : -1;
         char line[64];
@@ -3569,13 +3723,13 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
             snprintf(line, sizeof(line), "Per frame: %.1f VBlanks", per_frame);
         else
             snprintf(line, sizeof(line), "Per frame: -");
-        SDL_RenderDebugText(s_hud_ren, 12, 30, line);
+        SDL_RenderDebugText(s_hud_ren, 12, 10 + step, line);
 
         snprintf(line, sizeof(line), "Presents:  %.1f/s", presents);
-        SDL_RenderDebugText(s_hud_ren, 12, 50, line);
+        SDL_RenderDebugText(s_hud_ren, 12, 10 + 2 * step, line);
 
         snprintf(line, sizeof(line), "VBlank:    %.1f Hz", vblank_hz);
-        SDL_RenderDebugText(s_hud_ren, 12, 70, line);
+        SDL_RenderDebugText(s_hud_ren, 12, 10 + 3 * step, line);
 
         if (audio_active > 0) {
             SDL_SetRenderDrawColor(s_hud_ren, 80, 240, 120, 255);
@@ -3584,8 +3738,9 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
         }
         snprintf(line, sizeof(line), "Audio:     %s",
                  audio_active > 0 ? "Active" : (audio_active == 0 ? "Inactive" : "Unknown"));
-        SDL_RenderDebugText(s_hud_ren, 12, 90, line);
+        SDL_RenderDebugText(s_hud_ren, 12, 10 + 4 * step, line);
     }
+    if (show_updates) draw_hud_updates(hud_w, profile ? 158 : 90, updates);
     if (slowed) {
         char notice[64];
         sdl3vk_logic_notice_text(notice, sizeof(notice), slow_rate);

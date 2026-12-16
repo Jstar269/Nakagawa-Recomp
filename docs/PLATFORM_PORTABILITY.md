@@ -75,15 +75,15 @@ primitives that `nk_platform.h` lists for units built without the platform layer
 
 ### 3. Android
 
-Android is a development target: the launcher and the showcase demos build and run in the Android
-emulator, and retail games do not. Every host needs a
-C toolchain for the user's own game, because the project never publishes recompiled game code; a
-user may build on their PC and move the result to their own device (`AGENTS.md`, section 5).
+Android is Experimental. The launcher and the showcase demos have run in the emulator. Retail play from an
+unchanged PC export is not verified on a physical device. Building the user's own game needs a C toolchain,
+because the project never publishes recompiled game code; a user may build on their PC and move the result
+to their own device (`AGENTS.md`, section 5).
 
 Building and running it: [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md).
 
 1. Drive the native target with the Android NDK's CMake toolchain and Gradle packaging. Done for
-   the launcher and the showcase demos (`android/`), arm64-v8a and x86_64.
+   the launcher on arm64-v8a and x86_64, and for the bundled showcase APK on arm64-v8a only (`android/`).
 2. Add an Android-compatible coroutine backend instead of assuming `ucontext` availability. Done
    (`src/rt/sr_coro.c`). The scoped guest FP window has an AArch64 FPCR backend
    (`src/rt/fp_convert.h`); FS=1 flushing is done in software so it gives the x86 FTZ bits.

@@ -1844,18 +1844,15 @@ def _android_ndk_host_tag() -> str:
     return "linux-x86_64"
 
 
-def _android_ndk_clang(ndk_root: Path) -> Path | None:
-    """The NDK's Clang driver for aarch64-linux-android<API>, or None when it has none.
+def _android_ndk_clang(ndk_root: Path) -> Path:
+    """Where the host's NDK Clang driver should be installed.
 
-    The NDK ships the driver as a script named for the target and API (a `.cmd` beside it on
-    Windows). The name without the extension is the one Make and the cache key resolve on
-    every host, as the documented Android route uses it.
+    On Windows the extensionless script starts the first bash on PATH, which can be
+    the WSL launcher. Give Make the Windows wrapper explicitly.
     """
     bin_dir = ndk_root / "toolchains" / "llvm" / "prebuilt" / _android_ndk_host_tag() / "bin"
-    driver = bin_dir / f"aarch64-linux-android{ANDROID_TITLE_API}-clang"
-    if driver.is_file() or (os.name == "nt" and driver.with_name(driver.name + ".cmd").is_file()):
-        return driver
-    return None
+    suffix = ".cmd" if sys.platform == "win32" else ""
+    return bin_dir / f"aarch64-linux-android{ANDROID_TITLE_API}-clang{suffix}"
 
 
 def _android_sdk_roots(environ: Mapping[str, str]) -> list[Path]:
@@ -1880,11 +1877,9 @@ def _resolve_android_ndk_clang(explicit: Path | None, environ: Mapping[str, str]
     if explicit is not None:
         ndk_root = Path(explicit).expanduser()
         clang = _android_ndk_clang(ndk_root)
-        if clang is None:
+        if not clang.is_file():
             raise PackageBuildError(
-                f"ANDROID_NDK_UNUSABLE: {ndk_root} holds no aarch64-linux-android"
-                f"{ANDROID_TITLE_API}-clang under toolchains/llvm/prebuilt/"
-                f"{_android_ndk_host_tag()}/bin. Name the folder of an installed Android NDK."
+                f"ANDROID_NDK_UNUSABLE: {clang} is missing. Name the folder of an installed Android NDK."
             )
         return clang
     candidates = [Path(environ[name]) for name in ("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT")
@@ -1892,7 +1887,7 @@ def _resolve_android_ndk_clang(explicit: Path | None, environ: Mapping[str, str]
     candidates.extend(root / "ndk" / ANDROID_NDK_VERSION for root in _android_sdk_roots(environ))
     for candidate in candidates:
         clang = _android_ndk_clang(candidate.expanduser())
-        if clang is not None:
+        if clang.is_file():
             return clang
     raise PackageBuildError(
         "ANDROID_NDK_MISSING: a build for Android needs the Android NDK, which Nakagawa does "
@@ -2221,6 +2216,23 @@ def _android_sdl3_header_copy(source: Path, user_root: Path) -> Path:
     return folder
 
 
+def _android_windows_ndk_wrapper(environ: Mapping[str, str]) -> Path | None:
+    """Check a configured NDK script before probing its target, which itself needs the wrapper."""
+    cc = environ.get("CC", "")
+    if sys.platform != "win32" or not re.fullmatch(r"aarch64-linux-android[0-9]+-clang", Path(cc).name, re.I):
+        return None
+    # Find the script even if its wrapper is missing. An executable-only PATH search
+    # on Windows skips extensionless files and could select a different NDK.
+    if not os.path.dirname(cc):
+        cc = shutil.which(cc, mode=os.F_OK, path=environ.get("PATH")) or cc
+    wrapper = (ROOT / cc).with_suffix(".cmd")
+    if not wrapper.is_file():
+        raise PackageBuildError(
+            f"ANDROID_NDK_UNUSABLE: {wrapper} is missing. Set CC to an installed NDK's .cmd driver."
+        )
+    return wrapper
+
+
 def _android_cc_configured(environ: Mapping[str, str]) -> bool:
     """True when CC already names a Clang for an Android target (the developer route)."""
     if not environ.get("CC"):
@@ -2239,8 +2251,12 @@ def _android_export_environment(args: argparse.Namespace, user_root: Path,
     """
     overrides: dict[str, str] = {}
     explicit_ndk = getattr(args, "android_ndk", None)
-    if explicit_ndk is not None or not _android_cc_configured(environ):
+    if explicit_ndk is not None:
         overrides["CC"] = _resolve_android_ndk_clang(explicit_ndk, environ).as_posix()
+    elif wrapper := _android_windows_ndk_wrapper(environ):
+        overrides["CC"] = wrapper.as_posix()
+    elif not _android_cc_configured(environ):
+        overrides["CC"] = _resolve_android_ndk_clang(None, environ).as_posix()
     apk = getattr(args, "android_apk", None)
     if apk is not None:
         overrides["ANDROID_SDL3_LIBDIR"] = _android_sdl3_from_apk(apk, user_root).as_posix()
@@ -4337,7 +4353,9 @@ def _package_compile(st):
         stage_observer("compile", "START", 0)
     log_command(command)
     compile_started = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="nk-compile-progress-") as progress_dir:
+    with tempfile.TemporaryDirectory(
+        prefix="nk-compile-progress-", ignore_cleanup_errors=True
+    ) as progress_dir:
         progress_path = Path(progress_dir) / "compile-progress.jsonl"
         compile_environment = dict(build_environment)
         compile_environment[_COMPILE_PROGRESS_FILE_ENV] = str(progress_path)
