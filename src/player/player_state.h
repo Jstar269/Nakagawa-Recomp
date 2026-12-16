@@ -1341,6 +1341,11 @@ struct PlayerApp {
        marked); player_app_save_export_launch_settled keeps or takes back that mark. */
     bool save_export_launch_marked;
     char save_export_launch_snapshot[NK_MAX_PATH];
+    /* The last confirmed copies that launch marked out of date before its game could write
+       (#4495 round 7), kept until the run is known to have started or not; taken back only
+       when it did not. */
+    struct PlayerSaveExportLaunchMark *save_export_launch_marks;
+    size_t save_export_launch_mark_count;
     /* One pending result per disc, until that game's Saves page shows it. */
     struct PlayerSaveExportNotice *save_export_notices;
     bool saves_pick_ready;
@@ -1903,10 +1908,17 @@ void player_app_note_save_change(PlayerApp *app, const char *disc_id);
    copies. */
 void player_app_note_game_started(PlayerApp *app, const char *disc_id);
 /* A launch that player_app_launch_begin accepted ended: started, it is a game start
-   (player_app_note_game_started); not started, the mark the launch put on the running copy is
-   taken back. player_app_launch_finish calls it; so does a launch dropped before its worker
-   ran. */
+   (player_app_note_game_started); not started, the marks the launch put on the running copy
+   and on the last confirmed copies (before the game could write, so they hold if Nakagawa is
+   ended meanwhile) are taken back. player_app_launch_finish calls it; so does a launch dropped
+   before its worker ran. */
 void player_app_save_export_launch_settled(PlayerApp *app, const char *disc_id, bool started);
+/* The run of a started launch ended with exit_code. A run whose title never started (Android's
+   title activity refused the library, 126, or could not load or enter it, 127; a desktop child
+   whose program could not run gives the same codes), and that never said its window was
+   ready, changed no save: the launch's marks are taken back. Any other end keeps them.
+   player_app_monitor_game_session calls it. */
+void player_app_save_export_run_ended(PlayerApp *app, int exit_code, bool window_ready);
 /* Bring in finished for games[game_index]: the copy is out of date when the brought-in save
    became the active one, also when Bring In failed after putting it on the stick. */
 void player_app_note_bring_in(PlayerApp *app, int game_index, NkMemstickCollisionResult result,
@@ -1970,6 +1982,11 @@ void player_app_save_export_notice(PlayerApp *app, const char *disc_id,
                                    PlayerSaveExportNote kind, const char *text);
 PlayerSaveExportNote player_app_take_save_export_notice(PlayerApp *app, const char *disc_id,
                                                         char *text, size_t size);
+/* An attempt that ended before the host was asked (its snapshot could not be made, or there was
+   nothing to copy): as player_app_save_export_notice, and when shown it also names the last
+   checked copy and whether it is out of date. */
+void player_app_save_export_failed(PlayerApp *app, const char *disc_id, PlayerSaveExportNote kind,
+                                   const char *text);
 void player_app_clear_save_export_notices(PlayerApp *app);
 /* The end of a request for disc_id with the host's result (requested and started filled in;
    stale is taken from the app). DONE makes the running copy disc_id's last confirmed copy,

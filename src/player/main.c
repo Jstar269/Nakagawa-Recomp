@@ -926,7 +926,7 @@ static void player_poll_save_export(PlayerApp *app) {
                                                 sizeof(error));
         if (result != PLAYER_SAVES_DONE) {
             s_export_snapshot[0] = '\0';
-            player_app_save_export_notice(app, s_export_disc,
+            player_app_save_export_failed(app, s_export_disc,
                                           result == PLAYER_SAVES_NOTHING
                                               ? PLAYER_SAVE_EXPORT_NOTE_NEUTRAL
                                               : PLAYER_SAVE_EXPORT_NOTE_WARNING,
