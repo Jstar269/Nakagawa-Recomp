@@ -9535,21 +9535,30 @@ static void test_small_text_colours(void) {
         CHECK(enhanced_contrast(theme.muted, theme.surface_raised) >= 4.5,
               "achievement text reaches 4.5:1 on the card");
 
-        /* Lay out the credits, then scroll to the note at the end. */
-        for (int frame = 0; frame < 2; ++frame) {
-            credits.scroll_set = frame != 0;
+        /* Love All opens after another page, as in the launcher, and the host asks for the
+           end of the credits on every frame after the first. After another page the list's
+           size is known only once the page has drawn twice, so the third frame shows the note
+           at the end. */
+        credits.scroll_set = false;
+        for (int frame = 0; frame < 3; ++frame) {
             nk_ui_begin(ui, 0.0);
             (void)player_ui_screen_love_all(ui, &credits);
             draw = end_frame(ui);
+            credits.scroll_set = true;
         }
+        NkUiScrollState list;
+        CHECK(nk_ui_scroll_state(ui, player_ui_love_all_list_id(), &list) && list.max_offset > 0.0f &&
+                  list.offset == list.max_offset,
+              "Love All's credits scroll to their end");
         const NkUiDrawCmd *note = find_command(draw, NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x00A00Du),
                                                NK_UI_DRAW_TEXT, 0u);
-        CHECK(note != NULL && note->rgba_pm == theme.paper, "Love All credits note uses paper text");
-        if (note != NULL) {
-            double wave = (enhanced_luminance(note->rgba_pm) + 0.05) / (NK_UI_WAVES_LUMINANCE_MAX + 0.05);
-            CHECK(enhanced_contrast(note->rgba_pm, theme.surface) >= 4.5 && wave >= 4.5,
-                  "Love All credits note reaches 4.5:1 on the ground and the brightest wave");
-        }
+        /* A missing note fails every check below: no colour reaches 4.5:1. */
+        uint32_t note_rgba = note != NULL ? note->rgba_pm : 0u;
+        CHECK(note != NULL, "Love All draws its credits note at the end of the credits");
+        CHECK(note_rgba == theme.paper, "Love All credits note uses paper text");
+        double wave = (enhanced_luminance(note_rgba) + 0.05) / (NK_UI_WAVES_LUMINANCE_MAX + 0.05);
+        CHECK(enhanced_contrast(note_rgba, theme.surface) >= 4.5 && wave >= 4.5,
+              "Love All credits note reaches 4.5:1 on the ground and the brightest wave");
         nk_ui_destroy(ui);
     }
 }
