@@ -45,6 +45,7 @@ typedef struct {
     float image_alpha;      /* how far the image has faded in, 0..1 */
     bool toggle_on;
     bool toggle_disabled;
+    bool toggle_held;       /* pressed and not yet released */
 } NkUiCustomSlot;
 
 /* A picture's fade: art that reaches a place already on screen eases in over
@@ -1687,6 +1688,7 @@ void nk_ui_toggle_content(NkUi *ui, NkUiId id, const char *label, bool on, bool 
     slot->kind = NK_UI_CUSTOM_SLOT_TOGGLE;
     slot->toggle_on = on;
     slot->toggle_disabled = disabled;
+    slot->toggle_held = !disabled && nk_ui_pressed(ui, id);
     group.direction = NK_UI_LAYOUT_ROW;
     group.width.kind = group.height.kind = NK_UI_SIZE_FIT;
     group.align_y = NK_UI_ALIGN_CENTER;
@@ -1706,8 +1708,10 @@ void nk_ui_toggle_content(NkUi *ui, NkUiId id, const char *label, bool on, bool 
     nk_ui_end_container(ui);
 }
 
+/* A held switch answers as a held primary button does: an ON track takes the pressed accent,
+   and an OFF track's edge lights up in the knob's tone, until the release changes it. */
 static bool nk_ui_paint_toggle(NkUi *ui, NkUiId id, NkUiRect rect, float density,
-                               bool on, bool disabled) {
+                               bool on, bool disabled, bool held) {
     const NkUiTheme *theme = &ui->theme;
     const int w = nk_ui_round_edge(NK_UI_TOGGLE_WIDTH, density);
     const int h = nk_ui_round_edge(NK_UI_TOGGLE_HEIGHT, density);
@@ -1716,12 +1720,14 @@ static bool nk_ui_paint_toggle(NkUi *ui, NkUiId id, NkUiRect rect, float density
     NkUiRect track = {(float)nk_ui_round_edge(rect.x, density),
                       (float)nk_ui_round_edge(rect.y, density), (float)w, (float)h};
     NkUiRect knob = {track.x + (on ? w - pad - d : pad), track.y + pad, (float)d, (float)d};
-    uint32_t fill = on && !disabled ? theme->accent_dark : theme->line_strong;
+    uint32_t fill = on && !disabled ? (held ? theme->accent_pressed : theme->accent_dark)
+                                    : theme->line_strong;
     uint32_t dot = disabled ? theme->dim : on ? theme->ink : theme->muted;
     if (!nk_ui_draw_add_rect(&ui->draw, track, 1.0f, NK_UI_RADIUS_PILL, fill, id)) return false;
     if (!on || disabled) {
         float radii[4] = {NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL};
-        uint32_t edge = disabled ? theme->selected_neutral_edge_dimmed : theme->selected_neutral_edge;
+        uint32_t edge = disabled ? theme->selected_neutral_edge_dimmed
+                        : held ? theme->muted : theme->selected_neutral_edge;
         if (!nk_ui_draw_add_border_corners(&ui->draw, track, 1.0f, NK_UI_BORDER_HAIRLINE,
                                             radii, edge, id)) return false;
     }
@@ -1946,7 +1952,8 @@ static bool nk_ui_paint_custom(void *user, void *data, NkUiRect rect, float dens
         return true;
     }
     if (slot->kind == NK_UI_CUSTOM_SLOT_TOGGLE) {
-        return nk_ui_paint_toggle(ui, element_id, rect, density, slot->toggle_on, slot->toggle_disabled);
+        return nk_ui_paint_toggle(ui, element_id, rect, density, slot->toggle_on, slot->toggle_disabled,
+                                  slot->toggle_held);
     }
     if (slot->kind == NK_UI_CUSTOM_SLOT_PROMPT) {
         return nk_ui_prompt_draw(&ui->draw, &slot->prompt, rect, density, element_id);
@@ -2237,11 +2244,19 @@ void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId u
     entry.scroller = ui->open_scroller;
     entry.up = up;
     entry.down = down;
+    entry.left = 0u;
+    entry.right = 0u;
     (void)nk_ui_focus_register(ui->focus_graph, &entry);
     /* Controls that may not take default focus, disabled ones included, do
        not use up the default. */
     if ((entry.flags & NK_UI_FOCUS_DEFAULT) != 0u) {
         ++ui->focus_entry_count;
+    }
+}
+
+void nk_ui_focus_beside(NkUi *ui, NkUiId id, NkUiId left, NkUiId right) {
+    if (ui != NULL && ui->focus_graph != NULL) {
+        (void)nk_ui_focus_link_beside(ui->focus_graph, id, left, right);
     }
 }
 

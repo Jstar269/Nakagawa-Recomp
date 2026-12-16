@@ -9631,8 +9631,13 @@ static void test_settings_switch_focus(int w, int h, int pct, bool contrast) {
         NkUiRect rect = {0};
         const bool located = nk_ui_element_rect(ui, id, &rect);
         NkUiPixelRect box = nk_ui_round_rect(rect, scale.density);
-        CHECK(located && track && box.y1 - box.y0 >= 44,
-              "switch target is at least 44 device pixels high");
+        /* The switch takes the place of the small button the row had (#4530 picture review):
+           its target is that button's box, as wide and as high as Scaling's below it. */
+        NkUiRect button = {0};
+        CHECK(located && track && nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_SCALING, &button) &&
+                  fabsf(rect.x - button.x) < 0.01f && fabsf(rect.w - button.w) < 0.01f &&
+                  fabsf(rect.h - button.h) < 0.01f,
+              "switch target is the small button's box the row had");
         /* A rounded border is several straight strips and corners. */
         bool left = false, right = false, top = false, bottom = false;
         for (uint32_t k = 0; draw && k < draw->ncmd; ++k) {
@@ -9844,6 +9849,264 @@ static void test_settings_main_rows_stay_level(int w, int h, int pct) {
     }
 }
 
+/* #4530: a switch takes the place of a button and changes nothing else about the page. Every
+   row, control, caption line and page button of the main Settings page, and the heading, sit
+   where origin/main put them when VSync, the fullscreen rows, Menu sounds and the music rows
+   were buttons, and the page opens at the same scroll position with the same length to scroll.
+   The numbers are origin/main's own (9726b8647): its tree, built with this file's text backend
+   and settings_main_ui's model, focus on Resolution, four frames; rects in device pixels
+   (x0, y0, x1, y1), a text's from its drawn run. */
+typedef struct { NkUiId id; int x0, y0, x1, y1; } SettingsMainPlace;
+#define SETTINGS_MAIN_PLACES 50
+static const struct {
+    int w, h, pct;
+    float max_scroll;
+    SettingsMainPlace at[SETTINGS_MAIN_PLACES];
+} k_settings_main_places[] = {
+    {1280, 720, 100, 105.0f, {
+        {0x63001000u, 120, 96, 248, 128}, {0x63001001u, 120, 132, 708, 153}, {0x63000024u, 120, 169, 632, 649},
+        {0x63000025u, 648, 169, 1160, 649}, {0x63001010u, 140, 185, 166, 199}, {0x63001020u, 668, 185, 785, 199},
+        {0x63000100u, 140, 207, 612, 241}, {0x63000108u, 140, 249, 612, 283}, {0x6300010Cu, 140, 291, 612, 325},
+        {0x63000110u, 140, 333, 612, 367}, {0x63000130u, 140, 375, 612, 409}, {0x63000144u, 140, 417, 612, 451},
+        {0x63000114u, 668, 207, 1140, 241}, {0x63000118u, 668, 249, 1140, 283}, {0x6300011Cu, 668, 291, 1140, 325},
+        {0x63000120u, 668, 333, 1140, 367}, {0x63000124u, 668, 375, 1140, 409}, {0x63000128u, 668, 417, 1140, 451},
+        {0x63000138u, 668, 459, 1140, 493}, {0x6300013Cu, 668, 501, 1140, 535}, {0x63000140u, 668, 543, 1140, 577},
+        {0x004501u, 352, 207, 612, 241}, {0x004503u, 352, 249, 612, 283}, {0x004504u, 352, 291, 612, 325},
+        {0x004505u, 352, 333, 612, 367}, {0x004541u, 352, 375, 612, 409}, {0x0045BAu, 352, 417, 383, 451},
+        {0x0045BBu, 459, 417, 489, 451}, {0x004506u, 880, 207, 911, 241}, {0x004507u, 987, 207, 1017, 241},
+        {0x00450Au, 880, 249, 1140, 283}, {0x00452Cu, 880, 291, 1140, 325}, {0x004508u, 880, 333, 1140, 367},
+        {0x00450Bu, 880, 375, 1140, 409}, {0x004520u, 880, 417, 1140, 451}, {0x004557u, 880, 459, 1140, 493},
+        {0x004558u, 880, 501, 911, 535}, {0x004559u, 987, 501, 1017, 535}, {0x00455Eu, 880, 543, 1140, 577},
+        {0x63001021u, 668, 585, 863, 604}, {0x63001022u, 668, 612, 766, 631}, {0x00450Cu, 120, 665, 184, 709},
+        {0x00450Du, 196, 665, 372, 709}, {0x00450Eu, 384, 665, 553, 709}, {0x00451Au, 565, 665, 748, 709},
+        {0x00451Du, 760, 665, 859, 709}, {0x004550u, 871, 665, 1005, 709}, {0x004553u, 120, 725, 268, 769},
+        {0x004554u, 280, 725, 379, 769}, {0x004529u, 391, 725, 518, 769},
+    }},
+    {960, 540, 100, 105.0f, {
+        {0x63001000u, 90, 72, 190, 96}, {0x63001001u, 90, 99, 552, 115}, {0x63000024u, 90, 127, 474, 487},
+        {0x63000025u, 486, 127, 870, 487}, {0x63001010u, 105, 139, 125, 149}, {0x63001020u, 501, 139, 591, 149},
+        {0x63000100u, 105, 155, 459, 181}, {0x63000108u, 105, 187, 459, 212}, {0x6300010Cu, 105, 218, 459, 244},
+        {0x63000110u, 105, 250, 459, 275}, {0x63000130u, 105, 281, 459, 307}, {0x63000144u, 105, 313, 459, 338},
+        {0x63000114u, 501, 155, 855, 181}, {0x63000118u, 501, 187, 855, 212}, {0x6300011Cu, 501, 218, 855, 244},
+        {0x63000120u, 501, 250, 855, 275}, {0x63000124u, 501, 281, 855, 307}, {0x63000128u, 501, 313, 855, 338},
+        {0x63000138u, 501, 344, 855, 370}, {0x6300013Cu, 501, 376, 855, 401}, {0x63000140u, 501, 407, 855, 433},
+        {0x004501u, 264, 155, 459, 181}, {0x004503u, 264, 187, 459, 212}, {0x004504u, 264, 218, 459, 244},
+        {0x004505u, 264, 250, 459, 275}, {0x004541u, 264, 281, 459, 307}, {0x0045BAu, 264, 313, 286, 338},
+        {0x0045BBu, 343, 313, 365, 338}, {0x004506u, 660, 155, 682, 181}, {0x004507u, 739, 155, 761, 181},
+        {0x00450Au, 660, 187, 855, 212}, {0x00452Cu, 660, 218, 855, 244}, {0x004508u, 660, 250, 855, 275},
+        {0x00450Bu, 660, 281, 855, 307}, {0x004520u, 660, 313, 855, 338}, {0x004557u, 660, 344, 855, 370},
+        {0x004558u, 660, 376, 682, 401}, {0x004559u, 739, 376, 761, 401}, {0x00455Eu, 660, 407, 855, 433},
+        {0x63001021u, 501, 439, 651, 453}, {0x63001022u, 501, 459, 576, 473}, {0x00450Cu, 90, 499, 139, 532},
+        {0x00450Du, 148, 499, 285, 532}, {0x00450Eu, 294, 499, 425, 532}, {0x00451Au, 434, 499, 577, 532},
+        {0x00451Du, 586, 499, 662, 532}, {0x004550u, 671, 499, 776, 532}, {0x004553u, 90, 544, 205, 577},
+        {0x004554u, 214, 544, 291, 577}, {0x004529u, 300, 544, 398, 577},
+    }},
+    {960, 540, 150, 191.0f, {
+        {0x63001000u, 90, 72, 234, 108}, {0x63001001u, 90, 111, 762, 135}, {0x63000024u, 90, 147, 474, 551},
+        {0x63000025u, 486, 147, 870, 551}, {0x63001010u, 105, 159, 137, 175}, {0x63001020u, 501, 159, 645, 175},
+        {0x63000100u, 105, 181, 459, 206}, {0x63000108u, 105, 212, 459, 238}, {0x6300010Cu, 105, 244, 459, 269},
+        {0x63000110u, 105, 275, 459, 301}, {0x63000130u, 105, 307, 459, 332}, {0x63000144u, 105, 338, 459, 364},
+        {0x63000114u, 501, 181, 855, 206}, {0x63000118u, 501, 212, 855, 262}, {0x6300011Cu, 501, 268, 855, 293},
+        {0x63000120u, 501, 299, 855, 325}, {0x63000124u, 501, 331, 855, 356}, {0x63000128u, 501, 362, 855, 388},
+        {0x63000138u, 501, 394, 855, 419}, {0x6300013Cu, 501, 425, 855, 451}, {0x63000140u, 501, 457, 855, 482},
+        {0x004501u, 264, 181, 459, 206}, {0x004503u, 264, 212, 459, 238}, {0x004504u, 264, 244, 459, 269},
+        {0x004505u, 264, 275, 459, 301}, {0x004541u, 264, 307, 459, 332}, {0x0045BAu, 264, 338, 289, 364},
+        {0x0045BBu, 346, 338, 371, 364}, {0x004506u, 660, 181, 685, 206}, {0x004507u, 742, 181, 767, 206},
+        {0x00450Au, 660, 224, 855, 250}, {0x00452Cu, 660, 268, 855, 293}, {0x004508u, 660, 299, 855, 325},
+        {0x00450Bu, 660, 331, 855, 356}, {0x004520u, 660, 362, 855, 388}, {0x004557u, 660, 394, 855, 419},
+        {0x004558u, 660, 425, 685, 451}, {0x004559u, 742, 425, 767, 451}, {0x00455Eu, 660, 457, 855, 482},
+        {0x63001021u, 501, 488, 726, 510}, {0x63001022u, 501, 516, 614, 538}, {0x00450Cu, 90, 563, 149, 596},
+        {0x00450Du, 158, 563, 345, 596}, {0x00450Eu, 354, 563, 533, 596}, {0x00451Au, 542, 563, 737, 596},
+        {0x00451Du, 746, 563, 845, 596}, {0x004550u, 90, 608, 229, 641}, {0x004553u, 238, 608, 393, 641},
+        {0x004554u, 402, 608, 501, 641}, {0x004529u, 510, 608, 641, 641},
+    }},
+    {640, 480, 150, 0.0f, {
+        {0x63001000u, 60, 48, 160, 72}, {0x63001001u, 60, 74, 522, 90}, {0x63000024u, 60, 98, 316, 368},
+        {0x63000025u, 324, 98, 580, 368}, {0x63001010u, 70, 106, 90, 117}, {0x63001020u, 334, 106, 424, 117},
+        {0x63000100u, 70, 121, 306, 138}, {0x63000108u, 70, 142, 306, 159}, {0x6300010Cu, 70, 163, 306, 180},
+        {0x63000110u, 70, 184, 306, 201}, {0x63000130u, 70, 205, 306, 222}, {0x63000144u, 70, 226, 306, 243},
+        {0x63000114u, 334, 121, 570, 138}, {0x63000118u, 334, 142, 570, 175}, {0x6300011Cu, 334, 179, 570, 196},
+        {0x63000120u, 334, 200, 570, 217}, {0x63000124u, 334, 221, 570, 238}, {0x63000128u, 334, 242, 570, 259},
+        {0x63000138u, 334, 263, 570, 280}, {0x6300013Cu, 334, 284, 570, 301}, {0x63000140u, 334, 305, 570, 322},
+        {0x004501u, 176, 121, 306, 138}, {0x004503u, 176, 142, 306, 159}, {0x004504u, 176, 163, 306, 180},
+        {0x004505u, 176, 184, 306, 201}, {0x004541u, 176, 205, 306, 222}, {0x0045BAu, 176, 226, 192, 243},
+        {0x0045BBu, 230, 226, 246, 243}, {0x004506u, 440, 121, 456, 138}, {0x004507u, 494, 121, 510, 138},
+        {0x00450Au, 440, 150, 570, 167}, {0x00452Cu, 440, 179, 570, 196}, {0x004508u, 440, 200, 570, 217},
+        {0x00450Bu, 440, 221, 570, 238}, {0x004520u, 440, 242, 570, 259}, {0x004557u, 440, 263, 570, 280},
+        {0x004558u, 440, 284, 456, 301}, {0x004559u, 494, 284, 510, 301}, {0x00455Eu, 440, 305, 570, 322},
+        {0x63001021u, 334, 326, 484, 340}, {0x63001022u, 334, 344, 409, 359}, {0x00450Cu, 60, 376, 100, 398},
+        {0x00450Du, 106, 376, 234, 398}, {0x00450Eu, 240, 376, 363, 398}, {0x00451Au, 369, 376, 502, 398},
+        {0x00451Du, 508, 376, 576, 398}, {0x004550u, 60, 406, 155, 428}, {0x004553u, 161, 406, 267, 428},
+        {0x004554u, 273, 406, 341, 428}, {0x004529u, 347, 406, 436, 428},
+    }},
+};
+
+static void test_settings_main_keeps_main_layout(void) {
+    for (size_t s = 0; s < sizeof(k_settings_main_places) / sizeof(k_settings_main_places[0]); ++s) {
+        const int w = k_settings_main_places[s].w, h = k_settings_main_places[s].h;
+        const int pct = k_settings_main_places[s].pct;
+        NkUiTextBackend text = screen_test_text_backend();
+        PlayerUiSettingsModel model;
+        NkUiScrollState state = {0};
+        float density = 1.0f;
+        NkUi *ui = settings_main_ui(w, h, pct, &model, &text, &density);
+        CHECK(ui != NULL, "create the Settings page to measure");
+        if (!ui) continue;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, &model);
+        const NkUiDrawList *draw = end_frame(ui);
+        if (!nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000020u), &state) ||
+            state.offset != 0.0f ||
+            fabsf(state.max_offset - k_settings_main_places[s].max_scroll) > 0.5f) {
+            fprintf(stderr, "FAIL: %dx%d at %d%%: the page opens at %.2f of %.2f, main at 0 of %.0f\n",
+                    w, h, pct, state.offset, state.max_offset, k_settings_main_places[s].max_scroll);
+            ++failures;
+        }
+        for (int i = 0; i < SETTINGS_MAIN_PLACES; ++i) {
+            const SettingsMainPlace *want = &k_settings_main_places[s].at[i];
+            SettingsMainPlace got = {want->id, -1, -1, -1, -1};
+            NkUiRect rect = {0};
+            if (nk_ui_element_rect(ui, want->id, &rect)) {
+                NkUiPixelRect p = nk_ui_round_rect(rect, density);
+                got.x0 = p.x0; got.y0 = p.y0; got.x1 = p.x1; got.y1 = p.y1;
+            } else {
+                const NkUiDrawCmd *run = find_command(draw, want->id, NK_UI_DRAW_TEXT, 0u);
+                if (run) {
+                    got.x0 = (int)run->bounds[0]; got.y0 = (int)run->bounds[1];
+                    got.x1 = (int)run->bounds[2]; got.y1 = (int)run->bounds[3];
+                }
+            }
+            if (got.x0 != want->x0 || got.y0 != want->y0 || got.x1 != want->x1 || got.y1 != want->y1) {
+                fprintf(stderr, "FAIL: %dx%d at %d%%: 0x%08X at %d,%d-%d,%d, main %d,%d-%d,%d\n", w, h,
+                        pct, (unsigned)want->id, got.x0, got.y0, got.x1, got.y1, want->x0, want->y0,
+                        want->x1, want->y1);
+                ++failures;
+            }
+        }
+        nk_ui_destroy(ui);
+    }
+}
+
+/* #4530 review: after a walk down to the page buttons, which scrolls the page where it is
+   longer than the window, and back up to Resolution, Right and Left keep to the first row
+   (Game volume - and back) and Confirm changes the resolution; focus never leaves the cards
+   for the top bar's SETTINGS tab, whose Confirm would close the page. */
+static void test_settings_main_walk_back_keeps_the_row(int w, int h, int pct) {
+    static const NkUiNavDir walk[] = {NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN,
+                                      NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_UP, NK_UI_DIR_UP,
+                                      NK_UI_DIR_UP, NK_UI_DIR_UP, NK_UI_DIR_UP, NK_UI_DIR_UP};
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiSettingsModel model;
+    NkUi *ui = settings_main_ui(w, h, pct, &model, &text, NULL);
+    NkUiId seen[16] = {0};
+    size_t n = 0;
+    CHECK(ui != NULL, "create the Settings page to walk");
+    if (!ui) return;
+    for (size_t i = 0; i < sizeof(walk) / sizeof(walk[0]) + 2u; ++i) {
+        push_nav(ui, i < sizeof(walk) / sizeof(walk[0]) ? walk[i]
+                     : i == sizeof(walk) / sizeof(walk[0]) ? NK_UI_DIR_RIGHT : NK_UI_DIR_LEFT);
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_settings(ui, &model);
+            (void)end_frame(ui);
+        }
+        if (n < sizeof(seen) / sizeof(seen[0])) seen[n++] = nk_ui_focused(ui);
+    }
+    NkUiEvent activate = {0};
+    activate.type = NK_UI_EV_ACTIVATE;
+    activate.down = true;
+    nk_ui_push_event(ui, &activate);
+    nk_ui_begin(ui, 0.0);
+    PlayerUiAction action = player_ui_screen_settings(ui, &model);
+    (void)end_frame(ui);
+    const bool below = seen[5] == PLAYER_UI_ID_SETTINGS_DONE || seen[5] == PLAYER_UI_ID_SETTINGS_ONLINE ||
+                       seen[5] == PLAYER_UI_ID_SETTINGS_NOTICES;
+    if (!below || seen[11] != PLAYER_UI_ID_SETTINGS_RESOLUTION ||
+        seen[12] != PLAYER_UI_ID_SETTINGS_VOLUME_DOWN || seen[13] != PLAYER_UI_ID_SETTINGS_RESOLUTION ||
+        !settings_op_is(action, PLAYER_UI_SETTINGS_CYCLE_RESOLUTION)) {
+        fprintf(stderr, "FAIL: %dx%d at %d%%: walk down and back, Right, Left, Confirm:", w, h, pct);
+        for (size_t i = 0; i < n; ++i) fprintf(stderr, " %X", (unsigned)seen[i]);
+        fprintf(stderr, " then action %d op %d\n", (int)action.kind, (int)action.primary);
+        ++failures;
+    }
+    nk_ui_destroy(ui);
+}
+
+/* A held switch's track as the held press paints it: ON takes the pressed accent, as a held
+   primary button's fill does, and OFF lights its edge in the knob's tone. The knob and the
+   word keep the stored state until the release. */
+static void check_held_switch(const NkUiDrawList *draw, NkUiId id, bool on) {
+    const NkUiTheme *theme = nk_ui_theme_n1();
+    const NkUiId track_id = nk_ui_child_id(id, 4u);
+    const NkUiDrawCmd *track = find_command(draw, track_id, NK_UI_DRAW_RECTANGLE,
+                                            on ? theme->accent_pressed : theme->line_strong);
+    const NkUiDrawCmd *knob = find_command(draw, nk_ui_child_id(track_id, 1u), NK_UI_DRAW_RECTANGLE,
+                                           on ? theme->ink : theme->muted);
+    const NkUiDrawCmd *word = find_command(draw, id, NK_UI_DRAW_TEXT, on ? theme->paper : theme->muted);
+    char label[16] = "";
+    CHECK(track && knob && word && draw_text_of(draw, id, label, sizeof(label)) &&
+              strcmp(label, on ? "ON" : "OFF") == 0 &&
+              (on ? knob->bounds[0] + knob->bounds[2] > track->bounds[0] + track->bounds[2]
+                  : knob->bounds[0] + knob->bounds[2] < track->bounds[0] + track->bounds[2]),
+          "a held switch keeps its word and knob for the stored state");
+    if (on) {
+        CHECK(!find_command(draw, track_id, NK_UI_DRAW_RECTANGLE, theme->accent_dark) &&
+                  theme->accent_pressed != theme->accent_dark,
+              "a held ON switch's track takes the pressed accent of a held primary button");
+    } else {
+        CHECK(find_command(draw, track_id, NK_UI_DRAW_BORDER, theme->muted) &&
+                  !find_command(draw, track_id, NK_UI_DRAW_BORDER, theme->selected_neutral_edge),
+              "a held OFF switch's track edge lights up in the knob's tone");
+    }
+}
+
+/* #4530 picture review P4: the held cue reads as clearly as a held primary button's, for an
+   ON and an OFF switch (VSync and Game fullscreen), with the mouse and with touch. */
+static void test_settings_switch_held_cue(int w, int h, int pct) {
+    static const NkUiId ids[] = {PLAYER_UI_ID_SETTINGS_VSYNC, PLAYER_UI_ID_SETTINGS_FULLSCREEN};
+    for (int touch = 0; touch < 2; ++touch) {
+        for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+            NkUiTextBackend text = screen_test_text_backend();
+            PlayerUiSettingsModel model;
+            NkUiPrefs prefs = {0};
+            NkUiEvent press = {0};
+            NkUiRect rect = {0};
+            NkUi *ui = settings_main_ui(w, h, pct, &model, &text, NULL);
+            CHECK(ui != NULL, "create the Settings page for a held switch");
+            if (!ui) return;
+            prefs.reduce_motion = true;
+            prefs.touch = touch != 0;
+            nk_ui_set_prefs(ui, &prefs);
+            CHECK(nk_ui_element_rect(ui, ids[i], &rect), "the switch is laid out");
+            press.type = NK_UI_EV_POINTER;
+            press.x = rect.x + rect.w * 0.5f;
+            press.y = rect.y + rect.h * 0.5f;
+            press.down = true;
+            nk_ui_push_event(ui, &press);
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                const NkUiDrawList *draw = end_frame(ui);
+                CHECK(nk_ui_pressed(ui, ids[i]), "the switch is held");
+                check_held_switch(draw, ids[i], ids[i] == PLAYER_UI_ID_SETTINGS_VSYNC);
+            }
+            press.down = false;
+            nk_ui_push_event(ui, &press);
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                const NkUiDrawList *draw = end_frame(ui);
+                /* Released: back to the rest look of the stored state. */
+                if (frame == 1) {
+                    check_switch(draw, ids[i], ids[i] == PLAYER_UI_ID_SETTINGS_VSYNC, false,
+                                 nk_ui_density(ui));
+                }
+            }
+            nk_ui_destroy(ui);
+        }
+    }
+}
+
 /* #4530: a switch held down shows the pressed ground and keeps its state (the ON word,
    the knob to the right, no solid accent fill), and the release changes it once. */
 static void test_settings_switch_held_press(int w, int h, int pct, bool touch) {
@@ -9877,7 +10140,7 @@ static void test_settings_switch_held_press(int w, int h, int pct, bool touch) {
                   !find_command(draw, id, NK_UI_DRAW_RECTANGLE, theme->accent_dark) &&
                   !find_command(draw, id, NK_UI_DRAW_RECTANGLE, theme->accent_pressed),
               "a held ON switch shows the pressed ground, not a solid accent fill");
-        check_switch(draw, id, true, false, density);
+        check_held_switch(draw, id, true);
     }
     CHECK(toggles == 0, "holding the switch down changes nothing yet");
     press.down = false;
@@ -9901,10 +10164,17 @@ static void test_settings_main_page_keeps_its_shape(void) {
         test_settings_switch_held_press(sizes[i].w, sizes[i].h, sizes[i].pct, false);
         test_settings_switch_held_press(sizes[i].w, sizes[i].h, sizes[i].pct, true);
     }
-    /* The smallest window at the design text size fits the whole page without its heading
-       (the fit checks in test_settings_pages); its rows stay level all the same. */
+    /* The smallest window at the design text size: its cards open whole and the page buttons
+       scroll into view, as on main; Left and Right keep to the row beside all the same. */
     test_settings_main_rows_stay_level(960, 540, 100);
     test_settings_switch_held_press(960, 540, 100, false);
+    test_settings_main_keeps_main_layout();
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        test_settings_main_walk_back_keeps_the_row(sizes[i].w, sizes[i].h, sizes[i].pct);
+        test_settings_switch_held_cue(sizes[i].w, sizes[i].h, sizes[i].pct);
+    }
+    test_settings_main_walk_back_keeps_the_row(960, 540, 100);
+    test_settings_switch_held_cue(960, 540, 100);
 }
 
 static void test_wizard_summary_fits_the_card(void) {

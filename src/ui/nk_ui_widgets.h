@@ -26,6 +26,10 @@ void nk_ui_register_button(NkUi *ui, NkUiId id, uint32_t flags);
    disabled, pointer-only or in another focus scope. */
 void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId up,
                                    NkUiId down);
+/* After `id` registers this frame, names where a left and a right move from it land (0: the
+   nearest control that way, as usual), on the same terms as up and down above: two columns
+   of rows pair a row with the one beside it even where a wrapped name sets them unevenly. */
+void nk_ui_focus_beside(NkUi *ui, NkUiId id, NkUiId left, NkUiId right);
 bool nk_ui_button_focused(const NkUi *ui, NkUiId id);
 /* The pointer is over control `id` and was the last input (a key or a pad button
    hides hover until the pointer moves). A control under a dialog, or a disabled

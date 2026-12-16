@@ -188,7 +188,16 @@ bool nk_ui_toggle(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flag
     bool focused = nk_ui_button_focused(ui, id);
     NkUiSizing width = (flags & NK_UI_BUTTON_GROW) ? nk_ui_grow()
                                                   : nk_ui_fixed(nk_ui_toggle_width(ui, label));
-    NkUiLayout box = nk_ui_row(width, nk_ui_fixed(nk_ui_toggle_height(ui)), 0.0f);
+    float height = nk_ui_toggle_height(ui);
+    if ((flags & NK_UI_BUTTON_SMALL) != 0u) {
+        /* In place of a small button (a row of them on Settings): its box exactly, so the
+           page keeps its rows. */
+        NkUiLayout button;
+        NkUiStyle look;
+        nk_ui_button_configuration(ui, flags, &button, &look);
+        height = button.height.value;
+    }
+    NkUiLayout box = nk_ui_row(width, nk_ui_fixed(height), 0.0f);
     NkUiStyle style = nk_ui_fill(disabled ? 0u : nk_ui_pressed(ui, id) ? theme->pressed
                                   : focused || nk_ui_hovered(ui, id) ? theme->surface_high : 0u,
                                   0u, NK_UI_RADIUS_CONTROL);

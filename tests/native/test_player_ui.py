@@ -7065,6 +7065,25 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(settings.get("present_scaling"), "integer")
                 self.assertIs(settings.get("fullscreen", False), False)
 
+    def test_next_ui_settings_walk_back_keeps_the_first_row(self) -> None:
+        """#4530 review: down to the page buttons (which scrolls a page longer than the
+        window) and back up to Resolution, then Right and Left: Game volume - and back to
+        Resolution, never the top bar's SETTINGS tab, so Return changes the resolution and
+        Settings stays open."""
+        focus = self.SETTINGS_FOCUS
+        keys = (("WAIT_MS=100",) + ("KEY_DOWN",) * 6 + ("KEY_UP",) * 6 +
+                ("KEY_RIGHT", "KEY_LEFT", "KEY_RETURN", "WAIT_MS=100"))
+        for size in ({"settings": {"text_size": 150}, "width": 640, "height": 480},
+                     {"settings": {"text_size": 150}, "width": 960, "height": 540},
+                     {"settings": {"text_size": 150}, "width": 1280, "height": 720},
+                     {"width": 960, "height": 540}):
+            with self.subTest(**{k: v for k, v in size.items() if k != "settings"},
+                              text=size.get("settings", {"text_size": 100})):
+                run = self.next_ui_run("settings", keys, **size)
+                self.assertEqual([view for view, _ in self.screens(run)], ["settings"])
+                self.assertEqual(self.focus_trail(run)[-3:],
+                                 [focus["resolution"], str(0x4506), focus["resolution"]])
+
     # The launcher's classic cheat code (src/player/ui/launcher_secret.h): Up, Up, Down, Down,
     # Left, Right, Left, Right, then the launcher's Back and Select, on the keyboard or a pad.
     SECRET_KEYS = ("KEY_UP", "KEY_UP", "KEY_DOWN", "KEY_DOWN", "KEY_LEFT", "KEY_RIGHT",

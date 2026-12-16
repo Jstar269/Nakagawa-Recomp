@@ -783,8 +783,11 @@ sits immediately before a 46 x 26 pill at the right of the control area. Its rou
 
 Both the word and the knob position identify the state without colour. The knob changes ends immediately,
 including with Reduce motion. Interface size scales the track and knob. Text size scales only the label.
-The full control area remains a single target at least 44 device pixels high. The focus ring encloses that
-area, including the word. High contrast (also Automatic with a Windows contrast theme) keeps the same
+The full control area is a single target: at least 44 device pixels high where a switch stands on its own,
+and on the Settings page, where each switch takes the place of a small button, exactly that button's box, so
+the page keeps the rows, heading and page buttons it had. The focus ring encloses that area, including the
+word. Held down, the control shows the `pressed` ground and its track answers as a held primary button does:
+an ON track turns `accent_pressed` and an OFF track's edge turns `muted`; the release changes the state once. High contrast (also Automatic with a Windows contrast theme) keeps the same
 switch colours and draws the 4 px white focus ring between 2 px black keylines. Touch hides the focus ring.
 Choices with more states, including Automatic, keep their buttons.
 
@@ -792,8 +795,9 @@ The SETTINGS tab (#1302) has two cards. GAME contains Resolution, VSync, Game fu
 and Auto save backups (Off or 1–20 backups per game). LAUNCHER AND SOUND contains Game volume, Launcher
 fullscreen, Accessibility, Menu sounds, Controls, Check for updates, Launcher music, Music volume and Game page
 music, then the controller and saves folder captions. CHECK FOR UPDATES opens the Updates card and asks GitHub
-(see [network use](SETUP.md#network-use)). A row and the row beside it in the other card share one height (the
-taller of a switch and a wrapped name), so the cards stay level and Left and Right reach the row beside.
+(see [network use](SETUP.md#network-use)). Left and Right go to the row beside in the other card, which each
+row names (`nk_ui_focus_beside`): a name that wraps at a larger text size sets the two cards' rows unevenly, and
+the page may have scrolled that row out of view, yet the move never lands on the row above or on the top bar.
 Below the cards are DONE (saves and returns to the Library), ONLINE AND DEVELOPER,
 THIRD-PARTY NOTICES and BUILD TOOLS AND CACHE (#1306: the share libraries switch, CLEAR SHARED LIBRARY CACHE and
 REMOVE BUILD TOOLS); the online options, the notices, build tools and cache and the removal check are dialog cards.
@@ -941,8 +945,8 @@ paragraphs in the existing wrapping and scrolling detail panel. These are sessio
 edits to the saved preset, and a fresh launch clears them. A title's explicit off switch and
 Authentic mode suppress a refusal note for an unrequested part.
 Left and Right change a focused value, while Q and E or the controller shoulders switch Enhanced tabs. Every change is saved as it is made. Below a 680 px tall window the `SETTINGS` heading is left out (the tab names the
-page). A window smaller than the design size at the design text size (960 x 540 at 100%) also leaves it out and
-tightens the gaps, so the whole page fits there; at a larger text size the page scrolls with its heading. The proposed whole-Settings tabbed layout below remains a design that is not built:
+page). At 960 x 540 with 100% text both cards open whole and the page buttons under them come into view as the
+page scrolls (moving focus to them scrolls it); a larger text size also scrolls the cards' last rows. The proposed whole-Settings tabbed layout below remains a design that is not built:
 
 - Top bar with SETTINGS active; `SETTINGS` in `DISPLAY`; a tab row (`LABEL`, 10/12 px padding, 3 px accent rule
   under the active tab, `line` underneath): DISPLAY, AUDIO, CONTROLS, PATHS AND STORAGE, ACCESSIBILITY, ABOUT.
@@ -1566,7 +1570,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"text": "error", "on": "control", "kind": "text", "roles": ["LABEL", "LABEL_S"], "where": "unsupported pills; a hovered or focused danger button"},
     {"text": "accent_dark", "on": "control", "kind": "text", "roles": ["LABEL"], "where": "ON switch track and a focused item on the overlay's developer pages (overlay_dev.c)"},
     {"text": "paper", "on": "pressed", "kind": "text", "roles": ["LABEL", "TILE_TITLE"], "where": "a pressed secondary button, tab, row or game card"},
-    {"text": "muted", "on": "pressed", "kind": "text", "roles": ["TILE_TITLE", "LABEL_S"], "where": "a pressed game card's muted name or meta word"},
+    {"text": "muted", "on": "pressed", "kind": "text", "roles": ["TILE_TITLE", "LABEL_S"], "where": "a pressed game card's muted name or meta word; a held OFF switch's track edge (the stricter text target covers it)"},
     {"text": "dim", "on": "pressed", "kind": "text", "roles": ["LABEL_S"], "where": "a pressed game card's disc ID"},
     {"text": "ready", "on": "pressed", "kind": "text", "roles": ["LABEL_S"], "where": "a pressed game card's status word"},
     {"text": "warning", "on": "pressed", "kind": "text", "roles": ["LABEL_S"], "where": "a pressed game card's status word"},
@@ -1595,6 +1599,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"text": "focus", "on": "scrim_over_white_frame", "kind": "focus", "where": "the overlay's ring where it meets the scrim over a white game frame"},
     {"text": "hc_ring_white", "on": "hc_keyline", "kind": "focus", "where": "the high-contrast ring between its keylines (nk_ui_focus_ring)"},
     {"text": "muted", "on": "off_track", "kind": "edge", "where": "OFF switch knob"},
+    {"text": "accent_pressed", "on": "pressed", "kind": "edge", "where": "a held ON switch's track"},
     {"text": "accent_dark", "on": "ground", "kind": "edge", "where": "ON switch track"},
     {"text": "selected_neutral_edge", "on": "panel", "kind": "edge", "where": "OFF switch edge"},
     {"text": "selected_neutral_edge", "on": "ground", "kind": "edge", "where": "OFF switch edge and a selected Off or the library's value, against the list (settings_enhanced_chip)"},
