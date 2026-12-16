@@ -3325,7 +3325,7 @@ int      sched_current_thread_stack_range(uint32_t *base_out, uint32_t *size_out
 /* High user-partition blocks, carved from the top of the thread-stack arena (sched.c). At most
  * SR_SCHED_ARENA_HIGH_BLOCK_MAX are live at once (hle_internal.h HLE_MAX_PARTITION_BLOCKS); the
  * arena's free-range table is sized from it. */
-#define SR_SCHED_ARENA_HIGH_BLOCK_MAX 256
+#define SR_SCHED_ARENA_HIGH_BLOCK_MAX 4096
 int      sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_out);
 /* The same, the block's low address rounded down to `align` (a power of two; 1 for none). */
 int      sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t ceiling,

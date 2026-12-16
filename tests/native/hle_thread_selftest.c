@@ -58743,6 +58743,87 @@ static void test_kernel_import_sweep_memory_blocks_and_sdk_alias(void) {
            "sceKernelSetCompiledSdkVersion370 updates shared SDK-version state");
 }
 
+/* #4614: Gran Turismo holds more than 256 memory blocks at once, most of them small High blocks,
+ * and kept retrying the next one, which the runtime refused with 0x800200D9 once its 256 block
+ * records were live, behind a dark screen. A PSP keeps its block records in kernel memory; the
+ * runtime's host table has to hold far more blocks than a game does. 600 live blocks, High as the game takes them and every eighth Low, allocate at
+ * addresses that do not overlap, and freeing them gives the partition back. A request past the
+ * table stops the run by name (counted here) and never answers with a PSP error code, because how
+ * many blocks a PSP allows and what it returns past that are not measured.
+ *
+ * MUTANT: HLE_MAX_PARTITION_BLOCKS back to 256 -- the 257th block stops the run by name (before
+ *   #4614 the memory-block table refused it with 0x80020190 here, the partition table in the game).
+ * MUTANT: memory_block_records_full_stop returns HLE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED -- no stop
+ *   is counted past the table. */
+static void test_memory_blocks_past_256_live(void) {
+    extern void sr_hle_test_partition_reset(void);
+    extern uint32_t sr_hle_test_partition_bump_top(void);
+    enum { NLIVE = 600, BLOCK = 0x500 };
+    static uint32_t uids[NLIVE], addrs[NLIVE];
+    const uint32_t addr_out = FIXTURE_LOW_RAM(0x00280004u);
+    const uint32_t name = FIXTURE_LOW_RAM(0x00280010u);
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;   /* a main image in user RAM, as a game's is */
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    title_hle_write_cstr(name, "test");
+    const uint32_t top_before = sr_hle_test_partition_bump_top();
+
+    int all_allocated = 1;
+    for (int i = 0; i < NLIVE; i++) {
+        const uint32_t type = (i % 8 == 7) ? 0u : 1u;
+        uids[i] = memblock_alloc(name, type, BLOCK, 0u);
+        addrs[i] = uids[i] < 0x80000000u ? memblock_addr(uids[i], addr_out) : 0u;
+        if (addrs[i] == 0u) {
+            if (all_allocated)
+                fprintf(stderr, "  block %d of type %u: 0x%08x\n", i + 1, (unsigned)type, uids[i]);
+            all_allocated = 0;
+            uids[i] = 0u;
+        }
+    }
+    expect(all_allocated, "600 memory blocks are live at once (before #4614 the 257th was refused)");
+    int disjoint = 1;
+    for (int i = 0; i < NLIVE && disjoint; i++)
+        for (int j = i + 1; j < NLIVE; j++)
+            if (addrs[i] && addrs[j] && addrs[i] < addrs[j] + BLOCK && addrs[j] < addrs[i] + BLOCK) {
+                disjoint = 0;
+                break;
+            }
+    expect(disjoint, "no two of the 600 live blocks overlap");
+    int freed = 1;
+    for (int i = 0; i < NLIVE; i++)
+        if (uids[i] && memblock_free(uids[i]) != 0u) freed = 0;
+    expect(freed && sr_hle_test_partition_bump_top() == top_before,
+           "freeing the 600 blocks gives the partition back");
+
+    /* Fill the host table with 0x100-byte High blocks, then ask for one more. */
+    static uint32_t fill[8192];
+    int nfill = 0;
+    uint32_t refused = 0u;
+    const uint32_t stops_before = sr_hle_test_unmodelled_stops();
+    while (nfill < (int)(sizeof(fill) / sizeof(fill[0]))) {
+        const uint32_t uid = memblock_alloc(name, 1u, 0x100u, 0u);
+        if (uid >= 0x80000000u) { refused = uid; break; }
+        fill[nfill++] = uid;
+    }
+    expect(nfill > NLIVE && refused == 0x80020002u &&
+               sr_hle_test_unmodelled_stops() == stops_before + 1u,
+           "past the runtime's block table sceKernelAllocMemoryBlock stops by name, not with a PSP code");
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 2u; cpu.r[5] = name; cpu.r[6] = 1u; cpu.r[7] = 0x100u; cpu.r[8] = 0u;
+    expect(sr_syscall(&cpu, 0x237dbd4fu) == 0x80020002u &&
+               sr_hle_test_unmodelled_stops() == stops_before + 2u,
+           "past the table sceKernelAllocPartitionMemory stops by name too");
+    freed = 1;
+    for (int i = 0; i < nfill; i++)
+        if (memblock_free(fill[i]) != 0u) freed = 0;
+    expect(freed && sr_hle_test_partition_bump_top() == top_before,
+           "freeing the full table gives the partition back");
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
+    sr_hle_test_partition_reset();
+}
+
 /* sceKernelAllocMemoryBlock type 1 (High) in a partition based below the runtime stacks, the layout
  * of this fixture's default image, where the call stopped the run by name (#2640). pspautotests
  * tests/sysmem/memblock.expected at 774dfddc467ae0cbb7d3d8b22fc271f74135cd38, a third-party
@@ -62473,14 +62554,15 @@ static void test_partition_place_inferred_rules(void) {
 /* Audit 2026-11-17 (F-6f7cbaae, F-9331313c): with every partition block record live, a Low
  * request used to take its memory and return a UID it never recorded, whose head address read 0
  * (an FPL or VPL built on it sat at guest address 0). It is now refused before any memory is
- * taken, and every UID handed out names a real block. */
+ * taken, and every UID handed out names a real block. Since #4614 the refusal is a named stop, not
+ * MEMBLOCK_ALLOC_FAILED: the table is the runtime's, and a PSP's own limit is not measured. */
 static void test_partition_low_refused_when_block_records_full(void) {
     extern void sr_hle_test_partition_reset(void);
     extern int sr_hle_test_partition_free_block_count(void);
     extern uint32_t sr_hle_test_partition_heap_ptr(void);
     const uint32_t NID_ALLOC_PART = 0x237dbd4fu, NID_GET_HEAD = 0x9d9a5ba1u,
                    NID_FREE_PART = 0xb6d61d02u;
-    static uint32_t uids[600];
+    static uint32_t uids[8192];
     int n = 0, headless = 0;
     uint32_t refused = 0u, heap_before = 0u;
     int free_before = 0;
@@ -62488,7 +62570,8 @@ static void test_partition_low_refused_when_block_records_full(void) {
     reset_fixture();
     sr_hle_test_partition_reset();
     sr_hle_init();
-    for (int i = 0; i < 600; i++) {
+    const uint32_t stops_before = sr_hle_test_unmodelled_stops();
+    for (int i = 0; i < (int)(sizeof uids / sizeof uids[0]); i++) {
         heap_before = sr_hle_test_partition_heap_ptr();
         free_before = sr_hle_test_partition_free_block_count();
         memset(&cpu, 0, sizeof cpu);
@@ -62501,8 +62584,8 @@ static void test_partition_low_refused_when_block_records_full(void) {
         if (sr_syscall(&cpu, NID_GET_HEAD) == 0u) headless++;
     }
     expect(headless == 0, "every partition block UID handed out has a real head address");
-    expect(refused == 0x800200d9u,
-           "a Low block past the last free block record is MEMBLOCK_ALLOC_FAILED, not a UID");
+    expect(refused == 0x80020002u && sr_hle_test_unmodelled_stops() == stops_before + 1u,
+           "a Low block past the last block record stops the run by name, not a UID");
     expect(sr_hle_test_partition_heap_ptr() == heap_before &&
                sr_hle_test_partition_free_block_count() == free_before,
            "the refused request takes no partition memory");
@@ -82079,6 +82162,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_msgpipe_cancel_skips_paused_callback_wait();
     test_td23_guest_pointer_validation();
     test_kernel_import_sweep_memory_blocks_and_sdk_alias();
+    test_memory_blocks_past_256_live();
     test_memory_block_high_in_low_based_partition();
     test_td28_partition_free_reuse();
     test_alloc_block_at_fixed_address();

@@ -562,6 +562,14 @@ static void partition_arena_released(uint32_t base, uint32_t size) {
     }
 }
 
+/* 1 when the partition can record one more block: a released record, or room for a new one. */
+int partition_block_record_free(void) {
+    if (s_nblocks < HLE_MAX_PARTITION_BLOCKS) return 1;
+    for (int i = 0; i < s_nblocks; i++)
+        if (s_blocks[i].uid == 0u) return 1;
+    return 0;
+}
+
 /* SR_ALLOC_GUARD and SR_ALLOC_MAX, read once. SR_ALLOC_GUARD=0 only silences the refusal lines:
  * a request the partition cannot hold is refused either way. */
 static int s_alloc_guard = -1;
@@ -995,7 +1003,7 @@ uint32_t sr_alloc_block_at(uint32_t addr, uint32_t size, const char *name) {
     int have_gap = (addr > old_heap && gap_start < addr) ? 1 : 0;
     if (have_gap && gap_start < old_heap) return 0xFFFFFFFFu;   /* bump rounding wrapped */
     /* The skipped gap goes back as the pieces no one else owns (skipped_gap_pieces). */
-    uint32_t gap_pieces[HLE_MAX_FREE_BLOCKS][2];
+    static uint32_t gap_pieces[HLE_MAX_FREE_BLOCKS][2];   /* off the guest coroutine's stack */
     int ngap = have_gap ? skipped_gap_pieces(gap_start, addr, gap_pieces, HLE_MAX_FREE_BLOCKS) : 0;
     need_slots += ngap;
     if (s_nfree_blocks + need_slots > HLE_MAX_FREE_BLOCKS) return 0xFFFFFFFFu;

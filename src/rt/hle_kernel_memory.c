@@ -63,6 +63,15 @@ static int memory_block_name(uint32_t addr, char *out, int max) {
  * ILLEGAL_MEMBLOCKTYPE, which wins over a NULL name and a zero size. The allocations do not
  * depend on the volatile lock: pspautotests allocates partition 5 with the lock free and creates
  * pools there while holding it. */
+/* Every live partition block is recorded in a host table (hle_internal.h HLE_MAX_PARTITION_BLOCKS).
+ * A request past it is not a PSP refusal: how many blocks a PSP allows and what it answers past
+ * that are not measured, and Gran Turismo kept retrying a refused block behind a dark screen
+ * (#4614). So the request stops the run by name. */
+static uint32_t memory_block_records_full_stop(const char *import_name) {
+    return hle_unmodelled_stop(import_name, "with %d partition blocks live, the most this runtime "
+                               "records", HLE_MAX_PARTITION_BLOCKS);
+}
+
 #define VOLATILE_PART_ID   5u
 #define VOLATILE_PART_BASE 0x08400000u
 #define VOLATILE_PART_END  0x08800000u
@@ -94,7 +103,8 @@ static uint32_t volatile_part_alloc(uint32_t type, uint32_t size, uint32_t arg) 
     for (int i = 0; i < s_nblocks; i++)
         if (s_blocks[i].uid == 0u) { slot = i; break; }
     if (slot < 0) {
-        if (s_nblocks >= HLE_MAX_PARTITION_BLOCKS) return HLE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED;
+        if (s_nblocks >= HLE_MAX_PARTITION_BLOCKS)
+            return memory_block_records_full_stop("sceKernelAllocPartitionMemory");
         slot = s_nblocks;
     }
     int found = 0;
@@ -183,6 +193,8 @@ static uint32_t h_AllocPartitionMemory(CpuState *s) {
     const uint32_t arg = stack_arg(s, 0);
     if ((type == 3u || type == 4u) && (arg == 0u || (arg & (arg - 1u)) != 0u))
         return HLE_KERNEL_ERROR_ILLEGAL_ALIGNMENT_SIZE;   /* PSP-KERNEL-PARTITION-001 */
+    if (!partition_block_record_free())
+        return memory_block_records_full_stop("sceKernelAllocPartitionMemory");
     uint32_t uid = type == 2u ? sr_alloc_block_at(arg, size, name)
                  : type == 1u ? alloc_block_high(size)
                  : type == 3u ? alloc_block_low_aligned(size, arg)
@@ -242,7 +254,8 @@ static uint32_t h_AllocMemoryBlock(CpuState *s) {
     for (int i = 0; i < HLE_MAX_MEMORY_BLOCKS; i++) {
         if (s_memory_blocks[i].uid == 0u) { slot = i; break; }
     }
-    if (slot < 0) return HLE_KERNEL_ERROR_NO_MEMORY;
+    if (slot < 0 || !partition_block_record_free())
+        return memory_block_records_full_stop("sceKernelAllocMemoryBlock");
     uint32_t backing_uid = kind == 1u ? alloc_block_high(size) : alloc_block(size);
     if (backing_uid == 0xffffffffu) return HLE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED;
     uint32_t uid = sr_alloc_uid();
