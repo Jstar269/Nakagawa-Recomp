@@ -463,6 +463,18 @@ const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *st
    nk_ui_frame_text). */
 const char *nk_ui_text_break(NkUi *ui, const char *text, const NkUiTextStyle *style,
                              float max_width);
+/* A path (or another text whose words hold spaces that belong to the path) for a wrapping
+   box `max_width` logical px wide that shows every character when read line by line: breaks
+   only after path separators ('/', '\\', '_', '-', '.'), never at a space, so a space
+   always stays inside a line between two drawn characters (the layout's word wrap drops a
+   space at a line break: "Nakagawa data" would read as "Nakagawadata"). A run with no
+   separator wide enough to break is broken at a character boundary that leaves no space at
+   either end of a line when one exists. Existing line breaks are kept, and every line fits
+   max_width. No character is left out or added but the line breaks. Measured after the
+   display rules, as the run is drawn. Returns frame storage, or "" when no frame is open or
+   its text storage is full (as nk_ui_frame_text). */
+const char *nk_ui_text_break_path(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                                  float max_width);
 /* One line of a list from *rest: text whose items are joined by " \xC2\xB7 "
    ("16x filtering \xC2\xB7 crisp keyboard"). The line is the whole items that
    fit max_width, each space a no-break space, so it is one run that is measured

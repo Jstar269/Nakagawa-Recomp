@@ -308,6 +308,11 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_MODAL_EXPOSE;
         return 1;
     }
+    if (strcmp(token, "MODAL_EXPOSE_AFTER_RIGHT") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT;
+        return 1;
+    }
     if (strcmp(token, "MODAL_EXPOSE_AFTER_RETURN") == 0) {
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN;
@@ -1842,9 +1847,12 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
     if (next_event > 0) {
         t->script_step++;
         if (scripted_event.type == SDL_EVENT_USER &&
-            scripted_event.user.code == PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN) {
+            (scripted_event.user.code == PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN ||
+             scripted_event.user.code == PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT)) {
             size_t cursor = 0;
-            (void)player_ui_test_next_event("KEY_RETURN", &cursor, &scripted_event);
+            const char *key = scripted_event.user.code == PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT
+                ? "KEY_RIGHT" : "KEY_RETURN";
+            (void)player_ui_test_next_event(key, &cursor, &scripted_event);
             t->modal_expose_before_render = true;
         }
         if (scripted_event.type == SDL_EVENT_USER &&
@@ -2107,11 +2115,26 @@ void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event) {
     }
 }
 
-void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window) {
+void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app) {
     if (t->modal_expose_before_render) {
-        /* The event pump delivered Return, but the regular draw has yet to consume it. */
+        /* The event pump delivered the key, but the regular draw has yet to consume it. */
         t->modal_expose_before_render = false;
         player_ui_test_push_modal_expose(window);
+        /* Navigation between the expose and the ordinary frame (#4478). */
+        const char *next = getenv("NK_UI_TEST_AFTER_EXPOSE");
+        if (next && app->active_view == VIEW_ACE_SETTINGS) {
+            if (strcmp(next, "close") == 0) {
+                player_app_close_enhanced_page(app);
+            } else {
+                for (int i = 0; i < app->game_count; i++) {
+                    if (strcmp(app->games[i].disc_id, next) != 0) continue;
+                    if (strcmp(app->enhanced_page_disc, next) == 0)
+                        player_app_close_enhanced_page(app);
+                    player_app_open_title_enhanced(app, i);
+                    break;
+                }
+            }
+        }
     }
     t->frame_started_ns = t->mode ? SDL_GetTicksNS() : 0;
     t->frame_validation_count = t->mode

@@ -1120,7 +1120,8 @@ typedef enum {
     PLAYER_UI_CONTROLLER_AIM_SMOOTHING_DOWN,
     PLAYER_UI_CONTROLLER_AIM_SMOOTHING_UP,
     PLAYER_UI_CONTROLLER_AIM_INVERT_X,       /* left and right swap */
-    PLAYER_UI_CONTROLLER_AIM_INVERT_Y        /* up and down swap */
+    PLAYER_UI_CONTROLLER_AIM_INVERT_Y,       /* up and down swap */
+    PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD
 } PlayerUiControllerOp;
 
 #define PLAYER_UI_CONTROLLER_BUTTONS 14u   /* INPUT_CONTROL_DIGITAL_COUNT */
@@ -1160,6 +1161,8 @@ typedef struct {
     const char *scope;              /* "global mapping", "TEST00005 only" */
     bool scope_title;               /* editing one game's own mapping */
     bool offer_scope;               /* a game is selected, so the choice is offered */
+    bool offer_touch_pad;           /* the host has an on-screen pad */
+    bool touch_pad_on;
     const char *status;             /* a binding's note, a load or save problem, or the pad */
     bool status_error;              /* status is something to fix */
     const char *deadzone;           /* "Dead zone 9%" */
@@ -1560,6 +1563,7 @@ enum {
     PLAYER_UI_ID_CONTROLLER_AIM_INVERT_X = 0x4634u,
     PLAYER_UI_ID_CONTROLLER_AIM_INVERT_Y = 0x4635u,
     PLAYER_UI_ID_CONTROLLER_AIM_DONE = 0x4636u,
+    PLAYER_UI_ID_CONTROLLER_TOUCH_PAD = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x34u),
     PLAYER_UI_ID_CONTROLLER_GLYPH_BASE = 0x4640u,    /* + the control, 0-18; not focusable */
     PLAYER_UI_ID_DEVELOPER_LOG_COPY = 0x4701u,
     PLAYER_UI_ID_DEVELOPER_LOG_SAVE = 0x4702u,

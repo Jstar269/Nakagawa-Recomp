@@ -1872,11 +1872,19 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   noted at its first use, when it is found, not only counted), and at exit `TEX_REPLACE: exit
   (lookups=, hits=, misses=, left_alone=, queued=, bound_draws=, loaded=, load_failed=, skipped=, over_budget=, evicted=,
   bad_factor=, cache_peak_mb=, decode_ms=)`. Section 10.4 applies: the run is an Ace run.
-- **Not yet.** Decoding a PNG (and unpacking it from a ZIP) runs on the renderer thread the first time an image is
-  needed (a worker thread, as scaling has, and DDS or KTX2 files come after); the tallest row a game draws is not
-  tracked, so a 512-high texture is hashed whole; the renderer's use of mip levels, same-size, larger or uneven
-  images and a `[hashranges]` image drawn over its range, `[filtering]`, `[indexed]` images, `[games]` overrides,
-  and choosing a ZIP file itself in the player (a folder that holds a `textures.zip` works) are not done.
+- **Current limits.** When the Vulkan renderer first needs a replacement PNG, it loads and decodes it on the
+  same thread that draws the game. If the PNG is in a ZIP, that thread unpacks it too. DDS and KTX2 replacements
+  are not supported.
+  For a texture 512 pixels tall, Nakagawa does not use the rows the game draws to decide how much to hash.
+  A matching `[hashranges]` entry can limit which pixels go into the hash. Nakagawa first looks for the texture's
+  address and size. If there is no match and `ignoreAddress` is on, it tries address `0` for the same size.
+  This fallback works with `xxh32` and `xxh64`, not with `quick`. The range affects how Nakagawa identifies the
+  texture. The replacement image is still sized from the full texture.
+  The width and height must each be 2 to 6 times the original, with the same whole-number multiplier and no
+  side over 2,048 pixels. Textures that use more than one mip level and textures marked `[indexed]` are not
+  replaced. The renderer does not apply `[filtering]` settings or load per-game settings files named in
+  `[games]`. The player picks a texture-pack folder, not a ZIP file. If your pack has a `textures.zip`, choose
+  the folder containing it.
 - **Dump.** A player who wants a pack for their own game makes it from the game itself: in an Enhanced or Ace run
   on the Vulkan renderer, the pause menu's **Settings > Dump textures** (`gegpu_texdump_start`, started from
   `gui.c`) writes every texture the Vulkan renderer's texture cache takes from then on (not one drawn only by the

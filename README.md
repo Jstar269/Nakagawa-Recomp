@@ -216,8 +216,8 @@ and trying a demo to adding your disc and finding your saves.
 3. Drag your disc image or supported `EBOOT.PBP` into the library. Check the disc's page and choose
    **Add to library** if offered; if the page asks for files, follow its instructions. On an empty library, you
    can choose **Start setup wizard** instead and follow the first-game guide.
-4. Open the game's card. If it says **Checking package**, wait. Choose **Build package** or **Rebuild package** if
-   offered, then choose **Play** when available.
+4. Open the game's card. If it says **CHECKING PACKAGE**, wait. Choose **BUILD PACKAGE** or **REBUILD PACKAGE** if
+   offered, then choose **PLAY** when available.
 
 Nakagawa decrypts your game on your PC. This release does not import
 [PSP system firmware](docs/SETUP.md#encrypted-executables).
@@ -257,7 +257,7 @@ You need:
 | *Hot Shots Tennis: Get a Grip* | Playable | Full matches and Story Mode play. Its title file, which describes the game to Nakagawa, ships with Nakagawa. A 2026-10-27 measurement of two development builds from before v0.0.1, on a Ryzen 9 5900X shared with other work ([#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)), found 27.9 to 29.8 of the game's own 30 frames per second in matches and 29.2 to 29.6 in menus. Sound effects and text clicks can drop out while the game loads. The opening movie shows black in v0.0.1 and plays from v0.0.2. |
 | *PAC-MAN Championship Edition* | In-game | Reaches its menu, plays a stage and resumes from its own save, through general fixes with no game-specific code ([#552](https://github.com/Jstar269/nakagawa-recomp/pull/552), [#556](https://github.com/Jstar269/nakagawa-recomp/pull/556), [#1126](https://github.com/Jstar269/nakagawa-recomp/issues/1126)). In the development version (`main`) it plays a game in each of its six modes until the last life is lost, and records each score; a game played to its time limit hasn't been tried ([#3465](https://github.com/Jstar269/nakagawa-recomp/issues/3465)). |
 | *Super Stardust Portable* | In-game | In the development version (`main`) it goes through its menus and reaches gameplay on its first planet, with no game-specific code. It used to stop at a vector maths (VFPU) instruction after difficulty select. Nothing past the first planet has been checked. In a frame-rate test of a development build it ran at 30 frames per second in play, falling to 20 ([#3288](https://github.com/Jstar269/nakagawa-recomp/issues/3288)). |
-| Fifteen more games, *LittleBigPlanet* among them | No tier | Seen to start or run, in the project's testing or in user reports, but not checked by the maintainer. Several reach menus or gameplay, most well below full speed. [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) says how far each one gets. |
+| Other games with test results, including *LittleBigPlanet* and *Star Wars Battlefront: Elite Squadron* | No tier | Earlier tests reached the first tutorial in *LittleBigPlanet* and played through the Bespin ground battle in *Elite Squadron*. [The compatibility table](docs/COMPATIBILITY.md) describes the tests and their limits. |
 | Any other PSP game | No tier | The player tries to import it and build a package, and usually names what stops it; some games end without naming a cause. A package that builds says nothing about how the game plays. Most are untested or have had only a first launch with no input ([whole library](docs/COMPATIBILITY.md#whole-library); [#308](https://github.com/Jstar269/Nakagawa-Recomp/issues/308)). |
 | Two showcase demos | Playable | Small PSP programs the project wrote as tests. They ship with the release and need no game files. |
 

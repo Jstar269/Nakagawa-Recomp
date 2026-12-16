@@ -65,8 +65,9 @@ enum {
     PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN = -20261204,
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE = -20261208,
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN = -20261211,
-    PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES = -20261215,
-    PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED = -20261216
+    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT = -20261215,
+    PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES = -20261216,
+    PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED = -20261217
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -195,7 +196,7 @@ bool player_ui_test_fail_report_thread_create(void);
 void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
                                 bool background_pending);
 void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event);
-void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window);
+void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app);
 void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Renderer *renderer,
                               bool running, const char *invalid_disc_message);
 /* The launcher's factory reset restarts a new copy; a scripted run says it skipped it. */
@@ -302,8 +303,8 @@ static inline void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app,
 static inline void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event) {
     (void)t; (void)event;
 }
-static inline void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window) {
-    (void)t; (void)window;
+static inline void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app) {
+    (void)t; (void)window; (void)app;
 }
 static inline void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app,
                                             SDL_Renderer *renderer, bool running,

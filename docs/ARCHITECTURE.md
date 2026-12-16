@@ -1223,6 +1223,13 @@ Clock ownership:
   is not PSP suspend and raises no power callback. Losing focus or minimizing the window does
   not pause the guest.
 
+  The launcher and the SDL3/Vulkan presenter share the controller selection rule in
+  `src/core/nk_input_profile.h`. SDL can report a keyboard or TV remote as a gamepad.
+  Keep it usable until a device with at least two axes or one hat opens successfully.
+  A second controller does not displace the first. Both callers scan at startup and
+  after the selected device disconnects. Each owns its SDL handles. Switching from
+  a remote to a controller releases held launcher input and does not pause the game.
+
   In the SDL3/Vulkan window, `Esc`, `F1` or the controller's Guide button asks for the pause,
   and so does losing the open controller (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). On
   Android the system's Back (`SDLK_AC_BACK`) is `Esc`, in the game and in the overlay: the

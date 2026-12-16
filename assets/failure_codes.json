@@ -2099,6 +2099,204 @@
       "in": [
         "player"
       ]
+    },
+    "ARCHIVE_INVALID": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ARCHIVE_LINK_REJECTED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ARCHIVE_PATH_REJECTED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ARCHIVE_SPECIAL_FILE_REJECTED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ARCHIVE_UNSUPPORTED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "INSTALL_PATH_CONFLICT": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "INSTALL_ROOT_REJECTED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "LINUX_BUNDLED_SDL3_UNUSABLE": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ENCRYPTED_EXECUTABLE": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "ENCRYPTED_MODULE": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "SELECTED_EXECUTABLE_CHANGED": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "ARCHIVE_LINK_UNRESOLVED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "INSTALL_WRITE_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "PACKAGE_METADATA_MISMATCH": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "PREREQUISITE_MANIFEST_NOT_FOUND": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "REMOVE_PLAN_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "DISC_MODULE_CANDIDATE_LIMIT": {
+      "stage": "import",
+      "in": [
+        "player"
+      ]
+    },
+    "DISC_MODULE_DIRECTORY_LIMIT": {
+      "stage": "import",
+      "in": [
+        "player"
+      ]
+    },
+    "DISC_MODULE_EMBEDDED_OVERLAP": {
+      "stage": "import",
+      "in": [
+        "player"
+      ]
+    },
+    "DISC_MODULE_PATH_LIMIT": {
+      "stage": "import",
+      "in": [
+        "player"
+      ]
+    },
+    "DISC_MODULE_SCAN_ALLOCATION_FAILED": {
+      "stage": "import",
+      "in": [
+        "player"
+      ]
+    },
+    "DISC_MODULE_TREE_INVALID": {
+      "stage": "import",
+      "in": [
+        "player"
+      ]
+    },
+    "DISC_MODULE_TREE_OPEN_FAILED": {
+      "stage": "import",
+      "in": [
+        "player"
+      ]
+    },
+    "DUPLICATE_DISC_MODULE_BASENAME": {
+      "stage": "import",
+      "in": [
+        "player"
+      ]
+    },
+    "PACKAGE_FOLDER_LOCKED": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "PACKAGE_RESTORE_UNREADABLE": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "SOURCE_ISO_IDENTITY_MISMATCH": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "SOURCE_ISO_MISSING": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "SOURCE_ISO_SFO_MISSING": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "SOURCE_ISO_UNREADABLE": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "TITLE_PROFILE_DATA_ROOT_UNAVAILABLE": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "TITLE_PROFILE_IDENTITY_MISMATCH": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "TITLE_PROFILE_IDENTITY_MISSING": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
     }
   },
   "retired": {

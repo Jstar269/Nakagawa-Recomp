@@ -1645,6 +1645,9 @@ void hle_register_impose_handlers(void) {
 }
 
 void sr_hle_loadexec_reset_guest_state(void) {
+    /* The host presenter survives LoadExec, but the registered update boundary belongs
+     * to the retired image. A runtime-placed replacement has no primary startup. */
+    sr_enhancement_register_updates(NULL);
     /* The replacement program is a module record of its own; the old main module's record
      * and module-start thread parameters no longer apply. */
     s_main_module_record = NULL;
