@@ -58768,6 +58768,10 @@ static void test_memory_blocks_past_256_live(void) {
     sr_hle_init();
     title_hle_write_cstr(name, "test");
     const uint32_t top_before = sr_hle_test_partition_bump_top();
+    const uint32_t NID_TOTAL_FREE = 0xf919f628u;
+    CpuState free_cpu;
+    memset(&free_cpu, 0, sizeof(free_cpu));
+    const uint32_t total_before = sr_syscall(&free_cpu, NID_TOTAL_FREE);
 
     int all_allocated = 1;
     for (int i = 0; i < NLIVE; i++) {
@@ -58795,6 +58799,10 @@ static void test_memory_blocks_past_256_live(void) {
         if (uids[i] && memblock_free(uids[i]) != 0u) freed = 0;
     expect(freed && sr_hle_test_partition_bump_top() == top_before,
            "freeing the 600 blocks gives the partition back");
+    /* The accounting tail follows the table's high-water mark, as it always did, but is never
+     * more than the 64 KiB it could reach while the table held 256 blocks. */
+    expect(sr_syscall(&free_cpu, NID_TOTAL_FREE) >= total_before - 0x10000u,
+           "freeing the 600 blocks leaves sceKernelTotalFreeMemSize within 64 KiB of its start");
 
     /* Fill the host table with 0x100-byte High blocks, then ask for one more. */
     static uint32_t fill[8192];
@@ -58806,20 +58814,59 @@ static void test_memory_blocks_past_256_live(void) {
         if (uid >= 0x80000000u) { refused = uid; break; }
         fill[nfill++] = uid;
     }
-    expect(nfill > NLIVE && refused == 0x80020002u &&
+    expect(nfill == 4096 && refused == 0x80020002u &&
                sr_hle_test_unmodelled_stops() == stops_before + 1u,
-           "past the runtime's block table sceKernelAllocMemoryBlock stops by name, not with a PSP code");
+           "past the runtime's 4096-block table sceKernelAllocMemoryBlock stops by name, not with a PSP code");
     CpuState cpu;
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 2u; cpu.r[5] = name; cpu.r[6] = 1u; cpu.r[7] = 0x100u; cpu.r[8] = 0u;
     expect(sr_syscall(&cpu, 0x237dbd4fu) == 0x80020002u &&
                sr_hle_test_unmodelled_stops() == stops_before + 2u,
            "past the table sceKernelAllocPartitionMemory stops by name too");
+    /* The other allocators over the same table (a pool, a vpl) stop by name too, rather than
+     * answering with a PSP out-of-memory code (the shared allocation path). */
+    const uint32_t stops_full = sr_hle_test_unmodelled_stops();
+    const uint32_t fpl_full = fpl_make_pool();
+    expect(fpl_full >= 0x80000000u && sr_hle_test_unmodelled_stops() == stops_full + 1u,
+           "past the table sceKernelCreateFpl stops by name, not with a PSP out-of-memory code");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = name; cpu.r[5] = 2u; cpu.r[6] = 0u; cpu.r[7] = 0x100u;
+    expect(sr_syscall(&cpu, NID_VPL_CREATE) >= 0x80000000u &&
+               sr_hle_test_unmodelled_stops() == stops_full + 2u,
+           "past the table sceKernelCreateVpl stops by name, not with a PSP out-of-memory code");
     freed = 1;
     for (int i = 0; i < nfill; i++)
         if (memblock_free(fill[i]) != 0u) freed = 0;
     expect(freed && sr_hle_test_partition_bump_top() == top_before,
            "freeing the full table gives the partition back");
+    expect(sr_syscall(&free_cpu, NID_TOTAL_FREE) >= total_before - 0x10000u,
+           "freeing the 4096 blocks leaves sceKernelTotalFreeMemSize within 64 KiB of its start");
+
+    /* The partition table filling first, through sceKernelAllocPartitionMemory, stops the next
+     * memory block by name as well: the two tables fill separately. */
+    nfill = 0;
+    refused = 0u;
+    const uint32_t stops_mixed = sr_hle_test_unmodelled_stops();
+    while (nfill < (int)(sizeof(fill) / sizeof(fill[0]))) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = 2u; cpu.r[5] = name; cpu.r[6] = 1u; cpu.r[7] = 0x100u; cpu.r[8] = 0u;
+        const uint32_t uid = sr_syscall(&cpu, 0x237dbd4fu);
+        if (uid >= 0x80000000u) { refused = uid; break; }
+        fill[nfill++] = uid;
+    }
+    expect(nfill == 4096 && refused == 0x80020002u &&
+               sr_hle_test_unmodelled_stops() == stops_mixed + 1u,
+           "4096 sceKernelAllocPartitionMemory blocks fill the partition table, the next stops by name");
+    expect(memblock_alloc(name, 1u, 0x100u, 0u) == 0x80020002u &&
+               sr_hle_test_unmodelled_stops() == stops_mixed + 2u,
+           "with the partition table full, sceKernelAllocMemoryBlock stops by name");
+    for (int i = 0; i < nfill; i++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = fill[i];
+        if (sr_syscall(&cpu, 0xb6d61d02u) != 0u) freed = 0;
+    }
+    expect(freed && sr_hle_test_partition_bump_top() == top_before,
+           "freeing the partition blocks gives the partition back");
     s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
     sr_hle_test_partition_reset();
 }

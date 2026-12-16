@@ -302,7 +302,11 @@ static uint32_t partition_free(void) {
 static uint32_t h_TotalFreeMemSize(CpuState *s) {
     (void)s;
     uint32_t f = partition_free();
-    return f > (uint32_t)s_nblocks*0x100u ? f - (uint32_t)s_nblocks*0x100u : f;
+    /* s_nblocks is the table's high-water mark. The tail was always at most 256 blocks' worth
+     * while the table held 256; the larger table (#4614) must not make a game that once held
+     * thousands of blocks see a megabyte less free memory for the rest of the run. */
+    const uint32_t tail_blocks = s_nblocks > 256 ? 256u : (uint32_t)s_nblocks;
+    return f > tail_blocks * 0x100u ? f - tail_blocks * 0x100u : f;
 }
 /* sceKernelMaxFreeMemSize: returns the largest contiguous free block across both the unallocated
  * space (from current s_heap to s_part_top) and the host-side free list blocks. */

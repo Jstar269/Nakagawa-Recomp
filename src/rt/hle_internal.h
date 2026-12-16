@@ -156,7 +156,9 @@ typedef struct {
     uint32_t size;
 } FreeBlock;
 
-/* Free ranges lie between live blocks, so the table grows with the block table (#4614). */
+/* Sized with the block table (#4614). It is a host limit of its own: alignment gaps can leave
+ * more free ranges than live blocks, and a placement that needs one more range than the table
+ * holds fails as MEMBLOCK_ALLOC_FAILED, which a PSP is not known to return. */
 #define HLE_MAX_FREE_BLOCKS HLE_MAX_PARTITION_BLOCKS
 #define SREG_REG_SLOTS 512u
 #define SREG_CAT_SLOTS 512u
