@@ -62,6 +62,9 @@ PACKAGE = {
 EXTRA = b"synthetic extra file"
 # What prompt input echoes back: the prompt with the statement it read, and each continuation line.
 ECHO = re.compile(r"^(PS .*?>( |$)|>>( |$))")
+# Terminal control that PowerShell 7 on Linux writes around each line it reads as prompt input (the cursor-key mode,
+# ESC[?1h and ESC[?1l, on hosted CI): a console acts on it and shows nothing, so it is not part of what was printed.
+TERMINAL_CONTROL = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|[=>])")
 
 # The stand-in for the GitHub CLI: it checks the exact arguments the notes pass and accepts a file only when its
 # SHA-256 is listed as attested in the state file, logging every call.
@@ -181,6 +184,12 @@ def last_line(output: str) -> str:
     return lines[-1] if lines else ""
 
 
+def printed_by_prompt_input(stdout: str) -> str:
+    """What a block run as prompt input printed: its echoed source and the terminal control around it removed."""
+    text = TERMINAL_CONTROL.sub("", stdout)
+    return "".join(line for line in text.splitlines(keepends=True) if not ECHO.match(line))
+
+
 # The two shells a player may open: the command, the edition it must report, and the tests' name for it.
 WINDOWS_POWERSHELL = ("powershell", "Desktop")
 POWERSHELL_7 = ("pwsh", "Core")
@@ -240,7 +249,7 @@ class DownloadChecksTest(unittest.TestCase):
                               capture_output=True, encoding="utf-8", errors="replace", timeout=300)
         if prompt:
             # Keep only what the block printed, so its echoed source cannot count as its result.
-            done.stdout = "".join(line for line in done.stdout.splitlines(keepends=True) if not ECHO.match(line))
+            done.stdout = printed_by_prompt_input(done.stdout)
         return done
 
     def assert_result(self, done: subprocess.CompletedProcess, verdict: str, *fragments: str) -> None:
@@ -473,6 +482,26 @@ class DownloadChecksTest(unittest.TestCase):
             stage = make_package(folder)
             env, _ = self.gh_env(folder, set(digests.values()), with_gh=False)
             self.assert_result(self.run_block(filled, stage, env), "FAILED", "the GitHub CLI (gh) is not installed")
+
+
+class PromptInputOutputTest(unittest.TestCase):
+    """Prompt input's echo is removed whatever terminal control PowerShell writes around it; needs no shell."""
+
+    # PowerShell 7's prompt-input output on a hosted Ubuntu runner, as the failing run of pull request #4579 shows it.
+    HOSTED_LINUX = ("\x1b[?1lPS /tmp/t/nakagawa-recomp-0.1.0-windows-x64> \x1b[?1h& {\n"
+                    "\x1b[?1l>> \x1b[?1h    $Failed = @()\n"
+                    "\x1b[?1l>> \x1b[?1h    Write-Output \"PASSED: all $($Files.Count) files under bin verified\"\n"
+                    "\x1b[?1lPASSED: all 4 files under bin verified\n")
+
+    def test_the_result_line_is_the_last_line_once_terminal_control_is_removed(self) -> None:
+        printed = printed_by_prompt_input(self.HOSTED_LINUX)
+        self.assertEqual(printed, "PASSED: all 4 files under bin verified\n")
+        self.assertTrue(last_line(printed).startswith("PASSED"))
+        self.assertEqual(printed.count("PASSED"), 1, "an echoed PASSED in the source does not count")
+
+    def test_output_without_terminal_control_keeps_its_bytes(self) -> None:
+        plain = "PS /tmp/t> & {\n>>     $Zip = 'a.zip'\nFAILED: the SHA-256 of a.zip does not match\n"
+        self.assertEqual(printed_by_prompt_input(plain), "FAILED: the SHA-256 of a.zip does not match\n")
 
 
 if __name__ == "__main__":
