@@ -44,6 +44,7 @@ if str(TOOLS) not in sys.path:
 
 import hle_manifest  # noqa: E402
 import hle_registry_meta as meta  # noqa: E402
+import makefile_text  # noqa: E402
 import vfpu_coverage_report  # noqa: E402
 
 ROOT = TOOLS.parent
@@ -62,7 +63,8 @@ CLASS_SOURCES = {
         "`MEASURED` oracle row recorded (`VFPU_MEASURED_SELFTESTS`)."
     ),
     "ppsspp-derived": (
-        "HLE: PPSSPP is named in the handler's body or in the comment directly above it, in its "
+        "HLE: PPSSPP is named in the handler's body or in the comment directly above it (except for the "
+        "handlers `PPSSPP_MENTIONS_NOT_A_SOURCE` lists, whose comment names PPSSPP for another reason), in its "
         "`tools/hle_registry_meta.py` notes, or in a block comment that `PPSSPP_BLOCKS` ties to a "
         "family of handlers. VFPU: the form's AOT body calls a kernel from the `src/rt/recomp.c` section derived "
         "from PPSSPP's table-based kernels (`assets/vfpu/PROVENANCE.json`)."
@@ -70,9 +72,9 @@ CLASS_SOURCES = {
     "game-route": "No public, title-free record of the NIDs or forms a qualified title route exercised exists.",
     "synthetic": (
         "HLE: an executable host test enters the NID (`src/rt/intr_conformance.h` cells or "
-        "`tests/native/hle_thread_selftest.c` dispatch), or the handler's notes cite a selftest, a "
-        "`tools/test_*.py` module, a Makefile target or a synthetic fixture. VFPU: the census "
-        "lists a differential test (synthetic corpus, fuzz or interpreter selftest)."
+        "`tests/native/hle_thread_selftest.c` dispatch), or the handler's notes cite a `tests/native` "
+        "selftest that the Makefile builds, a `tools/test_*.py` module, a Makefile target or a synthetic "
+        "fixture. VFPU: the census lists a differential test (synthetic corpus, fuzz or interpreter selftest)."
     ),
     "unverified": "None of the above, or the NID routes to a generic success handler.",
 }
@@ -215,11 +217,14 @@ RECOMP_C = ROOT / "src" / "rt" / "recomp.c"
 #: The census owns the set, so a new boundary disposition reaches both tools at once.
 VFPU_REFUSED_DISPOSITIONS = vfpu_coverage_report.REFUSED_DISPOSITIONS
 
-#: Evidence citations in hle_registry_meta that name an executable project-built test.
+#: Evidence citations in hle_registry_meta that name an executable project-built test. A
+#: `tests/native` selftest also has to be a file a build rule names (`built_native_selftests`).
 SYNTHETIC_EVIDENCE_RE = re.compile(
-    r"^(?:src/rt/\w*selftest\w*\.c|tools/test_\w+\.py|Makefile|tests/fixtures/(?:display_smoke|production_smoke)/[\w./]+)"
+    r"^(?:tests/native/\w*selftest\w*\.c|tools/test_\w+\.py|Makefile|tests/fixtures/(?:display_smoke|production_smoke)/[\w./]+)"
     r"(?=$|[:\s])"
 )
+NATIVE_SELFTEST_DIR = "tests/native/"
+_NATIVE_SELFTEST_SOURCE_RE = re.compile(r"(?<![\w./-])tests/native/\w*selftest\w*\.c\b")
 #: Evidence citations that describe a hardware run in prose or point at the oracle docs.
 HARDWARE_NOTE_RE = re.compile(r"hardware|HARDWARE_ORACLE|psp_oracle", re.IGNORECASE)
 
@@ -340,6 +345,34 @@ def _meta_text(handler: str) -> str:
     return "\n".join(parts)
 
 
+def built_native_selftests(root: Path = ROOT) -> frozenset[str]:
+    """The `tests/native` selftest sources that exist and that a build rule names.
+
+    The build text is the root Makefile with its `mk/*.mk` fragments inlined
+    (`makefile_text.read_makefile`); a name in a comment does not count. A registry citation
+    of any other `tests/native` path earns no credit, so a moved, deleted or never-built file
+    is not evidence. A selftest that only a `tools/test_*.py` module compiles counts through
+    that module's own citation.
+    """
+    named: set[str] = set()
+    for line in makefile_text.read_makefile(root).split("\n"):
+        named.update(_NATIVE_SELFTEST_SOURCE_RE.findall(line.split("#", 1)[0]))
+    return frozenset(path for path in named if (root / path).is_file())
+
+
+def registry_test_citations(evidence: list[str], built_selftests: frozenset[str]) -> list[str]:
+    """The citations in `evidence` that name an executable project-built test."""
+    tests = []
+    for citation in evidence:
+        match = SYNTHETIC_EVIDENCE_RE.match(citation)
+        if match is None:
+            continue
+        if match.group(0).startswith(NATIVE_SELFTEST_DIR) and match.group(0) not in built_selftests:
+            continue
+        tests.append(citation)
+    return tests
+
+
 def ppsspp_vfpu_kernels(recomp_text: str) -> tuple[str, ...]:
     """Kernels defined in the recomp.c section that records the PPSSPP table-kernel derivation."""
     sections = _sections(recomp_text)
@@ -402,7 +435,13 @@ def validate_vfpu_measured_selftests(
 # ---------------------------------------------------------------------------
 
 
-def classify_hle(chain: dict, mentions: dict[str, set[str]], blocks: dict[str, list[str]]) -> list[dict]:
+def classify_hle(
+    chain: dict,
+    mentions: dict[str, set[str]],
+    blocks: dict[str, list[str]],
+    built_selftests: frozenset[str] | None = None,
+) -> list[dict]:
+    built = built_native_selftests() if built_selftests is None else built_selftests
     subsystems = {r["nid"]: r["subsystem"] for r in chain["_manifest"]["registrations"]}
     rows = []
     for e in chain["entries"]:
@@ -415,7 +454,7 @@ def classify_hle(chain: dict, mentions: dict[str, set[str]], blocks: dict[str, l
         ppsspp += blocks.get(handler, [])
         if "PPSSPP" in _meta_text(handler):
             ppsspp.append("registry notes name PPSSPP")
-        tests = [x for x in meta.HANDLER_EVIDENCE.get(handler, []) if SYNTHETIC_EVIDENCE_RE.match(x)]
+        tests = registry_test_citations(meta.HANDLER_EVIDENCE.get(handler, []), built)
         if reg["classification"] == "fake_success":
             cls, basis = "unverified", "generic success handler; performs none of the API contract"
         elif e["evidence_tier"] == "HARDWARE_MEASURED":
@@ -603,7 +642,7 @@ def build_ledger() -> dict:
     mentions = ppsspp_handler_comments(sources)
     validate_ppsspp_exclusions(registered, mentions)
     blocks = ppsspp_block_handlers(sources, registered)
-    hle_rows = classify_hle(chain, mentions, blocks)
+    hle_rows = classify_hle(chain, mentions, blocks, built_native_selftests())
 
     import vfpu_coverage_report
 
@@ -661,7 +700,8 @@ def render_markdown(ledger: dict) -> str:
         "",
         "## Evidence classes",
         "",
-        "Classes are listed strongest first. A path takes the first class whose source names it.",
+        "Classes are listed strongest first. A path takes the first class whose source names it, except",
+        "that an HLE NID routed to a generic success handler is always `unverified`.",
         "",
         "| Class | Source |",
         "| --- | --- |",
@@ -680,7 +720,8 @@ def render_markdown(ledger: dict) -> str:
         "",
         f"The VFPU census also lists {ledger['summary']['vfpu_refused_forms']} forms the runtime refuses at the",
         "issue #326 boundary (`unsupported-encoding` and `supported-opcode-form-unmodeled`). No path executes",
-        "them, so they carry no class; `python tools/vfpu_coverage_report.py` lists them.",
+        "them, so they carry no class; `python tools/vfpu_coverage_report.py --format json` lists them as",
+        "the rows with those dispositions.",
         "",
         "## Limits",
         "",

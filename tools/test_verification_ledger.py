@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import sys
+import tempfile
 import unittest
 from unittest import mock
 from typing import Any, ClassVar
@@ -16,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hle_manifest  # noqa: E402
 import verification_ledger as ledger_mod  # noqa: E402
 import hle_sources  # noqa: E402
+import makefile_text  # noqa: E402
 
 ROOT = ledger_mod.ROOT
 FIVE = ("hardware-measured", "ppsspp-derived", "game-route", "synthetic", "unverified")
@@ -321,6 +324,85 @@ class RuntimeLogTests(unittest.TestCase):
         self.assertIn('#include "hle_evidence.h"', source)
         self.assertIn("HLE: unverified: %s (NID 0x%08x) has no recorded evidence (docs/HLE_COVERAGE.md)", source)
         self.assertIn("hle_note_unverified(e);", source)
+
+
+class RegistrySelftestCitationTests(unittest.TestCase):
+    """A registry citation of a native selftest earns `synthetic` only where the selftests live and build (#4591)."""
+
+    #: A citation that asserts what it covers: test_context_words checks sceVideocodecOpen's return
+    #: value and the context words it writes, and mk/selftests.mk builds the file (videocodec-selftest).
+    ASSERTING = "tests/native/videocodec_selftest.c:test_context_words"
+
+    @staticmethod
+    def _row(citations: list[str], built: frozenset[str] | None = None) -> dict:
+        chain = {
+            "_manifest": {"registrations": [{"nid": "0x00000001", "subsystem": "kernel"}]},
+            "entries": [{
+                "nid": "0x00000001", "canonical_name": "sceExample", "evidence_tier": "NOT_EVIDENCE",
+                "exercised": {"conformance_cells": [], "hle_selftest_dispatch": False, "psp_oracle_probes": []},
+                "registration": {"handler": "h_example_not_registered", "classification": "implemented"},
+            }],
+        }
+        with mock.patch.object(ledger_mod.meta, "HANDLER_EVIDENCE", {"h_example_not_registered": citations}):
+            if built is None:
+                return ledger_mod.classify_hle(chain, {}, {})[0]
+            return ledger_mod.classify_hle(chain, {}, {}, built)[0]
+
+    def test_a_built_asserting_native_selftest_citation_earns_synthetic(self) -> None:
+        row = self._row([self.ASSERTING])
+        self.assertEqual(row["class"], "synthetic")
+        self.assertEqual(row["basis"], f"registry evidence `{self.ASSERTING}`")
+
+    def test_a_citation_of_a_missing_native_selftest_earns_nothing(self) -> None:
+        missing = "tests/native/no_such_selftest.c"
+        self.assertFalse((ROOT / missing).exists())
+        row = self._row([missing + ":test_context_words"])
+        self.assertEqual((row["class"], row["basis"]), ("unverified", "no recorded evidence"))
+
+    def test_the_old_src_rt_location_earns_nothing(self) -> None:
+        # The selftests left src/rt in 78fcae49a; a citation there names no file a build compiles.
+        row = self._row(["src/rt/videocodec_selftest.c:test_context_words"])
+        self.assertEqual(row["class"], "unverified")
+
+    def test_only_a_selftest_a_build_rule_names_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests" / "native").mkdir(parents=True)
+            for name in ("built_selftest.c", "commented_selftest.c", "unbuilt_selftest.c"):
+                (root / "tests" / "native" / name).write_text("int main(void) { return 0; }\n", encoding="utf-8")
+            (root / "Makefile").write_text(
+                "# tests/native/commented_selftest.c is named only in this comment\n"
+                "built-selftest:\n"
+                "\t$(CC) -o $(BUILD_DIR)/built_selftest.exe tests/native/built_selftest.c\n"
+                "gone-selftest:\n"
+                "\t$(CC) -o $(BUILD_DIR)/gone_selftest.exe tests/native/gone_selftest.c\n",
+                encoding="utf-8",
+            )
+            built = ledger_mod.built_native_selftests(root)
+        self.assertEqual(built, frozenset({"tests/native/built_selftest.c"}))
+        for name, cls in (("built", "synthetic"), ("commented", "unverified"), ("unbuilt", "unverified"),
+                          ("gone", "unverified")):
+            with self.subTest(name=name):
+                self.assertEqual(self._row([f"tests/native/{name}_selftest.c:test_x"], built)["class"], cls)
+
+    def test_every_cited_selftest_a_build_rule_names_is_credited(self) -> None:
+        # If the selftests move again, hle_manifest makes their citations follow them (a cited file
+        # must exist), and this fails until the location rule follows them too.
+        selftest = re.compile(r"(?<![\w./-])(?:[\w-]+/)+\w*selftest\w*\.c\b")
+        build_text = "\n".join(line.split("#", 1)[0] for line in makefile_text.read_makefile().split("\n"))
+        named = set(selftest.findall(build_text))
+        cited = {
+            match.group(0)
+            for evidence in ledger_mod.meta.HANDLER_EVIDENCE.values()
+            for citation in evidence
+            if (match := selftest.match(citation)) and re.match(r"[:\s]|$", citation[match.end():])
+        }
+        built_and_cited = sorted(cited & named)
+        self.assertIn("tests/native/hle_thread_selftest.c", built_and_cited)
+        self.assertIn("tests/native/videocodec_selftest.c", built_and_cited)
+        for path in built_and_cited:
+            with self.subTest(path=path):
+                self.assertEqual(self._row([path])["class"], "synthetic")
 
 
 if __name__ == "__main__":
