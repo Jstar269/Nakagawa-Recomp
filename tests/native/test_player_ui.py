@@ -3241,6 +3241,37 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertTrue(states, run["stdout"])
         self.assertEqual(states[-1], "x" * 63)
 
+    @staticmethod
+    def paste_notes(run: dict[str, object]) -> list[str]:
+        """What the open box said of the last paste (#4542), each time it changed."""
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        return re.findall(r"^\[PLAYER_UI_TEST\] paste frame=\d+ note=(\w+)\r?$", stdout, re.M)
+
+    def test_next_ui_find_pastes_through_its_filter_and_cap(self) -> None:
+        """#4542: Ctrl+V pastes into the find box through the same filter and cap as typing.
+        A line break is left out (the rest is kept: "ab;cd"), and the box says so; text past
+        the 63-byte cap is cut, never in the middle of a character, and the box says so. The
+        harness's clipboard stands in for the system's (CLIPBOARD_HEX). Failing before: Ctrl+V
+        did nothing, and the box held only what was typed."""
+        run = self.run_player(
+            "library",
+            ("WAIT_MS=1000", "KEY_SLASH", "WAIT_MS=100",
+             "CLIPBOARD_HEX=" + "ab;c\nd".encode().hex(), "KEY_CTRL_V", "WAIT_MS=100",
+             "KEY_BACKSPACE", "KEY_BACKSPACE", "KEY_BACKSPACE", "KEY_BACKSPACE",
+             "KEY_BACKSPACE", "WAIT_MS=100",
+             "CLIPBOARD_HEX=" + ("x" * 62 + "éz").encode().hex(), "KEY_CTRL_V",
+             "WAIT_MS=200"),
+            library_titles=4, timeout=120.0,
+        )
+        self.assert_next_ui_active(run["stdout"])
+        states = self.find_states(run)
+        self.assertEqual(states[:2], ["", "ab;cd"], "the line break is left out")
+        self.assertEqual(states[-2:], ["", "x" * 62],
+                         "Backspace emptied the box; the 2-byte e-acute does not fit in byte 63")
+        self.assertEqual(self.paste_notes(run), ["none", "part", "none", "part"],
+                         "each paste that left something out says so; typing clears it")
+
     def test_next_ui_find_types_with_a_controller_alone(self) -> None:
         """#2206: the find box's keys are the shared on-screen keyboard, so a controller
         alone searches: the d-pad moves, A types the focused key, X deletes, Start is Done
@@ -4602,7 +4633,7 @@ class NativePlayerUiTests(unittest.TestCase):
         key = self.next_ui_run(
             "online-settings",
             open_editor + typed + ("PAD_DPAD_LEFT",) + ("PAD_DPAD_DOWN",) * 4 +
-            ("PAD_DPAD_RIGHT",) * 3 + ("PAD_SOUTH", "WAIT_MS=100"),
+            ("PAD_DPAD_RIGHT",) * 4 + ("PAD_SOUTH", "WAIT_MS=100"),
             settings=dict(old))
         for name, run in (("B", back), ("the Cancel key", key)):
             states = self.nickname_states(run)
@@ -4615,6 +4646,37 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(self.focus_trail(run)[-1], self.SETTINGS_NICKNAME,
                              f"{name}: focus returns to the row")
         self.assertIn(self.NICKNAME_SKIP, self.focus_trail(key), "the Cancel key was pressed")
+
+    # The on-screen keyboard's PASTE key (ui_keyboard.h UI_KEYBOARD_KEY_PASTE).
+    NICKNAME_KEY_PASTE = str(0x4570 + 53)
+
+    def test_next_ui_nickname_pastes_with_a_controller_and_ctrl_v(self) -> None:
+        """#4542: the nickname editor pastes the clipboard's text, from the on-screen keyboard's
+        PASTE key (a controller: down to the last row, right to PASTE, A) and from Ctrl+V, through
+        the editor's own filter and 32-byte cap. The second paste does not fit: it is cut before
+        the 2-byte e-acute that would end at byte 33, never in the middle of it, the editor says
+        so, and Done saves what was taken. The harness's clipboard stands in for the system's.
+        Failing before: there was no PASTE key and Ctrl+V did nothing, so the nickname stayed."""
+        old = {"nickname": "Old name", "nickname_asked": True}
+        run = self.next_ui_run(
+            "online-settings",
+            ("WAIT_MS=100", "PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100",
+             "CLIPBOARD_HEX=" + "Kai".encode().hex()) + ("PAD_DPAD_DOWN",) * 4 +
+            ("PAD_DPAD_RIGHT",) * 3 +
+            ("PAD_SOUTH", "WAIT_MS=100",
+             "CLIPBOARD_HEX=" + ("x" * 28 + "éz").encode().hex(), "KEY_CTRL_V",
+             "WAIT_MS=100", "PAD_START", "WAIT_MS=200"),
+            settings=dict(old))
+        self.assertIn(self.NICKNAME_KEY_PASTE, self.focus_trail(run), "the PASTE key was pressed")
+        states = self.nickname_states(run)
+        self.assertIn(("Kai", "3 / 32 bytes"), states, "PASTE typed the clipboard")
+        self.assertEqual(states[-1], ("Kai" + "x" * 28, "31 / 32 bytes"),
+                         "Ctrl+V added what fits, whole characters only")
+        self.assertEqual(self.paste_notes(run), ["none", "part"],
+                         "the paste that did not fit says so")
+        settings = run["settings"]
+        assert isinstance(settings, dict)
+        self.assertEqual(settings.get("nickname"), "Kai" + "x" * 28, "Done saved the paste")
 
     def test_next_ui_nickname_keyboard_stops_at_32_bytes(self) -> None:
         """#2197: pressing a key past the 32-byte cap types nothing: 33 presses of q leave 32
@@ -5018,6 +5080,37 @@ class NativePlayerUiTests(unittest.TestCase):
         views = [view for view, _ in self.screens(run)]
         self.assertEqual(views[0], "achievements_sign_in")
         self.assertEqual(views[-1], "online_settings", "Esc leaves the sign-in page")
+
+    @unittest.skipUnless(os.name == "nt", "the sign-in page needs Windows Credential Manager")
+    def test_next_ui_achievements_password_pastes_up_to_its_cap(self) -> None:
+        """#4542 (WCAG 2.2 3.3.8): a password manager's password can be pasted into the sign-in
+        form's password with Ctrl+V. It goes through the field's filter and 255-byte cap: 254
+        bytes, then a 2-byte e-acute that would end at byte 256, so the paste stops before it
+        and the editor says something was left out. The password shows as stars only; neither
+        it nor its bytes are ever printed. The harness's clipboard stands in for the system's.
+        Failing before: Ctrl+V did nothing and the field stayed empty."""
+        secret = ("Tr0ub4dor&3 " * 22)[:254]
+        clipboard = secret + "étail"
+        run = self.next_ui_run(
+            "achievements-sign-in",
+            ("WAIT_MS=100", "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=100",
+             "TEXT=player_one", "KEY_RETURN", "WAIT_MS=100",
+             "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+             "CLIPBOARD_HEX=" + clipboard.encode().hex(), "KEY_CTRL_V", "WAIT_MS=200",
+             "KEY_RETURN", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=200"))
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        self.assertNotIn(secret[:12], stdout, "the pasted password is never printed")
+        self.assertNotIn(secret[:12].encode().hex(), stdout, "nor its bytes")
+        self.assertIn("text_hex=" + "2a" * 254 + " count=254 / 255 bytes", stdout,
+                      "254 bytes pasted, shown as one star each; the e-acute did not fit")
+        self.assertEqual(self.paste_notes(run), ["none", "none", "part"],
+                         "the username editor, then the password editor, which says part of "
+                         "the paste was left out")
+        trail = self.focus_trail(run)
+        self.assertLess(trail.index(self.ACHIEVEMENTS_PASSWORD),
+                        trail.index(self.ACHIEVEMENTS_SIGN_IN),
+                        "Done after the paste moves the focus to SIGN IN")
 
     @unittest.skipUnless(os.name == "nt", "the sign-in page needs Windows Credential Manager")
     def test_next_ui_achievements_sign_in_cancelled_or_empty_sends_nothing(self) -> None:

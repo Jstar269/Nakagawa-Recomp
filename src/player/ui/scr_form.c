@@ -286,7 +286,8 @@ size_t player_ui_sign_in_password_chars(const PlayerUiSignInForm *form) {
 }
 
 /* The nickname / server editor (#2197, #1139): the box with what is typed (the value in use,
-   dimmed, while nothing is), how many bytes it uses, why the last Done was refused, then the
+   dimmed, while nothing is), how many bytes it uses, why the last Done was refused (or that the
+   last paste left something out), then the
    on-screen keyboard with Done and Skip (first launch) or Cancel (Settings). A physical keyboard
    also types into the box (player_ui_nk.c); Back is Skip or Cancel. */
 PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *model) {
@@ -423,6 +424,13 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                             ? nk_ui_frame_text(ui, server_note)
                             : NK_UI_STR(FORM_NICKNAME_REFUSED),
                         NK_UI_TYPE_BODY_S, theme->warning);
+    } else if (model->paste != UI_KEYBOARD_PASTE_WHOLE) {
+        /* A paste that was cut or refused says so (#4542), never what was pasted. */
+        nk_ui_text_role(ui, FLOW_ID_NICKNAME_NOTE,
+                        model->paste == UI_KEYBOARD_PASTE_PART
+                            ? NK_UI_STR(SHARED_KEYBOARD_PASTE_PART)
+                            : NK_UI_STR(SHARED_KEYBOARD_PASTE_NOTHING),
+                        NK_UI_TYPE_BODY_S, theme->warning);
     }
     memset(&view, 0, sizeof(view));
     view.key_base = PLAYER_UI_ID_NICKNAME_KEY_BASE;
@@ -443,6 +451,10 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     case UI_KEYBOARD_EDITED:
         result = action(PLAYER_UI_ACTION_NICKNAME, 0u,
                         (PlayerUiPrimaryAction)PLAYER_UI_NICKNAME_EDITED);
+        break;
+    case UI_KEYBOARD_PASTE:
+        result = action(PLAYER_UI_ACTION_NICKNAME, 0u,
+                        (PlayerUiPrimaryAction)PLAYER_UI_NICKNAME_PASTE);
         break;
     case UI_KEYBOARD_NONE:
     default:
