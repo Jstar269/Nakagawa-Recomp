@@ -1,7 +1,7 @@
 # Android development
 
 Status: the launcher builds for arm64-v8a and x86_64. A local APK can include the source-owned demos on
-arm64-v8a only; the demos have run in the emulator under ARM translation. Three retail games have started from
+arm64-v8a only; the demos have run in the emulator under ARM translation. Four retail games have started from
 unchanged PC exports on one phone and reached their first screens
 ([what was seen](#build-the-package-on-the-pc-experimental)); none has been played there, and the on-device
 document picker round trip is unverified. A supported-device list is unavailable ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)).
@@ -12,9 +12,9 @@ This page covers building and running the Android app from source. The plan it b
 ## Play on an Android handheld (Experimental)
 
 This is the player route for a 64-bit ARM handheld with Android 10 or later and Vulkan 1.1. The launcher APK
-does not include games, demos or a compiler. You build your own game on a PC first. Three retail games have
+does not include games, demos or a compiler. You build your own game on a PC first. Four retail games have
 started this way on one phone and reached their first screens; none has been played further on a physical
-Android device yet.
+Android device yet, and the one screen that was measured ran at about 12 frames per second.
 
 1. **Install and open Nakagawa.** In [Releases](https://github.com/Jstar269/Nakagawa-Recomp/releases), open the
    version you want. If it ships Android, use the signed `nakagawa-recomp-<version>-android-arm64.apk` and
@@ -542,13 +542,18 @@ command names no NDK or APK.
 The unchanged export route is Experimental. A source-owned test title builds through it on Windows, and its
 library passes the same ELF, dependency and symbol check as the CI showcase libraries.
 
-On a physical device, three retail games have started from unchanged exports and none has been played. In
-December 2026 the three were built on Windows from `b903b0e6f`, copied to one phone (a Pixel 11 Pro Fold with
-Android 17 and the CI debug APK of the same commit) and imported there with **IMPORT AND PLAY**, with no change by
-hand to the export or to the app's data. Each started and reached its first screens: *LittleBigPlanet*
-(UCUS-98744) its language selection, *Hot Shots Tennis: Get a Grip* (UCUS-98701) its first logo and *Gran Turismo*
-(UCUS-98632) its legal notice. Each was seen once, in a screenshot, and not played further, so gameplay, sound,
-input and saves from an unchanged export are still unverified on a device. The one earlier device run came before
+On a physical device, four retail games have started from unchanged exports and none has been played. In
+December 2026 the four were built on Windows from `b903b0e6f` (with the PATH workaround of
+[#4576](https://github.com/Jstar269/Nakagawa-Recomp/issues/4576)), copied to one phone (a Pixel 11 Pro Fold with
+Android 17, folded, and the CI debug APK of the same commit) and imported there with **IMPORT AND PLAY**, with no
+file in the export edited and nothing else in the app's data touched. Each started and reached its first screens:
+*LittleBigPlanet* (UCUS-98744) its language selection, *Hot Shots Tennis: Get a Grip* (UCUS-98701) its first logo,
+*Gran Turismo* (UCUS-98632) its legal notice and *Star Wars Battlefront: Elite Squadron* (ULUS-10390) its title
+screen. Each was seen once, in screenshots. No game button was pressed and nobody listened to the sound, so
+gameplay, sound, input and saves from an unchanged export are still unverified on a device. Speed is not good
+yet: the one screen that was measured, the last game's title screen, drew 11.6 frames per second over eight
+seconds ([#4578](https://github.com/Jstar269/Nakagawa-Recomp/issues/4578)); the other three were not measured.
+The one earlier device run came before
 [#4100](https://github.com/Jstar269/Nakagawa-Recomp/pull/4100) added `title-manifest.json` to the export, and
 reached gameplay only after the app's own profile for the disc was replaced by hand
 ([#4068](https://github.com/Jstar269/Nakagawa-Recomp/issues/4068)).
@@ -1124,6 +1129,6 @@ holding the import lock can refuse another disc import until its call returns or
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. Pausing the guest, its audio and its clock in the background is not done. |
 | Input | SDL gamepads reach the runtime's ordinary input path. Without a controller the game window draws an on-screen touch pad (#4211): L and R in the top corners, the D-pad and the stick on the left, the face buttons on the right, Select and Start at the bottom, kept out of a display cutout and the system's gesture strips (SDL's safe area). The drawn zones are the zones fingers press, from one table (`nk_touch_zones` in `src/core/nk_input_profile.h`). While a game controller is open the pad hides and touches on it press nothing (a finger held as the controller connects lets go; touch works again as soon as the last controller disconnects). A keyboard with arrow keys or a TV remote, which SDL opens on Android as a gamepad, does not count: the runtime counts a gamepad as a game controller only when it has a stick (two axes) or a hat, SDL's own test for a device that is a controller, so with one the pad stays; it also hides while the pause overlay or the game's on-screen keyboard has the input; `SR_TOUCH_PAD=0` turns it off, touch and drawing both. Checked by host selftests and drawn by the in-game UI's selftest on a headless device; no device has run it. |
 | Video | The FFmpeg H.264 subset builds for Android; it has not been run on a device. |
-| Devices | The showcase APK results above are from the emulator. The earlier physical-device retail test required replacing the game's profile by hand. Since then three retail games have started from unchanged PC exports on one phone and reached their first screens ([what was seen](#build-the-package-on-the-pc-experimental)); none has been played there. The native test set has run on one physical arm64 Android 16 handheld ([Native tests on a device](#native-tests-on-a-device)). Memory and API floors have not been measured. |
+| Devices | The showcase APK results above are from the emulator. The earlier physical-device retail test required replacing the game's profile by hand. Since then four retail games have started from unchanged PC exports on one phone and reached their first screens ([what was seen](#build-the-package-on-the-pc-experimental)); none has been played there, and the one title screen measured drew 11.6 frames per second. The native test set has run on one physical arm64 Android 16 handheld ([Native tests on a device](#native-tests-on-a-device)). Memory and API floors have not been measured. |
 
 <!-- issue-links: #360 -->

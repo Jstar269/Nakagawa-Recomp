@@ -75,7 +75,7 @@ primitives that `nk_platform.h` lists for units built without the platform layer
 
 ### 3. Android
 
-Android is Experimental. The launcher and the showcase demos have run in the emulator. Three retail games have
+Android is Experimental. The launcher and the showcase demos have run in the emulator. Four retail games have
 started from unchanged PC exports on one phone
 ([what was seen](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental)); retail play is not verified
 on a physical device. Building the user's own game needs a C toolchain,
