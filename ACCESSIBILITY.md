@@ -71,25 +71,29 @@ values as a guide for the launcher only.
   on-screen keyboard for controllers and the mouse: the D-pad or stick moves, the bottom face button types the focused
   key, and its count shows how many of the 32 bytes are used. A key that cannot type now (the 32 bytes are full, or
   the character is not allowed) is dimmed and loses its outline, so the cue is not colour alone. A hardware keyboard
-  types directly. Esc or the pad's right face button cancels.
+  types directly. Esc or the pad's right face button closes it without changing the nickname.
 - **Controllers** the operating system exposes through SDL3 (Xbox, PlayStation and Switch-style pads): D-pad to move,
   the bottom face button to select, the right face button to go back, shoulder buttons to switch tabs.
 - **Prompts match what you are using.** The prompt bar at the bottom of each screen shows keyboard keycaps, or the
   button glyphs of your controller as it reports them (letters or shapes). It switches the moment a pad connects or
-  you press a key, and falls back when the pad disconnects. The top bar names the active set. After you tap a touch
-  screen, the prompt bar shows its actions as buttons to tap instead (a tap on a control selects it), the top bar
-  says TOUCH, and the focus ring is hidden until you press a navigation key, click or scroll with the mouse, or use
-  a controller. Moving the mouse or typing characters keeps it hidden. Android's back button is Back.
+  you use one, or you press one of the launcher's keys (such as an arrow key, Enter or Esc) or click or scroll with
+  the mouse, and falls back when the pad disconnects. The top bar names the active set. After you tap a touch
+  screen, the prompt bar shows its actions as buttons to tap instead, leaving out Confirm and Move (tapping a control
+  confirms it), the top bar says TOUCH, and the focus ring is hidden until you press one of the launcher's keys,
+  click or scroll with the mouse, or use a controller. Moving the mouse, or typing in the find box or the nickname
+  box, keeps it hidden. Android's back button is Back.
 - **Controller remapping for games.** *Settings > Controls* lets you rebind each PSP button to a gamepad input or a
   key, choose which stick is the PSP's analog stick, change the dead zones and trigger threshold, and calibrate the
-  stick. The PSP button you chose gets the input you press. If another PSP button already used that input, that
-  button gets your chosen button's previous input in exchange, and the page says which button now has what. If your
-  chosen button had no input before, the other button keeps only its other input, if it has one. If it is left with
-  none, the page says so in its error colour, shows that button's name in the same colour, and asks you to choose an
-  input for it.
+  stick. A PSP button can have a main input and a second one. The input you press becomes the main input of the
+  button you chose; a second input that button has stays with it. If another PSP button already used that input,
+  that button gets your chosen button's previous main input in exchange, if there was one, and the page says which
+  button now has what. A button can be left with only its second input (for example, when another button that had
+  no main input took its main one), and rebinding it then gives nothing in exchange. If that leaves the other button
+  with no input, the page says so in its error colour, shows that button's name in the same colour, and asks you to
+  choose an input for it.
 - The setup wizard's own screens work with keyboard, mouse or controller alone, and their default focus is the safe
-  action (Enter on the first screen never flips a switch). Choosing a disc image opens your operating system's file
-  picker, which the player does not draw.
+  action (Enter on the first screen never flips a switch). Choosing a disc image or font files opens your operating
+  system's file picker, which the player does not draw.
 - Game text-entry prompts (the PSP on-screen keyboard) open a keyboard the player draws in the game window: the
   D-pad or arrow keys move, Cross or Enter types the highlighted key, Start or Tab is OK and Circle or Esc is CANCEL,
   and a hardware keyboard types directly. Like the launcher, it exposes nothing to a screen reader. Only where the
@@ -180,7 +184,7 @@ We know about each of these. They are open work, not a promise of dates. Each is
 | Environment | Status |
 | --- | --- |
 | Windows 11 x64 with a Vulkan-capable GPU, SDL3 | Supported: this is where the player is built and used today. |
-| Linux x64 (Ubuntu 24.04) | A development player and runtime you build from source ([`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md)). Hosted CI builds them and checks them without a display: the player's UI flows, staging a source-owned demo disc, and the two showcase demos with dummy video and audio. The same headless run includes the player UI tests that step the Accessibility settings (Interface size, Text size, high-contrast focus, Reduce motion) with the keyboard and check that the choices are saved and that Back returns focus to the Accessibility row in Settings. Interactive use on a Linux desktop, Steam Deck, and use with assistive technology on Linux have not been verified. There is no Linux player release yet; the [v0.1.0 draft notes](docs/RELEASE_NOTES_v0.1.0.md) describe an Experimental Linux x64 archive, to be published only if it passes its release checks. |
+| Linux x64 (Ubuntu 24.04) | A development player and runtime you build from source ([`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md)). Hosted CI builds them and checks them without a display: the player's UI flows, staging a source-owned demo disc, and the two showcase demos with dummy video and audio. The same headless run includes the player UI tests that step the Accessibility settings (Interface size, Text size, high-contrast focus, Reduce motion) with the keyboard and check that the choices are saved and that Back returns focus to the Accessibility row in Settings. Interactive use on a Linux desktop, Steam Deck, and use with assistive technology on Linux have not been verified. There is no Linux player release yet. A Linux x64 archive is planned as Experimental and needs its own [release checks](docs/PREVIEW_RELEASE.md#linux-archive); the [v0.1.0 draft notes](docs/RELEASE_NOTES_v0.1.0.md) cover it only if it is published. |
 | Android | In progress. The launcher builds for arm64 devices, and for the x86_64 emulator as a development route. The showcase demos are packaged for arm64 only and have run in the emulator under ARM translation ([`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md)). There is no Android player release yet; the [v0.1.0 draft notes](docs/RELEASE_NOTES_v0.1.0.md) describe an Experimental launcher-only APK. Playing a game exported unchanged from a PC has not yet been verified on a physical Android device. |
 | macOS and consoles | No player to download. Some are planned or in progress ([`docs/PLATFORMS.md`](docs/PLATFORMS.md)); none has been checked for accessibility. |
 | Input | Keyboard and mouse; SDL3 gamepads; touch screens, such as an Android phone's, where the prompt bar becomes buttons to tap (see Input, above). Touch, eye tracking, switch and voice devices have not been tested for accessibility. |
