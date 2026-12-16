@@ -4430,6 +4430,8 @@ static void test_dropped_files_are_queued_and_summarised(void) {
     player_app_drop_finish(app);
     assert(app->drop_count == PLAYER_DROP_QUEUE_MAX);
     assert(strstr(app->drop_notice, "16 files were dropped") != NULL);
+    /* The held two took two of the queue's places: this drop had fourteen (#4503 round 4). */
+    assert(strstr(app->drop_notice, "Only the first 14 were looked at") != NULL);
     assert(strstr(app->drop_notice, "drop the other 2 again") != NULL);
     assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, one) == 0);
     assert(!app->drop_held_by_question);
@@ -4450,6 +4452,23 @@ static void test_dropped_files_are_queued_and_summarised(void) {
     player_app_drop_finish(app);
     assert(app->drop_count == 2u);
     assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, upper) == 0);
+    /* Discs a question held fill the queue: one more file, dropped alone, has no place.
+       The library says so (#4503 round 4); it was lost without a word, and the held
+       discs stay queued in order. */
+    player_app_drop_begin(app);
+    for (unsigned i = 0; i < PLAYER_DROP_QUEUE_MAX; i++) player_app_drop_add(app, upper);
+    player_app_drop_finish(app);
+    app->drop_held_by_question = true;
+    player_app_drop_begin(app);
+    player_app_drop_add(app, one);
+    player_app_drop_finish(app);
+    assert(app->drop_count == PLAYER_DROP_QUEUE_MAX);
+    assert(strstr(app->drop_notice, "the 1 file just dropped was not looked at") != NULL);
+    assert(app->drop_notice_visible);
+    for (unsigned i = 0; i < PLAYER_DROP_QUEUE_MAX; i++) {
+        assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, upper) == 0);
+    }
+    assert(!player_app_drop_take(app, path, sizeof(path)));
     free(app);
     printf("[PLAYER_STATE_TEST] dropped files are queued and summarised PASS\n");
 }

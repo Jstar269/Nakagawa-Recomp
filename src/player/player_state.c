@@ -5911,6 +5911,21 @@ void player_app_drop_finish(PlayerApp *app) {
     char first_skipped[96] = "";
     if (!app || !app->drop_active) return;
     app->drop_active = false;
+    if (app->drop_held >= PLAYER_DROP_QUEUE_MAX && app->drop_seen > 0u) {
+        /* Discs a question held fill the queue (#4503): this drop, even a lone file, had no
+           room. Say so rather than lose it without a word. */
+        (void)snprintf(app->drop_notice, sizeof(app->drop_notice),
+                       "%u dropped disc images are already waiting to open, so the %zu "
+                       "file%s just dropped %s not looked at. Drop %s again once those "
+                       "have opened.",
+                       (unsigned)PLAYER_DROP_QUEUE_MAX, app->drop_seen,
+                       app->drop_seen == 1u ? "" : "s", app->drop_seen == 1u ? "was" : "were",
+                       app->drop_seen == 1u ? "it" : "them");
+        app->drop_notice_visible = app->active_view == VIEW_LIBRARY;
+        player_dev_log_add(app, "drop", "%llu dropped file%s not queued: the queue is full",
+                           (unsigned long long)app->drop_seen, app->drop_seen == 1u ? "" : "s");
+        return;
+    }
     if (app->drop_seen <= 1u) return; /* a lone file takes the path it always has */
     /* Keep the disc images in drop order; name the first file that is not one. The
        images held from an earlier drop are disc images already and stay first. */
@@ -5955,9 +5970,10 @@ void player_app_drop_finish(PlayerApp *app) {
                                      skipped > 1 ? " and more" : "");
         }
         if (not_taken > 0 && used < cap) {
+            /* The room this drop had: discs a question held may fill part of the queue. */
             (void)snprintf(out + used, cap - used,
-                           " Only the first %u were looked at; drop the other %zu again.",
-                           (unsigned)PLAYER_DROP_QUEUE_MAX, not_taken);
+                           " Only the first %zu were looked at; drop the other %zu again.",
+                           app->drop_seen - not_taken, not_taken);
         }
     }
     /* Nothing to open: the summary shows where the user already is. */

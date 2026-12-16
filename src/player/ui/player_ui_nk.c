@@ -345,6 +345,7 @@ struct PlayerUiNk {
        frame. What it shows comes from app->android_export each frame. */
     int android_index;
     char android_disc[NK_MAX_DISC_ID_LEN];
+    bool android_waiting_apk; /* this opening of the dialog asked for an APK (#4503) */
     NkUiId android_focus;
     PlayerAndroidExportState android_shown;  /* the state drawn last frame */
     /* STOP GAME asks first: the title page the question was asked from. */
@@ -2952,6 +2953,7 @@ static void player_ui_open_android(PlayerUiNk *player, const PlayerApp *app, int
     player->android_index = index;
     (void)snprintf(player->android_disc, sizeof(player->android_disc), "%s",
                    app->games[index].disc_id);
+    player->android_waiting_apk = false; /* an earlier opening's picker is not this one's */
     player->android_shown = (PlayerAndroidExportState)-1;
     player->android_focus = app->android_export.apk_path[0] ? PLAYER_UI_ID_ANDROID_BUILD
                                                             : PLAYER_UI_ID_ANDROID_CHOOSE;
@@ -2962,7 +2964,10 @@ static void player_ui_android_op(PlayerUiNk *player, PlayerApp *app, int index, 
     PlayerAndroidExport *export_state = &app->android_export;
     switch ((PlayerUiAndroidOp)op) {
     case PLAYER_UI_ANDROID_OP_CHOOSE_APK:
-        if (!app->build_session.is_building) export_state->request_apk_picker = true;
+        if (!app->build_session.is_building) {
+            export_state->request_apk_picker = true;
+            player->android_waiting_apk = true;
+        }
         break;
     case PLAYER_UI_ANDROID_OP_BUILD:
     case PLAYER_UI_ANDROID_OP_CHECK_AGAIN:
@@ -3407,6 +3412,12 @@ bool player_ui_nk_at_library_root(const PlayerUiNk *player) {
            nk_ui_router_depth(player->router) == 1u;
 }
 
+void player_ui_nk_place(const PlayerUiNk *player, int *route, size_t *depth) {
+    const bool ready = player != NULL && player->ready;
+    if (route) *route = ready ? (int)nk_ui_router_current(player->router) : -1;
+    if (depth) *depth = ready ? nk_ui_router_depth(player->router) : 0u;
+}
+
 /* The next UI's own questions (#4503): the Remove and Stop Game confirmations,
  * the Rebuild modal, any question a Saves card asks (Restore, Replace, Bring in,
  * Other name), and the first-launch nickname prompt. While one is up nothing
@@ -3420,10 +3431,14 @@ bool player_ui_nk_asking(const PlayerUiNk *player) {
            (player->nickname_open && player->nickname_first_launch);
 }
 
-/* The Build for Android dialog that asked for an APK is still the one showing, for the
-   same game (#4503): only then is the picker's reply its answer. */
-bool player_ui_nk_holds_apk_pick(const PlayerUiNk *player, const PlayerApp *app) {
-    return player != NULL && player->ready && app != NULL &&
+/* The Build for Android dialog whose Choose APK asked is still the one showing, for the
+   same game, and was not closed and opened again since (#4503): only then is the picker's
+   reply its answer. Another game's dialog, or this game's opened anew, asked for nothing. */
+bool player_ui_nk_take_apk_pick(PlayerUiNk *player, const PlayerApp *app) {
+    if (player == NULL) return false;
+    const bool asked = player->android_waiting_apk;
+    player->android_waiting_apk = false;
+    return asked && player->ready && app != NULL &&
            nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_ANDROID &&
            !player_ui_nk_flow_view(app->active_view) && player->android_index >= 0 &&
            player->android_index < app->game_count &&

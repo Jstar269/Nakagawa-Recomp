@@ -2025,13 +2025,18 @@ bool player_ui_nk_nickname_open(const PlayerUiNk *player);
 /* True when the next UI shows the Library at the bottom of its stack (Esc
    there asks to quit, as in the existing UI). */
 bool player_ui_nk_at_library_root(const PlayerUiNk *player);
+/* Where the next UI stands: its current route and how deep its stack is (-1 and 0 before it
+   is ready). A disc picker's reply opens only where it was asked for (#4503). */
+void player_ui_nk_place(const PlayerUiNk *player, int *route, size_t *depth);
 
 /* The next UI is showing one of its own questions (Remove or Stop Game, the
    Rebuild modal, a Saves card's question, the first-launch nickname prompt):
    nothing may open over or behind it (#4503). */
 bool player_ui_nk_asking(const PlayerUiNk *player);
-/* The Build for Android dialog that asked for an APK still shows, for its game. */
-bool player_ui_nk_holds_apk_pick(const PlayerUiNk *player, const PlayerApp *app);
+/* An APK picker's reply arrived: true when the Build for Android dialog whose Choose APK
+   asked for it still shows, for its game, and has not been closed and opened again since
+   (#4503). Either way the dialog waits for no other reply. */
+bool player_ui_nk_take_apk_pick(PlayerUiNk *player, const PlayerApp *app);
 /* The most titles one frame shows: a library page's cards and its demos. */
 #define PLAYER_UI_SHOWN_TITLES_MAX 256u
 /* The library indices of the titles the last frame showed (the cards of the

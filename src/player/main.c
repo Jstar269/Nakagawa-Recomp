@@ -114,20 +114,59 @@ static bool player_question_open(PlayerApp *app, const PlayerUiNk *next_ui) {
            player_ui_nk_asking(next_ui);
 }
 
-/* Where a picker's disc reply is opened: a screen that offers to choose a disc
- * (the library root's Add, the wizard's game step, a disc card's Choose
- * another). A reply that finds another screen is not opened (#4503). Dropped
- * files are not limited by this: a drop is the player's act on the screen
- * they see, and opens as on main unless a question is up. */
-static bool player_take_disc_here(PlayerApp *app, const PlayerUiNk *next_ui) {
-    if (app->active_view == VIEW_SETUP_WIZARD)
-        return app->wizard.step == WIZARD_STEP_SELECT_GAME;
-    if (app->active_view == VIEW_SUPPORTED_TITLE ||
-        app->active_view == VIEW_EXPERIMENTAL_TITLE ||
-        app->active_view == VIEW_UNSUPPORTED_TITLE)
-        return true;
-    if (!player_view_is_library(app->active_view)) return false;
-    return player_ui_nk_at_library_root(next_ui);
+static bool player_view_is_disc_card(PlayerView view) {
+    return view == VIEW_SUPPORTED_TITLE || view == VIEW_EXPERIMENTAL_TITLE ||
+           view == VIEW_UNSUPPORTED_TITLE;
+}
+
+/* The screen that opened the disc picker (#4503), noted when the picker opens: its reply
+ * is opened there and nowhere else. The library is that screen while its pages stand where
+ * they stood (the root for Add or O; a game's page or Saves for an error card's Choose
+ * another disc, which returned there), the wizard while it is on its game step, a disc
+ * card while it shows the same disc (its Choose another). Another screen that could take a
+ * disc (another disc's card, the library root after a game's page) did not ask. A question
+ * between the two keeps the reply unread (player_take_disc_pick), not lost. */
+typedef struct {
+    bool asked;
+    PlayerView view;
+    int route;
+    size_t depth;
+    char card_disc[NK_MAX_PATH];
+} PlayerDiscPickAsker;
+static PlayerDiscPickAsker s_disc_pick_asker;
+static bool s_disc_pick_request_noted; /* the pending request's asker is noted */
+
+static void player_note_disc_pick_asker(const PlayerApp *app, const PlayerUiNk *next_ui) {
+    PlayerDiscPickAsker *asker = &s_disc_pick_asker;
+    asker->asked = true;
+    asker->view = app->active_view;
+    player_ui_nk_place(next_ui, &asker->route, &asker->depth);
+    (void)snprintf(asker->card_disc, sizeof(asker->card_disc), "%s",
+                   player_view_is_disc_card(app->active_view) ? app->inspecting_game.iso_path
+                                                              : "");
+}
+
+/* The screen showing now is the one that asked for the disc. A reply that finds another
+ * screen is not opened (#4503). Dropped files are not limited by this: a drop is the
+ * player's act on the screen they see, and opens as on main unless a question is up. */
+static bool player_take_disc_here(const PlayerApp *app, const PlayerUiNk *next_ui) {
+    const PlayerDiscPickAsker *asker = &s_disc_pick_asker;
+    if (!asker->asked) return false;
+    if (asker->view == VIEW_SETUP_WIZARD) {
+        return app->active_view == VIEW_SETUP_WIZARD &&
+               app->wizard.step == WIZARD_STEP_SELECT_GAME;
+    }
+    if (player_view_is_disc_card(asker->view)) {
+        return player_view_is_disc_card(app->active_view) &&
+               strcmp(app->inspecting_game.iso_path, asker->card_disc) == 0;
+    }
+    if (player_view_is_library(asker->view) && player_view_is_library(app->active_view)) {
+        int route;
+        size_t depth;
+        player_ui_nk_place(next_ui, &route, &depth);
+        return route == asker->route && depth == asker->depth;
+    }
+    return false;
 }
 
 static bool player_populate_inspected_game(PlayerApp *app, const char *iso_path,
@@ -651,7 +690,9 @@ static void player_take_disc_pick(PlayerApp *app, const PlayerUiNk *next_ui) {
         content_import_refused(app, false, "Out of memory retaining the picked file.");
         return;
     }
-    if (!player_take_disc_here(app, next_ui)) {
+    const bool here = player_take_disc_here(app, next_ui);
+    s_disc_pick_asker.asked = false; /* the reply ends the request, opened or not */
+    if (!here) {
         /* The screen that asked for the disc was left before the reply: it is not
            opened over the screen the player went to (#4503). */
         player_dev_log_add(app, "picker", "a disc picked after its screen was left was not opened");
@@ -674,6 +715,14 @@ static void player_open_next_dropped_disc(PlayerApp *app) {
     if (app->wizard.is_extracting || app->psn_conversion_active || s_content_import) return;
     if (!player_app_drop_take(app, path, sizeof(path))) return;
     player_take_picked_file(app, path);
+}
+
+/* The start of a drop. A question on screen holds what earlier drops left queued, the
+   images behind the disc that asked it included: the new files go behind them, and none is
+   lost (#4503). With no question up a new drop replaces the queue, as on main. */
+static void player_begin_drop(PlayerApp *app, const PlayerUiNk *next_ui) {
+    if (player_question_open(app, next_ui)) app->drop_held_by_question = true;
+    player_app_drop_begin(app);
 }
 
 /* The end of a drop, whether SDL bracketed it with begin and complete or sent a lone file: a
@@ -848,8 +897,10 @@ static void player_take_apk_pick(PlayerUiNk *ui, PlayerApp *app) {
        its APK nor its picker error opens over another screen. */
     if (player_question_open(app, ui)) return;
     SDL_SetAtomicInt(&s_apk_pick.state, 0);
-    if (!player_ui_nk_holds_apk_pick(ui, app)) {
-        player_dev_log_add(app, "picker", "an APK picked after its dialog closed was not used");
+    if (!player_ui_nk_take_apk_pick(ui, app)) {
+        player_dev_log_add(app, "picker",
+                           "an APK picked for a Build for Android dialog that has closed was "
+                           "not used");
         return;
     }
     if (state == 1) {
@@ -1261,9 +1312,12 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     if (!app || !running || !event) return false;
     event = player_back_as_escape(app, next_ui, event, &escape);
     /* The classic cheat code sees each press first, so its B and A are not also a Back, a
-       Quit or a Select (launcher_secret.h); a control waiting for its binding keeps them. */
+       Quit or a Select (launcher_secret.h); a control waiting for its binding keeps them,
+       and so does a question on screen, the view's own (an error card, a consent card) or
+       the next UI's (#4503): its B and A answer it, and nothing is unlocked behind it. */
     if (use_next_ui && !(app->active_view == VIEW_CONTROLLER_SETTINGS &&
                          input_settings_is_capturing(&app->input_settings)) &&
+        !player_question_open(app, next_ui) &&
         player_ui_nk_take_secret(next_ui, event)) {
         return true;
     }
@@ -1467,12 +1521,15 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     /* Files dropped together arrive one event at a time between a begin and a
        complete: they are gathered, then opened in turn with one summary (#2007). */
     case SDL_EVENT_DROP_BEGIN:
-        player_app_drop_begin(app);
+        player_begin_drop(app, next_ui);
         return true;
     case SDL_EVENT_DROP_FILE:
         {
             /* A host that sends no begin and complete delivers a lone file. */
             const bool in_batch = app->drop_active;
+            if (!in_batch && event->drop.data && event->drop.data[0]) {
+                player_begin_drop(app, next_ui);
+            }
             if (event->drop.data) player_app_drop_add(app, event->drop.data);
             if (!in_batch) player_finish_drop(app, next_ui);
         }
@@ -8780,12 +8837,19 @@ static void player_frame_requests(PlayerRun *run) {
        no window handle and must stay free of platform dialog calls, so the
        request is serviced here. */
     if (app->request_file_picker) {
+        /* The screen asking now is the one its reply opens on (#4503). A scripted test's
+           picker stays open across frames until its answer: it asked once. */
+        if (!s_disc_pick_request_noted) {
+            player_note_disc_pick_asker(app, run->next_ui);
+            s_disc_pick_request_noted = true;
+        }
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_file_picker = false;
             trigger_file_picker(run->window, app);
         } else if (player_ui_test_answer_picker(on_file_dialog_callback, app)) {
             app->request_file_picker = false;
         }
+        if (!app->request_file_picker) s_disc_pick_request_noted = false;
     }
     /* An imported document the player left without adding is given up once the
        library or the wizard's game step shows again; its disc card keeps it

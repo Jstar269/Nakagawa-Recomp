@@ -9520,6 +9520,166 @@ class NativePlayerUiTests(unittest.TestCase):
                     timeout=120.0)
                 self.assertEqual(self.selected_isos(run), ["bad.iso", "document.iso"])
 
+    def test_choose_another_disc_on_an_error_card_opens_the_disc_picked(self) -> None:
+        """#4503 round 4 MEDIUM: an error card's Choose another disc, answered from a game's
+        page or Saves, asked for a disc whose reply was then refused as late (the pages
+        below the card were not the library root), so the player went back to the game
+        page and the disc was never looked at. The card that asked is where the reply opens,
+        wherever it was asked from: the library root, a game's page, Saves, and a disc that
+        waited behind Remove."""
+        open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
+        remove = (*open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=300")
+        saves = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300")
+        with self.synthetic_discs() as discs:
+            bad = f"DROP_FILE={discs / 'bad.iso'}"
+            pick = f"PICK_FILE={discs / 'document.iso'}"
+            for start, before in (("root", ("WAIT_MS=300", bad)), ("game page", (*open_first, bad)),
+                                  ("saves", (*saves, bad)),
+                                  ("behind remove", (*remove, bad, "WAIT_MS=300", "KEY_ESCAPE"))):
+                with self.subTest(start=start):
+                    run = self.next_ui_run(
+                        "library",
+                        (*before, "WAIT_VIEW=error,15000", "WAIT_MS=300", "KEY_RETURN",
+                         "WAIT_MS=300", pick, "WAIT_VIEW=supported,15000", "WAIT_MS=100"),
+                        wait_background=True, timeout=120.0)
+                    stdout = str(run["stdout"])
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertIn("pick_file answered", stdout)
+                    self.assertEqual(self.selected_isos(run), ["bad.iso", "document.iso"], stdout)
+                    self.assertEqual(frames[-1]["view"], "supported", stdout)
+
+    def test_a_stale_disc_pick_never_replaces_another_disc_card(self) -> None:
+        """#4503 round 4 MEDIUM: a picker opened at the library root, answered after a dropped
+        disc's card opened, replaced that card (and its pending Add) with its own. A card
+        is not the screen that asked: the reply is not opened and the card stays. The same
+        holds for a card's Choose another answered on another disc's card; on the card that
+        asked, Choose another still opens the disc picked."""
+        with self.synthetic_discs() as discs:
+            good, bad = discs / "document.iso", discs / "bad.iso"
+            with self.subTest(asked="library root"):
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=300", "KEY_O", "WAIT_MS=300", f"DROP_FILE={good}",
+                     "WAIT_VIEW=supported,15000", "WAIT_MS=300", f"PICK_FILE={bad}",
+                     "WAIT_MS=600"),
+                    timeout=120.0)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn("pick_file answered", str(run["stdout"]))
+                self.assertNotIn("error", [frame["view"] for frame in frames], run["stdout"])
+                self.assertEqual(frames[-1]["view"], "supported", run["stdout"])
+                self.assertEqual(self.selected_isos(run), ["document.iso"])
+            to_choose_another = ("WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN",
+                                 "WAIT_MS=300")
+            with self.subTest(asked="its own card"):
+                run = self.next_ui_run(
+                    "unsupported",
+                    (*to_choose_another, f"PICK_FILE={good}", "WAIT_VIEW=supported,15000",
+                     "WAIT_MS=100"),
+                    timeout=120.0)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["view"], "supported", run["stdout"])
+                self.assertEqual(self.selected_isos(run), ["document.iso"])
+            with self.subTest(asked="another disc's card"):
+                run = self.next_ui_run(
+                    "unsupported",
+                    (*to_choose_another, "KEY_ESCAPE", "WAIT_VIEW=library,15000", "WAIT_MS=300",
+                     f"DROP_FILE={good}", "WAIT_VIEW=supported,15000", "WAIT_MS=300",
+                     f"PICK_FILE={bad}", "WAIT_MS=600"),
+                    timeout=120.0)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn("pick_file answered", str(run["stdout"]))
+                self.assertNotIn("error", [frame["view"] for frame in frames], run["stdout"])
+                self.assertEqual(frames[-1]["view"], "supported", run["stdout"])
+                self.assertEqual(self.selected_isos(run), ["document.iso"])
+
+    def test_an_apk_reply_belongs_to_the_dialog_opening_that_asked(self) -> None:
+        """#4503 round 4 MEDIUM: Choose APK's reply was taken by whichever Build for Android
+        dialog showed when it arrived: another game's, or this game's closed and opened
+        again, which then moved its focus to Build (or showed the picker's error). Only the
+        opening that asked takes it: the dialog showing keeps Choose APK and shows no
+        error."""
+        apk = ("KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=100", "KEY_DOWN",
+               "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=300")
+        ask = ("WAIT_MS=1000", *apk, "KEY_RETURN", "WAIT_MS=300",
+               "KEY_ESCAPE", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300")
+        long_apk = "C:/" + "a" * 600 + ".apk"  # longer than NK_MAX_PATH: the picker's error
+        for dialog, move in (("same game opened again", ()),
+                             ("another game", ("KEY_RIGHT", "WAIT_MS=300"))):
+            for name, reply in (("apk", "C:/synthetic.apk"), ("picker error", long_apk)):
+                with self.subTest(dialog=dialog, reply=name):
+                    run = self.next_ui_run(
+                        "library", (*ask, *move, *apk, f"PICK_FILE={reply}", "WAIT_MS=600"),
+                        wait_background=True, library_titles=2, timeout=120.0)
+                    stdout = str(run["stdout"])
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertIn("pick_file answered", stdout)
+                    self.assertNotIn("error", [frame["view"] for frame in frames], stdout)
+                    self.assertEqual((frames[-1]["next_route"], frames[-1]["next_focus"]),
+                                     (self.ROUTE_ANDROID, self.ANDROID_CHOOSE), stdout)
+
+    def test_a_drop_behind_a_second_question_keeps_the_discs_before_it(self) -> None:
+        """#4503 round 4 LOW: discs a question held opened one by one; when the first asked
+        a question of its own (an error card), a disc dropped on that card replaced the
+        rest of the queue, and the disc between them never opened. Every disc opens, in
+        order, whether the first question was Remove or an error card."""
+        open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
+        remove = (*open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=300")
+        with self.synthetic_discs() as discs:
+            good, bad = f"DROP_FILE={discs / 'document.iso'}", f"DROP_FILE={discs / 'bad.iso'}"
+            for first, events, expected in (
+                    ("remove", (*remove, bad, "WAIT_MS=300", good, "WAIT_MS=300"),
+                     ["bad.iso", "document.iso", "bad.iso"]),
+                    ("error card", ("WAIT_MS=300", bad, "WAIT_VIEW=error,15000", "WAIT_MS=300",
+                                    bad, "WAIT_MS=300", good, "WAIT_MS=300"),
+                     ["bad.iso", "bad.iso", "document.iso", "bad.iso"])):
+                with self.subTest(first=first):
+                    run = self.next_ui_run(
+                        "library",
+                        (*events, "KEY_ESCAPE", "WAIT_VIEW=error,15000", "WAIT_MS=300", bad,
+                         "WAIT_MS=300", "KEY_ESCAPE", "WAIT_VIEW=supported,15000", "WAIT_MS=300",
+                         "KEY_ESCAPE", "WAIT_VIEW=error,15000", "WAIT_MS=100"),
+                        wait_background=True, timeout=120.0)
+                    self.assertEqual(self.selected_isos(run), expected, run["stdout"])
+
+    def test_a_disc_dropped_on_a_full_queue_is_named(self) -> None:
+        """#4503 round 4 LOW: sixteen discs held behind Remove fill the queue; one more,
+        dropped alone, was lost without a word. The library names it."""
+        open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
+        with self.synthetic_discs() as discs:
+            bad = f"DROP_FILE={discs / 'bad.iso'}"
+            run = self.next_ui_run(
+                "library",
+                (*open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=300", "DROP_BEGIN",
+                 *(bad,) * 16, "DROP_COMPLETE", "WAIT_MS=300",
+                 f"DROP_FILE={discs / 'document.iso'}", "WAIT_MS=300"),
+                wait_background=True, timeout=120.0)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(self.ROUTE_REMOVE, [frame["next_route"] for frame in frames])
+        self.assertEqual((frames[-1]["drop_pending"], frames[-1]["drop_notice"]),
+                         ("16", "summary"), run["stdout"])
+
+    def test_the_credits_code_leaves_view_questions_alone(self) -> None:
+        """#4503 round 4 LOW: the hidden credits code, entered on an error card or the Online
+        play consent card, was taken by its detector: the code's Back and Select never
+        reached the card, the greeting started and a launcher theme was unlocked behind
+        the question. A question's presses are its own."""
+        for view in ("error", "online-play-card"):
+            for name, code in (("keys", self.SECRET_KEYS), ("pad", self.SECRET_PAD)):
+                with self.subTest(view=view, code=name):
+                    run = self.next_ui_run(view, ("WAIT_MS=300", *code, "WAIT_MS=1000"),
+                                           settings={"developer_mode": True,
+                                                     "nickname_asked": True})
+                    self.assertEqual(self.secret_lines(run, "found"), [], run["stdout"])
+                    settings = run["settings"]
+                    unlocks = settings.get("theme_unlocks") if isinstance(settings, dict) else None
+                    self.assertNotIn("wave", unlocks or [], run["stdout"])
+
     def test_next_ui_wizard_options_step_switches_and_skip(self) -> None:
         # The one switch sits above the buttons: Up from Continue reaches Developer
         # mode. Online mode has no switch until the feature exists (#2007).
