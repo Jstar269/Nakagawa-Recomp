@@ -783,11 +783,15 @@ sits immediately before a 46 x 26 pill at the right of the control area. Its rou
 
 Both the word and the knob position identify the state without colour. The knob changes ends immediately,
 including with Reduce motion. Interface size scales the track and knob. Text size scales only the label.
-The full control area is a single target, and it is exactly the box of the button the switch took the place
-of (`nk_ui_button_configuration` with the same flags: a control-height button's box on Controls, the wizard,
-the online and update settings, the game page and the developer log; a small button's on the Settings rows and
-the cheat rows), so no page moves when a switch replaces a button. Inside a row that owns its focus (Settings >
-Enhanced, the in-game overlay) the switch is drawn in the row, which keeps its height. The focus ring encloses that area, including the
+The full control area is a single target. It is as tall as the button the switch took the place of
+(`nk_ui_button_configuration` with the same flags: a control-height button on Controls, the wizard, the online
+and update settings, the game page and the developer log; a small button on the Settings rows and the cheat
+rows), so no row grows when a switch replaces a button. A switch in a column or a row that fills its cell takes
+the cell's width; one sized by its own contents is as wide as its word and track, which is not the button's
+width. On the game page's ENHANCEMENTS row, which wraps, the 60 FPS switch can therefore start the next line at
+a window a few pixels from where the button did; Right from Enhanced options reaches it and Left comes back on
+one line or wrapped. Inside a row that owns its focus (Settings > Enhanced, the in-game overlay) the switch is
+drawn in the row, which keeps its height. The focus ring encloses that area, including the
 word. Held down, the control shows the `pressed` ground and its track answers as a held primary button does:
 an ON track turns `accent_pressed` and an OFF track's edge turns `muted`; the release changes the state once. High contrast (also Automatic with a Windows contrast theme) keeps the same
 switch colours and draws the 4 px white focus ring between 2 px black keylines. Touch hides the focus ring.
@@ -863,7 +867,8 @@ larger text size the panel narrows so that the six tabs stay whole, and a page t
 whole, as every page does. The title page's ENHANCEMENTS card
 shows PLAY MODE for every game (LIBRARY DEFAULT, AUTHENTIC, ENHANCED, and ACE only for a game with a usable package;
 `PRIMARY` while Enhanced or Ace is in effect, never the default focus), ENHANCED OPTIONS, which opens the same tabs
-for that game alone, and, while Ace is in effect, Ace's 60 FPS switch in the same row. Under the buttons come what is
+for that game alone, and, while Ace is in effect, Ace's 60 FPS switch in the same row (it wraps to the next line
+when the row is too narrow, and Left and Right still pair it with Enhanced options). Under the buttons come what is
 on and, as its own `BODY_S` `muted` paragraph, the last session. Both sentences wrap whole, however many parts are
 on: the page body scrolls, so the card grows instead of ending either one in an ellipsis. A library card where
 Enhanced or Ace is in effect carries an `ENHANCED` or `ACE` badge at the art's top right. In game, the pause menu's

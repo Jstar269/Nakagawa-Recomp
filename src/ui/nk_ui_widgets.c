@@ -183,8 +183,10 @@ bool nk_ui_toggle(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flag
     bool focused = nk_ui_button_focused(ui, id);
     NkUiSizing width = (flags & NK_UI_BUTTON_GROW) ? nk_ui_grow()
                                                   : nk_ui_fixed(nk_ui_toggle_width(ui, label));
-    /* A switch takes the place of a button: it keeps that button's box (its size from the
-       same flags, the label's line box included), so no page moves when one replaces one. */
+    /* A switch takes the place of a button: it keeps that button's height (from the same
+       flags, the label's line box included), so no row grows when one replaces one. Its
+       width is its own (the word and the track), not the button's: where a row of controls
+       wraps (the game page's 60 FPS switch), the screen names the switch's Left and Right. */
     NkUiLayout button;
     NkUiStyle look;
     nk_ui_button_configuration(ui, flags, &button, &look);

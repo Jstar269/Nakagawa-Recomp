@@ -1086,6 +1086,16 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                             }
                         }
                         nk_ui_flow_end(ui, &buttons);
+                        /* The 60 FPS switch (word and track) is not as wide as the button it
+                           replaced (#4530), so where the row wraps it can start the next line at
+                           a window a few pixels from where the button did. Right from the control
+                           before it reaches it and Left comes back, on one line or wrapped. */
+                        if (title->enhancement_shown && (title->options_shown || title->ace_shown)) {
+                            NkUiId before = title->options_shown ? PLAYER_UI_ID_TITLE_PLAY_OPTIONS
+                                                                 : PLAYER_UI_ID_TITLE_ACE;
+                            nk_ui_focus_beside(ui, before, 0u, PLAYER_UI_ID_TITLE_60FPS);
+                            nk_ui_focus_beside(ui, PLAYER_UI_ID_TITLE_60FPS, before, 0u);
+                        }
                     }
                     /* What the play mode turns on, then what it did last time, each its own
                        paragraph and each whole: the last session shows nowhere else, the parts

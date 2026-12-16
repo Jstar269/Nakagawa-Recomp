@@ -7030,8 +7030,9 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual([view for view, _ in self.screens(mouse)], ["settings", "controller"])
 
     def settings_controls_pointer(self) -> str:
-        """The mouse move to the middle of Settings > Controls where the page draws it
-        (#4530: a switch row is taller than a button row, so the rows below move)."""
+        """The mouse move to the middle of Settings > Controls where the page draws it, read
+        from the drawn focus rectangle rather than a fixed point, so the click follows the
+        page wherever the window and text size put the row (#4530)."""
         focus = self.SETTINGS_FOCUS
         walk = self.next_ui_run(
             "settings", ("WAIT_MS=100",) + ("KEY_DOWN",) * 3 + ("KEY_RIGHT", "KEY_DOWN",
@@ -7048,9 +7049,10 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_next_ui_settings_left_returns_beside_a_switch(self) -> None:
         """#4530: Right from Scaling is Menu sounds, and Left comes back to Scaling, not
-        to Game fullscreen above it (a switch row is taller than a button row). Return
-        then changes Scaling and leaves Game fullscreen as it was. At 150% text in the
-        smallest window the same round trip holds."""
+        to Game fullscreen above it: the two cards' rows are paired by name, so a name that
+        wraps at a larger text size cannot send the move a row up. Return then changes
+        Scaling and leaves Game fullscreen as it was. At 150% text in the smallest window the
+        same round trip holds."""
         focus = self.SETTINGS_FOCUS
         keys = ("WAIT_MS=100",) + ("KEY_DOWN",) * 3 + ("KEY_RIGHT", "KEY_LEFT", "KEY_RETURN",
                                                        "WAIT_MS=100")
@@ -9622,6 +9624,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # The title page's ENHANCEMENTS card (player_ui_nk.h), as the frame records print them.
     TITLE_PLAY_MODE = str(0x200A)
     TITLE_PLAY_OPTIONS = str(0x200B)
+    TITLE_60FPS = str(0x2009)
     ENHANCED_PAGE_PART = str(0x4543)  # Settings > Enhanced's first part row, texture filtering
     OPEN_FIRST = ("WAIT_MS=300", FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
     # From the title page's first focus, Down reaches the ENHANCEMENTS card's Play mode button;
@@ -9803,6 +9806,53 @@ class NativePlayerUiTests(unittest.TestCase):
                  if page.get("title") == "TEST00006"]
         self.assertTrue(modes and all(str(mode).startswith("Library") for mode in modes),
                         f"Enter on Enhanced options opens them in the new mode: {modes}")
+
+    def test_next_ui_right_from_enhanced_options_reaches_the_60_fps_switch(self) -> None:
+        """#4530 review: the game page's 60 FPS switch is not as wide as the button it
+        replaced, so at 1312 x 800 with 125% text (the shipped fonts) it starts the
+        ENHANCEMENTS card's next line, where the button still fit beside Enhanced options;
+        at 1320 x 800 it fits beside them. Either way Play mode stepped to Ace, then Right,
+        Right reaches the switch and Enter turns 60 FPS game logic on, as on main: it never
+        opens Enhanced options instead."""
+        settings = {"text_size": 125,
+                    "title_play": {"TEST00006": {"mode": "authentic", "logic_60": "off"}}}
+        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300",
+                  "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_RIGHT",
+                  "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=350")
+        wrapped: dict[int, bool] = {}
+        for width in (1312, 1320):
+            with self.subTest(width=width):
+                run = self.next_ui_run(
+                    "ready", events, width=width, height=800, post_build_ready=True,
+                    wait_background=True, settings=settings,
+                    enhancement_packages={"TEST00006": "display-smoke-v1"})
+                self.assertEqual(self.play_badges(run, "TEST00006")[-1], ("Ace", "Ace"),
+                                 "Play mode stepped Authentic, Enhanced, Ace")
+                trail = self.focus_trail(run)
+                self.assertEqual(trail[-3:], [self.TITLE_PLAY_MODE, self.TITLE_PLAY_OPTIONS,
+                                              self.TITLE_60FPS], trail)
+                self.assertNotIn("ace_settings", [view for view, _ in self.screens(run)],
+                                 "Enter did not open Enhanced options")
+                saved = run["settings"]
+                assert isinstance(saved, dict), saved
+                self.assertEqual(saved.get("title_play"), {"TEST00006": {"mode": "ace"}},
+                                 "Enter turned 60 FPS game logic on (no saved off)")
+                # Where each stood when Right moved between them (Enter then relabels the
+                # switch ON, which changes its width).
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                drawn = [frame.get("next_focus_rect") for frame in frames
+                         if frame["next_focus"] == self.TITLE_60FPS and frame.get("next_focus_rect")]
+                self.assertTrue(drawn, "the switch has a drawn place")
+                x, y, w, h = (int(part) for part in str(drawn[0]).split(","))
+                self.assertTrue(w > 0 and h > 0 and x + w <= width and y + h <= 800, drawn[0])
+                options = [frame.get("next_focus_rect") for frame in frames
+                           if frame["next_focus"] == self.TITLE_PLAY_OPTIONS
+                           and frame.get("next_focus_rect")]
+                self.assertTrue(options, "Enhanced options has a drawn place")
+                wrapped[width] = y > int(str(options[-1]).split(",")[1])
+        self.assertEqual(wrapped, {1312: True, 1320: False},
+                         "the switch wraps at 1312 and sits beside Enhanced options at 1320")
 
     def test_next_ui_play_mode_step_in_a_frame_with_a_later_move(self) -> None:
         """#4268. A click on Play mode and a move away taken in the same frame: the mode
