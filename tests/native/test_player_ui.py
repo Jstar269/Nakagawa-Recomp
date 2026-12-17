@@ -2976,8 +2976,15 @@ class NativePlayerUiTests(unittest.TestCase):
     def cache_page_notices(run: dict[str, object]) -> list[str]:
         """The notice Build tools and cache showed each time it changed, in order."""
         prefix = "[PLAYER_UI_TEST] next_ui_cover_cache size="
-        return [line.split("|notice=", 1)[1] for line in str(run["stdout"]).splitlines()
-                if line.startswith(prefix)]
+        # The line also carries the measured sizes (|shared=, |tools=); a size settling prints
+        # the same notice again, which is not a change of notice.
+        notices: list[str] = []
+        for line in str(run["stdout"]).splitlines():
+            if line.startswith(prefix):
+                notice = line.split("|notice=", 1)[1].split("|shared=", 1)[0]
+                if not notices or notices[-1] != notice:
+                    notices.append(notice)
+        return notices
 
     def test_build_cache_notices_are_said_once_and_warnings_show_on_settings(self) -> None:
         """#4762 and #4763: Remove build tools says so on the page it returns to; Clear shared
@@ -6766,8 +6773,8 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.next_ui_run(
             "build-cache", ("WAIT_MS=400", "KEY_TAB", "KEY_TAB", "KEY_RETURN", "WAIT_MS=400",
                             "KEY_TAB", "KEY_RETURN", "WAIT_VIEW=confirm_remove_tools,5000",
-                            "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=settings,5000",
-                            "KEY_RETURN", "WAIT_VIEW=build_cache,5000", "WAIT_MS=400"),
+                            "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
+                            "WAIT_MS=400"),
             shared_cache={"one/a": bytes(1024), "two/b": bytes(1025)},
             downloaded_tool_payload=True, cover_cache={"cover.png": bytes(4096)})
         sizes = re.findall(r"next_ui_build_cache shared=([^|]+)\|tools=([^|]+)\|covers=([^\n]+)",
