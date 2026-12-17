@@ -1567,7 +1567,8 @@ static int sdt_confirm_readable(const char *path, int directory) {
         int fd = open(target, O_RDONLY);
         if (fd >= 0) {
             /* Readable: put back a mode the removal below does not depend on. */
-            result = fchmod(fd, directory ? 0700 : 0600) == 0 && close(fd) == 0 ? 1 : -1;
+            const int restored = fchmod(fd, directory ? 0700 : 0600) == 0;
+            result = close(fd) == 0 && restored ? 1 : -1;
         } else if (errno == EACCES || errno == EPERM) {
             result = 0;
         }

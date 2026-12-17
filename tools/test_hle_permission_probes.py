@@ -45,6 +45,11 @@ static int test_fchmod(int fd, mode_t mode) {
         }
         return fchmod(fd, mode);
     }
+    /* "leak": the mode change is ineffective and the confirmation's restoration fails. */
+    if (!strcmp(scenario, "leak") && (mode == 0700 || mode == 0600)) {
+        errno = EIO;
+        return -1;
+    }
     return mode ? fchmod(fd, mode) : 0;
 }
 static int test_close(int fd) {
@@ -80,6 +85,10 @@ int main(int argc, char **argv) {
     scenario = argv[1];
     if (sdt_lock_fixture("slot", 1)) return 3;
     if (sdt_lock_fixture("overlay", 0)) return 4;
+    if (!strcmp(scenario, "leak")) {
+        for (int fd = 3; fd < 64; fd++)
+            if (fcntl(fd, F_GETFD) != -1) return 5;   /* a handle the helpers left open */
+    }
 """
 
 
@@ -114,6 +123,7 @@ class PermissionProbes(unittest.TestCase):
             for scenario, failure in (
                 ("readable", None),
                 ("drvfs", None),
+                ("leak", "the independent mode probe could not be set up, read or removed"),
                 ("setup", "the independent mode probe could not be set up"),
                 ("io", "opening the unreadable overlay fails with EACCES or EPERM"),
             ):
@@ -122,6 +132,9 @@ class PermissionProbes(unittest.TestCase):
                         continue   # root reads a mode 0 entry, so the model cannot deny access
                     run = subprocess.run([str(program), scenario], cwd=root, capture_output=True, text=True, timeout=10)
                     self.assertEqual(run.returncode, int(failure is not None), run.stderr)
+                    if scenario == "leak":   # a failed restoration is an error and leaves no handle open
+                        self.assertIn("FAIL: " + failure, run.stderr)
+                        continue
                     lines = run.stderr.splitlines()
                     skips = [line for line in lines if line.startswith("SKIP:")]
                     self.assertEqual(len(skips), 1 if failure else 2, lines)
