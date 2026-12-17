@@ -30256,7 +30256,7 @@ static void test_archive_discovery_parallel_open_keeps_order(void) {
      * no helper able to start; and 4 threads where the 10th archive's parallel open, or its
      * mount, fails as out of memory: from there every archive opened ahead is closed and the
      * rest (55, opened again) mount one at a time. Each gives the same READY index and the same
-     * winner of the duplicate member. */
+     * winner of the duplicate member. POSIX discovery opens in turn and has none of these seams. */
     static const struct {
         int threads, fail_open, fail_adopt, no_helpers;
         unsigned long long opens;
@@ -30282,7 +30282,11 @@ static void test_archive_discovery_parallel_open_keeps_order(void) {
         snprintf(what, sizeof what, "%s: every archive's member is in the index", modes[m].name);
         expect(sr_hle_test_data_entry_count() == PARALLEL_ARCHIVES, what);
         snprintf(what, sizeof what, "%s: each archive is opened exactly once", modes[m].name);
+#ifdef _WIN32
         expect(nk_xb_test_lazy_path_calls() == modes[m].opens, what);
+#else
+        expect(nk_xb_test_lazy_path_calls() == PARALLEL_ARCHIVES, what);  /* POSIX opens in turn */
+#endif
 #ifdef _WIN32
         long helpers = 0, held = 0;
         sr_hle_test_data_archive_open_stats(&helpers, &held);
