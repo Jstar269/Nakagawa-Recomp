@@ -14461,9 +14461,10 @@ static size_t test_display_home(const char *in, char *out, size_t out_size) {
 }
 
 /* One Settings > Updates frame at `step`, with the folder or error message given,
-   drawn by a context that applies test_display_home. */
-static bool dump_update_page(PlayerUiUpdateStep step, const char *folder, const char *message,
-                             char *dump, size_t cap) {
+   drawn by a context that applies test_display_home. data_folder and portable say
+   where this copy keeps its data when a new version would not find it (#4583). */
+static bool dump_update_page_data(PlayerUiUpdateStep step, const char *folder, const char *message,
+                                  const char *data_folder, bool portable, char *dump, size_t cap) {
     NkUiConfig config;
     NkUiTextBackend text = screen_test_text_backend();
     PlayerUiSettingsModel settings;
@@ -14482,6 +14483,8 @@ static bool dump_update_page(PlayerUiUpdateStep step, const char *folder, const 
     settings.update_step = step;
     settings.update_version = "0.0.6";
     settings.update_folder = folder;
+    settings.update_data_folder = data_folder;
+    settings.update_data_portable = portable;
     settings.update_failed_step = PLAYER_UI_UPDATE_INSTALLING;
     settings.update_error_title = "Couldn't install the update";
     settings.update_error_message = message;
@@ -14495,6 +14498,142 @@ static bool dump_update_page(PlayerUiUpdateStep step, const char *folder, const 
     used = nk_ui_dump(ui, dump, cap);
     nk_ui_destroy(ui);
     return used > 0u;
+}
+
+static bool dump_update_page(PlayerUiUpdateStep step, const char *folder, const char *message,
+                             char *dump, size_t cap) {
+    return dump_update_page_data(step, folder, message, NULL, false, dump, cap);
+}
+
+/* #4583: a portable copy keeps its data in bin\data beside it, and a copy started with
+   --user-data-root in that folder; the new version's own folder has neither. Before and
+   after Install the page names the data folder and the step to take, and never says the
+   data carries over. The per-user copy's text is unchanged. The checks look for single
+   words: the text wraps, and each line is a run of its own. */
+static void test_update_page_names_the_data_that_stays(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char folder[] = "E:/Games/nakagawa_recomp-0.0.6-windows-x64";
+    static const char data[] = "E:/Games/nakagawa_recomp-0.0.5-windows-x64/bin/data";
+    static const char root[] = "F:/NakagawaData";
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL, NULL, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "portable.txt") == NULL && strstr(dump, "--user-data-root") == NULL,
+          "per-user data: before Install the page names no data folder to copy");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, NULL, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "carry") != NULL && strstr(dump, "portable.txt") == NULL,
+          "per-user data: after Install the library, saves and settings carry over");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL, data, true, dump,
+                                sizeof(dump)) &&
+              strstr(dump, data) != NULL && strstr(dump, "portable.txt") != NULL &&
+              strstr(dump, "carry") == NULL,
+          "portable: before Install the page names the data folder and the copy step");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, data, true, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "nakagawa_recomp-0.0.6-windows-x64.") != NULL && strstr(dump, data) != NULL &&
+              strstr(dump, "portable.txt") != NULL && strstr(dump, "carry") == NULL,
+          "portable: after Install the page names both folders and the copy step, not carry over");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL, root, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, root) != NULL && strstr(dump, "--user-data-root") != NULL &&
+              strstr(dump, "portable.txt") == NULL && strstr(dump, "carry") == NULL,
+          "--user-data-root: before Install the page names the folder and the option");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, root, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, root) != NULL && strstr(dump, "--user-data-root") != NULL &&
+              strstr(dump, "portable.txt") == NULL && strstr(dump, "carry") == NULL,
+          "--user-data-root: after Install the page names the folder and the option, not carry over");
+    /* The option names the whole folder, quoted, so a relative --user-data-root reused from
+       another folder can't open an empty profile; and both pages tell the player to keep
+       the old copy until the saves are checked and nothing the library uses is inside it. */
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL, root, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "--user-data-root=\\\"F:/NakagawaData\\\"") != NULL &&
+              strstr(dump, "whole") != NULL,
+          "--user-data-root: before Install the option names the whole folder");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, root, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "--user-data-root=\\\"F:/NakagawaData\\\"") != NULL &&
+              strstr(dump, "relative") != NULL && strstr(dump, "saves") != NULL &&
+              strstr(dump, "prepared") != NULL,
+          "--user-data-root: after Install the option names the whole folder; keep the old copy");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, data, true, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "checked") != NULL && strstr(dump, "prepared") != NULL &&
+              strstr(dump, "shows your games") == NULL,
+          "portable: keep the old copy until the saves are checked and nothing it uses is in it");
+    /* A --user-data-root folder may itself be inside the old copy: the page keeps the copy
+       while it is, and says how to move the folder out first. Failing-before: the only
+       conditions were the saves and the games, so deleting the copy deleted the data. */
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, root, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "neither") != NULL && strstr(dump, "elsewhere") != NULL,
+          "--user-data-root: keep the old copy while the data folder is inside it");
+    /* Both portable notes name the data folder itself as what to copy (an executable needn't
+       be in a bin folder) and offer an empty portable.txt for a marker no longer there. */
+    for (int installed = 0; installed < 2; ++installed) {
+        CHECK(dump_update_page_data(installed ? PLAYER_UI_UPDATE_INSTALLED : PLAYER_UI_UPDATE_DOWNLOADED,
+                                    folder, NULL, data, true, dump, sizeof(dump)) &&
+                  strstr(dump, data) != NULL && strstr(dump, "empty") != NULL,
+              "portable: the data folder to copy, and an empty portable.txt if this copy has none");
+    }
+    /* The option's folder never ends in a separator: Windows reads a backslash before the
+       closing quote as a quote, so the player got a folder ending in one. A drive root keeps
+       its backslash, doubled. */
+    for (int installed = 0; installed < 2; ++installed) {
+        PlayerUiUpdateStep step = installed ? PLAYER_UI_UPDATE_INSTALLED : PLAYER_UI_UPDATE_DOWNLOADED;
+        CHECK(dump_update_page_data(step, folder, NULL, "F:\\NakagawaData\\", false, dump,
+                                    sizeof(dump)) &&
+                  strstr(dump, "--user-data-root=\\\"F:\\\\NakagawaData\\\"") != NULL,
+              "--user-data-root ending in a backslash: none before the closing quote");
+        CHECK(dump_update_page_data(step, folder, NULL, "F:\\", false, dump, sizeof(dump)) &&
+                  strstr(dump, "--user-data-root=\\\"F:\\\\\\\\\\\"") != NULL,
+              "--user-data-root at a drive root: its backslash doubled before the quote");
+    }
+    /* A root under the user's own folder is shown from "~", which a command line doesn't
+       read: the note says what to type in its place; a root elsewhere has no such note. */
+    for (int installed = 0; installed < 2; ++installed) {
+        PlayerUiUpdateStep step = installed ? PLAYER_UI_UPDATE_INSTALLED : PLAYER_UI_UPDATE_DOWNLOADED;
+        CHECK(dump_update_page_data(step, folder, NULL, "~/NakagawaData", false, dump, sizeof(dump)) &&
+                  strstr(dump, "stands") != NULL,
+              "--user-data-root under the user's folder: the page says what ~ stands for");
+        CHECK(dump_update_page_data(step, folder, NULL, root, false, dump, sizeof(dump)) &&
+                  strstr(dump, "stands") == NULL,
+              "--user-data-root elsewhere: no note about ~");
+        CHECK(dump_update_page_data(step, folder, NULL, "~/Nakagawa/bin/data", true, dump, sizeof(dump)) &&
+                  strstr(dump, "stands") == NULL,
+              "portable: the copy steps name no folder to type, so no note about ~");
+    }
+}
+
+/* #4583: a data folder longer than a line is drawn whole on both pages, broken across
+   lines, never cut with an ellipsis: the player copies it or types it after
+   --user-data-root. Failing-before: the page shortened any word over 72 characters to
+   its first 12 and last 57, so the middle folders were missing. */
+static void test_update_page_shows_a_long_data_folder_whole(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char folder[] = "E:/Games/nakagawa_recomp-0.0.6-windows-x64";
+    static const char long_root[] =
+        "F:/Profiles/SharedFamilyComputer/NakagawaRecompData/SecondProfileForTheLivingRoomTV/"
+        "SavesAndLibrary/KeepThisFolderSafe";
+    static const char *const parts[] = {
+        "Profiles", "SharedFamilyComputer", "NakagawaRecompData",
+        "SecondProfileForTheLivingRoomTV", "SavesAndLibrary", "KeepThisFolderSafe"
+    };
+    static const PlayerUiUpdateStep steps[] = {PLAYER_UI_UPDATE_DOWNLOADED,
+                                                PLAYER_UI_UPDATE_INSTALLED};
+    for (size_t s = 0u; s < sizeof(steps) / sizeof(steps[0]); ++s) {
+        for (int portable = 0; portable < 2; ++portable) {
+            bool whole = dump_update_page_data(steps[s], folder, NULL, long_root, portable != 0,
+                                               dump, sizeof(dump));
+            for (size_t p = 0u; whole && p < sizeof(parts) / sizeof(parts[0]); ++p) {
+                whole = strstr(dump, parts[p]) != NULL;
+            }
+            CHECK(whole, steps[s] == PLAYER_UI_UPDATE_DOWNLOADED
+                             ? "a long data folder is whole before Install"
+                             : "a long data folder is whole after Install");
+        }
+    }
 }
 
 /* Audit 2026-11-17: the Updates page names the update's folder whole, shows
@@ -14890,6 +15029,8 @@ int main(int argc, char **argv) {
     test_cheats_lead_bounds_the_file_name();
     test_saves_back_answers_the_question();
     test_update_page_folder_and_error_text();
+    test_update_page_names_the_data_that_stays();
+    test_update_page_shows_a_long_data_folder_whole();
     test_wizard_refused_pick_is_not_chosen();
     test_add_to_steam_dialog();
     test_build_for_android_dialog();

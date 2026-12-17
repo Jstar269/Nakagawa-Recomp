@@ -1760,7 +1760,19 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                  nk_platform_path_separator()) >= (int)sizeof(job->log_path)) {
         job->log_path[0] = '\0';   /* the unpacker's output then goes nowhere */
     }
-    if (kind == PLAYER_UPDATE_JOB_INSTALL &&
+    /* A portable copy's downloads folder is inside the data the player copies into the
+       new version, so that version goes beside this copy instead (#4583). */
+    if (kind == PLAYER_UPDATE_JOB_INSTALL && player_app_uses_portable_data(app) &&
+        !nk_update_portable_install_folder(app->install_root, job->release.zip_name,
+                                           job->install_dir, sizeof(job->install_dir))) {
+        free(job);
+        player_update_fail(app, step, "UPDATE_INSTALL_PATH", "Couldn't install",
+                           "Nakagawa couldn't choose a folder beside this portable copy for the "
+                           "new version. Unpack the ZIP yourself, outside this copy's data "
+                           "folder.");
+        return;
+    }
+    if (kind == PLAYER_UPDATE_JOB_INSTALL && !player_app_uses_portable_data(app) &&
         !nk_update_install_folder(app->install_root, job->downloads_dir,
                                   job->release.zip_name, job->install_dir,
                                   sizeof(job->install_dir))) {
