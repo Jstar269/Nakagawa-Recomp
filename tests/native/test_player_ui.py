@@ -11471,7 +11471,7 @@ int main(int argc, char **argv) {
 
             # 5. The log cannot be written (its temporary name is taken by a folder): nothing
             #    rotates, the cache file stays as the run's only output, the status is the child's.
-            (logs / "game-TEST00006-last.txt.part").mkdir()
+            (logs / "game-TEST00006-last.txt.next").mkdir()
             fifth = run("RUN-FIVE", 3, 0, ["--launch-title=TEST00006"])
             output = fifth.stdout + fifth.stderr
             self.assertEqual(fifth.returncode, 3, output)
@@ -11532,8 +11532,9 @@ int main(int argc, char **argv) {
                     user_root, layout = self.command_line_fixture(scratch)
                     roots[name] = user_root
                     if name == "blocked":
-                        # The log's temporary name is taken by a folder, so it cannot be kept.
-                        (user_root / "logs" / "game-TEST00006-last.txt.part").mkdir()
+                        # The log's staging name (-last.txt.next, #4450) is taken by a folder,
+                        # so it cannot be kept.
+                        (user_root / "logs" / "game-TEST00006-last.txt.next").mkdir()
                     # The child outlives the bound; the player ends it.
                     args, env = self.command_line_args(scratch, user_root, layout,
                                                        f"RUN-{name.upper()}", 0, 180000,
