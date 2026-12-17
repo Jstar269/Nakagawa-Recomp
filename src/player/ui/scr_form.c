@@ -335,12 +335,14 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     if (inner <= 0.0f) return result;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
                      model->ra_username_mode || model->ra_password_mode ? NK_UI_STR(FORM_RETROACHIEVEMENTS)
+                     : model->local_play_mode ? NK_UI_STR(FORM_LOCAL_PLAY)
                      : model->server_mode || model->port_mode ? NK_UI_STR(FORM_ONLINE_PLAY) : NK_UI_STR(FORM_NICKNAME),
                      theme->info);
     nk_ui_text_role(ui, FLOW_ID_TITLE,
                     model->ra_username_mode ? NK_UI_STR(FORM_USERNAME)
                     : model->ra_password_mode ? NK_UI_STR(FORM_PASSWORD)
                     : model->port_mode ? NK_UI_STR(FORM_PORT_OFFSET)
+                    : model->local_play_mode ? NK_UI_STR(FORM_HOST_ADDRESS)
                     : model->server_mode
                         ? NK_UI_STR(FORM_OTHER_SERVER)
                         : model->first_launch ? NK_UI_STR(FORM_CHOOSE_A_NICKNAME)
@@ -353,6 +355,8 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                         ? NK_UI_STR(FORM_PASSWORD_HELP)
                     : model->port_mode
                         ? NK_UI_STR(FORM_PORT_OFFSET_HELP)
+                        : model->local_play_mode
+                        ? NK_UI_STR(FORM_HOST_ADDRESS_HELP)
                         : model->server_mode
                         ? NK_UI_STR(FORM_SERVER_ADDRESS_HELP)
                         : model->first_launch
@@ -392,6 +396,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                                          model->ra_password_mode ? NK_UI_STR(FORM_TYPE_YOUR_PASSWORD)
                                          : model->ra_username_mode ? NK_UI_STR(FORM_TYPE_YOUR_USERNAME)
                                          : model->port_mode ? "10000"
+                                         : model->local_play_mode ? "192.168.1.20"
                                          : model->server_mode ? NK_ADHOC_DEFAULT_SERVER
                                                               : NK_NICKNAME_DEFAULT));
             }
@@ -413,10 +418,17 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     if (model->refused) {
         char server_note[320];
         /* A refused server says why first, by name; the server in use stays. */
-        (void)snprintf(server_note, sizeof(server_note),
-                       NK_UI_STR(FORM_SERVER_ADDRESS_REFUSED_FORMAT),
-                       model->refused_reason ? model->refused_reason
-                                             : NK_UI_STR(FORM_IT_IS_NOT_A_SERVER_ADDRESS));
+        if (model->local_play_mode) {
+            (void)snprintf(server_note, sizeof(server_note),
+                           NK_UI_STR(FORM_HOST_ADDRESS_REFUSED_FORMAT),
+                           model->refused_reason ? model->refused_reason
+                                                 : NK_UI_STR(FORM_IT_IS_NOT_A_SERVER_ADDRESS));
+        } else {
+            (void)snprintf(server_note, sizeof(server_note),
+                           NK_UI_STR(FORM_SERVER_ADDRESS_REFUSED_FORMAT),
+                           model->refused_reason ? model->refused_reason
+                                                 : NK_UI_STR(FORM_IT_IS_NOT_A_SERVER_ADDRESS));
+        }
         nk_ui_text_role(ui, FLOW_ID_NICKNAME_NOTE,
                         model->port_mode
                             ? NK_UI_STR(FORM_PORT_OFFSET_REFUSED)

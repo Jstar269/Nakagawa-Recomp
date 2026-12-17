@@ -16,6 +16,7 @@
 
 
 #include "player_state.h"
+#include "nk_adhoc_lan_host.h"
 #include "setup_staging.h"
 #include "../ui/nk_ui_text.h"
 #include "../rt/recomp.h"
@@ -1575,6 +1576,9 @@ void player_app_settings_init_default(PlayerSettings *settings) {
              NK_ADHOC_DEFAULT_SERVER);
     settings->online_play_consent[0] = '\0';
     settings->online_play_port_offset = NK_RELAY_PORT_OFFSET;
+    settings->local_play = false;
+    settings->local_play_address[0] = '\0';
+    settings->local_play_consent[0] = '\0';
     snprintf(settings->nickname, sizeof(settings->nickname), "%s", NK_NICKNAME_DEFAULT);
     settings->nickname_asked = false;
     /* Authentic until the player chooses Enhanced; the parts keep their values while it
@@ -2445,6 +2449,41 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
                                (unsigned)NK_RELAY_PORT_OFFSET);
         }
     }
+    {
+        /* Local play (#4085): on only with the card's answer for the exact address and role,
+           and never with Online play. An address it would refuse is dropped. */
+        NkJsonNode *local_node = nk_json_obj_get(root, "local_play");
+        bool local_val = false;
+        const char *text;
+        if (local_node && nk_json_get_bool(local_node, &local_val)) {
+            app->settings.local_play = local_val;
+        }
+        local_node = nk_json_obj_get(root, "local_play_address");
+        text = local_node ? nk_json_get_string(local_node) : NULL;
+        if (text && player_local_play_address_problem(text, NULL) == NULL) {
+            snprintf(app->settings.local_play_address, sizeof(app->settings.local_play_address),
+                     "%s", text);
+        } else {
+            app->settings.local_play_address[0] = '\0';
+        }
+        local_node = nk_json_obj_get(root, "local_play_consent");
+        text = local_node ? nk_json_get_string(local_node) : NULL;
+        if (text && player_local_play_address_problem(text, NULL) == NULL) {
+            snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent),
+                     "%s", text);
+        } else {
+            app->settings.local_play_consent[0] = '\0';
+        }
+        if (app->settings.local_play && (!player_app_local_play_consented(&app->settings) ||
+                                         app->settings.online_play)) {
+            app->settings.local_play = false;
+            app->settings.local_play_consent[0] = '\0';
+            player_dev_log_add(app, "settings", "local play read as off: %s",
+                               app->settings.online_play
+                                   ? "Online play is on"
+                                   : "the consent card was not answered for this address");
+        }
+    }
 
     /* RetroAchievements is independent of the reserved network_mode switch and is off unless
        the file explicitly stores true. */
@@ -2732,6 +2771,9 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     player_settings_write_string(f, "online_play_consent", app->settings.online_play_consent);
     fprintf(f, "  \"online_play_port_offset\": %u,\n",
             (unsigned)app->settings.online_play_port_offset);
+    fprintf(f, "  \"local_play\": %s,\n", app->settings.local_play ? "true" : "false");
+    player_settings_write_string(f, "local_play_address", app->settings.local_play_address);
+    player_settings_write_string(f, "local_play_consent", app->settings.local_play_consent);
     play_settings_write(f, &app->settings);
     fprintf(f, "  \"reduce_motion\": %s,\n",
             app->settings.reduce_motion_choice == PLAYER_SYSTEM_CHOICE_ON ? "true" : "false");
@@ -4984,6 +5026,8 @@ bool player_app_open_online_play_card(PlayerApp *app, const char *server) {
         return false;
     }
     snprintf(app->online_play_card_server, sizeof(app->online_play_card_server), "%s", server);
+    app->local_play_card = false;   /* the page shows Online play's card */
+    app->local_play_card_address[0] = '\0';
     player_dev_log_add(app, "settings", "online play consent card opened for %s", server);
     player_app_set_view(app, VIEW_ONLINE_PLAY_CARD);
     return true;
@@ -4994,6 +5038,8 @@ bool player_app_online_play_turn_on(PlayerApp *app) {
         !nk_adhoc_relay_parse_server(app->online_play_card_server, NULL, 0u, NULL, NULL)) {
         return false;
     }
+    /* Never both: Local play turns off first, ending a running game's room. */
+    if (app->settings.local_play) player_app_set_local_play(app, false);
     snprintf(app->settings.online_play_server, sizeof(app->settings.online_play_server), "%s",
              app->online_play_card_server);
     snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "%s",
@@ -5015,8 +5061,12 @@ bool player_app_online_play_turn_on(PlayerApp *app) {
 void player_app_online_play_not_now(PlayerApp *app) {
     if (!app) return;
     app->online_play_card_server[0] = '\0';
-    player_dev_log_add(app, "settings", "online play consent card: NOT NOW");
-    player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
+    player_dev_log_add(app, "settings", "%s consent card: NOT NOW",
+                       app->local_play_card ? "local play" : "online play");
+    /* Back to the page whose switch opened the card. */
+    player_app_set_view(app, app->local_play_card ? VIEW_ONLINE_SETTINGS : VIEW_ONLINE_PLAY_SETTINGS);
+    app->local_play_card = false;
+    app->local_play_card_address[0] = '\0';
 }
 
 bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text) {
@@ -5039,6 +5089,182 @@ bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text) {
 refused:
     player_dev_log_add(app, "settings", "online play port offset refused: not 0 to 65535");
     return false;
+}
+
+/* Local play (#4085, Experimental): the same consent rule as Online play's, for an address
+   and role instead of a server. Notices share the Online play page's status line. */
+const char *player_local_play_address_problem(const char *address, bool *hosting) {
+    static const char not_address[] = "it is not an address like 192.168.1.20";
+    static const char loopback[] =
+        "it is this device's loopback address, which no other device can reach";
+    uint32_t ip = 0u;
+    unsigned prefix = 0u;
+    const char *why = NULL;
+    if (hosting) *hosting = false;
+    if (!address || !address[0] || strlen(address) >= PLAYER_LOCAL_PLAY_ADDRESS_MAX) {
+        return not_address;
+    }
+    if (strchr(address, '/') != NULL) {
+        if (!nk_relay_parse_ipv4_prefix(address, &ip, &prefix)) return not_address;
+        if ((ip >> 24) == 127u) return loopback;
+        if (!nk_relay_lan_address_ok(ip, prefix, &why)) return why;
+        if (hosting) *hosting = true;
+        return NULL;
+    }
+    if (!nk_relay_parse_ipv4(address, &ip)) return not_address;
+    if ((ip >> 24) == 127u) return loopback;
+    if (!nk_relay_lan_join_ok(ip)) {
+        return "it is not a home-network address (those start 10., 172.16. to 172.31., "
+               "192.168. or 169.254.)";
+    }
+    return NULL;
+}
+
+bool player_app_local_play_consented(const PlayerSettings *settings) {
+    return settings != NULL && settings->local_play && settings->local_play_consent[0] != '\0' &&
+           strcmp(settings->local_play_consent, settings->local_play_address) == 0 &&
+           player_local_play_address_problem(settings->local_play_address, NULL) == NULL;
+}
+
+static void player_local_play_open_card(PlayerApp *app, const char *address) {
+    app->local_play_card = true;
+    app->online_play_card_server[0] = '\0';
+    snprintf(app->local_play_card_address, sizeof(app->local_play_card_address), "%s",
+             address ? address : "");
+    player_dev_log_add(app, "settings", "local play consent card opened for %s",
+                       app->local_play_card_address[0] ? app->local_play_card_address
+                                                       : "no address");
+    player_app_set_view(app, VIEW_ONLINE_PLAY_CARD);
+}
+
+bool player_app_local_play_card_host(PlayerApp *app) {
+    NkLanHostAddress list[NK_LAN_HOST_MAX_ADDRESSES];
+    size_t count;
+    size_t next = 0u;
+    if (!app) return false;
+    count = nk_lan_host_local_addresses(list, NK_LAN_HOST_MAX_ADDRESSES);
+    if (count == 0u) {
+        snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
+                 "This device has no home-network address to host on. Join another device's "
+                 "room instead.");
+        player_dev_log_add(app, "settings", "local play: no home-network address to host on");
+        player_local_play_open_card(app, "");
+        return false;
+    }
+    /* From the first address, or the one after the address the card names now. */
+    for (size_t i = 0u; app->local_play_card && i < count; ++i) {
+        if (strcmp(list[i].text, app->local_play_card_address) == 0) {
+            next = (i + 1u) % count;
+            break;
+        }
+    }
+    player_local_play_open_card(app, list[next].text);
+    return true;
+}
+
+const char *player_local_play_join_problem(const char *address) {
+    bool hosting = false;
+    const char *why = player_local_play_address_problem(address, &hosting);
+    if (why == NULL && hosting) why = "type the hosting device's address alone, like 192.168.1.20";
+    return why;
+}
+
+bool player_app_local_play_card_join(PlayerApp *app, const char *address) {
+    const char *why;
+    if (!app) return false;
+    why = player_local_play_join_problem(address);
+    if (why != NULL) {
+        snprintf(app->local_play_notice, sizeof(app->local_play_notice),
+                 "That address was not used: %s. Local play was not changed.", why);
+        player_dev_log_add(app, "settings", "local play card refused a join address: %s", why);
+        return false;
+    }
+    player_local_play_open_card(app, address);
+    return true;
+}
+
+void player_app_set_local_play(PlayerApp *app, bool on) {
+    if (!app) return;
+    if (on) {
+        /* The switch never turns Local play on by itself: it opens the card, for the address
+           stored while it is still this device's (hosting) or a home-network one (joining). */
+        NkLanHostAddress list[NK_LAN_HOST_MAX_ADDRESSES];
+        bool hosting = false;
+        const char *stored = app->settings.local_play_address;
+        bool usable = stored[0] != '\0' &&
+                      player_local_play_address_problem(stored, &hosting) == NULL;
+        if (usable && hosting) {
+            const size_t count = nk_lan_host_local_addresses(list, NK_LAN_HOST_MAX_ADDRESSES);
+            usable = false;
+            for (size_t i = 0u; i < count; ++i) {
+                if (strcmp(list[i].text, stored) == 0) usable = true;
+            }
+        }
+        if (usable) {
+            player_local_play_open_card(app, stored);
+        } else {
+            app->local_play_card = false;
+            (void)player_app_local_play_card_host(app);
+        }
+        return;
+    }
+    app->settings.local_play = false;
+    app->settings.local_play_consent[0] = '\0';
+    app->local_play_card = false;
+    app->local_play_card_address[0] = '\0';
+    if (app->is_game_running) {
+        /* The same file Online play's switch uses: the running game leaves its room, and a
+           hosting game stops serving it. */
+        if (player_online_play_end_running(app)) {
+            snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
+                     "Local play is off. The running game has left its room.");
+        } else {
+            snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
+                     "Local play is off from the next game; the running game keeps its room "
+                     "until it closes.");
+        }
+    } else {
+        snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
+                 "Local play is off. Nothing listens or connects.");
+    }
+    player_dev_log_add(app, "settings", "local play off (%s)", app->local_play_notice);
+    maybe_persist_settings(app);
+}
+
+bool player_app_local_play_turn_on(PlayerApp *app) {
+    bool hosting = false;
+    char shown[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
+    if (!app || !app->local_play_card || !app->local_play_card_address[0] ||
+        player_local_play_address_problem(app->local_play_card_address, &hosting) != NULL) {
+        return false;
+    }
+    /* Never both: Online play turns off first, ending a running game's connection. */
+    if (app->settings.online_play) player_app_set_online_play(app, false);
+    snprintf(app->settings.local_play_address, sizeof(app->settings.local_play_address), "%s",
+             app->local_play_card_address);
+    snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent), "%s",
+             app->local_play_card_address);
+    app->settings.local_play = true;
+    app->local_play_card = false;
+    app->local_play_card_address[0] = '\0';
+    snprintf(shown, sizeof(shown), "%s", app->settings.local_play_address);
+    if (strchr(shown, '/') != NULL) *strchr(shown, '/') = '\0';
+    snprintf(app->local_play_notice, sizeof(app->local_play_notice),
+             hosting ? (app->is_game_running
+                            ? "Local play is on from the next game you start: this device "
+                              "hosts the room at %s."
+                            : "Local play is on: this device hosts the room at %s. The others "
+                              "join with that address.")
+                     : (app->is_game_running
+                            ? "Local play is on from the next game you start: this device "
+                              "joins the room at %s."
+                            : "Local play is on: this device joins the room at %s."),
+             shown);
+    player_dev_log_add(app, "settings", "local play on: TURN ON for %s %s",
+                       hosting ? "hosting at" : "joining", app->settings.local_play_address);
+    maybe_persist_settings(app);
+    player_app_set_view(app, VIEW_ONLINE_SETTINGS);   /* where Local play's switch is */
+    return true;
 }
 
 void player_app_set_developer_mode(PlayerApp *app, bool on) {
@@ -8436,6 +8662,24 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
                  settings->online_play_server);
     } else {
         config->online_play_server[0] = '\0';
+    }
+    /* Local play (#4085) uses the same transport with the room's address as the server, at
+       the default port offset every Local play device uses; a hosting device also serves the
+       room on its own address (SR_LOCAL_PLAY_HOST), which its game then joins. */
+    config->local_play_host[0] = '\0';
+    if (!config->online_play && player_app_local_play_consented(settings)) {
+        bool hosting = false;
+        const char *slash = strchr(settings->local_play_address, '/');
+        (void)player_local_play_address_problem(settings->local_play_address, &hosting);
+        config->online_play = true;
+        config->online_play_port_offset = NK_RELAY_PORT_OFFSET;
+        snprintf(config->online_play_server, sizeof(config->online_play_server), "%.*s",
+                 slash ? (int)(slash - settings->local_play_address) : 15,
+                 settings->local_play_address);
+        if (hosting) {
+            snprintf(config->local_play_host, sizeof(config->local_play_host), "%s",
+                     settings->local_play_address);
+        }
     }
     config->cheats = settings->cheats;
     snprintf(config->nickname, sizeof(config->nickname), "%s", settings->nickname);

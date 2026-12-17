@@ -134,8 +134,9 @@ def _build_and_run(
     link_cmd.append(str(owner._objects[test_source]))
     if _WINDOWS:
         # The same host libraries the player links (Makefile PLAYER_EXTRA_LIBS):
-        # package_builder.c fetches verified prerequisites through WinHTTP/BCrypt.
-        link_cmd.extend(("-lshell32", "-lole32", "-luuid", "-lwinhttp", "-lbcrypt"))
+        # package_builder.c fetches verified prerequisites through WinHTTP/BCrypt, and
+        # nk_adhoc_lan_host.c lists Local play's addresses through Winsock.
+        link_cmd.extend(("-lshell32", "-lole32", "-luuid", "-lwinhttp", "-lbcrypt", "-lws2_32"))
 
     build = subprocess.run(link_cmd, cwd=ROOT, capture_output=True, text=True)
     test_case.assertEqual(
@@ -426,6 +427,11 @@ class NativeHostBackendTests(unittest.TestCase):
         cls._objects["src/player/setup_staging.c"] = _compile_object(
             cls, "src/player/setup_staging.c", "setup_staging.o", ("-Isrc/player",)
         )
+        # Local play's LAN host (#4085): the player lists this device's home-network
+        # addresses with it for the Local play card.
+        cls._objects["src/core/nk_adhoc_lan_host.c"] = _compile_object(
+            cls, "src/core/nk_adhoc_lan_host.c", "nk_adhoc_lan_host.o"
+        )
         # The texture pack reader: the player reads a title's pack as the runtime will
         # (player_texture_pack_inspect), so player_state.c links against it.
         cls._objects["src/rt/texrepl.c"] = _compile_object(
@@ -468,6 +474,7 @@ class NativeHostBackendTests(unittest.TestCase):
                 "src/player/iso_reader.c",
                 "src/player/package_builder.c",
                 "src/player/setup_staging.c",
+                "src/core/nk_adhoc_lan_host.c",
                 "src/rt/texrepl.c",
             ),
             extra_runs=(

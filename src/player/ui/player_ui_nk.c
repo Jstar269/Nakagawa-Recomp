@@ -11,6 +11,7 @@
 #include "player_ui_snd0.h"
 #include "player_ui_sound.h"
 #include "iso_reader.h"
+#include "nk_adhoc_lan_host.h"
 #include "nk_adhoc_relay.h"
 #include "nk_cheats.h"
 #include "nk_platform.h"
@@ -190,6 +191,7 @@ struct PlayerUiNk {
     bool nickname_first_launch;
     bool nickname_is_server;
     bool nickname_is_port;      /* Online play's port offset (#1139) */
+    bool nickname_is_local_play; /* with nickname_is_server: Local play's host address (#4085) */
     bool nickname_is_ra_user;   /* RetroAchievements' sign-in form: its username (#1316) */
     bool nickname_is_ra_password; /* its password, shown as stars */
     bool nickname_refused;
@@ -221,11 +223,14 @@ struct PlayerUiNk {
        card and wizard), and for the selected library title. */
     char input_summary[128];
     char title_input_summary[128];
+    char title_local_play_line[256];
     char settings_controller[160];
     char settings_online_play_row[160];
     char settings_online_play_status[320];
     char settings_online_play_port[8];
     char settings_online_play_card_host[NK_ADHOC_SERVER_MAX_LEN + 1u];
+    char settings_local_play_sentence[256];
+    char settings_local_play_card_line[384];
     /* The Online play picker's rows (#1139): the shipped servers, then the list's. */
     PlayerUiOnlineServer settings_online_play_servers[PLAYER_UI_ONLINE_PLAY_SERVERS_MAX];
     /* The graphics preset's note on the main Settings page (#2150). */
@@ -1525,6 +1530,71 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
 #endif
 }
 
+/* Local play (#4085): the Online play page's switch sentence, its card's role line, and, while
+   it is on, the Online and developer row's value and the page's status. */
+static void player_ui_local_play_fill(PlayerUiNk *player, const PlayerApp *app,
+                                      PlayerUiSettingsModel *model) {
+    char shown[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
+    bool hosting = false;
+    model->local_play = player_app_local_play_consented(&app->settings);
+    if (model->local_play) {
+        (void)player_local_play_address_problem(app->settings.local_play_address, &hosting);
+        snprintf(shown, sizeof(shown), "%.*s",
+                 (int)strcspn(app->settings.local_play_address, "/"),
+                 app->settings.local_play_address);
+        snprintf(player->settings_local_play_sentence, sizeof(player->settings_local_play_sentence),
+                 hosting ? NK_UI_STR(SETTINGS_LOCAL_PLAY_HOSTING_FORMAT)
+                         : NK_UI_STR(SETTINGS_LOCAL_PLAY_JOINING_FORMAT), shown);
+        if (!app->online_play_notice[0]) {
+            snprintf(player->settings_online_play_status,
+                     sizeof(player->settings_online_play_status), "%s",
+                     player->settings_local_play_sentence);
+        }
+    } else {
+        snprintf(player->settings_local_play_sentence, sizeof(player->settings_local_play_sentence),
+                 "%s", NK_UI_STR(SETTINGS_LOCAL_PLAY_OFF_SENTENCE));
+    }
+    if (app->local_play_notice[0]) {
+        snprintf(player->settings_local_play_sentence, sizeof(player->settings_local_play_sentence),
+                 "%s", app->local_play_notice);
+    }
+    model->local_play_sentence = player->settings_local_play_sentence;
+    model->local_play_card = app->local_play_card;
+    model->local_play_card_ready = false;
+    player->settings_local_play_card_line[0] = '\0';
+    if (app->local_play_card) {
+        const char *address = app->local_play_card_address;
+        if (address[0] && player_local_play_address_problem(address, &hosting) == NULL) {
+            if (hosting) {
+                /* The subnet the host accepts devices from, as the card names it. */
+                uint32_t ip = 0u;
+                unsigned prefix = 0u;
+                char subnet[24];
+                (void)nk_relay_parse_ipv4_prefix(address, &ip, &prefix);
+                const uint32_t net = prefix >= 32u ? ip : ip & ~(0xffffffffu >> prefix);
+                snprintf(subnet, sizeof(subnet), "%u.%u.%u.%u/%u", (unsigned)(net >> 24),
+                         (unsigned)((net >> 16) & 0xffu), (unsigned)((net >> 8) & 0xffu),
+                         (unsigned)(net & 0xffu), prefix);
+                snprintf(shown, sizeof(shown), "%.*s", (int)strcspn(address, "/"), address);
+                snprintf(player->settings_local_play_card_line,
+                         sizeof(player->settings_local_play_card_line),
+                         NK_UI_STR(SETTINGS_LOCAL_CONSENT_HOST_FORMAT), shown, subnet,
+                         (unsigned)NK_LAN_HOST_MAX_LOBBY);
+            } else {
+                snprintf(player->settings_local_play_card_line,
+                         sizeof(player->settings_local_play_card_line),
+                         NK_UI_STR(SETTINGS_LOCAL_CONSENT_JOIN_FORMAT), address);
+            }
+            model->local_play_card_ready = true;
+        } else {
+            snprintf(player->settings_local_play_card_line,
+                     sizeof(player->settings_local_play_card_line), "%s",
+                     NK_UI_STR(SETTINGS_LOCAL_CONSENT_NO_ADDRESS));
+        }
+    }
+    model->local_play_card_line = player->settings_local_play_card_line;
+}
+
 /* The Settings pages' model, from the player's settings. */
 static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *app,
                                                 NkUiScale scale) {
@@ -1717,6 +1787,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                                       ? app->settings.online_play_port_offset
                                       : NK_RELAY_PORT_OFFSET));
         model.online_play_port_offset = player->settings_online_play_port;
+        player_ui_local_play_fill(player, app, &model);
     }
     model.download_cover_art = app->settings.download_cover_art;
     /* RetroAchievements (#1316) is on the Online and developer page. */
@@ -3604,6 +3675,7 @@ static void player_ui_nickname_open(PlayerUiNk *player, bool first_launch, bool 
     player->nickname_open = true;
     player->nickname_first_launch = first_launch && !server_mode;
     player->nickname_is_server = server_mode;
+    player->nickname_is_local_play = false;
     player->nickname_is_port = false;
     player->nickname_is_ra_user = false;
     player->nickname_is_ra_password = false;
@@ -3656,6 +3728,7 @@ static void player_ui_nickname_close(PlayerUiNk *player) {
     volatile char *text = player->nickname_text;
     player->nickname_open = false;
     player->nickname_is_server = false;
+    player->nickname_is_local_play = false;
     player->nickname_is_port = false;
     player->nickname_is_ra_user = false;
     player->nickname_is_ra_password = false;
@@ -5337,16 +5410,25 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
         model.first_launch = player->nickname_first_launch;
         model.server_mode = player->nickname_is_server;
+        model.local_play_mode = player->nickname_is_local_play;
         model.port_mode = player->nickname_is_port;
         model.ra_username_mode = player->nickname_is_ra_user;
         model.ra_password_mode = player->nickname_is_ra_password;
         model.keyboard = &player->nickname_keyboard;
         model.current = player->nickname_is_ra_user || player->nickname_is_ra_password ? NULL
                         : player->nickname_is_port ? player->settings_online_play_port
+                        : player->nickname_is_local_play
+                            ? (app->local_play_card_address[0] &&
+                                       strchr(app->local_play_card_address, '/') == NULL
+                                   ? app->local_play_card_address : NULL)
                         : player->nickname_is_server ? app->settings.online_play_server
                                                      : app->settings.nickname;
         model.refused = player->nickname_refused;
-        if (model.refused && model.server_mode) {
+        if (model.refused && model.local_play_mode) {
+            char typed[NK_ADHOC_SERVER_MAX_LEN + 1u];
+            model.refused_reason = player_local_play_join_problem(
+                player_ui_nickname_trimmed(player->nickname_text, typed, sizeof(typed)));
+        } else if (model.refused && model.server_mode) {
             /* The Done refused said why: the text is as it was then (an edit clears refused). */
             char typed[NK_ADHOC_SERVER_MAX_LEN + 1u];
             model.refused_reason = nk_adhoc_relay_server_problem(
@@ -5397,6 +5479,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             /* Other server opens the consent card for it, as any server picked does. */
             bool done = player->nickname_is_port
                 ? !save || player_app_set_online_play_port_offset(app, chosen)
+                : player->nickname_is_local_play
+                ? !save || player_app_local_play_card_join(app, chosen)
                 : player->nickname_is_server
                 ? !save || player_app_open_online_play_card(app, chosen)
                 : player->nickname_first_launch
@@ -5423,6 +5507,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                    (unsigned)action.primary == PLAYER_UI_SETTINGS_EDIT_ONLINE_PLAY_SERVER) {
             player->nickname_return_focus = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_SERVER;
             player_ui_nickname_open(player, false, true);
+            action.kind = PLAYER_UI_ACTION_NONE;
+        } else if (action.kind == PLAYER_UI_ACTION_SETTINGS &&
+                   (unsigned)action.primary == PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN) {
+            /* Local play's JOIN ANOTHER DEVICE (#4085): Online play's server editor, for the
+               hosting device's address; its Done reopens the card naming it. */
+            player->nickname_return_focus = PLAYER_UI_ID_LOCAL_PLAY_JOIN;
+            player_ui_nickname_open(player, false, true);
+            player->nickname_is_local_play = true;
             action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_SETTINGS &&
                    (unsigned)action.primary == PLAYER_UI_SETTINGS_EDIT_ONLINE_PLAY_PORT) {
@@ -5809,6 +5901,16 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             (void)player_app_render_notice(app, app->games[index].disc_id,
                                            &model.render_notice_heading,
                                            &model.render_notice_text);
+            /* Local play (#4085): the game this page runs was launched to host the room. */
+            if (player->titles[index].package_state == PLAYER_UI_PACKAGE_RUNNING &&
+                app->launch_session.config.local_play_host[0] != '\0') {
+                const char *host = app->launch_session.config.local_play_host;
+                char shown[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
+                snprintf(shown, sizeof(shown), "%.*s", (int)strcspn(host, "/"), host);
+                snprintf(player->title_local_play_line, sizeof(player->title_local_play_line),
+                         NK_UI_STR(TITLE_LOCAL_PLAY_HOSTING_FORMAT), shown);
+                model.local_play_line = player->title_local_play_line;
+            }
             /* The font note is about the next start, so a running game's page leaves it out. */
             if (!app->is_game_running) {
                 if (app->wizard.font_slot_detail[0][0] == '\0') {
