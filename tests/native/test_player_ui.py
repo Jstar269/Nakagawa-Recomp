@@ -10107,6 +10107,94 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(int(frames[-1]["games"]), int(frames[0]["games"]) - 1,
                          "the title left although the expose redraw failed")
 
+    @staticmethod
+    def library_order(run: dict[str, object]) -> list[str]:
+        """The disc IDs the player's list held at its last frame (NK_UI_TEST_LIST_AFTER_EXPOSE)."""
+        lines = [line for line in str(run["stdout"]).splitlines()
+                 if line.startswith("[PLAYER_UI_TEST] library_order discs=")]
+        assert lines, run["stdout"]
+        return lines[-1].split("discs=", 1)[1].split(",")
+
+    def test_a_held_remove_names_its_game_not_its_position(self) -> None:
+        """#4555: the expose redraw confirms Remove from library, and the library changes
+        before the ordinary frame applies it. The removal reaches the game the dialog named,
+        wherever it now is, and does nothing (and says so) when that game is gone.
+        Failing-before: the action carried the game's position, so it removed whichever game
+        then held it."""
+        open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
+        events = (*open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                  "KEY_RIGHT", "WAIT_MS=100", "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400")
+        runs = {}
+        for change in ("unchanged", "insert", "reorder", "remove"):
+            runs[change] = self.next_ui_run(
+                "library", events, wait_background=True,
+                env_extra={"NK_UI_TEST_LIST_AFTER_EXPOSE": change})
+        base = self.library_order(runs["unchanged"])
+        # The dialog was opened on the first game, TEST00005, whose place the others took.
+        self.assertEqual(base[0], "TEST00006", runs["unchanged"]["stdout"])
+        initial = ["TEST00005", *base]
+        expected = {
+            "insert": ["Inserted1", *initial[1:]],
+            "reorder": [initial[1], *initial[2:]],
+            "remove": initial[1:],
+        }
+        for change, order in expected.items():
+            with self.subTest(change=change):
+                run = runs[change]
+                self.assertIn("modal_expose presents_before=", str(run["stdout"]))
+                self.assertEqual(self.library_order(run), order, run["stdout"])
+        self.assertNotIn("held_action_dropped", str(runs["unchanged"]["stdout"]))
+        self.assertIn("held_action_dropped disc=TEST00005", str(runs["remove"]["stdout"]),
+                      "a held action whose game is gone says it was dropped")
+
+    def test_a_held_remove_with_saves_takes_only_that_games_saves(self) -> None:
+        """#4555: with the saves box ticked, the held removal deletes the saves of the game the
+        dialog named, never those of the game now at its position, and none when that game is
+        gone. Failing-before: the other game's saves went."""
+        first, second = (f"TEST0000{n}/PSP/SAVEDATA/TEST0000{n}_SLOT/PARAM.SFO" for n in (5, 6))
+        saves = {first: b"first", second: b"second"}
+        tick_saves = ("KEY_UP", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=120",
+                      "KEY_DOWN", "WAIT_MS=100", "KEY_LEFT", "WAIT_MS=100")
+        for change, ticked in (("unchanged", True), ("insert", True), ("reorder", True),
+                               ("remove", True), ("reorder", False)):
+            with self.subTest(change=change, ticked=ticked):
+                run = self.next_ui_run(
+                    "library",
+                    (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                     *(tick_saves if ticked else ()), "KEY_RIGHT", "WAIT_MS=100",
+                     "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400"),
+                    wait_background=True, dedicated_data_root=True, save_fixture=saves,
+                    env_extra={"NK_UI_TEST_LIST_AFTER_EXPOSE": change})
+                kept = {name: data for name, data in run["save_fixture"].items() if name in saves}
+                gone = change == "remove"
+                self.assertEqual(kept, saves if gone or not ticked else {second: saves[second]})
+                self.assertEqual(self.library_order(run),
+                                 ["Inserted1", "TEST00006"] if change == "insert" else ["TEST00006"])
+                self.assertEqual("held_action_dropped disc=TEST00005" in str(run["stdout"]), gone)
+
+    def test_a_held_report_link_names_the_game_it_was_drawn_for(self) -> None:
+        """#4555: the title page's Report a problem, pressed through the expose redraw, reports
+        its own game when the library changes before the ordinary frame applies it, and opens
+        nothing (and says so) when that game is gone. Failing-before: it reported the game
+        then at the position the page was drawn for."""
+        events = (*self.OPEN_FIRST, *("KEY_DOWN", "WAIT_MS=80") * 6, "KEY_LEFT", "WAIT_MS=80",
+                  "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400")
+        for change in ("unchanged", "insert", "reorder", "remove"):
+            with self.subTest(change=change):
+                run = self.next_ui_run(
+                    "library", events, wait_background=True,
+                    env_extra={"NK_UI_TEST_LIST_AFTER_EXPOSE": change})
+                stdout = str(run["stdout"])
+                reported = re.findall(r"\[PLAYER_UI_TEST\] open_url=(\S+)", stdout)
+                if change == "remove":
+                    self.assertEqual(reported, [], stdout)
+                    self.assertIn("held_action_dropped disc=TEST00005", stdout)
+                else:
+                    self.assertEqual(len(reported), 1, stdout)
+                    title = parse_qs(urlsplit(reported[0]).query)["title"][0]
+                    self.assertIn("(TEST00005)", title)
+                    self.assertNotIn("held_action_dropped", stdout)
+
     def test_remove_from_library_names_a_plan_it_cannot_make(self) -> None:
         """Audit F-b2900997: when the removal plan cannot be made (here a runtime root so
         long that its packages folder does not fit a path), Remove from library opens a named
@@ -10497,6 +10585,32 @@ class NativePlayerUiTests(unittest.TestCase):
                                          "a stale choice must leave the entire file untouched")
                     else:
                         self.assertEqual(self.title_play(run), {"TEST00005": saved})
+
+    def test_deferred_enhanced_cycles_belong_to_the_exposed_page(self) -> None:
+        """#4555: the same page guard covers the two CYCLE choices, and a dropped choice says so."""
+        page = (*self.OPEN_FIRST, *self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS,
+                "KEY_RETURN", "WAIT_MS=200")
+        for row, steps, default in (("mode", 1, "authentic"), ("part", 3, "enhanced")):
+            settings = {"fps_cap": 0, "enhanced": {"default": default, "af": "8"}}
+            focus = page + ("KEY_DOWN", "WAIT_MS=80") * steps
+            before = self.next_ui_run("library", focus, wait_background=True, settings=settings)
+            self.assertIsInstance(before["settings_json"], bytes)
+            for target in ("TEST00006", "close", "TEST00005", ""):
+                with self.subTest(row=row, target=target):
+                    run = self.next_ui_run(
+                        "library", (*focus, "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=150"),
+                        wait_background=True, settings=settings,
+                        env_extra={"NK_UI_TEST_AFTER_EXPOSE": target})
+                    stdout = str(run["stdout"])
+                    self.assertIn("modal_expose presents_before=", stdout)
+                    if target:
+                        self.assertEqual(run["settings_json"], before["settings_json"],
+                                         "a stale cycle must leave the entire file untouched")
+                        self.assertIn("held_action_dropped", stdout)
+                    else:
+                        self.assertNotEqual(run["settings_json"], before["settings_json"],
+                                            "a cycle from the page that is still open is applied")
+                        self.assertNotIn("held_action_dropped", stdout)
 
     def test_next_ui_title_enhanced_options_are_that_games_and_back_returns(self) -> None:
         """#2055: Enhanced options opens Settings > Enhanced for that game: its rows show the
