@@ -11,7 +11,9 @@ source file is vendored here.
 Written for this project with Claude Code (Claude Opus 5.5) from the documented formats, GPL-3.0-or-later:
 
 - `nk_ld_launcher.c`: starts `libnk_lld.so` as `ld.lld`. Android runs only `lib*.so` files from an app's native library
-  folder, and lld chooses its role from its program name.
+  folder, and lld chooses its role from its program name. The same launcher is staged a second time as `libnk_cc.so`,
+  and picks its role from the name it runs under: as `libnk_cc.so` it starts `libnk_clang.so` as `clang` with the
+  sysroot, the resource directory and `libnk_ld.so` as the linker already set (from `NK_ANDROID_TOOLCHAIN_DIR`).
 - `nk_python_launcher.c`: `libnk_python.so`, the `python` program, which the CPython release for Android does not
   include. It runs Python's own command line (`Py_BytesMain`).
 - `sysroot-inputs.json`: the pins below.
@@ -64,7 +66,7 @@ What the APK carries, from `tools/android_toolchain.py`'s staging step:
 
 - `jniLibs/arm64-v8a/libnk_clang.so` and `libnk_lld.so` (the device binaries, linked without a symbol table so that
   two builds give the same bytes; a crash trace from them therefore shows only addresses, and symbolizing one needs a
-  relink of the same build folder without `--strip-all`) and `libnk_ld.so` (the launcher);
+  relink of the same build folder without `--strip-all`) and `libnk_ld.so` and `libnk_cc.so` (the launcher, under its two names);
 - `assets/toolchain/sysroot.tar` (above) and `clang-resource.tar` (clang's own headers, the builtins and libunwind);
 - `assets/toolchain/NOTICES/llvm/<project>/LICENSE.TXT` for llvm, clang, lld, compiler-rt, libunwind, libcxxabi and
   libcxx, copied from the checked tarball;

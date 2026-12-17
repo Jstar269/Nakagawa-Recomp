@@ -44,11 +44,13 @@ import java.util.concurrent.Executors;
  * <p>An APK built with -Pnk.toolchain also carries the on-device C toolchain (#360): its programs
  * (libnk_clang.so, libnk_ld.so, libnk_make.so, libnk_python.so) are in the native library folder,
  * and its archives in assets/toolchain/ are unpacked to toolchain/ in the files folder:
- * sysroot/, clang-resource/ (clang's -resource-dir) and python/ (Python's standard library).
+ * sysroot/, clang-resource/ (clang's -resource-dir), python/ (Python's standard library),
+ * build-tree/ (the project source the package build compiles, source/..., and its
+ * .nakagawa-install.json) and sdl3-include/ (SDL3/ and SDL3_ttf/ headers).
  * NK_ANDROID_TOOLCHAIN_DIR names that folder, PYTHONHOME the python/ inside it and TMPDIR the
  * app's cache folder, which every program the app starts inherits. They are set only once the
  * unpack is complete; after a failed one they are absent, which means "no usable toolchain", and
- * a consumer must not guess the folder instead. The unpack (about 4,300 files) runs on a worker
+ * a consumer must not guess the folder instead. The unpack (about 5,500 files) runs on a worker
  * thread (ToolchainArchive.Install), never on the UI thread: the launcher shows its progress,
  * or its failure with a way to retry, and starts the player once it is complete.
  *
@@ -273,6 +275,8 @@ final class NakagawaHost {
         {"sysroot.tar", "sysroot"},
         {"clang-resource.tar", "clang-resource"},
         {"python-stdlib.tar", "python"},
+        {"build-tree.tar", "build-tree"},
+        {"sdl3-include.tar", "sdl3-include"},
     };
     /** In the files folder: the toolchain unpack's stamp, written last, and its lock. */
     private static final String TOOLCHAIN_STAMP = ".toolchain-unpacked";

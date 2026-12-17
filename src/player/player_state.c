@@ -9387,8 +9387,16 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                  sizeof(app->build_session.android_apk_path), "%s", android_apk);
     }
 
+    /* A build on the device itself (#4900, Experimental): the app's own Python, compiler,
+       make and build tree, all found together or not at all. Build for Android is a PC's
+       export and never takes this route. */
+    PackageDeviceTools device_tools;
+    const bool on_device = !android_apk && package_builder_device_tools(&device_tools);
     char cli_path[NK_MAX_PATH];
-    if (!package_builder_find_cli(app->install_root, cli_path, sizeof(cli_path))) {
+    if (on_device) {
+        snprintf(cli_path, sizeof(cli_path), "%s", device_tools.cli_path);
+        app->build_session.device = device_tools;
+    } else if (!package_builder_find_cli(app->install_root, cli_path, sizeof(cli_path))) {
         player_app_set_cli_not_found_error(app, "Back to library",
                                            VIEW_LIBRARY);
         return false;
@@ -9419,8 +9427,10 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
        it outranks PATH and the per-user download, needs no consent card and
        no network, and a damaged one is refused by name rather than replaced. */
     PackageBundledTools bundled;
+    memset(&bundled, 0, sizeof(bundled));
     PackageBundleStatus bundle_status =
-        package_builder_resolve_bundled_tools(app->install_root, cli_path, &bundled);
+        on_device ? PACKAGE_BUNDLE_ABSENT
+                  : package_builder_resolve_bundled_tools(app->install_root, cli_path, &bundled);
     if (bundle_status == PACKAGE_BUNDLE_INVALID) {
         player_app_set_error_with_details(
             app, "PREREQUISITE_BUNDLE_INVALID", "Bundled build tools are damaged",
@@ -9440,6 +9450,13 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         snprintf(app->build_session.prerequisites_root,
                  sizeof(app->build_session.prerequisites_root), "%s", bundled.root);
         have_python = have_gcc = have_make = true;
+    } else if (on_device) {
+        /* The compiler and make were found with the build tree; the interpreter still
+           passes the version probe every Python here does. */
+        have_python = package_builder_find_python(python_path, sizeof(python_path));
+        snprintf(gcc_path, sizeof(gcc_path), "%s", device_tools.cc_path);
+        snprintf(make_path, sizeof(make_path), "%s", device_tools.make_path);
+        have_gcc = have_make = true;
     } else {
         have_python = package_builder_find_python_in_root(app->install_root, user_data_root,
                                                           python_path, sizeof(python_path));

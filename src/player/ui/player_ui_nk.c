@@ -2378,7 +2378,10 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         int count = build->output_line_count;
         int first = count > 4 ? count - 4 : 0;
         memset(&model, 0, sizeof(model));
-        if (build->title_name[0] != '\0') {
+        if (build->title_name[0] != '\0' && build->device.cc_path[0] != '\0') {
+            snprintf(player->flow_title, sizeof(player->flow_title), NK_UI_STR(ADAPTER_FLOW_TITLE_ON_DEVICE),
+                     build->title_name, build->disc_id);
+        } else if (build->title_name[0] != '\0') {
             snprintf(player->flow_title, sizeof(player->flow_title), NK_UI_STR(ADAPTER_FLOW_TITLE_WITH_STATUS),
                      build->title_name, build->disc_id);
         } else {

@@ -116,6 +116,41 @@ typedef struct {
    whatever the log says. */
 #define PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES (64u * 1024u * 1024u)
 
+/* A package build that runs on the device itself (Android, Experimental, #4900). The app's
+   native library folder (nk_platform_get_tool_dir) holds the programs a toolchain APK
+   bundles: libnk_python.so, libnk_cc.so (clang with the unpacked sysroot, its resource
+   folder and lld), libnk_make.so and the libSDL3.so a title links. NK_ANDROID_TOOLCHAIN_DIR,
+   set by the app only once its toolchain unpack is complete, names the folder holding
+   build-tree/source (the project source the build runs, tools/nk_cli.py among it) and
+   sdl3-include (SDL3's and SDL3_ttf's headers). */
+#define PACKAGE_DEVICE_TOOLCHAIN_ENV "NK_ANDROID_TOOLCHAIN_DIR"
+typedef struct {
+    char python_path[NK_MAX_PATH];
+    char cc_path[NK_MAX_PATH];
+    char make_path[NK_MAX_PATH];
+    char cli_path[NK_MAX_PATH];
+    /* The folder holding SDL3/ and SDL3_ttf/ (ANDROID_SDL3_INCLUDE, ANDROID_SDL3_TTF_INCLUDE). */
+    char sdl3_include[NK_MAX_PATH];
+    /* The folder holding libSDL3.so (ANDROID_SDL3_LIBDIR): the tool folder. */
+    char sdl3_libdir[NK_MAX_PATH];
+} PackageDeviceTools;
+
+/* Pure apart from file checks: fill *out from a tool folder and a toolchain folder when every
+   program, the build tree's nk_cli.py, the SDL3 headers and the toolchain's sysroot and
+   clang-resource folders are there. False, with *out cleared, when either folder is NULL or
+   empty or anything is missing. Nothing is started: whether libnk_python.so runs is the
+   build start's own probe (package_builder_find_python). */
+bool package_builder_device_tools_at(const char *tool_dir, const char *toolchain_dir,
+                                     PackageDeviceTools *out);
+/* package_builder_device_tools_at for this process: nk_platform_get_tool_dir and
+   NK_ANDROID_TOOLCHAIN_DIR. False on a host with no bundled tool folder. */
+bool package_builder_device_tools(PackageDeviceTools *out);
+/* Whether this player can offer a package build here. A host with no bundled tool folder
+   (Windows, Linux, macOS) builds with the system's or the downloaded tools, and a missing
+   tool is named when the build starts, so true; a host with one (Android) only when
+   package_builder_device_tools finds the on-device tools. */
+bool package_builder_build_available_here(void);
+
 typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];
     char title_name[NK_MAX_TITLE_LEN];
@@ -173,6 +208,11 @@ typedef struct {
        build takes no enhancement package and logs to build_<disc_id>_android.log. Empty
        builds the package for this PC. */
     char android_apk_path[NK_MAX_PATH];
+    /* Set by the caller before package_builder_start: the tools of a build that runs on this
+       device itself (package_builder_device_tools; Android, Experimental, #4900). With
+       device.cc_path set, the child gets CC, NK_MAKE and the SDL3 folders from it and the
+       package is the device's own (no --target, no --android-apk). Empty: the host's tools. */
+    PackageDeviceTools device;
     /* Set by the caller before package_builder_start: the verified release bundle
        (#1285) whose msys64/ucrt64/bin leads the build child's PATH. Empty selects
        <user data root>/prerequisites, the per-user download. */

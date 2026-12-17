@@ -2427,6 +2427,68 @@ bool package_builder_find_python(char *out_path, size_t out_size) {
     return find_python_pass(false, out_path, out_size);
 }
 
+/* "<root>/<relative>" into out; false when it does not fit. */
+static bool device_tool_join(char *out, size_t out_size, const char *root, const char *relative) {
+    int n = snprintf(out, out_size, "%s/%s", root, relative);
+    return n > 0 && (size_t)n < out_size;
+}
+
+static bool device_tool_file(char *out, size_t out_size, const char *root, const char *relative) {
+    return device_tool_join(out, out_size, root, relative) && nk_platform_file_exists(out);
+}
+
+bool package_builder_device_tools_at(const char *tool_dir, const char *toolchain_dir,
+                                     PackageDeviceTools *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!tool_dir || !tool_dir[0] || !toolchain_dir || !toolchain_dir[0]) return false;
+    /* clang and lld are started by libnk_cc.so and libnk_ld.so from the same folder, so a
+       toolchain without them is no toolchain, however complete the rest is. */
+    static const char *const kPrograms[] = {
+        "libnk_clang.so", "libnk_lld.so", "libnk_ld.so", "libSDL3.so",
+    };
+    char scratch[NK_MAX_PATH];
+    for (size_t i = 0; i < sizeof(kPrograms) / sizeof(kPrograms[0]); i++) {
+        if (!device_tool_file(scratch, sizeof(scratch), tool_dir, kPrograms[i])) return false;
+    }
+    static const char *const kFolders[] = { "sysroot", "clang-resource", "python" };
+    for (size_t i = 0; i < sizeof(kFolders) / sizeof(kFolders[0]); i++) {
+        if (!device_tool_join(scratch, sizeof(scratch), toolchain_dir, kFolders[i]) ||
+            !nk_platform_dir_exists(scratch)) return false;
+    }
+    PackageDeviceTools tools;
+    memset(&tools, 0, sizeof(tools));
+    bool ok =
+        device_tool_file(tools.python_path, sizeof(tools.python_path), tool_dir,
+                         PACKAGE_BUILDER_BUNDLED_PYTHON) &&
+        device_tool_file(tools.cc_path, sizeof(tools.cc_path), tool_dir, "libnk_cc.so") &&
+        device_tool_file(tools.make_path, sizeof(tools.make_path), tool_dir, "libnk_make.so") &&
+        device_tool_file(tools.cli_path, sizeof(tools.cli_path), toolchain_dir,
+                         "build-tree/source/tools/nk_cli.py") &&
+        device_tool_join(tools.sdl3_include, sizeof(tools.sdl3_include), toolchain_dir,
+                         "sdl3-include") &&
+        device_tool_file(scratch, sizeof(scratch), tools.sdl3_include, "SDL3/SDL_version.h") &&
+        device_tool_file(scratch, sizeof(scratch), tools.sdl3_include, "SDL3_ttf/SDL_ttf.h");
+    if (!ok || strlen(tool_dir) >= sizeof(tools.sdl3_libdir)) return false;
+    memcpy(tools.sdl3_libdir, tool_dir, strlen(tool_dir) + 1);
+    *out = tools;
+    return true;
+}
+
+bool package_builder_device_tools(PackageDeviceTools *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    char tool_dir[NK_MAX_PATH];
+    if (!nk_platform_get_tool_dir(tool_dir, sizeof(tool_dir))) return false;
+    return package_builder_device_tools_at(tool_dir, getenv(PACKAGE_DEVICE_TOOLCHAIN_ENV), out);
+}
+
+bool package_builder_build_available_here(void) {
+    char tool_dir[NK_MAX_PATH];
+    if (!nk_platform_get_tool_dir(tool_dir, sizeof(tool_dir))) return true;
+    PackageDeviceTools tools;
+    return package_builder_device_tools(&tools);
+}
+
 /* Append "<root>/<rel>" unless root is empty or the slots are full. */
 static void cli_add_rooted(char out[][NK_MAX_PATH], int *count, int max_out,
                            const char *root, const char *rel) {
@@ -2985,6 +3047,14 @@ bool package_builder_compose_build_path(const char *toolchain_bin, const char *p
     return true;
 }
 
+/* "<name>=<value>" into out; false when the value is empty or the entry does not fit. */
+static bool device_environment_entry(char *out, size_t out_size, const char *name,
+                                     const char *value) {
+    if (!value || !value[0]) return false;
+    int n = snprintf(out, out_size, "%s=%s", name, value);
+    return n > 0 && (size_t)n < out_size;
+}
+
 /* Every new build attempt starts from a clean run state. A session is
  * reusable, so a previous run's clock and outcome flags must not survive into
  * the next start: the poll clock latches on start_time_ms == 0, and a stale
@@ -3029,8 +3099,10 @@ NkResult package_builder_start(
     const char *ldir = (log_dir && log_dir[0]) ? log_dir : ".";
     nk_platform_mkdir_p(ldir);
 
-    /* A build for Android has its own log, so the PC build's log for the disc stays. */
-    const bool android = session->android_apk_path[0] != '\0';
+    /* A build for Android has its own log, so the PC build's log for the disc stays. A build
+       on the device itself is that device's own package and keeps the ordinary log name. */
+    const bool on_device = session->device.cc_path[0] != '\0';
+    const bool android = !on_device && session->android_apk_path[0] != '\0';
     snprintf(session->progress_file_path, sizeof(session->progress_file_path),
              "%s%cbuild_%s%s_progress.jsonl", ldir, nk_platform_path_separator(),
              session->disc_id, android ? "_android" : "");
@@ -3099,9 +3171,41 @@ NkResult package_builder_start(
     char vulkan_environment[NK_MAX_PATH + 64];
     /* PATH, two Vulkan entries, and with a renamed build (#3395) its two
        settings (the Makefile reads NK_APP_NAME and NK_APP_ID: the games it builds are this
-       application's windows), then the terminator. */
-    const char *envp[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+       application's windows), or on the device its five tool entries, then the terminator. */
+    const char *envp[12] = { NULL };
     int envc = 0;
+    /* A build on the device (#4900): the app's own compiler, make and SDL3, which nk_cli.py
+       and the Makefile read from these variables (title_codegen_plan.py takes NK_MAKE for
+       make). The child inherits PYTHONHOME and NK_ANDROID_TOOLCHAIN_DIR from the app. */
+    char device_cc[NK_MAX_PATH + 8];
+    char device_make[NK_MAX_PATH + 16];
+    char device_sdl3_include[NK_MAX_PATH + 32];
+    char device_sdl3_ttf_include[NK_MAX_PATH + 32];
+    char device_sdl3_libdir[NK_MAX_PATH + 32];
+    if (on_device) {
+        if (!device_environment_entry(device_cc, sizeof(device_cc), "CC",
+                                      session->device.cc_path) ||
+            !device_environment_entry(device_make, sizeof(device_make), "NK_MAKE",
+                                      session->device.make_path) ||
+            !device_environment_entry(device_sdl3_include, sizeof(device_sdl3_include),
+                                      "ANDROID_SDL3_INCLUDE", session->device.sdl3_include) ||
+            !device_environment_entry(device_sdl3_ttf_include, sizeof(device_sdl3_ttf_include),
+                                      "ANDROID_SDL3_TTF_INCLUDE", session->device.sdl3_include) ||
+            !device_environment_entry(device_sdl3_libdir, sizeof(device_sdl3_libdir),
+                                      "ANDROID_SDL3_LIBDIR", session->device.sdl3_libdir)) {
+            session->is_failed = true;
+            session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
+            safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary),
+                          "The path of this app's build tools is too long, so the build did not "
+                          "start. Use Copy details to report it.");
+            return NK_ERROR_GENERIC;
+        }
+        envp[envc++] = device_cc;
+        envp[envc++] = device_make;
+        envp[envc++] = device_sdl3_include;
+        envp[envc++] = device_sdl3_ttf_include;
+        envp[envc++] = device_sdl3_libdir;
+    }
     char toolchain_bin[NK_MAX_PATH];
     const char *msys_hint = NULL;
     const char *msys_default = NULL;
@@ -3117,7 +3221,8 @@ NkResult package_builder_start(
     bool download_path_not_one_entry = false;
     bool toolchain_selected = false;
     char download_prefix[NK_MAX_PATH] = "";
-    if (builder_resolve_toolchain_bin(session->prerequisites_root, user_data_root,
+    if (!on_device &&
+        builder_resolve_toolchain_bin(session->prerequisites_root, user_data_root,
                                       old_path, msys_hint, msys_default,
                                       toolchain_bin, sizeof(toolchain_bin), &downloaded,
                                       &download_path_not_one_entry) &&

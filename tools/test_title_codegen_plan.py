@@ -1344,6 +1344,53 @@ class TitleCodegenPlanTests(unittest.TestCase):
                 )
             self.assertEqual(seen, [interpreter])
 
+    def test_make_named_by_nk_make_when_no_make_command_is_given(self) -> None:
+        """NK_MAKE names the make a caller without --make-command gets (#4900).
+
+        An Android app may run programs only from its native library folder, so its make is
+        libnk_make.so there and the player names it in NK_MAKE. An explicit make_command still
+        wins. Failing before: the planner looked only for make on PATH and stopped with
+        PACKAGE_TOOLCHAIN_MISSING on a device, which has none."""
+        class StopAtMake(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps(self.synthetic), encoding="utf-8")
+            elf = root / "fixture.elf"
+            elf.write_bytes(b"synthetic ELF identity")
+            seen = []
+            run = title_codegen_plan.subprocess.run
+
+            def inspect_make(argv, **kwargs):
+                if Path(argv[0]).name in ("libnk_make.so", "fixture-make"):
+                    seen.append(Path(argv[0]).name)
+                    raise StopAtMake
+                return run(argv, **kwargs)
+
+            def which(name, **_kwargs):
+                return name if name.endswith("libnk_make.so") else f"/fixture/{name}"
+
+            device_make = (root / "lib" / "libnk_make.so").as_posix()
+            with mock.patch.dict(os.environ, {"NK_MAKE": device_make}), \
+                    mock.patch.object(title_codegen_plan.shutil, "which", side_effect=which), \
+                    mock.patch.object(title_codegen_plan, "_version_identity",
+                                      return_value=("tool", "tool 1")), \
+                    mock.patch.object(title_codegen_plan.subprocess, "run", side_effect=inspect_make):
+                for name, make_command in (("nk-make", None), ("explicit", "fixture-make")):
+                    with self.subTest(name=name), self.assertRaises(StopAtMake):
+                        title_codegen_plan.build_package(
+                            self.synthetic,
+                            manifest_path=manifest,
+                            game_elf=elf,
+                            output_dir=root / name,
+                            game_name="synthetic",
+                            make_command=make_command,
+                            aot_stage=True,
+                        )
+            self.assertEqual(seen, ["libnk_make.so", "fixture-make"])
+
     def test_package_inputs_with_the_same_name_keep_distinct_staged_bytes(self) -> None:
         class StopAfterStaging(Exception):
             pass

@@ -6,9 +6,12 @@ tools/android_toolchain.py's LLVM build takes about an hour; the tests cover the
 around it: the pinned input, the configure options and the NDK check.
 
 android/toolchain/nk_ld_launcher.c is built with the host compiler and started next to a
-stand-in libnk_lld.so, a small C program that records the argv it was given and exits with
-the status the test asks for. The launcher reads /proc/self/exe, so this runs on Linux (WSL
-included) and is skipped elsewhere.
+stand-in libnk_lld.so and libnk_clang.so, small C programs that record the argv they were given
+and exit with the status the test asks for. The launcher reads /proc/self/exe, so this runs on
+Linux (WSL included) and is skipped elsewhere; the launcher's text is checked everywhere.
+
+tools/android_toolchain.py's second mode, --build-tree, writes the archives the phone builds a
+package from; BuildTreeTests runs it on small git repositories made for the test.
 """
 
 from __future__ import annotations
@@ -66,6 +69,9 @@ class LdLauncherTests(unittest.TestCase):
         cls.launcher = cls.folder / "libnk_ld.so"
         flags = ["-std=c11", "-D_DEFAULT_SOURCE", "-Wall", "-Wextra", "-Werror"]
         subprocess.run([compiler, *flags, "-o", str(cls.launcher), str(LAUNCHER)], check=True)
+        # The same bytes under the other role's name, and under a name no role has.
+        for name in ("libnk_cc.so", "libnk_other.so"):
+            shutil.copy2(cls.launcher, cls.folder / name)
         (root / "stand_in.c").write_bytes(STAND_IN.encode())
         cls.stand_in = root / "stand_in"
         subprocess.run([compiler, *flags, "-o", str(cls.stand_in), str(root / "stand_in.c")], check=True)
@@ -79,14 +85,20 @@ class LdLauncherTests(unittest.TestCase):
         self.record.unlink(missing_ok=True)
         self.lld = self.folder / "libnk_lld.so"
         self.lld.unlink(missing_ok=True)
+        self.clang = self.folder / "libnk_clang.so"
+        self.clang.unlink(missing_ok=True)
 
     def install_stand_in(self) -> None:
         shutil.copy2(self.stand_in, self.lld)
 
-    def run_launcher(self, *args: str, status: int = 0, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    def run_launcher(self, *args: str, status: int = 0, cwd: Path | None = None,
+                     name: str = "libnk_ld.so", toolchain_dir: str | None = None) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ, NK_LD_RECORD=str(self.record), NK_LD_STATUS=str(status))
+        env.pop("NK_ANDROID_TOOLCHAIN_DIR", None)
+        if toolchain_dir is not None:
+            env["NK_ANDROID_TOOLCHAIN_DIR"] = toolchain_dir
         return subprocess.run(
-            [str(self.launcher), *args], env=env, cwd=cwd, capture_output=True, text=True, check=False
+            [str(self.folder / name), *args], env=env, cwd=cwd, capture_output=True, text=True, check=False
         )
 
     def recorded(self) -> list[str]:
@@ -114,6 +126,104 @@ class LdLauncherTests(unittest.TestCase):
         self.assertEqual(result.returncode, 127)
         self.assertIn(f"libnk_ld: cannot start {self.lld}", result.stderr)
         self.assertFalse(self.record.exists())
+
+    def test_ld_ignores_the_toolchain_folder(self) -> None:
+        self.install_stand_in()
+        result = self.run_launcher("x.o", toolchain_dir="/somewhere")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.recorded(), ["ld.lld", "x.o"])
+
+    def install_clang(self) -> None:
+        shutil.copy2(self.stand_in, self.clang)
+
+    def test_cc_starts_clang_with_the_toolchain_options_before_every_argument(self) -> None:
+        self.install_clang()
+        args = ("-c", "a b.c", "-o", "", "-DX=1")
+        result = self.run_launcher(*args, name="libnk_cc.so", toolchain_dir="/data/tc")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.recorded(), [
+            "clang", "--sysroot=/data/tc/sysroot", "-resource-dir=/data/tc/clang-resource",
+            "-fuse-ld=lld", f"--ld-path={self.folder}/libnk_ld.so", "-Qunused-arguments", *args])
+
+    def test_cc_without_arguments_gets_only_its_options(self) -> None:
+        self.install_clang()
+        result = self.run_launcher(name="libnk_cc.so", toolchain_dir="/data/tc")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.recorded()), 6)
+
+    def test_cc_finds_clang_beside_itself_from_any_working_directory(self) -> None:
+        self.install_clang()
+        result = self.run_launcher("-c", "x.c", name="libnk_cc.so", toolchain_dir="/t", cwd=Path(self._tmp.name))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.recorded()[0], "clang")
+
+    def test_the_cc_exit_status_is_clang_s(self) -> None:
+        self.install_clang()
+        self.assertEqual(self.run_launcher("x.c", name="libnk_cc.so", toolchain_dir="/t", status=4).returncode, 4)
+
+    def test_cc_without_the_toolchain_folder_returns_127_and_says_so(self) -> None:
+        self.install_clang()
+        message = "libnk_cc: NK_ANDROID_TOOLCHAIN_DIR is not set: the app has no complete toolchain unpack"
+        for value in (None, ""):
+            result = self.run_launcher("x.c", name="libnk_cc.so", toolchain_dir=value)
+            self.assertEqual(result.returncode, 127)
+            self.assertIn(message, result.stderr)
+            self.assertFalse(self.record.exists())
+
+    def test_cc_with_an_overlong_toolchain_folder_returns_127(self) -> None:
+        self.install_clang()
+        result = self.run_launcher("x.c", name="libnk_cc.so", toolchain_dir="/" + "a" * 5000)
+        self.assertEqual(result.returncode, 127)
+        self.assertIn("is too long", result.stderr)
+        self.assertFalse(self.record.exists())
+
+    def test_a_missing_clang_returns_127_and_names_it(self) -> None:
+        result = self.run_launcher("x.c", name="libnk_cc.so", toolchain_dir="/t")
+        self.assertEqual(result.returncode, 127)
+        self.assertIn(f"libnk_cc: cannot start {self.clang}", result.stderr)
+
+    def test_any_other_name_returns_127_and_names_the_file(self) -> None:
+        self.install_stand_in()
+        self.install_clang()
+        result = self.run_launcher("x.o", name="libnk_other.so", toolchain_dir="/t")
+        self.assertEqual(result.returncode, 127)
+        self.assertIn(f"{self.folder}/libnk_other.so", result.stderr)
+        self.assertFalse(self.record.exists())
+
+
+class LauncherSourceTests(unittest.TestCase):
+    """The launcher's text, which every host can check (the tests above need Linux)."""
+
+    source = LAUNCHER.read_text(encoding="utf-8")
+
+    def test_it_serves_the_two_names_the_build_stages(self) -> None:
+        for name in toolchain.LAUNCHER_NAMES:
+            self.assertIn(f'"{name}"', self.source)
+        self.assertEqual(toolchain.LAUNCHER_NAMES, ("libnk_ld.so", "libnk_cc.so"))
+
+    def test_cc_inserts_the_toolchain_options_after_argv0(self) -> None:
+        for option in ('"--sysroot=%s/sysroot"', '"-resource-dir=%s/clang-resource"', '"-fuse-ld=lld"',
+                       '"--ld-path=%s/%s"', '"-Qunused-arguments"', "NK_ANDROID_TOOLCHAIN_DIR",
+                       "NK_CC_TARGET", "libnk_clang.so"):
+            self.assertIn(option, self.source)
+        self.assertIn("calloc((size_t)argc + NK_CC_EXTRA + 1", self.source)
+        self.assertIn("#define NK_CC_EXTRA 5", self.source)
+
+    def test_every_snprintf_is_checked_and_every_buffer_bounded(self) -> None:
+        calls = re.findall(r"\bsnprintf\(", self.source)
+        checks = re.findall(r"snprintf\([^;]*;\s*if \(written < 0 \|\| \(size_t\)written >= sizeof\(", self.source)
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(len(checks), len(calls))
+        for unsafe in ("sprintf(", "strcpy(", "strcat(", "gets("):
+            self.assertNotIn(unsafe, self.source.replace("snprintf(", ""))
+
+    def test_the_header_documents_both_roles(self) -> None:
+        header = self.source.split("#if", 1)[0]
+        for text in ("libnk_ld.so", "libnk_cc.so", "libnk_lld.so", "libnk_clang.so", "ld.lld",
+                     "NK_ANDROID_TOOLCHAIN_DIR", "127"):
+            self.assertIn(text, header)
+        self.assertTrue(self.source.startswith("/* SPDX-License-Identifier: GPL-3.0-or-later */\n"
+                                               "/* Copyright (C) 2026 the Nakagawa Recomp authors */\n"))
 
 
 def _config(work: Path) -> toolchain.Config:
@@ -1241,6 +1351,20 @@ class StageOutputTests(unittest.TestCase):
                              if path.is_file() and path.name != "toolchain-manifest.json")
             self.assertEqual(sorted(listed), on_disk)
 
+    def test_the_launcher_is_staged_under_both_names_with_the_same_bytes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            cfg = _config(Path(tmp) / "work")
+            self._build(cfg)
+            out = Path(tmp) / "out"
+            manifest = self._stage(cfg, out)
+            libs = out / "jniLibs" / "arm64-v8a"
+            self.assertEqual((libs / "libnk_cc.so").read_bytes(), b"ld launcher")
+            self.assertEqual((libs / "libnk_cc.so").read_bytes(), (libs / "libnk_ld.so").read_bytes())
+            for name in toolchain.LAUNCHER_NAMES:
+                self.assertEqual(manifest[f"jniLibs/arm64-v8a/{name}"], toolchain.sha256_file(libs / name))
+            listed = json.loads((out / "toolchain-manifest.json").read_text(encoding="utf-8"))["files"]
+            self.assertEqual(listed["jniLibs/arm64-v8a/libnk_cc.so"], listed["jniLibs/arm64-v8a/libnk_ld.so"])
+
     def test_an_interrupted_stage_output_is_cleared(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
             cfg = _config(Path(tmp) / "work")
@@ -1262,6 +1386,230 @@ class StageOutputTests(unittest.TestCase):
             with self.assertRaisesRegex(toolchain.ToolchainError, "refusing to clear"):
                 self._stage(cfg, out)
             self.assertEqual((out / "keep.txt").read_bytes(), b"someone else's")
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "-c", "commit.gpgsign=false", "-C", str(repo), *args],
+                   check=True, capture_output=True)
+
+
+#: One tracked file under every rule build_tree_selected has, so a synthetic tree passes the
+#: check that each rule matched something.
+TREE_IN = (
+    *toolchain.BUILD_TREE_FILES,
+    "tools/nk_cli.py", "tools/nk_core/launcher.py", "mk/pipeline.mk", "src/rt/recomp.h",
+    "src/rt/gpu_sdl3vk/shaders/a.comp", "src/core/nk_x.c", "src/ui/nk_ui.c", "assets/vfpu/a.json",
+    "assets/titles/t.json", "assets/fonts/ui/f.ttf", "tests/fixtures/fonts/liberation/L.ttf",
+    "tests/fixtures/fonts/notosansjp/N.otf", "tests/fixtures/fonts/mplus1p/M.ttf",
+    "tests/fixtures/fonts/gowundodum/G.ttf", "third_party/libchdr/a.c", "third_party/clay/clay.h",
+    "third_party/fidelityfx_sdk/a.h", "third_party/portable-snippets/a.h", "third_party/stb/a.h",
+    "third_party/xbrz/xbrz.c", "third_party/licenses/sdl3/LICENSE.txt",
+    "third_party/rcheevos/LICENSE", "third_party/kenney/input-prompts/License.txt",
+    "third_party/monocypher/LICENCE.md", "third_party/spdx/LICENSE",
+)
+TREE_OUT = (
+    "tools/test_nk_cli.py", "tools/nk_core/test_launcher.py", "tools/notes.txt", "tools/psp_oracle/x.py",
+    "tools/ghidra_scripts/a.py", "mk/readme.txt", "mk/sub/a.mk", "third_party/rcheevos/src/rc_client.c",
+    "third_party/rcheevos/include/rc_client.h", "third_party/monocypher/monocypher.c",
+    "third_party/dr_libs/dr_wav.h", "third_party/kenney/input-prompts/kbd_d.png",
+    "third_party/anime4k/Anime4K_Upscale_CNN_x2_M.glsl", "tests/native/test_x.c",
+    "tests/fixtures/fonts/other/O.ttf", "src/player/main.c", "src/ref/selftest.cpp",
+    "docs/README.md", "docs/cleanroom/other.md", "assets/music/a.ogg", "assets/redump/a.zip",
+    "android/app/build.gradle.kts", ".github/workflows/ci.yml", "build/x.c", "place_game_here/g.iso",
+)
+SDL_HEADERS = {"SDL3": ("SDL.h", "SDL_version.h"), "SDL3_ttf": ("SDL_ttf.h",)}
+
+
+class BuildTreeTests(unittest.TestCase):
+    """--build-tree: build-tree.tar (the tracked files the title build needs) and sdl3-include.tar."""
+
+    components = json.dumps({"native": {"rcheevos": {"license_texts": [{"file": "third_party/rcheevos/LICENSE"}]}}})
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="nk-tc-tree-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        _git(self.repo, "init", "-q")
+        for path in (*TREE_IN, *TREE_OUT):
+            self._write(path, path.encode())
+        self._write("assets/third_party_components.json", self.components.encode())
+        (self.repo / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-q", "-m", "tree")
+        for name, files in SDL_HEADERS.items():
+            for file in files:
+                path = self.root / "inc" / name / file
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(f"/* {name}/{file} */\n".encode())
+        (self.root / "inc" / "SDL3" / "notes.txt").write_bytes(b"not a header")
+        self.out = self.root / "out"
+
+    def _write(self, path: str, data: bytes) -> None:
+        target = self.repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+    def _head(self) -> str:
+        return subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def _run(self, out: Path | None = None) -> dict[str, tuple[int, str]]:
+        inc = self.root / "inc"
+        return toolchain.write_build_tree(out or self.out, self.repo, inc, inc)
+
+    @staticmethod
+    def _names(archive: Path) -> dict[str, tarfile.TarInfo]:
+        with tarfile.open(archive) as tar:
+            return {member.name: member for member in tar.getmembers() if not member.isdir()}
+
+    def test_the_listed_paths_are_in_and_the_rest_is_out(self) -> None:
+        licences = frozenset({"third_party/rcheevos/LICENSE"})
+        for path in TREE_IN:
+            self.assertIsNotNone(toolchain.build_tree_selected(path, licences), path)
+        for path in TREE_OUT:
+            self.assertIsNone(toolchain.build_tree_selected(path, licences), path)
+
+    def test_a_component_licence_text_is_in_wherever_it_is(self) -> None:
+        self.assertIsNone(toolchain.build_tree_selected("docs/odd/TERMS.txt"))
+        self.assertEqual(toolchain.build_tree_selected("docs/odd/TERMS.txt", frozenset({"docs/odd/TERMS.txt"})),
+                         "licence text")
+
+    def test_third_party_keeps_licence_texts_of_what_it_leaves_out(self) -> None:
+        for path in ("third_party/rcheevos/LICENSE", "third_party/dr_libs/LICENSE.txt",
+                     "third_party/kenney/interface-sounds/License.txt", "third_party/spdx/NOTICE.md",
+                     "third_party/libchdr/deps/zstd-1.5.7/COPYING"):
+            self.assertIsNotNone(toolchain.build_tree_selected(path), path)
+        self.assertIsNone(toolchain.build_tree_selected("third_party/rcheevos/src/rhash/md5.c"))
+
+    def test_the_source_archive_holds_only_tracked_files_of_the_selection(self) -> None:
+        self._write("untracked.py", b"x")
+        self._write("tools/untracked.py", b"x")
+        self._write("ignored.txt", b"x")
+        self._write("src/rt/untracked.c", b"x")
+        self._run()
+        names = set(self._names(self.out / "build-tree.tar"))
+        self.assertEqual(names, {*(f"source/{path}" for path in TREE_IN), ".nakagawa-install.json"})
+        with tarfile.open(self.out / "build-tree.tar") as tar:
+            for path in TREE_IN:
+                expected = self.components.encode() if path == "assets/third_party_components.json" else path.encode()
+                self.assertEqual(tar.extractfile(f"source/{path}").read(), expected, path)
+
+    def test_the_archives_have_fixed_metadata_and_regular_members_only(self) -> None:
+        self._run()
+        for name in ("build-tree.tar", "sdl3-include.tar"):
+            with tarfile.open(self.out / name) as tar:
+                members = tar.getmembers()
+            for member in members:
+                self.assertTrue(member.isfile() or member.isdir(), member.name)
+                self.assertEqual((member.mtime, member.uid, member.gid, member.uname, member.gname),
+                                 (0, 0, 0, "", ""), member.name)
+                self.assertEqual(member.mode, 0o755 if member.isdir() else 0o644, member.name)
+            files = [member.name for member in members if member.isfile()]
+            self.assertEqual(files, sorted(files))
+
+    def test_the_sdl_archive_holds_the_headers_of_both_libraries(self) -> None:
+        written = self._run()
+        names = self._names(self.out / "sdl3-include.tar")
+        self.assertEqual(sorted(names), ["SDL3/SDL.h", "SDL3/SDL_version.h", "SDL3_ttf/SDL_ttf.h"])
+        self.assertEqual(written["sdl3-include.tar"][0], 3)
+
+    def test_the_install_record_is_the_one_the_installed_player_reads(self) -> None:
+        import package_notices
+        import stage_install
+        self._run()
+        install = self.root / "install"
+        with tarfile.open(self.out / "build-tree.tar") as tar:
+            tar.extractall(install, filter="data")
+        record = json.loads((install / ".nakagawa-install.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["source_commit"], self._head())
+        self.assertEqual(record["schema_version"], stage_install.SCHEMA_VERSION)
+        self.assertLessEqual(set(stage_install.MARKER_REQUIRED_KEYS), set(record))
+        self.assertTrue((install / "source" / "Makefile").is_file())
+        self.assertEqual(stage_install._read_marker(install), record)
+        self.assertEqual(package_notices.runtime_source_commit(install / "source")["commit"], self._head())
+
+    def test_two_runs_give_the_same_bytes(self) -> None:
+        first = self._run()
+        second = self._run(self.root / "again")
+        self.assertEqual(first, second)
+        for name, (_count, digest) in first.items():
+            self.assertEqual((self.out / name).read_bytes(), (self.root / "again" / name).read_bytes())
+            self.assertEqual(hashlib.sha256((self.out / name).read_bytes()).hexdigest(), digest)
+        # A later checkout time changes nothing: the archive carries no file times.
+        os.utime(self.repo / "Makefile", (1_900_000_000, 1_900_000_000))
+        self.assertEqual(self._run(self.root / "third"), first)
+
+    def test_a_change_to_a_selected_file_changes_the_archive(self) -> None:
+        first = self._run()
+        self._write("src/core/nk_x.c", b"changed")
+        self.assertNotEqual(self._run(self.root / "again")["build-tree.tar"], first["build-tree.tar"])
+        self.assertEqual(self._run(self.root / "again")["sdl3-include.tar"], first["sdl3-include.tar"])
+
+    def test_a_folder_that_is_not_a_git_checkout_is_refused(self) -> None:
+        (self.root / "plain").mkdir()
+        with self.assertRaisesRegex(toolchain.ToolchainError, "git rev-parse HEAD"):
+            toolchain.write_build_tree(self.out, self.root / "plain", self.root / "inc", self.root / "inc")
+        self.assertFalse(self.out.exists())
+
+    def test_a_checkout_missing_a_rule_s_files_is_refused(self) -> None:
+        _git(self.repo, "rm", "-q", "-r", "mk")
+        _git(self.repo, "commit", "-q", "-m", "no mk")
+        with self.assertRaisesRegex(toolchain.ToolchainError, r"no tracked file for .*mk/\*\.mk"):
+            self._run()
+
+    def test_a_tracked_file_missing_from_the_working_tree_is_refused(self) -> None:
+        (self.repo / "Makefile").unlink()
+        with self.assertRaisesRegex(toolchain.ToolchainError, "not a regular file"):
+            self._run()
+
+    def test_a_licence_text_the_inventory_names_but_git_lacks_is_refused(self) -> None:
+        self._write("assets/third_party_components.json", json.dumps(
+            {"native": {"x": {"license_texts": [{"file": "docs/missing/LICENSE"}]}}}).encode())
+        _git(self.repo, "commit", "-q", "-a", "-m", "inventory")
+        with self.assertRaisesRegex(toolchain.ToolchainError, "docs/missing/LICENSE are not tracked"):
+            self._run()
+
+    def test_sdl_headers_must_be_where_they_are_named(self) -> None:
+        with self.assertRaisesRegex(toolchain.ToolchainError, "no SDL3/ folder"):
+            toolchain.write_build_tree(self.out, self.repo, self.root / "nowhere", self.root / "inc")
+        (self.root / "inc" / "SDL3_ttf" / "SDL_ttf.h").unlink()
+        with self.assertRaisesRegex(toolchain.ToolchainError, "no SDL_ttf.h"):
+            self._run()
+
+    def _cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-I", str(Path(toolchain.__file__)), *args],
+                              capture_output=True, text=True, check=False)
+
+    def test_the_command_line_prints_one_line_per_archive(self) -> None:
+        inc = str(self.root / "inc")
+        result = self._cli("--build-tree", str(self.out), "--repo", str(self.repo),
+                           "--sdl3-include", inc, "--sdl3-ttf-include", inc)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        written = self._run(self.root / "again")
+        self.assertEqual(result.stdout.splitlines(), [
+            f"android_toolchain: {written[name][1]}  {name}  {written[name][0]} files"
+            for name in ("build-tree.tar", "sdl3-include.tar")])
+
+    def test_the_command_line_reports_a_refusal_and_exits_1(self) -> None:
+        inc = str(self.root / "inc")
+        result = self._cli("--build-tree", str(self.out), "--repo", str(self.root / "nowhere"),
+                           "--sdl3-include", inc, "--sdl3-ttf-include", inc)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("android_toolchain: ", result.stderr)
+
+    def test_the_build_tree_mode_needs_its_own_arguments_not_the_toolchain_ones(self) -> None:
+        result = self._cli("--build-tree", str(self.out))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--repo", result.stderr)
+        self.assertNotIn("--llvm-tarball", result.stderr)
+
+    def test_the_toolchain_mode_still_asks_for_its_arguments(self) -> None:
+        result = self._cli("--repo", str(self.repo))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--llvm-tarball", result.stderr)
 
 
 if __name__ == "__main__":

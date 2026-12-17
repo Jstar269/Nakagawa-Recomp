@@ -422,6 +422,43 @@ val generateProjectFonts = tasks.register<Exec>("generateProjectFonts") {
     }
 }
 
+// With nk.toolchain the phone also builds a title's package: the project source that build needs
+// (build-tree.tar, laid out as source/... plus .nakagawa-install.json) and the SDL3 and SDL3_ttf
+// headers (sdl3-include.tar), written by tools/android_toolchain.py --build-tree from the tracked
+// files of this checkout and the pinned SDL checkouts (each include root holds SDL3/ or SDL3_ttf/).
+// They land at assets/toolchain/ beside the staged archives, under their own generated asset root,
+// which only an nk.toolchain build adds. It has no up-to-date check (outputs.upToDateWhen { false }):
+// the tracked files are the input, git names them, and a stale tree would put an old source on the
+// phone; the step takes seconds.
+val toolchainBuildTreeAssets: File = layout.buildDirectory.dir("generated/nk-toolchain-assets").get().asFile
+val stageBuildTree = toolchain?.let {
+    tasks.register<Exec>("stageBuildTree") {
+        description = "Writes build-tree.tar and sdl3-include.tar for the on-device package build (nk.toolchain)"
+        dependsOn(fetchNativeDeps)
+        val out = File(toolchainBuildTreeAssets, "toolchain")
+        workingDir = repoRoot
+        commandLine(
+            pythonProgram, "-I", File(repoRoot, "tools/android_toolchain.py").path,
+            "--build-tree", out.path, "--repo", repoRoot.path,
+            "--sdl3-include", File(depsDir, "SDL/include").path,
+            "--sdl3-ttf-include", File(depsDir, "SDL_ttf/include").path,
+        )
+        outputs.dir(toolchainBuildTreeAssets)
+        outputs.upToDateWhen { false }
+        // A file the last run wrote must not outlive its source in the APK.
+        doFirst {
+            toolchainBuildTreeAssets.deleteRecursively()
+            out.mkdirs()
+        }
+        // An asset folder skips a missing file without an error, so the APK would lack the archive.
+        doLast {
+            for (name in listOf("build-tree.tar", "sdl3-include.tar")) {
+                if (!File(out, name).isFile) throw GradleException("android_toolchain.py --build-tree wrote no $name in $out")
+            }
+        }
+    }
+}
+
 // The files the app unpacks on first start (LauncherActivity): the UI fonts, the project's
 // replacement PSP fonts, the launcher music's track (#2207), the bundled Redump PSP list the disc
 // check reads, the runtime's VFPU lookup tables (assets/vfpu, with their PROVENANCE.json), and for
@@ -540,6 +577,8 @@ android {
                 // jniLibs/arm64-v8a/libnk_*.so and the CPython libraries; assets/toolchain/.
                 jniLibs.directories.add(File(toolchain, "jniLibs").path)
                 assets.directories.add(File(toolchain, "assets").path)
+                // build-tree.tar and sdl3-include.tar (stageBuildTree).
+                assets.directories.add(toolchainBuildTreeAssets.path)
             }
         }
     }
@@ -587,4 +626,5 @@ android {
 
 tasks.named("preBuild") {
     dependsOn(fetchNativeDeps, stageBundledAssets)
+    stageBuildTree?.let { dependsOn(it) }
 }

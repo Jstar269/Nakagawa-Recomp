@@ -20,7 +20,8 @@ checked against its pinned SHA-256, is built three times:
 library folder):
 
 - `jniLibs/arm64-v8a/`: `libnk_clang.so`, `libnk_lld.so`, `libnk_make.so`, `libnk_python.so`
-  with CPython's libraries, and `libnk_ld.so` (android/toolchain/nk_ld_launcher.c);
+  with CPython's libraries, and `libnk_ld.so` and `libnk_cc.so`, the same launcher bytes under
+  two names (android/toolchain/nk_ld_launcher.c picks its role from the name it runs under);
 - `assets/toolchain/`: `sysroot.tar`, `clang-resource.tar` and `python-stdlib.tar`, and under
   `NOTICES/` the LICENSE.TXT of each LLVM project the binaries hold, the notices of the
   third-party code inside them (LLVM_THIRD_PARTY_FILES and _EXCERPTS), make's COPYING and
@@ -36,6 +37,15 @@ that another identity wrote is cleared and built again, so a pin bump that reuse
 ships the old binaries under the new pins. `stage` empties --out first and refuses a non-empty
 --out that this tool did not write. `--jobs` caps the compile jobs; links run one at a time, as
 one LLVM link can take several GB.
+
+A second mode, `--build-tree OUT --repo REPO --sdl3-include DIR --sdl3-ttf-include DIR`, takes
+none of the toolchain arguments. It writes the two archives the phone builds a package from,
+deterministically (same fixed metadata as the sysroot tar): `build-tree.tar`, laid out as an
+install (package_notices.runtime_source_commit): the git-tracked files of REPO the title
+build needs (build_tree_selected) under `source/`, and beside it `.nakagawa-install.json`
+recording REPO's commit; and `sdl3-include.tar`, the `SDL3/*.h` and `SDL3_ttf/*.h` headers
+of the two include folders. `git ls-files` decides what is tracked, so untracked and ignored
+files never enter the archives.
 """
 
 from __future__ import annotations
@@ -44,6 +54,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -100,6 +111,9 @@ TRIPLE = f"aarch64-unknown-linux-android{API}"
 SYSROOT_LIB = f"usr/lib/aarch64-linux-android/{API}"
 EXE = ".exe" if os.name == "nt" else ""
 LAUNCHER = Path(__file__).resolve().parent.parent / "android" / "toolchain" / "nk_ld_launcher.c"
+#: The launcher is built once and staged under both names; it picks its role from the one it
+#: runs under: libnk_ld.so starts lld as ld.lld, libnk_cc.so starts clang with the toolchain's options.
+LAUNCHER_NAMES = ("libnk_ld.so", "libnk_cc.so")
 
 #: Options every LLVM configure here shares: AArch64 only, no optional libraries, no tests.
 LLVM_COMMON = (
@@ -698,6 +712,189 @@ def third_party_notices(src: Path) -> str:
     return "".join(parts)
 
 
+# --- the build tree the phone compiles a package from -------------------------------------
+
+BUILD_TREE_SOURCE = "build-tree.tar"
+#: The folder of build-tree.tar that holds the tracked files, as an install names it.
+BUILD_TREE_ROOT = "source"
+BUILD_TREE_SDL = "sdl3-include.tar"
+INSTALL_RECORD = ".nakagawa-install.json"
+#: tools/stage_install.SCHEMA_VERSION: the record is written in that tool's format.
+INSTALL_SCHEMA_VERSION = 2
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+_LICENCE_NAME = re.compile(r"(licen[cs]e|copying|notice)", re.IGNORECASE)
+
+#: Single files the title build reads (the tracked path, from the repository root).
+BUILD_TREE_FILES = (
+    "tools/nid_corpus.json", "tools/psp_oracle/manifest.json", "docs/HARDWARE_ORACLE.md",
+    "docs/cleanroom/PGF_CONVERTER_SPEC.md", "Makefile", "assets/public_source_profile.json",
+    "assets/third_party_components.json", "assets/failure_codes.json",
+    "assets/title_manifest.schema.json", "assets/fonts/psp_measured_latin_metrics.json",
+    "android/app/src/main/cpp/nk_android_title.c", "LICENSE", "NOTICE.md", "CREDITS.md",
+)
+#: Folders taken whole, with everything under them.
+BUILD_TREE_FOLDERS = (
+    "src/rt/", "src/core/", "src/ui/", "assets/vfpu/", "assets/titles/", "assets/fonts/ui/",
+    "tests/fixtures/fonts/liberation/", "tests/fixtures/fonts/notosansjp/",
+    "tests/fixtures/fonts/mplus1p/", "tests/fixtures/fonts/gowundodum/",
+)
+#: third_party code the title runtime compiles (mk/runtime_sources.mk, the generated C's
+#: includes) and the licence texts. Left out: rcheevos, monocypher (the player's update
+#: signature and RetroAchievements code), dr_libs, anime4k's GLSL (its passes are generated
+#: into src/rt), kenney's assets (generated into src/ui) and spdx. Their licence texts stay
+#: (build_tree_selected): the notice bundle the build writes lists them.
+BUILD_TREE_THIRD_PARTY = ("libchdr", "clay", "fidelityfx_sdk", "portable-snippets", "stb", "xbrz",
+                          "licenses")
+
+
+def build_tree_selected(path: str, licence_texts: frozenset[str] = frozenset()) -> str | None:
+    """Why the tracked *path* goes into build-tree.tar's source/, as a rule label; None when it stays out.
+
+    *licence_texts* are the files assets/third_party_components.json requires (package_notices
+    fails the build when one is missing); they go in wherever they are.
+    """
+    parts = path.split("/")
+    if path in BUILD_TREE_FILES:
+        return path
+    folder = next((prefix for prefix in BUILD_TREE_FOLDERS if path.startswith(prefix)), None)
+    if folder is not None:
+        return folder
+    base = parts[-1]
+    if parts[0] == "tools" and path.endswith(".py") and not base.startswith("test_") \
+            and len(parts) in (2, 3) and (len(parts) == 2 or parts[1] == "nk_core"):
+        return "tools/*.py" if len(parts) == 2 else "tools/nk_core/*.py"
+    if parts[0] == "mk" and len(parts) == 2 and base.endswith(".mk"):
+        return "mk/*.mk"
+    if parts[0] == "third_party" and len(parts) > 2:
+        if parts[1] in BUILD_TREE_THIRD_PARTY:
+            return f"third_party/{parts[1]}"
+        if _LICENCE_NAME.match(base):
+            return "third_party licence text"
+    return "licence text" if path in licence_texts else None
+
+
+def _build_tree_labels() -> list[str]:
+    """Every rule label build_tree_selected can return (a tree must match each one)."""
+    return [*BUILD_TREE_FILES, *BUILD_TREE_FOLDERS, "tools/*.py", "tools/nk_core/*.py", "mk/*.mk",
+            *(f"third_party/{name}" for name in BUILD_TREE_THIRD_PARTY)]
+
+
+def _git_output(repo: Path, *args: str) -> bytes:
+    command = ["git", "-c", "core.autocrlf=false", "-C", str(repo), *args]
+    try:
+        result = subprocess.run(command, capture_output=True, check=False)
+    except OSError as error:
+        raise ToolchainError(f"git {' '.join(args)}: cannot run git: {error}") from error
+    if result.returncode != 0:
+        raise ToolchainError(f"git {' '.join(args)} in {repo}: {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout
+
+
+def _licence_texts(repo: Path) -> frozenset[str]:
+    """The files assets/third_party_components.json names as licence texts."""
+    path = repo / "assets" / "third_party_components.json"
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ToolchainError(f"{path}: cannot read the component inventory: {error}") from error
+    found: set[str] = set()
+
+    def walk(node: object) -> None:
+        if isinstance(node, dict):
+            for entry in node.get("license_texts", []):
+                if isinstance(entry, dict) and isinstance(entry.get("file"), str):
+                    found.add(entry["file"])
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(document)
+    return frozenset(found)
+
+
+def build_tree_source(repo: Path) -> dict[str, android_sysroot.Entry]:
+    """The tracked files of *repo* the title build needs under source/, and the install record at the root."""
+    repo = repo.resolve()
+    commit = _git_output(repo, "rev-parse", "HEAD").decode("ascii", errors="replace").strip()
+    if not _COMMIT.fullmatch(commit):
+        raise ToolchainError(f"{repo}: git rev-parse HEAD gave {commit!r}, not a commit")
+    try:
+        tracked = sorted(os.fsdecode(name) for name in _git_output(repo, "ls-files", "-z").split(b"\0") if name)
+    except UnicodeError as error:  # pragma: no cover - fsdecode does not fail on POSIX or Windows
+        raise ToolchainError(f"{repo}: a tracked path is not text: {error}") from error
+    licences = _licence_texts(repo)
+    entries: dict[str, android_sysroot.Entry] = {}
+    hit: set[str] = set()
+    for path in tracked:
+        label = build_tree_selected(path, licences)
+        if label is None:
+            continue
+        hit.add(label)
+        file = repo / path
+        if file.is_symlink() or not file.is_file():
+            raise ToolchainError(f"{file}: tracked, but not a regular file in the working tree")
+        entries[f"{BUILD_TREE_ROOT}/{path}"] = android_sysroot.Entry(file.read_bytes())
+    unmatched = [label for label in _build_tree_labels() if label not in hit]
+    if unmatched:
+        raise ToolchainError(f"{repo}: no tracked file for {', '.join(unmatched)}; is this the repository root?")
+    missing = sorted(licences - {name.removeprefix(f"{BUILD_TREE_ROOT}/") for name in entries})
+    if missing:
+        raise ToolchainError(f"{repo}: the licence texts {', '.join(missing)} are not tracked files")
+    record = {"schema_version": INSTALL_SCHEMA_VERSION, "source_commit": commit, "platform": "android",
+              "player": "bin/libmain.so", "runtime_files": [], "integration": []}
+    entries[INSTALL_RECORD] = android_sysroot.Entry(
+        (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return entries
+
+
+def sdl_headers(folder: Path, library: str, marker: str) -> dict[str, android_sysroot.Entry]:
+    """<*folder*>/<*library*>/*.h as `<library>/<name>.h`; *marker* must be one of them."""
+    headers = folder / library
+    if not headers.is_dir():
+        raise ToolchainError(f"{folder}: no {library}/ folder; pass the include folder that holds it")
+    entries: dict[str, android_sysroot.Entry] = {}
+    for path in sorted(headers.glob("*.h")):
+        if path.is_symlink() or not path.is_file():
+            raise ToolchainError(f"{path}: not a regular file")
+        entries[f"{library}/{path.name}"] = android_sysroot.Entry(path.read_bytes())
+    if f"{library}/{marker}" not in entries:
+        raise ToolchainError(f"{headers}: no {marker}; not the {library} headers")
+    return entries
+
+
+def write_build_tree(out: Path, repo: Path, sdl3_include: Path, sdl3_ttf_include: Path) -> dict[str, tuple[int, str]]:
+    """Write build-tree.tar and sdl3-include.tar into *out*; returns {name: (file count, SHA-256)}."""
+    source = build_tree_source(repo)
+    sdl = {**sdl_headers(sdl3_include, "SDL3", "SDL_version.h"),
+           **sdl_headers(sdl3_ttf_include, "SDL3_ttf", "SDL_ttf.h")}
+    out.mkdir(parents=True, exist_ok=True)
+    return {name: (len(entries), android_sysroot.write_archive(entries, out / name))
+            for name, entries in ((BUILD_TREE_SOURCE, source), (BUILD_TREE_SDL, sdl))}
+
+
+def build_tree_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="android_toolchain.py",
+                                     description="Write the archives the phone builds a package from.")
+    parser.add_argument("--build-tree", required=True, type=Path, metavar="OUT",
+                        help=f"where {BUILD_TREE_SOURCE} and {BUILD_TREE_SDL} go")
+    parser.add_argument("--repo", required=True, type=Path, help="the git checkout to take the source from")
+    parser.add_argument("--sdl3-include", required=True, type=Path,
+                        help="an include folder holding SDL3/SDL_version.h")
+    parser.add_argument("--sdl3-ttf-include", required=True, type=Path,
+                        help="an include folder holding SDL3_ttf/SDL_ttf.h")
+    args = parser.parse_args(argv)
+    try:
+        written = write_build_tree(args.build_tree.resolve(), args.repo, args.sdl3_include, args.sdl3_ttf_include)
+    except (OSError, ToolchainError, android_sysroot.SysrootError) as error:
+        print(f"android_toolchain: {error}", file=sys.stderr)
+        return 1
+    for name, (count, digest) in written.items():
+        print(f"android_toolchain: {digest}  {name}  {count} files")
+    return 0
+
+
 MANIFEST = "toolchain-manifest.json"
 #: Present in --out while stage_output writes it; removed just before the manifest is written.
 PARTIAL = ".nk-toolchain-partial"
@@ -741,8 +938,10 @@ def stage_output(cfg: Config, out: Path) -> dict[str, str]:
     _run([cfg.tool("clang"), f"--target={TRIPLE}", f"--sysroot={cfg.sysroot}",
           f"-resource-dir={cfg.resource}", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
           "-fPIE", "-pie", "-fuse-ld=lld", "-Wl,--build-id=sha1", "-s", *cfg.prefix_map_args(),
-          "-o", str(libs / "libnk_ld.so"), str(LAUNCHER)],
+          "-o", str(libs / LAUNCHER_NAMES[0]), str(LAUNCHER)],
          cfg.work / "logs" / "launcher.log", "building the ld launcher")
+    for name in LAUNCHER_NAMES[1:]:
+        shutil.copyfile(libs / LAUNCHER_NAMES[0], libs / name)  # the same bytes under another role's name
     shutil.copyfile(cfg.build / "sysroot.tar", assets / "sysroot.tar")
     import package_notices  # the desktop packages' source reference; imported only to stage
     stage_make_notices(cfg.make_src, assets / "NOTICES", package_notices.source_reference())
@@ -771,6 +970,9 @@ def stage_output(cfg: Config, out: Path) -> dict[str, str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    if any(argument == "--build-tree" or argument.startswith("--build-tree=") for argument in arguments):
+        return build_tree_main(arguments)
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--llvm-tarball", required=True, type=Path,
                         help=f"{LLVM_TARBALL} from {LLVM_URL}")
@@ -791,7 +993,7 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"{PYTHON_TARBALL} from {PYTHON_URL}")
     parser.add_argument("--sh", default="sh", help="the POSIX shell that runs make's configure")
     parser.add_argument("--jobs", type=int, default=4, help="compile jobs (each can take 1 GB)")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
     cfg = Config(args.llvm_tarball.resolve(), args.bionic.resolve(), args.extra.resolve(),

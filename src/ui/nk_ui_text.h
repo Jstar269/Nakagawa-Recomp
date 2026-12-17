@@ -1173,6 +1173,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_QUEUE_WAITING "Waiting"
 #define NK_UI_EN_ADAPTER_FLOW_TITLE_WITH_STATUS "%s (%s)"
 #define NK_UI_EN_ADAPTER_FLOW_PACKAGE_BUILD "Package build (%s)"
+/* A package build that runs on the Android device itself (#4900): title, disc ID. */
+#define NK_UI_EN_ADAPTER_FLOW_TITLE_ON_DEVICE "%s (%s), building on this device (Experimental)"
 #define NK_UI_EN_ADAPTER_BUILD_QUEUE_ONE_MORE "Then 1 more game from the build queue."
 #define NK_UI_EN_ADAPTER_BUILD_QUEUE_MORE_GAMES "Then %d more games from the build queue."
 #define NK_UI_EN_ADAPTER_REMOVE_BUILT_PACKAGE "Built package"

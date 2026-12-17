@@ -2621,7 +2621,10 @@ def build_package(
                 "output-dir contains build-report.json without its matching package.json",
             )
 
-        make_name = make_command or ("mingw32-make" if os.name == "nt" else "make")
+        # NK_MAKE names the make an Android app ships as a library in its native library
+        # folder (libnk_make.so), the one place there that may hold a program (#4900).
+        make_name = (make_command or os.environ.get("NK_MAKE")
+                     or ("mingw32-make" if os.name == "nt" else "make"))
         make_executable = shutil.which(make_name)
         if make_executable is None:
             raise PackageRouteError(

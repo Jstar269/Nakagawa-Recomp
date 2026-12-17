@@ -3169,13 +3169,21 @@ def build_speed_log_line(speed: str, override: str | None) -> str:
     return line + "\n"
 
 
+def _on_android() -> bool:
+    """True when this build runs on an Android device itself (#4900): the notes then name
+    the device, not a PC, and claim no duration nobody measured there."""
+    return sys.platform == "android"
+
+
 def compile_speed_line(speed: str | None, jobs: int | None, limit: str | None = None,
-                       free_gb: float | None = None) -> str | None:
+                       free_gb: float | None = None, *, device: bool | None = None) -> str | None:
     """The build card's line naming the build speed, the job count and what bound it.
 
     ``limit`` is the planner's (``PackageBuildPlan.limit``). A row from a planner that
-    names no speed gets no line, and the card keeps the speed's bare name.
+    names no speed gets no line, and the card keeps the speed's bare name. ``device``
+    (default: whether this runs on Android) names the device instead of a PC.
     """
+    machine = "this device" if (_on_android() if device is None else device) else "your PC"
     if speed not in _BUILD_SPEEDS or not jobs or jobs < 1:
         return None
     name = speed.capitalize()
@@ -3184,7 +3192,7 @@ def compile_speed_line(speed: str | None, jobs: int | None, limit: str | None = 
         return f"Build speed: {name}, but {_PACKAGE_JOBS_ENV} sets {parts}."
     free = f" ({free_gb:.1f} GB free)" if free_gb is not None else ""
     why = {
-        "cpu": " because your PC reports one processor" if jobs == 1 else
+        "cpu": f" because {machine} reports one processor" if jobs == 1 else
                ", one for each processor",
         "memory": f", as many as the free memory allows{free}",
         "max": ", the most Balanced runs; Fastest can run more",
@@ -3204,7 +3212,7 @@ def compile_progress_message(completed: int, total: int) -> str:
 
 def compile_load_notice(jobs: int | None, cpus: int | None, limit: str | None = None,
                         free_gb: float | None = None,
-                        speed: str | None = None) -> str | None:
+                        speed: str | None = None, *, device: bool | None = None) -> str | None:
     """A calm note about how the build uses the PC.
 
     A Background build (``speed``) runs below normal priority, so its note says games and
@@ -3215,29 +3223,35 @@ def compile_load_notice(jobs: int | None, cpus: int | None, limit: str | None = 
     with the planner's real reason: ``limit`` is what bound the job count (``"memory"``,
     ``"cpu"`` or ``"override"``) and ``free_gb`` the free memory then. A one-job row from
     an older planner has no ``limit`` and gets no note.
+
+    On an Android device (``device``, default: whether this runs on Android) the notes name
+    the device and give no duration: how long a build takes there is not measured.
     """
     if not jobs:
         return None
+    on_device = _on_android() if device is None else device
+    machine = "this device" if on_device else "your PC"
+    while_running = "" if on_device else " for a few minutes"
     if speed == "background" and not (jobs <= 1 and limit == "memory"):
         return ("The build runs at low priority, so games and other apps come first. "
                 "It takes longer while they are busy.")
     if jobs <= 1:
         if limit == "memory":
             how = (f"only {free_gb:.1f} GB of memory is free" if free_gb is not None
-                   else "your PC is low on free memory")
+                   else f"{machine} is low on free memory")
             return (f"Building compiles one part at a time because {how}, so it will "
                     "take longer. Closing other apps or builds frees memory.")
         if limit == "cpu":
-            return ("Building compiles one part at a time because your PC reports a single "
+            return (f"Building compiles one part at a time because {machine} reports a single "
                     "processor, so it will take longer.")
         if limit == "override":
             return ("Building compiles one part at a time because the job count was set "
                     "to 1 (NK_PACKAGE_JOBS), so it will take longer.")
         return None
     if not cpus or jobs * 2 >= cpus:
-        return ("Building uses most of your PC's power for a few minutes, "
+        return (f"Building uses most of {machine}'s power{while_running}, "
                 "so other apps may feel slower until it finishes.")
-    return ("Building uses some of your PC's power for a few minutes, "
+    return (f"Building uses some of {machine}'s power{while_running}, "
             "so other apps may feel a little slower until it finishes.")
 
 

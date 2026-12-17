@@ -131,9 +131,10 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   launcher keeps the system bars, as other Android apps do; its own Fullscreen setting hides them.
 - **A title's runtime library** is the package's generated C compiled with the runtime for the
   device's ABI (`nk_add_title_runtime` in `CMakeLists.txt`). Packages are built on a PC by the
-  ordinary route; the default APK contains no C compiler, Make or CPython, while
-  `-Pnk.toolchain` bundles all three for arm64-v8a and nothing runs them yet
-  ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)).
+  ordinary route; the default APK contains no C compiler, Make or CPython. An APK built with
+  `-Pnk.toolchain` bundles all three for arm64-v8a and builds the package on the device itself,
+  as an Experimental feature ([Building on the device](#building-on-the-device-experimental),
+  [#4900](https://github.com/Jstar269/nakagawa-recomp/issues/4900)).
 - **A title built by the package route** is the same library, linked by Make with
   `NK_TARGET=android` ([below](#a-title-library-from-the-package-route)). `TitleActivity` loads a
   library the APK ships by its name, or a built one by its absolute path in the app's files
@@ -686,8 +687,9 @@ A build on the phone also needs a C compiler, GNU Make and CPython in the APK. A
 app run only the programs it ships in its native library folder, so those would ship there as
 `lib*.so` files. `nk_platform_spawn_tool` starts only programs in that folder, and on Android the
 package builder's Python is the APK's `libnk_python.so` there. The default APK bundles none of
-the three; `-Pnk.toolchain` bundles clang, lld, Make and CPython for arm64-v8a, and nothing runs
-them yet ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)).
+the three; `-Pnk.toolchain` bundles clang, lld, Make and CPython for arm64-v8a, and the player
+then builds the package on the device
+([Building on the device](#building-on-the-device-experimental)).
 
 ## Run in the emulator
 
@@ -1050,8 +1052,9 @@ To compile a title's generated C on the phone, the APK can carry a C toolchain: 
 from the NDK. `tools/android_toolchain.py` builds clang, lld, the runtimes, the sysroot and make
 from pinned sources, and stages the official CPython Android release unchanged
 ([`android/toolchain/PROVENANCE.md`](../android/toolchain/PROVENANCE.md) has every pin and licence).
-The app unpacks it on the first start after an install or update, but nothing runs it yet; this
-section covers building it and putting it in the APK.
+The app unpacks it on the first start after an install or update, and the player's package build
+runs it ([Building on the device](#building-on-the-device-experimental)); this section covers
+building it and putting it in the APK.
 
 1. Build and stage it on the PC, outside the repository. The inputs are the files that
    `PROVENANCE.md` and `android/toolchain/sysroot-inputs.json` pin: the LLVM, make and CPython
@@ -1072,22 +1075,30 @@ section covers building it and putting it in the APK.
 
 2. Bundle it with `-Pnk.toolchain=<scratch>/tc-out -Pnk.abis=arm64-v8a` on the Gradle command
    line ([Build](#build)). The app gets `libnk_clang.so`, `libnk_lld.so`, `libnk_ld.so`,
-   `libnk_make.so`, `libnk_python.so` and CPython's libraries in its native library folder, and
-   `assets/toolchain/` with the sysroot, clang's resource files, Python's standard library and
-   the notices. The toolchain is arm64 only, so Gradle refuses it with any other ABI, and also
+   `libnk_cc.so`, `libnk_make.so`, `libnk_python.so` and CPython's libraries in its native
+   library folder, and `assets/toolchain/` with the sysroot, clang's resource files, Python's
+   standard library and the notices. Gradle's `stageBuildTree` step adds two more archives
+   there, written by `tools/android_toolchain.py --build-tree` from the checkout's tracked files:
+   `build-tree.tar` (the project source a package build compiles, under `source/`, with the
+   `.nakagawa-install.json` that names its commit) and `sdl3-include.tar` (the SDL3 and SDL3_ttf
+   headers of the pinned SDL checkouts). The toolchain is arm64 only, so Gradle refuses it with any other ABI, and also
    refuses a folder without the `toolchain-manifest.json` that staging writes.
 
 Android runs only the `lib*.so` files in an app's native library folder, so each program is
-named that way. lld picks its role from its program name, so `libnk_ld.so` starts `libnk_lld.so`
-as `ld.lld`; clang takes it with `-fuse-ld=<native library folder>/libnk_ld.so`.
+named that way. One launcher (`android/toolchain/nk_ld_launcher.c`) ships under two names and
+picks its role from the name it runs under. lld picks its role from its program name, so
+`libnk_ld.so` starts `libnk_lld.so` as `ld.lld`. `libnk_cc.so` is the C compiler the build uses:
+it starts `libnk_clang.so` as `clang` with the unpacked sysroot, clang's resource folder and
+`libnk_ld.so` as its linker, so a Makefile can name it as one program in `CC`.
 
 The app (`NakagawaHost`, with `ToolchainArchive` reading the archives) unpacks
 `assets/toolchain/` into `toolchain/` in its files folder: `sysroot/` (clang's `--sysroot`),
-`clang-resource/` (its `-resource-dir`) and `python/` (Python's standard library). It sets
+`clang-resource/` (its `-resource-dir`), `python/` (Python's standard library), `build-tree/`
+and `sdl3-include/`. It sets
 `NK_ANDROID_TOOLCHAIN_DIR` to that folder, `PYTHONHOME` to `python/` inside it, and `TMPDIR`
 to the app's cache folder (clang's temporary files), and every program the app starts inherits
 them. It sets them only once the unpack is complete: after a failed one they are absent, and a
-consumer must read that as "no usable toolchain", not guess the folder. The unpack (about 4,300
+consumer must read that as "no usable toolchain", not guess the folder. The unpack (about 5,500
 files) runs on a worker thread, once per process, on the first start after an install or update.
 Meanwhile the launcher shows the files done of the total, and the player starts once the unpack
 is complete. Before the player starts, the launcher sets the variables and applies them to the
@@ -1106,6 +1117,30 @@ no stamp, so the next start unpacks again. The title
 process never unpacks the toolchain: it sets the variables only when a complete unpack is
 already there. The unpacker takes only folders and regular files, and refuses links, paths that
 leave the folder, damaged headers and archives that end early.
+
+### Building on the device (Experimental)
+
+With a complete toolchain unpack, BUILD PACKAGE on the device runs the same package route a PC
+runs: the player starts the unpacked `source/tools/nk_cli.py build-package` with `libnk_python.so`,
+and hands it `CC` (`libnk_cc.so`), `NK_MAKE` (`libnk_make.so`), `ANDROID_SDL3_INCLUDE` and
+`ANDROID_SDL3_TTF_INCLUDE` (`sdl3-include/`) and `ANDROID_SDL3_LIBDIR` (the native library folder,
+which holds `libSDL3.so`). `nk_cli.py` sees `sys.platform == "android"` and builds for the
+`android` target straight into `packages/<disc>` of the app's files folder, which the player then
+imports and starts as it does a package built on a PC. The progress, cancel, build queue and the
+kept previous package (a failed or cancelled build leaves the old package as it was) are the
+PC's. The build card's title says the build runs on this device and is Experimental, and its notes
+name the device and give no duration.
+
+The player offers the build only when every piece is there (`package_builder_build_available_here`
+in `src/player/package_builder.c`): every program above in the native library folder, and the
+build tree's `nk_cli.py`, both header folders, the sysroot, clang's resource folder and Python's
+library in the unpack. Without them (the default APK, a skipped or failed unpack) a game
+without a package offers no build on the device; it is built on a PC instead
+([Build the package on the PC](#build-the-package-on-the-pc-experimental)). A desktop has no bundled tool
+folder and is unchanged.
+
+Not yet measured: the build's time, memory and storage on a device, and its temperature. The build
+uses the job count the planner picks from the device's processors and free memory, as on a PC.
 
 ## Storage
 
@@ -1219,7 +1254,7 @@ holding the import lock can refuse another disc import until its call returns or
 | Disc import | The system document picker (SAF) hands the launcher a document URI. A background copy checks the provider's length when available and checks the local write against the bytes received. A second file with the same name is refused. See [Picked discs and fonts](#picked-discs-and-fonts) for cancellation, recovery and removal. The Android picker round trip has not been run on a device. |
 | Packages from a PC | Experimental: `nk_cli.py build-package --target android` builds the stock arm64 package on a PC into an export folder laid out as the app's inbox ([above](#build-the-package-on-the-pc-experimental)); four retail games built this way have been imported on one phone and reached their first screens; none was played beyond those screens in that test. A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **IMPORT AND PLAY** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
 | Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
-| Building on the phone | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
+| Building on the phone | Experimental. The compiler, Make and Python it needs are not in the default APK; an APK built with `-Pnk.toolchain` bundles them for arm64-v8a and builds the package on the device ([Building on the device](#building-on-the-device-experimental)). Its time, memory and storage on a device are not measured yet. |
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. Pausing the guest, its audio and its clock in the background is not done. |
 | Input | SDL gamepads reach the runtime's ordinary input path. Without a controller the game window draws an on-screen touch pad (#4211): L and R in the top corners with Pause between them, the D-pad and the stick on the left, the face buttons on the right, Select and Start at the bottom, kept out of a display cutout and the system's gesture strips (SDL's safe area). The drawn zones are the zones fingers press, from one table (`nk_touch_zones` in `src/core/nk_input_profile.h`). While a game controller is open the pad hides and touches on it press nothing (a finger held as the controller connects lets go; touch works again as soon as the last controller disconnects). A keyboard with arrow keys or a TV remote, which SDL opens on Android as a gamepad, does not count: the runtime counts a gamepad as a game controller only when it has a stick (two axes) or a hat, SDL's own test for a device that is a controller, so with one the pad stays; it also hides while the pause overlay or the game's on-screen keyboard has the input; `SR_TOUCH_PAD=0` turns it off, touch and drawing both. The host touch and in-game UI selftests cover the pad. Device testing is pending. |
 | Video | The FFmpeg H.264 subset builds for Android; it has not been run on a device. |
