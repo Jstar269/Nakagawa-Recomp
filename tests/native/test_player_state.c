@@ -22762,6 +22762,105 @@ static bool test_content_uri_import_verified(const char *only) {
     return ran;
 }
 
+/* #4735 and #4736: a host file picker answers when the user is done, which can be after the
+ * player moved on (SDL cannot cancel a dialog). Its reply is used only while it is still the
+ * latest request of its kind and the screen that asked is still showing.
+ *
+ * Failing before: the disc picker's reply opened its disc card on whatever the player showed,
+ * and every Choose APK reply went to whichever Build for Android dialog was open, the first
+ * request's late answer included (player_app_pick_begin and player_app_pick_accept did not
+ * exist; main.c applied each reply as it came). */
+static void test_picker_reply_must_match_its_request(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: a picker's late reply is dropped\n");
+    fflush(stdout);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    /* Disc picker: asked on a disc card, answered after Back to the library. */
+    app->active_view = VIEW_SUPPORTED_TITLE;
+    unsigned asked = player_app_pick_begin(app, PLAYER_PICK_DISC, 7u);
+    assert(asked != 0u);
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(!player_app_pick_accept(app, PLAYER_PICK_DISC, asked, 7u));
+    /* Asked on a game's page (the library view with a route on it), answered on another's: the
+       route moved even though the view did not. */
+    app->active_view = VIEW_LIBRARY;
+    asked = player_app_pick_begin(app, PLAYER_PICK_DISC, 7u);
+    assert(!player_app_pick_accept(app, PLAYER_PICK_DISC, asked, 9u));
+    /* Answered where it was asked: used, once. */
+    asked = player_app_pick_begin(app, PLAYER_PICK_DISC, 7u);
+    assert(player_app_pick_accept(app, PLAYER_PICK_DISC, asked, 7u));
+    assert(!player_app_pick_accept(app, PLAYER_PICK_DISC, asked, 7u));
+    /* The setup wizard's Select Game step: a reply after the wizard went back is dropped. */
+    app->active_view = VIEW_SETUP_WIZARD;
+    app->wizard.step = WIZARD_STEP_SELECT_GAME;
+    asked = player_app_pick_begin(app, PLAYER_PICK_DISC, 7u);
+    player_app_wizard_back(app);
+    assert(!player_app_pick_accept(app, PLAYER_PICK_DISC, asked, 7u));
+
+    /* Choose APK: a second request, in a dialog opened after the first, keeps its own answer
+       and the first request's late answer is dropped, whichever order they arrive in. */
+    app->active_view = VIEW_LIBRARY;
+    unsigned first = player_app_pick_begin(app, PLAYER_PICK_APK, 3u);
+    unsigned second = player_app_pick_begin(app, PLAYER_PICK_APK, 5u);
+    assert(first != 0u && second != 0u && first != second);
+    assert(!player_app_pick_accept(app, PLAYER_PICK_APK, first, 5u));
+    assert(player_app_pick_accept(app, PLAYER_PICK_APK, second, 5u));
+    /* Even the same dialog's reply is dropped once the dialog was left and opened again. */
+    first = player_app_pick_begin(app, PLAYER_PICK_APK, 3u);
+    assert(!player_app_pick_accept(app, PLAYER_PICK_APK, first, 6u));
+    /* The two kinds of picker do not take each other's requests. */
+    unsigned disc = player_app_pick_begin(app, PLAYER_PICK_DISC, 3u);
+    unsigned apk = player_app_pick_begin(app, PLAYER_PICK_APK, 3u);
+    assert(player_app_pick_accept(app, PLAYER_PICK_DISC, disc, 3u));
+    assert(player_app_pick_accept(app, PLAYER_PICK_APK, apk, 3u));
+    assert(!player_app_pick_accept(app, PLAYER_PICK_APK, 0u, 3u));
+    free(app);
+
+    /* The reply a dialog's callback hands over is one record: the request number, the answer
+       and its path travel together, and an older request's late callback can neither replace a
+       newer request's reply nor give it its own path. */
+    PlayerPickReply *reply = (PlayerPickReply *)calloc(1, sizeof(*reply));
+    char text[NK_MAX_PATH];
+    unsigned answered = 0u;
+    assert(reply != NULL);
+    assert(!player_pick_reply_begin(reply, 4u));
+    assert(!player_pick_reply_begin(reply, 5u));
+    assert(!player_pick_reply_put(reply, 4u, PLAYER_PICK_REPLY_PICKED, "first.apk"));
+    assert(player_pick_reply_put(reply, 5u, PLAYER_PICK_REPLY_PICKED, "second.apk"));
+    assert(!player_pick_reply_put(reply, 4u, PLAYER_PICK_REPLY_PICKED, "first.apk"));
+    assert(player_pick_reply_take(reply, &answered, text, sizeof(text)) == PLAYER_PICK_REPLY_PICKED);
+    assert(answered == 5u && strcmp(text, "second.apk") == 0);
+    assert(player_pick_reply_take(reply, &answered, text, sizeof(text)) == PLAYER_PICK_REPLY_NONE);
+    /* A reply held when a newer request begins belongs to the older one: gone. */
+    assert(player_pick_reply_put(reply, 5u, PLAYER_PICK_REPLY_PICKED, "second.apk"));
+    assert(player_pick_reply_begin(reply, 6u));   /* the caller reports what it dropped */
+    assert(player_pick_reply_take(reply, &answered, text, sizeof(text)) == PLAYER_PICK_REPLY_NONE);
+    /* A picker error and a cancel carry their own answer, and an error its own text. */
+    assert(player_pick_reply_put(reply, 6u, PLAYER_PICK_REPLY_FAILED, "no dialog"));
+    assert(player_pick_reply_take(reply, &answered, text, sizeof(text)) == PLAYER_PICK_REPLY_FAILED);
+    assert(answered == 6u && strcmp(text, "no dialog") == 0);
+    assert(player_pick_reply_put(reply, 6u, PLAYER_PICK_REPLY_CANCELLED, NULL));
+    assert(player_pick_reply_take(reply, &answered, text, sizeof(text)) == PLAYER_PICK_REPLY_CANCELLED);
+    free(reply);
+
+    /* A reply a newer request displaced is named in the developer log, without its path. */
+    app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    player_app_pick_dropped(app, PLAYER_PICK_DISC, "a newer request replaced it");
+    assert(player_dev_log_count(app) == 1u);
+    assert(strstr(player_dev_log_line(app, 0), "a late disc picker reply was not used"));
+    assert(strstr(player_dev_log_line(app, 0), "a newer request replaced it"));
+    /* Taken for a request that is no longer the latest, a reply is named the same way. */
+    app->active_view = VIEW_LIBRARY;
+    unsigned older = player_app_pick_begin(app, PLAYER_PICK_APK, 2u);
+    unsigned newer = player_app_pick_begin(app, PLAYER_PICK_APK, 2u);
+    assert(!player_app_pick_accept(app, PLAYER_PICK_APK, older, 2u));
+    assert(player_dev_log_count(app) == 2u);
+    assert(strstr(player_dev_log_line(app, 1), "late APK file picker reply"));
+    assert(player_app_pick_accept(app, PLAYER_PICK_APK, newer, 2u));
+    free(app);
+}
+
 /* Audit 2026-11-17 F-7dc315bd: after a tools download (minutes long), the build resumes
  * for the title the download was started for, found again by its image, never by its
  * index in the game list, which a title added or removed meanwhile moves.
@@ -34673,6 +34772,7 @@ int main(int argc, char **argv) {
     test_game_build_check_names_the_executable_build();
     test_wizard_ready_step_reports_a_title_not_saved();
     test_prerequisite_resume_follows_the_title();
+    test_picker_reply_must_match_its_request();
     assert(test_content_uri_import_verified(NULL));
 
     /* Last: it changes how this whole process loads libraries. */
