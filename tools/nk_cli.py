@@ -1368,17 +1368,25 @@ def _load_library_entry(user_root: Path, disc_id: str, iso_path: Path | None = N
     entry = matches[0]
     named = []
     if iso_path is not None:
-        wanted = Path(iso_path).expanduser()
+        try:
+            wanted = Path(iso_path).expanduser()
+        except RuntimeError as exc:
+            # A name that starts with "~" when no home folder can be found.
+            raise PackageBuildError(
+                f"--iso-path {iso_path} starts with ~ and the home folder it stands for could "
+                f"not be found ({exc}); name the image by its full path."
+            ) from exc
         named = [game for game in matches if _library_same_path(game, wanted)]
         if not named:
             # An explicit image the library does not hold is never swapped for another one.
             recorded = [str(game.get("iso_path", "")) for game in matches[:3]]
             more = f" (+{len(matches) - 3} more)" if len(matches) > 3 else ""
+            instead = ("name one of those images with --iso-path"
+                       if len(matches) > 1 else "leave out --iso-path to build the recorded image")
             raise PackageBuildError(
                 f"--iso-path names {wanted}, but no library record for {disc_id} holds that "
                 f"image (the library has {', '.join(recorded)}{more}). Nothing was built. "
-                "Add that image to the library first (Add a game in the player), or leave "
-                "out --iso-path to build the recorded image."
+                f"Add that image to the library first (Add a game in the player), or {instead}."
             )
     if len(matches) > 1:
         # Two images share the disc ID (a retail disc and a modified copy): build the one
@@ -5891,8 +5899,13 @@ def _library_content_sha1(game: object) -> str:
 
 def _library_same_path(game: dict, iso_path: Path) -> bool:
     value = game.get("iso_path")
-    return (isinstance(value, str) and bool(value)
-            and Path(value).expanduser().resolve(strict=False) == iso_path.resolve(strict=False))
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        return Path(value).expanduser().resolve(strict=False) == iso_path.resolve(strict=False)
+    except RuntimeError:
+        # A recorded "~..." path with no home folder to expand it names nothing here.
+        return False
 
 
 def _library_record_to_replace(games: list, disc_id: str, digest: disc_verify.DiscDigest | None,

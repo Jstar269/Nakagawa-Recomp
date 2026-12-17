@@ -996,7 +996,8 @@ class NkCliProgressTests(unittest.TestCase):
                 }],
             }), encoding="utf-8")
             progress = user_root / "progress.jsonl"
-            iso_path = {None: None, "recorded": recorded, "other": other}[iso_path_argument]
+            iso_path = {None: None, "recorded": recorded, "other": other}.get(
+                iso_path_argument, iso_path_argument)
             args = argparse.Namespace(disc_id="TEST70001", user_data_root=user_root,
                                       iso_path=iso_path, progress_json=str(progress),
                                       log_file=None)
@@ -1019,6 +1020,18 @@ class NkCliProgressTests(unittest.TestCase):
         self.assertIn("Nothing was built", message)
         self.assertIn("Add a game", message)
         self.assertNotIn("unavailable", message)
+
+    def test_iso_path_starting_with_a_tilde_without_a_home_folder_is_a_named_stop(self) -> None:
+        """#4581 review: a name that starts with ~ when no home folder can be found is a
+        stop with a message and a terminal FAIL event, never a traceback."""
+        no_home = {name: "" for name in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH")}
+        with patch.dict(os.environ, no_home):
+            for name in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"):
+                os.environ.pop(name)
+            status, message = self._build_from_a_one_record_library("~other.iso")
+        self.assertEqual(status, 1)
+        self.assertIn("starts with ~", message)
+        self.assertIn("full path", message)
 
     def test_a_moved_library_image_says_how_to_point_the_library_at_it(self) -> None:
         """#4581: the recorded image is gone (its drive has another letter): the message
