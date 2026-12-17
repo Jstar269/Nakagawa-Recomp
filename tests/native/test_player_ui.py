@@ -7448,7 +7448,7 @@ class NativePlayerUiTests(unittest.TestCase):
             return re.findall(r"next_ui_cheat_db (ok=.*)", str(run["stdout"]))
 
         open_page = (
-            ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (6 if os.name == "nt" else 5)
+            ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (7 if os.name == "nt" else 6)
             + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
         )
         confirm_download = (
