@@ -11482,6 +11482,109 @@ static void test_release_install_build_starts_no_outside_python(const char *self
 #endif
 }
 
+/* #4205: the downloaded tools are the only toolchain, and the data folder's path contains
+ * ';'. The build resolver rejects a download folder that cannot be one PATH entry, so the
+ * preflight must not count its gcc.exe and mingw32-make.exe as available: with no developer
+ * toolchain on PATH it refuses before the build starts, names the ';' and says what to do.
+ * No build starts, so there is no build output and no fallback note to show. */
+static void test_semicolon_data_folder_downloaded_tools_refused(const char *self_executable) {
+#if defined(_WIN32) || defined(_WIN64)
+    printf("[PLAYER_STATE_TEST] #4205: downloaded tools under a data folder with ';' are refused before the build\n");
+    fflush(stdout);
+    const char sep = nk_platform_path_separator();
+    char root[NK_MAX_PATH + 32];
+    char data_root[NK_MAX_PATH + 64];
+    char install_root[NK_MAX_PATH + 64];
+    char prereqs[NK_MAX_PATH + 64];
+    char iso_path[NK_MAX_PATH + 48];
+    char empty_path[NK_MAX_PATH + 48];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, NK_MAX_PATH));
+    size_t root_len = strlen(root);
+    snprintf(root + root_len, sizeof(root) - root_len, "%csemicolon-tools", sep);
+    if (nk_platform_dir_exists(root)) assert(native_test_remove_tree(root));
+    snprintf(data_root, sizeof(data_root), "%s%cdata;with;semicolon", root, sep);
+    snprintf(install_root, sizeof(install_root), "%s%crelease%cbin", root, sep, sep);
+    snprintf(prereqs, sizeof(prereqs), "%s%crelease%cprereqs", root, sep, sep);
+    snprintf(iso_path, sizeof(iso_path), "%s%csemicolon.iso", root, sep);
+    snprintf(empty_path, sizeof(empty_path), "%s%cempty-path", root, sep);
+    assert(nk_platform_mkdir_p(data_root));
+    assert(nk_platform_mkdir_p(empty_path));
+    write_bundle_state_file(root, "release/bin/tools/nk_cli.py", "# synthetic CLI\n");
+    /* Only the downloaded tools: gcc.exe and mingw32-make.exe in the data folder. */
+    write_bundle_state_file(data_root, "prerequisites/msys64/ucrt64/bin/gcc.exe", "fixture\n");
+    write_bundle_state_file(data_root, "prerequisites/msys64/ucrt64/bin/mingw32-make.exe",
+                            "fixture\n");
+    assert(!nk_platform_dir_exists(prereqs));
+
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    nk_library_init(&app->library);
+    app->game_count = 1;
+    app->selected_game_index = 0;
+    write_player_package_preflight_iso(iso_path, "TEST42050", "Semicolon tools fixture", false);
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "TEST42050");
+    snprintf(app->games[0].title_id, sizeof(app->games[0].title_id), "experimental-test42050");
+    snprintf(app->games[0].title_name, sizeof(app->games[0].title_name),
+             "Semicolon tools fixture");
+    snprintf(app->games[0].disc_version, sizeof(app->games[0].disc_version), "1.00");
+    snprintf(app->games[0].selected_executable, sizeof(app->games[0].selected_executable),
+             "EBOOT.BIN");
+    assert(strlen(iso_path) < sizeof(app->games[0].iso_path));
+    memcpy(app->games[0].iso_path, iso_path, strlen(iso_path) + 1u);
+    app->games[0].iso_size_bytes = (uint64_t)nk_platform_get_file_size(iso_path);
+    app->games[0].is_experimental = true;
+    app->games[0].executable_eboot_kind = NK_ISO_EXEC_MIPS_ELF32;
+    app->games[0].executable_selection = NK_ISO_EXEC_SELECTION_EBOOT;
+    assert(strlen(data_root) < sizeof(app->runtime_root));
+    memcpy(app->runtime_root, data_root, strlen(data_root) + 1u);
+    assert(strlen(install_root) < sizeof(app->install_root));
+    memcpy(app->install_root, install_root, strlen(install_root) + 1u);
+    write_experimental_profile_fixture(data_root, app->games[0].disc_id,
+                                       app->games[0].title_id,
+                                       app->games[0].selected_executable, FIXTURE_SHA256);
+
+    bool had_path = false;
+    bool had_python = false;
+    bool had_override = false;
+    char *saved_path = capture_environment_value("PATH", &had_path);
+    char *saved_python = capture_environment_value("PYTHON", &had_python);
+    char *saved_override = capture_environment_value("NK_INSTALL_ROOT", &had_override);
+    nk_ps_set_env("PATH", empty_path);
+    nk_ps_set_env("PYTHON", self_executable); /* answers the 3.14/3.15 version probe */
+    nk_ps_set_env("NK_INSTALL_ROOT", NULL);
+
+    bool started = player_app_start_package_build(app, 0);
+    if (started) {
+        /* The bug: preflight passed and the build began. Stop its child before failing. */
+        player_app_cancel_package_build(app);
+    }
+    assert(!started);
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
+    assert(strstr(app->last_error.message,
+                  "data folder's path contains a semicolon (';')") != NULL);
+    assert(strstr(app->last_error.message, "portable.txt") != NULL);
+    assert(strstr(app->last_error.message, "then try again") != NULL);
+    assert(!app->build_session.is_building);
+    assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
+    /* No build started, so there is no build output and no fallback note to show. */
+    assert(app->build_session.output_line_count == 0);
+
+    restore_environment_value("PATH", saved_path, had_path);
+    restore_environment_value("PYTHON", saved_python, had_python);
+    restore_environment_value("NK_INSTALL_ROOT", saved_override, had_override);
+    free(saved_path);
+    free(saved_python);
+    free(saved_override);
+    free(app);
+    assert(native_test_remove_tree(root));
+    printf("[PLAYER_STATE_TEST] #4205: semicolon data folder preflight refusal PASS\n");
+#else
+    (void)self_executable;
+    printf("[PLAYER_STATE_TEST] SKIP #4205 semicolon data folder: the download is Windows only\n");
+#endif
+}
+
 /* ---- PSN releases of UMD games (#295 phase 2) ---------------------------- */
 
 typedef struct {
@@ -24173,6 +24276,7 @@ int main(int argc, char **argv) {
     test_remove_tools_waits_for_package_build();
     test_bundled_prerequisite_build(self_executable);
     test_release_install_build_starts_no_outside_python(self_executable);
+    test_semicolon_data_folder_downloaded_tools_refused(self_executable);
     test_error_cards_are_plain();
     test_every_error_code_has_a_friendly_card();
     test_link_and_library_failures_are_cards();
