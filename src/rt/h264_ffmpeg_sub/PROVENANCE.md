@@ -439,8 +439,9 @@ code is not held to the project warning set), the `nk_h264_symbols.h` force-incl
 
 - `nk_h264_api.h` — the only header the runtime sees: opaque `NkH264Decoder`;
   `nk_h264_open(verbose)`, `nk_h264_send(data, size, pts, has_pts)`, `nk_h264_send_eos`,
-  `nk_h264_receive(picture)`, `nk_h264_close`, `nk_h264_ident`. No FFmpeg type, macro or
-  header leaks out. Results are `NK_H264_OK/AGAIN/EOF/INVALID_DATA/ERROR`; a picture is
+  `nk_h264_receive(picture)`, `nk_h264_close`, `nk_h264_ident`, and `nk_h264_license`,
+  `nk_h264_configuration` and `nk_h264_gpl_enabled` for the licence selftest. No FFmpeg type,
+  macro or header leaks out. Results are `NK_H264_OK/AGAIN/EOF/INVALID_DATA/ERROR`; a picture is
   reported as planes, strides, size, one of YUV420P, NV12 or other, range and PTS.
 - `nk_h264_api.c` — drives the decoder (unmodified apart from the LOCAL DELTAs above) through `avcodec_send_packet` /
   `avcodec_receive_frame` with one thread (`thread_count = 1`, so no frame-threading delay),
@@ -461,8 +462,11 @@ code is not held to the project warning set), the `nk_h264_symbols.h` force-incl
 - Repository-level declaration remains GPL-3.0-or-later (LICENSE, NOTICE.md); per-file SPDX is
   preserved and deliberate. LGPL-2.1-or-later code is combinable with GPL-3.0-or-later.
 - The build is an LGPL configuration (no `--enable-gpl`, no `--enable-nonfree`, no GPL-only
-  component, `CONFIG_GPL 0`). The decoder is statically linked into the player, like the
-  ATRAC3+ subset; NOTICE.md records the relinking and corresponding-source obligations.
+  component, `CONFIG_GPL 0`); `make videocodec-selftest` fails by name if the linked subset
+  reports another licence, `CONFIG_GPL 1`, or a configuration string carrying `--enable-gpl`,
+  `--enable-nonfree` or `--enable-version3`. The decoder is statically linked into the
+  player, like the ATRAC3+ subset; NOTICE.md records the relinking and corresponding-source
+  obligations.
 - Several imported libavutil/libavcodec files are also in the ATRAC3+ subset; the
   `src/rt/atrac3p/` copies stay separate so each subset remains independently pinned.
 

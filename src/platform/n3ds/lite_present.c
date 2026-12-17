@@ -135,16 +135,13 @@ void gui_shutdown(void) {
     if (s_hid) { hidExit(); s_hid = 0; }
 }
 
+int nk_lite_gfx_active(void) { return s_gfx; }
+
 /* Lite has no presenter for host utility dialogs. */
 int gui_dialog_host(void) { return 0; }
 
-void gui_pump(void) {
+void nk_lite_poll_pad(void) {
     if (!s_ready || s_quit) return;
-    if (!aptMainLoop()) {
-        lite_quit("LITE_APT_EXIT", LITE_OS_QUIT);
-        return;
-    }
-    lite_poll_present();
     hidScanInput();
     circlePosition circle;
     hidCircleRead(&circle);
@@ -169,6 +166,20 @@ void gui_pump(void) {
     }
     s_poll_ns = sched_host_now_ns();
     if (chord) lite_quit("LITE_START_SELECT_EXIT", LITE_GUEST_QUIT);
+}
+
+void gui_pump(void) {
+#ifdef SR_LITE_TITLE_DISC_ID
+    nk_lite_log_checkpoint();
+#endif
+    if (!s_ready || s_quit) return;
+    if (!aptMainLoop()) {
+        lite_quit("LITE_APT_EXIT", LITE_OS_QUIT);
+        return;
+    }
+    lite_poll_present();
+    /* The virtual controller latch owns the poll in deterministic runs. */
+    if (!sched_clock_deterministic()) nk_lite_poll_pad();
 }
 
 int gui_on(void) { return s_ready; }

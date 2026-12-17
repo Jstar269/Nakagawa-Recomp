@@ -510,6 +510,20 @@ set(NK_UI_OVERLAY_C9C_SOURCES
     src/rt/overlay/overlay_controls.c
     src/rt/overlay/overlay_dev.c
 )
+# The UI units build at these options whatever the build type, in the player and in the UI
+# tests that compare the committed draw-list goldens (#4027): layout, text measuring, the draw
+# list and the background waves run on every launcher frame. -ffp-contract=off keeps the
+# level from changing a result where the compiler could fuse a multiply and an add into one
+# rounding (arm64, so the Android build). The Makefile's NK_UI_OPT (mk/nk_ui.mk) says the same;
+# tools/test_build_system_parity.py checks that both agree. MSVC keeps its configuration's
+# flags, as for nk_disc_expand.c above.
+set(NK_UI_COMPILE_OPTIONS -O2 -ffp-contract=off)
+if(NOT MSVC)
+    set_source_files_properties(
+        ${NK_UI_CORE_SOURCES} ${NK_UI_EDGE_SOURCES} ${NK_UI_BACKEND_SOURCES}
+        ${NK_UI_PLAYER_C5_SOURCES} ${NK_UI_PLAYER_HOST_SOURCES} ${NK_UI_OVERLAY_C9C_SOURCES}
+        PROPERTIES COMPILE_OPTIONS "${NK_UI_COMPILE_OPTIONS}")
+endif()
 add_executable(test_nk_ui_core
     tests/native/test_nk_ui_core.c
     ${NK_UI_CORE_SOURCES}
@@ -682,6 +696,13 @@ target_include_directories(test_package_builder PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/player
 )
 target_link_libraries(test_package_builder PRIVATE nakagawa_core)
+# The same definitions as the Makefile's PACKAGE_BUILDER_TEST_BIN_CMD: the regression switch
+# keeps find_python_pass off the host's own interpreters (#3924).
+target_compile_definitions(test_package_builder PRIVATE
+    NK_PLAYER_UI_REGRESSION_TEST
+    PYTHON_VERSION_PROBE_TIMEOUT_MS=3000
+    SR_SELFTEST_BUILD_ROOT="${NK_TEST_BUILD_ROOT}"
+)
 if(WIN32)
     target_link_libraries(test_package_builder PRIVATE winhttp bcrypt)
 endif()
@@ -980,7 +1001,13 @@ if(BUILD_PLAYER)
         )
         set(SDL_TEST OFF CACHE BOOL "" FORCE)
         set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+        # SDL builds with its own warning settings (#3614). A subdirectory starts with this
+        # directory's compile options, so the -Werror (or /WX) set above for the project's own
+        # targets would reach SDL's sources; they come back for the targets declared below.
+        get_directory_property(NK_PROJECT_COMPILE_OPTIONS COMPILE_OPTIONS)
+        set_directory_properties(PROPERTIES COMPILE_OPTIONS "")
         FetchContent_MakeAvailable(SDL3)
+        set_directory_properties(PROPERTIES COMPILE_OPTIONS "${NK_PROJECT_COMPILE_OPTIONS}")
     endif()
 
     # rcheevos' rc_client runs in the launcher/player process. The runtime child receives only

@@ -650,6 +650,20 @@ The live Makefile currently uses:
   adding a compressed disc image or a PSN package hashes every byte of it there, five to six
   times faster than at `-O0` on a 1 to 4 GiB file. `CMakeLists.txt` gives that file the same level, and
   `tools/test_build_system_parity.py` checks that the two agree.
+- **The UI units in the player:** the nk_ui sources and the player's screens (`PLAYER_NK_UI_SRCS`) are
+  compiled on their own at `NK_UI_OPT` (`-O2 -ffp-contract=off`, `mk/nk_ui.mk`), in the player, in its
+  UI test builds and in the UI selftests that compare the committed goldens (#4027). The launcher
+  lays out and draws on the CPU, and at `-O0` a frame of its background waves took about twice as
+  long (26 ms against 13 ms for a 480 x 270 frame on a Ryzen 9 5900X). `-ffp-contract=off` stops
+  the compiler joining a multiply and an add into one operation where the target has one (arm64),
+  which would round differently from x86-64. `CMakeLists.txt` sets the same options on the same
+  units and the parity test checks both. The same sources in a title's build keep `$(CFLAGS)`, so
+  `RUNTIME_OPT` and the package build's level still decide there.
+  A profile stamp named after the hash of each program's whole UI compile command (`.player-ui-flags-*`
+  in the build root: the options, the defines, the SDL3_ttf feature and the include paths) makes Make
+  rebuild the UI objects of the player, its UI test and the pseudo-launcher when any of them changes
+  and when it changes back, and the parity test reads the command each build system would run for
+  every one of these units.
 
 The opt-in guest-PC profiler uses an explicit occupied bit, so guest PC `0x00000000` is a valid
 profile key for zero-based images. Its bounded 64-probe lookup reports `lookup_drops` in every
@@ -1209,6 +1223,13 @@ Clock ownership:
   is not PSP suspend and raises no power callback. Losing focus or minimizing the window does
   not pause the guest.
 
+  The launcher and the SDL3/Vulkan presenter share the controller selection rule in
+  `src/core/nk_input_profile.h`. SDL can report a keyboard or TV remote as a gamepad.
+  Keep it usable until a device with at least two axes or one hat opens successfully.
+  A second controller does not displace the first. Both callers scan at startup and
+  after the selected device disconnects. Each owns its SDL handles. Switching from
+  a remote to a controller releases held launcher input and does not pause the game.
+
   In the SDL3/Vulkan window, `Esc`, `F1` or the controller's Guide button asks for the pause,
   and so does losing the open controller (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). On
   Android the system's Back (`SDLK_AC_BACK`) is `Esc`, in the game and in the overlay: the
@@ -1314,6 +1335,7 @@ cannot observe it ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/11
 | SDL audio output (`src/rt/audio_sdl3.c`) | SDL's audio device thread consumes the bound channel streams | The guest reads only the queue depth, on its own calls. A pause stashes each queue and puts back exactly that depth on resume. If the stash fails, the device is paused, so nothing is consumed (`audio-selftest`). The device, and with it SDL's device thread, is opened on the runtime thread by the driver once, before the scheduler runs the guest's first instruction ([#2361](https://github.com/Jstar269/nakagawa-recomp/issues/2361)): the open takes 45 to 92 ms, and no guest call waits on it. In a paced run it follows the scheduler thread's priority raise, so the device thread inherits it where the host passes priority on (Linux); the turbo and deterministic clocks raise nothing. The paced clock starts no later than that raise, so the open's time passes on it before the guest's first instruction: guest time, the VBLANK count and the VBLANK episodes owed start 45 to 92 ms in (3 to 5 VBLANKs), where they started near zero and the same time passed at the first audio call. Under the turbo and deterministic clocks no host time reaches the guest. `SR_AUDIO_DISABLED=1`, `SR_AUDIO_BACKEND=null` (or `none`, `0`, `off`), or `SR_HEADLESS=1` without `SR_AUDIO_BACKEND` opens no device. A run without the scheduler opens the device at its first audio call. |
 | Audio dump (`SR_AUDIODUMP`, postmix callback) | SDL's audio device thread | It writes the mixed output to a host WAV file and reads no guest memory. |
 | Audio pull reports (each channel stream's get-callback) | SDL's audio device thread | It reads its stream's queue depth and records the size of the device's pulls and whether the channel has been played dry. It reads no guest memory; its results are host atomics, which the guest's audio calls read as they read the queue depth, and a paused guest makes none. |
+| Window-hold watch (`src/rt/gpu_sdl3vk/sdl3vk.c` `pump_hold_watch`, [#4335](https://github.com/Jstar269/nakagawa-recomp/issues/4335)) | SDL calls it on whichever thread pushes an event; it acts only on the thread that pumps the window's events, the runtime thread, recorded before the watch is added | Inside a pump, where no guest thread runs, it takes this window's live-resize expose as a report that the window system holds the pump (moving or resizing the window): it marks the pump held and stops the audio device. It reads no guest memory. The scheduler takes the hold out of the guest timeline when the pump returns, on the same thread, so the guest resumes where it stood. An event another thread pushes changes nothing (the held-pump watch check of `gpu-capture-selftest`). |
 | Asynchronous file I/O (`sceIoReadAsync` and related calls) | The runtime thread | A request completes in `io_async_dispatch_tick`, which runs at guest syscall entry and counts syscalls, not host time. A paused guest makes no syscalls. |
 | Media decode (ATRAC3+, H.264, MP3) | The runtime thread, inside the guest's decode call | Nothing runs between calls. |
 | GE rendering and readback (`src/rt/gpu_sdl3vk/ge_gpu.c`) | The host GPU | Results reach guest memory only through the read barrier the runtime thread takes before a guest read or a present. Its timing changes when bytes are copied, never what the guest reads. |

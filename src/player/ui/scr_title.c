@@ -6,6 +6,7 @@
    Layout follows the design system (docs/PLAYER_UI_DESIGN.md). */
 
 #include "player_ui_nk.h"
+#include "nk_steam_shortcuts.h"
 #include "nk_ui_text.h"
 #include "nk_ui_widgets.h"
 #include "scr_shared.h"
@@ -28,6 +29,11 @@
 #define TITLE_ID_STATUS_EYEBROW TITLE_ID(0x000025u)
 #define TITLE_ID_STATUS_PILL TITLE_ID(0x000026u)
 #define TITLE_ID_STATUS_DETAIL TITLE_ID(0x00000Au)
+#define TITLE_ID_INBOX_NOTICE TITLE_ID(0x0000D1u)
+#define TITLE_ID_INBOX_STEPS TITLE_ID(0x0000D2u)
+#define TITLE_ID_INBOX_WARNING TITLE_ID(0x0000D3u)
+#define TITLE_ID_INBOX_PLAYS TITLE_ID(0x0000D4u)
+#define TITLE_ID_INBOX_REASON TITLE_ID(0x0000D5u)
 #define TITLE_ID_NOTE TITLE_ID(0x00000Bu)
 #define TITLE_ID_NOTE_TEXT TITLE_ID(0x00000Cu)
 #define TITLE_ID_CRUMB TITLE_ID(0x000002u)
@@ -272,9 +278,9 @@ static float title_achievement_icon(const NkUi *ui) {
 }
 
 /* One achievement: its icon slot, its title in the strong style (two lines at most), its
-   description under it in the dim style (one line), and its points in a pill at the right:
+   description under it in muted text (one line), and its points in a pill at the right:
    the number alone, since the card's progress line above says "N of M points" once.
-   An unlocked one is at full contrast with the accent on its frame; a locked one is dimmed. */
+   Unlocking brightens the title and points and adds the accent to the frame. */
 static void title_achievement_row(NkUi *ui, size_t index, const PlayerUiAchievementRow *row,
                                   float inner) {
     const NkUiTheme *theme = nk_ui_theme(ui);
@@ -322,8 +328,7 @@ static void title_achievement_row(NkUi *ui, size_t index, const PlayerUiAchievem
         if (nk_ui_begin_container(ui, id + 3u, &column, NULL)) {
             NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TILE_TITLE,
                                              unlocked ? theme->paper : theme->muted);
-            NkUiTextStyle words = nk_ui_type(NK_UI_TYPE_CAPTION,
-                                             unlocked ? theme->muted : theme->dim);
+            NkUiTextStyle words = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
             nk_ui_text(ui, id + 4u,
                        nk_ui_text_clamp(ui, safe_text(row->title, NK_UI_STR(TITLE_ACHIEVEMENT_UNTITLED)),
                                         &title, text_w, 2), &title);
@@ -461,7 +466,7 @@ static void title_achievements_card(NkUi *ui, const PlayerUiTitleModel *model, f
     }
     if (model->achievements_more[0]) {
         nk_ui_text_role(ui, TITLE_ID_ACHIEVEMENTS_MORE, model->achievements_more,
-                        NK_UI_TYPE_FOOTNOTE, theme->dim);
+                        NK_UI_TYPE_FOOTNOTE, theme->muted);
     }
     nk_ui_end_container(ui);
 }
@@ -784,14 +789,22 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                        and the on-screen keyboard (docs/PLAYER_UI_DESIGN.md, Accessibility). */
                     NkUiFlowRow flow;
                     const uint32_t flags = NK_UI_BUTTON_NOT_DEFAULT;
+                    /* Only a PC can find a PSP connected by USB: on Android the search lists
+                       drive roots the app cannot read, so there the note offers Choose font
+                       files on Settings > PSP fonts instead (#4034). */
+                    const bool pc = player_ui_host_is_pc(model->host);
+                    const char *get_label =
+                        pc ? NK_UI_STR(TITLE_GET_PSP_FONTS) : NK_UI_STR(TITLE_CHOOSE_FONTS);
                     if (nk_ui_flow_begin(ui, &flow, TITLE_ID_FONT_ACTIONS, &row,
                                          width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
                                              2.0f * NK_UI_SPACE_5)) {
-                        nk_ui_flow_item(ui, &flow,
-                                        nk_ui_button_width(ui, NK_UI_STR(TITLE_GET_PSP_FONTS), flags));
-                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_FONT_NOTE_GET,
-                                         NK_UI_STR(TITLE_GET_PSP_FONTS), flags)) {
-                            result = action(PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS,
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, get_label, flags));
+                        if (nk_ui_button(ui,
+                                         pc ? PLAYER_UI_ID_TITLE_FONT_NOTE_GET
+                                            : PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE,
+                                         get_label, flags)) {
+                            result = action(pc ? PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS
+                                               : PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS,
                                             model->title_index, PLAYER_UI_PRIMARY_NONE);
                         }
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_HIDE), flags));
@@ -882,6 +895,23 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
                     nk_ui_flow_end(ui, &flow);
+                }
+            }
+            /* The Android inbox notice (#4498) sits under the action row, so PLAY stays on
+               screen at rest whatever the notice says; the notice scrolls with the page. */
+            if (model->android_inbox_state != NULL) {
+                const struct { NkUiId id; const char *text; uint32_t rgba; } lines[] = {
+                    {TITLE_ID_INBOX_NOTICE, model->android_inbox_state, theme->paper},
+                    {TITLE_ID_INBOX_PLAYS, model->android_inbox_plays, theme->muted},
+                    {TITLE_ID_INBOX_REASON, model->android_inbox_reason, theme->muted},
+                    {TITLE_ID_INBOX_WARNING, model->android_inbox_before, theme->warning},
+                    {TITLE_ID_INBOX_STEPS, model->android_inbox_steps, theme->paper},
+                };
+                for (size_t i = 0u; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+                    if (lines[i].text != NULL) {
+                        nk_ui_text_role(ui, lines[i].id, lines[i].text, NK_UI_TYPE_BODY_S,
+                                        lines[i].rgba);
+                    }
                 }
             }
             if (scr_input_guide_present(&model->input_guide)) {
@@ -1114,21 +1144,35 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 }
                 nk_ui_end_container(ui);
             }
-            /* Add to Steam (#2152), which opens its own dialog; Report a
+            /* Add to Steam (#2152) and Build for Android (#3956), which open their own
+               dialogs; Report a
                problem, a link the user's browser opens; and Remove from library
                (#1304), apart from the play actions: it deletes what Nakagawa
-               built, so it asks first. A larger text size wraps the row. */
+               built, so it asks first. A larger text size wraps the row. Add to Steam
+               is offered only on a host where it can work (#4002): never on Android,
+               where its dialog could only say it is unavailable. */
             bool can_report = title->disc_id != NULL && title->disc_id[0] != '\0';
-            if (can_report || title->can_remove || title->can_add_to_steam) {
+            bool offer_steam = title->can_add_to_steam && nk_steam_host_supported(model->host);
+            if (can_report || title->can_remove || offer_steam || title->can_build_for_android) {
                 NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                              NK_UI_SPACE_3);
                 NkUiFlowRow flow;
                 if (nk_ui_flow_begin(ui, &flow, TITLE_ID_REMOVE_ROW, &row,
                                      width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside)) {
-                    if (title->can_add_to_steam) {
+                    if (offer_steam) {
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_ADD_TO_STEAM), 0u));
                         if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_STEAM, NK_UI_STR(TITLE_ADD_TO_STEAM), 0u)) {
                             result = action(PLAYER_UI_ACTION_ADD_TO_STEAM, model->title_index,
+                                            PLAYER_UI_PRIMARY_NONE);
+                        }
+                    }
+                    if (title->can_build_for_android) {
+                        /* Build for Android (#3956), which opens its own dialog. */
+                        nk_ui_flow_item(ui, &flow,
+                                        nk_ui_button_width(ui, NK_UI_STR(TITLE_BUILD_FOR_ANDROID), 0u));
+                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ANDROID,
+                                         NK_UI_STR(TITLE_BUILD_FOR_ANDROID), 0u)) {
+                            result = action(PLAYER_UI_ACTION_BUILD_FOR_ANDROID, model->title_index,
                                             PLAYER_UI_PRIMARY_NONE);
                         }
                     }

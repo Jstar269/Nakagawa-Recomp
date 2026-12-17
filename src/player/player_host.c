@@ -10,6 +10,7 @@
 #include "setup_staging.h"
 #include "nk_launch.h"
 #include "nk_platform.h"
+#include "nk_zip.h"
 #include "nk_ui_widgets.h"
 
 #include <errno.h>
@@ -45,6 +46,9 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
         { "CWCheat database (*.db, *.ini)", "db;ini" },
         { "All Files (*.*)", "*" }
     };
+    static const SDL_DialogFileFilter apk_filters[] = {
+        { "Android app (*.apk)", "apk" }
+    };
     /* The fonts import shows the .pgf files themselves, which a folder picker
        hides, so the user can see they are in the right folder. */
     if (what == PLAYER_HOST_PICK_SAVE || what == PLAYER_HOST_PICK_TEXPACK) {
@@ -55,6 +59,9 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
                                start_folder, true);
     } else if (what == PLAYER_HOST_PICK_CHEAT_DB) {
         SDL_ShowOpenFileDialog(callback, userdata, window, cheat_db_filters, 2,
+                               start_folder, false);
+    } else if (what == PLAYER_HOST_PICK_APK) {
+        SDL_ShowOpenFileDialog(callback, userdata, window, apk_filters, 1,
                                start_folder, false);
     } else {
         SDL_ShowOpenFileDialog(callback, userdata, window, disc_filters, 2,
@@ -194,6 +201,53 @@ bool player_host_save_screenshot(SDL_Renderer *renderer, const char *path) {
     return saved;
 }
 
+PlayerSaveSelection player_host_save_folder(uint64_t request, PlayerSaveOperation operation,
+                                             char *path, size_t capacity) {
+#if defined(__ANDROID__)
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    if (!env || (*env)->PushLocalFrame(env, 4) != JNI_OK) {
+        if (env) (*env)->ExceptionClear(env);
+        return PLAYER_SAVE_UNAVAILABLE;
+    }
+    jobject activity = (jobject)SDL_GetAndroidActivity();
+    jclass cls = activity ? (*env)->GetObjectClass(env, activity) : NULL;
+    jmethodID method = cls ? (*env)->GetMethodID(env, cls, "saveFolder", "(JIIIJ)Ljava/lang/String;")
+                           : NULL;
+    jstring answer = method ? (jstring)(*env)->CallObjectMethod(
+        env, activity, method, (jlong)request, (jint)operation, (jint)NK_ZIP_MAX_DEPTH,
+        (jint)NK_ZIP_MAX_ENTRIES, (jlong)NK_ZIP_MAX_TOTAL_BYTES) : NULL;
+    PlayerSaveSelection result = PLAYER_SAVE_UNAVAILABLE;
+    if (method && !(*env)->ExceptionCheck(env)) {
+        if (!answer) {
+            result = PLAYER_SAVE_PENDING;
+        } else {
+            /* Only ASCII status words or an app-private path with an ASCII save name. */
+            const char *text = (*env)->GetStringUTFChars(env, answer, NULL);
+            if (text) {
+                if (strcmp(text, "cancelled") == 0) result = PLAYER_SAVE_CANCELLED;
+                else if (strcmp(text, "unavailable") != 0) {
+                    result = PLAYER_SAVE_UNREADABLE;
+                    if (text[0] == '/' && path && strlen(text) < capacity) {
+                        (void)snprintf(path, capacity, "%s", text);
+                        result = PLAYER_SAVE_PREPARED;
+                    }
+                }
+                (*env)->ReleaseStringUTFChars(env, answer, text);
+            }
+        }
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+    return result;
+#else
+    (void)request;
+    (void)operation;
+    (void)path;
+    (void)capacity;
+    return PLAYER_SAVE_UNAVAILABLE;
+#endif
+}
+
 #if defined(__ANDROID__)
 static char *player_host_metadata_text(JNIEnv *env, jobjectArray metadata, jsize index) {
     jbyteArray bytes = (jbyteArray)(*env)->GetObjectArrayElement(env, metadata, index);
@@ -263,6 +317,7 @@ static ptrdiff_t player_host_sdl_io_read(void *ctx, void *buf, size_t cap) {
 bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool font,
                                     PlayerStageImportOptions options,
                                     char *out_path, size_t out_path_size, char out_sha256[65],
+                                    char *out_name, size_t out_name_size,
                                     char *error, size_t error_size) {
     char filename[256];
     char *name = NULL;
@@ -272,6 +327,12 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
 #endif
     bool named = player_stage_prepare_document(uri, name, size, font, &options,
                                                 filename, sizeof(filename), error, error_size);
+    if (out_name && out_name_size) {
+        /* The name is known from here on, whatever happens to the copy: the one the
+           document is imported under, else the one its provider reported. */
+        if (named) player_stage_document_label(filename, out_name, out_name_size);
+        else player_stage_document_label(name, out_name, out_name_size);
+    }
     free(name);
     if (!named) return false;
     if (options.cancelled && options.cancelled(options.callback_ctx)) return false;

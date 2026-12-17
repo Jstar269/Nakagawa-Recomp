@@ -40,7 +40,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import codegen
 import scratch_dir
-from makefile_text import read_makefile  # noqa: E402
+from makefile_text import read_makefile, selftest_object_rules, with_selftest_link_inputs  # noqa: E402
 
 
 CPU_LLE_H = ROOT / "src" / "rt" / "cpu_lle.h"
@@ -110,8 +110,11 @@ def makefile_link_recipes(makefile, source):
     ``.c`` file a linked source ``#include``s (a white-box selftest) counts as linked.
     The command keeps its own text except the ``-o`` operand, which is expanded the same
     way, so an output named through a variable (HLE_THREAD_SELFTEST_BIN) is seen by name.
+    A link that reads a per-object selftest's ``@<folder>/link.rsp`` links that rule set's
+    inputs (tools/makefile_text.py, #4169), so they count as named on its line.
     """
     lines = _make_logical_lines(makefile)
+    selftest_rules = selftest_object_rules(makefile)
     values = {}
     for _number, line in lines:
         if line.startswith("\t"):
@@ -122,9 +125,19 @@ def makefile_link_recipes(makefile, source):
     variables = {name: " ".join(parts) for name, parts in values.items()}
     recipes = []
     for number, line in lines:
-        if not line.startswith("\t") or not _MAKE_OUTPUT.search(line):
+        if not line.startswith("\t"):
             continue
-        sources = set(_C_SOURCE.findall(_expand_make(line, variables)))
+        # File-target links can call a named command so the executable stamp and
+        # the recipe use exactly the same command. Resolve those response links.
+        command_ref = _MAKE_REF.fullmatch(line.strip())
+        if command_ref:
+            command_text = variables.get(command_ref.group(1), "")
+            if any(rule.response_file in command_text.split() for rule in selftest_rules):
+                line = command_text
+        if not _MAKE_OUTPUT.search(line):
+            continue
+        sources = set(_C_SOURCE.findall(_expand_make(with_selftest_link_inputs(line, selftest_rules),
+                                                     variables)))
         if source in sources:
             command = _MAKE_OUTPUT_OPERAND.sub(
                 lambda m: f"{m.group(1)}-o {_expand_make(m.group(2), variables)}",
@@ -715,20 +728,21 @@ int sr_pause_script_input_pending(uint32_t target_vcount) { (void)target_vcount;
 int sr_savedata_pause_busy(void) { return 0; }
 uint32_t g_sr_debug = 0;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count = 0;
+int g_sr_mem_watch_count_storage = 0;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_metadata_watch = 0;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
 unsigned g_sr_mem_watch_context_count = 0;
 int g_sr_mem_watch_context_fpr = -1;
 uint32_t g_sr_mem_watch_context_fpr_value = 0;
-uint32_t g_sr_store_context_pc = 0;
+uint32_t g_sr_store_context_pc_storage = 0;
 unsigned g_sr_store_context_count = 0;
 unsigned g_sr_store_context_limit = 0;
 int g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset = 0;
 unsigned g_sr_store_context_mem_words = 0;
-int g_sr_last_writer_enabled = 0;
+int g_sr_last_writer_enabled_storage = 0;
 volatile int g_sr_vram_read_pending = 0;
 void sr_ge_vram_read_prepare(uint32_t address, uint32_t bytes) {
     (void)address; (void)bytes;

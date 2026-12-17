@@ -2,7 +2,7 @@
 
 The showcase is a pair of PSP programs the project wrote itself: a lit, rotating 3D cube and a small Breakout game.
 They are built from source with PSPDEV/PSPSDK and go through the same analyzer, code generator, runtime and
-`nakagawa-aot-package` v1 path as any game. They contain no retail game, name or content, so anyone can build and run
+`nakagawa-aot-package` path as any game. They contain no retail game, name or content, so anyone can build and run
 them.
 
 ## Source and generated art
@@ -83,7 +83,7 @@ by name. When an input, audio or save check fails, its message says whether the 
 
 In the 3D scene, the analog stick turns the lit, checker-textured cube, Cross plays a short tone, and Start exits.
 Breakout uses the analog stick or d-pad to move the paddle, Cross to play a tone or restart after a loss, and Start to
-save the high score and exit. Its score uses a seven-segment font drawn in the source, so it doesn't need firmware
+request a high-score save and exit. Its score uses a seven-segment font drawn in the source, so it doesn't need firmware
 fonts. It uses `sceUtilitySavedata`'s automatic load and save modes, and the runtime's user-data folder holds those
 bytes. Sound goes through `sceAudio` and the public SDL3 audio output.
 

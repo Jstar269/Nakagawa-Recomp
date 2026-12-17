@@ -2217,11 +2217,19 @@ def _tree_blobs(repo_root: Path, tree_sha: str) -> dict[str, bytes]:
             continue
         try:
             metadata, raw_path = item.split(b"\t", 1)
-            _mode, kind, object_id = metadata.split()
+            mode, kind, object_id = metadata.split()
         except ValueError as error:
             raise RefreshError("TRUSTED_TREE_INVALID", "Git tree contains a malformed entry") from error
         if kind != b"blob":
             raise RefreshError("TRUSTED_TREE_INVALID", "refresh supports regular Git blobs only")
+        # A symlink is a blob too (mode 120000) whose content is its target, so its bytes are not
+        # a file's.  provenance_attest_verify refuses the same tree (#3658).
+        if mode not in (b"100644", b"100755"):
+            raise RefreshError(
+                "TRUSTED_TREE_INVALID",
+                "tree contains a non-regular file (symlink or special mode); refresh reads regular "
+                "file content only",
+            )
         try:
             path = raw_path.decode("utf-8")
         except UnicodeDecodeError as error:

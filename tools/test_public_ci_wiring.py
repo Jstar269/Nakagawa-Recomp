@@ -39,7 +39,7 @@ import mypy_baseline  # noqa: E402
 import provenance_ledger  # noqa: E402
 import showcase as showcase_cli  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
-from test_ci_test_shards import _bash_path, _step_bash  # noqa: E402
+from test_ci_test_shards import _bash_path, _posix_sh_env, _step_bash  # noqa: E402
 
 
 _T = TypeVar("_T")
@@ -648,15 +648,20 @@ class PublicCiWiringTests(unittest.TestCase):
         make = shutil.which("mingw32-make") or shutil.which("make")
         if not make:
             self.skipTest("GNU Make is required for the behavioural check")
+        sh_env = _posix_sh_env()
+        if sh_env is None:
+            self.skipTest("POSIX_SH_MISSING: no POSIX sh on PATH or in the Git for Windows install; "
+                          "the tex-scale-selftest recipe needs one (docs/SETUP.md PATH order)")
         with tempfile.TemporaryDirectory() as tmp:
             build_root = Path(tmp) / "build"
             base = [make, "--no-print-directory", "tex-scale-selftest", "SDL3_PROVIDER=none",
                     f"BUILD_ROOT={build_root.as_posix()}", f"BUILD_DIR={(build_root / 'sdl3').as_posix()}"]
-            optional = subprocess.run(base, cwd=ROOT, capture_output=True, text=True, timeout=300)
+            optional = subprocess.run(base, cwd=ROOT, capture_output=True, text=True, timeout=300,
+                                      env=sh_env)
             self.assertEqual(optional.returncode, 0, optional.stdout + optional.stderr)
             self.assertIn("SKIP tex-scale-selftest (SDL3 not found by build discovery)", optional.stdout)
             required = subprocess.run(base + ["NK_REQUIRE_SDL3=1"], cwd=ROOT, capture_output=True,
-                                      text=True, timeout=300)
+                                      text=True, timeout=300, env=sh_env)
             self.assertNotEqual(required.returncode, 0, required.stdout + required.stderr)
             self.assertIn("FAIL tex-scale-selftest (SDL3 not found by build discovery, but NK_REQUIRE_SDL3=1 "
                           "requires it)", required.stdout)
@@ -845,7 +850,7 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("hle-thread-selftest", "\n".join(windows))
         # GNU ld has no --no-insert-timestamp: the link names the per-host reproducible flag.
         makefile = read_makefile(ROOT)
-        start = makefile.index("\nhle-thread-selftest-build:")
+        start = makefile.index("\nHLE_THREAD_SELFTEST_LINK =")
         recipe = makefile[start:makefile.index("\nhle-thread-selftest:", start)]
         self.assertIn("$(REPRODUCIBLE_LINK_FLAG)", recipe)
         self.assertNotIn("--no-insert-timestamp", recipe)
@@ -3517,9 +3522,24 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertIn("command -v git\n", step)
         self.assertIn('(cd "$dir" && sha256sum --check --strict SHA256SUMS)', step)
         self.assertIn('if [ "$built_from" != "$SR_SOURCE_COMMIT" ]; then', step)
-        self.assertIn("test_homebrew_eboot_imports_and_builds_as_experimental", step)
-        self.assertIn("test_homebrew_finds_its_own_files_in_its_memory_stick_folder", step)
-        self.assertIn("test_homebrew_second_folder_stop_keeps_folders_out_of_the_report", step)
+        # #3299: the --prepare cases need this step's player build too. Pin the
+        # arguments passed to the invocation whose summary the step checks.
+        invocation = _matched(re.search(
+            r'^ +PYTHONPATH=tools "\$py" -m unittest -v (.+) 2>&1 \| tee "\$log"$',
+            step.replace("\\\n", ""), re.MULTILINE,
+        ))
+        self.assertCountEqual(invocation.group(1).split(), [
+            f"test_player_package_route.TestPlayerPackageRoute.{method}" for method in (
+                "test_homebrew_eboot_imports_and_builds_as_experimental",
+                "test_homebrew_finds_its_own_files_in_its_memory_stick_folder",
+                "test_homebrew_second_folder_stop_keeps_folders_out_of_the_report",
+                "test_prepare_refuses_another_disc_before_writing_anything",
+                "test_prepare_refuses_another_disc_in_any_accepted_form_leaving_nothing",
+                "test_prepare_on_an_uncatalogued_disc_stops_at_the_title_list",
+                "test_prepare_without_build_tools_stops_with_code_3",
+                "test_prepare_build_failure_stops_with_code_4",
+            )
+        ])
         # A skip is not a pass.
         self.assertIn("tail -n 1 \"$log\" | tr -d '\\r' | grep -qx 'OK'", step)
         self.assertIn("    SR_SOURCE_COMMIT: ${{ github.sha }}", "\n".join(windows))
@@ -4074,7 +4094,8 @@ POOL_ROUTED = {
     "ci.yml": (SELF_HOSTED_RUNS_ON, SELF_HOSTED_RUNS_ON_2604),
     "codeql.yml": (CODEQL_RUNS_ON,),
 }
-_HOSTED_RUNS_ON = re.compile(r"^(ubuntu|windows|macos)-[0-9][0-9.]*$")
+#: A GitHub-hosted label; ``-arm`` names a hosted arm64 image (linux_arm64, #3444).
+_HOSTED_RUNS_ON = re.compile(r"^(ubuntu|windows|macos)-[0-9][0-9.]*(-arm)?$")
 
 
 def _uncommented(text: str) -> str:
@@ -4750,13 +4771,78 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         candidate = self._dispatch(candidate_sha="c" * 40)
         self.assertTrue(_actions_eval(self.guard, attest))
         self.assertFalse(_actions_eval(self.guard, candidate))
-        for job in ("showcase_prx", "candidate_binary_l2"):
+        for job in ("showcase_prx", "candidate_binary_l2", "candidate_linux_binary_l2", "candidate_linux_start"):
             with self.subTest(job=job):
                 guard = _job_if(self.blocks[job])
                 self.assertTrue(_actions_eval(guard, candidate))
                 self.assertFalse(_actions_eval(guard, attest))
                 self.assertFalse(_actions_eval(guard, self._dispatch("refs/heads/topic", candidate_sha="c" * 40)))
                 self.assertFalse(_actions_eval(guard, self._ci()))
+
+    def test_linux_candidate_builds_on_the_glibc_baseline_and_checks_before_it_attests(self) -> None:
+        """#4052, #4055: the Linux bundle is built on Ubuntu 24.04 (glibc 2.39), with an SDL3 that has its
+        desktop backends, and every check on the staged bundle runs before the attestation."""
+        job = self.blocks["candidate_linux_binary_l2"]
+        text = "\n".join(job)
+        self.assertIn("    runs-on: ubuntu-24.04", job)
+        self.assertIn("    needs: [showcase_prx]", job)
+        self.assertEqual(text.count("id-token: write"), 1)
+        self.assertEqual(text.count("attestations: write"), 1)
+        self.assertNotIn("ref:", [line.strip().split(" ")[0] for line in job])
+        for binding in ('"$CANDIDATE_SHA" != "$GITHUB_SHA"', '"$checked_out" != "$GITHUB_SHA"',
+                        '"$glibc" != "$NK_LINUX_GLIBC"'):
+            self.assertEqual(text.count(binding), 1, binding)
+        attest = _ci_step_index(job, "Attest the complete staged Linux bundle (SLSA Build L2)")
+        order = ["Validate the frozen candidate identity", "Check out the dispatch commit",
+                 "Confirm checkout matches the frozen candidate", "Confirm the glibc baseline of this runner",
+                 "Install the build tools and the desktop development packages",
+                 "Build the pinned SDL3 with the desktop backends",
+                 "Build the pinned SDL3_ttf with vendored FreeType and HarfBuzz",
+                 "Record the toolchain used for these binaries", "Build the candidate player",
+                 "Stage the binary and runtime closure", "Build the showcase demo packages into the bundle",
+                 "Check the glibc symbol versions the bundle needs"]
+        indexes = [_ci_step_index(job, name) for name in order]
+        self.assertEqual(indexes, sorted(indexes))
+        self.assertLess(indexes[-1], attest)
+        self.assertLess(attest, _ci_step_index(job, "Upload the attested candidate Linux bundle (workflow artifact only)"))
+        for step in job:
+            # No step is conditional or allowed to fail: a skipped check would attest an unchecked bundle.
+            self.assertFalse(step.strip().startswith(("if:", "continue-on-error:")) and step.startswith("      "), step)
+        sdl3 = _step_script(_named_step(text, "Build the pinned SDL3 with the desktop backends"))
+        self.assertNotIn("SDL_UNIX_CONSOLE_BUILD", sdl3)
+        for option in ("SDL_X11", "SDL_WAYLAND", "SDL_WAYLAND_LIBDECOR", "SDL_PIPEWIRE", "SDL_PULSEAUDIO",
+                       "SDL_ALSA", "SDL_LIBUDEV", "SDL_DBUS"):
+            self.assertIn(f"-D{option}=ON", sdl3.split())
+        self.assertIn('test "$(git -C "$RUNNER_TEMP/SDL" rev-parse HEAD)" = "$SDL3_COMMIT"', sdl3)
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        for pin in ("SDL3_VERSION", "SDL3_COMMIT", "SDL3_TTF_VERSION", "SDL3_TTF_COMMIT"):
+            value = re.search(rf"(?m)^      {pin}: \"?([0-9a-f.]+)\"?$", text)
+            self.assertIsNotNone(value, pin)
+            assert value is not None
+            self.assertIn(f"{pin}={value[1]}\n", ci, f"{pin} must be the release ci.yml builds and tests")
+        stage = _step_script(_named_step(text, "Stage the binary and runtime closure"))
+        verify = "python tools/stage_runtime_dlls.py --target dist/bin --verify-runtime-manifest"
+        backends = "python tools/stage_runtime_dlls.py --target dist/bin --verify-desktop-backends"
+        self.assertLess(stage.index("python tools/stage_install.py --dest"), stage.index(verify))
+        self.assertLess(stage.index(verify), stage.index(backends))
+        self.assertIn("SDL3_STAGED_LIBRARY_MISMATCH", stage)
+        self.assertIn("SDL3_TTF_STAGED_LIBRARY_MISMATCH", stage)
+        # The headers a package build compiles against come from the same SDL3 build as the library.
+        self.assertIn("cp -r /usr/local/include/SDL3 dist/bin/include/SDL3", stage)
+        self.assertIn("test -s dist/bin/include/SDL3/SDL.h", stage)
+        self.assertIn("SDL3_STAGED_HEADER_NOT_A_FILE", stage)
+
+    def test_linux_start_check_has_no_signing_permission_and_refuses_a_system_sdl3(self) -> None:
+        job = self.blocks["candidate_linux_start"]
+        text = "\n".join(job)
+        self.assertIn("    needs: [candidate_linux_binary_l2]", job)
+        self.assertIn("    runs-on: ubuntu-24.04", job)
+        self.assertNotIn("id-token", text)
+        self.assertNotIn("attestations:", text)
+        self.assertNotIn("actions/checkout@", text)
+        script = _step_script(_named_step(text, "Start the player and stage a showcase disc from the bundle alone"))
+        self.assertLess(script.index("LINUX_START_CHECK_INVALID"), script.index("nakagawa_player\" --help"))
+        self.assertIn('grep -Fq "STAGING_RESULT status=PASS"', script)
 
     def test_windows_candidate_setup_leaves_sdl3_to_the_required_locked_install(self) -> None:
         job = self.blocks["candidate_binary_l2"]
@@ -4935,8 +5021,13 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         job = self.blocks["candidate_binary_l2"]
         name = "Stage the binary and runtime closure"
         self.assertLess(_ci_step_index(job, name), _ci_step_index(job, "Attest the complete staged binary bundle (SLSA Build L2)"))
+        # The runner's cmp (#4120): the MSYS2 packages the job installs hold none, so the name
+        # reaches the cmp of another program on the inherited PATH. That one maps a POSIX path
+        # such as /ucrt64/bin/SDL3.dll to a folder of its own, opens nothing, and exits 2
+        # without a word under -s. The step must decide without it.
         fixture = textwrap.dedent("""\
             printf '%s\\n' "$PATH" > nk-toolchain-path
+            cmp() { printf '%s\\n' "$*" >> foreign-cmp-calls; return 2; }
             pwsh() {
               while [[ $# -gt 1 && "$1" != -Sdl3DllPath ]]; do shift; done
               [[ "$1" == -Sdl3DllPath && "$2" == "$(cygpath -m "$MINGW_PREFIX/bin/SDL3.dll")" ]] ||
@@ -4947,46 +5038,83 @@ class TrustedAttestationRouteTests(unittest.TestCase):
             }
             fixture_python() {
               [[ "$1 $2 $3" == "tools/stage_runtime_dlls.py --target dist/bin" ]] || return 99
-              case "$4 ${5-}" in
-                "--include-ui-fonts --runtime-manifest")
-                  if [[ "$TEST_DIFFERENT_DLL" == 1 ]]; then
-                    printf 'lOcked DLL' > dist/bin/SDL3.dll
-                  fi
+              case "$4" in
+                --include-ui-fonts)
+                  [[ "${5-}" == --runtime-manifest && $# -eq 5 ]] || return 99
+                  case "$TEST_STAGED" in
+                    same) ;;
+                    lost-source) rm "$MINGW_PREFIX/bin/SDL3.dll" ;;
+                    *) printf '%s' "$TEST_STAGED" > dist/bin/SDL3.dll ;;
+                  esac
                   sha256sum dist/bin/SDL3.dll > runtime-fixture.sha256
                   ;;
-                "--verify-runtime-manifest ")
-                  sha256sum --check --status runtime-fixture.sha256 || return
-                  echo "fixture runtime manifest verified" >&2
+                --verify-runtime-manifest)
+                  "$TEST_PYTHON" stage_fixture.py "$@"
                   ;;
                 *) return 99 ;;
               esac
             }
         """)
-        for different in (False, True):
-            with self.subTest(different=different), tempfile.TemporaryDirectory(prefix="candidate DLL ") as tmp:
+        # The real stager decides; only its manifest verification, which needs real binaries
+        # and their notices, is replaced by the fixture's digest check.
+        driver = textwrap.dedent(f"""\
+            import subprocess
+            import sys
+            from unittest import mock
+
+            sys.path.insert(0, {str(ROOT / "tools")!r})
+            import stage_runtime_dlls
+
+            def verified(target):
+                subprocess.run(["sha256sum", "--check", "--status", "runtime-fixture.sha256"], check=True)
+                print("fixture runtime manifest verified", file=sys.stderr)
+                return {{"files": []}}
+
+            assert sys.argv[1] == "tools/stage_runtime_dlls.py", sys.argv
+            with mock.patch.object(stage_runtime_dlls, "verify_runtime_manifest", verified):
+                raise SystemExit(stage_runtime_dlls.main(sys.argv[2:]))
+        """)
+        contents = b"locked DLL"
+        cases = (
+            ("same", contents, ""),
+            ("lOcked DLL", b"lOcked DLL", "STAGED_FILE_MISMATCH"),
+            ("locked DLL!", b"locked DLL!", "STAGED_FILE_MISMATCH"),
+            ("locked DL", b"locked DL", "STAGED_FILE_MISMATCH"),
+            ("lost-source", contents, "STAGED_FILE_UNREADABLE"),
+        )
+        for staged_as, staged_bytes, diagnostic in cases:
+            with self.subTest(staged=staged_as), tempfile.TemporaryDirectory(prefix="candidate DLL ") as tmp:
                 root = Path(tmp)
                 prefix = root / "ucrt64"
                 (prefix / "bin").mkdir(parents=True)
-                contents = b"locked DLL"
                 (prefix / "bin" / "SDL3.dll").write_bytes(contents)
                 (root / "build" / "production-smoke").mkdir(parents=True)
                 (root / "build" / "nakagawa_player.exe").write_bytes(b"fixture player")
                 (root / "build" / "production-smoke" / "production_smoke.exe").write_bytes(b"fixture smoke")
                 (root / "toolchain.json").write_text("{}", encoding="utf-8")
+                (root / "stage_fixture.py").write_text(driver, encoding="utf-8")
                 result = self._run_candidate_msys2_step(
-                    name, fixture, root, PYTHON="fixture_python", MINGW_PREFIX=_bash_path(prefix),
+                    name, fixture, root, PYTHON="fixture_python", TEST_PYTHON=_bash_path(sys.executable),
+                    MINGW_PREFIX=_bash_path(prefix),
                     NAKAGAWA_TOOLCHAIN_JSON=_bash_path(root / "toolchain.json"),
-                    TEST_DIFFERENT_DLL=str(int(different)),
+                    TEST_STAGED=staged_as,
                 )
-                self.assertEqual(result.returncode, int(different), result.stderr)
+                failed = bool(diagnostic)
+                self.assertEqual(result.returncode, int(failed), result.stderr)
+                # Nothing in the step asks a program outside the pinned toolchain to compare.
+                self.assertFalse((root / "foreign-cmp-calls").exists(), result.stderr)
                 diagnostics = result.stderr.splitlines()
-                self.assertEqual(len(diagnostics), 1 + different, result.stderr)
+                self.assertEqual(len(diagnostics), 1 + failed, result.stderr)
                 self.assertEqual(diagnostics[0], "fixture runtime manifest verified")
                 staged = root / "dist" / "bin" / "SDL3.dll"
-                self.assertEqual(staged.read_bytes(), b"lOcked DLL" if different else contents)
-                self.assertEqual((root / "dist" / "toolchain.json").exists(), not different)
-                if different:
-                    self.assertTrue(diagnostics[1].startswith("SDL3_STAGED_DLL_MISMATCH:"), result.stderr)
+                self.assertEqual(staged.read_bytes(), staged_bytes)
+                self.assertEqual((root / "dist" / "toolchain.json").exists(), not failed)
+                if failed:
+                    self.assertTrue(diagnostics[1].startswith(f"stage_runtime_dlls: FAIL: {diagnostic}: "), result.stderr)
+                else:
+                    # The separator is the step's Python's: a MinGW build under MSYSTEM prints "/".
+                    self.assertRegex(result.stdout, r"SDL3\.dll in dist[\\/]bin has the bytes of ")
+                    self.assertIn(f"(SHA-256 {hashlib.sha256(contents).hexdigest()})", result.stdout)
 
     def test_the_run_is_titled_for_the_head_it_attests_on_every_route(self) -> None:
         for name, context in (("pull_request_target", self._target()), ("workflow_run", self._ci()),
@@ -5668,6 +5796,104 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
                 self.assertIn(fact, section)
 
 
+class LinuxArm64CanaryWiringTests(unittest.TestCase):
+    """linux_arm64 runs the native core suite on a hosted AArch64 runner (#3444 stage 2), in
+    linux_gcc16's pinned container, and blocks nothing (docs/CI.md, "Linux arm64 canary")."""
+
+    INSTALL_STEP = ("Install GCC 16.2 and the native test dependencies for arm64 from Fedora 45's GA "
+                    "repository")
+    CORE_STEP = "Run native core test suite on arm64"
+
+    def setUp(self) -> None:
+        self.blocks = _ci_job_blocks()
+        self.block = self.blocks["linux_arm64"]
+        self.text = "\n".join(self.block)
+        self.gcc16 = "\n".join(self.blocks["linux_gcc16"])
+
+    def _step_text(self, name: str) -> str:
+        step = _ci_step(self.block, name)
+        self.assertIsNotNone(step, f"linux_arm64 lost its step {name!r}")
+        assert step is not None
+        return "\n".join(step)
+
+    def test_runs_on_a_hosted_arm64_runner_in_the_gcc16_container(self) -> None:
+        self.assertIn("    name: Linux arm64 canary", self.text)
+        self.assertIn("    runs-on: ubuntu-24.04-arm", self.text)
+        image = re.compile(r"(?m)^      image: (fedora@sha256:[0-9a-f]{64}) # fedora:45, ")
+        mine, theirs = image.search(self.text), image.search(self.gcc16)
+        assert mine is not None and theirs is not None
+        # One digest for both: a multi-architecture index, so a bump moves both canaries together.
+        self.assertEqual(mine.group(1), theirs.group(1))
+        self.assertIn("      options: --init\n    permissions:\n      contents: read\n    needs:", self.text)
+        self.assertNotIn("id-token", self.text)
+        self.assertNotIn("secrets.", self.text)
+
+    def test_installs_exactly_the_gcc16_canary_packages(self) -> None:
+        def packages(block: list[str], name: str) -> list[str]:
+            step = _ci_step(block, name)
+            assert step is not None
+            command = " ".join(line.strip().rstrip("\\") for line in step)
+            return command.split(" install ", 1)[1].split(" ln -sf ", 1)[0].split()
+        self.assertEqual(packages(self.block, self.INSTALL_STEP),
+                         packages(self.blocks["linux_gcc16"], Gcc16CanaryWiringTests.INSTALL_STEP))
+        self.assertIn("dnf -y --repo=fedora --setopt=install_weak_deps=False install ",
+                      self._step_text(self.INSTALL_STEP))
+        self.assertNotIn("updates", self.text)
+        self.assertNotIn("--enablerepo", self.text)
+
+    def test_fails_unless_the_machine_is_aarch64(self) -> None:
+        # The first command of the first step: a container that sees x86-64 never passes. An
+        # emulated AArch64 process reports aarch64 too; the runs-on label selects the native runner.
+        first = next(line.strip()[len("- name: "):] for line in self.block
+                     if line.strip().startswith("- name: "))
+        self.assertEqual(first, self.INSTALL_STEP)
+        run = self._step_text(self.INSTALL_STEP).split("run: |", 1)[1].strip().splitlines()
+        self.assertEqual(run[0].strip(), 'test "$(uname -m)" = aarch64')
+
+    def test_runs_when_native_tools_does(self) -> None:
+        self.assertIn("    needs: [classify]", self.text)
+        self.assertIn("needs.classify.outputs.allow_substantive == 'true'", self.text)
+        self.assertIn("needs.classify.outputs.run_native == 'true'", self.text)
+
+    def test_has_the_gcc16_build_identity_and_safe_directory(self) -> None:
+        self.assertIn("    env:\n      SR_SOURCE_COMMIT: ${{ github.sha }}\n    steps:", self.text)
+        name = "Let git read the runner-owned checkout"
+        self.assertIn('run: git config --system --add safe.directory "$GITHUB_WORKSPACE"', self._step_text(name))
+        self.assertLess(_ci_step_index(self.block, "Check out repository"), _ci_step_index(self.block, name))
+        self.assertLess(_ci_step_index(self.block, name), _ci_step_index(self.block, self.CORE_STEP))
+
+    def test_runs_the_core_suite_the_fpu_conversion_selftest_and_the_display_smoke(self) -> None:
+        for name, command in (
+            (self.CORE_STEP, "run: make -j2 CC=gcc native-core-tests"),
+            ("Run the FPU conversion selftest on arm64", "run: make CC=gcc fp-convert-selftest"),
+            ("Build and run the vendored FFmpeg H.264 media selftest on arm64",
+             'run: make CC=gcc H264_FFMPEG=1 BUILD_ROOT="$RUNNER_TEMP/ffmpeg-h264-build" psmf-media-selftest'),
+            ("Run the headless display smoke on arm64", "run: make -j2 CC=gcc display-smoke-run"),
+        ):
+            with self.subTest(step=name):
+                self.assertIn(command, self._step_text(name))
+
+    def test_the_core_suite_runs_the_asm_coroutine_switch_on_posix(self) -> None:
+        # The reason for an arm64 runner: the core suite reaches sr_coro.c's AArch64 switch.
+        selftests = (ROOT / "mk" / "selftests.mk").read_text(encoding="utf-8")
+        self.assertRegex(selftests, r"(?m)^ifneq \(\$\(OS\),Windows_NT\)\nnative-core-tests: coro-selftest-asm$")
+
+    def test_is_not_required_and_never_reports_a_failure_green(self) -> None:
+        required = "\n".join(self.blocks["ci_required"])
+        self.assertNotIn("linux_arm64", required)
+        self.assertNotIn("linux_arm64", (ROOT / "tools" / "ci_required.py").read_text(encoding="utf-8"))
+        self.assertNotIn("continue-on-error", self.text)
+
+    def test_docs_describe_the_canary(self) -> None:
+        section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"),
+                                    "### Linux arm64 canary")
+        for fact in ("`linux_arm64`", "`ubuntu-24.04-arm`", "multi-architecture index", "`aarch64`",
+                     "`coro-selftest-asm`", "`fp-convert-selftest`", "`profile-zero-e2e`", "Not required",
+                     "no `continue-on-error`", "#3444", "does not prove the run is native"):
+            with self.subTest(fact=fact):
+                self.assertIn(fact, section)
+
+
 class MergeQueueTriggerWiringTests(unittest.TestCase):
     """``merge_group`` is additive: it adds a trigger and changes no existing event's behaviour."""
 
@@ -5860,8 +6086,8 @@ class CiRunHarness(unittest.TestCase):
     FULL_ONLY = frozenset({"ci_required"})
     #: coverage_upload is routed with the jobs whose reports it uploads (python_tools, c_coverage), and
     #: guest_fixtures with the jobs that download its fixtures (python_tools, windows_runtime).
-    HEAVY = frozenset({"python_tools", "native_tools", "linux_gcc16", "android_build", "windows_runtime",
-                       "windows_installer", "coverage_upload", "guest_fixtures"})
+    HEAVY = frozenset({"python_tools", "native_tools", "linux_gcc16", "linux_arm64", "android_build",
+                       "windows_runtime", "windows_installer", "coverage_upload", "guest_fixtures"})
     #: Routed like a heavy job, but only on the nightly schedule and a manual run, so it never holds
     #: back a pull request's or a landing batch's verdict (c_coverage, docs/CI.md "Coverage").
     NIGHTLY = frozenset({"c_coverage"})

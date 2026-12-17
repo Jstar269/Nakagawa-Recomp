@@ -878,9 +878,17 @@ NkLaunchDataRootStatus nk_launch_game_data_root_status(
     bool selected = false;
     if (game->is_experimental) {
         char profile_hash[65];
-        selected = nk_title_manifest_read_experimental_profile(
-            root, game->disc_id, game->title_id, game->selected_executable,
-            &snapshot, profile_hash, identity_error, sizeof(identity_error));
+        /* This answers only whether a declared data root is present. Full
+         * source/artifact validation stays in prepare and the pre-spawn gate;
+         * a library display must not hash every game to ask about its folder. */
+        selected = nk_title_manifest_read_package_title_for_display(
+            root, game->disc_id, game->enhancement_package_id, game->title_id,
+            SR_CPUSTATE_ABI_VERSION, &snapshot, identity_error, sizeof(identity_error));
+        if (!selected) {
+            selected = nk_title_manifest_read_experimental_profile(
+                root, game->disc_id, game->title_id, game->selected_executable,
+                &snapshot, profile_hash, identity_error, sizeof(identity_error));
+        }
     } else {
         selected = launch_select_entry(game, &snapshot, identity_error,
                                        sizeof(identity_error));
@@ -1663,10 +1671,15 @@ NkResult nk_launch_prepare_session_with_declarations(
     NkTitleEntrySnapshot title_snapshot = {0};
     if (game->is_experimental) {
         char profile_hash[65];
-        if (!nk_title_manifest_read_experimental_profile(
+        bool selected = package_info.launch_manifest_path[0]
+            ? nk_title_manifest_read_package_title(
+                &package_info, game->disc_id, game->title_id, &title_snapshot,
+                identity_error, sizeof(identity_error))
+            : nk_title_manifest_read_experimental_profile(
                 root, game->disc_id, game->title_id, game->selected_executable,
                 &title_snapshot, profile_hash, identity_error,
-                sizeof(identity_error))) {
+                sizeof(identity_error));
+        if (!selected) {
             nk_title_catalog_snapshot_release(&title_snapshot);
             snprintf(session->last_error, sizeof(session->last_error), "%s",
                      identity_error[0] ? identity_error : "Experimental profile is invalid.");
@@ -1878,7 +1891,7 @@ NkResult nk_launch_prepare_session_with_declarations(
             if (forced_state > 0 &&
                 !launch_memstick_root_allowed(session, forced, NK_MEMSTICK_ROOT_EXPLICIT)) {
                 nk_title_catalog_snapshot_release(&title_snapshot);
-                return NK_ERROR_IO;
+                return NK_ERROR_MEMSTICK_ROOT_REFUSED;
             }
             if (forced_state < 0 ||
                 !launch_store_writable_dir(forced, session->memstick_root,
@@ -1898,7 +1911,7 @@ NkResult nk_launch_prepare_session_with_declarations(
                              cand_ms, sizeof(cand_ms))) {
             if (!launch_store_derived_memstick(session, cand_ms)) {
                 nk_title_catalog_snapshot_release(&title_snapshot);
-                return NK_ERROR_IO;
+                return NK_ERROR_MEMSTICK_ROOT_REFUSED;
             }
         }
     }
@@ -1909,7 +1922,7 @@ NkResult nk_launch_prepare_session_with_declarations(
                              cand_ms, sizeof(cand_ms))) {
             if (!launch_store_derived_memstick(session, cand_ms)) {
                 nk_title_catalog_snapshot_release(&title_snapshot);
-                return NK_ERROR_IO;
+                return NK_ERROR_MEMSTICK_ROOT_REFUSED;
             }
         }
     }
@@ -1931,7 +1944,7 @@ NkResult nk_launch_prepare_session_with_declarations(
             nk_memstick_layout_paths(saves, &paths) &&
             !launch_memstick_root_allowed(session, paths.stick, NK_MEMSTICK_ROOT_DERIVED)) {
             nk_title_catalog_snapshot_release(&title_snapshot);
-            return NK_ERROR_IO;
+            return NK_ERROR_MEMSTICK_ROOT_REFUSED;
         }
         if (nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) &&
             nk_platform_mkdir_p(saves) &&
@@ -1952,7 +1965,7 @@ NkResult nk_launch_prepare_session_with_declarations(
             if (launch_join_path(saves_root, slot, cand_ms, sizeof(cand_ms))) {
                 if (!launch_store_derived_memstick(session, cand_ms)) {
                     nk_title_catalog_snapshot_release(&title_snapshot);
-                    return NK_ERROR_IO;
+                    return NK_ERROR_MEMSTICK_ROOT_REFUSED;
                 }
             }
         }
@@ -2173,98 +2186,86 @@ static const NkMemstickPlanSource *launch_stick_source(const NkMemstickSavePlan 
 
 /* The folders that changed between two plans of the same saves folder, one per line. */
 static void launch_stick_changed(const NkMemstickSavePlan *before, const NkMemstickSavePlan *after,
-                                 char *list, size_t size) {
+                                 bool unreadable, char *list, size_t size) {
     for (int pass = 0; pass < 2; ++pass) {
         const NkMemstickSavePlan *one = pass ? after : before, *other = pass ? before : after;
         for (size_t i = 0; i < one->source_count; ++i) {
             const NkMemstickPlanSource *source = &one->sources[i];
             const NkMemstickPlanSource *peer = launch_stick_source(other, source->slot);
+            const NkMemstickPlanSource *current = pass ? source : peer;
+            if (unreadable != (current && current->status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE))
+                continue;
             bool changed = !peer || peer->status != source->status ||
                            !launch_stick_slot_units_same(one, other, source->slot);
-            if (changed && !launch_stick_list_has(list, source->slot))
-                (void)launch_stick_list_add(list, size, source->slot);
+            if (changed && !launch_stick_list_has(list, source->slot) &&
+                !launch_stick_list_add(list, size, source->slot)) {
+                /* Unreadable folders surface again on the next plan. A change may not,
+                   so refuse without offering a partial choice in that case. */
+                if (!unreadable) list[0] = '\0';
+                return;
+            }
         }
     }
 }
 
-/* A refusal of named folders. The ones the user already chose to start without are recorded
-   as left-by-choice, and true asks the caller to plan again. Otherwise the refusal names the
-   others, for the card that offers to start without them. */
-static bool launch_stick_leave_out(NkLaunchSession *session, const NkMemstickPaths *paths,
-                                   const char *folders, const char *code) {
-    const char *slots[64];
-    char copy[sizeof(session->stick_move_folders)];
-    char others[sizeof(session->stick_move_folders)] = "";
+/* Record the card's entire selection before planning, even if a listed folder is readable
+   again. Each nonempty name takes at least two bytes including its newline or final NUL. */
+static bool launch_stick_leave_out(NkLaunchSession *session, const NkMemstickPaths *paths) {
+    char copy[sizeof(session->stick_leave_out)];
+    const char *slots[sizeof(copy) / 2u];
     size_t count = 0u;
-    snprintf(copy, sizeof(copy), "%s", folders);
+    snprintf(copy, sizeof(copy), "%s", session->stick_leave_out);
+    session->stick_leave_out[0] = '\0';
     for (char *line = copy; *line;) {
         size_t span = strcspn(line, "\n");
         char *next = line + span + (line[span] ? 1u : 0u);
         line[span] = '\0';
-        if (count < sizeof(slots) / sizeof(slots[0]) &&
-            launch_stick_list_has(session->stick_leave_out, line)) {
-            slots[count++] = line;
-        } else {
-            (void)launch_stick_list_add(others, sizeof(others), line);
-        }
+        if (*line) slots[count++] = line;
         line = next;
     }
-    if (count) {
-        /* Recorded once: the next plan of this start leaves them out. */
-        session->stick_leave_out[0] = '\0';
-        return nk_memstick_leave_out_sources(
-                   paths->saves, slots, count, code,
-                   launch_stick_written_by(session),
-                   session->last_error, sizeof(session->last_error)) == NK_MEMSTICK_LAYOUT_OK;
-    }
-    snprintf(session->stick_move_folders, sizeof(session->stick_move_folders), "%s", others);
-    snprintf(session->last_error, sizeof(session->last_error), "SAVES_NOT_MOVED: %s", code);
-    return false;
+    const char *reason = session->stick_leave_out_unreadable ? "MIGRATION_SOURCE_UNREADABLE"
+                                                             : "MIGRATION_SOURCE_CHANGING";
+    return nk_memstick_leave_out_sources(paths->saves, slots, count, reason,
+                                         launch_stick_written_by(session), session->last_error,
+                                         sizeof(session->last_error)) == NK_MEMSTICK_LAYOUT_OK;
 }
 
 /* No frozen plan yet: plan the first move and freeze it. */
 static NkMemstickSharedResult launch_stick_begin(NkLaunchSession *session,
                                                  const NkMemstickPaths *paths) {
-    const char *written_by = launch_stick_written_by(session);
+    if (session->stick_leave_out[0] && !launch_stick_leave_out(session, paths))
+        return NK_MEMSTICK_SHARED_REFUSED;
+
     char *err = session->last_error;
     const size_t err_size = sizeof(session->last_error);
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        NkMemstickSavePlan plan;
-        if (!launch_stick_plan(session, paths, &plan)) {
-            snprintf(err, err_size, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE");
-            return NK_MEMSTICK_SHARED_REFUSED;
-        }
-        char folders[sizeof(session->stick_move_folders)] = "";
-        for (size_t i = 0; i < plan.source_count; ++i) {
-            if (plan.sources[i].status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE)
-                (void)launch_stick_list_add(folders, sizeof(folders), plan.sources[i].slot);
-        }
-        if (folders[0]) {
-            nk_memstick_save_plan_free(&plan);
-            if (!launch_stick_leave_out(session, paths, folders, "MIGRATION_SOURCE_UNREADABLE"))
-                return NK_MEMSTICK_SHARED_REFUSED;
-            continue;
-        }
-        NkMemstickSharedResult result = nk_memstick_open_shared(paths->saves, &plan, written_by,
-                                                                 err, err_size);
-        if (result == NK_MEMSTICK_SHARED_REFUSED && strstr(err, "MIGRATION_SOURCE_CHANGING")) {
-            NkMemstickSavePlan again;
-            if (launch_stick_plan(session, paths, &again)) {
-                launch_stick_changed(&plan, &again, folders, sizeof(folders));
-                nk_memstick_save_plan_free(&again);
-            }
-            if (folders[0]) {
-                nk_memstick_save_plan_free(&plan);
-                if (!launch_stick_leave_out(session, paths, folders, "MIGRATION_SOURCE_CHANGING"))
-                    return NK_MEMSTICK_SHARED_REFUSED;
-                continue;
-            }
-        }
-        nk_memstick_save_plan_free(&plan);
-        return result;
+    NkMemstickSavePlan plan;
+    if (!launch_stick_plan(session, paths, &plan)) {
+        snprintf(err, err_size, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE");
+        return NK_MEMSTICK_SHARED_REFUSED;
     }
-    snprintf(err, err_size, "SAVES_NOT_MOVED: MIGRATION_SOURCE_CHANGING");
-    return NK_MEMSTICK_SHARED_REFUSED;
+    /* Offer only whole names. Any remaining unreadable folders get the next card. */
+    char *folders = session->stick_move_folders;
+    const size_t size = sizeof(session->stick_move_folders);
+    for (size_t i = 0; i < plan.source_count; ++i) {
+        if (plan.sources[i].status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE &&
+            !launch_stick_list_add(folders, size, plan.sources[i].slot)) break;
+    }
+    if (folders[0]) {
+        nk_memstick_save_plan_free(&plan);
+        snprintf(err, err_size, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE");
+        return NK_MEMSTICK_SHARED_REFUSED;
+    }
+    NkMemstickSharedResult result = nk_memstick_open_shared(
+        paths->saves, &plan, launch_stick_written_by(session), err, err_size);
+    if (result == NK_MEMSTICK_SHARED_REFUSED && strstr(err, "MIGRATION_SOURCE_CHANGING")) {
+        NkMemstickSavePlan again;
+        if (launch_stick_plan(session, paths, &again)) {
+            launch_stick_changed(&plan, &again, false, folders, size);
+            nk_memstick_save_plan_free(&again);
+        }
+    }
+    nk_memstick_save_plan_free(&plan);
+    return result;
 }
 
 static const char *launch_stick_copy_code(NkMemstickCollisionResult result) {
@@ -2273,6 +2274,7 @@ static const char *launch_stick_copy_code(NkMemstickCollisionResult result) {
     case NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE: return "MIGRATION_SOURCE_UNREADABLE";
     case NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT: return "MIGRATION_DESTINATION_CONFLICT";
     case NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED: return "MIGRATION_JOURNAL_DAMAGED";
+    case NK_MEMSTICK_COLLISION_PATH_TOO_LONG: return "MIGRATION_PATH_TOO_LONG";
     default: return "MIGRATION_COPY_INCOMPLETE";
     }
 }
@@ -2286,7 +2288,8 @@ static NkMemstickSharedResult launch_stick_copy_refused(NkLaunchSession *session
     session->stick_move_folders[0] = '\0';
     if (nk_memstick_savedata_move_rescan(paths->saves, &frozen, &now) ==
         NK_MEMSTICK_COLLISION_COPIED) {
-        launch_stick_changed(&frozen, &now, session->stick_move_folders,
+        launch_stick_changed(&frozen, &now, !strcmp(code, "MIGRATION_SOURCE_UNREADABLE"),
+                             session->stick_move_folders,
                              sizeof(session->stick_move_folders));
         nk_memstick_save_plan_free(&now);
         nk_memstick_save_plan_free(&frozen);
@@ -2362,35 +2365,6 @@ static NkMemstickSharedResult launch_stick_set_aside(NkLaunchSession *session,
     /* One named note, with no path. */
     fprintf(stderr, "[nakagawa] MIGRATION_RESTARTED: the old save folders no longer match the "
             "unfinished first move, so it was set aside and the move planned again from them\n");
-    return NK_MEMSTICK_SHARED_NEEDS_PLAN;
-}
-
-/* "Start without these saves" after a refusal during the copy: the frozen plan still lists the
-   folders, so the attempt is set aside and they are recorded as left by choice before the move
-   is planned again. */
-static NkMemstickSharedResult launch_stick_leave_out_frozen(NkLaunchSession *session,
-                                                            const NkMemstickPaths *paths) {
-    NkMemstickSharedResult ready = launch_stick_set_aside(session, paths);
-    if (ready != NK_MEMSTICK_SHARED_NEEDS_PLAN) return ready;
-    const char *slots[64];
-    char copy[sizeof(session->stick_leave_out)];
-    size_t count = 0u;
-    snprintf(copy, sizeof(copy), "%s", session->stick_leave_out);
-    session->stick_leave_out[0] = '\0';
-    for (char *line = copy; *line && count < sizeof(slots) / sizeof(slots[0]);) {
-        size_t span = strcspn(line, "\n");
-        char *next = line + span + (line[span] ? 1u : 0u);
-        line[span] = '\0';
-        if (*line) slots[count++] = line;
-        line = next;
-    }
-    if (count && nk_memstick_leave_out_sources(paths->saves, slots, count,
-                                               "MIGRATION_SOURCE_CHANGING",
-                                               launch_stick_written_by(session),
-                                               session->last_error,
-                                               sizeof(session->last_error)) !=
-                     NK_MEMSTICK_LAYOUT_OK)
-        return NK_MEMSTICK_SHARED_REFUSED;
     return NK_MEMSTICK_SHARED_NEEDS_PLAN;
 }
 
@@ -2505,7 +2479,7 @@ static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths
                                       sizeof(session->last_error));
     /* "Start without these saves" after a refusal during the copy. */
     if (ready == NK_MEMSTICK_SHARED_MOVING && session->stick_leave_out[0])
-        ready = launch_stick_leave_out_frozen(session, paths);
+        ready = launch_stick_set_aside(session, paths);
     if (ready == NK_MEMSTICK_SHARED_NEEDS_PLAN) ready = launch_stick_begin(session, paths);
     if (ready == NK_MEMSTICK_SHARED_MOVING) {
         /* One restart a start at most: an attempt whose frozen plan no longer matches the old
@@ -2731,7 +2705,9 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     if (session->iso_path[0]) {
         NkPbpHomebrewView view = nk_pbp_homebrew_find_view(session->iso_path, homebrew_folder,
                                                            sizeof(homebrew_folder));
-        char problem[512] = "";
+        /* Room for the seed's longest sentence: a path of up to 400 characters, then the
+         * reason. The reason is the part the player needs, so it is never cut. */
+        char problem[1024] = "";
         if (view == NK_PBP_HB_VIEW_MISSING) {
             snprintf(session->last_error, sizeof(session->last_error),
                      "The homebrew program in %.300s has no copy of its Memory Stick folder "
@@ -2760,7 +2736,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
                                            session->memstick_root, problem, sizeof(problem))) {
             snprintf(session->last_error, sizeof(session->last_error),
                      "The homebrew program's folder could not be put on its Memory Stick: "
-                     "%.400s", problem);
+                     "%s", problem);
             return NK_ERROR_IO;
         }
     }

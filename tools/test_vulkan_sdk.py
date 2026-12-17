@@ -451,6 +451,56 @@ class VulkanSdkMakefileWiringTests(unittest.TestCase):
             if os.name == "nt":
                 self.assertIn(f'-I"{root}/', blob)
 
+    def test_release_bundle_environment_names_only_the_bundled_vulkan(self) -> None:
+        # #4199: a BUILD PACKAGE from the release ZIP gets VULKAN_SDK set to the bundle's
+        # MSYS2 UCRT64 prefix and VK_SDK_PATH removed (package_builder_start; the native
+        # test_package_builder subtest 7c checks that half). This is the other half: with
+        # that environment the Makefile's Vulkan search paths name the bundle alone, even
+        # where an installed SDK exists (the decoy here, and a real C:/VulkanSDK on a
+        # developer PC, which discovery would otherwise pick).
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make:
+            self.skipTest("GNU Make is required")
+        build_root = _scratch_build_root(self, "vulkan-sdk-bundle")
+        bundle = build_root.parent / "prereqs" / "msys64" / "ucrt64"
+        (bundle / "include" / "vulkan").mkdir(parents=True)
+        (bundle / "include" / "vulkan" / "vulkan.h").write_text("x", encoding="ascii")
+        (bundle / "lib").mkdir()
+        (bundle / "lib" / "libvulkan-1.dll.a").write_bytes(b"x")
+        decoy = self.make_sdk(build_root.parent / "InstalledVulkanSDK", "1.4.999.0")
+        self.assertEqual(vulkan_sdk.vulkan_sdk_build_error(str(bundle)), "")
+        env = dict(os.environ)
+        env["VULKAN_SDK"] = str(bundle)
+        env.pop("VK_SDK_PATH", None)
+        msys_bin = os.environ.get("MSYS_PATH") or r"C:\msys64\ucrt64\bin"
+        env["PATH"] = os.pathsep.join(
+            [str(Path(sys.executable).parent), msys_bin, env.get("PATH", "")]
+        )
+        # $(info) prints the values exactly as Make holds them, quotes included, and the
+        # recipe expands to nothing, so no shell (sh or cmd.exe) ever runs.
+        printer = ("nk-print-vulkan-4199: ; $(info VULKAN_INC_FLAGS=$(VULKAN_INC_FLAGS))"
+                   "$(info VULKAN_LIB_FLAGS=$(VULKAN_LIB_FLAGS))"
+                   "$(info VULKAN_LDFLAGS=$(filter-out $(SDL3_LDFLAGS),$(LDFLAGS)))")
+        proc = subprocess.run(
+            [make, "--no-print-directory", "CC=gcc", f"BUILD_ROOT={build_root.as_posix()}",
+             f"PYTHON={Path(sys.executable).as_posix()}", f"--eval={printer}",
+             "nk-print-vulkan-4199"],
+            capture_output=True, text=True, env=env, check=False, cwd=str(ROOT),
+        )
+        blob = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, blob)
+        root = bundle.as_posix()
+        names = ("VULKAN_INC_FLAGS", "VULKAN_LIB_FLAGS", "VULKAN_LDFLAGS")
+        values = dict(line.split("=", 1) for line in proc.stdout.splitlines()
+                      if line.startswith(tuple(f"{name}=" for name in names)))
+        self.assertEqual(set(values), set(names), blob)
+        search_paths = re.findall(r'-[IL]"([^"]*)"', " ".join(values.values()))
+        self.assertTrue(search_paths, blob)
+        for path in search_paths:
+            self.assertTrue(path.startswith(root + "/"), f"{path} is outside {root}: {blob}")
+        self.assertNotIn("VulkanSDK", proc.stdout)
+        self.assertNotIn(decoy.as_posix(), proc.stdout)
+
     @unittest.skipUnless(os.name == "nt", "the Vulkan SDK check runs only in the Windows build")
     def test_unusable_explicit_vulkan_sdk_stops_the_player_by_name(self) -> None:
         # An explicit VULKAN_SDK skips discovery, so a stale one must still stop the

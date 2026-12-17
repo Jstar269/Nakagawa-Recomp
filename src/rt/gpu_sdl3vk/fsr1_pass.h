@@ -53,6 +53,11 @@ Fsr1Pass *fsr1_create(const Fsr1Init *init, char *error, size_t error_size,
 /* Waits for the device to go idle, then frees everything. NULL is fine. */
 void fsr1_destroy(Fsr1Pass *p);
 
+/* Optional host notice for a newly refused frame size: true means the image limit,
+ * false means Vulkan image/memory creation failed. Repeated attempts at the same failed
+ * size do not notify again. Movie/recording instances keep their own reporting policy. */
+void fsr1_set_record_refusal(Fsr1Pass *p, void (*report)(bool image_limit));
+
 /* Records the upscale of `src` (w x h, in TRANSFER_SRC_OPTIMAL, any colour format a blit converts
  * to R8G8B8A8_UNORM) to out_w x out_h into the command buffer, and returns the private result in
  * TRANSFER_SRC_OPTIMAL. `src` is only read. It is first blitted 1:1 into the pass's own

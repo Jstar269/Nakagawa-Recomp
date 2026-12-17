@@ -1641,6 +1641,11 @@ void sr_ctrl_sample(void) {
      * sample at the request boundary; the first post-resume sample owns that
      * guest-time input transition. */
     if (sr_replay_pad_skip(sched_pause_pending())) return; /* SR_RECORD/SR_REPLAY: replay_checkpoint.h */
+#ifdef __3DS__
+    /* Host-time GUI pumps may bracket a virtual VBlank differently across
+     * builds. Latch one fresh pad poll at the virtual edge instead. */
+    if (sched_clock_deterministic()) nk_lite_poll_pad();
+#endif
     /* The left stick. In analog mode the live stick is the window's pad (a test build's stand-in
      * replaces it), and a route step that holds the stick replaces both for the samples it holds
      * it, then hands the stick back. A route takes the stick outright rather than mixing with it,
@@ -2010,6 +2015,16 @@ void hle_state_sample_close(void) {
  * no update at all (a load, a pause) is not a slowdown and clears the state. */
 enum { HLE_ENH_SLOW_BELOW = 57, HLE_ENH_SLOW_SECONDS = 3 };
 static const volatile uint32_t *s_enh_updates;
+#ifdef SR_SDL3VK
+/* Guest thread only. Data-only timing packages register a counter too, but never begin
+ * an update. Only the generated boundary proves that this counter measures updates. */
+static int s_enh_boundary_seen;
+/* The HUD's count is wider than the generated 32-bit counter, so it never falls back to zero
+ * when the counter wraps within one program. s_enh_hud_last is the counter at the last
+ * observation; the generator adds exactly one right before each boundary call. */
+static uint64_t s_enh_hud_total;
+static uint32_t s_enh_hud_last;
+#endif
 static uint32_t s_enh_updates_last;
 static uint32_t s_enh_vblank_mark;
 static uint32_t s_enh_slow_seconds;
@@ -2020,7 +2035,7 @@ static atomic_uint s_enh_slow_rate;   /* updates in the last second while slowed
  * on. Without a line that asks for pad=late (Authentic, or Enhanced or Ace without the key or
  * with pad=off) it returns at once and nothing is planned, held, refreshed or measured. With
  * pad=late the plan measures every update: from the end of the boundary to its thread's first
- * VBLANK wait (sr_enhancement_update_waits, from the scheduler), and it may hold
+ * VBLANK wait (sr_enhancement_update_waits, from the scheduler or display handler), and it may hold
  * the thread in an ordinary delay, so the title's other threads run as they would while it
  * waits for the VBLANK, and when the delay ends the window is pumped and the newest pad sample,
  * which no read has been handed yet, takes the host's input of that moment.
@@ -2049,10 +2064,14 @@ static int pad_refresh_possible(void) {
 static int pad_refresh_live(void) {
     if (!pad_refresh_possible()) return 0;
     const uint64_t polled_before = gui_input_poll_ns();
+    const uint64_t pauses_before = sched_pause_count();
     gui_pump();
     /* Only a pump that polled the host input has anything to refresh with: the GDI window reads
      * its keys when it presents, not here. */
     if (gui_input_poll_ns() == polled_before) return 0;
+    /* A pause inside this very pump (a window hold, #4335, counts as one): its input is from after
+     * the pause, so the sample keeps what the VBLANK latched, as for a pause during the hold. */
+    if (sched_pause_count() != pauses_before) return 0;
     /* The pump can take a pause request (gui.c): the sample is then left as the VBLANK latched
      * it, as sr_ctrl_sample commits none at a pause request. Then every gate again on the
      * buttons the pump read. */
@@ -2075,6 +2094,19 @@ static int pad_refresh_live(void) {
 }
 
 void sr_enhancement_update_begin(void) {
+#ifdef SR_SDL3VK
+    /* Generated code just incremented the registered counter, even without late pad sampling. */
+    if (g_timing_package_on && s_enh_updates) {
+        const uint32_t now = *s_enh_updates;
+        /* One step, UINT32_MAX -> 0 included, is one more update. Any other change was written
+         * outside the boundary, a genuine reset, and is shown as it is. */
+        if (s_enh_boundary_seen && now == s_enh_hud_last + 1u) s_enh_hud_total++;
+        else if (!s_enh_boundary_seen || now != s_enh_hud_last) s_enh_hud_total = now;
+        s_enh_hud_last = now;
+        s_enh_boundary_seen = 1;
+        sr_perf_hud_publish_updates(1, s_enh_hud_total);
+    }
+#endif
     if (!ace_pad_requested()) return;
     AcePadPlan *plan = ace_pad_plan();
     const int late = ace_effective()->pad != 0;
@@ -2123,11 +2155,41 @@ void sr_enhancement_update_waits(void) {
 }
 
 void sr_enhancement_register_updates(const volatile uint32_t *counter) {
+#ifdef SR_SDL3VK
+    /* Re-registering the same observed counter can legitimately expose a reset to zero. */
+    if (counter != s_enh_updates || !g_timing_package_on) s_enh_boundary_seen = 0;
+#endif
     s_enh_updates = counter;
     s_enh_updates_last = counter ? *counter : 0u;
+#ifdef SR_SDL3VK
+    /* Registration counts no update: an unchanged counter keeps the wider total (also after a
+     * wrap), and a changed one is a genuine reset. */
+    if (s_enh_boundary_seen && s_enh_updates_last != s_enh_hud_last) {
+        s_enh_hud_total = s_enh_updates_last;
+        s_enh_hud_last = s_enh_updates_last;
+    }
+    sr_perf_hud_publish_updates(s_enh_boundary_seen, s_enh_boundary_seen ? s_enh_hud_total : 0u);
+#endif
     s_enh_vblank_mark = s_vcount;
     s_enh_slow_seconds = 0u;
     atomic_store(&s_enh_slow_rate, 0u);
+}
+
+/* The run's boot events go through the shared writer, as driver.c's do, so the player's
+ * SR_BOOT_EVENT_FILE side channel sees them too. */
+static void hle_route_boot_event(const char *format, ...) {
+    uint64_t timestamp_ns = sr_perf_now_ns();
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, timestamp_ns, format, args);
+    va_end(args);
+}
+
+void sr_timing_package_activate(const char *package_id) {
+    const char *id = package_id && package_id[0] ? package_id : "unknown";
+    g_timing_package_on = 1;
+    sr_flight_set_timing_package(id);
+    hle_route_boot_event("BOOT_EVENT phase=timing_active package=%s", id);
 }
 
 int sr_enhancement_logic_slowed(unsigned *rate) {

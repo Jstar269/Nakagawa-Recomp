@@ -658,10 +658,47 @@ typedef struct {
     bool cancel_requested;
     bool bootstrap_python;
     bool resume_build_pending;
+    /* The build queue's own start opened this download, and the queue paused when it
+       failed: Retry download makes the queue's game its build again (#4470). */
+    bool queue_retry;
     /* The verified release bundle (#1285) the About screen listed, or empty
        when it listed the per-user download; licence texts open from here. */
     char bundle_root[NK_MAX_PATH];
 } PlayerPrerequisiteState;
+
+/* Build for Android (#3956, Experimental): a game's page builds its stock package for the
+   Nakagawa Android app here on the PC (nk_cli.py build-package --target android
+   --android-apk) into <user data>/exports/android/<disc>/, laid out as the app's import
+   folder. The export runs in the one build session and never touches the PC package, its
+   check or its status. */
+typedef enum {
+    PLAYER_ANDROID_EXPORT_IDLE = 0,    /* nothing built for this game yet, or it was stopped */
+    PLAYER_ANDROID_EXPORT_BUILDING,
+    PLAYER_ANDROID_EXPORT_READY,       /* folder holds the export */
+    PLAYER_ANDROID_EXPORT_NDK_MISSING, /* ANDROID_NDK_MISSING or _UNUSABLE: the NDK screen */
+    PLAYER_ANDROID_EXPORT_FAILED       /* failure_code (may be empty) and failure_message */
+} PlayerAndroidExportState;
+
+typedef struct {
+    /* The APK chosen in the dialog, kept for every game until the player closes. */
+    char apk_path[NK_MAX_PATH];
+    /* The game the rest is for. */
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    char iso_path[NK_MAX_PATH];
+    PlayerAndroidExportState state;
+    uint64_t session_generation;       /* the export's build session, 0 before one */
+    char folder[NK_MAX_PATH];          /* READY: <user data>/exports/android/<disc> */
+    char failure_code[48];             /* an ANDROID_* code nk_cli.py named, or "" */
+    char failure_message[512];         /* what the build said, without the code */
+    char log_file_path[NK_MAX_PATH];
+    /* The dialog's Choose APK asks main.c for the file picker; main.c puts the file picked
+       in apk_path and sets apk_pick_ready. A cancelled picker changes nothing. */
+    bool request_apk_picker;
+    bool apk_pick_ready;
+    /* The build tools download was started by this export: it builds for Android when the
+       download ends, not for the PC. */
+    bool resume_after_tools;
+} PlayerAndroidExport;
 
 /* Room for a diagnostic that names up to three searched paths plus
  * surrounding guidance (CLI_NOT_FOUND is the longest today). */
@@ -689,8 +726,11 @@ typedef struct {
     char details[PLAYER_ERROR_DETAILS_MAX];
     char recovery_action_label[64];
     PlayerView return_view;
+    bool pick_again; /* Open the disc picker after returning to return_view. */
     char failed_stage[64];
-    char boundary_text[512];
+    /* As long as the launcher's own reason (NkLaunchSession.last_error), which can end with
+       the step that fixes it: Copy details carries it whole. */
+    char boundary_text[2048];
     char log_file_path[MAX_PATH_LEN];
     /* The game the card is about, for its retry action; "" for none. */
     char subject_disc_id[32];
@@ -717,7 +757,8 @@ typedef struct {
     char launch_runtime_source[192];  /* as PlayerRuntimePackageCacheEntry.runtime_source */
     /* The old save folders a SAVES_NOT_MOVED card names, one per line, for its "Start without
        these saves"; "" for any other card. Folder names only, never a path. */
-    char leave_out_saves[1024];
+    char leave_out_saves[NK_LAUNCH_STICK_FOLDERS_CAPACITY];
+    bool leave_out_unreadable;
 } ErrorState;
 
 typedef enum {
@@ -851,6 +892,9 @@ bool player_preflight_check_blocks(const PlayerPreflightCheck *check);
 /* The first blocking check, or NULL when the game can be added. */
 const PlayerPreflightCheck *player_preflight_blocking_check(
     const PlayerCompatibilityPreflight *preflight);
+/* True when the disc card points to Settings, PSP fonts (#4031): the fonts check is there
+   and not every PSP font is the user's own. */
+bool player_preflight_fonts_pointer(const PlayerCompatibilityPreflight *preflight);
 
 #define PLAYER_DEV_LOG_LINES 256
 #define PLAYER_DEV_LOG_LINE_MAX 240
@@ -957,6 +1001,7 @@ typedef struct {
 
 typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
+    char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     bool disc_missing;      /* its source disc image is not where the library says */
 } PlayerOutdatedTitle;
 
@@ -1041,6 +1086,9 @@ typedef struct {
        or the build tool download was cancelled); Resume, Rebuild all or Add to
        queue starts it again. */
     bool paused;
+    /* Setup keeps the screen until the library returns. Keep its queued start
+       error separate from any error setup itself needs to show. Session only. */
+    ErrorState deferred_start_error;
     /* The person paused it (the queue screen's Pause): the build that runs
        finishes, and no next one starts until Resume. Saved as the
        rebuild-queue-paused marker, so it stays paused after a restart; Add to
@@ -1123,6 +1171,7 @@ struct PlayerApp {
        to the prerequisite card, not the package build card. */
     uint64_t prerequisite_session_generation;
     PlayerPrerequisiteState prerequisites;
+    PlayerAndroidExport android_export;
     PackageBootstrapSession bootstrap_session;
     bool prerequisite_job_started;
     bool prerequisite_fetcher_started;
@@ -1261,7 +1310,8 @@ struct PlayerApp {
        request_launch and taken by that launch alone, like launch_without_pack: the game's key
        and the old folders the user chose to leave out of the first move, one per line. */
     char launch_leave_out_key[PLAYER_DISC_ID_KEY_LEN];
-    char launch_leave_out_saves[1024];
+    char launch_leave_out_saves[NK_LAUNCH_STICK_FOLDERS_CAPACITY];
+    bool launch_leave_out_unreadable;
     /* The player's version, recorded in the shared stick's layout record when a launch writes
        it first (set by the event loop at start). */
     char player_version[32];
@@ -1328,7 +1378,7 @@ struct PlayerApp {
     /* Settings > PSP fonts was opened from a game's page (its font note's Get fonts from my
        PSP), so Back goes to that page rather than to Settings. Any other view clears it. */
     bool fonts_page_from_title;
-    char settings_notice[128];
+    char settings_notice[NK_MAX_PATH + 128]; /* Includes the folder of moved build tools. */
     /* Cover art cache state (#2632): generation bumps on cache refresh/clear so UI
        thumbnails invalidate and missing covers re-check once; size_label backs
        Settings > Build tools and cache without stat'ing every frame. */
@@ -1429,6 +1479,8 @@ struct PlayerApp {
        game hidden is the one remembered. */
     int fsr1_session_preset;          /* requesting preset for the current launch */
     NkFsr1Refusal fsr1_session_refusal;
+    int twin_session_preset;         /* only a preset that requested full colour for this launch */
+    NkTwinRefusal twin_session_refusal;
     uint16_t render_effects;
     char render_effects_text[384];
     uint16_t render_effects_hidden;
@@ -1589,9 +1641,10 @@ bool player_app_logs_dir(char *out, size_t out_size);
  * entry stays and error says what was left; the rest may already be deleted.
  * With the saves on a READY shared stick (PlayerSavesPlace), the game's units are backed up
  * first and only its own are deleted, under the stick lock; the old per-game folder stays.
- * On success error (and library_notice) then says how many of the stick's units stayed: the
- * game's shared ones and those no game claims. While the first move runs, or with a layout
- * record that cannot be used, a removal with the saves is refused and nothing changes. */
+ * On success, error and library_notice confirm removal. They report both the game's shared
+ * units and all unclaimed units left on the stick, omitting the counts when both are zero.
+ * While the first move runs, or with a layout record that cannot be used, a removal with
+ * the saves is refused and nothing changes. */
 bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned also,
                                      char *error, size_t error_size);
 
@@ -1795,6 +1848,8 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
 
 void player_app_set_view(PlayerApp *app, PlayerView view);
 void player_app_set_error(PlayerApp *app, const char *code, const char *title, const char *msg, const char *recovery_label, PlayerView return_view);
+void player_app_set_pick_again_error(PlayerApp *app, const char *code, const char *title,
+                                     const char *message, PlayerView return_view);
 /* player_app_set_error, plus the technical text a plain card keeps in its
    details box and in Copy details (a tool's own error line, a path). */
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
@@ -2539,6 +2594,26 @@ PlayerLauncherPace player_launcher_pace(bool interactive_window, bool window_see
                                         bool window_focused, bool game_running,
                                         uint32_t ui_wait_ms);
 
+/* Whether the launcher presents the frame it has just laid out (#4027), the way the pause
+ * menu draws only when something changed. `key` stands for everything the frame shows: its
+ * draw list's digest (nk_ui_draw_list_digest), the window's size and the ground colour. A
+ * frame is presented when nothing has been presented yet, when `requested` (an input,
+ * window, device or worker event reached the loop this pass, or the last pass drew nothing),
+ * when its key differs from the last frame presented, or when PLAYER_LAUNCHER_HEARTBEAT_MS
+ * have passed since then, so a screen stays live even if its window lost what was shown.
+ * Otherwise the window keeps the frame it already shows. A clock that went back counts as
+ * due. Pure, so the rule is tested without SDL. */
+#define PLAYER_LAUNCHER_HEARTBEAT_MS 1000u
+typedef struct {
+    bool presented;      /* a frame has been presented */
+    uint64_t key;        /* the last presented frame's key */
+    uint64_t at_ms;      /* when it was presented */
+} PlayerLauncherShown;
+bool player_launcher_present_due(const PlayerLauncherShown *shown, bool requested,
+                                 uint64_t key, uint64_t now_ms);
+/* Records a frame that was presented. */
+void player_launcher_note_presented(PlayerLauncherShown *shown, uint64_t key, uint64_t now_ms);
+
 /* The boot-event marker pathname the next interactive launch will use, without
  * consuming the sequence. Pure naming so tests can build a filesystem seam at
  * the exact path production will choose instead of assuming a sequence. */
@@ -2550,6 +2625,8 @@ void player_app_select_launch_game(const PlayerApp *app, const GameRecord *game,
                                    GameRecord *launch_game);
 bool player_app_launch_game(PlayerApp *app, int game_index);
 void player_app_stop_game(PlayerApp *app);
+/* Like Stop, returning the path actually kept for a command-line launch, or an empty string. */
+void player_app_stop_game_with_log(PlayerApp *app, char *path, size_t size);
 void player_app_stop_stalled_game(PlayerApp *app);
 void player_app_keep_waiting_for_stalled_game(PlayerApp *app);
 
@@ -2650,7 +2727,8 @@ typedef struct {
        folders "Start without these saves" leaves out, and the step the worker calls between
        groups (progress, and false to cancel). Copied into the session before it starts. */
     char stick_written_by[64];
-    char stick_leave_out[1024];
+    char stick_leave_out[NK_LAUNCH_STICK_FOLDERS_CAPACITY];
+    bool stick_leave_out_unreadable;
     bool (*stick_move_step)(void *context, size_t groups_done, size_t groups_total);
     void *stick_move_context;
     NkLaunchSession session;
@@ -2658,6 +2736,39 @@ typedef struct {
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
+/* `library` is the library file Remove reads again (player_android_inbox_library_path);
+   the steps are given only where it can be read. The rule the result follows is at
+   player_android_package_recheck in player_state.c. */
+NkAndroidInboxComparison player_android_package_probe(
+    const char *inbox, const char *root, const char *library, const GameRecord *game,
+    bool (*cancel)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
+/* The probe, calling `rechecking(cancel_user)` when it found a change since `previous`
+   and starts a new check. */
+NkAndroidInboxComparison player_android_package_recheck(
+    const char *inbox, const char *root, const char *library, const GameRecord *game,
+    bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
+bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t out_size);
+/* What the page shows while a check that found a change runs: a result that gave
+   steps or a refusal no longer holds, so it reads as being checked again, without
+   steps. True when it changed the report. */
+bool player_android_inbox_pending(NkAndroidInboxReport *report);
+bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown);
+/* What the title page says, in the order it is drawn; NULL lines are not drawn. The
+   steps (before, steps) are given only for DIFFERENT, where no other entry shares the
+   disc ID in this window (`disc_id_shared`) or in the library file (the report's
+   `library_shared`): Remove keeps a shared package. */
+typedef struct {
+    const char *state;
+    const char *plays;
+    const char *reason;
+    const char *before;
+    const char *steps;
+} PlayerAndroidInboxNotice;
+bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *shown,
+                                 const NkAndroidInboxReport *report, bool disc_id_shared,
+                                 PlayerAndroidInboxNotice *out);
 void player_launch_work_run(PlayerLaunchWork *work);
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work);
 /* Frees what player_app_launch_begin gave the work, for a work that never reaches
@@ -2666,6 +2777,10 @@ void player_launch_work_release(PlayerLaunchWork *work);
 
 /* Ask the event loop to start game `game_index` (see request_launch). */
 void player_app_request_launch(PlayerApp *app, int game_index);
+/* Take a queued launch index, or discard the request and its choices if it cannot start. */
+int player_app_take_launch_request(PlayerApp *app, bool launch_job_outstanding);
+/* End the request and clear both of its one-launch choices. */
+void player_app_discard_launch_request(PlayerApp *app);
 
 /* Copy the launch-relevant player settings into a prepared session's runtime
  * configuration (resolution, frame cap, vsync, fullscreen, master volume).
@@ -2832,6 +2947,10 @@ void player_app_content_import_progress(PlayerApp *app, bool font, int percent);
 void player_app_wizard_back(PlayerApp *app);
 void player_app_wizard_cancel(PlayerApp *app);
 void player_app_wizard_reset_extraction(PlayerApp *app);
+/* The Setup wizard refuses a picked file by name: its status line is the plain sentence alone,
+ * and the code goes to the developer log, as an error card's does. The wizard is the first-run
+ * screen, so it never shows a code. */
+void player_app_wizard_refuse(PlayerApp *app, const char *code, const char *message);
 bool player_app_wizard_take_extraction_request(PlayerApp *app);
 bool player_app_wizard_cancel_requested(const PlayerApp *app);
 void player_app_wizard_set_extraction_progress(PlayerApp *app, int percent,
@@ -2860,7 +2979,58 @@ bool player_app_recheck_inspected_disc(PlayerApp *app);
    per-slot status and the message. Import reads the folder's .pgf files once each, checks
    them with the native reader, and copies each slot's file into the per-user cache. */
 bool player_app_fonts_import_folder(PlayerApp *app, const char *folder);
+/* The message for an import's result: how many of its files were imported and, for each one
+   that should have been and was not, its name and why, as a warning. A file left out by
+   design (NkFontFileOutcome.not_game_font: a PSP's arib.pgf) is named after that and is no
+   failure, so a complete import of a PSP's font folder reads as done. A list too long for
+   the message ends with how many more it left out. One stderr line names each file that was
+   not imported: a FONT_NOT_IMPORTED line for a failure, a plain line for one left out by
+   design. */
 bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *result, const char *error);
+
+/* One answer of the font picker (#4031), held whole until the main thread takes it: every
+   path or content:// document it returned, in order. picked is how many it returned; count
+   how many are held, at most NK_FONT_IMPORT_MAX_FILES. One allocation; free it with
+   player_font_pick_free. */
+typedef struct {
+    int picked;
+    int count;
+    char *paths[NK_FONT_IMPORT_MAX_FILES];
+} PlayerFontPick;
+/* The picker's NULL-terminated list as one PlayerFontPick; NULL for an empty list or when
+   memory runs out. */
+PlayerFontPick *player_font_pick_from_list(const char *const *filelist);
+void player_font_pick_free(PlayerFontPick *pick);
+/* Copy one picked document and, with check_only, classify it without writing anything
+   (nk_font_check_named_file), else import it into the font cache: as what an earlier check
+   of it found when checked is that check's outcome (nk_font_import_checked_file: the
+   provider may hand over other bytes or another name the second time), else as it is
+   (nk_font_import_named_file, checked NULL).
+   one is the result of that one file, step of steps which of the pick's copies this is. name
+   receives the document's file name as soon as it is known (the provider's display name),
+   also when the call then fails. False with error when the document could not be copied,
+   checked or imported. */
+typedef bool (*PlayerFontDocumentImportFn)(void *ctx, int step, int steps, const char *uri,
+                                           bool check_only, const NkFontFileOutcome *checked,
+                                           NkFontImportResult *one,
+                                           char *name, size_t name_size,
+                                           char *error, size_t error_size);
+/* Import every document of a pick through import_one, merged into one result with one
+   outcome per document, in the pick's order. A pick of several documents is checked first:
+   documents that name the same Latin index, or the same generic slot, are all left
+   unimported, as a folder holding them is (nk_font_import_folder), and only the others are
+   then imported, each only as what its check found: a document whose second copy names
+   another slot or Latin index, or no slot, or is refused, is not imported and says so, so no
+   two documents of a pick are written to one cache file. A checked document that is not
+   imported is a failure, never a file left out by design (not_game_font), so the message for
+   the pick is a warning. A document that could not be copied or imported is an outcome that is not
+   imported, with its name (the one import_one reported, else the .pgf name its URI carries,
+   else its place in the pick) and the reason, never a silent skip. cancelled is asked before
+   each copy. False with error only when the pick as a whole is refused (more files than one
+   import holds, out of memory) or the import was cancelled; merged is then empty. */
+bool player_font_import_documents(const PlayerFontPick *pick, PlayerFontDocumentImportFn import_one,
+                                  bool (*cancelled)(void *ctx), void *ctx,
+                                  NkFontImportResult *merged, char *error, size_t error_size);
 /* "Get fonts from my PSP": find a PSP connected by USB (nk_font_find_psp_folder: its system
    storage's font folder, or the <drive>/NAKAGAWA/fonts folder Nakagawa Font Copy filled) and
    import it. The message names the storage and the drive's own name, never the folder's path,
@@ -2869,6 +3039,10 @@ bool player_app_fonts_import_from_psp(PlayerApp *app);
 /* The same over the given drive roots instead of the mounted drives (tests). */
 bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *roots,
                                             int root_count);
+/* What that import says when it finds no PSP, in the host's words: a PC is told to connect
+   its PSP by USB; Android, which cannot read a USB drive's mount points, is told to copy the
+   .pgf files to the device and choose them, and no PC is named (#4034). */
+const char *player_psp_fonts_not_found_text(NkHostKind host);
 bool player_app_fonts_remove_imports(PlayerApp *app);
 void player_app_refresh_font_status(PlayerApp *app);
 
@@ -2884,7 +3058,11 @@ bool player_app_rebuild_package(PlayerApp *app, int game_index);
    a worker: begin (UI thread) copies what it needs, run touches only the work,
    finish (UI thread) applies it. begin returns false when there is nothing to
    scan; finish shows the once-per-update prompt when outdated games are found
-   and settings.rebuild_prompt_version is not player_version. */
+   and settings.rebuild_prompt_version is not player_version.
+   A game is judged by the package PLAY would start: the one its settings select
+   (GameRecord.enhancement_package_id: its authentic package, or an Ace build),
+   which is also the one a rebuild builds. Its other packages are not judged
+   (#4325). A change of that selection asks for a new scan. */
 typedef struct {
     char source_root[NK_MAX_PATH];
     char user_data_root[NK_MAX_PATH];
@@ -2893,6 +3071,8 @@ typedef struct {
     int count;
     char disc_ids[MAX_LIBRARY_GAMES][MAX_DISC_ID_LEN];
     char iso_paths[MAX_LIBRARY_GAMES][NK_MAX_PATH];
+    /* The package each game selects ("" is its authentic one). */
+    char variants[MAX_LIBRARY_GAMES][NK_MAX_ENHANCEMENT_PACKAGE_ID];
     /* Results, written by player_outdated_scan_run. */
     bool outdated[MAX_LIBRARY_GAMES];
     bool disc_missing[MAX_LIBRARY_GAMES];
@@ -2908,6 +3088,12 @@ bool player_app_build_source_root(const PlayerApp *app, char *out, size_t out_si
    itself ("/", "C:\") for a tree at a filesystem or drive root. */
 bool player_source_root_from_cli(const char *cli, char *out, size_t out_size);
 
+/* The same check run now, on this thread, for one game of the library: an older Nakagawa
+   built the package the game selects at this moment. --prepare asks it for each package
+   it is about to keep, so a new release builds each again on its own age. Nothing is shown
+   or saved, but this player's own identity, once hashed, is kept for the next call. */
+bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game);
+
 bool player_app_game_is_outdated(const PlayerApp *app, const GameRecord *game);
 int player_app_outdated_count(const PlayerApp *app);
 
@@ -2918,8 +3104,10 @@ bool player_app_rebuild_prompt_visible(const PlayerApp *app);
 size_t player_app_rebuild_prompt_text(const PlayerApp *app, char *out, size_t out_size);
 void player_app_rebuild_prompt_answer(PlayerApp *app, bool rebuild_all);
 /* The library banner: after Later, while outdated games remain and it was not
-   hidden this session, or while the queue runs ("Rebuilding 2 of 5"). Its
-   text, and whether it offers Rebuild all (not while the queue runs). */
+   hidden this session, or while the queue runs ("Rebuilding 2 of 5": the
+   second game of the five this run builds; a game the queue dropped because
+   it needed no build is in neither number). Its text, and whether it offers
+   Rebuild all (not while the queue runs). */
 bool player_app_rebuild_banner_visible(const PlayerApp *app);
 size_t player_app_rebuild_banner_text(const PlayerApp *app, char *out, size_t out_size,
                                       bool *offers_rebuild_all);
@@ -3008,7 +3196,10 @@ typedef struct {
     bool can_rebuild;
     float fraction;
     /* Its build queue entry, when it has one: a first build (not a rebuild),
-       and its place while it waits (player_app_build_queue_place). */
+       and, while it waits or builds, its place in this run of the queue and
+       the run's size. They are the library header's numbers ("Rebuilding 2 of
+       3" is the game whose queue_place is 2), so games the run has finished
+       are counted, unlike player_app_build_queue_place (#4311). */
     PlayerQueueKind kind;
     int queue_place;
     int queue_total;
@@ -3022,7 +3213,7 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
    library is saved. Returns true when the entry changed (#1276). */
 bool player_app_adopt_profile_executable(PlayerApp *app, int game_index);
 /* Show a failed or cancelled build session once per session: a failure opens
-   the build error card, a cancel returns to the Library. Later calls for the
+   the build error card, a cancel leaves the build screen only. Later calls for the
    same session do nothing, so the card can be dismissed and the Library left
    (#1277). Returns true when it changed the view. */
 bool player_app_apply_build_outcome(PlayerApp *app);
@@ -3035,6 +3226,11 @@ void player_app_set_package_revalidation_error(PlayerApp *app, const char *reaso
    of which view is currently visible. */
 void player_app_poll_package_build(PlayerApp *app, uint64_t current_time_ms);
 void player_app_cancel_package_build(PlayerApp *app);
+void player_app_back_from_build(PlayerApp *app);
+bool player_app_build_ready_for_check(const PlayerApp *app);
+/* Record a finished session once, even if its library entry has gone away. */
+bool player_app_take_build_check(const PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
+                                 uint64_t *generation, int *game_index);
 /* Per-build consent and progress state. Consent is never persisted. */
 bool player_app_prereq_begin(PlayerApp *app, int game_index,
                              bool python_missing, bool toolchain_missing);
@@ -3063,6 +3259,43 @@ bool player_app_prereq_resume_build(PlayerApp *app);
 /* True when the build session's state is the prerequisite fetcher's: it reuses the build
    session, and its outcome belongs to the prerequisite card, not to a package build. */
 bool player_app_build_session_is_prerequisite_fetch(const PlayerApp *app);
+/* Build for Android (#3956). Whether games[game_index]'s page offers it: a game of the
+   user's own library (what Add to Steam offers it for), on a PC. */
+bool player_app_can_build_for_android(const PlayerApp *app, int game_index);
+/* The same, for the host `host` (player_app_can_build_for_android asks this host's kind). */
+bool player_app_can_build_for_android_on(const PlayerApp *app, int game_index,
+                                         NkHostKind host);
+/* What games[game_index]'s dialog shows: android_export's state when the export is that
+   game's own (its disc ID and its image), IDLE for any other game or image; BUILDING only while
+   the build session is that export and runs. */
+PlayerAndroidExportState player_app_android_export_state_for(const PlayerApp *app,
+                                                             int game_index);
+/* True when the export that is READY is another image's with games[game_index]'s disc ID.
+   Both use exports/android/<disc>, as the app keeps one package per disc ID, so building this
+   image replaces it; the dialog says so. */
+bool player_app_android_export_replaces_other_image(const PlayerApp *app, int game_index);
+/* True when another build runs (a PC build, or Android's for another game or image), so
+   games[game_index]'s Build waits. */
+bool player_app_android_export_blocked(const PlayerApp *app, int game_index);
+/* Back from the NDK screen: the export goes IDLE, so only the next build that needs the NDK
+   shows that screen again. */
+void player_app_android_export_leave_ndk(PlayerApp *app);
+/* Builds games[game_index]'s stock package for the Android app chosen in
+   android_export.apk_path, when no build runs. False, with nothing started, when there is no
+   APK or a build runs; a refusal on the way (no build tools, no data folder) opens its card as
+   a PC build's does, and a needed build tools download builds for Android when it ends. */
+bool player_app_start_android_export(PlayerApp *app, int game_index);
+/* True when the build session is a build for Android: its outcome is the dialog's, never the
+   PC package check's or the error card's. */
+bool player_app_build_session_is_android_export(const PlayerApp *app);
+/* Records a finished build for Android in android_export once per session: READY with the
+   export's folder, NDK_MISSING, FAILED with the code and message nk_cli.py gave, or IDLE when
+   it was stopped. False when there is nothing new to record. */
+bool player_app_apply_android_export_outcome(PlayerApp *app);
+/* The ANDROID_* code a build for Android stopped with, read from the start of its message
+   ("ANDROID_NDK_MISSING: ..."); *rest (optional) gets the plain sentence after it. NULL, *rest
+   the whole message, when the message starts with no code the player knows. */
+const char *player_android_export_code(const char *message, const char **rest);
 bool player_app_open_prerequisite_about(PlayerApp *app);
 /* Asks the main loop to open the downloaded tools' licence texts folder. Asks
    nothing, and returns false, when the per-user data folder can't be found. */

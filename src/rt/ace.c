@@ -441,6 +441,7 @@ int ace_format(const AceConfig *c, char *out, size_t cap) {
 /* ---- the run's switch ----------------------------------------------------------------------- */
 
 int g_ace_on;
+int g_timing_package_on;
 
 static AceConfig s_req, s_eff;
 static char s_spec[ACE_SPEC_MAX] = "off";

@@ -57,20 +57,21 @@ void sr_ge_vram_write_commit(uint32_t addr, uint32_t width) { (void)addr; (void)
 
 uint32_t g_sr_debug = 0;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count = 0;
+int g_sr_mem_watch_count_storage = 0;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_metadata_watch = 0;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
 unsigned g_sr_mem_watch_context_count = 0;
 int g_sr_mem_watch_context_fpr = -1;
 uint32_t g_sr_mem_watch_context_fpr_value = 0;
-uint32_t g_sr_store_context_pc = 0;
+uint32_t g_sr_store_context_pc_storage = 0;
 unsigned g_sr_store_context_count = 0;
 unsigned g_sr_store_context_limit = 0;
 int g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset = 0;
 unsigned g_sr_store_context_mem_words = 0;
-int g_sr_last_writer_enabled = 0;
+int g_sr_last_writer_enabled_storage = 0;
 CpuState *s_cpu = NULL;
 int sr_sched_on = 0;
 atomic_int_least32_t sr_timeslice;
@@ -358,6 +359,8 @@ static void snapshot_registrations(void) {
 
 static void install_lane_mixed(uint32_t omit_address) {
     memset(&g_dtab, 0, sizeof g_dtab);
+    /* The table changed under sr_lookup's cache (recomp.h): retire its entries. */
+    sr_code_tables_changed();
     s_register_count = 0;
     sr_register_all();
     snapshot_registrations();
@@ -378,6 +381,7 @@ static void install_lane_mixed(uint32_t omit_address) {
     }
 
     memset(&g_dtab, 0, sizeof g_dtab);
+    sr_code_tables_changed();
     s_register_count = 0;
     for (unsigned i = 0; i < g_registration_count; i++) {
         if (g_registrations[i].addr == omit_address) {
@@ -390,10 +394,12 @@ static void install_lane_mixed(uint32_t omit_address) {
 
 static void install_lane(int with_native_bodies) {
     memset(&g_dtab, 0, sizeof g_dtab);
+    sr_code_tables_changed();
     s_register_count = 0;
     sr_register_all();
     if (!with_native_bodies) {
         memset(&g_dtab, 0, sizeof g_dtab);
+        sr_code_tables_changed();
         s_register_count = 0;
     }
     sr_register(COSIM_RETURN, cosim_return_trampoline);
@@ -498,14 +504,14 @@ static void run_lane(CosimLane *lane, const CosimCase *test, int mode,
         exit(2);
     }
     g_active_write_log = &lane->writes;
-    g_sr_last_writer_enabled = 1;
+    sr_set_last_writer_enabled(1);
 
     lane->dispatch_result = dispatcher_boundary
         ? dispatch_call_try(&lane->state, COSIM_RA_REWRITE_CALLEE,
                             COSIM_RA_REWRITE_RESUME)
         : dispatch_try(&lane->state, test->address);
 
-    g_sr_last_writer_enabled = 0;
+    sr_set_last_writer_enabled(0);
     g_active_write_log = NULL;
     sr_trace_close();
     s_cpu = NULL;
@@ -2550,11 +2556,11 @@ static void resume_lane_begin(CosimLane *lane, const char *trace_path, uint32_t 
         exit(2);
     }
     g_active_write_log = &lane->writes;
-    g_sr_last_writer_enabled = 1;
+    sr_set_last_writer_enabled(1);
 }
 
 static int32_t resume_lane_end(CosimLane *lane, const char *trace_path) {
-    g_sr_last_writer_enabled = 0;
+    sr_set_last_writer_enabled(0);
     g_active_write_log = NULL;
     sr_trace_close();
     g_cosim_yield_hook = NULL;

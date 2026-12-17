@@ -361,6 +361,12 @@ bool package_builder_per_user_prerequisites_incomplete(const char *cli_path,
 #define PACKAGE_BUNDLE_RECORD "installed.json"
 #define PACKAGE_BUNDLE_INVENTORY "bundle-inventory.txt"
 #define PACKAGE_BUNDLE_FIX " Extract the release zip again into a short folder path and keep its bin, source and prereqs folders together."
+/* The bundle's MSYS2 UCRT64 prefix, which a bundle build names as its VULKAN_SDK
+ * (#4199), and the Vulkan header and loader import library the title build needs
+ * there: the mingw-w64-ucrt-x86_64-vulkan-headers and -vulkan-loader packages. */
+#define PACKAGE_BUNDLE_UCRT64_PREFIX "msys64/ucrt64"
+#define PACKAGE_BUNDLE_VULKAN_HEADER PACKAGE_BUNDLE_UCRT64_PREFIX "/include/vulkan/vulkan.h"
+#define PACKAGE_BUNDLE_VULKAN_IMPORT_LIB PACKAGE_BUNDLE_UCRT64_PREFIX "/lib/libvulkan-1.dll.a"
 
 static PackageBundleStatus bundle_invalid(char *error, size_t error_size,
                                           const char *detail, const char *subject) {
@@ -1305,6 +1311,13 @@ static bool bootstrap_utf8_to_wide(const char *utf8, WCHAR *out_wide, size_t max
     return true;
 }
 
+static bool bootstrap_path_is_link(const char *path) {
+    WCHAR wide[NK_MAX_PATH];
+    if (!bootstrap_utf8_to_wide(path, wide, NK_MAX_PATH)) return false;
+    DWORD attributes = GetFileAttributesW(wide);
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
 static bool bootstrap_remove_tree_wide(const WCHAR *wpath) {
     DWORD attributes = GetFileAttributesW(wpath);
     if (attributes == INVALID_FILE_ATTRIBUTES) return GetLastError() == ERROR_FILE_NOT_FOUND ||
@@ -1493,6 +1506,11 @@ finished:
     return 0;
 }
 #else
+static bool bootstrap_path_is_link(const char *path) {
+    char byte;
+    return readlink(path, &byte, 1) > 0;
+}
+
 static bool bootstrap_remove_tree(const char *path) {
     /* Act first, then classify the failure: no stat precedes the removal.
      * unlink() removes a file or symlink as itself and fails on a directory
@@ -1545,6 +1563,17 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
         if (error_message && error_message_size) snprintf(error_message, error_message_size,
             "The downloaded build-tools path is too long. No files were removed.");
         return false;
+    } else if (error_message && error_message_size && bootstrap_path_is_link(path)) {
+        /* Resolve only the top-level link, for display before its name disappears.
+           Never pass the resolved folder to the remover. */
+        char folder[NK_MAX_PATH];
+        if (nk_platform_real_path(path, folder, sizeof(folder))) {
+            snprintf(error_message, error_message_size,
+                     "Only the link was removed. The build tools are still in %s", folder);
+        } else {
+            snprintf(error_message, error_message_size,
+                     "Only the link was removed. Nakagawa couldn't find the build tools folder.");
+        }
     }
     if (!bootstrap_remove_tree(path)) {
         if (error_code && error_code_size) snprintf(error_code, error_code_size, "TOOLS_REMOVE_FAILED");
@@ -2496,7 +2525,12 @@ bool package_builder_find_tool_in_root(const char *name, const char *data_root,
                          nk_platform_path_separator(), nk_platform_path_separator(),
                          nk_platform_path_separator(), nk_platform_path_separator(),
                          nk_platform_path_separator(), name);
-        if (n > 0 && (size_t)n < sizeof(executable) && nk_platform_file_exists(executable)) {
+        /* #4205: a data folder whose path has the PATH list separator (';') cannot
+           be one PATH entry, so the build resolver never selects its download and
+           the child cannot run it. Do not count its tools as available here; the
+           PATH lookup below still finds a developer toolchain to fall back on. */
+        if (n > 0 && (size_t)n < sizeof(executable) && nk_platform_file_exists(executable) &&
+            strchr(executable, nk_platform_path_list_separator()) == NULL) {
             if (nk_platform_absolute_path(executable, out_path, out_size)) return true;
             safe_str_copy(out_path, out_size, executable);
             return true;
@@ -2621,6 +2655,7 @@ PackageBundleStatus package_builder_resolve_bundled_tools(const char *install_ro
     if (out->status != PACKAGE_BUNDLE_VALID) return out->status;
 
     char python_candidate[NK_MAX_PATH];
+    char vulkan_file[NK_MAX_PATH];
     if (!bundled_tool_path(out->root, "msys64/ucrt64/bin/gcc" PACKAGE_BUNDLE_EXE,
                            out->gcc_path, sizeof(out->gcc_path))) {
         out->status = bundle_invalid(out->error, sizeof(out->error), "the bundled compiler is missing",
@@ -2629,6 +2664,19 @@ PackageBundleStatus package_builder_resolve_bundled_tools(const char *install_ro
                                   out->make_path, sizeof(out->make_path))) {
         out->status = bundle_invalid(out->error, sizeof(out->error), "the bundled make is missing",
                                      "msys64/ucrt64/bin/mingw32-make" PACKAGE_BUNDLE_EXE);
+    } else if (!bundled_tool_path(out->root, PACKAGE_BUNDLE_VULKAN_HEADER, vulkan_file,
+                                  sizeof(vulkan_file))) {
+        /* A bundle build compiles and links against the bundle's Vulkan alone
+           (package_builder_start pins VULKAN_SDK to it, #4199), so a bundle without
+           it is refused here, by name, before any build starts. */
+        out->status = bundle_invalid(out->error, sizeof(out->error),
+                                     "the bundled Vulkan headers are missing",
+                                     PACKAGE_BUNDLE_VULKAN_HEADER);
+    } else if (!bundled_tool_path(out->root, PACKAGE_BUNDLE_VULKAN_IMPORT_LIB, vulkan_file,
+                                  sizeof(vulkan_file))) {
+        out->status = bundle_invalid(out->error, sizeof(out->error),
+                                     "the bundled Vulkan loader import library is missing",
+                                     PACKAGE_BUNDLE_VULKAN_IMPORT_LIB);
     } else if (!bundled_tool_path(out->root, "python/python" PACKAGE_BUNDLE_EXE,
                                   python_candidate, sizeof(python_candidate)) ||
                !accept_python_candidate(python_candidate, true, out->python_path,
@@ -2809,12 +2857,16 @@ static bool builder_root_bin_has_gcc(const char *bin) {
     return n > 0 && (size_t)n < sizeof(gcc) && nk_platform_file_exists(gcc);
 }
 
-bool package_builder_resolve_toolchain_bin(const char *prerequisites_root,
-                                           const char *data_root,
-                                           const char *path_env,
-                                           const char *msys_hint,
-                                           const char *msys_default_prefix,
-                                           char *out, size_t out_size) {
+/* Report the download choice from the same lookup that selects gcc. */
+static bool builder_resolve_toolchain_bin(const char *prerequisites_root,
+                                          const char *data_root,
+                                          const char *path_env,
+                                          const char *msys_hint,
+                                          const char *msys_default_prefix,
+                                          char *out, size_t out_size, bool *downloaded,
+                                          bool *download_path_not_one_entry) {
+    if (downloaded) *downloaded = false;
+    if (download_path_not_one_entry) *download_path_not_one_entry = false;
     if (!out || out_size == 0) return false;
     out[0] = '\0';
 
@@ -2832,6 +2884,13 @@ bool package_builder_resolve_toolchain_bin(const char *prerequisites_root,
             int n = snprintf(bin, sizeof(bin), "%s%cprerequisites%cmsys64%cucrt64%cbin",
                              data_root, sep, sep, sep, sep);
             found = n > 0 && (size_t)n < sizeof(bin) && builder_root_bin_has_gcc(bin);
+            if (found && strchr(bin, nk_platform_path_list_separator()) != NULL) {
+                /* A path with the list separator cannot be one PATH entry: the child
+                   would get two entries and could mix this toolchain with another. */
+                found = false;
+                if (download_path_not_one_entry) *download_path_not_one_entry = true;
+            }
+            if (downloaded) *downloaded = found;
         }
         /* A system MSYS2 UCRT64 install: a UCRT64 gcc already on PATH, then an
            explicit hint, then the default prefix, the order nk_doctor_checks.py
@@ -2866,6 +2925,33 @@ bool package_builder_resolve_toolchain_bin(const char *prerequisites_root,
     if (strlen(bin) >= out_size) return false;
     safe_str_copy(out, out_size, bin);
     return true;
+}
+
+bool package_builder_resolve_toolchain_bin(const char *prerequisites_root,
+                                           const char *data_root,
+                                           const char *path_env,
+                                           const char *msys_hint,
+                                           const char *msys_default_prefix,
+                                           char *out, size_t out_size) {
+    return builder_resolve_toolchain_bin(prerequisites_root, data_root, path_env, msys_hint,
+                                         msys_default_prefix, out, out_size, NULL, NULL);
+}
+
+/* Whether the per-user download has a gcc under data_root but the resolver must reject
+   that toolchain because its bin folder contains the PATH list separator (';') and so
+   cannot be one PATH entry (#4205). The player's preflight refuses before the build
+   starts when that download is the only toolchain and no developer one is on PATH. */
+bool package_builder_downloaded_tools_in_separator_path(const char *data_root) {
+    /* Only a host with the per-user download (Windows) can have downloaded tools. */
+    if (!package_builder_toolchain_download_available()) return false;
+    if (!data_root || !data_root[0]) return false;
+    char bin[NK_MAX_PATH];
+    const char sep = nk_platform_path_separator();
+    int n = snprintf(bin, sizeof(bin), "%s%cprerequisites%cmsys64%cucrt64%cbin",
+                     data_root, sep, sep, sep, sep);
+    return n > 0 && (size_t)n < sizeof(bin) &&
+           strchr(bin, nk_platform_path_list_separator()) != NULL &&
+           builder_root_bin_has_gcc(bin);
 }
 
 bool package_builder_compose_build_path(const char *toolchain_bin, const char *path_env,
@@ -2920,16 +3006,23 @@ NkResult package_builder_start(
     const char *ldir = (log_dir && log_dir[0]) ? log_dir : ".";
     nk_platform_mkdir_p(ldir);
 
+    /* A build for Android has its own log, so the PC build's log for the disc stays. */
+    const bool android = session->android_apk_path[0] != '\0';
     snprintf(session->progress_file_path, sizeof(session->progress_file_path),
-             "%s%cbuild_%s_progress.jsonl", ldir, nk_platform_path_separator(), session->disc_id);
+             "%s%cbuild_%s%s_progress.jsonl", ldir, nk_platform_path_separator(),
+             session->disc_id, android ? "_android" : "");
     snprintf(session->log_file_path, sizeof(session->log_file_path),
-             "%s%cbuild_%s.log", ldir, nk_platform_path_separator(), session->disc_id);
+             "%s%cbuild_%s%s.log", ldir, nk_platform_path_separator(), session->disc_id,
+             android ? "_android" : "");
 
     nk_remove_utf8(session->progress_file_path);
     nk_remove_utf8(session->log_file_path);
     session->progress_file_offset = 0;
 
-    const char *argv[20];
+    /* The longest command line: 10 fixed, 2 for the data root, 1 for the shared libraries,
+       2 for the enhancement flags or 4 for the Android target (never both), 2 for the image,
+       and the NULL: 22. */
+    const char *argv[24];
     int argc = 0;
     argv[argc++] = python_path;
     argv[argc++] = cli_path;
@@ -2954,7 +3047,14 @@ NkResult package_builder_start(
        title's <disc id>-cull.json the same way: beside the timing package, the build is
        packages/<disc_id>-enhanced-<timing id>+<hook id>, and alone it is the build's one
        package (docs/ENHANCEMENT_CONTRACT.md section 9.9). */
-    if (session->enhancement_package_id[0]) {
+    if (android) {
+        /* The stock package for the Android app: nk_cli.py refuses an enhanced one
+           (ANDROID_EXPORT_STOCK_ONLY), so none is asked for. */
+        argv[argc++] = "--target";
+        argv[argc++] = "android";
+        argv[argc++] = "--android-apk";
+        argv[argc++] = session->android_apk_path;
+    } else if (session->enhancement_package_id[0]) {
         if (!session->enhancement_hook_only) argv[argc++] = "--experimental-60hz";
         if (session->enhancement_hook_only || strchr(session->enhancement_package_id, '+')) {
             argv[argc++] = "--ace-cull";
@@ -2968,13 +3068,13 @@ NkResult package_builder_start(
 
     char path_override[32768];
     char path_environment[32784];
-#ifdef NK_APP_IDENTITY_RENAMED
-    /* A renamed build (#3395): the games it builds are this application's windows, so their
-       build gets its two settings (the Makefile reads NK_APP_NAME and NK_APP_ID). */
-    const char *envp[4] = { NULL, NULL, NULL, NULL };
-#else
-    const char *envp[2] = { NULL, NULL };
-#endif
+    /* "VULKAN_SDK=" + the bundle root (shorter than NK_MAX_PATH) + the UCRT64 prefix. */
+    char vulkan_environment[NK_MAX_PATH + 64];
+    /* PATH, two Vulkan entries, and with a renamed build (#3395) its two
+       settings (the Makefile reads NK_APP_NAME and NK_APP_ID: the games it builds are this
+       application's windows), then the terminator. */
+    const char *envp[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+    int envc = 0;
     char toolchain_bin[NK_MAX_PATH];
     const char *msys_hint = NULL;
     const char *msys_default = NULL;
@@ -2986,24 +3086,63 @@ NkResult package_builder_start(
     msys_default = "C:/msys64/ucrt64";
 #endif
     const char *old_path = getenv("PATH");
-    if (package_builder_resolve_toolchain_bin(session->prerequisites_root, user_data_root,
-                                              old_path, msys_hint, msys_default,
-                                              toolchain_bin, sizeof(toolchain_bin)) &&
+    bool downloaded;
+    bool download_path_not_one_entry = false;
+    bool toolchain_selected = false;
+    char download_prefix[NK_MAX_PATH] = "";
+    if (builder_resolve_toolchain_bin(session->prerequisites_root, user_data_root,
+                                      old_path, msys_hint, msys_default,
+                                      toolchain_bin, sizeof(toolchain_bin), &downloaded,
+                                      &download_path_not_one_entry) &&
         package_builder_compose_build_path(toolchain_bin, old_path, path_override,
                                            sizeof(path_override))) {
         int written = snprintf(path_environment, sizeof(path_environment), "PATH=%s",
                                path_override);
         if (written > 0 && (size_t)written < sizeof(path_environment)) {
-            envp[0] = path_environment;
+            envp[envc++] = path_environment;
+            toolchain_selected = true;
+            if (downloaded && package_builder_toolchain_download_available()) {
+                /* The selected bin ends in ucrt64/bin and fits in NK_MAX_PATH. */
+                builder_parent_dir(toolchain_bin, download_prefix, sizeof(download_prefix));
+            }
         }
+    }
+    /* The fallback note only when another toolchain was selected: with nothing to fall
+       back on there is no developer toolchain in use, and the note must not say so.
+       It also says how to make the downloaded tools usable again (#4205). */
+    if (download_path_not_one_entry && toolchain_selected) {
+        package_builder_add_output_line(session,
+            "[build] NOTE: the data folder's path contains ';', so the downloaded build tools "
+            "cannot be one PATH entry; using the developer's tools. To use the download "
+            "again, move the data folder to a path without ';' (or use portable mode), then "
+            "build again.");
+    }
+
+    /* A verified bundle (#4199) or the Windows download put first on PATH (#4205)
+       supplies its own Vulkan headers and loader, even in a source checkout.
+       Pin Make's SDK discovery and remove the alternate path read by DLL staging. */
+    if (session->prerequisites_root[0] || download_prefix[0]) {
+        const char sep = nk_platform_path_separator();
+        int written = download_prefix[0]
+            ? snprintf(vulkan_environment, sizeof(vulkan_environment),
+                       "VULKAN_SDK=%s", download_prefix)
+            : snprintf(vulkan_environment, sizeof(vulkan_environment),
+                       "VULKAN_SDK=%s%cmsys64%cucrt64", session->prerequisites_root, sep, sep);
+        if (written <= 0 || (size_t)written >= sizeof(vulkan_environment)) {
+            session->is_failed = true;
+            session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
+            safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary),
+                          "The bundled build tools' folder path is too long. Extract the "
+                          "download again into a short folder path.");
+            return NK_ERROR_GENERIC;
+        }
+        envp[envc++] = vulkan_environment;
+        envp[envc++] = "VK_SDK_PATH"; /* no '=': removed from the child's environment */
     }
 
 #ifdef NK_APP_IDENTITY_RENAMED
-    {
-        int used = envp[0] ? 1 : 0;
-        envp[used++] = "NK_APP_NAME=" NK_APP_NAME;
-        envp[used] = "NK_APP_ID=" NK_APP_USER_MODEL_ID;
-    }
+    envp[envc++] = "NK_APP_NAME=" NK_APP_NAME;
+    envp[envc++] = "NK_APP_ID=" NK_APP_USER_MODEL_ID;
 #endif
 
     /* Background starts the whole build tree low: Python, Make and every compiler
@@ -3128,21 +3267,7 @@ static void read_new_progress_lines(PackageBuildSession *session) {
     fclose(f);
 }
 
-void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms) {
-    if (!session || !session->is_building) return;
-
-    /* The clock starts at the first poll of a running build: the start routines
-     * reset start_time_ms to 0 and nothing else set it, so Elapsed stayed 0.0 s. */
-    if (session->start_time_ms == 0) {
-        session->start_time_ms = current_time_ms ? current_time_ms : 1u;
-        session->elapsed_ms = 0;
-    }
-    if (current_time_ms >= session->start_time_ms) {
-        session->elapsed_ms = (uint32_t)(current_time_ms - session->start_time_ms);
-    }
-
-    read_new_progress_lines(session);
-
+static void poll_build_exit(PackageBuildSession *session) {
     /* No child yet: nothing to reap. A child another caller's wait already reaped
        (is_active cleared, the handle still open) has exited, and ends the session
        below like any other exit; returning here left is_building set for good. */
@@ -3210,8 +3335,28 @@ void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms
     }
 }
 
+void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms) {
+    if (!session || !session->is_building) return;
+
+    /* The clock starts at the first poll of a running build: the start routines
+     * reset start_time_ms to 0 and nothing else set it, so Elapsed stayed 0.0 s. */
+    if (session->start_time_ms == 0) {
+        session->start_time_ms = current_time_ms ? current_time_ms : 1u;
+        session->elapsed_ms = 0;
+    }
+    if (current_time_ms >= session->start_time_ms) {
+        session->elapsed_ms = (uint32_t)(current_time_ms - session->start_time_ms);
+    }
+
+    read_new_progress_lines(session);
+    poll_build_exit(session);
+}
+
 void package_builder_cancel(PackageBuildSession *session) {
-    if (!session) return;
+    if (!session || !session->is_building) return;
+    /* Input precedes the frame poll. A child that already exited owns its
+       result, including any final progress lines we have not read yet. */
+    poll_build_exit(session);
     if (session->is_building) {
         /* Terminate waits a bounded time for the build to end (nk_platform.h), so a
            cancelled build is not still writing once its caller goes on or the player
@@ -3227,6 +3372,7 @@ void package_builder_cancel(PackageBuildSession *session) {
         }
         nk_platform_close_process(&session->process);
         session->is_building = false;
+        session->is_complete = false;
         session->is_cancelled = true;
         session->current_stage = PACKAGE_BUILD_STAGE_CANCELLED;
         safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name), "cancelled");

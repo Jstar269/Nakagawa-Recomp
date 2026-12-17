@@ -613,6 +613,25 @@ class BuildTests(MatrixTestCase):
         with self.assertRaisesRegex(om.MatrixError, "hle-self-stop-helper: staged PRX changed"):
             runner.verify_staged(staged)
 
+    def test_every_companion_of_a_case_is_built_staged_hashed_and_verified(self) -> None:
+        helpers = ("hle-nostart-helper", "hle-stoponly-helper", "hle-nostart-lib-helper")
+        self.assertEqual(om.COMPANION_CASES["hle-module-nostart"], helpers)
+        plan = self.load([{
+            "case_id": "hle-module-nostart",
+            "timeout_seconds": om.MAX_CASE_TIMEOUT_SECONDS,
+        }])
+        runner = self.runner(plan, self.device())
+        staged = runner.build()
+        self.assertEqual(list(staged), ["transport-write", "hle-module-nostart", *helpers])
+        for helper in helpers:
+            with self.subTest(helper=helper):
+                prx = plan.host0_root / f"{helper.replace('-', '_')}.prx"
+                self.assertEqual(staged[helper], hashlib.sha256(prx.read_bytes()).hexdigest())
+        runner.verify_staged(staged)
+        (plan.host0_root / "hle_stoponly_helper.prx").write_bytes(b"stale companion from another matrix")
+        with self.assertRaisesRegex(om.MatrixError, "hle-stoponly-helper: staged PRX changed"):
+            runner.verify_staged(staged)
+
     def test_build_uses_the_shared_runner_binary_hasher(self) -> None:
         plan = self.load([{"case_id": "delay-zero", "timeout_seconds": 60}])
         runner = self.runner(plan, self.device())

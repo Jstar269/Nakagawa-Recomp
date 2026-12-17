@@ -61,6 +61,9 @@ static void font_load(void) {
         while (atomic_load_explicit(&s_pgf_state, memory_order_acquire) == 1) { }
         return;
     }
+#ifdef SR_LITE_TITLE_DISC_ID
+    flash0_font_sources(&s_pgf_sources);
+#else
     /* SR_FONTDIR is read once here, and a bad value is named once; the result is the project
      * root the flash0: device also serves from, so both font paths read the same directories. */
     wchar_t *root = NULL;
@@ -86,6 +89,7 @@ static void font_load(void) {
     free(root_utf8);
     free(root);
     s_pgf_sources = sources;
+#endif
     /* Japanese, the legacy unindexed Latin alias, and Korean keep the slot resolver. The
      * registry's sixteen Latin files resolve separately below, through the same indexed route
      * the flash0: device uses. */

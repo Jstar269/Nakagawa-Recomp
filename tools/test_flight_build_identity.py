@@ -97,6 +97,19 @@ COMPILER = _find_compiler()
 COMPILE_TIMEOUT_S = 300
 RUN_TIMEOUT_S = 120
 
+
+# flight_recorder.c notes an armed SR_WATCH in the store instruments' armed word (debug.h,
+# #3978), which a runtime defines beside its watch count (debug.c). These harnesses link the
+# recorder alone, so each link adds that one definition.
+ARMED_WORD_C = '#include "debug.h"\n\natomic_uint_least32_t g_sr_store_armed;\n'
+
+
+def _armed_word_source(directory: Path) -> str:
+    path = directory / "store_armed_word.c"
+    path.write_text(ARMED_WORD_C, encoding="utf-8")
+    return str(path)
+
+
 # Recorder switches a developer may have exported (the documented SR_FLIGHT*, SR_WATCH and
 # SR_TRACE* runtime switches). Every harness run starts without them and sets only what
 # its test arms, so an ambient trigger or watch never changes a bundle under test.
@@ -328,6 +341,7 @@ class RecorderBundleTests(unittest.TestCase):
                 *defines,
                 str(main_c),
                 "src/rt/flight_recorder.c",
+                _armed_word_source(tmp_path),
                 "-o",
                 str(exe),
             ],
@@ -562,6 +576,7 @@ int main(void) {
                         *extra_defines,
                         str(source),
                         "src/rt/flight_recorder.c",
+                        _armed_word_source(temp_path),
                         "-o",
                         str(executable),
                     ],
@@ -680,6 +695,7 @@ int main(void) {
                         *extra_defines,
                         str(source),
                         "src/rt/flight_recorder.c",
+                        _armed_word_source(temp_path),
                         "-o",
                         str(executable),
                     ],
@@ -909,7 +925,8 @@ class RecorderTriggerModeTests(unittest.TestCase):
             result = subprocess.run(
                 [COMPILER, "-std=c99", "-O0", "-Wall", "-Wextra", "-Werror", "-I", str(SRC_RT),
                  "-DSR_FLIGHT_RECORDER_LINKED", f'-DSR_BUILD_ID="{FAKE_COMMIT}"', *defines,
-                 str(source), "src/rt/flight_recorder.c", "-o", str(executable)],
+                 str(source), "src/rt/flight_recorder.c", _armed_word_source(cls.tmp),
+                 "-o", str(executable)],
                 cwd=ROOT, capture_output=True, text=True, timeout=COMPILE_TIMEOUT_S, check=False,
             )
             if result.returncode != 0:

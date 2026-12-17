@@ -2465,7 +2465,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         const char *online_line = model->achievements_enabled ? NULL
             : model->achievements_available
             ? NK_UI_STR(SETTINGS_ACHIEVEMENTS_OFF_PENDING_CONSENT)
-            : SCR_ONLINE_NOT_BUILT_LINE;
+            : SCR_ONLINE_OFF_UNTIL_ON_LINE;
         if (online_line != NULL) {
             nk_ui_text_role(ui, FLOW_ID_LEAD, online_line, NK_UI_TYPE_BODY_S, theme->warning);
         }
@@ -3462,9 +3462,13 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 }
             }
             if (model->notice != NULL && model->notice[0] != '\0') {
+                /* Shown whole, never cut: after Remove build tools on a moved tools folder the
+                   notice ends with the folder they are still in (#4562), the part the player
+                   acts on. A path wider than the card breaks across lines (nk_ui_text_break),
+                   and the card scrolls where the notice makes it taller than the window. */
                 NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);
                 nk_ui_text(ui, SET_ID_TEXT + 0xCCu,
-                           nk_ui_text_clamp(ui, model->notice, &text, inner - 32.0f, 2), &text);
+                           nk_ui_text_break(ui, model->notice, &text, inner - 32.0f), &text);
             }
             nk_ui_end_container(ui);
         }
@@ -3498,8 +3502,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                            of the PSP's Latin fonts, Cyrillic included (--latin-cyrillic-text
                            in mk/housekeeping.mk); the Japanese one lacks about 2,200 of the
                            PSP font's characters, all outside code page 932, and the Korean
-                           one 512, none of them Hangul. */
-                        NK_UI_STR(SETTINGS_PSP_FONTS_LEAD),
+                           one 512, none of them Hangul. A device copies the files to
+                           itself (#4031). */
+                        player_ui_host_is_pc(model->host)
+                            ? NK_UI_STR(SETTINGS_PSP_FONTS_LEAD)
+                            : NK_UI_STR(SETTINGS_PSP_FONTS_LEAD_DEVICE),
                         NK_UI_TYPE_BODY_S, theme->muted);
         if (model->font_summary != NULL && model->font_summary[0] != '\0') {
             nk_ui_text_role(ui, SET_ID_TEXT + 0xDDu, model->font_summary, NK_UI_TYPE_BODY_S,
@@ -3522,8 +3529,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                         NkUiTextStyle font = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
                         if (item >= model->font_line_count) break;
                         nk_ui_text(ui, (NkUiId)(SET_ID_TEXT + 0xE0u + (NkUiId)item),
-                                   nk_ui_text_clamp(ui, safe_text(model->font_lines[item], ""),
-                                                    &font, column, 1), &font);
+                                   safe_text(model->font_lines[item], ""), &font);
                     }
                     nk_ui_end_container(ui);
                 }
@@ -3543,12 +3549,17 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                          NK_UI_SPACE_3);
             row.padding_top = NK_UI_SPACE_1;
             if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_PSP_FONTS, NK_UI_STR(SETTINGS_GET_FONTS_FROM_MY_PSP),
-                                 NK_UI_BUTTON_PRIMARY)) {
+                /* Get fonts from my PSP looks for a PSP among a PC's drives
+                   (nk_font_find_psp_folder); a device has none it can read, so
+                   there Choose font files is the way in (#4031). */
+                const bool pc = player_ui_host_is_pc(model->host);
+                if (pc && nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_PSP_FONTS,
+                                       NK_UI_STR(SETTINGS_GET_FONTS_FROM_MY_PSP),
+                                       NK_UI_BUTTON_PRIMARY)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_PSP_FONTS);
                 }
                 if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_IMPORT_FONTS, NK_UI_STR(SETTINGS_CHOOSE_FONT_FILES),
-                                 0u)) {
+                                 pc ? 0u : NK_UI_BUTTON_PRIMARY)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_IMPORT_FONTS);
                 }
                 if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_REMOVE_FONTS, NK_UI_STR(SETTINGS_REMOVE_IMPORTED_FONTS),
