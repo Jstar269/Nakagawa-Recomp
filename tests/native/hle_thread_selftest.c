@@ -52571,6 +52571,8 @@ static void test_impose_language_mode_pair(void) {
 #define NID_SAS_SET_SIMPLE     0xcbcd4f79u
 #define NID_SAS_SET_NOISE      0xb7660a23u
 #define NID_SAS_REV_TYPE       0x33d4ab37u
+#define NID_SAS_REV_EVOL       0xd5a229c9u
+#define NID_SAS_REV_VON        0xf983b186u
 #define SAS_ERROR_ADDRESS      0x80420005u
 #define SAS_ERROR_VOICE_INDEX  0x80420010u
 #define SAS_ERROR_ADSR_MODE    0x80420013u
@@ -53836,6 +53838,73 @@ static void sas_with_mix_note_voice(CpuState *cpu, uint32_t core, uint32_t vag) 
 static uint32_t sas_with_mix_note_call(CpuState *cpu, uint32_t core, uint32_t out, int32_t left, int32_t right) {
     cpu->r[4] = core; cpu->r[5] = out; cpu->r[6] = (uint32_t)left; cpu->r[7] = (uint32_t)right;
     return sr_syscall(cpu, NID_SAS_CORE_WITH_MIX);
+}
+
+/* Capture each setter separately so a late note cannot pass for the first active request. A
+ * note names the missing reverb and what the output mode carries instead (`text`). */
+static void sas_check_reverb_text(CpuState *cpu, uint32_t core, uint32_t nid, uint32_t a1, uint32_t a2,
+                                  uint32_t result, int notes, const char *text, const char *description) {
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    char log[2048];
+    cpu->r[4] = core; cpu->r[5] = a1; cpu->r[6] = a2;
+    if (!hle_data_stderr_capture_begin(&capture, &saved_fd)) {
+        expect(0, "SAS reverb: capture stderr for the setter");
+        return;
+    }
+    uint32_t rc = sr_syscall(cpu, nid);
+    (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(rc == result && count_occurrences(log, "SAS_REVERB_UNMODELED") == notes &&
+           (!notes || (strstr(log, "SAS reverb is not played yet") && strstr(log, text))), description);
+}
+
+static void sas_check_reverb_call(CpuState *cpu, uint32_t core, uint32_t nid, uint32_t a1, uint32_t a2,
+                                  uint32_t result, int notes, const char *description) {
+    sas_check_reverb_text(cpu, core, nid, a1, a2, result, notes, "You hear the original sound.",
+                          description);
+}
+
+static void test_sas_reverb_first_active_request(void) {
+    CpuState cpu;
+    const uint32_t core = 0x08030000u;
+    reset_fixture(); sr_hle_init();
+
+    sas_test_init(&cpu, core, 0);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 0, 1, 0, 0, "SAS reverb: type off stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 9, 0, 0x80420020u, 0, "SAS reverb: invalid type rejected");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 0, 0, 0, 1, "SAS reverb: RevType activates right only");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 0, 0, 0, 0, "SAS reverb: repeated type stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 0, 0, 0, "SAS reverb: disable wet output");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 1, 0, 0, "SAS reverb: reactivation stays quiet");
+
+    /* LoadExec resets the guest's audio state within the same run. Do not use
+     * sas_test_init here: its test-only reset starts a new set of notes. */
+    sr_hle_loadexec_reset_guest_state();
+    cpu.r[7] = 0; cpu.r[8] = 44100;
+    sas_check_reverb_call(&cpu, core, NID_SAS_INIT, SAS_TEST_GRAIN, 32, 0, 0, "SAS reverb: init after LoadExec");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 1, 0, 0, 0, "SAS reverb: same run after LoadExec stays quiet");
+
+    sas_test_init(&cpu, core, 0);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 0, 0, 0, "SAS reverb: request dry only");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 8, 0, 0, 0, "SAS reverb: wet disabled stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 0, 1, 0, 1, "SAS reverb: RevVON activates wet only");
+
+    sas_test_init(&cpu, core, 0);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 0, 0, 0, 0, "SAS reverb: mute both sides");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 1, 0, 0, 0, "SAS reverb: zero wet volumes stay quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 1, 0x1001, 0x80420023u, 0,
+                          "SAS reverb: invalid wet volume rejected without a note");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 1, 0, 0, 1, "SAS reverb: RevEVOL activates left only");
+
+    /* Four-channel output asks for the effect too (#4575): the note says the sends come
+     * without reverb, and changing the output mode afterwards does not repeat it. */
+    sas_test_init(&cpu, core, 1);
+    sas_check_reverb_text(&cpu, core, NID_SAS_REV_TYPE, 2, 0, 0, 1,
+                          "Four-channel output gives the game its effect sends without reverb.",
+                          "SAS reverb: four-channel output reports the missing reverb");
+    sas_check_reverb_call(&cpu, core, NID_SAS_SET_OUTPUTMODE, 0, 0, 0, 0, "SAS reverb: switching to stereo stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 3, 0, 0, 0, "SAS reverb: stereo after the note stays quiet");
+    sr_hle_test_sas_reset();
 }
 
 static void test_sas_core_with_mix_reports_each_refusal_once(void) {
@@ -82063,6 +82132,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_noise_restarts_on_guest_reset();
     test_sas_core_with_mix_scales_caller_pcm();
     test_sas_core_with_mix_reports_each_refusal_once();
+    test_sas_reverb_first_active_request();
     test_sas_band_limited_resampling();
     test_sas_end_flags_refresh_per_cycle();
     test_sas_reinit_is_a_fresh_init();
