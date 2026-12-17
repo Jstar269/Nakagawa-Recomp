@@ -5884,21 +5884,12 @@ void player_app_drop_begin(PlayerApp *app) {
     app->drop_count = 0;
     app->drop_next = 0;
     app->drop_seen = 0;
+    app->drop_too_long = 0;
+    app->drop_long_name[0] = '\0';
+    app->drop_long_pending = false;
     app->drop_active = true;
     app->drop_notice[0] = '\0';
     app->drop_notice_visible = false;
-}
-
-/* Files past the queue's limit are counted in drop_seen but not kept. */
-void player_app_drop_add(PlayerApp *app, const char *path) {
-    if (!app || !path || !path[0]) return;
-    if (!app->drop_active) player_app_drop_begin(app);
-    app->drop_seen++;
-    if (app->drop_count < PLAYER_DROP_QUEUE_MAX &&
-        snprintf(app->drop_paths[app->drop_count], sizeof(app->drop_paths[0]), "%s", path) <
-            (int)sizeof(app->drop_paths[0])) {
-        app->drop_count++;
-    }
 }
 
 static const char *player_path_base_name(const char *path) {
@@ -5909,6 +5900,45 @@ static const char *player_path_base_name(const char *path) {
     return name;
 }
 
+/* A file name for a card: whole when it is at most 60 bytes, else its start and its end
+   joined by "...", so two long names that differ at the end still differ and the extension
+   stays. Each cut falls between UTF-8 characters, never inside one. out holds 64 bytes. */
+static void player_shorten_file_name(const char *name, char *out, size_t out_size) {
+    const size_t limit = 60u, tail_bytes = 24u;
+    size_t length = strlen(name);
+    size_t head;
+    const char *tail;
+    if (length <= limit) {
+        snprintf(out, out_size, "%s", name);
+        return;
+    }
+    tail = name + length - tail_bytes;
+    while (*tail && ((unsigned char)*tail & 0xC0u) == 0x80u) tail++;
+    head = limit - 3u - tail_bytes;
+    while (head > 0u && ((unsigned char)name[head] & 0xC0u) == 0x80u) head--;
+    snprintf(out, out_size, "%.*s...%s", (int)head, name, tail);
+}
+
+/* Files past the queue's limit are counted in drop_seen but not kept. A path that does not
+   fit a slot is counted apart and named, never cut short: a cut path would open another
+   file or none (#4737). */
+void player_app_drop_add(PlayerApp *app, const char *path) {
+    if (!app || !path || !path[0]) return;
+    if (!app->drop_active) player_app_drop_begin(app);
+    app->drop_seen++;
+    if (strlen(path) >= sizeof(app->drop_paths[0])) {
+        if (app->drop_too_long++ == 0u) {
+            player_shorten_file_name(player_path_base_name(path), app->drop_long_name,
+                                     sizeof(app->drop_long_name));
+        }
+        return;
+    }
+    if (app->drop_count < PLAYER_DROP_QUEUE_MAX) {
+        snprintf(app->drop_paths[app->drop_count], sizeof(app->drop_paths[0]), "%s", path);
+        app->drop_count++;
+    }
+}
+
 void player_app_drop_finish(PlayerApp *app) {
     size_t kept = 0;
     size_t skipped;
@@ -5916,7 +5946,11 @@ void player_app_drop_finish(PlayerApp *app) {
     char first_skipped[96] = "";
     if (!app || !app->drop_active) return;
     app->drop_active = false;
-    if (app->drop_seen <= 1u) return; /* a lone file takes the path it always has */
+    if (app->drop_seen <= 1u) {
+        /* A lone file takes the path it always has; one that cannot be taken says so. */
+        app->drop_long_pending = app->drop_too_long > 0u;
+        return;
+    }
     /* Keep the disc images in drop order; name the first file that is not one. */
     for (size_t i = 0; i < app->drop_count; i++) {
         if (player_path_looks_like_disc_image(app->drop_paths[i])) {
@@ -5929,7 +5963,8 @@ void player_app_drop_finish(PlayerApp *app) {
                      player_path_base_name(app->drop_paths[i]));
         }
     }
-    not_taken = app->drop_seen - app->drop_count; /* past the queue's limit */
+    /* past the queue's limit; the files whose path is too long are named on their own */
+    not_taken = app->drop_seen - app->drop_count - app->drop_too_long;
     skipped = app->drop_count - kept;
     app->drop_count = kept;
     app->drop_next = 0;
@@ -5938,7 +5973,10 @@ void player_app_drop_finish(PlayerApp *app) {
         const size_t cap = sizeof(app->drop_notice);
         size_t used = 0;
         used += (size_t)snprintf(out, cap, "%zu files were dropped.", app->drop_seen);
-        if (kept == 0) {
+        if (kept == 0 && app->drop_too_long > 0u) {
+            /* A file that could not be read may have been a disc image: do not say none was. */
+            used += (size_t)snprintf(out + used, cap - used, " Nothing was opened.");
+        } else if (kept == 0) {
             used += (size_t)snprintf(out + used, cap - used,
                                      " None is a disc image (.iso, .cso, .zso, .chd or .pbp), "
                                      "so nothing was opened.");
@@ -5955,6 +5993,14 @@ void player_app_drop_finish(PlayerApp *app) {
                                      skipped, skipped == 1 ? "" : "s",
                                      skipped == 1 ? "is" : "are", first_skipped,
                                      skipped > 1 ? " and more" : "");
+        }
+        if (app->drop_too_long == 1u && used < cap) {
+            used += (size_t)snprintf(out + used, cap - used,
+                                     NK_UI_STR(LIBRARY_DROP_LONG_PATH_ONE), app->drop_long_name);
+        } else if (app->drop_too_long > 1u && used < cap) {
+            used += (size_t)snprintf(out + used, cap - used,
+                                     NK_UI_STR(LIBRARY_DROP_LONG_PATH_MANY), app->drop_too_long,
+                                     app->drop_long_name);
         }
         if (not_taken > 0 && used < cap) {
             (void)snprintf(out + used, cap - used,
@@ -5977,6 +6023,9 @@ void player_app_drop_discard(PlayerApp *app, const char *reason) {
     app->drop_count = 0;
     app->drop_next = 0;
     app->drop_seen = 0;
+    app->drop_too_long = 0;
+    app->drop_long_name[0] = '\0';
+    app->drop_long_pending = false;
     app->drop_active = false;
     app->drop_notice[0] = '\0';
     app->drop_notice_visible = false;
@@ -5985,6 +6034,32 @@ void player_app_drop_discard(PlayerApp *app, const char *reason) {
         snprintf(app->drop_notice, sizeof(app->drop_notice),
                  "A game is being set up. Drop the file again when it has finished.");
         app->drop_notice_visible = true;
+    }
+}
+
+/* A lone dropped file with a path too long to read: say so the way the picker does for a
+   picked one, on the wizard's status line or the error card (#4737). */
+void player_app_drop_show_refusal(PlayerApp *app) {
+    char message[256];
+    if (!app || !app->drop_long_pending) return;
+    app->drop_long_pending = false;
+    snprintf(message, sizeof(message), NK_UI_STR(LIBRARY_DROP_LONG_PATH_BODY),
+             app->drop_long_name);
+    player_dev_log_add(app, "drop", "a dropped file's path is too long to read: not added");
+    if (app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SELECT_GAME) {
+        /* The step that shows the status line, where a picked file is refused the same way. */
+        player_app_wizard_reset_extraction(app);
+        app->wizard.iso_selected = false;
+        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
+                 "%.48s: %.200s", "DISC_PATH_TOO_LONG", message);
+    } else if (app->active_view == VIEW_SETUP_WIZARD) {
+        /* Any other step shows no status line, and its chosen disc stays: the card goes back
+           to the wizard. */
+        player_app_set_error(app, "DISC_PATH_TOO_LONG", NK_UI_STR(LIBRARY_DROP_LONG_PATH_TITLE),
+                             message, "Back", VIEW_SETUP_WIZARD);
+    } else {
+        player_app_set_error(app, "DISC_PATH_TOO_LONG", NK_UI_STR(LIBRARY_DROP_LONG_PATH_TITLE),
+                             message, "Choose another disc", VIEW_LIBRARY);
     }
 }
 
