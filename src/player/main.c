@@ -5870,11 +5870,7 @@ static void player_start_prerequisite_operation(PlayerApp *app) {
         &app->build_session, python_path, cli_path, data_root, log_dir,
         app->prerequisite_bootstrap_ready);
     if (result != NK_OK) {
-        player_app_prereq_fail(app,
-            app->build_session.failure_code[0] ? app->build_session.failure_code : "PREREQUISITE_FETCH_START_FAILED",
-            app->build_session.failure_boundary[0] ? app->build_session.failure_boundary :
-                "The build tool download could not start. Check that Nakagawa's data folder can be "
-                "written to, then try again.");
+        player_app_prereq_start_failed(app, &app->build_session);
         return;
     }
     app->prerequisite_fetcher_started = true;
