@@ -166,10 +166,11 @@ some keep running on a black screen.
 level, and nothing past the start of that level has been checked. Its Ace package is off by default, and the version
 that ships hasn't been measured at 60 updates a second ([what is known](docs/COMPATIBILITY.md#title-compatibility)).
 
-**Linux and Steam Deck** aren't supported: the only player release is for Windows. On Linux, hosted CI builds the
-runtime and the player and smoke-tests them without a display, but interactive play isn't supported
-([#306](https://github.com/Jstar269/Nakagawa-Recomp/issues/306)). Wine and Proton aren't supported platforms either
-([details](docs/SETUP.md#wine-and-proton)).
+**Linux** is Experimental: a release may carry a Linux x64 archive, from which one title has been built and run
+without a display; nobody has reported a window, sound or a controller on a real desktop yet
+([install it and what to check](docs/SETUP.md#linux-x64-archive-experimental),
+[#306](https://github.com/Jstar269/Nakagawa-Recomp/issues/306)). The **Steam Deck** is untested. Wine and Proton
+aren't supported platforms either ([details](docs/SETUP.md#wine-and-proton)).
 
 **Next:** `main` is the development line toward v0.1.0, and the
 [v0.1.0 milestone](https://github.com/Jstar269/Nakagawa-Recomp/milestone/3) lists the work planned for it.
@@ -294,7 +295,7 @@ in for the PSP's system software, graphics and sound. The player is written in C
 You need Windows 11 x64 with a Vulkan GPU, PowerShell 7.6+, MSYS2 UCRT64, CPython 3.15 (3.14 is also accepted), the
 Vulkan SDK and Git.
 [`docs/SETUP.md`](docs/SETUP.md#prerequisites) lists the exact packages and the setup steps. To develop on Linux,
-follow [`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md); interactive play isn't supported there.
+follow [`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md).
 
 A checkout of `main` is the development version, toward v0.1.0. To build the released version, check out the
 `v0.0.4` tag, whose player calls itself `0.0.4`.
