@@ -849,8 +849,8 @@ def build_tree_source(repo: Path) -> dict[str, android_sysroot.Entry]:
     return entries
 
 
-def sdl_headers(folder: Path, library: str, marker: str) -> dict[str, android_sysroot.Entry]:
-    """<*folder*>/<*library*>/*.h as `<library>/<name>.h`; *marker* must be one of them."""
+def sdl_headers(folder: Path, library: str, *markers: str) -> dict[str, android_sysroot.Entry]:
+    """<*folder*>/<*library*>/*.h as `<library>/<name>.h`; each of *markers* must be one of them."""
     headers = folder / library
     if not headers.is_dir():
         raise ToolchainError(f"{folder}: no {library}/ folder; pass the include folder that holds it")
@@ -859,8 +859,9 @@ def sdl_headers(folder: Path, library: str, marker: str) -> dict[str, android_sy
         if path.is_symlink() or not path.is_file():
             raise ToolchainError(f"{path}: not a regular file")
         entries[f"{library}/{path.name}"] = android_sysroot.Entry(path.read_bytes())
-    if f"{library}/{marker}" not in entries:
-        raise ToolchainError(f"{headers}: no {marker}; not the {library} headers")
+    for marker in markers:
+        if f"{library}/{marker}" not in entries:
+            raise ToolchainError(f"{headers}: no {marker}; not the {library} headers")
     return entries
 
 
@@ -868,7 +869,9 @@ def write_build_tree(out: Path, repo: Path, sdl3_include: Path, sdl3_ttf_include
     """Write build-tree.tar and sdl3-include.tar into *out*; returns {name: (file count, SHA-256)}."""
     source = build_tree_source(repo)
     sdl = {**sdl_headers(sdl3_include, "SDL3", "SDL_version.h"),
-           **sdl_headers(sdl3_ttf_include, "SDL3_ttf", "SDL_ttf.h")}
+           # Without SDL_textengine.h the title builds with no pause menu or dialog text
+           # (mk/build_common.mk, SDL3_TTF_AVAILABLE).
+           **sdl_headers(sdl3_ttf_include, "SDL3_ttf", "SDL_ttf.h", "SDL_textengine.h")}
     out.mkdir(parents=True, exist_ok=True)
     return {name: (len(entries), android_sysroot.write_archive(entries, out / name))
             for name, entries in ((BUILD_TREE_SOURCE, source), (BUILD_TREE_SDL, sdl))}

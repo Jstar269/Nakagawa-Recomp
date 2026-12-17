@@ -3198,7 +3198,8 @@ static void test_device_tools_found_only_together(void) {
     };
     static const char *const toolchain_files[] = {
         "build-tree/source/tools/nk_cli.py", "sdl3-include/SDL3/SDL_version.h",
-        "sdl3-include/SDL3_ttf/SDL_ttf.h", "sysroot/usr/include/stdio.h",
+        "sdl3-include/SDL3_ttf/SDL_ttf.h", "sdl3-include/SDL3_ttf/SDL_textengine.h",
+        "sysroot/usr/include/stdio.h",
         "clang-resource/include/stddef.h", "python/lib/python3.15/os.py",
     };
     for (size_t i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i) {

@@ -1131,12 +1131,15 @@ kept previous package (a failed or cancelled build leaves the old package as it 
 PC's. The build card's title says the build runs on this device and is Experimental, and its notes
 name the device and give no duration.
 
-The player offers the build only when every piece is there (`package_builder_build_available_here`
-in `src/player/package_builder.c`): every program above in the native library folder, and the
-build tree's `nk_cli.py`, both header folders, the sysroot, clang's resource folder and Python's
-library in the unpack. Without them (the default APK, a skipped or failed unpack) a game
-without a package offers no build on the device; it is built on a PC instead
-([Build the package on the PC](#build-the-package-on-the-pc-experimental)). A desktop has no bundled tool
+`package_builder_build_available_here` (`src/player/package_builder.c`) says whether every piece
+is there: every program above in the native library folder, and in the unpack the build tree's
+`nk_cli.py`, both header folders (`SDL3_ttf/SDL_textengine.h` among them), the sysroot, clang's
+resource folder and Python's library. The build takes the device route only then. Without them
+(the default APK, a skipped or failed unpack), BUILD PACKAGE stops with a named reason
+(`CLI_NOT_FOUND`, "Build tools not found") and the game is built on a PC instead
+([Build the package on the PC](#build-the-package-on-the-pc-experimental)); showing BUILD PACKAGE
+on a phone only when that function says yes is
+[#4869](https://github.com/Jstar269/nakagawa-recomp/issues/4869). A desktop has no bundled tool
 folder and is unchanged.
 
 Not yet measured: the build's time, memory and storage on a device, and its temperature. The build

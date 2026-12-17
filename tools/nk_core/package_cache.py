@@ -1055,6 +1055,24 @@ def _compiler_executable(
 OBJECT_COMPILER_PROGRAMS: tuple[str, ...] = ("cc1", "as")
 COMPILER_PROGRAMS: tuple[str, ...] = (*OBJECT_COMPILER_PROGRAMS, "ld")
 
+# A driver that is a launcher, by its file name, and the programs it starts from its own
+# folder. The on-device C compiler (#4900) is android/toolchain/nk_ld_launcher.c shipped as
+# libnk_cc.so: it starts libnk_clang.so, which links through libnk_ld.so and libnk_lld.so,
+# so the launcher's own bytes say nothing about the compiler or the linker. An APK update
+# that replaces either must recompile the native package, so each is named by its hash.
+LAUNCHED_PROGRAMS: dict[str, tuple[str, ...]] = {
+    "libnk_cc.so": ("libnk_clang.so", "libnk_ld.so", "libnk_lld.so"),
+}
+
+
+def _launched_programs(driver: Path) -> list[str]:
+    """``name:sha256`` of each program the launcher *driver* starts (none for a compiler)."""
+    parts = []
+    for name in LAUNCHED_PROGRAMS.get(driver.name, ()):
+        program = driver.parent / name
+        parts.append(f"{name}:{sha256_file(program)}" if program.is_file() else f"{name}:unavailable")
+    return parts
+
 
 def _compiler_query(executable: str, argument: str, env: Mapping[str, str]) -> str | None:
     try:
@@ -1111,7 +1129,7 @@ def compiler_identity(
     if not path.is_file():
         return f"{selected}:unavailable"
     version = _compiler_query(executable, "-dumpfullversion", env) or "unavailable"
-    parts = [f"{path.name}:{sha256_file(path)}", f"version={version}"]
+    parts = [f"{path.name}:{sha256_file(path)}", f"version={version}", *_launched_programs(path)]
     parts.extend(_compiler_program(executable, program, env) or f"{program}:unavailable"
                  for program in COMPILER_PROGRAMS)
     return "|".join(parts)
@@ -2475,7 +2493,8 @@ def object_compiler_identity(
         return None
     if completed.returncode != 0:
         return None
-    parts = [f"{Path(executable).name}:{sha256_file(Path(executable))}", completed.stderr.strip()]
+    parts = [f"{Path(executable).name}:{sha256_file(Path(executable))}", completed.stderr.strip(),
+             *_launched_programs(Path(executable))]
     for program in OBJECT_COMPILER_PROGRAMS:
         identity = _compiler_program(executable, program, env)
         if identity is None:

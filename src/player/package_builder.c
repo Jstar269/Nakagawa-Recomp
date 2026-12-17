@@ -2468,7 +2468,9 @@ bool package_builder_device_tools_at(const char *tool_dir, const char *toolchain
         device_tool_join(tools.sdl3_include, sizeof(tools.sdl3_include), toolchain_dir,
                          "sdl3-include") &&
         device_tool_file(scratch, sizeof(scratch), tools.sdl3_include, "SDL3/SDL_version.h") &&
-        device_tool_file(scratch, sizeof(scratch), tools.sdl3_include, "SDL3_ttf/SDL_ttf.h");
+        device_tool_file(scratch, sizeof(scratch), tools.sdl3_include, "SDL3_ttf/SDL_ttf.h") &&
+        device_tool_file(scratch, sizeof(scratch), tools.sdl3_include,
+                         "SDL3_ttf/SDL_textengine.h");
     if (!ok || strlen(tool_dir) >= sizeof(tools.sdl3_libdir)) return false;
     memcpy(tools.sdl3_libdir, tool_dir, strlen(tool_dir) + 1);
     *out = tools;

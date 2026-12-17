@@ -950,7 +950,11 @@ round-trip them, and cover the newer-file refusal for the versions they use.
 the package (`cc1`, `as`, `ld`, as `-print-prog-name` resolves them), with no
 paths: a binutils update replaces the assembler and linker without touching the
 driver, and now recompiles the native package (generated C is reused), while an
-unchanged toolchain at another path keeps the key. `runtime_source_digest` covers
+unchanged toolchain at another path keeps the key. A driver that is a launcher also
+names, by content hash, the programs it starts beside it: on a device, `libnk_cc.so`
+starts `libnk_clang.so`, which links through `libnk_ld.so` and `libnk_lld.so`
+(`LAUNCHED_PROGRAMS` in `tools/nk_core/package_cache.py`), so an app update that
+replaces the compiler or the linker recompiles the native package too. `runtime_source_digest` covers
 what a package is compiled from: `src/rt`, `src/core`, the overlay's UI library
 `src/ui`, the third-party headers those include (`third_party/clay`, `stb`,
 `portable-snippets`), the `Makefile` and its `mk/*.mk` fragments. The player's own

@@ -1418,7 +1418,7 @@ TREE_OUT = (
     "docs/README.md", "docs/cleanroom/other.md", "assets/music/a.ogg", "assets/redump/a.zip",
     "android/app/build.gradle.kts", ".github/workflows/ci.yml", "build/x.c", "place_game_here/g.iso",
 )
-SDL_HEADERS = {"SDL3": ("SDL.h", "SDL_version.h"), "SDL3_ttf": ("SDL_ttf.h",)}
+SDL_HEADERS = {"SDL3": ("SDL.h", "SDL_version.h"), "SDL3_ttf": ("SDL_ttf.h", "SDL_textengine.h")}
 
 
 class BuildTreeTests(unittest.TestCase):
@@ -1513,8 +1513,9 @@ class BuildTreeTests(unittest.TestCase):
     def test_the_sdl_archive_holds_the_headers_of_both_libraries(self) -> None:
         written = self._run()
         names = self._names(self.out / "sdl3-include.tar")
-        self.assertEqual(sorted(names), ["SDL3/SDL.h", "SDL3/SDL_version.h", "SDL3_ttf/SDL_ttf.h"])
-        self.assertEqual(written["sdl3-include.tar"][0], 3)
+        self.assertEqual(sorted(names), ["SDL3/SDL.h", "SDL3/SDL_version.h",
+                                         "SDL3_ttf/SDL_textengine.h", "SDL3_ttf/SDL_ttf.h"])
+        self.assertEqual(written["sdl3-include.tar"][0], 4)
 
     def test_the_install_record_is_the_one_the_installed_player_reads(self) -> None:
         import package_notices
@@ -1575,6 +1576,13 @@ class BuildTreeTests(unittest.TestCase):
     def test_sdl_headers_must_be_where_they_are_named(self) -> None:
         with self.assertRaisesRegex(toolchain.ToolchainError, "no SDL3/ folder"):
             toolchain.write_build_tree(self.out, self.repo, self.root / "nowhere", self.root / "inc")
+        # The text engine's header too: without it the title has no pause menu or dialog text.
+        textengine = self.root / "inc" / "SDL3_ttf" / "SDL_textengine.h"
+        kept = textengine.read_bytes()
+        textengine.unlink()
+        with self.assertRaisesRegex(toolchain.ToolchainError, "no SDL_textengine.h"):
+            self._run()
+        textengine.write_bytes(kept)
         (self.root / "inc" / "SDL3_ttf" / "SDL_ttf.h").unlink()
         with self.assertRaisesRegex(toolchain.ToolchainError, "no SDL_ttf.h"):
             self._run()
