@@ -211,6 +211,9 @@ bool input_settings_set_scope(InputSettingsState *state, const char *disc_id);
  */
 bool input_settings_toggle_scope(InputSettingsState *state, const char *disc_id);
 
+/* Toggle the on-screen pad in the mapping being edited. */
+void input_settings_toggle_touch_pad(InputSettingsState *state);
+
 /**
  * @brief True when the state is editing a per-disc mapping rather than the
  * global one.

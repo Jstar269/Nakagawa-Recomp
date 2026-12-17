@@ -2668,13 +2668,26 @@ The Vulkan runtime (`src/rt/gpu_sdl3vk/`) includes an opt-in in-game performance
     the game's frame rate. It used to be the overlay's "FPS" line.
   - **VBlank Rate**: Cadence of the scheduler's VBlank ticks in Hertz.
   - **Audio Status**: Whether the host audio stream is actively producing output (`Active` vs. `Inactive`).
+  - **Updates begun** (active Ace timing package): `Updates begun 1234  20.567 s` pairs the cumulative number of
+    logic updates started at the package's update boundary with elapsed host seconds since the run began. The line
+    appears only after the first observed update start. Data-only packages without an update boundary never show it.
+    The count never decreases within one program: it is kept wider than the package's 32-bit counter, so the
+    counter's wrap after 4294967295 updates adds one like any other update. A real reset to zero after counting
+    starts stays visible. The clock keeps running through pauses and loads. Toggling F3 resets neither value. To
+    measure updates per real second in a clip, subtract the first count from the second and divide by the difference
+    in seconds. Use two samples from the same run without a counter reset between them. A load alone does not reset
+    the displayed count.
   - **60 FPS logic** (enhancement builds only): when a 60 Hz logic package runs below 57 updates per second for
     three seconds, a red `60 FPS logic: <n>/s - SLOWED` line appears, also with the HUD off: then as a chip under
     Ace Mode's speed readout when the in-game UI is up, or in a box of its own at the top left without it
     ([ENHANCEMENT_CONTRACT.md section 9.5](ENHANCEMENT_CONTRACT.md#95-update-boundary-gating-counts-logic-updates)).
 - **Timing and Performance Guarantees**:
   - Reuses the low-overhead counters already tracked by `SR_PERF`; no parallel measurement system or polling thread is introduced.
-  - When disabled, overhead is a single branch check (`if (s_hud_enabled && ...)`), executing zero extra Vulkan commands and performing zero extra GPU work.
+  - When disabled, the presenter's overhead is a single branch check (`if (s_hud_enabled && ...)`), executing zero extra Vulkan commands and performing zero extra GPU work.
+  - The update count is published continuously, also while the HUD is off, so it is current the moment F3 opens:
+    with an active timing package that has an update boundary, every update start costs one comparison, one
+    increment and one atomic 64-bit store on the guest thread, F3 on or off. Its share of a real game frame is
+    unmeasured. Without such a package an update start publishes nothing.
   - When enabled, host-side drawing renders text onto an SDL3 surface after the guest frame is composed and copies it directly into the swapchain staging buffer, guaranteeing zero impact on guest-visible timing or emulation clocks.
   - Snapshot captures (`SR_FBSNAP` / visual evidence capture) capture the pristine guest framebuffer before the presentation blit, keeping automated tests and snapshots free of HUD artifacts.
 
@@ -2726,8 +2739,8 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   (`SR_PADSCRIPT`) and `SR_EXIT_AT_VBLANK`; `record.json` says `PASS` and `recording.mkv` holds picture
   and sound ([Recording a video of a run](#recording-a-video-of-a-run)).
 - **Find the first GE draw where Vulkan departs from the software GE.** Build with
-  `mingw32-make ge-replay`, then run `build/ge_replay.exe <capture.ngef> --first-bad-draw` on a GE
-  capture. It replays draw prefixes through both renderers in one process and compares every colour
+  `mingw32-make ge-replay`, then run `build/<game>/ge_replay.exe <capture.ngef> --first-bad-draw` on a
+  GE capture. It replays draw prefixes through both renderers in one process and compares every colour
   target, depth buffer and block-transfer destination the prefix used. It prints
   `GE_FIRST_BAD_DRAW result=NO_DIFFERENCE`, or `result=FIRST_BAD_DRAW index=N` followed by a
   `GE_FBD_DRAW` line with that draw's command-list address and GE state, one `GE_FBD_REGION` line
@@ -2749,7 +2762,8 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   executed Vulkan mutants and the overlapping-blend capture (#2109): a known difference on the
   snapshot destination-read path, `NO_DIFFERENCE` on the interlock path. `--dst-read
   snapshot|interlock` picks the path for a replay (`SR_GPU_DST_READ`, `src/rt/gpu_sdl3vk/README.md`).
-  `ge_replay --write-synthetic <path> [basic|overlap|wide|past|narrow|empty|many|deep|stall]` writes those captures.
+  `ge_replay --write-synthetic <path> [basic|overlap|wide|past|narrow|empty|many|deep|stall]` writes those
+  captures.
   The selftest also replays the `stall` capture with the software GE, which needs no Vulkan device: a
   list that stops at a stall address, goes on when the address moves and is left stalled in front of
   stale words must replay as the same two runs and the frame the live GE drew.
@@ -2821,25 +2835,25 @@ rebuild its images ([#2138](https://github.com/Jstar269/nakagawa-recomp/issues/2
 `gpu-capture-selftest` checks a 960x544 recording against a separate FSR 1 pass's output, byte for
 byte). As in the window, FSR 1 only enlarges: a recording no larger than the picture uses the
 scaling mode. `record.json` names the scaling that made each picture, not the setting that asked
-for it: `"filter"` is `anime4k` for a CPU-presented frame the movie upscaler
-(`SR_MOVIE_UPSCALE=anime4k`) doubled once or twice, then FSR 1 took it to the recording's size unless the
-doubled picture was already that size; `fsr1`; `sharp` (a nearest prescale to a whole multiple, then a linear
-shrink); `nearest` (one nearest-neighbour blit, which is what any mode draws at an exact multiple
-such as 960x544, and what `integer` draws when a multiple fits); `linear` (one linear blit, as
+for it: `"filter"` is `anime4k` for a CPU-presented frame, or a GE frame showing a decoded movie, that the
+movie upscaler (`SR_MOVIE_UPSCALE=anime4k`) doubled once or twice, then FSR 1 took it to the recording's size
+unless the doubled picture was already that size; `fsr1`; `sharp` (a nearest prescale to a whole multiple,
+then a linear shrink); `nearest` (one nearest-neighbour blit, which is what any mode draws at an exact
+multiple such as 960x544, and what `integer` draws when a multiple fits); `linear` (one linear blit, as
 `bilinear` draws at other sizes and every mode draws when the recording is smaller than the
 picture); `none` (a picture at its own size, as the CPU presenters record); or `mixed` when the
 written frames were made in more than one way. `"filter_frames"` counts the written frames by
 filter. When the recording's FSR 1 pass cannot be made, the log says so once and each frame is
-named by the scaling mode's blits. `gpu-capture-selftest` checks the name at 960x544, at a
-letterboxed 1000x600 and at a shrinking 320x180, in each mode. It is a clean capture:
-no host overlay reaches it, neither the HUD and its frame-rate readout nor the player's notices nor
-the pause overlay. `SR_VIDEOREC_SIZE=3840x2160` records 4K whatever the window's size. The CPU
+named by the scaling mode's blits. `gpu-capture-selftest` checks the name in each mode at 960x544 and at
+a letterboxed 1000x600, and with `sharp`, `integer` and FSR 1 at a shrinking 320x180. It is a clean
+capture: no host overlay reaches it, neither the HUD and its frame-rate readout nor the player's notices
+nor the pause overlay. `SR_VIDEOREC_SIZE=3840x2160` records 4K whatever the window's size. The CPU
 presenters (GDI, offscreen) record their 480x272 frame.
 
 The game's own frame rate is kept beside the picture instead, so footage of a 60 Hz presentation
 still says how many frames the game drew: `frames.csv` gives each video frame's count of guest flips
 (`sceDisplaySetFrameBuf` changes; Ace Mode's in-between pictures are not flips), `logic.srt` gives
-one subtitle per 60 frames (`game 29.9 fps (30 frames)`), and `record.json` gives the total.
+one subtitle per 60 frames (`game 30.0 fps (30 frames)`), and `record.json` gives the total.
 
 The folder receives `video.mkv` (FFV1, piped to FFmpeg's standard input), `audio.wav`, `frames.csv`
 (one row per frame: VBLANK, guest time, whether it is a `new` picture, a `repeat` or a `gap`, and its
