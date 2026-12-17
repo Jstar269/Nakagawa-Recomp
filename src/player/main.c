@@ -8872,6 +8872,14 @@ static void player_pad_event(PlayerRun *run, const SDL_Event *event) {
     }
 }
 
+/* Whether a pad button event comes from a device that is not the selected one. */
+static bool player_pad_button_is_stale(const PlayerRun *run, const SDL_Event *event) {
+    if (event->type != SDL_EVENT_GAMEPAD_BUTTON_DOWN && event->type != SDL_EVENT_GAMEPAD_BUTTON_UP)
+        return false;
+    return nk_pad_event_is_stale(run->gamepad ? SDL_GetGamepadID(run->gamepad) : 0,
+                                 event->gbutton.which);
+}
+
 /* Select a controller, start the background jobs and draw the first frame. */
 static void player_loop_start(PlayerRun *run) {
     PlayerApp *app = &run->app;
@@ -9122,7 +9130,10 @@ static void player_frame_events(PlayerRun *run) {
                with a controller attached. */
             if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED)
                 player_pad_event(run, &event);
-            if (!player_dispatch_ui_event(app, run->next_ui, run->window, &run->running,
+            /* A press or release queued by a device that lost the selection (a remote the
+               controller just replaced) is dropped: it is no one's input now (#4517). */
+            if (!player_pad_button_is_stale(run, &event) &&
+                !player_dispatch_ui_event(app, run->next_ui, run->window, &run->running,
                                           &close_request_handled_in_batch,
                                           &event)) {
                 switch (event.type) {

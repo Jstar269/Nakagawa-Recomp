@@ -1391,6 +1391,24 @@ class LauncherControllerSelectionWiringSourceTests(unittest.TestCase):
         self.assert_has(added, r"player_pad_rescan\(run, id\);",
                         "losing the chosen pad no longer chooses among the pads left")
 
+    def test_a_press_queued_by_the_replaced_device_is_dropped(self) -> None:
+        """#4517: nk_pad_event_is_stale (test_input_profile.c) is the rule; the launcher must
+        apply it to every pad button event before the event reaches the UI."""
+        main = _c_code("src/player/main.c")
+        stale = _c_function_body(main, "player_pad_button_is_stale")
+        self.assert_has(stale, r"SDL_EVENT_GAMEPAD_BUTTON_DOWN\s*&&\s*event->type\s*!=\s*"
+                               r"SDL_EVENT_GAMEPAD_BUTTON_UP\)\s*return false;",
+                        "the stale check no longer covers both the press and the release")
+        self.assert_has(stale, r"nk_pad_event_is_stale\(run->gamepad \? SDL_GetGamepadID\(run->gamepad\) "
+                               r": 0,\s*event->gbutton\.which\)",
+                        "the stale check no longer compares the event's device with the selected pad")
+        events = _c_function_body(main, "player_frame_events")
+        self.assert_has(events, r"if \(!player_pad_button_is_stale\(run, &event\) &&\s*"
+                                r"!player_dispatch_ui_event\(",
+                        "a button event from the replaced device still reaches the launcher")
+        self.assertEqual(main.count("player_dispatch_ui_event("), 2,
+                         "the launcher dispatches events somewhere the stale check does not guard")
+
 
 class LegacyRendererSourceTests(unittest.TestCase):
     """The old renderer is gone (#2071): nk_ui is the launcher, with no switch back."""
