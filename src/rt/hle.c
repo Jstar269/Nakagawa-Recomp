@@ -10,8 +10,13 @@
 
 /* *
  * The PRX import table maps each .sceStub.text stub to a (library, NID); tools/imports.py
- * resolves it and the codegen emits sr_syscall(s, NID) in each stub. A handler reads its
- * arguments from $a0-$a3 (and the stack for further args) and returns the $v0 value.
+ * resolves it and the codegen emits sr_syscall(s, NID) in each stub. Arguments follow the MIPS
+ * EABI the PSP uses. The 32-bit integer and pointer slots are $a0-$a3, then $t0-$t3
+ * (stack_arg in hle_internal.h), then the stack from $sp+0. A 64-bit argument takes an aligned
+ * register pair, low word first, skipping a slot only when alignment needs it: sceIoLseek reads
+ * fd from $a0, the offset from $a2/$a3 and whence from $t0. Float arguments arrive in $f12
+ * onward and take no integer slot (sceFontSetResolution). A handler returns the $v0 value; it
+ * writes the high word of a 64-bit result to $v1, and a float result to $f0, itself.
  *
  * The kernel object identifiers (thread/block UIDs) and allocation addresses PPSSPP returns
  * come from its own boot-time allocators, so they are not reproducible here without simulating
@@ -4874,7 +4879,8 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
         {
             const char *nm = sr_nid_name(nid);
             fprintf(stderr, "HLE: unimplemented nid 0x%08x (%s) (thread uid 0x%x)\n"
-                            "     -> add a handler in src/rt/hle.c: sr_hle_register(0x%08xu, \"%s\", h_...);\n",
+                            "     -> add a handler in its subsystem's src/rt/hle_<subsystem>.c: "
+                            "sr_hle_register(0x%08xu, \"%s\", h_...);\n",
                     nid, nm ? nm : "unknown", sched_current_uid(), nid, nm ? nm : "sceUnknown");
             hle_record_unsupported_import_stop(nid, nm);
         }
