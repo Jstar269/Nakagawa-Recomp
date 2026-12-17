@@ -21219,7 +21219,8 @@ static struct {
     uint32_t bits[ACE_SMOOTH_HUD_WORDS];
 } s_ahc;
 
-static void *ace_hud_cell_show(void *cmd, void *src, int *w, int *h) {
+static void *ace_hud_cell_show(void *cmd, void *src, int *w, int *h, const struct OskHitMap **keyboard) {
+    (void)keyboard;
     (void)cmd; (void)w; (void)h;
     const AceSmoothAux *aux = ace_hud_take((VkImage)src);
     s_ahc.calls++;

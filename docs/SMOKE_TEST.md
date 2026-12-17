@@ -76,26 +76,26 @@ moves or deletes it.
 ### Step 7: Encrypted executables are refused by name
 
 1. Use one of the project's synthetic encrypted test files if you have one. Don't use a retail ISO for this public smoke test.
-2. Check that the game card and checklist report `ENCRYPTED_EXECUTABLE` (or `ENCRYPTED_MODULE`) and name `%LOCALAPPDATA%\Nakagawa\data\titles\<DISC_ID>\decrypted`, and that nothing is written to that folder.
+2. Check that the game card and checklist say in plain words that Nakagawa couldn't decrypt the game's program (or one of its program files), name `%LOCALAPPDATA%\Nakagawa\data\titles\<DISC_ID>\decrypted` as the folder for a decrypted copy from your own disc, and that nothing is written to that folder. The cards use plain words, not codes such as `ENCRYPTED_EXECUTABLE` or `ENCRYPTED_MODULE` ([#1280](https://github.com/Jstar269/nakagawa-recomp/issues/1280)).
 3. If the showcase image is the only one you have, record this step as **NOT RUN**: its plain program file doesn't go through the encrypted path.
 
 **Expected result:** Pass when the encrypted test file stops with the named message. The command-line build doesn't decrypt anything; the player decrypts when it checks a disc ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)).
 
 ### Step 8: BUILD PACKAGE and prerequisite consent
 
-1. With `PATH` limited to the Windows system folders, select the showcase game and click **BUILD PACKAGE**.
+1. With `PATH` limited to the Windows system folders, select a game that has no package yet and click **BUILD PACKAGE**. A showcase demo doesn't offer it: its package is already built in the `demos` folder beside the player, so its page shows **PLAY**. Use a synthetic test image that isn't a showcase demo; if the showcase images are the only ones you have, record this step as **NOT RUN**.
 2. **From the release ZIP** (a `prereqs/` folder beside `bin/`): check that no consent card appears and that nothing is downloaded. The build checks the bundled tools against the pinned manifest and uses them ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)). Go on to item 4.
-3. **From a source build** (no `prereqs/` folder): check that one consent card lists every missing prerequisite, with its version, source, download size and licence, and the total, before anything is downloaded ([#547](https://github.com/Jstar269/nakagawa-recomp/pull/547)). Choose **DOWNLOAD** and watch the progress for each item. The player downloads only the pinned entries in its manifest, from their official HTTPS sources, checks each one's size and SHA-256, installs them into the isolated user profile, and then carries on with the build.
+3. **From a source build** (no `prereqs/` folder): check that one consent card appears before anything is downloaded: it lists the first missing prerequisites, each with its version, source, download size and licence, says how many more there are, and gives the total for all of them ([#547](https://github.com/Jstar269/nakagawa-recomp/pull/547)). Choose **DOWNLOAD** and watch the progress for each item. The player downloads only the pinned entries in its manifest, from their official HTTPS sources, checks each one's size and SHA-256, installs them into the isolated user profile, and then carries on with the build.
 4. Watch the four stages (Preflight, Extract, Compile, Package), the time taken, the output log and the final package check. Cancel one build with **CANCEL BUILD** (or `Esc`), check that you are back in the library, then build again and let it finish.
 
-**Expected result:** From the release ZIP, BUILD PACKAGE starts with no consent card and no network connection and passes its package check. From a source build on a clean `PATH`, the full consent list appears before anything is downloaded. After you agree, each pinned download checks out, the install shows its progress, and BUILD PACKAGE carries on and passes its package check. Cancelling returns you to the library, and the second build finishes. A game or prerequisite that isn't supported stops on a card that names it ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)).
+**Expected result:** From the release ZIP, BUILD PACKAGE starts with no consent card and no network connection and passes its package check. From a source build on a clean `PATH`, the consent card with the total for every missing prerequisite appears before anything is downloaded. After you agree, each pinned download checks out, the install shows its progress, and BUILD PACKAGE carries on and passes its package check. Cancelling returns you to the library, and the second build finishes. A game or prerequisite that isn't supported stops on a card that names it ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)).
 
 ### Step 9: Play the generated package
 
 1. On the showcase game's page, click **PLAY** once the package has passed its check.
 2. Watch the game window and check that the demo reaches its first screen and answers its documented controls.
 
-**Expected result:** Pass if the player starts the checked package from your user data, the demo shows frames, and anything unsupported stops with a named message instead of hanging or pretending to work. This proves the synthetic route only; it doesn't qualify any commercial game ([#309](https://github.com/Jstar269/nakagawa-recomp/issues/309)).
+**Expected result:** Pass if the player starts the checked package (for a showcase demo, from the `demos` folder beside the player; for a game you built yourself, from your user data), the demo shows frames, and anything unsupported stops with a named message instead of hanging or pretending to work. This proves the synthetic route only; it doesn't qualify any commercial game ([#309](https://github.com/Jstar269/nakagawa-recomp/issues/309)).
 
 ### Step 10: Error card wording
 
@@ -112,7 +112,7 @@ moves or deletes it.
 4. Press `F3` again.
 5. Press `Esc` (or `F1`, or the controller's Guide button), wait a few seconds, then hold a button the game reacts to and press `Esc` again while still holding it.
 
-**Expected result:** Pass if `F3` shows an in-game overlay with live performance numbers from `SR_PERF` (frames per second shown, frame time in ms, VBlank rate, audio status), and pressing `F3` again hides it without affecting the game. The pause passes if the game stops on its last frame under a dark layer with its sound held, the held button does nothing in the game until you let go and press it again, and the game then carries on where it stopped.
+**Expected result:** Pass if `F3` shows an in-game overlay with live performance numbers from `SR_PERF` (game frames per second, VBlanks per frame, presents per second, VBlank rate and audio status), and pressing `F3` again hides it without affecting the game. The pause passes if the game stops on its last frame under a dark layer with its sound held, the held button does nothing in the game until you let go and press it again, and the game then carries on where it stopped.
 
 ### Step 12: Quit
 

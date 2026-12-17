@@ -254,6 +254,9 @@ void dispatch_from_host(CpuState *s, uint32_t entry) {{
 int sr_trace_open(const char *path, const char *title, uint32_t entry) {{ (void)path; (void)title; (void)entry; return 0; }}
 void sr_trace_close(void) {{ g_trace_close_calls++; }}
 void gui_init(const char *title) {{ (void)title; }}
+/* #4545: gui_init refused the display (the "display_refused" mode sets it). */
+static int g_display_refused = 0;
+int gui_display_refused(void) {{ return g_display_refused; }}
 /* Headless title-acceptance seam (gui.c, sched.c): this harness never requests an acceptance launch. */
 int gui_headless_acceptance_requested(void) {{ return 0; }}
 int gui_headless_acceptance_ready(void) {{ return 0; }}
@@ -280,6 +283,9 @@ const SrPauseHost *sr_sched_pause_host = NULL;
 void sr_audio_pause_enter(void) {{}}
 void sr_audio_pause_leave(void) {{}}
 int sr_audio_pause_script_ready(void) {{ return 1; }}
+/* A held window pump stops and restarts the device (#4335); no device here. */
+int sr_audio_host_hold(void) {{ return 0; }}
+int sr_audio_host_release(void) {{ return 1; }}
 /* No audio backend in this harness: Ace Mode's peak=limit is refused (driver.c never confirms it). */
 int sr_audio_set_true_peak_limiter(int on) {{ (void)on; return 0; }}
 int sr_audio_true_peak_stats(uint64_t *pushes_wide, uint64_t *frames_wide, uint64_t *frames_limited,
@@ -783,6 +789,35 @@ int main(int argc, char **argv) {{
         return result;
     }}
 
+    if (strcmp(mode, "display_refused") == 0) {{
+        /* #4545: a window launch (--gui) whose display gui_init refused ends with status 2
+         * before the game starts: no scheduler run, no audio open, no guest instruction, and the
+         * run's ordered teardown once. "usable": the same launch on a display gui_init took runs
+         * the game. */
+        if (argc < 4) return 134;
+        g_display_refused = strcmp(argv[3], "refused") == 0;
+        char *argv_fake[] = {{
+            "driver", "--image", argv[2], "0x08000000", "0x08000010", "none", "none", "--gui"
+        }};
+        int result = driver_main(8, argv_fake);
+        if (g_display_refused) {{
+            if (g_sched_runs != 0 || g_audio_init_calls != 0 ||
+                g_audio_init_calls_at_guest_start >= 0 || g_gui_shutdown_calls != 1 ||
+                g_trace_close_calls != 1) {{
+                fprintf(stderr, "refused display: %d scheduler run(s), %d audio open(s), guest "
+                                "started %d, gui_shutdown %d, sr_trace_close %d (want 0, 0, 0, "
+                                "1, 1)\\n", g_sched_runs, g_audio_init_calls,
+                        g_audio_init_calls_at_guest_start >= 0, g_gui_shutdown_calls,
+                        g_trace_close_calls);
+                return 135;
+            }}
+        }} else if (g_sched_runs != 1) {{
+            fprintf(stderr, "usable display: %d scheduler run(s), want 1\\n", g_sched_runs);
+            return 136;
+        }}
+        return result;
+    }}
+
     if (strcmp(mode, "audio_open_sched") == 0) {{
         /* #2361: the scheduler path opens the host audio device once, after the scheduler
          * thread is raised (sched_preempt_timer_start), before the guest's first instruction,
@@ -1120,6 +1155,17 @@ int main(int argc, char **argv) {{
                     self.assertEqual(audio_sched.returncode, 0,
                                      f"open fails={fails} {restart}: "
                                      f"{audio_sched.stderr}{audio_sched.stdout}")
+            # 6c'. #4545: a window launch whose display gui_init refused (no picture mode the
+            # window can show the game, its pause menu and its HUD in) ends with status 2 before
+            # the game starts, after the run's ordered teardown; on a usable display the same
+            # launch runs the game and ends as a normal run.
+            for display, status in (("refused", 2), ("usable", 0)):
+                with self.subTest(display=display):
+                    shown = subprocess.run(
+                        [str(exe), "display_refused", str(sample_img), display],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    self.assertEqual(shown.returncode, status, shown.stderr + shown.stdout)
             # 6d. A scheduler run whose module_start thread could not be created ran no guest
             # thread: the driver ends it with status 2, never as a run that returned (exit 0).
             no_entry_env = os.environ.copy()

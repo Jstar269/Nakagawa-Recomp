@@ -51,6 +51,8 @@ void sr_register_all(void);
 extern void sr_audio_pause_enter(void);
 extern void sr_audio_pause_leave(void);
 extern int sr_audio_pause_script_ready(void);
+extern int sr_audio_host_hold(void);
+extern int sr_audio_host_release(void);
 extern int sr_audio_init(void);
 /* Ace Mode's peak=limit (#2137): the host audio backend's true-peak limiter (audio_sdl3.c). */
 extern int sr_audio_set_true_peak_limiter(int on);
@@ -73,6 +75,8 @@ static SrPauseHost s_driver_pause_host = {
     .audio_leave = sr_audio_pause_leave,
     .script_ready = sr_audio_pause_script_ready,
     .busy_reason = gui_pause_busy_reason,
+    .audio_hold = sr_audio_host_hold,
+    .audio_release = sr_audio_host_release,
 };
 
 /* A scheduler run that ends without the guest ending it stops at the scheduler's next
@@ -973,6 +977,13 @@ have_image:;
         sr_driver_boot_event("BOOT_EVENT phase=headless_acceptance status=FAIL reason=window_presenter_unavailable");
         driver_run_teardown();
         return SR_HEADLESS_ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE;
+    }
+    /* The display offers no picture mode the game window can show the game, its pause menu and
+     * its HUD in (#4545): gui_init named the stop, and no other window is taken in its place, so
+     * the run ends here, before the game's first instruction, with a failure status. */
+    if (gui_requested && gui_display_refused()) {
+        driver_run_teardown();
+        return driver_run_end(2, "the display offers no picture mode the game window can use");
     }
     /* An acceptance launch ends the scheduler once its requested frames were presented; a
      * quit or a finished GE capture ends it the same way, at a scheduler boundary. */

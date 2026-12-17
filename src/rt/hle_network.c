@@ -2003,6 +2003,12 @@ typedef struct AdhocSockSlot {
     unsigned rx_head;
     unsigned rx_count;
     uint32_t queued_bytes;
+    /* PDP receive counts for this socket since it was created, reported when it closes (#4740):
+     * datagrams that reached it, and those it dropped because they did not fit bufsize bytes
+     * (what the game asked for) or because all ADHOC_PDP_QUEUE_SLOTS slots were in use. */
+    uint32_t rx_arrived;
+    uint32_t rx_drop_full;
+    uint32_t rx_drop_slots;
 } AdhocSockSlot;
 
 static struct {
@@ -2024,20 +2030,50 @@ static void adhoc_free_rx_q(AdhocSockSlot *sk) {
     sk->queued_bytes = 0u;
 }
 
+/* A datagram the socket could not hold is counted on the socket and never reaches the game, as
+ * on a PSP and in PPSSPP. The first drop on a socket is logged with its sizes, then again as its
+ * count reaches 10, 100, 1000 and so on, so a long run says it is still losing datagrams without
+ * a line per loss; adhoc_pdp_report_socket gives the total when the socket closes. */
+static void adhoc_pdp_note_drop(AdhocSockSlot *sk, uint32_t len, int slots_full) {
+    if (slots_full) sk->rx_drop_slots++;
+    else sk->rx_drop_full++;
+    const uint32_t dropped = sk->rx_drop_full + sk->rx_drop_slots;
+    uint32_t step = 1u;
+    while (step <= dropped / 10u) step *= 10u;
+    if (dropped != step) return;
+    fprintf(stderr,
+            "HLE: PDP socket port %u has dropped %u datagram(s) of %u so far; the latest was %u "
+            "bytes and %s (queued=%u bytes in %u datagram(s), bufsize=%u, the size the game "
+            "asked for); a PSP drops what does not fit, the total is logged when the socket "
+            "closes\n",
+            (unsigned)sk->lport, dropped, sk->rx_arrived, len,
+            slots_full ? "all queue slots were in use" : "did not fit the buffer",
+            sk->queued_bytes, sk->rx_count, sk->bufsize);
+}
+
+/* One line when the socket has dropped anything: how many of the datagrams that reached it, and
+ * why. Called as the socket closes (a delete, Term, or the process ending). */
+static void adhoc_pdp_report_socket(const AdhocSockSlot *sk) {
+    if (sk->type != ADHOC_SOCK_PDP) return;
+    const uint32_t dropped = sk->rx_drop_full + sk->rx_drop_slots;
+    if (dropped == 0u) return;
+    fprintf(stderr,
+            "HLE: PDP socket port %u closed: %u of %u received datagram(s) dropped (%u did not fit "
+            "its %u-byte buffer, %u found all %u queue slots in use)\n",
+            (unsigned)sk->lport, dropped, sk->rx_arrived, sk->rx_drop_full, sk->bufsize,
+            sk->rx_drop_slots, (unsigned)ADHOC_PDP_QUEUE_SLOTS);
+}
+
 static void adhoc_pdp_queue_datagram(AdhocSockSlot *sk, const uint8_t mac[6], uint16_t port,
                                      const void *data, uint32_t len) {
     /* PPSSPP pdpQueueDatagram (Core/HLE/sceNetAdhoc.cpp:951-961): drop datagrams that do not
-     * fit in the socket's receive buffer rather than stalling the queue or transport. */
+     * fit in the socket's receive buffer rather than stalling the queue or transport. The
+     * buffer is the size the game passed to sceNetAdhocPdpCreate, in bytes, as in PPSSPP. */
     if (!sk || sk->type != ADHOC_SOCK_PDP) return;
-    if ((uint64_t)sk->queued_bytes + (uint64_t)len > (uint64_t)sk->bufsize ||
-        sk->rx_count >= ADHOC_PDP_QUEUE_SLOTS) {
-        static int pdp_drop_logged;
-        if (!pdp_drop_logged) {
-            pdp_drop_logged = 1;
-            fprintf(stderr,
-                    "HLE: PDP socket port %u dropped %u-byte datagram (queued=%u bufsize=%u)\n",
-                    (unsigned)sk->lport, len, sk->queued_bytes, sk->bufsize);
-        }
+    sk->rx_arrived++;
+    const int too_big = (uint64_t)sk->queued_bytes + (uint64_t)len > (uint64_t)sk->bufsize;
+    if (too_big || sk->rx_count >= ADHOC_PDP_QUEUE_SLOTS) {
+        adhoc_pdp_note_drop(sk, len, !too_big);
         return;
     }
     uint8_t *copy = len ? malloc(len) : NULL;
@@ -2168,6 +2204,7 @@ static void adhoc_close_slot_internal(int id) {
             (void)t->ops->ptp_close(t, sk->transport_handle);
         }
     }
+    adhoc_pdp_report_socket(sk);
     adhoc_free_rx_q(sk);
     memset(sk, 0, sizeof(*sk));
     sk->transport_handle = -1;
@@ -3839,9 +3876,12 @@ static uint32_t h_NetAdhocMatchingCreate(CpuState *s) {
 static uint32_t matching_start_impl(int id, int evth_pri, int evth_stack, int inth_pri,
                                     int inth_stack, int32_t optlen, uint32_t opt_ptr) {
     if (!s_matching.inited) return SCE_NET_ADHOC_MATCHING_ERROR_NOT_INIT;
-    if (evth_stack < 0x100 || inth_stack < 0x100)
-        return SCE_NET_ADHOC_MATCHING_ERROR_STACKSIZE_TOO_SHORT;
-    (void)evth_pri;
+    /* No stack size check here: sceNetAdhocMatchingStart takes the sizes as given (Hot Shots
+     * Tennis passes an input-thread stack of 0); only Start2 refuses a small one, before this.
+     * The one matching thread delivers the events, so it takes the event thread's priority and
+     * stack, as PPSSPP's does; the input thread's are not used. */
+    (void)inth_pri;
+    (void)inth_stack;
     MatchContext *ctx = match_find_ctx(id);
     if (!ctx) return SCE_NET_ADHOC_MATCHING_ERROR_INVALID_ID;
     if (ctx->running) return SCE_NET_ADHOC_MATCHING_ERROR_IS_RUNNING;
@@ -3872,7 +3912,7 @@ static uint32_t matching_start_impl(int id, int evth_pri, int evth_stack, int in
     ctx->last_hello = 0u;
     ctx->last_ping = sched_vtime_us();
     const uint64_t packed = ((uint64_t)(ctx - s_matching.ctx) << 32) | (uint64_t)ctx->ctx_gen;
-    ctx->thread_uid = sched_create_service_thread("SceNetAdhocMatch", inth_pri, (uint32_t)inth_stack,
+    ctx->thread_uid = sched_create_service_thread("SceNetAdhocMatch", evth_pri, (uint32_t)evth_stack,
                                                   matching_thread_body, (void *)(uintptr_t)packed);
     if (ctx->thread_uid >= 0x80000000u) {
         adhoc_close_slot_internal(ctx->pdp_id);
@@ -4238,6 +4278,17 @@ uint32_t sr_hle_test_match_events_dropped(void) {
         if (s_matching.ctx[i].used) n += s_matching.ctx[i].ev_dropped;
     }
     return n;
+}
+/* The PDP receive counts of socket id: datagrams that reached it, and those it dropped for lack of
+ * buffer bytes and for lack of queue slots. Returns 0 when id names no PDP socket; see #4740. */
+int sr_hle_test_adhoc_pdp_counts(int id, uint32_t *arrived, uint32_t *drop_full,
+                                 uint32_t *drop_slots) {
+    const AdhocSockSlot *sk = adhoc_sock_get(id);
+    if (!sk || sk->type != ADHOC_SOCK_PDP) return 0;
+    if (arrived) *arrived = sk->rx_arrived;
+    if (drop_full) *drop_full = sk->rx_drop_full;
+    if (drop_slots) *drop_slots = sk->rx_drop_slots;
+    return 1;
 }
 int sr_hle_test_net_inited(void) { return s_netlib.inited; }
 uint32_t sr_hle_test_net_pool_uid(void) { return s_netlib.pool_uid; }

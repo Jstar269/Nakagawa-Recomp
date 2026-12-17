@@ -134,7 +134,8 @@ struct NkUi {
     bool pointer_hover;
     bool pointer_sent;          /* this frame's events already told Clay */
     NkUiId hover_id;
-    float press_travel;         /* how far a held pointer has scrolled since the press */
+    float press_x;              /* where the pointer went down, to tell a drag from a click */
+    float press_y;
     /* Scroll containers: the ones this frame opens, the ones the last layout
        held (Clay's scrolling and the wheel work on those), the innermost one
        open now, the wheel notches this frame's events gave them, and whether
@@ -343,9 +344,15 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
             ui->pointer_hover = true;
             nk_ui_send_pointer(ui);
             focused = press || release ? nk_ui_pointer_target(ui) : 0u;
+            if (!press && !release && event->down && ui->pointer_press_id != 0u &&
+                hypotf(event->x - ui->press_x, event->y - ui->press_y) > NK_UI_DRAG_SLOP) {
+                /* The pointer moved far enough while held: a drag, never a click. */
+                ui->pointer_press_id = 0u;
+            }
             if (press) {
                 ui->pointer_press_id = focused;
-                ui->press_travel = 0.0f;
+                ui->press_x = event->x;
+                ui->press_y = event->y;
                 if (focused != 0u && nk_ui_focus_set(ui->focus_graph, focused)) {
                     nk_ui_bind_activations(ui, i, focused);
                     ui->focused = focused;
@@ -711,13 +718,9 @@ void nk_ui_begin(NkUi *ui, double now_s) {
                                                ui->wheel_notches * NK_UI_WHEEL_NOTCH_PX,
                                                (float)ui->frame_delta_s);
         ui->scroll_moving = moved > 0.0f;
+        /* The page's own scrolling (a focus ring brought into view under a press) is not the
+           pointer's travel: a drag is the pointer moving past NK_UI_DRAG_SLOP while held. */
         ui->wheel_notches = 0.0f;
-        if (ui->pointer_down) {
-            ui->press_travel += moved;
-            if (ui->press_travel > NK_UI_DRAG_SLOP) {
-                ui->pointer_press_id = 0u;
-            }
-        }
         /* Focus that moved into a scroll container brings its control into view. */
         while (nk_ui_focus_take_scroll(ui->focus_graph, &request)) {
             nk_ui_clay_scroll_to(ui->clay, request.scroller, request.scroll_y);
@@ -1266,6 +1269,104 @@ const char *nk_ui_text_break(NkUi *ui, const char *text, const NkUiTextStyle *st
         cursor = word_end;
     }
     if (out == NULL) return shown;
+    out[used] = '\0';
+    /* What the breaks did not take goes back to the block, as nk_ui_frame_text does. */
+    ui->text_block->used -= cap - (used + 1u);
+    return out;
+}
+
+const char *nk_ui_text_break_path(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                                  float max_width) {
+    const char *shown;
+    char *out;
+    size_t length;
+    size_t cap;
+    size_t used = 0u;
+    size_t start = 0u;
+    if (ui == NULL || !ui->frame_open || text == NULL) return "";
+    shown = nk_ui_frame_text(ui, text);
+    if (style == NULL || !(max_width > 0.0f) || shown[0] == '\0') return shown;
+    length = strlen(shown);
+    /* Each break adds one byte, so the breaks take at most one byte per input byte. */
+    if (length > (SIZE_MAX - 1u) / 2u) return shown;
+    cap = 2u * length + 1u;
+    out = nk_ui_frame_bytes(ui, cap);
+    if (out == NULL) {
+        nk_ui_fail(ui, NK_UI_ERROR_FRAME_TEXT, "FRAME_TEXT_FULL",
+                   "No memory was left for the frame's text.");
+        return "";
+    }
+    while (start < length) {
+        size_t line_end;
+        size_t fits;
+        size_t cut;
+        bool after_separator = false;
+        if (shown[start] == '\n') {
+            out[used++] = '\n';
+            ++start;
+            continue;
+        }
+        line_end = start;
+        while (line_end < length && shown[line_end] != '\n') ++line_end;
+        if (nk_ui_measure_logical(ui, style, shown + start, line_end - start) <= max_width) {
+            memcpy(out + used, shown + start, line_end - start);
+            used += line_end - start;
+            start = line_end;
+            continue;
+        }
+        /* The longest byte prefix of this line that fits, on a character boundary. */
+        fits = start;
+        {
+            size_t over = line_end;
+            for (;;) {
+                size_t mid = fits + (over - fits) / 2u;
+                while (mid > fits && ((unsigned char)shown[mid] & 0xC0u) == 0x80u) --mid;
+                if (mid == fits) {
+                    mid = fits + 1u;
+                    while (mid < over && ((unsigned char)shown[mid] & 0xC0u) == 0x80u) ++mid;
+                    if (mid >= over) break;
+                }
+                if (nk_ui_measure_logical(ui, style, shown + start, mid - start) <= max_width) {
+                    fits = mid;
+                } else {
+                    over = mid;
+                }
+            }
+        }
+        cut = fits;
+        /* Break after the last separator that fits, unless the next line would start
+           with a space. */
+        for (size_t at = fits; at > start; --at) {
+            char c = shown[at - 1u];
+            if ((c == '/' || c == '\\' || c == '_' || c == '-' || c == '.') &&
+                shown[at] != ' ') {
+                cut = at;
+                after_separator = true;
+                break;
+            }
+        }
+        if (!after_separator) {
+            /* No separator to break at: break inside a word where neither side of the
+               cut is a space, so every space stays between two drawn characters. */
+            size_t at;
+            cut = fits > start ? fits : start + 1u;
+            while (cut < line_end && ((unsigned char)shown[cut] & 0xC0u) == 0x80u) ++cut;
+            if (cut >= line_end) cut = line_end;
+            for (at = cut; at > start; --at) {
+                if (((unsigned char)shown[at] & 0xC0u) != 0x80u &&
+                    shown[at - 1u] != ' ' && shown[at] != ' ') {
+                    cut = at;
+                    break;
+                }
+            }
+        }
+        if (cut <= start) cut = start + 1u;
+        if (cut > line_end) cut = line_end;
+        memcpy(out + used, shown + start, cut - start);
+        used += cut - start;
+        out[used++] = '\n';
+        start = cut;
+    }
     out[used] = '\0';
     /* What the breaks did not take goes back to the block, as nk_ui_frame_text does. */
     ui->text_block->used -= cap - (used + 1u);

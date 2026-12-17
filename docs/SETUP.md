@@ -657,7 +657,9 @@ and Microsoft ends support for both 7.4 and 7.5 on 2026-11-10.
 [Issue #337](https://github.com/Jstar269/nakagawa-recomp/issues/337) records the
 source inventory and the cross-version test evidence (every PowerShell-backed test passed on
 7.4, 7.5 and 7.6). Scripts treat empty and absent environment values alike. The doctor and each
-script's `#requires -Version 7.6` header refuse an older line.
+script's `#requires -Version 7.6` header refuse an older line. The one exception is
+`tools/copy_build_assets.ps1`, which requires only 5.1 because the build runs it under Windows
+PowerShell 5.1 ([Which PowerShell](#prerequisites)).
 
 The environment doctor is the executable form of this contract:
 
@@ -679,6 +681,11 @@ bundled `prereqs\msys64\ucrt64` folder and removes `VK_SDK_PATH`, so the title b
 ZIP's own Vulkan headers and loader import library whether or not a Vulkan SDK is installed. A ZIP
 whose `prereqs` folder lacks `include\vulkan\vulkan.h` or `lib\libvulkan-1.dll.a` is refused with
 `PREREQUISITE_BUNDLE_INVALID` naming the missing file.
+
+On Windows, when **BUILD PACKAGE** puts the per-user download's `bin` first on the build child's
+`PATH`, it uses that download's Vulkan headers and loader import library, even from a source
+checkout. The player sets `VULKAN_SDK` to `<data folder>\prerequisites\msys64\ucrt64` and removes
+`VK_SDK_PATH` in the child only. A checkout using your own toolchain inherits both variables unchanged.
 
 ## 1. Install the core toolchain
 
@@ -1192,7 +1199,7 @@ Nakagawa Font Copy is a small PSP app built from this project's source in `src/p
 Before you connect the PSP by USB for any step below, make sure your firmware's USB device setting (if it has one) is on **Memory Stick**.
 
 1. Build the app with the PSPSDK (`make -C src/psp_companion`; see [PSPDEV integration](PSPDEV_LOCAL_VERIFICATION.md)), then copy `src/psp_companion/build/EBOOT.PBP` to `PSP/GAME/NAKAGAWAFONTS/EBOOT.PBP` on the Memory Stick. Releases do not include the app.
-2. On the PSP, open **Game > Memory Stick > Nakagawa Font Copy** and press **X**. The app copies every `.pgf` file in `flash0:/font` and checks each copy against the original, then says how many fonts it copied. Running it again replaces the copies.
+2. On the PSP, open **Game > Memory Stick > Nakagawa Font Copy** and press **X**. The app copies every `.pgf` file in `flash0:/font` and checks each copy against the original, then says how many fonts it copied. Running it again keeps each copy that still matches the PSP's file (same size and SHA-256) and copies the rest again.
 3. Leave the app, connect the PSP to your PC with a USB cable, and turn on **Settings > USB Connection** on the PSP. The Memory Stick appears on the PC as a drive. If the drive shows folders such as `font`, `kd` and `vsh` instead of `PSP`, it is the PSP's system storage, not the Memory Stick: don't change anything on it. Eject it, press **O** on the PSP, and set the USB device setting back to **Memory Stick**.
 4. In the player, open **Settings**, then **PSP FONTS**, and choose **GET FONTS FROM MY PSP**: the player finds the Memory Stick's `NAKAGAWA\fonts` folder and imports it. You can instead choose **CHOOSE FONT FILES**, open that folder and pick its `.pgf` files. From a terminal, `python tools/nk_cli.py fonts import <drive>:\NAKAGAWA\fonts` does the same, with your PSP's drive letter in place of `<drive>`.
 5. When the import is done, eject the drive on the PC (right-click it in File Explorer, or select it and press Shift+F10, then choose **Eject**). Then press **O** on the PSP to end the USB connection.
@@ -1271,7 +1278,25 @@ To verify that system fonts are in place:
 
 ## 3. Build
 
-The public checkout's end-to-end display build and player launch is:
+**Quick start.** A checkout of `main` is the development version, toward v0.1.0. To build the released version, check out the
+`v0.0.4` tag, whose player calls itself `0.0.4`.
+
+1. Get the source and build the player from its folder:
+   `git clone https://github.com/Jstar269/Nakagawa-Recomp.git`, then `cd Nakagawa-Recomp`, then
+   `mingw32-make player`.
+2. Start `build\nakagawa_player.exe`, then drag a game's `.iso` into the window or choose **START SETUP WIZARD**.
+   Later games go in through the **Add a disc image you own** tile in the library.
+3. The player checks the disc. If the game's code is encrypted, Nakagawa decrypts your own disc on your PC into that
+   game's folder. If a file can't be decrypted, the player names it and the reason, and you can add a decrypted copy
+   from your own disc instead.
+4. Press **BUILD PACKAGE**, then **PLAY**. If your PC doesn't have the build tools yet, consent once and the player
+   downloads the exact versions it needs.
+
+The release ZIP includes two showcase demos that need no game files. From a checkout,
+`mingw32-make player showcase` builds them, and the player lists them on its own. On Windows this needs WSL 2 and
+PSPDEV ([steps](#showcase-demos-on-windows-wsl-2-and-pspdev)).
+
+**The display smoke build.** The public checkout's end-to-end display build and player launch is:
 
 ```powershell
 $env:Path = "C:\msys64\ucrt64\bin;$env:Path"
@@ -1312,7 +1337,7 @@ python tools/nk_cli.py build-package <disc_id>
 
 This extracts the plaintext executable (or automatically uses `EBOOT.elf` and guest PRXs from `<user data>/titles/<DISC_ID>/decrypted/`), runs the build pipeline, stages runtime assets, and promotes the package to `<user data>/packages/<DISC_ID>/`. The native player (`build/nakagawa_player.exe`) discovers, validates, and launches packages from that directory ([#297](https://github.com/Jstar269/nakagawa-recomp/issues/297)). An explicit `--module-dir <directory>` can be passed when modules are located elsewhere. When a manifest reads BSS metadata from the disc's `~PSP` executable header (`bss_metadata_source: "psp-header"`), `build-package` extracts it directly from the disc image into `cache/packages/<DISC_ID>/selected.psp` and verifies the `~PSP` magic, so `--psp-header` is only needed if the file on the disc lacks that header.
 
-The built package ships its required guest modules inside `<package>/modules/` (copied under their manifest names), and the launcher sets `SR_MODULE_DIR` to `<package>/modules` so launches are self-contained without external dependencies. A run begins at the title's resolved run entry (`run_entry`: a declared `runtime_bindings.fallback_entry`, else `executable.entry`), ensuring that titles requiring a fallback entry point start there across both the native player and CLI launchers. Re-adding an already imported disc in the library preserves its completed staging and extraction state (`player_merge_readded_game`) when the disc ID, version, and image size match. `build-package` always builds with the public runtime backends; PGD-protected game data remains unavailable at run time ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). The private-backend mode (`PUBLIC_SAFE=0`) was retired on 2026-10-25, and `make` refuses it.
+The built package ships its required guest modules inside `<package>/modules/` (copied under their manifest names), and the launcher sets `SR_MODULE_DIR` to `<package>/modules` so launches are self-contained without external dependencies. A run begins at the title's resolved run entry (`run_entry`: a declared `runtime_bindings.fallback_entry`, else `executable.entry`), ensuring that titles requiring a fallback entry point start there across both the native player and CLI launchers. Re-adding an already imported disc in the library preserves its completed staging and extraction state (`player_merge_readded_game`) when the disc ID, version, and image size match. `build-package` always builds with the public runtime backends; PGD-protected game data remains unavailable at run time. The private-backend mode (`PUBLIC_SAFE=0`) was retired on 2026-10-25, and `make` refuses it.
 
 Package work is content-addressed below `<user data>/cache/packages/<DISC_ID>/`; the cache key covers executable bytes, analyzer/codegen semantics, codegen options, generated-code/runtime ABI epochs, compiler identity/target, and native flags. An unchanged key reuses the validated runtime package. A compatible native/runtime change reuses generated C from the separate AOT-stage cache, while compiled objects remain in the bounded object-key cache. New package schema v3 installs omit compiler intermediates but still validate every retained file through `completion-manifest.json`; the player continues to check v2 packages with their original generated-object list. The builder writes and verifies the manifest before an atomic directory promotion; same-volume installs share package files with their cache entry by hard link. Damage to a hard-linked installed artifact also invalidates that cache copy, so the next build verifies the AOT stage and rebuilds from the current inputs. The full contract and rebuild-component names are in [`RUNTIME_PACKAGING_ARCHITECTURE.md`](RUNTIME_PACKAGING_ARCHITECTURE.md#6-private-content-addressed-cache-contract-316).
 
@@ -1778,11 +1803,9 @@ it needs all of the following:
   even to check its version ([#3749](https://github.com/Jstar269/nakagawa-recomp/issues/3749)).
   Without one of their own, BUILD PACKAGE offers the download and **Report a problem**
   says that Python isn't available. A source checkout keeps the full search.
-- PowerShell. The unpacking of the downloaded Python archive (`Expand-Archive`)
-  uses PowerShell 7 (`pwsh`) when it is installed and otherwise the built-in
-  Windows PowerShell 5.1, so nothing needs installing; `NK_POWERSHELL` names a
-  specific one. The asset-copy step uses `powershell.exe` (5.1) through
-  `POWERSHELL` in the `Makefile`.
+- PowerShell for the asset-copy step, which uses `powershell.exe` (5.1) through
+  `POWERSHELL` in the `Makefile`. Windows' own `tar.exe` (in `System32`) unpacks the
+  downloaded Python archive, so nothing needs installing for either.
 
 A release folder can carry the pinned prerequisites itself, in `prereqs/` beside `bin/` and
 `source/` ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)). BUILD PACKAGE
@@ -2026,8 +2049,10 @@ The update check asks GitHub's public Releases API which versions of
 Updates page then shows this version, the newest one (pre-releases count), the release page link and the
 first lines of its notes. **DOWNLOAD** first fetches the release's `.sha256` file and its two signatures,
 `.sha256.minisig` and the post-quantum `.sha256.minisig2` (three small files from the same hosts), and checks
-both signatures with the project's two update-signing public keys, which are built into the player
-([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)). Only then does it fetch the Windows ZIP, and it keeps the
+both signatures with the project's two update-signing public keys ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)),
+which a build embeds from `assets/update_signing_key.pub` and `assets/update_signing_key_pq.pub` when those files
+are present at build time (committing them is an owner step, tracked in
+[#2743](https://github.com/Jstar269/nakagawa-recomp/issues/2743)). Only then does it fetch the Windows ZIP, and it keeps the
 ZIP in the `downloads` folder of Nakagawa's data folder (`%LOCALAPPDATA%\Nakagawa\data\downloads`) only
 if its SHA-256 matches that signed checksum file, and GitHub's own checksum of the ZIP when GitHub lists
 one; on any mismatch the file is deleted. A release without both signatures, a signature that doesn't
@@ -2179,10 +2204,9 @@ which Git for Windows rejects, so that mode scanned nothing on Windows. C format
 `.clang-format` but is not currently an automatic pre-commit hook. Mypy 2.4.1 is a shared check for
 the issue #1391 import/VFPU scope. Before this work, the full `tools/` scan used
 `python -m mypy --no-incremental --no-error-summary --no-pretty --python-version 3.15 --platform linux --explicit-package-bases tools`
-and reported 353 errors in 120 modules. The full-tree per-module ratchet remains in
-`tools/mypy_baseline.json`; its entries outside the clean scope are existing typing debt, not
-suppressed errors. The current full-tree residual is 133 errors in 48 modules; their per-module
-counts are listed in `tools/mypy_baseline.json` and remain guarded by that ratchet. The clean scope
+and reported 353 errors in 120 modules. The full-tree per-module ratchet in
+`tools/mypy_baseline.json` now records zero errors, so `python tools/mypy_baseline.py` fails on any
+new error in `tools/`. The clean scope
 directly checks `tools/verify_vfpu_provenance.py`,
 `tools/hle_manifest.py`, `tools/psp_import_table.py`, `tools/import_audit_gate.py`,
 `tools/vfpu_fuzz_gen.py`, `tools/test_import_audit.py`, `tools/test_hle_manifest.py`,

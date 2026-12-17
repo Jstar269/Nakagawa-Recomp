@@ -1578,6 +1578,143 @@ def twin_refusal(build_dir: Path) -> int:
     return 0
 
 
+# The display-refusal title (#4545): the display-smoke title's own runtime objects, driver.c and its
+# main included, linked with this guest instead of the recompiled one, and with
+# vkGetPhysicalDeviceSurfaceFormatsKHR wrapped (mk/smoke_gates.mk): the game window's surface
+# answers every count with one entry and every read with that one entry, B8G8R8A8_SRGB, and
+# VK_INCOMPLETE, so its format list grows on every read and the usable UNORM pair is never reached.
+# Nothing else in the runtime changes. A window launch must then refuse the display by name and
+# end before the game's first instruction: no GDI window, no run without a window.
+DISPLAY_REFUSAL_TITLE_STEM = "display-refusal-title"
+DISPLAY_REFUSAL_STOP = "BOOT_EVENT phase=stop reason=semantic-boundary boundary=display-unsupported"
+
+
+def display_refusal_title_source() -> str:
+    """The C guest of the display-refusal title, registered at the display-smoke entry."""
+    return f"""// Written by tests/fixtures/display_smoke/generate.py (display-refusal-title); do not edit.
+#include "recomp.h"
+
+#include <stdio.h>
+#include <vulkan/vulkan.h>
+
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkGetPhysicalDeviceSurfaceFormatsKHR(
+    VkPhysicalDevice device, VkSurfaceKHR surface, uint32_t *count, VkSurfaceFormatKHR *formats);
+
+/* Every call is said on stderr, so a run on a host with no Vulkan window (which never asks) is
+   told apart from one whose window was refused. */
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkGetPhysicalDeviceSurfaceFormatsKHR(
+    VkPhysicalDevice device, VkSurfaceKHR surface, uint32_t *count, VkSurfaceFormatKHR *formats) {{
+    (void)device;
+    (void)surface;
+    fprintf(stderr, "DISPLAY_REFUSAL_TITLE surface_formats=%s\\n", formats ? "read" : "count");
+    if (!formats) {{
+        *count = 1u;
+        return VK_SUCCESS;
+    }}
+    if (*count < 1u) return VK_INCOMPLETE;
+    formats[0].format = VK_FORMAT_B8G8R8A8_SRGB;
+    formats[0].colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    *count = 1u;
+    return VK_INCOMPLETE;
+}}
+
+/* The game's first instruction: a run that gets here started the game. */
+static void display_refusal_entry(CpuState *s) {{
+    printf("DISPLAY_REFUSAL_TITLE guest_started=1\\n");
+    fflush(stdout);
+    s->r[2] = 0;
+    s->pc = s->r[31];
+}}
+
+void sr_register_all(void) {{
+    sr_exec_span_reset();
+    (void)sr_exec_span_register(0x{ENTRY:08x}u, 0x{ENTRY + 8:08x}u);
+    sr_register(0x{ENTRY:08x}u, display_refusal_entry);
+}}
+"""
+
+
+def display_refusal_title(out: Path) -> int:
+    """Write the display-refusal title's C guest (mk/smoke_gates.mk compiles and links it)."""
+    write_if_changed(out, display_refusal_title_source().encode("ascii"))
+    return 0
+
+
+def display_refusal(build_dir: Path) -> int:
+    """Start the display-refusal title in a window, as the player starts a game (#4545).
+
+    The window's surface format list grows on every read (the title's wrap), so the presenter can
+    decide no pair: the launch must end with status 2 and one display-unsupported stop event,
+    before the game's first instruction and before any window is ready, and never fall back to
+    the GDI window or to no window. A host with no Vulkan device or window never reads the list
+    (the run is another presenter's): NOT_RUN, as on hosted CI's display-smoke legs; a Vulkan
+    window that opened without the wrap reading its list fails, since the route tested nothing.
+    """
+    build_dir = build_dir.resolve()
+    executable = (build_dir / f"{DISPLAY_REFUSAL_TITLE_STEM}.exe").resolve()
+    if not executable.exists():
+        executable = (build_dir / DISPLAY_REFUSAL_TITLE_STEM).resolve()
+    image_path = (build_dir / f"{ARTIFACT_STEM}_image.bin").resolve()
+    command = [str(executable), "--image", str(image_path), f"0x{BASE:08x}", f"0x{ENTRY:08x}",
+               "none", "none", "--sched", "--gui"]
+    env = os.environ.copy()
+    # The window is this route's: nothing else may choose the presenter or end the run.
+    for key in ("SR_DISC_ID", "SR_RECORD", "SR_REPLAY", "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES",
+                "SR_VIDEOREC_DIR", "SR_TEX_DUMP", "SR_VIDEO", "SR_UI_ROOT", "SR_EXIT_AT_VBLANK",
+                "SR_PADSCRIPT", "SR_PAUSE_SCRIPT", "SR_GE_CAPTURE_FRAME", "SR_GPU_GE", "SR_ACE",
+                "SR_OFFSCREEN", "SR_QUIET"):
+        env.pop(key, None)
+    with tempfile.TemporaryDirectory(prefix="display-smoke-display-", dir=build_dir) as temp:
+        events_path = Path(temp) / "boot.events"
+        env.update({
+            "SDL_AUDIO_DRIVER": "dummy",
+            "SDL_AUDIODRIVER": "dummy",
+            "SR_WINDOW_HIDDEN": _window_hidden(),
+            "SR_BOOT_EVENT_FILE": str(events_path),
+        })
+        completed = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True,
+                                   timeout=120, check=False)
+        events = events_path.read_text(encoding="utf-8") if events_path.is_file() else ""
+    output = completed.stdout + completed.stderr
+    stem = build_dir / DISPLAY_REFUSAL_TITLE_STEM
+    write_if_changed(Path(f"{stem}.stdout.log"), completed.stdout.encode("utf-8"))
+    write_if_changed(Path(f"{stem}.stderr.log"), completed.stderr.encode("utf-8"))
+    write_if_changed(Path(f"{stem}.events.log"), events.encode("utf-8"))
+    reads = output.count("DISPLAY_REFUSAL_TITLE surface_formats=read")
+    if reads == 0 and "phase=window_ready backend=vulkan" in events:
+        sys.stderr.write(output + events)
+        raise RuntimeError("a Vulkan window opened without reading its surface formats through the "
+                           "title's wrap, so the route tested nothing")
+    if reads == 0:
+        print("DISPLAY_SMOKE_DISPLAY_REFUSAL status=NOT_RUN reason=no_vulkan_device_or_window "
+              f"exit={completed.returncode}")
+        return 0
+    if completed.returncode != 2:
+        sys.stderr.write(output)
+        raise RuntimeError(f"the display-refusal title exited {completed.returncode}, not 2")
+    required = (
+        "the list was still incomplete after 8 reads",
+        "DISPLAY_UNSUPPORTED: display-unsupported: the display's list of picture modes kept "
+        "changing while it was read",
+        "the game is not started",
+    )
+    forbidden = ("DISPLAY_REFUSAL_TITLE guest_started=1", "falling back to GDI",
+                 "running without a window", "UNKNOWN NID", "NONPLT_MISS", "status=FAIL")
+    if failure := evidence_failure(output, required, forbidden):
+        sys.stderr.write(output)
+        raise RuntimeError(f"display-refusal evidence {failure}")
+    lines = events.splitlines()
+    stops = [line for line in lines if "phase=stop" in line]
+    started = [line for line in lines if "phase=guest_start" in line or "phase=window_ready" in line]
+    if stops != [DISPLAY_REFUSAL_STOP] or started:
+        sys.stderr.write(output + events)
+        raise RuntimeError(f"the event file holds the stops {stops!r} and the starts {started!r}, "
+                           f"not exactly one {DISPLAY_REFUSAL_STOP!r} and no start")
+    print(f"DISPLAY_SMOKE_DISPLAY_REFUSAL status=PASS reads={reads} exit=2 "
+          "event=display-unsupported guest_started=0")
+    return 0
+
+
 def run_quit(build_dir: Path, win32: bool | None = None) -> int:
     """Close the runtime's window while the fixture guest is still running (#1377).
 
@@ -3157,6 +3294,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="run the twin-refusal title with the twin asked for and its allocation refused",
     )
     twin_refusal_parser.add_argument("--build-dir", type=Path, required=True)
+    display_title_parser = subparsers.add_parser(
+        "display-refusal-title",
+        help="write the C guest the display-refusal title links in place of the recompiled one",
+    )
+    display_title_parser.add_argument("--out", type=Path, required=True)
+    display_refusal_parser = subparsers.add_parser(
+        "display-refusal",
+        help="start the display-refusal title in a window whose surface format list never settles",
+    )
+    display_refusal_parser.add_argument("--build-dir", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "run" and args.offscreen and not args.gui:
         run_parser.error("--offscreen requires --gui")
@@ -3202,6 +3349,10 @@ def main(argv: list[str] | None = None) -> int:
             return twin_refusal_title(args.out)
         if args.command == "twin-refusal":
             return twin_refusal(args.build_dir)
+        if args.command == "display-refusal-title":
+            return display_refusal_title(args.out)
+        if args.command == "display-refusal":
+            return display_refusal(args.build_dir)
         raise AssertionError(f"unhandled command {args.command}")
     except (OSError, RuntimeError, ValueError, KeyError, json.JSONDecodeError) as error:
         sys.stderr.write(f"DISPLAY_SMOKE_{args.command.upper()} status=FAIL: {error}\n")

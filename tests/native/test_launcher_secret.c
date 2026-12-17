@@ -4,11 +4,16 @@
 /* The launcher's hidden moment and its themes (src/player/ui/launcher_secret.c,
    launcher_themes.c), SDL-free: the classic cheat code's detector, the greeting by the hour,
    the moment's frames with and without motion and sound, the pictures, the jingle, the theme
-   rules and the derived colours' contrast, and the generated Love All table. The player's own
-   path (keys, pad, settings.json, the routes) is in tests/native/test_player_ui.py. */
+   rules and the derived colours' contrast, a game card's small text in every theme, and the
+   generated Love All table. The player's own path (keys, pad, settings.json, the routes) is in
+   tests/native/test_player_ui.py. */
 
 #include "launcher_secret.h"
 #include "launcher_themes.h"
+#include "nk_ui.h"
+#include "nk_ui_draw.h"
+#include "nk_ui_waves.h"
+#include "nk_ui_widgets.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -357,12 +362,34 @@ static void check_contrast(const char *what, uint32_t fg, uint32_t bg, double wa
     }
 }
 
+/* The brightest wave the launcher draws behind text is a luminance, not a colour
+   (NK_UI_WAVES_LUMINANCE_MAX), so text over the waves is checked against that luminance. */
+static double srgb_relative_luminance(uint32_t rgba) {
+    double lin[3];
+    unsigned i;
+    for (i = 0u; i < 3u; ++i) {
+        double c = (double)((rgba >> (24u - 8u * i)) & 0xFFu) / 255.0;
+        lin[i] = c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+    }
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+}
+
+static void check_over_waves(const char *what, uint32_t fg, double want) {
+    double got = (srgb_relative_luminance(fg) + 0.05) / (NK_UI_WAVES_LUMINANCE_MAX + 0.05);
+    if (got + 1e-6 < want) {
+        fprintf(stderr, "FAIL %s: %.2f:1 < %.2f:1 over the brightest wave (%08X)\n", what, got,
+                want, fg);
+        ++g_failures;
+    }
+}
+
 static void check_derived(uint32_t accent, uint32_t ground) {
     NkUiTheme t;
     launcher_theme_derive(accent, ground, &t);
     check_contrast("paper on surface", t.paper, t.surface, 7.0);
     check_contrast("paper on surface_high", t.paper, t.surface_high, 7.0);
     check_contrast("muted on surface_high", t.muted, t.surface_high, 4.5);
+    check_over_waves("muted", t.muted, 4.5);
     check_contrast("dim on surface_high", t.dim, t.surface_high, 3.0);
     check_contrast("accent on surface_high", t.accent_dark, t.surface_high, 3.0);
     check_contrast("ink on accent", t.ink, t.accent_dark, 4.5);
@@ -398,6 +425,202 @@ static void test_theme_colors(void) {
     }
 }
 
+/* #4543: a game card's disc ID and the caption of its art placeholder, as nk_ui_tile draws them,
+   read at 4.5:1 on what they are drawn on, in every shipped theme, in each state of the card
+   (at rest, focused, hovered, pressed) and on each art tint. What lies under a text is the last
+   rectangle drawn before it that covers it. */
+#define CARD_TEST_ID 0x40u
+#define CARD_TEST_BUTTON 0x41u
+#define CARD_TEST_WIDTH 220.0f
+
+typedef struct {
+    uint32_t fill;
+    uint32_t text;
+    uint32_t under;
+} CardTextLook;
+
+static void card_push_pointer(NkUi *ui, float x, float y, bool down) {
+    NkUiEvent event;
+    memset(&event, 0, sizeof(event));
+    event.type = NK_UI_EV_POINTER;
+    event.x = x;
+    event.y = y;
+    event.down = down;
+    nk_ui_push_event(ui, &event);
+}
+
+static const NkUiDrawList *card_frame(NkUi *ui, const char *art_key, NkUiId focus) {
+    NkUiLayout layout;
+    NkUiTileSpec spec;
+    memset(&layout, 0, sizeof(layout));
+    layout.width = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
+    layout.height = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
+    layout.direction = NK_UI_LAYOUT_ROW;
+    layout.gap = 16.0f;
+    memset(&spec, 0, sizeof(spec));
+    spec.title = "Card";
+    spec.disc_id = "ULUS00000";
+    spec.status_word = "Ready";
+    spec.art_key = art_key;
+    spec.width = CARD_TEST_WIDTH;
+    nk_ui_begin(ui, 1.0);
+    if (focus != 0u) nk_ui_focus(ui, focus);
+    if (nk_ui_begin_container(ui, 1u, &layout, NULL)) {
+        (void)nk_ui_button(ui, CARD_TEST_BUTTON, "Other", 0u);
+        (void)nk_ui_tile(ui, CARD_TEST_ID, &spec);
+        nk_ui_end_container(ui);
+    }
+    return nk_ui_end(ui);
+}
+
+/* The colour of the text `element` draws, of the card's fill, and of the last rectangle drawn
+   before the text that covers it. */
+static bool card_text_look(const NkUiDrawList *draw, NkUiId element, CardTextLook *look) {
+    memset(look, 0, sizeof(*look));
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->element_id == CARD_TEST_ID && cmd->kind == NK_UI_DRAW_RECTANGLE) {
+            look->fill = cmd->rgba_pm;
+        }
+        if (cmd->element_id != element || cmd->kind != NK_UI_DRAW_TEXT) continue;
+        look->text = cmd->rgba_pm;
+        for (uint32_t j = i; j-- > 0u;) {
+            const NkUiDrawCmd *under = &draw->cmd[j];
+            if (under->kind == NK_UI_DRAW_RECTANGLE && under->bounds[0] <= cmd->bounds[0] &&
+                under->bounds[1] <= cmd->bounds[1] && under->bounds[2] >= cmd->bounds[2] &&
+                under->bounds[3] >= cmd->bounds[3]) {
+                look->under = under->rgba_pm;
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+static void check_card_texts(const NkUiDrawList *draw, const char *theme, const char *state,
+                             uint32_t want_fill, uint32_t tint) {
+    const NkUiId texts[2] = {nk_ui_child_id(CARD_TEST_ID, 10u),
+                             nk_ui_child_id(nk_ui_child_id(CARD_TEST_ID, 3u), 3u)};
+    const char *names[2] = {"the disc ID", "the art placeholder's caption"};
+    for (size_t k = 0u; k < 2u; ++k) {
+        CardTextLook look;
+        char what[160];
+        if (!card_text_look(draw, texts[k], &look)) {
+            fprintf(stderr, "FAIL %s, %s card: %s not drawn over a rectangle\n", theme, state,
+                    names[k]);
+            ++g_failures;
+            continue;
+        }
+        if (look.fill != want_fill) {
+            fprintf(stderr, "FAIL %s, %s card: filled %08X, not %08X\n", theme, state,
+                    (unsigned)look.fill, (unsigned)want_fill);
+            ++g_failures;
+        }
+        /* The disc ID sits on the card's fill, the caption on the art tint; both are opaque. */
+        if (look.under != (k == 0u ? want_fill : tint) || (look.text & 0xFFu) != 0xFFu) {
+            fprintf(stderr, "FAIL %s, %s card: %s is %08X over %08X\n", theme, state, names[k],
+                    (unsigned)look.text, (unsigned)look.under);
+            ++g_failures;
+        }
+        (void)snprintf(what, sizeof(what), "%s, %s card on tint %08X: %s", theme, state,
+                       (unsigned)tint, names[k]);
+        check_contrast(what, look.text, look.under, 4.5);
+    }
+}
+
+static void test_card_text_contrast(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    const char *keys[4] = {NULL, NULL, NULL, NULL};
+    uint32_t tints[4] = {0u, 0u, 0u, 0u};
+    static char key_text[64][8];
+    size_t tint_count = 0u;
+    /* One art key for each tint nk_ui_art_tint picks. */
+    for (unsigned k = 0u; k < 64u && tint_count < 4u; ++k) {
+        uint32_t tint;
+        bool seen = false;
+        (void)snprintf(key_text[k], sizeof(key_text[k]), "K%u", k);
+        tint = nk_ui_art_tint(key_text[k]);
+        for (size_t t = 0u; t < tint_count; ++t) seen = seen || tints[t] == tint;
+        if (!seen) {
+            keys[tint_count] = key_text[k];
+            tints[tint_count++] = tint;
+        }
+    }
+    CHECK(tint_count == 4u);
+    CHECK(launcher_theme_count() >= 2u);
+    for (size_t run = 0u; run < 2u * launcher_theme_count(); ++run) {
+        const LauncherTheme *theme = launcher_theme_at(run / 2u);
+        const bool high_contrast = (run % 2u) != 0u;
+        NkUiTheme colors;
+        NkUiConfig config;
+        NkUiViewport viewport;
+        NkUiPrefs prefs;
+        NkUi *ui;
+        launcher_theme_colors(theme, &colors);
+        memset(&config, 0, sizeof(config));
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &fixed;
+        config.theme = &colors;
+        ui = nk_ui_create(&config);
+        CHECK(ui != NULL);
+        if (ui == NULL) continue;
+        memset(&viewport, 0, sizeof(viewport));
+        viewport.pixel_w = 640;
+        viewport.pixel_h = 400;
+        viewport.display_scale = 1.0f;
+        viewport.text_size_pct = 100;
+        nk_ui_set_viewport(ui, &viewport);
+        /* The looks are stills: motion is cut, so a fill is its state's own colour. Each theme
+           runs with the standard focus ring and with the high-contrast one. */
+        memset(&prefs, 0, sizeof(prefs));
+        prefs.reduce_motion = true;
+        prefs.high_contrast_focus = high_contrast;
+        nk_ui_set_prefs(ui, &prefs);
+        for (size_t k = 0u; k < tint_count; ++k) {
+            const NkUiDrawList *draw = NULL;
+            float x = 0.0f;
+            float y = 0.0f;
+            for (int frame = 0; frame < 3; ++frame) {
+                draw = card_frame(ui, keys[k], frame == 0 ? CARD_TEST_BUTTON : 0u);
+            }
+            for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                if (draw->cmd[i].element_id == CARD_TEST_ID &&
+                    draw->cmd[i].kind == NK_UI_DRAW_RECTANGLE) {
+                    x = 0.5f * (float)(draw->cmd[i].bounds[0] + draw->cmd[i].bounds[2]);
+                    y = 0.5f * (float)(draw->cmd[i].bounds[1] + draw->cmd[i].bounds[3]);
+                }
+            }
+            CHECK(x > 0.0f && y > 0.0f);
+            CHECK(nk_ui_focused(ui) == CARD_TEST_BUTTON);
+            check_card_texts(draw, theme->id, "resting", colors.surface_raised, tints[k]);
+
+            (void)card_frame(ui, keys[k], CARD_TEST_ID);
+            draw = card_frame(ui, keys[k], 0u);
+            CHECK(nk_ui_focused(ui) == CARD_TEST_ID);
+            check_card_texts(draw, theme->id, "focused", colors.surface_raised, tints[k]);
+
+            (void)card_frame(ui, keys[k], CARD_TEST_BUTTON);
+            card_push_pointer(ui, x, y, false);
+            (void)card_frame(ui, keys[k], 0u);
+            draw = card_frame(ui, keys[k], 0u);
+            CHECK(nk_ui_hovered(ui, CARD_TEST_ID) && nk_ui_focused(ui) == CARD_TEST_BUTTON);
+            check_card_texts(draw, theme->id, "hovered", colors.surface_high, tints[k]);
+
+            card_push_pointer(ui, x, y, true);
+            (void)card_frame(ui, keys[k], 0u);
+            draw = card_frame(ui, keys[k], 0u);
+            CHECK(nk_ui_pressed(ui, CARD_TEST_ID));
+            check_card_texts(draw, theme->id, "pressed", colors.pressed, tints[k]);
+
+            /* Released away from the card, so nothing is activated, and the pointer leaves. */
+            card_push_pointer(ui, 1.0f, 399.0f, false);
+            (void)card_frame(ui, keys[k], 0u);
+        }
+        nk_ui_destroy(ui);
+    }
+}
+
 static void test_credits_table(void) {
     bool heading = false, entry = false;
     size_t dedications = 0u;
@@ -425,6 +648,7 @@ int main(void) {
     test_theme_rules();
     test_theme_date_rule();
     test_theme_colors();
+    test_card_text_contrast();
     test_credits_table();
     if (g_failures != 0) {
         fprintf(stderr, "test_launcher_secret: %d failure(s)\n", g_failures);
