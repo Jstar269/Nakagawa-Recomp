@@ -8980,7 +8980,6 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
        exit 0 after the first frame is a short but successful run (#306).
        window_ready alone is not that: it is written before guest code runs. */
     bool premature_exit = elapsed_ms < 500 && (code != 0 || !app->child_first_frame);
-    bool runtime_failed = premature_exit || code != 0 || has_semantic_stop;
     /* Restart game on the card relaunches this one. */
     char stopped_disc_id[sizeof(app->last_error.subject_disc_id)];
     snprintf(stopped_disc_id, sizeof(stopped_disc_id), "%s",
@@ -9016,8 +9015,9 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
         if (events) fclose(events);
     }
     /* The whole run's output stays in the logs folder as game-<disc>-last.txt
-       (#1303); the error card and Copy details name that file. Without it, a
-       failed run keeps its cache file as before. */
+       (#1303); the error card and Copy details name that file. Without it, the
+       run keeps its cache file, its only output, whether it failed or not
+       (#4450). */
     char kept_log[NK_MAX_PATH] = "";
     if (app->boot_event_file_path[0]) {
         if (nk_launch_keep_run_log(app->boot_event_file_path, stopped_disc_id,
@@ -9027,7 +9027,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
             player_dev_log_add(app, "runtime", "game output could not be kept in the logs folder");
         }
     }
-    if (app->boot_event_file_path[0] && (kept_log[0] || !runtime_failed)) {
+    if (app->boot_event_file_path[0] && kept_log[0]) {
         (void)nk_remove_utf8(app->boot_event_file_path);
     }
     const char *run_log = kept_log[0] ? kept_log : app->boot_event_file_path;

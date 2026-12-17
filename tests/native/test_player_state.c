@@ -30614,6 +30614,41 @@ int main(int argc, char **argv) {
         /* The pre-existing per-disc slot survives both launches. */
         assert(nk_platform_file_exists(slot_sentinel));
 
+        /* #4450: a game that ends on its own while its output cannot be kept in the logs
+           folder (a folder that is not empty at the -last name here) keeps its cache file,
+           the run's only output, and the developer log says so. */
+        {
+            static const char not_kept[] = "game output could not be kept in the logs folder";
+            char last_aside[NK_MAX_PATH + 80];
+            char blocker_content[NK_MAX_PATH + 96];
+            char natural_events[NK_MAX_PATH];
+            size_t not_kept_before = dev_log_count(rep, not_kept);
+            snprintf(last_aside, sizeof(last_aside), "%s.aside", run_log_last);
+            snprintf(blocker_content, sizeof(blocker_content), "%s%cinside", run_log_last, sep);
+            assert(nk_rename_utf8(run_log_last, last_aside) == 0);
+            assert(nk_platform_mkdir_p(run_log_last));
+            {
+                FILE *inside = nk_fopen_utf8(blocker_content, "wb");
+                assert(inside != NULL);
+                assert(fclose(inside) == 0);
+            }
+            memset(&rep->last_error, 0, sizeof(rep->last_error));
+            assert(player_app_launch_game(rep, 0));
+            assert(rep->is_game_running);
+            snprintf(natural_events, sizeof(natural_events), "%s", rep->boot_event_file_path);
+            assert(natural_events[0] != '\0');
+            rep->launch_time_ms = 3000;
+            assert(nk_launch_wait(&rep->launch_session, 10000) == 0);
+            assert(player_app_monitor_game_session(rep, 3500));
+            assert(!rep->is_game_running);
+            assert_session_released(&rep->launch_session);
+            assert(dev_log_count(rep, not_kept) == not_kept_before + 1u);
+            assert(nk_platform_file_exists(natural_events));
+            assert(nk_platform_remove_tree(run_log_last, NULL));
+            assert(nk_rename_utf8(last_aside, run_log_last) == 0);
+            (void)nk_remove_utf8(natural_events);
+        }
+
         /* Early failure A: the staged executable vanishes. The player must
            report a structured, actionable error and leave no stuck state. */
         assert(remove(package_exe) == 0);
@@ -31246,15 +31281,26 @@ int main(int argc, char **argv) {
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
 
         /* Audit 2026-11-17: Stop game deleted the cache file even when its copy to the
-           logs folder failed, losing the run's only output. A folder where the copy is
-           written makes the keep fail here; the cache file stays and the developer log
-           says so. */
+           logs folder failed, losing the run's only output. A folder that is not empty at
+           the -last name the copy must replace makes the keep fail here (the earlier -last
+           waits aside meanwhile); the cache file stays and the developer log says so. */
         {
             static const char not_kept[] = "game output could not be kept in the logs folder";
-            char part_blocker[NK_MAX_PATH + 80];
+            char last_blocker[NK_MAX_PATH + 80];
+            char last_aside[NK_MAX_PATH + 80];
+            char blocker_content[NK_MAX_PATH + 96];
             size_t not_kept_before = dev_log_count(rep, not_kept);
-            snprintf(part_blocker, sizeof(part_blocker), "%s.part", run_log_last);
-            assert(nk_platform_mkdir_p(part_blocker));
+            snprintf(last_blocker, sizeof(last_blocker), "%s", run_log_last);
+            snprintf(last_aside, sizeof(last_aside), "%s.aside", run_log_last);
+            snprintf(blocker_content, sizeof(blocker_content), "%s%cinside", last_blocker, sep);
+            bool had_last = nk_platform_file_exists(run_log_last);
+            if (had_last) assert(nk_rename_utf8(run_log_last, last_aside) == 0);
+            assert(nk_platform_mkdir_p(last_blocker));
+            {
+                FILE *inside = nk_fopen_utf8(blocker_content, "wb");
+                assert(inside != NULL);
+                assert(fclose(inside) == 0);
+            }
             assert(player_app_launch_game(rep, 0));
             assert(rep->is_game_running);
             snprintf(hold_event_path, sizeof(hold_event_path), "%s", rep->boot_event_file_path);
@@ -31263,7 +31309,8 @@ int main(int argc, char **argv) {
             assert_session_released(&rep->launch_session);
             assert(nk_platform_file_exists(hold_event_path));
             assert(dev_log_count(rep, not_kept) == not_kept_before + 1u);
-            assert(nk_platform_remove_tree(part_blocker, NULL));
+            assert(nk_platform_remove_tree(last_blocker, NULL));
+            if (had_last) assert(nk_rename_utf8(last_aside, run_log_last) == 0);
             (void)nk_remove_utf8(hold_event_path);
         }
 
