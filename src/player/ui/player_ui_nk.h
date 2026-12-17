@@ -980,6 +980,9 @@ typedef struct {
     /* Cheats (#2639): the stored switch, off by default. */
     bool cheats;
     const char *cheat_db_status;
+    const char *cheat_db_detail;     /* a refusal's code and reason, small under the status */
+    const char *cheat_db_installed;  /* YYYY-MM-DD the installed database was written, or "" */
+    bool cheat_db_status_ok;
     const char *cheat_db_source;
     const char *cheat_db_maintainer;
     const char *cheat_db_licence;
