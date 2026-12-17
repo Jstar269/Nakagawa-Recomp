@@ -3179,6 +3179,8 @@ bool player_app_boot_event_is_window_ready(const char *line) {
 }
 
 static void player_read_boot_events(PlayerApp *app, bool live);
+static void player_drain_boot_events(PlayerApp *app);
+static void player_save_refusals_clear(PlayerApp *app);
 
 /* The runtime writes this at the first guest frame or the first GPU present
    (src/rt/gui.c), after guest code has run; window_ready comes from gui_init
@@ -3258,7 +3260,7 @@ static bool player_monitor_game_start(PlayerApp *app, uint64_t now_ms) {
     printf("[PLAYER] Game process %d wrote no boot event in %llu ms; stopping it\n",
            app->launch_session.process.process_id, (unsigned long long)elapsed_ms);
     nk_launch_stop(&app->launch_session);
-    player_read_boot_events(app, false);
+    player_drain_boot_events(app);
     app->is_game_running = false;
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
@@ -5846,6 +5848,13 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
         app->kept_copies_notice_visible = false;
     }
     if (view == VIEW_LIBRARY && app->kept_copies_notice[0]) app->kept_copies_notice_visible = true;
+    /* So is a save the last run's recovery refused (#4584). */
+    if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY &&
+        app->save_refused_notice_visible) {
+        app->save_refused_notice[0] = '\0';
+        app->save_refused_notice_visible = false;
+    }
+    if (view == VIEW_LIBRARY && app->save_refused_notice[0]) app->save_refused_notice_visible = true;
     if (view != VIEW_ACE_SETTINGS) app->enhanced_page_disc[0] = '\0';
     if (view != VIEW_PSP_FONTS) app->fonts_page_from_title = false;
     if (view == VIEW_BUILD_CACHE) player_app_request_storage_sizes(app, true, true);
@@ -7185,6 +7194,7 @@ static bool player_prepare_boot_event_file(PlayerApp *app) {
     app->fsr1_session_refusal = NK_FSR1_REFUSAL_NONE;
     app->twin_session_preset = PLAYER_PRESET_CUSTOM;
     app->twin_session_refusal = NK_TWIN_REFUSAL_NONE;
+    player_save_refusals_clear(app);
     app->render_path_disc[0] = '\0';
     app->render_effects = 0u;
     app->render_effects_text[0] = '\0';
@@ -7762,7 +7772,7 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
     const char *notices[] = {app->content_import_notice,
                              app->save_backup_failed ? NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED) : "",
                              app->data_folder_notice, app->library_notice, app->drop_notice,
-                             app->cli_notice, app->kept_copies_notice};
+                             app->cli_notice, app->kept_copies_notice, app->save_refused_notice};
     for (size_t i = 0u; i < sizeof(notices) / sizeof(notices[0]); ++i) {
         if (notices[i][0] == '\0') continue;
         size_t used = strlen(out);
@@ -8301,7 +8311,7 @@ void player_app_stop_game_with_log(PlayerApp *app, char *path, size_t size) {
     }
     printf("[PLAYER] Stopping active game session...\n");
     nk_launch_stop(&app->launch_session);
-    player_read_boot_events(app, false);
+    player_drain_boot_events(app);
     app->is_game_running = false;
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
@@ -8356,7 +8366,7 @@ void player_app_stop_stalled_game(PlayerApp *app) {
 
     printf("[PLAYER] Stopping stalled game session...\n");
     nk_launch_stop(&app->launch_session);
-    player_read_boot_events(app, false);
+    player_drain_boot_events(app);
     app->is_game_running = false;
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
@@ -8948,6 +8958,111 @@ static void player_consume_stall_event_line(PlayerApp *app, const char *line) {
     }
 }
 
+/* A save folder's name as the player shows it: a byte outside printable ASCII becomes '?'. The
+   name the events carry stays the folder's identity; only what is shown changes. */
+static void player_save_name_for_display(const char *name, char *out, size_t out_size) {
+    size_t i = 0u;
+    for (; name[i] && i + 1u < out_size; ++i) {
+        const unsigned char c = (unsigned char)name[i];
+        out[i] = c >= 0x20u && c < 0x7fu ? (char)c : '?';
+    }
+    out[i] = '\0';
+}
+
+/* The run's list of refused save folders is gone, and with it the runtime's count. */
+static void player_save_refusals_clear(PlayerApp *app) {
+    free(app->save_refused);
+    app->save_refused = NULL;
+    app->save_refused_count = 0u;
+    app->save_refused_cap = 0u;
+    app->save_refused_total = 0ul;
+}
+
+/* The save folders the running launch's save recovery refused (#4584): a refused line adds one, a
+   recovered line drops the same folder, so the run's end names only the ones still refused. The
+   list grows with the run, so every folder still refused keeps its name. Each line also carries
+   how many the runtime holds refused, which still counts a folder the list had no memory left to
+   keep. The runtime's stderr shares the session file with its event file's lines, so a line can
+   come twice; each name is kept once. */
+static void player_consume_savedata_event_line(PlayerApp *app, const char *line) {
+    char name[NK_SAVEDATA_EVENT_NAME_MAX] = {0};
+    unsigned long refused = 0ul;
+    const NkSavedataEvent kind = nk_savedata_event_parse(line, name, sizeof(name), &refused);
+    if (kind == NK_SAVEDATA_EVENT_NONE) return;
+    app->save_refused_total = refused;
+    char shown[NK_SAVEDATA_EVENT_NAME_MAX];
+    player_save_name_for_display(name, shown, sizeof(shown));
+    size_t i = 0u;
+    while (i < app->save_refused_count && strcmp(app->save_refused[i], name) != 0) ++i;
+    if (kind == NK_SAVEDATA_EVENT_REFUSED) {
+        if (i < app->save_refused_count) return;
+        if (app->save_refused_count == app->save_refused_cap) {
+            const size_t cap = app->save_refused_cap ? app->save_refused_cap * 2u : 8u;
+            void *grown = cap > SIZE_MAX / sizeof(*app->save_refused)
+                ? NULL : realloc(app->save_refused, cap * sizeof(*app->save_refused));
+            if (grown) {
+                app->save_refused = (char (*)[NK_SAVEDATA_EVENT_NAME_MAX])grown;
+                app->save_refused_cap = cap;
+            }
+        }
+        if (app->save_refused_count < app->save_refused_cap) {
+            /* name and each row are NK_SAVEDATA_EVENT_NAME_MAX bytes: it always fits. */
+            memcpy(app->save_refused[app->save_refused_count++], name, sizeof(name));
+        }
+        player_dev_log_add(app, "saves", "save recovery refused %s; every file was kept", shown);
+        return;
+    }
+    if (i == app->save_refused_count) return;
+    if (i != --app->save_refused_count) {
+        memcpy(app->save_refused[i], app->save_refused[app->save_refused_count],
+               sizeof(app->save_refused[0]));
+    }
+    player_dev_log_add(app, "saves", "save %s recovered", shown);
+}
+
+/* At the end of a run (#4584): the save folders it left refused become the library's one notice
+   about them, which names the game and up to PLAYER_SAVE_REFUSED_MAX saves, never a path, says
+   how many more there are, that every file was kept and what to do. The named line goes to
+   stdout and the developer log. */
+static void player_app_publish_save_refusals(PlayerApp *app) {
+    unsigned long total = app->save_refused_total;
+    if (total < app->save_refused_count) total = (unsigned long)app->save_refused_count;
+    const size_t shown = app->save_refused_count < PLAYER_SAVE_REFUSED_MAX
+                             ? app->save_refused_count : PLAYER_SAVE_REFUSED_MAX;
+    char names[PLAYER_SAVE_REFUSED_MAX * (NK_SAVEDATA_EVENT_NAME_MAX + 2u) + 64u] = "";
+    size_t used = 0u;
+    for (size_t i = 0u; i < shown; ++i) {
+        char name[NK_SAVEDATA_EVENT_NAME_MAX];
+        player_save_name_for_display(app->save_refused[i], name, sizeof(name));
+        const int n = snprintf(names + used, sizeof(names) - used, "%s%s", used ? ", " : "", name);
+        if (n < 0 || (size_t)n >= sizeof(names) - used) break;
+        used += (size_t)n;
+    }
+    player_save_refusals_clear(app);
+    if (total == 0ul) return;
+    /* Only a folder the list had no memory left to keep can stay refused with no name. */
+    const int more = used == 0u
+        ? snprintf(names, sizeof(names), "%s", NK_UI_STR(SAVE_RECOVERY_REFUSED_SOME))
+        : total > shown ? snprintf(names + used, sizeof(names) - used,
+                                   NK_UI_STR(SAVE_RECOVERY_REFUSED_MORE_FORMAT),
+                                   total - (unsigned long)shown)
+                        : 0;
+    if (more < 0) names[used] = '\0';
+    /* The title (under NK_MAX_TITLE_LEN) and four names fit the notice with room to spare. Only
+       an encoding error, which plain %s cannot raise, leaves it empty; the line below still
+       names the saves. */
+    const int written =
+        snprintf(app->save_refused_notice, sizeof(app->save_refused_notice),
+                 NK_UI_STR(SAVE_RECOVERY_REFUSED_NOTICE_FORMAT),
+                 app->running_title[0] ? app->running_title : NK_UI_STR(SAVE_RECOVERY_REFUSED_GAME),
+                 names);
+    if (written < 0) app->save_refused_notice[0] = '\0';
+    app->save_refused_notice_visible = app->active_view == VIEW_LIBRARY;
+    printf("[PLAYER] SAVEDATA_RECOVERY_REFUSED: %s: %s\n", app->launch_session.disc_id, names);
+    player_dev_log_add(app, "saves", "SAVEDATA_RECOVERY_REFUSED: %s: %s",
+                       app->launch_session.disc_id, names);
+}
+
 /* Runtime stderr is appended to this session file. Read only complete lines
  * added since the previous frame, instead of rescanning the growing log. */
 static void player_read_boot_events(PlayerApp *app, bool live) {
@@ -8992,6 +9107,7 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
                 line[used] = '\0';
                 if (live) player_consume_stall_event_line(app, line);
                 player_app_consume_render_path_line(app, line);
+                player_consume_savedata_event_line(app, line);
                 if (live && player_app_boot_event_is_window_ready(line)) {
                     app->child_window_ready = true;
                 }
@@ -9010,6 +9126,13 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
         }
     }
     fclose(events);
+}
+
+/* The last read of a run's boot events, once its child has ended or was stopped, and what the
+   run leaves the library to say about its saves (#4584). */
+static void player_drain_boot_events(PlayerApp *app) {
+    player_read_boot_events(app, false);
+    player_app_publish_save_refusals(app);
 }
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
@@ -9033,7 +9156,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
         ? (now_ms - app->launch_time_ms) : 0;
     int code = nk_launch_wait(&app->launch_session, 0);
     /* The child could append its last event after the live read took its snapshot. */
-    player_read_boot_events(app, false);
+    player_drain_boot_events(app);
     char stopped_boundary[96] = "";
     unsigned int stopped_issue = 0;
     bool has_semantic_stop = player_read_semantic_stop(
