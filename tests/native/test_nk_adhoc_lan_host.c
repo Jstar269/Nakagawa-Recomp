@@ -14,6 +14,12 @@
 #  endif
 #endif
 
+/* The hook is declared, and compiled into the host, only with this switch: lan-host-selftest
+ * builds both with it (mk/native_ui_tests.mk), and a production build has neither. */
+#ifndef NK_LAN_HOST_TEST_HOOKS
+#  define NK_LAN_HOST_TEST_HOOKS 1
+#endif
+
 #include "nk_adhoc_lan_host.h"
 #include "nk_adhoc_relay_client.h"
 
