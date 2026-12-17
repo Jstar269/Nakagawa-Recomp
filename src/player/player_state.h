@@ -718,6 +718,26 @@ typedef struct {
     unsigned nav_serial;       /* player_ui_nk_nav_serial then */
 } PlayerPickTicket;
 
+/* The reply of one Choose APK request, held between the dialog's callback (which SDL may run on
+   a thread of its own) and the main thread. The request number, what was answered and the path
+   or error are one record: every call below runs under the caller's lock, so an older request's
+   callback can neither replace a newer request's reply nor lend its path to the newer number. */
+typedef enum {
+    PLAYER_PICK_REPLY_NONE = 0,
+    PLAYER_PICK_REPLY_PICKED,
+    PLAYER_PICK_REPLY_CANCELLED,
+    PLAYER_PICK_REPLY_FAILED,      /* the picker could not open: text is SDL's error */
+    PLAYER_PICK_REPLY_TOO_LONG     /* the picked path does not fit NK_MAX_PATH */
+} PlayerPickReplyState;
+
+typedef struct {
+    unsigned latest;               /* the request now waiting; older ones are dropped */
+    unsigned serial;               /* the request the held reply answers */
+    PlayerPickReplyState state;
+    char path[NK_MAX_PATH];
+    char error[256];
+} PlayerPickReply;
+
 /* Room for a diagnostic that names up to three searched paths plus
  * surrounding guidance (CLI_NOT_FOUND is the longest today). */
 #define PLAYER_ERROR_DETAILS_MAX (MAX_PATH_LEN * 3 + 512)
@@ -2966,6 +2986,16 @@ unsigned player_app_pick_begin(PlayerApp *app, PlayerPickKind kind, unsigned nav
    Otherwise false: the answer is dropped, with a log line saying why, and must not be used. */
 bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial,
                             unsigned nav_serial);
+/* A request began: whatever an older one left is dropped, and only `serial` may answer. */
+void player_pick_reply_begin(PlayerPickReply *reply, unsigned serial);
+/* The dialog of request `serial` answered with `state` and, for PICKED or FAILED, its text.
+   False (nothing kept) when a newer request began. */
+bool player_pick_reply_put(PlayerPickReply *reply, unsigned serial, PlayerPickReplyState state,
+                           const char *text);
+/* Takes the held reply, once: its state (NONE when there is none), the request it answers and its
+   text copied into `text`. */
+PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *serial,
+                                            char *text, size_t text_size);
 bool player_app_content_import_matches(const PlayerApp *app, const char *path);
 void player_app_finish_content_import(PlayerApp *app, bool committed);
 void player_app_content_import_inspected(PlayerApp *app);

@@ -12818,6 +12818,42 @@ bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial
     return false;
 }
 
+void player_pick_reply_begin(PlayerPickReply *reply, unsigned serial) {
+    reply->latest = serial;
+    reply->serial = 0u;
+    reply->state = PLAYER_PICK_REPLY_NONE;
+    reply->path[0] = '\0';
+    reply->error[0] = '\0';
+}
+
+bool player_pick_reply_put(PlayerPickReply *reply, unsigned serial, PlayerPickReplyState state,
+                           const char *text) {
+    if (serial == 0u || serial != reply->latest) return false;
+    reply->serial = serial;
+    reply->path[0] = '\0';
+    reply->error[0] = '\0';
+    if (state == PLAYER_PICK_REPLY_PICKED && text) {
+        snprintf(reply->path, sizeof(reply->path), "%s", text);
+    } else if (state == PLAYER_PICK_REPLY_FAILED && text) {
+        snprintf(reply->error, sizeof(reply->error), "%s", text);
+    }
+    reply->state = state;
+    return true;
+}
+
+PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *serial,
+                                            char *text, size_t text_size) {
+    PlayerPickReplyState state = reply->state;
+    if (state == PLAYER_PICK_REPLY_NONE) return state;
+    if (serial) *serial = reply->serial;
+    if (text && text_size) {
+        snprintf(text, text_size, "%s",
+                 state == PLAYER_PICK_REPLY_PICKED ? reply->path : reply->error);
+    }
+    reply->state = PLAYER_PICK_REPLY_NONE;
+    return state;
+}
+
 void player_app_content_import_progress(PlayerApp *app, bool font, int percent) {
     char *status = app->content_import_notice;
     size_t size = sizeof(app->content_import_notice);

@@ -572,14 +572,16 @@ static void *s_font_pick;
 static char s_pick_allocation_failed;
 
 /* The disc picker's reply with the number of the request it answers (player_app_pick_begin),
-   which the dialog's callback gets as its userdata. The newest request's number is kept so a
-   reply to an older one never takes the slot of a newer reply. */
+   which the dialog's callback gets as its userdata. The lock makes the check of the newest
+   request's number and the hand-over of the reply one step, so a callback of an older request,
+   however late, never takes the slot of a newer request's reply. */
 typedef struct {
     unsigned serial;
     char path[1];
 } PlayerPickedDisc;
-static SDL_AtomicInt s_disc_pick_latest;
-static SDL_AtomicInt s_disc_pick_failed_serial;
+static SDL_SpinLock s_disc_pick_lock;
+static unsigned s_disc_pick_latest;
+static unsigned s_disc_pick_failed_serial;
 
 static void player_queue_picked_disc(unsigned serial, const char *path) {
     size_t size = strlen(path) + 1u;
@@ -587,39 +589,46 @@ static void player_queue_picked_disc(unsigned serial, const char *path) {
     if (copy) {
         copy->serial = serial;
         memcpy(copy->path, path, size);
-    } else {
-        SDL_SetAtomicInt(&s_disc_pick_failed_serial, (int)serial);
     }
-    void *old = SDL_SetAtomicPointer(&s_disc_pick, copy ? (void *)copy
-                                                         : (void *)&s_pick_allocation_failed);
-    if (old != &s_pick_allocation_failed) free(old);
+    SDL_LockSpinlock(&s_disc_pick_lock);
+    const bool current = serial == s_disc_pick_latest;
+    void *old = NULL;
+    if (current) {
+        if (!copy) s_disc_pick_failed_serial = serial;
+        old = SDL_SetAtomicPointer(&s_disc_pick, copy ? (void *)copy
+                                                      : (void *)&s_pick_allocation_failed);
+    }
+    SDL_UnlockSpinlock(&s_disc_pick_lock);
+    if (!current) {
+        free(copy);
+        fprintf(stderr, "[PLAYER] PICK_DROPPED: a late disc picker reply was not used (a newer "
+                        "request replaced it).\n");
+    } else if (old != &s_pick_allocation_failed) {
+        free(old);
+    }
 }
 
 static void SDLCALL on_file_dialog_callback(void *userdata, const char * const *filelist, int filter) {
-    const unsigned serial = (unsigned)(uintptr_t)userdata;
     (void)filter;
     if (!filelist) {
         fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", SDL_GetError());
     } else if (filelist[0]) {
-        if (serial != (unsigned)SDL_GetAtomicInt(&s_disc_pick_latest)) {
-            fprintf(stderr, "[PLAYER] PICK_DROPPED: a late disc picker reply was not used (a "
-                            "newer request replaced it).\n");
-            return;
-        }
-        player_queue_picked_disc(serial, filelist[0]);
+        player_queue_picked_disc((unsigned)(uintptr_t)userdata, filelist[0]);
     }
 }
 
 static void player_take_disc_pick(PlayerApp *app, unsigned nav_serial) {
     if (s_content_import) return;
+    SDL_LockSpinlock(&s_disc_pick_lock);
     void *taken = SDL_SetAtomicPointer(&s_disc_pick, NULL);
+    const unsigned failed_serial = s_disc_pick_failed_serial;
+    SDL_UnlockSpinlock(&s_disc_pick_lock);
     if (!taken) return;
     const bool failed = taken == &s_pick_allocation_failed;
     PlayerPickedDisc *picked = failed ? NULL : (PlayerPickedDisc *)taken;
     /* Only the answer to the latest request, while the screen that asked is showing. */
-    if (!player_app_pick_accept(app, PLAYER_PICK_DISC,
-                                failed ? (unsigned)SDL_GetAtomicInt(&s_disc_pick_failed_serial)
-                                       : picked->serial, nav_serial)) {
+    if (!player_app_pick_accept(app, PLAYER_PICK_DISC, failed ? failed_serial : picked->serial,
+                                nav_serial)) {
         free(picked);
         return;
     }
@@ -674,7 +683,11 @@ static const char *player_picker_start(const PlayerApp *app) {
 /* The request's number goes to the dialog as its userdata and comes back with the reply. */
 static unsigned player_begin_disc_pick(PlayerApp *app, const PlayerUiNk *ui) {
     unsigned serial = player_app_pick_begin(app, PLAYER_PICK_DISC, player_ui_nk_nav_serial(ui));
-    SDL_SetAtomicInt(&s_disc_pick_latest, (int)serial);
+    SDL_LockSpinlock(&s_disc_pick_lock);
+    s_disc_pick_latest = serial;
+    void *older = SDL_SetAtomicPointer(&s_disc_pick, NULL);   /* an older request's reply */
+    SDL_UnlockSpinlock(&s_disc_pick_lock);
+    if (older != &s_pick_allocation_failed) free(older);
     return serial;
 }
 
@@ -803,61 +816,72 @@ static void player_take_texpack_folder_pick(PlayerApp *app) {
     }
 }
 
-/* Build for Android > Choose APK (#3956): one file, through the same hand-off. */
-static PlayerFolderPick s_apk_pick;
-/* The request's number (player_app_pick_begin) is the dialog's userdata and comes back with the
-   reply, so a reply to an earlier Choose APK is neither written over a newer one's nor used by
-   a dialog that was opened after it. */
-static SDL_AtomicInt s_apk_pick_latest;
-static SDL_AtomicInt s_apk_pick_serial;
+/* Build for Android > Choose APK (#3956): one file. The request's number (player_app_pick_begin)
+   is the dialog's userdata and comes back with the reply (player_pick_reply_put). */
+static PlayerPickReply s_apk_reply;
+static SDL_SpinLock s_apk_reply_lock;
 
 static void SDLCALL on_apk_dialog_callback(void *userdata, const char *const *filelist,
                                            int filter) {
     const unsigned serial = (unsigned)(uintptr_t)userdata;
-    if (serial != (unsigned)SDL_GetAtomicInt(&s_apk_pick_latest)) {
+    PlayerPickReplyState state = PLAYER_PICK_REPLY_PICKED;
+    const char *text = NULL;
+    (void)filter;
+    if (!filelist) {
+        state = PLAYER_PICK_REPLY_FAILED;
+        text = SDL_GetError();
+    } else if (!filelist[0]) {
+        state = PLAYER_PICK_REPLY_CANCELLED;
+    } else if (strlen(filelist[0]) >= sizeof(s_apk_reply.path)) {
+        state = PLAYER_PICK_REPLY_TOO_LONG;
+    } else {
+        text = filelist[0];
+    }
+    SDL_LockSpinlock(&s_apk_reply_lock);
+    const bool kept = player_pick_reply_put(&s_apk_reply, serial, state, text);
+    SDL_UnlockSpinlock(&s_apk_reply_lock);
+    if (!kept) {
         fprintf(stderr, "[PLAYER] PICK_DROPPED: a late APK picker reply was not used (a newer "
                         "request replaced it).\n");
-        return;
     }
-    SDL_SetAtomicInt(&s_apk_pick_serial, (int)serial);
-    on_folder_pick_dialog_callback(&s_apk_pick, filelist, filter);
 }
 
 static unsigned player_begin_apk_pick(PlayerApp *app, const PlayerUiNk *ui) {
     unsigned serial = player_app_pick_begin(app, PLAYER_PICK_APK, player_ui_nk_nav_serial(ui));
-    SDL_SetAtomicInt(&s_apk_pick_latest, (int)serial);
+    SDL_LockSpinlock(&s_apk_reply_lock);
+    player_pick_reply_begin(&s_apk_reply, serial);
+    SDL_UnlockSpinlock(&s_apk_reply_lock);
     return serial;
 }
 
 static void trigger_apk_picker(SDL_Window *window, PlayerApp *app, unsigned serial) {
-    SDL_SetAtomicInt(&s_apk_pick.state, 0);
     player_host_show_picker(PLAYER_HOST_PICK_APK, window, player_picker_start(app),
                             on_apk_dialog_callback, (void *)(uintptr_t)serial);
 }
 
 static void player_take_apk_pick(PlayerApp *app, unsigned nav_serial) {
-    int state = SDL_GetAtomicInt(&s_apk_pick.state);
-    if (state == 0) return;
-    SDL_SetAtomicInt(&s_apk_pick.state, 0);
+    char text[NK_MAX_PATH];
+    unsigned serial = 0u;
+    SDL_LockSpinlock(&s_apk_reply_lock);
+    const PlayerPickReplyState state = player_pick_reply_take(&s_apk_reply, &serial, text,
+                                                              sizeof(text));
+    SDL_UnlockSpinlock(&s_apk_reply_lock);
+    if (state == PLAYER_PICK_REPLY_NONE) return;
     /* A reply (or its picker error) counts only for the latest Choose APK, in the dialog that
        asked. */
-    if (!player_app_pick_accept(app, PLAYER_PICK_APK, (unsigned)SDL_GetAtomicInt(&s_apk_pick_serial),
-                                nav_serial)) {
-        return;
-    }
-    if (state == 1) {
+    if (!player_app_pick_accept(app, PLAYER_PICK_APK, serial, nav_serial)) return;
+    if (state == PLAYER_PICK_REPLY_PICKED) {
         (void)snprintf(app->android_export.apk_path, sizeof(app->android_export.apk_path), "%s",
-                       s_apk_pick.path);
+                       text);
         app->android_export.apk_pick_ready = true;
-    } else if (state == 3) {
-        fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", s_apk_pick.error);
+    } else if (state == PLAYER_PICK_REPLY_FAILED) {
+        fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", text);
         player_app_set_error_with_details(
             app, "ANDROID_APK_PICKER_FAILED", "The file picker didn't open",
             "Nakagawa couldn't show a file picker, so no APK was chosen. Try again; if it "
             "keeps happening, copy the details and report it.",
-            s_apk_pick.error, "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
-                                                                    : app->active_view);
-    } else if (state == 4) {
+            text, "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
+    } else if (state == PLAYER_PICK_REPLY_TOO_LONG) {
         player_app_set_error(
             app, "ANDROID_APK_PICKER_FAILED", "APK not chosen",
             "The APK you picked is too deep in other folders for Nakagawa to read. Move it "

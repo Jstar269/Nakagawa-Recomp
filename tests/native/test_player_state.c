@@ -21687,6 +21687,33 @@ static void test_picker_reply_must_match_its_request(void) {
     assert(player_app_pick_accept(app, PLAYER_PICK_APK, apk, 3u));
     assert(!player_app_pick_accept(app, PLAYER_PICK_APK, 0u, 3u));
     free(app);
+
+    /* The reply a dialog's callback hands over is one record: the request number, the answer
+       and its path travel together, and an older request's late callback can neither replace a
+       newer request's reply nor give it its own path. */
+    PlayerPickReply *reply = (PlayerPickReply *)calloc(1, sizeof(*reply));
+    char text[NK_MAX_PATH];
+    unsigned answered = 0u;
+    assert(reply != NULL);
+    player_pick_reply_begin(reply, 4u);
+    player_pick_reply_begin(reply, 5u);
+    assert(!player_pick_reply_put(reply, 4u, PLAYER_PICK_REPLY_PICKED, "first.apk"));
+    assert(player_pick_reply_put(reply, 5u, PLAYER_PICK_REPLY_PICKED, "second.apk"));
+    assert(!player_pick_reply_put(reply, 4u, PLAYER_PICK_REPLY_PICKED, "first.apk"));
+    assert(player_pick_reply_take(reply, &answered, text, sizeof(text)) == PLAYER_PICK_REPLY_PICKED);
+    assert(answered == 5u && strcmp(text, "second.apk") == 0);
+    assert(player_pick_reply_take(reply, &answered, text, sizeof(text)) == PLAYER_PICK_REPLY_NONE);
+    /* A reply held when a newer request begins belongs to the older one: gone. */
+    assert(player_pick_reply_put(reply, 5u, PLAYER_PICK_REPLY_PICKED, "second.apk"));
+    player_pick_reply_begin(reply, 6u);
+    assert(player_pick_reply_take(reply, &answered, text, sizeof(text)) == PLAYER_PICK_REPLY_NONE);
+    /* A picker error and a cancel carry their own answer, and an error its own text. */
+    assert(player_pick_reply_put(reply, 6u, PLAYER_PICK_REPLY_FAILED, "no dialog"));
+    assert(player_pick_reply_take(reply, &answered, text, sizeof(text)) == PLAYER_PICK_REPLY_FAILED);
+    assert(answered == 6u && strcmp(text, "no dialog") == 0);
+    assert(player_pick_reply_put(reply, 6u, PLAYER_PICK_REPLY_CANCELLED, NULL));
+    assert(player_pick_reply_take(reply, &answered, text, sizeof(text)) == PLAYER_PICK_REPLY_CANCELLED);
+    free(reply);
 }
 
 /* Audit 2026-11-17 F-7dc315bd: after a tools download (minutes long), the build resumes
