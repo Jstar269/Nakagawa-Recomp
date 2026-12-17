@@ -268,6 +268,17 @@ NkResult sr_archive_vfs_mount_file(SrArchiveVfs *vfs, const char *path,
     return result;
 }
 
+NkResult sr_archive_vfs_mount_opened(SrArchiveVfs *vfs, NkXbArchive *archive, int variant) {
+    if (!archive) return NK_ERROR_INVALID_XB;
+    if (!vfs || variant < -1) {
+        nk_xb_close(archive);
+        return NK_ERROR_INVALID_XB;
+    }
+    NkResult result = archive_adopt(vfs, archive, variant);
+    if (result != NK_OK) nk_xb_close(archive);
+    return result;
+}
+
 NkResult sr_archive_vfs_mount_memory(SrArchiveVfs *vfs, const void *data,
                                      size_t data_size, const char *source_name,
                                      bool big_endian, int variant,

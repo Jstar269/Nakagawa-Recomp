@@ -268,6 +268,13 @@ static void (*s_data_test_archive_walk_hook)(const wchar_t *dir);
  * root from one whose final path could not be read; and a switch that makes that query fail. */
 static int s_data_test_loose_refusal;
 static int s_data_test_fail_final_path;
+/* Windows archive discovery's opens (#4813): a pause inside each open, so a test can see
+ * opens overlap, and the most opens seen in flight at once. */
+#ifdef _WIN32
+static int s_data_test_open_pace_ms;
+static volatile LONG s_data_test_opens_active;
+static volatile LONG s_data_test_opens_peak;
+#endif
 #endif
 /* Per-phase wall time of the one-time index preparation, reported on one stderr line in
  * every build. The developer route has measured 77-270 s here on a real ~59k-file tree
@@ -1039,6 +1046,107 @@ static int archive_unpack_folder_skipped(const wchar_t *child) {
     return skipped;
 }
 
+/* Discovery opens every archive before the guest starts. Microsoft Defender scans a file
+ * it holds no current verdict for when it is opened, which after a definition update or a
+ * restart cost about 10 ms per archive on the reference PC (an NVMe SSD, the bytes already
+ * in the system cache) against 0.2-0.5 ms with a verdict: 13-25 s for the 2354 archives
+ * of a staged Hot Shots Tennis, opened one at a time. Those scans run side by side, so
+ * discovery opens the archives on several threads (8 threads: 2.4 ms each, 16: 1.5 ms)
+ * and then mounts them on this thread in the sorted order, one by one, exactly as the
+ * single-threaded loop did: the index, its precedence and the refusal on a bad archive
+ * are the same (#4813). Below ARCHIVE_OPEN_PARALLEL_MIN archives a thread costs more than
+ * it saves. */
+#define ARCHIVE_OPEN_PARALLEL_MIN 32u
+#define ARCHIVE_OPEN_THREADS_MAX 16u
+
+typedef struct {
+    const ArchiveCandidate *candidates;
+    size_t count;
+    NkXbArchive *archives;
+    NkResult *results;
+    volatile LONG next;
+} ArchiveOpenJob;
+
+static NkResult archive_open_one(const char *path, NkXbArchive *archive) {
+#ifdef SR_HLE_THREAD_SELFTEST
+    LONG active = InterlockedIncrement(&s_data_test_opens_active);
+    for (LONG peak = s_data_test_opens_peak; active > peak;
+         peak = s_data_test_opens_peak) {
+        if (InterlockedCompareExchange(&s_data_test_opens_peak, active, peak) == peak) break;
+    }
+    if (s_data_test_open_pace_ms > 0) sr_host_sleep_ms(s_data_test_open_pace_ms);
+#endif
+    NkResult result = nk_xb_open_file_lazy(path, false, NULL, archive, NULL, 0);
+#ifdef SR_HLE_THREAD_SELFTEST
+    InterlockedDecrement(&s_data_test_opens_active);
+#endif
+    return result;
+}
+
+static void archive_open_drain(ArchiveOpenJob *job) {
+    for (;;) {
+        LONG claimed = InterlockedIncrement(&job->next) - 1;
+        if (claimed < 0 || (size_t)claimed >= job->count) return;
+        job->results[claimed] =
+            archive_open_one(job->candidates[claimed].path, &job->archives[claimed]);
+    }
+}
+
+static DWORD WINAPI archive_open_worker(LPVOID arg) {
+    archive_open_drain((ArchiveOpenJob *)arg);
+    return 0;
+}
+
+/* Mount the sorted candidates: 1 when all mounted, 0 after the first that failed (in
+ * sorted order, as before), -1 when the parallel open could not be set up (the caller
+ * then mounts them one at a time). Every archive opened and not mounted is closed. */
+static int archive_mount_parallel(SrArchiveVfs *vfs, const ArchiveCandidate *candidates,
+                                  size_t count) {
+    if (count < ARCHIVE_OPEN_PARALLEL_MIN || count > (size_t)LONG_MAX) return -1;
+    DWORD processors = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    size_t threads = processors > 1u ? (size_t)processors : 1u;
+    if (threads > ARCHIVE_OPEN_THREADS_MAX) threads = ARCHIVE_OPEN_THREADS_MAX;
+    if (threads > count / 4u) threads = count / 4u;
+    if (threads < 2u) return -1;
+    NkXbArchive *archives = (NkXbArchive *)calloc(count, sizeof(*archives));
+    NkResult *results = (NkResult *)calloc(count, sizeof(*results));
+    HANDLE handles[ARCHIVE_OPEN_THREADS_MAX];
+    if (!archives || !results) {
+        free(archives);
+        free(results);
+        return -1;
+    }
+    ArchiveOpenJob job = { candidates, count, archives, results, 0 };
+    size_t started = 0;
+    for (size_t i = 0; i + 1u < threads; i++) {
+        HANDLE handle = CreateThread(NULL, 0, archive_open_worker, &job, 0, NULL);
+        if (!handle) break;   /* fewer helpers: this thread drains the rest */
+        handles[started++] = handle;
+    }
+    archive_open_drain(&job);
+    if (started) WaitForMultipleObjects((DWORD)started, handles, TRUE, INFINITE);
+    for (size_t i = 0; i < started; i++) CloseHandle(handles[i]);
+    int ok = 1;
+    size_t i = 0;
+    for (; i < count && ok; i++) {
+        NkResult result = results[i];
+        if (result == NK_OK) {
+            result = sr_archive_vfs_mount_opened(vfs, &archives[i], candidates[i].variant);
+        }
+        if (result != NK_OK) {
+            fprintf(stderr, "host_data: archive mount failed for %s (%d); refusing archive route\n",
+                    candidates[i].path, (int)result);
+            ok = 0;
+        }
+    }
+    for (; i < count; i++) {
+        if (results[i] == NK_OK) nk_xb_close(&archives[i]);
+    }
+    free(archives);
+    free(results);
+    return ok;
+}
+
 static int archive_data_discover(const wchar_t *root, SrArchiveVfs *vfs,
                                  size_t *archive_count_out) {
     if (!root || !vfs || !archive_count_out) return -1;
@@ -1151,7 +1259,9 @@ static int archive_data_discover(const wchar_t *root, SrArchiveVfs *vfs,
     free(stack);
     if (ok && found && candidate_count != 0u) {
         qsort(candidates, candidate_count, sizeof(*candidates), archive_candidate_cmp);
-        for (size_t i = 0; i < candidate_count; i++) {
+        int parallel = archive_mount_parallel(vfs, candidates, candidate_count);
+        if (parallel == 0) ok = 0;
+        for (size_t i = 0; parallel < 0 && i < candidate_count; i++) {
             NkResult result = sr_archive_vfs_mount_file(
                 vfs, candidates[i].path, false, candidates[i].variant, NULL);
             if (result != NK_OK) {
@@ -2064,6 +2174,23 @@ int sr_hle_test_data_key_seen(const char *key_prefix) {
     return 0;
 }
 
+/* Windows archive discovery's opens (#4813): pace each open by `ms`, and the most opens
+ * seen in flight at once since the last reset (-1 on POSIX, which opens them in turn). */
+void sr_hle_test_data_archive_open_pace(int ms) {
+#ifdef _WIN32
+    s_data_test_open_pace_ms = ms;
+#else
+    (void)ms;
+#endif
+}
+long sr_hle_test_data_archive_opens_peak(void) {
+#ifdef _WIN32
+    return (long)s_data_test_opens_peak;
+#else
+    return -1;
+#endif
+}
+
 void sr_hle_test_data_reset(int pace_ms) {
     sr_asset_index_destroy(&s_data_index);
     sr_asset_index_init(&s_data_index);
@@ -2084,6 +2211,11 @@ void sr_hle_test_data_reset(int pace_ms) {
     s_data_test_archive_walk_hook = NULL;
     s_data_test_loose_refusal = 0;
     s_data_test_fail_final_path = 0;
+#ifdef _WIN32
+    s_data_test_open_pace_ms = 0;
+    s_data_test_opens_active = 0;
+    s_data_test_opens_peak = 0;
+#endif
     memset(s_data_test_phase_ms, 0, sizeof(s_data_test_phase_ms));
 }
 

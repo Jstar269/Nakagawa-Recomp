@@ -84,6 +84,12 @@ int sr_archive_variant_from_name(const char *name, int *variant_out);
 NkResult sr_archive_vfs_mount_file(SrArchiveVfs *vfs, const char *path,
                                    bool big_endian, int variant,
                                    const NkXbLimits *limits);
+/* Mount an archive the caller already opened (nk_xb_open_file_lazy), as
+ * sr_archive_vfs_mount_file does after its own open: on NK_OK the vfs owns it and
+ * *archive is zeroed; on failure *archive is closed. `variant` is a resolved variant
+ * (-1 or a number), not SR_ARCHIVE_VARIANT_AUTO. Lets a caller open many archives at
+ * once and still mount them in its own order (#4813). */
+NkResult sr_archive_vfs_mount_opened(SrArchiveVfs *vfs, NkXbArchive *archive, int variant);
 NkResult sr_archive_vfs_mount_memory(SrArchiveVfs *vfs, const void *data,
                                      size_t data_size, const char *source_name,
                                      bool big_endian, int variant,
