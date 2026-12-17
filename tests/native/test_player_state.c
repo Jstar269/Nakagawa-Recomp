@@ -4711,6 +4711,165 @@ static void test_dropped_files_are_queued_and_summarised(void) {
     printf("[PLAYER_STATE_TEST] dropped files are queued and summarised PASS\n");
 }
 
+/* #4737: a synthetic path of exactly `length` bytes ending in `name`, as no real drag makes. */
+static void make_long_drop_path(char *out, size_t out_size, size_t length, const char *name) {
+    size_t tail = strlen(name);
+    size_t i;
+    assert(length >= tail && length < out_size);
+    for (i = 0; i + tail < length; i++) out[i] = (i % 60u == 59u) ? '/' : 'd';
+    memcpy(out + i, name, tail);
+    out[length] = '\0';
+}
+
+/* #4737: a dropped file whose path does not fit the queue's slot is refused by name, whether
+   it is alone or among others, and is never cut short into a different path. */
+static void test_dropped_file_with_long_path_is_refused_by_name(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    char big[NK_MAX_PATH * 2];
+    char fits[NK_MAX_PATH + 1], taken[NK_MAX_PATH];
+    char good[] = "/drops/one.iso";
+    assert(app != NULL);
+
+    /* Alone, on the library: the picker's card, naming the file, and nothing is queued. */
+    make_long_drop_path(big, sizeof(big), NK_MAX_PATH + 188u, "/long_game.iso");
+    app->active_view = VIEW_LIBRARY;
+    player_app_drop_begin(app);
+    player_app_drop_add(app, big);
+    player_app_drop_finish(app);
+    assert(app->drop_count == 0u && !player_app_drop_take(app, taken, sizeof(taken)));
+    player_app_drop_show_refusal(app);
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "DISC_PATH_TOO_LONG") == 0);
+    assert(strcmp(app->last_error.title, "Disc not added") == 0);
+    assert(strstr(app->last_error.message, "long_game.iso") != NULL);
+    assert(strstr(app->last_error.message, "too deep in other folders") != NULL);
+    assert(app->last_error.return_view == VIEW_LIBRARY);
+    /* Said once: a second finish of the same drop adds no second card. */
+    app->active_view = VIEW_LIBRARY;
+    player_app_drop_show_refusal(app);
+    assert(app->active_view == VIEW_LIBRARY);
+
+    /* Alone, on the wizard's Select Game step: the status line, as for a picked file. */
+    app->active_view = VIEW_SETUP_WIZARD;
+    app->wizard.step = WIZARD_STEP_SELECT_GAME;
+    player_app_drop_begin(app);
+    player_app_drop_add(app, big);
+    player_app_drop_finish(app);
+    player_app_drop_show_refusal(app);
+    assert(app->active_view == VIEW_SETUP_WIZARD);
+    assert(strstr(app->wizard.status_message, "DISC_PATH_TOO_LONG") != NULL);
+    assert(strstr(app->wizard.status_message, "long_game.iso") != NULL);
+
+    /* On a later step, which shows no status line: a card, and the chosen disc stays. */
+    app->active_view = VIEW_SETUP_WIZARD;
+    app->wizard.step = WIZARD_STEP_INSPECT_VERIFY;
+    app->wizard.iso_selected = true;
+    player_app_drop_begin(app);
+    player_app_drop_add(app, big);
+    player_app_drop_finish(app);
+    player_app_drop_show_refusal(app);
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "DISC_PATH_TOO_LONG") == 0);
+    assert(app->last_error.return_view == VIEW_SETUP_WIZARD);
+    assert(app->wizard.iso_selected && app->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
+    app->wizard.iso_selected = false;
+
+    /* A long name is shortened between UTF-8 characters, keeping its end: two names that
+       differ only at the end still differ, and no character is cut in half. */
+    {
+        char a[NK_MAX_PATH * 2], b[NK_MAX_PATH * 2], name[160], first[96];
+        const char *wide = "\xE6\x97\xA5"; /* one three-byte character */
+        size_t at = 0, i;
+        name[at++] = 'a';
+        for (i = 0; i < 21u; i++) { memcpy(name + at, wide, 3u); at += 3u; }
+        memcpy(name + at, "-one.iso", 9u);
+        make_long_drop_path(a, sizeof(a), NK_MAX_PATH + 20u, "/x");
+        snprintf(a + strlen(a) - 2u, sizeof(a) - strlen(a) + 2u, "/%s", name);
+        snprintf(b, sizeof(b), "%s", a);
+        memcpy(b + strlen(b) - 7u, "two.iso", 8u);
+        app->active_view = VIEW_LIBRARY;
+        player_app_drop_begin(app);
+        player_app_drop_add(app, a);
+        player_app_drop_finish(app);
+        snprintf(first, sizeof(first), "%s", app->drop_long_name);
+        assert(strlen(first) < strlen(name) && strstr(first, "-one.iso") != NULL);
+        player_app_drop_begin(app);
+        player_app_drop_add(app, b);
+        player_app_drop_finish(app);
+        assert(strstr(app->drop_long_name, "-two.iso") != NULL);
+        assert(strcmp(first, app->drop_long_name) != 0);
+        for (const unsigned char *c = (const unsigned char *)first; *c;) {
+            size_t n = *c < 0x80u ? 1u : (*c & 0xE0u) == 0xC0u ? 2u : (*c & 0xF0u) == 0xE0u ? 3u : 4u;
+            assert(*c < 0x80u || *c >= 0xC0u);
+            for (size_t k = 1; k < n; k++) assert((c[k] & 0xC0u) == 0x80u);
+            c += n;
+        }
+    }
+
+    /* An ordinary lone file asks for no card. */
+    app->active_view = VIEW_LIBRARY;
+    player_app_drop_begin(app);
+    player_app_drop_add(app, good);
+    player_app_drop_finish(app);
+    player_app_drop_show_refusal(app);
+    assert(app->active_view == VIEW_LIBRARY);
+    assert(player_app_drop_take(app, taken, sizeof(taken)) && strcmp(taken, good) == 0);
+
+    /* The longest path that fits is kept whole; one byte more is refused, never cut. */
+    make_long_drop_path(fits, sizeof(fits), NK_MAX_PATH - 1u, "/edge.iso");
+    player_app_drop_begin(app);
+    player_app_drop_add(app, fits);
+    player_app_drop_add(app, good);
+    player_app_drop_finish(app);
+    assert(player_app_drop_take(app, taken, sizeof(taken)) && strcmp(taken, fits) == 0);
+    make_long_drop_path(fits, sizeof(fits), NK_MAX_PATH, "/edge.iso");
+    player_app_drop_begin(app);
+    player_app_drop_add(app, fits);
+    player_app_drop_add(app, good);
+    player_app_drop_finish(app);
+    assert(app->drop_count == 1u && player_app_drop_take(app, taken, sizeof(taken)) &&
+           strcmp(taken, good) == 0);
+
+    /* Among others: the rest open, and the summary names the file it could not take. */
+    app->active_view = VIEW_LIBRARY;
+    player_app_drop_begin(app);
+    player_app_drop_add(app, good);
+    player_app_drop_add(app, big);
+    player_app_drop_add(app, "/drops/notes.txt");
+    player_app_drop_finish(app);
+    assert(strstr(app->drop_notice, "3 files were dropped") != NULL);
+    assert(strstr(app->drop_notice, "The disc image opens now") != NULL);
+    assert(strstr(app->drop_notice, "Skipped long_game.iso") != NULL);
+    assert(strstr(app->drop_notice, "too deep in other folders") != NULL);
+    assert(strstr(app->drop_notice, "notes.txt") != NULL);
+    assert(strstr(app->drop_notice, "Only the first") == NULL);
+    assert(app->drop_count == 1u);
+    player_app_drop_show_refusal(app);
+    assert(app->active_view == VIEW_LIBRARY);
+
+    /* Only unreadable paths: nothing opened, and the notice does not claim none was a disc. */
+    app->active_view = VIEW_LIBRARY;
+    player_app_drop_begin(app);
+    player_app_drop_add(app, big);
+    player_app_drop_add(app, big);
+    player_app_drop_finish(app);
+    assert(strstr(app->drop_notice, "Nothing was opened") != NULL);
+    assert(strstr(app->drop_notice, "None is a disc image") == NULL);
+    assert(strstr(app->drop_notice, "Skipped 2 files (long_game.iso and others)") != NULL);
+    assert(app->drop_notice_visible && app->drop_count == 0u);
+
+    /* A full queue plus one unreadable path: the overflow count stays honest. */
+    player_app_drop_begin(app);
+    for (unsigned i = 0; i < PLAYER_DROP_QUEUE_MAX + 1u; i++) player_app_drop_add(app, good);
+    player_app_drop_add(app, big);
+    player_app_drop_finish(app);
+    assert(strstr(app->drop_notice, "Only the first 16 were looked at") != NULL);
+    assert(strstr(app->drop_notice, "drop the other 1 again") != NULL);
+    assert(strstr(app->drop_notice, "Skipped long_game.iso") != NULL);
+    free(app);
+    printf("[PLAYER_STATE_TEST] dropped file with a long path is refused by name PASS\n");
+}
+
 static void test_platform_cards_name_this_platform(void) {
     char message[1024];
     player_launcher_unavailable_message(
@@ -25282,6 +25441,7 @@ int main(int argc, char **argv) {
     test_link_and_library_failures_are_cards();
     test_user_folders_open_from_settings();
     test_dropped_files_are_queued_and_summarised();
+    test_dropped_file_with_long_path_is_refused_by_name();
     test_platform_seam_answers_for_this_host();
     test_platform_cards_name_this_platform();
     test_windows_block_cards_name_the_block();
