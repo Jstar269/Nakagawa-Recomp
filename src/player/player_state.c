@@ -5992,6 +5992,7 @@ void player_app_set_error(PlayerApp *app, const char *code, const char *title, c
     app->last_error.details[0] = '\0';
     snprintf(app->last_error.recovery_action_label, sizeof(app->last_error.recovery_action_label), "%s", recovery_label ? recovery_label : "Back to library");
     app->last_error.return_view = return_view;
+    app->last_error.pick_again = false;
     app->last_error.failed_stage[0] = '\0';
     app->last_error.boundary_text[0] = '\0';
     app->last_error.log_file_path[0] = '\0';
@@ -6009,6 +6010,13 @@ void player_app_set_error(PlayerApp *app, const char *code, const char *title, c
     app->active_view = VIEW_ERROR;
     player_dev_log_add(app, "error", "%s: %s", app->last_error.error_code,
                        app->last_error.title);
+}
+
+void player_app_set_pick_again_error(PlayerApp *app, const char *code, const char *title,
+                                     const char *message, PlayerView return_view) {
+    if (!app) return;
+    player_app_set_error(app, code, title, message, "Choose another disc", return_view);
+    app->last_error.pick_again = true;
 }
 
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
@@ -13733,8 +13741,8 @@ void player_app_refuse_homebrew_elsewhere(PlayerApp *app, const PlayerPsnPackage
                  "HOMEBREW_ALREADY_ADDED: %.120s was added before from another folder.", title);
         back = VIEW_SETUP_WIZARD;
     }
-    player_app_set_error(app, "HOMEBREW_ALREADY_ADDED", "Program added from another folder",
-                         message, "Choose another disc", back);
+    player_app_set_pick_again_error(app, "HOMEBREW_ALREADY_ADDED",
+                                    "Program added from another folder", message, back);
     if (!in_library && player_homebrew_key_valid(package->disc_id)) {
         snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
                  package->disc_id);
