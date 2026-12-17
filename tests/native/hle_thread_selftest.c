@@ -16960,6 +16960,10 @@ static void d7_all39_main_fn(CpuState *cpu) {
     expect(mid2 > 0, "d7: MatchingCreate #2");
     for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_P2_OPT + i, (uint8_t)"STR2"[i]);
     MEM_W32(cpu->r[29], ADH_P2_OPT);
+    /* Start2 keeps its stack size rule (pspautotests net/adhoc/matching); Start has none. */
+    expect(adh_call_full(0xe8454c65u /* MatchingStart2 */, cpu->r[29], (uint32_t)mid2, 0x30u, 0x2000u, 1u,
+                         0x30u, 0u, 1u, 4u) == 0x80410815u,
+           "d7: MatchingStart2 with an input-thread stack size of 0 is STACKSIZE_TOO_SHORT");
     const uint32_t s2rc = adh_call_full(0xe8454c65u /* MatchingStart2 */, cpu->r[29],
                                         (uint32_t)mid2, 0x30u, 0x2000u, 1u,
                                         0x30u, 0x2000u, 1u, 4u);
@@ -77960,6 +77964,7 @@ static void test_vtimer_handler_return_below_100us_reschedules_100us_on(void) {
 
 /* Used by the AOT boundary cells and by test_adhocctl_handler_fault_stops, in both builds. */
 #ifndef _WIN32
+#include <signal.h>   /* kill: the two-process cell stops a child that outlives its time */
 #include <sys/wait.h>
 #endif
 /* Re-execute this binary in `mode` (one argument) and return its exit status, or -1 when it could not be
@@ -78001,6 +78006,389 @@ static int aot_spawn_self(const char *self, const char *mode) {
     if (waitpid(child, &status, 0) != child || !WIFEXITED(status)) return -1;
     return WEXITSTATUS(status);
 #endif
+}
+
+/* ---- #3681 Stage 1: two runtime processes meet through a loopback relay ---------------------
+ * The parent runs the test relay (the mini relay above) on 127.0.0.1 and starts this binary twice,
+ * as a host and as a joiner. Each child is one console: its own registry overlay (so its own random
+ * MAC), its own nickname, and the real relay client, so nothing is shared between the two but the
+ * relay's sockets. Each child drives the guest calls a game makes to meet another console (Adhocctl
+ * Connect to one group, sceNetAdhocMatching hello/join between a host and a client, a PDP datagram
+ * each way) and checks what the guest sees: return values, the events its handlers receive, the
+ * peer the library lists and the bytes it reads. The parent checks the exit status of each child
+ * and what the relay saw. A third child with Online play off must not reach the relay at all. */
+enum {
+    ADH2P_ROLE_HOST = 1,
+    ADH2P_ROLE_JOIN = 2,
+    ADH2P_ROLE_OFFLINE = 3,
+    ADH2P_WAIT_MS = 20000,    /* host time either child waits for the other at each meeting point */
+    ADH2P_CHILD_MS = 90000,   /* host time the parent gives each child before stopping it */
+    ADH2P_PDP_PORT = 0x3100u,
+    ADH2P_MATCH_PORT = 0x5101u
+};
+static int s_adh2p_role;
+static int s_adh2p_done;
+
+static const char *adh2p_nick(int role) { return role == ADH2P_ROLE_HOST ? "NkHost" : "NkJoin"; }
+
+static int adh2p_match_seen(int event) {
+    for (int i = 0; i < s_adh_p2_match.count && i < 16; i++)
+        if (s_adh_p2_match.event[i] == event) return 1;
+    return 0;
+}
+
+/* Lets guest time run in small steps while the other process, which only host time moves, catches
+ * up: one guest millisecond, then one host millisecond, until `done` or ADH2P_WAIT_MS. */
+static int adh2p_wait(CpuState *cpu, int (*done)(int), int arg) {
+    const uint64_t deadline = sr_host_monotonic_ms() + (uint64_t)ADH2P_WAIT_MS;
+    while (!done(arg)) {
+        if (sr_host_monotonic_ms() >= deadline) return 0;
+        cpu->r[4] = 1000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+#ifdef _WIN32
+        Sleep(1u);
+#else
+        adh_p2_usleep(1000ul);
+#endif
+    }
+    return 1;
+}
+
+static int adh2p_connected(int unused) {
+    (void)unused;
+    return adh_state() == 1u && s_adh_events >= 1u;
+}
+
+static int adh2p_peer_listed(int unused) {
+    (void)unused;
+    MEM_W32(ADH_P2_LEN, 512u);
+    return adh(0xe162cb14u /* GetPeerList */, ADH_P2_LEN, ADH_P2_BUF, 0u) == 0u &&
+           MEM_R32(ADH_P2_LEN) == 152u;
+}
+
+static int s_adh2p_pdp_id;
+static uint32_t s_adh2p_sp; /* the guest thread's stack pointer, for the calls made while waiting */
+static int s_adh2p_pdp_got;
+static unsigned s_adh2p_pdp_sent;
+
+/* Sends this console's datagram to the peer every call, and reads one if one is waiting. Done
+ * once the peer's datagram came in and this console has sent at least 20 after that, so the peer,
+ * which may have opened its socket later, gets one too. */
+static int adh2p_pdp_exchanged(int role) {
+    const char *mine = role == ADH2P_ROLE_HOST ? "FROM_HOST" : "FROM_JOIN";
+    const char *theirs = role == ADH2P_ROLE_HOST ? "FROM_JOIN" : "FROM_HOST";
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_P2_BUF + 256u + i, (uint8_t)mine[i]);
+    if (adh_call_full(0xabed3790u /* PdpSend */, s_adh2p_sp, (uint32_t)s_adh2p_pdp_id, ADH_P2_PEER_MAC,
+                      ADH2P_PDP_PORT, ADH_P2_BUF + 256u, 9u, 0u, 1u /* NONBLOCK */, 0u) == 0u)
+        s_adh2p_pdp_sent++;
+    MEM_W32(ADH_P2_LEN, 64u);
+    MEM_W16(ADH_P2_PORT, 0u);
+    if (adh_call_full(0xdfe53e03u /* PdpRecv */, s_adh2p_sp, (uint32_t)s_adh2p_pdp_id, ADH_P2_BUF + 512u,
+                      ADH_P2_PORT, ADH_P2_BUF + 320u, ADH_P2_LEN, 0u, 1u /* NONBLOCK */, 0u) == 0u &&
+        MEM_R32(ADH_P2_LEN) == 9u && MEM_R16(ADH_P2_PORT) == ADH2P_PDP_PORT) {
+        int same = 1;
+        for (uint32_t i = 0u; i < 9u; i++)
+            if (MEM_R8(ADH_P2_BUF + 320u + i) != (uint8_t)theirs[i]) same = 0;
+        for (uint32_t i = 0u; i < 6u; i++)
+            if (MEM_R8(ADH_P2_BUF + 512u + i) != MEM_R8(ADH_P2_PEER_MAC + i)) same = 0;
+        if (same && !s_adh2p_pdp_got) {
+            s_adh2p_pdp_got = 1;
+            s_adh2p_pdp_sent = 0u;
+        }
+    }
+    return s_adh2p_pdp_got && s_adh2p_pdp_sent >= 20u;
+}
+
+static void adh2p_main_fn(CpuState *cpu) {
+    const int role = s_adh2p_role;
+    const char *tag = role == ADH2P_ROLE_HOST ? "two-process host" : "two-process join";
+    char msg[240];
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    s_adh_events = 0u;
+    snprintf(msg, sizeof(msg), "%s: sceNetInit, sceWlanGetEtherAddr, AdhocctlInit and AddHandler return 0", tag);
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+               adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+               adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
+           msg);
+    snprintf(msg, sizeof(msg), "%s: Connect(NKTWOPRC) returns 0", tag);
+    expect(adh(ADH_NID_CONNECT, adh_name(0, "NKTWOPRC"), 0u, 0u) == 0u, msg);
+    const int connected = adh2p_wait(cpu, adh2p_connected, 0);
+    snprintf(msg, sizeof(msg), "%s: the handler gets CONNECT (1) with error 0 and the state is CONNECTED "
+             "(state=%u events=%u event=%d error=0x%08x)", tag, adh_state(), s_adh_events,
+             s_adh_events ? ADH_AT(0).event : -1, s_adh_events ? ADH_AT(0).error : 0u);
+    expect(connected && ADH_AT(0).event == 1 && ADH_AT(0).error == 0u, msg);
+    if (!connected) return;
+    const int listed = adh2p_wait(cpu, adh2p_peer_listed, 0);
+    char nick[16] = {0};
+    for (uint32_t i = 0u; i < 15u; i++) nick[i] = (char)MEM_R8(ADH_P2_BUF + 4u + i);
+    const char *other = adh2p_nick(role == ADH2P_ROLE_HOST ? ADH2P_ROLE_JOIN : ADH2P_ROLE_HOST);
+    snprintf(msg, sizeof(msg), "%s: GetPeerList lists the other process as the one peer, named %s (got %s)",
+             tag, other, listed ? nick : "no peer");
+    expect(listed && strcmp(nick, other) == 0, msg);
+    if (!listed) return;
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, MEM_R8(ADH_P2_BUF + 132u + i));
+
+    snprintf(msg, sizeof(msg), "%s: AdhocInit and MatchingInit return 0", tag);
+    expect(adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u &&
+               adh(0x2a2a1e07u /* MatchingInit */, 0x20000u, 0u, 0u) == 0u,
+           msg);
+    sr_test_register_guest_fn(ADH_P2_MATCH_CB, adh_p2_match_cb_fn);
+    memset(&s_adh_p2_match, 0, sizeof(s_adh_p2_match));
+    const uint32_t saved_sp = MEM_R32(cpu->r[29]);
+    MEM_W32(cpu->r[29], ADH_P2_MATCH_CB);
+    const int32_t mid = (int32_t)adh_call_full(0xca5eda6fu /* MatchingCreate */, cpu->r[29],
+                                               role == ADH2P_ROLE_HOST ? 1u /* HOST */ : 2u /* CLIENT */,
+                                               2u, ADH2P_MATCH_PORT, 0x1000u, 200000u, 200000u, 30u,
+                                               50000u);
+    MEM_W32(cpu->r[29], saved_sp);
+    snprintf(msg, sizeof(msg), "%s: MatchingCreate returns a context id (got 0x%08x)", tag, (uint32_t)mid);
+    expect(mid > 0, msg);
+    const char *hello = "NKHELLO";
+    for (uint32_t i = 0u; i < 7u; i++) MEM_W8(ADH_P2_OPT + i, (uint8_t)hello[i]);
+    /* As Hot Shots Tennis calls it: an input-thread stack size of 0. sceNetAdhocMatchingStart
+     * takes no stack size check (only Start2 does), so the game's lobby starts. */
+    const uint32_t started = adh_call_full(0x93ef3843u /* MatchingStart */, cpu->r[29], (uint32_t)mid,
+                                           0x11u, 0x2000u, 0x11u, 0u,
+                                           role == ADH2P_ROLE_HOST ? 7u : 0u, ADH_P2_OPT, 0u);
+    snprintf(msg, sizeof(msg), "%s: MatchingStart with an input-thread stack size of 0 returns 0 "
+             "(got 0x%08x)", tag, started);
+    expect(started == 0u, msg);
+    if (role == ADH2P_ROLE_HOST) {
+        const int asked = adh2p_wait(cpu, adh2p_match_seen, 2 /* REQUEST */);
+        snprintf(msg, sizeof(msg), "%s: the matching handler gets the joiner's REQUEST (2)", tag);
+        expect(asked, msg);
+        snprintf(msg, sizeof(msg), "%s: SelectTarget accepts the joiner", tag);
+        expect(asked && adh_call5(0x5e3d4b79u /* SelectTarget */, (uint32_t)mid, ADH_P2_PEER_MAC, 0u, 0u,
+                                  0u) == 0u,
+               msg);
+    } else {
+        const int heard = adh2p_wait(cpu, adh2p_match_seen, 1 /* HELLO */);
+        int hello_opt = 0;
+        for (int i = 0; i < s_adh_p2_match.count && i < 16; i++)
+            if (s_adh_p2_match.event[i] == 1 && s_adh_p2_match.optlen[i] == 7 &&
+                strcmp((const char *)s_adh_p2_match.opt[i], hello) == 0)
+                hello_opt = 1;
+        snprintf(msg, sizeof(msg), "%s: the matching handler gets the host's HELLO (1) with its 7-byte option",
+                 tag);
+        expect(heard && hello_opt, msg);
+        snprintf(msg, sizeof(msg), "%s: SelectTarget asks the host to join", tag);
+        expect(heard && adh_call5(0x5e3d4b79u /* SelectTarget */, (uint32_t)mid, ADH_P2_PEER_MAC, 0u, 0u,
+                                  0u) == 0u,
+               msg);
+    }
+    const int established = adh2p_wait(cpu, adh2p_match_seen, 7 /* ESTABLISHED */);
+    snprintf(msg, sizeof(msg), "%s: the matching handler gets ESTABLISHED (7) (events:", tag);
+    for (int i = 0; i < s_adh_p2_match.count && i < 16; i++) {
+        const size_t used = strlen(msg);
+        snprintf(msg + used, sizeof(msg) - used, " %d", s_adh_p2_match.event[i]);
+    }
+    strncat(msg, ")", sizeof(msg) - strlen(msg) - 1u);
+    expect(established, msg);
+    MEM_W32(ADH_P2_LEN, 0u);
+    const uint32_t members_rc = adh(0xc58bcd9eu /* MatchingGetMembers */, (uint32_t)mid, ADH_P2_LEN, 0u);
+    snprintf(msg, sizeof(msg), "%s: MatchingGetMembers counts two members (rc=0x%08x bytes=%u)", tag, members_rc,
+             MEM_R32(ADH_P2_LEN));
+    expect(members_rc == 0u && MEM_R32(ADH_P2_LEN) == 24u, msg);
+
+    s_adh2p_pdp_id = (int)(int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, ADH2P_PDP_PORT, 0x1000u);
+    snprintf(msg, sizeof(msg), "%s: PdpCreate on port 0x%04x returns a socket id", tag, ADH2P_PDP_PORT);
+    expect(s_adh2p_pdp_id > 0, msg);
+    s_adh2p_pdp_got = 0;
+    s_adh2p_pdp_sent = 0u;
+    s_adh2p_sp = cpu->r[29];
+    const int exchanged = s_adh2p_pdp_id > 0 && adh2p_wait(cpu, adh2p_pdp_exchanged, role);
+    snprintf(msg, sizeof(msg), "%s: PdpRecv reads the other process's datagram from its MAC and port "
+             "(got=%d sent after=%u)", tag, s_adh2p_pdp_got, s_adh2p_pdp_sent);
+    expect(exchanged, msg);
+
+    /* Leave in an order a game uses; the host waits a little so the joiner's last datagrams land. */
+    snprintf(msg, sizeof(msg), "%s: PdpDelete, Matching Stop/Delete/Term, AdhocTerm, Disconnect, "
+             "AdhocctlTerm and sceNetTerm return 0", tag);
+    expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)s_adh2p_pdp_id, 0u, 0u) == 0u &&
+               adh(0x32b156b3u /* MatchingStop */, (uint32_t)mid, 0u, 0u) == 0u &&
+               adh(0xf16eaf4fu /* MatchingDelete */, (uint32_t)mid, 0u, 0u) == 0u &&
+               adh(0x7945ecdau /* MatchingTerm */, 0u, 0u, 0u) == 0u &&
+               adh(0xa62c6f57u /* AdhocTerm */, 0u, 0u, 0u) == 0u &&
+               adh(ADH_NID_DISCONNECT, 0u, 0u, 0u) == 0u &&
+               adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
+               net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
+           msg);
+    s_adh2p_done = 1;
+}
+
+/* With Online play off the same calls stay on the lone-console path: the PDP and matching calls
+ * refuse 0x80010086 and nothing opens a socket (the parent checks that the relay saw no login). */
+static void adh2p_offline_fn(CpuState *cpu) {
+    (void)cpu;
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+               adh_init(0x2000u, 0x30u, ADH_ID) == 0u,
+           "two-process offline: sceNetInit and AdhocctlInit return 0 with Online play off");
+    expect(adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0x80010086u &&
+               adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, ADH2P_PDP_PORT, 0x1000u) == 0x80010086u &&
+               adh(0x2a2a1e07u /* MatchingInit */, 0x20000u, 0u, 0u) == 0x80010086u,
+           "two-process offline: AdhocInit, PdpCreate and MatchingInit refuse 0x80010086");
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    s_adh2p_done = 1;
+}
+
+/* The child: its own registry overlay under the scratch root, then one guest run. Its exit status
+ * is 0 only when every check passed and the flow reached its end. */
+static int run_adhoc_two_process_child(int role) {
+    char root[MAX_PATH], reg[MAX_PATH];
+    if (!hle_scratch_root(root, sizeof(root))) return 96;
+    const int n = snprintf(reg, sizeof(reg), "%s/adhoc_two_process_%d.json", root, role);
+    if (n <= 0 || (size_t)n >= sizeof(reg)) return 96;
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 96;
+#endif
+    const uint32_t loaded_end = adh_fixture_begin();
+    (void)loaded_end;
+    nk_remove_utf8(reg);
+    hle_test_setenv("SR_NICKNAME", role == ADH2P_ROLE_OFFLINE ? "NkAlone" : adh2p_nick(role));
+    sysreg_env(reg);
+    sysreg_restart();
+    s_adh2p_role = role;
+    s_adh2p_done = 0;
+    adh_run(ADH_P2_MAIN, role == ADH2P_ROLE_OFFLINE ? adh2p_offline_fn : adh2p_main_fn);
+    hle_net_reset();
+    nk_remove_utf8(reg);
+    fprintf(stderr, "two-process child %d: %d checks, %d failures, flow %s\n", role, s_checks, s_failures,
+            s_adh2p_done ? "completed" : "stopped early");
+    return (s_failures == 0 && s_adh2p_done) ? 0 : 1;
+}
+
+typedef struct {
+#ifdef _WIN32
+    HANDLE proc;
+#else
+    pid_t pid;
+#endif
+    int started;
+} Adh2pChild;
+
+static void adh2p_spawn(Adh2pChild *c, const char *self, const char *mode) {
+    memset(c, 0, sizeof(*c));
+#ifdef _WIN32
+    wchar_t wide_self[EXITGAME_SPAWN_CAP], wide_mode[EXITGAME_SPAWN_CAP], command[EXITGAME_SPAWN_CAP];
+    if (MultiByteToWideChar(CP_ACP, 0, self, -1, wide_self, EXITGAME_SPAWN_CAP) <= 0 ||
+        MultiByteToWideChar(CP_ACP, 0, mode, -1, wide_mode, EXITGAME_SPAWN_CAP) <= 0)
+        return;
+    size_t written = append_quoted_argument(command, EXITGAME_SPAWN_CAP, wide_self);
+    if (written == 0 || written + 1 >= EXITGAME_SPAWN_CAP) return;
+    command[written++] = L' ';
+    if (append_quoted_argument(command + written, EXITGAME_SPAWN_CAP - written, wide_mode) == 0) return;
+    STARTUPINFOW startup;
+    PROCESS_INFORMATION child;
+    ZeroMemory(&startup, sizeof(startup));
+    startup.cb = sizeof(startup);
+    if (!CreateProcessW(NULL, command, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &child)) return;
+    CloseHandle(child.hThread);
+    c->proc = child.hProcess;
+    c->started = 1;
+#else
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl(self, self, mode, (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) return;
+    c->pid = pid;
+    c->started = 1;
+#endif
+}
+
+/* The child's exit status, or -1 when it did not start or had to be stopped after `ms`. */
+static int adh2p_reap(Adh2pChild *c, unsigned ms) {
+    if (!c->started) return -1;
+#ifdef _WIN32
+    DWORD status = 0;
+    int rc = -1;
+    if (WaitForSingleObject(c->proc, ms) == WAIT_OBJECT_0 && GetExitCodeProcess(c->proc, &status))
+        rc = (int)status;
+    else
+        (void)TerminateProcess(c->proc, 124u);
+    CloseHandle(c->proc);
+    return rc;
+#else
+    const uint64_t deadline = sr_host_monotonic_ms() + ms;
+    int status = 0;
+    for (;;) {
+        pid_t got = waitpid(c->pid, &status, WNOHANG);
+        if (got == c->pid) return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (got < 0 || sr_host_monotonic_ms() >= deadline) break;
+        adh_p2_usleep(5000ul);
+    }
+    (void)kill(c->pid, SIGKILL);
+    (void)waitpid(c->pid, &status, 0);
+    return -1;
+#endif
+}
+
+static void test_adhoc_two_process_loopback(const char *self) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "two-process: WSAStartup");
+#endif
+    if (!self) {
+        expect(0, "two-process: the selftest knows its own path");
+        return;
+    }
+    static AdhP2MiniRelay relay;
+    expect(mr_start(&relay), "two-process: the test relay listens on 127.0.0.1");
+    if (!relay.running) return;
+    char server[64];
+    snprintf(server, sizeof(server), "127.0.0.1:%u,%u", (unsigned)relay.lobby_port, (unsigned)relay.data_port);
+    hle_test_setenv("SR_ADHOC_ENABLED", "1");
+    hle_test_setenv("SR_ADHOC_SERVER", server);
+    hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
+    /* The launcher's shutdown marker is the caller's, not this cell's: the children start with none. */
+    char *saved_off_file = hle_test_env_save("SR_ADHOC_OFF_FILE");
+    hle_test_setenv("SR_ADHOC_OFF_FILE", NULL);
+    Adh2pChild host, join;
+    adh2p_spawn(&host, self, "--adhoc-two-process-host");
+    adh2p_spawn(&join, self, "--adhoc-two-process-join");
+    const int host_rc = adh2p_reap(&host, ADH2P_CHILD_MS);
+    const int join_rc = adh2p_reap(&join, ADH2P_CHILD_MS);
+    /* The relay's thread reads the last DISCONNECT frames on its own time. */
+    for (int w = 0; w < 200 && relay.leaves_seen < 2; w++) {
+#ifdef _WIN32
+        Sleep(10u);
+#else
+        adh_p2_usleep(10000ul);
+#endif
+    }
+    char msg[200];
+    snprintf(msg, sizeof(msg), "two-process: the host process passes every check (exit %d)", host_rc);
+    expect(host_rc == 0, msg);
+    snprintf(msg, sizeof(msg), "two-process: the joining process passes every check (exit %d)", join_rc);
+    expect(join_rc == 0, msg);
+    /* Only the joins are counted: a child that exits with lobby bytes still unread closes with a
+     * reset, which may take its DISCONNECT frame with it on Windows, so the leave count
+     * (each child's own Disconnect returned 0 above) is timing and stays informational. */
+    snprintf(msg, sizeof(msg), "two-process: the relay answered both group joins (answers=%d; "
+             "DISCONNECT frames read: %d)", atomic_load(&relay.joins_answered), relay.leaves_seen);
+    expect(atomic_load(&relay.joins_answered) == 2, msg);
+
+    /* Online play off: the same binary, the same relay address, and nothing reaches the relay. */
+    relay.last_login_ok = 0;
+    hle_test_setenv("SR_ADHOC_ENABLED", "0");
+    Adh2pChild alone;
+    adh2p_spawn(&alone, self, "--adhoc-two-process-offline");
+    const int alone_rc = adh2p_reap(&alone, ADH2P_CHILD_MS);
+    snprintf(msg, sizeof(msg), "two-process: with Online play off the child refuses the online calls "
+             "(exit %d) and the relay sees no login", alone_rc);
+    expect(alone_rc == 0 && relay.last_login_ok == 0 && atomic_load(&relay.joins_answered) == 2, msg);
+    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+    hle_test_setenv("SR_ADHOC_SERVER", NULL);
+    hle_test_env_restore("SR_ADHOC_OFF_FILE", saved_off_file);
+    mr_stop(&relay);
 }
 
 #ifdef SR_HLE_AOT_BOUNDARY_TEST
@@ -82115,6 +82503,18 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--adhocctl-handler-fault-child") == 0)
         return run_adhocctl_handler_fault_child();
+    if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-host") == 0)
+        return run_adhoc_two_process_child(ADH2P_ROLE_HOST);
+    if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-join") == 0)
+        return run_adhoc_two_process_child(ADH2P_ROLE_JOIN);
+    if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-offline") == 0)
+        return run_adhoc_two_process_child(ADH2P_ROLE_OFFLINE);
+    if (argc > 1 && strcmp(argv[1], "--adhoc-two-process") == 0) {
+        test_adhoc_two_process_loopback(argv[0]);
+        fprintf(stderr, "adhoc-two-process: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--inet-socket-stop-child") == 0) {
         test_net_inet_lifecycle_without_network(1);
         free(g_mem_base);
@@ -82165,6 +82565,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_turned_off_ends_data_streams();
         test_adhoc_d8_d9_regressions();
         test_adhoc_online_all_39_handlers_real_tcp();
+        test_adhoc_two_process_loopback(argv[0]);
         fprintf(stderr, "adhocctl: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -82398,6 +82799,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_turned_off_ends_data_streams();
     test_adhoc_d8_d9_regressions();
     test_adhoc_online_all_39_handlers_real_tcp();
+    test_adhoc_two_process_loopback(argv[0]);
     test_unregistered_batch_profiler_refer_null();
     test_kernel_import_sweep_ge_head();
     test_ge_blocking_sync_waits_for_stalled_list();
