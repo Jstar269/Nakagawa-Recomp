@@ -6674,6 +6674,105 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
     printf("[PLAYER_STATE_TEST] a newer build queue file stays untouched PASS\n");
 }
 
+/* #4558: a person's own build ends while a game waits in the queue. Its package check is
+ * outstanding until it reports: the queue starts no build in the session before that, so the
+ * check is not dropped and the build screen still shows the person's build. When the check
+ * reports, or its library entry has gone, the queue goes on by itself. Main.c's order: the
+ * build is taken for its check, the queue steps, the check reports. On entry nothing is
+ * queued and the four games are test_build_queue's. */
+static void test_build_queue_waits_for_own_build_check(PlayerApp *app, const char *user_root) {
+    char sep = nk_platform_path_separator();
+    char path[NATIVE_TEST_PATH_MAX + 192];
+    char second_iso[NATIVE_TEST_PATH_MAX + 128];
+    char disc_id[MAX_DISC_ID_LEN] = {0};
+    char own_disc_id[MAX_DISC_ID_LEN];
+    uint64_t generation = 0;
+    int index = -1;
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    GameRecord *second = &app->games[3];
+
+    assert(!queue->active);
+    int iso_length = snprintf(second_iso, sizeof(second_iso), "%s%cqueue-second.iso", user_root,
+                              sep);
+    assert(iso_length > 0 && (size_t)iso_length < sizeof(second->iso_path));
+    write_player_package_preflight_iso(second_iso, second->disc_id, second->title_name, false);
+    memcpy(second->iso_path, second_iso, (size_t)iso_length + 1u);
+    second->iso_size_bytes = (uint64_t)nk_platform_get_file_size(second_iso);
+    second->executable_eboot_kind = NK_ISO_EXEC_MIPS_ELF32;
+    second->executable_selection = NK_ISO_EXEC_SELECTION_EBOOT;
+    write_experimental_profile_fixture(user_root, second->disc_id, second->title_id,
+                                       second->selected_executable, FIXTURE_SHA256);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+    snprintf(own_disc_id, sizeof(own_disc_id), "%s", app->games[0].disc_id);
+
+    for (int round = 0; round < 2; round++) {
+        /* Neither game has a package: ULUS99995 waits in the queue, ULUS99998 is the person's. */
+        static const char *const discs[] = { "ULUS99998", "ULUS99995" };
+        for (size_t i = 0; i < sizeof(discs) / sizeof(discs[0]); i++) {
+            snprintf(path, sizeof(path), "%s%cpackages%c%s", user_root, sep, sep, discs[i]);
+            if (nk_platform_dir_exists(path)) assert(test_remove_tree(path));
+        }
+        player_app_runtime_package_cache_invalidate(app);
+        app->active_view = VIEW_LIBRARY;
+        app->last_error.error_code[0] = '\0';
+        assert(player_app_build_queue_add(app, 3));
+        assert(queue->active && queue->count == 1 && !queue->paused);
+        assert(player_app_start_package_build(app, 0));
+        assert(app->build_session.is_building && !player_app_rebuild_queue_owns_build(app));
+        player_app_rebuild_queue_step(app);                       /* one build at a time */
+        assert(queue->entries[0].state == PLAYER_REBUILD_PENDING);
+        poll_player_package_build_to_terminal(app);
+        assert(app->build_session.is_complete && !app->build_session.is_failed);
+        const uint64_t own_generation = app->build_session.session_generation;
+
+        /* The build ended: main.c takes it for its package check. */
+        assert(player_app_take_build_check(app, disc_id, &generation, &index));
+        assert(index == 0 && generation == own_generation);
+        assert(player_app_build_check_outstanding(app));
+        for (int frame = 0; frame < 3; frame++) {
+            player_app_rebuild_queue_step(app);
+            assert(!app->build_session.is_building);
+            assert(app->build_session.session_generation == own_generation);
+            assert(strcmp(app->build_session.disc_id, own_disc_id) == 0);
+            assert(queue->entries[0].state == PLAYER_REBUILD_PENDING && queue->active);
+            assert(!queue->paused && queue->build_generation == 0);
+            assert(!player_app_take_build_check(app, disc_id, &generation, &index));
+        }
+
+        if (round == 0) {
+            /* The check reports: the queue goes on by itself. */
+            player_app_build_check_reported(app);
+        } else {
+            /* Its library entry is gone, so it cannot report: the queue does not wait for it. */
+            app->games[0].disc_id[0] = '\0';
+            assert(!player_app_build_check_outstanding(app));
+        }
+        player_app_rebuild_queue_step(app);
+        app->games[0].disc_id[0] = own_disc_id[0];
+        assert(strcmp(app->games[0].disc_id, own_disc_id) == 0);
+        assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+        assert(app->build_session.session_generation != own_generation);
+        assert(strcmp(app->build_session.disc_id, "ULUS99995") == 0);
+        assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+
+        /* The queue's own build is held until its check reports, as before. */
+        poll_player_package_build_to_terminal(app);
+        assert(app->build_session.is_complete && !app->build_session.is_failed);
+        assert(player_app_take_build_check(app, disc_id, &generation, &index));
+        assert(index == 3 && player_app_build_check_outstanding(app));
+        player_app_rebuild_queue_step(app);
+        assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE && queue->active);
+        player_app_build_check_reported(app);
+        assert(!player_app_build_check_outstanding(app));
+        player_app_rebuild_queue_build_checked(app, true);
+        assert(queue->entries[0].state == PLAYER_REBUILD_DONE && !queue->active);
+        memset(queue, 0, sizeof(*queue));
+    }
+    printf("[PLAYER_STATE_TEST] the build queue waits for a person's own build's package check "
+           "PASS\n");
+}
+
 /* Start the first game from its page or the queue with no build tools on PATH or, on
    Windows, in the data root. PATH comes back before any child starts. */
 static void start_without_build_tools(PlayerApp *app, const char *user_root, bool standalone) {
@@ -7893,6 +7992,7 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
                                               &older);
     test_rebuild_all_counts_what_it_builds(app, user_root, source_media_json, &current, &older);
     test_build_queue(app, user_root);
+    test_build_queue_waits_for_own_build_check(app, user_root);
     test_build_queue_tool_download(app, user_root);
 
     app->game_count = 1;

@@ -3647,6 +3647,8 @@ static void player_package_status_finish(PlayerApp *app,
     if (handles_build) {
         *build_check_pending = false;
         *build_check_cache_generation = 0;
+        /* The build queue goes on only now (#4558). */
+        player_app_build_check_reported(app);
         handles_build = player_app_build_ready_for_check(app);
     }
     if (handles_build) {

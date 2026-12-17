@@ -1164,6 +1164,10 @@ struct PlayerApp {
     /* The build session whose failure or cancellation has been shown, so the
        main loop shows it once and the user can leave the card (#1277). */
     uint64_t build_outcome_handled_generation;
+    /* The finished build session whose package check has been taken but has not reported
+       (player_app_take_build_check, player_app_build_check_reported). The build queue
+       waits for it, so no other build takes the session before the check reports (#4558). */
+    uint64_t build_check_outstanding_generation;
     /* The build session the prerequisite fetcher ran in. Its outcome belongs
        to the prerequisite card, not the package build card. */
     uint64_t prerequisite_session_generation;
@@ -3219,9 +3223,17 @@ void player_app_poll_package_build(PlayerApp *app, uint64_t current_time_ms);
 void player_app_cancel_package_build(PlayerApp *app);
 void player_app_back_from_build(PlayerApp *app);
 bool player_app_build_ready_for_check(const PlayerApp *app);
-/* Record a finished session once, even if its library entry has gone away. */
-bool player_app_take_build_check(const PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
+/* Record a finished session once, even if its library entry has gone away. A session whose
+   library entry exists now has its package check outstanding until
+   player_app_build_check_reported. */
+bool player_app_take_build_check(PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
                                  uint64_t *generation, int *game_index);
+/* The package check of the finished build session is outstanding: it was taken, has not
+   reported, can still report (its library entry is there) and its session is still the
+   current one. The build queue starts no build while this holds (#4558). */
+bool player_app_build_check_outstanding(const PlayerApp *app);
+/* The package check of the finished build session has reported, whatever it found. */
+void player_app_build_check_reported(PlayerApp *app);
 /* Per-build consent and progress state. Consent is never persisted. */
 bool player_app_prereq_begin(PlayerApp *app, int game_index,
                              bool python_missing, bool toolchain_missing);
