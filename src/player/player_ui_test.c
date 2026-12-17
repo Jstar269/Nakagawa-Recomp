@@ -443,6 +443,13 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_INVALIDATE_PACKAGE_CACHE;
         return 1;
     }
+    if (strcmp(token, "START_OTHER_PACKAGE_BUILD") == 0 ||
+        strcmp(token, "END_OTHER_PACKAGE_BUILD") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD;
+        event->user.windowID = strcmp(token, "START_OTHER_PACKAGE_BUILD") == 0;
+        return 1;
+    }
     if (strncmp(token, "START_SYNTHETIC_BUILD=", 22) == 0) {
         uint64_t ordinal = 0;
         if (!player_ui_test_parse_positive_u64(token + 22, &ordinal) ||
@@ -1891,6 +1898,28 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_MODAL_EXPOSE) {
             player_ui_test_push_modal_expose(window);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD) {
+            /* A background build leaves the ready Authentic title on screen.
+               Only supply the build session. The adapter chooses the action. */
+            PackageBuildSession *session = &app->build_session;
+            int index = app->selected_game_index;
+            bool start = scripted_event.user.windowID != 0;
+            if (index < 0 || index >= app->game_count || app->games[index].enhancement_package_id[0] ||
+                session->is_building == start || session->process.is_active ||
+                (!start && strcmp(session->enhancement_package_id, "test-ace") != 0)) {
+                fprintf(stderr, "[PLAYER_UI_TEST] unexpected other package build state\n");
+                t->failed = true;
+                *running = false;
+                return;
+            }
+            if (start) {
+                const GameRecord *game = &app->games[index];
+                package_builder_init_session(session, game->disc_id, game->title_name);
+                SDL_strlcpy(session->enhancement_package_id, "test-ace",
+                            sizeof(session->enhancement_package_id));
+            }
+            session->is_building = start;
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_START_SYNTHETIC_BUILD) {
             bool started = player_ui_test_start_synthetic_build(
