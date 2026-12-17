@@ -374,7 +374,8 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                         nk_ui_text(ui, base + 3u,
                                    nk_ui_text_clamp(ui, safe_text(check->message, ""), &msg,
                                                     inner - 32.0f - status_w - name_w -
-                                                        2.0f * NK_UI_SPACE_3, 1), &msg);
+                                                        2.0f * NK_UI_SPACE_3,
+                                                    model->logical_height >= 720.0f ? 2 : 1), &msg);
                         nk_ui_end_container(ui);
                     }
                 }
@@ -490,8 +491,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                             NkUiTextStyle font = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
                             if (item >= model->font_line_count) break;
                             nk_ui_text(ui, (NkUiId)(WIZ_ID_TEXT + 0x60u + (NkUiId)item),
-                                       nk_ui_text_clamp(ui, safe_text(model->font_lines[item], ""),
-                                                        &font, column, 1), &font);
+                                       safe_text(model->font_lines[item], ""), &font);
                         }
                         nk_ui_end_container(ui);
                     }

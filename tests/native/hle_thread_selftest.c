@@ -815,7 +815,13 @@ static uint64_t s_test_gui_poll_ns;
 /* Whether the pump polls the host input and stamps it, as the SDL3 window's does (gui.c
  * sync_sdl_input); 0 is a pump that reads nothing, as the GDI window's. */
 static int s_test_gui_pump_polls;
+/* 1: the next pump is a window hold (#4335): the scheduler counts it as a pause inside the pump. */
+static int s_test_gui_pump_holds;
 void gui_pump(void) {
+    if (s_test_gui_pump_holds) {
+        s_test_gui_pump_holds = 0;
+        s_pause_count++;
+    }
     if (s_test_gui_pump_polls) s_test_gui_poll_ns = sched_host_now_ns();
 }
 int gui_headless_acceptance_complete(void) { return 0; }
@@ -967,6 +973,15 @@ uint32_t mpeg_delete(uint32_t mpegAddr) {
     return 0;
 }
 int sr_perf_enabled;
+#ifdef SR_SDL3VK
+/* Observe what the guest thread publishes to the presenter, with profiling off. */
+static int hud_updates_active;
+static uint64_t hud_updates_begun;
+void sr_perf_hud_publish_updates(int active, uint64_t count) {
+    hud_updates_active = active;
+    hud_updates_begun = count;
+}
+#endif
 int sr_perf_windows_enabled;
 static unsigned s_perf_route_edges, s_perf_route_done;
 static uint32_t s_perf_route_observable;
@@ -1056,6 +1071,7 @@ void sr_perf_vulkan_readback(uint32_t bytes) { (void)bytes; }
 void sr_perf_texture_cache(int hit) { (void)hit; }
 #ifdef SR_GUI_DIALOG_RENDER_SELFTEST
 /* The renderer fixture exercises dialog draws with the optional performance HUD off. */
+int sr_perf_hud_updates_text(char *out, size_t cap) { (void)out; (void)cap; return 0; }
 void sr_perf_enable_counters(void) {}
 int sr_perf_gpu_timestamps_requested(void) { return 0; }
 void sr_perf_gpu_present_time(uint64_t ns) { (void)ns; }
@@ -1530,6 +1546,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t op) {
 
 static int s_checks;
 static int s_failures;
+static int s_skipped_cases;
 static void expect(int condition, const char *description) {
     s_checks++;
     if (!condition) {
@@ -1537,6 +1554,130 @@ static void expect(int condition, const char *description) {
         fprintf(stderr, "FAIL: %s\n", description);
     }
 }
+
+#ifndef _WIN32
+/* Both helpers below set and restore a mode through a handle opened before the mode
+ * changes, never by a name an earlier call has checked (CodeQL cpp/toctou-race-condition).
+ * The permission result is judged after that handle is closed, as the production checks see the
+ * fixture: on a WSL drvfs mount a mode set through a handle lasts only while it is open. */
+
+/* Confirm a readable fixture on a fresh sibling of the same kind. A failed setup or
+ * cleanup is a test error, never a cached permission result for another location. */
+static int sdt_confirm_readable(const char *path, int directory) {
+    char folder[1100], file[1120];
+    int n = snprintf(folder, sizeof(folder), "%s.nk-modeprobe.XXXXXX", path);
+    if (n < 0 || (size_t)n >= sizeof(folder) || !mkdtemp(folder)) return -1;
+    int result = -1;
+    int created = 0;
+    const char *target = folder;
+    int handle, locked;
+    if (directory) {
+        handle = open(folder, O_RDONLY | O_DIRECTORY);
+    } else {
+        snprintf(file, sizeof(file), "%s/f", folder);
+        handle = open(file, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        created = handle >= 0;
+        target = file;
+    }
+    if (handle < 0) goto cleanup;
+    locked = fchmod(handle, 0) == 0;
+    if (close(handle) != 0) goto cleanup;
+    if (locked) {
+        /* After the handle closes, as the production checks see it. */
+        int fd = open(target, O_RDONLY);
+        if (fd >= 0) {
+            /* Readable: put back a mode the removal below does not depend on. */
+            const int restored = fchmod(fd, directory ? 0700 : 0600) == 0;
+            result = close(fd) == 0 && restored ? 1 : -1;
+        } else if (errno == EACCES || errno == EPERM) {
+            result = 0;
+        }
+    }
+cleanup:
+    if (created && unlink(file) != 0) result = -1;
+    if (rmdir(folder) != 0) result = -1;
+    return result;
+}
+
+/* Leave only a genuinely inaccessible fixture locked for its production checks.
+ * A readable fixture is restored before the independent confirmation and named skip. */
+static int sdt_lock_fixture(const char *path, int directory) {
+    const mode_t restored_mode = directory ? 0755 : 0644;
+    const int handle = open(path, directory ? O_RDONLY | O_DIRECTORY : O_RDONLY);
+    if (handle < 0) {
+        expect(0, "the permission fixture opens before its mode changes");
+        return 0;
+    }
+    if (fchmod(handle, 0) != 0) {
+        expect(0, "chmod 0 on the permission fixture succeeds");
+        (void)close(handle);
+        return 0;
+    }
+    int readable = 0;
+    int open_errno = 0;
+    /* With the handle open the fixture may be inaccessible, and closing it may undo that. */
+    {
+        DIR *dir = directory ? opendir(path) : NULL;
+        FILE *file = directory ? NULL : fopen(path, "rb");
+        open_errno = errno;
+        readable = dir != NULL || file != NULL;
+        if (dir) closedir(dir);
+        if (file) fclose(file);
+    }
+    if (!readable && (open_errno == EACCES || open_errno == EPERM)) {
+        if (close(handle) != 0) {
+            expect(0, "the permission fixture's mode is restored");
+            return 0;
+        }
+        /* Judge it again as the production checks will see it: with no handle open. */
+        DIR *dir = directory ? opendir(path) : NULL;
+        FILE *file = directory ? NULL : fopen(path, "rb");
+        const int after_errno = errno;
+        if (!dir && !file) {
+            if (after_errno == EACCES || after_errno == EPERM) return 1;
+            expect(0, directory ? "opening the unreadable save directory fails with EACCES or EPERM"
+                                : "opening the unreadable overlay fails with EACCES or EPERM");
+            return 0;
+        }
+        /* The mode did not outlast its handle: restore it through the handle just opened. */
+        const int fd = dir ? dirfd(dir) : fileno(file);
+        const int ok = fchmod(fd, restored_mode) == 0;
+        if (dir) closedir(dir);
+        if (file) fclose(file);
+        if (!ok) {
+            expect(0, "the permission fixture's mode is restored");
+            return 0;
+        }
+    } else {
+        const int ok = fchmod(handle, restored_mode) == 0;
+        if (close(handle) != 0 || !ok) {
+            expect(0, "the permission fixture's mode is restored");
+            return 0;
+        }
+        if (!readable) {
+            expect(0, directory ? "opening the unreadable save directory fails with EACCES or EPERM"
+                                : "opening the unreadable overlay fails with EACCES or EPERM");
+            return 0;
+        }
+    }
+    const int confirmed = sdt_confirm_readable(path, directory);
+    if (confirmed < 0) {
+        expect(0, "the independent mode probe could not be set up, read or removed");
+        return 0;
+    }
+    expect(confirmed, directory
+           ? "the unreadable-directory skip applies only where chmod 0 leaves a directory readable"
+           : "the unreadable-overlay skip applies only where chmod 0 leaves a file readable");
+    if (!confirmed) return 0;
+    ++s_skipped_cases;
+    fprintf(stderr, "%s\n", directory
+            ? "SKIP: unreadable-directory save fixture: chmod(dir, 0) left the directory readable "
+              "(root, or a filesystem that ignores mode bits); the DELETE, ERASE and FILES checks did not run (#3619)"
+            : "SKIP: the unreadable-overlay case: chmod 0 left the overlay readable "
+              "(root, or a filesystem that ignores mode bits); the case did not run (#3619)");
+    return 0;
+}
+#endif
 
 static void title_hle_write_cstr(uint32_t addr, const char *text) {
     size_t i = 0;
@@ -3670,8 +3811,33 @@ static void test_runtime_placed_modules(void) {
             extern void sr_hle_test_loadexec_program_reset(void);
             extern uint32_t s_loadexec_boot_uid;
             uint32_t exec_entry = 0u, exec_gp = 0u;
+#ifdef SR_SDL3VK
+            extern void sr_hle_test_enhancement_speed_vblank(uint32_t vcount);
+            volatile uint32_t updates = 16u;
+            sr_timing_package_activate("synth.loadexec.timing");
+            sr_enhancement_register_updates(&updates);
+            updates++;
+            sr_enhancement_update_begin();
+            sr_hle_test_enhancement_speed_vblank(sr_display_vcount() + 60u);
+            sr_hle_test_enhancement_speed_vblank(sr_display_vcount() + 120u);
+            expect(hud_updates_active && hud_updates_begun == 17u,
+                   "F3: a quiet interval in the same program retains its update count");
+#endif
+            sr_hle_loadexec_reset_guest_state();
             int booted = sr_hle_loadexec_boot_module(alpha_guest, &exec_entry, &exec_gp);
             uint32_t exec_uid = s_loadexec_boot_uid;
+#ifdef SR_SDL3VK
+            RecompFn entry = booted ? sr_lookup(exec_entry) : NULL;
+            CpuState root = {0};
+            root.r[28] = exec_gp;
+            if (entry) entry(&root);
+            expect(entry == rt_alpha_start && MEM_R32(s_rt_alpha_base + RT_BSS_MARK) == RT_START_MARK &&
+                       !hud_updates_active && updates == 17u && g_timing_package_on,
+                   "F3: LoadExec replacement has no sample from the retired program");
+            sr_enhancement_register_updates(NULL);
+            sr_flight_set_timing_package(NULL);
+            g_timing_package_on = 0;
+#endif
             uid = rt_load(undeclared_guest, 0u);
             expect(booted && exec_entry != 0u && uid != 0u && (uid & 0x80000000u) == 0u &&
                        rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
@@ -4659,9 +4825,64 @@ static void test_timing_package_activation(void) {
     remove(output);
     sr_flight_test_disable();
 
+#ifdef SR_SDL3VK
+    volatile uint32_t updates = 0u;
+    sr_enhancement_register_updates(&updates);
+    sr_enhancement_update_begin();
+    expect(!hud_updates_active, "F3: registration without a timing package stays hidden");
+    sr_enhancement_register_updates(NULL);
+#endif
     hle_test_setenv("SR_BOOT_EVENT_FILE", events_path);
     sr_timing_package_activate("synth.timing.60hz");
     hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
+#ifdef SR_SDL3VK
+    expect(!hud_updates_active, "F3: timing without a registered counter stays hidden");
+    /* Data-only timing packages activate and register a zero but never begin an update. */
+    sr_enhancement_register_updates(&updates);
+    expect(!hud_updates_active, "F3: data-only timing has no updates to display");
+    updates = 41u;
+    sr_enhancement_register_updates(&updates);
+    expect(!hud_updates_active, "F3: registration alone is not an observed update");
+    updates++;
+    sr_enhancement_update_begin();
+    expect(hud_updates_active && hud_updates_begun == 42u, "F3: publish at update start without a wait");
+    sr_enhancement_register_updates(&updates);
+    expect(hud_updates_active && hud_updates_begun == 42u, "F3: re-registration does not invent a reset");
+    updates = 0u;
+    sr_enhancement_register_updates(&updates);
+    expect(hud_updates_active && hud_updates_begun == 0u, "F3: actual zero is visible");
+    sr_enhancement_register_updates(NULL);
+    expect(!hud_updates_active, "F3: unregister removes the sample");
+    sr_enhancement_register_updates(&updates);
+    expect(!hud_updates_active, "F3: a fresh registration cannot inherit an observed boundary");
+    /* The displayed count never decreases within one program: one update across the generated
+     * counter's UINT32_MAX -> 0 adds one, and re-registration keeps the wider count. */
+    updates = UINT32_MAX - 1u;
+    sr_enhancement_register_updates(&updates);
+    updates++;
+    sr_enhancement_update_begin();
+    expect(hud_updates_active && hud_updates_begun == UINT32_MAX, "F3: the count reaches the counter's top");
+    updates++;
+    sr_enhancement_update_begin();
+    expect(hud_updates_active && hud_updates_begun == (uint64_t)UINT32_MAX + 1u,
+           "F3: the count keeps rising across the counter's wrap");
+    updates++;
+    sr_enhancement_update_begin();
+    sr_enhancement_register_updates(&updates);
+    expect(hud_updates_active && hud_updates_begun == (uint64_t)UINT32_MAX + 2u,
+           "F3: re-registration after the wrap keeps the wider count");
+    sr_enhancement_update_begin();   /* a boundary call without an increment begins no update */
+    expect(hud_updates_active && hud_updates_begun == (uint64_t)UINT32_MAX + 2u,
+           "F3: an unchanged counter adds nothing after the wrap");
+    updates = 0u;
+    sr_enhancement_register_updates(&updates);
+    expect(hud_updates_active && hud_updates_begun == 0u, "F3: a genuine reset after the wrap is shown");
+    updates = 7u;                    /* written outside the boundary, then one update */
+    updates++;
+    sr_enhancement_update_begin();
+    expect(hud_updates_active && hud_updates_begun == 8u, "F3: a write outside the boundary is a reset");
+    sr_enhancement_register_updates(NULL);
+#endif
     expect(g_timing_package_on == 1, "timing package: activation sets the run's timing switch");
     expect(timing_selftest_read(events_path, text, sizeof(text)) &&
                strstr(text, "BOOT_EVENT phase=timing_active package=synth.timing.60hz") == text,
@@ -14053,6 +14274,8 @@ static void adh_p2_tcp_main_fn(CpuState *cpu) {
     s_adh_p2_tcp_done = 1;
 }
 
+extern unsigned nk_relay_client_socket_attempts_for_test(void);
+
 static void test_adhoc_online_real_tcp_loopback_e2e(void) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -14090,7 +14313,10 @@ static void test_adhoc_online_real_tcp_loopback_e2e(void) {
     hle_test_setenv("SR_ADHOC_ENABLED", "1");
     hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
     hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+    const unsigned before = nk_relay_client_socket_attempts_for_test();
     adh_run(ADH_P2_MAIN, adh_p2_tcp_main_fn);
+    expect(nk_relay_client_socket_attempts_for_test() > before,
+           "adhoc tcp loopback: Online play on reaches the relay socket");
     expect(s_adh_p2_tcp_done == 1 && srv.got_pdp_ping == 1,
            "adhoc tcp loopback: real relay client + HLE end-to-end TCP round-trip passed");
     hle_net_reset();
@@ -18186,14 +18412,21 @@ static void ncf_offline_main_fn(CpuState *cpu) {
 
 static void test_netconf_adhoc_dialog(void) {
     extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t);
-    /* Online play off. */
+    /* Online play off, even with a stale server. A numeric address would open the lobby
+     * socket during AdhocctlInit without waiting for a DNS worker. */
     uint32_t loaded_end = adh_fixture_begin();
-    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+    hle_test_setenv("SR_ADHOC_ENABLED", "0");
+    hle_test_setenv("SR_ADHOC_SERVER", "127.0.0.1:27312");
     hle_net_reset();
     sr_hle_test_osk_slot_reset();
     s_ncf_done = 0;
+    const unsigned before = nk_relay_client_socket_attempts_for_test();
     adh_run(NCF_MAIN, ncf_offline_main_fn);
     expect(s_ncf_done, "netconf ad hoc offline: the fixture ran to its end");
+    expect(nk_relay_client_socket_attempts_for_test() == before,
+           "netconf ad hoc offline: Online play off never attempts a relay socket");
+    hle_test_setenv("SR_ADHOC_SERVER", NULL);
+    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
     sr_hle_test_osk_slot_reset();
     adh_fixture_end(loaded_end);
 
@@ -21621,23 +21854,23 @@ static void test_savedata_empty_stick_and_broken_saves(void) {
         }
 
 #ifndef _WIN32
-        /* An encrypted save whose directory cannot be read. Root reads it anyway: skipped. */
-        if (geteuid() != 0) {
+        /* An encrypted save whose directory cannot be read (#2356, #3619). */
+        {
             snprintf(dir, sizeof(dir), "%s/PSP/SAVEDATA/NKLOCKEDSLOT", root);
             snprintf(path, sizeof(path), "%s/DATA.BIN", dir);
-            expect(sdt_plant_sfo(root, "NKLOCKEDSLOT", 0x41u) &&
-                       sdt_plant(root, "NKLOCKEDSLOT", "DATA.BIN", "CIPHER") && chmod(dir, 0) == 0,
-                   "an unreadable encrypted save is planted");
-            const uint32_t del = sdt_run(10u /* DELETE */, "NKLOCKED", "SLOT");
-            const uint32_t era = sdt_run(20u /* ERASE */, "NKLOCKED", "SLOT");
-            const uint32_t fil = sdt_files("NKLOCKED", "SLOT");
-            chmod(dir, 0755);
-            expect(del == 0x80110345u && era == 0x80110321u && fil == 0x80110305u &&
-                       sdt_read(path, text, sizeof(text)) && !strcmp(text, "CIPHER"),
-                   "an unreadable save directory is an access error for DELETE, ERASE and FILES, "
-                   "and its data is kept");
-        } else {
-            fprintf(stderr, "SKIP: unreadable-directory save fixture does not apply to root\n");
+            const int planted = sdt_plant_sfo(root, "NKLOCKEDSLOT", 0x41u) &&
+                                sdt_plant(root, "NKLOCKEDSLOT", "DATA.BIN", "CIPHER");
+            expect(planted, "an unreadable encrypted save is planted");
+            if (planted && sdt_lock_fixture(dir, 1)) {
+                const uint32_t del = sdt_run(10u /* DELETE */, "NKLOCKED", "SLOT");
+                const uint32_t era = sdt_run(20u /* ERASE */, "NKLOCKED", "SLOT");
+                const uint32_t fil = sdt_files("NKLOCKED", "SLOT");
+                chmod(dir, 0755);
+                expect(del == 0x80110345u && era == 0x80110321u && fil == 0x80110305u &&
+                           sdt_read(path, text, sizeof(text)) && !strcmp(text, "CIPHER"),
+                       "an unreadable save directory is an access error for DELETE, ERASE and "
+                       "FILES, and its data is kept");
+            }
         }
 #endif
     }
@@ -27434,14 +27667,14 @@ static void test_first_run_time_zone_comes_from_the_host(void) {
      * contents are unknown, so the host's zone is not seeded, the file is not moved aside, and no
      * flush writes over it; once it can be read it loads as saved (audit 2026-11-17, F-e01db03a
      * review). Windows holds it open without sharing; POSIX takes away its read permission, which
-     * root ignores, so root skips the case. */
+     * root, and a filesystem that ignores mode bits, do not honour: the case says so and skips. */
     {
         static const char saved[] =
             "{\"schema\": \"nakagawa.psp-system-registry-overlay\", \"schema_version\": 1, \"categories\": [],"
             " \"keys\": [{\"category\": \"/CONFIG/DATE\", \"name\": \"time_zone_offset\", \"type\": \"int\","
             " \"value_hex\": \"1c020000\"}, {\"category\": \"/CONFIG/DATE\", \"name\": \"summer_time\","
             " \"type\": \"int\", \"value_hex\": \"00000000\"}]}";
-        int locked = 0, skipped = 0;
+        int locked;
         sysreg_scratch_clean();
         sysreg_write_file(SYSREG_SCRATCH_FILE, saved, strlen(saved));
         hle_test_setenv("SR_HOST_TIME_ZONE", "60,1");
@@ -27451,13 +27684,9 @@ static void test_first_run_time_zone_comes_from_the_host(void) {
         HANDLE held = CreateFileA(SYSREG_SCRATCH_FILE, GENERIC_READ, 0u, NULL, OPEN_EXISTING,
                                   FILE_ATTRIBUTE_NORMAL, NULL);
         locked = held != INVALID_HANDLE_VALUE;
+        if (!locked) expect(0, "the unreadable-overlay case can make the overlay unreadable");
 #else
-        if (geteuid() != 0) {
-            locked = chmod(SYSREG_SCRATCH_FILE, 0) == 0;
-        } else {
-            skipped = 1;
-            fprintf(stderr, "SKIP: the unreadable-overlay case does not apply to root\n");
-        }
+        locked = sdt_lock_fixture(SYSREG_SCRATCH_FILE, 0);
 #endif
         if (locked) {
             uint32_t r = 0u;
@@ -27483,8 +27712,6 @@ static void test_first_run_time_zone_comes_from_the_host(void) {
             free(kept);
             sysreg_restart();
             rtc_expect_profile(540, 0u, 540, "the overlay that could not be read loads once it can");
-        } else if (!skipped) {
-            expect(0, "the unreadable-overlay case can make the overlay unreadable");
         }
         hle_test_setenv("SR_HOST_TIME_ZONE", NULL);
     }
@@ -52475,6 +52702,8 @@ static void test_impose_language_mode_pair(void) {
 #define NID_SAS_SET_SIMPLE     0xcbcd4f79u
 #define NID_SAS_SET_NOISE      0xb7660a23u
 #define NID_SAS_REV_TYPE       0x33d4ab37u
+#define NID_SAS_REV_EVOL       0xd5a229c9u
+#define NID_SAS_REV_VON        0xf983b186u
 #define SAS_ERROR_ADDRESS      0x80420005u
 #define SAS_ERROR_VOICE_INDEX  0x80420010u
 #define SAS_ERROR_ADSR_MODE    0x80420013u
@@ -53740,6 +53969,73 @@ static void sas_with_mix_note_voice(CpuState *cpu, uint32_t core, uint32_t vag) 
 static uint32_t sas_with_mix_note_call(CpuState *cpu, uint32_t core, uint32_t out, int32_t left, int32_t right) {
     cpu->r[4] = core; cpu->r[5] = out; cpu->r[6] = (uint32_t)left; cpu->r[7] = (uint32_t)right;
     return sr_syscall(cpu, NID_SAS_CORE_WITH_MIX);
+}
+
+/* Capture each setter separately so a late note cannot pass for the first active request. A
+ * note names the missing reverb and what the output mode carries instead (`text`). */
+static void sas_check_reverb_text(CpuState *cpu, uint32_t core, uint32_t nid, uint32_t a1, uint32_t a2,
+                                  uint32_t result, int notes, const char *text, const char *description) {
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    char log[2048];
+    cpu->r[4] = core; cpu->r[5] = a1; cpu->r[6] = a2;
+    if (!hle_data_stderr_capture_begin(&capture, &saved_fd)) {
+        expect(0, "SAS reverb: capture stderr for the setter");
+        return;
+    }
+    uint32_t rc = sr_syscall(cpu, nid);
+    (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(rc == result && count_occurrences(log, "SAS_REVERB_UNMODELED") == notes &&
+           (!notes || (strstr(log, "SAS reverb is not played yet") && strstr(log, text))), description);
+}
+
+static void sas_check_reverb_call(CpuState *cpu, uint32_t core, uint32_t nid, uint32_t a1, uint32_t a2,
+                                  uint32_t result, int notes, const char *description) {
+    sas_check_reverb_text(cpu, core, nid, a1, a2, result, notes, "You hear the original sound.",
+                          description);
+}
+
+static void test_sas_reverb_first_active_request(void) {
+    CpuState cpu;
+    const uint32_t core = 0x08030000u;
+    reset_fixture(); sr_hle_init();
+
+    sas_test_init(&cpu, core, 0);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 0, 1, 0, 0, "SAS reverb: type off stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 9, 0, 0x80420020u, 0, "SAS reverb: invalid type rejected");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 0, 0, 0, 1, "SAS reverb: RevType activates right only");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 0, 0, 0, 0, "SAS reverb: repeated type stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 0, 0, 0, "SAS reverb: disable wet output");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 1, 0, 0, "SAS reverb: reactivation stays quiet");
+
+    /* LoadExec resets the guest's audio state within the same run. Do not use
+     * sas_test_init here: its test-only reset starts a new set of notes. */
+    sr_hle_loadexec_reset_guest_state();
+    cpu.r[7] = 0; cpu.r[8] = 44100;
+    sas_check_reverb_call(&cpu, core, NID_SAS_INIT, SAS_TEST_GRAIN, 32, 0, 0, "SAS reverb: init after LoadExec");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 1, 0, 0, 0, "SAS reverb: same run after LoadExec stays quiet");
+
+    sas_test_init(&cpu, core, 0);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 0, 0, 0, "SAS reverb: request dry only");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 8, 0, 0, 0, "SAS reverb: wet disabled stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 0, 1, 0, 1, "SAS reverb: RevVON activates wet only");
+
+    sas_test_init(&cpu, core, 0);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 0, 0, 0, 0, "SAS reverb: mute both sides");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 1, 0, 0, 0, "SAS reverb: zero wet volumes stay quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 1, 0x1001, 0x80420023u, 0,
+                          "SAS reverb: invalid wet volume rejected without a note");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 1, 0, 0, 1, "SAS reverb: RevEVOL activates left only");
+
+    /* Four-channel output asks for the effect too (#4575): the note says the sends come
+     * without reverb, and changing the output mode afterwards does not repeat it. */
+    sas_test_init(&cpu, core, 1);
+    sas_check_reverb_text(&cpu, core, NID_SAS_REV_TYPE, 2, 0, 0, 1,
+                          "Four-channel output gives the game its effect sends without reverb.",
+                          "SAS reverb: four-channel output reports the missing reverb");
+    sas_check_reverb_call(&cpu, core, NID_SAS_SET_OUTPUTMODE, 0, 0, 0, 0, "SAS reverb: switching to stereo stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 3, 0, 0, 0, "SAS reverb: stereo after the note stays quiet");
+    sr_hle_test_sas_reset();
 }
 
 static void test_sas_core_with_mix_reports_each_refusal_once(void) {
@@ -58653,6 +58949,134 @@ static void test_kernel_import_sweep_memory_blocks_and_sdk_alias(void) {
            "sceKernelSetCompiledSdkVersion370 updates shared SDK-version state");
 }
 
+/* #4614: Gran Turismo holds more than 256 memory blocks at once, most of them small High blocks,
+ * and kept retrying the next one, which the runtime refused with 0x800200D9 once its 256 block
+ * records were live, behind a dark screen. A PSP keeps its block records in kernel memory; the
+ * runtime's host table has to hold far more blocks than a game does. 600 live blocks, High as the game takes them and every eighth Low, allocate at
+ * addresses that do not overlap, and freeing them gives the partition back. A request past the
+ * table stops the run by name (counted here) and never answers with a PSP error code, because how
+ * many blocks a PSP allows and what it returns past that are not measured.
+ *
+ * MUTANT: HLE_MAX_PARTITION_BLOCKS back to 256 -- the 257th block stops the run by name (before
+ *   #4614 the memory-block table refused it with 0x80020190 here, the partition table in the game).
+ * MUTANT: memory_block_records_full_stop returns HLE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED -- no stop
+ *   is counted past the table. */
+static void test_memory_blocks_past_256_live(void) {
+    extern void sr_hle_test_partition_reset(void);
+    extern uint32_t sr_hle_test_partition_bump_top(void);
+    enum { NLIVE = 600, BLOCK = 0x500 };
+    static uint32_t uids[NLIVE], addrs[NLIVE];
+    const uint32_t addr_out = FIXTURE_LOW_RAM(0x00280004u);
+    const uint32_t name = FIXTURE_LOW_RAM(0x00280010u);
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;   /* a main image in user RAM, as a game's is */
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    title_hle_write_cstr(name, "test");
+    const uint32_t top_before = sr_hle_test_partition_bump_top();
+    const uint32_t NID_TOTAL_FREE = 0xf919f628u;
+    CpuState free_cpu;
+    memset(&free_cpu, 0, sizeof(free_cpu));
+    const uint32_t total_before = sr_syscall(&free_cpu, NID_TOTAL_FREE);
+
+    int all_allocated = 1;
+    for (int i = 0; i < NLIVE; i++) {
+        const uint32_t type = (i % 8 == 7) ? 0u : 1u;
+        uids[i] = memblock_alloc(name, type, BLOCK, 0u);
+        addrs[i] = uids[i] < 0x80000000u ? memblock_addr(uids[i], addr_out) : 0u;
+        if (addrs[i] == 0u) {
+            if (all_allocated)
+                fprintf(stderr, "  block %d of type %u: 0x%08x\n", i + 1, (unsigned)type, uids[i]);
+            all_allocated = 0;
+            uids[i] = 0u;
+        }
+    }
+    expect(all_allocated, "600 memory blocks are live at once (before #4614 the 257th was refused)");
+    int disjoint = 1;
+    for (int i = 0; i < NLIVE && disjoint; i++)
+        for (int j = i + 1; j < NLIVE; j++)
+            if (addrs[i] && addrs[j] && addrs[i] < addrs[j] + BLOCK && addrs[j] < addrs[i] + BLOCK) {
+                disjoint = 0;
+                break;
+            }
+    expect(disjoint, "no two of the 600 live blocks overlap");
+    int freed = 1;
+    for (int i = 0; i < NLIVE; i++)
+        if (uids[i] && memblock_free(uids[i]) != 0u) freed = 0;
+    expect(freed && sr_hle_test_partition_bump_top() == top_before,
+           "freeing the 600 blocks gives the partition back");
+    /* The accounting tail follows the table's high-water mark, as it always did, but is never
+     * more than the 64 KiB it could reach while the table held 256 blocks. */
+    expect(sr_syscall(&free_cpu, NID_TOTAL_FREE) >= total_before - 0x10000u,
+           "freeing the 600 blocks leaves sceKernelTotalFreeMemSize within 64 KiB of its start");
+
+    /* Fill the host table with 0x100-byte High blocks, then ask for one more. */
+    static uint32_t fill[8192];
+    int nfill = 0;
+    uint32_t refused = 0u;
+    const uint32_t stops_before = sr_hle_test_unmodelled_stops();
+    while (nfill < (int)(sizeof(fill) / sizeof(fill[0]))) {
+        const uint32_t uid = memblock_alloc(name, 1u, 0x100u, 0u);
+        if (uid >= 0x80000000u) { refused = uid; break; }
+        fill[nfill++] = uid;
+    }
+    expect(nfill == 4096 && refused == 0x80020002u &&
+               sr_hle_test_unmodelled_stops() == stops_before + 1u,
+           "past the runtime's 4096-block table sceKernelAllocMemoryBlock stops by name, not with a PSP code");
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 2u; cpu.r[5] = name; cpu.r[6] = 1u; cpu.r[7] = 0x100u; cpu.r[8] = 0u;
+    expect(sr_syscall(&cpu, 0x237dbd4fu) == 0x80020002u &&
+               sr_hle_test_unmodelled_stops() == stops_before + 2u,
+           "past the table sceKernelAllocPartitionMemory stops by name too");
+    /* The other allocators over the same table (a pool, a vpl) stop by name too, rather than
+     * answering with a PSP out-of-memory code (the shared allocation path). */
+    const uint32_t stops_full = sr_hle_test_unmodelled_stops();
+    const uint32_t fpl_full = fpl_make_pool();
+    expect(fpl_full >= 0x80000000u && sr_hle_test_unmodelled_stops() == stops_full + 1u,
+           "past the table sceKernelCreateFpl stops by name, not with a PSP out-of-memory code");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = name; cpu.r[5] = 2u; cpu.r[6] = 0u; cpu.r[7] = 0x100u;
+    expect(sr_syscall(&cpu, NID_VPL_CREATE) >= 0x80000000u &&
+               sr_hle_test_unmodelled_stops() == stops_full + 2u,
+           "past the table sceKernelCreateVpl stops by name, not with a PSP out-of-memory code");
+    freed = 1;
+    for (int i = 0; i < nfill; i++)
+        if (memblock_free(fill[i]) != 0u) freed = 0;
+    expect(freed && sr_hle_test_partition_bump_top() == top_before,
+           "freeing the full table gives the partition back");
+    expect(sr_syscall(&free_cpu, NID_TOTAL_FREE) >= total_before - 0x10000u,
+           "freeing the 4096 blocks leaves sceKernelTotalFreeMemSize within 64 KiB of its start");
+
+    /* The partition table filling first, through sceKernelAllocPartitionMemory, stops the next
+     * memory block by name as well: the two tables fill separately. */
+    nfill = 0;
+    refused = 0u;
+    const uint32_t stops_mixed = sr_hle_test_unmodelled_stops();
+    while (nfill < (int)(sizeof(fill) / sizeof(fill[0]))) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = 2u; cpu.r[5] = name; cpu.r[6] = 1u; cpu.r[7] = 0x100u; cpu.r[8] = 0u;
+        const uint32_t uid = sr_syscall(&cpu, 0x237dbd4fu);
+        if (uid >= 0x80000000u) { refused = uid; break; }
+        fill[nfill++] = uid;
+    }
+    expect(nfill == 4096 && refused == 0x80020002u &&
+               sr_hle_test_unmodelled_stops() == stops_mixed + 1u,
+           "4096 sceKernelAllocPartitionMemory blocks fill the partition table, the next stops by name");
+    expect(memblock_alloc(name, 1u, 0x100u, 0u) == 0x80020002u &&
+               sr_hle_test_unmodelled_stops() == stops_mixed + 2u,
+           "with the partition table full, sceKernelAllocMemoryBlock stops by name");
+    for (int i = 0; i < nfill; i++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = fill[i];
+        if (sr_syscall(&cpu, 0xb6d61d02u) != 0u) freed = 0;
+    }
+    expect(freed && sr_hle_test_partition_bump_top() == top_before,
+           "freeing the partition blocks gives the partition back");
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
+    sr_hle_test_partition_reset();
+}
+
 /* sceKernelAllocMemoryBlock type 1 (High) in a partition based below the runtime stacks, the layout
  * of this fixture's default image, where the call stopped the run by name (#2640). pspautotests
  * tests/sysmem/memblock.expected at 774dfddc467ae0cbb7d3d8b22fc271f74135cd38, a third-party
@@ -62383,14 +62807,15 @@ static void test_partition_place_inferred_rules(void) {
 /* Audit 2026-11-17 (F-6f7cbaae, F-9331313c): with every partition block record live, a Low
  * request used to take its memory and return a UID it never recorded, whose head address read 0
  * (an FPL or VPL built on it sat at guest address 0). It is now refused before any memory is
- * taken, and every UID handed out names a real block. */
+ * taken, and every UID handed out names a real block. Since #4614 the refusal is a named stop, not
+ * MEMBLOCK_ALLOC_FAILED: the table is the runtime's, and a PSP's own limit is not measured. */
 static void test_partition_low_refused_when_block_records_full(void) {
     extern void sr_hle_test_partition_reset(void);
     extern int sr_hle_test_partition_free_block_count(void);
     extern uint32_t sr_hle_test_partition_heap_ptr(void);
     const uint32_t NID_ALLOC_PART = 0x237dbd4fu, NID_GET_HEAD = 0x9d9a5ba1u,
                    NID_FREE_PART = 0xb6d61d02u;
-    static uint32_t uids[600];
+    static uint32_t uids[8192];
     int n = 0, headless = 0;
     uint32_t refused = 0u, heap_before = 0u;
     int free_before = 0;
@@ -62398,7 +62823,8 @@ static void test_partition_low_refused_when_block_records_full(void) {
     reset_fixture();
     sr_hle_test_partition_reset();
     sr_hle_init();
-    for (int i = 0; i < 600; i++) {
+    const uint32_t stops_before = sr_hle_test_unmodelled_stops();
+    for (int i = 0; i < (int)(sizeof uids / sizeof uids[0]); i++) {
         heap_before = sr_hle_test_partition_heap_ptr();
         free_before = sr_hle_test_partition_free_block_count();
         memset(&cpu, 0, sizeof cpu);
@@ -62411,8 +62837,8 @@ static void test_partition_low_refused_when_block_records_full(void) {
         if (sr_syscall(&cpu, NID_GET_HEAD) == 0u) headless++;
     }
     expect(headless == 0, "every partition block UID handed out has a real head address");
-    expect(refused == 0x800200d9u,
-           "a Low block past the last free block record is MEMBLOCK_ALLOC_FAILED, not a UID");
+    expect(refused == 0x80020002u && sr_hle_test_unmodelled_stops() == stops_before + 1u,
+           "a Low block past the last block record stops the run by name, not a UID");
     expect(sr_hle_test_partition_heap_ptr() == heap_before &&
                sr_hle_test_partition_free_block_count() == free_before,
            "the refused request takes no partition memory");
@@ -71452,6 +71878,23 @@ static void test_pad_late_through_the_boundary(void) {
         pad_update_resume(u, t + 12u * PAD_MS);
         expect(ace_pad_plan()->refreshed == 0u && pad_read_newest() == 0u,
                "pad: a pause that opened during the hold blocks the refresh");
+    }
+    pad_late_teardown();
+
+    /* S2c (#4335): the window is held inside the refresh's own pump. The pause count was checked
+     * before that pump; the hold inside it counts as a pause too, and the sample keeps what the
+     * VBLANK latched rather than taking input from after the hold. */
+    pad_late_fixture();
+    {
+        const uint64_t t = s_pad_vblank_ns;
+        TCB *u = pad_update_start();
+        expect(pad_update_held(u), "pad: held before the window hold");
+        s_test_gui_buttons = NK_PSP_BTN_CROSS_BIT;
+        s_test_gui_pump_holds = 1;
+        pad_update_resume(u, t + 12u * PAD_MS);
+        s_test_gui_pump_holds = 0;
+        expect(ace_pad_plan()->refreshed == 0u && pad_read_newest() == 0u,
+               "pad: a window hold inside the refresh's own pump blocks the refresh");
     }
     pad_late_teardown();
 
@@ -81950,6 +82393,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_noise_restarts_on_guest_reset();
     test_sas_core_with_mix_scales_caller_pcm();
     test_sas_core_with_mix_reports_each_refusal_once();
+    test_sas_reverb_first_active_request();
     test_sas_band_limited_resampling();
     test_sas_end_flags_refresh_per_cycle();
     test_sas_reinit_is_a_fresh_init();
@@ -81989,6 +82433,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_msgpipe_cancel_skips_paused_callback_wait();
     test_td23_guest_pointer_validation();
     test_kernel_import_sweep_memory_blocks_and_sdk_alias();
+    test_memory_blocks_past_256_live();
     test_memory_block_high_in_low_based_partition();
     test_td28_partition_free_reuse();
     test_alloc_block_at_fixed_address();
@@ -82139,8 +82584,9 @@ static int hle_selftest_main(int argc, char **argv) {
 
     check_coroutine_lifecycle();
 
-    fprintf(stderr, "hle_thread_selftest: %d checks, %d failures\n",
-            s_checks, s_failures);
+    fprintf(stderr, "hle_thread_selftest: %d checks, %d failures", s_checks, s_failures);
+    if (s_skipped_cases) fprintf(stderr, ", %d skipped (#3619)", s_skipped_cases);
+    fputc(10, stderr);
     free(g_mem_base);
     return s_failures ? 1 : 0;
 }

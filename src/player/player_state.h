@@ -729,8 +729,11 @@ typedef struct {
     char details[PLAYER_ERROR_DETAILS_MAX];
     char recovery_action_label[64];
     PlayerView return_view;
+    bool pick_again; /* Open the disc picker after returning to return_view. */
     char failed_stage[64];
-    char boundary_text[512];
+    /* As long as the launcher's own reason (NkLaunchSession.last_error), which can end with
+       the step that fixes it: Copy details carries it whole. */
+    char boundary_text[2048];
     char log_file_path[MAX_PATH_LEN];
     /* The game the card is about, for its retry action; "" for none. */
     char subject_disc_id[32];
@@ -1383,7 +1386,7 @@ struct PlayerApp {
     /* Settings > PSP fonts was opened from a game's page (its font note's Get fonts from my
        PSP), so Back goes to that page rather than to Settings. Any other view clears it. */
     bool fonts_page_from_title;
-    char settings_notice[128];
+    char settings_notice[NK_MAX_PATH + 128]; /* Includes the folder of moved build tools. */
     /* Cover art cache state (#2632): generation bumps on cache refresh/clear so UI
        thumbnails invalidate and missing covers re-check once; size_label backs
        Settings > Build tools and cache without stat'ing every frame. */
@@ -1633,6 +1636,10 @@ const char *player_app_removal_blocker(const PlayerApp *app, int game_index);
  * title cannot be removed or its disc ID is not a plain folder name. */
 bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
                                   PlayerRemovalPlan *plan);
+/* This session keeps its library, saves and settings in the portable data folder beside
+ * the executable (#1850): the root it started with, whether or not portable.txt is still
+ * there (#4583). False when it was started with --user-data-root, which wins at start. */
+bool player_app_uses_portable_data(const PlayerApp *app);
 /* The one logs folder (NK_PATH_LOGS, #2003), created if missing: the player's, the games'
  * and the package builds' and build tools' logs, the folder Settings opens. */
 bool player_app_logs_dir(char *out, size_t out_size);
@@ -1853,6 +1860,8 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
 
 void player_app_set_view(PlayerApp *app, PlayerView view);
 void player_app_set_error(PlayerApp *app, const char *code, const char *title, const char *msg, const char *recovery_label, PlayerView return_view);
+void player_app_set_pick_again_error(PlayerApp *app, const char *code, const char *title,
+                                     const char *message, PlayerView return_view);
 /* player_app_set_error, plus the technical text a plain card keeps in its
    details box and in Copy details (a tool's own error line, a path). */
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
@@ -2739,6 +2748,39 @@ typedef struct {
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
+/* `library` is the library file Remove reads again (player_android_inbox_library_path);
+   the steps are given only where it can be read. The rule the result follows is at
+   player_android_package_recheck in player_state.c. */
+NkAndroidInboxComparison player_android_package_probe(
+    const char *inbox, const char *root, const char *library, const GameRecord *game,
+    bool (*cancel)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
+/* The probe, calling `rechecking(cancel_user)` when it found a change since `previous`
+   and starts a new check. */
+NkAndroidInboxComparison player_android_package_recheck(
+    const char *inbox, const char *root, const char *library, const GameRecord *game,
+    bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
+bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t out_size);
+/* What the page shows while a check that found a change runs: a result that gave
+   steps or a refusal no longer holds, so it reads as being checked again, without
+   steps. True when it changed the report. */
+bool player_android_inbox_pending(NkAndroidInboxReport *report);
+bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown);
+/* What the title page says, in the order it is drawn; NULL lines are not drawn. The
+   steps (before, steps) are given only for DIFFERENT, where no other entry shares the
+   disc ID in this window (`disc_id_shared`) or in the library file (the report's
+   `library_shared`): Remove keeps a shared package. */
+typedef struct {
+    const char *state;
+    const char *plays;
+    const char *reason;
+    const char *before;
+    const char *steps;
+} PlayerAndroidInboxNotice;
+bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *shown,
+                                 const NkAndroidInboxReport *report, bool disc_id_shared,
+                                 PlayerAndroidInboxNotice *out);
 void player_launch_work_run(PlayerLaunchWork *work);
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work);
 /* Frees what player_app_launch_begin gave the work, for a work that never reaches
@@ -2917,6 +2959,10 @@ void player_app_content_import_progress(PlayerApp *app, bool font, int percent);
 void player_app_wizard_back(PlayerApp *app);
 void player_app_wizard_cancel(PlayerApp *app);
 void player_app_wizard_reset_extraction(PlayerApp *app);
+/* The Setup wizard refuses a picked file by name: its status line is the plain sentence alone,
+ * and the code goes to the developer log, as an error card's does. The wizard is the first-run
+ * screen, so it never shows a code. */
+void player_app_wizard_refuse(PlayerApp *app, const char *code, const char *message);
 bool player_app_wizard_take_extraction_request(PlayerApp *app);
 bool player_app_wizard_cancel_requested(const PlayerApp *app);
 void player_app_wizard_set_extraction_progress(PlayerApp *app, int percent,
@@ -3193,7 +3239,7 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
    library is saved. Returns true when the entry changed (#1276). */
 bool player_app_adopt_profile_executable(PlayerApp *app, int game_index);
 /* Show a failed or cancelled build session once per session: a failure opens
-   the build error card, a cancel returns to the Library. Later calls for the
+   the build error card, a cancel leaves the build screen only. Later calls for the
    same session do nothing, so the card can be dismissed and the Library left
    (#1277). Returns true when it changed the view. */
 bool player_app_apply_build_outcome(PlayerApp *app);
@@ -3206,6 +3252,11 @@ void player_app_set_package_revalidation_error(PlayerApp *app, const char *reaso
    of which view is currently visible. */
 void player_app_poll_package_build(PlayerApp *app, uint64_t current_time_ms);
 void player_app_cancel_package_build(PlayerApp *app);
+void player_app_back_from_build(PlayerApp *app);
+bool player_app_build_ready_for_check(const PlayerApp *app);
+/* Record a finished session once, even if its library entry has gone away. */
+bool player_app_take_build_check(const PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
+                                 uint64_t *generation, int *game_index);
 /* Per-build consent and progress state. Consent is never persisted. */
 bool player_app_prereq_begin(PlayerApp *app, int game_index,
                              bool python_missing, bool toolchain_missing);

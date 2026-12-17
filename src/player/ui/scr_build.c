@@ -163,9 +163,11 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
     char text[160];
     size_t shown;
     bool stopped;
+    bool tools_cancelled;
     const char *lead;
     if (ui == NULL || model == NULL) return result;
     stopped = model->total > 0u && (model->paused || model->held);
+    tools_cancelled = model->total > 0u && model->paused && model->tools_cancelled;
     theme = nk_ui_theme(ui);
     shown = model->rows != NULL ? model->row_count : 0u;
     if (shown > PLAYER_UI_QUEUE_ROW_CAP) shown = PLAYER_UI_QUEUE_ROW_CAP;
@@ -187,6 +189,8 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
                     theme->paper);
     if (model->total == 0u) {
         lead = NK_UI_STR(BUILD_QUEUE_ADD_HELP);
+    } else if (tools_cancelled) {
+        lead = NK_UI_STR(BUILD_QUEUE_TOOLS_CANCELLED);
     } else if (model->paused) {
         lead = NK_UI_STR(BUILD_QUEUE_START_FAILED);
     } else if (model->held && model->building) {
@@ -299,6 +303,11 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
             }
             nk_ui_flow_end(ui, &flow);
         }
+    }
+    /* The usual paused hint promises the next game, but Resume asks again first. */
+    if (tools_cancelled) {
+        scr_flow_end(ui, "", prompts, 3u);
+        return result;
     }
     scr_flow_end(ui, !stopped ? NK_UI_STR(BUILD_QUEUE_FOOTER_RUNNING)
                      : model->held && model->building

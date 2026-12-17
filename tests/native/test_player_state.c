@@ -90,6 +90,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #define test_rmdir rmdir
 #define nk_ps_chdir chdir
@@ -3978,11 +3979,21 @@ static int player_state_package_builder_child(int argc, char **argv) {
             "\"message\":\"Synthetic rebuild completed.\"}\n");
         return 0;
     }
-    if (mode && strcmp(mode, "reuse") == 0) {
+    if (mode && strcmp(mode, "running") == 0) {
+        /* Stay alive until the parent cancels, even on a busy test host. */
+#if defined(_WIN32) || defined(_WIN64)
+        (void)WaitForSingleObject(GetCurrentProcess(), 30000);
+#else
+        alarm(30);
+        (void)pause();
+#endif
+        return 99;
+    }
+    if (mode && (strcmp(mode, "reuse") == 0 || strcmp(mode, "fail-after-pass") == 0)) {
         write_text_file(progress_path,
             "{\"stage\":\"package\",\"status\":\"PASS\","
             "\"message\":\"Package reused.\"}\n");
-        return 0;
+        return strcmp(mode, "reuse") == 0 ? 0 : 17;
     }
     if (mode && strcmp(mode, "failure") == 0) {
         write_text_file(progress_path,
@@ -4219,6 +4230,10 @@ static void test_every_error_code_has_a_friendly_card(void) {
         "PYTHON_BOOTSTRAP_FAILED", "DISK_FULL", "OFFLINE_OR_NETWORK_ERROR", "HASH_MISMATCH",
         "ENHANCEMENT_UNAVAILABLE", "PACKAGE_REBUILD_NOT_INCOMPATIBLE", "LAUNCH_DETAILS_UNAVAILABLE",
         "TEXTURE_PACK_REFUSED", "PATH_TOO_LONG",
+        /* Raised through a variable or from the player's UI, and a picked file refused by name. */
+        "RUNTIME_NOT_FOUND", "STAGED_EXECUTABLE_INVALID", "MANIFEST_MISMATCH", "REMOVE_PLAN_FAILED",
+        "IO_FAILURE", "HOMEBREW_KEY_TAKEN", "HOMEBREW_FOLDER_UNSUPPORTED",
+        "HOMEBREW_KERNEL_MODE_UNSUPPORTED", "PSONE_CLASSIC_UNSUPPORTED", "FIRMWARE_OUT_OF_SCOPE",
     };
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
     assert(app != NULL);
@@ -4228,6 +4243,20 @@ static void test_every_error_code_has_a_friendly_card(void) {
         assert(strcmp(player_error_badge(&app->last_error), "Problem") != 0);
         assert(player_error_leads_with_message(&app->last_error));
         assert(strstr(player_error_badge(&app->last_error), "_") == NULL);
+    }
+    /* The game's own launch has the game's badges, not a build's. */
+    {
+        static const char *const not_ready[] = {
+            "RUNTIME_NOT_FOUND", "STAGED_EXECUTABLE_INVALID", "MANIFEST_MISMATCH",
+        };
+        for (size_t i = 0; i < sizeof(not_ready) / sizeof(not_ready[0]); i++) {
+            player_app_set_error(app, not_ready[i], "Title", "A plain sentence.", "Back",
+                                 VIEW_LIBRARY);
+            assert(strcmp(player_error_badge(&app->last_error), "Game not ready") == 0);
+        }
+        player_app_set_error(app, "PROCESS_SPAWN_FAILED", "Title", "A plain sentence.", "Back",
+                             VIEW_LIBRARY);
+        assert(strcmp(player_error_badge(&app->last_error), "Game not started") == 0);
     }
     /* Remove downloaded tools raises the code the package builder returns (player_state.c), so a
        code the builder writes gets a badge too: a data root whose prerequisites folder does not
@@ -4246,10 +4275,82 @@ static void test_every_error_code_has_a_friendly_card(void) {
         assert(strcmp(player_error_badge(&app->last_error), "Problem") != 0);
         assert(player_error_leads_with_message(&app->last_error));
     }
-    /* A failed build tools download names whatever code the downloader chose. */
-    player_app_set_error(app, "SOMETHING_NEW_FROM_THE_FETCHER", "Title", "x", "Retry",
-                         VIEW_PREREQ_CONSENT);
-    assert(strcmp(player_error_badge(&app->last_error), "Download failed") == 0);
+    /* A failed build tools install: a download problem says so, and every other code the
+       installer names (a file it could not write, a damaged list, a refused archive, a code it
+       adds later) says the install failed, never "Download failed". */
+    {
+        static const char *const download[] = {
+            "OFFLINE_OR_NETWORK_ERROR", "HASH_MISMATCH", "SIZE_MISMATCH", "REDIRECT_REJECTED",
+            "TRUNCATED_BODY",
+        };
+        static const char *const install[] = {
+            "INSTALL_WRITE_FAILED", "MANIFEST_INVALID", "BUNDLE_IO_FAILED",
+            "ARCHIVE_LINK_REJECTED", "INSTALL_PATH_CONFLICT", "PACKAGE_METADATA_MISMATCH",
+            "DESTINATION_WRITE_FAILED", "SOMETHING_NEW_FROM_THE_FETCHER",
+        };
+        for (size_t i = 0; i < sizeof(download) / sizeof(download[0]); i++) {
+            player_app_set_error(app, download[i], "Title", "x", "Retry download",
+                                 VIEW_PREREQ_CONSENT);
+            assert(strcmp(player_error_badge(&app->last_error), "Download failed") == 0);
+        }
+        for (size_t i = 0; i < sizeof(install) / sizeof(install[0]); i++) {
+            player_app_set_error(app, install[i], "Title", "x", "Retry download",
+                                 VIEW_PREREQ_CONSENT);
+            assert(strcmp(player_error_badge(&app->last_error), "Install failed") == 0);
+            assert(player_error_leads_with_message(&app->last_error));
+        }
+    }
+    /* The install's own codes, through the failure the install raises (player_app_prereq_fail):
+       the CPython bootstrap's archive errors (package_builder.c) and the player's own fallbacks
+       (main.c) are install failures, not a family's "Build tools problem"; a code with its own
+       card keeps it. */
+    {
+        static const struct { const char *code; const char *badge; } raised[] = {
+            {"PYTHON_ARCHIVE_EXTRACT_FAILED", "Install failed"},
+            {"PYTHON_ARCHIVE_INVALID", "Install failed"},
+            {"PYTHON_BOOTSTRAP_FAILED", "Install failed"},
+            {"PYTHON_BOOTSTRAP_START_FAILED", "Install failed"},
+            {"PREREQUISITE_INSTALL_FAILED", "Install failed"},
+            {"PREREQUISITE_FETCH_START_FAILED", "Install failed"},
+            {"DISK_WRITE_FAILED", "Install failed"},
+            {"DISK_FULL", "Disk full"},
+            {"PREREQUISITE_MANIFEST_INVALID", "Build tools damaged"},
+            {"PREREQUISITE_BUNDLE_INVALID", "Build tools damaged"},
+            {"OFFLINE_OR_NETWORK_ERROR", "Download failed"},
+            {"CLI_NOT_FOUND", "Build tools needed"},
+        };
+        for (size_t i = 0; i < sizeof(raised) / sizeof(raised[0]); i++) {
+            player_app_prereq_fail(app, raised[i].code, "A plain sentence.");
+            assert(strcmp(app->last_error.error_code, raised[i].code) == 0);
+            assert(app->last_error.return_view == VIEW_PREREQ_CONSENT);
+            if (strcmp(player_error_badge(&app->last_error), raised[i].badge) != 0) {
+                fprintf(stderr, "[PLAYER_STATE_TEST] %s: badge %s, want %s\n", raised[i].code,
+                        player_error_badge(&app->last_error), raised[i].badge);
+                assert(false);
+            }
+            assert(player_error_leads_with_message(&app->last_error));
+        }
+        /* Outside the install, the families still name the build tools. */
+        player_app_set_error(app, "PYTHON_BOOTSTRAP_FAILED", "Title", "x", "Back", VIEW_LIBRARY);
+        assert(strcmp(player_error_badge(&app->last_error), "Build tools problem") == 0);
+    }
+    /* A package the conversion refused: every result it forwards from nk_psp_status_name
+       (player_psn_package_convert, the homebrew conversion) has a badge. CANCELLED opens no
+       card. */
+    for (int rc = NK_PSP_ERR_CANCELLED; rc <= NK_PSP_ERR_INPUT; rc++) {
+        if (rc == NK_PSP_ERR_CANCELLED) continue;
+        player_app_set_error(app, nk_psp_status_name(rc), "Package not converted", "x",
+                             "Choose another disc", VIEW_LIBRARY);
+        if (strcmp(player_error_badge(&app->last_error), "Problem") == 0) {
+            fprintf(stderr, "[PLAYER_STATE_TEST] conversion result %s has no badge\n",
+                    nk_psp_status_name(rc));
+            assert(false);
+        }
+        assert(player_error_leads_with_message(&app->last_error));
+    }
+    player_app_set_error(app, nk_psp_status_name(NK_PSP_ERR_FORMAT), "Package not converted",
+                         "x", "Choose another disc", VIEW_LIBRARY);
+    assert(strcmp(player_error_badge(&app->last_error), "File damaged") == 0);
     player_app_set_error(app, "SOMETHING_NEW", "Title", "x", "Back", VIEW_LIBRARY);
     assert(strcmp(player_error_badge(&app->last_error), "Problem") == 0);
     assert(!player_error_leads_with_message(&app->last_error));
@@ -4274,6 +4375,141 @@ static void test_every_error_code_has_a_friendly_card(void) {
     assert(strncmp(player_data_dir_unavailable_text(NK_HOST_LINUX), "DATA_DIR", 8) != 0);
     free(app);
     printf("[PLAYER_STATE_TEST] every error code has a friendly card PASS\n");
+}
+
+/* A launch that stopped before the game ran leads with a plain sentence and a next step under
+   the game's own badge. The launcher's reason (a path, an OS error) is in the details and in
+   Copy details, never the card's sentence. */
+static void test_launch_failure_cards_lead_with_a_sentence(void) {
+    static const struct {
+        NkResult result;
+        const char *reason;
+        const char *code;
+    } prepare[] = {
+        {NK_ERROR_FILE_NOT_FOUND,
+         "Runtime binary not found for title TEST00042 under root: /synthetic/root",
+         "RUNTIME_NOT_FOUND"},
+        /* nk_launch.c: a staged title with no EBOOT.BIN is a missing file, and a boot
+           executable name that does not fit its field an invalid executable. */
+        {NK_ERROR_FILE_NOT_FOUND, "Staged title TEST00042 has no EBOOT.BIN under prepared_root",
+         "RUNTIME_NOT_FOUND"},
+        {NK_ERROR_INVALID_EXECUTABLE,
+         "boot_executable exceeds the supported 255-byte limit or is not NUL-terminated.",
+         "STAGED_EXECUTABLE_INVALID"},
+        {NK_ERROR_GENERIC, "Title TEST00042 is not in the catalogue manifest.",
+         "MANIFEST_MISMATCH"},
+    };
+    static const char spawn_reason[] =
+        "Failed to spawn runtime process (OS error 2): /synthetic/root/TEST00042.exe";
+    char report[4096];
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(PlayerLaunchWork));
+    assert(app != NULL && work != NULL);
+    nk_library_init(&app->library);
+    for (size_t i = 0; i < sizeof(prepare) / sizeof(prepare[0]); i++) {
+        memset(work, 0, sizeof(*work));
+        work->game_index = -1;
+        work->failed_step = PLAYER_LAUNCH_STEP_PREPARE;
+        work->result = prepare[i].result;
+        snprintf(work->session.last_error, sizeof(work->session.last_error), "%s",
+                 prepare[i].reason);
+        assert(!player_app_launch_finish(app, work));
+        assert(strcmp(app->last_error.error_code, prepare[i].code) == 0);
+        assert(strcmp(player_error_badge(&app->last_error), "Game not ready") == 0);
+        assert(player_error_leads_with_message(&app->last_error));
+        assert(strstr(app->last_error.message, "TEST00042") == NULL);
+        assert(strstr(app->last_error.message, "Copy details") != NULL);
+        /* The launcher's reasons do not all say what to change: the card does not promise it. */
+        assert(strstr(app->last_error.message, "what to change") == NULL);
+        assert(strcmp(app->last_error.boundary_text, prepare[i].reason) == 0);
+        (void)player_app_format_error_report_for(app, "0.0.0", NULL, NULL, report,
+                                                 sizeof(report));
+        assert(strstr(report, prepare[i].code) != NULL);
+        assert(strstr(report, prepare[i].reason) != NULL);
+    }
+    /* A long reason keeps the step that fixes it, past byte 511 (nk_launch.c's Memory Stick
+       refusal names the folder, why and what to change), on the card's details and in Copy
+       details after the user's folder is redacted. The card's sentence blames no moved file:
+       the stop can be a save folder that may not be used. */
+    {
+        static const char fix[] =
+            "Nothing was written there. Unset SR_MEMSTICK, or set it to a folder of its own on "
+            "this computer's own disk, such as a new folder in your Documents.";
+        static const char profile[] = "/synthetic/profile-of-the-player";
+        char reason[1200];
+        char folder[640];
+        size_t at = 0u;
+        at += (size_t)snprintf(folder, sizeof(folder), "%s/", profile);
+        while (at + 16u < 600u) {
+            at += (size_t)snprintf(folder + at, sizeof(folder) - at, "saves-folder-%02u/",
+                                   (unsigned)(at % 97u));
+        }
+        snprintf(reason, sizeof(reason),
+                 "Emulated Memory Stick folder refused: %.600s. SR_MEMSTICK names a folder on a "
+                 "removable drive: a USB stick, or a card such as a PSP Memory Stick or an SD "
+                 "card. Nakagawa never uses a real card as its emulated Memory Stick. %s",
+                 folder, fix);
+        assert(strlen(reason) > 700u && strstr(reason, fix) - reason > 511);
+        memset(work, 0, sizeof(*work));
+        work->game_index = -1;
+        work->failed_step = PLAYER_LAUNCH_STEP_PREPARE;
+        work->result = NK_ERROR_GENERIC;
+        snprintf(work->session.last_error, sizeof(work->session.last_error), "%s", reason);
+        assert(!player_app_launch_finish(app, work));
+        assert(strcmp(player_error_badge(&app->last_error), "Game not ready") == 0);
+        assert(strcmp(app->last_error.boundary_text, reason) == 0);
+        assert(strstr(app->last_error.message, "moved") == NULL);
+        assert(strstr(app->last_error.message, "put it back") == NULL);
+        assert(strstr(app->last_error.message, "Copy details") != NULL);
+        (void)player_app_format_error_report_for(app, "0.0.0", profile, NULL, report,
+                                                 sizeof(report));
+        assert(strstr(report, fix) != NULL);
+        assert(strstr(report, profile) == NULL);
+        assert(strstr(report, "saves-folder-") != NULL);
+    }
+    memset(work, 0, sizeof(*work));
+    work->game_index = -1;
+    work->failed_step = PLAYER_LAUNCH_STEP_START;
+    work->result = NK_ERROR_PROCESS_SPAWN;
+    work->session.process.spawn_error = 2;
+    snprintf(work->session.last_error, sizeof(work->session.last_error), "%s", spawn_reason);
+    assert(!player_app_launch_finish(app, work));
+    assert(strcmp(app->last_error.error_code, "PROCESS_SPAWN_FAILED") == 0);
+    assert(strcmp(player_error_badge(&app->last_error), "Game not started") == 0);
+    assert(player_error_leads_with_message(&app->last_error));
+    assert(strstr(app->last_error.message, "OS error") == NULL);
+    assert(strstr(app->last_error.message, "TEST00042") == NULL);
+    assert(strstr(app->last_error.message, "Copy details") != NULL);
+    assert(strcmp(app->last_error.boundary_text, spawn_reason) == 0);
+    (void)player_app_format_error_report_for(app, "0.0.0", NULL, NULL, report, sizeof(report));
+    assert(strstr(report, "PROCESS_SPAWN_FAILED") != NULL);
+    assert(strstr(report, spawn_reason) != NULL);
+    free(work);
+    free(app);
+    printf("[PLAYER_STATE_TEST] launch failure cards lead with a sentence PASS\n");
+}
+
+/* The Setup wizard's line for a file it refuses by name is the plain sentence alone: the wizard
+   is the first-run screen. The code stays in the developer log. */
+static void test_wizard_refusal_line_has_no_code(void) {
+    static const char sentence[] =
+        "Block 12 of this disc image is damaged. Make a new copy of your disc and add it again.";
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    app->active_view = VIEW_SETUP_WIZARD;
+    app->wizard.iso_selected = true;
+    player_app_wizard_refuse(app, "DISC_IMAGE_BLOCK_CORRUPT", sentence);
+    assert(strcmp(app->wizard.status_message, sentence) == 0);
+    assert(!app->wizard.iso_selected);
+    assert(app->active_view == VIEW_SETUP_WIZARD);
+    assert(dev_log_contains(app, "DISC_IMAGE_BLOCK_CORRUPT"));
+    /* With no sentence, the line still says something plain. */
+    player_app_wizard_refuse(app, "IO_FAILURE", NULL);
+    assert(app->wizard.status_message[0] != '\0');
+    assert(strstr(app->wizard.status_message, "IO_FAILURE") == NULL);
+    assert(dev_log_contains(app, "IO_FAILURE"));
+    free(app);
+    printf("[PLAYER_STATE_TEST] the wizard's refusal line has no code PASS\n");
 }
 
 /* #2007: a link the browser could not open, and a library that could not be written, are cards
@@ -4975,11 +5211,166 @@ static const char *android_demo_skip_line(PlayerApp *app, const char *disc) {
     return NULL;
 }
 
+/* Take a byte snapshot of every fixture file, including the two identities,
+   disc and save. An intentionally missing artifact must stay missing. */
+/* What the title page says for a report, by its key words: the steps only where
+   Import would accept the build and no other entry shares the disc ID. */
+static void assert_android_inbox_notice(const GameRecord *game, const NkAndroidInboxReport *report) {
+    PlayerAndroidInboxNotice notice;
+    for (int shared = 0; shared < 2; ++shared) {
+        bool shown = player_android_inbox_notice(game, game, report, shared != 0, &notice);
+        NkAndroidInboxComparison result = report->result;
+        if (result == NK_ANDROID_INBOX_SAME || result == NK_ANDROID_INBOX_NONE ||
+            result == NK_ANDROID_INBOX_CANCELLED) {
+            assert(!shown && !notice.state);
+            continue;
+        }
+        assert(shown && notice.state);
+        assert((notice.plays != NULL) == report->installed_plays);
+        bool kept = shared || report->library_shared; /* Remove keeps a shared package */
+        bool steps = result == NK_ANDROID_INBOX_DIFFERENT && !kept;
+        assert((notice.steps != NULL) == steps && (notice.before != NULL) == steps);
+        if (steps) {
+            assert(strstr(notice.before, "deletes the old build before the new one is checked") &&
+                   strstr(notice.before, "copy of the disc") &&
+                   strstr(notice.before, "keep the original disc image file") &&
+                   strstr(notice.before, "Your saves are kept."));
+            assert(strstr(notice.steps, "stop the game") && strstr(notice.steps, "Remove from library") &&
+                   strstr(notice.steps, "every delete option unticked") &&
+                   strstr(notice.steps, "original disc image again") &&
+                   strstr(notice.steps, "Import and play"));
+            assert(!strstr(notice.steps, "both") && !strstr(notice.before, "both"));
+        }
+        switch (result) {
+        case NK_ANDROID_INBOX_DIFFERENT:
+            assert(strstr(notice.state, "different build") &&
+                   strstr(notice.state, "has not changed"));
+            assert(kept ? notice.reason && strstr(notice.reason, "same disc ID") : !notice.reason);
+            break;
+        case NK_ANDROID_INBOX_BLOCKED:
+            /* Only the record's formatting may differ: the build is not called different. */
+            assert(strstr(notice.state, "A build of this game is waiting") &&
+                   !strstr(notice.state, "different") && notice.reason &&
+                   strstr(notice.reason, "cannot replace the installed build from here") &&
+                   strstr(notice.reason, "record of your disc does not match"));
+            break;
+        case NK_ANDROID_INBOX_ARRIVING:
+            assert(strstr(notice.state, "missing or still changing") && !notice.reason);
+            break;
+        case NK_ANDROID_INBOX_UNUSABLE:
+            assert(strstr(notice.state, "it cannot be used") &&
+                   strstr(notice.state, "damaged or incomplete, or made for a different disc or app version") &&
+                   !strstr(notice.state, "this version of the app cannot use it") && !notice.reason);
+            break;
+        case NK_ANDROID_INBOX_UNKNOWN:
+            /* Any doubt: one wording that asks for nothing, and why. */
+            assert(strstr(notice.state, "could not confirm") && strstr(notice.state, "no steps are shown") &&
+                   !strstr(notice.state, "Remove") && notice.reason);
+            if (report->doubt == NK_ANDROID_INBOX_DOUBT_AFTER)
+                assert(strstr(notice.reason, "adding the disc again") &&
+                       strstr(notice.reason, "experimental"));
+            else if (report->doubt == NK_ANDROID_INBOX_DOUBT_INSTALLED)
+                assert(strstr(notice.reason, "list of its files is missing or damaged"));
+            else
+                assert(report->doubt == NK_ANDROID_INBOX_DOUBT_READ &&
+                       strstr(notice.reason, "changed or could not be read") &&
+                       strstr(notice.reason, "checks again"));
+            break;
+        default:
+            assert(false);
+        }
+    }
+    GameRecord other = *game;
+    snprintf(other.disc_id, sizeof(other.disc_id), "%s", "ULUS99997");
+    assert(!player_android_inbox_notice(game, &other, report, false, &notice) && !notice.state);
+    other = *game;
+    snprintf(other.iso_path, sizeof(other.iso_path), "%s", "another-copy.iso");
+    assert(!player_android_inbox_notice(game, &other, report, false, &notice) && !notice.state);
+}
+
+static bool android_inbox_cancel_now(void *user) {
+    (void)user;
+    return true;
+}
+
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+/* Rewrites a file with its own bytes between validation and the final check: the
+   bytes match, the file's change value does not. */
+static void android_inbox_touch(void *ctx) {
+    char *bytes = read_text_file((const char *)ctx);
+    assert(bytes && rewrite_preserving_size_and_mtime((const char *)ctx, bytes));
+    free(bytes);
+}
+#endif
+
+/* The library file the checks read as Remove reads it; a test names its own. */
+static char g_inbox_library[NK_MAX_PATH * 2];
+
+static void android_inbox_library(const char *root, const char *name) {
+    char backup[sizeof(g_inbox_library) + 8];
+    snprintf(g_inbox_library, sizeof(g_inbox_library), "%s/%s-library.json", root, name);
+    snprintf(backup, sizeof(backup), "%s.bak", g_inbox_library);
+    if (!nk_platform_path_missing(g_inbox_library)) assert(nk_remove_utf8(g_inbox_library) == 0);
+    if (!nk_platform_path_missing(backup)) assert(nk_remove_utf8(backup) == 0);
+}
+
+static NkAndroidInboxReport assert_android_inbox_probe_with(
+    const char *inbox, const char *root, const GameRecord *game, const char *save,
+    bool (*cancel)(void *), const NkAndroidInboxReport *previous,
+    NkAndroidInboxComparison expected) {
+    static const char *leaves[] = {"package.json", "completion-manifest.json", "build-report.json",
+        ANDROID_DEMO_LIBRARY, ANDROID_DEMO_IMAGE, "modules/fixture.prx"};
+    enum { FILE_COUNT = 2 * (sizeof(leaves) / sizeof(leaves[0]) + 1) + 2 };
+    char paths[FILE_COUNT][NK_MAX_PATH * 2];
+    char before[FILE_COUNT][65];
+    const char *roots[] = {root, inbox};
+    size_t n = 0;
+    for (size_t i = 0; i < 2; ++i) {
+        for (size_t j = 0; j < sizeof(leaves) / sizeof(leaves[0]); ++j) {
+            snprintf(paths[n], sizeof(paths[n]), "%s/packages/%s/%s", roots[i], game->disc_id, leaves[j]);
+            ++n;
+        }
+        snprintf(paths[n], sizeof(paths[n]), "%s/title-input-identities/%s/title-input-identity.json",
+                 roots[i], game->disc_id);
+        ++n;
+    }
+    snprintf(paths[n], sizeof(paths[n]), "%s", game->iso_path);
+    ++n;
+    snprintf(paths[n], sizeof(paths[n]), "%s", save);
+    for (size_t i = 0; i < FILE_COUNT; ++i) {
+        before[i][0] = '\0';
+        if (!nk_platform_path_missing(paths[i])) fixture_sha_file(paths[i], before[i]);
+    }
+    NkAndroidInboxReport report;
+    NkAndroidInboxComparison result = player_android_package_probe(
+        inbox, root, g_inbox_library, game, cancel, NULL, previous, &report);
+    if (result != expected) fprintf(stderr, "Inbox comparison: expected %d, got %d\n", expected, result);
+    assert(result == expected && report.result == expected);
+    for (size_t i = 0; i < FILE_COUNT; ++i) {
+        if (!before[i][0]) assert(nk_platform_path_missing(paths[i]));
+        else {
+            char after[65];
+            fixture_sha_file(paths[i], after);
+            assert(strcmp(before[i], after) == 0);
+        }
+    }
+    assert_android_inbox_notice(game, &report);
+    return report;
+}
+
+static NkAndroidInboxReport assert_android_inbox_probe(const char *inbox, const char *root,
+                                                       const GameRecord *game, const char *save,
+                                                       NkAndroidInboxComparison expected) {
+    return assert_android_inbox_probe_with(inbox, root, game, save, NULL, NULL, expected);
+}
+
 static void test_android_package_import_validates_before_publish(void) {
     const NkTitleEntry *title = NULL;
     for (int i = 0; i < nk_title_catalog_count && !title; i++) {
         const NkTitleEntry *entry = &nk_title_catalog_entries[i];
-        if (entry->id && strncmp(entry->id, "showcase-", 9) == 0 &&
+        /* A catalogued title that is not a showcase demo: the title page's inbox check
+           (player_android_package_probe) skips the demos, which ship their own packages. */
+        if (entry->id && strncmp(entry->id, "showcase-", 9) != 0 &&
             entry->primary_disc_id) title = entry;
     }
     assert(title != NULL);
@@ -4996,6 +5387,7 @@ static void test_android_package_import_validates_before_publish(void) {
     assert(nk_platform_remove_tree(inbox, NULL));
     assert(nk_platform_remove_tree(destination, NULL));
     assert(nk_platform_mkdir_p_private(destination));
+    android_inbox_library(root, "android-import");
 
     unsigned char arm64_elf[64] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
     arm64_elf[16] = 3;
@@ -5091,6 +5483,135 @@ static void test_android_package_import_validates_before_publish(void) {
     assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
         false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
     puts("[PLAYER_STATE_TEST] Android package validation and no-replace import PASS");
+
+    GameRecord game = {0};
+    snprintf(game.disc_id, sizeof(game.disc_id), "%s", disc);
+    snprintf(game.title_id, sizeof(game.title_id), "%s", title->id);
+    assert(strlen(iso) < sizeof(game.iso_path));
+    memcpy(game.iso_path, iso, strlen(iso) + 1);
+    snprintf(game.selected_executable, sizeof(game.selected_executable), "EBOOT.BIN");
+    snprintf(game.disc_version, sizeof(game.disc_version), "1.00");
+    char save[NK_MAX_PATH + 85];
+    snprintf(save, sizeof(save), "%s/save.bin", destination);
+    write_text_file(save, "synthetic saved game");
+    snprintf(path, sizeof(path), "%s/completion-manifest.json", package);
+    /* Make the inbox write time explicitly different from the just-installed
+       copy while the bytes still match. */
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wide[32768];
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 32768) > 0);
+    HANDLE clock_file = CreateFileW(wide, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ,
+                                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(clock_file != INVALID_HANDLE_VALUE);
+    FILETIME old = {0xD53E8000u, 0x01BF53EBu}; /* 2000-01-01 UTC */
+    assert(SetFileTime(clock_file, NULL, NULL, &old));
+    assert(CloseHandle(clock_file));
+#else
+    const struct timespec old[2] = {{0, UTIME_OMIT}, {946684800, 0}};
+    assert(utimensat(AT_FDCWD, path, old, 0) == 0);
+#endif
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
+    /* The completion JSON's formatting is immaterial. */
+    FILE *append = nk_fopen_utf8(path, "ab");
+    assert(append && fputc('\n', append) != EOF && fclose(append) == 0);
+    NkAndroidInboxReport same = assert_android_inbox_probe(inbox, destination, &game, save,
+                                                           NK_ANDROID_INBOX_SAME);
+    assert(same.installed_plays && same.stamp_ok);
+    /* Leaving the page stops the check: its hashing reads the stop. */
+    (void)assert_android_inbox_probe_with(inbox, destination, &game, save, android_inbox_cancel_now,
+                                          NULL, NK_ANDROID_INBOX_CANCELLED);
+    /* Nothing changed since the last finished check: it is reused, nothing is hashed. */
+    NkAndroidInboxReport marked = same;
+    marked.result = NK_ANDROID_INBOX_UNUSABLE;
+    (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &marked,
+                                          NK_ANDROID_INBOX_UNUSABLE);
+
+    /* A valid rebuild can change an artifact even when its size, write time,
+       package manifest and input identity are unchanged. Its completion hash
+       must be updated; without that update the copy is incomplete or corrupt. */
+    char original_image_hash[65], changed_image_hash[65];
+    fixture_sha_file(image, original_image_hash);
+    char *changed = read_text_file(image);
+    assert(changed && changed[0]);
+    changed[0] = changed[0] == 'x' ? 'y' : 'x';
+    assert(rewrite_preserving_size_and_mtime(image, changed));
+    free(changed);
+    /* Complete and unchanged while read, but refused: this app cannot use it. */
+    (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &marked,
+                                          NK_ANDROID_INBOX_UNUSABLE);
+    marked.result = NK_ANDROID_INBOX_SAME;
+    (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &marked,
+                                          NK_ANDROID_INBOX_UNUSABLE);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    /* A refused copy that changes while it is read is still arriving (#4498 R2-M3). */
+    char touched[NK_MAX_PATH + 96];
+    snprintf(touched, sizeof(touched), "%s/build-report.json", package);
+    nk_title_manifest_test_set_android_inbox_checkpoint(android_inbox_touch, touched);
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_ARRIVING);
+    nk_title_manifest_test_set_android_inbox_checkpoint(NULL, NULL);
+#endif
+    fixture_sha_file(image, changed_image_hash);
+    completion = read_text_file(path);
+    assert(completion);
+    char *image_record = strstr(completion, ANDROID_DEMO_IMAGE);
+    assert(image_record);
+    char *old_hash = strstr(image_record, original_image_hash);
+    assert(old_hash);
+    memcpy(old_hash, changed_image_hash, 64);
+    assert(rewrite_preserving_size_and_mtime(path, completion));
+    free(completion);
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    /* A file that changes after it was validated is not compared (#4498 M3). */
+    char report_path[NK_MAX_PATH + 96];
+    snprintf(report_path, sizeof(report_path), "%s/build-report.json", package);
+    nk_title_manifest_test_set_android_inbox_checkpoint(android_inbox_touch, report_path);
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_UNKNOWN);
+    nk_title_manifest_test_set_android_inbox_checkpoint(NULL, NULL);
+#endif
+    /* A different identity record: Import keeps the library's and refuses, so no steps. */
+    char inbox_identity[NK_MAX_PATH + 96];
+    snprintf(inbox_identity, sizeof(inbox_identity),
+             "%s/title-input-identities/%s/title-input-identity.json", inbox, disc);
+    char *identity_bytes = read_text_file(inbox_identity);
+    assert(identity_bytes);
+    append = nk_fopen_utf8(inbox_identity, "ab");
+    assert(append && fputc('\n', append) != EOF && fclose(append) == 0);
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_BLOCKED);
+    write_text_file(inbox_identity, identity_bytes);
+    free(identity_bytes);
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    /* A damaged installed build (#4498 R2-M1): the first check hashes the inbox package,
+       the two rechecks after it reuse that check and hash only the inbox's identity record. */
+    char installed_image[NK_MAX_PATH + 128];
+    snprintf(installed_image, sizeof(installed_image), "%s/%s", installed, ANDROID_DEMO_IMAGE);
+    char *installed_image_bytes = read_text_file(installed_image);
+    assert(installed_image_bytes && nk_remove_utf8(installed_image) == 0);
+    size_t hashed = nk_title_manifest_test_hashed_files();
+    NkAndroidInboxReport damaged = assert_android_inbox_probe(inbox, destination, &game, save,
+                                                              NK_ANDROID_INBOX_DIFFERENT);
+    size_t first_check = nk_title_manifest_test_hashed_files() - hashed;
+    assert(!damaged.installed_plays && damaged.stamp_ok && first_check > 2u);
+    for (int recheck = 0; recheck < 2; ++recheck) {
+        hashed = nk_title_manifest_test_hashed_files();
+        damaged = assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &damaged,
+                                                  NK_ANDROID_INBOX_DIFFERENT);
+        if (nk_title_manifest_test_hashed_files() - hashed > 1u)
+            fprintf(stderr, "Inbox recheck hashed %zu files\n", nk_title_manifest_test_hashed_files() - hashed);
+        assert(nk_title_manifest_test_hashed_files() - hashed <= 1u);
+    }
+    /* A real change on the installed side starts one new, full check. */
+    write_text_file(installed_image, installed_image_bytes);
+    free(installed_image_bytes);
+    hashed = nk_title_manifest_test_hashed_files();
+    damaged = assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &damaged,
+                                              NK_ANDROID_INBOX_DIFFERENT);
+    assert(damaged.installed_plays && nk_title_manifest_test_hashed_files() - hashed > 2u);
+#endif
+    assert(nk_remove_utf8(path) == 0);
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_ARRIVING);
+    puts("[PLAYER_STATE_TEST] Android inbox content, incomplete copy, title binding and unchanged files PASS");
     assert(nk_platform_remove_tree(inbox, NULL));
     assert(nk_platform_remove_tree(destination, NULL));
     assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
@@ -5242,6 +5763,596 @@ static void test_android_generic_package_uses_its_build_manifest(void) {
     assert(nk_platform_remove_tree(destination, NULL));
     assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
 }
+
+/* A generic experimental package in a fresh inbox, imported into a fresh library whose
+   profile the native disc import's writer made. `input_hash` is the executable digest the
+   package records: the profile holds the disc's, so FIXTURE_SHA256 leaves the packaged
+   launch manifest as the only source of the launch. */
+static void android_staged_fixture(const char *inbox, const char *destination, const char *iso,
+                                   const char *seed, const char *media, const char *input_hash,
+                                   const NkGameEntry *entry) {
+    const char *disc = entry->disc_id, *title = entry->title_id;
+    char manifest[2048], reason[1024], profile_id[64];
+    char from[NK_MAX_PATH * 3], to[NK_MAX_PATH * 3];
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_platform_mkdir_p_private(destination));
+    assert(nk_title_manifest_write_experimental_profile(
+        iso, true, disc, "Generic import fixture", "EBOOT.BIN", destination,
+        profile_id, sizeof(profile_id), reason, sizeof(reason)));
+    int written = snprintf(manifest, sizeof(manifest),
+        "{\"schema_version\":1,\"id\":\"%s\",\"game_name\":\"%s\","
+        "\"display_name\":\"Generic import fixture\",\"kind\":\"retail\","
+        "\"disc\":{\"id\":\"%s\",\"region\":\"NA\",\"revision_policy\":\"exact-disc-id\"},"
+        "\"executable\":{\"base\":142622720,\"entry\":142622976,\"load_address\":142622720,"
+        "\"load_address_evidence\":\"provisional\",\"bss_metadata_source\":\"none\","
+        "\"extra_executable_spans\":[]},\"modules\":[],\"filesystem\":{\"data_root\":\"\","
+        "\"memory_stick_root\":\"savedata\",\"device_prefixes\":[\"disc0:\",\"ms0:\"]},"
+        "\"hle_profile\":\"generic\",\"codegen_profile\":\"none\",\"feature_requirements\":[],"
+        "\"verification_profile\":\"experimental-unverified\"}\n", title, title, disc);
+    assert(written > 0 && (size_t)written < sizeof(manifest));
+    g_fixture_launch_manifest = manifest;
+    g_fixture_guest_entry = g_fixture_run_entry = 142622976u;
+    write_runtime_package_fixture_with_source_media(
+        inbox, disc, title, SR_CPUSTATE_ABI_VERSION, ANDROID_DEMO_LIBRARY, input_hash, seed, media);
+    g_fixture_launch_manifest = NULL;
+    g_fixture_guest_entry = g_fixture_run_entry = 0;
+    snprintf(from, sizeof(from), "%s/packages/%s/%s.exe", inbox, disc, title);
+    snprintf(to, sizeof(to), "%s/packages/%s/%s", inbox, disc, ANDROID_DEMO_LIBRARY);
+    assert(nk_rename_utf8(from, to) == 0);
+    snprintf(from, sizeof(from), "%s/packages/%s/%s_image.bin", inbox, disc, title);
+    snprintf(to, sizeof(to), "%s/packages/%s/%s", inbox, disc, ANDROID_DEMO_IMAGE);
+    assert(nk_rename_utf8(from, to) == 0);
+    bool imported = nk_launch_import_android_package(inbox, destination, entry, reason, sizeof(reason));
+    if (!imported) fprintf(stderr, "staged fixture import: %s\n", reason);
+    assert(imported);
+}
+
+/* Leaves the launch manifest in the package folder but takes its entry out of the
+   completion record, so Import's staging copy does not hold it. */
+static void android_inbox_unlist_manifest(const char *package) {
+    char path[NK_MAX_PATH * 3];
+    snprintf(path, sizeof(path), "%s/completion-manifest.json", package);
+    char *data = read_text_file(path);
+    assert(data);
+    char *start = strstr(data, ",{\"path\":\"title-manifest.json\"");
+    assert(start);
+    char *end = strchr(start, '}');
+    assert(end);
+    memmove(start, end + 1, strlen(end + 1) + 1);
+    write_text_file(path, data);
+    free(data);
+}
+
+/* #4498 round 3 (HIGH): the title page reads the inbox as Import's staging copy, which
+   holds only the files the completion record lists. */
+static void test_android_inbox_reads_the_staged_package(void) {
+    const char *disc = "ULUS99998", *title = "experimental-ulus99998";
+    char root[NK_MAX_PATH], inbox[NK_MAX_PATH], destination[NK_MAX_PATH];
+    char iso[NK_MAX_PATH], seed[NK_MAX_PATH], package[NK_MAX_PATH * 2], path[NK_MAX_PATH * 3];
+    char save[NK_MAX_PATH * 2], hash[65], media[256], reason[1024], profile_id[64];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    assert(snprintf(inbox, sizeof(inbox), "%s/staged-inbox", root) < (int)sizeof(inbox));
+    assert(snprintf(destination, sizeof(destination), "%s/staged-library", root) < (int)sizeof(destination));
+    assert(snprintf(iso, sizeof(iso), "%s/staged.iso", root) < (int)sizeof(iso));
+    assert(snprintf(seed, sizeof(seed), "%s/staged.seed", root) < (int)sizeof(seed));
+    android_inbox_library(root, "staged");
+    unsigned char arm64_elf[64] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
+    arm64_elf[16] = 3;
+    arm64_elf[18] = 183;
+    write_binary_file(seed, arm64_elf, sizeof(arm64_elf));
+    write_player_package_preflight_iso(iso, disc, "Generic import fixture", true);
+    unsigned char eboot[0x100] = {0};
+    memcpy(eboot, "~PSP", 4);
+    eboot[0x27] = 1;
+    eboot[0x55] = 0x10;
+    fixture_sha_bytes(eboot, sizeof(eboot), hash);
+    snprintf(media, sizeof(media),
+        "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\",\"sha256\":\"%s\"},\"modules\":[]}", hash);
+    NkGameEntry entry = {0};
+    snprintf(entry.disc_id, sizeof(entry.disc_id), "%s", disc);
+    snprintf(entry.title_id, sizeof(entry.title_id), "%s", title);
+    snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", iso);
+    snprintf(entry.selected_executable, sizeof(entry.selected_executable), "EBOOT.BIN");
+    entry.is_experimental = true;
+    GameRecord game = {0};
+    snprintf(game.disc_id, sizeof(game.disc_id), "%s", disc);
+    snprintf(game.title_id, sizeof(game.title_id), "%s", title);
+    snprintf(game.iso_path, sizeof(game.iso_path), "%s", iso);
+    snprintf(game.selected_executable, sizeof(game.selected_executable), "EBOOT.BIN");
+    game.is_experimental = true;
+    snprintf(package, sizeof(package), "%s/packages/%s", inbox, disc);
+    snprintf(save, sizeof(save), "%s/save.bin", destination);
+
+    /* Only the packaged manifest supplies the launch. Listed, Import takes it. */
+    android_staged_fixture(inbox, destination, iso, seed, media, FIXTURE_SHA256, &entry);
+    write_text_file(save, "synthetic saved game");
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
+    /* Unlisted, Import's copy lacks it and the profile's executable digest refuses the
+       package: no steps, whatever the unlisted file holds, reused or checked afresh. */
+    android_inbox_unlist_manifest(package);
+    NkAndroidInboxReport unlisted = assert_android_inbox_probe(inbox, destination, &game, save,
+                                                               NK_ANDROID_INBOX_UNUSABLE);
+    assert(unlisted.installed_plays);
+    snprintf(path, sizeof(path), "%s/title-manifest.json", package);
+    char *manifest = read_text_file(path);
+    assert(manifest);
+    write_text_file(path, "{}");
+    (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &unlisted,
+                                          NK_ANDROID_INBOX_UNUSABLE);
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_UNUSABLE);
+    write_text_file(path, manifest);
+    free(manifest);
+    /* The pair: what the steps would have led to. Remove deletes the package and the
+       profile, adding the disc writes the profile again, and Import refuses. */
+    snprintf(path, sizeof(path), "%s/packages/%s", destination, disc);
+    assert(nk_platform_remove_tree(path, NULL));
+    snprintf(path, sizeof(path), "%s/experimental/%s", destination, disc);
+    assert(nk_platform_remove_tree(path, NULL));
+    assert(nk_title_manifest_write_experimental_profile(
+        iso, true, disc, "Generic import fixture", "EBOOT.BIN", destination,
+        profile_id, sizeof(profile_id), reason, sizeof(reason)));
+    assert(!nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+    if (!strstr(reason, "stale for the experimental profile"))
+        fprintf(stderr, "staged import refusal: %s\n", reason);
+    assert(strstr(reason, "stale for the experimental profile"));
+    snprintf(path, sizeof(path), "%s/packages/%s", destination, disc);
+    assert(nk_platform_path_missing(path));
+
+    /* With the disc's executable digest the library's profile supplies the launch, so
+       Import would take the unlisted copy today. But the steps delete that profile and
+       adding the disc writes it again from the image (#4498 round 4 H1): what Import would
+       then do is not read before the steps, so there are none, afresh or reused. A changed
+       profile is still an input: checked again rather than reused. */
+    android_staged_fixture(inbox, destination, iso, seed, media, hash, &entry);
+    write_text_file(save, "synthetic saved game");
+    android_inbox_unlist_manifest(package);
+    NkAndroidInboxReport after = assert_android_inbox_probe(inbox, destination, &game, save,
+                                                            NK_ANDROID_INBOX_UNKNOWN);
+    assert(after.doubt == NK_ANDROID_INBOX_DOUBT_AFTER && after.installed_plays && after.stamp_ok);
+    (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &after,
+                                          NK_ANDROID_INBOX_UNKNOWN);
+    snprintf(path, sizeof(path), "%s/experimental/%s/profile.json", destination, disc);
+    char *profile = read_text_file(path);
+    assert(profile && nk_remove_utf8(path) == 0);
+    (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &after,
+                                          NK_ANDROID_INBOX_UNUSABLE);
+    write_text_file(path, profile);
+    free(profile);
+    (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &after,
+                                          NK_ANDROID_INBOX_UNKNOWN);
+    /* What the steps lead to: Remove deletes the package and the profile; adding the disc
+       again inspects the image and writes the profile from that inspection (main.c,
+       player_populate_inspected_game); Import runs for the entry that makes, and refuses. */
+    snprintf(path, sizeof(path), "%s/packages/%s", destination, disc);
+    assert(nk_platform_remove_tree(path, NULL));
+    char experimental[NK_MAX_PATH * 3];
+    snprintf(experimental, sizeof(experimental), "%s/experimental/%s", destination, disc);
+    assert(nk_platform_remove_tree(experimental, NULL));
+    IsoInspectResult inspected;
+    assert(iso_inspect_file(iso, &inspected) && inspected.success && !inspected.is_supported);
+    assert(nk_title_manifest_write_experimental_profile(
+        iso, inspected.param_sfo_parsed, disc, "Generic import fixture",
+        inspected.executables.selected_path, destination, profile_id, sizeof(profile_id),
+        reason, sizeof(reason)));
+    NkGameEntry readded = entry;
+    snprintf(readded.title_id, sizeof(readded.title_id), "%s", profile_id);
+    snprintf(readded.selected_executable, sizeof(readded.selected_executable), "%s",
+             inspected.executables.selected_path);
+    bool imported = nk_launch_import_android_package(inbox, destination, &readded, reason, sizeof(reason));
+    if (imported) fprintf(stderr, "staged import after the steps unexpectedly took the copy\n");
+    assert(!imported && nk_platform_path_missing(path));
+    puts("[PLAYER_STATE_TEST] Android inbox judged as Import's staged copy PASS");
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
+}
+
+/* These cases change files mid-check and count hashes through the title-manifest test seams
+   (NK_TITLE_MANIFEST_TEST_SEAMS). A build without them (contrib-check's strict compile,
+   tools/test_native_host_backends.py) skips them and says so; the Makefile's player-state
+   test build, which has the seams, runs them. */
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+/* Denies this process read access to a file while its metadata stays readable, as
+   another app holding it open without read sharing does. False where the host cannot
+   deny it (a POSIX superuser reads any file). */
+typedef struct {
+#if defined(_WIN32) || defined(_WIN64)
+    HANDLE handle;
+#else
+    char path[NK_MAX_PATH * 3];
+    mode_t mode;
+#endif
+} AndroidInboxHold;
+
+static bool android_inbox_hold(const char *path, AndroidInboxHold *hold) {
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wide[32768];
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 32768) > 0);
+    hold->handle = CreateFileW(wide, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(hold->handle != INVALID_HANDLE_VALUE);
+#else
+    struct stat st;
+    assert(stat(path, &st) == 0);
+    snprintf(hold->path, sizeof(hold->path), "%s", path);
+    hold->mode = st.st_mode & 07777;
+    assert(chmod(path, 0) == 0);
+#endif
+    FILE *file = nk_fopen_utf8(path, "rb");
+    if (!file) return true;
+    fclose(file);
+#if !defined(_WIN32) && !defined(_WIN64)
+    assert(chmod(path, hold->mode) == 0);
+#endif
+    return false;
+}
+
+static void android_inbox_release(AndroidInboxHold *hold) {
+#if defined(_WIN32) || defined(_WIN64)
+    assert(CloseHandle(hold->handle));
+#else
+    assert(chmod(hold->path, hold->mode) == 0);
+#endif
+}
+
+/* Writes a file's own bytes back during the check: the bytes match, its metadata does not. */
+static void android_inbox_rewrite(void *ctx) {
+    size_t size = 0;
+    char *bytes = read_file_contents((const char *)ctx, &size);
+    write_binary_file((const char *)ctx, (const unsigned char *)bytes, size);
+    free(bytes);
+}
+
+typedef struct {
+    const char *path;
+    const char *bytes;
+} AndroidInboxRestore;
+
+static void android_inbox_restore(void *ctx) {
+    const AndroidInboxRestore *restore = ctx;
+    write_text_file(restore->path, restore->bytes);
+}
+
+static void android_inbox_count(void *user) {
+    ++*(int *)user;
+}
+
+/* #4498 round 3 (MEDIUM): a result holds only for files that were read and did not change.
+   A file that is there but cannot be opened, or that changes on either side or on the disc
+   while the check runs, gives no final result; an oversized identity record is not hashed
+   again on every look. */
+static void test_android_inbox_results_hold_only_while_read(void) {
+    const NkTitleEntry *title = NULL;
+    for (int i = 0; i < nk_title_catalog_count && !title; i++) {
+        const NkTitleEntry *candidate = &nk_title_catalog_entries[i];
+        if (candidate->id && strncmp(candidate->id, "showcase-", 9) != 0 &&
+            candidate->primary_disc_id) title = candidate;
+    }
+    assert(title != NULL);
+    const char *disc = title->primary_disc_id;
+    char root[NK_MAX_PATH], inbox[NK_MAX_PATH + 32], destination[NK_MAX_PATH + 32];
+    char iso[NK_MAX_PATH + 32], seed[NK_MAX_PATH + 32], package[NK_MAX_PATH + 60];
+    char from[NK_MAX_PATH + 128], inbox_image[NK_MAX_PATH + 128], installed_image[NK_MAX_PATH + 128];
+    char identity[NK_MAX_PATH + 139], inbox_identity[NK_MAX_PATH + 139], save[NK_MAX_PATH + 64];
+    char completion[NK_MAX_PATH + 128], hash[65], media[256], reason[512];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    snprintf(inbox, sizeof(inbox), "%s/held-inbox", root);
+    snprintf(destination, sizeof(destination), "%s/held-library", root);
+    snprintf(iso, sizeof(iso), "%s/held.iso", root);
+    snprintf(seed, sizeof(seed), "%s/held.seed", root);
+    android_inbox_library(root, "held");
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_platform_mkdir_p_private(destination));
+    unsigned char arm64_elf[64] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
+    arm64_elf[16] = 3;
+    arm64_elf[18] = 183;
+    write_binary_file(seed, arm64_elf, sizeof(arm64_elf));
+    write_player_package_preflight_iso(iso, disc, "Android import fixture", true);
+    unsigned char eboot[0x100] = {0};
+    memcpy(eboot, "~PSP", 4);
+    eboot[0x27] = 1;
+    eboot[0x55] = 0x10;
+    fixture_sha_bytes(eboot, sizeof(eboot), hash);
+    snprintf(media, sizeof(media),
+             "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\",\"sha256\":\"%s\"},\"modules\":[]}",
+             hash);
+    write_runtime_package_fixture_with_source_media(
+        inbox, disc, title->id, SR_CPUSTATE_ABI_VERSION, ANDROID_DEMO_LIBRARY, FIXTURE_SHA256, seed, media);
+    snprintf(package, sizeof(package), "%s/packages/%s", inbox, disc);
+    snprintf(from, sizeof(from), "%s/%s.exe", package, title->id);
+    snprintf(completion, sizeof(completion), "%s/%s", package, ANDROID_DEMO_LIBRARY);
+    assert(nk_rename_utf8(from, completion) == 0);
+    snprintf(from, sizeof(from), "%s/%s_image.bin", package, title->id);
+    snprintf(inbox_image, sizeof(inbox_image), "%s/%s", package, ANDROID_DEMO_IMAGE);
+    assert(nk_rename_utf8(from, inbox_image) == 0);
+    snprintf(completion, sizeof(completion), "%s/completion-manifest.json", package);
+    snprintf(installed_image, sizeof(installed_image), "%s/packages/%s/%s", destination, disc,
+             ANDROID_DEMO_IMAGE);
+    snprintf(identity, sizeof(identity), "%s/title-input-identities/%s/title-input-identity.json",
+             destination, disc);
+    snprintf(inbox_identity, sizeof(inbox_identity),
+             "%s/title-input-identities/%s/title-input-identity.json", inbox, disc);
+    bool imported = nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason));
+    if (!imported) fprintf(stderr, "held fixture import: %s\n", reason);
+    assert(imported && nk_platform_file_exists(installed_image));
+    GameRecord game = {0};
+    snprintf(game.disc_id, sizeof(game.disc_id), "%s", disc);
+    snprintf(game.title_id, sizeof(game.title_id), "%s", title->id);
+    assert(strlen(iso) < sizeof(game.iso_path));
+    memcpy(game.iso_path, iso, strlen(iso) + 1);
+    snprintf(game.selected_executable, sizeof(game.selected_executable), "EBOOT.BIN");
+    snprintf(game.disc_version, sizeof(game.disc_version), "1.00");
+    snprintf(save, sizeof(save), "%s/save.bin", destination);
+    write_text_file(save, "synthetic saved game");
+    NkAndroidInboxReport report = assert_android_inbox_probe(inbox, destination, &game, save,
+                                                             NK_ANDROID_INBOX_SAME);
+    assert(report.installed_plays);
+
+    /* A file that is there but cannot be read: the installed image (a false "different
+       build" with steps before), the inbox image (a reused "cannot be used"), the library's
+       identity record (a reused refusal) and the disc image; the inbox's identity record
+       and completion record (#4498 round 4 L2: "missing or still changing" before). None is
+       final; once readable again, the next look finds the same build. */
+    const char *held_paths[] = {installed_image, inbox_image, identity, iso, inbox_identity, completion};
+    for (size_t i = 0; i < sizeof(held_paths) / sizeof(held_paths[0]); ++i) {
+        AndroidInboxHold hold;
+        if (!android_inbox_hold(held_paths[i], &hold)) {
+            puts("[PLAYER_STATE_TEST] Android inbox unreadable file NOT_RUN: this host reads any file");
+            break;
+        }
+        NkAndroidInboxReport held;
+        NkAndroidInboxComparison result = player_android_package_probe(
+            inbox, destination, g_inbox_library, &game, NULL, NULL, NULL, &held);
+        if (result != NK_ANDROID_INBOX_UNKNOWN)
+            fprintf(stderr, "Inbox check with %s held: got %d\n", held_paths[i], result);
+        assert(result == NK_ANDROID_INBOX_UNKNOWN && held.result == result);
+        assert_android_inbox_notice(&game, &held);
+        android_inbox_release(&hold);
+        report = assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &held,
+                                                 NK_ANDROID_INBOX_SAME);
+        assert(report.installed_plays);
+    }
+
+    /* The library's identity record is gone: the installed build fails its checks, but its
+       own record lists the inbox's build, so that build is not a different one. */
+    char *identity_bytes = read_text_file(identity);
+    assert(identity_bytes && nk_remove_utf8(identity) == 0);
+    report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
+    assert(!report.installed_plays);
+    write_text_file(identity, identity_bytes);
+    free(identity_bytes);
+    report = assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &report,
+                                             NK_ANDROID_INBOX_SAME);
+    assert(report.installed_plays);
+
+    /* #4498 round 4 M2: the same build in both places, but the installed completion record
+       is gone or is no list: nothing shows the inbox holds a different build, so no steps,
+       afresh or reused. */
+    char installed_completion[NK_MAX_PATH + 128];
+    snprintf(installed_completion, sizeof(installed_completion), "%s/packages/%s/completion-manifest.json",
+             destination, disc);
+    char *installed_completion_bytes = read_text_file(installed_completion);
+    assert(installed_completion_bytes && nk_remove_utf8(installed_completion) == 0);
+    report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_UNKNOWN);
+    assert(!report.installed_plays && report.doubt == NK_ANDROID_INBOX_DOUBT_INSTALLED);
+    report = assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &report,
+                                             NK_ANDROID_INBOX_UNKNOWN);
+    assert(report.doubt == NK_ANDROID_INBOX_DOUBT_INSTALLED);
+    write_text_file(installed_completion, "{}");
+    report = assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &report,
+                                             NK_ANDROID_INBOX_UNKNOWN);
+    assert(report.doubt == NK_ANDROID_INBOX_DOUBT_INSTALLED);
+    write_text_file(installed_completion, installed_completion_bytes);
+    free(installed_completion_bytes);
+    report = assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &report,
+                                             NK_ANDROID_INBOX_SAME);
+    assert(report.installed_plays);
+
+    /* A different inbox build: its image changed and its completion record updated. */
+    char old_hash[65], new_hash[65];
+    fixture_sha_file(inbox_image, old_hash);
+    char *image_bytes = read_text_file(inbox_image);
+    assert(image_bytes && image_bytes[0]);
+    image_bytes[0] = image_bytes[0] == 'x' ? 'y' : 'x';
+    write_text_file(inbox_image, image_bytes);
+    free(image_bytes);
+    fixture_sha_file(inbox_image, new_hash);
+    char *record = read_text_file(completion);
+    char *found = record ? strstr(record, ANDROID_DEMO_IMAGE) : NULL;
+    found = found ? strstr(found, old_hash) : NULL;
+    assert(found);
+    memcpy(found, new_hash, 64);
+    write_text_file(completion, record);
+    free(record);
+    report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
+    assert(report.installed_plays);
+
+    /* #4498 round 4 M1: a result with steps is reused only once every file it was read
+       from opens again. Held, the page is told at once and shows no steps; released, the
+       next look gives the steps again. */
+    for (size_t i = 0; i < sizeof(held_paths) / sizeof(held_paths[0]); ++i) {
+        AndroidInboxHold hold;
+        if (!android_inbox_hold(held_paths[i], &hold)) {
+            puts("[PLAYER_STATE_TEST] Android inbox reused result, unreadable file NOT_RUN: this host reads any file");
+            break;
+        }
+        int calls = 0;
+        NkAndroidInboxReport held;
+        NkAndroidInboxComparison result = player_android_package_recheck(
+            inbox, destination, g_inbox_library, &game, NULL, android_inbox_count, &calls,
+            &report, &held);
+        if (result != NK_ANDROID_INBOX_UNKNOWN)
+            fprintf(stderr, "Reused inbox check with %s held: got %d\n", held_paths[i], result);
+        assert(result == NK_ANDROID_INBOX_UNKNOWN && held.doubt == NK_ANDROID_INBOX_DOUBT_READ &&
+               calls == 1);
+        assert_android_inbox_notice(&game, &held);
+        android_inbox_release(&hold);
+        report = assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &held,
+                                                 NK_ANDROID_INBOX_DIFFERENT);
+    }
+
+    /* #4498 round 4 M3: a file the decision never reads decides nothing, readable or not:
+       an unlisted launch manifest in either package of this catalogued game, and a profile
+       in the inbox, which Import never stages. */
+    char unread[3][NK_MAX_PATH + 128];
+    snprintf(unread[0], sizeof(unread[0]), "%s/title-manifest.json", package);
+    snprintf(unread[1], sizeof(unread[1]), "%s/packages/%s/title-manifest.json", destination, disc);
+    snprintf(unread[2], sizeof(unread[2]), "%s/experimental/%s", inbox, disc);
+    assert(nk_platform_mkdir_p_private(unread[2]));
+    snprintf(unread[2], sizeof(unread[2]), "%s/experimental/%s/profile.json", inbox, disc);
+    for (size_t i = 0; i < 3; ++i) {
+        AndroidInboxHold hold;
+        write_text_file(unread[i], "{}");
+        if (!android_inbox_hold(unread[i], &hold)) {
+            puts("[PLAYER_STATE_TEST] Android inbox unread file NOT_RUN: this host reads any file");
+            assert(nk_remove_utf8(unread[i]) == 0);
+            break;
+        }
+        report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
+        report = assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &report,
+                                                 NK_ANDROID_INBOX_DIFFERENT);
+        android_inbox_release(&hold);
+        assert(nk_remove_utf8(unread[i]) == 0);
+    }
+
+    /* #4498 round 4 L1: Remove reads the library file again and keeps the package when it
+       holds another image of this disc, and removes nothing when it cannot be read. The
+       steps follow the same file. */
+    NkLibrary *library = (NkLibrary *)calloc(1, sizeof(*library));
+    assert(library);
+    nk_library_init(library);
+    assert(nk_library_add_or_update(library, &game) == NK_OK);
+    assert(nk_library_save(library, g_inbox_library) == NK_OK);
+    report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
+    assert(!report.library_shared);
+    GameRecord other_image = game;
+    char other_path[NK_MAX_PATH + 32];
+    snprintf(other_path, sizeof(other_path), "%s/held-other.iso", root);
+    assert(strlen(other_path) < sizeof(other_image.iso_path));
+    memcpy(other_image.iso_path, other_path, strlen(other_path) + 1);
+    assert(nk_library_add_or_update(library, &other_image) == NK_OK);
+    assert(nk_library_save(library, g_inbox_library) == NK_OK);
+    free(library);
+    report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
+    assert(report.library_shared);
+    PlayerAndroidInboxNotice kept;
+    assert(player_android_inbox_notice(&game, &game, &report, false, &kept) && !kept.steps &&
+           kept.reason && strstr(kept.reason, "same disc ID"));
+    report = assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &report,
+                                             NK_ANDROID_INBOX_DIFFERENT);
+    assert(report.library_shared);
+    {
+        AndroidInboxHold hold;
+        if (android_inbox_hold(g_inbox_library, &hold)) {
+            report = assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &report,
+                                                     NK_ANDROID_INBOX_UNKNOWN);
+            assert(report.doubt == NK_ANDROID_INBOX_DOUBT_READ);
+            android_inbox_release(&hold);
+        } else {
+            puts("[PLAYER_STATE_TEST] Android inbox unreadable library file NOT_RUN: this host reads any file");
+        }
+    }
+    android_inbox_library(root, "held");
+    report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
+    assert(!report.library_shared);
+
+    /* #4498 round 4 H1, catalogued game: the steps make a new library entry from the image.
+       Where the entry the check judged for is not the one the image gives (here an entry
+       with no disc revision, which the image's own record has), there are no steps. */
+    GameRecord older = game;
+    older.disc_version[0] = '\0';
+    NkAndroidInboxReport readd = assert_android_inbox_probe(inbox, destination, &older, save,
+                                                            NK_ANDROID_INBOX_UNKNOWN);
+    assert(readd.doubt == NK_ANDROID_INBOX_DOUBT_AFTER);
+    (void)assert_android_inbox_probe_with(inbox, destination, &older, save, NULL, &readd,
+                                          NK_ANDROID_INBOX_UNKNOWN);
+
+    /* The disc image is written during the check: no steps from it. */
+    nk_title_manifest_test_set_android_inbox_checkpoint(android_inbox_rewrite, iso);
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_UNKNOWN);
+    nk_title_manifest_test_set_android_inbox_checkpoint(NULL, NULL);
+    report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
+    /* A missing installed image comes back during the check: no steps from it either. */
+    char *installed_bytes = read_text_file(installed_image);
+    assert(installed_bytes && nk_remove_utf8(installed_image) == 0);
+    report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
+    assert(!report.installed_plays);
+    AndroidInboxRestore restore = {installed_image, installed_bytes};
+    nk_title_manifest_test_set_android_inbox_checkpoint(android_inbox_restore, &restore);
+    NkAndroidInboxReport restored;
+    NkAndroidInboxComparison result = player_android_package_probe(
+        inbox, destination, g_inbox_library, &game, NULL, NULL, NULL, &restored);
+    nk_title_manifest_test_set_android_inbox_checkpoint(NULL, NULL);
+    if (result != NK_ANDROID_INBOX_UNKNOWN) fprintf(stderr, "Installed image restored mid-check: got %d\n", result);
+    assert(result == NK_ANDROID_INBOX_UNKNOWN);
+    assert_android_inbox_notice(&game, &restored);
+    free(installed_bytes);
+    report = assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &restored,
+                                             NK_ANDROID_INBOX_DIFFERENT);
+    assert(report.installed_plays);
+
+    /* The page learns of a change as soon as the check finds it, and the steps it showed
+       go until that check ends; an unchanged look reports nothing. */
+    int calls = 0;
+    NkAndroidInboxReport again;
+    assert(player_android_package_recheck(inbox, destination, g_inbox_library, &game, NULL, android_inbox_count,
+                                          &calls, &report, &again) == NK_ANDROID_INBOX_DIFFERENT);
+    assert(calls == 0);
+    android_inbox_rewrite(iso);
+    assert(player_android_package_recheck(inbox, destination, g_inbox_library, &game, NULL, android_inbox_count,
+                                          &calls, &report, &again) == NK_ANDROID_INBOX_DIFFERENT);
+    assert(calls == 1);
+    NkAndroidInboxReport shown = again;
+    PlayerAndroidInboxNotice notice;
+    assert(player_android_inbox_notice(&game, &game, &shown, false, &notice) && notice.steps);
+    assert(player_android_inbox_pending(&shown) && shown.result == NK_ANDROID_INBOX_UNKNOWN);
+    assert(player_android_inbox_notice(&game, &game, &shown, false, &notice));
+    assert(!notice.steps && !notice.before && !notice.plays && strstr(notice.reason, "checks again"));
+    assert(!player_android_inbox_pending(&shown));
+    NkAndroidInboxReport silent = {0};
+    silent.result = NK_ANDROID_INBOX_SAME;
+    assert(!player_android_inbox_pending(&silent) && silent.result == NK_ANDROID_INBOX_SAME);
+
+    /* An identity record over the JSON limit: refused, and a look at the unchanged copy
+       does not read it again. */
+    char *inbox_identity_bytes = read_text_file(inbox_identity);
+    assert(inbox_identity_bytes);
+    size_t big_size = (size_t)NK_MANIFEST_MAX_BYTES + 1u;
+    char *big = (char *)malloc(big_size + 1u);
+    assert(big);
+    memset(big, ' ', big_size);
+    big[0] = '{';
+    big[big_size - 1u] = '}';
+    big[big_size] = '\0';
+    write_text_file(inbox_identity, big);
+    free(big);
+    report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_UNUSABLE);
+    for (int recheck = 0; recheck < 2; ++recheck) {
+        size_t hashed = nk_title_manifest_test_hashed_files();
+        report = assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &report,
+                                                 NK_ANDROID_INBOX_UNUSABLE);
+        if (nk_title_manifest_test_hashed_files() != hashed)
+            fprintf(stderr, "Oversized identity recheck hashed %zu files\n",
+                    nk_title_manifest_test_hashed_files() - hashed);
+        assert(nk_title_manifest_test_hashed_files() == hashed);
+    }
+    write_text_file(inbox_identity, inbox_identity_bytes);
+    free(inbox_identity_bytes);
+    (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &report,
+                                          NK_ANDROID_INBOX_DIFFERENT);
+    puts("[PLAYER_STATE_TEST] Android inbox results hold only for files read unchanged PASS");
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
+}
+#else
+static void test_android_inbox_results_hold_only_while_read(void) {
+    puts("[PLAYER_STATE_TEST] NOT_RUN: Android inbox results while read need "
+         "NK_TITLE_MANIFEST_TEST_SEAMS");
+}
+#endif /* NK_TITLE_MANIFEST_TEST_SEAMS */
 
 static bool android_demo_listed(const PlayerApp *app, const char *disc) {
     for (int i = 0; i < app->showcase_count; i++) {
@@ -6012,6 +7123,8 @@ static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
            download, start);
 }
 
+static void back_before_first_build_poll(PlayerApp *app, int exit_code);
+
 #if !defined(_WIN32) && !defined(_WIN64)
 /* Off Windows there is no tool download, so stand in for its end: the tools are installed
    for game 0 and main.c's resume is due, from the fetch session as on Windows. */
@@ -6152,7 +7265,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
 
     /* #4405: BUILD PACKAGE for the same waiting game still opens its own card.
        Cancelling that build leaves the paused queue alone. */
-    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "running");
     start_without_build_tools(app, user_root, true);
     /* Its download fails first: Retry download on that card is the person's too, and the
        queue stays paused with the game waiting (#4470). */
@@ -6289,8 +7402,10 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     assert(player_app_rebuild_queue_owns_build(app));
     assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE &&
            queue->entries[1].state == PLAYER_REBUILD_PENDING && !queue->paused);
-    poll_player_package_build_to_terminal(app);
-    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    back_before_first_build_poll(app, 0);
+    player_app_rebuild_queue_step(app);
+    assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE &&
+           queue->entries[1].state == PLAYER_REBUILD_PENDING);
     assert(!player_app_apply_build_outcome(app));
     {
         /* #4470, at the state API boundary: the waiting game has a failed tools download of
@@ -7200,6 +8315,124 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     app->settings_path[0] = '\0';
 }
 
+static void build_pass_before_exit(PlayerApp *app) {
+    static const char pass[] = "{\"stage\":\"package\",\"status\":\"PASS\",\"message\":\"cached\"}";
+    PackageProgressEvent event;
+    package_builder_init_session(&app->build_session, "ULUS99998", "Cancel fixture");
+    app->build_session.is_building = true;
+    assert(package_builder_parse_progress_line(pass, strlen(pass), &event));
+    package_builder_apply_event(&app->build_session, &event);
+    assert(app->build_session.is_complete && !player_app_build_ready_for_check(app));
+}
+
+static void test_cancel_after_package_pass(void) {
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    PackageBuildSession *build = &app->build_session;
+    build_pass_before_exit(app);
+    player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+    player_app_back_from_build(app);
+    assert(app->active_view == VIEW_LIBRARY);
+    assert(build->is_building && !build->is_cancelled && build->is_complete);
+
+    /* Once the child has finished, even an explicit cancel does nothing. */
+    build->is_building = false;
+    player_app_cancel_package_build(app);
+    assert(player_app_build_ready_for_check(app) && !build->is_cancelled);
+
+    /* A cancel that was accepted must win over the provisional PASS, including
+       a late successful package check in either order with the outcome pass. */
+    for (int order = 0; order < 3; ++order) {
+        build_pass_before_exit(app);
+        PlayerRebuildQueue *queue = &app->rebuild_queue;
+        if (order) {
+            queue->active = true;
+            queue->count = 1;
+            queue->build_generation = build->session_generation;
+            queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
+            queue->entries[0].kind = PLAYER_QUEUE_BUILD;
+            snprintf(queue->entries[0].disc_id, sizeof(queue->entries[0].disc_id), "ULUS99998");
+            assert(player_app_rebuild_queue_owns_build(app));
+        }
+        player_app_set_view(app, VIEW_SETTINGS);
+        player_app_cancel_package_build(app);
+        player_app_poll_package_build(app, 1u);
+        assert(build->is_cancelled && !build->is_complete && !build->is_building);
+        assert(!player_app_build_ready_for_check(app));
+        if (order == 1) player_app_rebuild_queue_build_checked(app, true);
+        assert(!player_app_apply_build_outcome(app));
+        if (order == 2) player_app_rebuild_queue_build_checked(app, true);
+        if (order) assert(!queue->active && queue->entries[0].state == PLAYER_REBUILD_FAILED);
+        assert(app->active_view == VIEW_SETTINGS);
+    }
+    package_builder_init_session(build, "ULUS99998", "Cancel fixture");
+    build->is_building = true;
+    player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+    player_app_back_from_build(app);
+    assert(build->is_cancelled && app->active_view == VIEW_LIBRARY);
+    free(app);
+    puts("[PLAYER_STATE_TEST] Back and cancellation after package PASS passed");
+}
+
+/* Observe the exit without consuming it. The session still has the previous
+   frame's state and only production code can reap the child and read PASS. */
+static void back_before_first_build_poll(PlayerApp *app, int exit_code) {
+    PackageBuildSession *build = &app->build_session;
+#if defined(_WIN32) || defined(_WIN64)
+    assert(WaitForSingleObject((HANDLE)build->process.native_handle, 30000) == WAIT_OBJECT_0);
+#else
+    siginfo_t info = {0};
+    assert(waitid(P_PID, (id_t)build->process.process_id, &info, WEXITED | WNOWAIT) == 0);
+    assert(info.si_code == CLD_EXITED && info.si_status == exit_code);
+#endif
+    assert(build->is_building && build->process.is_active && !build->is_complete);
+    assert(build->progress_file_offset == 0 && nk_platform_get_file_size(build->progress_file_path) > 0);
+    player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+    player_app_back_from_build(app);
+    assert(!build->is_cancelled && !build->is_building);
+    assert(build->is_complete == (exit_code == 0));
+    assert(build->is_failed == (exit_code != 0) && build->exit_code == exit_code);
+    assert(build->progress_file_offset == nk_platform_get_file_size(build->progress_file_path));
+    assert(app->active_view == VIEW_LIBRARY);
+
+    player_app_poll_package_build(app, 1u);
+    char disc_id[MAX_DISC_ID_LEN] = {0};
+    uint64_t generation = 0;
+    int index = -1;
+    assert(player_app_take_build_check(app, disc_id, &generation, &index) == (exit_code == 0));
+    if (exit_code == 0) {
+        assert(index == 0 && generation == build->session_generation);
+        assert(strcmp(disc_id, build->disc_id) == 0);
+        player_app_poll_package_build(app, 2u);
+        assert(!player_app_take_build_check(app, disc_id, &generation, &index));
+        assert(!player_app_apply_build_outcome(app));
+    } else {
+        assert(player_app_apply_build_outcome(app) && app->active_view == VIEW_ERROR);
+        assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") == 0);
+        assert(!player_app_apply_build_outcome(app));
+    }
+}
+
+static void test_back_before_build_poll(PlayerApp *app) {
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    assert(player_app_start_package_build(app, 0));
+    back_before_first_build_poll(app, 0);
+
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "fail-after-pass");
+    assert(player_app_start_package_build(app, 0));
+    back_before_first_build_poll(app, 17);
+
+    player_app_set_view(app, VIEW_LIBRARY);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "running");
+    assert(player_app_start_package_build(app, 0));
+    assert(nk_platform_is_process_running(&app->build_session.process));
+    player_app_back_from_build(app);
+    assert(app->build_session.is_cancelled && !app->build_session.is_building);
+    assert(!player_app_build_ready_for_check(app) && app->active_view == VIEW_LIBRARY);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    puts("[PLAYER_STATE_TEST] Back before first poll preserves exit 0, exit 17 and live cancel PASS");
+}
+
 static void test_build_outcome_is_shown_once_per_session(void) {
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
     assert(app != NULL);
@@ -7706,6 +8939,8 @@ static void test_package_build_lifecycle(const char *self_executable) {
                incompatible_reason, sizeof(incompatible_reason)) ==
            NK_RUNTIME_PACKAGE_OK);
 
+    test_back_before_build_poll(rebuild_app);
+
     /* The enhanced build (docs/ENHANCEMENT_CONTRACT.md section 9): the authentic
        package being ready does not make the enhanced one ready; building it
        passes --experimental-60hz and writes packages/<disc>-enhanced-<id>, and
@@ -7881,6 +9116,8 @@ static void test_package_build_lifecycle(const char *self_executable) {
     assert(player_app_start_package_build(rebuild_app, 0));
     poll_player_package_build_to_terminal(rebuild_app);
     assert(rebuild_app->build_session.is_complete);
+    player_app_cancel_package_build(rebuild_app);
+    assert(player_app_build_ready_for_check(rebuild_app));
     assert(!player_app_apply_build_outcome(rebuild_app));
     assert(rebuild_app->active_view == VIEW_BUILDING_PACKAGE);
     player_app_runtime_package_cache_invalidate(rebuild_app);
@@ -10234,6 +11471,61 @@ static void write_bundle_state_file(const char *base, const char *relative, cons
     write_text_file(path, text);
 }
 
+/* #4562: the tools were moved outside the data root. Removing the link
+   leaves both the tools and anything else the player kept there. */
+static void test_remove_moved_build_tools(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app);
+    char sep = nk_platform_path_separator();
+    char link[NK_MAX_PATH], target[NK_MAX_PATH], folder[NK_MAX_PATH];
+    int n = snprintf(app->runtime_root, sizeof(app->runtime_root), "%s%cdata-4562",
+                     native_test_get_root(), sep);
+    assert(n > 0 && (size_t)n < sizeof(app->runtime_root));
+    assert(nk_platform_mkdir_p(app->runtime_root));
+    n = snprintf(link, sizeof(link), "%s%cprerequisites", app->runtime_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(link));
+    n = snprintf(target, sizeof(target), "%s%cMoved build tools", native_test_get_root(), sep);
+    assert(n > 0 && (size_t)n < sizeof(target));
+    write_bundle_state_file(target, "installed.json", "{}");
+    write_bundle_state_file(target, "notes.txt", "keep me");
+    assert(nk_platform_real_path(target, folder, sizeof(folder)));
+#ifdef _WIN32
+    native_test_set_env("NK_TEST_TOOLS_LINK", link);
+    native_test_set_env("NK_TEST_TOOLS_FOLDER", folder);
+    assert(system("mklink /J \"%NK_TEST_TOOLS_LINK%\" \"%NK_TEST_TOOLS_FOLDER%\" >NUL") == 0);
+    native_test_set_env("NK_TEST_TOOLS_LINK", NULL);
+    native_test_set_env("NK_TEST_TOOLS_FOLDER", NULL);
+#else
+    assert(symlink(folder, link) == 0);
+#endif
+    char resolved[NK_MAX_PATH];
+    assert(nk_platform_real_path(link, resolved, sizeof(resolved)) && !strcmp(resolved, folder));
+    app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
+    app->prerequisites.items.count = app->prerequisites.item_count = 1;
+    app->prerequisites.items.items[0].installed = true;
+    player_app_remove_prerequisites(app);
+    assert(nk_platform_path_missing(link));
+    const char *names[] = {"installed.json", "notes.txt"};
+    const char *expected[] = {"{}", "keep me"};
+    for (int i = 0; i < 2; ++i) {
+        char file[NK_MAX_PATH];
+        n = snprintf(file, sizeof(file), "%s%c%s", target, sep, names[i]);
+        assert(n > 0 && (size_t)n < sizeof(file));
+        assert(nk_platform_file_exists(file));
+        char *contents = read_text_file(file);
+        assert(contents && !strcmp(contents, expected[i]));
+        free(contents);
+    }
+    assert(!app->prerequisites.item_count && !app->prerequisites.items.items[0].installed);
+    assert(strstr(app->settings_notice, "Only the link was removed") != NULL);
+    assert(strstr(app->settings_notice, "build tools are still in") != NULL);
+    assert(strstr(app->settings_notice, folder) != NULL);
+    assert(strstr(app->settings_notice, "tools were removed") == NULL);
+    assert(app->active_view == VIEW_BUILD_CACHE);
+    free(app);
+    puts("[PLAYER_STATE_TEST] moved build tools kept and folder named");
+}
+
 /* #4447: a queued build runs behind Settings. Confirming removal must
    recheck the live session before touching the downloaded tools. */
 static void test_remove_tools_waits_for_package_build(void) {
@@ -10601,6 +11893,109 @@ static void test_release_install_build_starts_no_outside_python(const char *self
 #else
     (void)self_executable;
     printf("[PLAYER_STATE_TEST] SKIP release-install Python: a release install is Windows only\n");
+#endif
+}
+
+/* #4205: the downloaded tools are the only toolchain, and the data folder's path contains
+ * ';'. The build resolver rejects a download folder that cannot be one PATH entry, so the
+ * preflight must not count its gcc.exe and mingw32-make.exe as available: with no developer
+ * toolchain on PATH it refuses before the build starts, names the ';' and says what to do.
+ * No build starts, so there is no build output and no fallback note to show. */
+static void test_semicolon_data_folder_downloaded_tools_refused(const char *self_executable) {
+#if defined(_WIN32) || defined(_WIN64)
+    printf("[PLAYER_STATE_TEST] #4205: downloaded tools under a data folder with ';' are refused before the build\n");
+    fflush(stdout);
+    const char sep = nk_platform_path_separator();
+    char root[NK_MAX_PATH + 32];
+    char data_root[NK_MAX_PATH + 64];
+    char install_root[NK_MAX_PATH + 64];
+    char prereqs[NK_MAX_PATH + 64];
+    char iso_path[NK_MAX_PATH + 48];
+    char empty_path[NK_MAX_PATH + 48];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, NK_MAX_PATH));
+    size_t root_len = strlen(root);
+    snprintf(root + root_len, sizeof(root) - root_len, "%csemicolon-tools", sep);
+    if (nk_platform_dir_exists(root)) assert(native_test_remove_tree(root));
+    snprintf(data_root, sizeof(data_root), "%s%cdata;with;semicolon", root, sep);
+    snprintf(install_root, sizeof(install_root), "%s%crelease%cbin", root, sep, sep);
+    snprintf(prereqs, sizeof(prereqs), "%s%crelease%cprereqs", root, sep, sep);
+    snprintf(iso_path, sizeof(iso_path), "%s%csemicolon.iso", root, sep);
+    snprintf(empty_path, sizeof(empty_path), "%s%cempty-path", root, sep);
+    assert(nk_platform_mkdir_p(data_root));
+    assert(nk_platform_mkdir_p(empty_path));
+    write_bundle_state_file(root, "release/bin/tools/nk_cli.py", "# synthetic CLI\n");
+    /* Only the downloaded tools: gcc.exe and mingw32-make.exe in the data folder. */
+    write_bundle_state_file(data_root, "prerequisites/msys64/ucrt64/bin/gcc.exe", "fixture\n");
+    write_bundle_state_file(data_root, "prerequisites/msys64/ucrt64/bin/mingw32-make.exe",
+                            "fixture\n");
+    assert(!nk_platform_dir_exists(prereqs));
+
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    nk_library_init(&app->library);
+    app->game_count = 1;
+    app->selected_game_index = 0;
+    write_player_package_preflight_iso(iso_path, "TEST42050", "Semicolon tools fixture", false);
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "TEST42050");
+    snprintf(app->games[0].title_id, sizeof(app->games[0].title_id), "experimental-test42050");
+    snprintf(app->games[0].title_name, sizeof(app->games[0].title_name),
+             "Semicolon tools fixture");
+    snprintf(app->games[0].disc_version, sizeof(app->games[0].disc_version), "1.00");
+    snprintf(app->games[0].selected_executable, sizeof(app->games[0].selected_executable),
+             "EBOOT.BIN");
+    assert(strlen(iso_path) < sizeof(app->games[0].iso_path));
+    memcpy(app->games[0].iso_path, iso_path, strlen(iso_path) + 1u);
+    app->games[0].iso_size_bytes = (uint64_t)nk_platform_get_file_size(iso_path);
+    app->games[0].is_experimental = true;
+    app->games[0].executable_eboot_kind = NK_ISO_EXEC_MIPS_ELF32;
+    app->games[0].executable_selection = NK_ISO_EXEC_SELECTION_EBOOT;
+    assert(strlen(data_root) < sizeof(app->runtime_root));
+    memcpy(app->runtime_root, data_root, strlen(data_root) + 1u);
+    assert(strlen(install_root) < sizeof(app->install_root));
+    memcpy(app->install_root, install_root, strlen(install_root) + 1u);
+    write_experimental_profile_fixture(data_root, app->games[0].disc_id,
+                                       app->games[0].title_id,
+                                       app->games[0].selected_executable, FIXTURE_SHA256);
+
+    bool had_path = false;
+    bool had_python = false;
+    bool had_override = false;
+    char *saved_path = capture_environment_value("PATH", &had_path);
+    char *saved_python = capture_environment_value("PYTHON", &had_python);
+    char *saved_override = capture_environment_value("NK_INSTALL_ROOT", &had_override);
+    nk_ps_set_env("PATH", empty_path);
+    nk_ps_set_env("PYTHON", self_executable); /* answers the 3.14/3.15 version probe */
+    nk_ps_set_env("NK_INSTALL_ROOT", NULL);
+
+    bool started = player_app_start_package_build(app, 0);
+    if (started) {
+        /* The bug: preflight passed and the build began. Stop its child before failing. */
+        player_app_cancel_package_build(app);
+    }
+    assert(!started);
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
+    assert(strstr(app->last_error.message,
+                  "data folder's path contains a semicolon (';')") != NULL);
+    assert(strstr(app->last_error.message, "portable.txt") != NULL);
+    assert(strstr(app->last_error.message, "then try again") != NULL);
+    assert(!app->build_session.is_building);
+    assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
+    /* No build started, so there is no build output and no fallback note to show. */
+    assert(app->build_session.output_line_count == 0);
+
+    restore_environment_value("PATH", saved_path, had_path);
+    restore_environment_value("PYTHON", saved_python, had_python);
+    restore_environment_value("NK_INSTALL_ROOT", saved_override, had_override);
+    free(saved_path);
+    free(saved_python);
+    free(saved_override);
+    free(app);
+    assert(native_test_remove_tree(root));
+    printf("[PLAYER_STATE_TEST] #4205: semicolon data folder preflight refusal PASS\n");
+#else
+    (void)self_executable;
+    printf("[PLAYER_STATE_TEST] SKIP #4205 semicolon data folder: the download is Windows only\n");
 #endif
 }
 
@@ -11988,6 +13383,15 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
             assert(!player_app_delete_kept_homebrew(lib, package.disc_id, error, sizeof(error)));
             assert(strstr(error, "is in the library") != NULL);
             assert(!nk_platform_path_missing(again.iso_path));
+            /* From the Setup wizard: its line is the sentence alone; the code is the card's. */
+            lib->active_view = VIEW_SETUP_WIZARD;
+            player_app_refuse_homebrew_elsewhere(lib, &refused, NULL, 0u);
+            assert(strstr(lib->wizard.status_message, "HOMEBREW_ALREADY_ADDED") == NULL);
+            assert(strstr(lib->wizard.status_message, "was added before from another folder") !=
+                   NULL);
+            assert(strcmp(lib->last_error.error_code, "HOMEBREW_ALREADY_ADDED") == 0);
+            assert(lib->last_error.return_view == VIEW_SETUP_WIZARD);
+            lib->active_view = VIEW_LIBRARY;
 
             /* Removed with the default options: the copy is kept, and so is the stop. */
             assert(player_app_remove_game_and_data(lib, 0, 0u, error, sizeof(error)));
@@ -12966,6 +14370,76 @@ static void test_psn_package_imports_as_its_iso(void) {
     assert(nk_platform_set_app_data_dir_override(NULL));
     free(iso);
     assert(test_remove_tree(base));
+}
+
+/* A package whose disc image cannot be read: it passes the check of what it is, then the
+   conversion stops with the result it names (MALFORMED_INPUT), and the card for that result
+   has its own badge, not the plain "Problem". */
+static void test_damaged_psn_package_card_has_a_badge(void) {
+    const char sep = nk_platform_path_separator();
+    char cache_root[NK_MAX_PATH];
+    char base[NATIVE_TEST_PATH_MAX + 64];
+    char data_root[NATIVE_TEST_PATH_MAX + 96];
+    char source_iso[NATIVE_TEST_PATH_MAX + 96];
+    char pbp_path[NATIVE_TEST_PATH_MAX + 96];
+    char key_error[160];
+    char code[64];
+    char message[512];
+    uint8_t *iso;
+    uint8_t *pbp;
+    size_t iso_len = 0, pbp_len = 0;
+    uint32_t psar;
+    NkKeystore *keys;
+    NkPspCtx ctx;
+    PlayerPsnPackage package;
+    PlayerPsnConvertCallbacks hooks = { NULL, psn_test_never, NULL };
+    PlayerApp *app;
+
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(base, sizeof(base), "%s%cpsn-damaged-package", cache_root, sep);
+    assert(test_remove_tree(base));
+    snprintf(data_root, sizeof(data_root), "%s%cdata", base, sep);
+    assert(nk_platform_mkdir_p(data_root));
+    snprintf(source_iso, sizeof(source_iso), "%s%csource.iso", base, sep);
+    snprintf(pbp_path, sizeof(pbp_path), "%s%cEBOOT.PBP", base, sep);
+    write_player_package_preflight_iso(source_iso, "TEST80902", "Damaged PSN Game", false);
+    iso = psn_test_read_file(source_iso, &iso_len);
+    keys = nk_keystore_create();
+    assert(keys != NULL);
+    assert(nk_keystore_load_builtin(keys, key_error, sizeof(key_error)) == NK_PSP_OK);
+    nk_psp_ctx_init(&ctx, keys);
+    pbp = psp_seal_npumdimg_pbp(&ctx, "TEST80902", iso, iso_len, 4u, &pbp_len);
+    nk_keystore_free(keys);
+    /* The package keeps its header and PARAM.SFO; its disc image (DATA.PSAR, the eighth
+       offset) is an NPUMDIMG header cut short after its magic. */
+    psar = (uint32_t)pbp[0x24] | (uint32_t)pbp[0x25] << 8 | (uint32_t)pbp[0x26] << 16 |
+           (uint32_t)pbp[0x27] << 24;
+    assert((size_t)psar + 16u <= pbp_len && memcmp(pbp + psar, "NPUMDIMG", 8) == 0);
+    memset(pbp + psar + 8u, 0, 8u);
+    write_binary_file(pbp_path, pbp, (size_t)psar + 16u);
+    free(pbp);
+    assert(nk_platform_set_app_data_dir_override(data_root));
+
+    assert(player_psn_package_inspect(pbp_path, &package, code, sizeof(code), message,
+                                      sizeof(message)));
+    assert(!player_psn_package_convert(&package, &hooks, code, sizeof(code), message,
+                                       sizeof(message)));
+    assert(strcmp(code, "MALFORMED_INPUT") == 0);
+    assert(nk_platform_path_missing(package.iso_path));
+    /* The card the player opens for it (main.c, player_show_picked_refusal). */
+    app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    player_app_set_error(app, code, "Package not converted", message, "Choose another disc",
+                         VIEW_LIBRARY);
+    assert(strcmp(player_error_badge(&app->last_error), "File damaged") == 0);
+    assert(player_error_leads_with_message(&app->last_error));
+    assert(strstr(app->last_error.message, "MALFORMED_INPUT") == NULL);
+    free(app);
+
+    assert(nk_platform_set_app_data_dir_override(NULL));
+    free(iso);
+    assert(test_remove_tree(base));
+    printf("[PLAYER_STATE_TEST] a damaged PSN package's card has a badge PASS\n");
 }
 
 static void expect_input(const PlayerInputReport *input, PlayerInputClass input_class,
@@ -22253,6 +23727,28 @@ static void test_memstick_refusal_cards(const char *self) {
     player_app_set_runtime_root(app, root);
     snprintf(app->player_version, sizeof(app->player_version), "test-player");
 
+    /* A drive's top folder is refused before the game starts, even with a valid package. */
+    {
+        PlayerLaunchWork *launch = calloc(1u, sizeof(*launch));
+        assert(launch && player_app_launch_begin(app, 0, launch));
+        native_test_set_env("SR_MEMSTICK", "/");
+        player_launch_work_run(launch);
+        native_test_set_env("SR_MEMSTICK", "");
+        assert(launch->failed_step == PLAYER_LAUNCH_STEP_PREPARE);
+        assert(!player_app_launch_finish(app, launch));
+        free(launch);
+
+        const ErrorState *card = &app->last_error;
+        assert(app->active_view == VIEW_ERROR && !app->is_game_running);
+        assert(strcmp(card->error_code, "MEMSTICK_ROOT_REFUSED") == 0);
+        assert(strcmp(card->title, "Can't use this Memory Stick folder") == 0);
+        assert(strstr(card->message, "a separate folder on this computer's internal drive"));
+        assert(!strstr(card->message, "SR_MEMSTICK"));
+        assert(strstr(card->boundary_text, "top folder of a whole drive"));
+        assert(strstr(card->boundary_text, "Unset SR_MEMSTICK"));
+        assert(card->return_view == VIEW_LIBRARY && card->retry == PLAYER_ERROR_RETRY_NONE);
+    }
+
     /* Through the launch: a record from a newer version, then a damaged one, each with and
        without an old save folder. The record and the old save stay byte for byte. */
     static const struct {
@@ -22405,10 +23901,16 @@ static void test_memstick_refusal_cards(const char *self) {
 
     /* The folder-specific cards keep their route: the named folder and Start without. */
     static const struct {
-        const char *raw, *format;
+        const char *raw, *message;
     } named[] = {
-        {"SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE", NK_UI_STR(ERROR_SAVES_UNREADABLE_FORMAT)},
-        {"SAVES_NOT_MOVED: MIGRATION_SOURCE_CHANGING", NK_UI_STR(ERROR_SAVES_CHANGING_FORMAT)},
+        {"SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE",
+         "Can't read these old save folders: TEST01234, TEST05555. Need these saves? "
+         "Choose Back to library. Start without these saves retries the copy and may skip them. "
+         "The originals stay. Use Bring in later if offered."},
+        {"SAVES_NOT_MOVED: MIGRATION_SOURCE_CHANGING",
+         "These old save folders changed: TEST01234, TEST05555. Need these saves? "
+         "Choose Back to library. Start without these saves retries the copy and may skip them. "
+         "The originals stay. Use Bring in later if offered."},
     };
     for (size_t i = 0; i < sizeof(named) / sizeof(named[0]); ++i) {
         memset(work, 0, sizeof(*work));
@@ -22421,22 +23923,20 @@ static void test_memstick_refusal_cards(const char *self) {
         snprintf(work->session.last_error, sizeof(work->session.last_error), "%s",
                  named[i].raw);
         assert(!player_app_launch_finish(app, work));
-        char expected[1536];
-        snprintf(expected, sizeof(expected), named[i].format, "TEST01234, TEST05555");
         const ErrorState *card = &app->last_error;
         assert(strcmp(card->error_code, "SAVES_NOT_MOVED") == 0);
         assert(strcmp(card->title, NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE)) == 0);
-        assert(strcmp(card->message, expected) == 0);
         assert(strcmp(card->boundary_text, named[i].raw) == 0);
         assert(card->retry == PLAYER_ERROR_RETRY_WITHOUT_SAVES);
         assert(strcmp(card->leave_out_saves, "TEST01234\nTEST05555") == 0);
-        /* Leaving out a retired game's folder is persistent. A later import is not guaranteed. */
+        /* A retry can replan. The original folders stay; skipping one is not certain. */
         assert(strstr(card->message, "Back to library") != NULL);
-        assert(strstr(card->message, "keeps the originals") != NULL);
-        /* True after the move has finished too: a listed folder is left out for good. */
-        assert(strstr(card->message, "leaves the listed folders out of the move") != NULL);
+        assert(strstr(card->message, "The originals stay.") != NULL);
+        assert(strstr(card->message, "retries the copy and may skip them") != NULL);
+        assert(strstr(card->message, "leaves the listed folders out of the move") == NULL);
         assert(strstr(card->message, "unless they change") == NULL);
         assert(strstr(card->message, "if offered") != NULL);
+        assert(strcmp(card->message, named[i].message) == 0);
 
         /* More names than fit on the card must not hide the decision or any copied IDs. */
         memset(work, 0, sizeof(*work));
@@ -23068,6 +24568,16 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
 
 int main(int argc, char **argv) {
     const bool ace_declarations_only = argc == 2 && strcmp(argv[1], "--ace-declarations") == 0;
+    if (argc == 2 && strcmp(argv[1], "--build-cancel") == 0) {
+        native_test_create_root("build-cancel");
+        native_test_isolate_user_data_roots();
+        test_cancel_after_package_pass();
+        test_build_outcome_is_shown_once_per_session();
+        char self[NK_MAX_PATH];
+        assert(nk_platform_absolute_path(argv[0], self, sizeof(self)));
+        test_package_build_lifecycle(self);
+        return s_package_rebuild_skipped ? 77 : 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--automatic-save-backups") == 0) {
         native_test_create_root("automatic-save-backups");
         native_test_isolate_user_data_roots();
@@ -23172,6 +24682,14 @@ int main(int argc, char **argv) {
         native_test_isolate_user_data_roots();
         test_android_generic_package_uses_its_build_manifest();
         test_android_package_import_validates_before_publish();
+        test_android_inbox_reads_the_staged_package();
+        test_android_inbox_results_hold_only_while_read();
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--remove-moved-tools") == 0) {
+        native_test_create_root("moved-tools");
+        native_test_isolate_user_data_roots();
+        test_remove_moved_build_tools();
         return 0;
     }
     if (argc == 3 && strcmp(argv[1], "--content-uri-import") == 0) {
@@ -23226,8 +24744,10 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    test_remove_moved_build_tools();
     test_versioned_user_data();
     test_psn_package_imports_as_its_iso();
+    test_damaged_psn_package_card_has_a_badge();
     test_homebrew_package_becomes_a_private_disc();
     test_homebrew_stop_cards_name_their_limit();
     test_stage_discard_removes_a_deep_tree();
@@ -23272,8 +24792,11 @@ int main(int argc, char **argv) {
     test_remove_tools_waits_for_package_build();
     test_bundled_prerequisite_build(self_executable);
     test_release_install_build_starts_no_outside_python(self_executable);
+    test_semicolon_data_folder_downloaded_tools_refused(self_executable);
     test_error_cards_are_plain();
     test_every_error_code_has_a_friendly_card();
+    test_launch_failure_cards_lead_with_a_sentence();
+    test_wizard_refusal_line_has_no_code();
     test_link_and_library_failures_are_cards();
     test_user_folders_open_from_settings();
     test_dropped_files_are_queued_and_summarised();
@@ -23284,6 +24807,9 @@ int main(int argc, char **argv) {
     test_android_demo_packages_use_the_desktop_discovery();
     test_android_package_import_validates_before_publish();
     test_android_generic_package_uses_its_build_manifest();
+    test_android_inbox_reads_the_staged_package();
+    test_android_inbox_results_hold_only_while_read();
+    test_cancel_after_package_pass();
     test_build_outcome_is_shown_once_per_session();
     test_android_export_outcome();
     test_display_path_hides_profile_folder();
@@ -29710,6 +31236,41 @@ int main(int argc, char **argv) {
         /* The pre-existing per-disc slot survives both launches. */
         assert(nk_platform_file_exists(slot_sentinel));
 
+        /* #4450: a game that ends on its own while its output cannot be kept in the logs
+           folder (a folder that is not empty at the -last name here) keeps its cache file,
+           the run's only output, and the developer log says so. */
+        {
+            static const char not_kept[] = "game output could not be kept in the logs folder";
+            char last_aside[NK_MAX_PATH + 80];
+            char blocker_content[NK_MAX_PATH + 96];
+            char natural_events[NK_MAX_PATH];
+            size_t not_kept_before = dev_log_count(rep, not_kept);
+            snprintf(last_aside, sizeof(last_aside), "%s.aside", run_log_last);
+            snprintf(blocker_content, sizeof(blocker_content), "%s%cinside", run_log_last, sep);
+            assert(nk_rename_utf8(run_log_last, last_aside) == 0);
+            assert(nk_platform_mkdir_p(run_log_last));
+            {
+                FILE *inside = nk_fopen_utf8(blocker_content, "wb");
+                assert(inside != NULL);
+                assert(fclose(inside) == 0);
+            }
+            memset(&rep->last_error, 0, sizeof(rep->last_error));
+            assert(player_app_launch_game(rep, 0));
+            assert(rep->is_game_running);
+            snprintf(natural_events, sizeof(natural_events), "%s", rep->boot_event_file_path);
+            assert(natural_events[0] != '\0');
+            rep->launch_time_ms = 3000;
+            assert(nk_launch_wait(&rep->launch_session, 10000) == 0);
+            assert(player_app_monitor_game_session(rep, 3500));
+            assert(!rep->is_game_running);
+            assert_session_released(&rep->launch_session);
+            assert(dev_log_count(rep, not_kept) == not_kept_before + 1u);
+            assert(nk_platform_file_exists(natural_events));
+            assert(nk_platform_remove_tree(run_log_last, NULL));
+            assert(nk_rename_utf8(last_aside, run_log_last) == 0);
+            (void)nk_remove_utf8(natural_events);
+        }
+
         /* Early failure A: the staged executable vanishes. The player must
            report a structured, actionable error and leave no stuck state. */
         assert(remove(package_exe) == 0);
@@ -30342,15 +31903,26 @@ int main(int argc, char **argv) {
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
 
         /* Audit 2026-11-17: Stop game deleted the cache file even when its copy to the
-           logs folder failed, losing the run's only output. A folder where the copy is
-           written makes the keep fail here; the cache file stays and the developer log
-           says so. */
+           logs folder failed, losing the run's only output. A folder that is not empty at
+           the -last name the copy must replace makes the keep fail here (the earlier -last
+           waits aside meanwhile); the cache file stays and the developer log says so. */
         {
             static const char not_kept[] = "game output could not be kept in the logs folder";
-            char part_blocker[NK_MAX_PATH + 80];
+            char last_blocker[NK_MAX_PATH + 80];
+            char last_aside[NK_MAX_PATH + 80];
+            char blocker_content[NK_MAX_PATH + 96];
             size_t not_kept_before = dev_log_count(rep, not_kept);
-            snprintf(part_blocker, sizeof(part_blocker), "%s.part", run_log_last);
-            assert(nk_platform_mkdir_p(part_blocker));
+            snprintf(last_blocker, sizeof(last_blocker), "%s", run_log_last);
+            snprintf(last_aside, sizeof(last_aside), "%s.aside", run_log_last);
+            snprintf(blocker_content, sizeof(blocker_content), "%s%cinside", last_blocker, sep);
+            bool had_last = nk_platform_file_exists(run_log_last);
+            if (had_last) assert(nk_rename_utf8(run_log_last, last_aside) == 0);
+            assert(nk_platform_mkdir_p(last_blocker));
+            {
+                FILE *inside = nk_fopen_utf8(blocker_content, "wb");
+                assert(inside != NULL);
+                assert(fclose(inside) == 0);
+            }
             assert(player_app_launch_game(rep, 0));
             assert(rep->is_game_running);
             snprintf(hold_event_path, sizeof(hold_event_path), "%s", rep->boot_event_file_path);
@@ -30359,7 +31931,8 @@ int main(int argc, char **argv) {
             assert_session_released(&rep->launch_session);
             assert(nk_platform_file_exists(hold_event_path));
             assert(dev_log_count(rep, not_kept) == not_kept_before + 1u);
-            assert(nk_platform_remove_tree(part_blocker, NULL));
+            assert(nk_platform_remove_tree(last_blocker, NULL));
+            if (had_last) assert(nk_rename_utf8(last_aside, run_log_last) == 0);
             (void)nk_remove_utf8(hold_event_path);
         }
 

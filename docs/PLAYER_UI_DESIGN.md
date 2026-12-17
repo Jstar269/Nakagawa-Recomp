@@ -109,7 +109,7 @@ letter-spacing (it follows every character).
 | `BODY` | Geist | 15 / 22 | 0 | running text |
 | `BODY_S` | Geist | 14 / 21 | 0 | card paragraphs |
 | `CAPTION` | Geist | 13 / 19 | 0 | hints, counts, notes |
-| `FOOTNOTE` | Geist, `dim` | 12 / 16 | 0 | sources and fine print |
+| `FOOTNOTE` | Geist | 12 / 16 | 0 | sources and fine print. Use `muted` on panels, including the in-game overlay, and `paper` over waves |
 | `LABEL` | Geist Mono Medium, caps | 12 / 16 | 0.08em | buttons, prompts, tabs |
 | `LABEL_L` | Geist Mono Medium, caps | 14 / 18 | 0.12em | the large primary button |
 | `LABEL_S` | Geist Mono Medium, caps | 11 / 14 | 0.06em | chips, card meta rows |
@@ -351,7 +351,7 @@ size, scaled up with a linear filter, and keep the frame until the command chang
 | Component | Call | Spec |
 | --- | --- | --- |
 | Button | `nk_ui_button(ui, id, label, flags)` | label centred, `LABEL` caps; 44 px (`_LARGE` 52 with `LABEL_L`, `_SMALL` 34 with `LABEL_S`); fits its label (`_GROW` fills); primary = accent fill, ink text; secondary = clear fill, `line_strong` edge, paper text; danger = `error` text; disabled = `dim` text, `line` edge (primary keeps a `surface_high` fill) |
-| Game card | `nk_ui_tile(ui, id, &spec)` | `surface_raised`, `line` edge, radius 12; art panel flush with the top (tint per title, badge top-left; the disc's own `ICON0.PNG` once read, a showcase demo's picture, or the "ART FROM YOUR DISC" placeholder); name in `TILE_TITLE` (two lines); meta row: marker + status word in the status colour, disc ID right in `dim`. The badge says YOUR DISC, or BETA / UNOFFICIAL for a disc whose own ID is not a retail disc ID (a beta or prototype; its disc ID is the X... key Nakagawa derived from its contents, [Betas and other non-retail discs](YOUR_OWN_GAMES.md#betas-and-other-non-retail-discs)) |
+| Game card | `nk_ui_tile(ui, id, &spec)` | `surface_raised`, `line` edge, radius 12; art panel flush with the top (tint per title, badge top-left; the disc's own `ICON0.PNG` once read, a showcase demo's picture, or the "ART FROM YOUR DISC" placeholder); name in `TILE_TITLE` (two lines); meta row: marker + status word in the status colour, disc ID right in `muted`. The badge says YOUR DISC, or BETA / UNOFFICIAL for a disc whose own ID is not a retail disc ID (a beta or prototype; its disc ID is the X... key Nakagawa derived from its contents, [Betas and other non-retail discs](YOUR_OWN_GAMES.md#betas-and-other-non-retail-discs)) |
 | Add card | `nk_ui_add_tile` | ground fill, `line_strong` edge; 44 px outlined plus in accent, centred name and one-line note |
 | Hero | `nk_ui_hero` | the title's art panel at 480:272 with a badge caption and the size note; the disc's `PIC1.PNG` fills it, else its `ICON0.PNG` sits centred, else the placeholder |
 | Status pill | `nk_ui_status_pill` | 26 px, `surface_high`, `line_strong`, radius 4, `LABEL_S` in the status colour, marker first |
@@ -456,8 +456,10 @@ FIND, beside it, opens the find box; so do the screen's Options action (the pad'
 hardware keyboard, "/" or Ctrl+F. The box takes TEST THIS PC's room: a field showing what is typed ("Type a name or
 disc ID" until then) and, 4 px under it, the player's shared on-screen keyboard (`src/player/ui/ui_keyboard.c`, the
 nickname editor's too). Its keys are small controls (34 px at 100% text) in rows 4 px apart, the last 8 px below
-the others: digits, three QWERTY rows with `'`, `,`, `.` and `-`, a row of symbols, and SHIFT, SPACE, DELETE, CANCEL
-and DONE. The letters are lower case until SHIFT, which also gives the other keys a second character
+the others: digits, three QWERTY rows with `'`, `,`, `.` and `-`, a row of symbols, and SHIFT, SPACE, DELETE, PASTE,
+CANCEL and DONE. PASTE, and Ctrl+V (Cmd+V on a Mac) from a hardware keyboard, paste the clipboard's text through the
+box's own filter and limit, never cutting a character in half; when some of it was left out, or nothing could be
+pasted, a line under the box says so (#4542). The letters are lower case until SHIFT, which also gives the other keys a second character
 (`$ % ^ = / \ ; " | ~` on the digits, `:` on `'`, ``< > ` `` on `, . -`, `[ ] { }` on `( ) _ +`), so the two layers
 type every printable ASCII character, as a RetroAchievements password may need. The field is a key's height, so a row of cards still fits under
 the box at 1280 x 720; with larger text the grid scrolls under it.
@@ -749,10 +751,11 @@ in the dialog card the wizard and error screens use, 820 px wide. A status pill 
 `info`, CAN'T PLAY YET or NOT ON THE LIST YET `error`) with the disc ID and YOUR DISC (or BETA / UNOFFICIAL) tags; the game's name in
 `TITLE` ("PSP game" when the disc has none); one `BODY` lead saying what Nakagawa can do with it; then the checks in an
 inset box, one row each: the status word in its colour (132 px), what was checked (124 px), and the sentence in
-`muted`, two lines of it from a 680 px tall window and one below that. Every row is a player sentence from
-`player_preflight_plain_message`, never the developer message, which stays in the log. Only a check that keeps the disc
-out of the library is `error`; anything still to do (not built yet, PSP fonts missing) is `warning`, so nothing red
-sits beside ADD TO LIBRARY. A disc this version cannot use is not offered to the library: its reason replaces the
+`muted`, two lines of it from a 680 px tall window and one below that. Verify allows two lines from 720 px.
+On both screens, NOT BUILT YET, CHECKED LATER and missing or stand-in fonts use `muted`. Fonts shows the game
+page's short note. Settings > PSP fonts keeps the full list. A check the player can act on, such as an unreadable
+font import, uses `warning`. Only a check that keeps the disc out of the library uses `error`.
+A disc this version cannot use is not offered to the library: its reason replaces the
 lead's second line and the card offers CHOOSE ANOTHER DISC and BACK. While the disc is read, the card shows its path,
 an indeterminate bar and CANCEL. The whole card fits the 960 x 540 minimum window.
 
@@ -1161,9 +1164,9 @@ wording, do not exist yet.
 
 ## Accessibility
 
-- Text contrast is at least 4.5:1 for everything except `dim`, which is reserved for disabled controls and
-  footnotes; over the brightest wave point muted and error text stay at 4.6:1. The measured pairs and the places
-  `dim` falls short are under [Contrast](#contrast).
+- Aim for 4.5:1 for small text. Over the brightest wave, `muted` reaches 4.6:1 in Standard and 4.2:1 in the
+  Wave theme. Love All uses `paper` for its credits note to meet the target in both. See [Contrast](#contrast)
+  for the Standard theme's measured pairs and known shortfalls.
 - Focus ring 7.2:1 on the ground, at least 6.1:1 on any surface, 4.4:1 over the brightest wave point and 3.7:1 on
   the scrim over a white game frame; high-contrast focus for any background, from Settings > Accessibility or a
   Windows contrast theme.
@@ -1222,17 +1225,15 @@ so an improvement or a further drop fails the test until both are updated.
 | --- | --- | --- | --- | --- |
 | `dim` | `ground` | 4.16 | 4.5 | About's source commit and data folder lines on the page; in ground-filled boxes, the update link in Settings and the file being copied in first run; disabled button labels; a dimmed row's chips and arrows |
 | `dim` | `wave_limit` | 2.53 | 4.5 | About's two lines on the page where they sit over the brightest waves allowed |
-| `dim` | `panel` | 3.86 | 4.5 | the disc ID on a game card; the empty library's "Or drop an .iso onto this window."; the title page's developer line and About's credits note, in cards; footnotes on the in-game overlay's pages; the build-tool download's per-item line; disabled buttons on a card |
-| `dim` | `control` | 3.55 | 4.5 | the disc ID on a hovered or focused game card; a disabled primary button |
-| `dim` | `pressed` | 3.06 | 4.5 | the disc ID on a game card while it is pressed |
-| `dim` | `art_tint_0` | 3.71 | 4.5 | the art placeholder's caption ("ART FROM YOUR DISC SHOWS HERE"), `MICRO`, on a title's art tint |
-| `dim` | `art_tint_1` | 2.86 | 4.5 | the same caption on the blue art tint |
-| `dim` | `art_tint_2` | 3.56 | 4.5 | the same caption |
-| `dim` | `art_tint_3` | 3.59 | 4.5 | the same caption |
+| `dim` | `panel` | 3.86 | 4.5 | the empty library's "Or drop an .iso onto this window."; the title page's developer line and About's credits note, in cards; the build-tool download's per-item line; disabled buttons on a card |
+| `dim` | `control` | 3.55 | 4.5 | a disabled primary button |
 | `selected_neutral_edge_dimmed` | `control` | 2.64 | 3 | a dimmed row's current value against its own `surface_high` box (accepted when it was added, as a dimmed row is inert) |
 
-WCAG's contrast rule exempts the disabled controls among these; footnotes, the disc ID and the placeholder caption
-are not exempt.
+WCAG's contrast rule exempts the disabled controls among these; the footnotes and notes are not exempt. A game card's
+disc ID, the art placeholder's caption and the in-game overlay's footnotes are drawn in `muted`, and must not fall
+short: `PlayerUiDesignTokenTests` holds them at 4.5:1 on every fill the source draws under them, and
+`launcher-secret-selftest` draws the card in every launcher theme, at rest, focused, hovered and pressed, on each art
+tint.
 
 ## Building and checking a screen
 
@@ -1309,8 +1310,12 @@ until one is settled the record lists the code as it is.
 
 ## Token record
 
-The block below is the machine-readable form of this page's tokens. `PlayerUiDesignTokenTests` in
-`tests/native/test_player_ui.py` reads it and checks that:
+Each screen chooses its text colours. The native tests inspect the colours in the text draw commands.
+`test_player_screens.c` checks the locked achievement description, the overflow note and the Love All credits
+note in both launcher themes. `test_overlay_screens.c` checks the empty VRAM picture's caption.
+
+`PlayerUiDesignTokenTests` in `tests/native/test_player_ui.py` reads source text and the token record below.
+It calculates contrast for the listed pairs and checks that:
 
 - every `NkUiTheme` field is under `colours` with its value in `g_n1_theme` (`src/ui/nk_ui_theme.c`), and the
   Colour table above agrees;
@@ -1510,8 +1515,8 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"name": "hc_keyline", "colour": "hc_keyline_black", "role": "the high-contrast ring's keylines"}
   ],
   "pairs": [
-    {"text": "paper", "on": "ground", "kind": "text", "roles": ["DISPLAY", "TITLE_XL", "BODY", "DATA", "LABEL"], "where": "screen names and text on the page; secondary button labels (nk_ui_button_text_rgba); text in ground boxes (scr_error.c details, scr_form.c wizard boxes)"},
-    {"text": "paper", "on": "wave_limit", "kind": "text", "roles": ["DISPLAY", "TITLE_XL", "BODY", "DATA", "LABEL"], "where": "the same text on the page over the waves or backdrop"},
+    {"text": "paper", "on": "ground", "kind": "text", "roles": ["DISPLAY", "TITLE_XL", "BODY", "DATA", "LABEL", "FOOTNOTE"], "where": "screen names and text on the page; Love All's credits note (scr_love_all.c); secondary button labels (nk_ui_button_text_rgba); text in ground boxes (scr_error.c details, scr_form.c wizard boxes)"},
+    {"text": "paper", "on": "wave_limit", "kind": "text", "roles": ["DISPLAY", "TITLE_XL", "BODY", "DATA", "LABEL", "FOOTNOTE"], "where": "the same text on the page over the waves or backdrop"},
     {"text": "muted", "on": "ground", "kind": "text", "roles": ["BODY_S", "CAPTION", "EYEBROW", "DATA", "LABEL"], "where": "captions and eyebrows on the page; tab labels (nk_ui_section_tabs); option chips and stepper values (scr_settings.c); details and file lists in ground boxes"},
     {"text": "muted", "on": "wave_limit", "kind": "text", "roles": ["CAPTION", "EYEBROW", "LABEL"], "where": "captions, eyebrows and tab labels on the page over the waves or backdrop"},
     {"text": "dim", "on": "ground", "kind": "text", "roles": ["FOOTNOTE", "CAPTION", "DATA", "LABEL"], "where": "About's source commit and data folder (scr_about.c); the update link and the copied file in ground boxes (scr_settings.c, scr_wizard.c); disabled button labels (nk_ui_button_text_rgba); a dimmed row's chips and arrows (scr_settings.c)"},
@@ -1520,24 +1525,23 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"text": "error", "on": "wave_limit", "kind": "text", "roles": ["LABEL"], "where": "danger button labels over the waves"},
     {"text": "info", "on": "ground", "kind": "text", "roles": ["CAPTION"], "where": "the title page's tier note in its ground box (scr_title.c)"},
     {"text": "paper", "on": "panel", "kind": "text", "roles": ["TITLE", "HEADING", "TILE_TITLE", "BODY", "BODY_S", "DATA", "LABEL"], "where": "cards, dialogs, flow cards, the prompt bar's labels and glyphs, the in-game overlay's card"},
-    {"text": "muted", "on": "panel", "kind": "text", "roles": ["BODY", "BODY_S", "CAPTION", "EYEBROW", "DATA", "LABEL_S"], "where": "dialog messages (scr_error.c), card captions, the prompt bar's hint, the input chip, eyebrows in cards"},
-    {"text": "dim", "on": "panel", "kind": "text", "roles": ["FOOTNOTE", "CAPTION", "DATA", "LABEL_S"], "where": "a game card's disc ID (nk_ui_tile); the empty library's note (scr_library.c); the developer line and credits note in cards (scr_title.c, scr_about.c); overlay footnotes (overlay_pause.c, overlay_quick.c, overlay_dev.c); the download's per-item line (scr_prereq.c); disabled buttons on a card"},
+    {"text": "muted", "on": "panel", "kind": "text", "roles": ["BODY", "BODY_S", "CAPTION", "EYEBROW", "DATA", "LABEL_S", "FOOTNOTE"], "where": "dialog messages (scr_error.c), card captions, the prompt bar's hint, the input chip, eyebrows in cards; a game card's disc ID (nk_ui_tile); overlay footnotes (overlay_pause.c, overlay_quick.c, overlay_dev.c)"},
+    {"text": "dim", "on": "panel", "kind": "text", "roles": ["FOOTNOTE", "CAPTION", "DATA", "LABEL_S"], "where": "the empty library's note (scr_library.c); the developer line and credits note in cards (scr_title.c, scr_about.c); the download's per-item line (scr_prereq.c); disabled buttons on a card"},
     {"text": "accent_dark", "on": "panel", "kind": "text", "roles": ["EYEBROW", "LABEL_L", "BODY_S"], "where": "flow-card eyebrows (scr_flow_eyebrow callers); About's version line (scr_about.c); the building row (scr_build.c); the noted control (scr_controller.c)"},
     {"text": "ready", "on": "panel", "kind": "text", "roles": ["EYEBROW", "BODY_S", "LABEL_S"], "where": "a game card's Ready word (nk_ui_tile); a written problem report (scr_settings.c); the overlay's controller-connected eyebrow"},
     {"text": "warning", "on": "panel", "kind": "text", "roles": ["EYEBROW", "BODY_S", "CAPTION", "LABEL_S"], "where": "developer mode (scr_devlog.c); a report that failed (scr_settings.c); the overlay's quit and controller eyebrows; a card's needs-setup word"},
     {"text": "info", "on": "panel", "kind": "text", "roles": ["EYEBROW", "LABEL_S"], "where": "flow eyebrows (scr_prereq.c, scr_rebuild.c, scr_form.c); a card's experimental or untested word"},
     {"text": "error", "on": "panel", "kind": "text", "roles": ["EYEBROW", "BODY_S", "LABEL"], "where": "the error card's eyebrow (scr_error.c); a conflicting control (scr_controller.c); danger buttons in cards"},
     {"text": "paper", "on": "control", "kind": "text", "roles": ["BODY", "LABEL", "LABEL_S"], "where": "focused or hovered secondary buttons (nk_ui_button_between), rows, tabs and selected chips"},
-    {"text": "muted", "on": "control", "kind": "text", "roles": ["BODY", "LABEL", "LABEL_S"], "where": "tags (nk_ui_tag); a dimmed row's name and selected chip; steps not reached (scr_wizard.c, scr_build.c)"},
-    {"text": "dim", "on": "control", "kind": "text", "roles": ["LABEL", "LABEL_S"], "where": "a disabled primary button (nk_ui_button_configuration); a hovered or focused game card's disc ID"},
+    {"text": "muted", "on": "control", "kind": "text", "roles": ["BODY", "LABEL", "LABEL_S"], "where": "tags (nk_ui_tag); a dimmed row's name and selected chip; steps not reached (scr_wizard.c, scr_build.c); a hovered game card's disc ID"},
+    {"text": "dim", "on": "control", "kind": "text", "roles": ["LABEL", "LABEL_S"], "where": "a disabled primary button (nk_ui_button_configuration)"},
     {"text": "ready", "on": "control", "kind": "text", "roles": ["LABEL_S"], "where": "Ready pills (nk_ui_status_pill); done steps (scr_wizard.c, scr_build.c)"},
     {"text": "warning", "on": "control", "kind": "text", "roles": ["LABEL_S"], "where": "needs-setup pills; the error card's failed-stage pill (scr_error.c)"},
     {"text": "info", "on": "control", "kind": "text", "roles": ["LABEL_S"], "where": "experimental and untested pills"},
     {"text": "error", "on": "control", "kind": "text", "roles": ["LABEL", "LABEL_S"], "where": "unsupported pills; a hovered or focused danger button"},
     {"text": "accent_dark", "on": "control", "kind": "text", "roles": ["LABEL"], "where": "a focused item on the overlay's developer pages (overlay_dev.c)"},
     {"text": "paper", "on": "pressed", "kind": "text", "roles": ["LABEL", "TILE_TITLE"], "where": "a pressed secondary button, tab, row or game card"},
-    {"text": "muted", "on": "pressed", "kind": "text", "roles": ["TILE_TITLE", "LABEL_S"], "where": "a pressed game card's muted name or meta word"},
-    {"text": "dim", "on": "pressed", "kind": "text", "roles": ["LABEL_S"], "where": "a pressed game card's disc ID"},
+    {"text": "muted", "on": "pressed", "kind": "text", "roles": ["TILE_TITLE", "LABEL_S"], "where": "a pressed game card's muted name, meta word or disc ID"},
     {"text": "ready", "on": "pressed", "kind": "text", "roles": ["LABEL_S"], "where": "a pressed game card's status word"},
     {"text": "warning", "on": "pressed", "kind": "text", "roles": ["LABEL_S"], "where": "a pressed game card's status word"},
     {"text": "info", "on": "pressed", "kind": "text", "roles": ["LABEL_S"], "where": "a pressed game card's status word"},
@@ -1554,10 +1558,10 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"text": "art_label", "on": "art_tint_3", "kind": "text", "roles": ["MICRO"], "where": "the hero's size note"},
     {"text": "art_label", "on": "art_showcase_scene", "kind": "text", "roles": ["MICRO"], "where": "the hero's size note on a showcase demo"},
     {"text": "art_label", "on": "art_showcase_breakout", "kind": "text", "roles": ["MICRO"], "where": "the hero's size note on a showcase demo"},
-    {"text": "dim", "on": "art_tint_0", "kind": "text", "roles": ["MICRO"], "where": "the art placeholder's caption (nk_ui_art_content)"},
-    {"text": "dim", "on": "art_tint_1", "kind": "text", "roles": ["MICRO"], "where": "the art placeholder's caption"},
-    {"text": "dim", "on": "art_tint_2", "kind": "text", "roles": ["MICRO"], "where": "the art placeholder's caption"},
-    {"text": "dim", "on": "art_tint_3", "kind": "text", "roles": ["MICRO"], "where": "the art placeholder's caption"},
+    {"text": "muted", "on": "art_tint_0", "kind": "text", "roles": ["MICRO"], "where": "the art placeholder's caption (nk_ui_art_content)"},
+    {"text": "muted", "on": "art_tint_1", "kind": "text", "roles": ["MICRO"], "where": "the art placeholder's caption"},
+    {"text": "muted", "on": "art_tint_2", "kind": "text", "roles": ["MICRO"], "where": "the art placeholder's caption"},
+    {"text": "muted", "on": "art_tint_3", "kind": "text", "roles": ["MICRO"], "where": "the art placeholder's caption"},
     {"text": "focus", "on": "ground", "kind": "focus", "where": "the ring around a control on the page (nk_ui_focus_ring)"},
     {"text": "focus", "on": "wave_limit", "kind": "focus", "where": "the ring over the brightest waves or backdrop allowed"},
     {"text": "focus", "on": "panel", "kind": "focus", "where": "the ring around a control in a card, dialog or bar"},

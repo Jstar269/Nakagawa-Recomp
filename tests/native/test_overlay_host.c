@@ -92,7 +92,9 @@ static bool draw(void) {
                         SDL_MapSurfaceRGBA(g_canvas.surface, (Uint8)(BASE_RGBA >> 24),
                                            (Uint8)(BASE_RGBA >> 16), (Uint8)(BASE_RGBA >> 8),
                                            (Uint8)BASE_RGBA));
-    if (!nk_overlay_host_draw(g_host, g_canvas.renderer, 1.0f, 1.0f, &g_model, &g_last)) return false;
+    if (!nk_overlay_host_draw(g_host, g_canvas.renderer, 1.0f, 1.0f, NULL, &g_model, &g_last)) {
+        return false;
+    }
     SDL_RenderPresent(g_canvas.renderer);
     return true;
 }
@@ -245,6 +247,186 @@ static void test_pad_lost_and_resize(void) {
     CHECK(draw(), "resize: draw");
     CHECK(g_last.kind == NK_OVERLAY_ACT_RESUME, "resize: esc on the menu resumes");
     nk_overlay_host_close(g_host);
+}
+
+/* #4621: the pause pages on a handheld (a 1920x1080 window at display scale 2.625, as on a
+   1080p Android handheld at 420 dpi, or at 2) and a 4K window at display scale 2 are composed
+   on a canvas the GPU scales up, not at the window's size: fewer pixels composed per changed
+   menu frame, with the window's own layout. A window at display scale 1 keeps its own size.
+   Each case draws the menu as the pause presenter does (its base copied under the pages without
+   blending, gui_pause_compose), moves the highlight down and draws again, at the window's size
+   (as before #4621) and on the canvas, checks the highlight moved, and prints both frames'
+   time; the checks are on pixels and layout sizes, which do not depend on the machine.
+   Failing-before: composed at the window's size, every case at a display scale above 1
+   composes at least twice the pixels the checks allow. Round 2: a 1920x1440 window at display
+   scale 2 is 720 layout units high, the pages' breakpoint, and a 1920x1438 one 719: on the
+   canvas the pages are laid out for exactly the window's logical size, on both sides of it.
+   Failing-before: the canvas, its sides rounded, made the first 719.7 units high, so Settings
+   took its compact layout (#4621 review). */
+static void set_test_env(const char *name, const char *value);
+
+typedef struct {
+    int frame_x0, frame_y0, frame_x1, frame_y1;   /* the box the pages drew in, base excluded */
+    double changed_ms;                            /* one changed menu frame: base, pages, flush */
+    float logical_w, logical_h;                   /* the layout size the pages were given */
+    long long moved_pixels;                       /* pixels the highlight's move changed */
+} CanvasFrame;
+
+/* layout: the canvas nk_overlay_canvas_for picked, passed to the host as the presenter passes
+   it; NULL at the window's own size. */
+static bool canvas_frame(int w, int h, float display_scale, float share,
+                         const NkOverlayCanvas *layout, CanvasFrame *out) {
+    Canvas canvas = {NULL, NULL};
+    NkOverlayModel model;
+    NkOverlayAction action;
+    SDL_Surface *base;
+    SDL_Surface *before = NULL;
+    Uint64 t0;
+    int warm = 0;
+    bool ok = canvas_make(&canvas, w, h);
+    base = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_RGBA32);
+    memset(&model, 0, sizeof(model));
+    model.title_name = "Overlay Host Fixture";
+    model.disc_id = "TEST00001";
+    /* The presenter copies its base under the pages as it is, without blending. */
+    ok = ok && base != NULL && SDL_SetSurfaceBlendMode(base, SDL_BLENDMODE_NONE) &&
+         SDL_FillSurfaceRect(base, NULL, SDL_MapSurfaceRGBA(base, (Uint8)(BASE_RGBA >> 24),
+                                                            (Uint8)(BASE_RGBA >> 16),
+                                                            (Uint8)(BASE_RGBA >> 8),
+                                                            (Uint8)BASE_RGBA));
+    out->changed_ms = 0.0;
+    out->moved_pixels = 0;
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    /* The frames that lay the page out and fill the glyph atlas, until nothing is due: the page
+       can then be navigated (it moves focus by the rectangles of the frame before). Then the
+       highlight moves down, and that changed frame is the one measured. */
+    for (int i = 0; ok && i < 2; ++i) {
+        const bool changed = i == 1;
+        if (changed) {
+            before = SDL_DuplicateSurface(canvas.surface);
+            ok = before != NULL && key(SDLK_DOWN);
+            if (!ok) break;
+        }
+        do {
+            t0 = SDL_GetTicksNS();
+            ok = SDL_BlitSurface(base, NULL, canvas.surface, NULL) &&
+                 nk_overlay_host_draw(g_host, canvas.renderer, display_scale, display_scale * share,
+                                      layout, &model, &action) &&
+                 SDL_RenderPresent(canvas.renderer);
+            out->changed_ms = (double)(SDL_GetTicksNS() - t0) / 1e6;
+        } while (ok && !changed && ++warm < 8 &&
+                 nk_overlay_host_due(g_host, (double)SDL_GetTicksNS() / 1e9));
+    }
+    nk_overlay_host_close(g_host);
+    out->logical_w = model.logical_width;
+    out->logical_h = model.logical_height;
+    out->frame_x0 = w;
+    out->frame_y0 = h;
+    out->frame_x1 = -1;
+    out->frame_y1 = -1;
+    for (int y = 0; ok && y < h; ++y) {
+        const uint8_t *was = (const uint8_t *)before->pixels + (size_t)y * (size_t)before->pitch;
+        const uint8_t *now = (const uint8_t *)canvas.surface->pixels +
+                             (size_t)y * (size_t)canvas.surface->pitch;
+        if (memcmp(was, now, (size_t)w * 4u) != 0) {
+            for (int x = 0; x < w; ++x) {
+                out->moved_pixels += memcmp(was + x * 4, now + x * 4, 4) != 0;
+            }
+        }
+        for (int x = 0; x < w; ++x) {
+            if (pixel(&canvas, x, y) == BASE_RGBA) continue;
+            if (x < out->frame_x0) out->frame_x0 = x;
+            if (y < out->frame_y0) out->frame_y0 = y;
+            if (x > out->frame_x1) out->frame_x1 = x;
+            if (y > out->frame_y1) out->frame_y1 = y;
+        }
+    }
+    if (before) SDL_DestroySurface(before);
+    SDL_DestroySurface(base);
+    canvas_free(&canvas);
+    return ok && warm < 8 && out->frame_x1 >= out->frame_x0;
+}
+
+static void test_canvas_composes_fewer_pixels(void) {
+    static const struct {
+        int w, h;
+        float scale;
+        int canvas_w, canvas_h;   /* what the canvas must be */
+    } cases[] = {
+        {1920, 1080, 2.625f, 1280, 720},
+        {1920, 1080, 2.0f, 1280, 720},
+        {3840, 2160, 2.0f, 1920, 1080},
+        {1920, 1080, 1.0f, 1920, 1080},   /* one pixel per layout unit: its own size */
+        {3840, 2160, 1.0f, 3840, 2160},
+        {1920, 1440, 2.0f, 1109, 832},    /* 720 units high: the regular Settings layout */
+        {1920, 1438, 2.0f, 1110, 831},    /* 719 units high: the compact one */
+    };
+    set_test_env("SR_REDUCE_MOTION", "on");   /* a move is one changed frame, not an ease */
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const int w = cases[i].w, h = cases[i].h;
+        const float scale = cases[i].scale;
+        const NkOverlayCanvas canvas = nk_overlay_canvas_for(w, h, scale);
+        const long long window_px = (long long)w * h;
+        const long long canvas_px = (long long)canvas.w * canvas.h;
+        CanvasFrame full, small;
+        char what[160];
+        snprintf(what, sizeof(what), "%dx%d at display scale %.3g", w, h, (double)scale);
+        if (canvas.w != cases[i].canvas_w || canvas.h != cases[i].canvas_h) {
+            CHECK(false, "canvas: the image has the size the case wants");
+            fprintf(stderr, "  (%s: %dx%d, want %dx%d)\n", what, canvas.w, canvas.h,
+                    cases[i].canvas_w, cases[i].canvas_h);
+        }
+        if (scale > 1.0f && canvas_px * 2 > window_px) {
+            CHECK(false, "canvas: at a display scale above 1, at most half the window's pixels");
+            fprintf(stderr, "  (%s: %lld of %lld)\n", what, canvas_px, window_px);
+        }
+        CHECK(canvas.display_scale >= 1.0f && canvas.display_scale <= scale,
+              "canvas: never below one pixel per layout unit, never above the window's density");
+        /* Its sides are rounded up: at its density it holds the window's whole layout. */
+        if ((float)canvas.w / canvas.display_scale < canvas.logical_w - 0.01f ||
+            (float)canvas.h / canvas.display_scale < canvas.logical_h - 0.01f) {
+            CHECK(false, "canvas: the image holds the window's whole layout");
+            fprintf(stderr, "  (%s: %dx%d at %.4f holds %.3fx%.3f of %.3fx%.3f)\n", what, canvas.w,
+                    canvas.h, (double)canvas.display_scale,
+                    (double)((float)canvas.w / canvas.display_scale),
+                    (double)((float)canvas.h / canvas.display_scale), (double)canvas.logical_w,
+                    (double)canvas.logical_h);
+        }
+        if (!canvas_frame(w, h, scale, 1.0f, NULL, &full) ||
+            !canvas_frame(canvas.w, canvas.h, canvas.display_scale, canvas.share, &canvas,
+                          &small)) {
+            CHECK(false, "canvas: the menu draws at the window's size and on the canvas");
+            fprintf(stderr, "  (%s)\n", what);
+            continue;
+        }
+        if (full.moved_pixels == 0 || small.moved_pixels == 0) {
+            CHECK(false, "canvas: Down moves the highlight on the frame measured");
+            fprintf(stderr, "  (%s: %lld pixels changed at the window's size, %lld on the "
+                            "canvas)\n", what, full.moved_pixels, small.moved_pixels);
+        }
+        /* The window's layout: exactly its logical size, so every breakpoint falls the same
+           way, and the pages where they are in the window, scaled (within two canvas pixels
+           for the rounding of each edge). */
+        if (small.logical_w != full.logical_w || small.logical_h != full.logical_h ||
+            SDL_abs((int)((float)full.frame_x0 * canvas.share + 0.5f) - small.frame_x0) > 2 ||
+            SDL_abs((int)((float)full.frame_y0 * canvas.share + 0.5f) - small.frame_y0) > 2 ||
+            SDL_abs((int)((float)full.frame_x1 * canvas.share + 0.5f) - small.frame_x1) > 2 ||
+            SDL_abs((int)((float)full.frame_y1 * canvas.share + 0.5f) - small.frame_y1) > 2) {
+            CHECK(false, "canvas: the window's layout, scaled");
+            fprintf(stderr, "  (%s: logical %.3fx%.3f vs %.3fx%.3f; pages %d,%d-%d,%d vs "
+                            "%d,%d-%d,%d on the canvas)\n", what, (double)small.logical_w,
+                    (double)small.logical_h, (double)full.logical_w, (double)full.logical_h,
+                    full.frame_x0, full.frame_y0, full.frame_x1, full.frame_y1, small.frame_x0,
+                    small.frame_y0, small.frame_x1, small.frame_y1);
+        }
+        /* The upload sizes are the composed images' bytes, calculated, not a measured transfer. */
+        printf("overlay canvas: %s: a changed menu frame composes %lld pixels (%.2f ms) on a "
+               "%dx%d canvas, %lld pixels (%.2f ms) at the window's size; it would upload %lld "
+               "bytes, %lld before (calculated from the sizes)\n", what, canvas_px,
+               small.changed_ms, canvas.w, canvas.h, window_px, full.changed_ms, canvas_px * 4,
+               window_px * 4);
+    }
+    set_test_env("SR_REDUCE_MOTION", NULL);
 }
 
 /* NULL removes the variable. */
@@ -555,6 +737,7 @@ int main(int argc, char **argv) {
     test_render_device_reset_drops_the_textures();
     test_pad_lost_and_resize();
     test_reduce_motion_follows_the_player();
+    test_canvas_composes_fewer_pixels();
     {
         /* #4027: the pages above, for a Latin title, never needed the Japanese face, so it was
            never read: the host holds every other face's bytes and not its. */
