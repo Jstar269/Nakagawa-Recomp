@@ -1409,6 +1409,38 @@ static void test_install_folder(void) {
     assert(!nk_update_install_folder(bin, downloads, "../x.zip", out, sizeof(out)));
     assert(!nk_update_install_folder(bin, downloads, ".zip", out, sizeof(out)));
 
+    /* #4583: a portable copy's data, downloads folder included, is in bin\data, which the
+       player copies into the new version: the new version goes beside this copy, with or
+       without START HERE.txt, never under that data. Failing-before: without the marker
+       the new version was unpacked into bin\data\downloads, inside the folder to copy. */
+    {
+        char portable_bin[NK_MAX_PATH];
+        char portable_data[NK_MAX_PATH];
+        snprintf(expected, sizeof(expected), "%s%cnakagawa-recomp-0.0.2-windows-x64", games, sep);
+        snprintf(portable_bin, sizeof(portable_bin), "%s%cbin", install, sep);
+        snprintf(portable_data, sizeof(portable_data), "%s%cdata", portable_bin, sep);
+        assert(nk_update_portable_install_folder(portable_bin, zip, out, sizeof(out)));
+        assert(strcmp(out, expected) == 0);
+        assert(strncmp(out, portable_data, strlen(portable_data)) != 0);
+        assert(nk_remove_utf8(marker) == 0);         /* START HERE.txt deleted */
+        assert(nk_update_portable_install_folder(portable_bin, zip, out, sizeof(out)));
+        assert(strcmp(out, expected) == 0);
+        strcat(portable_bin, "/");                   /* with a trailing separator */
+        assert(nk_update_portable_install_folder(portable_bin, zip, out, sizeof(out)));
+        assert(strcmp(out, expected) == 0);
+        /* The executable in a folder of its own (not bin): beside that folder. */
+        assert(nk_update_portable_install_folder(install, zip, out, sizeof(out)));
+        assert(strcmp(out, expected) == 0);
+        /* Nothing beside a drive or file-system root, and never the downloads folder. */
+        assert(!nk_update_portable_install_folder("E:\\bin", zip, out, sizeof(out)) && out[0] == '\0');
+        assert(!nk_update_portable_install_folder("/bin/", zip, out, sizeof(out)));
+        assert(!nk_update_portable_install_folder(NULL, zip, out, sizeof(out)));
+        assert(!nk_update_portable_install_folder("", zip, out, sizeof(out)));
+        assert(!nk_update_portable_install_folder(install, "../x.zip", out, sizeof(out)));
+        assert(!nk_update_portable_install_folder(install, zip, out, 8u));
+        write_file(marker);
+    }
+
     /* A copy the Windows installer put in place has Inno's uninstaller beside bin: it
        updates through the next Setup.exe, not a ZIP. A ZIP copy never does. */
     {
