@@ -2868,11 +2868,11 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
         else if (wide_cols)
             cpu_result = sdl3vk_present_rgba_ex(s_wide_px, wide_cols, PSP_H);
         else
-            cpu_result = sdl3vk_present_rgba(s_px);
+#endif
+        cpu_result = sdl3vk_present_rgba(s_px);
+#ifndef SR_GUI_PRESENT_SELFTEST
         /* Shown: the buffer's next draw begins a new frame and clears its canvas. */
         if (wide_cols && cpu_result == 1) ge_wide_shown(fbaddr);
-#else
-        cpu_result = sdl3vk_present_rgba(s_px);
 #endif
         sync_sdl_input();
         if (cpu_result == 0) gui_quit_request();

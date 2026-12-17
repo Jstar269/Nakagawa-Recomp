@@ -980,7 +980,8 @@ class AndroidAppContractTests(unittest.TestCase):
         poll = poll[:poll.index("\n}\n")]
         self.assertIn("sdl3vk_refresh_cutout();", poll)
         present = sdl3vk[sdl3vk.index("static int present_common(VkImage src, int srcw, int srch, "
-                                      "const uint32_t *upload) {"):]
+                                      "const uint32_t *upload,\n"
+                                      "                          const OskHitMap *cpu_keyboard) {"):]
         present = present[:present.index("\n}\n")]
         self.assertIn("Sdl3VkPresentPlan plan = sdl3vk_window_plan(showw, showh, dw, dh);", present)
         self.assertNotIn("sdl3vk_present_plan(", present)
