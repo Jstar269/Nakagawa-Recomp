@@ -1773,7 +1773,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
    and a run of letters with no break in it. The reason is exactly `bytes` long: a lead, both
    words, plain sentences, and END-OF-REASON last (#4662). */
 #define ERROR_REASON_PATH \
-    "C:/synthetic/work/build/generated/synthetic_recomp_unit_0001/nested_folder_name/" \
+    "C:/synthetic/work/games/generated/synthetic_recomp_unit_0001/nested_folder_name/" \
     "synthetic_module_recomp_0007.c:1204:17:"
 #define ERROR_REASON_RUN \
     "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz" \
