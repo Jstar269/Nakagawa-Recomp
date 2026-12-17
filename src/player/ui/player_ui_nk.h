@@ -1001,6 +1001,11 @@ typedef struct {
     unsigned long long update_zip_bytes;
     unsigned long long update_received_bytes;
     const char *update_folder;      /* the downloads folder or the new version's folder */
+    /* Where this copy keeps the library, saves and settings when a new version started from
+       its own folder would not find them (#4583): the portable data folder beside it, or the
+       folder given with --user-data-root. NULL for the per-user folders every version finds. */
+    const char *update_data_folder;
+    bool update_data_portable;      /* update_data_folder is this copy's portable data folder */
     const char *update_error_title;
     const char *update_error_message;
     /* Problem report (VIEW_PROBLEM_REPORT): the files it would hold, then where it went */
@@ -2088,6 +2093,9 @@ int player_ui_nk_test_device_resets(const PlayerUiNk *player);
 int player_ui_nk_test_backdrop(const PlayerUiNk *player, bool *shown);
 /* Test only: the font file bytes the launcher has read so far (nk_ui_ttf_loaded_bytes). */
 size_t player_ui_nk_test_font_bytes(const PlayerUiNk *player);
+/* Test only: the last drawn frame's draw list as nk_ui_dump writes it, so a run can
+   read the text the page showed (#4583). */
+size_t player_ui_nk_test_dump(const PlayerUiNk *player, char *out, size_t cap);
 /* Test only: print each compatibility record's category tier and tier. */
 void player_ui_nk_test_report_compatibility(void);
 #endif
