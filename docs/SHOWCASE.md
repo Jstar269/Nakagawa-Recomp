@@ -8,8 +8,11 @@ them.
 ## Source and generated art
 
 Each demo's source lives in `tests/fixtures/showcase/<demo>/`; the shared PSPDEV makefile and the host-side ISO and art
-builder live in `tests/fixtures/showcase/`. The builder writes its working files under `build/showcase/` and the finished,
-copyable set under `build/demos/`: each `ICON0.PNG`, ISO image, ELF, native package, smoke log and captured frame.
+builder live in `tests/fixtures/showcase/`. The builder writes its working files under `build/showcase/` (each demo's
+`ICON0.PNG`, PSPDEV PRX ELF, build stage, smoke logs and PNG screenshots) and the finished, copyable set under
+`build/demos/`: `images/<DISC_ID>.iso`, trimmed native packages under `packages/<DISC_ID>/`,
+`THIRD_PARTY_NOTICES/PSPSDK-LICENSE.txt` and `data/<title_id>/` (running `showcase-smoke` also writes `frame_v*.ppm`
+captures inside `build/demos/packages/<DISC_ID>/`).
 No binary icon or game image is committed. Each icon is a 144×80 PNG drawn the same way every time from a small pixel
 pattern in the source, using only the Python standard library.
 
@@ -61,8 +64,9 @@ hardware or proof that any retail game works.
 The smoke also tests pausing, through the scheduler pause path and `SR_PAUSE_SCRIPT`. Breakout pauses at VCOUNT 120
 while Cross is scheduled for 121. The log checks that VCOUNT, VBLANK and the game's clock stop, that no controller
 latch or GE window happens during the pause, and that the pause starts within two display periods. The cube scene
-schedules Cross at VCOUNT 12 and arms its pause at VCOUNT 18, after the demo has had a scheduler turn to read the pad
-and start its longer synthetic tone; the log checks that the tone is held, with fade telemetry and no extra underrun.
+schedules Cross at VCOUNT 12 and arms its pause at VCOUNT 12 (held for 800 ms), entering once the demo has read the pad
+and queued its synthetic tone; the log checks that the tone is held (`pause_enters=1`, `pause_held_frames > 0`,
+`pause_stash_failures=0`) with no extra underrun.
 Breakout also pauses while it is saving, checks that Quit would be blocked, resumes, and lets the demo finish the
 save. A turbo off-screen run pauses before the capture window and still needs every presented capture, and a pause
 request from a user in a run without a window must be refused. Only runs with a scripted pause get a longer time
@@ -74,12 +78,14 @@ limit. The Breakout save run ends instead when its scripted Start press saves an
 the first window whose counters show the demo's own drawing: 3D triangles for the cube scene, sprites for Breakout.
 The smoke reads that window and the VBLANK that closes it from `runtime.log`. A busy PC can push VCOUNT past 60 and
 start the demo later, so the checkpoint may land in a later window, and the framebuffer capture it judges is the one
-named for that window. Every run writes its log (`runtime.log`, or `runtime-save.log` for the save run) under
-`build/showcase/smoke/<disc id>/`, even when it times out. Linux CI uploads those logs and captures when the smoke
+named for that window. Each run writes its log (`runtime.log`, `runtime-pause-audio.log`, `runtime-pause.log`,
+`runtime-save.log`, `runtime-pause-refusal.log`, or `runtime-headless-capture.log`) under
+`build/showcase/smoke/<disc id>/`; every run except the headless capture run writes its log even when it times out. Linux CI uploads those logs and captures when the smoke
 fails. The scripted Cross and Start presses are delivered in the demo's own time: each one is held until the demo has
 read it, however far behind the PC falls (see
 [`DEBUGGING.md`](DEBUGGING.md#scripted-input-is-delivered-in-guest-time)). A press the demo never reads fails the run
-by name. When an input, audio or save check fails, its message says whether the demo read the press.
+by name. When the input check, the audio-submission check, or the save runtime run fails, its message says whether the
+demo read the press (the post-run savedata pause and save-file checks do not include that note).
 
 In the 3D scene, the analog stick turns the lit, checker-textured cube, Cross plays a short tone, and Start exits.
 Breakout uses the analog stick or d-pad to move the paddle, Cross to play a tone or restart after a loss, and Start to
