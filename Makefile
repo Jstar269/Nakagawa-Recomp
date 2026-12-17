@@ -893,7 +893,7 @@ override CFLAGS += -DSR_NAN_TRAP
 endif
 
 # The runtime builds only the public backends: the project-authored PGF reader and
-# ISO backend, the fail-closed PGD/amctrl backend and the SDL3 host-audio backend. The
+# ISO backend, the disc PGD reader and the SDL3 host-audio backend. The
 # private-backend mode (PUBLIC_SAFE=0) was retired on 2026-10-25; PUBLIC_SAFE=1 stays
 # accepted so existing command lines keep working.
 PUBLIC_SAFE ?= 1
@@ -901,7 +901,11 @@ ifneq ($(PUBLIC_SAFE),1)
 $(error PUBLIC_SAFE=0 was retired; the runtime builds only the public backends)
 endif
 PGF_BACKEND_SRC := src/rt/pgf_public.c
-PGD_BACKEND_SRC := src/rt/pgd_unavailable.c
+PGD_BACKEND_SRC := src/rt/pgd_reader.c
+PGD_CRYPTO_SRCS := src/core/nk_psp_crypto.c src/core/nk_psp_keystore.c \
+                   src/core/nk_psp_builtin_keys.c src/core/nk_psp_aes.c \
+                   src/core/nk_psp_sha1.c src/core/nk_psp_ec.c \
+                   src/core/nk_psp_kirk.c src/core/nk_psp_amctrl.c
 ISO_BACKEND_SRC := src/rt/iso_public.c
 AUDIO_BACKEND_SRC := src/rt/audio_sdl3.c
 ASSET_COPY_ARGS := -ExcludeOptionalFonts

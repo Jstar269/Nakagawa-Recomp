@@ -966,7 +966,7 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("ifneq ($(PUBLIC_SAFE),1)\n$(error PUBLIC_SAFE=0 was retired", block)
         public_backends = set(re.findall(r"(?m)^\w+_BACKEND_SRC := (\S+)$", block))
         self.assertEqual(public_backends, {
-            "src/rt/pgf_public.c", "src/rt/pgd_unavailable.c",
+            "src/rt/pgf_public.c", "src/rt/pgd_reader.c",
             "src/rt/iso_public.c", "src/rt/audio_sdl3.c",
         })
         private_backends = set(RETIRED_PRIVATE_BACKENDS)

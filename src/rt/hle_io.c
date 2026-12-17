@@ -551,7 +551,7 @@ static uint32_t io_read_payload(CpuState *s) {
     }
     if (f->pgd) {
         /* Decrypt-on-read: f->off/f->size are the logical (decrypted) view; the
-         * ciphertext is read from f->host at physical block offsets by pgd.c. */
+         * ciphertext comes from the original ISO member at physical offsets. */
         if (f->off >= f->size || count == 0u) return 0u;
         /* #3428: the clamp subtracts so a large count cannot wrap past it, the whole guest
          * destination is checked before any byte is written, and a backend that reports
@@ -565,12 +565,16 @@ static uint32_t io_read_payload(CpuState *s) {
         }
         while (done < count) {
             uint32_t L = f->off + done, bidx = L / bs, boff = L % bs;
-            const uint8_t *blk = sr_pgd_block(f->pgd, f->host, bidx);
-            if (!blk) break;
+            const uint8_t *blk = sr_pgd_block(f->pgd, f->lba, bidx);
             uint32_t blen = sr_pgd_block_len(f->pgd, bidx);
-            if (boff >= blen) break;
+            if (!blk || boff >= blen) {
+                static atomic_flag noted = ATOMIC_FLAG_INIT;
+                if (!atomic_flag_test_and_set_explicit(&noted, memory_order_relaxed))
+                    fprintf(stderr, "SEMANTIC_BOUNDARY: PGD_BLOCK_READ_FAILED: sceIoRead (0x80010005)\n");
+                return 0x80010005u;
+            }
             uint32_t n = blen - boff; if (n > count - done) n = count - done;
-            for (uint32_t k = 0; k < n; k++) MEM_W8(dst + done + k, blk[boff + k]);
+            if (!sr_guest_copy_out(dst + done, blk + boff, n)) return 0x80010016u;
             done += n;
         }
         f->off += done;
@@ -2819,12 +2823,9 @@ uint32_t sr_hle_test_io_set_async_callback(CpuState *s) {
 uint32_t sr_hle_test_io_rename(CpuState *s) { return h_IoRename(s); }
 uint32_t sr_hle_test_io_mkdir(CpuState *s) { return h_IoMkdir(s); }
 uint32_t sr_hle_test_io_remove(CpuState *s) { return h_IoRemove(s); }
-/* #3428: give an open file a PGD view so sceIoRead takes the decrypt-on-read branch. The
- * handle is a sentinel, valid only with the fail-closed backend (pgd_unavailable.c), which
- * never dereferences it and reports block size 0; the seam refuses under any other backend.
- * Detach (attach = 0) before the descriptor closes. Returns 1 when the view changed. */
+/* #3428: the backend supplies an empty view to exercise the zero-divisor
+ * guard. Detach this borrowed view before closing the descriptor. */
 int sr_hle_test_io_pgd_view(uint32_t guest_fd, int attach, uint32_t size, uint32_t off) {
-    static unsigned char sentinel;
     uint32_t fd = hle_io_guest_fd(guest_fd);
     if (!hle_fd_is_file(fd)) return 0;
     Fd *f = &s_fds[fd];
@@ -2832,8 +2833,7 @@ int sr_hle_test_io_pgd_view(uint32_t guest_fd, int attach, uint32_t size, uint32
         f->pgd = NULL;
         return 1;
     }
-    if (strcmp(sr_pgd_keys_path(), "PGD backend excluded") != 0) return 0;
-    f->pgd = (SrPgd *)(void *)&sentinel;
+    f->pgd = sr_pgd_test_zero_view();
     f->size = size;
     f->off = off;
     return 1;

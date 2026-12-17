@@ -2009,7 +2009,7 @@ capture.
 | `SR_PARTITION_TOP=HEX` | Override partition top |
 | `SR_CALLCOUNT=1` | Enable call counting |
 | `SR_CBLOG=1` | Log callback create/register/notify/dispatch to stderr |
-| `SR_PGD_KEYS=PATH` | Not read by public runtime builds: PGD-protected data is unsupported and the PGD backend is excluded; broader ISO-to-Play support is not available ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)) |
+| `SR_PGD_KEYS=PATH` | Not read by public runtime builds: the disc PGD reader takes the key from the game, never from a file; console-bound PGD is unsupported; broader ISO-to-Play support is not available ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)) |
 
 There is no `SR_HLE_CONTINUE` switch. In a scheduled game run, an unimplemented NID is fatal;
 returning zero would turn an unknown operation into phantom success. Register the NID with real

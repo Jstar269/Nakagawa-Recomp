@@ -35,11 +35,11 @@ summary names none of it.
   does not establish compatibility with another title. Analyzer executable
   spans and manifest-derived build settings now have one explicit owner
   ([`docs/TITLE_CODEGEN_PLAN.md`](TITLE_CODEGEN_PLAN.md)).
-- PGD-protected data stays unsupported: the runtime links
-  `src/rt/pgd_unavailable.c` and refuses it. Of amctrl,
-  the public tree carries only a decrypt-only subset without the PGD functions,
+- PGD-protected files on a disc image you added are read in memory (Experimental; [#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)):
+  the runtime links `src/rt/pgd_reader.c`; console-bound PGD stays refused. Of amctrl,
+  the public tree carries only a decrypt-only subset,
   `src/core/nk_psp_amctrl.c`, which turns the PSN release of a UMD game
-  (NPUMDIMG) into its disc image ([`docs/SETUP.md`](SETUP.md#encrypted-executables));
+  (NPUMDIMG) into its disc image and checks the PGD MACs ([`docs/SETUP.md`](SETUP.md#encrypted-executables));
   the rest of amctrl remains excluded pending qualified provenance and
   distribution review. The derived PGF reader `src/rt/pgf.c` was retired on
   2026-10-25; the public PGF reader is the project-authored
