@@ -9730,6 +9730,31 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("held_action_dropped disc=TEST00005", str(runs["remove"]["stdout"]),
                       "a held action whose game is gone says it was dropped")
 
+    def test_a_held_remove_with_saves_takes_only_that_games_saves(self) -> None:
+        """#4555: with the saves box ticked, the held removal deletes the saves of the game the
+        dialog named, never those of the game now at its position, and none when that game is
+        gone. Failing-before: the other game's saves went."""
+        first, second = (f"TEST0000{n}/PSP/SAVEDATA/TEST0000{n}_SLOT/PARAM.SFO" for n in (5, 6))
+        saves = {first: b"first", second: b"second"}
+        tick_saves = ("KEY_UP", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=120",
+                      "KEY_DOWN", "WAIT_MS=100", "KEY_LEFT", "WAIT_MS=100")
+        for change, ticked in (("unchanged", True), ("insert", True), ("reorder", True),
+                               ("remove", True), ("reorder", False)):
+            with self.subTest(change=change, ticked=ticked):
+                run = self.next_ui_run(
+                    "library",
+                    (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                     *(tick_saves if ticked else ()), "KEY_RIGHT", "WAIT_MS=100",
+                     "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400"),
+                    wait_background=True, dedicated_data_root=True, save_fixture=saves,
+                    env_extra={"NK_UI_TEST_LIST_AFTER_EXPOSE": change})
+                kept = {name: data for name, data in run["save_fixture"].items() if name in saves}
+                gone = change == "remove"
+                self.assertEqual(kept, saves if gone or not ticked else {second: saves[second]})
+                self.assertEqual(self.library_order(run),
+                                 ["Inserted1", "TEST00006"] if change == "insert" else ["TEST00006"])
+                self.assertEqual("held_action_dropped disc=TEST00005" in str(run["stdout"]), gone)
+
     def test_a_held_report_link_names_the_game_it_was_drawn_for(self) -> None:
         """#4555: the title page's Report a problem, pressed through the expose redraw, reports
         its own game when the library changes before the ordinary frame applies it, and opens
