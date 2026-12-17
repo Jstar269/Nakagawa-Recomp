@@ -7788,7 +7788,7 @@ static void test_memstick_root_guard(const char *root1, const char *good_iso) {
 
     /* The drive's top folder named directly is refused before a probe file is written. */
     char probe[NK_MAX_PATH * 2];
-    assert(prepare_with_memstick(&session, &game, root1, volume_top) == NK_ERROR_IO);
+    assert(prepare_with_memstick(&session, &game, root1, volume_top) == NK_ERROR_MEMSTICK_ROOT_REFUSED);
     printf("[LAUNCH_TEST] top folder refused: %s\n", session.last_error);
     assert(strstr(session.last_error, "Emulated Memory Stick folder refused") != NULL);
     assert(strstr(session.last_error, "top folder of a whole drive") != NULL);
@@ -7798,7 +7798,7 @@ static void test_memstick_root_guard(const char *root1, const char *good_iso) {
     /* Its extended-length spelling is the same folder. */
     char extended_top[NK_MAX_PATH + 8];
     prefix_path(extended_top, sizeof(extended_top), "\\\\?\\", volume_top);
-    assert(prepare_with_memstick(&session, &game, root1, extended_top) == NK_ERROR_IO);
+    assert(prepare_with_memstick(&session, &game, root1, extended_top) == NK_ERROR_MEMSTICK_ROOT_REFUSED);
     assert(strstr(session.last_error, "top folder of a whole drive") != NULL);
 #endif
 
@@ -7812,7 +7812,7 @@ static void test_memstick_root_guard(const char *root1, const char *good_iso) {
     }
     assert(nk_platform_volume_info(top_link, &kind, &is_root, resolved, sizeof(resolved)));
     assert(is_root);
-    assert(prepare_with_memstick(&session, &game, root1, top_link) == NK_ERROR_IO);
+    assert(prepare_with_memstick(&session, &game, root1, top_link) == NK_ERROR_MEMSTICK_ROOT_REFUSED);
     assert(strstr(session.last_error, "top folder of a whole drive") != NULL);
     assert(strstr(session.last_error, "stick-to-top") != NULL);
     assert(session.memstick_root[0] == '\0');
