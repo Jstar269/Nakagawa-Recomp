@@ -38,6 +38,8 @@
 #include <ctype.h>
 #include <limits.h>
 #include <math.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -569,32 +571,63 @@ static void *s_disc_pick;
 static void *s_font_pick;
 static char s_pick_allocation_failed;
 
-static void player_queue_picked_path(void **slot, const char *path) {
+/* The disc picker's reply with the number of the request it answers (player_app_pick_begin),
+   which the dialog's callback gets as its userdata. The newest request's number is kept so a
+   reply to an older one never takes the slot of a newer reply. */
+typedef struct {
+    unsigned serial;
+    char path[1];
+} PlayerPickedDisc;
+static SDL_AtomicInt s_disc_pick_latest;
+static SDL_AtomicInt s_disc_pick_failed_serial;
+
+static void player_queue_picked_disc(unsigned serial, const char *path) {
     size_t size = strlen(path) + 1u;
-    char *copy = (char *)malloc(size);
-    if (copy) memcpy(copy, path, size);
-    char *old = (char *)SDL_SetAtomicPointer(slot, copy ? copy : &s_pick_allocation_failed);
+    PlayerPickedDisc *copy = (PlayerPickedDisc *)malloc(offsetof(PlayerPickedDisc, path) + size);
+    if (copy) {
+        copy->serial = serial;
+        memcpy(copy->path, path, size);
+    } else {
+        SDL_SetAtomicInt(&s_disc_pick_failed_serial, (int)serial);
+    }
+    void *old = SDL_SetAtomicPointer(&s_disc_pick, copy ? (void *)copy
+                                                         : (void *)&s_pick_allocation_failed);
     if (old != &s_pick_allocation_failed) free(old);
 }
 
 static void SDLCALL on_file_dialog_callback(void *userdata, const char * const *filelist, int filter) {
-    (void)userdata;
+    const unsigned serial = (unsigned)(uintptr_t)userdata;
     (void)filter;
     if (!filelist) {
         fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", SDL_GetError());
     } else if (filelist[0]) {
-        player_queue_picked_path(&s_disc_pick, filelist[0]);
+        if (serial != (unsigned)SDL_GetAtomicInt(&s_disc_pick_latest)) {
+            fprintf(stderr, "[PLAYER] PICK_DROPPED: a late disc picker reply was not used (a "
+                            "newer request replaced it).\n");
+            return;
+        }
+        player_queue_picked_disc(serial, filelist[0]);
     }
 }
 
-static void player_take_disc_pick(PlayerApp *app) {
+static void player_take_disc_pick(PlayerApp *app, unsigned nav_serial) {
     if (s_content_import) return;
-    char *path = (char *)SDL_SetAtomicPointer(&s_disc_pick, NULL);
-    if (!path) return;
-    if (path == &s_pick_allocation_failed) {
+    void *taken = SDL_SetAtomicPointer(&s_disc_pick, NULL);
+    if (!taken) return;
+    const bool failed = taken == &s_pick_allocation_failed;
+    PlayerPickedDisc *picked = failed ? NULL : (PlayerPickedDisc *)taken;
+    /* Only the answer to the latest request, while the screen that asked is showing. */
+    if (!player_app_pick_accept(app, PLAYER_PICK_DISC,
+                                failed ? (unsigned)SDL_GetAtomicInt(&s_disc_pick_failed_serial)
+                                       : picked->serial, nav_serial)) {
+        free(picked);
+        return;
+    }
+    if (failed) {
         content_import_refused(app, false, "Out of memory retaining the picked file.");
         return;
     }
+    char *path = picked->path;
     if (player_stage_is_content_uri(path) || strlen(path) < NK_MAX_PATH) {
         player_take_picked_file(app, path);
     } else if (!app->wizard.is_extracting && !app->psn_conversion_active) {
@@ -603,7 +636,7 @@ static void player_take_disc_pick(PlayerApp *app) {
             "The file you picked is too deep in other folders for Nakagawa to read, so it "
             "wasn't added. Move it somewhere shorter and choose it from there.");
     }
-    free(path);
+    free(picked);
 }
 
 /* Opens the next dropped disc image the way the picker's choice opens, when the player
@@ -638,9 +671,16 @@ static const char *player_picker_start(const PlayerApp *app) {
         ? s_picker_start : NULL;
 }
 
-static void trigger_file_picker(SDL_Window *window, PlayerApp *app) {
+/* The request's number goes to the dialog as its userdata and comes back with the reply. */
+static unsigned player_begin_disc_pick(PlayerApp *app, const PlayerUiNk *ui) {
+    unsigned serial = player_app_pick_begin(app, PLAYER_PICK_DISC, player_ui_nk_nav_serial(ui));
+    SDL_SetAtomicInt(&s_disc_pick_latest, (int)serial);
+    return serial;
+}
+
+static void trigger_file_picker(SDL_Window *window, PlayerApp *app, unsigned serial) {
     player_host_show_picker(PLAYER_HOST_PICK_DISC, window, player_picker_start(app),
-                            on_file_dialog_callback, app);
+                            on_file_dialog_callback, (void *)(uintptr_t)serial);
 }
 
 /* On a desktop a picked PGF identifies the folder; a provider pick is a set
@@ -765,15 +805,46 @@ static void player_take_texpack_folder_pick(PlayerApp *app) {
 
 /* Build for Android > Choose APK (#3956): one file, through the same hand-off. */
 static PlayerFolderPick s_apk_pick;
+/* The request's number (player_app_pick_begin) is the dialog's userdata and comes back with the
+   reply, so a reply to an earlier Choose APK is neither written over a newer one's nor used by
+   a dialog that was opened after it. */
+static SDL_AtomicInt s_apk_pick_latest;
+static SDL_AtomicInt s_apk_pick_serial;
 
-static void trigger_apk_picker(SDL_Window *window, PlayerApp *app) {
-    trigger_folder_picker(PLAYER_HOST_PICK_APK, &s_apk_pick, window, app);
+static void SDLCALL on_apk_dialog_callback(void *userdata, const char *const *filelist,
+                                           int filter) {
+    const unsigned serial = (unsigned)(uintptr_t)userdata;
+    if (serial != (unsigned)SDL_GetAtomicInt(&s_apk_pick_latest)) {
+        fprintf(stderr, "[PLAYER] PICK_DROPPED: a late APK picker reply was not used (a newer "
+                        "request replaced it).\n");
+        return;
+    }
+    SDL_SetAtomicInt(&s_apk_pick_serial, (int)serial);
+    on_folder_pick_dialog_callback(&s_apk_pick, filelist, filter);
 }
 
-static void player_take_apk_pick(PlayerApp *app) {
+static unsigned player_begin_apk_pick(PlayerApp *app, const PlayerUiNk *ui) {
+    unsigned serial = player_app_pick_begin(app, PLAYER_PICK_APK, player_ui_nk_nav_serial(ui));
+    SDL_SetAtomicInt(&s_apk_pick_latest, (int)serial);
+    return serial;
+}
+
+static void trigger_apk_picker(SDL_Window *window, PlayerApp *app, unsigned serial) {
+    SDL_SetAtomicInt(&s_apk_pick.state, 0);
+    player_host_show_picker(PLAYER_HOST_PICK_APK, window, player_picker_start(app),
+                            on_apk_dialog_callback, (void *)(uintptr_t)serial);
+}
+
+static void player_take_apk_pick(PlayerApp *app, unsigned nav_serial) {
     int state = SDL_GetAtomicInt(&s_apk_pick.state);
     if (state == 0) return;
     SDL_SetAtomicInt(&s_apk_pick.state, 0);
+    /* A reply (or its picker error) counts only for the latest Choose APK, in the dialog that
+       asked. */
+    if (!player_app_pick_accept(app, PLAYER_PICK_APK, (unsigned)SDL_GetAtomicInt(&s_apk_pick_serial),
+                                nav_serial)) {
+        return;
+    }
     if (state == 1) {
         (void)snprintf(app->android_export.apk_path, sizeof(app->android_export.apk_path), "%s",
                        s_apk_pick.path);
@@ -8826,9 +8897,17 @@ static void player_frame_requests(PlayerRun *run) {
     if (app->request_file_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_file_picker = false;
-            trigger_file_picker(run->window, app);
-        } else if (player_ui_test_answer_picker(on_file_dialog_callback, app)) {
-            app->request_file_picker = false;
+            trigger_file_picker(run->window, app, player_begin_disc_pick(app, run->next_ui));
+        } else {
+            /* The UI test's picker stays open until its script answers it, as a dialog does:
+               the request is numbered when first seen and the answer carries the number. */
+            static unsigned s_test_disc_serial;
+            if (!s_test_disc_serial) s_test_disc_serial = player_begin_disc_pick(app, run->next_ui);
+            if (player_ui_test_answer_picker(on_file_dialog_callback,
+                                             (void *)(uintptr_t)s_test_disc_serial)) {
+                app->request_file_picker = false;
+                s_test_disc_serial = 0u;
+            }
         }
     }
     if (!app->wizard.is_extracting && !app->psn_conversion_active &&
@@ -8837,7 +8916,7 @@ static void player_frame_requests(PlayerRun *run) {
         player_app_finish_content_import(app, false);
     }
     content_import_poll(app);
-    player_take_disc_pick(app);
+    player_take_disc_pick(app, player_ui_nk_nav_serial(run->next_ui));
     /* The rest of a drop, one disc image whenever the library is showing again. */
     if (app->active_view == VIEW_LIBRARY && app->drop_next < app->drop_count) {
         player_open_next_dropped_disc(app);
@@ -8881,13 +8960,19 @@ static void player_frame_requests(PlayerRun *run) {
     if (app->android_export.request_apk_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->android_export.request_apk_picker = false;
-            trigger_apk_picker(run->window, app);
-        } else if (player_ui_test_answer_picker(on_folder_pick_dialog_callback, &s_apk_pick)) {
+            trigger_apk_picker(run->window, app, player_begin_apk_pick(app, run->next_ui));
+        } else {
             /* The UI test's PICK_FILE answers it, through the same hand-off. */
-            app->android_export.request_apk_picker = false;
+            static unsigned s_test_apk_serial;
+            if (!s_test_apk_serial) s_test_apk_serial = player_begin_apk_pick(app, run->next_ui);
+            if (player_ui_test_answer_picker(on_apk_dialog_callback,
+                                             (void *)(uintptr_t)s_test_apk_serial)) {
+                app->android_export.request_apk_picker = false;
+                s_test_apk_serial = 0u;
+            }
         }
     }
-    player_take_apk_pick(app);
+    player_take_apk_pick(app, player_ui_nk_nav_serial(run->next_ui));
     if (app->request_texpack_folder_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_texpack_folder_picker = false;

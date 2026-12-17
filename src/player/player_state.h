@@ -700,6 +700,24 @@ typedef struct {
     bool resume_after_tools;
 } PlayerAndroidExport;
 
+/* The host's file pickers answer when the user is done, which can be after the player moved on
+   (SDL cannot cancel a dialog). Each request therefore gets a number and remembers the screen
+   it was asked on; a reply that is not the latest request's, or whose screen was left, is
+   dropped (player_app_pick_begin, player_app_pick_accept). */
+typedef enum {
+    PLAYER_PICK_DISC = 0,      /* Add disc, Choose another disc, the wizard's Choose */
+    PLAYER_PICK_APK,           /* Build for Android > Choose APK */
+    PLAYER_PICK_KIND_COUNT
+} PlayerPickKind;
+
+typedef struct {
+    unsigned serial;           /* the request now waiting for its reply; 0: none */
+    int view;                  /* PlayerView where it was asked */
+    int wizard_step;           /* WizardStep, for the setup wizard's view */
+    unsigned flow_serial;      /* PlayerApp.content_flow_serial then */
+    unsigned nav_serial;       /* player_ui_nk_nav_serial then */
+} PlayerPickTicket;
+
 /* Room for a diagnostic that names up to three searched paths plus
  * surrounding guidance (CLI_NOT_FOUND is the longest today). */
 #define PLAYER_ERROR_DETAILS_MAX (MAX_PATH_LEN * 3 + 512)
@@ -1281,6 +1299,10 @@ struct PlayerApp {
        so it raises this and the event loop in main.c consumes it. */
     bool request_file_picker;
     unsigned content_flow_serial;
+    /* What each kind of file picker was last asked for (player_app_pick_begin): its reply is
+       used only while this is still the request and its screen is still showing. */
+    PlayerPickTicket pick_ticket[PLAYER_PICK_KIND_COUNT];
+    unsigned pick_serial;
     PlayerStageImportLease *pending_content_import;
     char pending_content_path[NK_MAX_PATH];
     char content_import_notice[96];
@@ -2935,6 +2957,15 @@ void player_app_wizard_next(PlayerApp *app);
 /* An async pick can complete only in the same flow that started it. */
 bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
                                      WizardStep step, unsigned serial);
+/* A file picker is being opened: returns its request number (never 0) and remembers the screen
+   it was asked on, nav_serial being player_ui_nk_nav_serial (0 with no launcher). A newer
+   request of the same kind replaces it. */
+unsigned player_app_pick_begin(PlayerApp *app, PlayerPickKind kind, unsigned nav_serial);
+/* A picker answered request `serial`, and the player is now at nav_serial. True once, when
+   it is still the latest request of its kind and the screen that asked is still showing.
+   Otherwise false: the answer is dropped, with a log line saying why, and must not be used. */
+bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial,
+                            unsigned nav_serial);
 bool player_app_content_import_matches(const PlayerApp *app, const char *path);
 void player_app_finish_content_import(PlayerApp *app, bool committed);
 void player_app_content_import_inspected(PlayerApp *app);

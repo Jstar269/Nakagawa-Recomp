@@ -12782,6 +12782,42 @@ bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
            (view != VIEW_SETUP_WIZARD || app->wizard.step == step);
 }
 
+unsigned player_app_pick_begin(PlayerApp *app, PlayerPickKind kind, unsigned nav_serial) {
+    if (!app || (unsigned)kind >= (unsigned)PLAYER_PICK_KIND_COUNT) return 0u;
+    if (++app->pick_serial == 0u) ++app->pick_serial;
+    PlayerPickTicket *ticket = &app->pick_ticket[kind];
+    ticket->serial = app->pick_serial;
+    ticket->view = (int)app->active_view;
+    ticket->wizard_step = (int)app->wizard.step;
+    ticket->flow_serial = app->content_flow_serial;
+    ticket->nav_serial = nav_serial;
+    return ticket->serial;
+}
+
+bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial,
+                            unsigned nav_serial) {
+    if (!app || (unsigned)kind >= (unsigned)PLAYER_PICK_KIND_COUNT) return false;
+    PlayerPickTicket *ticket = &app->pick_ticket[kind];
+    const char *why = NULL;
+    if (serial == 0u || serial != ticket->serial) {
+        why = "a newer request replaced it";
+    } else if (!player_app_content_flow_current(app, (PlayerView)ticket->view,
+                                                (WizardStep)ticket->wizard_step,
+                                                ticket->flow_serial) ||
+               nav_serial != ticket->nav_serial) {
+        why = "the screen that asked for it was left";
+        ticket->serial = 0u;
+    } else {
+        ticket->serial = 0u;
+        return true;
+    }
+    fprintf(stderr, "[PLAYER] PICK_DROPPED: a late %s picker reply was not used (%s).\n",
+            kind == PLAYER_PICK_APK ? "APK" : "disc", why);
+    player_dev_log_add(app, "picker", "a late %s picker reply was not used (%s)",
+                       kind == PLAYER_PICK_APK ? "APK" : "disc", why);
+    return false;
+}
+
 void player_app_content_import_progress(PlayerApp *app, bool font, int percent) {
     char *status = app->content_import_notice;
     size_t size = sizeof(app->content_import_notice);
