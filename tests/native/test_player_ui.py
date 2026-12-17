@@ -4526,12 +4526,15 @@ class NativePlayerUiTests(unittest.TestCase):
         focus = self.SETTINGS_FOCUS
         back, cover, cheats = focus["back"], focus["cover_art"], self.SETTINGS_CHEATS
         card_on, card_not_now = self.ONLINE_PLAY_TURN_ON, self.ONLINE_PLAY_NOT_NOW
-        # Online play page: the switch opens the consent card; the release lands on TURN ON.
+        # Online play page: the switch opens the consent card; the release lands on TURN ON. The
+        # window is tall enough to show the card's buttons: a point outside the window is no
+        # target (MOUSE_ON refuses it), and test_next_ui_each_switch_these_tests_aim_at_works
+        # shows a fresh click on each target does what it says.
         for name, release in (("TURN ON", card_on), ("NOT NOW", card_not_now)):
             with self.subTest(f"online play switch, release on {name}"):
                 run = self.press_then_change_page(
                     "online-play-settings", int(focus["online_play_toggle"]), ("KEY_RETURN",),
-                    int(release))
+                    int(release), **self.TALL)
                 self.assertEqual([view for view, _ in self.screens(run)],
                                  ["online_play_settings", "online_play_card"])
                 self.assert_nothing_on(run)
@@ -4542,23 +4545,54 @@ class NativePlayerUiTests(unittest.TestCase):
                               ("Developer mode", focus["developer"])):
             with self.subTest(f"back to the options page, release on {name}"):
                 run = self.press_then_change_page(
-                    "online-play-settings", int(back), ("KEY_RETURN",), int(release))
+                    "online-play-settings", int(back), ("KEY_RETURN",), int(release), **self.TALL)
                 self.assertEqual([view for view, _ in self.screens(run)],
                                  ["online_play_settings", "online_settings"])
                 self.assert_nothing_on(run)
         # The options page's Online play row opens the Online play page; the release lands on the
         # switch that opens the card.
         run = self.press_then_change_page("online-settings", int(focus["online_play"]),
-                                          ("KEY_RETURN",), int(focus["online_play_toggle"]))
+                                          ("KEY_RETURN",), int(focus["online_play_toggle"]),
+                                          **self.TALL)
         self.assertEqual([view for view, _ in self.screens(run)],
                          ["online_settings", "online_play_settings"])
         self.assert_nothing_on(run)
         if os.name == "nt":
             run = self.press_then_change_page("online-settings", int(self.SETTINGS_ACHIEVEMENTS),
-                                              ("KEY_RETURN",), int(self.ACHIEVEMENTS_AGREE))
+                                              ("KEY_RETURN",), int(self.ACHIEVEMENTS_AGREE),
+                                              **self.TALL)
             self.assertEqual([view for view, _ in self.screens(run)],
                              ["online_settings", "achievements_card"])
             self.assert_nothing_on(run)
+
+    # A window tall enough that the Online play card's buttons are on screen.
+    TALL = {"width": 1920, "height": 1080}
+
+    def test_next_ui_each_switch_these_tests_aim_at_works(self) -> None:
+        """#4758: the tests that release a held click on a consent control would pass just as
+        well if the control could not be clicked at all. A fresh click on each does its job."""
+        focus = self.SETTINGS_FOCUS
+        def click(control: object) -> tuple[str, ...]:
+            return (f"MOUSE_ON={control}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
+                    "WAIT_MS=400", "WAIT_LAID_OUT=5000")
+        card = self.next_ui_run(
+            "online-play-settings",
+            ("WAIT_LAID_OUT=5000",) + click(focus["online_play_toggle"]) + (
+                "WAIT_VIEW=online_play_card,5000", "WAIT_LAID_OUT=5000") +
+            click(self.ONLINE_PLAY_NOT_NOW) + ("WAIT_MS=300",), **self.TALL)
+        self.assertEqual(self.screens(card)[-1][0], "online_play_settings", "NOT NOW closes it")
+        self.assert_nothing_on(card)
+        turned_on = self.next_ui_run(
+            "online-play-settings",
+            ("WAIT_LAID_OUT=5000",) + click(focus["online_play_toggle"]) + (
+                "WAIT_VIEW=online_play_card,5000", "WAIT_LAID_OUT=5000") +
+            click(self.ONLINE_PLAY_TURN_ON) + ("WAIT_MS=300",), **self.TALL)
+        last = turned_on["frames"][-1]  # type: ignore[index]
+        self.assertEqual((last["online_play"], last["online_play_consented"]), ("1", "1"))
+        for name, control in (("cover_art", focus["cover_art"]), ("cheats", self.SETTINGS_CHEATS)):
+            with self.subTest(name):
+                run = self.next_ui_run("online-settings", ("WAIT_LAID_OUT=5000",) + click(control))
+                self.assertEqual(run["frames"][-1][name], "1")  # type: ignore[index]
 
     def test_next_ui_a_click_that_began_on_the_cheat_database_page_confirms_nothing(self) -> None:
         """#4758: the cheat database's confirmation is the second step before a download. A press

@@ -2058,7 +2058,7 @@ int player_ui_nk_test_build_built(const PlayerUiNk *player);
 /* Test only: the control the next UI focuses, or 0. */
 unsigned player_ui_nk_test_focus(const PlayerUiNk *player);
 /* The window point at the centre of control `id` by the last frame's layout, as a scripted
-   mouse event takes it. False when the control is not on screen. */
+   mouse event takes it. False when the control's centre is outside the window. */
 bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, float *x, float *y);
 /* Test only: what the nickname editor holds and its count ("12 / 32 bytes") in
    count, or NULL (and "") while it is closed. */
