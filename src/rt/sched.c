@@ -1588,7 +1588,12 @@ void sched_wait_vblank_start(void) {
  * vblank interval returns without blocking. Returns 1 in that case (the value
  * hardware returns), 0 when it blocked to the next edge. */
 int sched_wait_vblank(void) {
-    if (sched_display_is_vblank()) return 1;
+    if (sched_display_is_vblank()) {
+        /* The caller reached its display wait: its 60 FPS logic update ends here as at a wait
+         * that blocks (sched_vblank_block), or late pad sampling would drop it unmeasured. */
+        sr_enhancement_update_waits();
+        return 1;
+    }
     sched_vblank_block();
     return 0;
 }
@@ -1609,11 +1614,18 @@ int sched_wait_vblank_cb(int wait_start) {
 
     uint32_t uid = s_tcb[s_cur].uid;
     uint64_t target_vblank = s_vbl_count + 1u;
+    int waited = 0;
     for (;;) {
         if (sr_thread_has_pending_callbacks(uid))
             sr_thread_dispatch_callbacks();
-        if (s_vbl_count >= target_vblank) return 0;
+        if (s_vbl_count >= target_vblank) {
+            /* Met by a callback that ran across a VBLANK before any wait here: the caller's update
+             * ends at this display wait all the same (sched_vblank_block ends it otherwise). */
+            if (!waited) sr_enhancement_update_waits();
+            return 0;
+        }
 
+        waited = 1;
         sched_set_current_cb_wait(1);
         int returned_in_vblank = wait_start ? 0 : sched_wait_vblank();
         if (wait_start) sched_wait_vblank_start();
