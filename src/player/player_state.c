@@ -7150,7 +7150,7 @@ static bool player_prepare_boot_event_file(PlayerApp *app) {
     app->twin_session_preset = PLAYER_PRESET_CUSTOM;
     app->twin_session_refusal = NK_TWIN_REFUSAL_NONE;
     app->save_refused_count = 0u;
-    app->save_refused_more = false;
+    app->save_refused_total = 0ul;
     app->render_path_disc[0] = '\0';
     app->render_effects = 0u;
     app->render_effects_text[0] = '\0';
@@ -8751,25 +8751,39 @@ static void player_consume_stall_event_line(PlayerApp *app, const char *line) {
     }
 }
 
+/* A save folder's name as the player shows it: a byte outside printable ASCII becomes '?'. The
+   name the events carry stays the folder's identity; only what is shown changes. */
+static void player_save_name_for_display(const char *name, char *out, size_t out_size) {
+    size_t i = 0u;
+    for (; name[i] && i + 1u < out_size; ++i) {
+        const unsigned char c = (unsigned char)name[i];
+        out[i] = c >= 0x20u && c < 0x7fu ? (char)c : '?';
+    }
+    out[i] = '\0';
+}
+
 /* The save folders the running launch's save recovery refused (#4584): a refused line adds one, a
-   recovered line drops it, so the run's end names only the ones still refused. The runtime's
-   stderr shares the session file with its event file's lines, so a line can come twice; each
-   name is kept once. */
+   recovered line drops the same folder, so the run's end names only the ones still refused. Each
+   line also carries how many the runtime holds refused, which counts the ones past
+   PLAYER_SAVE_REFUSED_KEPT too. The runtime's stderr shares the session file with its event
+   file's lines, so a line can come twice; each name is kept once. */
 static void player_consume_savedata_event_line(PlayerApp *app, const char *line) {
     char name[NK_SAVEDATA_EVENT_NAME_MAX] = {0};
-    const NkSavedataEvent kind = nk_savedata_event_parse(line, name, sizeof(name));
+    unsigned long refused = 0ul;
+    const NkSavedataEvent kind = nk_savedata_event_parse(line, name, sizeof(name), &refused);
     if (kind == NK_SAVEDATA_EVENT_NONE) return;
+    app->save_refused_total = refused;
+    char shown[NK_SAVEDATA_EVENT_NAME_MAX];
+    player_save_name_for_display(name, shown, sizeof(shown));
     size_t i = 0u;
     while (i < app->save_refused_count && strcmp(app->save_refused[i], name) != 0) ++i;
     if (kind == NK_SAVEDATA_EVENT_REFUSED) {
         if (i < app->save_refused_count) return;
-        if (app->save_refused_count < PLAYER_SAVE_REFUSED_MAX) {
+        if (app->save_refused_count < PLAYER_SAVE_REFUSED_KEPT) {
             /* name and each slot are NK_SAVEDATA_EVENT_NAME_MAX bytes: it always fits. */
             memcpy(app->save_refused[app->save_refused_count++], name, sizeof(name));
-        } else {
-            app->save_refused_more = true;
         }
-        player_dev_log_add(app, "saves", "save recovery refused %s; every file was kept", name);
+        player_dev_log_add(app, "saves", "save recovery refused %s; every file was kept", shown);
         return;
     }
     if (i == app->save_refused_count) return;
@@ -8777,27 +8791,38 @@ static void player_consume_savedata_event_line(PlayerApp *app, const char *line)
         memcpy(app->save_refused[i], app->save_refused[app->save_refused_count],
                sizeof(app->save_refused[0]));
     }
-    player_dev_log_add(app, "saves", "save %s recovered", name);
+    player_dev_log_add(app, "saves", "save %s recovered", shown);
 }
 
 /* At the end of a run (#4584): the save folders it left refused become the library's one notice
-   about them, which names the game and each save, never a path, says every file was kept and
-   what to do. The named line goes to stdout and the developer log. */
+   about them, which names the game and up to PLAYER_SAVE_REFUSED_MAX saves, never a path, says
+   how many more there are, that every file was kept and what to do. The named line goes to
+   stdout and the developer log. */
 static void player_app_publish_save_refusals(PlayerApp *app) {
-    if (app->save_refused_count == 0u && !app->save_refused_more) return;
-    char names[PLAYER_SAVE_REFUSED_MAX * (NK_SAVEDATA_EVENT_NAME_MAX + 2u) + 32u] = "";
+    unsigned long total = app->save_refused_total;
+    if (total < app->save_refused_count) total = (unsigned long)app->save_refused_count;
+    const size_t shown = app->save_refused_count < PLAYER_SAVE_REFUSED_MAX
+                             ? app->save_refused_count : PLAYER_SAVE_REFUSED_MAX;
+    char names[PLAYER_SAVE_REFUSED_MAX * (NK_SAVEDATA_EVENT_NAME_MAX + 2u) + 64u] = "";
     size_t used = 0u;
-    for (size_t i = 0u; i < app->save_refused_count; ++i) {
-        int n = snprintf(names + used, sizeof(names) - used, "%s%s", used ? ", " : "",
-                         app->save_refused[i]);
+    for (size_t i = 0u; i < shown; ++i) {
+        char name[NK_SAVEDATA_EVENT_NAME_MAX];
+        player_save_name_for_display(app->save_refused[i], name, sizeof(name));
+        const int n = snprintf(names + used, sizeof(names) - used, "%s%s", used ? ", " : "", name);
         if (n < 0 || (size_t)n >= sizeof(names) - used) break;
         used += (size_t)n;
     }
-    if (app->save_refused_more) {
-        const int n = snprintf(names + used, sizeof(names) - used, "%s%s", used ? ", " : "",
-                               NK_UI_STR(SAVE_RECOVERY_REFUSED_OTHERS));
-        if (n < 0) names[used] = '\0';
-    }
+    app->save_refused_count = 0u;
+    app->save_refused_total = 0ul;
+    if (total == 0ul) return;
+    /* Past PLAYER_SAVE_REFUSED_KEPT a save can stay refused with no name kept for it. */
+    const int more = used == 0u
+        ? snprintf(names, sizeof(names), "%s", NK_UI_STR(SAVE_RECOVERY_REFUSED_SOME))
+        : total > shown ? snprintf(names + used, sizeof(names) - used,
+                                   NK_UI_STR(SAVE_RECOVERY_REFUSED_MORE_FORMAT),
+                                   total - (unsigned long)shown)
+                        : 0;
+    if (more < 0) names[used] = '\0';
     /* The title (under NK_MAX_TITLE_LEN) and four names fit the notice with room to spare. Only
        an encoding error, which plain %s cannot raise, leaves it empty; the line below still
        names the saves. */
@@ -8811,8 +8836,6 @@ static void player_app_publish_save_refusals(PlayerApp *app) {
     printf("[PLAYER] SAVEDATA_RECOVERY_REFUSED: %s: %s\n", app->launch_session.disc_id, names);
     player_dev_log_add(app, "saves", "SAVEDATA_RECOVERY_REFUSED: %s: %s",
                        app->launch_session.disc_id, names);
-    app->save_refused_count = 0u;
-    app->save_refused_more = false;
 }
 
 /* Runtime stderr is appended to this session file. Read only complete lines

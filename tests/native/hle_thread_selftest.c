@@ -21951,20 +21951,38 @@ static int sdt_dir_snapshot(const char *dir, char *out, size_t cap) {
     return 1;
 }
 
-/* The lines of a text file that are exactly `line` (a CR before the newline allowed). */
-static int sdt_count_lines(const char *path, const char *line) {
+/* The lines of a text file that are exactly `event` followed by " refused=<count>" (a CR before
+ * the newline allowed), and in *last the count the last of them carries (-1 when none does). */
+static int sdt_count_events_last(const char *path, const char *event, long *last) {
+    static const char key[] = " refused=";
     char buf[16384];
+    *last = -1;
     if (!sdt_read(path, buf, sizeof(buf))) return 0;
     int n = 0;
-    const size_t len = strlen(line);
+    const size_t len = strlen(event);
     for (const char *at = buf; *at;) {
         const size_t span = strcspn(at, "\n");
         size_t end = span;
         if (end > 0 && at[end - 1] == '\r') end--;
-        if (end == len && !memcmp(at, line, len)) n++;
+        if (end > len + sizeof(key) - 1u && !memcmp(at, event, len) &&
+            !memcmp(at + len, key, sizeof(key) - 1u)) {
+            size_t k = len + sizeof(key) - 1u;
+            long count = 0;
+            while (k < end && at[k] >= '0' && at[k] <= '9' && count < 100000000L)
+                count = count * 10 + (at[k++] - '0');
+            if (k == end) {
+                n++;
+                *last = count;
+            }
+        }
         at += span + (at[span] ? 1u : 0u);
     }
     return n;
+}
+
+static int sdt_count_events(const char *path, const char *event) {
+    long last;
+    return sdt_count_events_last(path, event, &last);
 }
 
 /* #4584: a power loss on FAT32 or exFAT, which do not order metadata, can leave a save directory
@@ -22029,7 +22047,7 @@ static void test_savedata_recovery_refused_named(void) {
     expect(sdt_full_save_as("NKREFUSE", "SLOT", "OLDSAVE") == 0u && sdt_all(slot, 1) &&
                sdt_load_as("NKREFUSE", "SLOT") == 0u && !strcmp(sdt_loaded(), "OLDSAVE-DATA.BIN"),
            "the slot's previous SAVE and its LOAD succeed");
-    expect(sdt_count_lines(events, refused) == 0 && !sdt_file_has(events, "savedata_recover"),
+    expect(sdt_count_events(events, refused) == 0 && !sdt_file_has(events, "savedata_recover"),
            "a save the runtime can use is named nowhere in the boot events");
     if (cut > 0) {
         sr_savedata_test_fault(SDT_FAULT_FROM, cut);
@@ -22051,12 +22069,12 @@ static void test_savedata_recovery_refused_named(void) {
     expect(sdt_dir_snapshot(slot, after, sizeof(after)) && !strcmp(before, after),
            "and every file in the slot is left exactly as it was");
     snprintf(what, sizeof(what), "the run names the refused save once in its boot-event file (%d)",
-             sdt_count_lines(events, refused));
-    expect(sdt_count_lines(events, refused) == 1, what);
+             sdt_count_events(events, refused));
+    expect(sdt_count_events(events, refused) == 1, what);
     expect(!sdt_file_has(events, "hle_savedata_refused") && !sdt_file_has(events, "PSP/SAVEDATA") &&
                !sdt_file_has(events, "save=NKREFUSESCAN"),
            "by the save's folder name, never its host path, and only the save that stays refused");
-    expect(sdt_count_lines(events, recovered) == 0, "and does not name it as recovered");
+    expect(sdt_count_events(events, recovered) == 0, "and does not name it as recovered");
 
     /* The refusal belongs to that one save. With NKREFUSESLOT still refused, another save of the
      * same game, in the same run, saves, loads and saves over itself, and is named nowhere; the
@@ -22093,7 +22111,7 @@ static void test_savedata_recovery_refused_named(void) {
         expect(load3 == 0x80110305u && save2 == 0x80110385u, what);
         expect(sdt_dir_snapshot(slot, after, sizeof(after)) && !strcmp(before, after),
                "and every file in it is still exactly as it was");
-        expect(sdt_count_lines(events, refused) == 1 && sdt_count_lines(events, recovered) == 0,
+        expect(sdt_count_events(events, refused) == 1 && sdt_count_events(events, recovered) == 0,
                "and it is still named once, as refused");
     }
 
@@ -22102,7 +22120,7 @@ static void test_savedata_recovery_refused_named(void) {
     expect(sdt_full_save_as("NKREFUSE", "SLOT", "OLDSAVE") == 0u && sdt_all(slot, 1) &&
                sdt_load_as("NKREFUSE", "SLOT") == 0u,
            "a replaced slot saves and loads again");
-    expect(sdt_count_lines(events, recovered) == 1 && sdt_count_lines(events, refused) == 1,
+    expect(sdt_count_events(events, recovered) == 1 && sdt_count_events(events, refused) == 1,
            "the next recovery names the save as recovered, once");
 
     /* A LOAD that works is no proof that saving works again. A stage file with no record that
@@ -22135,18 +22153,123 @@ static void test_savedata_recovery_refused_named(void) {
                    !strcmp(sdt_loaded(), "OLDSAVE-DATA.BIN") && nk_platform_file_exists(stage),
                what);
         snprintf(what, sizeof(what), "the refused SAVE names the save (%d), and the LOAD that works "
-                 "does not name it as recovered (%d)", sdt_count_lines(events, held_refused),
-                 sdt_count_lines(events, held_recovered));
-        expect(sdt_count_lines(events, held_refused) == 1 &&
-                   sdt_count_lines(events, held_recovered) == 0,
+                 "does not name it as recovered (%d)", sdt_count_events(events, held_refused),
+                 sdt_count_events(events, held_recovered));
+        expect(sdt_count_events(events, held_refused) == 1 &&
+                   sdt_count_events(events, held_recovered) == 0,
                what);
         expect(sdt_load_as("NKREFUSE", "HELD") == 0u && !nk_platform_file_exists(stage) &&
-                   sdt_count_lines(events, held_recovered) == 1,
+                   sdt_count_events(events, held_recovered) == 1,
                "once recovery removes the stage file, the save is named as recovered, once");
         expect(sdt_full_save_as("NKREFUSE", "HELD", "NEWSAVE") == 0u && sdt_all(held, 2) &&
-                   sdt_count_lines(events, held_refused) == 1,
+                   sdt_count_events(events, held_refused) == 1,
                "and it saves again");
     }
+
+    hle_test_setenv("SR_BOOT_EVENT_FILE", old_events);
+    free(old_events);
+    remove(events);
+    sdt_root_end(root, old);
+}
+
+/* A SAVE of <game><save>, then a commit record no recovery can read written into it: every
+ * later LOAD of it is refused until the record goes. 1 when both worked. */
+static int sdt_refusable_save(const char *root, const char *game, const char *save, char *commit,
+                              size_t commit_size) {
+    static const char damaged[] = "damaged";
+    const int n = snprintf(commit, commit_size, "%s/PSP/SAVEDATA/%s%s/.nakagawa-commit", root, game,
+                           save);
+    return n > 0 && (size_t)n < commit_size && sdt_full_save_as(game, save, "OLDSAVE") == 0u &&
+           sdt_write(commit, damaged, sizeof(damaged) - 1u);
+}
+
+/* #4584: the run's record of refused saves keeps each folder apart and keeps every one of them.
+ * Two folders whose names differ only in a byte the event escapes (a space, '=') are named
+ * apart, so recovering one leaves the other refused in the player's eyes; and 40 refused folders,
+ * more than the fixed table the record first had, are each named as recovered when they work
+ * again. The count each line carries is how many are refused after it, back where it started at
+ * the end.
+ *
+ * MUTANT: the event writes such a byte as '?' -- the two folders share a name, and recovering
+ * one takes the other off the player's list.
+ * MUTANT: the record holds 32 folders -- the 33rd onwards are never named as recovered. */
+static void test_savedata_refused_names_kept_apart(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_refused_apart";
+    static const char events[] = HLE_BUILD_ROOT "/hle_savedata_refused_apart.events";
+    static const char *const probe_save[2] = {" B", "=B"};
+    static const char *const probe_refused[2] = {
+        "BOOT_EVENT phase=savedata_recovery_refused save=NKPROBEA%20B",
+        "BOOT_EVENT phase=savedata_recovery_refused save=NKPROBEA%3DB"};
+    static const char *const probe_recovered[2] = {
+        "BOOT_EVENT phase=savedata_recovered save=NKPROBEA%20B",
+        "BOOT_EVENT phase=savedata_recovered save=NKPROBEA%3DB"};
+    enum { MANY = 40 };
+    char *old = sdt_root_begin(root);
+    const char *old_events_value = getenv("SR_BOOT_EVENT_FILE");
+    char *old_events = old_events_value ? (char *)malloc(strlen(old_events_value) + 1u) : NULL;
+    if (old_events) memcpy(old_events, old_events_value, strlen(old_events_value) + 1u);
+    remove(events);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    hle_test_setenv("SR_BOOT_EVENT_FILE", events);
+    char what[256], commit[2][600], many_commit[MANY][600], save[8], event[160];
+    long first = -1, last = -1;
+
+    for (int i = 0; i < 2; i++) {
+        expect(sdt_refusable_save(root, "NKPROBEA", probe_save[i], commit[i], sizeof(commit[i])),
+               "a save whose name holds a space or '=' is made, then its commit record damaged");
+        expect(sdt_load_as("NKPROBEA", probe_save[i]) == 0x80110305u, "and its LOAD is refused");
+    }
+    const int probe0 = sdt_count_events_last(events, probe_refused[0], &first);
+    const int probe1 = sdt_count_events_last(events, probe_refused[1], &last);
+    snprintf(what, sizeof(what), "the two folders are named apart (%d, %d), and the count rises by "
+             "one (%ld, %ld)", probe0, probe1, first, last);
+    expect(probe0 == 1 && probe1 == 1 && first >= 1 && last == first + 1, what);
+    const long base = first - 1;   /* what other saves of this run left refused */
+    expect(remove(commit[0]) == 0 && sdt_load_as("NKPROBEA", probe_save[0]) == 0u &&
+               sdt_load_as("NKPROBEA", probe_save[1]) == 0x80110305u,
+           "with the first folder's record gone it loads again, and the second is still refused");
+    const int back0 = sdt_count_events_last(events, probe_recovered[0], &last);
+    const int back1 = sdt_count_events(events, probe_recovered[1]);
+    snprintf(what, sizeof(what), "only the first is named as recovered (%d, %d), with one left "
+             "refused (%ld)", back0, back1, last);
+    expect(back0 == 1 && back1 == 0 && last == base + 1, what);
+
+    int refused_ok = 1, recovered_ok = 1;
+    for (int i = 0; i < MANY; i++) {
+        const int n = snprintf(save, sizeof(save), "%02d", i);
+        if (n <= 0 || (size_t)n >= sizeof(save) ||
+            !sdt_refusable_save(root, "NKMANY", save, many_commit[i], sizeof(many_commit[i])) ||
+            sdt_load_as("NKMANY", save) != 0x80110305u)
+            refused_ok = 0;
+    }
+    expect(refused_ok, "forty more saves are made and every one of their LOADs is refused");
+    for (int i = 0; i < MANY; i++) {
+        const int n = snprintf(save, sizeof(save), "%02d", i);
+        if (n <= 0 || (size_t)n >= sizeof(save) || remove(many_commit[i]) != 0 ||
+            sdt_load_as("NKMANY", save) != 0u)
+            recovered_ok = 0;
+    }
+    expect(recovered_ok, "and once their records go, every one of them loads again");
+    int named = 0, counted = 0;
+    for (int i = 0; i < MANY; i++) {
+        int n = snprintf(event, sizeof(event),
+                         "BOOT_EVENT phase=savedata_recovery_refused save=NKMANY%02d", i);
+        if (n > 0 && (size_t)n < sizeof(event) &&
+            sdt_count_events_last(events, event, &last) == 1 && last == base + 2 + i)
+            counted++;
+        n = snprintf(event, sizeof(event), "BOOT_EVENT phase=savedata_recovered save=NKMANY%02d", i);
+        if (n > 0 && (size_t)n < sizeof(event) &&
+            sdt_count_events_last(events, event, &last) == 1 && last == base + MANY - i)
+            named++;
+    }
+    snprintf(what, sizeof(what), "each of the forty is named refused once as the count rises (%d) "
+             "and recovered once as it falls back (%d)", counted, named);
+    expect(counted == MANY && named == MANY, what);
+
+    expect(remove(commit[1]) == 0 && sdt_load_as("NKPROBEA", probe_save[1]) == 0u &&
+               sdt_count_events_last(events, probe_recovered[1], &last) == 1 && last == base,
+           "the second folder, repaired last, is named as recovered, and the count is back");
 
     hle_test_setenv("SR_BOOT_EVENT_FILE", old_events);
     free(old_events);
@@ -81510,6 +81633,7 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--savedata-recovery-refused") == 0) {
         test_savedata_recovery_refused_named();
+        test_savedata_refused_names_kept_apart();
         fprintf(stderr, "savedata-recovery-refused: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -81896,6 +82020,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_save_respects_the_card();
     test_savedata_commit_faults();
     test_savedata_recovery_refused_named();
+    test_savedata_refused_names_kept_apart();
     test_savedata_nested_outputs();
     test_savedata_directory_read_error();
     test_utility_dialog_measured_states();

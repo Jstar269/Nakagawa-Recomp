@@ -1711,12 +1711,16 @@ static int sd_recover_verdict(SavedataDir *d, int require_empty, int *unfinished
  * when a later recovery finishes it; the stderr lines above keep the details. A recovery for a
  * LOAD tolerates bookkeeping it could not finish (its leftover), which a SAVE refuses
  * (require_empty), so a LOAD that works with a leftover is no proof that saving works again.
- * This adds no host operation, so the fault and directory-read seams count the same steps. A
- * directory refused while the table is full is named at each refusal, which the player reads
- * as one, and never as recovered. */
-#define SD_REFUSED_MAX 32u
-static char s_sd_refused[SD_REFUSED_MAX][NK_SAVEDATA_EVENT_NAME_MAX];
-static unsigned s_sd_refused_count;
+ * This adds no host operation, so the fault and directory-read seams count the same steps.
+ *
+ * The table of refused directories grows with the run, so every one of them can be named as
+ * recovered. Each line carries how many are refused after it, which the player keeps to say how
+ * many remain past the names it shows. Only when no memory is left to hold a name is a directory
+ * counted without one (s_sd_refused_lost): it is named at each refusal and counted each time,
+ * never named as recovered, so the count can only stay too high, never fall short. */
+static char (*s_sd_refused)[NK_SAVEDATA_EVENT_NAME_MAX];
+static size_t s_sd_refused_count, s_sd_refused_cap;
+static unsigned long s_sd_refused_lost;
 
 static void sd_boot_event(const char *format, ...) {
     va_list args;
@@ -1735,21 +1739,33 @@ static void sd_note_verdict(const SavedataDir *d, int refused, int unfinished) {
         if (*p == '/' || *p == '\\') leaf = p + 1;
     const size_t leaf_len = strlen(leaf);
     if (leaf_len >= NK_SAVEDATA_EVENT_NAME_MAX) return;
-    unsigned i = 0;
+    size_t i = 0;
     while (i < s_sd_refused_count && strcmp(s_sd_refused[i], leaf) != 0) i++;
     if (refused == (i < s_sd_refused_count)) return;   /* no change since the last verdict */
     /* A refused directory a LOAD's recovery can use is recovered only once nothing is left
      * that a SAVE would refuse. */
     if (!refused && unfinished) return;
     if (refused) {
-        if (s_sd_refused_count < SD_REFUSED_MAX)
+        if (s_sd_refused_count == s_sd_refused_cap) {
+            const size_t cap = s_sd_refused_cap ? s_sd_refused_cap * 2u : 8u;
+            void *grown = cap > SIZE_MAX / sizeof(*s_sd_refused)
+                ? NULL : realloc(s_sd_refused, cap * sizeof(*s_sd_refused));
+            if (grown) {
+                s_sd_refused = (char (*)[NK_SAVEDATA_EVENT_NAME_MAX])grown;
+                s_sd_refused_cap = cap;
+            }
+        }
+        if (s_sd_refused_count < s_sd_refused_cap)
             memcpy(s_sd_refused[s_sd_refused_count++], leaf, leaf_len + 1u);
+        else
+            s_sd_refused_lost++;
     } else if (i != --s_sd_refused_count) {
         memcpy(s_sd_refused[i], s_sd_refused[s_sd_refused_count], NK_SAVEDATA_EVENT_NAME_MAX);
     }
-    char line[96 + NK_SAVEDATA_EVENT_NAME_MAX];
+    char line[NK_SAVEDATA_EVENT_LINE_MAX];
     if (nk_savedata_event_format(refused ? NK_SAVEDATA_EVENT_REFUSED : NK_SAVEDATA_EVENT_RECOVERED,
-                                 leaf, line, sizeof(line)))
+                                 leaf, (unsigned long)s_sd_refused_count + s_sd_refused_lost,
+                                 line, sizeof(line)))
         sd_boot_event("%s", line);
 }
 
