@@ -350,8 +350,10 @@ package, which is what lets a user modify and relink it (issue #421).
 ## Public-safe exclusions
 
 The public source profile excludes the legacy PGF parser, all firmware font data
-and any PGD implementation; the project-authored PGF reader `src/rt/pgf_public.c`
-is public and reads only fonts the user supplies. It also excludes the sal063-
+and the retired private PGD backend; the project-authored PGF reader `src/rt/pgf_public.c`
+is public and reads only fonts the user supplies, and the disc PGD reader `src/rt/pgd.c`,
+adapted from PPSSPP (`src/core/PROVENANCE.md`), is public and takes its key from the
+game at run time. It also excludes the sal063-
 derived ISO/VFS and SDL audio implementations until their separate public review
 is complete. These exclusions are enforced by
 `assets/public_source_profile.json`, not by a disclaimer. The unavailable seams
