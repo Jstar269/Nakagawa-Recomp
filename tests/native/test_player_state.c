@@ -7653,9 +7653,18 @@ static void test_rebuild_package_choice(PlayerApp *app, const char *user_root, c
             assert(player_app_game_build_running(app, game) &&
                    "a build of another package must keep the game from launching");
             assert(player_app_rebuild_card(app, game, &card) && card.other_building &&
-                   !card.rebuilding && !card.can_rebuild && card.queue_place == 0 &&
-                   strstr(card.detail, "Another version of this game is rebuilding") &&
-                   "the card of PLAY's package must say another version rebuilds");
+                   !card.rebuilding && !card.can_rebuild);
+            if (i == 0) {
+                assert(card.queue_place == 2 && card.queue_total == 2 &&
+                       "Authentic must keep its place while Ace rebuilds");
+                assert(strcmp(card.word, "Queued") == 0 && card.fraction < 0.0f &&
+                       "Ace's progress must not look like Authentic's");
+                assert(strcmp(card.detail, "You can play when all rebuilds for this game finish.") == 0);
+            } else {
+                assert(card.queue_place == 0 && strcmp(card.word, "Rebuilding") == 0 &&
+                       strstr(card.detail, "Another version of this game is rebuilding") &&
+                       "the finished Ace package no longer waits in the queue");
+            }
             app->request_launch = false;
             assert(!player_app_request_play(app, 0) && !app->request_launch);
         }

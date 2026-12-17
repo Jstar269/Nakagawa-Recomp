@@ -17846,20 +17846,24 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
     memset(out, 0, sizeof(*out));
     out->fraction = -1.0f;
     if (!app || !game) return false;
-    if (player_rebuild_other_package_builds(app, game)) {
-        /* Its own package is ready, and may wait in the queue too, but the
-           game does not launch until the other build ends. */
-        out->other_building = true;
-        out->word = "Rebuilding";
-        out->detail = "Another version of this game is rebuilding. You can play it when that "
-                      "rebuild ends.";
-        out->fraction = package_builder_compile_fraction(&app->build_session);
-        return true;
-    }
     const PlayerRebuildEntry *entry = player_app_rebuild_entry(app, game);
     if (entry) {
         out->kind = entry->kind;
         out->queue_place = player_rebuild_run_place(app, game->disc_id, &out->queue_total);
+    }
+    if (player_rebuild_other_package_builds(app, game)) {
+        out->other_building = true;
+        /* Keep the selected package's place instead of showing the other
+           package's compile progress against a waiting entry. */
+        if (out->queue_place > 0) {
+            out->word = NK_UI_STR(ADAPTER_LIBRARY_QUEUED);
+            out->detail = NK_UI_STR(ADAPTER_LIBRARY_WAIT_FOR_REBUILDS);
+        } else {
+            out->word = NK_UI_STR(ADAPTER_LIBRARY_REBUILDING);
+            out->detail = NK_UI_STR(ADAPTER_LIBRARY_OTHER_REBUILD);
+            out->fraction = package_builder_compile_fraction(&app->build_session);
+        }
+        return true;
     }
     if (entry && entry->kind == PLAYER_QUEUE_BUILD) {
         /* A first build from the queue: it waits, builds, or says it did not. */
