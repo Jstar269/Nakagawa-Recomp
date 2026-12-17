@@ -8826,12 +8826,13 @@ static void player_offer_ace_after_play(PlayerApp *app) {
     int index = player_app_find_built_game(app, app->launch_session.disc_id,
                                            app->running_iso_path);
     PlayerTitlePlay entry;
-    if (index < 0 || !app->title_enhancements[index].available ||
-        !title_play_entry(app, index, &entry)) return;
+    if (index < 0 || !title_play_entry(app, index, &entry)) return;
     bool played_ace = app->running_play_mode == PLAYER_PLAY_ACE ||
                       entry.mode == PLAYER_PLAY_ACE;
     PlayerAceOffer offer = entry.ace_offer;
     if (offer == PLAYER_ACE_OFFER_NONE) {
+        /* A declaration is needed to create an offer, not to retire a pending one. */
+        if (!app->title_enhancements[index].available) return;
         offer = played_ace ? PLAYER_ACE_OFFER_SHOWN : PLAYER_ACE_OFFER_PENDING;
     } else if (offer == PLAYER_ACE_OFFER_PENDING && played_ace) {
         offer = PLAYER_ACE_OFFER_SHOWN;

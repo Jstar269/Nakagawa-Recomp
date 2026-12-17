@@ -10262,6 +10262,51 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.title_play(back)["TEST00006"],
                          {"mode": "library", "ace_offer": "shown"})
 
+    def test_next_ui_ace_offer_retired_by_a_clean_ace_play_without_a_declaration(self) -> None:
+        """#4505 review: a clean play in Ace retires an offer still pending even when the
+        title's enhancement declaration is unavailable at the exit (Ace chosen with 60 FPS game
+        logic off stays chosen and PLAY still runs it); the offer is not shown once the
+        declaration returns. A declaration is
+        still needed to create an offer, not to retire one."""
+        package = {"TEST00006": "display-smoke-v1"}
+        common = dict(post_build_ready=True, wait_background=True)
+        running = {"NK_UI_TEST_GAME_RUNNING": "TEST00006"}
+        deep = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 6 + (
+            "GAME_EXIT=0", "WAIT_MS=600")
+        to_ace = ("KEY_UP", "WAIT_MS=150") * 4 + ("KEY_RIGHT", "WAIT_MS=150") + (
+            "KEY_RETURN", "WAIT_MS=300") * 3
+        chose = self.next_ui_run(
+            "ready", deep + to_ace, width=960, height=540,
+            settings={"fps_cap": -1, "text_size": 150, **self.LIBRARY_ENHANCED,
+                      "title_play": {"TEST00006": {"mode": "library", "logic_60": "off"}}},
+            env_extra=running, enhancement_packages=package,
+            **common)  # type: ignore[arg-type]
+        self.assertEqual(self.title_play(chose)["TEST00006"],
+                         {"mode": "ace", "logic_60": "off", "ace_offer": "pending"},
+                         f"Ace chosen with the offer unseen: {self.focus_trail(chose)}")
+        saved = chose["settings"]
+        assert isinstance(saved, dict)
+        # The same clean Ace play, with no enhancement declaration for the title.
+        played = self.next_ui_run(
+            "ready", ("WAIT_MS=1200", "GAME_EXIT=0", "WAIT_MS=600"), settings=saved,
+            ace_ready=False, env_extra=running, **common)  # type: ignore[arg-type]
+        self.assertIn("game_exit code=0 result=PASS", str(played["stdout"]))
+        self.assertIn("tag=none", str(played["stdout"]), "the declaration was unavailable")
+        self.assertEqual(self.title_play(played)["TEST00006"],
+                         {"mode": "ace", "logic_60": "off", "ace_offer": "shown"},
+                         "the clean Ace play retired the offer without a declaration")
+        after = played["settings"]
+        assert isinstance(after, dict)
+        # The declaration returns: Ace to Library default, then Up never reaches an offer.
+        back = self.next_ui_run(
+            "ready", (*self.OPEN_TITLE, *(("KEY_TAB", "WAIT_MS=80") * 3), "KEY_RETURN", "WAIT_MS=600",
+                      "KEY_UP", "WAIT_MS=300"),
+            settings=after, enhancement_packages=package, **common)  # type: ignore[arg-type]
+        self.assertNotIn("next_ui_ace_offer", str(back["stdout"]))
+        trail = self.focus_trail(back)
+        self.assertNotIn(trail[-1], (str(0x2011), str(0x2012)), f"the offer came back: {trail}")
+        self.assertEqual(self.title_play(back)["TEST00006"]["ace_offer"], "shown")
+
     def test_next_ui_title_play_mode_button_steps_its_modes(self) -> None:
         """#2055: the title page's Play mode button steps Library default, Authentic, Enhanced
         and, only for a game with a package of its own, Ace; the choice is saved for that game
