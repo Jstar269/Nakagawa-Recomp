@@ -398,9 +398,10 @@ struct PlayerUiNk {
     char rebuild_notice[96];
     /* the content import notice, the failed automatic save backup, the data folder notice, the
        library file's notice, the drop summary, what the command line had that was ignored
-       (player_cli_notice) and the first move's kept copies, together */
+       (player_cli_notice), the first move's kept copies and the saves the last run's recovery
+       refused, together */
     char library_notice[sizeof(NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED)) +
-                        4u * NK_MAX_PATH + 192u + 192u + 256u + 640u + 96u + 1024u + 8u];
+                        4u * NK_MAX_PATH + 192u + 192u + 256u + 640u + 96u + 1024u + 768u + 8u];
     char verify_notice[96];     /* the library's disc check line */
     /* A rebuilding card's status word with its progress ("Rebuilding 40%"),
        or a queued card's with its place ("Queued 2 of 4"). */
@@ -446,7 +447,7 @@ struct PlayerUiNk {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     bool icon_reported[PLAYER_UI_TITLE_CAP];
     bool cover_reported[PLAYER_UI_TITLE_CAP];
-    char cover_cache_reported[256];
+    char cover_cache_reported[384];
     char status_reported[PLAYER_UI_TITLE_CAP][32]; /* the status word last printed */
     char play_reported[PLAYER_UI_TITLE_CAP][16];   /* the play mode badge last printed */
     /* Settings > Enhanced as last printed: the title, mode and sentence, then "|key=value" for each
@@ -1762,7 +1763,14 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.cheat_db_download_available = app->cheat_db.download_available;
     model.cheat_db_busy = app->cheat_db.busy || app->cheat_db.picking;
     model.cheat_db_fetching_sources = app->cheat_db.fetching_sources;
-    model.cover_art_cache_size = app->cover_art_cache_size_label;
+    /* An empty label is "Measuring…" while its result is on the way, else unknown. */
+    model.shared_cache_size = app->shared_cache_size_label[0] || !app->build_storage_measuring
+                                  ? app->shared_cache_size_label : NK_UI_STR(SETTINGS_MEASURING);
+    model.tools_size = app->tools_size_label[0] || !app->build_storage_measuring
+                           ? app->tools_size_label : NK_UI_STR(SETTINGS_MEASURING);
+    model.cover_art_cache_size = app->cover_art_cache_size_label[0] || !app->cover_storage_measuring
+                                     ? app->cover_art_cache_size_label
+                                     : NK_UI_STR(SETTINGS_MEASURING);
     model.share_system_libraries = app->settings.share_system_libraries;
     /* The build tools and cache page says what its clear button did. */
     if (model.page == PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE && app->settings_notice[0] != '\0') {
@@ -1795,13 +1803,17 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     }
     if (model.page == PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE) {
         char line[sizeof(player->cover_cache_reported)];
-        snprintf(line, sizeof(line), "size=%s|notice=%s",
-                 model.cover_art_cache_size != NULL ? model.cover_art_cache_size : "",
-                 model.notice != NULL ? model.notice : "");
+        const char *shared = model.shared_cache_size[0] ? model.shared_cache_size : NK_UI_STR(SETTINGS_UNKNOWN);
+        const char *tools = model.tools_size[0] ? model.tools_size : NK_UI_STR(SETTINGS_UNKNOWN);
+        const char *covers = model.cover_art_cache_size[0] ? model.cover_art_cache_size : NK_UI_STR(SETTINGS_UNKNOWN);
+        snprintf(line, sizeof(line), "size=%s|notice=%s|shared=%s|tools=%s", covers,
+                 model.notice != NULL ? model.notice : "", shared, tools);
         if (strcmp(line, player->cover_cache_reported) != 0) {
             snprintf(player->cover_cache_reported, sizeof(player->cover_cache_reported), "%s",
                      line);
             printf("[PLAYER_UI_TEST] next_ui_cover_cache %s\n", line);
+            printf("[PLAYER_UI_TEST] next_ui_build_cache shared=%s|tools=%s|covers=%s\n",
+                   shared, tools, covers);
         }
     }
 #endif
@@ -2722,6 +2734,26 @@ bool player_ui_nk_test_focus_rect(const PlayerUiNk *player, NkUiRect *rect) {
     return focused != 0u && rect != NULL && nk_ui_element_rect(player->ui, focused, rect);
 }
 
+bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, float *x, float *y) {
+    NkUiRect rect;
+    NkUiScale scale;
+    if (player == NULL || player->ui == NULL || x == NULL || y == NULL || id == 0u ||
+        !nk_ui_element_rect(player->ui, (NkUiId)id, &rect) || rect.w <= 0.0f || rect.h <= 0.0f ||
+        !(player->input.event_scale > 0.0f)) {
+        return false;
+    }
+    /* A control laid out below or beside the window is not one a click reaches. */
+    scale = nk_ui_scale_for_viewport(&player->viewport);
+    if (rect.x + rect.w * 0.5f < 0.0f || rect.x + rect.w * 0.5f >= scale.logical_w ||
+        rect.y + rect.h * 0.5f < 0.0f || rect.y + rect.h * 0.5f >= scale.logical_h) {
+        return false;
+    }
+    /* The inverse of nk_ui_sdl_x: logical = (window - origin) * scale. */
+    *x = (rect.x + rect.w * 0.5f) / player->input.event_scale + player->input.event_origin_x;
+    *y = (rect.y + rect.h * 0.5f) / player->input.event_scale + player->input.event_origin_y;
+    return true;
+}
+
 const char *player_ui_nk_test_paste(const PlayerUiNk *player) {
     UiKeyboardPaste paste;
     if (player != NULL && player->nickname_open) {
@@ -3298,6 +3330,10 @@ bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app
             player->saves_ask == PLAYER_UI_SAVES_ASK_OTHER_NAME) &&
            player_app_saves_blocker(app, index) == NULL &&
            strcmp(app->games[index].disc_id, player->saves_disc) == 0;
+}
+
+unsigned player_ui_nk_nav_serial(const PlayerUiNk *player) {
+    return player ? nk_ui_router_generation(player->router) : 0u;
 }
 
 void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app) {
@@ -5573,8 +5609,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
         /* The content import notice first, then a failed automatic save backup (#3405), the
            data folder notice (#324), the library file's notice, the one summary of files
-           dropped together (#2007), what the command line had that was ignored and the first
-           move's kept copies (#2744), in that order (player_state.c). */
+           dropped together (#2007), what the command line had that was ignored, the first move's
+           kept copies (#2744) and the saves the last run's recovery refused (#4584), in that
+           order (player_state.c). */
         player_app_library_notices_join(app, player->library_notice, sizeof(player->library_notice));
         if (player->library_notice[0] != '\0') model.library_notice = player->library_notice;
         if (player_app_rebuild_banner_visible(app)) {

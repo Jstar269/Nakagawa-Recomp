@@ -738,6 +738,66 @@ static void test_session_cancellation(void) {
     assert(session.is_cancelled);
     assert(session.current_stage == PACKAGE_BUILD_STAGE_CANCELLED);
     assert(strcmp(session.current_stage_name, "cancelled") == 0);
+    assert(strcmp(session.current_message, "Build cancelled.") == 0);
+
+    /* #4202: a child that has reported its failure still runs until it ends; neither its
+       later events nor Cancel move the failed stage, which the card (a preflight refusal
+       is "Build not started") and Copy details read. A later FAIL is the failure. */
+    static const struct { const char *stage; const char *fail; } kept[] = {
+        {"preflight", "{\"stage\":\"preflight\",\"status\":\"FAIL\","
+                      "\"message\":\"Build refused: another build in progress.\"}"},
+        {"compile", "{\"stage\":\"compile\",\"status\":\"FAIL\","
+                    "\"message\":\"Compiler missing.\",\"code\":\"PACKAGE_BUILD_FAILED\"}"},
+    };
+    static const char *const later[] = {
+        "{\"stage\":\"package\",\"status\":\"START\",\"message\":\"Cleaning up.\"}",
+        "{\"stage\":\"package\",\"status\":\"PASS\",\"message\":\"Package ready.\"}",
+    };
+    for (size_t i = 0; i < sizeof(kept) / sizeof(kept[0]); i++) {
+        PackageBuildSession failed;
+        PackageProgressEvent ev;
+        package_builder_init_session(&failed, "TEST80003", "Cancel After Failure");
+        failed.is_building = true;
+        assert(package_builder_parse_progress_line(kept[i].fail, strlen(kept[i].fail), &ev));
+        package_builder_apply_event(&failed, &ev);
+        char reason[sizeof(failed.failure_boundary)];
+        char code[sizeof(failed.failure_code)];
+        snprintf(reason, sizeof(reason), "%s", failed.failure_boundary);
+        snprintf(code, sizeof(code), "%s", failed.failure_code);
+        for (size_t j = 0; j < sizeof(later) / sizeof(later[0]); j++) {
+            assert(package_builder_parse_progress_line(later[j], strlen(later[j]), &ev));
+            package_builder_apply_event(&failed, &ev);
+        }
+        bool after_events = failed.current_stage == PACKAGE_BUILD_STAGE_FAILED &&
+                            strcmp(failed.current_stage_name, kept[i].stage) == 0 &&
+                            failed.is_failed && !failed.is_complete;
+        package_builder_cancel(&failed);
+        bool after_cancel = !failed.is_building && failed.is_cancelled && failed.is_failed &&
+                            failed.current_stage == PACKAGE_BUILD_STAGE_FAILED &&
+                            strcmp(failed.current_stage_name, kept[i].stage) == 0 &&
+                            strcmp(failed.failure_boundary, reason) == 0 &&
+                            strcmp(failed.failure_code, code) == 0;
+        if (!after_events || !after_cancel) {
+            fprintf(stderr, "[PACKAGE_BUILDER_TEST] %s failure: stage \"%s\" (%d), complete %d, "
+                    "reason \"%s\", code \"%s\"\n", kept[i].stage,
+                    failed.current_stage_name, (int)failed.current_stage, failed.is_complete ? 1 : 0,
+                    failed.failure_boundary, failed.failure_code);
+        }
+        assert(after_events && "a later event keeps the failed stage");
+        assert(after_cancel && "Cancel after a failure keeps its stage, reason and code");
+    }
+
+    /* A later FAIL replaces the failure, its stage with it. */
+    PackageBuildSession twice;
+    PackageProgressEvent ev;
+    package_builder_init_session(&twice, "TEST80004", "Two Failures");
+    assert(package_builder_parse_progress_line(kept[0].fail, strlen(kept[0].fail), &ev));
+    package_builder_apply_event(&twice, &ev);
+    assert(package_builder_parse_progress_line(kept[1].fail, strlen(kept[1].fail), &ev));
+    package_builder_apply_event(&twice, &ev);
+    assert(strcmp(twice.current_stage_name, "compile") == 0);
+    assert(strcmp(twice.failure_boundary, "Compiler missing.") == 0);
+    assert(strcmp(twice.failure_code, "PACKAGE_BUILD_FAILED") == 0);
 }
 
 /* Bounded wait for a real package build (#509). The child's own exit status is
@@ -2600,16 +2660,287 @@ static void run_failed_child(PackageBuildSession *session, const char *const *ch
     assert(!session->is_building);
 }
 
-/* The review of 93d9ed634 (#4530 round 3): a build that stops without a FAIL event takes its
- * reason from the last line of its log, read in 511-byte pieces. Only the last piece was
- * kept, so a reason longer than that lost its start, and one whose e-acute straddled the
- * piece boundary began with the character's second byte: the player's reason and Copy
- * details read "\xA9TAIL". The log's last line that is not empty is now read whole, through
- * the failed child's own route (this test binary exits 3, no progress events), and reaches
- * the session whole; one longer than an event's message keeps its start and is cut at a
- * character, ending in an ellipsis. */
-static void test_failed_exit_reason_is_the_logs_whole_last_line(void) {
-    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed exit's reason is the log's whole last line\n");
+/* Stand in for nk_cli.py. The last command spans more than one 512-byte log
+ * read, so the old fallback reported just its tail as the reason (#4202). The other
+ * modes are the logs five review rounds raised against reading the log's text for a
+ * full disk: genuine system disk-full errors in many shapes (a bare line, [Errno 28]
+ * or [WinError 112] alone, Python's OSError with one or two file names, ld before
+ * collect2's and make's trailers, a localized explanation) and look-alikes (warnings,
+ * a "#error" directive, file names and cut-off quoted commands that contain the
+ * words, an ignored or continuing cache error, a later different error). Since round
+ * 6 the log's text decides nothing: every mode gets the generic reason unless the
+ * drive is measured as nearly full (test_failed_build_reason). */
+static int run_failed_build(int argc, char *argv[]) {
+    for (int i = 2; i + 1 < argc; ++i) {
+        if (strcmp(argv[i], "--progress-json") != 0) continue;
+        FILE *progress = nk_fopen_utf8(argv[i + 1], "wb");
+        if (!progress) return 2;
+        fputs("{\"stage\":\"compile\",\"status\":\"START\",\"message\":\"Compiling\"}\n", progress);
+        if (strcmp(argv[1], "--reported-failure") == 0) {
+            fputs("{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"Compiler missing.\"}\n",
+                  progress);
+        }
+        if (fclose(progress) != 0) return 2;
+        if (strcmp(argv[1], "--disk-full-filename-build") == 0) {
+            printf("build-tool --input %0600d -o D:\\fixture\\No space left on device\n", 1);
+        } else if (strcmp(argv[1], "--disk-full-cut-tail-build") == 0) {
+            /* The last 4096 bytes start exactly at the marker inside this command
+               line: 23 marker bytes, 4073 blanks, no newline (#4202 round 3). */
+            printf("build-tool --input %0600d --command-tail -o D:\\fixture\\"
+                   "No space left on device%4073s", 1, "");
+        } else {
+            printf("build-tool --input %0600d --command-tail\n", 1);
+        }
+        if (strcmp(argv[1], "--disk-full-build") == 0) {
+            fputs("No space left on device\n", stdout);
+        } else if (strcmp(argv[1], "--errno-28-build") == 0) {
+            /* Only the numeric marker: the reason must be normalized to the words. */
+            fputs("[Errno 28]\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-oserror-build") == 0) {
+            fputs("OSError: [Errno 28] No space left on device: 'package.staging'\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-make-build") == 0) {
+            fputs("ld.exe: cannot open output file foo.exe: No space left on device\n"
+                  "collect2.exe: error: ld returned 1 exit status\n"
+                  "make: *** [Makefile:3: foo.exe] Error 1\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-period-build") == 0) {
+            fputs("cc1.exe: fatal error: foo.c: No space left on device.\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-warning-build") == 0) {
+            fputs("Cache write: No space left on device; bypassing cache\n"
+                  "compiler: fatal error: missing.h\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-warning-last-build") == 0) {
+            fputs("warning: cache error: No space left on device\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-error-path-build") == 0) {
+            fputs("gcc: error: cannot open output file D:\\fixture\\No space left on device\n",
+                  stdout);
+        } else if (strcmp(argv[1], "--disk-full-winerror-build") == 0) {
+            fputs("OSError: [WinError 112] There is not enough space on the disk: "
+                  "'D:\\\\fixture\\\\package.staging'\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-make-stop-build") == 0) {
+            fputs("cp: error writing 'D:\\fixture\\cache\\x.o': No space left on device\n"
+                  "mingw32-make: *** No rule to make target 'foo.c', needed by 'foo.o'.  Stop.\n",
+                  stdout);
+        } else if (strcmp(argv[1], "--disk-full-localized-build") == 0) {
+            fputs("cp: error writing 'D:\\fixture\\cache\\x.o': No space left on device\n"
+                  "cc1.exe: schwerwiegender Fehler: foo.h: Datei oder Verzeichnis nicht gefunden\n"
+                  "compilation terminated.\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-helper-code-build") == 0) {
+            fputs("cp: error writing 'D:\\fixture\\cache\\x.o': No space left on device\n"
+                  "PACKAGE_CODEGEN_FAILED: codegen stopped before the package was written\n",
+                  stdout);
+        } else if (strcmp(argv[1], "--disk-full-continuing-build") == 0) {
+            fputs("OSError: [Errno 28] No space left on device: 'cache.tmp' -- cache disabled, "
+                  "continuing\n", stdout);
+        } else if (strcmp(argv[1], "--winerror-112-build") == 0) {
+            /* Only the numeric Windows marker, as for [Errno 28] above. */
+            fputs("[WinError 112]\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-warning-name-build") == 0) {
+            fputs("cp: error writing 'D:\\fixture\\warning.tmp': No space left on device\n",
+                  stdout);
+        } else if (strcmp(argv[1], "--disk-full-localized-winerror-build") == 0) {
+            fputs("OSError: [WinError 112] Il n'y a pas assez d'espace sur le disque: "
+                  "'D:\\\\fixture\\\\package.staging'\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-two-names-build") == 0) {
+            fputs("OSError: [Errno 28] No space left on device: 'a.staging' -> 'b.staging'\n",
+                  stdout);
+        } else if (strcmp(argv[1], "--disk-full-hash-error-build") == 0) {
+            fputs("../buffer.c:1:2: error: #error No space left in buffer\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-hash-error-phrase-build") == 0) {
+            fputs("../buffer.c:1:2: error: #error No space left on device\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-word-after-build") == 0) {
+            fputs("ld.exe: final link failed: No space left in buffer\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-ignored-build") == 0) {
+            fputs("ld: undefined reference to main\n"
+                  "cache: error: No space left on device (ignored)\n"
+                  "make: *** [link] Error 1\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-localized-warning-build") == 0) {
+            fputs("ld: undefined reference to main\n"
+                  "Warnung: Cache: No space left on device\n"
+                  "make: *** [link] Error 1\n", stdout);
+        } else if (strcmp(argv[1], "--disk-full-open-quote-build") == 0) {
+            /* Cut off mid-command: the open quote holds a blank, then the phrase. */
+            fputs("gcc -o \"D:\\fixture\\My No space left on device", stdout);
+        } else if (strcmp(argv[1], "--disk-full-open-quote-colon-build") == 0) {
+            /* As above, but a ": " and an error word inside the open quote. */
+            fputs("gcc -o 'D:/fixture/error: No space left on device", stdout);
+        }
+        return -1;
+    }
+    return 2;
+}
+
+/* Run one failed-helper fixture to its end with the given disk-full limit. */
+static void run_failed_build_fixture(PackageBuildSession *session, const char *mode,
+                                     uint64_t disk_full_limit_bytes) {
+    package_builder_init_session(session, "TEST80009", "Interrupted Build");
+    session->disk_full_limit_bytes = disk_full_limit_bytes;
+    assert(package_builder_start(session, s_self_executable, mode, native_test_get_root(),
+                                 native_test_get_root()) == NK_OK);
+    uint64_t deadline = route_now_ms() + 30000u;
+    while (session->is_building && route_now_ms() < deadline) {
+        package_builder_poll(session, route_now_ms());
+        if (session->is_building) route_pause_ms(10);
+    }
+    assert(!session->is_building && session->is_failed && !session->is_complete);
+    assert(session->current_stage == PACKAGE_BUILD_STAGE_FAILED);
+    assert(strcmp(session->current_stage_name, "compile") == 0);
+#ifdef _WIN32
+    assert(session->exit_code == -1);
+#else
+    assert(session->exit_code == 255); /* POSIX keeps the low byte. */
+#endif
+    FILE *log = nk_fopen_utf8(session->log_file_path, "rb");
+    char line[1024];
+    assert(log && fgets(line, sizeof(line), log));
+    fclose(log);
+    assert(strlen(line) > 512);
+    if (strcmp(mode, "--disk-full-filename-build") == 0) {
+        assert(strstr(line, "No space left on device") != NULL);
+    } else {
+        assert(strstr(line, "--command-tail") != NULL);
+    }
+    const char *boundary = session->failure_boundary;
+    assert(strstr(boundary, "--command-tail") == NULL);
+    assert(strstr(boundary, "fixture") == NULL && strstr(boundary, "cache") == NULL);
+    /* The log's words never become the reason. */
+    assert(strstr(boundary, "No space left") == NULL && strstr(boundary, "Errno") == NULL);
+}
+
+/* #4202 round 6: the text of the log never becomes the reason, and the free space of
+ * the build's drive is measured when it fails. Every log fixture of rounds 1 to 5 runs
+ * with a limit of 1 byte, which no drive with any free space is under: each one, whatever
+ * its log says, gets the generic reason. With a limit no drive reaches (UINT64_MAX) the
+ * same helpers are measured as nearly full, and every reason is kept as it was. */
+static void test_failed_build_reason(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: failed helper keeps the command in the log\n");
+    static const char *const modes[] = {
+        "--interrupted-build", "--reported-failure",
+        /* Rounds 1 to 5: logs that end with, or contain, disk-full words. */
+        "--disk-full-build", "--errno-28-build", "--disk-full-oserror-build",
+        "--disk-full-make-build", "--disk-full-period-build", "--disk-full-warning-build",
+        "--disk-full-warning-last-build", "--disk-full-filename-build",
+        "--disk-full-error-path-build", "--disk-full-winerror-build",
+        "--disk-full-make-stop-build", "--disk-full-localized-build",
+        "--disk-full-helper-code-build", "--disk-full-continuing-build",
+        "--disk-full-cut-tail-build", "--winerror-112-build",
+        "--disk-full-warning-name-build", "--disk-full-localized-winerror-build",
+        "--disk-full-two-names-build", "--disk-full-hash-error-build",
+        "--disk-full-hash-error-phrase-build", "--disk-full-word-after-build",
+        "--disk-full-ignored-build", "--disk-full-localized-warning-build",
+        "--disk-full-open-quote-build", "--disk-full-open-quote-colon-build"
+    };
+    int wrong = 0;
+    for (size_t i = 0u; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+        PackageBuildSession session;
+        run_failed_build_fixture(&session, modes[i], 1u);
+        const char *boundary = session.failure_boundary;
+        char expected[200];
+        if (strcmp(modes[i], "--reported-failure") == 0) {
+            snprintf(expected, sizeof(expected), "Compiler missing.");
+        } else {
+            snprintf(expected, sizeof(expected),
+                     "The build helper ended unexpectedly during compile (exit %d). "
+                     "Run setup again to continue.", session.exit_code);
+        }
+        if (strcmp(boundary, expected) != 0 || !session.disk_free_measured ||
+            session.disk_nearly_full) {
+            fprintf(stderr, "  FAIL %s (drive not full): boundary \"%s\", expected \"%s\"; "
+                    "measured %d, nearly full %d\n", modes[i], boundary, expected,
+                    (int)session.disk_free_measured, (int)session.disk_nearly_full);
+            ++wrong;
+        }
+        nk_remove_utf8(session.progress_file_path);
+        nk_remove_utf8(session.log_file_path);
+    }
+    /* The same helpers on a drive measured as nearly full. */
+    static const char *const full_modes[] = {
+        "--interrupted-build", "--reported-failure", "--disk-full-build",
+        "--disk-full-hash-error-build"
+    };
+    for (size_t i = 0u; i < sizeof(full_modes) / sizeof(full_modes[0]); ++i) {
+        PackageBuildSession session;
+        run_failed_build_fixture(&session, full_modes[i], UINT64_MAX);
+        const char *boundary = session.failure_boundary;
+        bool ok = session.disk_free_measured && session.disk_nearly_full;
+        /* Round 7: the measurement never rewrites the reason (the card adds its own line,
+           test_build_card_disk_rule in test_player_state.c), so the reason is the same
+           as on a drive that is not full. */
+        char expected[200];
+        if (strcmp(full_modes[i], "--reported-failure") == 0) {
+            snprintf(expected, sizeof(expected), "Compiler missing.");
+        } else {
+            snprintf(expected, sizeof(expected),
+                     "The build helper ended unexpectedly during compile (exit %d). "
+                     "Run setup again to continue.", session.exit_code);
+        }
+        ok = ok && strcmp(boundary, expected) == 0;
+        if (!ok) {
+            fprintf(stderr, "  FAIL %s (drive nearly full): boundary \"%s\"; measured %d, "
+                    "nearly full %d\n", full_modes[i], boundary,
+                    (int)session.disk_free_measured, (int)session.disk_nearly_full);
+            ++wrong;
+        }
+        nk_remove_utf8(session.progress_file_path);
+        nk_remove_utf8(session.log_file_path);
+    }
+    /* No limit set: the stated one, PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES, decides. */
+    {
+        PackageBuildSession session;
+        run_failed_build_fixture(&session, "--interrupted-build", 0u);
+        if (!session.disk_free_measured ||
+            session.disk_nearly_full !=
+                (session.disk_free_bytes < (uint64_t)PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES)) {
+            fprintf(stderr, "  FAIL default limit: free %llu, nearly full %d\n",
+                    (unsigned long long)session.disk_free_bytes, (int)session.disk_nearly_full);
+            ++wrong;
+        }
+        nk_remove_utf8(session.progress_file_path);
+        nk_remove_utf8(session.log_file_path);
+    }
+    assert(wrong == 0);
+}
+
+/* Stand in for nk_cli.py for the round-7 reuse check: one progress line (the mode's),
+ * then the mode's exit status. */
+static int run_one_event_build(int argc, char *argv[]) {
+    const char *line = NULL;
+    int status = 0;
+    if (strcmp(argv[1], "--typed-disk-full-build") == 0) {
+        line = "{\"stage\":\"package\",\"status\":\"FAIL\",\"message\":\"PACKAGE_DISK_FULL: "
+               "The package needs at least 8 bytes for its files; 7 bytes are free.\","
+               "\"code\":\"PACKAGE_DISK_FULL\"}\n";
+        status = 1;
+    } else if (strcmp(argv[1], "--pass-then-exit-three-build") == 0) {
+        line = "{\"stage\":\"package\",\"status\":\"PASS\",\"message\":\"Package ready.\"}\n";
+        status = 3;
+    } else {
+        return 2;
+    }
+    for (int i = 2; i + 1 < argc; ++i) {
+        if (strcmp(argv[i], "--progress-json") != 0) continue;
+        FILE *progress = nk_fopen_utf8(argv[i + 1], "wb");
+        if (!progress) return 2;
+        fputs(line, progress);
+        return fclose(progress) == 0 ? status : 2;
+    }
+    return 2;
+}
+
+static void run_session_to_end(PackageBuildSession *session, const char *mode) {
+    assert(package_builder_start(session, s_self_executable, mode, native_test_get_root(),
+                                 native_test_get_root()) == NK_OK);
+    uint64_t deadline = route_now_ms() + 30000u;
+    while (session->is_building && route_now_ms() < deadline) {
+        package_builder_poll(session, route_now_ms());
+        if (session->is_building) route_pause_ms(10);
+    }
+    assert(!session->is_building);
+}
+
+/* #4530 and #4202: only a FAIL event supplies a reason. The same long UTF-8 text
+ * in the log alone must leave the exact unexpected-exit message. With an event,
+ * keep the reason whole or end it at a character with an ellipsis. */
+static void test_failed_exit_reason_comes_from_progress(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed exit keeps the progress reason only\n");
     assert(s_self_executable && s_self_executable[0]);
     const char *child_argv[] = { s_self_executable, "--child-exit-three", NULL };
     static char reason[600];
@@ -2645,6 +2976,22 @@ static void test_failed_exit_reason_is_the_logs_whole_last_line(void) {
         fputs("\r\n\r\n\n", log);   /* the empty lines after it are not the reason */
         assert(fclose(log) == 0);
         run_failed_child(&session, child_argv);
+        assert(session.exit_code == 3 && session.is_failed);
+        assert(strcmp(session.failure_boundary,
+                      "The build helper ended unexpectedly during the build (exit 3). "
+                      "Run setup again to continue.") == 0);
+
+        (void)nk_remove_utf8(session.log_file_path);
+        package_builder_init_session(&session, "TEST80012", "Failed Exit Progress Fixture");
+        n = snprintf(session.progress_file_path, sizeof(session.progress_file_path),
+                     "%s%cfailed-exit-%d.jsonl", native_test_get_root(),
+                     nk_platform_path_separator(), round);
+        assert(n > 0 && (size_t)n < sizeof(session.progress_file_path));
+        FILE *progress = nk_fopen_utf8(session.progress_file_path, "wb");
+        assert(progress != NULL);
+        fprintf(progress, "{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"%s\"}\n", last);
+        assert(fclose(progress) == 0);
+        run_failed_child(&session, child_argv);
         assert(session.exit_code == 3);
         assert(session.is_failed);
         assert(whole_utf8(session.failure_boundary));
@@ -2660,8 +3007,71 @@ static void test_failed_exit_reason_is_the_logs_whole_last_line(void) {
             assert(len >= 3u && strcmp(session.failure_boundary + len - 3u, "\xE2\x80\xA6") == 0);
             assert(strncmp(session.failure_boundary, longer, len - 3u) == 0);
         }
-        (void)nk_remove_utf8(session.log_file_path);
+        (void)nk_remove_utf8(session.progress_file_path);
     }
+}
+
+/* #4202 round 7: a reused session starts without the previous run's reason or code. A
+ * helper failing with the driver's typed disk-full code, then in the same session one
+ * that reports the package PASS and exits 3: the second reason is its own, and no code
+ * is left to make its card the disk-full card. */
+static void test_reused_session_forgets_the_last_failure(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a reused session forgets the last failure\n");
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80010", "Reused Failure");
+    session.disk_full_limit_bytes = 1u;
+    run_session_to_end(&session, "--typed-disk-full-build");
+    assert(session.is_failed && session.exit_code == 1);
+    assert(strcmp(session.failure_code, "PACKAGE_DISK_FULL") == 0);
+    assert(strncmp(session.failure_boundary, "PACKAGE_DISK_FULL: ", 19u) == 0);
+
+    run_session_to_end(&session, "--pass-then-exit-three-build");
+    assert(session.is_failed && !session.is_complete && session.exit_code == 3);
+    if (strcmp(session.failure_boundary,
+               "The build helper ended unexpectedly during package (exit 3). "
+               "Run setup again to continue.") != 0 || session.failure_code[0]) {
+        fprintf(stderr, "  FAIL reused session: reason \"%s\", code \"%s\"\n",
+                session.failure_boundary, session.failure_code);
+        assert(!"a reused session keeps no earlier reason or code");
+    }
+    nk_remove_utf8(session.progress_file_path);
+    nk_remove_utf8(session.log_file_path);
+}
+
+/* #4202 round 7: the failure code is read from the FAIL event's "code" only: never from
+ * the message, quoted or leading, and never from an event that reports no failure. */
+static void test_failure_code_is_typed(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: the failure code is the event's typed code\n");
+    static const struct { const char *line; const char *code; } cases[] = {
+        {"{\"stage\":\"package\",\"status\":\"FAIL\",\"message\":\"x\","
+         "\"code\":\"PACKAGE_DISK_FULL\"}", "PACKAGE_DISK_FULL"},
+        {"{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"PACKAGE_BUILD_FAILED: "
+         "../tag.c:1:2: error: #error PACKAGE_DISK_FULL: deliberate test (exit code 2)\"}", ""},
+        {"{\"stage\":\"package\",\"status\":\"FAIL\",\"message\":\"PACKAGE_DISK_FULL: x\"}", ""},
+        {"{\"stage\":\"package\",\"status\":\"START\",\"message\":\"x\","
+         "\"code\":\"PACKAGE_DISK_FULL\"}", ""},
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        PackageBuildSession session;
+        package_builder_init_session(&session, "TEST80011", "Typed Code");
+        PackageProgressEvent event;
+        assert(package_builder_parse_progress_line(cases[i].line, strlen(cases[i].line),
+                                                   &event));
+        package_builder_apply_event(&session, &event);
+        if (strcmp(session.failure_code, cases[i].code) != 0) {
+            fprintf(stderr, "  FAIL %s: code \"%s\"\n", cases[i].line, session.failure_code);
+            assert(!"the failure code is the FAIL event's typed code only");
+        }
+    }
+    /* A later FAIL without a code names none, whatever came before. */
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80011", "Typed Code");
+    snprintf(session.failure_code, sizeof(session.failure_code), "PACKAGE_DISK_FULL");
+    PackageProgressEvent event;
+    static const char plain[] = "{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"y\"}";
+    assert(package_builder_parse_progress_line(plain, strlen(plain), &event));
+    package_builder_apply_event(&session, &event);
+    assert(session.failure_code[0] == '\0');
 }
 
 /* Audit 2026-11-17: nk_cli.py reports the package PASS line before it has finished (it
@@ -2702,6 +3112,7 @@ static void test_pass_then_failed_exit_is_not_complete(void) {
     assert(session.is_failed);
     assert(!session.is_complete);
     assert(session.current_stage == PACKAGE_BUILD_STAGE_FAILED);
+    assert(strstr(session.failure_boundary, "during package (exit 3)") != NULL);
     (void)nk_remove_utf8(session.progress_file_path);
 }
 
@@ -3316,6 +3727,30 @@ static void test_prerequisite_fetch_refuses_a_running_session(void) {
 int main(int argc, char *argv[]) {
     if (argc == 2 && strcmp(argv[1], "--child-exit-zero") == 0) return 0;
     if (argc == 2 && strcmp(argv[1], "--child-exit-three") == 0) return 3;
+    static const char *const failed_build_modes[] = {
+        "--interrupted-build", "--reported-failure", "--disk-full-build",
+        "--errno-28-build", "--disk-full-oserror-build", "--disk-full-make-build",
+        "--disk-full-period-build", "--disk-full-warning-build",
+        "--disk-full-warning-last-build", "--disk-full-filename-build",
+        "--disk-full-error-path-build", "--disk-full-winerror-build",
+        "--disk-full-make-stop-build", "--disk-full-localized-build",
+        "--disk-full-helper-code-build", "--disk-full-continuing-build",
+        "--disk-full-cut-tail-build", "--winerror-112-build",
+        "--disk-full-warning-name-build", "--disk-full-localized-winerror-build",
+        "--disk-full-two-names-build", "--disk-full-hash-error-build",
+        "--disk-full-hash-error-phrase-build", "--disk-full-word-after-build",
+        "--disk-full-ignored-build", "--disk-full-localized-warning-build",
+        "--disk-full-open-quote-build", "--disk-full-open-quote-colon-build"
+    };
+    if (argc > 2) {
+        for (size_t m = 0u; m < sizeof(failed_build_modes) / sizeof(failed_build_modes[0]); ++m) {
+            if (strcmp(argv[1], failed_build_modes[m]) == 0) return run_failed_build(argc, argv);
+        }
+    }
+    if (argc > 2 && (strcmp(argv[1], "--typed-disk-full-build") == 0 ||
+                     strcmp(argv[1], "--pass-then-exit-three-build") == 0)) {
+        return run_one_event_build(argc, argv);
+    }
     if (argc > 2 && strcmp(argv[1], "--build-speed-probe") == 0) {
         return run_build_speed_probe(argc, argv);
     }
@@ -3362,6 +3797,9 @@ int main(int argc, char *argv[]) {
     test_state_machine_transitions();
     test_clean_exit_without_completion_is_a_failure();
     test_poll_ends_a_session_whose_child_was_already_reaped();
+    test_failed_build_reason();
+    test_reused_session_forgets_the_last_failure();
+    test_failure_code_is_typed();
     test_pass_then_failed_exit_is_not_complete();
     test_install_complete_is_not_a_package_build();
     test_long_progress_lines_are_consumed();
@@ -3378,7 +3816,7 @@ int main(int argc, char *argv[]) {
     test_compiler_failure_reason_reaches_the_player_whole();
     test_event_names_are_read_whole();
     test_counted_warning_stays_in_the_log();
-    test_failed_exit_reason_is_the_logs_whole_last_line();
+    test_failed_exit_reason_comes_from_progress();
     test_python_candidate_validation();
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
     test_python_versioned_names();

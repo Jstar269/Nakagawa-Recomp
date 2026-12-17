@@ -978,6 +978,13 @@ have_image:;
         driver_run_teardown();
         return SR_HEADLESS_ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE;
     }
+    /* The display offers no picture mode the game window can show the game, its pause menu and
+     * its HUD in (#4545): gui_init named the stop, and no other window is taken in its place, so
+     * the run ends here, before the game's first instruction, with a failure status. */
+    if (gui_requested && gui_display_refused()) {
+        driver_run_teardown();
+        return driver_run_end(2, "the display offers no picture mode the game window can use");
+    }
     /* An acceptance launch ends the scheduler once its requested frames were presented; a
      * quit or a finished GE capture ends it the same way, at a scheduler boundary. */
     if (use_sched) {

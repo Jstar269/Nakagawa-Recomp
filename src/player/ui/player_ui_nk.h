@@ -975,6 +975,8 @@ typedef struct {
     /* Opt-in cover art (#2632): off by default, plus formatted cache size shown
        under Settings > Build tools and cache. */
     bool download_cover_art;
+    const char *shared_cache_size;
+    const char *tools_size;
     const char *cover_art_cache_size;
     /* Cheats (#2639): the stored switch, off by default. */
     bool cheats;
@@ -1571,6 +1573,7 @@ enum {
     PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN_CANCEL = 0x45B3u, /* its CANCEL */
     PLAYER_UI_ID_ACHIEVEMENTS_CONSENT_TEXT = 0x45B4u, /* RA's consent card: its scrolling text */
     PLAYER_UI_ID_ACHIEVEMENTS_AGREE = 0x45B5u,        /* RA's card: AGREE AND TURN ON */
+    PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT = 0x45C0u,  /* the Online play card's scrolling text */
     PLAYER_UI_ID_SETTINGS_CHEAT_DB = 0x45B6u,
     PLAYER_UI_ID_CHEAT_DB_DOWNLOAD = 0x45B7u,
     PLAYER_UI_ID_CHEAT_DB_IMPORT = 0x45B8u,
@@ -1655,6 +1658,9 @@ bool nk_ui_router_pop(NkUiRouter *router);
 bool nk_ui_router_handle_event(NkUiRouter *router, const NkUiEvent *event);
 PlayerUiRoute nk_ui_router_current(const NkUiRouter *router);
 size_t nk_ui_router_depth(const NkUiRouter *router);
+/* Moves whenever the current route changes (replace to another route, push, pop): a reply to a
+   file picker is used only if it has not moved since the picker was asked for. */
+unsigned nk_ui_router_generation(const NkUiRouter *router);
 void nk_ui_router_set_focus(NkUiRouter *router, NkUiId id);
 NkUiId nk_ui_router_take_focus_restore(NkUiRouter *router);
 
@@ -2068,6 +2074,9 @@ bool player_ui_nk_find_open(const PlayerUiNk *player);
 /* A pick belongs to the Saves card that opened it, through both Add questions. */
 bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app);
 void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app);
+/* Where the player is in its screens, for a file picker's request to remember (0 with no
+   launcher): it moves on every change of route. See player_app_pick_begin. */
+unsigned player_ui_nk_nav_serial(const PlayerUiNk *player);
 /* RetroAchievements' SIGN IN (#1316): hands the sign-in form's username and password to the one
    sign-in request (player_ui_sign_in_take: the form's password is wiped whatever the result). */
 bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t username_cap,
@@ -2097,6 +2106,9 @@ unsigned player_ui_nk_test_focus(const PlayerUiNk *player);
 /* Test only: where that control is by the last layout, in logical px; false when nothing
    is focused or it was not laid out. A mouse walk clicks where a control is drawn. */
 bool player_ui_nk_test_focus_rect(const PlayerUiNk *player, NkUiRect *rect);
+/* The window point at the centre of control `id` by the last frame's layout, as a scripted
+   mouse event takes it. False when the control's centre is outside the window. */
+bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, float *x, float *y);
 /* Test only: what the nickname editor holds and its count ("12 / 32 bytes") in
    count, or NULL (and "") while it is closed. */
 const char *player_ui_nk_test_nickname(const PlayerUiNk *player, char *count, size_t cap);

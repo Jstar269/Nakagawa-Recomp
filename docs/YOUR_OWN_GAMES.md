@@ -313,6 +313,9 @@ On a game's page, inherited values are shown as `Library (value)` in muted text 
 Ace-only options carry a tag; options that cannot apply as the page stands stay visible but dimmed, with the reason
 in the panel. A game's **Texture pack folder** and **Remove texture pack** rows are the last rows of Picture.
 
+**Widescreen** shows more of a game's 3D scene on a screen wider than 16:9. Objects a game skips off screen can pop
+in at the edges. With **Smooth motion** on, Widescreen is unavailable.
+
 To speed up silent disc reads, open **Advanced > Loading speed** and choose **Automatic**. Choose it on the library
 page for all games or on a game's page for that game. Enhanced and Ace can both use it. Loading speed defaults
 to **Off**. Older game packages keep their other enhancements and need a rebuild to use Automatic.
@@ -541,7 +544,9 @@ any command with `--help` for its exact options. The runtime's environment switc
   Open the player there with `nakagawa_player.exe --user-data-root=<dir>`. Its library, packages, settings,
   logs and saves then stay in that folder (settings in `config`, saves in `saves`).
 - **Machine-readable output.** Commands that accept `--json` can print their results as JSON. `build-package`
-  can send progress events as JSON, to stdout or to a file, with `--progress-json [FILE]`.
+  can send progress events as JSON, to stdout or to a file, with `--progress-json [FILE]`. A failure event
+  for a package that did not fit on the drive carries `"code": "PACKAGE_DISK_FULL"`. The player says the disk is
+  full only from that field, never from the words of a message.
 - **Exit status.** Command-line argument parsing errors return `2`.
   - `inspect` returns `0` for a supported disc, `1` on an inspection error, and `2` if inspection completes
     but the disc is unsupported. An unsupported result shows `supported: false` with `--json`.

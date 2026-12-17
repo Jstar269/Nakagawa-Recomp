@@ -138,7 +138,8 @@ struct NkUi {
     bool pointer_hover;
     bool pointer_sent;          /* this frame's events already told Clay */
     NkUiId hover_id;
-    float press_travel;         /* how far a held pointer has scrolled since the press */
+    float press_x;              /* where the pointer went down, to tell a drag from a click */
+    float press_y;
     /* Scroll containers: the ones this frame opens, the ones the last layout
        held (Clay's scrolling and the wheel work on those), the innermost one
        open now, the wheel notches this frame's events gave them, and whether
@@ -351,9 +352,15 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
             ui->pointer_hover = true;
             nk_ui_send_pointer(ui);
             focused = press || release ? nk_ui_pointer_target(ui) : 0u;
+            if (!press && !release && event->down && ui->pointer_press_id != 0u &&
+                hypotf(event->x - ui->press_x, event->y - ui->press_y) > NK_UI_DRAG_SLOP) {
+                /* The pointer moved far enough while held: a drag, never a click. */
+                ui->pointer_press_id = 0u;
+            }
             if (press) {
                 ui->pointer_press_id = focused;
-                ui->press_travel = 0.0f;
+                ui->press_x = event->x;
+                ui->press_y = event->y;
                 if (focused != 0u && nk_ui_focus_set(ui->focus_graph, focused)) {
                     nk_ui_bind_activations(ui, i, focused);
                     ui->focused = focused;
@@ -721,17 +728,13 @@ void nk_ui_begin(NkUi *ui, double now_s) {
                                                ui->wheel_notches * NK_UI_WHEEL_NOTCH_PX,
                                                (float)ui->frame_delta_s, by_player);
         ui->scroll_moving = moved > 0.0f;
+        /* The page's own scrolling (a focus ring brought into view under a press) is not the
+           pointer's travel: a drag is the pointer moving past NK_UI_DRAG_SLOP while held. */
         ui->wheel_notches = 0.0f;
         ui->player_scrolled_count = 0u;
         for (laid = 0u; laid < ui->laid_count && laid < NK_UI_SCROLL_MAX; ++laid) {
             if (by_player[laid] > 0.01f) {
                 ui->player_scrolled[ui->player_scrolled_count++] = ui->laid_ids[laid];
-            }
-        }
-        if (ui->pointer_down) {
-            ui->press_travel += moved;
-            if (ui->press_travel > NK_UI_DRAG_SLOP) {
-                ui->pointer_press_id = 0u;
             }
         }
         /* Focus that moved into a scroll container brings its control into view. */
