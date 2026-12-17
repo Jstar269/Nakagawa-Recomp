@@ -2945,6 +2945,30 @@ static void player_ui_developer_log_apply(PlayerApp *app, PlayerUiDeveloperLogOp
     }
 }
 
+/* Whether the action's title_index is a position in the library list (#4555): the actions
+   the library, title page, Remove, Stop and queue controls raise for one game. Every other
+   action's title_index is unused or means something else (a settings part, a controller slot),
+   and the error card's report actions find their game from the error itself. */
+static bool player_ui_action_names_game(const PlayerUiAction *action) {
+    switch (action->kind) {
+        case PLAYER_UI_ACTION_PRIMARY:
+        case PLAYER_UI_ACTION_OPEN_SAVE_FOLDER:
+        case PLAYER_UI_ACTION_REMOVE_CONFIRM:
+        case PLAYER_UI_ACTION_REPORT_PROBLEM:
+        case PLAYER_UI_ACTION_CHECK_INPUT_AGAIN:
+        case PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER:
+        case PLAYER_UI_ACTION_HIDE_FONT_NOTE:
+            return true;
+        case PLAYER_UI_ACTION_QUEUE:
+            return (PlayerUiQueueOp)action->primary != PLAYER_UI_QUEUE_RESUME &&
+                   (PlayerUiQueueOp)action->primary != PLAYER_UI_QUEUE_PAUSE;
+        case PLAYER_UI_ACTION_REBUILD:
+            return (PlayerUiRebuildOp)action->primary == PLAYER_UI_REBUILD_TITLE;
+        default:
+            return false;
+    }
+}
+
 static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
                                      const PlayerUiAction *action) {
     int index;
@@ -6039,6 +6063,10 @@ struct PlayerRun {
     PlayerUiAction expose_action;
     unsigned expose_flow_serial;
     char expose_enhanced_disc[PLAYER_DISC_ID_KEY_LEN];
+    /* The game a held action names (#4555), by disc ID and image: the list can change
+       before the frame loop applies the action. Empty when the action names no game. */
+    char expose_action_disc[NK_MAX_DISC_ID_LEN];
+    char expose_action_image[NK_MAX_PATH];
     bool expose_action_pending;
     /* Entries at or after this index were not loaded from library.json: they are
        the bundled demo samples (or prepared showcase demos). */
@@ -8902,6 +8930,14 @@ static void player_redraw_from_expose(PlayerRun *run) {
     if (action.kind != PLAYER_UI_ACTION_NONE) {
         run->expose_action = action;
         run->expose_action_pending = true;
+        run->expose_action_disc[0] = '\0';
+        run->expose_action_image[0] = '\0';
+        if (player_ui_action_names_game(&action) && action.title_index < (size_t)app->game_count) {
+            const GameRecord *game = &app->games[action.title_index];
+            snprintf(run->expose_action_disc, sizeof(run->expose_action_disc), "%s", game->disc_id);
+            snprintf(run->expose_action_image, sizeof(run->expose_action_image), "%s",
+                     game->iso_path);
+        }
     }
     redrawing = false;
 }
@@ -8920,6 +8956,35 @@ static bool player_expose_action_current(const PlayerRun *run) {
                    strcmp(run->app.enhanced_page_disc, run->expose_enhanced_disc) == 0;
         default:
             return true;
+    }
+}
+
+/* The library can change between the redraw and the frame that applies its action, so a
+   position the redraw drew is no longer the game it named (#4555). The game is found again
+   by its disc ID and image; false when it is gone. */
+static bool player_expose_action_find_game(PlayerRun *run) {
+    if (!player_ui_action_names_game(&run->expose_action)) return true;
+    int index = run->expose_action_disc[0]
+        ? player_app_find_game_by_image(&run->app, run->expose_action_disc,
+                                        run->expose_action_image)
+        : -1;
+    if (index < 0) return false;
+    run->expose_action.title_index = (size_t)index;
+    return true;
+}
+
+/* Applies the action the expose redraw held, unless what it was drawn for is gone. */
+static void player_apply_expose_action(PlayerRun *run) {
+    if (!player_expose_action_current(run)) {
+        player_dev_log_add(&run->app, "ui",
+                           "dropped a held Enhanced options choice: its page is gone");
+        player_ui_test_report_held_action_dropped(run->expose_enhanced_disc);
+    } else if (!player_expose_action_find_game(run)) {
+        player_dev_log_add(&run->app, "ui", "dropped a held action: its game %s left the library",
+                           run->expose_action_disc[0] ? run->expose_action_disc : "(unknown)");
+        player_ui_test_report_held_action_dropped(run->expose_action_disc);
+    } else {
+        player_ui_nk_apply_action(run, &run->app, &run->expose_action);
     }
 }
 
@@ -9418,8 +9483,7 @@ static void player_frame_render(PlayerRun *run) {
     player_ui_test_begin_frame(&run->ui_test, run->window, app);
     if (run->expose_action_pending) {
         run->expose_action_pending = false;
-        if (player_expose_action_current(run))
-            player_ui_nk_apply_action(run, app, &run->expose_action);
+        player_apply_expose_action(run);
     }
     if (player_run_pace(run, 0u).draw)
         player_render_active_ui(run, run->next_ui, app, run->renderer, run->window);
