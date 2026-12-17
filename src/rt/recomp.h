@@ -2626,6 +2626,10 @@ void     gui_init(const char *title);
  * to open or it is open; 0 when the named channel cannot be used. It opens no network connection. */
 int      gui_guest_memory_channel_install(void);
 int      gui_on(void);
+/* 1 when gui_init refused the display the game window would open on: it offers no picture mode
+ * the window can show the game, its pause menu and its HUD in (#4545). gui_init named the stop
+ * (DISPLAY_UNSUPPORTED and its stop event); the driver then ends the run before the game starts. */
+int      gui_display_refused(void);
 int      gui_interactive(void);                  /* 1 when a person is at a real window: not offscreen, headless or acceptance */
 /* 1 when a system dialog (the message dialog, the savedata list) should wait on a person: one is
  * at a visible window that can draw it (dialog_ui.h dialog_ui_wanted; SR_DIALOG_UI). 0 in a
