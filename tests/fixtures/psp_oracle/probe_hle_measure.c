@@ -4145,8 +4145,9 @@ static int hle_pdp_measure_thread(SceSize args, void *argp)
 
     hle_pdp_in_group(w);
 
-    /* Every path that made the Create request leaves the group before the teardown: the rows
-       the group part did not write are SKIP 1, then the leave row. */
+    /* Every path that returns here after the Create request leaves the group before the
+       teardown: the rows the group part did not write are SKIP 1, then the leave row. A worker
+       the watchdog ends never gets here; the teardown worker still runs. */
     hle_pdp_skip_to(HLE_PDP_MEASURE_ROWS - 1u, HLE_PDP_SKIP_SETUP);
     hle_step("pdp-leave");
     hle_pdp_arm();
