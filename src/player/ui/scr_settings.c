@@ -861,6 +861,7 @@ static void settings_accessibility(NkUi *ui, const PlayerUiSettingsModel *model,
    one, and a pointer picks any value. A row that cannot apply stays in the walk, dimmed and
    inert, so the panel can say why. The rows and the two pinned controls keep the shared
    PLAYER_UI_ID_* ids; the ids below are the page's own parts. */
+#define SET_ID_ONLINE_ROWS SET_ID(0x000560u) /* the Online page's scrolling rows */
 #define SET_ID_ENHANCED_TABS SET_ID(0x000520u)
 #define SET_ID_ENHANCED_TABS_SPAN 0x10u
 #define SET_ID_ENHANCED_PAGE SET_ID(0x000540u)
@@ -2557,7 +2558,15 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 online_play_host_in_sentence = true;
             }
         }
-        if (scr_wizard_box_begin(ui, 0u)) {
+        /* The rows scroll in their own box between the title and BACK, as a consent card's text
+           does (settings_consent_text_max), so BACK stays in the card's foot at every window and
+           text size however many rows the page has, and focus on a row scrolls the box, not
+           the card. */
+        NkUiLayout rows_scroll = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 0.0f);
+        rows_scroll.height.max = settings_consent_text_max(ui, SET_ID_ONLINE_ROWS, height);
+        rows_scroll.scroll = true;
+        const bool rows_open = nk_ui_begin_container(ui, SET_ID_ONLINE_ROWS, &rows_scroll, NULL);
+        if (rows_open && scr_wizard_box_begin(ui, 0u)) {
             /* Discord status shows when this build can show it, or while it is stored On
                (so it can be turned off), as the Online mode row does (#2007). */
             bool discord_row = model->discord_available || model->discord_presence;
@@ -2715,6 +2724,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             }
             nk_ui_end_container(ui);
         }
+        if (rows_open) nk_ui_end_container(ui); /* SET_ID_ONLINE_ROWS */
         {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                          NK_UI_SPACE_3);
