@@ -10044,6 +10044,7 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
         if (list.items[i].installed) app->prerequisites.item_count++;
     }
     app->requested_open_path[0] = '\0';
+    player_app_close_license_document(app);
     player_app_set_view(app, VIEW_PREREQ_ABOUT);
     return true;
 }
@@ -10077,6 +10078,240 @@ bool player_app_request_license_folder(PlayerApp *app) {
                  nk_platform_path_separator(), nk_platform_path_separator());
     if (n < 0 || (size_t)n >= sizeof(path)) return false;
     return player_app_request_open_folder(app, path);
+}
+
+const char *player_license_document_filename(PlayerLicenseDocument doc) {
+    switch (doc) {
+        case PLAYER_LICENSE_DOC_LICENSE: return "LICENSE";
+        case PLAYER_LICENSE_DOC_NOTICE: return "NOTICE.md";
+        case PLAYER_LICENSE_DOC_CREDITS: return "CREDITS.md";
+        case PLAYER_LICENSE_DOC_COUNT:
+        default: return NULL;
+    }
+}
+
+static bool player_try_license_candidate(const char *candidate, char *out_path, size_t out_size) {
+    if (!candidate || !candidate[0] || !nk_platform_file_exists(candidate)) return false;
+    if (out_path && out_size > 0u) {
+        int n = snprintf(out_path, out_size, "%s", candidate);
+        if (n <= 0 || (size_t)n >= out_size) {
+            out_path[0] = '\0';
+            return false;
+        }
+    }
+    return true;
+}
+
+static size_t player_trim_trailing_seps(const char *path) {
+    size_t len = path ? strlen(path) : 0u;
+    while (len > 1u && (path[len - 1u] == '/' || path[len - 1u] == '\\')) {
+        len--;
+    }
+    return len;
+}
+
+bool player_app_bundled_license_path(const PlayerApp *app, PlayerLicenseDocument doc,
+                                     char *out_path, size_t out_size) {
+    const char *filename = player_license_document_filename(doc);
+    char sep = nk_platform_path_separator();
+    char bundled[NK_MAX_PATH];
+    char candidate[NK_MAX_PATH];
+    if (out_path && out_size > 0u) out_path[0] = '\0';
+    if (!filename) return false;
+    /* Android APK unpacks app/assets/licenses/{LICENSE,NOTICE.md,CREDITS.md} into
+       nk_platform_get_bundled_files_dir(). */
+    if (nk_platform_get_bundled_files_dir(bundled, sizeof(bundled)) && bundled[0]) {
+        size_t blen = player_trim_trailing_seps(bundled);
+        int n = snprintf(candidate, sizeof(candidate), "%.*s%cassets%clicenses%c%s",
+                         (int)blen, bundled, sep, sep, sep, filename);
+        if (n > 0 && (size_t)n < sizeof(candidate) &&
+            player_try_license_candidate(candidate, out_path, out_size)) {
+            return true;
+        }
+    }
+    if (app && app->install_root[0]) {
+        size_t rlen = player_trim_trailing_seps(app->install_root);
+        int n = snprintf(candidate, sizeof(candidate), "%.*s%cassets%clicenses%c%s",
+                         (int)rlen, app->install_root, sep, sep, sep, filename);
+        if (n > 0 && (size_t)n < sizeof(candidate) &&
+            player_try_license_candidate(candidate, out_path, out_size)) {
+            return true;
+        }
+        n = snprintf(candidate, sizeof(candidate), "%.*s%c%s",
+                     (int)rlen, app->install_root, sep, filename);
+        if (n > 0 && (size_t)n < sizeof(candidate) &&
+            player_try_license_candidate(candidate, out_path, out_size)) {
+            return true;
+        }
+        /* Desktop release ZIP / Setup.exe: bin/nakagawa_player alongside ../LICENSE. */
+        n = snprintf(candidate, sizeof(candidate), "%.*s%c..%c%s",
+                     (int)rlen, app->install_root, sep, sep, filename);
+        if (n > 0 && (size_t)n < sizeof(candidate) &&
+            player_try_license_candidate(candidate, out_path, out_size)) {
+            return true;
+        }
+        /* Source-tree build: build/<target>/nakagawa_player two levels under repo root. */
+        n = snprintf(candidate, sizeof(candidate), "%.*s%c..%c..%c%s",
+                     (int)rlen, app->install_root, sep, sep, sep, filename);
+        if (n > 0 && (size_t)n < sizeof(candidate) &&
+            player_try_license_candidate(candidate, out_path, out_size)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void player_free_license_doc_buffers(PlayerApp *app) {
+    if (!app) return;
+    free(app->license_doc.text);
+    free(app->license_doc.lines);
+    app->license_doc.text = NULL;
+    app->license_doc.lines = NULL;
+    app->license_doc.line_count = 0u;
+}
+
+void player_app_close_license_document(PlayerApp *app) {
+    if (!app) return;
+    player_free_license_doc_buffers(app);
+    app->license_doc.open = false;
+}
+
+bool player_app_open_license_document(PlayerApp *app, PlayerLicenseDocument doc) {
+    enum { MAX_DOC_BYTES = 262144u, WRAP_COLS = 88u };
+    char path[NK_MAX_PATH];
+    FILE *file;
+    char *raw = NULL;
+    size_t raw_len = 0u;
+    size_t raw_cap = 0u;
+    char *out = NULL;
+    size_t out_len = 0u;
+    const char **lines = NULL;
+    size_t line_count = 0u;
+    size_t line_cap = 0u;
+    if (!app) return false;
+    if (!player_app_bundled_license_path(app, doc, path, sizeof(path))) return false;
+    file = nk_platform_open_regular_file(path);
+    if (!file) return false;
+    for (;;) {
+        char chunk[4096];
+        size_t got = fread(chunk, 1u, sizeof(chunk), file);
+        if (got == 0u) break;
+        if (raw_len + got > (size_t)MAX_DOC_BYTES) {
+            got = (size_t)MAX_DOC_BYTES - raw_len;
+        }
+        if (got > 0u) {
+            if (raw_len + got + 1u > raw_cap) {
+                size_t next_cap = raw_cap ? raw_cap * 2u : 8192u;
+                char *grown;
+                while (next_cap < raw_len + got + 1u) next_cap *= 2u;
+                grown = (char *)realloc(raw, next_cap);
+                if (!grown) {
+                    free(raw);
+                    fclose(file);
+                    return false;
+                }
+                raw = grown;
+                raw_cap = next_cap;
+            }
+            memcpy(raw + raw_len, chunk, got);
+            raw_len += got;
+        }
+        if (raw_len >= (size_t)MAX_DOC_BYTES) break;
+    }
+    fclose(file);
+    if (!raw) {
+        raw = (char *)calloc(1u, 1u);
+        if (!raw) return false;
+    } else {
+        raw[raw_len] = '\0';
+    }
+    /* Allocate output buffer with room for NUL terminators added by line wrapping. */
+    out = (char *)malloc(raw_len * 2u + 2u);
+    if (!out) {
+        free(raw);
+        return false;
+    }
+    line_cap = 128u;
+    lines = (const char **)malloc(line_cap * sizeof(const char *));
+    if (!lines) {
+        free(out);
+        free(raw);
+        return false;
+    }
+    {
+        size_t pos = 0u;
+        /* Skip UTF-8 BOM if present. */
+        if (raw_len >= 3u && (unsigned char)raw[0] == 0xEFu &&
+            (unsigned char)raw[1] == 0xBBu && (unsigned char)raw[2] == 0xBFu) {
+            pos = 3u;
+        }
+        while (pos <= raw_len) {
+            size_t line_start = pos;
+            size_t line_end = pos;
+            while (line_end < raw_len && raw[line_end] != '\n' && raw[line_end] != '\r') {
+                line_end++;
+            }
+            size_t seg = line_start;
+            do {
+                size_t rem = line_end - seg;
+                size_t take = rem;
+                if (take > (size_t)WRAP_COLS) {
+                    size_t cut = (size_t)WRAP_COLS;
+                    /* Back off to a word boundary when one exists after column 24. */
+                    while (cut > 24u && raw[seg + cut] != ' ' && raw[seg + cut] != '\t') {
+                        cut--;
+                    }
+                    if (raw[seg + cut] == ' ' || raw[seg + cut] == '\t') {
+                        take = cut;
+                    } else {
+                        /* Avoid splitting inside a UTF-8 continuation byte. */
+                        cut = (size_t)WRAP_COLS;
+                        while (cut > 1u && (((unsigned char)raw[seg + cut]) & 0xC0u) == 0x80u) {
+                            cut--;
+                        }
+                        take = cut;
+                    }
+                }
+                if (line_count == line_cap) {
+                    size_t next_cap = line_cap * 2u;
+                    const char **grown = (const char **)realloc(lines,
+                                                                next_cap * sizeof(const char *));
+                    if (!grown) {
+                        free(lines);
+                        free(out);
+                        free(raw);
+                        return false;
+                    }
+                    lines = grown;
+                    line_cap = next_cap;
+                }
+                lines[line_count++] = out + out_len;
+                for (size_t k = 0u; k < take; ++k) {
+                    char c = raw[seg + k];
+                    out[out_len++] = (c == '\0' || c == '\t') ? ' ' : c;
+                }
+                out[out_len++] = '\0';
+                seg += take;
+                while (seg < line_end && (raw[seg] == ' ' || raw[seg] == '\t')) {
+                    seg++;
+                }
+            } while (seg < line_end);
+            if (line_end >= raw_len) break;
+            pos = line_end + 1u;
+            if (raw[line_end] == '\r' && pos < raw_len && raw[pos] == '\n') {
+                pos++;
+            }
+        }
+    }
+    free(raw);
+    player_free_license_doc_buffers(app);
+    app->license_doc.text = out;
+    app->license_doc.lines = lines;
+    app->license_doc.line_count = line_count;
+    app->license_doc.kind = (int)doc;
+    app->license_doc.open = true;
+    player_app_set_view(app, VIEW_PREREQ_ABOUT);
+    return true;
 }
 
 bool player_app_request_user_folder(PlayerApp *app, NkPathType kind) {

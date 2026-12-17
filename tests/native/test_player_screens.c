@@ -5629,6 +5629,161 @@ static void test_settings_pages(void) {
               strstr(dump, "also allows later versions;") != NULL,
           "the notices list the downloaded tools and the program's licence: GNU GPL version 3, "
           "with later versions allowed only for its own code");
+    /* #4642: the notices page offers the bundled project documents (LICENSE, NOTICE.md,
+       CREDITS.md) on Android and on desktop even with no downloaded tools, and opens each in
+       the in-app text viewer; when tools exist, Open licence texts stays as before. */
+    {
+        static const struct {
+            NkHostKind host;
+            bool with_tools;
+            const char *name;
+        } hosts[] = {
+            {NK_HOST_ANDROID, false, "Android with no tools"},
+            {NK_HOST_WINDOWS, false, "desktop with no tools"},
+            {NK_HOST_WINDOWS, true, "desktop with tools"}
+        };
+        static const struct {
+            PlayerUiLicenseDoc doc;
+            NkUiId button_id;
+            PlayerUiSettingsOp expected_op;
+            const char *button_label;
+            const char *title_label;
+            const char *sample_line;
+        } docs[PLAYER_UI_LICENSE_DOC_COUNT] = {
+            {PLAYER_UI_LICENSE_DOC_LICENSE, PLAYER_UI_ID_SETTINGS_DOC_LICENSE,
+             PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE, "\"LICENCE\"", "\"Licence\"",
+             "GNU GENERAL PUBLIC LICENSE"},
+            {PLAYER_UI_LICENSE_DOC_NOTICE, PLAYER_UI_ID_SETTINGS_DOC_NOTICE,
+             PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE, "\"NOTICES\"", "\"Notices\"",
+             "Nakagawa Recomp third-party notices"},
+            {PLAYER_UI_LICENSE_DOC_CREDITS, PLAYER_UI_ID_SETTINGS_DOC_CREDITS,
+             PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS, "\"CREDITS\"", "\"Credits\"",
+             "Nakagawa Recomp credits"}
+        };
+        for (size_t h = 0u; h < sizeof(hosts) / sizeof(hosts[0]); ++h) {
+            PlayerUiSettingsModel model;
+            NkUiConfig config;
+            NkUi *ui;
+            memset(&model, 0, sizeof(model));
+            model.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
+            model.host = hosts[h].host;
+            model.logical_width = 1280.0f;
+            model.logical_height = 720.0f;
+            if (hosts[h].with_tools) {
+                model.tools[0] = "synthetic-compiler 14.2 · GPL-3.0-or-later";
+                model.tool_count = 1u;
+            }
+            for (size_t d = 0u; d < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++d) {
+                model.bundled_license_docs[d] = true;
+            }
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "notices bundled-docs ui created");
+            if (ui != NULL) {
+                set_test_viewport(ui, 1280, 720);
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                (void)end_frame(ui);
+                (void)dump_frame(ui, dump, sizeof(dump));
+                for (size_t d = 0u; d < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++d) {
+                    CHECK(strstr(dump, docs[d].button_label) != NULL,
+                          "notices page lists each bundled project document");
+                }
+                if (hosts[h].with_tools) {
+                    CHECK(strstr(dump, "\"OPEN LICENCE TEXTS\"") != NULL,
+                          "notices page keeps Open licence texts when tools exist");
+                } else {
+                    CHECK(strstr(dump, "\"OPEN LICENCE TEXTS\"") == NULL,
+                          "notices page hides Open licence texts when no tools are downloaded");
+                }
+                nk_ui_destroy(ui);
+            }
+            for (size_t d = 0u; d < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++d) {
+                NkUiEvent activate;
+                PlayerUiAction act;
+                ui = screen_ui_create(&config);
+                CHECK(ui != NULL, "notices doc-activate ui created");
+                if (ui == NULL) continue;
+                set_test_viewport(ui, 1280, 720);
+                nk_ui_focus(ui, docs[d].button_id);
+                memset(&activate, 0, sizeof(activate));
+                activate.type = NK_UI_EV_ACTIVATE;
+                activate.down = true;
+                nk_ui_push_event(ui, &activate);
+                nk_ui_begin(ui, 0.0);
+                act = player_ui_screen_settings(ui, &model);
+                (void)end_frame(ui);
+                CHECK(act.kind == PLAYER_UI_ACTION_SETTINGS &&
+                          (PlayerUiSettingsOp)act.primary == docs[d].expected_op,
+                      "activating a bundled document button requests opening it");
+                nk_ui_destroy(ui);
+            }
+            if (hosts[h].with_tools) {
+                NkUiEvent activate;
+                PlayerUiAction act;
+                ui = screen_ui_create(&config);
+                if (ui != NULL) {
+                    set_test_viewport(ui, 1280, 720);
+                    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_LICENSE_TEXTS);
+                    memset(&activate, 0, sizeof(activate));
+                    activate.type = NK_UI_EV_ACTIVATE;
+                    activate.down = true;
+                    nk_ui_push_event(ui, &activate);
+                    nk_ui_begin(ui, 0.0);
+                    act = player_ui_screen_settings(ui, &model);
+                    (void)end_frame(ui);
+                    CHECK(act.kind == PLAYER_UI_ACTION_SETTINGS &&
+                              (PlayerUiSettingsOp)act.primary ==
+                                  PLAYER_UI_SETTINGS_OPEN_LICENSE_TEXTS,
+                          "Open licence texts still opens the tools notices folder when tools exist");
+                    nk_ui_destroy(ui);
+                }
+            }
+            (void)hosts[h].name;
+        }
+        /* In-app viewer renders each bundled document's title and lines, and Back leaves it. */
+        for (size_t d = 0u; d < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++d) {
+            const char *lines[2];
+            PlayerUiSettingsModel model;
+            NkUiConfig config;
+            NkUiEvent activate;
+            NkUi *ui;
+            PlayerUiAction act;
+            lines[0] = docs[d].sample_line;
+            lines[1] = "Second line of bundled document.";
+            memset(&model, 0, sizeof(model));
+            model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+            model.host = NK_HOST_ANDROID;
+            model.license_doc_kind = docs[d].doc;
+            model.license_doc_lines = lines;
+            model.license_doc_line_count = 2u;
+            model.logical_width = 1280.0f;
+            model.logical_height = 720.0f;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "license doc viewer ui created");
+            if (ui == NULL) continue;
+            set_test_viewport(ui, 1280, 720);
+            nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_BACK);
+            memset(&activate, 0, sizeof(activate));
+            activate.type = NK_UI_EV_ACTIVATE;
+            activate.down = true;
+            nk_ui_push_event(ui, &activate);
+            nk_ui_begin(ui, 0.0);
+            act = player_ui_screen_settings(ui, &model);
+            (void)end_frame(ui);
+            (void)dump_frame(ui, dump, sizeof(dump));
+            CHECK(strstr(dump, docs[d].title_label) != NULL &&
+                      strstr(dump, docs[d].sample_line) != NULL,
+                  "in-app document viewer displays the document title and text");
+            CHECK(act.kind == PLAYER_UI_ACTION_SETTINGS &&
+                      (PlayerUiSettingsOp)act.primary == PLAYER_UI_SETTINGS_BACK,
+                  "Back leaves the in-app document viewer");
+            nk_ui_destroy(ui);
+        }
+    }
     /* The About page's licence card: the program is GNU GPL version 3. The maintainer decided on
        2026-12-16 (#4754) that the detail (two included parts are version 3 only, Nakagawa's own
        code also allows later versions) lives in the linked notices and NOTICE.md, not on the

@@ -3519,7 +3519,19 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     case PLAYER_UI_SETTINGS_PAGE_ACE:
         settings_ace(ui, model, inner, height, result);
         break;
-    case PLAYER_UI_SETTINGS_PAGE_NOTICES:
+    case PLAYER_UI_SETTINGS_PAGE_NOTICES: {
+        static const struct {
+            NkUiId id;
+            const char *label;
+            PlayerUiSettingsOp op;
+        } docs[PLAYER_UI_LICENSE_DOC_COUNT] = {
+            {PLAYER_UI_ID_SETTINGS_DOC_LICENSE, NK_UI_STR(SETTINGS_DOC_LICENCE),
+             PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE},
+            {PLAYER_UI_ID_SETTINGS_DOC_NOTICE, NK_UI_STR(SETTINGS_DOC_NOTICES),
+             PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE},
+            {PLAYER_UI_ID_SETTINGS_DOC_CREDITS, NK_UI_STR(SETTINGS_DOC_CREDITS),
+             PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS}
+        };
         scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_THIRD_PARTY_NOTICES), theme->accent_dark);
         nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_BUILD_TOOLS_AND_THEIR_LICENCES), NK_UI_TYPE_TITLE,
                         theme->paper);
@@ -3543,20 +3555,120 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                          NK_UI_SPACE_3);
+            NkUiFlowRow flow;
             row.padding_top = NK_UI_SPACE_1;
-            if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), NK_UI_BUTTON_PRIMARY)) {
+            if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
+                nk_ui_flow_item(ui, &flow,
+                                nk_ui_button_width(ui, NK_UI_STR(SETTINGS_BACK), NK_UI_BUTTON_PRIMARY));
+                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
+                                 NK_UI_BUTTON_PRIMARY)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_BACK);
                 }
-                if (model->tool_count > 0u &&
-                    nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_LICENSE_TEXTS, NK_UI_STR(SETTINGS_OPEN_LICENCE_TEXTS),
-                                 0u)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_OPEN_LICENSE_TEXTS);
+                if (model->tool_count > 0u) {
+                    nk_ui_flow_item(ui, &flow,
+                                    nk_ui_button_width(ui, NK_UI_STR(SETTINGS_OPEN_LICENCE_TEXTS), 0u));
+                    if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_LICENSE_TEXTS,
+                                     NK_UI_STR(SETTINGS_OPEN_LICENCE_TEXTS), 0u)) {
+                        *result = settings_op(PLAYER_UI_SETTINGS_OPEN_LICENSE_TEXTS);
+                    }
+                }
+                for (size_t i = 0u; i < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++i) {
+                    if (!model->bundled_license_docs[i]) continue;
+                    nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, docs[i].label, 0u));
+                    if (nk_ui_button(ui, docs[i].id, docs[i].label, 0u)) {
+                        *result = settings_op(docs[i].op);
+                    }
+                }
+                nk_ui_flow_end(ui, &flow);
+            }
+        }
+        break;
+    }
+    case PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC: {
+        const NkUiId doc_row_id = SET_ID(0x002000u);
+        const NkUiId doc_box_id = SET_ID(0x002001u);
+        const NkUiId doc_track_id = SET_ID(0x002002u);
+        const NkUiId doc_top_spacer = SET_ID(0x002003u);
+        const NkUiId doc_bot_spacer = SET_ID(0x002004u);
+        const NkUiId doc_lines_base = SET_ID(0x002100u);
+        const char *title = model->license_doc_kind == PLAYER_UI_LICENSE_DOC_NOTICE
+            ? NK_UI_STR(SETTINGS_DOC_NOTICES)
+            : model->license_doc_kind == PLAYER_UI_LICENSE_DOC_CREDITS
+                ? NK_UI_STR(SETTINGS_DOC_CREDITS)
+                : NK_UI_STR(SETTINGS_DOC_LICENCE);
+        NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
+        float line_h;
+        float box_h;
+        float end;
+        float offset = 0.0f;
+        NkUiScrollState scroll;
+        NkUiNavDir page_dir;
+        size_t count = model->license_doc_lines != NULL ? model->license_doc_line_count : 0u;
+        size_t first;
+        size_t last;
+        data.line_height = 18.0f;
+        line_h = nk_ui_line_height(ui, &data);
+        box_h = height - NK_UI_TOP_BAR_HEIGHT - NK_UI_PROMPT_BAR_HEIGHT - 220.0f;
+        if (box_h < 6.0f * line_h) box_h = 6.0f * line_h;
+        if (box_h > 460.0f) box_h = 460.0f;
+        end = (float)count * line_h > box_h ? (float)count * line_h - box_h : 0.0f;
+        if (nk_ui_scroll_state(ui, doc_box_id, &scroll)) offset = scroll.offset;
+        while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page_dir)) {
+            offset += page_dir == NK_UI_DIR_RIGHT ? box_h - line_h : line_h - box_h;
+            if (offset > end) offset = end;
+            if (offset < 0.0f) offset = 0.0f;
+            nk_ui_scroll_to(ui, doc_box_id, offset);
+        }
+        if (nk_ui_scroll_state(ui, doc_box_id, &scroll)) offset = scroll.offset;
+        if (offset < 0.0f) offset = 0.0f;
+        if (offset > end) offset = end;
+        first = (size_t)(offset / line_h);
+        last = (size_t)ceilf((offset + box_h) / line_h) + 1u;
+        if (first > count) first = count;
+        if (last > count) last = count;
+        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_THIRD_PARTY_NOTICES), theme->accent_dark);
+        nk_ui_text_role(ui, FLOW_ID_TITLE, title, NK_UI_TYPE_TITLE, theme->paper);
+        {
+            NkUiLayout pair = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
+                                          NK_UI_SPACE_2);
+            if (nk_ui_begin_container(ui, doc_row_id, &pair, NULL)) {
+                NkUiLayout box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(),
+                                             sizing_fixed(box_h + 20.0f), 0.0f);
+                NkUiStyle style = scr_flow_box_style(theme, theme->surface);
+                box.padding_top = box.padding_bottom = 10.0f;
+                box.padding_left = box.padding_right = 14.0f;
+                box.scroll = true;
+                if (nk_ui_begin_container(ui, doc_box_id, &box, &style)) {
+                    nk_ui_spacer(ui, doc_top_spacer, sizing_fixed(1.0f),
+                                 sizing_fixed((float)first * line_h));
+                    for (size_t i = first; i < last; ++i) {
+                        const char *line = model->license_doc_lines[i];
+                        nk_ui_text(ui, (NkUiId)(doc_lines_base + (NkUiId)i),
+                                   nk_ui_text_clamp(ui, (line != NULL && line[0] != '\0') ? line : " ",
+                                                    &data, inner - 40.0f, 1), &data);
+                    }
+                    nk_ui_spacer(ui, doc_bot_spacer, sizing_fixed(1.0f),
+                                 sizing_fixed((float)(count - last) * line_h));
+                    nk_ui_end_container(ui);
+                }
+                settings_enhanced_scrollbar(ui, doc_track_id, doc_box_id);
+                nk_ui_end_container(ui);
+            }
+        }
+        {
+            NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
+                                         NK_UI_SPACE_3);
+            row.padding_top = NK_UI_SPACE_1;
+            if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
+                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
+                                 NK_UI_BUTTON_PRIMARY)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_BACK);
                 }
                 nk_ui_end_container(ui);
             }
         }
         break;
+    }
     case PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE:
         /* #1306: the shared library switch, its clear button and tool removal. */
         scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);

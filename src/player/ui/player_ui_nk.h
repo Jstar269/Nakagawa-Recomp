@@ -678,8 +678,17 @@ typedef enum {
     PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD,   /* VIEW_ACHIEVEMENTS_CARD: the consent card */
     PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_IN, /* VIEW_ACHIEVEMENTS_SIGN_IN */
     PLAYER_UI_SETTINGS_PAGE_CHEAT_DB,
-    PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM
+    PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM,
+    PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC
 } PlayerUiSettingsPage;
+
+/* Project licence documents bundled with the app (#4642), matching PlayerLicenseDocument. */
+typedef enum {
+    PLAYER_UI_LICENSE_DOC_LICENSE = 0,
+    PLAYER_UI_LICENSE_DOC_NOTICE,
+    PLAYER_UI_LICENSE_DOC_CREDITS,
+    PLAYER_UI_LICENSE_DOC_COUNT
+} PlayerUiLicenseDoc;
 
 /* What a Settings control asks for (PLAYER_UI_ACTION_SETTINGS). main.c runs the
    player_state handler for each. */
@@ -786,7 +795,10 @@ typedef enum {
     PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_USERNAME, /* the sign-in form's Username: the editor */
     PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_PASSWORD, /* its Password: the editor, masked */
     PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT,      /* its SIGN IN: the password is sent once */
-    PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL /* its CANCEL (and Back): the form is wiped */
+    PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL, /* its CANCEL (and Back): the form is wiped */
+    PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE,         /* notices: open bundled LICENSE in-app (#4642) */
+    PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE,          /* notices: open bundled NOTICE.md in-app */
+    PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS          /* notices: open bundled CREDITS.md in-app */
 } PlayerUiSettingsOp;
 
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
@@ -1051,6 +1063,12 @@ typedef struct {
     /* Third-party notices: "name version · licence" per downloaded tool */
     const char *tools[PLAYER_UI_SETTINGS_TOOLS];
     size_t tool_count;
+    /* Bundled project licence documents present on disk (LICENSE, NOTICE.md, CREDITS.md),
+       and the open document's lines when page == PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC (#4642). */
+    bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
+    PlayerUiLicenseDoc license_doc_kind;
+    const char *const *license_doc_lines;
+    size_t license_doc_line_count;
     /* PSP fonts: one status line per slot (Japanese, the 16 Latin indices,
        Korean) and the last import's result */
     const char *font_lines[18];
@@ -1553,6 +1571,9 @@ enum {
     PLAYER_UI_ID_CHEAT_DB_CONFIRM = 0x45B9u,
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN = 0x45BAu,
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP = 0x45BBu,
+    PLAYER_UI_ID_SETTINGS_DOC_LICENSE = 0x45BCu,      /* notices: open bundled LICENSE (#4642) */
+    PLAYER_UI_ID_SETTINGS_DOC_NOTICE = 0x45BDu,       /* notices: open bundled NOTICE.md */
+    PLAYER_UI_ID_SETTINGS_DOC_CREDITS = 0x45BEu,      /* notices: open bundled CREDITS.md */
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,
