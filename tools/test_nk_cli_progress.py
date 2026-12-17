@@ -976,6 +976,62 @@ class NkCliProgressTests(unittest.TestCase):
             self.assertEqual(events[-1]["status"], "FAIL")
             self.assertIn("stage", events[-1])
 
+    def _build_from_a_one_record_library(self, iso_path_argument: str | None) -> tuple[int, str]:
+        """build-package for a disc ID with one library record whose image is gone: the exit
+        status and the message of the last progress event. Nothing here is a real disc image."""
+        with tempfile.TemporaryDirectory(prefix="nk_cli_iso_path_test_") as tmpdir:
+            user_root = Path(tmpdir)
+            recorded = user_root / "old-drive" / "recorded.iso"
+            other = user_root / "new-drive" / "other.iso"
+            other.parent.mkdir()
+            other.write_bytes(b"not a disc image")
+            (user_root / "library.json").write_text(json.dumps({
+                "schema_version": 1,
+                "games": [{
+                    "disc_id": "TEST70001",
+                    "title_id": "experimental-test70001",
+                    "iso_path": str(recorded),
+                    "selected_executable": "EBOOT.BIN",
+                    "is_experimental": True,
+                }],
+            }), encoding="utf-8")
+            progress = user_root / "progress.jsonl"
+            iso_path = {None: None, "recorded": recorded, "other": other}[iso_path_argument]
+            args = argparse.Namespace(disc_id="TEST70001", user_data_root=user_root,
+                                      iso_path=iso_path, progress_json=str(progress),
+                                      log_file=None)
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                status = nk_cli.cmd_build_package(args)
+            events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([(event["stage"], event["status"]) for event in events],
+                             [("preflight", "START"), ("preflight", "FAIL")])
+            return status, str(events[-1]["message"])
+
+    def test_iso_path_naming_an_image_the_library_lacks_stops_the_build(self) -> None:
+        """#4581: with one record for the disc ID, --iso-path used to be dropped without a
+        word and the recorded path opened instead. An image the library does not hold now
+        stops the build before any work, with the way to fix it."""
+        status, message = self._build_from_a_one_record_library("other")
+        self.assertEqual(status, 1)
+        self.assertIn("--iso-path names", message)
+        self.assertIn("other.iso", message)
+        self.assertIn("recorded.iso", message)
+        self.assertIn("Nothing was built", message)
+        self.assertIn("Add a game", message)
+        self.assertNotIn("unavailable", message)
+
+    def test_a_moved_library_image_says_how_to_point_the_library_at_it(self) -> None:
+        """#4581: the recorded image is gone (its drive has another letter): the message
+        names the recorded path and what to do, with or without --iso-path naming it."""
+        for argument in (None, "recorded"):
+            with self.subTest(iso_path=argument):
+                status, message = self._build_from_a_one_record_library(argument)
+                self.assertEqual(status, 1)
+                self.assertIn("The library source ISO is unavailable at", message)
+                self.assertIn("recorded.iso", message)
+                self.assertIn("Add a game", message)
+                self.assertNotIn("--iso-path names", message)
+
     def test_missing_linux_libraries_do_not_hide_what_is_wrong_with_the_game(self) -> None:
         """#4053: a refusal about the game itself comes first. On a Linux PC with no SDL3,
         an encrypted executable is still reported as the encrypted boundary, which the user
