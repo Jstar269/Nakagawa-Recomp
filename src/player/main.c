@@ -622,6 +622,7 @@ static void player_finish_drop(PlayerApp *app) {
         player_app_drop_discard(app, "a game is being set up");
         return;
     }
+    player_app_drop_show_refusal(app);
     player_open_next_dropped_disc(app);
 }
 
