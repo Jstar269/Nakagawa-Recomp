@@ -1346,15 +1346,19 @@ _WINDOWS_GROUPS = {
 
 #: Each group's time limit (docs/CI.md, "Jobs per run"): 25 minutes per part, plus the own
 #: limit of every step in its parts: the homebrew import routes' 15 (#2143), the release
-#: prerequisites route's 35 (#3458) and the Windows-only Python tests' 20.
+#: prerequisites route's 35 (#3458) and the Windows-only Python tests' 20. The `player`,
+#: `routes` and `cosim` groups hold more (#4694, `_WINDOWS_GROUP_EXTRA_LIMIT`).
 _WINDOWS_GROUP_TIMEOUTS = {
     "smoke-ladder-fuzz": 75,
-    "player": 25,
+    "player": 30,
     "homebrew": 75,
-    "routes": 25,
-    "cosim": 25,
+    "routes": 50,
+    "cosim": 35,
     "selftests": 45,
 }
+#: Minutes a group's limit holds beyond its parts' 25 and their steps' own limits (#4694): about
+#: twice the group's slowest successful hosted run, so a slow runner does not cancel it.
+_WINDOWS_GROUP_EXTRA_LIMIT = {"player": 5, "routes": 25, "cosim": 10}
 
 #: Every step each Windows part runs, in the workflow's order (#3166). A step outside
 #: _WINDOWS_EVERY_PART and _WINDOWS_MAIN_SAVE runs in exactly the one part listed here.
@@ -1430,6 +1434,36 @@ def _windows_matrix_groups(block: list[str]) -> dict[str, list[str]]:
     return {name: parts for name, (parts, _timeout) in _windows_matrix_entries(block).items()}
 
 
+class JobTimeLimitTests(unittest.TestCase):
+    """Each job whose time limit #4694 changed holds exactly its limit, pinned by job name, so a
+    limit applied to the wrong job fails. The Windows groups' limits are pinned in
+    WindowsRuntimePartitionTests."""
+
+    #: The jobs' own ``timeout-minutes`` (#4694): about twice the slowest successful hosted run
+    #: of the job, except `quick_checks`, which keeps its 20.
+    JOB_LIMITS: ClassVar[dict[str, int]] = {
+        "quick_checks": 20,
+        "native_tools": 60,
+        "linux_gcc16": 35,
+        "linux_arm64": 35,
+        "c_coverage": 105,
+    }
+
+    def test_each_job_holds_its_own_limit(self) -> None:
+        blocks = _workflow_job_blocks("ci.yml")
+        actual = {}
+        for job in self.JOB_LIMITS:
+            self.assertIn(job, blocks)
+            limits = [
+                int(match.group(1))
+                for line in blocks[job]
+                if (match := re.match(r"^ {4}timeout-minutes:\s*(\d+)\s*(?:#.*)?$", line))
+            ]
+            self.assertEqual(len(limits), 1, f"{job}: expected one job-level timeout-minutes")
+            actual[job] = limits[0]
+        self.assertEqual(actual, self.JOB_LIMITS)
+
+
 class WindowsRuntimePartitionTests(unittest.TestCase):
     """#694: splitting windows_runtime into parts, and grouping them, must not weaken it."""
 
@@ -1482,7 +1516,8 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         self.assertNotIn("matrix.part ", text)
         self.assertNotIn("matrix.part}", text)
         # A group's limit is the sum of its parts' former 25-minute limits, plus the own
-        # limit of each step added to one of its parts since (#2143).
+        # limit of each step added to one of its parts since (#2143), plus the pinned extra
+        # of a group a slow hosted runner cancelled or came close to (#4694).
         self.assertIn("    timeout-minutes: ${{ matrix.timeout }}", text)
         step_limits: dict[str, int] = {}
         for name, step in self.steps.items():
@@ -1497,7 +1532,10 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         self.assertEqual({group: timeout for group, (_parts, timeout) in entries.items()}, _WINDOWS_GROUP_TIMEOUTS)
         for group, (parts, timeout) in entries.items():
             with self.subTest(group=group):
-                self.assertEqual(timeout, sum(25 + step_limits.get(part, 0) for part in parts))
+                self.assertEqual(
+                    timeout,
+                    sum(25 + step_limits.get(part, 0) for part in parts) + _WINDOWS_GROUP_EXTRA_LIMIT.get(group, 0),
+                )
         self.assertIn("      fail-fast: false", text)
 
     def test_windows_only_python_tests_run_from_the_planner_and_fail_closed(self) -> None:

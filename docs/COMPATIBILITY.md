@@ -1,12 +1,14 @@
 # Compatibility
 
 Status: CURRENT. This page says how far each tested game, and each part of the PSP, gets in Nakagawa Recomp today,
-and what still needs work, with the issue that tracks it. Nakagawa is built not to fake what it can't do yet; one
-known exception is the PSP's sound reverb (SAS effect), which a game can turn on and gets success with no reverb
-played and no log line ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)). When a game needs something Nakagawa
-doesn't support, it usually stops and names the missing piece, but not always: some games end without naming a
-cause, and some keep running on a black screen ([whole library](#whole-library)). This page lists those stopping
-points.
+and what still needs work, with the issue that tracks it. When a game needs something Nakagawa doesn't support,
+it usually stops and names the missing piece. Some games end without naming a cause, and some keep running on a
+black screen ([whole library](#whole-library)). This page lists those stopping points.
+
+Nakagawa accepts the PSP's SAS reverb settings but doesn't play reverb yet. In stereo you hear the original
+sound without reverb, even if the game asked for reverb alone; a game that mixes four channels itself gets its
+effect sends without reverb. The first time a game turns reverb on, Nakagawa logs `SAS_REVERB_UNMODELED` once
+for that run ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 ## What works today
 
@@ -66,8 +68,8 @@ mode.
 | *Hot Shots Tennis: Get a Grip* | Playable | Full matches and Story Mode play. Its title file, which describes the game to Nakagawa, ships with Nakagawa. A 2026-10-27 measurement of two development builds from before v0.0.1, on a Ryzen 9 5900X shared with other work ([#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)), found 27.9 to 29.8 of the game's own 30 frames per second in matches and 29.2 to 29.6 in menus. Sound effects and text clicks can drop out while the game loads. The opening movie shows black in v0.0.1 and plays from v0.0.2. |
 | *PAC-MAN Championship Edition* | In-game | Reaches its menu, plays a stage and resumes from its own save, through general fixes with no game-specific code ([#552](https://github.com/Jstar269/nakagawa-recomp/pull/552), [#556](https://github.com/Jstar269/nakagawa-recomp/pull/556), [#1126](https://github.com/Jstar269/nakagawa-recomp/issues/1126)). In the development version (`main`) it plays a game in each of its six modes until the last life is lost, and records each score; a game played to its time limit hasn't been tried ([#3465](https://github.com/Jstar269/nakagawa-recomp/issues/3465)). |
 | *Super Stardust Portable* | In-game | In the development version (`main`) it goes through its menus and reaches gameplay on its first planet, with no game-specific code. It used to stop at a vector maths (VFPU) instruction after difficulty select. Nothing past the first planet has been checked. In a frame-rate test of a development build it ran at 30 frames per second in play, falling to 20 ([#3288](https://github.com/Jstar269/nakagawa-recomp/issues/3288)). |
-| Other games with test results, including *LittleBigPlanet* and *Star Wars Battlefront: Elite Squadron* | No tier | Earlier tests reached the first tutorial in *LittleBigPlanet* and played through the Bespin ground battle in *Elite Squadron*. [Title compatibility](#title-compatibility) describes the tests and their limits. |
-| Any other PSP game | No tier | The player tries to import it and build a package, and usually names what stops it; some games end without naming a cause. A package that builds says nothing about how the game plays. Most are untested or have had only a first launch with no input ([whole library](#whole-library); [#308](https://github.com/Jstar269/Nakagawa-Recomp/issues/308)). |
+| Other games with test results, including *LittleBigPlanet* and *Star Wars Battlefront: Elite Squadron* | No rating shown | Earlier tests reached the first tutorial in *LittleBigPlanet* and played through the Bespin ground battle in *Elite Squadron*. [Title compatibility](#title-compatibility) describes the tests and their limits. |
+| Any other PSP game | No rating shown | The player tries to import it and build a package, and usually names what stops it; some games end without naming a cause. A package that builds says nothing about how the game plays. Most are untested or have had only a first launch with no input ([whole library](#whole-library); [#308](https://github.com/Jstar269/Nakagawa-Recomp/issues/308)). |
 | Two showcase demos | Playable | Small PSP programs the project wrote as tests. They ship with the release and need no game files. |
 
 Ratings are the words the player shows. Hot Shots Tennis and the two showcase demos are rated from the player's own record;
@@ -400,9 +402,9 @@ later counts are higher. The [showcase video](https://youtu.be/mddOVOH1U6g) show
 
 ## Subsystem compatibility
 
-Each row comes from the maintained engineering contracts and the live GitHub issues. Where an API or feature isn't
-supported, Nakagawa Recomp stops at a named point instead of pretending it worked; the known exception is the SAS
-reverb ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
+Each row comes from the maintained engineering contracts and the live GitHub issues. Unsupported operations
+usually stop at a named point. SAS reverb logs a warning and lets the game continue
+([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 | Subsystem | State | Current capability & boundaries | Tracking issue |
 | :--- | :--- | :--- | :--- |

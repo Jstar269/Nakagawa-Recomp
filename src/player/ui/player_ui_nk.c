@@ -257,6 +257,7 @@ struct PlayerUiNk {
     size_t reset_folder_count;
     bool reset_folders_ready;
     char update_folder[NK_MAX_PATH];
+    char update_data_folder[NK_MAX_PATH];
     char report_path[NK_MAX_PATH];
     char report_lines[PLAYER_UI_REPORT_LINES][112];
     char update_notice[96];
@@ -921,17 +922,27 @@ static const char *player_ui_resolution_word(int scale) {
     }
 }
 
-/* A check's status word colour: only a check that keeps the disc out of the
-   library is an error; anything else still to do is a warning (#1302). */
+/* Verify and Game found share these rows. A first build, a deferred data
+   check and stand-in fonts are normal during setup (#4267). */
+static bool player_ui_stand_in_fonts(const PlayerPreflightCheck *check) {
+    return strcmp(check->code, "SYSTEM_FONTS") == 0 &&
+           (check->status == PREFLIGHT_MISSING || check->status == PREFLIGHT_SYNTHETIC);
+}
+
 static uint32_t player_ui_check_rgba(const NkUiTheme *theme, const PlayerPreflightCheck *check) {
     if (check->status == PREFLIGHT_OK) return theme->ready;
+    if ((check->status == PREFLIGHT_MISSING && strcmp(check->code, "RUNTIME_PACKAGE") == 0) ||
+        strcmp(check->code, "DATA_ROOT") == 0 || player_ui_stand_in_fonts(check)) {
+        return theme->muted;
+    }
     return player_preflight_check_blocks(check) ? theme->error : theme->warning;
 }
 
 static void player_ui_check_row(PlayerUiCheckRow *row, const NkUiTheme *theme,
                                 const PlayerPreflightCheck *check) {
     row->name = player_preflight_label(check);
-    row->message = player_preflight_plain_message(check);
+    row->message = player_ui_stand_in_fonts(check) ? PLAYER_FONT_NOTE_TEXT
+                                                  : player_preflight_plain_message(check);
     row->status = player_preflight_status_word(check);
     row->rgba = player_ui_check_rgba(theme, check);
 }
@@ -1174,7 +1185,8 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
         for (size_t i = 0u; i < model.check_count; ++i) {
             printf("[PLAYER_UI_TEST] next_ui_disc_row status=%s tone=%s label=%s message=%s\n",
                    model.checks[i].status,
-                   model.checks[i].rgba == theme->error ? "error"
+                   model.checks[i].rgba == theme->muted ? "neutral"
+                       : model.checks[i].rgba == theme->error ? "error"
                        : model.checks[i].rgba == theme->ready ? "ready" : "warning",
                    model.checks[i].name, model.checks[i].message);
         }
@@ -1852,6 +1864,22 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
            becomes "~" first, so a cut never keeps part of the user name. */
         player_ui_display_in_place(player->update_folder, sizeof(player->update_folder));
         model.update_folder = player->update_folder;
+        /* Portable mode and --user-data-root keep the data where a new version started
+           from its own folder doesn't look (#4583): before and after Install the page
+           names that folder and the step to take, never that the data carries over.
+           --user-data-root wins over the marker, as at start (main.c). The portable
+           answer is the root this session started with, not whether portable.txt is
+           still there: moving the marker while the player runs moves no data. */
+        player->update_data_folder[0] = '\0';
+        if ((update->phase == PLAYER_UPDATE_DOWNLOADED || update->phase == PLAYER_UPDATE_INSTALLED) &&
+            (app->user_data_root[0] != '\0' || player_app_uses_portable_data(app)) &&
+            nk_platform_resolve_app_data_dir(player->update_data_folder,
+                                             sizeof(player->update_data_folder))) {
+            player_ui_display_in_place(player->update_data_folder,
+                                       sizeof(player->update_data_folder));
+            model.update_data_folder = player->update_data_folder;
+            model.update_data_portable = app->user_data_root[0] == '\0';
+        }
         model.update_error_title = update->error.title;
         model.update_error_message = update->error.message;
     }
@@ -2270,6 +2298,11 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
     model.first_row = player->queue_first;
     model.total = total;
     model.paused = queue->active && queue->paused;
+    /* The queue can be reordered or emptied while it waits. Only promise a
+       retry for the same game if it still comes first. */
+    model.tools_cancelled = model.paused && total > 0u &&
+        app->prerequisites.phase == PLAYER_PREREQ_CANCELLED &&
+        player_app_prereq_resume_game(app) == list_games[0];
     model.held = player_app_build_queue_held(app);
     model.building = total > 0u && queue->entries[list[0]].state == PLAYER_REBUILD_ACTIVE;
     model.logical_width = scale.logical_w;
@@ -2741,6 +2774,11 @@ int player_ui_nk_test_backdrop(const PlayerUiNk *player, bool *shown) {
 
 size_t player_ui_nk_test_font_bytes(const PlayerUiNk *player) {
     return player != NULL ? nk_ui_ttf_loaded_bytes(player->ttf) : 0u;
+}
+
+size_t player_ui_nk_test_dump(const PlayerUiNk *player, char *out, size_t cap) {
+    if (out != NULL && cap > 0u) out[0] = '\0';
+    return player != NULL && player->ui != NULL ? nk_ui_dump(player->ui, out, cap) : 0u;
 }
 #endif
 
@@ -6304,6 +6342,25 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     if (draw_list == NULL) return false;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     player_ui_report_enhanced_panel(player, draw_list);
+    /* Only fully visible message runs from Verify and Game found. Both
+       screens use eight ids per check, with the sentence at offset three. */
+    if (getenv("NK_UI_TEST_CHECK_ROWS") != NULL &&
+        (app->active_view == VIEW_SETUP_WIZARD || app->active_view == VIEW_SUPPORTED_TITLE ||
+         app->active_view == VIEW_EXPERIMENTAL_TITLE)) {
+        bool wizard = app->active_view == VIEW_SETUP_WIZARD;
+        NkUiId first = wizard ? NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x200u)
+                              : NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x100u);
+        size_t count = wizard ? PLAYER_UI_WIZARD_CHECKS : PLAYER_UI_DISC_CHECKS;
+        for (uint32_t j = 0u; j < draw_list->ncmd; ++j) {
+            const NkUiDrawCmd *cmd = &draw_list->cmd[j];
+            if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id < first ||
+                cmd->element_id >= first + count * 8u || (cmd->element_id - first) % 8u != 3u ||
+                memcmp(cmd->clip, cmd->bounds, sizeof(cmd->bounds)) != 0) continue;
+            const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+            printf("[PLAYER_UI_TEST] next_ui_check_text %s %.*s\n", wizard ? "verify" : "disc",
+                   (int)run->length, run->text);
+        }
+    }
     /* The showcase cards draw their own status line (child 5). Observe its
        actual text and the package check behind it, including on --screenshot. */
     if (route == PLAYER_UI_ROUTE_LIBRARY) {

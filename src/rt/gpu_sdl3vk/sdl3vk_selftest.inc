@@ -2533,6 +2533,14 @@ static void touch_test_finger(SDL_EventType type, SDL_TouchID touch, SDL_FingerI
     SDL_PushEvent(&ev);
 }
 
+static int touch_test_menu_tap(SDL_TouchID screen, float x, float y) {
+    uint8_t lx, ly;
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 26, x, y);
+    touch_test_finger(SDL_EVENT_FINGER_UP, screen, 26, x, y);
+    (void)mbtn_test_sample(&lx, &ly);
+    return sdl3vk_take_pause_request();
+}
+
 static void touch_test_app_event(SDL_EventType type) {
     SDL_Event ev;
     SDL_zero(ev);
@@ -2878,28 +2886,64 @@ static int sdl3vk_touch_controls_selftest(void) {
         touch_test_finger(SDL_EVENT_FINGER_UP, screen, 23, 0.0f, 0.0f);
         (void)mbtn_test_sample(&lx, &ly);
 
+        /* Pause is midway between the shoulders. Probe the safe area's centre and rim
+         * independently of the zone table, including the cutout offset. Only a fresh
+         * press asks for the menu, and its finger never becomes a PSP control. */
+        const float px = (safe.x + 0.5f * safe.w) / 2400.0f, py = z[NK_TOUCH_ZONE_L].cy / 1080.0f;
+        const float rim = 0.065f * safe.h;
+        (void)sdl3vk_take_pause_request();
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 24, px, py);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_USER,
+                    "Pause tap did not request the menu");
+        TOUCH_CHECK(!seen && lx == 128 && ly == 128, "Pause reached the game (0x%x %u,%u)", seen, lx, ly);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 24, c->cx / 2400.0f, c->cy / 1080.0f);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(!seen && sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                    "dragging from Pause pressed Cross or repeated Pause (0x%x)", seen);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 24, px, py);
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 25, px + (rim + 0.5f) / 2400.0f, py);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 25, px, py);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 25, px, py);
+        (void)mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                    "a drag into Pause requested the menu");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px + (rim - 0.5f) / 2400.0f, py) ==
+                    SDL3VK_PAUSE_REQUEST_USER,
+                    "a quick tap inside the Pause rim missed the menu");
+
         /* Where the pad hides. */
         memset(&view, 0, sizeof view);
         view.pressed = 0xA5A5u;
         sdl3vk_set_text_claim(1);
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0 && view.pressed == 0xA5A5u,
                     "the pad shows while the on-screen keyboard has the input");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
+                    "hidden Pause requested the menu while the on-screen keyboard has the input");
         sdl3vk_set_text_claim(0);
         sdl3vk_set_input_claim(pause_test_sink, &sink);
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
                     "the pad shows while the overlay has the input");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
+                    "hidden Pause requested the menu while the overlay has the input");
         sdl3vk_set_input_claim(NULL, NULL);
         s_app_background = 1;
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0, "the pad shows in the background");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
+                    "hidden Pause requested the menu in the background");
         s_app_background = 0;
         /* An open game controller (the virtual ones below take the real path). */
         s_touch_pad_yields = 1;
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
                     "the pad shows with a controller open");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
+                    "hidden Pause requested the menu with a controller open");
         s_touch_pad_yields = 0;
         s_touch_routed = 0;
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
                     "the pad shows with the touch routing off");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
+                    "hidden Pause requested the menu with the touch routing off");
         s_touch_routed = 1;
         TOUCH_CHECK(sdl3vk_touch_pad_view(0, 1080, &view) == 0 &&
                     sdl3vk_touch_pad_view(2400, 1080, NULL) == 0,
@@ -5110,6 +5154,72 @@ static int sdl3vk_capture_selftest_body(void) {
             fprintf(stderr, "touch: the layout's window %.0fx%.0f (area %.1f,%.1f %.1fx%.1f) is "
                             "not the %dx%d window's\n", (double)ww, (double)wh, (double)area.x,
                     (double)area.y, (double)area.w, (double)area.h, w, h);
+            ok = 0;
+        }
+    }
+
+    /* ---- pause overlay on a smaller canvas (#4621) ------------------------------------
+     * An image composed at two thirds of the window is uploaded at that size, not the
+     * window's, and shown scaled up by a linear blit the validation layer accepts; the same
+     * image is shown again without an upload; one larger than the extent asks to be composed
+     * again; one at the extent's size is still copied as it is. The blit the present records
+     * for the smaller image covers the whole swapchain image from the whole image, the right
+     * way up, filtered linearly (round 2: a blit to the image's own size, which left the
+     * picture in the upper-left part of the screen, passed every check above). */
+    {
+        int ow = 0, oh = 0, orgba = 0, have = 0;
+        int scaled = -9, again = -9, stale = -9, full = -9;
+        uint32_t up_w = 0, up_h = 0, full_w = 0, full_h = 0;
+        VkImageBlit shown_blit;
+        VkFilter shown_filter = VK_FILTER_NEAREST;
+        memset(&shown_blit, 0, sizeof(shown_blit));
+        const int verr0 = sdl3vk_validation_error_count();
+        int cw = 0, ch = 0;
+        if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 && ow >= 3 && oh >= 3) {
+            uint32_t *opx = (uint32_t *)malloc((size_t)(ow + 1) * (size_t)oh * 4u);
+            cw = ow * 2 / 3;
+            ch = oh * 2 / 3;
+            if (opx) {
+                have = 1;
+                for (size_t i = 0; i < (size_t)(ow + 1) * (size_t)oh; i++) opx[i] = 0xFF4080C0u;
+                scaled = sdl3vk_present_overlay_scaled(opx, cw * 4, cw, ch);
+                up_w = s_ovl_w;
+                up_h = s_ovl_h;
+                shown_filter = overlay_scale_blit(&shown_blit);
+                again = sdl3vk_present_overlay_scaled(NULL, 0, 0, 0);
+                stale = sdl3vk_present_overlay_scaled(opx, (ow + 1) * 4, ow + 1, oh);
+                full = sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
+                full_w = s_ovl_w;
+                full_h = s_ovl_h;
+            }
+            free(opx);
+            sdl3vk_overlay_release();
+        }
+        const int verrors = sdl3vk_validation_error_count() - verr0;
+        if (!have || scaled != 1 || up_w != (uint32_t)cw || up_h != (uint32_t)ch || again != 1 ||
+            stale != 2 || full != 1 || full_w != (uint32_t)ow || full_h != (uint32_t)oh ||
+            verrors != 0) {
+            fprintf(stderr, "overlay canvas: a %dx%d window: image %dx%d shown=%d (want 1), "
+                            "uploaded %ux%u (want %dx%d), shown again=%d (want 1), larger than "
+                            "the extent=%d (want 2), full size shown=%d (want 1) uploaded %ux%u, "
+                            "%d validation error(s)\n", ow, oh, cw, ch, scaled, up_w, up_h, cw,
+                    ch, again, stale, full, full_w, full_h, verrors);
+            ok = 0;
+        }
+        if (have && (shown_filter != VK_FILTER_LINEAR ||
+                     shown_blit.srcOffsets[0].x != 0 || shown_blit.srcOffsets[0].y != 0 ||
+                     shown_blit.srcOffsets[0].z != 0 || shown_blit.srcOffsets[1].x != cw ||
+                     shown_blit.srcOffsets[1].y != ch || shown_blit.srcOffsets[1].z != 1 ||
+                     shown_blit.dstOffsets[0].x != 0 || shown_blit.dstOffsets[0].y != 0 ||
+                     shown_blit.dstOffsets[0].z != 0 || shown_blit.dstOffsets[1].x != ow ||
+                     shown_blit.dstOffsets[1].y != oh || shown_blit.dstOffsets[1].z != 1)) {
+            fprintf(stderr, "overlay canvas: a %dx%d image is blitted from %d,%d-%d,%d to "
+                            "%d,%d-%d,%d with filter %d (want 0,0-%d,%d to 0,0-%d,%d, linear)\n",
+                    cw, ch, shown_blit.srcOffsets[0].x, shown_blit.srcOffsets[0].y,
+                    shown_blit.srcOffsets[1].x, shown_blit.srcOffsets[1].y,
+                    shown_blit.dstOffsets[0].x, shown_blit.dstOffsets[0].y,
+                    shown_blit.dstOffsets[1].x, shown_blit.dstOffsets[1].y, (int)shown_filter, cw,
+                    ch, ow, oh);
             ok = 0;
         }
     }

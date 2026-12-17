@@ -4230,6 +4230,10 @@ static void test_every_error_code_has_a_friendly_card(void) {
         "PYTHON_BOOTSTRAP_FAILED", "DISK_FULL", "OFFLINE_OR_NETWORK_ERROR", "HASH_MISMATCH",
         "ENHANCEMENT_UNAVAILABLE", "PACKAGE_REBUILD_NOT_INCOMPATIBLE", "LAUNCH_DETAILS_UNAVAILABLE",
         "TEXTURE_PACK_REFUSED", "PATH_TOO_LONG",
+        /* Raised through a variable or from the player's UI, and a picked file refused by name. */
+        "RUNTIME_NOT_FOUND", "STAGED_EXECUTABLE_INVALID", "MANIFEST_MISMATCH", "REMOVE_PLAN_FAILED",
+        "IO_FAILURE", "HOMEBREW_KEY_TAKEN", "HOMEBREW_FOLDER_UNSUPPORTED",
+        "HOMEBREW_KERNEL_MODE_UNSUPPORTED", "PSONE_CLASSIC_UNSUPPORTED", "FIRMWARE_OUT_OF_SCOPE",
     };
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
     assert(app != NULL);
@@ -4239,6 +4243,20 @@ static void test_every_error_code_has_a_friendly_card(void) {
         assert(strcmp(player_error_badge(&app->last_error), "Problem") != 0);
         assert(player_error_leads_with_message(&app->last_error));
         assert(strstr(player_error_badge(&app->last_error), "_") == NULL);
+    }
+    /* The game's own launch has the game's badges, not a build's. */
+    {
+        static const char *const not_ready[] = {
+            "RUNTIME_NOT_FOUND", "STAGED_EXECUTABLE_INVALID", "MANIFEST_MISMATCH",
+        };
+        for (size_t i = 0; i < sizeof(not_ready) / sizeof(not_ready[0]); i++) {
+            player_app_set_error(app, not_ready[i], "Title", "A plain sentence.", "Back",
+                                 VIEW_LIBRARY);
+            assert(strcmp(player_error_badge(&app->last_error), "Game not ready") == 0);
+        }
+        player_app_set_error(app, "PROCESS_SPAWN_FAILED", "Title", "A plain sentence.", "Back",
+                             VIEW_LIBRARY);
+        assert(strcmp(player_error_badge(&app->last_error), "Game not started") == 0);
     }
     /* Remove downloaded tools raises the code the package builder returns (player_state.c), so a
        code the builder writes gets a badge too: a data root whose prerequisites folder does not
@@ -4257,10 +4275,82 @@ static void test_every_error_code_has_a_friendly_card(void) {
         assert(strcmp(player_error_badge(&app->last_error), "Problem") != 0);
         assert(player_error_leads_with_message(&app->last_error));
     }
-    /* A failed build tools download names whatever code the downloader chose. */
-    player_app_set_error(app, "SOMETHING_NEW_FROM_THE_FETCHER", "Title", "x", "Retry",
-                         VIEW_PREREQ_CONSENT);
-    assert(strcmp(player_error_badge(&app->last_error), "Download failed") == 0);
+    /* A failed build tools install: a download problem says so, and every other code the
+       installer names (a file it could not write, a damaged list, a refused archive, a code it
+       adds later) says the install failed, never "Download failed". */
+    {
+        static const char *const download[] = {
+            "OFFLINE_OR_NETWORK_ERROR", "HASH_MISMATCH", "SIZE_MISMATCH", "REDIRECT_REJECTED",
+            "TRUNCATED_BODY",
+        };
+        static const char *const install[] = {
+            "INSTALL_WRITE_FAILED", "MANIFEST_INVALID", "BUNDLE_IO_FAILED",
+            "ARCHIVE_LINK_REJECTED", "INSTALL_PATH_CONFLICT", "PACKAGE_METADATA_MISMATCH",
+            "DESTINATION_WRITE_FAILED", "SOMETHING_NEW_FROM_THE_FETCHER",
+        };
+        for (size_t i = 0; i < sizeof(download) / sizeof(download[0]); i++) {
+            player_app_set_error(app, download[i], "Title", "x", "Retry download",
+                                 VIEW_PREREQ_CONSENT);
+            assert(strcmp(player_error_badge(&app->last_error), "Download failed") == 0);
+        }
+        for (size_t i = 0; i < sizeof(install) / sizeof(install[0]); i++) {
+            player_app_set_error(app, install[i], "Title", "x", "Retry download",
+                                 VIEW_PREREQ_CONSENT);
+            assert(strcmp(player_error_badge(&app->last_error), "Install failed") == 0);
+            assert(player_error_leads_with_message(&app->last_error));
+        }
+    }
+    /* The install's own codes, through the failure the install raises (player_app_prereq_fail):
+       the CPython bootstrap's archive errors (package_builder.c) and the player's own fallbacks
+       (main.c) are install failures, not a family's "Build tools problem"; a code with its own
+       card keeps it. */
+    {
+        static const struct { const char *code; const char *badge; } raised[] = {
+            {"PYTHON_ARCHIVE_EXTRACT_FAILED", "Install failed"},
+            {"PYTHON_ARCHIVE_INVALID", "Install failed"},
+            {"PYTHON_BOOTSTRAP_FAILED", "Install failed"},
+            {"PYTHON_BOOTSTRAP_START_FAILED", "Install failed"},
+            {"PREREQUISITE_INSTALL_FAILED", "Install failed"},
+            {"PREREQUISITE_FETCH_START_FAILED", "Install failed"},
+            {"DISK_WRITE_FAILED", "Install failed"},
+            {"DISK_FULL", "Disk full"},
+            {"PREREQUISITE_MANIFEST_INVALID", "Build tools damaged"},
+            {"PREREQUISITE_BUNDLE_INVALID", "Build tools damaged"},
+            {"OFFLINE_OR_NETWORK_ERROR", "Download failed"},
+            {"CLI_NOT_FOUND", "Build tools needed"},
+        };
+        for (size_t i = 0; i < sizeof(raised) / sizeof(raised[0]); i++) {
+            player_app_prereq_fail(app, raised[i].code, "A plain sentence.");
+            assert(strcmp(app->last_error.error_code, raised[i].code) == 0);
+            assert(app->last_error.return_view == VIEW_PREREQ_CONSENT);
+            if (strcmp(player_error_badge(&app->last_error), raised[i].badge) != 0) {
+                fprintf(stderr, "[PLAYER_STATE_TEST] %s: badge %s, want %s\n", raised[i].code,
+                        player_error_badge(&app->last_error), raised[i].badge);
+                assert(false);
+            }
+            assert(player_error_leads_with_message(&app->last_error));
+        }
+        /* Outside the install, the families still name the build tools. */
+        player_app_set_error(app, "PYTHON_BOOTSTRAP_FAILED", "Title", "x", "Back", VIEW_LIBRARY);
+        assert(strcmp(player_error_badge(&app->last_error), "Build tools problem") == 0);
+    }
+    /* A package the conversion refused: every result it forwards from nk_psp_status_name
+       (player_psn_package_convert, the homebrew conversion) has a badge. CANCELLED opens no
+       card. */
+    for (int rc = NK_PSP_ERR_CANCELLED; rc <= NK_PSP_ERR_INPUT; rc++) {
+        if (rc == NK_PSP_ERR_CANCELLED) continue;
+        player_app_set_error(app, nk_psp_status_name(rc), "Package not converted", "x",
+                             "Choose another disc", VIEW_LIBRARY);
+        if (strcmp(player_error_badge(&app->last_error), "Problem") == 0) {
+            fprintf(stderr, "[PLAYER_STATE_TEST] conversion result %s has no badge\n",
+                    nk_psp_status_name(rc));
+            assert(false);
+        }
+        assert(player_error_leads_with_message(&app->last_error));
+    }
+    player_app_set_error(app, nk_psp_status_name(NK_PSP_ERR_FORMAT), "Package not converted",
+                         "x", "Choose another disc", VIEW_LIBRARY);
+    assert(strcmp(player_error_badge(&app->last_error), "File damaged") == 0);
     player_app_set_error(app, "SOMETHING_NEW", "Title", "x", "Back", VIEW_LIBRARY);
     assert(strcmp(player_error_badge(&app->last_error), "Problem") == 0);
     assert(!player_error_leads_with_message(&app->last_error));
@@ -4285,6 +4375,141 @@ static void test_every_error_code_has_a_friendly_card(void) {
     assert(strncmp(player_data_dir_unavailable_text(NK_HOST_LINUX), "DATA_DIR", 8) != 0);
     free(app);
     printf("[PLAYER_STATE_TEST] every error code has a friendly card PASS\n");
+}
+
+/* A launch that stopped before the game ran leads with a plain sentence and a next step under
+   the game's own badge. The launcher's reason (a path, an OS error) is in the details and in
+   Copy details, never the card's sentence. */
+static void test_launch_failure_cards_lead_with_a_sentence(void) {
+    static const struct {
+        NkResult result;
+        const char *reason;
+        const char *code;
+    } prepare[] = {
+        {NK_ERROR_FILE_NOT_FOUND,
+         "Runtime binary not found for title TEST00042 under root: /synthetic/root",
+         "RUNTIME_NOT_FOUND"},
+        /* nk_launch.c: a staged title with no EBOOT.BIN is a missing file, and a boot
+           executable name that does not fit its field an invalid executable. */
+        {NK_ERROR_FILE_NOT_FOUND, "Staged title TEST00042 has no EBOOT.BIN under prepared_root",
+         "RUNTIME_NOT_FOUND"},
+        {NK_ERROR_INVALID_EXECUTABLE,
+         "boot_executable exceeds the supported 255-byte limit or is not NUL-terminated.",
+         "STAGED_EXECUTABLE_INVALID"},
+        {NK_ERROR_GENERIC, "Title TEST00042 is not in the catalogue manifest.",
+         "MANIFEST_MISMATCH"},
+    };
+    static const char spawn_reason[] =
+        "Failed to spawn runtime process (OS error 2): /synthetic/root/TEST00042.exe";
+    char report[4096];
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(PlayerLaunchWork));
+    assert(app != NULL && work != NULL);
+    nk_library_init(&app->library);
+    for (size_t i = 0; i < sizeof(prepare) / sizeof(prepare[0]); i++) {
+        memset(work, 0, sizeof(*work));
+        work->game_index = -1;
+        work->failed_step = PLAYER_LAUNCH_STEP_PREPARE;
+        work->result = prepare[i].result;
+        snprintf(work->session.last_error, sizeof(work->session.last_error), "%s",
+                 prepare[i].reason);
+        assert(!player_app_launch_finish(app, work));
+        assert(strcmp(app->last_error.error_code, prepare[i].code) == 0);
+        assert(strcmp(player_error_badge(&app->last_error), "Game not ready") == 0);
+        assert(player_error_leads_with_message(&app->last_error));
+        assert(strstr(app->last_error.message, "TEST00042") == NULL);
+        assert(strstr(app->last_error.message, "Copy details") != NULL);
+        /* The launcher's reasons do not all say what to change: the card does not promise it. */
+        assert(strstr(app->last_error.message, "what to change") == NULL);
+        assert(strcmp(app->last_error.boundary_text, prepare[i].reason) == 0);
+        (void)player_app_format_error_report_for(app, "0.0.0", NULL, NULL, report,
+                                                 sizeof(report));
+        assert(strstr(report, prepare[i].code) != NULL);
+        assert(strstr(report, prepare[i].reason) != NULL);
+    }
+    /* A long reason keeps the step that fixes it, past byte 511 (nk_launch.c's Memory Stick
+       refusal names the folder, why and what to change), on the card's details and in Copy
+       details after the user's folder is redacted. The card's sentence blames no moved file:
+       the stop can be a save folder that may not be used. */
+    {
+        static const char fix[] =
+            "Nothing was written there. Unset SR_MEMSTICK, or set it to a folder of its own on "
+            "this computer's own disk, such as a new folder in your Documents.";
+        static const char profile[] = "/synthetic/profile-of-the-player";
+        char reason[1200];
+        char folder[640];
+        size_t at = 0u;
+        at += (size_t)snprintf(folder, sizeof(folder), "%s/", profile);
+        while (at + 16u < 600u) {
+            at += (size_t)snprintf(folder + at, sizeof(folder) - at, "saves-folder-%02u/",
+                                   (unsigned)(at % 97u));
+        }
+        snprintf(reason, sizeof(reason),
+                 "Emulated Memory Stick folder refused: %.600s. SR_MEMSTICK names a folder on a "
+                 "removable drive: a USB stick, or a card such as a PSP Memory Stick or an SD "
+                 "card. Nakagawa never uses a real card as its emulated Memory Stick. %s",
+                 folder, fix);
+        assert(strlen(reason) > 700u && strstr(reason, fix) - reason > 511);
+        memset(work, 0, sizeof(*work));
+        work->game_index = -1;
+        work->failed_step = PLAYER_LAUNCH_STEP_PREPARE;
+        work->result = NK_ERROR_GENERIC;
+        snprintf(work->session.last_error, sizeof(work->session.last_error), "%s", reason);
+        assert(!player_app_launch_finish(app, work));
+        assert(strcmp(player_error_badge(&app->last_error), "Game not ready") == 0);
+        assert(strcmp(app->last_error.boundary_text, reason) == 0);
+        assert(strstr(app->last_error.message, "moved") == NULL);
+        assert(strstr(app->last_error.message, "put it back") == NULL);
+        assert(strstr(app->last_error.message, "Copy details") != NULL);
+        (void)player_app_format_error_report_for(app, "0.0.0", profile, NULL, report,
+                                                 sizeof(report));
+        assert(strstr(report, fix) != NULL);
+        assert(strstr(report, profile) == NULL);
+        assert(strstr(report, "saves-folder-") != NULL);
+    }
+    memset(work, 0, sizeof(*work));
+    work->game_index = -1;
+    work->failed_step = PLAYER_LAUNCH_STEP_START;
+    work->result = NK_ERROR_PROCESS_SPAWN;
+    work->session.process.spawn_error = 2;
+    snprintf(work->session.last_error, sizeof(work->session.last_error), "%s", spawn_reason);
+    assert(!player_app_launch_finish(app, work));
+    assert(strcmp(app->last_error.error_code, "PROCESS_SPAWN_FAILED") == 0);
+    assert(strcmp(player_error_badge(&app->last_error), "Game not started") == 0);
+    assert(player_error_leads_with_message(&app->last_error));
+    assert(strstr(app->last_error.message, "OS error") == NULL);
+    assert(strstr(app->last_error.message, "TEST00042") == NULL);
+    assert(strstr(app->last_error.message, "Copy details") != NULL);
+    assert(strcmp(app->last_error.boundary_text, spawn_reason) == 0);
+    (void)player_app_format_error_report_for(app, "0.0.0", NULL, NULL, report, sizeof(report));
+    assert(strstr(report, "PROCESS_SPAWN_FAILED") != NULL);
+    assert(strstr(report, spawn_reason) != NULL);
+    free(work);
+    free(app);
+    printf("[PLAYER_STATE_TEST] launch failure cards lead with a sentence PASS\n");
+}
+
+/* The Setup wizard's line for a file it refuses by name is the plain sentence alone: the wizard
+   is the first-run screen. The code stays in the developer log. */
+static void test_wizard_refusal_line_has_no_code(void) {
+    static const char sentence[] =
+        "Block 12 of this disc image is damaged. Make a new copy of your disc and add it again.";
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    app->active_view = VIEW_SETUP_WIZARD;
+    app->wizard.iso_selected = true;
+    player_app_wizard_refuse(app, "DISC_IMAGE_BLOCK_CORRUPT", sentence);
+    assert(strcmp(app->wizard.status_message, sentence) == 0);
+    assert(!app->wizard.iso_selected);
+    assert(app->active_view == VIEW_SETUP_WIZARD);
+    assert(dev_log_contains(app, "DISC_IMAGE_BLOCK_CORRUPT"));
+    /* With no sentence, the line still says something plain. */
+    player_app_wizard_refuse(app, "IO_FAILURE", NULL);
+    assert(app->wizard.status_message[0] != '\0');
+    assert(strstr(app->wizard.status_message, "IO_FAILURE") == NULL);
+    assert(dev_log_contains(app, "IO_FAILURE"));
+    free(app);
+    printf("[PLAYER_STATE_TEST] the wizard's refusal line has no code PASS\n");
 }
 
 /* #2007: a link the browser could not open, and a library that could not be written, are cards
@@ -11482,6 +11707,109 @@ static void test_release_install_build_starts_no_outside_python(const char *self
 #endif
 }
 
+/* #4205: the downloaded tools are the only toolchain, and the data folder's path contains
+ * ';'. The build resolver rejects a download folder that cannot be one PATH entry, so the
+ * preflight must not count its gcc.exe and mingw32-make.exe as available: with no developer
+ * toolchain on PATH it refuses before the build starts, names the ';' and says what to do.
+ * No build starts, so there is no build output and no fallback note to show. */
+static void test_semicolon_data_folder_downloaded_tools_refused(const char *self_executable) {
+#if defined(_WIN32) || defined(_WIN64)
+    printf("[PLAYER_STATE_TEST] #4205: downloaded tools under a data folder with ';' are refused before the build\n");
+    fflush(stdout);
+    const char sep = nk_platform_path_separator();
+    char root[NK_MAX_PATH + 32];
+    char data_root[NK_MAX_PATH + 64];
+    char install_root[NK_MAX_PATH + 64];
+    char prereqs[NK_MAX_PATH + 64];
+    char iso_path[NK_MAX_PATH + 48];
+    char empty_path[NK_MAX_PATH + 48];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, NK_MAX_PATH));
+    size_t root_len = strlen(root);
+    snprintf(root + root_len, sizeof(root) - root_len, "%csemicolon-tools", sep);
+    if (nk_platform_dir_exists(root)) assert(native_test_remove_tree(root));
+    snprintf(data_root, sizeof(data_root), "%s%cdata;with;semicolon", root, sep);
+    snprintf(install_root, sizeof(install_root), "%s%crelease%cbin", root, sep, sep);
+    snprintf(prereqs, sizeof(prereqs), "%s%crelease%cprereqs", root, sep, sep);
+    snprintf(iso_path, sizeof(iso_path), "%s%csemicolon.iso", root, sep);
+    snprintf(empty_path, sizeof(empty_path), "%s%cempty-path", root, sep);
+    assert(nk_platform_mkdir_p(data_root));
+    assert(nk_platform_mkdir_p(empty_path));
+    write_bundle_state_file(root, "release/bin/tools/nk_cli.py", "# synthetic CLI\n");
+    /* Only the downloaded tools: gcc.exe and mingw32-make.exe in the data folder. */
+    write_bundle_state_file(data_root, "prerequisites/msys64/ucrt64/bin/gcc.exe", "fixture\n");
+    write_bundle_state_file(data_root, "prerequisites/msys64/ucrt64/bin/mingw32-make.exe",
+                            "fixture\n");
+    assert(!nk_platform_dir_exists(prereqs));
+
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    nk_library_init(&app->library);
+    app->game_count = 1;
+    app->selected_game_index = 0;
+    write_player_package_preflight_iso(iso_path, "TEST42050", "Semicolon tools fixture", false);
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "TEST42050");
+    snprintf(app->games[0].title_id, sizeof(app->games[0].title_id), "experimental-test42050");
+    snprintf(app->games[0].title_name, sizeof(app->games[0].title_name),
+             "Semicolon tools fixture");
+    snprintf(app->games[0].disc_version, sizeof(app->games[0].disc_version), "1.00");
+    snprintf(app->games[0].selected_executable, sizeof(app->games[0].selected_executable),
+             "EBOOT.BIN");
+    assert(strlen(iso_path) < sizeof(app->games[0].iso_path));
+    memcpy(app->games[0].iso_path, iso_path, strlen(iso_path) + 1u);
+    app->games[0].iso_size_bytes = (uint64_t)nk_platform_get_file_size(iso_path);
+    app->games[0].is_experimental = true;
+    app->games[0].executable_eboot_kind = NK_ISO_EXEC_MIPS_ELF32;
+    app->games[0].executable_selection = NK_ISO_EXEC_SELECTION_EBOOT;
+    assert(strlen(data_root) < sizeof(app->runtime_root));
+    memcpy(app->runtime_root, data_root, strlen(data_root) + 1u);
+    assert(strlen(install_root) < sizeof(app->install_root));
+    memcpy(app->install_root, install_root, strlen(install_root) + 1u);
+    write_experimental_profile_fixture(data_root, app->games[0].disc_id,
+                                       app->games[0].title_id,
+                                       app->games[0].selected_executable, FIXTURE_SHA256);
+
+    bool had_path = false;
+    bool had_python = false;
+    bool had_override = false;
+    char *saved_path = capture_environment_value("PATH", &had_path);
+    char *saved_python = capture_environment_value("PYTHON", &had_python);
+    char *saved_override = capture_environment_value("NK_INSTALL_ROOT", &had_override);
+    nk_ps_set_env("PATH", empty_path);
+    nk_ps_set_env("PYTHON", self_executable); /* answers the 3.14/3.15 version probe */
+    nk_ps_set_env("NK_INSTALL_ROOT", NULL);
+
+    bool started = player_app_start_package_build(app, 0);
+    if (started) {
+        /* The bug: preflight passed and the build began. Stop its child before failing. */
+        player_app_cancel_package_build(app);
+    }
+    assert(!started);
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
+    assert(strstr(app->last_error.message,
+                  "data folder's path contains a semicolon (';')") != NULL);
+    assert(strstr(app->last_error.message, "portable.txt") != NULL);
+    assert(strstr(app->last_error.message, "then try again") != NULL);
+    assert(!app->build_session.is_building);
+    assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
+    /* No build started, so there is no build output and no fallback note to show. */
+    assert(app->build_session.output_line_count == 0);
+
+    restore_environment_value("PATH", saved_path, had_path);
+    restore_environment_value("PYTHON", saved_python, had_python);
+    restore_environment_value("NK_INSTALL_ROOT", saved_override, had_override);
+    free(saved_path);
+    free(saved_python);
+    free(saved_override);
+    free(app);
+    assert(native_test_remove_tree(root));
+    printf("[PLAYER_STATE_TEST] #4205: semicolon data folder preflight refusal PASS\n");
+#else
+    (void)self_executable;
+    printf("[PLAYER_STATE_TEST] SKIP #4205 semicolon data folder: the download is Windows only\n");
+#endif
+}
+
 /* ---- PSN releases of UMD games (#295 phase 2) ---------------------------- */
 
 typedef struct {
@@ -12866,6 +13194,15 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
             assert(!player_app_delete_kept_homebrew(lib, package.disc_id, error, sizeof(error)));
             assert(strstr(error, "is in the library") != NULL);
             assert(!nk_platform_path_missing(again.iso_path));
+            /* From the Setup wizard: its line is the sentence alone; the code is the card's. */
+            lib->active_view = VIEW_SETUP_WIZARD;
+            player_app_refuse_homebrew_elsewhere(lib, &refused, NULL, 0u);
+            assert(strstr(lib->wizard.status_message, "HOMEBREW_ALREADY_ADDED") == NULL);
+            assert(strstr(lib->wizard.status_message, "was added before from another folder") !=
+                   NULL);
+            assert(strcmp(lib->last_error.error_code, "HOMEBREW_ALREADY_ADDED") == 0);
+            assert(lib->last_error.return_view == VIEW_SETUP_WIZARD);
+            lib->active_view = VIEW_LIBRARY;
 
             /* Removed with the default options: the copy is kept, and so is the stop. */
             assert(player_app_remove_game_and_data(lib, 0, 0u, error, sizeof(error)));
@@ -13844,6 +14181,76 @@ static void test_psn_package_imports_as_its_iso(void) {
     assert(nk_platform_set_app_data_dir_override(NULL));
     free(iso);
     assert(test_remove_tree(base));
+}
+
+/* A package whose disc image cannot be read: it passes the check of what it is, then the
+   conversion stops with the result it names (MALFORMED_INPUT), and the card for that result
+   has its own badge, not the plain "Problem". */
+static void test_damaged_psn_package_card_has_a_badge(void) {
+    const char sep = nk_platform_path_separator();
+    char cache_root[NK_MAX_PATH];
+    char base[NATIVE_TEST_PATH_MAX + 64];
+    char data_root[NATIVE_TEST_PATH_MAX + 96];
+    char source_iso[NATIVE_TEST_PATH_MAX + 96];
+    char pbp_path[NATIVE_TEST_PATH_MAX + 96];
+    char key_error[160];
+    char code[64];
+    char message[512];
+    uint8_t *iso;
+    uint8_t *pbp;
+    size_t iso_len = 0, pbp_len = 0;
+    uint32_t psar;
+    NkKeystore *keys;
+    NkPspCtx ctx;
+    PlayerPsnPackage package;
+    PlayerPsnConvertCallbacks hooks = { NULL, psn_test_never, NULL };
+    PlayerApp *app;
+
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(base, sizeof(base), "%s%cpsn-damaged-package", cache_root, sep);
+    assert(test_remove_tree(base));
+    snprintf(data_root, sizeof(data_root), "%s%cdata", base, sep);
+    assert(nk_platform_mkdir_p(data_root));
+    snprintf(source_iso, sizeof(source_iso), "%s%csource.iso", base, sep);
+    snprintf(pbp_path, sizeof(pbp_path), "%s%cEBOOT.PBP", base, sep);
+    write_player_package_preflight_iso(source_iso, "TEST80902", "Damaged PSN Game", false);
+    iso = psn_test_read_file(source_iso, &iso_len);
+    keys = nk_keystore_create();
+    assert(keys != NULL);
+    assert(nk_keystore_load_builtin(keys, key_error, sizeof(key_error)) == NK_PSP_OK);
+    nk_psp_ctx_init(&ctx, keys);
+    pbp = psp_seal_npumdimg_pbp(&ctx, "TEST80902", iso, iso_len, 4u, &pbp_len);
+    nk_keystore_free(keys);
+    /* The package keeps its header and PARAM.SFO; its disc image (DATA.PSAR, the eighth
+       offset) is an NPUMDIMG header cut short after its magic. */
+    psar = (uint32_t)pbp[0x24] | (uint32_t)pbp[0x25] << 8 | (uint32_t)pbp[0x26] << 16 |
+           (uint32_t)pbp[0x27] << 24;
+    assert((size_t)psar + 16u <= pbp_len && memcmp(pbp + psar, "NPUMDIMG", 8) == 0);
+    memset(pbp + psar + 8u, 0, 8u);
+    write_binary_file(pbp_path, pbp, (size_t)psar + 16u);
+    free(pbp);
+    assert(nk_platform_set_app_data_dir_override(data_root));
+
+    assert(player_psn_package_inspect(pbp_path, &package, code, sizeof(code), message,
+                                      sizeof(message)));
+    assert(!player_psn_package_convert(&package, &hooks, code, sizeof(code), message,
+                                       sizeof(message)));
+    assert(strcmp(code, "MALFORMED_INPUT") == 0);
+    assert(nk_platform_path_missing(package.iso_path));
+    /* The card the player opens for it (main.c, player_show_picked_refusal). */
+    app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    player_app_set_error(app, code, "Package not converted", message, "Choose another disc",
+                         VIEW_LIBRARY);
+    assert(strcmp(player_error_badge(&app->last_error), "File damaged") == 0);
+    assert(player_error_leads_with_message(&app->last_error));
+    assert(strstr(app->last_error.message, "MALFORMED_INPUT") == NULL);
+    free(app);
+
+    assert(nk_platform_set_app_data_dir_override(NULL));
+    free(iso);
+    assert(test_remove_tree(base));
+    printf("[PLAYER_STATE_TEST] a damaged PSN package's card has a badge PASS\n");
 }
 
 static void expect_input(const PlayerInputReport *input, PlayerInputClass input_class,
@@ -23131,6 +23538,28 @@ static void test_memstick_refusal_cards(const char *self) {
     player_app_set_runtime_root(app, root);
     snprintf(app->player_version, sizeof(app->player_version), "test-player");
 
+    /* A drive's top folder is refused before the game starts, even with a valid package. */
+    {
+        PlayerLaunchWork *launch = calloc(1u, sizeof(*launch));
+        assert(launch && player_app_launch_begin(app, 0, launch));
+        native_test_set_env("SR_MEMSTICK", "/");
+        player_launch_work_run(launch);
+        native_test_set_env("SR_MEMSTICK", "");
+        assert(launch->failed_step == PLAYER_LAUNCH_STEP_PREPARE);
+        assert(!player_app_launch_finish(app, launch));
+        free(launch);
+
+        const ErrorState *card = &app->last_error;
+        assert(app->active_view == VIEW_ERROR && !app->is_game_running);
+        assert(strcmp(card->error_code, "MEMSTICK_ROOT_REFUSED") == 0);
+        assert(strcmp(card->title, "Can't use this Memory Stick folder") == 0);
+        assert(strstr(card->message, "a separate folder on this computer's internal drive"));
+        assert(!strstr(card->message, "SR_MEMSTICK"));
+        assert(strstr(card->boundary_text, "top folder of a whole drive"));
+        assert(strstr(card->boundary_text, "Unset SR_MEMSTICK"));
+        assert(card->return_view == VIEW_LIBRARY && card->retry == PLAYER_ERROR_RETRY_NONE);
+    }
+
     /* Through the launch: a record from a newer version, then a damaged one, each with and
        without an old save folder. The record and the old save stay byte for byte. */
     static const struct {
@@ -24129,6 +24558,7 @@ int main(int argc, char **argv) {
     test_remove_moved_build_tools();
     test_versioned_user_data();
     test_psn_package_imports_as_its_iso();
+    test_damaged_psn_package_card_has_a_badge();
     test_homebrew_package_becomes_a_private_disc();
     test_homebrew_stop_cards_name_their_limit();
     test_stage_discard_removes_a_deep_tree();
@@ -24173,8 +24603,11 @@ int main(int argc, char **argv) {
     test_remove_tools_waits_for_package_build();
     test_bundled_prerequisite_build(self_executable);
     test_release_install_build_starts_no_outside_python(self_executable);
+    test_semicolon_data_folder_downloaded_tools_refused(self_executable);
     test_error_cards_are_plain();
     test_every_error_code_has_a_friendly_card();
+    test_launch_failure_cards_lead_with_a_sentence();
+    test_wizard_refusal_line_has_no_code();
     test_link_and_library_failures_are_cards();
     test_user_folders_open_from_settings();
     test_dropped_files_are_queued_and_summarised();
@@ -30614,6 +31047,41 @@ int main(int argc, char **argv) {
         /* The pre-existing per-disc slot survives both launches. */
         assert(nk_platform_file_exists(slot_sentinel));
 
+        /* #4450: a game that ends on its own while its output cannot be kept in the logs
+           folder (a folder that is not empty at the -last name here) keeps its cache file,
+           the run's only output, and the developer log says so. */
+        {
+            static const char not_kept[] = "game output could not be kept in the logs folder";
+            char last_aside[NK_MAX_PATH + 80];
+            char blocker_content[NK_MAX_PATH + 96];
+            char natural_events[NK_MAX_PATH];
+            size_t not_kept_before = dev_log_count(rep, not_kept);
+            snprintf(last_aside, sizeof(last_aside), "%s.aside", run_log_last);
+            snprintf(blocker_content, sizeof(blocker_content), "%s%cinside", run_log_last, sep);
+            assert(nk_rename_utf8(run_log_last, last_aside) == 0);
+            assert(nk_platform_mkdir_p(run_log_last));
+            {
+                FILE *inside = nk_fopen_utf8(blocker_content, "wb");
+                assert(inside != NULL);
+                assert(fclose(inside) == 0);
+            }
+            memset(&rep->last_error, 0, sizeof(rep->last_error));
+            assert(player_app_launch_game(rep, 0));
+            assert(rep->is_game_running);
+            snprintf(natural_events, sizeof(natural_events), "%s", rep->boot_event_file_path);
+            assert(natural_events[0] != '\0');
+            rep->launch_time_ms = 3000;
+            assert(nk_launch_wait(&rep->launch_session, 10000) == 0);
+            assert(player_app_monitor_game_session(rep, 3500));
+            assert(!rep->is_game_running);
+            assert_session_released(&rep->launch_session);
+            assert(dev_log_count(rep, not_kept) == not_kept_before + 1u);
+            assert(nk_platform_file_exists(natural_events));
+            assert(nk_platform_remove_tree(run_log_last, NULL));
+            assert(nk_rename_utf8(last_aside, run_log_last) == 0);
+            (void)nk_remove_utf8(natural_events);
+        }
+
         /* Early failure A: the staged executable vanishes. The player must
            report a structured, actionable error and leave no stuck state. */
         assert(remove(package_exe) == 0);
@@ -31246,15 +31714,26 @@ int main(int argc, char **argv) {
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
 
         /* Audit 2026-11-17: Stop game deleted the cache file even when its copy to the
-           logs folder failed, losing the run's only output. A folder where the copy is
-           written makes the keep fail here; the cache file stays and the developer log
-           says so. */
+           logs folder failed, losing the run's only output. A folder that is not empty at
+           the -last name the copy must replace makes the keep fail here (the earlier -last
+           waits aside meanwhile); the cache file stays and the developer log says so. */
         {
             static const char not_kept[] = "game output could not be kept in the logs folder";
-            char part_blocker[NK_MAX_PATH + 80];
+            char last_blocker[NK_MAX_PATH + 80];
+            char last_aside[NK_MAX_PATH + 80];
+            char blocker_content[NK_MAX_PATH + 96];
             size_t not_kept_before = dev_log_count(rep, not_kept);
-            snprintf(part_blocker, sizeof(part_blocker), "%s.part", run_log_last);
-            assert(nk_platform_mkdir_p(part_blocker));
+            snprintf(last_blocker, sizeof(last_blocker), "%s", run_log_last);
+            snprintf(last_aside, sizeof(last_aside), "%s.aside", run_log_last);
+            snprintf(blocker_content, sizeof(blocker_content), "%s%cinside", last_blocker, sep);
+            bool had_last = nk_platform_file_exists(run_log_last);
+            if (had_last) assert(nk_rename_utf8(run_log_last, last_aside) == 0);
+            assert(nk_platform_mkdir_p(last_blocker));
+            {
+                FILE *inside = nk_fopen_utf8(blocker_content, "wb");
+                assert(inside != NULL);
+                assert(fclose(inside) == 0);
+            }
             assert(player_app_launch_game(rep, 0));
             assert(rep->is_game_running);
             snprintf(hold_event_path, sizeof(hold_event_path), "%s", rep->boot_event_file_path);
@@ -31263,7 +31742,8 @@ int main(int argc, char **argv) {
             assert_session_released(&rep->launch_session);
             assert(nk_platform_file_exists(hold_event_path));
             assert(dev_log_count(rep, not_kept) == not_kept_before + 1u);
-            assert(nk_platform_remove_tree(part_blocker, NULL));
+            assert(nk_platform_remove_tree(last_blocker, NULL));
+            if (had_last) assert(nk_rename_utf8(last_aside, run_log_last) == 0);
             (void)nk_remove_utf8(hold_event_path);
         }
 

@@ -726,8 +726,11 @@ typedef struct {
     char details[PLAYER_ERROR_DETAILS_MAX];
     char recovery_action_label[64];
     PlayerView return_view;
+    bool pick_again; /* Open the disc picker after returning to return_view. */
     char failed_stage[64];
-    char boundary_text[512];
+    /* As long as the launcher's own reason (NkLaunchSession.last_error), which can end with
+       the step that fixes it: Copy details carries it whole. */
+    char boundary_text[2048];
     char log_file_path[MAX_PATH_LEN];
     /* The game the card is about, for its retry action; "" for none. */
     char subject_disc_id[32];
@@ -1625,6 +1628,10 @@ const char *player_app_removal_blocker(const PlayerApp *app, int game_index);
  * title cannot be removed or its disc ID is not a plain folder name. */
 bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
                                   PlayerRemovalPlan *plan);
+/* This session keeps its library, saves and settings in the portable data folder beside
+ * the executable (#1850): the root it started with, whether or not portable.txt is still
+ * there (#4583). False when it was started with --user-data-root, which wins at start. */
+bool player_app_uses_portable_data(const PlayerApp *app);
 /* The one logs folder (NK_PATH_LOGS, #2003), created if missing: the player's, the games'
  * and the package builds' and build tools' logs, the folder Settings opens. */
 bool player_app_logs_dir(char *out, size_t out_size);
@@ -1845,6 +1852,8 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
 
 void player_app_set_view(PlayerApp *app, PlayerView view);
 void player_app_set_error(PlayerApp *app, const char *code, const char *title, const char *msg, const char *recovery_label, PlayerView return_view);
+void player_app_set_pick_again_error(PlayerApp *app, const char *code, const char *title,
+                                     const char *message, PlayerView return_view);
 /* player_app_set_error, plus the technical text a plain card keeps in its
    details box and in Copy details (a tool's own error line, a path). */
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
@@ -2942,6 +2951,10 @@ void player_app_content_import_progress(PlayerApp *app, bool font, int percent);
 void player_app_wizard_back(PlayerApp *app);
 void player_app_wizard_cancel(PlayerApp *app);
 void player_app_wizard_reset_extraction(PlayerApp *app);
+/* The Setup wizard refuses a picked file by name: its status line is the plain sentence alone,
+ * and the code goes to the developer log, as an error card's does. The wizard is the first-run
+ * screen, so it never shows a code. */
+void player_app_wizard_refuse(PlayerApp *app, const char *code, const char *message);
 bool player_app_wizard_take_extraction_request(PlayerApp *app);
 bool player_app_wizard_cancel_requested(const PlayerApp *app);
 void player_app_wizard_set_extraction_progress(PlayerApp *app, int percent,
