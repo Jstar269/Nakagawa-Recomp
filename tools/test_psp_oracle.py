@@ -18188,6 +18188,8 @@ static int sceNetAdhocctlAddHandler(void (*fn)(int, int, void *), void *arg)
 {
     (void)arg;
     handler = fn;
+    /* The registration took effect; the worker is ended before its id comes back. */
+    if (is("addhandler-pending")) __builtin_longjmp(watchdog, 1);
     return 3;
 }
 static int sceNetAdhocctlDelHandler(int id)
@@ -18458,7 +18460,7 @@ int main(int argc, char **argv)
         makes pdp-term and pdp-watchdog FAIL."""
         runs = self._run_host(("terminate-fails", "teardown-terminate-fails", "delhandler-hang",
                                "delhandler-fails", "ctlterm-fails", "unload-fails",
-                               "delete-fails-once", "delete-fails"))
+                               "delete-fails-once", "delete-fails", "addhandler-pending"))
         names = [name for name, _ in parse_golden.HLE_ADHOC_PDP_ROWS]
         sentinel = "a5a5a5a5"
 
@@ -18489,6 +18491,18 @@ int main(int argc, char **argv)
                                                        "parked may-unload 0"])
                 self.assertFalse(any(line.startswith(("complete", "held"))
                                      for line in runs[scenario]))
+        # The worker was ended inside AddHandler after the registration took effect, before its
+        # id came back: the handler may be registered with an unknown id, so nothing is torn
+        # down after the sockets (no Term, no unload), and the case takes the unsafe stop.
+        pending = rows("addhandler-pending")
+        self.assertEqual(list(pending), names)
+        self.assertEqual(pending["pdp-term"], ["FAIL"] + [sentinel] * 10)
+        self.assertEqual(pending["pdp-watchdog"][0], "FAIL")
+        self.assertEqual(runs["addhandler-pending"][0], "terminated 1")
+        self.assertEqual(runs["addhandler-pending"][-2:],
+                         ["step pdp-unsafe-handler", "parked may-unload 0"])
+        self.assertFalse(any(line.startswith(("complete", "held"))
+                             for line in runs["addhandler-pending"]))
         # DelHandler failed: no Term and no unload follows it.
         self.assertEqual(rows("delhandler-fails")["pdp-term"][2:],
                          [sentinel, "00000000", "00000000", "80410b04"] + [sentinel] * 5)
@@ -18613,9 +18627,17 @@ int main(int argc, char **argv)
         # Each step lets its id or flag go only on its own success word.
         for _cond, flag, word, _func, _cast, checked, cleared, _value in guarded:
             self.assertEqual((word, cleared), (checked, flag))
-        # `clear` starts from the sockets and the handler and drops at each step left undone.
-        self.assertIn("int clear = s_pdp_cell_id <= 0 && s_pdp_id_a <= 0 && s_pdp_id_b <= 0 && "
-                      "s_pdp_handler_id < 0;", teardown)
+        # `clear` starts from the sockets and the handler (a registration whose id never came
+        # back counts as held) and drops at each step left undone.
+        self.assertIn("int clear = s_pdp_cell_id <= 0 && s_pdp_id_a <= 0 && s_pdp_id_b <= 0 &&\n"
+                      "                s_pdp_handler_id < 0 && !s_pdp_handler_pending;", teardown)
+        add = self.section[self.section.index('hle_step("pdp-add-handler");'):]
+        self.assertLess(add.index("s_pdp_handler_pending = 1;"),
+                        add.index("sceNetAdhocctlAddHandler("))
+        self.assertLess(add.index("s_pdp_handler_id = (int)w[0];"),
+                        add.index("s_pdp_handler_pending = 0;"))
+        self.assertIn("if ((s_pdp_handler_id >= 0 || s_pdp_handler_pending) && s_pdp_ctl_inited)",
+                      self._function("static int hle_run(void)"))
         self.assertEqual(re.findall(r"clear = clear && !(s_pdp_\w+);", teardown),
                          ["s_pdp_ctl_inited", "s_pdp_adhoc_inited", "s_pdp_net_inited",
                           "s_pdp_adhoc_loaded", "s_pdp_common_loaded"])
@@ -21044,8 +21066,9 @@ class RegistryFontSourceTests(unittest.TestCase):
         self.assertNotIn("PSP-REGISTRY-002", [test["id"] for test in manifest["tests"]])
 
     def _gate(self, libs: list[tuple[str, list[int]]], *extra: str,
-              module_attributes: int = 0) -> tuple[int, str, str]:
-        data = build_import_elf(libs, module_attributes=module_attributes)
+              module_attributes: int = 0,
+              variables: dict[str, int] | None = None) -> tuple[int, str, str]:
+        data = build_import_elf(libs, module_attributes=module_attributes, variables=variables)
         with tempfile.TemporaryDirectory() as tmp:
             module = Path(tmp) / "probe.elf"
             module.write_bytes(data)
@@ -21106,9 +21129,23 @@ class RegistryFontSourceTests(unittest.TestCase):
              ("sceDisplay", [0x984C27E7])], *args)
         self.assertEqual(status, user_mode_imports.EXIT_KERNEL_IMPORT)
         self.assertIn("unexpected 0xF27A9C51", err)
-        # Without the flag the same extra library passes, as before.
+        # A variable import cannot be pinned, so the flag refuses one in any library: an
+        # unlisted one and a pinned one.
+        status, _out, err = self._gate(pinned + [("SynthVariables", [])], *args,
+                                       variables={"SynthVariables": 1})
+        self.assertEqual(status, user_mode_imports.EXIT_KERNEL_IMPORT)
+        self.assertIn("SynthVariables (imports 1 variable(s), which --only-exact-libraries "
+                      "cannot pin)", err)
+        status, _out, err = self._gate(pinned, *args, variables={"sceDisplay": 2})
+        self.assertEqual(status, user_mode_imports.EXIT_KERNEL_IMPORT)
+        self.assertIn("sceDisplay (imports 2 variable(s)", err)
+        # Without the flag the same extra library and variables pass, as before.
         status, _out, _err = self._gate(pinned + [("sceRtc", [0x3F7AD767])],
                                         "--exact-library", io_pin, "--exact-library", display)
+        self.assertEqual(status, user_mode_imports.EXIT_OK)
+        status, _out, _err = self._gate(pinned, "--exact-library", io_pin,
+                                        "--exact-library", display,
+                                        variables={"sceDisplay": 2})
         self.assertEqual(status, user_mode_imports.EXIT_OK)
         # The flag pins nothing by itself.
         status, _out, _err = self._gate(pinned, "--only-exact-libraries")

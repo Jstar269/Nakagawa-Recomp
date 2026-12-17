@@ -3482,7 +3482,8 @@ static int hle_run(void)
    main thread as SKIP. A step marker is written before every call or burst.
 
    Unsafe stop: when a worker cannot be ended (its terminate failed) or the teardown leaves the
-   handler registered with the ad hoc control library still running, code in this module could
+   handler registered, or possibly registered (the worker ended inside AddHandler, before its
+   id was stored), with the ad hoc control library still running, code in this module could
    still run after an unload. The main thread then clears its recorded thread id (so the shared
    module_stop refuses), writes a pdp-unsafe-* step marker and no completion line, and parks.
    The runner sees no completion, stops the campaign without unloading anything, and asks for a
@@ -3634,6 +3635,7 @@ static volatile int s_pdp_net_inited;
 static volatile int s_pdp_adhoc_inited;
 static volatile int s_pdp_ctl_inited;
 static volatile int s_pdp_handler_id = -1;
+static volatile int s_pdp_handler_pending;  /* AddHandler called, its id not stored yet */
 static volatile int s_pdp_id_a = -1;
 static volatile int s_pdp_id_b = -1;
 static volatile int s_pdp_cell_id = -1;  /* a socket a cell made and has not deleted yet */
@@ -4029,11 +4031,15 @@ static int hle_pdp_measure_thread(SceSize args, void *argp)
     }
 
     int state = (int)HLE_SENTINEL;
+    /* The registration can take effect before its id is stored here: until then the handler
+       counts as registered with an unknown id (the teardown cannot delete it). */
     hle_step("pdp-add-handler");
+    s_pdp_handler_pending = 1;
     w[0] = (uint32_t)sceNetAdhocctlAddHandler(hle_pdp_handler, NULL);
     if ((int)w[0] >= 0) {
         s_pdp_handler_id = (int)w[0];
     }
+    s_pdp_handler_pending = 0;
     hle_step("pdp-get-state");
     w[1] = (uint32_t)sceNetAdhocctlGetState(&state);
     w[2] = (uint32_t)state;
@@ -4174,9 +4180,13 @@ static int hle_pdp_teardown_thread(SceSize args, void *argp)
         w[3] = (uint32_t)sceNetAdhocctlDelHandler(s_pdp_handler_id);
         if (w[3] == 0u) {
             s_pdp_handler_id = -1;
+            s_pdp_handler_pending = 0;
         }
     }
-    int clear = s_pdp_cell_id <= 0 && s_pdp_id_a <= 0 && s_pdp_id_b <= 0 && s_pdp_handler_id < 0;
+    /* A registration whose id was never stored cannot be deleted: the control library stays
+       initialized and hle_run takes the unsafe stop. */
+    int clear = s_pdp_cell_id <= 0 && s_pdp_id_a <= 0 && s_pdp_id_b <= 0 &&
+                s_pdp_handler_id < 0 && !s_pdp_handler_pending;
     if (clear && s_pdp_ctl_inited) {
         hle_step("pdp-adhocctl-term");
         w[4] = (uint32_t)sceNetAdhocctlTerm();
@@ -4289,8 +4299,9 @@ static int hle_run(void)
     const int ok = measured && torn_down && s_pdp_clean;
     hle_pdp_row(ok ? "PASS" : "FAIL", dog[0] | dog[2], dog);
     hle_pdp_flush(HLE_PDP_MEASURE_ROWS);
-    /* A handler still registered while the control library runs is a callback into this module. */
-    if (s_pdp_handler_id >= 0 && s_pdp_ctl_inited) {
+    /* A handler still registered, or perhaps registered (its id never stored), while the control
+       library runs is a callback into this module. */
+    if ((s_pdp_handler_id >= 0 || s_pdp_handler_pending) && s_pdp_ctl_inited) {
         hle_pdp_unsafe_stop("pdp-unsafe-handler");
         return 0;
     }

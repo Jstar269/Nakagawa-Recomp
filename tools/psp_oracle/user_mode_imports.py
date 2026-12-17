@@ -32,8 +32,9 @@ module to import nothing at all from LIB (the font-list case forbids every
 sceReg import, read-only or not, so the probe itself can never open a
 registry category). ``--only-exact-libraries`` requires every library a module
 imports from to have an ``--exact-library`` set, so the whole import list is
-pinned and an import from any other library fails the gate (the unattended ad
-hoc PDP case pins its complete inventory this way).
+pinned and an import from any other library fails the gate; it also refuses
+every variable import, which an ``--exact-library`` set cannot pin (the
+unattended ad hoc PDP case pins its complete inventory this way).
 
 Usage: user_mode_imports.py [--exact-library LIB=NID,...] [--forbid-library LIB]
        [--only-exact-libraries] MODULE [MODULE ...]
@@ -41,7 +42,7 @@ Exit status: 0 when every module passes, 1 when a user-mode module imports a
 kernel-only library or an unattributed stub, any module imports a registry
 call outside the read-only set, an --exact-library set differs, a
 --forbid-library library is imported at all, or, with --only-exact-libraries,
-a library without an --exact-library set is imported, 2 when a
+a library without an --exact-library set or any variable is imported, 2 when a
 module cannot be read, its import table is malformed, or the arguments are
 malformed.
 """
@@ -208,6 +209,12 @@ def check_import_table(
                 violations.append(LibraryViolation(
                     library, "imports from a library no --exact-library set names "
                     "(--only-exact-libraries)", tuple(nids)))
+        # --exact-library pins function NIDs only, so a variable import cannot be pinned:
+        # under --only-exact-libraries any variable import fails, in any library.
+        for library, count in table.variables:
+            violations.append(LibraryViolation(
+                library, f"imports {count} variable(s), which --only-exact-libraries cannot "
+                "pin", ()))
     return GateResult(table.module_attributes, libraries, tuple(violations))
 
 
