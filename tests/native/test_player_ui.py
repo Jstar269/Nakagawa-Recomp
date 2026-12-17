@@ -7366,7 +7366,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
             from_disk = self.next_ui_run(
                 "online-settings", open_page + (
-                    "PAD_DPAD_DOWN", "PAD_SOUTH", f"PICK_FILE={folder / 'database.db'}",
+                    "PAD_DPAD_RIGHT", "PAD_SOUTH", f"PICK_FILE={folder / 'database.db'}",
                     "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
                     "PAD_DPAD_UP", "PAD_SOUTH",
                 ) + return_to_page,
@@ -7374,6 +7374,85 @@ class NativePlayerUiTests(unittest.TestCase):
             )
             self.assertEqual(request_urls(from_disk), [])
             self.assertEqual(from_disk["cheat_db_bytes"], contents)
+
+    def test_next_ui_cheat_database_says_what_happened(self) -> None:
+        """#4755: the page says whether a database is installed before anything is pressed, a
+        download whose cheats start enabled is installed with every one of them off and says how
+        many games it added, and a refusal says plainly that nothing was changed, keeps the
+        installed database as it was and leaves the code as a detail."""
+        host = "raw.githubusercontent.com"
+        digest = "2" * 40
+        database_url = f"https://{host}/test/fixture/{digest}/cheat.db"
+        enabled = (b"_S TEST-00001\n_G Synthetic\n_C1 On in the source\n_L 0x20001000 0x00000001\n"
+                   b"_C0 Off in the source\n_L 0x20001004 0x00000001\n"
+                   b"_CO Letter O in the source\n_L 0x20001008 0x00000001\n")
+        not_a_database = b"nothing here is a cheat\n"
+        sentinel = b"previous database"
+
+        def entry(contents: bytes) -> dict[str, object]:
+            return {
+                "id": "fixture", "name": "Fixture database", "maintainer": "Fixture maintainer",
+                "licence": "No licence stated", "homepage": "https://example.invalid/fixture",
+                "commit": digest, "url": database_url, "size": len(contents),
+                "sha256": hashlib.sha256(contents).hexdigest(),
+            }
+
+        def page_lines(run: dict[str, object]) -> list[str]:
+            return re.findall(r"next_ui_cheat_db (ok=.*)", str(run["stdout"]))
+
+        open_page = (
+            ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (6 if os.name == "nt" else 5)
+            + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
+        )
+        confirm_download = (
+            "KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
+            "KEY_UP", "KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
+        )
+        with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
+            folder = Path(tmp)
+
+            def run_with(contents: bytes, seed: bytes | None) -> dict[str, object]:
+                listing = {"format": "nakagawa-cheat-db-sources", "schema_version": 1,
+                           "sources": [entry(contents)]}
+                (folder / "sources.json").write_text(json.dumps(listing), encoding="utf-8")
+                (folder / "database.db").write_bytes(contents)
+                return self.next_ui_run(
+                    "online-settings", open_page + confirm_download,
+                    env_extra={
+                        "NK_UI_TEST_CHEAT_DB_LIST": str(folder / "sources.json"),
+                        "NK_UI_TEST_CHEAT_DB_FILE": str(folder / "database.db"),
+                        "NK_UI_TEST_CHEAT_DB_URL": database_url,
+                    },
+                    cheat_db_seed=seed,
+                )
+
+            # Before anything is pressed: not installed, then installed with a day.
+            fresh = self.next_ui_run("online-settings", open_page)
+            self.assertEqual(page_lines(fresh), ["ok=0 installed= status= detail="])
+            seeded = self.next_ui_run("online-settings", open_page, cheat_db_seed=sentinel)
+            self.assertRegex(page_lines(seeded)[-1],
+                             r"^ok=0 installed=\d{4}-\d{2}-\d{2} status= detail=$")
+
+            # A cheat that starts on in the source is installed off, and the page says so.
+            added = run_with(enabled, sentinel)
+            self.assertEqual(added["cheat_db_bytes"],
+                             enabled.replace(b"_C1", b"_C0").replace(b"_CO", b"_C0"))
+            self.assertRegex(
+                page_lines(added)[-1],
+                r"^ok=1 installed=\d{4}-\d{2}-\d{2} status=Cheats added for 1 game\. All start off\. detail=$")
+
+            # A file that is not a cheat database: plain words, the code as a detail, nothing replaced.
+            refused = run_with(not_a_database, sentinel)
+            self.assertEqual(refused["cheat_db_bytes"], sentinel)
+            last = page_lines(refused)[-1]
+            self.assertRegex(last, r"^ok=0 installed=\d{4}-\d{2}-\d{2} "
+                                   r"status=That file isn't a cheat database\. Nothing was changed\. "
+                                   r"detail=CHEAT_DB_NOT_A_DATABASE: ")
+            self.assertNotIn("(_C0)", last.split("status=")[1].split(" detail=")[0])
+            # Without a database before, a refusal installs none.
+            none = run_with(not_a_database, None)
+            self.assertIsNone(none["cheat_db_bytes"])
+            self.assertIn("ok=0 installed= status=That file isn't a cheat database.", page_lines(none)[-1])
 
     # The next UI's controller page (player_ui_nk.h), as the frame line prints it.
     CONTROLLER_FOCUS = {

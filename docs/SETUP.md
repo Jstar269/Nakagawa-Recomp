@@ -1537,12 +1537,25 @@ Online and developer options > **Cheat database** fills it in either of two ways
   (`CHEAT_DB_SIZE_MISMATCH`, `CHEAT_DB_HASH_MISMATCH`) and nothing is written. The file is also
   read by the cheat reader before it replaces anything; one with a cheat outside every game's
   `_S` line, which would apply to every game, is refused (`CHEAT_DB_NOT_A_DATABASE`).
+  The page says what happened in one plain line: "Cheats added for
+  1,234 games. All start off." on success, and "That file isn't a cheat database. Nothing was
+  changed." on a refusal; the code (`CHEAT_DB_NOT_A_DATABASE` and the rest) stays under it as a
+  detail. A refusal or a failed download leaves the `cheat.db` you had as it was, and a download that
+  broke off is never installed. Before you press anything, the page also says whether a database is
+  installed and on what day it was written.
 - **USE MY OWN FILE** lets you pick a database from disk, then confirm its import. The player
   checks it the same way without a download pin.
 
-Any downloaded or imported database that contains an enabled code is refused by name
-(`CHEAT_DB_NOT_A_DATABASE`). Every code in a database starts off; the
-[Cheats panel](#the-cheats-panel) on a game's page turns one on for that game.
+Every cheat in a database starts off, whatever its state character is. In each cheat line (a `_C` line
+of five characters or more) the player writes `_C0` in place of any other state character: `_C1` to `_C9`
+(on), and a typo such as `_CO` with a letter O, which the offered database has once. The change is one byte
+for one byte, in the `cheat.db` the player saves, and a download's pinned size and SHA-256 are checked before
+it. Nothing starts enabled; the [Cheats panel](#the-cheats-panel) on a game's page turns one on for that game.
+A cheat line with no blank after its state character (`_C0Oops`) is kept as written: the reader lists it as
+a cheat that cannot run and never applies it. The page counts the games that have at least one cheat, once
+each however many sections name them. A file is still refused by name (`CHEAT_DB_NOT_A_DATABASE`) when it is
+not a CWCheat file, has a cheat outside every game's `_S` line, or has no game with a cheat; one over the
+size limit is refused as too large.
 
 #### The Cheats panel
 
