@@ -1387,9 +1387,17 @@ struct PlayerApp {
     /* Discs with no cover art found this session: a library sync resets
        cover_art_state, so these are not requested again until Refresh. */
     NkCoverArtMisses cover_art_misses;
-    uint64_t cover_art_cache_bytes;
+    /* A request also invalidates an older result still on the worker. Empty
+       labels mean the size is unknown, never zero. */
+    bool measure_build_storage;
+    bool measure_cover_storage;
+    /* From a request until its result lands: an empty label then reads
+       "Measuring…", not "unknown". */
+    bool build_storage_measuring;
+    bool cover_storage_measuring;
+    char shared_cache_size_label[32];
+    char tools_size_label[32];
     char cover_art_cache_size_label[32];
-    bool cover_art_cache_size_known;
     bool request_cover_art_refresh;
     /* The operating system's display preferences, as player_app_read_system_preferences
        last read them: what an AUTO accessibility choice follows. */
@@ -3340,9 +3348,11 @@ size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_
 bool player_app_factory_reset(PlayerApp *app, const char *stamp);
 /* Settings > Build tools and cache: delete the shared library cache and say so. */
 void player_app_clear_shared_library_cache(PlayerApp *app);
-/* Settings > Build tools and cache (#2632): measure/refresh cover art cache size
-   and clear cached box art so covers can download again when viewed. */
-void player_app_refresh_cover_art_cache_size(PlayerApp *app);
+/* Ask the storage worker for new sizes: build for the shared library cache and the
+   downloaded tools, covers for the cover art cache. Their labels read
+   "Measuring…" until the result lands. */
+void player_app_request_storage_sizes(PlayerApp *app, bool build, bool covers);
+/* Clear cached box art so covers can download again when viewed (#2632). */
 void player_app_refresh_cover_art_cache(PlayerApp *app);
 void player_app_toggle_download_cover_art(PlayerApp *app);
 /* Settings > Online and developer options: the Cheats switch (#2639), stored. */

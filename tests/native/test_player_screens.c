@@ -442,6 +442,8 @@ static float g_flow_width = 1280.0f;
 static float g_flow_height = 800.0f;
 /* The text size flow_case_layout lays a case out at (NkUiViewport.text_size_pct). */
 static int g_flow_text_size_pct = 100;
+/* Settings > Build tools and cache while its three sizes are being measured. */
+static bool g_storage_measuring;
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
 /* Count formatting events from the second frame, after layout and focus settle. */
 static bool g_pseudo_report_frame;
@@ -760,7 +762,9 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.discord_presence = which == FLOW_SETTINGS_ONLINE_DISCORD_ON;
     settings.download_cover_art = false;
     settings.cheats = false;
-    settings.cover_art_cache_size = "1.4 MB";
+    settings.shared_cache_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "42.5 MB";
+    settings.tools_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "12.3 GB";
+    settings.cover_art_cache_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "1.4 MB";
     settings.developer_mode = true;
     settings.online_play = which == FLOW_SETTINGS_ONLINE_PLAY_SERVERS && !g_online_play_picker_off;
     settings.online_play_row_value = "Off";
@@ -3623,6 +3627,10 @@ static int pseudo_layout_report(bool pseudo) {
             g_enhanced_mode_count = 3;
             pseudo_check_flow(FLOW_SETTINGS_ACE_TITLE, report_case);
             pseudo_check_flow(FLOW_PAGE_TITLE_INBOX, report_case + 1);
+            /* Build tools and cache with its sizes still being measured (#4313). */
+            g_storage_measuring = true;
+            pseudo_check_flow(FLOW_SETTINGS_BUILD_CACHE, report_case + 2);
+            g_storage_measuring = false;
             g_enhanced_focus_id = 0u;
             g_enhanced_mode_index = -1;
             g_enhanced_mode_count = 0;
@@ -4209,6 +4217,8 @@ static bool flow_case_text_whole(FlowCase which, int width, int height, NkUiId s
                                  const char *const *ends, size_t end_count) {
     return flow_case_text_whole_by_id(which, width, height, scroller, ends, end_count, NULL);
 }
+static bool flow_case_lines_drawn_whole(FlowCase which, int width, int height, NkUiId scroller,
+                                        const char *const *lines, size_t count);
 static bool online_play_card_reads(int width, int height, int text_pct, bool must_scroll);
 
 /* The tabs of Settings > Enhanced as a person reads them: each tab's name on the strip and its
@@ -5529,6 +5539,37 @@ static void test_settings_pages(void) {
     CHECK(flow_case_fits(FLOW_SETTINGS_BUILD_CACHE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"BUILD SPEED: BACKGROUND\"") != NULL,
           "build tools and cache shows the build speed at 960 x 540");
+    {
+        int saved = g_flow_text_size_pct;
+        g_flow_text_size_pct = 150;
+        static const char *const sizes[] = {
+            "Shared library cache: 42.5 MB", "Downloaded tools: 12.3 GB", "Cover art cache: 1.4 MB"
+        };
+        CHECK(flow_case_fits(FLOW_SETTINGS_BUILD_CACHE, 960, 540, NULL, 0u) &&
+                  flow_case_text_whole(FLOW_SETTINGS_BUILD_CACHE, 960, 540, FLOW_ID_CARD,
+                                       sizes, sizeof(sizes) / sizeof(sizes[0])),
+              "all three storage sizes fit at 960 x 540 with 150% text");
+        g_flow_text_size_pct = saved;
+    }
+    {
+        /* #4313: the word shown while the sizes are measured, at the smallest window. */
+        int saved = g_flow_text_size_pct;
+        char lines[3][96];
+        const char *const formats[3] = {NK_UI_STR(SETTINGS_SHARED_CACHE_SIZE_FORMAT),
+                                        NK_UI_STR(SETTINGS_TOOLS_SIZE_FORMAT),
+                                        NK_UI_STR(SETTINGS_COVER_ART_CACHE_SIZE_FORMAT)};
+        const char *const measuring[3] = {lines[0], lines[1], lines[2]};
+        for (size_t i = 0u; i < 3u; ++i)
+            (void)snprintf(lines[i], sizeof(lines[i]), formats[i], NK_UI_STR(SETTINGS_MEASURING));
+        g_flow_text_size_pct = 150;
+        g_storage_measuring = true;
+        CHECK(flow_case_fits(FLOW_SETTINGS_BUILD_CACHE, 640, 480, NULL, 0u) &&
+                  flow_case_lines_drawn_whole(FLOW_SETTINGS_BUILD_CACHE, 640, 480, FLOW_ID_CARD,
+                                              measuring, 3u),
+              "all three sizes read Measuring whole at 640 x 480 with 150% text");
+        g_storage_measuring = false;
+        g_flow_text_size_pct = saved;
+    }
     CHECK(flow_row_sentence_is_beside_button(FLOW_SETTINGS_BUILD_CACHE,
                                              PLAYER_UI_ID_SETTINGS_BUILD_SPEED,
                                              "Up to two parts at a time"),
@@ -8144,6 +8185,56 @@ static bool flow_case_text_whole_by_id(FlowCase which, int width, int height, Nk
         if (!found[e]) {
             fprintf(stderr, "  not drawn at %d x %d, %d%% text: \"%s\"\n", width, height,
                     g_flow_text_size_pct, ends[e]);
+            whole = false;
+        }
+    }
+    if (ui != NULL) nk_ui_destroy(ui);
+    return whole;
+}
+
+/* flow_case_text_whole for lines that end in their own "…", such as "Measuring…": each line
+   is drawn in full in one run somewhere from the top of `scroller` to its end. A line cut
+   short is clamped before its end, so no run holds all of it. */
+static bool flow_case_lines_drawn_whole(FlowCase which, int width, int height, NkUiId scroller,
+                                        const char *const *lines, size_t count) {
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw = flow_case_layout(which, width, height, &ui);
+    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    NkUiScale scale;
+    NkUiScrollState state;
+    bool found[8] = {false};
+    bool whole = draw != NULL && ui != NULL && count <= sizeof(found) / sizeof(found[0]);
+    float offset = 0.0f;
+    viewport.text_size_pct = g_flow_text_size_pct;
+    scale = nk_ui_scale_for_viewport(&viewport);
+    while (whole && draw != NULL) {
+        for (uint32_t i = 0u; i < draw->ncmd; ++i) {
+            const NkUiTextRun *run = draw->cmd[i].kind == NK_UI_DRAW_TEXT
+                                         ? (const NkUiTextRun *)draw->cmd[i].custom : NULL;
+            if (run == NULL || run->text == NULL || !command_shows(&draw->cmd[i])) continue;
+            for (size_t e = 0u; e < count; ++e) {
+                size_t n = strlen(lines[e]);
+                for (size_t at = 0u; !found[e] && at + n <= run->length; ++at)
+                    found[e] = memcmp(run->text + at, lines[e], n) == 0;
+            }
+        }
+        if (!nk_ui_scroll_state(ui, scroller, &state) || offset >= state.max_offset) break;
+        offset += 120.0f;
+        nk_ui_scroll_to(ui, scroller, offset);
+        g_flow_width = scale.logical_w;
+        g_flow_height = scale.logical_h;
+        for (int frame = 0; frame < 4; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)draw_flow_case(ui, which);
+            draw = end_frame(ui);
+        }
+        g_flow_width = 1280.0f;
+        g_flow_height = 800.0f;
+    }
+    for (size_t e = 0u; whole && e < count; ++e) {
+        if (!found[e]) {
+            fprintf(stderr, "  not drawn whole at %d x %d, %d%% text: \"%s\"\n", width, height,
+                    g_flow_text_size_pct, lines[e]);
             whole = false;
         }
     }
