@@ -2315,6 +2315,9 @@
       "aot-return-target-mismatch": {
         "issue": 1034
       },
+      "display-unsupported": {
+        "issue": 4545
+      },
       "graphics-device-lost": {
         "issue": 3741
       },

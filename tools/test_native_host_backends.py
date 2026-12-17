@@ -780,9 +780,10 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertNotIn("gui_window_closed_exit", gui)
         # gui_pump (SDL3, Win32), gui_present (GPU and software presenters), the pause overlay's
         # frame (poll, present) and leave (poll), its Quit to library (#1159), the pause's own
-        # quit helper, and the named stop of a renderer that turned terminal (#3741).
+        # quit helper, and the named stop of a renderer that turned terminal (#3741), after
+        # either of its two stop lines (a lost device, or a display it cannot use, #4545).
         sites = {"if (!sdl3vk_poll()) gui_quit_request();": 2,
-                 "GUI_RENDERER_LOST_BOUNDARY);\n    gui_quit_request();\n}": 1,
+                 "GUI_RENDERER_LOST_BOUNDARY);\n    }\n    gui_quit_request();\n}": 1,
                  "if (msg.message == WM_QUIT) { gui_quit_request(); continue; }": 1,
                  "if (gpu_action == GUI_GPU_CLOSED) gui_quit_request();": 1,
                  "if (cpu_result == 0) gui_quit_request();": 1,

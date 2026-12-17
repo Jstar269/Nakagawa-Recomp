@@ -4897,9 +4897,103 @@ static int sdl3vk_present_completed_selftest(void) {
     return ok;
 }
 
+#ifdef SR_VIDEOREC_SELFTEST
+/* A display the presenter cannot draw into when the game window opens (#4545): sdl3vk_init on a
+ * surface that offers only a 10-bit pair, or that does not allow TRANSFER_DST, asks for no
+ * swapchain, fails after it found its device, and unwinds every object it made; and
+ * sdl3vk_display_unsupported() still says so afterwards, which gui_init reads to stop the run by
+ * name instead of falling back to a window without the pause menu (the GDI window, or none). A
+ * surface whose format list grows on every read, with only an sRGB pair in the part read, fails
+ * the same way, kept as sdl3vk_display_unsettled() (not unsupported), which gui_init refuses too.
+ * The next init on the real surface clears both. Returns 0, 77 when Vulkan is unavailable, or 1. */
+static int sdl3vk_unsupported_display_selftest(void) {
+    if (!sdl3vk_init("Nakagawa GPU display selftest")) return cap_test_init_failed();
+    sdl3vk_shutdown();
+    const int errors = sdl3vk_validation_error_count();
+    int ok = 1;
+    /* As in the lifecycle selftest: the test's own instance and SDL video reference keep the
+     * driver and the display connection up across the init cycles below. */
+    VkInstanceCreateInfo keep_ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    VkInstance keep = VK_NULL_HANDLE;
+    (void)vkCreateInstance(&keep_ci, NULL, &keep);
+    const int keep_video = SDL_InitSubSystem(SDL_INIT_VIDEO) ? 1 : 0;
+    s_lifecycle_test_holds_video = keep_video;
+
+    static const VkSurfaceFormatKHR only_10bit[] = {
+        { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR } };
+    /* Every count misses the last entry, B8G8R8A8_UNORM, so every read is VK_INCOMPLETE. */
+    static const VkSurfaceFormatKHR srgb_then_grown[] = {
+        { VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+        { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR } };
+    const struct {
+        const char *what;
+        const VkSurfaceFormatKHR *list;   /* NULL: the real list */
+        uint32_t n, grow, lag;
+        VkImageUsageFlags usage;          /* nonzero: the surface's usages ANDed with it */
+        int unsupported, unsettled;       /* what is kept after the unwind */
+    } cases[] = {
+        { "only a 10-bit pair", only_10bit, 1, 0, 0, 0, 1, 0 },
+        { "no TRANSFER_DST usage", NULL, 0, 0, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, 0 },
+        { "a list that grows on every read", srgb_then_grown, 2, 1, 1000, 0, 0, 1 },
+    };
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        const unsigned creates = s_test_swap_creates;
+        s_test_surface_pairs = cases[c].list;
+        s_test_surface_pair_n = cases[c].n;
+        s_test_surface_pair_grow = cases[c].grow;
+        s_test_surface_pair_lag = cases[c].lag;
+        s_test_surface_usage_mask = cases[c].usage;
+        const int inited = sdl3vk_init("Nakagawa GPU display selftest");
+        s_test_surface_pairs = NULL;
+        s_test_surface_pair_grow = 0;
+        s_test_surface_pair_lag = 0;
+        s_test_surface_usage_mask = 0;
+        const int display = sdl3vk_display_unsupported();
+        const int unsettled = sdl3vk_display_unsettled();
+        const int status = cap_test_init_status();
+        const int live = lifecycle_live_objects();
+        if (inited || display != cases[c].unsupported || unsettled != cases[c].unsettled ||
+            status != 1 || live != 0 || s_test_swap_creates != creates) {
+            fprintf(stderr, "display: %s at init: init returned %d, display unsupported %d and "
+                            "unsettled %d after the unwind, selftest status %d, %d object(s) "
+                            "alive, %u swapchain creation(s) (want 0, %d, %d, 1, 0, 0)\n",
+                    cases[c].what, inited, display, unsettled, status, live,
+                    s_test_swap_creates - creates, cases[c].unsupported, cases[c].unsettled);
+            ok = 0;
+        }
+        if (inited) sdl3vk_shutdown();
+    }
+    {
+        const int inited = sdl3vk_init("Nakagawa GPU display selftest");
+        const int display = sdl3vk_display_unsupported() || sdl3vk_display_unsettled();
+        if (!inited || display) {
+            fprintf(stderr, "display: the real surface after a refusal: init returned %d, display "
+                            "unsupported or unsettled %d (want 1, 0)\n", inited, display);
+            ok = 0;
+        }
+        if (inited) sdl3vk_shutdown();
+    }
+
+    if (keep) vkDestroyInstance(keep, NULL);
+    if (keep_video) {
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        s_lifecycle_test_holds_video = 0;
+    }
+    if (sdl3vk_validation_error_count() != errors) {
+        fprintf(stderr, "display: %d validation error(s)\n", sdl3vk_validation_error_count() - errors);
+        ok = 0;
+    }
+    if (!ok) return 1;
+    puts("gpu capture selftest: an unsupported or unsettled display is refused at init and named "
+         "after the unwind OK");
+    return 0;
+}
+#endif
+
 static int sdl3vk_capture_selftest_body(void) {
     int ok = 1;
     int surface_failed = 0;
+    int display_failed = 0;   /* set only by the SR_VIDEOREC_SELFTEST build */
 
     /* ---- pure framebuffer-capture policy (fbcap_policy.h); no Vulkan needed --------- */
     if (sr_fbcap_owner(0, 0) != SR_FBCAP_NONE) {
@@ -5131,6 +5225,11 @@ static int sdl3vk_capture_selftest_body(void) {
         int surface = sdl3vk_surface_selftest();
         if (surface == 77) return surface;
         surface_failed = surface != 0;
+#ifdef SR_VIDEOREC_SELFTEST
+        const int display = sdl3vk_unsupported_display_selftest();
+        if (display == 77) return display;
+        display_failed = display != 0;
+#endif
     }
     if (!sdl3vk_init("Nakagawa GPU capture selftest")) return cap_test_init_failed();
     /* Every "no validation error" check below means something only if the layer is on. */
@@ -5515,10 +5614,10 @@ static int sdl3vk_capture_selftest_body(void) {
             fprintf(stderr, "hud: opening F3 after program replacement revived the old count\n");
             ok = 0;
         }
-        /* A swapchain that is not 8-bit RGBA or BGRA (a 10-bit or a half-float surface, which
-         * create_swapchain takes when the surface offers no B8G8R8A8_UNORM) gets no HUD: the
-         * HUD's 4-byte texels would show the wrong colours there, or be too few for the copy.
-         * The format stands in for the one create_swapchain stored. */
+        /* A swapchain that is not 8-bit RGBA or BGRA (10-bit or half float, which
+         * create_swapchain never takes since #4545) gets no HUD: the HUD's 4-byte texels would
+         * show the wrong colours there, or be too few for the copy. The format stands in for the
+         * one create_swapchain stored. */
         {
             static const VkFormat other[] = { VK_FORMAT_A2B10G10R10_UNORM_PACK32,
                                               VK_FORMAT_R16G16B16A16_SFLOAT };
@@ -6137,6 +6236,233 @@ static int sdl3vk_capture_selftest_body(void) {
             sdl3vk_overlay_release();
         }
     }
+
+    /* ---- the swapchain pair a surface offers (#4545) --------------------------------------
+     * create_swapchain is driven with surface-format lists the test gives, answered with the
+     * query's count and VK_INCOMPLETE rules (surface_formats_query). It takes only a pair the
+     * whole presenter draws into, and on that swapchain the pause overlay is shown (its extent,
+     * in the format's channel order, and two presents) and the HUD is copied from a surface in the
+     * same channel order. A list that grew between the count and the read is read again, so a
+     * UNORM pair appended after an sRGB or an unusable prefix is the one taken. With nothing
+     * usable, with a surface that does not allow TRANSFER_DST, or with a list that grows on every
+     * read and holds no UNORM pair in the part read, no swapchain is asked for: the renderer is
+     * terminal with one named line, and the pause caller is told (-1), never left waiting on a
+     * menu it cannot see; the first two mark the display unsupported, the third does not. A pick
+     * the real surface does not offer is checked, but its live half is skipped (said on stdout).
+     * The real list is put back at the end, and the swapchain made from it is the pair init took.
+     * The seam exists only in the selftest build (SR_VIDEOREC_SELFTEST). */
+#ifdef SR_VIDEOREC_SELFTEST
+    {
+#define SURF_PAIR(f, c) { (VkFormat)(f), (VkColorSpaceKHR)(c) }
+        static const VkSurfaceFormatKHR only_srgb[] = { SURF_PAIR(43, 0), SURF_PAIR(50, 0) };
+        static const VkSurfaceFormatKHR rgba_bgra[] = { SURF_PAIR(37, 0), SURF_PAIR(44, 0) };
+        static const VkSurfaceFormatKHR srgb_rgba[] = { SURF_PAIR(50, 0), SURF_PAIR(37, 0) };
+        static const VkSurfaceFormatKHR unknown_first[] = {
+            SURF_PAIR(1000156000, 0), SURF_PAIR(9, 0), SURF_PAIR(41, 0), SURF_PAIR(97, 0),
+            SURF_PAIR(64, 0), SURF_PAIR(50, 0) };
+        static const VkSurfaceFormatKHR wide_cs[] = {
+            SURF_PAIR(44, 1000104002), SURF_PAIR(44, 1000104008), SURF_PAIR(44, 1000104001),
+            SURF_PAIR(50, 0) };
+        /* Lists whose last entry is missed by the first count (it was added while the list was
+         * read): a UNORM pair after an sRGB prefix, and after an unusable one. */
+        static const VkSurfaceFormatKHR grew_after_srgb[] = { SURF_PAIR(50, 0), SURF_PAIR(44, 0) };
+        static const VkSurfaceFormatKHR grew_after_10bit[] = { SURF_PAIR(64, 0), SURF_PAIR(44, 0) };
+        static const VkSurfaceFormatKHR unorm_then_srgb[] = { SURF_PAIR(44, 0), SURF_PAIR(50, 0) };
+        static const VkSurfaceFormatKHR only_10bit[] = { SURF_PAIR(64, 0) };
+        /* 40 pairs, the usable one last: past the 32 the presenter once read. */
+        static VkSurfaceFormatKHR long_list[40];
+        for (int i = 0; i < 40; i++) {
+            long_list[i].format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            long_list[i].colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        }
+        long_list[39].format = VK_FORMAT_B8G8R8A8_SRGB;
+#undef SURF_PAIR
+        /* The pair init took from the real list, which the end of the block expects back. */
+        const VkFormat init_fmt = s_swap_fmt;
+        const VkColorSpaceKHR init_cs = s_swap_color_space;
+        const struct {
+            const char *what;
+            const VkSurfaceFormatKHR *list;
+            uint32_t n, grow, lag;   /* the next `lag` counts miss the last `grow` entries */
+            int want, complete;
+            uint32_t counts;         /* count queries the read makes */
+        } scases[] = {
+            { "only sRGB formats", only_srgb, 2, 0, 0, 1, 1, 1 },
+            { "BGRA before RGBA", rgba_bgra, 2, 0, 0, 1, 1, 1 },
+            { "RGBA UNORM before BGRA sRGB", srgb_rgba, 2, 0, 0, 1, 1, 1 },
+            { "unknown, single-channel, integer and wide formats first", unknown_first, 6, 0, 0,
+              5, 1, 1 },
+            { "wide-gamut and HDR colour spaces", wide_cs, 4, 0, 0, 3, 1, 1 },
+            { "a UNORM pair added after an sRGB prefix while the list was read", grew_after_srgb,
+              2, 1, 1, 1, 1, 2 },
+            { "a UNORM pair added after an unusable prefix while the list was read",
+              grew_after_10bit, 2, 1, 1, 1, 1, 2 },
+            { "a list that grows on every read, a UNORM pair in the part read", unorm_then_srgb,
+              2, 1, 1000, 0, 0, SURFACE_FORMAT_READS },
+            { "40 pairs, the usable one last", long_list, 40, 0, 0, 39, 1, 1 },
+        };
+        const int saved_mode = s_hud_enabled;
+        for (size_t c = 0; c < sizeof scases / sizeof scases[0]; c++) {
+            const char *what = scases[c].what;
+            s_test_surface_pairs = scases[c].list;
+            s_test_surface_pair_n = scases[c].n;
+            s_test_surface_pair_grow = scases[c].grow;
+            s_test_surface_pair_lag = scases[c].lag;
+            s_test_surface_counts = 0;
+            s_test_surface_pick.complete = -1;
+            const int made = create_swapchain();
+            s_test_surface_pairs = NULL;
+            s_test_surface_pair_grow = 0;
+            s_test_surface_pair_lag = 0;
+            const VkSurfaceFormatKHR want = scases[c].list[scases[c].want];
+            if (s_test_surface_pick.index != scases[c].want ||
+                s_test_surface_pick.format != (int)want.format ||
+                s_test_surface_pick.color_space != (int)want.colorSpace ||
+                s_test_surface_pick.complete != scases[c].complete ||
+                s_test_surface_counts != scases[c].counts) {
+                fprintf(stderr, "surface pair: %s: picked entry %d (%d/%d, list complete %d) after "
+                                "%u count(s); want entry %d (%d/%d, complete %d) after %u\n", what,
+                        s_test_surface_pick.index, s_test_surface_pick.format,
+                        s_test_surface_pick.color_space, s_test_surface_pick.complete,
+                        (unsigned)s_test_surface_counts, scases[c].want, (int)want.format,
+                        (int)want.colorSpace, scases[c].complete, (unsigned)scases[c].counts);
+                ok = 0;
+                continue;
+            }
+            if (!s_test_surface_pick.made) {
+                if (made || sdl3vk_renderer_terminal()) {
+                    fprintf(stderr, "surface pair: %s: an unmade pick returned %d, terminal %d\n",
+                            what, made, sdl3vk_renderer_terminal());
+                    ok = 0;
+                }
+                printf("gpu capture selftest: surface pair '%s': pick OK; live half SKIP (this "
+                       "surface does not offer %d/%d)\n", what, (int)want.format,
+                       (int)want.colorSpace);
+                continue;
+            }
+            int want_rgba = -1;
+            (void)sdl3vk_swap_format_order((int)want.format, &want_rgba, NULL);
+            int ow = 0, oh = 0, orgba = -1;
+            if (!made || s_swap_fmt != want.format || s_swap_color_space != want.colorSpace ||
+                sdl3vk_overlay_extent(&ow, &oh, &orgba) != 1 || orgba != want_rgba) {
+                fprintf(stderr, "surface pair: %s: made %d, swapchain %d/%d, overlay extent %dx%d "
+                                "order %d (want %d/%d, order %d)\n", what, made, (int)s_swap_fmt,
+                        (int)s_swap_color_space, ow, oh, orgba, (int)want.format,
+                        (int)want.colorSpace, want_rgba);
+                ok = 0;
+                continue;
+            }
+            const size_t opitch = (size_t)ow * 4u;
+            uint8_t *opx = (uint8_t *)malloc(opitch * (size_t)oh);
+            if (!opx) {
+                fprintf(stderr, "surface pair: %s: out of memory\n", what); ok = 0;
+                continue;
+            }
+            for (size_t i = 0; i < opitch * (size_t)oh; i++) opx[i] = (uint8_t)(i * 5u);
+            const int shown = sdl3vk_present_overlay(opx, (int)opitch);
+            const int again = sdl3vk_present_overlay(NULL, 0);
+            free(opx);
+            sdl3vk_overlay_release();
+            hud_set_mode(SDL3VK_HUD_PERF);
+            const unsigned before = s_hud_last.copies;
+            const int game = sdl3vk_present_rgba(px);
+            const SDL_PixelFormat hud_fmt = s_hud_surf ? s_hud_surf->format : SDL_PIXELFORMAT_UNKNOWN;
+            hud_set_mode(saved_mode);
+            const SDL_PixelFormat want_hud = want_rgba ? SDL_PIXELFORMAT_RGBA32
+                                                       : SDL_PIXELFORMAT_BGRA32;
+            if (shown != 1 || again != 1 || game != 1 || s_hud_last.copies != before + 1u ||
+                hud_fmt != want_hud) {
+                fprintf(stderr, "surface pair: %s: overlay presents %d, %d (want 1, 1), game "
+                                "present %d, HUD copies %u (want 1) from SDL format 0x%x (want "
+                                "0x%x)\n", what, shown, again, game, s_hud_last.copies - before,
+                        (unsigned)hud_fmt, (unsigned)want_hud);
+                ok = 0;
+                continue;
+            }
+            printf("gpu capture selftest: surface pair '%s': %d/%d taken; pause overlay and HUD "
+                   "shown\n", what, (int)want.format, (int)want.colorSpace);
+        }
+        /* No swapchain is asked for: terminal, named in one line, the swapchain kept as it was;
+         * the pause caller is told. Only a 10-bit format, or a surface without TRANSFER_DST
+         * usage (pick 99: no format list is read), is a display the presenter cannot use; a list
+         * that grows on every read with only sRGB in the part read is not decided at all. */
+        const struct {
+            const char *what;
+            const VkSurfaceFormatKHR *list;   /* NULL: the real list */
+            uint32_t n, grow, lag;
+            VkImageUsageFlags usage;          /* nonzero: the surface's usages ANDed with it */
+            int pick, display;
+            uint32_t counts;
+        } rcases[] = {
+            { "only a 10-bit format", only_10bit, 1, 0, 0, 0, -2, 1, 1 },
+            { "a surface without TRANSFER_DST usage", NULL, 0, 0, 0,
+              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 99, 1, 0 },
+            { "a list that grows on every read, only sRGB in the part read", grew_after_srgb, 2,
+              1, 1000, 0, -3, 0, SURFACE_FORMAT_READS },
+        };
+        for (size_t c = 0; c < sizeof rcases / sizeof rcases[0]; c++) {
+            const int saved_reported = s_terminal_reported;
+            const unsigned saved_lines = s_terminal_lines;
+            const VkFormat kept = s_swap_fmt;
+            const unsigned creates = s_test_swap_creates;
+            s_terminal_reported = 0;
+            s_terminal_lines = 0;
+            s_test_surface_pick.index = 99;
+            s_test_surface_counts = 0;
+            s_test_surface_pairs = rcases[c].list;
+            s_test_surface_pair_n = rcases[c].n;
+            s_test_surface_pair_grow = rcases[c].grow;
+            s_test_surface_pair_lag = rcases[c].lag;
+            s_test_surface_usage_mask = rcases[c].usage;
+            const int made = create_swapchain();
+            s_test_surface_pairs = NULL;
+            s_test_surface_pair_grow = 0;
+            s_test_surface_pair_lag = 0;
+            s_test_surface_usage_mask = 0;
+            const int terminal = sdl3vk_renderer_terminal();
+            const int display = sdl3vk_display_unsupported();
+            const int extent = sdl3vk_overlay_extent(NULL, NULL, NULL);
+            const int overlay = sdl3vk_present_overlay(NULL, 0);
+            if (made || s_test_surface_pick.index != rcases[c].pick || !terminal ||
+                s_terminal_lines != 1u || !s_terminal_reported || display != rcases[c].display ||
+                s_test_surface_counts != rcases[c].counts || s_test_swap_creates != creates ||
+                s_swap_fmt != kept || extent != -1 || overlay != -1) {
+                fprintf(stderr, "surface pair: %s: made %d, pick %d, terminal %d in %u line(s), "
+                                "display unsupported %d, %u count(s), %u swapchain creation(s), "
+                                "swapchain format %d (was %d), overlay extent %d and present %d "
+                                "(want 0, %d, 1 in 1, %d, %u, 0, unchanged, -1, -1)\n",
+                        rcases[c].what, made, s_test_surface_pick.index, terminal,
+                        s_terminal_lines, display, (unsigned)s_test_surface_counts,
+                        s_test_swap_creates - creates, (int)s_swap_fmt, (int)kept, extent,
+                        overlay, rcases[c].pick, rcases[c].display, (unsigned)rcases[c].counts);
+                ok = 0;
+            }
+            /* Only the list that would not hold still is unsettled, and kept for gui.c. */
+            if (sdl3vk_display_unsettled() != (rcases[c].pick == -3)) {
+                fprintf(stderr, "surface pair: %s: display unsettled %d (want %d)\n",
+                        rcases[c].what, sdl3vk_display_unsettled(), rcases[c].pick == -3);
+                ok = 0;
+            }
+            s_renderer_terminal = 0;
+            s_display_unsupported = 0;
+            s_display_unsettled = 0;
+            s_terminal_reported = saved_reported;
+            s_terminal_lines = saved_lines;
+        }
+        /* The real list again: the pair init took from it, whichever of the four that was. */
+        {
+            const int made = create_swapchain();
+            if (!made || !s_test_surface_pick.made || !s_test_surface_pick.complete ||
+                s_swap_fmt != init_fmt || s_swap_color_space != init_cs) {
+                fprintf(stderr, "surface pair: the real surface gave made %d, %d/%d, complete %d "
+                                "(init took %d/%d)\n", made, (int)s_swap_fmt,
+                        (int)s_swap_color_space, s_test_surface_pick.complete, (int)init_fmt,
+                        (int)init_cs);
+                ok = 0;
+            }
+        }
+    }
+#endif
 
     /* ---- cancel: an armed capture never serviced reports "nothing attempted" --------- */
     if (!sr_capture_arm("selftest_cancel.ppm")) {
@@ -6766,6 +7092,10 @@ static int sdl3vk_capture_selftest_body(void) {
     }
     if (surface_failed) {
         fprintf(stderr, "gpu capture selftest: the window-surface cases failed (above)\n");
+        ok = 0;
+    }
+    if (display_failed) {
+        fprintf(stderr, "gpu capture selftest: the unsupported-display cases failed (above)\n");
         ok = 0;
     }
     if (!ok) return 1;
