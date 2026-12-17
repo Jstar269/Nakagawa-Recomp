@@ -3180,6 +3180,7 @@ bool player_app_boot_event_is_window_ready(const char *line) {
 
 static void player_read_boot_events(PlayerApp *app, bool live);
 static void player_drain_boot_events(PlayerApp *app);
+static void player_save_refusals_clear(PlayerApp *app);
 
 /* The runtime writes this at the first guest frame or the first GPU present
    (src/rt/gui.c), after guest code has run; window_ready comes from gui_init
@@ -7149,8 +7150,7 @@ static bool player_prepare_boot_event_file(PlayerApp *app) {
     app->fsr1_session_refusal = NK_FSR1_REFUSAL_NONE;
     app->twin_session_preset = PLAYER_PRESET_CUSTOM;
     app->twin_session_refusal = NK_TWIN_REFUSAL_NONE;
-    app->save_refused_count = 0u;
-    app->save_refused_total = 0ul;
+    player_save_refusals_clear(app);
     app->render_path_disc[0] = '\0';
     app->render_effects = 0u;
     app->render_effects_text[0] = '\0';
@@ -8762,11 +8762,21 @@ static void player_save_name_for_display(const char *name, char *out, size_t out
     out[i] = '\0';
 }
 
+/* The run's list of refused save folders is gone, and with it the runtime's count. */
+static void player_save_refusals_clear(PlayerApp *app) {
+    free(app->save_refused);
+    app->save_refused = NULL;
+    app->save_refused_count = 0u;
+    app->save_refused_cap = 0u;
+    app->save_refused_total = 0ul;
+}
+
 /* The save folders the running launch's save recovery refused (#4584): a refused line adds one, a
-   recovered line drops the same folder, so the run's end names only the ones still refused. Each
-   line also carries how many the runtime holds refused, which counts the ones past
-   PLAYER_SAVE_REFUSED_KEPT too. The runtime's stderr shares the session file with its event
-   file's lines, so a line can come twice; each name is kept once. */
+   recovered line drops the same folder, so the run's end names only the ones still refused. The
+   list grows with the run, so every folder still refused keeps its name. Each line also carries
+   how many the runtime holds refused, which still counts a folder the list had no memory left to
+   keep. The runtime's stderr shares the session file with its event file's lines, so a line can
+   come twice; each name is kept once. */
 static void player_consume_savedata_event_line(PlayerApp *app, const char *line) {
     char name[NK_SAVEDATA_EVENT_NAME_MAX] = {0};
     unsigned long refused = 0ul;
@@ -8779,8 +8789,17 @@ static void player_consume_savedata_event_line(PlayerApp *app, const char *line)
     while (i < app->save_refused_count && strcmp(app->save_refused[i], name) != 0) ++i;
     if (kind == NK_SAVEDATA_EVENT_REFUSED) {
         if (i < app->save_refused_count) return;
-        if (app->save_refused_count < PLAYER_SAVE_REFUSED_KEPT) {
-            /* name and each slot are NK_SAVEDATA_EVENT_NAME_MAX bytes: it always fits. */
+        if (app->save_refused_count == app->save_refused_cap) {
+            const size_t cap = app->save_refused_cap ? app->save_refused_cap * 2u : 8u;
+            void *grown = cap > SIZE_MAX / sizeof(*app->save_refused)
+                ? NULL : realloc(app->save_refused, cap * sizeof(*app->save_refused));
+            if (grown) {
+                app->save_refused = (char (*)[NK_SAVEDATA_EVENT_NAME_MAX])grown;
+                app->save_refused_cap = cap;
+            }
+        }
+        if (app->save_refused_count < app->save_refused_cap) {
+            /* name and each row are NK_SAVEDATA_EVENT_NAME_MAX bytes: it always fits. */
             memcpy(app->save_refused[app->save_refused_count++], name, sizeof(name));
         }
         player_dev_log_add(app, "saves", "save recovery refused %s; every file was kept", shown);
@@ -8812,10 +8831,9 @@ static void player_app_publish_save_refusals(PlayerApp *app) {
         if (n < 0 || (size_t)n >= sizeof(names) - used) break;
         used += (size_t)n;
     }
-    app->save_refused_count = 0u;
-    app->save_refused_total = 0ul;
+    player_save_refusals_clear(app);
     if (total == 0ul) return;
-    /* Past PLAYER_SAVE_REFUSED_KEPT a save can stay refused with no name kept for it. */
+    /* Only a folder the list had no memory left to keep can stay refused with no name. */
     const int more = used == 0u
         ? snprintf(names, sizeof(names), "%s", NK_UI_STR(SAVE_RECOVERY_REFUSED_SOME))
         : total > shown ? snprintf(names + used, sizeof(names) - used,

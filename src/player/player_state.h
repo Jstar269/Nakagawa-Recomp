@@ -38,9 +38,6 @@
 /* The most save folders one run's notice names as refused by save recovery (#4584); the notice
    says how many more there were. */
 #define PLAYER_SAVE_REFUSED_MAX 4u
-/* The most refused save folders a run's boot events are followed by name, so a recovery can take
-   the right one off the list; past it the runtime's count still says how many remain. */
-#define PLAYER_SAVE_REFUSED_KEPT 64u
 
 
 #define MAX_LIBRARY_GAMES NK_MAX_GAMES
@@ -1448,11 +1445,13 @@ struct PlayerApp {
     char save_refused_notice[768];
     bool save_refused_notice_visible; /* the library has shown it; leaving it clears it */
     /* The save folders the running launch's boot events name as refused and not recovered
-     * since, by their own names, at most PLAYER_SAVE_REFUSED_KEPT; save_refused_total is how
-     * many the runtime holds refused after its last event, named here or not. Cleared by each
-     * launch, and once the run's end has named them. */
-    char save_refused[PLAYER_SAVE_REFUSED_KEPT][NK_SAVEDATA_EVENT_NAME_MAX];
+     * since, by their own names, in a list that grows with the run (save_refused_cap rows);
+     * save_refused_total is how many the runtime holds refused after its last event, which also
+     * counts a folder the list had no memory left to keep. Freed by each launch, and once the
+     * run's end has named them. */
+    char (*save_refused)[NK_SAVEDATA_EVENT_NAME_MAX];
     size_t save_refused_count;
+    size_t save_refused_cap;
     unsigned long save_refused_total;
 
     /* Window & layout metrics */

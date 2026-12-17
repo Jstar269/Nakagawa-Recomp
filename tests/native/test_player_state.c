@@ -16195,7 +16195,7 @@ static void save_refused_append(char *events, size_t size, const char *phase, co
  * MUTANT: a recovered line leaves its save in the list -- the notice names a save that works.
  * MUTANT: only the first PLAYER_SAVE_REFUSED_MAX names are kept -- the fifth save, left alone
  * refused, is not named.
- * MUTANT: the notice ignores the runtime's count -- a save past the names kept goes unsaid. */
+ * MUTANT: the list stops growing at 64 names -- the 66th, left alone refused, is not named. */
 static void test_save_recovery_refused_notice(void) {
     static const char title[] = "Save recovery fixture";
     static const char refused_events[] =
@@ -16297,9 +16297,9 @@ static void test_save_recovery_refused_notice(void) {
            !strstr(notice, "NKPROBEA B") && !strstr(notice, "more") && !strchr(notice, '%'));
     save_refused_dismiss(app);
 
-    /* Past the names the player keeps, the runtime's count still says how many remain: with 66
-     * refused and the first 62 recovered, the two kept names are shown and two more counted; with
-     * only folders past the kept names left, the notice still says some saves are refused. */
+    /* However many are refused, each keeps its name until it recovers: with 66 refused and the
+     * first 62 recovered the four left are named; with 65 recovered the last one is named alone;
+     * with all 66 recovered nothing is said. */
     events[0] = '\0';
     char name[32];
     for (unsigned long i = 0; i < 66u; ++i) {
@@ -16314,19 +16314,22 @@ static void test_save_recovery_refused_notice(void) {
     }
     save_refused_run(app, work, events);
     player_app_stop_game(app);
-    n = snprintf(names, sizeof(names), NK_UI_STR(SAVE_RECOVERY_REFUSED_MORE_FORMAT) ".", 2ul);
-    assert(n > 0 && (size_t)n < sizeof(names));
     notice = app->save_refused_notice;
-    assert(strstr(notice, "NKMANY62") && strstr(notice, "NKMANY63") && strstr(notice, names) &&
-           !strstr(notice, "NKMANY61") && !strstr(notice, "NKMANY64"));
+    assert(strstr(notice, "NKMANY62") && strstr(notice, "NKMANY63") && strstr(notice, "NKMANY64") &&
+           strstr(notice, "NKMANY65") && !strstr(notice, "NKMANY61") && !strstr(notice, "more"));
     save_refused_dismiss(app);
     save_refused_append(events, 32768u, "savedata_recovered", "NKMANY62", 3u);
     save_refused_append(events, 32768u, "savedata_recovered", "NKMANY63", 2u);
+    save_refused_append(events, 32768u, "savedata_recovered", "NKMANY64", 1u);
     save_refused_run(app, work, events);
     player_app_stop_game(app);
-    save_refused_notice_for(expected, sizeof(expected), title,
-                            NK_UI_STR(SAVE_RECOVERY_REFUSED_SOME));
-    save_refused_expect(app, expected, "only saves past the kept names left: some saves are named");
+    save_refused_notice_for(expected, sizeof(expected), title, "NKMANY65");
+    save_refused_expect(app, expected, "65 of 66 recovered: the last one is named alone");
+    save_refused_dismiss(app);
+    save_refused_append(events, 32768u, "savedata_recovered", "NKMANY65", 0u);
+    save_refused_run(app, work, events);
+    player_app_stop_game(app);
+    save_refused_expect(app, "", "all 66 recovered: nothing is said");
     free(events);
     free(app);
     free(work);

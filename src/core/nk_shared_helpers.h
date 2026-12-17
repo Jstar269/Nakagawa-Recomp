@@ -210,8 +210,10 @@ NkTwinRefusal nk_twin_refusal_event_parse(const char *line);
  * host path, as one token: a byte outside printable ASCII, a space, '%', '=', '/' or '\' is
  * written as %XX (two upper-case hex digits), so two folders never share a token and the parser
  * gets the folder's own name back. <count> is how many save folders the run holds refused once
- * this event has happened, so the player knows how many remain even past the names it keeps.
- * The player names, after the run, each save still refused at its end. */
+ * this event has happened; a folder the runtime had no memory left to keep is counted at each of
+ * its refusals and never named as recovered (savedata.c), so the count can be too high, never too
+ * low. After the run the player's notice names up to four of the saves still refused at its end
+ * and says how many more there are. */
 #define NK_SAVEDATA_EVENT_NAME_MAX 64u  /* a folder name, its NUL included */
 #define NK_SAVEDATA_EVENT_LINE_MAX 320u /* a whole line, its NUL included */
 typedef enum {
