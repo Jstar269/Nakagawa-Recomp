@@ -503,6 +503,8 @@ typedef struct {
        separate news/report features; RetroAchievements has its own opt-in below, and the
        reserved network_mode remains offline in either case. */
     bool online_mode;      /* off by default; asked by the setup wizard */
+    /* Both off in a new file; nothing reads them yet. A stored true is not consent: the feature
+       asks when it ships (docs/SETUP.md, the opt-in checklist). */
     bool online_news;      /* the news strip, when online mode ships */
     bool online_reports;   /* user-sent reports, when online mode ships */
     bool developer_mode;   /* shows the developer log panel (F12, Select + R) */

@@ -28871,21 +28871,84 @@ int main(int argc, char **argv) {
         assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
         assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
 
-        /* Online and developer options: both off by default, the online parts on
-           once online mode is; all five round-trip, a non-boolean keeps the
-           default, and none of them moves network_mode off offline. */
+        /* Online and developer options: all off by default (#4834); each round-trips when set to
+           a non-default value, so a stored true is kept as the user's file says (nothing is
+           migrated), a non-boolean keeps the default, and none of them moves network_mode off
+           offline. */
         player_app_init(s_app2);
         assert(!s_app2->settings.online_mode && !s_app2->settings.developer_mode);
-        assert(s_app2->settings.online_news && s_app2->settings.online_reports);
+        assert(!s_app2->settings.online_news && !s_app2->settings.online_reports);
         s_app2->settings.online_mode = true;
-        s_app2->settings.online_news = false;
+        s_app2->settings.online_news = true;
         s_app2->settings.developer_mode = true;
         assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
         player_app_init(s_app2);
         assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
         assert(s_app2->settings.online_mode && s_app2->settings.developer_mode);
+        assert(s_app2->settings.online_news && !s_app2->settings.online_reports);
+        s_app2->settings.online_news = false;
+        s_app2->settings.online_reports = true;
+        assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+        player_app_init(s_app2);
+        assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
         assert(!s_app2->settings.online_news && s_app2->settings.online_reports);
         assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
+
+        /* Network-related options (#4834): a fresh settings state, and the file it writes, has
+           every one off, by key. Add a new network option to network_options below; the second
+           half fails on any other boolean that is on in a fresh file until it is listed in
+           on_by_default, so a new switch cannot default to on unnoticed. */
+        {
+            player_app_init(s_app2);
+            const struct {
+                const char *key;
+                bool on;
+            } network_options[] = {
+                {"online_mode", s_app2->settings.online_mode},
+                {"online_news", s_app2->settings.online_news},
+                {"online_reports", s_app2->settings.online_reports},
+                {"online_play", s_app2->settings.online_play},
+                {"download_cover_art", s_app2->settings.download_cover_art},
+                {"achievements_enabled", s_app2->settings.achievements_enabled},
+                {"cheats", s_app2->settings.cheats},
+                {"check_updates_at_start", s_app2->settings.check_updates_at_start},
+                {"discord_presence", s_app2->settings.discord_presence},
+            };
+            /* The booleans that are on in a fresh file, none of which connects anywhere. */
+            static const char *const on_by_default[] = {
+                "vsync", "share_system_libraries", "launcher_game_music",
+            };
+            assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
+            assert(s_app2->settings.online_play_consent[0] == '\0');
+            assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+            char *fresh_file = read_text_file(test_settings_path);
+            for (size_t k = 0; k < sizeof(network_options) / sizeof(network_options[0]); ++k) {
+                char want[96];
+                int wrote = snprintf(want, sizeof(want), "\"%s\": false", network_options[k].key);
+                assert(wrote > 0 && (size_t)wrote < sizeof(want));
+                if (network_options[k].on || strstr(fresh_file, want) == NULL) {
+                    fprintf(stderr, "network option %s is not off in a fresh settings file\n",
+                            network_options[k].key);
+                    assert(!"a network option is not off by default");
+                }
+            }
+            for (const char *hit = fresh_file; (hit = strstr(hit, "\": true")) != NULL; hit += 7) {
+                const char *key = hit;
+                size_t key_length;
+                bool listed = false;
+                while (key > fresh_file && key[-1] != '"') --key;
+                key_length = (size_t)(hit - key);
+                for (size_t k = 0; k < sizeof(on_by_default) / sizeof(on_by_default[0]); ++k) {
+                    if (strlen(on_by_default[k]) == key_length &&
+                        strncmp(on_by_default[k], key, key_length) == 0) listed = true;
+                }
+                if (!listed) {
+                    fprintf(stderr, "a fresh settings file turns %.*s on\n", (int)key_length, key);
+                    assert(!"a boolean is on by default and not listed in on_by_default");
+                }
+            }
+            free(fresh_file);
+        }
         write_text_file(test_settings_path,
                         "{\"schema_version\": 2, \"network_mode\": \"online\", "
                         "\"online_mode\": \"yes\", \"developer_mode\": 1}");

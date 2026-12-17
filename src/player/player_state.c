@@ -1559,8 +1559,8 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->controller_connected = false;
     settings->network_mode = NK_NETWORK_MODE_OFFLINE;
     settings->online_mode = false;
-    settings->online_news = true;
-    settings->online_reports = true;
+    settings->online_news = false;
+    settings->online_reports = false;
     settings->share_system_libraries = true;
     settings->build_speed = PACKAGE_BUILD_SPEED_BALANCED;
     settings->check_updates_at_start = false;
@@ -2302,7 +2302,7 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     /* network_mode is not read: "offline" is the only mode this build accepts, so
        any stored value, known or not, stays at the offline default. The online
        and developer switches are the user's choices, read as booleans; a value
-       of another type keeps the default (off, or on for the online parts). */
+       of another type keeps the default (off). */
     {
         static const char *const keys[4] = {"online_mode", "online_news", "online_reports",
                                             "developer_mode"};
