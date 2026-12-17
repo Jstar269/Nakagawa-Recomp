@@ -8351,6 +8351,10 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
         ? NK_REDUCE_MOTION_ON
         : settings->reduce_motion_choice == PLAYER_SYSTEM_CHOICE_OFF ? NK_REDUCE_MOTION_OFF
                                                                      : NK_REDUCE_MOTION_SYSTEM;
+    config->high_contrast_focus = settings->high_contrast_choice == PLAYER_SYSTEM_CHOICE_ON
+        ? NK_HIGH_CONTRAST_FOCUS_ON
+        : settings->high_contrast_choice == PLAYER_SYSTEM_CHOICE_OFF ? NK_HIGH_CONTRAST_FOCUS_OFF
+                                                                     : NK_HIGH_CONTRAST_FOCUS_SYSTEM;
 }
 
 /* The NK_INPUT_PROFILE path `game` launches with, written to `out`; `out` is
