@@ -271,6 +271,12 @@ folder. A portable copy has its own data folder; follow the [portable update ste
   generic refusal notice while the affected FSR 1 preset remains selected. The refusal does not change your
   selection.
 
+## Known issues
+
+- **Sound reverb isn't played yet.** A game that turns on the PSP's sound reverb keeps running, and you hear its
+  sound without the echo. The log says `SAS_REVERB_UNMODELED` once per run
+  ([#3413](https://github.com/Jstar269/Nakagawa-Recomp/issues/3413)).
+
 ## Player stability policy
 
 The [player stability policy](RUNTIME_PACKAGING_ARCHITECTURE.md#7-per-user-data-formats-and-versions)
