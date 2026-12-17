@@ -14274,6 +14274,8 @@ static void adh_p2_tcp_main_fn(CpuState *cpu) {
     s_adh_p2_tcp_done = 1;
 }
 
+extern unsigned nk_relay_client_socket_attempts_for_test(void);
+
 static void test_adhoc_online_real_tcp_loopback_e2e(void) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -14311,7 +14313,10 @@ static void test_adhoc_online_real_tcp_loopback_e2e(void) {
     hle_test_setenv("SR_ADHOC_ENABLED", "1");
     hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
     hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+    const unsigned before = nk_relay_client_socket_attempts_for_test();
     adh_run(ADH_P2_MAIN, adh_p2_tcp_main_fn);
+    expect(nk_relay_client_socket_attempts_for_test() > before,
+           "adhoc tcp loopback: Online play on reaches the relay socket");
     expect(s_adh_p2_tcp_done == 1 && srv.got_pdp_ping == 1,
            "adhoc tcp loopback: real relay client + HLE end-to-end TCP round-trip passed");
     hle_net_reset();
@@ -18407,14 +18412,21 @@ static void ncf_offline_main_fn(CpuState *cpu) {
 
 static void test_netconf_adhoc_dialog(void) {
     extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t);
-    /* Online play off. */
+    /* Online play off, even with a stale server. A numeric address would open the lobby
+     * socket during AdhocctlInit without waiting for a DNS worker. */
     uint32_t loaded_end = adh_fixture_begin();
-    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+    hle_test_setenv("SR_ADHOC_ENABLED", "0");
+    hle_test_setenv("SR_ADHOC_SERVER", "127.0.0.1:27312");
     hle_net_reset();
     sr_hle_test_osk_slot_reset();
     s_ncf_done = 0;
+    const unsigned before = nk_relay_client_socket_attempts_for_test();
     adh_run(NCF_MAIN, ncf_offline_main_fn);
     expect(s_ncf_done, "netconf ad hoc offline: the fixture ran to its end");
+    expect(nk_relay_client_socket_attempts_for_test() == before,
+           "netconf ad hoc offline: Online play off never attempts a relay socket");
+    hle_test_setenv("SR_ADHOC_SERVER", NULL);
+    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
     sr_hle_test_osk_slot_reset();
     adh_fixture_end(loaded_end);
 
