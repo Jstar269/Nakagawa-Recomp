@@ -21728,7 +21728,7 @@ static void test_picker_reply_must_match_its_request(void) {
     unsigned newer = player_app_pick_begin(app, PLAYER_PICK_APK, 2u);
     assert(!player_app_pick_accept(app, PLAYER_PICK_APK, older, 2u));
     assert(player_dev_log_count(app) == 2u);
-    assert(strstr(player_dev_log_line(app, 1), "late APK picker reply"));
+    assert(strstr(player_dev_log_line(app, 1), "late APK file picker reply"));
     assert(player_app_pick_accept(app, PLAYER_PICK_APK, newer, 2u));
     free(app);
 }

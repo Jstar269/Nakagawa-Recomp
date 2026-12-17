@@ -9776,7 +9776,7 @@ class NativePlayerUiTests(unittest.TestCase):
         dialog = [frame for frame in frames if frame["next_route"] == self.ROUTE_ANDROID]
         self.assertGreater(len(dialog), 2, "the dialog opened twice")
         self.assertIn("pick_file answered", str(run["stdout"]), "the picker answered")
-        self.assertIn("PICK_DROPPED: a late APK picker reply was not used", str(run["stderr"]))
+        self.assertIn("PICK_DROPPED: a late APK file picker reply was not used", str(run["stderr"]))
         self.assertNotIn(self.ANDROID_BUILD, [frame["next_focus"] for frame in dialog],
                          "the late reply gave a dialog it was not asked for an APK")
         self.assertEqual(dialog[-1]["next_focus"], self.ANDROID_CHOOSE)

@@ -844,7 +844,7 @@ static void SDLCALL on_apk_dialog_callback(void *userdata, const char *const *fi
     const bool kept = player_pick_reply_put(&s_apk_reply, serial, state, text);
     SDL_UnlockSpinlock(&s_apk_reply_lock);
     if (!kept) {
-        fprintf(stderr, "[PLAYER] PICK_DROPPED: a late APK picker reply was not used (a newer "
+        fprintf(stderr, "[PLAYER] PICK_DROPPED: a late APK file picker reply was not used (a newer "
                         "request replaced it).\n");
     }
 }
