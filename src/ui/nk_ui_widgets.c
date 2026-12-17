@@ -178,6 +178,11 @@ float nk_ui_toggle_width(NkUi *ui, const char *label) {
 }
 
 bool nk_ui_toggle(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flags) {
+    return nk_ui_toggle_between(ui, id, label, on, flags, 0u, 0u);
+}
+
+bool nk_ui_toggle_between(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flags,
+                          NkUiId up, NkUiId down) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     bool disabled = (flags & NK_UI_BUTTON_DISABLED) != 0u;
     bool focused = nk_ui_button_focused(ui, id);
@@ -196,7 +201,7 @@ bool nk_ui_toggle(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flag
                                   0u, NK_UI_RADIUS_CONTROL);
     box.align_x = NK_UI_ALIGN_END;
     box.padding_right = NK_UI_SPACE_1;
-    nk_ui_register_button(ui, id, flags);
+    nk_ui_register_button_between(ui, id, flags, up, down);
     if (!nk_ui_begin_container(ui, id, &box, &style)) return false;
     if (focused) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_CONTROL);
     nk_ui_toggle_content(ui, id, label, on, disabled);

@@ -69,6 +69,8 @@ float nk_ui_button_width(NkUi *ui, const char *label, uint32_t flags);
 float nk_ui_toggle_width(NkUi *ui, const char *label);
 void nk_ui_toggle_content(NkUi *ui, NkUiId id, const char *label, bool on, bool disabled);
 bool nk_ui_toggle(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flags);
+bool nk_ui_toggle_between(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flags,
+                          NkUiId up, NkUiId down);
 
 /* A stable child id for the k-th part of component `id`. */
 NkUiId nk_ui_child_id(NkUiId id, uint32_t k);

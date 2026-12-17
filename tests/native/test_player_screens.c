@@ -11072,6 +11072,20 @@ static void test_title_ace_row_keeps_its_order(void) {
           "the game page's widths cover the 60 FPS switch on Enhanced options' line and wrapped");
 }
 
+/* At 150% the old button wrapped just before the narrower switch would. */
+static void test_title_ace_vertical_wrap(void) {
+    for (int width = 1444; width <= 1448; ++width) {
+        NkUiId down = title_ace_move(width, 800, 150, PLAYER_UI_ID_TITLE_PLAY_OPTIONS,
+                                     NK_UI_DIR_DOWN);
+        NkUiId up = title_ace_move(width, 800, 150, PLAYER_UI_ID_TITLE_60FPS, NK_UI_DIR_UP);
+        if (down != PLAYER_UI_ID_TITLE_60FPS || up != PLAYER_UI_ID_TITLE_PLAY_OPTIONS) {
+            fprintf(stderr, "FAIL: %dx800 at 150%%: Enhanced options Down gave 0x%X, "
+                    "60 FPS Up gave 0x%X\n", width, (unsigned)down, (unsigned)up);
+            ++failures;
+        }
+    }
+}
+
 static void test_settings_main_page_keeps_its_shape(void) {
     static const struct { int w, h, pct; } sizes[] = {
         {1280, 720, 100}, {1280, 720, 150}, {960, 540, 150}, {640, 480, 150}, {1920, 1080, 100}};
@@ -11094,6 +11108,7 @@ static void test_settings_main_page_keeps_its_shape(void) {
     test_settings_switch_held_cue(960, 540, 100);
     test_switch_pages_keep_main_rows();
     test_title_ace_row_keeps_its_order();
+    test_title_ace_vertical_wrap();
 }
 
 /* The build card borrows its four lines from the session's output ring, each with the mark
@@ -11313,7 +11328,7 @@ static void test_build_log_follows_newest_line(void) {
                      "in view", sizes[i].w, sizes[i].h, sizes[i].pct, n);
             CHECK(build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + n)), what);
         }
-        CHECK(nk_ui_scroll_state(ui, FLOW_ID_CARD, &state), "the build card is laid out");
+        CHECK(nk_ui_scroll_state(ui, FLOW_ID_BUILD_CONTENT, &state), "the build card is laid out");
         snprintf(what, sizeof(what), "%dx%d at %d %%: the card scrolls, so following the newest "
                  "line is tested", sizes[i].w, sizes[i].h, sizes[i].pct);
         CHECK(!scrolls || state.max_offset > 0.5f, what);
@@ -11332,7 +11347,7 @@ static void test_build_log_follows_newest_line(void) {
             page.dir = NK_UI_DIR_LEFT;
             nk_ui_push_event(ui, &page);
             draw = build_frames(ui, &model, &clock_s);
-            CHECK(nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) && state.offset < followed - 0.5f,
+            CHECK(nk_ui_scroll_state(ui, FLOW_ID_BUILD_CONTENT, &state) && state.offset < followed - 0.5f,
                   "Page Up (the left trigger) scrolls the build card up");
             CHECK(!build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)),
                   "a page up takes the newest line out of view");
@@ -11344,7 +11359,7 @@ static void test_build_log_follows_newest_line(void) {
                 model.lines[2] = output[3];
                 model.lines[3] = output[4];
                 draw = build_frames(ui, &model, &clock_s);
-                CHECK(nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) &&
+                CHECK(nk_ui_scroll_state(ui, FLOW_ID_BUILD_CONTENT, &state) &&
                           fabsf(state.offset - paged) < 0.5f,
                       "a new line leaves the card where the player paged it");
                 page.dir = NK_UI_DIR_RIGHT;
@@ -11353,7 +11368,7 @@ static void test_build_log_follows_newest_line(void) {
                     nk_ui_push_event(ui, &page);
                     draw = build_frames(ui, &model, &clock_s);
                 }
-                CHECK(nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) && state.offset > paged + 0.5f,
+                CHECK(nk_ui_scroll_state(ui, FLOW_ID_BUILD_CONTENT, &state) && state.offset > paged + 0.5f,
                       "Page Down (the right trigger) scrolls the build card down");
                 CHECK(build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)),
                       "Page Down brings the newest line back into view");
@@ -11374,7 +11389,77 @@ static void test_build_log_follows_newest_line(void) {
 /* The card's offset now, or -1 before it is laid out. */
 static float build_card_offset(NkUi *ui) {
     NkUiScrollState state;
-    return nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) ? state.offset : -1.0f;
+    return nk_ui_scroll_state(ui, FLOW_ID_BUILD_CONTENT, &state) ? state.offset : -1.0f;
+}
+
+/* Exercise both input devices through the same input model as the launcher. */
+static void build_press(NkUi *ui, NkUiInput *input, NkUiInputButton button, bool pad, double now) {
+    NkUiEvent events[NK_UI_INPUT_MAX_EVENTS];
+    size_t count = nk_ui_input_button(input, button, true, pad ? 1 : NK_UI_DEVICE_KEYBOARD_MOUSE,
+                                     pad ? NK_UI_PAD_LETTERS_A_SOUTH : NK_UI_PAD_KEYBOARD,
+                                     now, events, NK_UI_INPUT_MAX_EVENTS);
+    for (size_t i = 0; i < count; ++i) nk_ui_push_event(ui, &events[i]);
+}
+
+static void test_build_cancel_visible(bool pad, bool page) {
+    NkUiViewport vp = launcher_viewport(960, 540, 1.0f);
+    NkUiScale scale = nk_ui_scale_for_viewport(&vp);
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = &text};
+    PlayerUiBuildScroll keep = {0};
+    PlayerUiBuildModel model = {0};
+    NkUiInput input;
+    double clock_s = 0.0;
+    char warning[1200];
+    memset(warning, 'x', sizeof(warning) - 1u);
+    warning[sizeof(warning) - 1u] = '\0';
+    text.measure = screen_test_wide_measure;
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create the focused Build screen");
+    if (!ui) return;
+    nk_ui_input_init(&input);
+    vp.text_size_pct = 150;
+    nk_ui_set_viewport(ui, &vp);
+    model.logical_width = scale.logical_w;
+    model.logical_height = scale.logical_h;
+    model.title_line = "Synthetic build";
+    model.stage = 2;
+    model.scroll = &keep;
+    model.lines[0] = page ? warning : "Compiling";
+    model.line_count = 1u;
+    (void)build_frames(ui, &model, &clock_s);
+    build_press(ui, &input, NK_UI_BTN_DOWN, pad, clock_s);
+    (void)build_frames(ui, &model, &clock_s);
+    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_BUILD_ACTION, "Down focuses Cancel Build");
+    float before = build_card_offset(ui);
+    if (page) {
+        build_press(ui, &input, NK_UI_BTN_PAGE_PREV, pad, clock_s);
+    } else {
+        model.lines[1] = warning;
+        model.line_count = 2u;
+    }
+    for (int frame = 0; frame < 4; ++frame) {
+        NkUiRect card, button;
+        if (frame == 3) build_press(ui, &input, NK_UI_BTN_CONFIRM, pad, clock_s);
+        clock_s += 1.0 / 60.0;
+        nk_ui_begin(ui, clock_s);
+        PlayerUiAction result = player_ui_screen_build(ui, &model);
+        const NkUiDrawList *draw = end_frame(ui);
+        bool visible = nk_ui_focused(ui) == PLAYER_UI_ID_BUILD_ACTION &&
+                       nk_ui_element_rect(ui, FLOW_ID_CARD, &card) &&
+                       nk_ui_element_rect(ui, PLAYER_UI_ID_BUILD_ACTION, &button) &&
+                       rect_holds(card, button) && build_text_whole(draw, PLAYER_UI_ID_BUILD_ACTION);
+        if (!visible) {
+            fprintf(stderr, "FAIL: Cancel Build hidden after %s, %s frame %d, cancelled=%d\n",
+                    page ? "paging" : "incoming output", pad ? "pad" : "keyboard", frame,
+                    result.kind == PLAYER_UI_ACTION_CANCEL_BUILD);
+            ++failures;
+        }
+        CHECK(result.kind == (frame == 3 ? PLAYER_UI_ACTION_CANCEL_BUILD : PLAYER_UI_ACTION_NONE),
+              "only Enter or South activates the visible Cancel Build button");
+    }
+    if (page) CHECK(build_card_offset(ui) < before, "Page Up or left trigger moves the output");
+    nk_ui_destroy(ui);
 }
 
 /* One frame of the build screen. */
@@ -11465,7 +11550,7 @@ static void test_build_log_following_is_the_players(void) {
         draw = build_frames(ui, &model, &clock_s);
         snprintf(what, sizeof(what), "%dx%d at %d %%: four long lines make the card scroll to "
                  "follow the newest one", sizes[i].w, sizes[i].h, sizes[i].pct);
-        CHECK(nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) && state.max_offset > 0.5f &&
+        CHECK(nk_ui_scroll_state(ui, FLOW_ID_BUILD_CONTENT, &state) && state.max_offset > 0.5f &&
                   state.offset > 0.5f, what);
         CHECK(build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)),
               "a burst of four long lines: the newest is whole in view");
@@ -11665,7 +11750,7 @@ static void test_build_log_follows_again_at_the_end(void) {
         CHECK(nk_ui_element_rect(ui, (NkUiId)(FLOW_ID_LOG + 9u + 3u), &row) &&
                   nk_ui_element_rect(ui, FLOW_ID_CARD, &card) &&
                   (sizes[i].pct == 100 || row.h > card.h) &&
-                  nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) && state.max_offset > 0.5f,
+                  nk_ui_scroll_state(ui, FLOW_ID_BUILD_CONTENT, &state) && state.max_offset > 0.5f,
               what);
 
         /* Page Down until the card is at its end. */
@@ -11673,7 +11758,7 @@ static void test_build_log_follows_again_at_the_end(void) {
         page.type = NK_UI_EV_PAGE;
         page.down = true;
         page.dir = NK_UI_DIR_RIGHT;
-        for (int press = 0; press < 40 && nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) &&
+        for (int press = 0; press < 40 && nk_ui_scroll_state(ui, FLOW_ID_BUILD_CONTENT, &state) &&
                             state.offset < state.max_offset - 0.5f;
              ++press) {
             nk_ui_push_event(ui, &page);
@@ -11682,7 +11767,7 @@ static void test_build_log_follows_again_at_the_end(void) {
         snprintf(what, sizeof(what), "%dx%d at %d %%: Page Down reaches the end of the card "
                  "(%.1f of %.1f)", sizes[i].w, sizes[i].h, sizes[i].pct, (double)state.offset,
                  (double)state.max_offset);
-        CHECK(nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) &&
+        CHECK(nk_ui_scroll_state(ui, FLOW_ID_BUILD_CONTENT, &state) &&
                   state.offset >= state.max_offset - 0.5f, what);
         snprintf(what, sizeof(what), "%dx%d at %d %%: paged to the end of the card, the card "
                  "follows the newest line again", sizes[i].w, sizes[i].h, sizes[i].pct);
@@ -16840,6 +16925,10 @@ int main(int argc, char **argv) {
     test_library_touch_prompts();
     test_build_output_lines();
     test_build_log_follows_newest_line();
+    for (int pad = 0; pad < 2; ++pad) {
+        test_build_cancel_visible(pad != 0, true);
+        test_build_cancel_visible(pad != 0, false);
+    }
     test_build_log_following_is_the_players();
     test_build_log_follows_again_at_the_end();
     test_build_bar_shows_compiled_parts();

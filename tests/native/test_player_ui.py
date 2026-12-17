@@ -10313,7 +10313,7 @@ class NativePlayerUiTests(unittest.TestCase):
         opens Enhanced options instead."""
         settings = {"text_size": 125,
                     "title_play": {"TEST00006": {"mode": "authentic", "logic_60": "off"}}}
-        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300",
+        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
                   "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_RIGHT",
                   "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=350")
         wrapped: dict[int, bool] = {}
@@ -10350,6 +10350,31 @@ class NativePlayerUiTests(unittest.TestCase):
                 wrapped[width] = y > int(str(options[-1]).split(",")[1])
         self.assertEqual(wrapped, {1312: True, 1320: False},
                          "the switch wraps at 1312 and sits beside Enhanced options at 1320")
+
+    def test_next_ui_down_to_60_fps_and_up_to_enhanced_options(self) -> None:
+        settings = {"text_size": 150,
+                    "title_play": {"TEST00006": {"mode": "authentic", "logic_60": "off"}}}
+        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
+                  "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_RIGHT",
+                  "WAIT_MS=200", "KEY_DOWN", "WAIT_MS=200", "KEY_UP", "WAIT_MS=200",
+                  "KEY_DOWN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=350")
+        for width in (1444, 1448):
+            with self.subTest(width=width):
+                run = self.next_ui_run(
+                    "ready", events, width=width, height=800, post_build_ready=True,
+                    wait_background=True, settings=settings,
+                    enhancement_packages={"TEST00006": "display-smoke-v1"})
+                trail = self.focus_trail(run)
+                self.assertEqual(trail[-5:], [self.TITLE_PLAY_MODE, self.TITLE_PLAY_OPTIONS,
+                                              self.TITLE_60FPS, self.TITLE_PLAY_OPTIONS,
+                                              self.TITLE_60FPS], trail)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertNotIn(self.ROUTE_ANDROID, [frame["next_route"] for frame in frames])
+                saved = run["settings"]
+                assert isinstance(saved, dict), saved
+                self.assertEqual(saved.get("title_play"), {"TEST00006": {"mode": "ace"}},
+                                 "Enter on the switch turned 60 FPS game logic on")
 
     def test_next_ui_play_mode_step_in_a_frame_with_a_later_move(self) -> None:
         """#4268. A click on Play mode and a move away taken in the same frame: the mode

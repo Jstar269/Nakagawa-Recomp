@@ -1102,11 +1102,19 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                             }
                         }
                         if (title->enhancement_shown) {
-                            nk_ui_flow_item(ui, &buttons, nk_ui_toggle_width(ui, label));
-                            if (nk_ui_toggle(ui, PLAYER_UI_ID_TITLE_60FPS, label, title->enhancement_on,
-                                             NK_UI_BUTTON_NOT_DEFAULT |
-                                             (title->enhancement_enabled ? 0u
-                                                                         : NK_UI_BUTTON_DISABLED))) {
+                            /* Keep the old button's wrap when the track is narrower. Down
+                               still finds the next line, and Up returns to Enhanced options
+                               even when Play mode is closer to the wrapped switch. */
+                            float old_width = nk_ui_button_width(ui, label, 0u);
+                            float width_needed = nk_ui_toggle_width(ui, label);
+                            uint32_t previous_row = buttons.rows;
+                            nk_ui_flow_item(ui, &buttons, width_needed > old_width ? width_needed : old_width);
+                            NkUiId up = title->options_shown && buttons.rows != previous_row
+                                            ? PLAYER_UI_ID_TITLE_PLAY_OPTIONS : 0u;
+                            if (nk_ui_toggle_between(ui, PLAYER_UI_ID_TITLE_60FPS, label,
+                                                     title->enhancement_on, NK_UI_BUTTON_NOT_DEFAULT |
+                                                     (title->enhancement_enabled ? 0u : NK_UI_BUTTON_DISABLED),
+                                                     up, 0u)) {
                                 result = action(PLAYER_UI_ACTION_TOGGLE_60FPS, model->title_index,
                                                 PLAYER_UI_PRIMARY_NONE);
                             }

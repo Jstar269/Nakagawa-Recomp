@@ -77,12 +77,12 @@ static void build_card_scroll(NkUi *ui, PlayerUiBuildScroll *keep, size_t line_c
     bool input;
     data.line_height = 20.0f;
     line = nk_ui_line_height(ui, &data);
-    if (!nk_ui_scroll_state(ui, FLOW_ID_CARD, &state)) {
+    if (!nk_ui_scroll_state(ui, FLOW_ID_BUILD_CONTENT, &state)) {
         /* Not laid out yet: a new card, or the card opened again. Following, it finds
            the newest line once laid out; held, it opens where the player left it. */
         while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page)) {
         }
-        if (s->held) nk_ui_scroll_to(ui, FLOW_ID_CARD, s->offset);
+        if (s->held) nk_ui_scroll_to(ui, FLOW_ID_BUILD_CONTENT, s->offset);
         s->known = false;
         return;
     }
@@ -90,7 +90,7 @@ static void build_card_scroll(NkUi *ui, PlayerUiBuildScroll *keep, size_t line_c
        a drag, a clamp or a focus scroll may have moved it since. */
     laid = s->known ? s->offset : state.offset;
     offset = state.offset;
-    input = nk_ui_scrolled_by_player(ui, FLOW_ID_CARD);
+    input = nk_ui_scrolled_by_player(ui, FLOW_ID_BUILD_CONTENT);
     while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page)) {
         float step = state.viewport > 2.0f * line ? state.viewport - line : line;
         offset += page == NK_UI_DIR_RIGHT ? step : -step;
@@ -98,7 +98,7 @@ static void build_card_scroll(NkUi *ui, PlayerUiBuildScroll *keep, size_t line_c
     }
     if (offset > state.max_offset) offset = state.max_offset;
     if (offset < 0.0f) offset = 0.0f;
-    if (nk_ui_element_rect(ui, newest, &row) && nk_ui_element_rect(ui, FLOW_ID_CARD, &view)) {
+    if (nk_ui_element_rect(ui, newest, &row) && nk_ui_element_rect(ui, FLOW_ID_BUILD_CONTENT, &view)) {
         /* Where the newest line is with the card at `offset`: the rects were laid out
            with it at `laid`. lowest shows its foot at the card's foot, highest its head
            at the card's head; between them it is in view (whole, or filling the card). */
@@ -126,9 +126,9 @@ static void build_card_scroll(NkUi *ui, PlayerUiBuildScroll *keep, size_t line_c
     }
     if (offset > state.max_offset) offset = state.max_offset;
     if (offset < 0.0f) offset = 0.0f;
-    if (fabsf(offset - state.offset) >= 0.5f) nk_ui_scroll_to(ui, FLOW_ID_CARD, offset);
+    if (fabsf(offset - state.offset) >= 0.5f) nk_ui_scroll_to(ui, FLOW_ID_BUILD_CONTENT, offset);
     /* Where Clay put the card, which a scroll past the last layout's content clamps. */
-    if (nk_ui_scroll_state(ui, FLOW_ID_CARD, &state)) offset = state.offset;
+    if (nk_ui_scroll_state(ui, FLOW_ID_BUILD_CONTENT, &state)) offset = state.offset;
     s->offset = offset;
     s->known = true;
 }
@@ -148,9 +148,26 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
     if (ui == NULL || model == NULL) return result;
     theme = nk_ui_theme(ui);
     build_card_scroll(ui, model->scroll, model->line_count);
+    float height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
     inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
-                       model->logical_height > 80.0f ? model->logical_height : 800.0f, 720.0f);
+                           height, 720.0f);
     if (inner <= 0.0f) return result;
+    /* Only the progress scrolls. Reserve the action's measured height before layout so
+       even the first frame of incoming output cannot push focused Cancel out of view. */
+    uint32_t flags = model->built ? NK_UI_BUTTON_PRIMARY : NK_UI_BUTTON_DANGER;
+    NkUiLayout button;
+    NkUiStyle look;
+    nk_ui_button_configuration(ui, flags, &button, &look);
+    NkUiLayout content = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                     NK_UI_DIALOG_GAP);
+    content.scroll = true;
+    content.height.max = height - NK_UI_TOP_BAR_HEIGHT - NK_UI_PROMPT_BAR_HEIGHT -
+                         2.0f * NK_UI_SPACE_4 - NK_UI_DIALOG_PAD_TOP - NK_UI_DIALOG_PAD_BOTTOM -
+                         NK_UI_DIALOG_GAP - NK_UI_SPACE_1 - button.height.value;
+    if (!nk_ui_begin_container(ui, FLOW_ID_BUILD_CONTENT, &content, NULL)) {
+        scr_flow_end(ui, NK_UI_STR(BUILD_BUILD_HELP), model->built ? prompts_done : prompts_running, 2u);
+        return result;
+    }
     scr_flow_eyebrow(ui, model->built ? FLOW_MARK_DOT : FLOW_MARK_DIAMOND,
                  model->built ? NK_UI_STR(BUILD_PACKAGE_BUILT) : NK_UI_STR(BUILD_BUILDING_PACKAGE),
                  model->built ? theme->ready : theme->accent_dark);
@@ -260,13 +277,14 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
             nk_ui_end_container(ui);
         }
     }
+    nk_ui_end_container(ui); /* scrolling progress */
     {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         row.padding_top = NK_UI_SPACE_1;
         if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
             if (nk_ui_button(ui, PLAYER_UI_ID_BUILD_ACTION,
                              model->built ? NK_UI_STR(BUILD_BACK_TO_LIBRARY) : NK_UI_STR(BUILD_CANCEL_BUILD),
-                             model->built ? NK_UI_BUTTON_PRIMARY : NK_UI_BUTTON_DANGER)) {
+                             flags)) {
                 result = action(model->built ? PLAYER_UI_ACTION_LEAVE_BUILD
                                              : PLAYER_UI_ACTION_CANCEL_BUILD,
                                 0u, PLAYER_UI_PRIMARY_NONE);
