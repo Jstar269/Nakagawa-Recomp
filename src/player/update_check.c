@@ -1033,7 +1033,8 @@ bool nk_update_portable_install_folder(const char *exe_dir, const char *zip_name
         }
     }
     copy_start = last_component(exe_dir, copy_end);
-    /* "E:\bin" or "/bin": the copy is a drive or file-system root, with nothing beside it. */
+    /* A bin folder at a drive's or the file system's root: the copy is that root, with
+       nothing beside it. */
     if (copy_start <= 1 || copy_start >= copy_end) return false;
     n = snprintf(out, out_size, "%.*s%.*s", (int)copy_start, exe_dir, (int)name_length, zip_name);
     if (n < 0 || (size_t)n >= out_size) {

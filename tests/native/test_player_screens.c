@@ -13721,6 +13721,34 @@ static void test_update_page_names_the_data_that_stays(void) {
               strstr(dump, "checked") != NULL && strstr(dump, "prepared") != NULL &&
               strstr(dump, "shows your games") == NULL,
           "portable: keep the old copy until the saves are checked and nothing it uses is in it");
+    /* A --user-data-root folder may itself be inside the old copy: the page keeps the copy
+       while it is, and says how to move the folder out first. Failing-before: the only
+       conditions were the saves and the games, so deleting the copy deleted the data. */
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, root, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "neither") != NULL && strstr(dump, "elsewhere") != NULL,
+          "--user-data-root: keep the old copy while the data folder is inside it");
+    /* Both portable notes name the data folder itself as what to copy (an executable needn't
+       be in a bin folder) and offer an empty portable.txt for a marker no longer there. */
+    for (int installed = 0; installed < 2; ++installed) {
+        CHECK(dump_update_page_data(installed ? PLAYER_UI_UPDATE_INSTALLED : PLAYER_UI_UPDATE_DOWNLOADED,
+                                    folder, NULL, data, true, dump, sizeof(dump)) &&
+                  strstr(dump, data) != NULL && strstr(dump, "empty") != NULL,
+              "portable: the data folder to copy, and an empty portable.txt if this copy has none");
+    }
+    /* The option's folder never ends in a separator: Windows reads a backslash before the
+       closing quote as a quote, so the player got a folder ending in one. A drive root keeps
+       its backslash, doubled. */
+    for (int installed = 0; installed < 2; ++installed) {
+        PlayerUiUpdateStep step = installed ? PLAYER_UI_UPDATE_INSTALLED : PLAYER_UI_UPDATE_DOWNLOADED;
+        CHECK(dump_update_page_data(step, folder, NULL, "F:\\NakagawaData\\", false, dump,
+                                    sizeof(dump)) &&
+                  strstr(dump, "--user-data-root=\\\"F:\\\\NakagawaData\\\"") != NULL,
+              "--user-data-root ending in a backslash: none before the closing quote");
+        CHECK(dump_update_page_data(step, folder, NULL, "F:\\", false, dump, sizeof(dump)) &&
+                  strstr(dump, "--user-data-root=\\\"F:\\\\\\\\\\\"") != NULL,
+              "--user-data-root at a drive root: its backslash doubled before the quote");
+    }
     /* A root under the user's own folder is shown from "~", which a command line doesn't
        read: the note says what to type in its place; a root elsewhere has no such note. */
     for (int installed = 0; installed < 2; ++installed) {

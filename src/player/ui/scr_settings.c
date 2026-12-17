@@ -547,6 +547,21 @@ static void settings_update_tilde_note(const PlayerUiSettingsModel *model, char 
     }
 }
 
+/* The folder as the notes write it inside --user-data-root="..." (#4583): with no separator
+   before the closing quote, which Windows reads as an escaped quote, so the player would get
+   a folder ending in a quote. A drive root keeps its separator, a backslash doubled ("C:\\"),
+   as a bare "C:" is the current folder on that drive: the Steam launch options' rule
+   (player_state.c). */
+static void settings_update_root_option(const char *folder, char *out, size_t cap) {
+    size_t length;
+    (void)snprintf(out, cap, "%s", folder);
+    length = strlen(out);
+    while (length > 1u && (out[length - 1u] == '\\' || out[length - 1u] == '/')) out[--length] = '\0';
+    if (length == 2u && out[1] == ':' && (folder[2] == '\\' || folder[2] == '/')) {
+        (void)snprintf(out + 2, cap - 2u, "%s", folder[2] == '\\' ? "\\\\" : "/");
+    }
+}
+
 /* Settings > Updates: one card that says where the check is, with the next step
    first. Nothing here reaches the network on its own: every button is a click. */
 static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float inner,
@@ -685,6 +700,7 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                        lines (nk_ui_text_break), as the player needs all of it to find the
                        data or to type it after --user-data-root (#4583). */
                     const char *data = model->update_data_folder;
+                    char option[NK_MAX_PATH + 2u];
                     char note[2u * NK_MAX_PATH + sizeof(NK_UI_STR(SETTINGS_UPDATE_PORTABLE_DATA_FORMAT)) +
                               sizeof(NK_UI_STR(SETTINGS_UPDATE_DATA_ROOT_FORMAT)) +
                               sizeof(NK_UI_STR(SETTINGS_UPDATE_TILDE_IS_HOME))];
@@ -693,8 +709,9 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                         (void)snprintf(note, sizeof(note), NK_UI_STR(SETTINGS_UPDATE_PORTABLE_DATA_FORMAT),
                                        data);
                     } else {
+                        settings_update_root_option(data, option, sizeof(option));
                         (void)snprintf(note, sizeof(note), NK_UI_STR(SETTINGS_UPDATE_DATA_ROOT_FORMAT), data,
-                                       data);
+                                       option);
                         settings_update_tilde_note(model, note, sizeof(note));
                     }
                     nk_ui_text(ui, SET_ID_TEXT + 0xD6u, nk_ui_text_break(ui, note, &step, inner - 32.0f),
@@ -713,11 +730,13 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                                sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT)) +
                                sizeof(NK_UI_STR(SETTINGS_UPDATE_TILDE_IS_HOME))];
                     NkUiTextStyle step = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+                    char option[NK_MAX_PATH + 2u];
+                    settings_update_root_option(model->update_data_folder, option, sizeof(option));
                     (void)snprintf(steps, sizeof(steps),
                                    model->update_data_portable
                                        ? NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_PORTABLE_FORMAT)
                                        : NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT),
-                                   folder, model->update_data_folder);
+                                   folder, model->update_data_portable ? model->update_data_folder : option);
                     settings_update_tilde_note(model, steps, sizeof(steps));
                     nk_ui_text(ui, SET_ID_TEXT + 0xD2u, nk_ui_text_break(ui, steps, &step, inner - 32.0f),
                                &step);
