@@ -3274,6 +3274,9 @@ void player_app_prereq_update_progress(PlayerApp *app, const char *item,
 void player_app_prereq_complete(PlayerApp *app);
 void player_app_prereq_fail(PlayerApp *app, const char *code,
                             const char *message);
+/* The build tools download's fetcher did not start (package_builder_start_prerequisite_fetch
+ * failed on the session): the card's sentence and code come from the session. */
+void player_app_prereq_start_failed(PlayerApp *app, const PackageBuildSession *session);
 void player_app_prereq_retry(PlayerApp *app);
 void player_app_prereq_cancel(PlayerApp *app);
 void player_app_prereq_finish_cancel(PlayerApp *app);
