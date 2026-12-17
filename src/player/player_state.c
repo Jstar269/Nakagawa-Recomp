@@ -12811,19 +12811,25 @@ bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial
         ticket->serial = 0u;
         return true;
     }
-    fprintf(stderr, "[PLAYER] PICK_DROPPED: a late %s picker reply was not used (%s).\n",
-            kind == PLAYER_PICK_APK ? "APK" : "disc", why);
-    player_dev_log_add(app, "picker", "a late %s picker reply was not used (%s)",
-                       kind == PLAYER_PICK_APK ? "APK" : "disc", why);
+    player_app_pick_dropped(app, kind, why);
     return false;
 }
 
-void player_pick_reply_begin(PlayerPickReply *reply, unsigned serial) {
+void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *why) {
+    const char *name = kind == PLAYER_PICK_APK ? "APK" : "disc";
+    fprintf(stderr, "[PLAYER] PICK_DROPPED: a late %s picker reply was not used (%s).\n", name,
+            why);
+    if (app) player_dev_log_add(app, "picker", "a late %s picker reply was not used (%s)", name, why);
+}
+
+bool player_pick_reply_begin(PlayerPickReply *reply, unsigned serial) {
+    const bool dropped = reply->state != PLAYER_PICK_REPLY_NONE;
     reply->latest = serial;
     reply->serial = 0u;
     reply->state = PLAYER_PICK_REPLY_NONE;
     reply->path[0] = '\0';
     reply->error[0] = '\0';
+    return dropped;
 }
 
 bool player_pick_reply_put(PlayerPickReply *reply, unsigned serial, PlayerPickReplyState state,

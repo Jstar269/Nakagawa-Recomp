@@ -687,7 +687,10 @@ static unsigned player_begin_disc_pick(PlayerApp *app, const PlayerUiNk *ui) {
     s_disc_pick_latest = serial;
     void *older = SDL_SetAtomicPointer(&s_disc_pick, NULL);   /* an older request's reply */
     SDL_UnlockSpinlock(&s_disc_pick_lock);
-    if (older != &s_pick_allocation_failed) free(older);
+    if (older) {
+        if (older != &s_pick_allocation_failed) free(older);
+        player_app_pick_dropped(app, PLAYER_PICK_DISC, "a newer request replaced it");
+    }
     return serial;
 }
 
@@ -849,8 +852,9 @@ static void SDLCALL on_apk_dialog_callback(void *userdata, const char *const *fi
 static unsigned player_begin_apk_pick(PlayerApp *app, const PlayerUiNk *ui) {
     unsigned serial = player_app_pick_begin(app, PLAYER_PICK_APK, player_ui_nk_nav_serial(ui));
     SDL_LockSpinlock(&s_apk_reply_lock);
-    player_pick_reply_begin(&s_apk_reply, serial);
+    const bool older = player_pick_reply_begin(&s_apk_reply, serial);
     SDL_UnlockSpinlock(&s_apk_reply_lock);
+    if (older) player_app_pick_dropped(app, PLAYER_PICK_APK, "a newer request replaced it");
     return serial;
 }
 

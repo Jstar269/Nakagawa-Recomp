@@ -2986,8 +2986,11 @@ unsigned player_app_pick_begin(PlayerApp *app, PlayerPickKind kind, unsigned nav
    Otherwise false: the answer is dropped, with a log line saying why, and must not be used. */
 bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial,
                             unsigned nav_serial);
-/* A request began: whatever an older one left is dropped, and only `serial` may answer. */
-void player_pick_reply_begin(PlayerPickReply *reply, unsigned serial);
+/* Names a picker reply that was not used (stderr and the developer log), without its path. */
+void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *why);
+/* A request began: whatever an older one left is dropped, and only `serial` may answer. True when
+   a held reply was dropped by it (the caller reports that with player_app_pick_dropped). */
+bool player_pick_reply_begin(PlayerPickReply *reply, unsigned serial);
 /* The dialog of request `serial` answered with `state` and, for PICKED or FAILED, its text.
    False (nothing kept) when a newer request began. */
 bool player_pick_reply_put(PlayerPickReply *reply, unsigned serial, PlayerPickReplyState state,
