@@ -93,20 +93,17 @@ These figures describe those runs only.
 **Playable.** Earlier tests covered full matches and Story Mode. Sound effects can drop out while the game
 loads. Ace targets 60 game updates a second and remains Experimental pending the timing checks.
 
-**Frame rate.** 30 FPS in a match on a quiet PC (Ryzen 9 5900X, RTX 3080, Windows 11), Authentic, from the first
-serve through three points: 99.5 % of frames on time. The few longer pauses come from the game itself, at the
-start of a match and at scene changes ([#1296](https://github.com/Jstar269/Nakagawa-Recomp/issues/1296)).
+**Frame rate:** 30 FPS in a match, the game's own rate ([measurements](https://github.com/Jstar269/Nakagawa-Recomp/issues/1296#issuecomment-7799760928)).
 
-**Sound during loading.** Not yet gap-free: one 32 ms gap in the load from a match back to the menus on that PC,
-none during boot, menu loads or match loads ([#1296](https://github.com/Jstar269/Nakagawa-Recomp/issues/1296)).
+**Sound during loading:** one short gap when a match returns to the menus ([details](https://github.com/Jstar269/Nakagawa-Recomp/issues/2361#issuecomment-7799778291)).
 
-**Ace.** 60 FPS in a match on a quiet PC: the title, menus and matches run at 60 game updates a second, with
-99.3 % of match frames on time. Ace stays Experimental until the timing of game events at 60 is checked
-([#1732](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732)).
+**Ace:** 60 FPS in a match. Experimental ([measurements](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-7799761393)).
 
-**Pending measurement (fill before the freeze lands):** Give the v0.1.0 font comparison with the PPSSPP software renderer, labelled "PPSSPP-derived, not PSP-measured" (#1300).
+**Fonts:** with your own PSP fonts imported, the game's text looks the same as in PPSSPP
+([comparison](https://github.com/Jstar269/Nakagawa-Recomp/issues/1300#issuecomment-7799800075)).
 
-**Pending measurement (fill before the freeze lands):** Count remaining title-specific code in the frozen source and confirm the patch count on the v0.1.0 game run (#363).
+**Game-specific code:** no game-specific patches or hand-written code
+([count](https://github.com/Jstar269/Nakagawa-Recomp/issues/363#issuecomment-7799800504)).
 
 ### LittleBigPlanet (UCUS-98744)
 
