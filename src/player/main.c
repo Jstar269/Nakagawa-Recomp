@@ -3652,6 +3652,8 @@ static void player_package_status_finish(PlayerApp *app,
     if (handles_build) {
         *build_check_pending = false;
         *build_check_cache_generation = 0;
+        /* The build queue goes on only now (#4558). */
+        player_app_build_check_reported(app);
         handles_build = player_app_build_ready_for_check(app);
     }
     if (handles_build) {
@@ -9188,6 +9190,17 @@ static void player_frame_requests(PlayerRun *run) {
             player_package_status_queue_all(
                 app, run->package_status_requested,
                 run->package_status_force_requested);
+        /* The rebuilt requests lost the post-build check's forced priority, and an
+           off-screen card is not checked without it: the queue waits for this check
+           (#4558). A worker already running for the build still reports it. */
+        int build_check_card = player_app_build_check_card(app);
+        if (build_check_card >= 0 &&
+            !(run->package_status_job && run->package_status_job->build_session_generation ==
+                                             app->build_check_outstanding_generation)) {
+            player_package_status_queue_game(
+                app, build_check_card, true, run->package_status_requested,
+                run->package_status_force_requested);
+        }
         run->last_package_cache_generation =
             app->runtime_package_cache_generation;
     }
