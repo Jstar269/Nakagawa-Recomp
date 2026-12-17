@@ -1869,6 +1869,7 @@ typedef struct {
     char destination[NK_MAX_PATH];
     char error[256];
     bool replace;
+    NkCheatDbCounts counts;
     NkCheatDbStatus result;
 } PlayerCheatDbJob;
 
@@ -1901,20 +1902,52 @@ static int SDLCALL player_cheat_db_thread(void *context) {
             job->result = nk_cheat_db_download(job->transport, &options, &job->source,
                                               job->destination, job->replace,
                                               player_cheat_db_cancelled, job,
-                                              NULL, job->error, sizeof(job->error));
+                                              &job->counts, job->error, sizeof(job->error));
             break;
         case PLAYER_CHEAT_DB_IMPORT:
             job->result = nk_cheat_db_import_file(job->import_path, job->destination,
-                                                 job->replace, NULL, job->error, sizeof(job->error));
+                                                 job->replace, &job->counts, job->error,
+                                                 sizeof(job->error));
             break;
     }
     SDL_SetAtomicInt(&job->done, 1);
     return 0;
 }
 
+/* The page's first line: whether a database is installed, and from when. */
+static void player_cheat_db_refresh_installed(PlayerApp *app) {
+    char root[NK_MAX_PATH];
+    char path[NK_MAX_PATH];
+    app->cheat_db.installed[0] = '\0';
+    if (nk_platform_get_app_data_dir(root, sizeof(root)) &&
+        nk_cheat_db_path(root, path, sizeof(path))) {
+        (void)nk_cheat_db_installed_on(path, app->cheat_db.installed,
+                                       sizeof(app->cheat_db.installed));
+    }
+}
+
+/* The result line, in plain words; the status's name and reason stay a detail beside it. */
+static void player_cheat_db_say(PlayerApp *app, NkCheatDbStatus status,
+                                const NkCheatDbCounts *counts, const char *detail) {
+    nk_cheat_db_result_text(status, counts, app->cheat_db.status, sizeof(app->cheat_db.status));
+    snprintf(app->cheat_db.detail, sizeof(app->cheat_db.detail), "%s",
+             status == NK_CHEAT_DB_OK || !detail ? "" : detail);
+    app->cheat_db.status_ok = status == NK_CHEAT_DB_OK;
+}
+
 static void player_cheat_db_open(PlayerApp *app) {
     app->cheat_db.download_available = player_ui_test_cheat_db_transport() != NULL ||
                                        package_builder_native_transport() != NULL;
+    /* A result already shown is not repeated on a later visit. One that arrived while the page
+       was closed (a download left running with Back) is shown once; a job still running keeps
+       its own line. */
+    if (!app->cheat_db.busy && app->cheat_db.status_seen) {
+        app->cheat_db.status[0] = '\0';
+        app->cheat_db.detail[0] = '\0';
+        app->cheat_db.status_ok = false;
+    }
+    app->cheat_db.status_seen = true;
+    player_cheat_db_refresh_installed(app);
     player_app_set_view(app, VIEW_CHEAT_DB);
 }
 
@@ -1964,14 +1997,16 @@ static void player_cheat_db_start(PlayerApp *app, PlayerCheatDbJobKind kind) {
     if (!job || !job->thread) {
         if (job) package_http_cancel_destroy(job->http_cancel);
         free(job);
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status),
-                 "CHEAT_DB_IO_ERROR: the database worker could not start.");
+        player_cheat_db_say(app, NK_CHEAT_DB_IO_ERROR, NULL,
+                            "CHEAT_DB_IO_ERROR: the database worker could not start.");
         player_app_set_view(app, VIEW_CHEAT_DB);
         return;
     }
     s_cheat_db_job = job;
     app->cheat_db.busy = true;
     app->cheat_db.fetching_sources = kind == PLAYER_CHEAT_DB_LIST;
+    app->cheat_db.detail[0] = '\0';
+    app->cheat_db.status_ok = false;
     snprintf(app->cheat_db.status, sizeof(app->cheat_db.status), "%s",
              kind == PLAYER_CHEAT_DB_LIST ? NK_UI_STR(SETTINGS_CHEAT_DB_LIST_BUSY) :
              kind == PLAYER_CHEAT_DB_DOWNLOAD ? NK_UI_STR(SETTINGS_CHEAT_DB_FILE_BUSY) :
@@ -1983,8 +2018,8 @@ static bool player_cheat_db_prepare_confirmation(PlayerApp *app) {
     char root[NK_MAX_PATH];
     if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
         !nk_cheat_db_path(root, app->cheat_db.destination, sizeof(app->cheat_db.destination))) {
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status),
-                 "CHEAT_DB_IO_ERROR: the destination could not be resolved.");
+        player_cheat_db_say(app, NK_CHEAT_DB_IO_ERROR, NULL,
+                            "CHEAT_DB_IO_ERROR: the destination could not be resolved.");
         return false;
     }
     app->cheat_db.replace = nk_platform_file_exists(app->cheat_db.destination);
@@ -2005,7 +2040,7 @@ static void player_cheat_db_poll(PlayerApp *app) {
         app->cheat_db.status[0] = '\0';
         if (showing && !player_cheat_db_cancelled(job)) {
             if (job->result != NK_CHEAT_DB_OK) {
-                snprintf(app->cheat_db.status, sizeof(app->cheat_db.status), "%s", job->error);
+                player_cheat_db_say(app, job->result, NULL, job->error);
             } else {
                 /* The source list is ordered. Confirm the first source before using its URL. */
                 app->cheat_db.source = job->sources.sources[0];
@@ -2013,11 +2048,12 @@ static void player_cheat_db_poll(PlayerApp *app) {
                 (void)player_cheat_db_prepare_confirmation(app);
             }
         }
-    } else if (job->result != NK_CHEAT_DB_OK) {
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status), "%s", job->error);
     } else {
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status), "%s",
-                 NK_UI_STR(SETTINGS_CHEAT_DB_INSTALLED));
+        player_cheat_db_say(app, job->result, &job->counts, job->error);
+        app->cheat_db.status_seen = app->active_view == VIEW_CHEAT_DB ||
+                                    app->active_view == VIEW_CHEAT_DB_BUSY ||
+                                    app->active_view == VIEW_CHEAT_DB_CONFIRM;
+        player_cheat_db_refresh_installed(app);
     }
     package_http_cancel_destroy(job->http_cancel);
     free(job);
@@ -2059,8 +2095,8 @@ static void player_cheat_db_poll_picker(PlayerApp *app) {
         memcpy(app->cheat_db.import_path, s_cheat_db_pick, sizeof(app->cheat_db.import_path));
         (void)player_cheat_db_prepare_confirmation(app);
     } else if (result == 3) {
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status),
-                 "CHEAT_DB_IO_ERROR: the file picker could not read the selected path.");
+        player_cheat_db_say(app, NK_CHEAT_DB_IO_ERROR, NULL,
+                            "CHEAT_DB_IO_ERROR: the file picker could not read the selected path.");
     }
 }
 

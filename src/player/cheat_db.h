@@ -116,9 +116,16 @@ NkCheatDbStatus nk_cheat_db_fetch_sources(PackageHttpOpen transport, void *trans
 /* Whether text is a cheat database the player may use as cheats/cheat.db: within
  * NK_CHEATS_MAX_FILE_BYTES, accepted by the CWCheat reader, with at least one game and every
  * cheat under a game's _S line (a cheat outside one would apply to every game).
- * Every database entry must start off (_C0). The user's per-disc files are separate. */
+ * Every database entry must start off (_C0): text that has an enabled one is refused here, which
+ * is why a download and an import call nk_cheat_db_turn_off first. The user's per-disc files
+ * are separate. */
 NkCheatDbStatus nk_cheat_db_check_text(const char *text, size_t size, NkCheatDbCounts *counts,
                                        char *error, size_t error_size);
+
+/* Turns every cheat of a database that starts on (_C1 to _C9) off, in place, one byte each,
+ * and returns how many. Nothing in a database starts enabled: the download and the import read
+ * every cheat as off, and what they write to disk is the text this has already changed. */
+size_t nk_cheat_db_turn_off(char *text, size_t size);
 
 /* Downloads source, checks its size, SHA-256 and text, and only then writes it to dest_path
  * (through a temporary file, renamed into place). An existing dest_path is replaced only with
@@ -134,6 +141,18 @@ NkCheatDbStatus nk_cheat_db_download(PackageHttpOpen transport, void *transport_
 NkCheatDbStatus nk_cheat_db_import_file(const char *source_path, const char *dest_path,
                                         bool overwrite, NkCheatDbCounts *counts,
                                         char *error, size_t error_size);
+
+/* ---- What the Settings page says ---- */
+
+/* The day, as YYYY-MM-DD in local time, the cheat database at path was last written. False
+ * (out empty) when there is no such file. */
+bool nk_cheat_db_installed_on(const char *path, char *out, size_t out_size);
+
+/* The page's result line in plain words (src/ui/nk_ui_text.h), from what a download or an
+ * import ended with. For NK_CHEAT_DB_OK it names the games (counts->games) and says all start
+ * off; every refusal says that nothing was changed. The status's name stays a detail. */
+void nk_cheat_db_result_text(NkCheatDbStatus status, const NkCheatDbCounts *counts, char *out,
+                             size_t out_size);
 
 /* ---- The Cheats panel (#2639) ----------------------------------------------------------------
  *

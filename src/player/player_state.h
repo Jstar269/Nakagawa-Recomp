@@ -1139,7 +1139,11 @@ struct PlayerApp {
         NkCheatDbSource source;
         char import_path[NK_MAX_PATH];
         char destination[NK_MAX_PATH];
-        char status[256];
+        char status[256];   /* the page's result or progress line, in plain words */
+        char detail[256];   /* a refusal's code and reason, shown small beneath it */
+        char installed[16]; /* YYYY-MM-DD the installed database was written; "" when none */
+        bool status_ok;     /* the result line is a success */
+        bool status_seen;   /* the page was open when the result came */
         bool replace;
         bool download_available;
         bool picking;

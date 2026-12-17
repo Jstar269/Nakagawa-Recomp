@@ -1537,12 +1537,21 @@ Online and developer options > **Cheat database** fills it in either of two ways
   (`CHEAT_DB_SIZE_MISMATCH`, `CHEAT_DB_HASH_MISMATCH`) and nothing is written. The file is also
   read by the cheat reader before it replaces anything; one with a cheat outside every game's
   `_S` line, which would apply to every game, is refused (`CHEAT_DB_NOT_A_DATABASE`).
+  The page says what happened in one plain line: "Cheats added for
+  1,234 games. All start off." on success, and "That file isn't a cheat database. Nothing was
+  changed." on a refusal; the code (`CHEAT_DB_NOT_A_DATABASE` and the rest) stays under it as a
+  detail. A refusal or a failed download leaves the `cheat.db` you had as it was, and a download that
+  broke off is never installed. Before you press anything, the page also says whether a database is
+  installed and on what day it was written.
 - **USE MY OWN FILE** lets you pick a database from disk, then confirm its import. The player
   checks it the same way without a download pin.
 
-Any downloaded or imported database that contains an enabled code is refused by name
-(`CHEAT_DB_NOT_A_DATABASE`). Every code in a database starts off; the
-[Cheats panel](#the-cheats-panel) on a game's page turns one on for that game.
+Every cheat in a database starts off, whatever the source marks. A cheat the source has as starting
+enabled (`_C1`, or `_C2` to `_C9`) is read as off: the player writes `_C0` in its place, in the
+`cheat.db` it saves, one byte for one byte, and the pinned size and SHA-256 of a download are checked
+before that. Nothing starts enabled; the [Cheats panel](#the-cheats-panel) on a game's page turns one on
+for that game. A `_C` line whose on or off cannot be told is still refused by name
+(`CHEAT_DB_NOT_A_DATABASE`), as is a file that is not a cheat database.
 
 #### The Cheats panel
 

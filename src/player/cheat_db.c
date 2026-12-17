@@ -9,8 +9,10 @@
 #include "nk_launch.h"
 #include "nk_platform.h"
 #include "nk_shared_helpers.h"
+#include "../ui/nk_ui_text.h"
 
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -345,6 +347,29 @@ static bool count_disabled_games(const char *text, size_t size, uint32_t *games)
     return true;
 }
 
+/* The reader's own on/off byte of a _C line: _C0 is off, _C1 to _C9 on. A database is read with
+ * every cheat off, so a line that says on is rewritten to say off (the same one byte, so the
+ * pinned size and SHA-256 of a download, checked before this runs, still describe what came). */
+size_t nk_cheat_db_turn_off(char *text, size_t size) {
+    size_t pos = 0u;
+    size_t turned = 0u;
+    if (!text) return 0u;
+    if (size >= 3u && memcmp(text, "\xef\xbb\xbf", 3u) == 0) pos = 3u;
+    while (pos < size) {
+        size_t end = pos;
+        while (end < size && text[end] != '\n') end++;
+        while (pos < end && strchr(" \t\r\f\v", text[pos]) != NULL && text[pos] != '\0') pos++;
+        if (end - pos >= 3u && text[pos] == '_' && text[pos + 1u] == 'C' &&
+            text[pos + 2u] >= '1' && text[pos + 2u] <= '9' &&
+            (end - pos == 3u || (strchr(" \t\r\f\v", text[pos + 3u]) != NULL && text[pos + 3u] != '\0'))) {
+            text[pos + 2u] = '0';
+            turned++;
+        }
+        pos = end + 1u;
+    }
+    return turned;
+}
+
 NkCheatDbStatus nk_cheat_db_check_text(const char *text, size_t size, NkCheatDbCounts *counts,
                                        char *error, size_t error_size) {
     /* No disc ID: the reader keeps only cheats outside every _S section (there must be none)
@@ -473,6 +498,7 @@ NkCheatDbStatus nk_cheat_db_download(PackageHttpOpen transport, void *transport_
         return fail(NK_CHEAT_DB_HASH_MISMATCH, error, error_size,
                     "the download is not the file the list pins; nothing was written");
     }
+    (void)nk_cheat_db_turn_off(body, size);
     status = nk_cheat_db_check_text(body, size, counts, error, error_size);
     if (status == NK_CHEAT_DB_OK && should_cancel && should_cancel(cancel_context)) {
         status = fail(NK_CHEAT_DB_CANCELLED, error, error_size, "cancelled");
@@ -529,12 +555,83 @@ NkCheatDbStatus nk_cheat_db_import_file(const char *source_path, const char *des
         return fail(NK_CHEAT_DB_IO_ERROR, error, error_size, "the file could not be read");
     }
     fclose(f);
+    (void)nk_cheat_db_turn_off(body, used);
     status = nk_cheat_db_check_text(body, used, counts, error, error_size);
     if (status == NK_CHEAT_DB_OK) {
         status = write_atomic(dest_path, body, used, overwrite, error, error_size);
     }
     free(body);
     return status;
+}
+
+/* ---- What the Settings page says ---- */
+
+bool nk_cheat_db_installed_on(const char *path, char *out, size_t out_size) {
+    FILE *f;
+    NkFileWriteTime written;
+    time_t when;
+    struct tm *local;
+    if (out && out_size > 0u) out[0] = '\0';
+    if (!path || !path[0] || !out || out_size < 11u) return false;
+    f = nk_platform_open_regular_file(path);
+    if (!f) return false;
+    if (!nk_platform_file_write_time(f, &written)) {
+        fclose(f);
+        return false;
+    }
+    fclose(f);
+    when = (time_t)written.seconds;
+    local = localtime(&when);
+    if (!local || strftime(out, out_size, "%Y-%m-%d", local) != 10u) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+void nk_cheat_db_result_text(NkCheatDbStatus status, const NkCheatDbCounts *counts, char *out,
+                             size_t out_size) {
+    const char *text;
+    char number[16];
+    if (!out || out_size == 0u) return;
+    switch (status) {
+        case NK_CHEAT_DB_OK: {
+            uint32_t games = counts ? counts->games : 0u;
+            char digits[16];
+            size_t length;
+            size_t at = 0u;
+            snprintf(digits, sizeof(digits), "%lu", (unsigned long)games);
+            length = strlen(digits);
+            for (size_t i = 0u; i < length && at + 2u < sizeof(number); i++) {
+                if (i > 0u && (length - i) % 3u == 0u) number[at++] = ',';
+                number[at++] = digits[i];
+            }
+            number[at] = '\0';
+            if (games == 1u) {
+                snprintf(out, out_size, "%s", NK_UI_STR(SETTINGS_CHEAT_DB_ADDED_ONE));
+            } else {
+                snprintf(out, out_size, NK_UI_STR(SETTINGS_CHEAT_DB_ADDED_FORMAT), number);
+            }
+            return;
+        }
+        case NK_CHEAT_DB_NOT_A_DATABASE: text = NK_UI_STR(SETTINGS_CHEAT_DB_NOT_A_DATABASE); break;
+        case NK_CHEAT_DB_TOO_LARGE: text = NK_UI_STR(SETTINGS_CHEAT_DB_TOO_LARGE); break;
+        case NK_CHEAT_DB_NOT_REACHED:
+        case NK_CHEAT_DB_HTTP_STATUS:
+        case NK_CHEAT_DB_REDIRECT_REFUSED: text = NK_UI_STR(SETTINGS_CHEAT_DB_NOT_REACHED); break;
+        case NK_CHEAT_DB_TRUNCATED: text = NK_UI_STR(SETTINGS_CHEAT_DB_TRUNCATED); break;
+        case NK_CHEAT_DB_SIZE_MISMATCH:
+        case NK_CHEAT_DB_HASH_MISMATCH: text = NK_UI_STR(SETTINGS_CHEAT_DB_NOT_EXPECTED); break;
+        case NK_CHEAT_DB_LIST_INVALID: text = NK_UI_STR(SETTINGS_CHEAT_DB_LIST_INVALID); break;
+        case NK_CHEAT_DB_LIST_VERSION: text = NK_UI_STR(SETTINGS_CHEAT_DB_LIST_VERSION); break;
+        case NK_CHEAT_DB_EXISTS: text = NK_UI_STR(SETTINGS_CHEAT_DB_EXISTS); break;
+        case NK_CHEAT_DB_IO_ERROR: text = NK_UI_STR(SETTINGS_CHEAT_DB_IO_ERROR); break;
+        case NK_CHEAT_DB_CANCELLED: text = NK_UI_STR(SETTINGS_CHEAT_DB_CANCELLED); break;
+        case NK_CHEAT_DB_OUT_OF_MEMORY: text = NK_UI_STR(SETTINGS_CHEAT_DB_OUT_OF_MEMORY); break;
+        case NK_CHEAT_DB_BAD_ARGUMENT:
+        default: text = NK_UI_STR(SETTINGS_CHEAT_DB_FAILED); break;
+    }
+    snprintf(out, out_size, "%s", text);
 }
 
 /* ---- The Cheats panel (cheat_db.h) --------------------------------------------------------- */
