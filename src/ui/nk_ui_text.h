@@ -881,6 +881,25 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_UPDATE_DOWNLOAD_INSTRUCTIONS_FORMAT "Download fetches %s (%s) and checks it against the " "release's signed SHA-256. Nothing is installed until you " "choose Install."
 #define NK_UI_EN_SETTINGS_UPDATE_DOWNLOADING_FORMAT "Downloading version %s…"
 #define NK_UI_EN_SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT "It is in %s. Close Nakagawa, then start bin\\nakagawa_player.exe " "from that folder. Your library, saves and settings stay where " "they are and carry over."
+/* A portable copy, or one started with --user-data-root, keeps its data where a new version
+ * started from its own folder doesn't look (#4583): the page names the data folder and the
+ * step to take before Install (the _DATA_ notes) and after it (folder, then data folder).
+ * A portable copy's new version goes beside it (nk_update_portable_install_folder), never
+ * inside the data folder it is told to copy. The data-root notes name the whole folder in
+ * the option (both %s are the data folder before Install): a relative or shortened one
+ * started from another folder opens an empty profile; the option's folder never ends in a
+ * separator, which Windows would read with the closing quote as a literal quote. The portable
+ * notes name the data folder itself as what to copy, whatever folder the executable is in,
+ * and offer an empty portable.txt for a marker no longer there. The old copy is kept until
+ * the saves are checked and nothing the library uses, a --user-data-root folder included,
+ * is still inside it (docs/SETUP.md). */
+#define NK_UI_EN_SETTINGS_UPDATE_PORTABLE_DATA_FORMAT "This is a portable copy: your library, saves and settings are " "in %s. Install doesn't copy them. After it, copy that data folder " "into the new version's bin folder, and a portable.txt beside it: " "this copy's, or an empty file with that name."
+#define NK_UI_EN_SETTINGS_UPDATE_INSTALL_COMPLETE_PORTABLE_FORMAT "It is in %s. Close Nakagawa, copy this copy's data folder, %s, " "into that folder's bin folder, put a portable.txt beside it (this " "copy's, or an empty file with that name), then start " "bin\\nakagawa_player.exe there. The new version starts without your " "library, saves and settings until you copy them. Keep this copy " "until you have checked your saves in the new one and no game or " "prepared file it uses is still inside this copy."
+#define NK_UI_EN_SETTINGS_UPDATE_DATA_ROOT_FORMAT "Nakagawa was started with --user-data-root, so your library, " "saves and settings are in %s. Install doesn't change that: start " "the new version with --user-data-root=\"%s\", this whole folder, " "or it starts without them."
+#define NK_UI_EN_SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT "It is in %s. Close Nakagawa, then start " "bin\\nakagawa_player.exe from that folder with " "--user-data-root=\"%s\", this whole folder, not a shorter or " "relative one: without it, the new version starts without your " "library, saves and settings. Keep this copy until you have checked " "your saves in the new one and neither that data folder nor any game " "or prepared file it uses is still inside this copy. To move that data " "folder out of it, copy the whole folder elsewhere, start the new " "version with --user-data-root set to the copy and check your saves " "there first."
+/* The page shows the user's own folder as "~" (player_display_text), which a command line
+ * doesn't read: after a data folder under it, the data-root notes say so (#4583). */
+#define NK_UI_EN_SETTINGS_UPDATE_TILDE_IS_HOME " Here ~ stands for your user folder: type its full path in its place."
 #define NK_UI_EN_SETTINGS_UPDATE_INSTALLED_FORMAT "Version %s is ready to start."
 #define NK_UI_EN_SETTINGS_UPDATE_INSTALLER_INSTRUCTIONS "This copy was installed with Setup. Download the new " "Setup from the release page on GitHub and run it: it " "updates this copy and keeps your games and saves."
 #define NK_UI_EN_SETTINGS_UPDATE_INSTALLING_FORMAT "Unpacking version %s…"
