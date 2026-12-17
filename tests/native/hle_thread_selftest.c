@@ -333,6 +333,8 @@ extern int sr_hle_test_data_key_seen(const char *key_prefix);
 extern void sr_hle_test_data_reset(int pace_ms);
 extern void sr_hle_test_data_archive_open_pace(int ms);
 extern void sr_hle_test_data_archive_open_threads(int threads, int fail_slot);
+extern void sr_hle_test_data_archive_open_faults(int adopt_slot, int no_helpers);
+extern void sr_hle_test_data_archive_open_stats(long *helpers_started, long *retry_held);
 extern long sr_hle_test_data_archive_opens_peak(void);
 extern void sr_hle_test_saves_claims_reset(void);
 extern void sr_hle_test_data_set_archive_walk_hook(void (*hook)(const wchar_t *dir));
@@ -30250,20 +30252,30 @@ static void test_archive_discovery_parallel_open_keeps_order(void) {
     if (file) made = fclose(file) == 0 && made;
     expect(made, "the parallel-open fixture was created");
 
-    /* Forced 4 threads (opens overlap), forced 1 (one at a time, the fallback), and forced 4
-     * with one parallel open failing as out of memory (it is opened again alone): each gives
-     * the same READY index and the same winner of the duplicate member. */
-    static const struct { int threads, fail_slot; unsigned long long opens; const char *name; }
-        modes[] = { { 4, 0, PARALLEL_ARCHIVES, "4 threads" },
-                    { 1, 0, PARALLEL_ARCHIVES, "one at a time" },
-                    { 4, 10, PARALLEL_ARCHIVES, "4 threads, slot 10 retried" } };
+    /* Forced 4 threads (opens overlap); forced 1 (one at a time, the fallback); 4 threads with
+     * no helper able to start; and 4 threads where the 10th archive's parallel open, or its
+     * mount, fails as out of memory: from there every archive opened ahead is closed and the
+     * rest (55, opened again) mount one at a time. Each gives the same READY index and the same
+     * winner of the duplicate member. */
+    static const struct {
+        int threads, fail_open, fail_adopt, no_helpers;
+        unsigned long long opens;
+        const char *name;
+    } modes[] = {
+        { 4, 0, 0, 0, PARALLEL_ARCHIVES, "4 threads" },
+        { 1, 0, 0, 0, PARALLEL_ARCHIVES, "one at a time" },
+        { 4, 0, 0, 1, PARALLEL_ARCHIVES, "4 threads, no helper started" },
+        { 4, 10, 0, 0, PARALLEL_ARCHIVES - 1u + 55u, "4 threads, open 10 failed" },
+        { 4, 0, 10, 0, PARALLEL_ARCHIVES + 55u, "4 threads, mount 10 failed" },
+    };
     for (size_t m = 0; m < sizeof modes / sizeof modes[0]; m++) {
         char what[96];
         prewarm_env_restore();
         hle_test_setenv("SR_DATAROOT", good);
         sr_hle_test_data_reset(0);
         sr_hle_test_data_archive_open_pace(3);
-        sr_hle_test_data_archive_open_threads(modes[m].threads, modes[m].fail_slot);
+        sr_hle_test_data_archive_open_threads(modes[m].threads, modes[m].fail_open);
+        sr_hle_test_data_archive_open_faults(modes[m].fail_adopt, modes[m].no_helpers);
         nk_xb_test_reset_lazy_path_calls();
         snprintf(what, sizeof what, "%s: a root of 64 archives reaches READY", modes[m].name);
         expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY, what);
@@ -30272,10 +30284,19 @@ static void test_archive_discovery_parallel_open_keeps_order(void) {
         snprintf(what, sizeof what, "%s: each archive is opened exactly once", modes[m].name);
         expect(nk_xb_test_lazy_path_calls() == modes[m].opens, what);
 #ifdef _WIN32
+        long helpers = 0, held = 0;
+        sr_hle_test_data_archive_open_stats(&helpers, &held);
+        bool parallel = modes[m].threads > 1 && !modes[m].no_helpers;
+        snprintf(what, sizeof what, "%s: helper threads started only when asked and able "
+                 "(otherwise the overlap below is not tested)", modes[m].name);
+        expect(parallel ? helpers >= 1 : helpers == 0, what);
         snprintf(what, sizeof what, "%s: Windows discovery opens archives side by side only "
-                 "when it has threads", modes[m].name);
-        expect(modes[m].threads > 1 ? sr_hle_test_data_archive_opens_peak() >= 2
-                                    : sr_hle_test_data_archive_opens_peak() < 2, what);
+                 "with helpers", modes[m].name);
+        expect(parallel ? sr_hle_test_data_archive_opens_peak() >= 2
+                        : sr_hle_test_data_archive_opens_peak() < 2, what);
+        snprintf(what, sizeof what, "%s: the one-at-a-time mount takes over only after a "
+                 "failure, holding none of the archives opened ahead", modes[m].name);
+        expect((modes[m].fail_open || modes[m].fail_adopt) ? held == 0 : held == -1, what);
 #endif
         snprintf(what, sizeof what, "%s: the first archive in sorted order still wins a duplicate "
                  "member", modes[m].name);
