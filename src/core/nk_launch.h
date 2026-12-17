@@ -11,6 +11,9 @@
 #include "generated/nk_title_catalog.h"
 #include <stdbool.h>
 
+/* One newline-separated selection, from the refusal card through the retry. */
+#define NK_LAUNCH_STICK_FOLDERS_CAPACITY 1024u
+
 #define NK_LAUNCH_LOOSE_ROOTS_ENV_CAPACITY \
     (NK_TITLE_MAX_LOOSE_CONTENT_ROOTS * \
      (NK_MAX_PATH * 2 + 512 + NK_TITLE_MAX_LOOSE_CONTENT_EXCLUDES * 241) + 1)
@@ -215,11 +218,12 @@ typedef struct {
     /* "Start without these saves": old folders of <saves> the user chose to leave out, one
        name per line, recorded as left-by-choice before the move is planned again. Only these
        are left out; another folder that cannot move is still named and refused. */
-    char stick_leave_out[1024];
+    char stick_leave_out[NK_LAUNCH_STICK_FOLDERS_CAPACITY];
+    bool stick_leave_out_unreadable;
     /* After a SAVES_NOT_MOVED refusal of folders that are unreadable or changing: their names,
        one per line, for the card that offers to start without them; "" otherwise. Names only,
        never a path. */
-    char stick_move_folders[1024];
+    char stick_move_folders[NK_LAUNCH_STICK_FOLDERS_CAPACITY];
     /* This start set an unfinished first move aside and planned it again
        (MIGRATION_RESTARTED): the old folders no longer matched its frozen plan, or the user
        chose to start without folders that changed during its copy. At most once a start. */

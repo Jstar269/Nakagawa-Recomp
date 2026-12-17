@@ -31,6 +31,22 @@ static const char *kControlDisplayNames[INPUT_CONTROL_TOTAL_COUNT] = {
     "Stick Right"
 };
 
+const char *input_settings_controller_name(const char *name, uint16_t vendor, uint16_t product) {
+    /* Some SDL gamepad mappings name only the family, including the
+       Bluetooth Elite mapping in SDL 3.4.22's SDL_gamepad_db.h. */
+    if (name && name[0] && strcmp(name, "Xbox One Controller") != 0 &&
+        strcmp(name, "Xbox Elite Wireless Controller") != 0) {
+        return name;
+    }
+
+    /* SDL 3.4.22 controller_list.h identifies these Microsoft products as
+       Elite Series 2 (USB, Bluetooth and BLE). The IDs do not distinguish Core. */
+    if (vendor == 0x045e && (product == 0x0b00 || product == 0x0b05 || product == 0x0b22)) {
+        return "Xbox Elite Series 2";
+    }
+    return name ? name : "";
+}
+
 const char *input_settings_control_name(int control_idx) {
     if (control_idx >= 0 && control_idx < INPUT_CONTROL_TOTAL_COUNT) {
         return kControlDisplayNames[control_idx];
@@ -424,16 +440,19 @@ void input_settings_reset_device_to_defaults(InputSettingsState *state) {
         return;
     }
     /* The controller's defaults leave the keyboard keys and the mouse aiming settings as
-       the user set them. */
+       the user set them, and the Android touch pad (#4239), which is no device's mapping:
+       the keyboard's reset above leaves it too. */
     NkKeyBinding keys[NK_PSP_BTN_COUNT];
     NkKeyBinding stick[NK_PSP_STICK_DIR_COUNT];
     NkAimConfig aim = state->profile.aim;
+    bool touch_pad_off = state->profile.touch_pad_off;
     memcpy(keys, state->profile.psp_keys, sizeof(keys));
     memcpy(stick, state->profile.stick_keys, sizeof(stick));
     input_settings_reset_to_defaults(state);
     memcpy(state->profile.psp_keys, keys, sizeof(keys));
     memcpy(state->profile.stick_keys, stick, sizeof(stick));
     state->profile.aim = aim;
+    state->profile.touch_pad_off = touch_pad_off;
     (void)store_current_scope(state);
 }
 
@@ -1050,6 +1069,13 @@ bool input_settings_toggle_axis_inversion(InputSettingsState *state, int axis_id
     state->profile.axes[axis_idx].inverted = !state->profile.axes[axis_idx].inverted;
     state->dirty = true;
     return true;
+}
+
+void input_settings_toggle_touch_pad(InputSettingsState *state) {
+    if (!state) return;
+    state->profile.touch_pad_off = !state->profile.touch_pad_off;
+    (void)store_current_scope(state);
+    state->dirty = true;
 }
 
 bool input_settings_set_aim_mouse(InputSettingsState *state, bool enabled) {

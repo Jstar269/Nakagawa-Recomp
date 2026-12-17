@@ -10,6 +10,7 @@
 #include "setup_staging.h"
 #include "nk_launch.h"
 #include "nk_platform.h"
+#include "nk_zip.h"
 #include "nk_ui_widgets.h"
 
 #include <errno.h>
@@ -198,6 +199,53 @@ bool player_host_save_screenshot(SDL_Renderer *renderer, const char *path) {
     bool saved = SDL_SaveBMP(pixels, path);
     SDL_DestroySurface(pixels);
     return saved;
+}
+
+PlayerSaveSelection player_host_save_folder(uint64_t request, PlayerSaveOperation operation,
+                                             char *path, size_t capacity) {
+#if defined(__ANDROID__)
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    if (!env || (*env)->PushLocalFrame(env, 4) != JNI_OK) {
+        if (env) (*env)->ExceptionClear(env);
+        return PLAYER_SAVE_UNAVAILABLE;
+    }
+    jobject activity = (jobject)SDL_GetAndroidActivity();
+    jclass cls = activity ? (*env)->GetObjectClass(env, activity) : NULL;
+    jmethodID method = cls ? (*env)->GetMethodID(env, cls, "saveFolder", "(JIIIJ)Ljava/lang/String;")
+                           : NULL;
+    jstring answer = method ? (jstring)(*env)->CallObjectMethod(
+        env, activity, method, (jlong)request, (jint)operation, (jint)NK_ZIP_MAX_DEPTH,
+        (jint)NK_ZIP_MAX_ENTRIES, (jlong)NK_ZIP_MAX_TOTAL_BYTES) : NULL;
+    PlayerSaveSelection result = PLAYER_SAVE_UNAVAILABLE;
+    if (method && !(*env)->ExceptionCheck(env)) {
+        if (!answer) {
+            result = PLAYER_SAVE_PENDING;
+        } else {
+            /* Only ASCII status words or an app-private path with an ASCII save name. */
+            const char *text = (*env)->GetStringUTFChars(env, answer, NULL);
+            if (text) {
+                if (strcmp(text, "cancelled") == 0) result = PLAYER_SAVE_CANCELLED;
+                else if (strcmp(text, "unavailable") != 0) {
+                    result = PLAYER_SAVE_UNREADABLE;
+                    if (text[0] == '/' && path && strlen(text) < capacity) {
+                        (void)snprintf(path, capacity, "%s", text);
+                        result = PLAYER_SAVE_PREPARED;
+                    }
+                }
+                (*env)->ReleaseStringUTFChars(env, answer, text);
+            }
+        }
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+    return result;
+#else
+    (void)request;
+    (void)operation;
+    (void)path;
+    (void)capacity;
+    return PLAYER_SAVE_UNAVAILABLE;
+#endif
 }
 
 #if defined(__ANDROID__)

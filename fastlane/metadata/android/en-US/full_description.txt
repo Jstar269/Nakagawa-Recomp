@@ -6,7 +6,7 @@ You bring your own game. The app contains no game data, no firmware and no keys:
 <ul>
 <li>The app is the same launcher as the desktop player: your library, each game's page, settings and saves.</li>
 <li>A game's package is built on a PC with the project's tools and imported into the app; building on the phone itself is not available yet.</li>
-<li>Gamepads work through the system's ordinary input. On-screen touch controls are not built yet.</li>
+<li>Gamepads work through the system's ordinary input. Without one, the game shows an on-screen touch pad.</li>
 <li>Needs a 64-bit ARM device with Android 10 or later and Vulkan 1.1.</li>
 </ul>
 

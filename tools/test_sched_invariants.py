@@ -942,6 +942,11 @@ class HostCallbackEntryAuditTests(unittest.TestCase):
         # no guest memory, and leaves its results in host atomics that the guest's audio
         # calls read on the scheduler thread, as they read the queue depth.
         ("src/rt/audio_sdl3.c", "SDL_SetAudioStreamGetCallback"),
+        # The window-hold watch (#4335) acts only on the thread that pumps the window's events,
+        # the runtime thread, where it runs inside a pump and no guest thread runs. It reads no
+        # guest memory: it marks the pump held and stops the audio device, and the scheduler
+        # takes the hold out of the guest timeline when the pump returns, on that same thread.
+        ("src/rt/gpu_sdl3vk/sdl3vk.c", "SDL_AddEventWatch"),
     }
 
     def _registrations(self):

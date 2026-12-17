@@ -222,6 +222,11 @@ int  sdl3vk_hud_mode(void);
  * in developer mode, then off again. */
 int  sdl3vk_hud_next_mode(int mode, int developer);
 void sdl3vk_set_audio_active_cb(int (*cb)(void));
+/* Every call that pumps the window's events (an input poll, a present's poll, a wait) is
+ * bracketed by enter and leave (#4335). held is called at most once per pump, from inside it,
+ * when the window system reports that it holds the thread (Windows' move/size loop, seen as
+ * SDL's live-resize expose); it must only set state and stop the audio device. Any may be NULL. */
+void sdl3vk_set_pump_observer(void (*enter)(void), void (*held)(void), void (*leave)(void));
 /* Whether an enhancement build's 60 FPS logic has fallen behind, and its rate in updates/s
  * (sr_enhancement_logic_slowed in the runtime). With a query that answers yes the presenter
  * shows a notice whether or not the HUD is on: in the HUD while it shows, else through the UI
@@ -423,6 +428,7 @@ int      sdl3vk_pad_present(void);
  * queued here instead of reaching the guest. Keys are neutral codes, not SDL keycodes. */
 typedef enum {
     SDL3VK_KEY_NONE = 0,
+    SDL3VK_KEY_CASE,
     SDL3VK_KEY_UP,
     SDL3VK_KEY_DOWN,
     SDL3VK_KEY_LEFT,
@@ -441,7 +447,9 @@ typedef struct {
     uint32_t codepoint;    /* SDL3VK_KEY_TEXT only */
 } Sdl3VkKeyEvent;
 
-void sdl3vk_set_text_claim(int on);
+/* Only the OSK interprets the active profile's keyboard bindings as pad actions. */
+enum { SDL3VK_TEXT_NONE, SDL3VK_TEXT_DIALOG, SDL3VK_TEXT_OSK };
+void sdl3vk_set_text_claim(int mode);
 /* The rows of the PSP frame, y0 (inclusive) to y1 (exclusive), that a system screen keyboard
  * must leave in view while the text input is claimed (#4003): the in-window keyboard's OK row
  * and controls line. They become SDL's text input area as the claim starts, so Android pans the
@@ -459,6 +467,24 @@ int  sdl3vk_take_key_events(Sdl3VkKeyEvent *out, int max);
 /* PSP button bits of gamepad buttons that went down since the last take. The keyboard's pad
  * input: a press between two samples is not lost the way a held state would be. */
 uint32_t sdl3vk_take_pad_pulses(void);
+
+/* ---- the on-screen touch pad (#4211) ---------------------------------------------------
+ * What the in-game UI draws (ace_ui.h, AceUiFrame.touch_pad) for a pixel_w x pixel_h image of
+ * the window: the area the pad lies in, in the image's pixels, and what fingers hold now.
+ * Returns 1 when the pad shows: fingers reach the game (Android, SR_TOUCH_PAD not off), no
+ * game controller is open, neither the overlay nor the on-screen keyboard has the input, and the
+ * app is in the foreground; 0 otherwise, with *out untouched. The zones are nk_touch_zones of
+ * that area, the table fingers are mapped by, so the drawing and the presses cannot drift.
+ * While a game controller is open (a gamepad with a stick or a hat; a keyboard or TV remote
+ * that SDL opens as a gamepad is not one) fingers press nothing either: a finger held as it
+ * connects lets go, and once the last controller goes the pad shows and presses again at once. */
+int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out);
+/* Whether fingers reach the game at all this run (Android, SR_TOUCH_PAD not off; read when the
+ * window opens), so the pad may show once no controller is open. */
+int sdl3vk_touch_routed(void);
+/* SR_TOUCH_PAD (pure): 0 for "0" or "off" (any case), which turns the pad off, routing and
+ * drawing both; 1 for anything else, unset included. */
+int sdl3vk_touch_pad_setting(const char *value);
 
 /* ---- in-game pause (#1159) ----------------------------------------------------------
  * Esc, F1 and the pad's Guide button ask for the pause overlay. They are consumed: none of
