@@ -5482,18 +5482,19 @@ static void test_settings_pages(void) {
               strstr(dump, "also allows later versions;") != NULL,
           "the notices list the downloaded tools and the program's licence: GNU GPL version 3, "
           "with later versions allowed only for its own code");
-    /* The About page's licence card (maintainer decision 2026-11-19): the program is GNU GPL
-       version 3, since two included parts are version 3 only; Nakagawa's own code also
-       allows later versions. The page fits the 1280 x 720 design size without scrolling. */
+    /* The About page's licence card: the program is GNU GPL version 3. The maintainer decided on
+       2026-12-16 (#4754) that the detail (two included parts are version 3 only, Nakagawa's own
+       code also allows later versions) lives in the linked notices and NOTICE.md, not on the
+       card. The page fits the 1280 x 720 design size without scrolling. */
     {
         NkUi *ui = NULL;
         NkUiScrollState body;
         CHECK(flow_case_fits(FLOW_PAGE_ABOUT, 1280, 720, dump, sizeof(dump)) &&
                   strstr(dump, "\"GNU GPL version 3\"") != NULL &&
-                  strstr(dump, "version 3 only.") != NULL &&
+                  strstr(dump, "Free and open source. Third-party parts keep their own") != NULL &&
                   strstr(dump, "GPL-3.0-or-later") == NULL,
-              "the About licence card says GNU GPL version 3 and that two included parts are "
-              "version 3 only");
+              "the About licence card says GNU GPL version 3, free and open source, and that "
+              "third-party parts keep their own licences");
         (void)flow_case_layout(FLOW_PAGE_ABOUT, 1280, 720, &ui);
         CHECK(ui != NULL && nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000020u),
                                                &body) &&
