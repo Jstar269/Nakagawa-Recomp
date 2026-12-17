@@ -1441,8 +1441,11 @@ struct PlayerApp {
     size_t drop_count;       /* queued disc images, in drop order */
     size_t drop_next;        /* the next queued image to open */
     size_t drop_seen;        /* every file this batch has seen */
+    size_t drop_too_long;    /* of those, the files whose path does not fit a queue slot (#4737) */
+    char drop_long_name[96]; /* the first of them, by its file name */
+    bool drop_long_pending;  /* a lone file was refused for its path; player_app_drop_show_refusal says so */
     bool drop_active;        /* between player_app_drop_begin and player_app_drop_finish */
-    char drop_notice[256];
+    char drop_notice[512];
     bool drop_notice_visible; /* the library has shown it; leaving the library clears it */
     /* What a start that opens the launcher ignored on its command line (an unknown option, or a
      * file handed to the program, by its file name only), for the whole run, or an empty string
@@ -1924,11 +1927,18 @@ void player_app_set_folder_open_error(PlayerApp *app, const char *path, const ch
    .cso, .zso, .chd, .pbp) are queued and the rest are skipped; drop_notice says which, once.
    player_app_drop_take then hands the queued images out one at a time, oldest first, and
    returns false when none is left. A queue is cleared with its summary when the library is
-   left with nothing queued. */
+   left with nothing queued. A path too long for a queue slot (the player reads no path of
+   NK_MAX_PATH bytes or more, the file picker's limit too) is never queued and never
+   truncated: a lone one is refused by player_app_drop_show_refusal (the picker's
+   DISC_PATH_TOO_LONG card, or the wizard's status line), and one among several is named in
+   the summary (#4737). */
 void player_app_drop_begin(PlayerApp *app);
 void player_app_drop_add(PlayerApp *app, const char *path);
 void player_app_drop_finish(PlayerApp *app);
 bool player_app_drop_take(PlayerApp *app, char *out, size_t out_size);
+/* Says why a lone dropped file whose path is too long opened nothing; a no-op otherwise.
+   Call it once after player_app_drop_finish, when a worker does not own the game's files. */
+void player_app_drop_show_refusal(PlayerApp *app);
 /* Ignores the files of a drop, queue and summary both, and logs why (the player cannot take
    a new disc image while a worker owns the current game's files). */
 void player_app_drop_discard(PlayerApp *app, const char *reason);
