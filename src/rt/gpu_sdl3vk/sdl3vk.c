@@ -4599,6 +4599,23 @@ int sdl3vk_present_overlay(const void *px, int pitch) {
     return sdl3vk_present_overlay_scaled(px, pitch, (int)s_swap_ext.width, (int)s_swap_ext.height);
 }
 
+/* The blit that shows an overlay image smaller than the swapchain (#4621): all of the image,
+ * the right way up, over the whole swapchain image, filtered linearly. Returns the filter to
+ * blit with. The capture selftest checks the region and filter the present uses. */
+static VkFilter overlay_scale_blit(VkImageBlit *ib) {
+    memset(ib, 0, sizeof(*ib));
+    ib->srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    ib->srcSubresource.layerCount = 1;
+    ib->dstSubresource = ib->srcSubresource;
+    ib->srcOffsets[1].x = (int32_t)s_ovl_w;
+    ib->srcOffsets[1].y = (int32_t)s_ovl_h;
+    ib->srcOffsets[1].z = 1;
+    ib->dstOffsets[1].x = (int32_t)s_swap_ext.width;
+    ib->dstOffsets[1].y = (int32_t)s_swap_ext.height;
+    ib->dstOffsets[1].z = 1;
+    return VK_FILTER_LINEAR;
+}
+
 int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
     if (s_renderer_terminal || !s_dev) return -1;
     if (s_quit_requested) return 0;
@@ -4676,16 +4693,10 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
                        s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
     } else {
         /* A smaller canvas (#4621): scaled up over the whole swapchain image. */
-        VkImageBlit ib = {0};
-        ib.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        ib.srcSubresource.layerCount = 1;
-        ib.dstSubresource = ib.srcSubresource;
-        ib.srcOffsets[1].x = (int32_t)s_ovl_w; ib.srcOffsets[1].y = (int32_t)s_ovl_h;
-        ib.srcOffsets[1].z = 1;
-        ib.dstOffsets[1].x = (int32_t)w; ib.dstOffsets[1].y = (int32_t)h; ib.dstOffsets[1].z = 1;
+        VkImageBlit ib;
+        const VkFilter filter = overlay_scale_blit(&ib);
         vkCmdBlitImage(cmd, s_ovl_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ib,
-                       VK_FILTER_LINEAR);
+                       s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ib, filter);
     }
     barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
             VK_ACCESS_TRANSFER_WRITE_BIT, 0,

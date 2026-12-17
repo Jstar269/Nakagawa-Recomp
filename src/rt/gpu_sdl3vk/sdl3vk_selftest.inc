@@ -4811,11 +4811,17 @@ static int sdl3vk_capture_selftest_body(void) {
      * An image composed at two thirds of the window is uploaded at that size, not the
      * window's, and shown scaled up by a linear blit the validation layer accepts; the same
      * image is shown again without an upload; one larger than the extent asks to be composed
-     * again; one at the extent's size is still copied as it is. */
+     * again; one at the extent's size is still copied as it is. The blit the present records
+     * for the smaller image covers the whole swapchain image from the whole image, the right
+     * way up, filtered linearly (round 2: a blit to the image's own size, which left the
+     * picture in the upper-left part of the screen, passed every check above). */
     {
         int ow = 0, oh = 0, orgba = 0, have = 0;
         int scaled = -9, again = -9, stale = -9, full = -9;
         uint32_t up_w = 0, up_h = 0, full_w = 0, full_h = 0;
+        VkImageBlit shown_blit;
+        VkFilter shown_filter = VK_FILTER_NEAREST;
+        memset(&shown_blit, 0, sizeof(shown_blit));
         const int verr0 = sdl3vk_validation_error_count();
         int cw = 0, ch = 0;
         if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 && ow >= 3 && oh >= 3) {
@@ -4828,6 +4834,7 @@ static int sdl3vk_capture_selftest_body(void) {
                 scaled = sdl3vk_present_overlay_scaled(opx, cw * 4, cw, ch);
                 up_w = s_ovl_w;
                 up_h = s_ovl_h;
+                shown_filter = overlay_scale_blit(&shown_blit);
                 again = sdl3vk_present_overlay_scaled(NULL, 0, 0, 0);
                 stale = sdl3vk_present_overlay_scaled(opx, (ow + 1) * 4, ow + 1, oh);
                 full = sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
@@ -4846,6 +4853,22 @@ static int sdl3vk_capture_selftest_body(void) {
                             "the extent=%d (want 2), full size shown=%d (want 1) uploaded %ux%u, "
                             "%d validation error(s)\n", ow, oh, cw, ch, scaled, up_w, up_h, cw,
                     ch, again, stale, full, full_w, full_h, verrors);
+            ok = 0;
+        }
+        if (have && (shown_filter != VK_FILTER_LINEAR ||
+                     shown_blit.srcOffsets[0].x != 0 || shown_blit.srcOffsets[0].y != 0 ||
+                     shown_blit.srcOffsets[0].z != 0 || shown_blit.srcOffsets[1].x != cw ||
+                     shown_blit.srcOffsets[1].y != ch || shown_blit.srcOffsets[1].z != 1 ||
+                     shown_blit.dstOffsets[0].x != 0 || shown_blit.dstOffsets[0].y != 0 ||
+                     shown_blit.dstOffsets[0].z != 0 || shown_blit.dstOffsets[1].x != ow ||
+                     shown_blit.dstOffsets[1].y != oh || shown_blit.dstOffsets[1].z != 1)) {
+            fprintf(stderr, "overlay canvas: a %dx%d image is blitted from %d,%d-%d,%d to "
+                            "%d,%d-%d,%d with filter %d (want 0,0-%d,%d to 0,0-%d,%d, linear)\n",
+                    cw, ch, shown_blit.srcOffsets[0].x, shown_blit.srcOffsets[0].y,
+                    shown_blit.srcOffsets[1].x, shown_blit.srcOffsets[1].y,
+                    shown_blit.dstOffsets[0].x, shown_blit.dstOffsets[0].y,
+                    shown_blit.dstOffsets[1].x, shown_blit.dstOffsets[1].y, (int)shown_filter, cw,
+                    ch, ow, oh);
             ok = 0;
         }
     }

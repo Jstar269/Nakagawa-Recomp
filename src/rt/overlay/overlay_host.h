@@ -51,30 +51,40 @@ bool nk_overlay_host_due(const NkOverlayHost *host, double now_s);
    system's own setting, which the host reads again for every frame it draws. */
 bool nk_overlay_reduce_motion(const char *choice, bool system);
 
-/* Draws one frame of the pages into `renderer`, whose output is the window's pixel
-   size, at `display_scale`; `pixels_per_point` maps pointer events. The model's
-   logical size is filled in here. Returns false when the frame could not be drawn;
-   *action is the person's choice this frame. */
-bool nk_overlay_host_draw(NkOverlayHost *host, struct SDL_Renderer *renderer,
-                          float display_scale, float pixels_per_point, NkOverlayModel *model,
-                          NkOverlayAction *action);
 /* The image the pause presenter composes the pages in, for a window of window_w x window_h
    pixels at display_scale (#4621). SDL's software renderer draws the pages, and its cost grows
    with the pixels they cover, so on a window with a high display scale the image has fewer
    pixels than the window and the GPU scales it up to the window
-   (sdl3vk_present_overlay_scaled). The layout is the window's own: the same logical size, drawn
-   at a lower density. The image holds at most NK_OVERLAY_CANVAS_PIXELS, the launcher's design
-   size (1280 x 720), but never less than one pixel per layout unit, the density the pages are
-   designed at; a window at display scale 1 is composed at its own size. Pass display_scale and
-   pixels_per_point times share to nk_overlay_host_draw for this image. */
+   (sdl3vk_present_overlay_scaled). The layout is the window's own: the pages choose their
+   layout by the window's logical size (logical_w x logical_h), drawn at a lower density. The
+   image aims at about NK_OVERLAY_CANVAS_PIXELS, the launcher's design size (1280 x 720): its
+   sides are rounded up to whole pixels, so it can hold a row and a column more, and it never
+   has less than one pixel per layout unit, the density the pages are designed at, so a window
+   with a large logical size gets a larger image. A window at display scale 1 is composed at
+   its own size. Pass display_scale, pixels_per_point times share and the canvas itself to
+   nk_overlay_host_draw for this image. */
 #define NK_OVERLAY_CANVAS_PIXELS (1280 * 720)
 typedef struct {
     int w;
     int h;
     float display_scale;   /* the density the pages are drawn at in this image */
     float share;           /* image pixels per window pixel: 1 at the window's own size */
+    float logical_w;       /* the window's logical size, which the pages choose their layout by */
+    float logical_h;
 } NkOverlayCanvas;
 NkOverlayCanvas nk_overlay_canvas_for(int window_w, int window_h, float display_scale);
+
+/* Draws one frame of the pages into `renderer` at `display_scale`; `pixels_per_point` maps
+   pointer events. The renderer's output is the window's pixel size (canvas NULL), or the
+   image nk_overlay_canvas_for picked for the window (canvas that image): the pages then choose
+   their layout by the window's logical size, not by the image's, whose sides are rounded to
+   whole pixels, so a page picks the layout it would in the window, on either side of a
+   breakpoint (#4621). The model's logical size is filled in here. Returns false when the
+   frame could not be drawn; *action is the person's choice this frame. */
+bool nk_overlay_host_draw(NkOverlayHost *host, struct SDL_Renderer *renderer,
+                          float display_scale, float pixels_per_point,
+                          const NkOverlayCanvas *canvas, NkOverlayModel *model,
+                          NkOverlayAction *action);
 
 /* Lets go of the renderer the last frame drew into, before it is destroyed. */
 void nk_overlay_host_unbind(NkOverlayHost *host);

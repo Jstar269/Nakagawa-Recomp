@@ -3255,7 +3255,7 @@ static int gui_pause_compose(int w, int h, int rgba) {
     SDL_PixelFormat format = rgba ? SDL_PIXELFORMAT_RGBA32 : SDL_PIXELFORMAT_BGRA32;
     float display_scale = 1.0f, pixels_per_point = 1.0f;
     (void)sdl3vk_window_scales(&display_scale, &pixels_per_point);
-    NkOverlayCanvas canvas = { w, h, display_scale, 1.0f };
+    NkOverlayCanvas canvas = { w, h, display_scale, 1.0f, 0.0f, 0.0f };
     if (s_pause_host) canvas = nk_overlay_canvas_for(w, h, display_scale);
     if (!s_pause_surface || s_pause_surface->w != canvas.w || s_pause_surface->h != canvas.h ||
         s_pause_surface->format != format) {
@@ -3324,7 +3324,8 @@ static int gui_pause_compose(int w, int h, int rgba) {
          * could then be drawn (overlay_host.h), so the choice is carried out either way: a
          * Resume or Quit chosen on a failed frame is never lost. */
         bool drawn = nk_overlay_host_draw(s_pause_host, s_pause_ren, canvas.display_scale,
-                                          pixels_per_point * canvas.share, &model, &action);
+                                          pixels_per_point * canvas.share, &canvas, &model,
+                                          &action);
         if (drawn) SDL_RenderPresent(s_pause_ren);
         gui_pause_act(action);
         if (!drawn) return 0;
