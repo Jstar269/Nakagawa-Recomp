@@ -3289,6 +3289,10 @@ bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app
            strcmp(app->games[index].disc_id, player->saves_disc) == 0;
 }
 
+unsigned player_ui_nk_nav_serial(const PlayerUiNk *player) {
+    return player ? nk_ui_router_generation(player->router) : 0u;
+}
+
 void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app) {
     app->request_save_folder_picker = false;
     app->saves_pick_ready = false;

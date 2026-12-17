@@ -13124,6 +13124,84 @@ bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
            (view != VIEW_SETUP_WIZARD || app->wizard.step == step);
 }
 
+unsigned player_app_pick_begin(PlayerApp *app, PlayerPickKind kind, unsigned nav_serial) {
+    if (!app || (unsigned)kind >= (unsigned)PLAYER_PICK_KIND_COUNT) return 0u;
+    if (++app->pick_serial == 0u) ++app->pick_serial;
+    PlayerPickTicket *ticket = &app->pick_ticket[kind];
+    ticket->serial = app->pick_serial;
+    ticket->view = (int)app->active_view;
+    ticket->wizard_step = (int)app->wizard.step;
+    ticket->flow_serial = app->content_flow_serial;
+    ticket->nav_serial = nav_serial;
+    return ticket->serial;
+}
+
+bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial,
+                            unsigned nav_serial) {
+    if (!app || (unsigned)kind >= (unsigned)PLAYER_PICK_KIND_COUNT) return false;
+    PlayerPickTicket *ticket = &app->pick_ticket[kind];
+    const char *why = NULL;
+    if (serial == 0u || serial != ticket->serial) {
+        why = "a newer request replaced it";
+    } else if (!player_app_content_flow_current(app, (PlayerView)ticket->view,
+                                                (WizardStep)ticket->wizard_step,
+                                                ticket->flow_serial) ||
+               nav_serial != ticket->nav_serial) {
+        why = "the screen that asked for it was left";
+        ticket->serial = 0u;
+    } else {
+        ticket->serial = 0u;
+        return true;
+    }
+    player_app_pick_dropped(app, kind, why);
+    return false;
+}
+
+void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *why) {
+    const char *name = kind == PLAYER_PICK_APK ? "APK file" : "disc";
+    fprintf(stderr, "[PLAYER] PICK_DROPPED: a late %s picker reply was not used (%s).\n", name,
+            why);
+    if (app) player_dev_log_add(app, "picker", "a late %s picker reply was not used (%s)", name, why);
+}
+
+bool player_pick_reply_begin(PlayerPickReply *reply, unsigned serial) {
+    const bool dropped = reply->state != PLAYER_PICK_REPLY_NONE;
+    reply->latest = serial;
+    reply->serial = 0u;
+    reply->state = PLAYER_PICK_REPLY_NONE;
+    reply->path[0] = '\0';
+    reply->error[0] = '\0';
+    return dropped;
+}
+
+bool player_pick_reply_put(PlayerPickReply *reply, unsigned serial, PlayerPickReplyState state,
+                           const char *text) {
+    if (serial == 0u || serial != reply->latest) return false;
+    reply->serial = serial;
+    reply->path[0] = '\0';
+    reply->error[0] = '\0';
+    if (state == PLAYER_PICK_REPLY_PICKED && text) {
+        snprintf(reply->path, sizeof(reply->path), "%s", text);
+    } else if (state == PLAYER_PICK_REPLY_FAILED && text) {
+        snprintf(reply->error, sizeof(reply->error), "%s", text);
+    }
+    reply->state = state;
+    return true;
+}
+
+PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *serial,
+                                            char *text, size_t text_size) {
+    PlayerPickReplyState state = reply->state;
+    if (state == PLAYER_PICK_REPLY_NONE) return state;
+    if (serial) *serial = reply->serial;
+    if (text && text_size) {
+        snprintf(text, text_size, "%s",
+                 state == PLAYER_PICK_REPLY_PICKED ? reply->path : reply->error);
+    }
+    reply->state = PLAYER_PICK_REPLY_NONE;
+    return state;
+}
+
 void player_app_content_import_progress(PlayerApp *app, bool font, int percent) {
     char *status = app->content_import_notice;
     size_t size = sizeof(app->content_import_notice);

@@ -1630,6 +1630,9 @@ bool nk_ui_router_pop(NkUiRouter *router);
 bool nk_ui_router_handle_event(NkUiRouter *router, const NkUiEvent *event);
 PlayerUiRoute nk_ui_router_current(const NkUiRouter *router);
 size_t nk_ui_router_depth(const NkUiRouter *router);
+/* Moves whenever the current route changes (replace to another route, push, pop): a reply to a
+   file picker is used only if it has not moved since the picker was asked for. */
+unsigned nk_ui_router_generation(const NkUiRouter *router);
 void nk_ui_router_set_focus(NkUiRouter *router, NkUiId id);
 NkUiId nk_ui_router_take_focus_restore(NkUiRouter *router);
 
@@ -2039,6 +2042,9 @@ bool player_ui_nk_find_open(const PlayerUiNk *player);
 /* A pick belongs to the Saves card that opened it, through both Add questions. */
 bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app);
 void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app);
+/* Where the player is in its screens, for a file picker's request to remember (0 with no
+   launcher): it moves on every change of route. See player_app_pick_begin. */
+unsigned player_ui_nk_nav_serial(const PlayerUiNk *player);
 /* RetroAchievements' SIGN IN (#1316): hands the sign-in form's username and password to the one
    sign-in request (player_ui_sign_in_take: the form's password is wiped whatever the result). */
 bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t username_cap,

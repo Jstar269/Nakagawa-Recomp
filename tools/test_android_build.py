@@ -1409,7 +1409,7 @@ class AndroidAppContractTests(unittest.TestCase):
         shutdown = main.split("static void content_import_shutdown(void) {", 1)[1].split("\n}", 1)[0]
         self.assertLess(shutdown.index("SDL_DetachThread(thread);"), shutdown.index("SDL_WaitThread("))
         self.assertIn("Closing without waiting for the document", shutdown)
-        self.assertIn("player_queue_picked_path(&s_disc_pick, filelist[0]);", main)
+        self.assertIn("player_queue_picked_disc((unsigned)(uintptr_t)userdata, filelist[0]);", main)
         # The font picker's whole list is queued, not its first path alone (#4031).
         self.assertIn("PlayerFontPick *pick = player_font_pick_from_list(filelist);", main)
         self.assertNotIn("player_queue_picked_path(&s_font_pick, filelist[0]);", main)
