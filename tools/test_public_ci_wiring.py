@@ -1346,15 +1346,18 @@ _WINDOWS_GROUPS = {
 
 #: Each group's time limit (docs/CI.md, "Jobs per run"): 25 minutes per part, plus the own
 #: limit of every step in its parts: the homebrew import routes' 15 (#2143), the release
-#: prerequisites route's 35 (#3458) and the Windows-only Python tests' 20.
+#: prerequisites route's 35 (#3458) and the Windows-only Python tests' 20. The `routes` group
+#: has 10 more minutes (#4694) for the native core suite, which no single step limit covers.
 _WINDOWS_GROUP_TIMEOUTS = {
     "smoke-ladder-fuzz": 75,
     "player": 25,
     "homebrew": 75,
-    "routes": 25,
+    "routes": 35,
     "cosim": 25,
     "selftests": 45,
 }
+#: Minutes a group's limit holds beyond its parts' 25 and their steps' own limits (#4694).
+_WINDOWS_GROUP_EXTRA_LIMIT = {"routes": 10}
 
 #: Every step each Windows part runs, in the workflow's order (#3166). A step outside
 #: _WINDOWS_EVERY_PART and _WINDOWS_MAIN_SAVE runs in exactly the one part listed here.
@@ -1482,7 +1485,8 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         self.assertNotIn("matrix.part ", text)
         self.assertNotIn("matrix.part}", text)
         # A group's limit is the sum of its parts' former 25-minute limits, plus the own
-        # limit of each step added to one of its parts since (#2143).
+        # limit of each step added to one of its parts since (#2143), plus the pinned extra
+        # of a group whose long step has no limit of its own (`routes`, #4694).
         self.assertIn("    timeout-minutes: ${{ matrix.timeout }}", text)
         step_limits: dict[str, int] = {}
         for name, step in self.steps.items():
@@ -1497,7 +1501,10 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         self.assertEqual({group: timeout for group, (_parts, timeout) in entries.items()}, _WINDOWS_GROUP_TIMEOUTS)
         for group, (parts, timeout) in entries.items():
             with self.subTest(group=group):
-                self.assertEqual(timeout, sum(25 + step_limits.get(part, 0) for part in parts))
+                self.assertEqual(
+                    timeout,
+                    sum(25 + step_limits.get(part, 0) for part in parts) + _WINDOWS_GROUP_EXTRA_LIMIT.get(group, 0),
+                )
         self.assertIn("      fail-fast: false", text)
 
     def test_windows_only_python_tests_run_from_the_planner_and_fail_closed(self) -> None:

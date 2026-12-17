@@ -2959,7 +2959,9 @@ jobs:
     # than routes, at 13.9, so that no group became the run's longest job), and the
     # release prerequisites route's 35 (#3458), so 75;
     # selftests has the Windows-only Python tests' 20 minutes, so 45; smoke-ladder-fuzz
-    # has three parts, so 75.
+    # has three parts, so 75; routes has 10 more minutes for the native core suite,
+    # which grew to 13-22 minutes and left the group's other steps about 5.3, so 35
+    # (#4694).
     strategy:
       fail-fast: false
       matrix:
@@ -2975,7 +2977,7 @@ jobs:
             timeout: 75
           - group: routes
             parts: [routes]
-            timeout: 25
+            timeout: 35
           - group: cosim
             parts: [cosim]
             timeout: 25
