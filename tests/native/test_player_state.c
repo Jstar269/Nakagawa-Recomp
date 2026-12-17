@@ -17917,6 +17917,207 @@ static void test_graphics_preset_fsr1_refusal(void) {
     puts("[PLAYER_STATE_TEST] FSR 1 runtime refusal preserves the saved preset PASS");
 }
 
+/* One run of the save-recovery fixture: the launch the player makes, without a runtime child,
+ * then the boot events the run wrote, read live as the launcher reads them while it runs. */
+static void save_refused_run(PlayerApp *app, PlayerLaunchWork *work, const char *events) {
+    app->is_game_running = false;
+    assert(player_app_launch_begin(app, 0, work));
+    assert(player_app_launch_finish(app, work));
+    FILE *f = nk_fopen_utf8(app->boot_event_file_path, "wb");
+    assert(f != NULL);
+    assert(fputs("BOOT_EVENT phase=window_ready t_ns=100\n", f) >= 0);
+    if (events) assert(fputs(events, f) >= 0);
+    assert(fclose(f) == 0);
+    assert(player_app_child_window_ready(app));
+    assert(app->is_game_running);
+}
+
+static void save_refused_expect(const PlayerApp *app, const char *expected, const char *what) {
+    if (strcmp(app->save_refused_notice, expected) != 0) {
+        fprintf(stderr, "[PLAYER_STATE_TEST] FAIL %s\n  want: \"%s\"\n  got:  \"%s\"\n", what,
+                expected, app->save_refused_notice);
+        exit(1);
+    }
+}
+
+/* The notice for the fixture's title and names, as the player writes it. */
+static void save_refused_notice_for(char *out, size_t size, const char *title, const char *names) {
+    const int n = snprintf(out, size, NK_UI_STR(SAVE_RECOVERY_REFUSED_NOTICE_FORMAT), title, names);
+    assert(n > 0 && (size_t)n < size);
+}
+
+/* The library shows the notice and the player leaves it, which clears it for the next run. */
+static void save_refused_dismiss(PlayerApp *app) {
+    player_app_set_view(app, VIEW_LIBRARY);
+    player_app_set_view(app, VIEW_SETTINGS);
+    player_app_set_view(app, VIEW_LIBRARY);
+    save_refused_expect(app, "", "the notice is gone once the library has shown it");
+}
+
+/* One event line, as the runtime writes it, at the end of a growing list of lines. */
+static void save_refused_append(char *events, size_t size, const char *phase, const char *name,
+                                unsigned long refused) {
+    const size_t used = strlen(events);
+    const int n = snprintf(events + used, size - used, "BOOT_EVENT phase=%s save=%s refused=%lu\n",
+                           phase, name, refused);
+    assert(n > 0 && (size_t)n < size - used);
+}
+
+/* #4584: a save folder the run's save recovery refused (its boot events name it, as the runtime
+ * writes them: each line twice, once from stderr) becomes one library notice after the run. It
+ * names the game and the save, never a path, says every file was kept and what to do on the
+ * Saves page. Nothing is said while the game runs, about a save the same run recovered, or after
+ * a run that refused nothing, and the library shows it once. A recovery takes off the one folder
+ * it names, however many were refused before it, and two folders whose names differ only in a
+ * byte the event escapes stay two.
+ *
+ * MUTANT: player_drain_boot_events never calls player_app_publish_save_refusals -- no notice
+ * after the run.
+ * MUTANT: a recovered line leaves its save in the list -- the notice names a save that works.
+ * MUTANT: only the first PLAYER_SAVE_REFUSED_MAX names are kept -- the fifth save, left alone
+ * refused, is not named.
+ * MUTANT: the list stops growing at 64 names -- the 66th, left alone refused, is not named. */
+static void test_save_recovery_refused_notice(void) {
+    static const char title[] = "Save recovery fixture";
+    static const char refused_events[] =
+        "BOOT_EVENT phase=savedata_recovery_refused save=ULUS99999DATA00 refused=1\n"
+        "BOOT_EVENT phase=savedata_recovery_refused save=ULUS99999DATA00 refused=1\n"
+        "savedata: E:/portable/data/saves/PSP/SAVEDATA/ULUS99999DATA00 holds .nakagawa-prev-DATA.BIN "
+        "with no transaction record; every file is kept\n"
+        "BOOT_EVENT phase=savedata_recovery_refused save=ULUS99999DATA01 refused=2\n"
+        "BOOT_EVENT phase=savedata_recovery_refused save=ULUS99999DATA01 refused=2\n"
+        "BOOT_EVENT phase=savedata_recovered save=ULUS99999DATA01 refused=1\n"
+        "BOOT_EVENT phase=savedata_recovered save=ULUS99999DATA01 refused=1\n";
+    char expected[768];
+    int n = snprintf(expected, sizeof(expected), NK_UI_STR(SAVE_RECOVERY_REFUSED_NOTICE_FORMAT),
+                     title, "ULUS99999DATA00");
+    assert(n > 0 && (size_t)n < sizeof(expected));
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    assert(app && work);
+    player_app_settings_init_default(&app->settings);
+    app->game_count = 1;
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "%s", "TEST45840");
+    snprintf(app->games[0].title_name, sizeof(app->games[0].title_name), "%s", title);
+    app->games[0].is_sample = true;
+    player_app_set_view(app, VIEW_LIBRARY);
+
+    save_refused_run(app, work, refused_events);
+    save_refused_expect(app, "", "nothing is said about a refused save while the game runs");
+    player_app_stop_game(app);
+    assert(!app->is_game_running);
+    save_refused_expect(app, expected, "after the run the library names the save still refused");
+    const char *notice = app->save_refused_notice;
+    assert(strstr(notice, "ULUS99999DATA00") && !strstr(notice, "ULUS99999DATA01") &&
+           !strstr(notice, "portable") && !strchr(notice, '/') && !strchr(notice, '\\') &&
+           !strstr(notice, ".nakagawa"));
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(app->save_refused_notice_visible);
+    static char joined[sizeof(app->content_import_notice) + sizeof(app->data_folder_notice) +
+                       sizeof(app->library_notice) + sizeof(app->drop_notice) +
+                       sizeof(app->cli_notice) + sizeof(app->kept_copies_notice) +
+                       sizeof(app->save_refused_notice) + 512u];
+    player_app_library_notices_join(app, joined, sizeof(joined));
+    assert(strstr(joined, notice) != NULL);
+    player_app_set_view(app, VIEW_SETTINGS);
+    save_refused_expect(app, "", "the library shows the notice once: leaving it clears it");
+    player_app_set_view(app, VIEW_LIBRARY);
+
+    save_refused_run(app, work, "BOOT_EVENT phase=first_frame t_ns=200\n");
+    player_app_stop_game(app);
+    save_refused_expect(app, "", "a run that refused no save leaves no notice");
+    save_refused_run(app, work,
+                     "BOOT_EVENT phase=savedata_recovery_refused save=ULUS99999DATA00 refused=1\n"
+                     "BOOT_EVENT phase=savedata_recovered save=ULUS99999DATA00 refused=0\n");
+    player_app_stop_game(app);
+    save_refused_expect(app, "", "a save the same run recovered leaves no notice");
+
+    /* More refused saves than the notice names: the first four, then how many more. */
+    static const char *const five[] = {"NKSAVEA", "NKSAVEB", "NKSAVEC", "NKSAVED", "NKSAVEE"};
+    char *events = (char *)calloc(1, 32768u);
+    char names[256];
+    assert(events != NULL);
+    for (unsigned long i = 0; i < 5u; ++i)
+        save_refused_append(events, 32768u, "savedata_recovery_refused", five[i], i + 1u);
+    save_refused_run(app, work, events);
+    player_app_stop_game(app);
+    n = snprintf(names, sizeof(names),
+                 "NKSAVEA, NKSAVEB, NKSAVEC, NKSAVED" NK_UI_STR(SAVE_RECOVERY_REFUSED_MORE_FORMAT),
+                 1ul);
+    assert(n > 0 && (size_t)n < sizeof(names));
+    save_refused_notice_for(expected, sizeof(expected), title, names);
+    save_refused_expect(app, expected, "five refused saves: four named, then one more");
+    save_refused_dismiss(app);
+
+    /* The same five, then the first four recovered: the one left is named, though the notice
+     * could not name it while five were refused. */
+    for (unsigned long i = 0; i < 4u; ++i)
+        save_refused_append(events, 32768u, "savedata_recovered", five[i], 4u - i);
+    save_refused_run(app, work, events);
+    player_app_stop_game(app);
+    save_refused_notice_for(expected, sizeof(expected), title, "NKSAVEE");
+    save_refused_expect(app, expected, "four of five recovered: the fifth is named alone");
+    save_refused_dismiss(app);
+
+    /* And all five recovered: nothing is left to say. */
+    save_refused_append(events, 32768u, "savedata_recovered", five[4], 0u);
+    save_refused_run(app, work, events);
+    player_app_stop_game(app);
+    save_refused_expect(app, "", "five refused and five recovered leave no notice");
+
+    /* Folders whose names differ only in a byte the event escapes stay two: recovering one keeps
+     * the other refused. A byte the library cannot show is shown as '?'. */
+    save_refused_run(app, work,
+                     "BOOT_EVENT phase=savedata_recovery_refused save=NKPROBEA%20B refused=1\n"
+                     "BOOT_EVENT phase=savedata_recovery_refused save=NKPROBEA%3DB refused=2\n"
+                     "BOOT_EVENT phase=savedata_recovery_refused save=NKPROBE%07 refused=3\n"
+                     "BOOT_EVENT phase=savedata_recovered save=NKPROBEA%20B refused=2\n");
+    player_app_stop_game(app);
+    notice = app->save_refused_notice;
+    assert(strstr(notice, "NKPROBEA=B") && strstr(notice, "NKPROBE?") &&
+           !strstr(notice, "NKPROBEA B") && !strstr(notice, "more") && !strchr(notice, '%'));
+    save_refused_dismiss(app);
+
+    /* However many are refused, each keeps its name until it recovers: with 66 refused and the
+     * first 62 recovered the four left are named; with 65 recovered the last one is named alone;
+     * with all 66 recovered nothing is said. */
+    events[0] = '\0';
+    char name[32];
+    for (unsigned long i = 0; i < 66u; ++i) {
+        n = snprintf(name, sizeof(name), "NKMANY%02lu", i);
+        assert(n > 0 && (size_t)n < sizeof(name));
+        save_refused_append(events, 32768u, "savedata_recovery_refused", name, i + 1u);
+    }
+    for (unsigned long i = 0; i < 62u; ++i) {
+        n = snprintf(name, sizeof(name), "NKMANY%02lu", i);
+        assert(n > 0 && (size_t)n < sizeof(name));
+        save_refused_append(events, 32768u, "savedata_recovered", name, 65u - i);
+    }
+    save_refused_run(app, work, events);
+    player_app_stop_game(app);
+    notice = app->save_refused_notice;
+    assert(strstr(notice, "NKMANY62") && strstr(notice, "NKMANY63") && strstr(notice, "NKMANY64") &&
+           strstr(notice, "NKMANY65") && !strstr(notice, "NKMANY61") && !strstr(notice, "more"));
+    save_refused_dismiss(app);
+    save_refused_append(events, 32768u, "savedata_recovered", "NKMANY62", 3u);
+    save_refused_append(events, 32768u, "savedata_recovered", "NKMANY63", 2u);
+    save_refused_append(events, 32768u, "savedata_recovered", "NKMANY64", 1u);
+    save_refused_run(app, work, events);
+    player_app_stop_game(app);
+    save_refused_notice_for(expected, sizeof(expected), title, "NKMANY65");
+    save_refused_expect(app, expected, "65 of 66 recovered: the last one is named alone");
+    save_refused_dismiss(app);
+    save_refused_append(events, 32768u, "savedata_recovered", "NKMANY65", 0u);
+    save_refused_run(app, work, events);
+    player_app_stop_game(app);
+    save_refused_expect(app, "", "all 66 recovered: nothing is said");
+    free(events);
+    free(app);
+    free(work);
+    puts("[PLAYER_STATE_TEST] a save the run's recovery refused is named on the library after the "
+         "run PASS");
+}
+
 static void test_graphics_preset_twin_refusal(const char *event_path) {
     const char *normal =
         "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit colour on. Authentic uses your settings.";
@@ -24790,6 +24991,12 @@ int main(int argc, char **argv) {
         test_texture_pack_path_rules();
         return 0;
     }
+    if (argc == 2 && strcmp(argv[1], "--save-recovery-refused") == 0) {
+        native_test_create_root("save-recovery-refused");
+        native_test_isolate_user_data_roots();
+        test_save_recovery_refused_notice();
+        return 0;
+    }
     if ((argc == 2 || argc == 3) && strcmp(argv[1], "--preset-twin-refusal") == 0) {
         native_test_create_root("preset-twin-refusal");
         test_graphics_preset_twin_refusal(argc == 3 ? argv[2] : NULL);
@@ -24963,6 +25170,7 @@ int main(int argc, char **argv) {
     test_graphics_presets();
     test_graphics_preset_fsr1_refusal();
     test_graphics_preset_twin_refusal(NULL);
+    test_save_recovery_refused_notice();
     test_play_mode_line_parses_in_runtime();
     test_play_mode_line_room();
     test_play_mode_upscale_settings();
