@@ -8788,6 +8788,45 @@ static void test_download_cancel_question(void) {
     app->build_session.prerequisite_install_complete = true;
     player_app_answer_cancel_job(app, true);
     assert(!app->asking_cancel && !app->prerequisites.cancel_requested);
+#ifdef _WIN32
+    /* A file in place of the data directory makes the real bootstrap worker
+       fail before any network access. Answer before the launcher consumes it. */
+    char blocker[NK_MAX_PATH];
+    snprintf(blocker, sizeof(blocker), "%s\\bootstrap-file", native_test_get_root());
+    write_text_file(blocker, "fixture");
+    PackagePrerequisite python = {.id = "cpython-embed-amd64", .filename = "python.zip"};
+    PackageBootstrapSession *worker = &app->bootstrap_session;
+    assert(player_app_prereq_begin(app, 0, true, true));
+    player_app_prereq_accept(app, true);
+    player_app_back_from_build(app);
+    assert(app->asking_cancel);
+    assert(package_builder_bootstrap_python_start(worker, &python, blocker));
+    app->prerequisite_job_started = true;
+    assert(WaitForSingleObject(worker->thread_handle, 30000) == WAIT_OBJECT_0);
+    assert(worker->done && !worker->succeeded && !strcmp(worker->error_code, "DISK_FULL"));
+    player_app_answer_cancel_job(app, true);
+    assert(!app->asking_cancel && !app->prerequisites.cancel_requested);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP && app->prerequisite_job_started);
+    package_builder_bootstrap_python_close(worker);
+    app->prerequisite_job_started = false;
+    player_app_prereq_fail(app, worker->error_code, worker->error_message);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_FAILED && app->active_view == VIEW_ERROR);
+    assert(!strcmp(app->last_error.error_code, "DISK_FULL"));
+    assert(!strcmp(app->last_error.recovery_action_label, "Retry download"));
+
+    /* A published success must also survive to start the remaining downloads. */
+    assert(player_app_prereq_begin(app, 0, true, true));
+    player_app_prereq_accept(app, true);
+    *worker = (PackageBootstrapSession){0};
+    app->prerequisite_job_started = true;
+    player_app_back_from_build(app);
+    assert(app->asking_cancel);
+    worker->succeeded = true;
+    worker->done = 1;
+    player_app_answer_cancel_job(app, true);
+    assert(!app->asking_cancel && !app->prerequisites.cancel_requested);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP && worker->succeeded);
+#endif
     free(app);
     puts("[PLAYER_STATE_TEST] download consent, Keep, cancel and late answers PASS");
 }

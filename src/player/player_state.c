@@ -9758,14 +9758,21 @@ bool player_app_rebuild_package(PlayerApp *app, int game_index) {
     return player_app_start_package_build(app, game_index);
 }
 
-static bool player_job_can_cancel(const PlayerApp *app) {
+static bool player_job_can_cancel(PlayerApp *app) {
     const PackageBuildSession *build = &app->build_session;
     if (app->active_view == VIEW_BUILDING_PACKAGE)
         return build->is_building && !build->is_complete && !build->is_failed &&
                !build->is_cancelled;
     if (app->active_view != VIEW_PREREQ_PROGRESS || app->prerequisites.cancel_requested)
         return false;
-    if (app->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP) return true;
+    if (app->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP) {
+        /* Leave a published result for the launcher's next poll. */
+        bool finished = false;
+        if (app->prerequisite_job_started)
+            package_builder_bootstrap_python_poll(&app->bootstrap_session, NULL,
+                &finished, NULL, NULL, 0, NULL, 0);
+        return !finished;
+    }
     return app->prerequisites.phase == PLAYER_PREREQ_DOWNLOAD &&
            (!app->prerequisite_fetcher_started ||
             (build->is_building && !build->prerequisite_install_complete && !build->is_failed));
