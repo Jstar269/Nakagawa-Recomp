@@ -762,7 +762,7 @@ engine's name and label with the release records. Report each false positive to 
 
 In the release notes, point readers who get an antivirus detection to the download's checksum and build
 attestation checks. If both checks pass, ask them to report the detection as a possible false positive to their
-antivirus vendor. [Download guidance](../README.md#download)
+antivirus vendor. [Download guidance](FIRST_GAME.md#3-extract-and-start)
 
 ## Withdraw a harmful release
 
