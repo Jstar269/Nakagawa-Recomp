@@ -313,6 +313,9 @@ On a game's page, inherited values are shown as `Library (value)` in muted text 
 Ace-only options carry a tag; options that cannot apply as the page stands stay visible but dimmed, with the reason
 in the panel. A game's **Texture pack folder** and **Remove texture pack** rows are the last rows of Picture.
 
+**Widescreen** shows more of a game's 3D scene on a screen wider than 16:9. Objects a game skips off screen can pop
+in at the edges. With **Smooth motion** on, Widescreen is unavailable.
+
 To speed up silent disc reads, open **Advanced > Loading speed** and choose **Automatic**. Choose it on the library
 page for all games or on a game's page for that game. Enhanced and Ace can both use it. Loading speed defaults
 to **Off**. Older game packages keep their other enhancements and need a rebuild to use Automatic.

@@ -10,7 +10,7 @@
 
 **A new, recompiled life for your PSP games. Natively higher frame rates, faster loading times, and unlocked visuals beyond emulation. Play Hot Shots Tennis: Get a Grip today; LittleBigPlanet is Experimental.**
 
-**[Download](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.4) · [Your first game](docs/FIRST_GAME.md) · [Which games work](docs/COMPATIBILITY.md) · [Website](https://jstar269.github.io/Nakagawa-Recomp/) · [Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions)**
+**[Download](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.4) · [Your first game](docs/FIRST_GAME.md) · [How it works](#how-it-works) · [Which games work](docs/COMPATIBILITY.md) · [Website](https://jstar269.github.io/Nakagawa-Recomp/) · [Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions)**
 
 [![Latest release](https://img.shields.io/github/v/release/Jstar269/Nakagawa-Recomp?include_prereleases&label=release&color=2F6FD0)](https://github.com/Jstar269/Nakagawa-Recomp/releases)
 [![CI](https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml)
@@ -27,8 +27,9 @@
 
 ## What you get
 
-- **60 FPS.** Ace mode runs Hot Shots Tennis's own game logic at 60 updates a second instead of 30: real updates,
-  not repeated frames. Experimental ([what was measured](docs/COMPATIBILITY.md#ace-mode-what-was-measured)).
+- **60 FPS.** Ace mode plays a Hot Shots Tennis match at 60 FPS instead of 30 on a Windows PC. Experimental
+  ([measured at 60](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-7799761393);
+  [at 30](https://github.com/Jstar269/Nakagawa-Recomp/issues/1296#issuecomment-7799760928)).
 - **Higher resolution and widescreen.** Enhanced mode draws a game sharper, takes texture packs, and can show more
   of a 3D scene on an ultrawide screen ([options and limits](docs/YOUR_OWN_GAMES.md#graphics-presets)).
 - **Faster loading.** Games are compiled before you play, and an optional setting fast-forwards silent disc loads.
@@ -91,8 +92,9 @@ flowchart LR
 [What Nakagawa is, and what it isn't](docs/PROJECT_MODEL.md#what-nakagawa-is-and-what-it-isnt) ·
 [All documentation](docs/README.md)
 
-To build from source you need Windows 11 x64, PowerShell 7.6+, MSYS2 UCRT64, CPython 3.15, the Vulkan SDK and Git;
-then run `mingw32-make player` ([setup](docs/SETUP.md#prerequisites); [Linux](docs/LINUX_DEVELOPMENT.md)).
+To build from source you need Windows 11 x64, PowerShell 7.6+, MSYS2 UCRT64, CPython 3.15 or 3.14, and Git (the
+Vulkan SDK is recommended); then run `mingw32-make player`
+([setup](docs/SETUP.md#prerequisites); [Linux](docs/LINUX_DEVELOPMENT.md)).
 
 ## Community
 
