@@ -10,25 +10,10 @@
 
 **A new, recompiled life for your PSP games. Natively higher frame rates, faster loading times, and unlocked visuals beyond emulation. Play Hot Shots Tennis: Get a Grip today; LittleBigPlanet is Experimental.**
 
-<table>
-<tr>
-<td width="33%" valign="top">
-<b>Higher frame rates</b><br>
-Ace mode aims Hot Shots Tennis's own logic at 60 updates a second instead of 30: real game updates, not repeated frames.<br>
-<a href="#ace-mode-what-was-measured">What was measured</a>
-</td>
-<td width="33%" valign="top">
-<b>Loading speed</b><br>
-The game is compiled before you play, and an optional setting fast-forwards silent disc loads. The saving is not measured yet.<br>
-<a href="docs/RELEASE_NOTES_v0.0.4.md#enhanced-ace-and-cheats">Details and limits</a>
-</td>
-<td width="33%" valign="top">
-<b>Unlocked visuals</b><br>
-Draw the game at a higher resolution, or show more of a 3D scene on an ultrawide screen; objects can pop in at the edges.<br>
-<a href="docs/YOUR_OWN_GAMES.md#graphics-presets">Options and limits</a>
-</td>
-</tr>
-</table>
+| Higher frame rates | Loading speed | Unlocked visuals |
+| :--- | :--- | :--- |
+| Ace mode aims Hot Shots Tennis's own logic at 60 updates a second instead of 30: real game updates, not repeated frames. | The game is compiled before you play, and an optional setting fast-forwards silent disc loads. The saving is not measured yet. | Draw the game at a higher resolution, or show more of a 3D scene on an ultrawide screen; objects can pop in at the edges. |
+| [What was measured](#ace-mode-what-was-measured) | [Details and limits](docs/RELEASE_NOTES_v0.0.4.md#enhanced-ace-and-cheats) | [Options and limits](docs/YOUR_OWN_GAMES.md#graphics-presets) |
 
 **[Get it](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.4) · [How it works](#how-it-works) · [Which games work](docs/COMPATIBILITY.md) · [What to expect today](#what-to-expect-today) · [Website](https://jstar269.github.io/Nakagawa-Recomp/) · [Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions)**
 
