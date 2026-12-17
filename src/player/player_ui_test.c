@@ -2104,6 +2104,49 @@ void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event) {
     }
 }
 
+/* NK_UI_TEST_LIST_AFTER_EXPOSE changes the library between the expose redraw and the
+   ordinary frame that applies its held action (#4555): "insert" puts a game at the top,
+   "remove" takes the first game out, "reorder" swaps the first two. The library changes the
+   way a commit does, and the player's list follows it. */
+static void player_ui_test_change_list_after_expose(PlayerApp *app) {
+    const char *change = getenv("NK_UI_TEST_LIST_AFTER_EXPOSE");
+    NkLibrary *library = &app->library;
+    if (!change || library->count < 2) return;
+    if (strcmp(change, "insert") == 0 && library->count < NK_MAX_GAMES) {
+        memmove(&library->entries[1], &library->entries[0],
+                sizeof(library->entries[0]) * (size_t)library->count);
+        memset(&library->entries[0], 0, sizeof(library->entries[0]));
+        snprintf(library->entries[0].disc_id, sizeof(library->entries[0].disc_id), "Inserted1");
+        snprintf(library->entries[0].title_name, sizeof(library->entries[0].title_name),
+                 "Inserted game");
+        snprintf(library->entries[0].iso_path, sizeof(library->entries[0].iso_path),
+                 "inserted.iso");
+        library->entries[0].is_sample = true;
+        library->count++;
+    } else if (strcmp(change, "remove") == 0) {
+        memmove(&library->entries[0], &library->entries[1],
+                sizeof(library->entries[0]) * (size_t)(library->count - 1));
+        library->count--;
+    } else if (strcmp(change, "reorder") == 0) {
+        NkGameEntry first = library->entries[0];
+        library->entries[0] = library->entries[1];
+        library->entries[1] = first;
+    } else {
+        return;
+    }
+    player_app_sync_library(app);
+}
+
+/* The library's order, once the list changed under a held action (#4555). */
+static void player_ui_test_report_list_order(const PlayerApp *app) {
+    if (!getenv("NK_UI_TEST_LIST_AFTER_EXPOSE")) return;
+    printf("[PLAYER_UI_TEST] library_order discs=");
+    for (int i = 0; i < app->game_count && i < 8; i++) {
+        printf("%s%s", i ? "," : "", app->games[i].disc_id);
+    }
+    printf("\n");
+}
+
 void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app) {
     if (t->modal_expose_before_render) {
         /* The event pump delivered the key, but the regular draw has yet to consume it. */
@@ -2124,6 +2167,7 @@ void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *
                 }
             }
         }
+        player_ui_test_change_list_after_expose(app);
     }
     t->frame_started_ns = t->mode ? SDL_GetTicksNS() : 0;
     t->frame_validation_count = t->mode
@@ -2187,6 +2231,7 @@ void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Rendere
     if (t->mode) {
         player_ui_test_report_update_text(app);
         t->frame++;
+        player_ui_test_report_list_order(app);
         uint64_t validations = player_app_ui_test_validation_calls();
         validations = validations >= t->frame_validation_count
             ? validations - t->frame_validation_count : validations;
@@ -2447,6 +2492,11 @@ const char *player_ui_test_slow_start_text(void) {
 
 void player_ui_test_slow_start(const PlayerUiTestLaunch *launch) {
     if (launch->slow_start_ms > 0u) SDL_Delay(launch->slow_start_ms);
+}
+
+void player_ui_test_report_held_action_dropped(const char *disc_id) {
+    printf("[PLAYER_UI_TEST] held_action_dropped disc=%s\n",
+           disc_id && disc_id[0] ? disc_id : "none");
 }
 
 void player_ui_test_report_launch_worker(bool launcher_audio_closed) {
