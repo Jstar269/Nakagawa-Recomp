@@ -208,7 +208,6 @@ void player_app_init(PlayerApp *app) {
     app->window_width = 1280;
     app->window_height = 720;
     app->should_quit = false;
-    snprintf(app->cover_art_cache_size_label, sizeof(app->cover_art_cache_size_label), "0 KB");
 
     /* Defaults first; player_app_load_settings then applies settings.json over
        them when the file reads. */
@@ -5849,7 +5848,7 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (view == VIEW_LIBRARY && app->kept_copies_notice[0]) app->kept_copies_notice_visible = true;
     if (view != VIEW_ACE_SETTINGS) app->enhanced_page_disc[0] = '\0';
     if (view != VIEW_PSP_FONTS) app->fonts_page_from_title = false;
-    if (view == VIEW_BUILD_CACHE) player_app_refresh_cover_art_cache_size(app);
+    if (view == VIEW_BUILD_CACHE) player_app_request_storage_sizes(app, true, true);
     app->active_view = view;
 }
 
@@ -9534,7 +9533,11 @@ bool player_app_rebuild_package(PlayerApp *app, int game_index) {
 
 void player_app_poll_package_build(PlayerApp *app, uint64_t current_time_ms) {
     if (!app) return;
+    bool building = app->build_session.is_building;
     package_builder_poll(&app->build_session, current_time_ms);
+    /* The prerequisite fetcher also uses this session. Even a failed build
+       can leave new files behind. */
+    if (building && !app->build_session.is_building) player_app_request_storage_sizes(app, true, false);
 }
 
 void player_app_cancel_package_build(PlayerApp *app) {
@@ -12521,6 +12524,20 @@ void player_app_clear_shared_library_cache(PlayerApp *app) {
         snprintf(app->settings_notice, sizeof(app->settings_notice),
                  "Shared library cache cleared. The next build compiles its libraries again.");
     }
+    /* A failed removal may have cleared part of the folder. */
+    player_app_request_storage_sizes(app, true, false);
+}
+
+void player_app_request_storage_sizes(PlayerApp *app, bool build, bool covers) {
+    if (!app) return;
+    if (build) {
+        app->measure_build_storage = app->build_storage_measuring = true;
+        app->shared_cache_size_label[0] = app->tools_size_label[0] = '\0';
+    }
+    if (covers) {
+        app->measure_cover_storage = app->cover_storage_measuring = true;
+        app->cover_art_cache_size_label[0] = '\0';
+    }
 }
 
 void player_app_toggle_cheats(PlayerApp *app) {
@@ -12541,19 +12558,6 @@ void player_app_toggle_download_cover_art(PlayerApp *app) {
     maybe_persist_settings(app);
 }
 
-void player_app_refresh_cover_art_cache_size(PlayerApp *app) {
-    char data_root[NK_MAX_PATH];
-    uint64_t bytes = 0u;
-    if (!app) return;
-    if (nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root))) {
-        (void)nk_cover_art_cache_size(data_root, &bytes);
-    }
-    app->cover_art_cache_bytes = bytes;
-    nk_cover_art_format_size(bytes, app->cover_art_cache_size_label,
-                             sizeof(app->cover_art_cache_size_label));
-    app->cover_art_cache_size_known = true;
-}
-
 void player_app_refresh_cover_art_cache(PlayerApp *app) {
     char data_root[NK_MAX_PATH];
     char code[48];
@@ -12563,6 +12567,8 @@ void player_app_refresh_cover_art_cache(PlayerApp *app) {
                  "The app-data folder is unavailable. No cover art was removed.");
         return;
     }
+    /* A failed removal may have cleared part of the folder. */
+    player_app_request_storage_sizes(app, false, true);
     if (!nk_cover_art_clear_cache(data_root, code, sizeof(code),
                                   app->settings_notice, sizeof(app->settings_notice))) {
         return;
@@ -12570,10 +12576,8 @@ void player_app_refresh_cover_art_cache(PlayerApp *app) {
     memset(app->cover_art_state, 0, sizeof(app->cover_art_state));
     nk_cover_art_misses_clear(&app->cover_art_misses);
     app->cover_art_generation++;
-    app->cover_art_cache_bytes = 0u;
     nk_cover_art_format_size(0u, app->cover_art_cache_size_label,
                              sizeof(app->cover_art_cache_size_label));
-    app->cover_art_cache_size_known = true;
     snprintf(app->settings_notice, sizeof(app->settings_notice), "%s",
              app->settings.download_cover_art
                  ? "Cover art cache cleared. Covers for every verified disc download again now."
