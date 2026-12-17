@@ -1744,7 +1744,8 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     {
         /* What the Cheat database page says, each time it changes: the installed day, the
            result line and its detail (test_next_ui_cheat_database_says_what_happened). */
-        static char reported[sizeof(app->cheat_db.status) + sizeof(app->cheat_db.detail) + 40];
+        static char reported[sizeof(app->cheat_db.status) + sizeof(app->cheat_db.detail) +
+                               sizeof(app->cheat_db.installed) + 48];
         char line[sizeof(reported)];
         snprintf(line, sizeof(line), "ok=%d installed=%s status=%s detail=%s",
                  app->cheat_db.status_ok ? 1 : 0, app->cheat_db.installed,

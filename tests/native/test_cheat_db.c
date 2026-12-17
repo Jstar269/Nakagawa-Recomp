@@ -281,27 +281,51 @@ static void test_check_text(void) {
                                   sizeof(error)) == NK_CHEAT_DB_TOO_LARGE);
 }
 
-/* A database is read with every cheat off (#4755): a _C1 line is turned off, not a reason to refuse
- * the file, and nothing else about the file changes. */
+/* A database is read with every cheat off (#4755): the state character of a cheat line is never a
+ * reason to refuse the file, whatever it is, and nothing else about the file changes. */
 static void test_turn_off(void) {
     NkCheatDbCounts counts;
     char error[256];
     char text[] =
         "\xef\xbb\xbf_S TEST-00001\r\n_C1 On\r\n_L 0x20001000 0x00000001\r\n"
-        "\t_C3 Indented\n_C0 Already off\n_C9\n_Cx Not a state\n_C1name\n  _C2\t\tTabbed\n"
+        "\t_C3 Indented\n_C0 Already off\n_C9\n_Cx Not a state\n_C1name\n  _CO\t\tLetter O\n"
+        "  _C1  \t\n"
         "_S TEST-00002\n_C1 Another game's\n_L 0x20001000 0x00000001\n";
     static const char expected[] =
         "\xef\xbb\xbf_S TEST-00001\r\n_C0 On\r\n_L 0x20001000 0x00000001\r\n"
-        "\t_C0 Indented\n_C0 Already off\n_C0\n_Cx Not a state\n_C1name\n  _C0\t\tTabbed\n"
+        "\t_C0 Indented\n_C0 Already off\n_C9\n_C0 Not a state\n_C0name\n  _C0\t\tLetter O\n"
+        "  _C1  \t\n"
         "_S TEST-00002\n_C0 Another game's\n_L 0x20001000 0x00000001\n";
     assert(nk_cheat_db_turn_off(NULL, 0u) == 0u);
-    assert(nk_cheat_db_turn_off(text, sizeof(text) - 1u) == 5u);
+    /* A _C line shorter than five characters starts no cheat in the reader, so it is left as it is. */
+    assert(nk_cheat_db_turn_off(text, sizeof(text) - 1u) == 6u);
     assert(strcmp(text, expected) == 0);
     assert(nk_cheat_db_turn_off(text, sizeof(text) - 1u) == 0u);
-    /* A line that cannot be told on or off stays as it is, and the file is still refused. */
     assert(nk_cheat_db_check_text(text, sizeof(text) - 1u, &counts, error, sizeof(error)) ==
+           NK_CHEAT_DB_OK);
+    assert(counts.games == 2u && counts.cheats == 7u);
+}
+
+/* The number a person reads is the games that have cheats: a game named by two sections is one, a
+ * section with no cheat is none, and the cheat count is every cheat line. */
+static void test_game_count(void) {
+    static const char text[] =
+        "_S TEST-00001\n_C0 A\n_L 0x20001000 0x00000001\n"
+        "_S TEST-00002\n_G Empty section\n"
+        "_S test00001\n_C0 B\n_L 0x20001000 0x00000001\n"
+        "_S TEST-00003\n_C0 C\n_C0 D\n";
+    static const char empty_after[] =
+        "_S TEST-00001\n_C0 A\n_L 0x20001000 0x00000001\n_S TEST-00002\n";
+    static const char only_empty[] = "_S TEST-00001\n_G Nothing here\n_S TEST-00002\n";
+    NkCheatDbCounts counts;
+    char error[256];
+    assert(nk_cheat_db_check_text(text, sizeof(text) - 1u, &counts, error, sizeof(error)) == NK_CHEAT_DB_OK);
+    assert(counts.games == 2u && counts.cheats == 4u);
+    assert(nk_cheat_db_check_text(empty_after, sizeof(empty_after) - 1u, &counts, error, sizeof(error)) ==
+           NK_CHEAT_DB_OK);
+    assert(counts.games == 1u && counts.cheats == 1u);
+    assert(nk_cheat_db_check_text(only_empty, sizeof(only_empty) - 1u, &counts, error, sizeof(error)) ==
            NK_CHEAT_DB_NOT_A_DATABASE);
-    assert(strstr(error, "must start off") != NULL);
 }
 
 /* The page's words: the result in plain terms, the status's name left for the detail. */
@@ -650,6 +674,74 @@ static void test_enabled_cheats_start_off(const char *root) {
     assert(remove(mine) == 0 && remove(dest) == 0);
 }
 
+/* The state character is never a reason to refuse a database (#4755): the offered one has "_CO",
+ * a letter O, where "_C0" was meant. Every route reads every cheat as off, in what is written and
+ * in what a game then reads. */
+static void test_state_character_is_never_a_reason(const char *root) {
+    static const char database[] =
+        "_S TEST-00006\n_G One\n"
+        "_CO Letter O typo\n_L 0x00001004 0x00000004\n"
+        "_C1 Mixed on\n_L 0x00001008 0x00000008\n"
+        "_C0 Mixed off\n_L 0x0000100C 0x0000000C\n"
+        "_S TEST-00009\n_G Empty section\n"
+        "_S test-00006\n_G One again\n_C2 Second section\n_L 0x00001010 0x00000010\n"
+        "_S TEST-00007\n_C0Oops no separator\n_L 0x00001005 0x00000005\n";
+    static const char outside[] = "_CO loose\n_L 0x20001000 0x00000001\n_S TEST-00001\n_C0 x\n_L 0x00001000 0x00000001\n";
+    const size_t size = sizeof(database) - 1u;
+    NkCheatDbCounts counts;
+    NkCheatPanel panel;
+    NkCheatDbSource source = source_for(database, size);
+    FakeNet net;
+    char error[256];
+    char dest[NK_MAX_PATH];
+    char mine[NK_MAX_PATH + 16];
+    char *written;
+    size_t written_size;
+    uint32_t on, refused;
+    assert(nk_cheat_db_path(root, dest, sizeof(dest)));
+    snprintf(mine, sizeof(mine), "%s%ctypo.db", root, nk_platform_path_separator());
+    put_text(mine, database);
+    for (int route = 0; route < 2; route++) {
+        if (route == 0) {
+            assert(nk_cheat_db_import_file(mine, dest, false, &counts, error, sizeof(error)) ==
+                   NK_CHEAT_DB_OK);
+        } else {
+            memset(&net, 0, sizeof(net));
+            add_answer(&net, DB_URL, database, size);
+            assert(nk_cheat_db_download(fake_open, &net, &source, dest, false, NULL, NULL, &counts,
+                                        error, sizeof(error)) == NK_CHEAT_DB_OK);
+        }
+        /* Two games have cheats (one is named by two sections, one section has none); five cheats. */
+        assert(counts.games == 2u && counts.cheats == 5u);
+        written = read_all(dest, &written_size);
+        assert(written && written_size == size);
+        assert(strstr(written, "_CO") == NULL && strstr(written, "_C1") == NULL &&
+               strstr(written, "_C2") == NULL);
+        assert(strstr(written, "_C0 Letter O typo\n") != NULL && strstr(written, "_C0 Second section\n") != NULL);
+        free(written);
+        assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
+        assert(panel.count == 4u && !panel.chosen);
+        for (size_t i = 0u; i < panel.count; i++) {
+            assert(panel.on[i] == 0u && panel_state(&panel, i) == NK_CHEAT_OFF);
+        }
+        nk_cheat_panel_close(&panel);
+        /* No blank after the state character: the reader keeps the line as a cheat that cannot run
+           and never applies, so nothing of it starts on. */
+        assert(nk_cheat_panel_open(&panel, root, "TEST00007"));
+        assert(panel.count == 1u && panel_state(&panel, 0u) == NK_CHEAT_REFUSED);
+        nk_cheat_panel_counts(&panel, &on, &refused);
+        assert(on == 0u);
+        nk_cheat_panel_close(&panel);
+        assert(remove(dest) == 0);
+    }
+    /* A cheat outside every game is still refused whatever its state character is. */
+    put_text(mine, outside);
+    assert(nk_cheat_db_import_file(mine, dest, false, &counts, error, sizeof(error)) ==
+           NK_CHEAT_DB_NOT_A_DATABASE);
+    assert(!nk_platform_file_exists(dest));
+    assert(remove(mine) == 0);
+}
+
 /* The Cheats panel (cheat_db.h): the list a launch would read for one game, one cheat turned on
  * and off, the choices file beside the user's cheat file, and every way the list or a choice
  * can be refused. The cheat files are synthetic, written here for made-up disc IDs. */
@@ -795,11 +887,13 @@ int main(void) {
     test_list_refusals();
     test_check_text();
     test_turn_off();
+    test_game_count();
     test_result_text();
     test_fetch_sources();
     test_download(root);
     test_import(root);
     test_enabled_cheats_start_off(root);
+    test_state_character_is_never_a_reason(root);
     test_panel(root);
     printf("test_cheat_db: all passed\n");
     return 0;

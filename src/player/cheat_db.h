@@ -71,7 +71,8 @@ typedef struct {
     NkCheatDbSource sources[NK_CHEAT_DB_MAX_SOURCES];
 } NkCheatDbSources;
 
-/* What a checked database holds: games (its _S lines) and cheats (its _C lines). */
+/* What a checked database holds: games with at least one cheat (a game named by two sections, or
+ * by a section with no cheat, counts as one or none) and cheats (its _C lines). */
 typedef struct {
     uint32_t games;
     uint32_t cheats;
@@ -122,9 +123,13 @@ NkCheatDbStatus nk_cheat_db_fetch_sources(PackageHttpOpen transport, void *trans
 NkCheatDbStatus nk_cheat_db_check_text(const char *text, size_t size, NkCheatDbCounts *counts,
                                        char *error, size_t error_size);
 
-/* Turns every cheat of a database that starts on (_C1 to _C9) off, in place, one byte each,
- * and returns how many. Nothing in a database starts enabled: the download and the import read
- * every cheat as off, and what they write to disk is the text this has already changed. */
+/* Reads every cheat of a database as off, in place: the state character of each cheat line (a _C
+ * line of five characters or more) that is not '0' becomes '0', one byte each, and the count is
+ * returned. '1' to '9' meant on; anything else (a database in the wild has "_CO" with a letter O)
+ * is not a reason to refuse the file either. Nothing in a database starts enabled: the download
+ * and the import call this first, and what they write to disk is the text it has changed. A cheat
+ * line with no blank after its state character ("_C0Oops") stays what the reader makes of it, a
+ * cheat that cannot run and is never applied. */
 size_t nk_cheat_db_turn_off(char *text, size_t size);
 
 /* Downloads source, checks its size, SHA-256 and text, and only then writes it to dest_path

@@ -1546,12 +1546,16 @@ Online and developer options > **Cheat database** fills it in either of two ways
 - **USE MY OWN FILE** lets you pick a database from disk, then confirm its import. The player
   checks it the same way without a download pin.
 
-Every cheat in a database starts off, whatever the source marks. A cheat the source has as starting
-enabled (`_C1`, or `_C2` to `_C9`) is read as off: the player writes `_C0` in its place, in the
-`cheat.db` it saves, one byte for one byte, and the pinned size and SHA-256 of a download are checked
-before that. Nothing starts enabled; the [Cheats panel](#the-cheats-panel) on a game's page turns one on
-for that game. A `_C` line whose on or off cannot be told is still refused by name
-(`CHEAT_DB_NOT_A_DATABASE`), as is a file that is not a cheat database.
+Every cheat in a database starts off, whatever its state character is. In each cheat line (a `_C` line
+of five characters or more) the player writes `_C0` in place of any other state character: `_C1` to `_C9`
+(on), and a typo such as `_CO` with a letter O, which the offered database has once. The change is one byte
+for one byte, in the `cheat.db` the player saves, and a download's pinned size and SHA-256 are checked before
+it. Nothing starts enabled; the [Cheats panel](#the-cheats-panel) on a game's page turns one on for that game.
+A cheat line with no blank after its state character (`_C0Oops`) is kept as written: the reader lists it as
+a cheat that cannot run and never applies it. The page counts the games that have at least one cheat, once
+each however many sections name them. A file is still refused by name (`CHEAT_DB_NOT_A_DATABASE`) when it is
+not a CWCheat file, has a cheat outside every game's `_S` line, or has no game with a cheat; one over the
+size limit is refused as too large.
 
 #### The Cheats panel
 

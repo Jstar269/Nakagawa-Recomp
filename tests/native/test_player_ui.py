@@ -6830,7 +6830,8 @@ class NativePlayerUiTests(unittest.TestCase):
         digest = "2" * 40
         database_url = f"https://{host}/test/fixture/{digest}/cheat.db"
         enabled = (b"_S TEST-00001\n_G Synthetic\n_C1 On in the source\n_L 0x20001000 0x00000001\n"
-                   b"_C0 Off in the source\n_L 0x20001004 0x00000001\n")
+                   b"_C0 Off in the source\n_L 0x20001004 0x00000001\n"
+                   b"_CO Letter O in the source\n_L 0x20001008 0x00000001\n")
         not_a_database = b"nothing here is a cheat\n"
         sentinel = b"previous database"
 
@@ -6880,7 +6881,8 @@ class NativePlayerUiTests(unittest.TestCase):
 
             # A cheat that starts on in the source is installed off, and the page says so.
             added = run_with(enabled, sentinel)
-            self.assertEqual(added["cheat_db_bytes"], enabled.replace(b"_C1", b"_C0"))
+            self.assertEqual(added["cheat_db_bytes"],
+                             enabled.replace(b"_C1", b"_C0").replace(b"_CO", b"_C0"))
             self.assertRegex(
                 page_lines(added)[-1],
                 r"^ok=1 installed=\d{4}-\d{2}-\d{2} status=Cheats added for 1 game\. All start off\. detail=$")
