@@ -766,6 +766,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_PLAINTEXT "- The connection is not encrypted. Others on the network path could " "read it."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_PUBLIC_STATUS "- Your Nickname, the game and your room name may appear on the " "server's public status page."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_ROOM_NAME "- The name of the room the game makes or joins."
+#define NK_UI_EN_SETTINGS_ONLINE_CONSENT_SEEN_SUMMARY "The people who run the server can see your IP address and nickname. Other players may too."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_SERVER_IP_VISIBILITY "- The people who run the server can see your IP address."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_SERVER_LIST_FETCH "While Online play is on, opening the server list also downloads the " "current list from metadata.ppsspp.org."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_UNSHARED_DATA "Nakagawa never sends your saves, your game files, your PC's user " "name or anything else from your PC."

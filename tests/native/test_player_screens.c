@@ -5225,12 +5225,20 @@ static void test_settings_pages(void) {
        TURN ON, NOT NOW and CHANGE SERVER. */
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, dump, sizeof(dump)) &&
               dump_says(dump, "Nakagawa connects to relay-usa.arenaanywhere.site on ports 27312 "
-                                    "and 27313.") &&
-              strstr(dump, "the ID of the game you start, for example ULUS12345") != NULL &&
-              strstr(dump, "- Your Nickname: ") != NULL &&
-              strstr(dump, "The people who run the server can see your IP address.") != NULL &&
-              strstr(dump, "The connection is not encrypted.") != NULL,
-          "the Online play card names the server and says what is sent and who can see it");
+                                    "and 27313."),
+          "the Online play card names the server");
+    {
+        /* The list scrolls in its own box (#4756), so what lies below the window's foot is
+           drawn once the box is scrolled to it: read the box through to its end. */
+        static const char *const told[] = {
+            "the ID of the game you start, for example ULUS12345", "- Your Nickname: ",
+            "The people who run the server can see your IP address.",
+            "The connection is not encrypted."};
+        CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540,
+                                   PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, told,
+                                   sizeof(told) / sizeof(told[0])),
+              "the Online play card says what is sent and who can see it");
+    }
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 1280, 800, NULL, 0u) &&
               online_play_card_reads(1280, 800, 100, false),
           "the Online play card offers TURN ON, NOT NOW and CHANGE SERVER");
@@ -8169,17 +8177,20 @@ static const NkUiDrawList *flow_case_redraw(NkUi *ui, FlowCase which, int width,
     return draw;
 }
 
-/* #1139: the consent card as a keyboard or pad player meets it. Focus starts on NOT NOW, so the
-   card shows its buttons, TURN ON, NOT NOW and CHANGE SERVER. Where the card is taller than the
-   window (the 960 x 540 minimum with Larger (150%) text: `must_scroll`) that is its foot: the
-   card says how it scrolls, Page Up (the Page Up key, or a pad's left trigger: both arrive as
-   NK_UI_EV_PAGE) a view less one line at a time brings back its first lines and the server's
-   name, and Page Down goes back down. Where it is not, the first lines show already. */
+/* #1139, #4756: the consent card as a keyboard or pad player meets it. Its first lines (what
+   Online play does, the server, who can see you) and its buttons TURN ON, NOT NOW and CHANGE
+   SERVER show at once. The full list scrolls in its own box between them (`must_scroll`: it
+   does at the 960 x 540 minimum with Larger (150%) text), and the card says how: Page Up (the
+   Page Up key, or a pad's left trigger: both arrive as NK_UI_EV_PAGE) and Page Down move the
+   box a view less one line, and so does the mouse wheel over it. Focus on a button never moves
+   it, and the first lines stay where they are while it scrolls. */
 static bool online_play_card_reads(int width, int height, int text_pct, bool must_scroll) {
     NkUi *ui = NULL;
     const NkUiDrawList *draw;
     NkUiEvent page;
     NkUiScrollState state;
+    NkUiRect box;
+    const char *stage = "opening";
     bool ok;
     bool scrolls;
     int saved = g_flow_text_size_pct;
@@ -8192,40 +8203,127 @@ static bool online_play_card_reads(int width, int height, int text_pct, bool mus
         for (int i = 0; i < 2; ++i) {
             draw = flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_CARD, width, height);
         }
-        ok = nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) && draw_shows(draw, "TURN ON") &&
-             draw_shows(draw, "NOT NOW") && draw_shows(draw, "CHANGE SERVER");
+        ok = nk_ui_scroll_state(ui, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, &state) &&
+             draw_shows(draw, "TURN ON") && draw_shows(draw, "NOT NOW") &&
+             draw_shows(draw, "CHANGE SERVER") && draw_shows(draw, "Online play lets this game") &&
+             draw_shows(draw, "relay-usa.arenaanywhere.site") &&
+             (must_scroll || draw_shows(draw, "your IP address and nickname"));
     }
     scrolls = state.max_offset > 0.5f;
     if (ok && !scrolls) {
-        ok = !must_scroll && !draw_shows(draw, "Page Up and Page Down") &&
-             draw_shows(draw, "relay-usa.arenaanywhere.site") &&
-             draw_shows(draw, "Online play lets this game");
+        ok = !must_scroll && !draw_shows(draw, "Page Up and Page Down");
     } else if (ok) {
-        ok = state.offset > 0.5f && draw_shows(draw, "Page Up and Page Down") &&
-             !draw_shows(draw, "Online play lets this game");
+        ok = state.offset < 0.5f && draw_shows(draw, "Page Up and Page Down");
         memset(&page, 0, sizeof(page));
         page.type = NK_UI_EV_PAGE;
         page.down = true;
+        page.dir = NK_UI_DIR_RIGHT;
+        stage = "Page Down";
+        if (ok) {
+            nk_ui_push_event(ui, &page);
+            draw = flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_CARD, width, height);
+            ok = nk_ui_scroll_state(ui, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, &state) &&
+                 state.offset > 0.5f && draw_shows(draw, "Online play lets this game") &&
+                 draw_shows(draw, "NOT NOW");
+        }
         page.dir = NK_UI_DIR_LEFT;
+        stage = "Page Up";
         for (int i = 0; ok && i < 8; ++i) {
             nk_ui_push_event(ui, &page);
             draw = flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_CARD, width, height);
         }
-        ok = ok && nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) && state.offset < 0.5f &&
-             draw_shows(draw, "relay-usa.arenaanywhere.site") &&
-             draw_shows(draw, "Online play lets this game");
-        page.dir = NK_UI_DIR_RIGHT;
-        if (ok) {
-            nk_ui_push_event(ui, &page);
+        ok = ok && nk_ui_scroll_state(ui, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, &state) &&
+             state.offset < 0.5f && draw_shows(draw, "Online play lets this game");
+        stage = "wheel";
+        if (ok && nk_ui_element_rect(ui, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, &box)) {
+            NkUiEvent wheel;
+            memset(&wheel, 0, sizeof(wheel));
+            wheel.type = NK_UI_EV_WHEEL;
+            wheel.x = box.x + 0.5f * box.w;
+            wheel.y = box.y + 0.5f * box.h;
+            wheel.dir = NK_UI_DIR_DOWN;
+            wheel.down = true;
+            nk_ui_push_event(ui, &wheel);
             draw = flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_CARD, width, height);
-            ok = nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) && state.offset > 0.5f;
+            ok = nk_ui_scroll_state(ui, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, &state) &&
+                 state.offset > 0.5f;
+        } else {
+            ok = false;
         }
     }
     if (!ok) {
-        fprintf(stderr, "  the card at %d x %d, %d%% text: offset %.1f of %.1f\n", width, height,
-                text_pct, (double)state.offset, (double)state.max_offset);
+        fprintf(stderr, "  the card at %d x %d, %d%% text, %s: offset %.1f of %.1f\n", width, height,
+                text_pct, stage, (double)state.offset, (double)state.max_offset);
     }
     nk_ui_destroy(ui);
+    g_flow_text_size_pct = saved;
+    return ok;
+}
+
+/* #4756: the Online play card opens with its first line showing: the card itself and its text
+   start at the top, with the buttons in view, as the page first opens, with focus on each of
+   its buttons in turn, and again after a visit that scrolled the text and another page between.
+   Failing before: the card scrolled as one piece and focus on NOT NOW, at its foot, scrolled it
+   to the foot too, cutting off the top. */
+static bool online_play_card_opens_at_top(int width, int height, int text_pct) {
+    static const NkUiId buttons[] = {PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW,
+                                     PLAYER_UI_ID_ONLINE_PLAY_TURN_ON,
+                                     PLAYER_UI_ID_ONLINE_PLAY_CHANGE_SERVER};
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw;
+    NkUiScrollState card;
+    NkUiScrollState text;
+    NkUiEvent page;
+    const char *why = "";
+    bool ok;
+    int saved = g_flow_text_size_pct;
+    memset(&card, 0, sizeof(card));
+    memset(&text, 0, sizeof(text));
+    g_flow_text_size_pct = text_pct;
+    draw = flow_case_layout(FLOW_SETTINGS_ONLINE_PLAY_CARD, width, height, &ui);
+    ok = draw != NULL && ui != NULL;
+    for (int visit = 0; ok && visit < 2; ++visit) {
+        for (size_t b = 0u; ok && b < sizeof(buttons) / sizeof(buttons[0]); ++b) {
+            nk_ui_focus(ui, buttons[b]);
+            for (int i = 0; i < 3; ++i) {
+                draw = flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_CARD, width, height);
+            }
+            if (!nk_ui_scroll_state(ui, FLOW_ID_CARD, &card) || card.offset > 0.5f) {
+                why = "the card is scrolled";
+                ok = false;
+            } else if (nk_ui_scroll_state(ui, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, &text) &&
+                       text.offset > 0.5f) {
+                why = "the text is scrolled";
+                ok = false;
+            } else if (!draw_shows(draw, "Online play lets this game") ||
+                       !draw_shows(draw, "relay-usa.arenaanywhere.site") ||
+                       !draw_shows(draw, "TURN ON") || !draw_shows(draw, "NOT NOW") ||
+                       !draw_shows(draw, "CHANGE SERVER")) {
+                why = "the first lines or the buttons are cut off";
+                ok = false;
+            }
+        }
+        if (ok && visit == 0) {
+            /* A visit that scrolled the text, and the Online play page after it. */
+            memset(&page, 0, sizeof(page));
+            page.type = NK_UI_EV_PAGE;
+            page.down = true;
+            page.dir = NK_UI_DIR_RIGHT;
+            for (int i = 0; i < 3; ++i) {
+                nk_ui_push_event(ui, &page);
+                draw = flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_CARD, width, height);
+            }
+            for (int i = 0; i < 2; ++i) {
+                draw = flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY, width, height);
+            }
+        }
+    }
+    if (!ok) {
+        fprintf(stderr, "  the card at %d x %d, %d%% text: %s (card %.1f of %.1f, text %.1f of %.1f)\n",
+                width, height, text_pct, why, (double)card.offset, (double)card.max_offset,
+                (double)text.offset, (double)text.max_offset);
+    }
+    if (ui != NULL) nk_ui_destroy(ui);
     g_flow_text_size_pct = saved;
     return ok;
 }
@@ -9378,7 +9476,9 @@ static void test_online_play_text_is_never_cut(void) {
                                    g_flow_text_size_pct);
                     CHECK(flow_case_fits(host_pages[p], sizes[z].w, sizes[z].h, NULL, 0u) &&
                               flow_case_text_whole(host_pages[p], sizes[z].w, sizes[z].h,
-                                                   FLOW_ID_CARD, ends, 2u),
+                                                   p == 0u ? FLOW_ID_CARD
+                                                           : PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT,
+                                                   ends, 2u),
                           message);
                 }
             }
@@ -9406,7 +9506,8 @@ static void test_online_play_text_is_never_cut(void) {
                            "nickname is sent, whole at %d x %d, %d%% text",
                            at[i].w, at[i].h, at[i].pct);
             CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, at[i].w, at[i].h,
-                                       FLOW_ID_CARD, told, sizeof(told) / sizeof(told[0])),
+                                       PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, told,
+                                       sizeof(told) / sizeof(told[0])),
                   message);
         }
         g_flow_text_size_pct = saved;
@@ -9418,8 +9519,24 @@ static void test_online_play_text_is_never_cut(void) {
           "focus moving to a picker row below the list's edge shows the row whole: its name, "
           "its host and where it comes from");
     CHECK(online_play_card_reads(960, 540, 150, true),
-          "Page Up (keyboard) and the left trigger (pad) scroll the Online play card at 960 x "
-          "540 with 150% text back to its first lines and the server's name");
+          "Page Up (keyboard) and Page Down, the triggers (pad) and the mouse wheel scroll the "
+          "Online play card's list at 960 x 540 with 150% text, which leaves its first lines "
+          "and its buttons where they are");
+    {
+        /* #4756: the owner's window (1872 x 1048), the design size, a large window, the
+           minimum window and its larger text sizes. */
+        static const struct { int w; int h; int pct; } opens[] = {
+            {1872, 1048, 100}, {1280, 800, 100}, {1280, 720, 100}, {960, 540, 100},
+            {960, 540, 125}, {960, 540, 150}, {1280, 720, 150}, {1920, 1080, 100}};
+        for (size_t i = 0u; i < sizeof(opens) / sizeof(opens[0]); ++i) {
+            char message[160];
+            (void)snprintf(message, sizeof(message),
+                           "the Online play card opens at its first line, with its buttons in "
+                           "view, at %d x %d, %d%% text",
+                           opens[i].w, opens[i].h, opens[i].pct);
+            CHECK(online_play_card_opens_at_top(opens[i].w, opens[i].h, opens[i].pct), message);
+        }
+    }
 }
 
 static void test_game_page_text_is_never_cut(void) {
