@@ -4750,7 +4750,7 @@ static void test_settings_pages(void) {
           "the SETTINGS tab on Settings closes it, as Start and Done do");
     CHECK(flow_case_fits(FLOW_SETTINGS_REFRESH, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "Your display runs at 144 Hz") != NULL &&
-              strstr(dump, "set it to 60, 120 or 180 Hz") != NULL &&
+              strstr(dump, "set it to a multiple of 60, such as 120 or 240 Hz") != NULL &&
               strstr(dump, "\"DONE\"") != NULL,
           "Settings on a 144 Hz display shows the refresh-rate advisory and still fits");
     CHECK(dump_flow_case(FLOW_SETTINGS, dump, sizeof(dump)) &&
@@ -9774,14 +9774,14 @@ static void test_ssaa_warning_rows(void) {
 }
 
 static void test_refresh_advice_classifier(void) {
-    static const double silent[] = {60.0, 120.0, 180.0, 240.0, 59.94, 119.88, 179.82,
+    static const double silent[] = {60.0, 120.0, 180.0, 240.0, 360.0, 59.94, 119.88, 179.82,
                                     60000.0 / 1001.0, 59.9401, 0.0, -1.0};
     static const double advised[] = {75.0, 144.0, 165.0, 90.0, 100.0, 30.0, 200.0, 59.0, 61.0,
                                      143.98};
     char text[192];
     for (size_t i = 0u; i < sizeof(silent) / sizeof(silent[0]); ++i) {
         CHECK(player_ui_refresh_advice(silent[i]) == PLAYER_UI_REFRESH_SILENT,
-              "60, 120, 180, 59.94 Hz and an unknown rate give no advisory");
+              "60, 120, 180, 240, 360, 59.94 Hz and an unknown rate give no advisory");
     }
     CHECK(player_ui_refresh_advice(0.0 / 0.0) == PLAYER_UI_REFRESH_SILENT &&
               player_ui_refresh_advice(1.0 / 0.0) == PLAYER_UI_REFRESH_SILENT,
