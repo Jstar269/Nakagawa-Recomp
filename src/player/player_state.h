@@ -728,9 +728,9 @@ typedef struct {
     PlayerView return_view;
     bool pick_again; /* Open the disc picker after returning to return_view. */
     char failed_stage[64];
-    /* As long as the launcher's own reason (NkLaunchSession.last_error), which can end with
-       the step that fixes it: Copy details carries it whole. */
-    char boundary_text[2048];
+    /* Copy details carries the whole build failure or launcher reason (2048 bytes
+       including the terminator, as in NkLaunchSession.last_error). */
+    char boundary_text[PACKAGE_BUILD_MESSAGE_LEN];
     char log_file_path[MAX_PATH_LEN];
     /* The game the card is about, for its retry action; "" for none. */
     char subject_disc_id[32];

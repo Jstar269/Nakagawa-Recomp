@@ -1845,6 +1845,58 @@ static const char *skip_whitespace(const char *s) {
     return s;
 }
 
+/* Copies an event's stage or status name into its field: whole when it fits, else its
+   longest start that ends at a character, so a cut name never ends inside a UTF-8 character
+   (the output line and the Build screen show it as written). */
+static void copy_event_name(char *dest, size_t dest_size, const char *src) {
+    size_t len = strlen(src);
+    if (dest_size == 0u) return;
+    if (len >= dest_size) {
+        len = dest_size - 1u;
+        while (len > 0u && ((unsigned char)src[len] & 0xC0u) == 0x80u) --len;
+    }
+    memcpy(dest, src, len);
+    dest[len] = '\0';
+}
+
+/* nk_json ends a string value at a decoded U+0000 (nk_json.h), so a stage written
+   "compile\u0000future" reads as "compile", a name the parser knows, and a status
+   "PASS\u0000x" as "PASS". Whether the stage or the status of the progress object
+   text[0..len) held one: the text is read again with each \u0000 escape made \u0001, and a
+   value that held a NUL then reads longer than `stage` or `status`. A line with no such
+   escape, as every line nk_cli.py writes, is not read again. A copy that cannot be made
+   counts both as cut, so neither is taken for a name the parser knows. */
+static void progress_names_held_nul(const char *text, size_t len, const char *stage,
+                                    const char *status, bool *stage_cut, bool *status_cut) {
+    char *again = NULL;
+    *stage_cut = false;
+    *status_cut = false;
+    for (size_t i = 0; i < len; ++i) {
+        if (text[i] != '\\') continue;
+        if (i + 5u < len && memcmp(text + i + 1u, "u0000", 5u) == 0) {
+            if (again == NULL) {
+                again = (char *)malloc(len);
+                if (again == NULL) {
+                    *stage_cut = *status_cut = true;
+                    return;
+                }
+                memcpy(again, text, len);
+            }
+            again[i + 5u] = '1';
+        }
+        ++i; /* the escaped character: "\\u0000" is a backslash, then text */
+    }
+    if (again == NULL) return;
+    char err_buf[128];
+    NkJsonNode *root = nk_json_parse(again, len, err_buf, sizeof(err_buf));
+    const char *whole_stage = nk_json_get_string(nk_json_obj_get(root, "stage"));
+    const char *whole_status = nk_json_get_string(nk_json_obj_get(root, "status"));
+    *stage_cut = whole_stage == NULL || stage == NULL || strcmp(whole_stage, stage) != 0;
+    *status_cut = whole_status == NULL || status == NULL || strcmp(whole_status, status) != 0;
+    if (root) nk_json_free(root);
+    free(again);
+}
+
 bool package_builder_parse_progress_line(
     const char *line,
     size_t line_len,
@@ -1925,7 +1977,7 @@ bool package_builder_parse_progress_line(
             return false;
         }
         safe_str_copy(out_event->error_code, sizeof(out_event->error_code), code);
-        safe_str_copy(out_event->message, sizeof(out_event->message), message);
+        package_builder_copy_text(out_event->message, sizeof(out_event->message), message);
         snprintf(out_event->stage, sizeof(out_event->stage), "preflight");
         snprintf(out_event->status, sizeof(out_event->status), "FAIL");
         out_event->stage_enum = PACKAGE_BUILD_STAGE_PREFLIGHT;
@@ -1945,9 +1997,14 @@ bool package_builder_parse_progress_line(
         return false;
     }
 
-    safe_str_copy(out_event->stage, sizeof(out_event->stage), nk_json_get_string(n_stage));
-    safe_str_copy(out_event->status, sizeof(out_event->status), nk_json_get_string(n_status));
-    safe_str_copy(out_event->message, sizeof(out_event->message), nk_json_get_string(n_message));
+    bool stage_held_nul = false;
+    bool status_held_nul = false;
+    progress_names_held_nul(start, trimmed_len, nk_json_get_string(n_stage),
+                            nk_json_get_string(n_status), &stage_held_nul, &status_held_nul);
+    copy_event_name(out_event->stage, sizeof(out_event->stage), nk_json_get_string(n_stage));
+    copy_event_name(out_event->status, sizeof(out_event->status), nk_json_get_string(n_status));
+    package_builder_copy_text(out_event->message, sizeof(out_event->message),
+                              nk_json_get_string(n_message));
     {
         /* Optional compile part count; a malformed or inconsistent pair is ignored,
            leaving the event without a count rather than refusing the line. */
@@ -1965,23 +2022,16 @@ bool package_builder_parse_progress_line(
     }
     nk_json_free(root);
 
-    /* Map stage string to enum */
-    if (strcmp(out_event->stage, "preflight") == 0) {
-        out_event->stage_enum = PACKAGE_BUILD_STAGE_PREFLIGHT;
-    } else if (strcmp(out_event->stage, "extract") == 0) {
-        out_event->stage_enum = PACKAGE_BUILD_STAGE_EXTRACT;
-    } else if (strcmp(out_event->stage, "codegen") == 0 ||
-               strcmp(out_event->stage, "compile") == 0) {
-        out_event->stage_enum = PACKAGE_BUILD_STAGE_COMPILE;
-    } else if (strcmp(out_event->stage, "package") == 0 ||
-               strcmp(out_event->stage, "build_package") == 0) {
-        out_event->stage_enum = PACKAGE_BUILD_STAGE_PACKAGE;
-    } else {
-        out_event->stage_enum = PACKAGE_BUILD_STAGE_IDLE;
-    }
+    /* Map stage string to enum: a stage that held a NUL is no name the parser knows,
+       whatever it reads as before the NUL. */
+    out_event->stage_enum = stage_held_nul
+        ? PACKAGE_BUILD_STAGE_IDLE
+        : package_builder_stage_named(out_event->stage, strlen(out_event->stage));
 
-    /* Map status string to enum */
-    if (strcmp(out_event->status, "START") == 0) {
+    /* Map status string to enum (a status that held a NUL is none of them) */
+    if (status_held_nul) {
+        out_event->status_enum = PACKAGE_PROGRESS_STATUS_UNKNOWN;
+    } else if (strcmp(out_event->status, "START") == 0) {
         out_event->status_enum = PACKAGE_PROGRESS_STATUS_START;
     } else if (strcmp(out_event->status, "RUNNING") == 0) {
         out_event->status_enum = PACKAGE_PROGRESS_STATUS_RUNNING;
@@ -2013,10 +2063,10 @@ void package_builder_init_session(
     safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name), "idle");
 }
 
-void package_builder_add_output_line(
-    PackageBuildSession *session,
-    const char *line
-) {
+/* Appends line with its mark: sentence_at is where its sentence starts. A marked line whose
+   sentence did not fit whole, or is empty, is kept unmarked. */
+static void add_marked_output_line(PackageBuildSession *session, const char *line,
+                                   PackageBuildLineMark mark, size_t sentence_at) {
     if (!session || !line) return;
     int slot = (session->output_line_head + session->output_line_count) % PACKAGE_BUILD_MAX_OUTPUT_LINES;
     if (session->output_line_count < PACKAGE_BUILD_MAX_OUTPUT_LINES) {
@@ -2024,7 +2074,20 @@ void package_builder_add_output_line(
     } else {
         session->output_line_head = (session->output_line_head + 1) % PACKAGE_BUILD_MAX_OUTPUT_LINES;
     }
-    safe_str_copy(session->output_lines[slot], PACKAGE_BUILD_LINE_LEN, line);
+    bool whole = package_builder_copy_text(session->output_lines[slot], PACKAGE_BUILD_LINE_LEN,
+                                           line);
+    if (!whole || sentence_at >= strlen(session->output_lines[slot])) {
+        mark = PACKAGE_BUILD_LINE_RAW;
+    }
+    session->output_marks[slot] = mark;
+    session->output_sentence_at[slot] = mark == PACKAGE_BUILD_LINE_RAW ? 0u : sentence_at;
+}
+
+void package_builder_add_output_line(
+    PackageBuildSession *session,
+    const char *line
+) {
+    add_marked_output_line(session, line, PACKAGE_BUILD_LINE_RAW, 0u);
 }
 
 const char *package_builder_get_output_line(
@@ -2034,6 +2097,20 @@ const char *package_builder_get_output_line(
     if (!session || index < 0 || index >= session->output_line_count) return "";
     int slot = (session->output_line_head + index) % PACKAGE_BUILD_MAX_OUTPUT_LINES;
     return session->output_lines[slot];
+}
+
+PackageBuildLineMark package_builder_get_output_mark(
+    const PackageBuildSession *session,
+    int index,
+    const char **sentence
+) {
+    if (sentence) *sentence = NULL;
+    if (!session || index < 0 || index >= session->output_line_count) return PACKAGE_BUILD_LINE_RAW;
+    int slot = (session->output_line_head + index) % PACKAGE_BUILD_MAX_OUTPUT_LINES;
+    PackageBuildLineMark mark = session->output_marks[slot];
+    if (mark == PACKAGE_BUILD_LINE_RAW) return PACKAGE_BUILD_LINE_RAW;
+    if (sentence) *sentence = session->output_lines[slot] + session->output_sentence_at[slot];
+    return mark;
 }
 
 float package_builder_compile_fraction(const PackageBuildSession *session) {
@@ -2103,6 +2180,13 @@ const char *package_builder_compile_notice(const PackageBuildSession *session) {
     return session->compile_notice;
 }
 
+/* An output line has room for "[", the stage, "] ", the status, ": ", the message and the NUL
+   (each field's size counts its own NUL): fails to compile if an event field outgrows it. */
+typedef char package_build_line_holds_an_event[
+    PACKAGE_BUILD_LINE_LEN >= sizeof(((PackageProgressEvent *)0)->stage) +
+                              sizeof(((PackageProgressEvent *)0)->status) +
+                              sizeof(((PackageProgressEvent *)0)->message) + 3u ? 1 : -1];
+
 void package_builder_apply_event(
     PackageBuildSession *session,
     const PackageProgressEvent *event
@@ -2114,7 +2198,8 @@ void package_builder_apply_event(
         session->current_stage = event->stage_enum;
     }
     if (event->message[0]) {
-        safe_str_copy(session->current_message, sizeof(session->current_message), event->message);
+        package_builder_copy_text(session->current_message, sizeof(session->current_message),
+                                  event->message);
     }
     if (event->item_id[0]) {
         safe_str_copy(session->current_item_id, sizeof(session->current_item_id), event->item_id);
@@ -2138,19 +2223,43 @@ void package_builder_apply_event(
         session->compile_notice[0] = '\0';
     }
 
-    /* A part count arrives once per finished object; the card's bar and message
-       show it, so it would only push the meaningful lines out of the log. */
-    if (event->parts_total == 0) {
+    /* A part count arrives once per finished object, on a RUNNING line (nk_cli.py's compile
+       progress); the card's bar and message show it, so it would only push the meaningful
+       lines out of the log. Any other line that carries a count, a warning or a failure,
+       is still a line of the log. */
+    if (event->parts_total == 0 || event->status_enum != PACKAGE_PROGRESS_STATUS_RUNNING) {
+        /* The whole event: PACKAGE_BUILD_LINE_LEN holds the longest message an event
+           carries, so no reason is cut here (nor split inside a character). The line is
+           marked from the event itself, never read back from its text: only a stage the
+           parser names, starting, passing or failing with a message, is a step shown
+           with a mark; any other event (an unknown stage, one whose name holds "] ")
+           stays as it is written. */
         char line_buf[PACKAGE_BUILD_LINE_LEN];
-        snprintf(line_buf, sizeof(line_buf), "[%.31s] %.31s: %.180s",
-                 event->stage, event->status, event->message);
-        package_builder_add_output_line(session, line_buf);
+        PackageBuildLineMark mark = PACKAGE_BUILD_LINE_RAW;
+        int prefix = snprintf(line_buf, sizeof(line_buf), "[%.31s] %.31s: ",
+                              event->stage, event->status);
+        if (prefix < 0) prefix = 0;
+        (void)snprintf(line_buf + prefix, sizeof(line_buf) - (size_t)prefix, "%.*s",
+                       (int)(sizeof(event->message) - 1u), event->message);
+        if (event->stage_enum != PACKAGE_BUILD_STAGE_IDLE &&
+            package_builder_stage_named(event->stage, strlen(event->stage)) == event->stage_enum &&
+            event->message[0] != '\0' && event->message[0] != ' ' && event->message[0] != '\t') {
+            if (event->status_enum == PACKAGE_PROGRESS_STATUS_START) {
+                mark = PACKAGE_BUILD_LINE_STARTED;
+            } else if (event->status_enum == PACKAGE_PROGRESS_STATUS_PASS) {
+                mark = PACKAGE_BUILD_LINE_PASSED;
+            } else if (event->status_enum == PACKAGE_PROGRESS_STATUS_FAIL) {
+                mark = PACKAGE_BUILD_LINE_FAILED;
+            }
+        }
+        add_marked_output_line(session, line_buf, mark, (size_t)prefix);
     }
 
     if (event->status_enum == PACKAGE_PROGRESS_STATUS_FAIL) {
         session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
         session->is_failed = true;
-        safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary), event->message);
+        package_builder_copy_text(session->failure_boundary, sizeof(session->failure_boundary),
+                                  event->message);
     } else if (event->stage_enum == PACKAGE_BUILD_STAGE_PACKAGE &&
                event->status_enum == PACKAGE_PROGRESS_STATUS_PASS) {
         session->current_stage = PACKAGE_BUILD_STAGE_COMPLETE;
@@ -3175,9 +3284,13 @@ NkResult package_builder_start(
     snprintf(session->speed_line, sizeof(session->speed_line), "Build speed: %s",
              package_build_speed_name(session->build_speed));
 
+    /* The player's own line, so the Build screen shows it as a step that starts. */
     char spawn_msg[PACKAGE_BUILD_LINE_LEN];
-    snprintf(spawn_msg, sizeof(spawn_msg), "[build] START: Building package for %s", session->disc_id);
-    package_builder_add_output_line(session, spawn_msg);
+    static const char spawn_prefix[] = "[build] START: ";
+    snprintf(spawn_msg, sizeof(spawn_msg), "%sBuilding package for %s", spawn_prefix,
+             session->disc_id);
+    add_marked_output_line(session, spawn_msg, PACKAGE_BUILD_LINE_STARTED,
+                           sizeof(spawn_prefix) - 1u);
 
     return NK_OK;
 }
@@ -3267,6 +3380,59 @@ static void read_new_progress_lines(PackageBuildSession *session) {
     fclose(f);
 }
 
+/* Ends the log line read so far (cur[0..*cur_len)): one that is not empty, its trailing CRs
+   dropped, becomes the last line read. */
+static void end_log_line(char *cur, size_t *cur_len, bool *cur_cut, char *last,
+                         bool *found) {
+    size_t len = *cur_len;
+    if (!*cur_cut) {
+        while (len > 0u && cur[len - 1u] == '\r') --len;
+    }
+    if (len > 0u) {
+        memcpy(last, cur, len);
+        last[len] = '\0';
+        *found = true;
+    }
+    *cur_len = 0u;
+    *cur_cut = false;
+}
+
+/* The reason a build gives when it stopped without a FAIL event: the last line of its log
+   that is not empty (the error is usually there), into dest through package_builder_copy_text.
+   A line is read whole however many reads it spans, and up to PACKAGE_BUILD_MESSAGE_LEN bytes
+   of it are kept: a longer one is longer than dest (dest_size at most that), so it keeps its
+   start and is cut at a character, ending in "…", never split inside one. Returns whether
+   dest got a line. */
+static bool read_last_log_line(const char *path, char *dest, size_t dest_size) {
+    char last[PACKAGE_BUILD_MESSAGE_LEN + 1];
+    char cur[PACKAGE_BUILD_MESSAGE_LEN + 1];
+    char chunk[1024];
+    size_t cur_len = 0u;
+    size_t got;
+    bool cur_cut = false;
+    bool found = false;
+    FILE *lf;
+    if (!path || !dest || dest_size == 0u) return false;
+    lf = nk_fopen_utf8(path, "rb");
+    if (!lf) return false;
+    while ((got = fread(chunk, 1u, sizeof(chunk), lf)) > 0u) {
+        for (size_t i = 0u; i < got; ++i) {
+            if (chunk[i] == '\n') {
+                end_log_line(cur, &cur_len, &cur_cut, last, &found);
+            } else if (cur_len < sizeof(cur) - 1u) {
+                cur[cur_len++] = chunk[i];
+            } else {
+                cur_cut = true;
+            }
+        }
+    }
+    end_log_line(cur, &cur_len, &cur_cut, last, &found);
+    fclose(lf);
+    if (!found || last[0] == '\0') return false;
+    (void)package_builder_copy_text(dest, dest_size, last);
+    return true;
+}
+
 static void poll_build_exit(PackageBuildSession *session) {
     /* No child yet: nothing to reap. A child another caller's wait already reaped
        (is_active cleared, the handle still open) has exited, and ends the session
@@ -3298,22 +3464,8 @@ static void poll_build_exit(PackageBuildSession *session) {
             if (!session->failure_boundary[0]) {
                 /* If no boundary message was recorded from JSON, extract last error from log */
                 if (session->log_file_path[0]) {
-                    FILE *lf = nk_fopen_utf8(session->log_file_path, "rb");
-                    if (lf) {
-                        char last_line[512] = "";
-                        char cur_line[512];
-                        while (fgets(cur_line, sizeof(cur_line), lf)) {
-                            size_t l = strlen(cur_line);
-                            while (l > 0 && (cur_line[l - 1] == '\r' || cur_line[l - 1] == '\n')) {
-                                cur_line[--l] = '\0';
-                            }
-                            if (l > 0) safe_str_copy(last_line, sizeof(last_line), cur_line);
-                        }
-                        fclose(lf);
-                        if (last_line[0]) {
-                            safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary), last_line);
-                        }
-                    }
+                    (void)read_last_log_line(session->log_file_path, session->failure_boundary,
+                                             sizeof(session->failure_boundary));
                 }
                 if (!session->failure_boundary[0]) {
                     snprintf(session->failure_boundary, sizeof(session->failure_boundary),

@@ -8249,16 +8249,24 @@ static void test_build_outcome_is_shown_once_per_session(void) {
     assert(app != NULL);
 
     package_builder_init_session(&app->build_session, "ULUS99998", "Outcome fixture");
-    app->build_session.is_failed = true;
-    snprintf(app->build_session.current_stage_name,
-             sizeof(app->build_session.current_stage_name), "compile");
-    snprintf(app->build_session.failure_boundary,
-             sizeof(app->build_session.failure_boundary), "Synthetic compile failure.");
+    /* A tool can quote another stage in its reason. Copy details must keep
+       even a reason that looks like a complete progress line verbatim. */
+    static const char progress[] =
+        "{\"stage\":\"compile\",\"status\":\"FAIL\","
+        "\"message\":\"[extract] FAIL: Synthetic compile failure.\"}";
+    PackageProgressEvent event;
+    assert(package_builder_parse_progress_line(progress, sizeof(progress) - 1u, &event));
+    package_builder_apply_event(&app->build_session, &event);
+    assert(strcmp(package_builder_get_output_line(&app->build_session, 0),
+                  "[compile] FAIL: [extract] FAIL: Synthetic compile failure.") == 0);
     player_app_set_view(app, VIEW_BUILDING_PACKAGE);
     assert(player_app_apply_build_outcome(app));
     assert(app->active_view == VIEW_ERROR);
     assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") == 0);
     assert(strcmp(app->last_error.failed_stage, "compile") == 0);
+    char report[PLAYER_ERROR_DETAILS_MAX + 4096];
+    assert(player_app_format_error_report_for(app, "test", NULL, NULL, report, sizeof(report)) > 0);
+    assert(strstr(report, "Stage: compile\nReason: [extract] FAIL: Synthetic compile failure.\n"));
     player_app_set_view(app, app->last_error.return_view);
     for (int frame = 0; frame < 3; frame++) {
         assert(!player_app_apply_build_outcome(app));
@@ -8287,6 +8295,82 @@ static void test_build_outcome_is_shown_once_per_session(void) {
 
     free(app);
     printf("[PLAYER_STATE_TEST] build failure and cancel are shown once per session PASS\n");
+}
+
+/* The review of #4530's build lines (round 3): Copy details kept only 511 bytes of a build's
+   reason, so nk_cli.py's longest compiler failure (a 300-character diagnostic in multi-byte
+   text and the log path) lost its end there, cut inside a character. Its whole reason, parsed
+   as the player parses it, reaches Copy details' "Reason:" line whole and as valid UTF-8. */
+static void test_build_failure_reason_reaches_copy_details_whole(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    static char reason[PACKAGE_BUILD_MESSAGE_LEN];
+    static char progress[PACKAGE_BUILD_MESSAGE_LEN + 128];
+    static char want[PACKAGE_BUILD_MESSAGE_LEN + 16];
+    static char report[PLAYER_ERROR_DETAILS_MAX + 4096];
+    size_t used;
+    assert(app != NULL);
+    used = (size_t)snprintf(reason, sizeof(reason), "PACKAGE_BUILD_FAILED: x.c:1:1: error: ");
+    for (int i = 0; i < 280; ++i) {       /* U+1D11E, four bytes each */
+        memcpy(reason + used, "\xF0\x9D\x84\x9E", 4u);
+        used += 4u;
+    }
+    used += (size_t)snprintf(reason + used, sizeof(reason) - used,
+                             "TAIL (exit code 2; full log: /");
+    while (used < 1679u) {
+        memcpy(reason + used, "\xC3\xA9", 2u);
+        used += 2u;
+    }
+    snprintf(reason + used, sizeof(reason) - used, "/build_TEST.log)");
+    int n = snprintf(progress, sizeof(progress),
+                     "{\"stage\": \"compile\", \"status\": \"FAIL\", \"message\": \"%s\"}", reason);
+    assert(n > 0 && (size_t)n < sizeof(progress));
+
+    package_builder_init_session(&app->build_session, "ULUS99997", "Reason fixture");
+    PackageProgressEvent event;
+    assert(package_builder_parse_progress_line(progress, (size_t)n, &event));
+    package_builder_apply_event(&app->build_session, &event);
+    player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+    assert(player_app_apply_build_outcome(app));
+    assert(strcmp(app->last_error.boundary_text, reason) == 0);
+    assert(player_app_format_error_report_for(app, "test", NULL, NULL, report, sizeof(report)) > 0);
+    snprintf(want, sizeof(want), "Reason: %s\n", reason);
+    assert(strstr(report, want) != NULL);
+    assert(nk_json_validate_utf8((const uint8_t *)report, strlen(report)));
+    free(app);
+    printf("[PLAYER_STATE_TEST] a compiler failure's whole reason reaches Copy details PASS\n");
+}
+
+/* The review of 93d9ed634 (#4530 round 3): the card's sentence for a refused build kept the
+   first 400 bytes of its reason, and a disk-full card the first 300 of its detail, each cut at
+   a byte, so an e-acute across the cut left half a character on the card. The cut now falls
+   between characters and shows itself with "…"; the whole reason stays in the details. */
+static void test_build_error_sentence_is_cut_at_a_character(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    static char reason[600];
+    size_t used = 0u;
+    assert(app != NULL);
+    package_builder_init_session(&app->build_session, "ULUS99996", "Sentence fixture");
+    while (used < 399u) reason[used++] = 'r';
+    snprintf(reason + used, sizeof(reason) - used, "\xC3\xA9 and the rest of the reason.");
+    player_app_set_build_error(app, "preflight", reason, NULL);
+    assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_REFUSED") == 0);
+    assert(nk_json_validate_utf8((const uint8_t *)app->last_error.message,
+                                 strlen(app->last_error.message)));
+    assert(strstr(app->last_error.message, "\xE2\x80\xA6 The build did not start.") != NULL);
+    assert(strncmp(app->last_error.message, reason, 300u) == 0);
+    assert(strcmp(app->last_error.boundary_text, reason) == 0);
+
+    used = (size_t)snprintf(reason, sizeof(reason), "PACKAGE_DISK_FULL: ");
+    while (used < 19u + 299u) reason[used++] = 'd';
+    snprintf(reason + used, sizeof(reason) - used, "\xC3\xA9 bytes are needed.");
+    player_app_set_build_error(app, "package", reason, NULL);
+    assert(strcmp(app->last_error.error_code, "PACKAGE_DISK_FULL") == 0);
+    assert(nk_json_validate_utf8((const uint8_t *)app->last_error.message,
+                                 strlen(app->last_error.message)));
+    assert(strstr(app->last_error.message, "\xE2\x80\xA6 Free space on the drive") != NULL);
+    assert(strcmp(app->last_error.boundary_text, reason) == 0);
+    free(app);
+    printf("[PLAYER_STATE_TEST] a build error's sentence is cut at a character PASS\n");
 }
 
 /* #3956: a build for Android ends in the Build for Android dialog's state, never in the PC
@@ -24622,6 +24706,8 @@ int main(int argc, char **argv) {
     test_android_inbox_results_hold_only_while_read();
     test_cancel_after_package_pass();
     test_build_outcome_is_shown_once_per_session();
+    test_build_failure_reason_reaches_copy_details_whole();
+    test_build_error_sentence_is_cut_at_a_character();
     test_android_export_outcome();
     test_display_path_hides_profile_folder();
     test_report_this_game();

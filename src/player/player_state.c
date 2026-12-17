@@ -12598,17 +12598,24 @@ void player_app_set_build_error(
          strstr(reason, "[WinError 112]") != NULL ||
          strstr(reason, "not enough space on the disk") != NULL);
     char msg[512];
+    /* The card's sentence holds at most 400 bytes of the reason (300 of a disk-full one),
+       cut at a character with "…" so a long reason never ends inside one; the whole reason
+       is the details' (boundary_text). */
+    char said[401];
     if (refused) {
-        snprintf(msg, sizeof(msg), "%.400s The build did not start.",
-                 reason ? player_plain_reason(reason) : "The build was refused before it started.");
+        (void)package_builder_copy_text(said, sizeof(said),
+                                        reason ? player_plain_reason(reason)
+                                               : "The build was refused before it started.");
+        snprintf(msg, sizeof(msg), "%s The build did not start.", said);
         player_app_set_error(app, "PACKAGE_BUILD_REFUSED", "Build not started",
                              msg, "Back to library", VIEW_LIBRARY);
     } else if (disk_full) {
         const char *disk_detail = reason ? strstr(reason, "PACKAGE_DISK_FULL: ") : NULL;
         if (disk_detail) {
             disk_detail += strlen("PACKAGE_DISK_FULL: ");
-            snprintf(msg, sizeof(msg), "%.300s Free space on the drive that holds Nakagawa's "
-                     "data folder, then press Try again.", disk_detail);
+            (void)package_builder_copy_text(said, 301u, disk_detail);
+            snprintf(msg, sizeof(msg), "%s Free space on the drive that holds Nakagawa's "
+                     "data folder, then press Try again.", said);
         } else {
             snprintf(msg, sizeof(msg), "The build ran out of disk space. Free some space on "
                      "the drive that holds Nakagawa's data folder, then press Try again.");
@@ -12642,7 +12649,8 @@ void player_app_set_build_error(
         snprintf(app->last_error.failed_stage, sizeof(app->last_error.failed_stage), "%s", failed_stage);
     }
     if (boundary_text) {
-        snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text), "%s", boundary_text);
+        package_builder_copy_text(app->last_error.boundary_text,
+                                  sizeof(app->last_error.boundary_text), boundary_text);
     }
     if (refused) {
         /* The message already carries the reason; the details name the step. */

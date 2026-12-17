@@ -207,6 +207,10 @@ struct PlayerUiNk {
     /* The build screen's model on this frame: 1 the package is written, 0 it is
        building, -1 the frame drew no build screen. */
     int build_built;
+    /* The build card's scrolling, kept for the build whose session_generation is
+       build_scroll_session: a new build starts it again. */
+    PlayerUiBuildScroll build_scroll;
+    uint64_t build_scroll_session;
     PlayerUiPrereqItem prereq_items[PLAYER_UI_PREREQ_CAP];
     char version_line[64];
     char data_root_line[NK_MAX_PATH + 48]; /* About: which data folder is in use */
@@ -2391,6 +2395,14 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         model.message = build->current_message;
         model.elapsed_ms = build->elapsed_ms;
         for (int i = first; i < count && model.line_count < 4u; ++i) {
+            const char *sentence = NULL;
+            PackageBuildLineMark mark = package_builder_get_output_mark(build, i, &sentence);
+            model.marks[model.line_count] =
+                mark == PACKAGE_BUILD_LINE_STARTED  ? PLAYER_UI_BUILD_LINE_STARTED
+                : mark == PACKAGE_BUILD_LINE_PASSED ? PLAYER_UI_BUILD_LINE_PASSED
+                : mark == PACKAGE_BUILD_LINE_FAILED ? PLAYER_UI_BUILD_LINE_FAILED
+                                                    : PLAYER_UI_BUILD_LINE_RAW;
+            model.sentences[model.line_count] = sentence;
             model.lines[model.line_count++] = package_builder_get_output_line(build, i);
         }
         model.now_s = player_app_reduce_motion(app) ? 0.0 : now_s;
@@ -2410,6 +2422,11 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
                 model.queue_line = player->build_queue_line;
             }
         }
+        if (player->build_scroll_session != build->session_generation) {
+            memset(&player->build_scroll, 0, sizeof(player->build_scroll));
+            player->build_scroll_session = build->session_generation;
+        }
+        model.scroll = &player->build_scroll;
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;
         return player_ui_screen_build(player->ui, &model);

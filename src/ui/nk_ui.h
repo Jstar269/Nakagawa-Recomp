@@ -598,6 +598,11 @@ bool nk_ui_scroll_state(const NkUi *ui, NkUiId id, NkUiScrollState *out);
    false before it was laid out. A screen that scrolls a group into view uses it. */
 bool nk_ui_element_rect(const NkUi *ui, NkUiId id, NkUiRect *out);
 bool nk_ui_scroll_in_motion(const NkUi *ui);
+/* The player moved scroll container id in this frame's nk_ui_begin: the wheel, a drag or
+   the momentum a drag leaves. Clay pulling the container back inside content that became
+   shorter, nk_ui_scroll_to and focus brought into view are not the player's scrolling. A
+   screen that follows new content until the player scrolls away tells the two apart by it. */
+bool nk_ui_scrolled_by_player(const NkUi *ui, NkUiId id);
 /* Something on screen is still moving: a scroll container, or a transition
    (NkUiStyle.transition) that has not reached its end. A host draws the next
    frame soon, at its display rate, instead of waiting for input. */

@@ -1213,6 +1213,27 @@ typedef struct {
     float logical_height;
 } PlayerUiDeveloperLogModel;
 
+/* The build card's scrolling from one frame to the next (player_ui_screen_build): the card
+   keeps the newest output line in view until the player scrolls it away. The host keeps one
+   for each build and zeroes it when a new build starts. */
+typedef struct {
+    float offset;                  /* where the last frame left the card */
+    bool known;                    /* offset is the last frame's */
+    /* The player moved the card away from the newest line, so it stays where it was put.
+       Only the player's input sets or clears it: Page Up or Down, the wheel, a drag. */
+    bool held;
+} PlayerUiBuildScroll;
+
+/* What the builder knew of an output line (package_builder_get_output_mark): a step of a
+   known stage that starts, passes or fails, shown as its sentence after a mark. RAW, the
+   zero, shows the line as it is. */
+typedef enum {
+    PLAYER_UI_BUILD_LINE_RAW = 0,
+    PLAYER_UI_BUILD_LINE_STARTED,
+    PLAYER_UI_BUILD_LINE_PASSED,
+    PLAYER_UI_BUILD_LINE_FAILED
+} PlayerUiBuildLineMark;
+
 /* Package build progress (VIEW_BUILDING_PACKAGE). stage is 0-3 for Preflight,
    Extract, Compile and Package, 4 when every stage is done. */
 typedef struct {
@@ -1226,9 +1247,14 @@ typedef struct {
     const char *message;
     unsigned elapsed_ms;
     const char *lines[4];          /* the last output lines, oldest first */
+    /* Each line's mark and, for a marked one, its sentence (a part of lines[i]): the card
+       shows the mark and the sentence. The screen never reads a mark from a line's text. */
+    PlayerUiBuildLineMark marks[4];
+    const char *sentences[4];
     size_t line_count;
     double now_s;                  /* drives the running bar (0 holds it still) */
     const char *queue_line;        /* "2 more games wait in the build queue.", or NULL */
+    PlayerUiBuildScroll *scroll;   /* the host's, kept between frames; NULL follows always */
     float logical_width;
     float logical_height;
 } PlayerUiBuildModel;

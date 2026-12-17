@@ -1601,8 +1601,17 @@ static int test_scroll_container(void) {
     CHECK(!wheel_left && scroll_offset(ui) == 48.0f && nk_ui_scroll_in_motion(ui),
           "a wheel notch over the list scrolls it 48 px and is not left for the screen");
     CHECK(drawn_text_top(ui, 45u) == top - 48, "the rows are drawn 48 px higher");
+    CHECK(nk_ui_scrolled_by_player(ui, 30u) && !nk_ui_scrolled_by_player(ui, 1u),
+          "the wheel's move is the player's, and only for the list it moved");
     (void)draw_scroll_list(ui, NULL);
     CHECK(scroll_offset(ui) == 48.0f && !nk_ui_scroll_in_motion(ui), "and stay there");
+    CHECK(!nk_ui_scrolled_by_player(ui, 30u), "a frame with no input moved nothing of the player's");
+    nk_ui_scroll_to(ui, 30u, 96.0f);
+    (void)draw_scroll_list(ui, NULL);
+    CHECK(scroll_offset(ui) == 96.0f && !nk_ui_scrolled_by_player(ui, 30u),
+          "nk_ui_scroll_to moves the list, and that is not the player's scrolling");
+    nk_ui_scroll_to(ui, 30u, 48.0f);
+    (void)draw_scroll_list(ui, NULL);
     push_wheel(ui, 400.0f, 300.0f, NK_UI_DIR_DOWN);
     (void)draw_scroll_list(ui, &wheel_left);
     CHECK(wheel_left && scroll_offset(ui) == 48.0f, "a wheel elsewhere stays for the screen");
