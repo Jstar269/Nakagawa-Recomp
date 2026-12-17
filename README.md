@@ -8,7 +8,7 @@
 
 # Nakagawa Recomp
 
-**A new, recompiled life for your PSP games. Natively higher frame rates, faster loading times, and unlocked visuals beyond emulation. Play Hot Shots Tennis: Get a Grip today, with LittleBigPlanet and more in the works.**
+**A new, recompiled life for your PSP games. Natively higher frame rates, faster loading times, and unlocked visuals beyond emulation. Play Hot Shots Tennis: Get a Grip today; LittleBigPlanet is Experimental.**
 
 <table>
 <tr>
