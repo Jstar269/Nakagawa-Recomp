@@ -66,10 +66,12 @@ attestation check for `nakagawa_player.exe`. That check needs the GitHub CLI; pl
 4. If **Choose a nickname** opens, choose **Skip** to keep **Player**. To use a different nickname, type it and
    choose **Done**. This is the name games see for your PSP, not an account sign-in.
 
-The player is not code-signed, so Windows SmartScreen may show a warning the first time. That warning is about the
-missing publisher signature. Do the checks in section 2 first, and do not turn SmartScreen off. If your antivirus
-program reports or quarantines a file, stop and follow the [README's guidance](../README.md#download) on a
-detection; it is not the same thing as the SmartScreen warning.
+The player is not code-signed, so Windows SmartScreen may say "Windows protected your PC" the first time.
+SmartScreen warns about programs it does not recognize, which includes a new program with no publisher signature,
+and also about programs reported as unsafe. The warning cannot tell you whether your copy is the one the project
+published; only the checks in section 2 tell you that. Do those checks first, and do not turn SmartScreen off.
+If your antivirus program reports or quarantines a file, stop and follow the [README's guidance](../README.md#download)
+on a detection; it is not the same thing as the SmartScreen warning.
 
 **Normal or portable.** By default the library, settings and saves live in your Windows profile (section 7). To keep
 them beside this copy of the program instead, close the player and create an empty file named `portable.txt` in
