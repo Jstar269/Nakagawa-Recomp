@@ -8,40 +8,65 @@
 
 # Nakagawa Recomp
 
-**Play PSP games you own as native Windows programs: add your disc image, build it, play.**
+**A new, recompiled life for your PSP games. Natively higher frame rates, faster loading times, and unlocked visuals beyond emulation. Play Hot Shots Tennis: Get a Grip today, with LittleBigPlanet and more in the works.**
 
-Nakagawa translates a game's code into C ahead of time and compiles it into a native Windows program. Like an
-emulator, its runtime re-creates the PSP's system software, graphics and sound, and a small interpreter runs valid
-code that wasn't translated, inside code the analyzer found. Opt-in extras include Widescreen, which shows more of a
-game's 3D scene on an ultrawide screen.
+<table>
+<tr>
+<td width="33%" valign="top">
+<b>Higher frame rates</b><br>
+Ace mode aims Hot Shots Tennis's own logic at 60 updates a second instead of 30: real game updates, not repeated frames.<br>
+<a href="#ace-mode-what-was-measured">What was measured</a>
+</td>
+<td width="33%" valign="top">
+<b>Loading speed</b><br>
+The game is compiled before you play, and an optional setting fast-forwards silent disc loads. The saving is not measured yet.<br>
+<a href="docs/RELEASE_NOTES_v0.0.4.md#enhanced-ace-and-cheats">Details and limits</a>
+</td>
+<td width="33%" valign="top">
+<b>Unlocked visuals</b><br>
+Draw the game at a higher resolution, or show more of a 3D scene on an ultrawide screen; objects can pop in at the edges.<br>
+<a href="docs/YOUR_OWN_GAMES.md#graphics-presets">Options and limits</a>
+</td>
+</tr>
+</table>
 
-**Ace mode for *Hot Shots Tennis: Get a Grip*.** This opt-in mode runs the game's own logic up to 60 times a second
-instead of 30, with selected timing values rescaled to match: more real game updates, not repeated or in-between
-frames. "60" is the nominal label: the target is one update per guest VBLANK, 60000/1001 Hz, so about 59.94 updates
-a second against about 29.97 for the stock game. It isn't a steady 60 yet: in a measured match of package
-14.0.0-pre1, on a PC busy with other work, it ran at about 57 updates a second with short dips
-([what was measured, and the known limits](docs/ENHANCEMENT_CONTRACT.md#9101-hot-shots-tennis-ucus98701-hsttimingnative_60hz)).
-LittleBigPlanet has an Experimental Ace package.
+**[Get it](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.4) · [How it works](#how-it-works) · [Which games work](docs/COMPATIBILITY.md) · [What to expect today](#what-to-expect-today) · [Website](https://jstar269.github.io/Nakagawa-Recomp/) · [Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions)**
 
-Experimental pre-release. Windows 11 (64-bit) is the one released platform; Linux builds from source as a development
-setup. One retail game is playable so far, Hot Shots Tennis, tested on its North American edition (UCUS-98701),
-besides two demos the project wrote. You need your own copy of a game.
-[See what works, and the known limits](docs/COMPATIBILITY.md).
-
-**[Download](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.4) · [Website](https://jstar269.github.io/Nakagawa-Recomp/) · [Compatibility](docs/COMPATIBILITY.md) · [Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions)**
+**[Watch the showcase video](https://youtu.be/mddOVOH1U6g)** (2:53, YouTube): the launcher, Enhanced and Ace modes, and
+games still in development. It was recorded frame by frame with the player's own recorder
+([how](docs/DEBUGGING.md#recording-a-video-of-a-run)), so it shows how the games look, not how fast they run on a
+given PC. There is also a [28-second Hot Shots Tennis rally with sound](https://jstar269.github.io/Nakagawa-Recomp/media/hst-rally.mp4)
+(MP4, 4.5 MB), recorded with v0.0.1.
 
 [![CI](https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2F6FD0.svg)](LICENSE)
 [![Platform: Windows 11 x64](https://img.shields.io/badge/platform-Windows%2011%20x64-2F6FD0.svg)](docs/SETUP.md)
 
-**[Watch the showcase video](https://youtu.be/mddOVOH1U6g)** (2:53, YouTube): the launcher, Enhanced and Ace modes, and
-games still in development. It was recorded frame by frame with the player's own recorder
-([how](docs/DEBUGGING.md#recording-a-video-of-a-run)), so it shows how the games look, not how fast they run on a
-given PC.
-
 <sub>The games shown belong to their publishers. This repository contains no game data: you need your own copy of a game, and nothing here downloads one.</sub>
 
 </div>
+
+## What to expect today
+
+Nakagawa is an experimental pre-release. You add a disc image of a game you own, build it, and play. You need your own
+copy of every game: Nakagawa includes none, and nothing downloads one.
+
+- **Games.** One retail game is fully playable so far, Hot Shots Tennis: Get a Grip, tested on its North American
+  edition (UCUS-98701), besides two demos the project wrote. [See what works, and the known limits](docs/COMPATIBILITY.md).
+- **Platforms.** Windows 11 (64-bit) is the one released platform. Linux builds from source as a development setup,
+  and the [v0.1.0 release notes](docs/RELEASE_NOTES_v0.1.0.md) describe Experimental Android and Linux downloads that
+  are not released yet.
+- **Ace and loading speed.** Ace mode is Experimental: it ships for Hot Shots Tennis, has an Experimental package for
+  LittleBigPlanet, and is not yet a steady 60 ([what was measured](#ace-mode-what-was-measured)). Loading speed is
+  Experimental too, and its effect on load times is not measured across games.
+- **Where PPSSPP is the better choice.** For general PSP play on a PC, phone or handheld, especially if you want save
+  states, [use PPSSPP](https://github.com/hrydgard/ppsspp)
+  ([why Nakagawa, when PPSSPP exists](#why-nakagawa-when-ppsspp-exists)).
+
+Nakagawa translates a game's code into C ahead of time and compiles it into a native Windows program. Like an
+emulator, its runtime re-creates the PSP's system software, graphics and sound, and a small interpreter runs valid
+code that wasn't translated, inside code the analyzer found. Opt-in extras include Widescreen, which shows more of a
+game's 3D scene on an ultrawide screen.
 
 ## What Nakagawa is, and what it isn't
 
@@ -139,9 +164,9 @@ generates. Set up on [Windows](docs/SETUP.md) or [Linux](docs/LINUX_DEVELOPMENT.
 [Contributing without a game disc](CONTRIBUTING.md#contributing-without-a-game-disc) or pick an issue labelled
 [`no-disc-needed`](https://github.com/Jstar269/Nakagawa-Recomp/labels/no-disc-needed).
 
-There is also a [28-second rally with sound](https://jstar269.github.io/Nakagawa-Recomp/media/hst-rally.mp4) (MP4,
-4.5 MB), recorded with v0.0.1, and the [v0.0.2 release page](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.2)
-has screenshots of Enhanced mode.
+The showcase video and a 28-second rally with sound are at the top of this page, and the
+[v0.0.2 release page](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.2) has screenshots of Enhanced
+mode.
 
 ## What works today
 
@@ -161,6 +186,16 @@ a named missing piece, 389 were still running when their time ran out, and for 1
 piece ([how they were counted](docs/COMPATIBILITY.md#whole-library)). When a game needs something Nakagawa doesn't
 support, it usually stops and names the missing piece, but not always: some games end without naming a cause, and
 some keep running on a black screen.
+
+### Ace mode: what was measured
+
+**Ace mode for *Hot Shots Tennis: Get a Grip*.** This opt-in mode runs the game's own logic up to 60 times a second
+instead of 30, with selected timing values rescaled to match: more real game updates, not repeated or in-between
+frames. "60" is the nominal label: the target is one update per guest VBLANK, 60000/1001 Hz, so about 59.94 updates
+a second against about 29.97 for the stock game. It isn't a steady 60 yet: in a measured match of package
+14.0.0-pre1, on a PC busy with other work, it ran at about 57 updates a second with short dips
+([what was measured, and the known limits](docs/ENHANCEMENT_CONTRACT.md#9101-hot-shots-tennis-ucus98701-hsttimingnative_60hz)).
+LittleBigPlanet has an Experimental Ace package.
 
 **LittleBigPlanet** is Experimental, with no tier: on disc version 2.00, a private route reaches the first tutorial
 level, and nothing past the start of that level has been checked. Its Ace package is off by default, and the version
