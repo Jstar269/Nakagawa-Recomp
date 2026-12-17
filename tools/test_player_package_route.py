@@ -1416,7 +1416,8 @@ class TestPackageDiskSpace(unittest.TestCase):
                     with contextlib.redirect_stderr(io.StringIO()):
                         status = nk_cli._build_package(args, None, reporter)
             self.assertEqual(status, 1)
-            events = [json.loads(line) for line in progress.read_text("utf-8").splitlines()]
+            events: list[dict] = [
+                json.loads(line) for line in progress.read_text("utf-8").splitlines()]
         self.assertEqual([event["status"] for event in events], ["FAIL"])
         return events[0]
 
