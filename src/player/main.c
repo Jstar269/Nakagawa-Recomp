@@ -8542,7 +8542,7 @@ static int player_command_line_launch(PlayerRun *run) {
 /* SDL allows a parentless box even before video starts. Keep the original
    error on stderr too: without a video target the box itself can fail. */
 static void player_show_start_failure(const PlayerRun *run, const char *message) {
-    if (!run->interactive_window) return;
+    if (!run->interactive_window || run->app.launch_headless) return;
     if (run->window) SDL_HideWindow(run->window);
     player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
                                         "Nakagawa Recomp can't start", message, NULL);
