@@ -6244,6 +6244,12 @@ static const struct { const char *prefix; const char *badge; } k_error_badge_fam
 
 const char *player_error_badge(const ErrorState *error) {
     if (!error) return "Problem";
+    /* The build tools download's fetcher did not start (player_app_prereq_start_failed): an
+       install failure. The same code from a build (package_builder_start) stays "Build not started". */
+    if (error->return_view == VIEW_PREREQ_CONSENT &&
+        strcmp(error->error_code, "SPAWN_FAILED") == 0) {
+        return "Install failed";
+    }
     for (size_t i = 0; i < sizeof(k_error_badges) / sizeof(k_error_badges[0]); i++) {
         if (strcmp(error->error_code, k_error_badges[i].code) == 0) {
             return k_error_badges[i].badge;
@@ -9579,6 +9585,19 @@ void player_app_prereq_fail(PlayerApp *app, const char *code,
                              app->prerequisites.error_message,
                              "Retry download", VIEW_PREREQ_CONSENT);
     }
+}
+
+void player_app_prereq_start_failed(PlayerApp *app, const PackageBuildSession *session) {
+    if (!app || !session) return;
+    const char *code = session->failure_code[0] ? session->failure_code
+                                                 : "PREREQUISITE_FETCH_START_FAILED";
+    const char *message = session->failure_boundary[0] ? session->failure_boundary
+        : "The build tool download could not start. Check that Nakagawa's data folder can be "
+          "written to, then try again.";
+    /* The fetcher's own process did not start: the card says so in the player's words; the
+       technical boundary text stays in the session log. */
+    if (strcmp(code, "SPAWN_FAILED") == 0) message = NK_UI_STR(PREREQ_FETCH_START_FAILED);
+    player_app_prereq_fail(app, code, message);
 }
 
 static void player_rebuild_queue_retry_tools(PlayerApp *app);
