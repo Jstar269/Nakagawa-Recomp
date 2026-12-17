@@ -36,7 +36,7 @@ summary names none of it.
   spans and manifest-derived build settings now have one explicit owner
   ([`docs/TITLE_CODEGEN_PLAN.md`](TITLE_CODEGEN_PLAN.md)).
 - PGD-protected files on a disc image you added are read in memory (Experimental; [#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)):
-  the runtime links `src/rt/pgd_reader.c`; console-bound PGD stays refused. Of amctrl,
+  the runtime links `src/rt/pgd.c`; console-bound PGD stays refused. Of amctrl,
   the public tree carries only a decrypt-only subset,
   `src/core/nk_psp_amctrl.c`, which turns the PSN release of a UMD game
   (NPUMDIMG) into its disc image and checks the PGD MACs ([`docs/SETUP.md`](SETUP.md#encrypted-executables));

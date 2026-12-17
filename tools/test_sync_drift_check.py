@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import sync_drift_check as drift
 
 
-EXCLUDED = frozenset({"src/rt/pgd.c", "src/rt/pgf.c"})
+EXCLUDED = frozenset({"src/rt/pgd.h", "src/rt/pgf.c"})
 GLOBS = ["font/*.pgf"]
 
 
@@ -73,8 +73,8 @@ class ClassifyTests(unittest.TestCase):
 
     def test_excluded_path_present_in_export_is_unknown_not_silent(self):
         """The leak case: excluded private material must never pass quietly."""
-        result = self._classify({"src/rt/pgd.c": "aa"}, {})
-        self.assertEqual(result["src/rt/pgd.c"], "UNKNOWN")
+        result = self._classify({"src/rt/pgd.h": "aa"}, {})
+        self.assertEqual(result["src/rt/pgd.h"], "UNKNOWN")
 
     def test_excluded_glob_present_in_public_is_unknown(self):
         result = self._classify({}, {"font/ltn0.pgf": "aa"})
@@ -197,9 +197,9 @@ class ExcludedPathLoadingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write(root, drift.EXPORT_MANIFEST,
-                   json.dumps({"excluded_paths": ["src/rt/pgd.c"], "excluded_globs": []}))
+                   json.dumps({"excluded_paths": ["src/rt/pgd.h"], "excluded_globs": []}))
             exact, globs = drift.load_excluded_paths(root)
-            self.assertIn("src/rt/pgd.c", exact)
+            self.assertIn("src/rt/pgd.h", exact)
             self.assertEqual(globs, [])
 
     def test_export_manifest_globs_are_applied(self):
@@ -207,15 +207,15 @@ class ExcludedPathLoadingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write(root, drift.EXPORT_MANIFEST, json.dumps(
-                {"excluded_paths": ["src/rt/pgd.c"], "excluded_globs": ["font/*.pgf"]}))
+                {"excluded_paths": ["src/rt/pgd.h"], "excluded_globs": ["font/*.pgf"]}))
             exact, globs = drift.load_excluded_paths(root)
-            self.assertIn("src/rt/pgd.c", exact)
+            self.assertIn("src/rt/pgd.h", exact)
             self.assertTrue(drift.is_excluded("font/x.pgf", exact, globs))
 
     def test_older_manifest_without_globs_takes_the_profile_globs_and_prefixes(self):
         with tempfile.TemporaryDirectory() as tmp:
             export, source = Path(tmp) / "export", Path(tmp) / "source"
-            _write(export, drift.EXPORT_MANIFEST, json.dumps({"excluded_paths": ["src/rt/pgd.c"]}))
+            _write(export, drift.EXPORT_MANIFEST, json.dumps({"excluded_paths": ["src/rt/pgd.h"]}))
             _write(source, drift.PROFILE_PATH, json.dumps(
                 {"exclude_paths": [], "exclude_globs": ["font/*.pgf"], "exclude_prefixes": ["private[1]/"]}))
             exact, globs = drift.load_excluded_paths(export, source_root=source)
@@ -228,7 +228,7 @@ class ExcludedPathLoadingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             export, source = Path(tmp) / "export", Path(tmp) / "source"
             _write(export, drift.EXPORT_MANIFEST, json.dumps(
-                {"excluded_paths": ["src/rt/pgd.c"], "excluded_globs": ["font/*.pgf"]}))
+                {"excluded_paths": ["src/rt/pgd.h"], "excluded_globs": ["font/*.pgf"]}))
             _write(source, drift.PROFILE_PATH, json.dumps(
                 {"exclude_paths": [], "exclude_globs": [], "exclude_prefixes": ["private[1]/"]}))
             exact, globs = drift.load_excluded_paths(export, source_root=source)
@@ -294,10 +294,12 @@ class ExcludedPathLoadingTests(unittest.TestCase):
             with self.assertRaises((FileNotFoundError, OSError)):
                 drift.load_excluded_paths(Path(tmp), source_root=Path(tmp))
 
-    def test_real_profile_lists_the_pgd_and_pgf_backends(self):
+    def test_real_profile_lists_the_retired_pgd_and_pgf_paths(self):
         exact, globs = drift.load_excluded_paths(Path(tempfile.gettempdir()) / "nonexistent-export", drift.ROOT)
-        self.assertIn("src/rt/pgd.c", exact)
+        self.assertIn("src/rt/pgd.h", exact)
         self.assertIn("src/rt/pgf.c", exact)
+        # The public disc PGD reader: a private tree's file at this path is compared, not skipped.
+        self.assertNotIn("src/rt/pgd.c", exact)
         self.assertIn("font/*.pgf", globs)
 
     def test_only_string_list_elements_become_exclusions(self):

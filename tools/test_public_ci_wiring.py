@@ -110,8 +110,51 @@ class RequiredNarrowingTests(unittest.TestCase):
             _required_dict({1: "value"}, "expected a string-keyed dictionary")
 
 
-# The private backends the retired PUBLIC_SAFE=0 mode compiled. No build file may name them.
-RETIRED_PRIVATE_BACKENDS = frozenset({"src/rt/pgf.c", "src/rt/pgd.c", "src/rt/iso.c", "src/rt/audio.c"})
+# The private backends the retired PUBLIC_SAFE=0 mode compiled, whose names stay reserved. No build
+# file may name them. That mode's fourth backend was src/rt/pgd.c: the public disc PGD reader has
+# that name since 2026-12-17, and PgdReaderPathTests holds the path to that reader instead.
+RETIRED_PRIVATE_BACKENDS = frozenset({"src/rt/pgf.c", "src/rt/iso.c", "src/rt/audio.c"})
+
+PGD_READER = "src/rt/pgd.c"
+# Every other path of the retired private PGD and PGF backends. The profile still excludes each.
+RETIRED_PRIVATE_PATHS = RETIRED_PRIVATE_BACKENDS | {
+    "src/rt/pgd.h", "src/rt/pgf.h", "tools/pgd_decrypt.py", "tools/pgd_e2e_harness.c",
+    "tools/pgd_test_keys.py", "tools/test_pgd_c.py", "tools/test_pgd_decrypt.py",
+    "tools/test_pgd_hardening.py", "tools/test_pgd_malformed.py",
+}
+# What assets/release_manifest.json recorded for the private backend while it excluded the path.
+RETIRED_PRIVATE_PGD_SHA256 = "95d61eeaa69ffbf2690eafafc369a68036c01b58f4c072e42e94b855caa4270a"
+
+
+def _pgd_reader_problems(source: bytes, pin: str) -> list[str]:
+    """Why ``source`` is not the admitted disc PGD reader; empty when it is.
+
+    ``pin`` is the SHA-256 the release manifest records for src/rt/pgd.c. The other checks hold
+    what the reader is whatever its bytes: it is built on the public amctrl subset, takes the key
+    from the game and never from a file or the environment, and needs no pgd.h. They still fail
+    for another file after a pin was updated without looking.
+    """
+    problems: list[str] = []
+    digest = hashlib.sha256(source).hexdigest()
+    if digest == RETIRED_PRIVATE_PGD_SHA256:
+        problems.append("it is the retired private backend, byte for byte")
+    if digest != pin.lower():
+        problems.append(f"its SHA-256 {digest} is not the one assets/release_manifest.json pins")
+    text = source.decode("utf-8", errors="replace")
+    includes = set(re.findall(r'(?m)^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', text))
+    for header in ("pgd_api.h", "nk_psp_amctrl.h"):
+        if header not in includes:
+            problems.append(f'it does not include "{header}"')
+    if "pgd.h" in {name.rsplit("/", 1)[-1] for name in includes}:
+        problems.append('it includes "pgd.h", the retired private backend\'s header')
+    for word in ("getenv", "fopen", "SR_PGD_KEYS"):
+        if re.search(rf"\b{word}\b", text):
+            problems.append(f"it names {word}: the reader takes the key from the game, never from a file")
+    head = text[:text.find("*/")] if "*/" in text else ""
+    for marker in ("SPDX-License-Identifier: GPL-3.0-or-later", "PPSSPP", "src/core/PROVENANCE.md"):
+        if marker not in head:
+            problems.append(f"its header comment does not name {marker}")
+    return problems
 
 
 def _makefile_backend_block(makefile: str) -> str:
@@ -966,7 +1009,7 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("ifneq ($(PUBLIC_SAFE),1)\n$(error PUBLIC_SAFE=0 was retired", block)
         public_backends = set(re.findall(r"(?m)^\w+_BACKEND_SRC := (\S+)$", block))
         self.assertEqual(public_backends, {
-            "src/rt/pgf_public.c", "src/rt/pgd_reader.c",
+            "src/rt/pgf_public.c", "src/rt/pgd.c",
             "src/rt/iso_public.c", "src/rt/audio_sdl3.c",
         })
         private_backends = set(RETIRED_PRIVATE_BACKENDS)
@@ -1432,6 +1475,78 @@ def _windows_matrix_entries(block: list[str]) -> dict[str, tuple[list[str], int]
 def _windows_matrix_groups(block: list[str]) -> dict[str, list[str]]:
     """windows_runtime's ``include`` entries: each group name and its part list, in order."""
     return {name: parts for name, (parts, _timeout) in _windows_matrix_entries(block).items()}
+
+
+class PgdReaderPathTests(unittest.TestCase):
+    """src/rt/pgd.c is the public disc PGD reader and nothing else.
+
+    Until 2026-12-17 the publication profile excluded that path, because a private backend had
+    lived there (retired on 2026-10-25). The exclusion stopped that file from being published by
+    accident. The reader has the name now, so these tests stop the same accident by content.
+    """
+
+    def _manifest_component(self) -> dict[str, object]:
+        manifest = json.loads((ROOT / "assets" / "release_manifest.json").read_text(encoding="utf-8"))
+        rows = [row for row in manifest["components"] if row.get("source_path") == PGD_READER]
+        self.assertEqual(len(rows), 1, f"the release manifest needs exactly one component for {PGD_READER}")
+        return _required_dict(rows[0], "a release-manifest component")
+
+    def _pin(self) -> str:
+        component = self._manifest_component()
+        hashes = _required_dict(component.get("hashes"), f"the {PGD_READER} component's hashes")
+        pin = hashes.get("sha256")
+        self.assertIsInstance(pin, str)
+        assert isinstance(pin, str)
+        self.assertRegex(pin, r"\A[0-9a-f]{64}\Z")
+        return pin
+
+    def test_manifest_component_pins_the_reader(self) -> None:
+        """The pin is checked only for a tracked_file row, so the row must stay one."""
+        component = self._manifest_component()
+        self.assertEqual(component.get("presence"), "tracked_file")
+        self.assertEqual(component.get("disposition"), "included")
+        self.assertIs(component.get("public_scope_included"), True)
+        self.assertNotEqual(self._pin(), RETIRED_PRIVATE_PGD_SHA256)
+
+    def test_path_holds_the_admitted_disc_reader(self) -> None:
+        source = (ROOT / PGD_READER).read_bytes()
+        self.assertEqual(_pgd_reader_problems(source, self._pin()), [],
+                         f"{PGD_READER} is not the admitted disc PGD reader. If you changed the reader, update "
+                         "its hashes.sha256 in assets/release_manifest.json in the same commit. If this is "
+                         "any other file, it must not be published at this path.")
+        provenance = (ROOT / "src" / "core" / "PROVENANCE.md").read_text(encoding="utf-8")
+        self.assertIn(f"`{PGD_READER}`", provenance, "src/core/PROVENANCE.md must record the reader's origin")
+
+    def test_another_file_at_the_path_is_refused(self) -> None:
+        source = (ROOT / PGD_READER).read_bytes()
+        pin = self._pin()
+        edited = _pgd_reader_problems(source + b"\n", pin)
+        self.assertEqual(len(edited), 1, edited)
+        self.assertIn("is not the one assets/release_manifest.json pins", edited[0])
+        # A file of the retired backend's shape, with the pin updated to match it without looking.
+        other = (b"/* SPDX-License-Identifier: GPL-3.0-or-later */\n"
+                 b'#include "pgd.h"\n#include <stdio.h>\n'
+                 b'static const char *keys(void) { return getenv("SR_PGD_KEYS"); }\n'
+                 b'static FILE *open_keys(void) { return fopen(keys(), "rb"); }\n')
+        problems = "\n".join(_pgd_reader_problems(other, hashlib.sha256(other).hexdigest()))
+        for expected in ('does not include "pgd_api.h"', 'does not include "nk_psp_amctrl.h"',
+                         'includes "pgd.h"', "names getenv", "names fopen", "names SR_PGD_KEYS",
+                         "does not name src/core/PROVENANCE.md"):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, problems)
+
+    def test_profile_includes_the_reader_and_excludes_every_other_retired_path(self) -> None:
+        profile = json.loads((ROOT / "assets" / "public_source_profile.json").read_text(encoding="utf-8"))
+        self.assertIn(PGD_READER, profile["include_paths"])
+        self.assertNotIn(PGD_READER, profile["exclude_paths"])
+        tracked = set(subprocess.run(
+            ["git", "ls-files", "-z", "--", "src/rt", "tools"], cwd=ROOT, capture_output=True, check=True,
+        ).stdout.decode("utf-8").split("\0")) if (ROOT / ".git").exists() else set()
+        for path in sorted(RETIRED_PRIVATE_PATHS):
+            with self.subTest(path=path):
+                self.assertIn(path, profile["exclude_paths"])
+                self.assertNotIn(path, profile["include_paths"])
+                self.assertNotIn(path, tracked, f"{path} is a retired private file and must not be tracked")
 
 
 class JobTimeLimitTests(unittest.TestCase):

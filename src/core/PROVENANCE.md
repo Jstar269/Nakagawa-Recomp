@@ -113,7 +113,7 @@ it; the phase-1 disc route then runs unchanged.
   the cipher's counter base is derived once per `sceDrmBBCipherInit` instead of once per 2 KiB chunk. Not ported:
   `sceNpDrmGetFixedKey` and the encrypt direction. The disc reader adds `sceDrmBBMacFinal2` for
   plain and wrapped tags. It compares all 16 bytes and reports `NK_PSP_ERR_INTEGRITY` on mismatch.
-- Disc PGD, `derived-translated`, GPL-3.0-or-later. `src/rt/pgd_reader.c` adapts tpu's `pgd_open`,
+- Disc PGD, `derived-translated`, GPL-3.0-or-later. `src/rt/pgd.c` adapts tpu's `pgd_open`,
   `pgd_decrypt_block` and `pgd_close` from PPSSPP `9e430c9729d2c0db6aeb0563d662a6f2c5a7a209`,
   `ext/libkirk/amctrl.c` (SHA-256 `99d1fd3f77f3dea4ae18c2c0e6c1d513984524c619da3bad9f3905e5465946cf`),
   and `PGD_DESC` and `pgd_valid_block_size` from `amctrl.h` (same hash as above). The later revision checks

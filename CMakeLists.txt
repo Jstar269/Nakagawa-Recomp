@@ -1349,7 +1349,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/sched.c
     src/rt/sr_coro.c
     src/rt/iso_public.c
-    src/rt/pgd_reader.c
+    src/rt/pgd.c
     src/core/nk_psp_crypto.c
     src/core/nk_psp_keystore.c
     src/core/nk_psp_builtin_keys.c
