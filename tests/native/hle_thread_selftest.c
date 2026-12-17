@@ -77637,6 +77637,9 @@ static void test_adhoc_two_process_loopback(const char *self) {
     hle_test_setenv("SR_ADHOC_ENABLED", "1");
     hle_test_setenv("SR_ADHOC_SERVER", server);
     hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
+    /* The launcher's shutdown marker is the caller's, not this cell's: the children start with none. */
+    char *saved_off_file = hle_test_env_save("SR_ADHOC_OFF_FILE");
+    hle_test_setenv("SR_ADHOC_OFF_FILE", NULL);
     Adh2pChild host, join;
     adh2p_spawn(&host, self, "--adhoc-two-process-host");
     adh2p_spawn(&join, self, "--adhoc-two-process-join");
@@ -77673,6 +77676,7 @@ static void test_adhoc_two_process_loopback(const char *self) {
     expect(alone_rc == 0 && relay.last_login_ok == 0 && atomic_load(&relay.joins_answered) == 2, msg);
     hle_test_setenv("SR_ADHOC_ENABLED", NULL);
     hle_test_setenv("SR_ADHOC_SERVER", NULL);
+    hle_test_env_restore("SR_ADHOC_OFF_FILE", saved_off_file);
     mr_stop(&relay);
 }
 
