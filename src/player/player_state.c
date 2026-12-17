@@ -6180,6 +6180,11 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"RUNTIME_START_TIMEOUT", "Game didn't start"},
     {"TITLE_DATA_MISSING", "Game data needed"},
     {"RUNTIME_PACKAGE_NOT_READY", "Game not ready"},
+    /* Preparing the launch stopped (player_app_launch_finish): the card leads with a sentence,
+       and the launcher's own reason goes to the details. */
+    {"RUNTIME_NOT_FOUND", "Game not ready"},
+    {"STAGED_EXECUTABLE_INVALID", "Game not ready"},
+    {"MANIFEST_MISMATCH", "Game not ready"},
     {"TITLE_PROFILE_INVALID", "Title settings needed"},
     {"PACKAGE_REVALIDATION_FAILED", "Package check"},
     {"PACKAGE_BUILD_FAILED", "Build stopped"},
@@ -6194,7 +6199,8 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"WINDOWS_DEFENDER_THREAT", "Blocked by Windows"},
     {"WINDOWS_POLICY_BLOCKED", "Blocked by Windows"},
     {"SPAWN_FAILED", "Build not started"},
-    {"PROCESS_SPAWN_FAILED", "Build not started"},
+    /* The game's own program did not start; the package builder's is SPAWN_FAILED. */
+    {"PROCESS_SPAWN_FAILED", "Game not started"},
     {"DATA_DIR_UNAVAILABLE", "Data folder needed"},
     {"PYTHON_NOT_FOUND", "Build tools needed"},
     {"CLI_NOT_FOUND", "Build tools needed"},
@@ -6209,6 +6215,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
        (package_builder_remove_downloaded_tools). */
     {"PATH_TOO_LONG", "Path too long"},
     {"REMOVE_FAILED", "Not removed"},
+    {"REMOVE_PLAN_FAILED", "Not removed"},
     {"SAVES_ADD_FAILED", "Save not added"},
     {"SAVES_BACKUP_FAILED", "Not backed up"},
     {"SAVES_PICKER_FAILED", "Picker not shown"},
@@ -6229,6 +6236,24 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"EXPERIMENTAL_PROFILE_FAILED", "Not saved"},
     {"HOMEBREW_ALREADY_ADDED", "Already added"},
     {"HOMEBREW_KEPT_COPY_NOT_DELETED", "Not deleted"},
+    /* A picked package or disc image refused by name (player_psn_package_inspect,
+       player_disc_image_expand), where the DISC_ and PBP_ families cover the rest; and every
+       result the conversion worker forwards from nk_psp_status_name (player_psn_package_convert,
+       the homebrew conversion). CANCELLED never opens a card. */
+    {"HOMEBREW_KEY_TAKEN", "Not added"},
+    {"HOMEBREW_FOLDER_UNSUPPORTED", "Not added"},
+    {"HOMEBREW_KERNEL_MODE_UNSUPPORTED", "Package not supported"},
+    {"PSONE_CLASSIC_UNSUPPORTED", "Package not supported"},
+    {"FIRMWARE_OUT_OF_SCOPE", "Package not supported"},
+    {"KEY_REQUIRED", "Package not supported"},
+    {"UNSUPPORTED_SCHEME", "Package not supported"},
+    {"CONTEXT_REQUIRED", "Package not supported"},
+    {"MALFORMED_INPUT", "File damaged"},
+    {"INTEGRITY_FAILURE", "File damaged"},
+    {"DECOMPRESS_FAILURE", "File damaged"},
+    /* The built-in key tables did not load: a defect in the player, as INTERNAL_ERROR. */
+    {"KEY_FILE_INVALID", "Player problem"},
+    {"IO_FAILURE", "Not added"},
     {"FACTORY_RESET_BUSY", "Reset waiting"},
     {"FACTORY_RESET_FAILED", "Reset stopped"},
     {"FACTORY_RESET_UNVERIFIED_ROOT", "Reset refused"},
@@ -6240,6 +6265,8 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"OFFLINE_OR_NETWORK_ERROR", "Download failed"},
     {"HASH_MISMATCH", "Download failed"},
     {"SIZE_MISMATCH", "Download failed"},
+    {"REDIRECT_REJECTED", "Download failed"},
+    {"TRUNCATED_BODY", "Download failed"},
 };
 
 static const struct { const char *prefix; const char *badge; } k_error_badge_families[] = {
@@ -6258,6 +6285,12 @@ const char *player_error_badge(const ErrorState *error) {
             return k_error_badges[i].badge;
         }
     }
+    /* Any other code from the build tools install (the downloader, the CPython bootstrap) is
+       not a download problem: a file could not be written, the list or an archive was refused.
+       The download problems, and the install's own named cards (Disk full, Build tools
+       damaged), are named above. Before the families: an install code such as
+       PYTHON_ARCHIVE_EXTRACT_FAILED or PREREQUISITE_INSTALL_FAILED is an install failure. */
+    if (error->return_view == VIEW_PREREQ_CONSENT) return "Install failed";
     for (size_t i = 0; i < sizeof(k_error_badge_families) / sizeof(k_error_badge_families[0]);
          i++) {
         if (strncmp(error->error_code, k_error_badge_families[i].prefix,
@@ -6265,8 +6298,6 @@ const char *player_error_badge(const ErrorState *error) {
             return k_error_badge_families[i].badge;
         }
     }
-    /* A failed build tools download carries whatever code the downloader named. */
-    if (error->return_view == VIEW_PREREQ_CONSENT) return "Download failed";
     /* The code itself goes to the developer log and the copied details. */
     return "Problem";
 }
@@ -7221,9 +7252,11 @@ void player_launcher_note_presented(PlayerLauncherShown *shown, uint64_t key, ui
     shown->at_ms = now_ms;
 }
 
-/* Copies a boundary reason into the error card. A reason longer than the
- * card's buffer is shortened there and written whole to stderr, so it is
- * never silently lost. */
+/* Copies a boundary reason into the error card. The card holds a whole launcher reason; a
+ * longer one is shortened there and written whole to stderr, so it is never silently lost. */
+_Static_assert(sizeof(((ErrorState *)0)->boundary_text) >=
+                   sizeof(((NkLaunchSession *)0)->last_error),
+               "the error card keeps the launcher's whole reason");
 static void player_set_boundary_text(PlayerApp *app, const char *reason) {
     int n = snprintf(app->last_error.boundary_text,
                      sizeof(app->last_error.boundary_text), "%s", reason);
@@ -7977,10 +8010,16 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
             app,
             err_code,
             err_title,
-            app->launch_session.last_error[0] ? app->launch_session.last_error : "The recompiled game binary or configuration could not be found.",
+            "Nakagawa couldn't get this game ready to start, so it was not started. The details "
+            "say what the launcher found. If they don't help, use Copy details when you report "
+            "it.",
             "Back to library",
             VIEW_LIBRARY
         );
+        /* The launcher's own reason names files and paths: the details and Copy details. */
+        player_set_boundary_text(app, app->launch_session.last_error[0]
+                                          ? app->launch_session.last_error
+                                          : "The recompiled game binary or configuration could not be found.");
         return false;
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_START) {
@@ -8002,10 +8041,15 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
             app,
             "PROCESS_SPAWN_FAILED",
             "Couldn't launch the game",
-            app->launch_session.last_error[0] ? app->launch_session.last_error : "The operating system could not start the game's program.",
+            "Nakagawa couldn't start the game's program, so the game did not run. Try again; if "
+            "it happens again, use Copy details when you report it.",
             "Back to library",
             VIEW_LIBRARY
         );
+        /* The operating system's error and the program's path: the details and Copy details. */
+        player_set_boundary_text(app, app->launch_session.last_error[0]
+                                          ? app->launch_session.last_error
+                                          : "The operating system could not start the game's program.");
         return false;
     }
 
@@ -12907,6 +12951,17 @@ void player_app_wizard_cancel(PlayerApp *app) {
     player_app_set_view(app, VIEW_LIBRARY);
 }
 
+void player_app_wizard_refuse(PlayerApp *app, const char *code, const char *message) {
+    if (!app) return;
+    player_app_wizard_reset_extraction(app);
+    app->wizard.iso_selected = false;
+    snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "%s",
+             message && message[0] ? message : "This file can't be added. Choose another file.");
+    /* The code alone: the sentence can name the file's folder. */
+    player_dev_log_add(app, "setup", "%s: the Setup wizard refused the picked file",
+                       code && code[0] ? code : "ERROR_UNKNOWN");
+}
+
 void player_app_wizard_reset_extraction(PlayerApp *app) {
     if (!app) return;
     app->inspecting_game.assets_staged = false;
@@ -13743,7 +13798,7 @@ void player_app_refuse_homebrew_elsewhere(PlayerApp *app, const PlayerPsnPackage
         player_app_wizard_reset_extraction(app);
         app->wizard.iso_selected = false;
         snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                 "HOMEBREW_ALREADY_ADDED: %.120s was added before from another folder.", title);
+                 "%.120s was added before from another folder.", title);
         back = VIEW_SETUP_WIZARD;
     }
     player_app_set_pick_again_error(app, "HOMEBREW_ALREADY_ADDED",
