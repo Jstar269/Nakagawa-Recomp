@@ -367,11 +367,13 @@ _LOOKALIKE_FIXTURE = """\
 #define NID_INDEX1 0x66666666u
 #define NID_LOOPED 0x67777777u
 #define NID_CHECKED 0x68888888u
+#define NID_CLOBBERED 0x69999999u
 static int failures;
 static void expect(int ok, const char *what) { if (!ok) failures++; (void)what; }
 static uint32_t call(uint32_t nid) { CpuState cpu; return sr_syscall(&cpu, nid); }
 static uint32_t discard(uint32_t nid) { CpuState cpu; (void)sr_syscall(&cpu, nid); return 0u; }
 static uint32_t keep(uint32_t nid) { CpuState cpu; uint32_t r = sr_syscall(&cpu, nid); return r; }
+static uint32_t clobber(uint32_t nid) { CpuState cpu; uint32_t r = sr_syscall(&cpu, nid); r = 0u; return r; }
 static const uint32_t s_ids[] = { NID_INDEX0, NID_INDEX1 };
 static const uint32_t s_loop[] = { NID_LOOPED };
 static void test_overwritten(void) { uint32_t r = call(NID_OVERWRITTEN); r = call(NID_OTHER); expect(r == 0u, "x"); }
@@ -380,9 +382,10 @@ static void test_uncalled(void) { expect(call(NID_UNCALLED) == 0u, "x"); }
 static void test_const_index(void) { expect(call(s_ids[0]) == 0u, "x"); }
 static void test_loop_index(void) { for (int i = 0; i < 1; i++) expect(call(s_loop[i]) == 0u, "x"); }
 static void test_checked(void) { expect(keep(NID_CHECKED) == 0u, "x"); }
+static void test_clobbered(void) { expect(clobber(NID_CLOBBERED) == 0u, "x"); }
 int main(void) {
     (void)test_uncalled;
-    test_overwritten(); test_discarded(); test_const_index(); test_loop_index(); test_checked();
+    test_overwritten(); test_discarded(); test_const_index(); test_loop_index(); test_checked(); test_clobbered();
     return failures != 0;
 }
 """
@@ -583,6 +586,7 @@ class RegistrySelftestCitationTests(unittest.TestCase):
             ("test_const_index", 0x66666666, "unverified"),
             ("test_loop_index", 0x67777777, "unverified"),
             ("test_checked", 0x68888888, "synthetic"),
+            ("test_clobbered", 0x69999999, "unverified"),
         ):
             with self.subTest(function=function, nid=hex(nid)):
                 key = f"0x{nid:08x}"
@@ -594,13 +598,15 @@ class RegistrySelftestCitationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "tests" / "native").mkdir(parents=True)
-            for name in ("skip", "build"):
+            for name in ("skip", "echo", "build"):
                 (root / "tests" / "native" / f"{name}_selftest.c").write_text("int main(void) { return 0; }\n",
                                                                               encoding="utf-8")
             (root / "Makefile").write_text(
                 "COMPILE = $(CC) -o $@\n"
                 "skip-selftest: tests/native/skip_selftest.c\n"
                 "\t@echo SKIP compiler unavailable\n"
+                "echo-selftest: tests/native/echo_selftest.c\n"
+                "\t@echo SKIP gcc unavailable, not running $(CC)\n"
                 "build-selftest: tests/native/build_selftest.c\n"
                 "\t$(COMPILE) $<\n",
                 encoding="utf-8",

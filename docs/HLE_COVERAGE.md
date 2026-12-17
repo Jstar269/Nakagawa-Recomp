@@ -56,9 +56,10 @@ the rows with those dispositions.
   routes to that handler. A NID read from a table counts only through a literal index. The call
   has to sit in the checked argument of a `CHECK` or `expect` assertion (or a helper that passes it
   to one), or store its result in a variable that the first such argument reads, with no assignment
-  to the variable in between. A Makefile rule whose recipe invokes a compiler, directly or through a
-  variable, must name the file, directly or through the variables it reads, and a target whose name
-  contains `selftest` and that has a recipe must reach that rule through prerequisites. A
+  to the variable in between. A Makefile rule whose recipe runs a compiler as a command (a compiler
+  named in an `echo` is not run), directly or through a variable, must name the file, directly or
+  through the variables it reads, and a target whose name contains `selftest` and that has a
+  recipe must reach that rule through prerequisites. A
   registration table, a call no assertion checks, an overwritten or dropped result, an unrelated
   function, another NID of the same handler, an unused variable, a recipe that only echoes and a
   comment earn nothing. The ledger does not judge what an assertion compares, does not follow a NID

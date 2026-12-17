@@ -526,12 +526,31 @@ def _make_selftest_rules(variables: dict[str, list[str]], rules: list[_MakeRule]
     return reached
 
 
+def _recipe_runs_compiler(recipe: list[str], compilers: set[str]) -> bool:
+    """Whether a recipe runs a compiler: one of its commands starts with a compiler name, or with
+    a variable that holds one (`$(CC) ...`, `$(COMPILE) ...`), after the `@ - +` prefixes and any
+    leading `NAME=value` words. A compiler named in the text of an `echo` (`@echo SKIP gcc
+    unavailable`) is not run."""
+    text = re.sub(r"\\\n[ \t]*", " ", "\n".join(recipe))
+    for command in re.split(r"&&|\|\||[;|\n]", text):
+        words = re.sub(r"^[@+\-\s]+", "", command).split()
+        while words and re.fullmatch(r"[A-Za-z_]\w*=\S*", words[0]):
+            words.pop(0)
+        if not words:
+            continue
+        word = words[0]
+        whole = _MAKE_WHOLE_REFERENCE_RE.fullmatch(word)
+        if _MAKE_COMPILER_RE.fullmatch(word) or (whole is not None and whole.group("name") in compilers):
+            return True
+    return False
+
+
 def built_native_selftests(root: Path = ROOT) -> frozenset[str]:
     """The `tests/native` selftest sources that exist and that a selftest target builds.
 
     The build text is the root Makefile with its `mk/*.mk` fragments inlined
-    (`makefile_text.read_makefile`). A source counts when a rule whose recipe invokes a compiler names it in its
-    prerequisites or recipe, directly or through the variables those read, and a selftest target
+    (`makefile_text.read_makefile`). A source counts when a rule whose recipe runs a compiler as a command
+    names it in its prerequisites or recipe, directly or through the variables those read, and a selftest target
     (`_make_selftest_rules`) reaches that rule. A name in a comment, or in a variable no such
     rule reads, does not count, so a moved, deleted, never-built or orphaned file is not
     evidence. A selftest that only a `tools/test_*.py` module compiles counts through that
@@ -545,11 +564,7 @@ def built_native_selftests(root: Path = ROOT) -> frozenset[str]:
         rule = rules[index]
         # A recipe that never invokes a compiler, directly or through a variable (an echo, a
         # skip), builds nothing.
-        recipe = "\n".join(rule.recipe)
-        if rule.recipe and (
-            _MAKE_COMPILER_RE.search(recipe)
-            or {m.group("name") for m in _MAKE_REFERENCE_RE.finditer(recipe)} & compilers
-        ):
+        if rule.recipe and _recipe_runs_compiler(rule.recipe, compilers):
             read = "\n".join([rule.prerequisites, *rule.recipe])
             reads.append((read, {m.group("name") for m in _MAKE_REFERENCE_RE.finditer(read)}))
     built: set[str] = set()
@@ -653,6 +668,21 @@ def _asserted(code: str, start: int, end: int, stop: int, assertions: list[tuple
     return bool(reads) and changed.search(code, end, reads[0][0]) is None
 
 
+def _returns_stored_result(body: str, ret: int, name: str, call: str) -> bool:
+    """Whether the `return name;` at `body[ret]` hands back the result a forwarding `call` stored in
+    `name`: the last such store comes before it, and `name` is not assigned again, incremented
+    or handed out by address in between (`r = sr_syscall(...); r = 0u; return r;`)."""
+    quoted = re.escape(name)
+    stores = list(re.finditer(r"\b" + quoted + r"[ \t\r\n]*=[^=;]*\b" + call, body[:ret]))
+    if not stores:
+        return False
+    changed = re.compile(
+        r"\b" + quoted + r"[ \t\r\n]*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)|(?:\+\+|--)[ \t\r\n]*" + quoted + r"\b|&[ \t]*"
+        + quoted + r"\b"
+    )
+    return changed.search(body, stores[-1].end(), ret) is None
+
+
 def _result_forwarders(code: str, functions: list[hle_manifest.SelftestFunction]) -> set[str]:
     """`sr_syscall` and each function whose body returns a dispatch's result, found to a fixed point.
 
@@ -672,8 +702,7 @@ def _result_forwarders(code: str, functions: list[hle_manifest.SelftestFunction]
                 expr = ret.group("expr")
                 value = re.fullmatch(r"[ \t\r\n]*(?:\([ \t]*[A-Za-z_]\w*[ \t]*\)[ \t]*)?([A-Za-z_]\w*)[ \t\r\n]*", expr)
                 if re.search(r"\b" + call, expr) or (
-                    value is not None
-                    and re.search(r"\b" + re.escape(value.group(1)) + r"[ \t\r\n]*=[^=;]*\b" + call, body[: ret.start()])
+                    value is not None and _returns_stored_result(body, ret.start(), value.group(1), call)
                 ):
                     forwarding.add(f.name)
                     changed = True
@@ -1184,9 +1213,10 @@ def render_markdown(ledger: dict) -> str:
         "  routes to that handler. A NID read from a table counts only through a literal index. The call",
         "  has to sit in the checked argument of a `CHECK` or `expect` assertion (or a helper that passes it",
         "  to one), or store its result in a variable that the first such argument reads, with no assignment",
-        "  to the variable in between. A Makefile rule whose recipe invokes a compiler, directly or through a",
-        "  variable, must name the file, directly or through the variables it reads, and a target whose name",
-        "  contains `selftest` and that has a recipe must reach that rule through prerequisites. A",
+        "  to the variable in between. A Makefile rule whose recipe runs a compiler as a command (a compiler",
+        "  named in an `echo` is not run), directly or through a variable, must name the file, directly or",
+        "  through the variables it reads, and a target whose name contains `selftest` and that has a",
+        "  recipe must reach that rule through prerequisites. A",
         "  registration table, a call no assertion checks, an overwritten or dropped result, an unrelated",
         "  function, another NID of the same handler, an unused variable, a recipe that only echoes and a",
         "  comment earn nothing. The ledger does not judge what an assertion compares, does not follow a NID",
