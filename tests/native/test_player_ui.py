@@ -10241,6 +10241,52 @@ class NativePlayerUiTests(unittest.TestCase):
                          ("2", self.TITLE_ANDROID), "Back returns to the button")
         self.assertEqual(frames[-1]["view"], frames[0]["view"], "nothing was built")
 
+    def test_build_for_android_drops_a_late_apk_reply_from_a_closed_dialog(self) -> None:
+        """#4736: Choose APK is asked, the dialog is left and opened again, and only then does the
+        picker answer. The reply belongs to the dialog that asked, so the new dialog is not given
+        an APK: Choose APK keeps the focus and the log names the dropped reply.
+        Failing before: any APK reply filled whichever dialog was open, and Build took the focus."""
+        apk = str(ROOT / "build" / "synthetic-late-nakagawa.apk")
+        to_android = ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300",
+                      "KEY_DOWN", "WAIT_MS=80", "KEY_DOWN", "WAIT_MS=80")
+        run = self.run_player(
+            "library", (*to_android, "KEY_RETURN", "WAIT_MS=200",  # the dialog opens
+                        "KEY_RETURN", "WAIT_MS=200",               # Choose APK: no answer yet
+                        "KEY_ESCAPE", "WAIT_MS=200",               # the dialog closes
+                        "KEY_RETURN", "WAIT_MS=200",               # a new dialog opens
+                        f"PICK_FILE={apk}", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=200"),
+            wait_background=True, library_titles=1, timeout=120.0)
+        self.assert_next_ui_active(str(run["stdout"]))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        dialog = [frame for frame in frames if frame["next_route"] == self.ROUTE_ANDROID]
+        self.assertGreater(len(dialog), 2, "the dialog opened twice")
+        self.assertIn("pick_file answered", str(run["stdout"]), "the picker answered")
+        self.assertIn("PICK_DROPPED: a late APK file picker reply was not used", str(run["stderr"]))
+        self.assertNotIn(self.ANDROID_BUILD, [frame["next_focus"] for frame in dialog],
+                         "the late reply gave a dialog it was not asked for an APK")
+        self.assertEqual(dialog[-1]["next_focus"], self.ANDROID_CHOOSE)
+
+    def test_a_late_disc_picker_reply_is_dropped_after_the_player_moved_on(self) -> None:
+        """#4735: Add disc (O) asks for the picker, the player then opens a game's page, and only
+        then does the picker answer. The reply is dropped: no disc card, error or import opens
+        over the game's page, and the log names it.
+        Failing before: the reply was inspected as it came, opening its card on that page."""
+        iso = str(ROOT / "build" / "synthetic-late-disc.iso")
+        run = self.run_player(
+            "library", ("WAIT_MS=1000", "KEY_O", "WAIT_MS=200",     # the picker is asked for
+                        "KEY_RETURN", "WAIT_MS=300",                # a game's page opens
+                        f"PICK_FILE={iso}", "WAIT_MS=400"),
+            wait_background=True, library_titles=1, timeout=120.0)
+        self.assert_next_ui_active(str(run["stdout"]))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn("pick_file answered", str(run["stdout"]), "the picker answered")
+        self.assertIn("PICK_DROPPED: a late disc picker reply was not used", str(run["stderr"]))
+        self.assertNotIn("pick_taken what=disc", str(run["stdout"]), "the reply was not taken")
+        self.assertEqual((frames[-1]["next_route"], frames[-1]["view"]), ("2", "library"),
+                         "the game's page stays as it was")
+
     # The title page's ENHANCEMENTS card (player_ui_nk.h), as the frame records print them.
     TITLE_PLAY_MODE = str(0x200A)
     TITLE_PLAY_OPTIONS = str(0x200B)
