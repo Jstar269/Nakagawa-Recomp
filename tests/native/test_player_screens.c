@@ -5502,24 +5502,74 @@ static void test_settings_pages(void) {
               strstr(dump, "also allows later versions;") != NULL,
           "the notices list the downloaded tools and the program's licence: GNU GPL version 3, "
           "with later versions allowed only for its own code");
-    /* The About page's licence card (maintainer decision 2026-11-19): the program is GNU GPL
-       version 3, since two included parts are version 3 only; Nakagawa's own code also
-       allows later versions. The page fits the 1280 x 720 design size without scrolling. */
+    /* The About page's licence card: the program is GNU GPL version 3. The maintainer decided on
+       2026-12-16 (#4754) that the detail (two included parts are version 3 only, Nakagawa's own
+       code also allows later versions) lives in the linked notices and NOTICE.md, not on the
+       card. The page fits the 1280 x 720 design size without scrolling. */
     {
         NkUi *ui = NULL;
         NkUiScrollState body;
         CHECK(flow_case_fits(FLOW_PAGE_ABOUT, 1280, 720, dump, sizeof(dump)) &&
                   strstr(dump, "\"GNU GPL version 3\"") != NULL &&
-                  strstr(dump, "version 3 only.") != NULL &&
+                  strstr(dump, "Free and open source.") != NULL &&
+                  strstr(dump, "licences.") != NULL &&
                   strstr(dump, "GPL-3.0-or-later") == NULL,
-              "the About licence card says GNU GPL version 3 and that two included parts are "
-              "version 3 only");
+              "the About licence card says GNU GPL version 3, free and open source, and that "
+              "third-party parts keep their own licences");
         (void)flow_case_layout(FLOW_PAGE_ABOUT, 1280, 720, &ui);
         CHECK(ui != NULL && nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000020u),
                                                &body) &&
                   body.max_offset <= 0.0f,
               "the About page fits a 1280 x 720 window at 100% text without scrolling");
         if (ui != NULL) nk_ui_destroy(ui);
+    }
+    /* #4754: the licence and credits cards are as tall as their own words. Neither leaves
+       more than its bottom padding (18 px, with a pixel of rounding) under its last line, so the
+       credits card is never half empty beside the licence card, at the window sizes the
+       launcher is laid out at and at every text size. */
+    {
+        static const struct { int w; int h; } sizes[] = {
+            {1280, 720}, {960, 540}, {1366, 705}, {853, 480}
+        };
+        static const struct { NkUiId card; NkUiId last; const char *name; } cards[] = {
+            {NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000029u), PLAYER_UI_ID_ABOUT_NOTICES, "licence"},
+            {NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x00002Au), 0x500003F0u, "credits"}
+        };
+        int saved = g_flow_text_size_pct;
+        for (int pct = 90; pct <= 150; pct += (pct == 90 ? 10 : 25)) {
+            g_flow_text_size_pct = pct;
+            for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+                NkUiViewport viewport = launcher_viewport(sizes[z].w, sizes[z].h, 1.0f);
+                float density = nk_ui_scale_for_viewport(&viewport).density;
+                NkUi *ui = NULL;
+                const NkUiDrawList *draw = flow_case_layout(FLOW_PAGE_ABOUT, sizes[z].w,
+                                                            sizes[z].h, &ui);
+                for (size_t c = 0u; c < sizeof(cards) / sizeof(cards[0]); ++c) {
+                    int card_bottom = -1;
+                    int last_bottom = -1;
+                    for (uint32_t k = 0u; draw != NULL && k < draw->ncmd; ++k) {
+                        const NkUiDrawCmd *cmd = &draw->cmd[k];
+                        if (cmd->element_id == cards[c].card && cmd->bounds[3] > card_bottom) {
+                            card_bottom = cmd->bounds[3];
+                        }
+                        if (cmd->element_id == cards[c].last && cmd->bounds[3] > last_bottom) {
+                            last_bottom = cmd->bounds[3];
+                        }
+                    }
+                    CHECK(card_bottom > 0 && last_bottom > 0 &&
+                              (float)(card_bottom - last_bottom) <= 19.0f * density,
+                          "each About card ends where its own words end");
+                    if (card_bottom <= 0 || last_bottom <= 0 ||
+                        (float)(card_bottom - last_bottom) > 19.0f * density) {
+                        fprintf(stderr, "About %s card %dx%d at %d%%: card bottom %d, last line %d\n",
+                                cards[c].name, sizes[z].w, sizes[z].h, pct, card_bottom,
+                                last_bottom);
+                    }
+                }
+                if (ui != NULL) nk_ui_destroy(ui);
+            }
+        }
+        g_flow_text_size_pct = saved;
     }
     for (size_t i = 0u; i < sizeof(pages) / sizeof(pages[0]); ++i) {
         CHECK(flow_case_fits(pages[i], 960, 540, dump, sizeof(dump)),
