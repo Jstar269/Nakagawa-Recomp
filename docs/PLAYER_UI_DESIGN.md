@@ -109,7 +109,7 @@ letter-spacing (it follows every character).
 | `BODY` | Geist | 15 / 22 | 0 | running text |
 | `BODY_S` | Geist | 14 / 21 | 0 | card paragraphs |
 | `CAPTION` | Geist | 13 / 19 | 0 | hints, counts, notes |
-| `FOOTNOTE` | Geist, `dim` | 12 / 16 | 0 | sources and fine print |
+| `FOOTNOTE` | Geist | 12 / 16 | 0 | sources and fine print. Use `muted` on panels, including the in-game overlay, and `paper` over waves |
 | `LABEL` | Geist Mono Medium, caps | 12 / 16 | 0.08em | buttons, prompts, tabs |
 | `LABEL_L` | Geist Mono Medium, caps | 14 / 18 | 0.12em | the large primary button |
 | `LABEL_S` | Geist Mono Medium, caps | 11 / 14 | 0.06em | chips, card meta rows |
@@ -456,8 +456,10 @@ FIND, beside it, opens the find box; so do the screen's Options action (the pad'
 hardware keyboard, "/" or Ctrl+F. The box takes TEST THIS PC's room: a field showing what is typed ("Type a name or
 disc ID" until then) and, 4 px under it, the player's shared on-screen keyboard (`src/player/ui/ui_keyboard.c`, the
 nickname editor's too). Its keys are small controls (34 px at 100% text) in rows 4 px apart, the last 8 px below
-the others: digits, three QWERTY rows with `'`, `,`, `.` and `-`, a row of symbols, and SHIFT, SPACE, DELETE, CANCEL
-and DONE. The letters are lower case until SHIFT, which also gives the other keys a second character
+the others: digits, three QWERTY rows with `'`, `,`, `.` and `-`, a row of symbols, and SHIFT, SPACE, DELETE, PASTE,
+CANCEL and DONE. PASTE, and Ctrl+V (Cmd+V on a Mac) from a hardware keyboard, paste the clipboard's text through the
+box's own filter and limit, never cutting a character in half; when some of it was left out, or nothing could be
+pasted, a line under the box says so (#4542). The letters are lower case until SHIFT, which also gives the other keys a second character
 (`$ % ^ = / \ ; " | ~` on the digits, `:` on `'`, ``< > ` `` on `, . -`, `[ ] { }` on `( ) _ +`), so the two layers
 type every printable ASCII character, as a RetroAchievements password may need. The field is a key's height, so a row of cards still fits under
 the box at 1280 x 720; with larger text the grid scrolls under it.
@@ -749,10 +751,11 @@ in the dialog card the wizard and error screens use, 820 px wide. A status pill 
 `info`, CAN'T PLAY YET or NOT ON THE LIST YET `error`) with the disc ID and YOUR DISC (or BETA / UNOFFICIAL) tags; the game's name in
 `TITLE` ("PSP game" when the disc has none); one `BODY` lead saying what Nakagawa can do with it; then the checks in an
 inset box, one row each: the status word in its colour (132 px), what was checked (124 px), and the sentence in
-`muted`, two lines of it from a 680 px tall window and one below that. Every row is a player sentence from
-`player_preflight_plain_message`, never the developer message, which stays in the log. Only a check that keeps the disc
-out of the library is `error`; anything still to do (not built yet, PSP fonts missing) is `warning`, so nothing red
-sits beside ADD TO LIBRARY. A disc this version cannot use is not offered to the library: its reason replaces the
+`muted`, two lines of it from a 680 px tall window and one below that. Verify allows two lines from 720 px.
+On both screens, NOT BUILT YET, CHECKED LATER and missing or stand-in fonts use `muted`. Fonts shows the game
+page's short note. Settings > PSP fonts keeps the full list. A check the player can act on, such as an unreadable
+font import, uses `warning`. Only a check that keeps the disc out of the library uses `error`.
+A disc this version cannot use is not offered to the library: its reason replaces the
 lead's second line and the card offers CHOOSE ANOTHER DISC and BACK. While the disc is read, the card shows its path,
 an indeterminate bar and CANCEL. The whole card fits the 960 x 540 minimum window.
 
@@ -1161,9 +1164,9 @@ wording, do not exist yet.
 
 ## Accessibility
 
-- Text contrast is at least 4.5:1 for everything except `dim`, which is reserved for disabled controls and
-  footnotes; over the brightest wave point muted and error text stay at 4.6:1. The measured pairs and the places
-  `dim` falls short are under [Contrast](#contrast).
+- Aim for 4.5:1 for small text. Over the brightest wave, `muted` reaches 4.6:1 in Standard and 4.2:1 in the
+  Wave theme. Love All uses `paper` for its credits note to meet the target in both. See [Contrast](#contrast)
+  for the Standard theme's measured pairs and known shortfalls.
 - Focus ring 7.2:1 on the ground, at least 6.1:1 on any surface, 4.4:1 over the brightest wave point and 3.7:1 on
   the scrim over a white game frame; high-contrast focus for any background, from Settings > Accessibility or a
   Windows contrast theme.
@@ -1307,8 +1310,12 @@ until one is settled the record lists the code as it is.
 
 ## Token record
 
-The block below is the machine-readable form of this page's tokens. `PlayerUiDesignTokenTests` in
-`tests/native/test_player_ui.py` reads it and checks that:
+Each screen chooses its text colours. The native tests inspect the colours in the text draw commands.
+`test_player_screens.c` checks the locked achievement description, the overflow note and the Love All credits
+note in both launcher themes. `test_overlay_screens.c` checks the empty VRAM picture's caption.
+
+`PlayerUiDesignTokenTests` in `tests/native/test_player_ui.py` reads source text and the token record below.
+It calculates contrast for the listed pairs and checks that:
 
 - every `NkUiTheme` field is under `colours` with its value in `g_n1_theme` (`src/ui/nk_ui_theme.c`), and the
   Colour table above agrees;
@@ -1508,8 +1515,8 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"name": "hc_keyline", "colour": "hc_keyline_black", "role": "the high-contrast ring's keylines"}
   ],
   "pairs": [
-    {"text": "paper", "on": "ground", "kind": "text", "roles": ["DISPLAY", "TITLE_XL", "BODY", "DATA", "LABEL"], "where": "screen names and text on the page; secondary button labels (nk_ui_button_text_rgba); text in ground boxes (scr_error.c details, scr_form.c wizard boxes)"},
-    {"text": "paper", "on": "wave_limit", "kind": "text", "roles": ["DISPLAY", "TITLE_XL", "BODY", "DATA", "LABEL"], "where": "the same text on the page over the waves or backdrop"},
+    {"text": "paper", "on": "ground", "kind": "text", "roles": ["DISPLAY", "TITLE_XL", "BODY", "DATA", "LABEL", "FOOTNOTE"], "where": "screen names and text on the page; Love All's credits note (scr_love_all.c); secondary button labels (nk_ui_button_text_rgba); text in ground boxes (scr_error.c details, scr_form.c wizard boxes)"},
+    {"text": "paper", "on": "wave_limit", "kind": "text", "roles": ["DISPLAY", "TITLE_XL", "BODY", "DATA", "LABEL", "FOOTNOTE"], "where": "the same text on the page over the waves or backdrop"},
     {"text": "muted", "on": "ground", "kind": "text", "roles": ["BODY_S", "CAPTION", "EYEBROW", "DATA", "LABEL"], "where": "captions and eyebrows on the page; tab labels (nk_ui_section_tabs); option chips and stepper values (scr_settings.c); details and file lists in ground boxes"},
     {"text": "muted", "on": "wave_limit", "kind": "text", "roles": ["CAPTION", "EYEBROW", "LABEL"], "where": "captions, eyebrows and tab labels on the page over the waves or backdrop"},
     {"text": "dim", "on": "ground", "kind": "text", "roles": ["FOOTNOTE", "CAPTION", "DATA", "LABEL"], "where": "About's source commit and data folder (scr_about.c); the update link and the copied file in ground boxes (scr_settings.c, scr_wizard.c); disabled button labels (nk_ui_button_text_rgba); a dimmed row's chips and arrows (scr_settings.c)"},

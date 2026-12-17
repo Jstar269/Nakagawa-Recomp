@@ -2035,7 +2035,7 @@ static atomic_uint s_enh_slow_rate;   /* updates in the last second while slowed
  * on. Without a line that asks for pad=late (Authentic, or Enhanced or Ace without the key or
  * with pad=off) it returns at once and nothing is planned, held, refreshed or measured. With
  * pad=late the plan measures every update: from the end of the boundary to its thread's first
- * VBLANK wait (sr_enhancement_update_waits, from the scheduler), and it may hold
+ * VBLANK wait (sr_enhancement_update_waits, from the scheduler or display handler), and it may hold
  * the thread in an ordinary delay, so the title's other threads run as they would while it
  * waits for the VBLANK, and when the delay ends the window is pumped and the newest pad sample,
  * which no read has been handed yet, takes the host's input of that moment.
@@ -2064,10 +2064,14 @@ static int pad_refresh_possible(void) {
 static int pad_refresh_live(void) {
     if (!pad_refresh_possible()) return 0;
     const uint64_t polled_before = gui_input_poll_ns();
+    const uint64_t pauses_before = sched_pause_count();
     gui_pump();
     /* Only a pump that polled the host input has anything to refresh with: the GDI window reads
      * its keys when it presents, not here. */
     if (gui_input_poll_ns() == polled_before) return 0;
+    /* A pause inside this very pump (a window hold, #4335, counts as one): its input is from after
+     * the pause, so the sample keeps what the VBLANK latched, as for a pause during the hold. */
+    if (sched_pause_count() != pauses_before) return 0;
     /* The pump can take a pause request (gui.c): the sample is then left as the VBLANK latched
      * it, as sr_ctrl_sample commits none at a pause request. Then every gate again on the
      * buttons the pump read. */

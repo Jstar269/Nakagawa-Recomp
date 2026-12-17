@@ -18,6 +18,7 @@
 #include "player_state.h"
 #include "setup_staging.h"
 #include "../ui/nk_ui_text.h"
+#include "../rt/recomp.h"
 #include "ace.h"
 #include "texrepl.h"
 #include "nk_font.h"
@@ -5991,6 +5992,7 @@ void player_app_set_error(PlayerApp *app, const char *code, const char *title, c
     app->last_error.details[0] = '\0';
     snprintf(app->last_error.recovery_action_label, sizeof(app->last_error.recovery_action_label), "%s", recovery_label ? recovery_label : "Back to library");
     app->last_error.return_view = return_view;
+    app->last_error.pick_again = false;
     app->last_error.failed_stage[0] = '\0';
     app->last_error.boundary_text[0] = '\0';
     app->last_error.log_file_path[0] = '\0';
@@ -6008,6 +6010,13 @@ void player_app_set_error(PlayerApp *app, const char *code, const char *title, c
     app->active_view = VIEW_ERROR;
     player_dev_log_add(app, "error", "%s: %s", app->last_error.error_code,
                        app->last_error.title);
+}
+
+void player_app_set_pick_again_error(PlayerApp *app, const char *code, const char *title,
+                                     const char *message, PlayerView return_view) {
+    if (!app) return;
+    player_app_set_error(app, code, title, message, "Choose another disc", return_view);
+    app->last_error.pick_again = true;
 }
 
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
@@ -6171,12 +6180,18 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"RUNTIME_START_TIMEOUT", "Game didn't start"},
     {"TITLE_DATA_MISSING", "Game data needed"},
     {"RUNTIME_PACKAGE_NOT_READY", "Game not ready"},
+    /* Preparing the launch stopped (player_app_launch_finish): the card leads with a sentence,
+       and the launcher's own reason goes to the details. */
+    {"RUNTIME_NOT_FOUND", "Game not ready"},
+    {"STAGED_EXECUTABLE_INVALID", "Game not ready"},
+    {"MANIFEST_MISMATCH", "Game not ready"},
     {"TITLE_PROFILE_INVALID", "Title settings needed"},
     {"PACKAGE_REVALIDATION_FAILED", "Package check"},
     {"PACKAGE_BUILD_FAILED", "Build stopped"},
     {"PACKAGE_BUILD_REFUSED", "Build not started"},
     {"STICK_IN_USE", "Memory Stick in use"},
     {"HOMEBREW_FOLDER_TAKEN", "Homebrew folder in use"},
+    {"MEMSTICK_ROOT_REFUSED", "Save folder needed"},
     {"SAVES_NOT_MOVED", "Saves not moved"},
     {"PACKAGE_BUILD_IN_PROGRESS", "Build running"},
     {"PACKAGE_DISK_FULL", "Disk full"},
@@ -6184,7 +6199,8 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"WINDOWS_DEFENDER_THREAT", "Blocked by Windows"},
     {"WINDOWS_POLICY_BLOCKED", "Blocked by Windows"},
     {"SPAWN_FAILED", "Build not started"},
-    {"PROCESS_SPAWN_FAILED", "Build not started"},
+    /* The game's own program did not start; the package builder's is SPAWN_FAILED. */
+    {"PROCESS_SPAWN_FAILED", "Game not started"},
     {"DATA_DIR_UNAVAILABLE", "Data folder needed"},
     {"PYTHON_NOT_FOUND", "Build tools needed"},
     {"CLI_NOT_FOUND", "Build tools needed"},
@@ -6201,6 +6217,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
        (package_builder_remove_downloaded_tools). */
     {"PATH_TOO_LONG", "Path too long"},
     {"REMOVE_FAILED", "Not removed"},
+    {"REMOVE_PLAN_FAILED", "Not removed"},
     {"SAVES_ADD_FAILED", "Save not added"},
     {"SAVES_BACKUP_FAILED", "Not backed up"},
     {"SAVES_PICKER_FAILED", "Picker not shown"},
@@ -6221,6 +6238,24 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"EXPERIMENTAL_PROFILE_FAILED", "Not saved"},
     {"HOMEBREW_ALREADY_ADDED", "Already added"},
     {"HOMEBREW_KEPT_COPY_NOT_DELETED", "Not deleted"},
+    /* A picked package or disc image refused by name (player_psn_package_inspect,
+       player_disc_image_expand), where the DISC_ and PBP_ families cover the rest; and every
+       result the conversion worker forwards from nk_psp_status_name (player_psn_package_convert,
+       the homebrew conversion). CANCELLED never opens a card. */
+    {"HOMEBREW_KEY_TAKEN", "Not added"},
+    {"HOMEBREW_FOLDER_UNSUPPORTED", "Not added"},
+    {"HOMEBREW_KERNEL_MODE_UNSUPPORTED", "Package not supported"},
+    {"PSONE_CLASSIC_UNSUPPORTED", "Package not supported"},
+    {"FIRMWARE_OUT_OF_SCOPE", "Package not supported"},
+    {"KEY_REQUIRED", "Package not supported"},
+    {"UNSUPPORTED_SCHEME", "Package not supported"},
+    {"CONTEXT_REQUIRED", "Package not supported"},
+    {"MALFORMED_INPUT", "File damaged"},
+    {"INTEGRITY_FAILURE", "File damaged"},
+    {"DECOMPRESS_FAILURE", "File damaged"},
+    /* The built-in key tables did not load: a defect in the player, as INTERNAL_ERROR. */
+    {"KEY_FILE_INVALID", "Player problem"},
+    {"IO_FAILURE", "Not added"},
     {"FACTORY_RESET_BUSY", "Reset waiting"},
     {"FACTORY_RESET_FAILED", "Reset stopped"},
     {"FACTORY_RESET_UNVERIFIED_ROOT", "Reset refused"},
@@ -6232,6 +6267,8 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"OFFLINE_OR_NETWORK_ERROR", "Download failed"},
     {"HASH_MISMATCH", "Download failed"},
     {"SIZE_MISMATCH", "Download failed"},
+    {"REDIRECT_REJECTED", "Download failed"},
+    {"TRUNCATED_BODY", "Download failed"},
 };
 
 static const struct { const char *prefix; const char *badge; } k_error_badge_families[] = {
@@ -6250,6 +6287,12 @@ const char *player_error_badge(const ErrorState *error) {
             return k_error_badges[i].badge;
         }
     }
+    /* Any other code from the build tools install (the downloader, the CPython bootstrap) is
+       not a download problem: a file could not be written, the list or an archive was refused.
+       The download problems, and the install's own named cards (Disk full, Build tools
+       damaged), are named above. Before the families: an install code such as
+       PYTHON_ARCHIVE_EXTRACT_FAILED or PREREQUISITE_INSTALL_FAILED is an install failure. */
+    if (error->return_view == VIEW_PREREQ_CONSENT) return "Install failed";
     for (size_t i = 0; i < sizeof(k_error_badge_families) / sizeof(k_error_badge_families[0]);
          i++) {
         if (strncmp(error->error_code, k_error_badge_families[i].prefix,
@@ -6257,8 +6300,6 @@ const char *player_error_badge(const ErrorState *error) {
             return k_error_badge_families[i].badge;
         }
     }
-    /* A failed build tools download carries whatever code the downloader named. */
-    if (error->return_view == VIEW_PREREQ_CONSENT) return "Download failed";
     /* The code itself goes to the developer log and the copied details. */
     return "Problem";
 }
@@ -7213,9 +7254,11 @@ void player_launcher_note_presented(PlayerLauncherShown *shown, uint64_t key, ui
     shown->at_ms = now_ms;
 }
 
-/* Copies a boundary reason into the error card. A reason longer than the
- * card's buffer is shortened there and written whole to stderr, so it is
- * never silently lost. */
+/* Copies a boundary reason into the error card. The card holds a whole launcher reason; a
+ * longer one is shortened there and written whole to stderr, so it is never silently lost. */
+_Static_assert(sizeof(((ErrorState *)0)->boundary_text) >=
+                   sizeof(((NkLaunchSession *)0)->last_error),
+               "the error card keeps the launcher's whole reason");
 static void player_set_boundary_text(PlayerApp *app, const char *reason) {
     int n = snprintf(app->last_error.boundary_text,
                      sizeof(app->last_error.boundary_text), "%s", reason);
@@ -7403,6 +7446,148 @@ bool player_app_android_package_available(const PlayerApp *app, const GameRecord
     return nk_platform_android_package_inbox() && app && !app->build_session.is_building &&
            player_app_data_root(app, root, sizeof(root)) &&
            player_android_package_inbox(root, game) != NULL;
+}
+
+/* Whether adding this game's disc image again, after Remove, makes the library entry this
+ * check judged the inbox for: the same disc key (with the game's own entry gone, a disc
+ * an older entry kept under its v1 key is keyed again by the image), the same catalog
+ * title, and an executable and disc revision that Import's identity check reads the same
+ * way (an empty value skips that check, so it can only accept more). */
+static bool player_android_readd_matches(const GameRecord *game) {
+    IsoInspectResult inspected;
+    if (!iso_inspect_file(game->iso_path, &inspected) || !inspected.success ||
+        !inspected.is_supported) return false;
+    (void)iso_inspect_result_for_library(&inspected, NULL, 0);
+    const char *exe = inspected.executables.selected_path;
+    return strcmp(inspected.disc_id, game->disc_id) == 0 &&
+           strcmp(inspected.matched_title_id, game->title_id) == 0 &&
+           (!exe[0] || strcmp(exe, game->selected_executable) == 0) &&
+           (!inspected.disc_version[0] ||
+            strcmp(inspected.disc_version, game->disc_version) == 0);
+}
+
+/* THE RULE for the inbox notice (#4498). The page may tell a player to remove an
+ * installed package only when every fact that advice depends on
+ *   1. was read successfully, from the sources Remove and Import themselves read: the
+ *      inbox as Import stages it, both packages, the library's identity record (and an
+ *      experimental game's profile), the disc image, and the library file Remove reads;
+ *   2. is still true after the player follows the steps: Remove deletes the installed
+ *      package (and an experimental game's profile), adding the disc again makes a new
+ *      library entry from the image, and Import then checks the inbox for that entry;
+ *   3. was not taken from a reused result that skipped the readability check.
+ * Any doubt gives UNKNOWN, which never shows steps. UNKNOWN depends only on files the
+ * decision reads. A cautious notice is acceptable; a wrong removal instruction is not.
+ * Clause 1 and 3 are kept by nk_title_manifest_compare_android_package, clause 2 and the
+ * library file here. */
+NkAndroidInboxComparison player_android_package_recheck(
+    const char *inbox, const char *root, const char *library, const GameRecord *game,
+    bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
+    memset(out, 0, sizeof(*out));
+    if (!inbox || !root || !game || game->is_sample || player_game_is_showcase(game) ||
+        game->is_showcase_package || !game->iso_path[0] || game->enhancement_package_id[0] ||
+        nk_platform_path_is_device(game->iso_path)) return NK_ANDROID_INBOX_NONE;
+    NkAndroidInboxComparison result = nk_title_manifest_compare_android_package(
+        inbox, root, game->disc_id, game->title_id, game->is_experimental,
+        game->selected_executable, game->disc_version, game->iso_path, SR_CPUSTATE_ABI_VERSION,
+        cancel, rechecking, cancel_user, previous, out);
+    out->library_shared = false;
+    if (result != NK_ANDROID_INBOX_DIFFERENT) return result;
+    /* Clause 2. An experimental game's profile is deleted by Remove and written again
+       from the image, and Import reads it: what Import would then do cannot be read
+       before the steps are followed (#4498 round 4 H1). A catalogued game's entry is
+       made again from the image; it was found to match for this stamp if this result
+       is the one reused. */
+    bool reused = previous && previous->result == NK_ANDROID_INBOX_DIFFERENT &&
+                  previous->stamp_ok && out->stamp_ok && strcmp(previous->stamp, out->stamp) == 0;
+    if (game->is_experimental || (!reused && !player_android_readd_matches(game))) {
+        out->result = NK_ANDROID_INBOX_UNKNOWN;
+        out->doubt = NK_ANDROID_INBOX_DOUBT_AFTER;
+        return out->result;
+    }
+    /* Clause 1 for Remove: it reads the library file again and keeps the package when
+       the file holds another image of this disc, and removes nothing when the file
+       cannot be read (player_app_remove_game_and_data). Not part of the stamp, so it is
+       read on every check (#4498 round 4 L1). */
+    PlayerLibraryFileImages images = library && library[0]
+        ? player_library_file_other_image(NULL, game, library) : PLAYER_LIBRARY_FILE_UNREADABLE;
+    if (images == PLAYER_LIBRARY_FILE_UNREADABLE) {
+        out->result = NK_ANDROID_INBOX_UNKNOWN;
+        out->doubt = NK_ANDROID_INBOX_DOUBT_READ;
+        out->stamp_ok = false;
+    } else if (images == PLAYER_LIBRARY_FILE_OTHER_IMAGE) {
+        out->library_shared = true;
+    }
+    return out->result;
+}
+
+NkAndroidInboxComparison player_android_package_probe(
+    const char *inbox, const char *root, const char *library, const GameRecord *game,
+    bool (*cancel)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
+    return player_android_package_recheck(inbox, root, library, game, cancel, NULL, cancel_user,
+                                          previous, out);
+}
+
+bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t out_size) {
+    return app && out && out_size && player_library_file_path(app, out, out_size);
+}
+
+bool player_android_inbox_pending(NkAndroidInboxReport *report) {
+    if (report->result != NK_ANDROID_INBOX_DIFFERENT && report->result != NK_ANDROID_INBOX_BLOCKED &&
+        report->result != NK_ANDROID_INBOX_UNUSABLE) return false;
+    report->result = NK_ANDROID_INBOX_UNKNOWN;
+    report->doubt = NK_ANDROID_INBOX_DOUBT_READ;
+    report->installed_plays = false;
+    report->stamp_ok = false;
+    return true;
+}
+
+bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown) {
+    return player_game_same_package(checked, shown) &&
+           strcmp(checked->iso_path, shown->iso_path) == 0 &&
+           strcmp(checked->title_id, shown->title_id) == 0 &&
+           strcmp(checked->selected_executable, shown->selected_executable) == 0 &&
+           strcmp(checked->disc_version, shown->disc_version) == 0;
+}
+
+bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *shown,
+                                 const NkAndroidInboxReport *report, bool disc_id_shared,
+                                 PlayerAndroidInboxNotice *out) {
+    memset(out, 0, sizeof(*out));
+    if (!player_android_inbox_same_game(checked, shown)) return false;
+    switch (report->result) {
+    case NK_ANDROID_INBOX_DIFFERENT:
+    case NK_ANDROID_INBOX_BLOCKED:
+        /* A refused identity record may differ only in its formatting: the build is not
+           called different. */
+        out->state = report->result == NK_ANDROID_INBOX_BLOCKED ? NK_UI_STR(TITLE_INBOX_BLOCKED)
+                                                                : NK_UI_STR(TITLE_INBOX_DIFFERENT);
+        if (report->result == NK_ANDROID_INBOX_BLOCKED) {
+            out->reason = NK_UI_STR(TITLE_INBOX_BLOCKED_RECORD);
+        } else if (disc_id_shared || report->library_shared) {
+            /* Remove keeps a package another entry of the disc ID uses, in this window's
+               library or in the library file it reads again. */
+            out->reason = NK_UI_STR(TITLE_INBOX_BLOCKED_SHARED);
+        } else {
+            out->before = NK_UI_STR(TITLE_INBOX_BEFORE);
+            out->steps = NK_UI_STR(TITLE_INBOX_STEPS);
+        }
+        break;
+    case NK_ANDROID_INBOX_ARRIVING: out->state = NK_UI_STR(TITLE_INBOX_ARRIVING); break;
+    case NK_ANDROID_INBOX_UNUSABLE: out->state = NK_UI_STR(TITLE_INBOX_UNUSABLE); break;
+    case NK_ANDROID_INBOX_UNKNOWN:
+        /* Any doubt: no steps, and why (THE RULE at player_android_package_recheck). */
+        out->state = NK_UI_STR(TITLE_INBOX_UNKNOWN);
+        out->reason = report->doubt == NK_ANDROID_INBOX_DOUBT_AFTER ? NK_UI_STR(TITLE_INBOX_UNKNOWN_AFTER)
+                    : report->doubt == NK_ANDROID_INBOX_DOUBT_INSTALLED
+                        ? NK_UI_STR(TITLE_INBOX_UNKNOWN_INSTALLED)
+                        : NK_UI_STR(TITLE_INBOX_UNKNOWN_READ);
+        break;
+    default: return false;
+    }
+    if (report->installed_plays) out->plays = NK_UI_STR(TITLE_INBOX_PLAYS);
+    return true;
 }
 
 void player_launch_work_run(PlayerLaunchWork *work) {
@@ -7803,6 +7988,14 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     app->stick_move_cancel_requested = false;
     if (work->failed_step == PLAYER_LAUNCH_STEP_PREPARE) {
         if (app->boot_event_file_path[0]) (void)nk_remove_utf8(app->boot_event_file_path);
+        if (work->result == NK_ERROR_MEMSTICK_ROOT_REFUSED) {
+            player_app_set_error(app, "MEMSTICK_ROOT_REFUSED",
+                                 NK_UI_STR(ERROR_STICK_FOLDER_TITLE),
+                                 NK_UI_STR(ERROR_STICK_FOLDER_MESSAGE),
+                                 "Back to library", VIEW_LIBRARY);
+            player_set_boundary_text(app, app->launch_session.last_error);
+            return false;
+        }
         const char *err_code = "RUNTIME_NOT_FOUND";
         const char *err_title = "Recompiled game not available";
         if (work->result == NK_ERROR_INVALID_EXECUTABLE) {
@@ -7819,10 +8012,16 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
             app,
             err_code,
             err_title,
-            app->launch_session.last_error[0] ? app->launch_session.last_error : "The recompiled game binary or configuration could not be found.",
+            "Nakagawa couldn't get this game ready to start, so it was not started. The details "
+            "say what the launcher found. If they don't help, use Copy details when you report "
+            "it.",
             "Back to library",
             VIEW_LIBRARY
         );
+        /* The launcher's own reason names files and paths: the details and Copy details. */
+        player_set_boundary_text(app, app->launch_session.last_error[0]
+                                          ? app->launch_session.last_error
+                                          : "The recompiled game binary or configuration could not be found.");
         return false;
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_START) {
@@ -7844,10 +8043,15 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
             app,
             "PROCESS_SPAWN_FAILED",
             "Couldn't launch the game",
-            app->launch_session.last_error[0] ? app->launch_session.last_error : "The operating system could not start the game's program.",
+            "Nakagawa couldn't start the game's program, so the game did not run. Try again; if "
+            "it happens again, use Copy details when you report it.",
             "Back to library",
             VIEW_LIBRARY
         );
+        /* The operating system's error and the program's path: the details and Copy details. */
+        player_set_boundary_text(app, app->launch_session.last_error[0]
+                                          ? app->launch_session.last_error
+                                          : "The operating system could not start the game's program.");
         return false;
     }
 
@@ -9091,6 +9295,23 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                       make_path, sizeof(make_path));
     }
     bool missing_toolchain = !have_gcc || !have_make || tools == PACKAGE_TOOLS_INCOMPLETE;
+    /* #4205: the downloaded tools are in a data folder whose path contains ';', so the
+       build's resolver rejects them (the folder cannot be one PATH entry). With no
+       developer toolchain on PATH, refuse here before the build starts instead of
+       spawning a build that can find neither gcc nor make. */
+    if (bundle_status != PACKAGE_BUNDLE_VALID &&
+        package_builder_downloaded_tools_in_separator_path(user_data_root) &&
+        (!have_gcc || !have_make)) {
+        player_app_set_error(
+            app, "BUILD_TOOLCHAIN_MISSING", "Build tools not found",
+            "Your data folder's path contains a semicolon (';'), so Nakagawa cannot use the "
+            "build tools downloaded into it: that folder cannot be one PATH entry. No other "
+            "gcc and make were found on PATH. Start Nakagawa in portable mode from a folder "
+            "whose path has no ';' (portable.txt beside nakagawa_player.exe), or put an MSYS2 "
+            "UCRT64 bin folder on PATH, then try again.",
+            "Back to library", VIEW_LIBRARY);
+        return false;
+    }
     if ((!have_python || missing_toolchain) && !package_builder_toolchain_download_available()) {
         /* No download exists off Windows: the build runs the system's python,
            gcc and make, so the card names the first one missing and the
@@ -9710,7 +9931,7 @@ void player_app_remove_prerequisites(PlayerApp *app) {
     }
     char data_root[NK_MAX_PATH];
     char code[48];
-    char message[512];
+    char message[sizeof(app->settings_notice)];
     if (!player_app_data_root(app, data_root, sizeof(data_root))) {
         snprintf(code, sizeof(code), "DATA_DIR_UNAVAILABLE");
         snprintf(message, sizeof(message), "%s. No files were removed.",
@@ -9720,6 +9941,12 @@ void player_app_remove_prerequisites(PlayerApp *app) {
         for (size_t i = 0; i < app->prerequisites.items.count; i++)
             app->prerequisites.items.items[i].installed = false;
         app->prerequisites.item_count = 0;
+        if (message[0]) {
+            snprintf(app->settings_notice, sizeof(app->settings_notice), "%s", message);
+            app->prerequisites.phase = PLAYER_PREREQ_IDLE;
+            player_app_set_view(app, VIEW_BUILD_CACHE);
+            return;
+        }
         app->prerequisites.phase = PLAYER_PREREQ_IDLE;
         snprintf(app->settings_notice, sizeof(app->settings_notice),
                  "The downloaded build tools were removed.");
@@ -12802,6 +13029,17 @@ void player_app_wizard_cancel(PlayerApp *app) {
     player_app_set_view(app, VIEW_LIBRARY);
 }
 
+void player_app_wizard_refuse(PlayerApp *app, const char *code, const char *message) {
+    if (!app) return;
+    player_app_wizard_reset_extraction(app);
+    app->wizard.iso_selected = false;
+    snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "%s",
+             message && message[0] ? message : "This file can't be added. Choose another file.");
+    /* The code alone: the sentence can name the file's folder. */
+    player_dev_log_add(app, "setup", "%s: the Setup wizard refused the picked file",
+                       code && code[0] ? code : "ERROR_UNKNOWN");
+}
+
 void player_app_wizard_reset_extraction(PlayerApp *app) {
     if (!app) return;
     app->inspecting_game.assets_staged = false;
@@ -13638,11 +13876,11 @@ void player_app_refuse_homebrew_elsewhere(PlayerApp *app, const PlayerPsnPackage
         player_app_wizard_reset_extraction(app);
         app->wizard.iso_selected = false;
         snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                 "HOMEBREW_ALREADY_ADDED: %.120s was added before from another folder.", title);
+                 "%.120s was added before from another folder.", title);
         back = VIEW_SETUP_WIZARD;
     }
-    player_app_set_error(app, "HOMEBREW_ALREADY_ADDED", "Program added from another folder",
-                         message, "Choose another disc", back);
+    player_app_set_pick_again_error(app, "HOMEBREW_ALREADY_ADDED",
+                                    "Program added from another folder", message, back);
     if (!in_library && player_homebrew_key_valid(package->disc_id)) {
         snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
                  package->disc_id);

@@ -682,6 +682,11 @@ ZIP's own Vulkan headers and loader import library whether or not a Vulkan SDK i
 whose `prereqs` folder lacks `include\vulkan\vulkan.h` or `lib\libvulkan-1.dll.a` is refused with
 `PREREQUISITE_BUNDLE_INVALID` naming the missing file.
 
+On Windows, when **BUILD PACKAGE** puts the per-user download's `bin` first on the build child's
+`PATH`, it uses that download's Vulkan headers and loader import library, even from a source
+checkout. The player sets `VULKAN_SDK` to `<data folder>\prerequisites\msys64\ucrt64` and removes
+`VK_SDK_PATH` in the child only. A checkout using your own toolchain inherits both variables unchanged.
+
 ## 1. Install the core toolchain
 
 Install [MSYS2](https://www.msys2.org/), open its **UCRT64** terminal, and run the two commands below. On a new
@@ -2026,8 +2031,10 @@ The update check asks GitHub's public Releases API which versions of
 Updates page then shows this version, the newest one (pre-releases count), the release page link and the
 first lines of its notes. **DOWNLOAD** first fetches the release's `.sha256` file and its two signatures,
 `.sha256.minisig` and the post-quantum `.sha256.minisig2` (three small files from the same hosts), and checks
-both signatures with the project's two update-signing public keys, which are built into the player
-([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)). Only then does it fetch the Windows ZIP, and it keeps the
+both signatures with the project's two update-signing public keys ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)),
+which a build embeds from `assets/update_signing_key.pub` and `assets/update_signing_key_pq.pub` when those files
+are present at build time (committing them is an owner step, tracked in
+[#2743](https://github.com/Jstar269/nakagawa-recomp/issues/2743)). Only then does it fetch the Windows ZIP, and it keeps the
 ZIP in the `downloads` folder of Nakagawa's data folder (`%LOCALAPPDATA%\Nakagawa\data\downloads`) only
 if its SHA-256 matches that signed checksum file, and GitHub's own checksum of the ZIP when GitHub lists
 one; on any mismatch the file is deleted. A release without both signatures, a signature that doesn't

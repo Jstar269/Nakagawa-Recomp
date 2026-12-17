@@ -357,13 +357,9 @@ def write_large_library(scratch: Path, data: Path, count: int,
 
 
 def synthetic_pbp_package(path: Path, *, disc_id: str = "TEST00424",
-                          title: str = "Store Package") -> None:
-    """Write a synthetic PlayStation Store package named like a disc image.
-
-    The package carries "\0PBP" at offset 0 and a PARAM.SFO in its first
-    section. Nothing in it is executed or extracted; it exists only so the
-    player has a file whose extension lies about its format.
-    """
+                          title: str = "Store Package", program: bytes = b"",
+                          archive: bytes = b"") -> None:
+    """Write a synthetic PBP with PARAM.SFO and optional DATA.PSP and DATA.PSAR."""
     entries = sorted([
         ("DISC_ID", disc_id.encode("utf-8") + b"\0"),
         ("TITLE", title.encode("utf-8") + b"\0"),
@@ -395,9 +391,10 @@ def synthetic_pbp_package(path: Path, *, disc_id: str = "TEST00424",
     header[:4] = b"\x00PBP"
     struct.pack_into("<I", header, 4, 0x00010000)
     offsets = [40] + [40 + len(sfo)] * 7
+    offsets[7] += len(program)
     for index, value in enumerate(offsets):
         struct.pack_into("<I", header, 8 + index * 4, value)
-    path.write_bytes(bytes(header) + sfo)
+    path.write_bytes(bytes(header) + sfo + program + archive)
 
 
 def synthetic_stale_package(runtime_root: Path) -> None:
@@ -1236,11 +1233,13 @@ class PlayerUiIdSourceTests(unittest.TestCase):
 class ErrorCodeSourceTests(unittest.TestCase):
     """#2007: every code the player raises as a card has a badge, so none falls through to a
     bare "Problem". The codes are read from the source, so a new one fails here until
-    player_error_badge (player_state.c) knows it."""
+    player_error_badge (player_state.c) knows it. The UI's own sources (src/player/ui) and a
+    code chosen into err_code first count too."""
 
     RAISERS = re.compile(
-        r"player_app_(?:set_error|set_error_with_details|prereq_fail)\(\s*&?\w+\s*,"
+        r"player_app_(?:set_error|set_pick_again_error|set_error_with_details|prereq_fail)\(\s*&?\w+\s*,"
         r"\s*\"([A-Z][A-Z0-9_]+)\"")
+    CHOSEN = re.compile(r"\berr_code\s*=\s*\"([A-Z][A-Z0-9_]+)\"")
 
     def test_every_literal_error_code_has_a_badge(self) -> None:
         state = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
@@ -1250,8 +1249,9 @@ class ErrorCodeSourceTests(unittest.TestCase):
         prefixes = re.findall(r'\{"([A-Z][A-Z0-9_]*_)",\s*"', families_part)
         self.assertGreater(len(exact), 30)
         codes: dict[str, str] = {}
-        for path in sorted((ROOT / "src" / "player").glob("*.c")):
-            for code in self.RAISERS.findall(path.read_text(encoding="utf-8")):
+        for path in sorted((ROOT / "src" / "player").rglob("*.c")):
+            text = path.read_text(encoding="utf-8")
+            for code in self.RAISERS.findall(text) + self.CHOSEN.findall(text):
                 codes.setdefault(code, path.name)
         self.assertGreater(len(codes), 20, codes)
         missing = sorted(f"{code} ({path})" for code, path in codes.items()
@@ -2200,6 +2200,7 @@ class NativePlayerUiTests(unittest.TestCase):
         error_code: str | None = None,
         runtime_ready: bool = False,
         invalid_profile: bool = False,
+        invalid_font_cache: bool = False,
         drop_invalid_iso: bool = False,
         drop_pbp_iso: bool = False,
         drop_bytes: tuple[str, bytes] | None = None,
@@ -2257,6 +2258,10 @@ class NativePlayerUiTests(unittest.TestCase):
             data_folder = (localappdata / "Nakagawa" / "data" if os.name == "nt"
                            else userprofile / "data" / "Nakagawa" / "data")
             cheat_db = data_folder / "cheats" / "cheat.db"
+            if invalid_font_cache:
+                manifest = data_folder / "fonts" / "v2" / "manifest.json"
+                manifest.parent.mkdir(parents=True)
+                manifest.write_text("not a font manifest", encoding="utf-8")
             if cheat_db_seed is not None:
                 cheat_db.parent.mkdir(parents=True)
                 cheat_db.write_bytes(cheat_db_seed)
@@ -3241,6 +3246,37 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertTrue(states, run["stdout"])
         self.assertEqual(states[-1], "x" * 63)
 
+    @staticmethod
+    def paste_notes(run: dict[str, object]) -> list[str]:
+        """What the open box said of the last paste (#4542), each time it changed."""
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        return re.findall(r"^\[PLAYER_UI_TEST\] paste frame=\d+ note=(\w+)\r?$", stdout, re.M)
+
+    def test_next_ui_find_pastes_through_its_filter_and_cap(self) -> None:
+        """#4542: Ctrl+V pastes into the find box through the same filter and cap as typing.
+        A line break is left out (the rest is kept: "ab;cd"), and the box says so; text past
+        the 63-byte cap is cut, never in the middle of a character, and the box says so. The
+        harness's clipboard stands in for the system's (CLIPBOARD_HEX). Failing before: Ctrl+V
+        did nothing, and the box held only what was typed."""
+        run = self.run_player(
+            "library",
+            ("WAIT_MS=1000", "KEY_SLASH", "WAIT_MS=100",
+             "CLIPBOARD_HEX=" + "ab;c\nd".encode().hex(), "KEY_CTRL_V", "WAIT_MS=100",
+             "KEY_BACKSPACE", "KEY_BACKSPACE", "KEY_BACKSPACE", "KEY_BACKSPACE",
+             "KEY_BACKSPACE", "WAIT_MS=100",
+             "CLIPBOARD_HEX=" + ("x" * 62 + "éz").encode().hex(), "KEY_CTRL_V",
+             "WAIT_MS=200"),
+            library_titles=4, timeout=120.0,
+        )
+        self.assert_next_ui_active(run["stdout"])
+        states = self.find_states(run)
+        self.assertEqual(states[:2], ["", "ab;cd"], "the line break is left out")
+        self.assertEqual(states[-2:], ["", "x" * 62],
+                         "Backspace emptied the box; the 2-byte e-acute does not fit in byte 63")
+        self.assertEqual(self.paste_notes(run), ["none", "part", "none", "part"],
+                         "each paste that left something out says so; typing clears it")
+
     def test_next_ui_find_types_with_a_controller_alone(self) -> None:
         """#2206: the find box's keys are the shared on-screen keyboard, so a controller
         alone searches: the d-pad moves, A types the focused key, X deletes, Start is Done
@@ -4185,10 +4221,13 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assert_plain_rows(rows, supported["stdout"])
         self.assertNotIn("error", [row["tone"] for row in rows],
                          "nothing beside Add to library reads as an error")
-        fonts = [row for row in rows if row["label"] == "Fonts"]
-        self.assertEqual(len(fonts), 1, rows)
-        self.assertEqual((fonts[0]["status"], fonts[0]["tone"]), ("Some missing", "warning"),
-                         "missing PSP fonts are a warning the game can still be added with")
+        checks = {row["label"]: row for row in rows}
+        self.assertEqual(checks["Fonts"]["message"], self.FONT_SUMMARY, "short Fonts summary")
+        for label, status in (("Game build", "Not built yet"), ("Game data", "Checked later"),
+                              ("Fonts", "Some missing")):
+            self.assertEqual((checks[label]["status"], checks[label]["tone"]), (status, "neutral"),
+                             f"{label} is expected during setup")
+        self.assertEqual(checks["Sound"]["tone"], "ready")
         self.assertEqual(self.screens(supported)[-1][0], "library")
 
         untested = self.next_ui_run("experimental", ("WAIT_MS=100", "KEY_RETURN"))
@@ -4226,6 +4265,48 @@ class NativePlayerUiTests(unittest.TestCase):
         card, _ = self.disc_card(unsupported)
         self.assertEqual((card.get("kind"), card.get("add")), ("4", "0"), unsupported["stdout"])
         self.assertEqual(self.screens(unsupported)[-1][0], "library")
+
+    FONT_SUMMARY = "Text uses stand-in fonts. For the original look, get the fonts from your PSP."
+
+    def test_next_ui_unreadable_fonts_still_warn(self) -> None:
+        run = self.next_ui_run("supported", ("WAIT_MS=100",), invalid_font_cache=True)
+        _, rows = self.disc_card(run)
+        fonts = next(row for row in rows if row["label"] == "Fonts")
+        self.assertEqual((fonts["status"], fonts["tone"]), ("Can't read", "warning"))
+        self.assertIn("import them again", fonts["message"])
+
+    def test_next_ui_project_fonts_are_neutral(self) -> None:
+        from test_font_provisioning import japanese_pgf, korean_pgf, latin_pgf
+
+        with tempfile.TemporaryDirectory(prefix=".project-fonts-", dir=ROOT) as tmp:
+            fonts = Path(tmp) / "font"
+            fonts.mkdir()
+            (fonts / "nkjpn.pgf").write_bytes(japanese_pgf())
+            (fonts / "nkltn.pgf").write_bytes(latin_pgf())
+            (fonts / "nkkr.pgf").write_bytes(korean_pgf())
+            run = self.next_ui_run("supported", ("WAIT_MS=100",), runtime_root_arg=tmp)
+        _, rows = self.disc_card(run)
+        row = next(row for row in rows if row["label"] == "Fonts")
+        self.assertEqual((row["status"], row["tone"]), ("Synthetic", "neutral"))
+        self.assertEqual(row["message"], self.FONT_SUMMARY)
+
+    def test_next_ui_verify_and_direct_add_show_whole_rows(self) -> None:
+        """#4267: read the text runs after wrapping and clipping at the design size."""
+        with tempfile.TemporaryDirectory(prefix=".verify-", dir=ROOT) as tmp:
+            disc = Path(tmp) / "test.iso"
+            create_test_iso_with_executables(disc, build_plain_mips_elf(), disc_id="TEST00001",
+                                             title="Synthetic Verify Disc")
+            image = disc.read_bytes()
+        for view, route in (("wizard2", "verify"), ("library", "disc")):
+            with self.subTest(view=view):
+                run = self.next_ui_run(view, ("WAIT_MS=300",), width=1280, height=720,
+                                       drop_bytes=("test.iso", image),
+                                       env_extra={"NK_UI_TEST_CHECK_ROWS": "1"})
+                lines = re.findall(rf"next_ui_check_text {route} (.*)", str(run["stdout"]))
+                drawn = " ".join(" ".join(lines).split())
+                self.assertIn(self.FONT_SUMMARY, drawn)
+                self.assertIn("Sound plays through your default audio device. With no device, "
+                              "the game runs silently.", drawn)
 
     def test_next_ui_checks_an_added_disc_once_on_a_worker(self) -> None:
         """#1731: a disc added from the game-found card is hashed once after the add, on the
@@ -4602,7 +4683,7 @@ class NativePlayerUiTests(unittest.TestCase):
         key = self.next_ui_run(
             "online-settings",
             open_editor + typed + ("PAD_DPAD_LEFT",) + ("PAD_DPAD_DOWN",) * 4 +
-            ("PAD_DPAD_RIGHT",) * 3 + ("PAD_SOUTH", "WAIT_MS=100"),
+            ("PAD_DPAD_RIGHT",) * 4 + ("PAD_SOUTH", "WAIT_MS=100"),
             settings=dict(old))
         for name, run in (("B", back), ("the Cancel key", key)):
             states = self.nickname_states(run)
@@ -4615,6 +4696,37 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(self.focus_trail(run)[-1], self.SETTINGS_NICKNAME,
                              f"{name}: focus returns to the row")
         self.assertIn(self.NICKNAME_SKIP, self.focus_trail(key), "the Cancel key was pressed")
+
+    # The on-screen keyboard's PASTE key (ui_keyboard.h UI_KEYBOARD_KEY_PASTE).
+    NICKNAME_KEY_PASTE = str(0x4570 + 53)
+
+    def test_next_ui_nickname_pastes_with_a_controller_and_ctrl_v(self) -> None:
+        """#4542: the nickname editor pastes the clipboard's text, from the on-screen keyboard's
+        PASTE key (a controller: down to the last row, right to PASTE, A) and from Ctrl+V, through
+        the editor's own filter and 32-byte cap. The second paste does not fit: it is cut before
+        the 2-byte e-acute that would end at byte 33, never in the middle of it, the editor says
+        so, and Done saves what was taken. The harness's clipboard stands in for the system's.
+        Failing before: there was no PASTE key and Ctrl+V did nothing, so the nickname stayed."""
+        old = {"nickname": "Old name", "nickname_asked": True}
+        run = self.next_ui_run(
+            "online-settings",
+            ("WAIT_MS=100", "PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100",
+             "CLIPBOARD_HEX=" + "Kai".encode().hex()) + ("PAD_DPAD_DOWN",) * 4 +
+            ("PAD_DPAD_RIGHT",) * 3 +
+            ("PAD_SOUTH", "WAIT_MS=100",
+             "CLIPBOARD_HEX=" + ("x" * 28 + "éz").encode().hex(), "KEY_CTRL_V",
+             "WAIT_MS=100", "PAD_START", "WAIT_MS=200"),
+            settings=dict(old))
+        self.assertIn(self.NICKNAME_KEY_PASTE, self.focus_trail(run), "the PASTE key was pressed")
+        states = self.nickname_states(run)
+        self.assertIn(("Kai", "3 / 32 bytes"), states, "PASTE typed the clipboard")
+        self.assertEqual(states[-1], ("Kai" + "x" * 28, "31 / 32 bytes"),
+                         "Ctrl+V added what fits, whole characters only")
+        self.assertEqual(self.paste_notes(run), ["none", "part"],
+                         "the paste that did not fit says so")
+        settings = run["settings"]
+        assert isinstance(settings, dict)
+        self.assertEqual(settings.get("nickname"), "Kai" + "x" * 28, "Done saved the paste")
 
     def test_next_ui_nickname_keyboard_stops_at_32_bytes(self) -> None:
         """#2197: pressing a key past the 32-byte cap types nothing: 33 presses of q leave 32
@@ -5018,6 +5130,37 @@ class NativePlayerUiTests(unittest.TestCase):
         views = [view for view, _ in self.screens(run)]
         self.assertEqual(views[0], "achievements_sign_in")
         self.assertEqual(views[-1], "online_settings", "Esc leaves the sign-in page")
+
+    @unittest.skipUnless(os.name == "nt", "the sign-in page needs Windows Credential Manager")
+    def test_next_ui_achievements_password_pastes_up_to_its_cap(self) -> None:
+        """#4542 (WCAG 2.2 3.3.8): a password manager's password can be pasted into the sign-in
+        form's password with Ctrl+V. It goes through the field's filter and 255-byte cap: 254
+        bytes, then a 2-byte e-acute that would end at byte 256, so the paste stops before it
+        and the editor says something was left out. The password shows as stars only; neither
+        it nor its bytes are ever printed. The harness's clipboard stands in for the system's.
+        Failing before: Ctrl+V did nothing and the field stayed empty."""
+        secret = ("Tr0ub4dor&3 " * 22)[:254]
+        clipboard = secret + "étail"
+        run = self.next_ui_run(
+            "achievements-sign-in",
+            ("WAIT_MS=100", "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=100",
+             "TEXT=player_one", "KEY_RETURN", "WAIT_MS=100",
+             "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+             "CLIPBOARD_HEX=" + clipboard.encode().hex(), "KEY_CTRL_V", "WAIT_MS=200",
+             "KEY_RETURN", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=200"))
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        self.assertNotIn(secret[:12], stdout, "the pasted password is never printed")
+        self.assertNotIn(secret[:12].encode().hex(), stdout, "nor its bytes")
+        self.assertIn("text_hex=" + "2a" * 254 + " count=254 / 255 bytes", stdout,
+                      "254 bytes pasted, shown as one star each; the e-acute did not fit")
+        self.assertEqual(self.paste_notes(run), ["none", "none", "part"],
+                         "the username editor, then the password editor, which says part of "
+                         "the paste was left out")
+        trail = self.focus_trail(run)
+        self.assertLess(trail.index(self.ACHIEVEMENTS_PASSWORD),
+                        trail.index(self.ACHIEVEMENTS_SIGN_IN),
+                        "Done after the paste moves the focus to SIGN IN")
 
     @unittest.skipUnless(os.name == "nt", "the sign-in page needs Windows Credential Manager")
     def test_next_ui_achievements_sign_in_cancelled_or_empty_sends_nothing(self) -> None:
@@ -8724,6 +8867,8 @@ class NativePlayerUiTests(unittest.TestCase):
         recovery_codes = (
             "EXPERIMENTAL_PROFILE_FAILED",
             "SOURCE_NOT_FOUND",
+            "PBP_PACKAGE_UNSUPPORTED",
+            "MALFORMED_INPUT",
             "PROCESS_SPAWN_FAILED",
             "STAGED_EXECUTABLE_INVALID",
             "MANIFEST_MISMATCH",
@@ -8754,9 +8899,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(frames[-1]["view"], "library")
                 self.assertNotEqual(frames[0]["pixels"], frames[-1]["pixels"],
                                     "the library replaces the error card on screen")
-                # Only a missing or corrupt source reopens the file picker.
-                expected_picker = "1" if code in ("ISO_CORRUPT", "SOURCE_NOT_FOUND") else "0"
-                self.assertEqual(frames[1]["picker"], expected_picker)
+                # These cards offer Back to library, even for a code shared with a pick.
+                self.assertEqual(frames[1]["picker"], "0")
 
     def test_pbp_package_error_card_names_the_package_boundary(self) -> None:
         """A store package dropped as an ISO is named as a package, not a broken disc.
@@ -8772,6 +8916,56 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[1]["view"], "error")
         self.assertEqual(frames[1]["error"], "PBP_PACKAGE_UNSUPPORTED")
         self.assertEqual(frames[2]["picker"], "1")
+
+    def test_refused_package_reopens_picker(self) -> None:
+        from test_iso_parity import build_module_start_elf
+
+        # A kernel module has the high bit set on the module information offset.
+        kernel = bytearray(build_module_start_elf())
+        kernel[52 + 12 + 3] |= 0x80
+        cases = (
+            ("PSONE_CLASSIC_UNSUPPORTED", b"", b"PSISOIMG"),
+            ("FIRMWARE_OUT_OF_SCOPE", b"", b"PSAR"),
+            ("HOMEBREW_KERNEL_MODE_UNSUPPORTED", bytes(kernel), b""),
+            # Enough to identify a PSN image, too short to convert on the worker.
+            ("MALFORMED_INPUT", b"", b"NPUMDIMG"),
+        )
+        with tempfile.TemporaryDirectory(prefix=".refused-package-", dir=ROOT) as tmp:
+            picked = Path(tmp) / "EBOOT.PBP"
+            for code, program, magic in cases:
+                with self.subTest(code=code):
+                    synthetic_pbp_package(picked, program=program, archive=magic.ljust(16, b"\0"))
+                    run = self.run_player("library", (
+                        "KEY_O", f"PICK_FILE={picked}", "WAIT_VIEW=error,15000",
+                        "WAIT_LAID_OUT=5000", "KEY_RETURN",
+                    ))
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    card = next(frame for frame in frames if frame["view"] == "error")
+                    self.assertEqual(card["error"], code, run["stdout"])
+                    self.assertEqual(card["picker"], "0")
+                    self.assertEqual(frames[-1]["view"], "library")
+                    self.assertEqual(frames[-1]["picker"], "1", code)
+
+    def test_homebrew_from_another_folder_reopens_picker(self) -> None:
+        from test_iso_parity import build_module_start_elf
+
+        with tempfile.TemporaryDirectory(prefix=".second-folder-", dir=ROOT) as tmp:
+            first, second = (Path(tmp) / name / "EBOOT.PBP" for name in ("FIRST", "SECOND"))
+            for path in (first, second):
+                path.parent.mkdir()
+                synthetic_pbp_package(path, program=build_module_start_elf())
+            run = self.run_player("library", (
+                f"DROP_FILE={first}", "WAIT_VIEW=experimental,15000",
+                f"DROP_FILE={second}", "WAIT_VIEW=error,5000", "WAIT_LAID_OUT=5000", "KEY_RETURN",
+            ))
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            card = next(frame for frame in frames if frame["view"] == "error")
+            self.assertEqual(card["error"], "HOMEBREW_ALREADY_ADDED", run["stdout"])
+            self.assertEqual(card["error_retry"], "Delete_kept_copy")
+            self.assertEqual(frames[-1]["view"], "library")
+            self.assertEqual(frames[-1]["picker"], "1", "HOMEBREW_ALREADY_ADDED")
 
     def test_homebrew_eboot_drop_shows_experimental_card_and_adds_to_library(self) -> None:
         """#2143: a real PSPSDK EBOOT.PBP picked in the launcher is imported, not refused.

@@ -222,6 +222,11 @@ int  sdl3vk_hud_mode(void);
  * in developer mode, then off again. */
 int  sdl3vk_hud_next_mode(int mode, int developer);
 void sdl3vk_set_audio_active_cb(int (*cb)(void));
+/* Every call that pumps the window's events (an input poll, a present's poll, a wait) is
+ * bracketed by enter and leave (#4335). held is called at most once per pump, from inside it,
+ * when the window system reports that it holds the thread (Windows' move/size loop, seen as
+ * SDL's live-resize expose); it must only set state and stop the audio device. Any may be NULL. */
+void sdl3vk_set_pump_observer(void (*enter)(void), void (*held)(void), void (*leave)(void));
 /* Whether an enhancement build's 60 FPS logic has fallen behind, and its rate in updates/s
  * (sr_enhancement_logic_slowed in the runtime). With a query that answers yes the presenter
  * shows a notice whether or not the HUD is on: in the HUD while it shows, else through the UI
@@ -519,6 +524,11 @@ int  sdl3vk_overlay_extent(int *w, int *h, int *rgba);
  * window surface now (the app in the background), which is not one. sdl3vk_renderer_terminal()
  * tells a failure the renderer cannot go on from. */
 int  sdl3vk_present_overlay(const void *px, int pitch);
+/* As sdl3vk_present_overlay, for an image of w x h pixels composed for the current extent and
+ * at most that size (nk_overlay_canvas_for, #4621): a smaller image is scaled up to the
+ * swapchain on the GPU with linear filtering, an image of the extent's size is copied as it is.
+ * Only those pixels are uploaded. w and h are read only with px. */
+int  sdl3vk_present_overlay_scaled(const void *px, int pitch, int w, int h);
 /* Frees the overlay image when the pause ends. */
 void sdl3vk_overlay_release(void);
 int  sdl3vk_window_minimized(void);
