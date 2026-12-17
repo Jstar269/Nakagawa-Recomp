@@ -145,6 +145,29 @@ env:
         sudo sed -i -E "s#https?://((azure\.)?archive|security)\.ubuntu\.com/ubuntu/?#mirror+file:$list#g" "$sources"
       fi
     done
+    # apt reads only the Ubuntu sources, through a configuration of this helper's own (APT_CONFIG),
+    # which leaves the system's files as they are. Every package these steps install comes from
+    # Ubuntu, and `apt-get update` fails when any source fails: on 2026-12-12 a source the hosted
+    # image adds (packages.microsoft.com) answered 403 to all three attempts and failed the step,
+    # though the Ubuntu mirrors answered. Every index is still verified against its key.
+    only="$apt_etc/nk-apt-ubuntu-only"
+    sudo rm -rf "$only"
+    sudo mkdir -p "$only/sources.list.d"
+    { grep -F "mirror+file:" "$apt_etc/sources.list" 2>/dev/null || true; } | sudo tee "$only/sources.list" >/dev/null
+    for sources in "$apt_etc"/sources.list.d/*.sources "$apt_etc"/sources.list.d/*.list; do
+      if [ -f "$sources" ] && grep -qF "mirror+file:" "$sources"; then
+        sudo cp "$sources" "$only/sources.list.d/"
+      elif [ -f "$sources" ]; then
+        echo "nk-apt-install: not reading ${sources##*/}, which names no Ubuntu mirror" >&2
+      fi
+    done
+    if [ ! -s "$only/sources.list" ] && [ -z "$(ls -A "$only/sources.list.d")" ]; then
+      echo "::error::nk-apt-install: no apt source names the Ubuntu mirror list" >&2
+      exit 1
+    fi
+    printf '%s\n' "Dir::Etc::SourceList \"$only/sources.list\";" "Dir::Etc::SourceParts \"$only/sources.list.d\";" \
+      | sudo tee "$only/apt.conf" >/dev/null
+    apt_config=(env "APT_CONFIG=$only/apt.conf")
     # Only the network phases are killed when slow: the index update and a --download-only
     # install. The real install then unpacks and configures from the local archive with no kill
     # timeout (the job's own limit bounds it), because a kill while dpkg unpacks or configures
@@ -154,9 +177,9 @@ env:
       printf '%s\n' "${reachable[@]}" | sudo tee "$list" >/dev/null
       echo "nk-apt-install: attempt $attempt of 3, mirrors in order: ${reachable[*]}"
       if { [ "$attempt" -eq 1 ] || sudo dpkg --configure -a; } \
-          && sudo timeout 180 apt-get update \
-          && sudo timeout 480 apt-get install -y --download-only "${options[@]}" "${missing[@]}" \
-          && sudo apt-get install -y "${options[@]}" "${missing[@]}"; then
+          && sudo "${apt_config[@]}" timeout 180 apt-get update \
+          && sudo "${apt_config[@]}" timeout 480 apt-get install -y --download-only "${options[@]}" "${missing[@]}" \
+          && sudo "${apt_config[@]}" apt-get install -y "${options[@]}" "${missing[@]}"; then
         exit 0
       fi
       reachable=("${reachable[@]:1}" "${reachable[0]}")
@@ -185,6 +208,8 @@ jobs:
       dependency_metadata: ${{ steps.paths.outputs.dependency_metadata }}
       security_publication: ${{ steps.paths.outputs.security_publication }}
       run_markdown: ${{ steps.paths.outputs.run_markdown }}
+      run_quick_c: ${{ steps.paths.outputs.run_quick_c }}
+      run_quick_player_ui: ${{ steps.paths.outputs.run_quick_player_ui }}
       run_python: ${{ steps.paths.outputs.run_python }}
       python_scope: ${{ steps.paths.outputs.python_scope }}
       python_num_shards: ${{ steps.paths.outputs.python_num_shards }}
@@ -729,6 +754,571 @@ jobs:
           python tools/mypy_baseline.py --scope issue-1391
           python tools/mypy_baseline.py
 
+  quick_c_compile:
+    # Light runs only, and only when the change touches C or a CMake input (run_quick_c,
+    # tools/ci_paths.py). It builds every CMake target in the two configurations the full tier's
+    # native player part builds ("Configure, build, and test CMake Linux player" and "Build the
+    # CMake Linux Release configuration"): the same runner image, GCC 13.3, -std=c99 -Wall -Wextra
+    # -Werror, pinned SDL3 and SDL3_ttf, with nothing run. In the 60 failed landing batches of
+    # 2026-12-10 to 2026-12-17, 9 failed in those two steps on a warning or C99 error in C the
+    # pull request changed, test C under tests/native most often; a light run never compiled it
+    # (docs/CI.md, "Early gates"). The setup steps repeat native_tools' byte for byte, so
+    # the two share the apt and SDL3 caches (tools/test_public_ci_wiring.py).
+    name: Quick Linux C compile
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    needs: [classify]
+    if: >-
+      ${{ always() && needs.classify.result == 'success' &&
+          needs.classify.outputs.tier == 'light' &&
+          needs.classify.outputs.run_quick_c == 'true' }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.2"
+
+      # The runner's Ubuntu mirror is sometimes very slow rather than stalled (2026-10-23: 43.6 kB/s,
+      # 39 minutes for 103 MB; then one package per ~7 minutes), so timeouts alone do not help. The
+      # downloaded .deb files are cached between runs (packages only, never repository objects), and
+      # a failed or slow attempt moves to the next mirror that answered (NK_APT_INSTALL) before retrying.
+      - name: Restore the native apt package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/apt-archives
+          key: apt-native-ubuntu-24.04-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            apt-native-ubuntu-24.04-
+
+      - name: Install native test dependencies
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          archives="$RUNNER_TEMP/apt-archives"
+          mkdir -p "$archives/partial"
+          printf '%s\n' "Dir::Cache::Archives \"$archives\";" 'APT::Keep-Downloaded-Packages "true";' \
+            | sudo tee /etc/apt/apt.conf.d/80-ci-apt-cache >/dev/null
+          # NK_APT_INSTALL is the workflow's apt helper: it caps each attempt's network phases
+          # (3 minutes for the index update, 8 for the package download) so a slow mirror cannot
+          # spend the step's budget, and moves to the next mirror that answered after a failed
+          # attempt. The install that unpacks and configures has no per-attempt bound: the step's
+          # own limit ends a hung one, and a retry first finishes an interrupted dpkg run.
+          bash -c "$NK_APT_INSTALL" nk-apt-install build-essential clang cmake curl gcc-mipsel-linux-gnu \
+            git libc6-dev-i386 libvulkan-dev \
+            libegl-dev libegl-mesa0 libgl-dev libgl1-mesa-dri libgles-dev libgles2 \
+            libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxinerama-dev \
+            libxkbcommon-dev libx11-dev libxrandr-dev libxss-dev libxtst-dev \
+            mesa-vulkan-drivers ninja-build pkg-config vulkan-tools \
+            vulkan-validationlayers xauth xvfb
+          # The cache action runs as the runner user; make the root-owned .deb files readable.
+          sudo rm -rf "$archives/partial" "$archives/lock"
+          sudo chmod -R a+rX "$archives"
+
+      # The pinned SDL3 install is cached under an exact key: the pinned version and
+      # commit, the gcc and cmake that build it, and this workflow file (which holds
+      # the configure flags). Only the SDL3 install is cached, never repository
+      # objects. A hit restores the staged install instead of rebuilding it; the
+      # install and pkg-config checks below run on both paths.
+      - name: Key the pinned SDL3 install
+        id: sdl3-key
+        shell: bash
+        run: |
+          SDL3_VERSION=3.4.22
+          SDL3_COMMIT=4efb4a0d95e8187a77f2574d197e6843e483c5bf
+          {
+            echo "SDL3_VERSION=$SDL3_VERSION"
+            echo "SDL3_COMMIT=$SDL3_COMMIT"
+          } >> "$GITHUB_ENV"
+          workflow_hash="$(sha256sum .github/workflows/ci.yml | cut -c1-16)"
+          gcc_version="$(gcc -dumpfullversion)"
+          cmake_version="$(cmake --version | sed -n 1p | awk '{print $3}')"
+          echo "key=sdl3-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$workflow_hash" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the pinned SDL3 install
+        id: sdl3-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sdl3-stage
+          key: ${{ steps.sdl3-key.outputs.key }}
+
+      - name: Build pinned SDL3 for headless Linux runtime
+        # Build the pinned SDL release directly so CI uses the documented version.
+        # Runs only on a cache miss. DESTDIR stages the install so the cache holds
+        # exactly the files the install step copies into /usr/local.
+        if: steps.sdl3-cache.outputs.cache-hit != 'true'
+        run: |
+          git init "$RUNNER_TEMP/SDL"
+          git -C "$RUNNER_TEMP/SDL" remote add origin https://github.com/libsdl-org/SDL.git
+          git -C "$RUNNER_TEMP/SDL" fetch --depth 1 origin "$SDL3_COMMIT"
+          git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
+          cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
+            -DSDL_INSTALL_TESTS=OFF -DSDL_UNIX_CONSOLE_BUILD=ON \
+            -DSDL_VULKAN=ON -DSDL_X11=ON \
+            -DSDL_OFFSCREEN=ON -DSDL_OPENGL=ON -DSDL_OPENGLES=ON
+          cmake --build "$RUNNER_TEMP/SDL/build" --parallel 2
+          rm -rf "$RUNNER_TEMP/sdl3-stage"
+          DESTDIR="$RUNNER_TEMP/sdl3-stage" cmake --install "$RUNNER_TEMP/SDL/build"
+
+      - name: Install the pinned SDL3 into the Linux prefix
+        run: |
+          test -d "$RUNNER_TEMP/sdl3-stage/usr/local" || {
+            echo "pinned SDL3 install is missing from ${RUNNER_TEMP}/sdl3-stage" >&2
+            exit 1
+          }
+          sudo cp -a "$RUNNER_TEMP/sdl3-stage/usr/local/." /usr/local/
+          sudo ldconfig
+          # A mistyped but valid commit must fail here, not leave the docs claiming the pin.
+          test "$(pkg-config --modversion sdl3)" = "$SDL3_VERSION"
+
+      # SDL3_ttf has its own staged install cache. The exact SDL3_ttf and SDL3
+      # commits, toolchain versions, and workflow hash key the cache; only the
+      # installed files are cached, and the version and shaping backend are
+      # checked after installation on both cache paths.
+      - name: Key the pinned SDL3_ttf install
+        id: sdl3-ttf-key
+        run: |
+          SDL3_TTF_VERSION=3.2.2
+          SDL3_TTF_COMMIT=a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b
+          {
+            echo "SDL3_TTF_VERSION=$SDL3_TTF_VERSION"
+            echo "SDL3_TTF_COMMIT=$SDL3_TTF_COMMIT"
+          } >> "$GITHUB_ENV"
+          workflow_hash="$(sha256sum .github/workflows/ci.yml | cut -c1-16)"
+          gcc_version="$(gcc -dumpfullversion)"
+          cmake_version="$(cmake --version | sed -n 1p | awk '{print $3}')"
+          echo "key=sdl3-ttf-$SDL3_TTF_VERSION-$SDL3_TTF_COMMIT-sdl3-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$workflow_hash" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the pinned SDL3_ttf install
+        id: sdl3-ttf-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sdl3-ttf-stage
+          key: ${{ steps.sdl3-ttf-key.outputs.key }}
+
+      - name: Build pinned SDL3_ttf with vendored FreeType and HarfBuzz
+        if: steps.sdl3-ttf-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/SDL_ttf"
+          git -C "$RUNNER_TEMP/SDL_ttf" remote add origin https://github.com/libsdl-org/SDL_ttf.git
+          git -C "$RUNNER_TEMP/SDL_ttf" fetch --depth 1 origin "$SDL3_TTF_COMMIT"
+          git -C "$RUNNER_TEMP/SDL_ttf" checkout --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/SDL_ttf" submodule update --init --depth 1
+          cmake -S "$RUNNER_TEMP/SDL_ttf" -B "$RUNNER_TEMP/SDL_ttf/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCMAKE_PREFIX_PATH=/usr/local -DBUILD_SHARED_LIBS=ON \
+            -DSDLTTF_INSTALL=ON -DSDLTTF_SAMPLES=OFF -DSDLTTF_STRICT=ON \
+            -DSDLTTF_VENDORED=ON -DSDLTTF_HARFBUZZ=ON \
+            2>&1 | tee "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          grep -Fq 'Using vendored freetype library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          grep -Fq 'Using vendored harfbuzz library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          cmake --build "$RUNNER_TEMP/SDL_ttf/build" --parallel 2
+          rm -rf "$RUNNER_TEMP/sdl3-ttf-stage"
+          DESTDIR="$RUNNER_TEMP/sdl3-ttf-stage" cmake --install "$RUNNER_TEMP/SDL_ttf/build"
+
+      - name: Install and verify pinned SDL3_ttf and shaping libraries
+        run: |
+          set -euo pipefail
+          test -d "$RUNNER_TEMP/sdl3-ttf-stage/usr/local" || {
+            echo "pinned SDL3_ttf install is missing from ${RUNNER_TEMP}/sdl3-ttf-stage" >&2
+            exit 1
+          }
+          sudo cp -a "$RUNNER_TEMP/sdl3-ttf-stage/usr/local/." /usr/local/
+          sudo ldconfig
+          ttf_version="$(pkg-config --modversion sdl3-ttf)"
+          test "$ttf_version" = "$SDL3_TTF_VERSION"
+          cat > "$RUNNER_TEMP/sdl3-ttf-features.c" <<'EOF'
+          #include <SDL3/SDL.h>
+          #include <SDL3_ttf/SDL_ttf.h>
+          #include <stdio.h>
+
+          int main(void)
+          {
+              int ft_major = 0, ft_minor = 0, ft_patch = 0;
+              int hb_major = 0, hb_minor = 0, hb_patch = 0;
+              if (!SDL_Init(0)) {
+                  fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+                  return 2;
+              }
+              if (!TTF_Init()) {
+                  fprintf(stderr, "TTF_Init failed: %s\n", SDL_GetError());
+                  SDL_Quit();
+                  return 2;
+              }
+              TTF_GetFreeTypeVersion(&ft_major, &ft_minor, &ft_patch);
+              TTF_GetHarfBuzzVersion(&hb_major, &hb_minor, &hb_patch);
+              printf("FreeType %d.%d.%d; HarfBuzz %d.%d.%d (enabled)\n",
+                     ft_major, ft_minor, ft_patch, hb_major, hb_minor, hb_patch);
+              TTF_Quit();
+              SDL_Quit();
+              return ft_major > 0 && hb_major > 0 ? 0 : 1;
+          }
+          EOF
+          cc $(pkg-config --cflags sdl3-ttf) "$RUNNER_TEMP/sdl3-ttf-features.c" \
+            -o "$RUNNER_TEMP/sdl3-ttf-features" $(pkg-config --libs sdl3-ttf)
+          printf 'SDL3_ttf %s; ' "$ttf_version"
+          "$RUNNER_TEMP/sdl3-ttf-features"
+
+      # The full tier's two CMake configurations, each in a tree of its own, with every target
+      # built. The test executables under tests/native are CMake targets, so their C is compiled
+      # here; ctest and the player smoke stay in the full tier.
+      - name: Build every CMake target in the Debug and Release configurations
+        run: |
+          set -euo pipefail
+          player_build="$RUNNER_TEMP/nakagawa-cmake-player"
+          cmake -S . -B "$player_build" -G Ninja \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_PREFIX_PATH=/usr/local \
+            -DBUILD_PLAYER=ON
+          cmake --build "$player_build" --parallel 4
+          release_build="$RUNNER_TEMP/nakagawa-cmake-release"
+          cmake -S . -B "$release_build" -G Ninja \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_PREFIX_PATH=/usr/local \
+            -DBUILD_PLAYER=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$release_build" --parallel 4
+
+  quick_python:
+    # Light runs only, and only when the change routes the Python job (run_python). It runs the
+    # test modules tools/contrib_check.py selects for the changed paths, the selection a
+    # contributor's contrib-check runs, plus the tree readers contrib-check leaves to hosted CI,
+    # each module whole, in four lanes of their own checkouts (tools/ci_test_shards.py --quick).
+    # A unit measured over the quick budget is left to the full tier and named in the summary.
+    # 23 of those 60 batches had a Python failure; the selection would have chosen the failing
+    # module in most (docs/CI.md, "Early gates"). The full tier's six shards still run
+    # every module, with the fixtures this job does not build.
+    name: Quick Python tests (selected)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    needs: [classify]
+    if: >-
+      ${{ always() && needs.classify.result == 'success' &&
+          needs.classify.outputs.tier == 'light' &&
+          needs.classify.outputs.run_python == 'true' }}
+    env:
+      NK_TEST_TIER: pr
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # Depth 2: the merge commit and its first parent, the base it was made on, whose
+        # difference is the change. The v* tags as on the Python tooling job.
+        with:
+          fetch-depth: 2
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Fetch the real-history parity commits
+        # As on the Python tooling job (RealHistoryParityTests), retried as it is there.
+        run: |
+          for attempt in 1 2 3; do
+            if git fetch --no-tags --depth=3 origin 70a4aec365bd5ffceda504c7c003e4b38db432c2; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "git fetch failed (attempt $attempt of 3); retrying in $((attempt * 20)) seconds" >&2
+              sleep $((attempt * 20))
+            fi
+          done
+          echo "::error::git fetch of the parity commits failed on every attempt" >&2
+          exit 1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.2"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            tools/requirements-lock.txt
+
+      - name: Install Python tooling dependencies
+        # The same hashed lock the Python tooling job installs.
+        run: python -m pip install --disable-pip-version-check --require-hashes -r tools/requirements-lock.txt
+
+      # Each lane runs its units in one unittest process, in a checkout of its own (a worktree of
+      # this one), as each shard of the Python tooling job does, so a module that edits tracked
+      # files never shares a tree with another lane. The planner's exit status stops the step
+      # before any lane starts.
+      - name: Run the Python tests selected for the change
+        run: |
+          set -euo pipefail
+          changed="$RUNNER_TEMP/changed-paths.txt"
+          git diff --name-only --no-renames HEAD^1 HEAD > "$changed"
+          plan="$(python tools/ci_test_shards.py --quick "$changed")"
+          if [ -z "$plan" ]; then
+            echo "No test module is selected for this change; the full tier runs them all." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          pids=()
+          logs=()
+          for lane in 0 1 2 3; do
+            mapfile -t units < <(awk -F '\t' -v lane="$lane" '$1 == lane {print $2}' <<<"$plan")
+            if [ "${#units[@]}" -eq 0 ]; then
+              continue
+            fi
+            tree="$RUNNER_TEMP/quick-python-lane-$lane"
+            git worktree add --quiet --detach "$tree" HEAD
+            log="$RUNNER_TEMP/quick-python-lane-$lane.log"
+            echo "lane $lane: ${units[*]}"
+            (cd "$tree" && PYTHONPATH=tools python -m unittest -v "${units[@]}") > "$log" 2>&1 &
+            pids+=("$!")
+            logs+=("$log")
+          done
+          status=0
+          for index in "${!pids[@]}"; do
+            if ! wait "${pids[$index]}"; then
+              status=1
+            fi
+            echo "::group::${logs[$index]##*/}"
+            cat "${logs[$index]}"
+            echo "::endgroup::"
+          done
+          cat "${logs[@]}" > "$RUNNER_TEMP/quick-python.log"
+          skip_summary="$(PYTHONPATH=tools python -c 'from pathlib import Path; import sys; from ci_test_shards import skip_prefix_summary; print(skip_prefix_summary(Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")))' "$RUNNER_TEMP/quick-python.log")"
+          printf '%s\n' "$skip_summary" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -ne 0 ]; then
+            echo "::error::A selected Python test failed; its lane's log is above." >&2
+            exit "$status"
+          fi
+          # As on the Python tooling job: gcc is on this runner, so a test that skipped for want
+          # of a C compiler is a native gate that did not run.
+          case "$skip_summary" in
+            *" TOOLCHAIN_MISSING=0") ;;
+            *)
+              echo "::error::TOOLCHAIN_MISSING skips where gcc is expected: $skip_summary" >&2
+              exit 1
+              ;;
+          esac
+
+  quick_player_ui:
+    # Light runs only, and only when the change touches the player, the UI toolkit or their tests
+    # (run_quick_player_ui, tools/ci_paths.py). It runs the full tier's two player UI steps of
+    # native_tools' player part, with the same setup. In those 60 batches 13 failed in
+    # tests/native/test_player_ui.py or the UI selftests, which no light run started.
+    name: Quick player UI tests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    needs: [classify]
+    if: >-
+      ${{ always() && needs.classify.result == 'success' &&
+          needs.classify.outputs.tier == 'light' &&
+          needs.classify.outputs.run_quick_player_ui == 'true' }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.2"
+
+      # The runner's Ubuntu mirror is sometimes very slow rather than stalled (2026-10-23: 43.6 kB/s,
+      # 39 minutes for 103 MB; then one package per ~7 minutes), so timeouts alone do not help. The
+      # downloaded .deb files are cached between runs (packages only, never repository objects), and
+      # a failed or slow attempt moves to the next mirror that answered (NK_APT_INSTALL) before retrying.
+      - name: Restore the native apt package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/apt-archives
+          key: apt-native-ubuntu-24.04-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            apt-native-ubuntu-24.04-
+
+      - name: Install native test dependencies
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          archives="$RUNNER_TEMP/apt-archives"
+          mkdir -p "$archives/partial"
+          printf '%s\n' "Dir::Cache::Archives \"$archives\";" 'APT::Keep-Downloaded-Packages "true";' \
+            | sudo tee /etc/apt/apt.conf.d/80-ci-apt-cache >/dev/null
+          # NK_APT_INSTALL is the workflow's apt helper: it caps each attempt's network phases
+          # (3 minutes for the index update, 8 for the package download) so a slow mirror cannot
+          # spend the step's budget, and moves to the next mirror that answered after a failed
+          # attempt. The install that unpacks and configures has no per-attempt bound: the step's
+          # own limit ends a hung one, and a retry first finishes an interrupted dpkg run.
+          bash -c "$NK_APT_INSTALL" nk-apt-install build-essential clang cmake curl gcc-mipsel-linux-gnu \
+            git libc6-dev-i386 libvulkan-dev \
+            libegl-dev libegl-mesa0 libgl-dev libgl1-mesa-dri libgles-dev libgles2 \
+            libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxinerama-dev \
+            libxkbcommon-dev libx11-dev libxrandr-dev libxss-dev libxtst-dev \
+            mesa-vulkan-drivers ninja-build pkg-config vulkan-tools \
+            vulkan-validationlayers xauth xvfb
+          # The cache action runs as the runner user; make the root-owned .deb files readable.
+          sudo rm -rf "$archives/partial" "$archives/lock"
+          sudo chmod -R a+rX "$archives"
+
+      # The pinned SDL3 install is cached under an exact key: the pinned version and
+      # commit, the gcc and cmake that build it, and this workflow file (which holds
+      # the configure flags). Only the SDL3 install is cached, never repository
+      # objects. A hit restores the staged install instead of rebuilding it; the
+      # install and pkg-config checks below run on both paths.
+      - name: Key the pinned SDL3 install
+        id: sdl3-key
+        shell: bash
+        run: |
+          SDL3_VERSION=3.4.22
+          SDL3_COMMIT=4efb4a0d95e8187a77f2574d197e6843e483c5bf
+          {
+            echo "SDL3_VERSION=$SDL3_VERSION"
+            echo "SDL3_COMMIT=$SDL3_COMMIT"
+          } >> "$GITHUB_ENV"
+          workflow_hash="$(sha256sum .github/workflows/ci.yml | cut -c1-16)"
+          gcc_version="$(gcc -dumpfullversion)"
+          cmake_version="$(cmake --version | sed -n 1p | awk '{print $3}')"
+          echo "key=sdl3-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$workflow_hash" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the pinned SDL3 install
+        id: sdl3-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sdl3-stage
+          key: ${{ steps.sdl3-key.outputs.key }}
+
+      - name: Build pinned SDL3 for headless Linux runtime
+        # Build the pinned SDL release directly so CI uses the documented version.
+        # Runs only on a cache miss. DESTDIR stages the install so the cache holds
+        # exactly the files the install step copies into /usr/local.
+        if: steps.sdl3-cache.outputs.cache-hit != 'true'
+        run: |
+          git init "$RUNNER_TEMP/SDL"
+          git -C "$RUNNER_TEMP/SDL" remote add origin https://github.com/libsdl-org/SDL.git
+          git -C "$RUNNER_TEMP/SDL" fetch --depth 1 origin "$SDL3_COMMIT"
+          git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
+          cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
+            -DSDL_INSTALL_TESTS=OFF -DSDL_UNIX_CONSOLE_BUILD=ON \
+            -DSDL_VULKAN=ON -DSDL_X11=ON \
+            -DSDL_OFFSCREEN=ON -DSDL_OPENGL=ON -DSDL_OPENGLES=ON
+          cmake --build "$RUNNER_TEMP/SDL/build" --parallel 2
+          rm -rf "$RUNNER_TEMP/sdl3-stage"
+          DESTDIR="$RUNNER_TEMP/sdl3-stage" cmake --install "$RUNNER_TEMP/SDL/build"
+
+      - name: Install the pinned SDL3 into the Linux prefix
+        run: |
+          test -d "$RUNNER_TEMP/sdl3-stage/usr/local" || {
+            echo "pinned SDL3 install is missing from ${RUNNER_TEMP}/sdl3-stage" >&2
+            exit 1
+          }
+          sudo cp -a "$RUNNER_TEMP/sdl3-stage/usr/local/." /usr/local/
+          sudo ldconfig
+          # A mistyped but valid commit must fail here, not leave the docs claiming the pin.
+          test "$(pkg-config --modversion sdl3)" = "$SDL3_VERSION"
+
+      # SDL3_ttf has its own staged install cache. The exact SDL3_ttf and SDL3
+      # commits, toolchain versions, and workflow hash key the cache; only the
+      # installed files are cached, and the version and shaping backend are
+      # checked after installation on both cache paths.
+      - name: Key the pinned SDL3_ttf install
+        id: sdl3-ttf-key
+        run: |
+          SDL3_TTF_VERSION=3.2.2
+          SDL3_TTF_COMMIT=a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b
+          {
+            echo "SDL3_TTF_VERSION=$SDL3_TTF_VERSION"
+            echo "SDL3_TTF_COMMIT=$SDL3_TTF_COMMIT"
+          } >> "$GITHUB_ENV"
+          workflow_hash="$(sha256sum .github/workflows/ci.yml | cut -c1-16)"
+          gcc_version="$(gcc -dumpfullversion)"
+          cmake_version="$(cmake --version | sed -n 1p | awk '{print $3}')"
+          echo "key=sdl3-ttf-$SDL3_TTF_VERSION-$SDL3_TTF_COMMIT-sdl3-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$workflow_hash" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the pinned SDL3_ttf install
+        id: sdl3-ttf-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sdl3-ttf-stage
+          key: ${{ steps.sdl3-ttf-key.outputs.key }}
+
+      - name: Build pinned SDL3_ttf with vendored FreeType and HarfBuzz
+        if: steps.sdl3-ttf-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/SDL_ttf"
+          git -C "$RUNNER_TEMP/SDL_ttf" remote add origin https://github.com/libsdl-org/SDL_ttf.git
+          git -C "$RUNNER_TEMP/SDL_ttf" fetch --depth 1 origin "$SDL3_TTF_COMMIT"
+          git -C "$RUNNER_TEMP/SDL_ttf" checkout --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/SDL_ttf" submodule update --init --depth 1
+          cmake -S "$RUNNER_TEMP/SDL_ttf" -B "$RUNNER_TEMP/SDL_ttf/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCMAKE_PREFIX_PATH=/usr/local -DBUILD_SHARED_LIBS=ON \
+            -DSDLTTF_INSTALL=ON -DSDLTTF_SAMPLES=OFF -DSDLTTF_STRICT=ON \
+            -DSDLTTF_VENDORED=ON -DSDLTTF_HARFBUZZ=ON \
+            2>&1 | tee "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          grep -Fq 'Using vendored freetype library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          grep -Fq 'Using vendored harfbuzz library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          cmake --build "$RUNNER_TEMP/SDL_ttf/build" --parallel 2
+          rm -rf "$RUNNER_TEMP/sdl3-ttf-stage"
+          DESTDIR="$RUNNER_TEMP/sdl3-ttf-stage" cmake --install "$RUNNER_TEMP/SDL_ttf/build"
+
+      - name: Install and verify pinned SDL3_ttf and shaping libraries
+        run: |
+          set -euo pipefail
+          test -d "$RUNNER_TEMP/sdl3-ttf-stage/usr/local" || {
+            echo "pinned SDL3_ttf install is missing from ${RUNNER_TEMP}/sdl3-ttf-stage" >&2
+            exit 1
+          }
+          sudo cp -a "$RUNNER_TEMP/sdl3-ttf-stage/usr/local/." /usr/local/
+          sudo ldconfig
+          ttf_version="$(pkg-config --modversion sdl3-ttf)"
+          test "$ttf_version" = "$SDL3_TTF_VERSION"
+          cat > "$RUNNER_TEMP/sdl3-ttf-features.c" <<'EOF'
+          #include <SDL3/SDL.h>
+          #include <SDL3_ttf/SDL_ttf.h>
+          #include <stdio.h>
+
+          int main(void)
+          {
+              int ft_major = 0, ft_minor = 0, ft_patch = 0;
+              int hb_major = 0, hb_minor = 0, hb_patch = 0;
+              if (!SDL_Init(0)) {
+                  fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+                  return 2;
+              }
+              if (!TTF_Init()) {
+                  fprintf(stderr, "TTF_Init failed: %s\n", SDL_GetError());
+                  SDL_Quit();
+                  return 2;
+              }
+              TTF_GetFreeTypeVersion(&ft_major, &ft_minor, &ft_patch);
+              TTF_GetHarfBuzzVersion(&hb_major, &hb_minor, &hb_patch);
+              printf("FreeType %d.%d.%d; HarfBuzz %d.%d.%d (enabled)\n",
+                     ft_major, ft_minor, ft_patch, hb_major, hb_minor, hb_patch);
+              TTF_Quit();
+              SDL_Quit();
+              return ft_major > 0 && hb_major > 0 ? 0 : 1;
+          }
+          EOF
+          cc $(pkg-config --cflags sdl3-ttf) "$RUNNER_TEMP/sdl3-ttf-features.c" \
+            -o "$RUNNER_TEMP/sdl3-ttf-features" $(pkg-config --libs sdl3-ttf)
+          printf 'SDL3_ttf %s; ' "$ttf_version"
+          "$RUNNER_TEMP/sdl3-ttf-features"
+
+      - name: Create build directory
+        run: mkdir -p build
+
+      # tests/native/test_player_ui.py forces SDL's dummy video and software
+      # render drivers for every player it spawns, so no step env is needed.
+      - name: Run native player UI regressions headlessly
+        run: make CC=gcc player-ui-regressions
+
+      - name: Run Linux native player UI tests headlessly
+        run: SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software make CC=gcc player-ui-tests
+
   python_tools:
     name: Python tooling gates
     # The classifier picks the runner (docs/CI.md, "Self-hosted Linux runners"):
@@ -792,8 +1382,20 @@ jobs:
         # RealHistoryParityTests (tools/test_provenance_attest_verify.py) replays two fixed
         # commits that the depth-1 checkout lacks, and fails rather than skips here when they
         # are missing. The candidate is #183's head and its grandparent is the base, so a
-        # depth-3 fetch brings both with the ancestry the verifier checks.
-        run: git fetch --no-tags --depth=3 origin 70a4aec365bd5ffceda504c7c003e4b38db432c2
+        # depth-3 fetch brings both with the ancestry the verifier checks. A fetch, not a test, so
+        # it is retried: one failed with HTTP 403 and took a landing batch down (2026-12-12).
+        run: |
+          for attempt in 1 2 3; do
+            if git fetch --no-tags --depth=3 origin 70a4aec365bd5ffceda504c7c003e4b38db432c2; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "git fetch failed (attempt $attempt of 3); retrying in $((attempt * 20)) seconds" >&2
+              sleep $((attempt * 20))
+            fi
+          done
+          echo "::error::git fetch of the parity commits failed on every attempt" >&2
+          exit 1
 
       - name: Fetch the profile-zero fixture built from source
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1882,7 +2484,10 @@ jobs:
     # A hosted runner, not the nk-wsl pool: a container job needs Docker on the runner.
     runs-on: ubuntu-26.04
     container:
-      image: fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c # fedora:45, 2026-11-02
+      # Docker's official image through its public.ecr.aws mirror, by the same digest, so the bytes
+      # are Docker Hub's: on 2026-12-16 the runner's Docker Hub pulls failed with "authentication
+      # required" and took five landing batches down. The runner retries a failed pull itself.
+      image: public.ecr.aws/docker/library/fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c # fedora:45, 2026-11-02
       # A container job's PID 1 is otherwise `tail -f /dev/null`, which never reaps orphans: a
       # process killed after its parent exits stays a zombie that kill(pid, 0) still finds, so
       # test_posix_process's process-tree subtest fails. --init makes Docker's init PID 1 and
@@ -1949,7 +2554,8 @@ jobs:
     # (docs/CI.md, "Linux arm64 canary"). A hosted runner: a container job needs Docker.
     runs-on: ubuntu-24.04-arm
     container:
-      image: fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c # fedora:45, 2026-11-02
+      # The same mirror and digest as linux_gcc16's.
+      image: public.ecr.aws/docker/library/fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c # fedora:45, 2026-11-02
       # As linux_gcc16: --init reaps orphans, which test_posix_process's process-tree subtest needs.
       options: --init
     permissions:
@@ -3812,9 +4418,13 @@ jobs:
     # light run, so the trusted verdict reads this job's result and reports
     # LIGHT_CI_GREEN, never success (tools/ci_trust_verdict.py). The name is the one
     # that verifier looks for.
+    #
+    # The routed quick jobs count too: each must succeed when its run flag routes it and be
+    # skipped when it does not (tools/ci_required.py), so the verdict waits for them and a
+    # failure in one holds the pull request back from a landing batch.
     name: CI quick checks
     runs-on: ubuntu-26.04
-    needs: [classify, hygiene, public_export, quick_checks]
+    needs: [classify, hygiene, public_export, quick_checks, quick_c_compile, quick_python, quick_player_ui]
     if: ${{ always() && needs.classify.outputs.tier == 'light' }}
     timeout-minutes: 5
     env:
@@ -3822,6 +4432,12 @@ jobs:
       HYGIENE_RESULT: ${{ needs.hygiene.result }}
       PUBLIC_EXPORT_RESULT: ${{ needs.public_export.result }}
       QUICK_CHECKS_RESULT: ${{ needs.quick_checks.result }}
+      QUICK_C_RESULT: ${{ needs.quick_c_compile.result }}
+      QUICK_PYTHON_RESULT: ${{ needs.quick_python.result }}
+      QUICK_PLAYER_UI_RESULT: ${{ needs.quick_player_ui.result }}
+      RUN_QUICK_C: ${{ needs.classify.outputs.run_quick_c }}
+      RUN_PYTHON: ${{ needs.classify.outputs.run_python }}
+      RUN_QUICK_PLAYER_UI: ${{ needs.classify.outputs.run_quick_player_ui }}
       TIER: ${{ needs.classify.outputs.tier }}
       DRAFT: ${{ needs.classify.outputs.draft }}
     steps:
