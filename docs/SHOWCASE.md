@@ -65,7 +65,7 @@ The smoke also tests pausing, through the scheduler pause path and `SR_PAUSE_SCR
 while Cross is scheduled for 121. The log checks that VCOUNT, VBLANK and the game's clock stop, that no controller
 latch or GE window happens during the pause, and that the pause starts within two display periods. The cube scene
 schedules Cross at VCOUNT 12 and arms its pause at VCOUNT 12 (held for 800 ms), entering once the demo has read the pad
-and queued its synthetic tone; the log checks that the tone is held (`pause_enters=1`, `pause_held_frames > 0`,
+and queued its longer synthetic tone; the log checks that the tone is held (`pause_enters=1`, `pause_held_frames > 0`,
 `pause_stash_failures=0`) with no extra underrun.
 Breakout also pauses while it is saving, checks that Quit would be blocked, resumes, and lets the demo finish the
 save. A turbo off-screen run pauses before the capture window and still needs every presented capture, and a pause
@@ -80,8 +80,8 @@ The smoke reads that window and the VBLANK that closes it from `runtime.log`. A 
 start the demo later, so the checkpoint may land in a later window, and the framebuffer capture it judges is the one
 named for that window. Each run writes its log (`runtime.log`, `runtime-pause-audio.log`, `runtime-pause.log`,
 `runtime-save.log`, `runtime-pause-refusal.log`, or `runtime-headless-capture.log`) under
-`build/showcase/smoke/<disc id>/`; every run except the headless capture run writes its log even when it times out. Linux CI uploads those logs and captures when the smoke
-fails. The scripted Cross and Start presses are delivered in the demo's own time: each one is held until the demo has
+`build/showcase/smoke/<disc id>/`; every run except the headless capture run writes its log even when it times out. Linux CI uploads those logs, the PNG screenshots and the
+`snap_f*.ppm` frames when the smoke fails. The scripted Cross and Start presses are delivered in the demo's own time: each one is held until the demo has
 read it, however far behind the PC falls (see
 [`DEBUGGING.md`](DEBUGGING.md#scripted-input-is-delivered-in-guest-time)). A press the demo never reads fails the run
 by name. When the input check, the audio-submission check, or the save runtime run fails, its message says whether the
