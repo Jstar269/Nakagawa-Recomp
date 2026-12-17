@@ -11491,6 +11491,7 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.run_player(
             "library",
             ("CLOSE", "CLOSE"),
+            width=640, height=480,
             env_extra={
                 "NK_UI_TEST_GAME_RUNNING": "1",
                 "NK_UI_TEST_MESSAGEBOX_FAIL": "1",
@@ -11499,6 +11500,15 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[0]["game_running"], "1")
+        self.assertEqual((frames[1]["running"], frames[1]["game_running"]), ("1", "1"),
+                         "The first close must keep the launcher and game running")
+        self.assertEqual(len(frames), 3, "The second close quits")
+        # The draw list is reported before its frame record. Read just the
+        # frame between the two close requests, even if the text wraps.
+        first_close = str(run["stdout"]).split("[PLAYER_UI_TEST] frame=")[1]
+        lines = re.findall(r"^\[PLAYER_UI_TEST\] quit_notice text=(.*)$", first_close, re.M)
+        self.assertEqual(" ".join(line.strip() for line in lines),
+                         "A game is still running. Close again to quit and lose anything it hasn't saved.")
         self.assertEqual(frames[-1]["game_running"], "1")
         self.assertEqual(frames[-1]["running"], "0")
         self.assertIn("Repeat the close request", run["stderr"])
@@ -11509,6 +11519,15 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(dialogs[0]["message"],
                          "A game is still running.\nQuitting closes it, and anything "
                          "since the game's last save is lost.")
+
+    def test_close_without_a_game_needs_no_confirmation(self) -> None:
+        run = self.run_player("library", ("CLOSE",), env_extra={"NK_UI_TEST_MESSAGEBOX_FAIL": "1"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[0]["game_running"], "0")
+        self.assertEqual(frames[1]["running"], "0")
+        self.assertNotIn("QUIT_DIALOG", run["stdout"])
+        self.assertNotIn("quit_notice", run["stdout"])
 
     # SDL3's Windows message box does not widen a button for a long label: it
     # showed "Close game and quit" as "ose game and qu". Labels this short fit.
@@ -11635,12 +11654,50 @@ class FirstRunRouteTests(unittest.TestCase):
         )
         return env
 
-    def run_route(self, scratch: Path, args: Sequence[str]) -> subprocess.CompletedProcess:
+    def run_route(self, scratch: Path, args: Sequence[str], *,
+                  env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        env = self.scratch_env(scratch)
+        if env_extra:
+            env.update(env_extra)
         return subprocess.run(
             [str(PLAYER_EXE), *args, f"--runtime-root={scratch / 'runtime'}"],
-            cwd=ROOT, env=self.scratch_env(scratch), capture_output=True, text=True,
+            cwd=ROOT, env=env, capture_output=True, text=True,
             timeout=120, check=False,
         )
+
+    def test_window_startup_failures_report_the_error_and_show_a_box(self) -> None:
+        # No script or capture on an interactive start. The dummy video driver
+        # keeps even the successful CreateWindow off the desktop.
+        for operation, failure in (
+            ("SDL_Init", {"SDL_VIDEO_DRIVER": "missing-video-driver"}),
+            ("SDL_CreateWindow", {"NK_UI_TEST_WINDOW_FAIL": "1"}),
+            ("SDL_CreateRenderer", {"SDL_RENDER_DRIVER": "missing-render-driver"}),
+        ):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                scratch = Path(tmp)
+                result = self.run_route(
+                    scratch, [f"--user-data-root={scratch / 'data'}"],
+                    env_extra={"SDL_VIDEO_DRIVER": "dummy", "SR_WINDOW_HIDDEN": "1", **failure})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertRegex(result.stderr, rf"(?m)^{operation} failed: \S.*$")
+                self.assertEqual(
+                    [line for line in result.stderr.splitlines() if "DIALOG_HIDDEN" in line],
+                    ["[PLAYER] DIALOG_HIDDEN (SR_WINDOW_HIDDEN is set, so no box opened): "
+                     "Nakagawa Recomp can't start: Nakagawa can't open its window. "
+                     "Update your graphics driver, then start it again. [answered: OK]"],
+                    result.stderr)
+
+    def test_window_startup_failure_stays_quiet_for_captures_and_scripts(self) -> None:
+        for option in ("--screenshot", "--ui-test-events=CLOSE"):
+            with self.subTest(option=option), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                scratch = Path(tmp)
+                arg = f"--screenshot={scratch / 'shot.bmp'}" if option == "--screenshot" else option
+                result = self.run_route(
+                    scratch, [f"--user-data-root={scratch / 'data'}", arg],
+                    env_extra={"SDL_VIDEO_DRIVER": "missing-video-driver", "SR_WINDOW_HIDDEN": "1"})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("SDL_Init failed:", result.stderr)
+                self.assertNotIn("DIALOG_HIDDEN", result.stderr)
 
     def test_bad_startup_iso_opens_error_card_and_keeps_launcher_running(self) -> None:
         with tempfile.TemporaryDirectory(prefix=".first-run-invalid-iso-", dir=ROOT) as tmp:

@@ -2590,6 +2590,12 @@ bool player_ui_test_messagebox_fails(void) {
     return getenv("NK_UI_TEST_MESSAGEBOX_FAIL") != NULL;
 }
 
+bool player_ui_test_window_fails(void) {
+    if (getenv("NK_UI_TEST_WINDOW_FAIL") == NULL) return false;
+    SDL_SetError("Window creation failed for the UI test");
+    return true;
+}
+
 void player_ui_test_report_open_url(const char *url) {
     printf("[PLAYER_UI_TEST] open_url=%s\n", url);
     fflush(stdout);
