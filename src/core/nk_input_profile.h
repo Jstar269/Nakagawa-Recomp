@@ -30,6 +30,13 @@ static inline bool nk_pad_should_select(NkPadCandidate current, NkPadCandidate c
            (!current.id || (!nk_pad_is_controller(current) && nk_pad_is_controller(candidate)));
 }
 
+/* A button event queued by a device that is no longer the selected one (a remote a controller
+ * replaced, or a pad that has gone) is stale: the game and the launcher ignore it (#4517). Id 0
+ * is SDL's "no device", which no real device has, so an event that names none is not stale. */
+static inline bool nk_pad_event_is_stale(uint32_t selected_id, uint32_t which) {
+    return which != 0 && which != selected_id;
+}
+
 /* Schema 1 was the single global mapping written to <config>/input_profile.json.
  * Schema 2 adds the optional per_title map keyed by disc ID, so one session can
  * give two discs different host mappings without editing a global file (#520).
