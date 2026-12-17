@@ -2157,12 +2157,17 @@ def update_report(stdout: str) -> tuple[list[dict[str, str]], list[str]]:
     """The update steps the player settled on, and the URLs it asked for. A step
     in progress (checking, downloading, installing) and the quiet return to idle
     after a failed check at start are seen only when a frame falls inside them,
-    so they are left out."""
+    so they are left out. zip= and install= are paths, which may hold spaces: each
+    runs to the next field, the last one to the end of the line (#4583)."""
     steps = []
     requests = []
     for line in stdout.splitlines():
         if line.startswith("[PLAYER_UI_TEST] update="):
-            step = dict(re.findall(r"([a-z_]+)=(\S+)", line))
+            head, _, install = line.rpartition(" install=")
+            head, _, zip_path = head.partition(" zip=")
+            step = dict(re.findall(r"([a-z_]+)=(\S+)", head))
+            step["zip"] = zip_path
+            step["install"] = install
             if step["update"] not in ("checking", "downloading", "installing", "idle"):
                 steps.append(step)
         elif line.startswith("[PLAYER_UI_TEST] update_request="):
@@ -2183,6 +2188,22 @@ def hold_test_stick_lock(path: Path) -> Iterator[None]:
 
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
+
+
+class UpdateReportTests(unittest.TestCase):
+    def test_path_fields_keep_their_spaces(self) -> None:
+        """#4583 review: in a checkout whose path holds a space, update_report kept only the
+        part of zip= and install= before it, and the update tests compared that part.
+        Failing-before: both fields ended at the first space."""
+        line = ("[PLAYER_UI_TEST] update=installed error=none notice=0 newest=v9.9.9 "
+                r"zip=C:\r2 spaces\dl\nakagawa-recomp.zip "
+                r"install=C:\r2 spaces\nakagawa-recomp-9.9.9-windows-x64")
+        steps, requests = update_report(line + "\n[PLAYER_UI_TEST] update_request=x\n")
+        self.assertEqual(requests, ["x"])
+        self.assertEqual(steps, [{"update": "installed", "error": "none", "notice": "0",
+                                  "newest": "v9.9.9",
+                                  "zip": r"C:\r2 spaces\dl\nakagawa-recomp.zip",
+                                  "install": r"C:\r2 spaces\nakagawa-recomp-9.9.9-windows-x64"}])
 
 
 class NativePlayerUiTests(unittest.TestCase):
@@ -2242,9 +2263,36 @@ class NativePlayerUiTests(unittest.TestCase):
         config_files: dict[str, str] | None = None,
         cheat_db_seed: bytes | None = None,
         extra_args: tuple[str, ...] = (),
+        portable_layout: str | None = None,
+        move_portable_marker: bool = False,
+        data_root_in_scratch: str | None = None,
     ) -> dict[str, object]:
         with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
             scratch = Path(tmp)
+            # A portable copy (#1850): this player and its DLLs in <scratch>/Nakagawa/bin with
+            # portable.txt beside it, and START HERE.txt in Nakagawa for the release layout
+            # ("release") or not ("bare"); or all of them in <scratch>/Nakagawa itself, with
+            # no bin folder ("flat"). Its data is then the data folder beside the player.
+            # "copy" is the release layout without portable.txt, a copy whose data root
+            # data_root_in_scratch may name.
+            player_exe = PLAYER_EXE
+            portable_bin = scratch / "Nakagawa" / "bin"
+            if portable_layout is not None:
+                if portable_layout not in ("release", "bare", "flat", "copy"):
+                    raise ValueError(f"unknown portable layout {portable_layout!r}")
+                if portable_layout == "flat":
+                    portable_bin = portable_bin.parent
+                portable_bin.mkdir(parents=True)
+                player_exe = portable_bin / PLAYER_EXE.name
+                shutil.copy2(PLAYER_EXE, player_exe)
+                for runtime_dll in PLAYER_EXE.parent.glob("*.dll"):
+                    shutil.copy2(runtime_dll, portable_bin / runtime_dll.name)
+                if portable_layout != "copy":
+                    (portable_bin / "portable.txt").write_bytes(b"")
+                if portable_layout in ("release", "copy"):
+                    (scratch / "Nakagawa" / "START HERE.txt").write_text("synthetic\n", encoding="utf-8")
+            elif move_portable_marker:
+                raise ValueError("Moving the portable marker needs a portable copy")
             appdata = scratch / "appdata"
             localappdata = scratch / "localappdata"
             userprofile = scratch / "profile"
@@ -2513,7 +2561,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 view = "build-ready"
             elif experimental_build_ready:
                 view = "build-ready-experimental"
-            args = [str(PLAYER_EXE), f"--view={view}"]
+            args = [str(player_exe), f"--view={view}"]
             event_script = list(events)
             if drop_invalid_iso:
                 invalid_iso = scratch / "source-owned-invalid.iso"
@@ -2564,6 +2612,9 @@ class NativePlayerUiTests(unittest.TestCase):
             dedicated = scratch / "dedicated-data-root"
             if dedicated_data_root:
                 args.append(f"--user-data-root={dedicated}")
+            if data_root_in_scratch is not None:
+                # Joined as text, so a trailing separator reaches the player (Path drops it).
+                args.append(f"--user-data-root={scratch}{os.sep}{data_root_in_scratch}")
             saves = dedicated / "saves"
             if save_fixture is not None:
                 if not dedicated_data_root:
@@ -2578,9 +2629,33 @@ class NativePlayerUiTests(unittest.TestCase):
             effective_timeout = compute_effective_timeout(event_script, timeout)
 
             started = time.perf_counter()
-            with hold_test_stick_lock(saves / ".nakagawa-stick.lock") if hold_stick_lock else nullcontext():
-                completed = run_scripted_player(args, cwd=ROOT, env=env,
-                                                stall_timeout=effective_timeout)
+            # The player keeps the data root it started with: once the update's download has
+            # begun (its downloads folder exists), portable.txt is moved aside, as a player
+            # might while the launcher is open (#4583).
+            marker_moved = threading.Event()
+            marker_stop = threading.Event()
+
+            def move_marker_once_downloading() -> None:
+                downloads = portable_bin / "data" / "downloads"
+                while not marker_stop.is_set():
+                    if downloads.is_dir():
+                        (portable_bin / "portable.txt").rename(portable_bin / "portable.txt.moved")
+                        marker_moved.set()
+                        return
+                    marker_stop.wait(0.01)
+
+            mover = threading.Thread(target=move_marker_once_downloading, daemon=True) \
+                if move_portable_marker else None
+            if mover is not None:
+                mover.start()
+            try:
+                with hold_test_stick_lock(saves / ".nakagawa-stick.lock") if hold_stick_lock else nullcontext():
+                    completed = run_scripted_player(args, cwd=ROOT, env=env,
+                                                    stall_timeout=effective_timeout)
+            finally:
+                marker_stop.set()
+                if mover is not None:
+                    mover.join(5.0)
             wall_seconds = time.perf_counter() - started
             if os.environ.get(PLAYER_UI_ECHO_ENV) == "1":
                 sys.stderr.write(completed.stdout)
@@ -2643,6 +2718,8 @@ class NativePlayerUiTests(unittest.TestCase):
             return {
                 "frames": frames,
                 "bmp": bmp,
+                "scratch": str(scratch),
+                "portable_marker_moved": marker_moved.is_set(),
                 "profile_exists": profile.is_file(),
                 "profile_text": profile.read_text(encoding="utf-8") if profile.is_file() else "",
                 "stdout": completed.stdout,
@@ -7582,6 +7659,132 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["view"], "updates")
+
+    @staticmethod
+    def update_texts(stdout: str) -> dict[str, str]:
+        """The last text the Updates page drew in each update phase (its update_text lines)."""
+        texts: dict[str, str] = {}
+        prefix = "[PLAYER_UI_TEST] update_text phase="
+        for line in stdout.splitlines():
+            if line.startswith(prefix):
+                phase, _, text = line[len(prefix):].partition(" text=")
+                texts[phase] = text
+        return texts
+
+    def test_update_page_names_the_data_of_each_kind_of_copy(self) -> None:
+        """#4583: through the real adapter, after a download and after Install, the Updates
+        page tells a portable copy and a copy started with --user-data-root where their
+        library, saves and settings are and what to do, and never that they carry over; a
+        per-user copy keeps its carry-over text. A portable copy's new version goes beside
+        it, with or without START HERE.txt, never inside the data folder it is told to copy,
+        and moving portable.txt while the player runs changes neither. Failing-before: a
+        portable copy without START HERE.txt unpacked into bin/data/downloads, and with the
+        marker moved the page said the data carried over.
+
+        Round 3: a portable copy whose player is not in a bin folder is told to copy the data
+        folder the page names, not "this copy's bin folder", and every portable copy is
+        offered an empty portable.txt for a marker no longer there; a --user-data-root folder
+        inside the old copy keeps the copy until that folder is moved out; a folder ending in
+        a backslash is written without it before the option's closing quote, and the option
+        as shown reads back, through the parser the player starts with (CommandLineToArgvW),
+        as that folder. Failing-before: each of the three said otherwise."""
+        if sys.platform != "win32":
+            self.skipTest("Download and Install run on Windows only; elsewhere the page "
+                          "offers the release page (test_update_check_finds_downloads_and_"
+                          "installs_a_newer_release checks that)")
+        events = self.UPDATE_TO_DOWNLOAD + (
+            f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=300", "KEY_RETURN",
+            f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=300")
+        stem = f"nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64"
+
+        def shown(path: str, text: str) -> bool:
+            # The page breaks a long path across lines (the report joins them with one space)
+            # and may write either separator; a space in the path itself is still needed.
+            parts = (r"[\\/]" if c in "\\/" else r"\s+" if c == " " else re.escape(c) for c in path)
+            return re.search(r"\s*".join(parts), text) is not None
+
+        def command_line_argument(command_line: str) -> str:
+            # The player reads its own command line with CommandLineToArgvW
+            # (nk_platform_init_utf8_main): its second argument, as the player gets it.
+            import ctypes
+            from ctypes import wintypes
+            shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            shell32.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+            shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+            kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+            count = ctypes.c_int(0)
+            argv = shell32.CommandLineToArgvW(command_line, ctypes.byref(count))
+            self.assertTrue(argv, "CommandLineToArgvW refused the command line")
+            try:
+                self.assertEqual(count.value, 2, command_line)
+                return str(argv[1])
+            finally:
+                kernel32.LocalFree(ctypes.cast(argv, wintypes.HLOCAL))
+
+        cases: dict[str, dict[str, object]] = {
+            "per-user": {},
+            "data root": {"dedicated_data_root": True},
+            "data root inside this copy": {"portable_layout": "copy",
+                                           "data_root_in_scratch": os.path.join("Nakagawa", "bin",
+                                                                                "my-saves")},
+            "data root ending in a backslash": {"data_root_in_scratch": "dedicated-data-root\\"},
+            "portable, release layout": {"portable_layout": "release"},
+            "portable, no START HERE.txt": {"portable_layout": "bare"},
+            "portable, player not in a bin folder": {"portable_layout": "flat"},
+            "portable, marker moved while running": {"portable_layout": "bare",
+                                                     "move_portable_marker": True},
+        }
+        for name, options in cases.items():
+            with self.subTest(case=name):
+                run, steps, _ = self.update_run("updates", events, {}, **options)
+                stdout = run["stdout"]
+                assert isinstance(stdout, str)
+                self.assertEqual([step["update"] for step in steps],
+                                 ["available", "downloaded", "installed"], stdout)
+                texts = self.update_texts(stdout)
+                self.assertEqual(set(texts), {"downloaded", "installed"}, stdout)
+                scratch = Path(str(run["scratch"]))
+                install = Path(steps[-1]["install"])
+                before, after = texts["downloaded"], texts["installed"]
+                if name == "per-user":
+                    for text in (before, after):
+                        self.assertNotIn("portable.txt", text)
+                        self.assertNotIn("--user-data-root", text)
+                    self.assertIn("carry", after)
+                    continue
+                self.assertNotIn("carry", before + after)
+                if "data root" in name:
+                    root = scratch / "dedicated-data-root"
+                    if "inside" in name:
+                        root = scratch / "Nakagawa" / "bin" / "my-saves"
+                    option = f'--user-data-root="{root}"'
+                    self.assertTrue(shown(option, before), before)
+                    self.assertTrue(shown(option, after), after)
+                    self.assertNotIn("portable.txt", before + after)
+                    # Kept while the data folder is inside it, with the way to move it out.
+                    self.assertTrue(shown("neither that data folder nor any game", after), after)
+                    self.assertTrue(shown("copy the whole folder elsewhere", after), after)
+                    if "backslash" in name:
+                        self.assertNotIn('\\"', before + after, "a backslash before the quote")
+                        self.assertEqual(command_line_argument(f"nakagawa_player.exe {option}"),
+                                         f"--user-data-root={root}")
+                    continue
+                # The data folder beside the player, where portable mode keeps it.
+                data = scratch / "Nakagawa" / "data"
+                if options["portable_layout"] != "flat":
+                    data = scratch / "Nakagawa" / "bin" / "data"
+                self.assertTrue(shown(str(data), before), before)
+                self.assertTrue(shown(str(data), after), after)
+                for text in (before, after):
+                    self.assertIn("portable.txt", text)
+                    self.assertTrue(shown("an empty file", text), text)
+                    self.assertFalse(shown("this copy's bin folder", text), text)
+                self.assertEqual(install, scratch / stem, "a portable copy's new version goes beside it")
+                self.assertNotIn(data, (install, *install.parents), "never inside the data to copy")
+                if options.get("move_portable_marker"):
+                    self.assertTrue(run["portable_marker_moved"],
+                                    "portable.txt was moved while the player ran")
 
     @staticmethod
     def problem_report_steps(stdout: str) -> tuple[list[dict[str, str]], list[str]]:

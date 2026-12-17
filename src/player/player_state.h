@@ -1628,6 +1628,10 @@ const char *player_app_removal_blocker(const PlayerApp *app, int game_index);
  * title cannot be removed or its disc ID is not a plain folder name. */
 bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
                                   PlayerRemovalPlan *plan);
+/* This session keeps its library, saves and settings in the portable data folder beside
+ * the executable (#1850): the root it started with, whether or not portable.txt is still
+ * there (#4583). False when it was started with --user-data-root, which wins at start. */
+bool player_app_uses_portable_data(const PlayerApp *app);
 /* The one logs folder (NK_PATH_LOGS, #2003), created if missing: the player's, the games'
  * and the package builds' and build tools' logs, the folder Settings opens. */
 bool player_app_logs_dir(char *out, size_t out_size);
