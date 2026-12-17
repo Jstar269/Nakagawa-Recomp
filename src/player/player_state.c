@@ -9705,7 +9705,7 @@ bool player_app_build_ready_for_check(const PlayerApp *app) {
            !app->build_session.is_failed && !app->build_session.is_cancelled;
 }
 
-bool player_app_take_build_check(const PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
+bool player_app_take_build_check(PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
                                  uint64_t *generation, int *game_index) {
     if (!player_app_build_ready_for_check(app) || player_app_build_session_is_prerequisite_fetch(app))
         return false;
@@ -9716,7 +9716,26 @@ bool player_app_take_build_check(const PlayerApp *app, char disc_id[MAX_DISC_ID_
     snprintf(disc_id, MAX_DISC_ID_LEN, "%s", build->disc_id);
     *generation = build->session_generation;
     *game_index = player_app_find_built_game(app, build->disc_id, build->iso_path);
+    app->build_check_outstanding_generation = *game_index >= 0 ? build->session_generation : 0;
     return true;
+}
+
+int player_app_build_check_card(const PlayerApp *app) {
+    if (!app || app->build_check_outstanding_generation == 0 ||
+        app->build_check_outstanding_generation != app->build_session.session_generation ||
+        !player_app_build_ready_for_check(app)) return -1;
+    /* A check whose library entry has gone cannot report; waiting for it would hold the
+       queue for good. */
+    return player_app_find_built_game(app, app->build_session.disc_id,
+                                      app->build_session.iso_path);
+}
+
+bool player_app_build_check_outstanding(const PlayerApp *app) {
+    return player_app_build_check_card(app) >= 0;
+}
+
+void player_app_build_check_reported(PlayerApp *app) {
+    if (app) app->build_check_outstanding_generation = 0;
 }
 
 bool player_app_prereq_begin(PlayerApp *app, int game_index,
@@ -17644,6 +17663,11 @@ void player_app_rebuild_queue_build_checked(PlayerApp *app, bool ok) {
     if (player_app_rebuild_queue_owns_build(app) && app->build_session.is_cancelled)
         ok = false;
     entry->state = ok ? PLAYER_REBUILD_DONE : PLAYER_REBUILD_FAILED;
+    /* The queue's own build is checked once, here: its check has reported. */
+    if (queue->build_generation != 0 &&
+        queue->build_generation == app->build_check_outstanding_generation) {
+        player_app_build_check_reported(app);
+    }
     queue->build_generation = 0;
     if (entry->kind == PLAYER_QUEUE_BUILD) {
         player_dev_log_add(app, "rebuild", ok ? "%s built" :
@@ -17735,8 +17759,11 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         queue->deferred_start_error.error_code[0] = '\0';
     }
     /* Paused: the person's Pause, or a build that could not start. A build
-       that ran when Pause came was followed above; no next one starts. */
+       that ran when Pause came was followed above; no next one starts. A finished
+       build whose package check has not reported keeps its session, whoever
+       started it: the next build would drop that check (#4558). */
     if (queue->paused || queue->held || app->build_session.is_building ||
+        player_app_build_check_outstanding(app) ||
         app->launch_pending || player_prerequisite_flow_active(app)) return;
     /* First, every waiting game the queue has nothing to build for leaves the
        run, wherever it stands: gone from the library, or built some other way
