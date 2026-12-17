@@ -1526,7 +1526,7 @@ static void player_ui_local_play_fill(PlayerUiNk *player, const PlayerApp *app,
                 unsigned prefix = 0u;
                 char subnet[24];
                 (void)nk_relay_parse_ipv4_prefix(address, &ip, &prefix);
-                const uint32_t net = prefix >= 32u ? ip : ip & ~(0xffffffffu >> prefix);
+                const uint32_t net = prefix >= 32u ? ip : ip & ~(UINT32_MAX >> prefix);
                 snprintf(subnet, sizeof(subnet), "%u.%u.%u.%u/%u", (unsigned)(net >> 24),
                          (unsigned)((net >> 16) & 0xffu), (unsigned)((net >> 8) & 0xffu),
                          (unsigned)(net & 0xffu), prefix);
