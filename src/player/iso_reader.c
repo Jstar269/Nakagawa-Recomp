@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
-/* CI demonstration for #4865: this line routes the quick C and UI jobs; the next commit removes it. */
 
 #include "iso_reader.h"
 #include "nk_iso.h"
