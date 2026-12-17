@@ -1747,14 +1747,15 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.cheat_db_fetching_sources = app->cheat_db.fetching_sources;
     model.cover_art_cache_size = app->cover_art_cache_size_label;
     model.share_system_libraries = app->settings.share_system_libraries;
-    /* The build tools and cache page says what its clear button did. */
-    if (model.page == PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE && app->settings_notice[0] != '\0') {
-        model.notice = app->settings_notice;
-    }
-    /* Settings a newer Nakagawa saved are kept and not replaced; every page says
-       so, since no change made on any of them is saved. */
-    if (app->settings_newer_schema && app->settings_notice[0] != '\0') {
-        model.notice = app->settings_notice;
+    /* A warning about the settings file or the launcher window shows on every Settings page,
+       since none of them saves while it stands (#4763). What Clear, Remove or Refresh just did
+       comes first, on the page that has those buttons, and goes when the player leaves it. */
+    if (app->settings_notice[0] != '\0') model.notice = app->settings_notice;
+    if (model.page == PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE && app->settings_result[0] != '\0') {
+        static char shown[sizeof(app->settings_result) + sizeof(app->settings_notice) + 2];
+        snprintf(shown, sizeof(shown), "%s%s%s", app->settings_result,
+                 app->settings_notice[0] != '\0' ? " " : "", app->settings_notice);
+        model.notice = shown;
     }
     /* The graphics preset's note (#2150) says where it applies, on the page that has its row:
        Settings > Enhanced. It is derived from the choice, so it goes with Custom and is back
@@ -1785,6 +1786,15 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             snprintf(player->cover_cache_reported, sizeof(player->cover_cache_reported), "%s",
                      line);
             printf("[PLAYER_UI_TEST] next_ui_cover_cache %s\n", line);
+        }
+    }
+    if (model.page == PLAYER_UI_SETTINGS_PAGE_MAIN) {
+        /* The main page's notice (a settings-file warning, #4763), printed when it changes. */
+        static char reported[sizeof(app->settings_notice)];
+        const char *line = model.notice != NULL ? model.notice : "";
+        if (strcmp(reported, line) != 0) {
+            snprintf(reported, sizeof(reported), "%s", line);
+            printf("[PLAYER_UI_TEST] next_ui_settings_notice %s\n", line);
         }
     }
 #endif

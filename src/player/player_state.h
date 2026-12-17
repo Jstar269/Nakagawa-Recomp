@@ -1375,7 +1375,13 @@ struct PlayerApp {
     /* Settings > PSP fonts was opened from a game's page (its font note's Get fonts from my
        PSP), so Back goes to that page rather than to Settings. Any other view clears it. */
     bool fonts_page_from_title;
-    char settings_notice[NK_MAX_PATH + 128]; /* Includes the folder of moved build tools. */
+    /* A warning about the settings file or the launcher window (load, fullscreen): every
+       Settings page shows it, and it stays while the cause does. */
+    char settings_notice[NK_MAX_PATH + 128];
+    /* What Clear shared library cache, Remove build tools or Refresh cover art just did, for
+       Settings > Build tools and cache alone (#4762, #4763). Another action or leaving the
+       page clears it (player_app_set_view). Includes the folder of moved build tools. */
+    char settings_result[NK_MAX_PATH + 128];
     /* Cover art cache state (#2632): generation bumps on cache refresh/clear so UI
        thumbnails invalidate and missing covers re-check once; size_label backs
        Settings > Build tools and cache without stat'ing every frame. */

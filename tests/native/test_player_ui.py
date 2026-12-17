@@ -2863,6 +2863,62 @@ class NativePlayerUiTests(unittest.TestCase):
             visited, ["build_cache", "confirm_remove_tools", "build_cache", "settings"], views
         )
 
+    @staticmethod
+    def cache_page_notices(run: dict[str, object]) -> list[str]:
+        """The notice Build tools and cache showed each time it changed, in order."""
+        prefix = "[PLAYER_UI_TEST] next_ui_cover_cache size="
+        return [line.split("|notice=", 1)[1] for line in str(run["stdout"]).splitlines()
+                if line.startswith(prefix)]
+
+    def test_build_cache_notices_are_said_once_and_warnings_show_on_settings(self) -> None:
+        """#4762 and #4763: Remove build tools says so on the page it returns to; Clear shared
+        library cache's notice goes when the player leaves the page; a settings-file warning
+        shows on Settings, and on this page after the result."""
+        reopen = ("KEY_ESCAPE", "WAIT_VIEW=settings,5000", "KEY_RETURN",
+                  "WAIT_VIEW=build_cache,5000", "WAIT_LAID_OUT=5000", "WAIT_MS=200")
+        # Share libraries, Build speed, Clear: two Tabs, Return. Opened from Settings.
+        to_page = ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS + (
+            "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000", "WAIT_LAID_OUT=5000")
+        cleared = self.next_ui_run(
+            "settings", to_page + ("KEY_TAB", "KEY_TAB", "KEY_RETURN", "WAIT_MS=200") + reopen)
+        notices = self.cache_page_notices(cleared)
+        self.assertEqual(
+            notices[-2:],
+            ["Shared library cache cleared. The next build compiles its libraries again.", ""],
+            notices)
+
+        removed = self.next_ui_run(
+            "settings",
+            to_page + ("KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+                       "WAIT_VIEW=confirm_remove_tools,5000", "WAIT_LAID_OUT=5000",
+                       "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000", "WAIT_MS=200")
+            + reopen,
+            downloaded_tool_payload=True,
+        )
+        self.assertFalse(removed["downloaded_tool_marker_exists"])
+        notices = self.cache_page_notices(removed)
+        self.assertEqual(
+            notices[-2:],
+            ["Build tools removed. The next build asks before downloading them again.", ""],
+            notices)
+
+        # A warning about the settings file is on Settings, and after a result on this page.
+        warned = self.next_ui_run(
+            "settings",
+            ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS
+            + ("KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000", "WAIT_LAID_OUT=5000",
+               "KEY_TAB", "KEY_TAB", "KEY_RETURN", "WAIT_MS=200"),
+            settings={"schema_version": 0},
+        )
+        warning = "Unsupported settings schema version; defaults restored."
+        self.assertIn(f"[PLAYER_UI_TEST] next_ui_settings_notice {warning}", str(warned["stdout"]))
+        notices = self.cache_page_notices(warned)
+        self.assertEqual(notices[0], warning, notices)
+        self.assertEqual(
+            notices[-1],
+            "Shared library cache cleared. The next build compiles its libraries again. " + warning,
+            notices)
+
     def test_next_ui_library_card_shows_the_disc_icon_once_read(self) -> None:
         """The next UI reads ICON0.PNG from the disc in the background and shows
         it on the card; a disc that cannot be read keeps the placeholder."""
@@ -6513,7 +6569,8 @@ class NativePlayerUiTests(unittest.TestCase):
             downloaded_tool_payload=True,
         )
         self.assertEqual([view for view, _ in self.screens(removal)],
-                         ["settings", "build_cache", "confirm_remove_tools", "settings"])
+                         ["settings", "build_cache", "confirm_remove_tools", "build_cache"],
+                         "removing the tools returns to the page that says so (#4762)")
         trail = self.focus_trail(removal)
         self.assertIn(focus["build_cache"], trail)
         self.assertIn(focus["share_libraries"], trail, "the page opens on its switch")
