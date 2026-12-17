@@ -59,9 +59,13 @@ $(CC) $(NC_CFLAGS_CORE) -O2 -DNK_SIG_TEST_SIGNER -Ithird_party/monocypher -c src
 	tests/native/native_test_isolation.c tests/native/test_update_check.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_update_check$(EXE_EXT)
 endef
 
+# The route tests of the opt-in online features run a server of their own on 127.0.0.1 (#4757);
+# Windows needs Winsock for it, Linux nothing more.
+LOOPBACK_TEST_LIBS := $(if $(filter windows,$(NK_TARGET_OS)),-lws2_32,)
+
 define COVER_ART_TEST_BIN_CMD
 $(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/cover_art.c \
-	tests/native/native_test_isolation.c tests/native/test_cover_art.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_cover_art$(EXE_EXT)
+	tests/native/native_test_isolation.c tests/native/test_cover_art.c $(PLAYER_EXTRA_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_cover_art$(EXE_EXT)
 endef
 
 # The Online play server list (src/player/adhoc_servers.c, #1139): fetched only with Online play
@@ -69,7 +73,7 @@ endef
 # The console ID cases (New console ID) write a synthetic registry file in a temporary root.
 define ADHOC_SERVERS_TEST_BIN_CMD
 $(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/adhoc_servers.c \
-	tests/native/native_test_isolation.c tests/native/test_adhoc_servers.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_adhoc_servers$(EXE_EXT)
+	tests/native/native_test_isolation.c tests/native/test_adhoc_servers.c $(PLAYER_EXTRA_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_adhoc_servers$(EXE_EXT)
 endef
 
 .PHONY: adhoc-servers-selftest
