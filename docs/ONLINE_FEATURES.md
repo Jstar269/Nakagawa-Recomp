@@ -96,7 +96,8 @@ Hosts, the exact request and the failure cards are in [`SETUP.md`](SETUP.md#netw
 ## Discord status
 
 Built for v0.0.3 (#2259): Discord Rich Presence, as PPSSPP offers it,
-opt-in and off by default.
+opt-in and off by default. The project's Discord application ID has been set since #4896, so a
+Windows build shows the switch.
 
 - **Settings > Online and developer** has a **Discord status** switch, off by default
   (`discord_presence` in `settings.json`; anything but `true` reads as off).
@@ -113,15 +114,22 @@ opt-in and off by default.
 - **Quiet failure.** If Discord isn't running, the player tries each pipe once, at most once a
   minute, and logs nothing. A write gives up after 250 ms and no read waits, so the launcher never
   stalls. The status clears when the game exits and when the player closes.
+- **What you see.** With the switch on and Discord running, your Discord profile shows
+  "Playing" under the project's Discord application name, the game's title on the first line, the
+  play mode (Authentic, Enhanced or Ace) on the second and the time since the game started. Turning
+  the switch off, ending the game or closing the player clears it.
 - **Application ID.** The project's Discord application ID is one constant,
   `NK_DISCORD_APPLICATION_ID` in `src/player/discord_presence.h`. It is public, not a secret. An
   empty or malformed value fails closed: the build cannot show Discord status, and the player never
   opens the pipe.
-- **Which builds show it.** Windows builds with an application ID. Other builds (no application ID,
-  or Linux and macOS, which have no local pipes here) have no Discord status row; one whose stored
+- **Which builds show it.** Builds that carry a valid application ID and run on a host with local
+  pipes, which today is Windows. Linux and macOS builds have no Discord status row; one whose stored
   setting is On still shows the row, saying the build can't show it, so it can be turned off.
 - **Tests** (`tests/native/test_discord_presence.c`) drive the client against a fake transport and,
-  on Windows, a fake pipe server with a test-only name; they never reach Discord.
+  on Windows, a fake pipe server with a test-only name; they never reach Discord. They check that the
+  project's application ID is a valid Discord ID and is what the handshake carries, that an empty or
+  malformed one never connects, and (with `tests/native/test_player_state.c`) that the switch is off
+  by default and nothing connects while it is off.
 
 ## RetroAchievements
 
