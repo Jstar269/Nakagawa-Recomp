@@ -409,6 +409,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_TITLE_ANDROID, FLOW_PAGE_ANDROID, FLOW_PAGE_ANDROID_BUILDING,
                FLOW_PAGE_ANDROID_READY, FLOW_PAGE_ANDROID_FAILED, FLOW_PAGE_ANDROID_NDK,
                FLOW_PAGE_QUEUE, FLOW_PAGE_QUEUE_PAUSED, FLOW_PAGE_QUEUE_HELD,
+               FLOW_PAGE_QUEUE_TOOLS_CANCELLED,
                FLOW_PAGE_CHEATS, FLOW_PAGE_CHEATS_OFF, FLOW_PAGE_CHEATS_NONE,
                FLOW_PAGE_TITLE_LONGEST_AUTHENTIC, FLOW_PAGE_TITLE_LONGEST_ENHANCED,
                FLOW_PAGE_TITLE_LONGEST_ACE,
@@ -1702,7 +1703,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         return player_ui_screen_android(ui, &android);
     }
     if (which == FLOW_PAGE_QUEUE || which == FLOW_PAGE_QUEUE_PAUSED ||
-        which == FLOW_PAGE_QUEUE_HELD) {
+        which == FLOW_PAGE_QUEUE_HELD || which == FLOW_PAGE_QUEUE_TOOLS_CANCELLED) {
         /* The build queue: the one building, a full page of games that wait,
            the page line and its buttons, and Pause, or Resume when paused (a
            build that could not start, or the person's Pause while one builds). */
@@ -1726,6 +1727,15 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         queue.paused = which == FLOW_PAGE_QUEUE_PAUSED;
         queue.held = which == FLOW_PAGE_QUEUE_HELD;
         queue.building = true;
+        if (which == FLOW_PAGE_QUEUE_TOOLS_CANCELLED) {
+            /* The first game still waits, with no build running. */
+            queue.rows = page + 1;
+            queue.row_count = queue.total = 2u;
+            page[2].can_move_down = false;
+            queue.building = false;
+            queue.paused = true;
+            queue.tools_cancelled = true;
+        }
         queue.logical_width = g_flow_width;
         queue.logical_height = g_flow_height;
         return player_ui_screen_queue(ui, &queue);
@@ -13198,6 +13208,13 @@ static void test_build_queue_screens(void) {
           "the one building has no Remove (Cancel build stops it)");
     CHECK(activate_queue_button(PLAYER_UI_ID_QUEUE_BACK, &queue).kind == PLAYER_UI_ACTION_BACK,
           "Back leaves the queue");
+
+    CHECK(flow_case_fits(FLOW_PAGE_QUEUE_TOOLS_CANCELLED, 960, 540, dump, sizeof(dump)),
+          "the cancelled tools question fits on the queue screen");
+    CHECK(dump_says(dump, "You cancelled the build tools request. Resume asks again for the same game."),
+          "the queue explains the cancelled tools request and retry for the same game");
+    CHECK(!dump_says(dump, "Resume starts the next game."),
+          "the cancelled tools hint does not promise the next game");
 
     /* Paused, on the second of three pages. */
     queue.paused = true;
