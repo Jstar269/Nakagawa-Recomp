@@ -6643,7 +6643,9 @@ class NativePlayerUiTests(unittest.TestCase):
         # ends at the window's foot bar, so (322, 600) is on it at 100% and at 150% text.
         click_back = ("MOUSE_MOVE=322,600", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
                       "WAIT_MS=500")
-        to_last_row = ("KEY_DOWN", "WAIT_MS=40") * (7 if os.name == "nt" else 6)
+        rows_below = 7 if os.name == "nt" else 6  # the rows under Developer mode; the switch for
+        # Achievements is disabled off Windows
+        to_last_row = ("KEY_DOWN", "WAIT_MS=40") * rows_below
         for text_size in (100, 150):
             settings = {"text_size": text_size} if text_size != 100 else None
             for how, before in (
@@ -6661,6 +6663,18 @@ class NativePlayerUiTests(unittest.TestCase):
                                      ["online_settings", "settings"], "one click on BACK goes back")
                     if before == to_last_row + ("WAIT_LAID_OUT=5000",):
                         self.assertIn(cheat_db, self.focus_trail(run))
+            with self.subTest(text_size=text_size, how="keyboard order"):
+                # Down reaches every row in turn, then BACK; Up from BACK is the last row
+                # again, though the box has that row below BACK's place on the screen.
+                run = self.next_ui_run(
+                    "online-settings",
+                    ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN", "WAIT_MS=40") * (rows_below + 1)
+                    + ("KEY_UP", "WAIT_MS=200"),
+                    width=1280, height=720, settings=settings)
+                trail = self.focus_trail(run)
+                self.assertEqual(len(trail), rows_below + 3, trail)
+                self.assertEqual(trail[-3:], [cheat_db, self.SETTINGS_FOCUS["back"], cheat_db],
+                                 trail)
 
     def test_next_ui_cheat_database_two_step_consent(self) -> None:
         """Settings lists the source on click one. Cancellation starts no DB request, even

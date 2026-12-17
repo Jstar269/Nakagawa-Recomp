@@ -2501,6 +2501,16 @@ static float settings_consent_text_max(NkUi *ui, NkUiId text, float height) {
     return room > least ? floorf(room) : least;
 }
 
+/* Where a down move from `id` goes on the Online page: the next row `order` lists, BACK after
+   the last. The rows scroll in a box above BACK, so the nearest control down the screen can be
+   BACK, past rows the box has clipped away; a move down must reach each row in turn. */
+static NkUiId settings_online_down(const NkUiId *order, size_t count, NkUiId id) {
+    for (size_t i = 0u; i < count; ++i) {
+        if (order[i] == id) return i + 1u < count ? order[i + 1u] : PLAYER_UI_ID_SETTINGS_BACK;
+    }
+    return 0u;
+}
+
 static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float width,
                             float height, PlayerUiAction *result) {
     static const NkUiPromptItem prompts[] = {
@@ -2635,24 +2645,44 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             WizardColumn column = scr_wizard_column(ui, rows, row_count, inner - 32.0f,
                                                     model->achievements_enabled ||
                                                         online_play_host_in_sentence);
+            NkUiId order[12];
+            size_t order_count = 0u;
             if (online_play_host_in_sentence) column.stacked = true;
+            order[order_count++] = PLAYER_UI_ID_SETTINGS_DEVELOPER;
+            if (discord_row) order[order_count++] = PLAYER_UI_ID_SETTINGS_DISCORD;
+            order[order_count++] = PLAYER_UI_ID_SETTINGS_NICKNAME;
+            order[order_count++] = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
+            order[order_count++] = PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE;
+            order[order_count++] = PLAYER_UI_ID_SETTINGS_COVER_ART;
+            order[order_count++] = PLAYER_UI_ID_SETTINGS_CHEATS;
+            if (model->achievements_available || model->achievements_enabled) {
+                order[order_count++] = PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS;
+            }
+            if (model->achievements_enabled) order[order_count++] = PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT;
+            order[order_count++] = PLAYER_UI_ID_SETTINGS_CHEAT_DB;
+            if (model->online_mode) {
+                column.down = PLAYER_UI_ID_SETTINGS_DEVELOPER;
+            }
             if (model->online_mode &&
                 scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_ONLINE_MODE, SET_ID_TEXT + 0x80u,
                                   NK_UI_STR(SETTINGS_ONLINE_MODE), SCR_ONLINE_STORED_ON_SENTENCE, true,
                                   inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_ONLINE);
             }
+            column.down = settings_online_down(order, order_count, PLAYER_UI_ID_SETTINGS_DEVELOPER);
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_DEVELOPER, SET_ID_TEXT + 0x90u,
                               NK_UI_STR(SETTINGS_DEVELOPER_MODE), WIZARD_DEVELOPER_SENTENCE,
                               model->developer_mode, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_DEVELOPER);
             }
+            column.down = settings_online_down(order, order_count, PLAYER_UI_ID_SETTINGS_DISCORD);
             if (discord_row &&
                 scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_DISCORD, SET_ID_TEXT + 0xB0u,
                                   NK_UI_STR(SETTINGS_DISCORD_STATUS), discord_sentence, model->discord_presence,
                                   inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_DISCORD);
             }
+            column.down = settings_online_down(order, order_count, PLAYER_UI_ID_SETTINGS_NICKNAME);
             {
                 /* The console nickname games read (#2197); its button opens the nickname
                    editor. A long one is shortened here. */
@@ -2667,21 +2697,26 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                     *result = settings_op(PLAYER_UI_SETTINGS_EDIT_NICKNAME);
                 }
             }
+            column.down = settings_online_down(order, order_count, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY);
             if (scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY, SET_ID_TEXT + 0xA8u,
                                  NK_UI_STR(SETTINGS_ONLINE_PLAY), online_play_value, online_play_sentence,
                                  model->online_play, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY);
             }
+            column.down = settings_online_down(order, order_count,
+                                                  PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE);
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE, SET_ID_TEXT + 0x618u,
                                   NK_UI_STR(SETTINGS_LOCAL_PLAY), local_play_sentence,
                                   model->local_play, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY);
             }
+            column.down = settings_online_down(order, order_count, PLAYER_UI_ID_SETTINGS_COVER_ART);
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_COVER_ART, SET_ID_TEXT + 0xB8u,
                                   NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART), k_cover_art_sentence,
                                   model->download_cover_art, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_COVER_ART);
             }
+            column.down = settings_online_down(order, order_count, PLAYER_UI_ID_SETTINGS_CHEATS);
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_CHEATS, SET_ID_TEXT + 0xBCu,
                                   NK_UI_STR(SETTINGS_CHEATS), k_cheats_sentence, model->cheats, inner - 32.0f,
                                   &column)) {
@@ -2689,6 +2724,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             }
             /* One row: the switch where the feature can run, the reason where it cannot. */
             if (model->achievements_available || model->achievements_enabled) {
+            column.down = settings_online_down(order, order_count, PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS);
                 if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS, SET_ID_TEXT + 0xF0u,
                                       NK_UI_STR(SETTINGS_ACHIEVEMENTS),
                                       SCR_ACHIEVEMENTS_SENTENCE,
@@ -2702,6 +2738,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                     SCR_ACHIEVEMENTS_UNAVAILABLE_SENTENCE,
                     false, true, inner - 32.0f, &column);
             }
+            column.down = settings_online_down(order, order_count,
+                                                  PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT);
             if (model->achievements_enabled &&
                 scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT,
                                  SET_ID_TEXT + 0xF4u, SCR_ACHIEVEMENTS_ACCOUNT_NAME,
@@ -2717,6 +2755,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                           ? PLAYER_UI_SETTINGS_SIGN_OUT_ACHIEVEMENTS
                                           : PLAYER_UI_SETTINGS_SIGN_IN_ACHIEVEMENTS);
             }
+            column.down = settings_online_down(order, order_count, PLAYER_UI_ID_SETTINGS_CHEAT_DB);
             if (scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_CHEAT_DB, SET_ID_TEXT + 0xF8u,
                                  NK_UI_STR(SETTINGS_CHEAT_DB), NK_UI_STR(LIBRARY_OPEN), "",
                                  false, inner - 32.0f, &column)) {
@@ -2730,7 +2769,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                          NK_UI_SPACE_3);
             row.padding_top = NK_UI_SPACE_1;
             if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), NK_UI_BUTTON_PRIMARY)) {
+                /* An up move from BACK lands on the last row, though the box has it clipped
+                   away below BACK. */
+                if (nk_ui_button_between(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
+                                         NK_UI_BUTTON_PRIMARY, PLAYER_UI_ID_SETTINGS_CHEAT_DB, 0u)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_BACK);
                 }
                 if (model->developer_mode &&

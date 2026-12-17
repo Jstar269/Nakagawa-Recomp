@@ -88,7 +88,7 @@ static const char *scr_wizard_label(NkUi *ui, char *out, size_t cap, const char 
 WizardColumn scr_wizard_column(NkUi *ui, const WizardRow *rows, size_t count, float width,
                               bool stack_at_design_size) {
     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
-    WizardColumn column = {WIZARD_VALUE_CELL, false};
+    WizardColumn column = {WIZARD_VALUE_CELL, false, 0u};
     char label[SCR_WIZARD_LABEL_MAX];
     float room;
     for (size_t i = 0u; i < count; ++i) {
@@ -175,9 +175,11 @@ bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *nam
         NkUiLayout cell = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(column->cell), sizing_fit(),
                                       0.0f);
         if (nk_ui_begin_container(ui, text_id + 1u, &cell, NULL)) {
-            pressed = nk_ui_button(ui, id, label,
-                                   NK_UI_BUTTON_GROW | (on && !disabled ? NK_UI_BUTTON_ON : 0u) |
-                                       (disabled ? NK_UI_BUTTON_DISABLED : 0u));
+            pressed = nk_ui_button_between(
+                ui, id, label,
+                NK_UI_BUTTON_GROW | (on && !disabled ? NK_UI_BUTTON_ON : 0u) |
+                    (disabled ? NK_UI_BUTTON_DISABLED : 0u),
+                0u, column->down);
             nk_ui_end_container(ui);
         }
     }
