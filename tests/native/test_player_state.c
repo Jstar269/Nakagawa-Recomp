@@ -12992,6 +12992,27 @@ static void test_homebrew_stop_cards_name_their_limit(void) {
     assert(strcmp(app->last_error.stop_boundary, "graphics-device-lost") == 0);
     assert(app->last_error.retry == PLAYER_ERROR_RETRY_RESTART_GAME);
     assert(player_error_offers_report(&app->last_error));
+
+    /* #4545: the runtime's stop for a display the game window cannot use says what to change
+       (HDR off, or another display), never a lost device or a feature the game needed, and
+       still offers Restart game and a report. */
+    player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", "display-unsupported", 0u,
+                                   2, 900u, "ULUS10041", NULL);
+    assert(strcmp(app->last_error.title, "Display not supported") == 0);
+    assert(strstr(app->last_error.message, "If HDR is on, try turning it off") != NULL);
+    assert(strstr(app->last_error.message, "another display") != NULL);
+    assert(strstr(app->last_error.message, "Restart game") != NULL);
+    assert(strstr(app->last_error.message, "since your last in-game save") != NULL);
+    /* The same card follows a missing image use or a list that would not hold still, so it
+       never says the display has no standard (SDR) mode. */
+    assert(strstr(app->last_error.message, "SDR") == NULL);
+    assert(strstr(app->last_error.message, "graphics device") == NULL);
+    assert(strstr(app->last_error.message, "can't run yet") == NULL);
+    assert(strstr(app->last_error.boundary_text, "display-unsupported") != NULL);
+    assert(strstr(app->last_error.boundary_text, "not supported yet") == NULL);
+    assert(strcmp(app->last_error.stop_boundary, "display-unsupported") == 0);
+    assert(app->last_error.retry == PLAYER_ERROR_RETRY_RESTART_GAME);
+    assert(player_error_offers_report(&app->last_error));
     free(app);
 }
 

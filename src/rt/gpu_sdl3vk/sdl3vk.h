@@ -118,16 +118,85 @@ int sdl3vk_present_mode_line(int vsync, const int *available, int count, int cho
  * returns nonzero it stores `mode` and `vsync` in them. */
 int sdl3vk_present_mode_log_due(int *last_mode, int *last_vsync, int mode, int vsync);
 
+/* The swapchain formats the whole presenter can draw into (issue #4545): the frame blit, the
+ * HUD's and the pause overlay's 8-bit texel copies and the UI pass. Only these four, with their
+ * channel order: VK_FORMAT_B8G8R8A8_UNORM (44) and VK_FORMAT_B8G8R8A8_SRGB (50) are B,G,R,A;
+ * VK_FORMAT_R8G8B8A8_UNORM (37) and VK_FORMAT_R8G8B8A8_SRGB (43) are R,G,B,A. Returns 1 for one
+ * of them, setting *rgba (1 for R,G,B,A) and *srgb (1 for an _SRGB format, into which the frame
+ * blit encodes the already sRGB-encoded frame a second time) when they are not NULL; 0 for any
+ * other format, a 10-bit, 16-bit, float, single-channel, integer or unknown one included. */
+int sdl3vk_swap_format_order(int format, int *rgba, int *srgb);
+
+/* The VkColorSpaceKHR the presenter writes for (VK_COLOR_SPACE_SRGB_NONLINEAR_KHR): the frame is
+ * sRGB-encoded SDR, which no other colour space shows as drawn. */
+#define SDL3VK_SWAP_COLOR_SPACE 0
+/* The VkFormatFeatureFlags a swapchain format needs with optimal tiling (the tiling of a
+ * swapchain image): BLIT_DST (0x800, the frame blit), TRANSFER_DST (0x8000, the clear and the
+ * HUD and overlay copies), TRANSFER_SRC (0x4000, the overlay image of the same format) and
+ * COLOR_ATTACHMENT (0x80, the UI pass). */
+#define SDL3VK_SWAP_FORMAT_FEATURES 0xC880u
+/* The VkImageUsageFlags the swapchain is made with, which the surface's supportedUsageFlags
+ * must hold (VkSwapchainCreateInfoKHR, VUID-01427): TRANSFER_DST (0x2, the frame blit, the clear
+ * and the HUD and pause-overlay copies) and COLOR_ATTACHMENT (0x10, the UI pass). Vulkan
+ * guarantees only COLOR_ATTACHMENT; a surface without TRANSFER_DST gets no swapchain (#4545). */
+#define SDL3VK_SWAP_IMAGE_USAGE 0x12u
+
 /* Surface-format choice for the swapchain (pure, no device needed), Vulkan-free like the
  * present-mode picker. `query` is the VkResult of vkGetPhysicalDeviceSurfaceFormatsKHR as an
- * int (0 = VK_SUCCESS, 5 = VK_INCOMPLETE). VK_INCOMPLETE means the surface has more formats
- * than the caller's array holds; the entries written are valid, so it is accepted. `formats`
- * lists the VkFormat values as plain ints; only the first min(count, SDL3VK_SURFACE_FORMAT_CAP)
- * entries are read. Returns the index of the first VK_FORMAT_B8G8R8A8_UNORM (44) entry, else of
- * the first VK_FORMAT_R8G8B8A8_UNORM (37) entry, else 0.
- * Returns -1 when the query failed, count is zero, or formats is NULL. */
+ * int (0 = VK_SUCCESS: the whole list; 5 = VK_INCOMPLETE: the first `count` entries of a longer
+ * one, which are valid). Entry i is the pair (formats[i], color_spaces[i]); features[i] is its
+ * format's optimalTilingFeatures. An entry is usable when sdl3vk_swap_format_order accepts its
+ * format, its colour space is SDL3VK_SWAP_COLOR_SPACE and its features hold every
+ * SDL3VK_SWAP_FORMAT_FEATURES bit. Returns the index of the first usable entry with format 44,
+ * else 37, else 50, else 43 (sRGB: the frame is encoded twice and looks too light, but the pause
+ * menu and the HUD are shown). Only a whole list decides the sRGB fallback or that nothing is
+ * usable: from a VK_INCOMPLETE list only a usable 44 or 37 is taken (either is drawn exactly),
+ * and otherwise the result is -3, since the unread entries may hold a better pair (#4545).
+ * Returns -1 when the query failed, count is not positive or a list is NULL, and -2 when no
+ * entry of the whole list is usable. */
+int sdl3vk_pick_surface_pair(int query, int count, const int *formats, const int *color_spaces,
+                             const unsigned *features);
+
+/* sdl3vk_pick_surface_pair for a list of formats alone (issue #884), every entry in
+ * SDL3VK_SWAP_COLOR_SPACE with SDL3VK_SWAP_FORMAT_FEATURES; only the first
+ * min(count, SDL3VK_SURFACE_FORMAT_CAP) entries are read. */
 #define SDL3VK_SURFACE_FORMAT_CAP 32
 int sdl3vk_pick_surface_format(int query, int count, const int *formats);
+
+/* The VkFormat name (without VK_FORMAT_) of a colour format a surface may offer, or NULL for a
+ * format without a name here (printed as its number). */
+const char *sdl3vk_surface_format_name(int format);
+/* The VkColorSpaceKHR name (without VK_COLOR_SPACE_ and the vendor suffix), or NULL. */
+const char *sdl3vk_surface_color_space_name(int color_space);
+
+/* The stderr line for the pick of sdl3vk_pick_surface_pair (issue #4545), with the same lists.
+ * `chosen` is its result: an index of an sRGB pair (the line says the picture and the in-game UI
+ * drawn over it are encoded twice; `recreated` nonzero when an earlier swapchain was replaced),
+ * -2 (no usable pair: the line says why no swapchain is made; the caller adds how the renderer
+ * goes on) or -3 (a list still incomplete holds no usable UNORM pair: the line says no pick is
+ * made from part of the list). Every entry the query
+ * returned is listed as FORMAT/COLOURSPACE with what it is: taken, "format not drawable" (not one
+ * of the four), "colour space" (not SRGB_NONLINEAR) or "missing features" (with the missing
+ * VkFormatFeatureFlags), or nothing for an entry usable but not preferred. `complete` zero says
+ * the list is the first `count` entries of a longer one (VK_INCOMPLETE). Writes at most cap - 1
+ * characters and a NUL, and returns the length of the whole line, as snprintf does, so a caller
+ * can size its buffer; returns 0 and writes an empty line when no line is due (a B8G8R8A8_UNORM
+ * or R8G8B8A8_UNORM pick, or -1) or a list is NULL. */
+int sdl3vk_surface_format_line(const int *formats, const int *color_spaces,
+                               const unsigned *features, int count, int complete, int chosen,
+                               int recreated, char *out, size_t cap);
+
+/* 1 when the last sdl3vk_init, or the running presenter, found that the window's surface offers
+ * no swapchain the whole presenter can draw the game, the pause menu and the HUD into (no usable
+ * pair in its whole format list, or no TRANSFER_DST usage; #4545); 0 otherwise. Kept after the
+ * failed init unwinds (sdl3vk_shutdown leaves it), so the caller can name the refusal instead of
+ * falling back to a window without the pause menu; cleared when sdl3vk_init starts. */
+int sdl3vk_display_unsupported(void);
+/* 1 when no swapchain was made because the surface's format list grew on every read and the part
+ * read holds no B8G8R8A8_UNORM or R8G8B8A8_UNORM pair (#4545): the display is not known to be
+ * unusable, but no pair could be decided. Kept and cleared as sdl3vk_display_unsupported is, so
+ * gui_init refuses that window too instead of starting the game without one. */
+int sdl3vk_display_unsettled(void);
 
 /* How a game frame is scaled into the window (issue #1129), chosen by SR_PRESENT_SCALING:
  *   sharp    (default) fit the window keeping the 480:272 aspect; at a fractional scale the frame

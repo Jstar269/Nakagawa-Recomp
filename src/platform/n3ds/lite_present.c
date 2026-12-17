@@ -183,6 +183,8 @@ void gui_pump(void) {
 }
 
 int gui_on(void) { return s_ready; }
+/* The 3DS screen is always one the presenter draws into: no display is refused (#4545). */
+int gui_display_refused(void) { return 0; }
 int gui_interactive(void) { return s_ready; }
 int gui_quit_requested(void) { return s_quit; }
 int gui_stop_requested(void) { return s_quit && (s_immediate || sr_exit_request_stop_due()); }
