@@ -162,7 +162,7 @@ static void player_show_picked_refusal(PlayerApp *app, const char *code, const c
         snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
                  "%.48s: %.200s", code, message);
     } else {
-        player_app_set_error(app, code, title, message, "Choose another disc", VIEW_LIBRARY);
+        player_app_set_pick_again_error(app, code, title, message, VIEW_LIBRARY);
     }
 }
 
@@ -228,8 +228,8 @@ static void player_take_picked_disc_from(PlayerApp *app, const char *selected_pa
             player_show_picked_refusal(app, res.boundary_code,
                                        player_disc_refusal_title(res.boundary_code), message);
         } else {
-            player_app_set_error(app, "ISO_CORRUPT", "Not a PSP disc image",
-                                 k_invalid_disc_message, "Choose another disc", VIEW_LIBRARY);
+            player_app_set_pick_again_error(app, "ISO_CORRUPT", "Not a PSP disc image",
+                                            k_invalid_disc_message, VIEW_LIBRARY);
         }
     }
 }
@@ -3124,11 +3124,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
             player_app_prereq_retry(app);
         } else {
             player_app_set_view(app, app->last_error.return_view);
-            if (strcmp(app->last_error.error_code, "ISO_CORRUPT") == 0 ||
-                strcmp(app->last_error.error_code, "SOURCE_NOT_FOUND") == 0 ||
-                strncmp(app->last_error.error_code, "PBP_", 4) == 0 ||
-                strncmp(app->last_error.error_code, "DISC_IMAGE_", 11) == 0 ||
-                strcmp(app->last_error.error_code, "DISC_NOT_PSP") == 0) {
+            if (app->last_error.pick_again) {
                 app->request_file_picker = true;
             }
         }
@@ -7593,8 +7589,8 @@ static int player_load_library(PlayerRun *run) {
             fprintf(stderr, "[PLAYER] %s: %s\n", code, message);
             if (run->stage_only || app->launch_headless) return 1;
             run->populate_sample = false;
-            player_app_set_error(app, code, "Package not supported", message,
-                                 "Choose another disc", VIEW_LIBRARY);
+            player_app_set_pick_again_error(app, code, "Package not supported", message,
+                                            VIEW_LIBRARY);
             run->initial_iso_path = NULL;
         } else {
             snprintf(run->converted_iso_path, sizeof(run->converted_iso_path), "%s", package.iso_path);
@@ -7636,8 +7632,8 @@ static int player_load_library(PlayerRun *run) {
             fprintf(stderr, "[PLAYER] %s: %s\n", code, message);
             if (run->stage_only || app->launch_headless) return 1;
             run->populate_sample = false;
-            player_app_set_error(app, code, player_disc_refusal_title(code), message,
-                                 "Choose another disc", VIEW_LIBRARY);
+            player_app_set_pick_again_error(app, code, player_disc_refusal_title(code),
+                                            message, VIEW_LIBRARY);
             run->initial_iso_path = NULL;
         } else {
             snprintf(run->expanded_iso_path, sizeof(run->expanded_iso_path), "%s", package.iso_path);
@@ -7793,13 +7789,12 @@ static int player_load_library(PlayerRun *run) {
             const char *message = res.error_message[0]
                 ? res.error_message
                 : "The selected file is not a valid ISO9660 disc image.";
-            player_app_set_error(
+            player_app_set_pick_again_error(
                 app,
                 named_boundary ? res.boundary_code : "ISO_CORRUPT",
                 named_boundary ? player_disc_refusal_title(res.boundary_code)
                                : "Not a PSP disc image",
-                named_boundary ? message : k_invalid_disc_message,
-                "Choose another disc", VIEW_LIBRARY);
+                named_boundary ? message : k_invalid_disc_message, VIEW_LIBRARY);
         }
     }
 
@@ -7983,6 +7978,7 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
             player_app_set_error(app, "SOURCE_NOT_FOUND", "Game file not found",
                                  "Nakagawa could not locate the source ISO file on disk.",
                                  "Locate game ISO", VIEW_LIBRARY);
+            app->last_error.pick_again = true;
         } else if (strcmp(test_view, "wizard") == 0 || strcmp(test_view, "wizard1") == 0) {
             player_app_start_setup_wizard(app);
         } else if (strcmp(test_view, "wizard2") == 0) {
