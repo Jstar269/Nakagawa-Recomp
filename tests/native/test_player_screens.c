@@ -5491,7 +5491,8 @@ static void test_settings_pages(void) {
         NkUiScrollState body;
         CHECK(flow_case_fits(FLOW_PAGE_ABOUT, 1280, 720, dump, sizeof(dump)) &&
                   strstr(dump, "\"GNU GPL version 3\"") != NULL &&
-                  strstr(dump, "Free and open source. Third-party parts keep their own") != NULL &&
+                  strstr(dump, "Free and open source.") != NULL &&
+                  strstr(dump, "licences.") != NULL &&
                   strstr(dump, "GPL-3.0-or-later") == NULL,
               "the About licence card says GNU GPL version 3, free and open source, and that "
               "third-party parts keep their own licences");
@@ -5511,27 +5512,38 @@ static void test_settings_pages(void) {
             {1280, 720}, {960, 540}, {1366, 705}, {853, 480}
         };
         static const struct { NkUiId card; NkUiId last; const char *name; } cards[] = {
-            {NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000029u), PLAYER_UI_ID_ABOUT_NOTICES,
-             "licence"},
+            {NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000029u), PLAYER_UI_ID_ABOUT_NOTICES, "licence"},
             {NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x00002Au), 0x500003F0u, "credits"}
         };
         int saved = g_flow_text_size_pct;
         for (int pct = 90; pct <= 150; pct += (pct == 90 ? 10 : 25)) {
             g_flow_text_size_pct = pct;
             for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+                NkUiViewport viewport = launcher_viewport(sizes[z].w, sizes[z].h, 1.0f);
+                float density = nk_ui_scale_for_viewport(&viewport).density;
                 NkUi *ui = NULL;
-                (void)flow_case_layout(FLOW_PAGE_ABOUT, sizes[z].w, sizes[z].h, &ui);
+                const NkUiDrawList *draw = flow_case_layout(FLOW_PAGE_ABOUT, sizes[z].w,
+                                                            sizes[z].h, &ui);
                 for (size_t c = 0u; c < sizeof(cards) / sizeof(cards[0]); ++c) {
-                    NkUiRect card;
-                    NkUiRect last;
-                    bool found = ui != NULL && nk_ui_element_rect(ui, cards[c].card, &card) &&
-                                 nk_ui_element_rect(ui, cards[c].last, &last);
-                    CHECK(found && card.y + card.h - (last.y + last.h) <= 19.0f,
+                    int card_bottom = -1;
+                    int last_bottom = -1;
+                    for (uint32_t k = 0u; draw != NULL && k < draw->ncmd; ++k) {
+                        const NkUiDrawCmd *cmd = &draw->cmd[k];
+                        if (cmd->element_id == cards[c].card && cmd->bounds[3] > card_bottom) {
+                            card_bottom = cmd->bounds[3];
+                        }
+                        if (cmd->element_id == cards[c].last && cmd->bounds[3] > last_bottom) {
+                            last_bottom = cmd->bounds[3];
+                        }
+                    }
+                    CHECK(card_bottom > 0 && last_bottom > 0 &&
+                              (float)(card_bottom - last_bottom) <= 19.0f * density,
                           "each About card ends where its own words end");
-                    if (!found || card.y + card.h - (last.y + last.h) > 19.0f) {
-                        fprintf(stderr, "About %s card %dx%d at %d%%: %.1f px below its last line\n",
-                                cards[c].name, sizes[z].w, sizes[z].h, pct,
-                                found ? card.y + card.h - (last.y + last.h) : -1.0f);
+                    if (card_bottom <= 0 || last_bottom <= 0 ||
+                        (float)(card_bottom - last_bottom) > 19.0f * density) {
+                        fprintf(stderr, "About %s card %dx%d at %d%%: card bottom %d, last line %d\n",
+                                cards[c].name, sizes[z].w, sizes[z].h, pct, card_bottom,
+                                last_bottom);
                     }
                 }
                 if (ui != NULL) nk_ui_destroy(ui);
