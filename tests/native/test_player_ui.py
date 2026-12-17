@@ -9346,7 +9346,8 @@ class NativePlayerUiTests(unittest.TestCase):
 
         cancelled = self.run_player(
             "building",
-            ("KEY_ESCAPE", "WAIT_MS=200", "KEY_S", "WAIT_MS=300", "ASSERT_VIEW=settings"),
+            ("KEY_ESCAPE", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=200", "KEY_S",
+             "WAIT_MS=300", "ASSERT_VIEW=settings"),
         )
         self.assert_next_ui_active(cancelled["stdout"])
         self.assertIn(
@@ -9449,8 +9450,8 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(build_frames, list)
         self.assertEqual(build_frames[0]["view"], "building_package")
         self.assertEqual(build_frames[0]["package_building"], "1")
-        self.assertEqual(build_frames[1]["package_cancelled"], "1")
-        self.assertEqual(build_frames[1]["view"], "library")
+        self.assertEqual(build_frames[1]["package_cancelled"], "0")
+        self.assertEqual(build_frames[1]["next_focus"], self.JOB_KEEP)
 
     def test_corrupt_disc_and_error_card_recovery(self) -> None:
         corrupt = self.run_player("library", ("KEY_RETURN",), drop_invalid_iso=True)
@@ -9821,16 +9822,84 @@ class NativePlayerUiTests(unittest.TestCase):
 
     BUILD_ACTION = str(0x4001)
 
-    # The next UI draws the build, build tool download and error screens, with
-    # their actions and Back.
+    JOB_KEEP = str(0x4002)
+    JOB_CANCEL = str(0x4003)
+
+    def test_cancel_job_asks_first(self) -> None:
+        for download in (False, True):
+            view = "ready" if download else "building"
+            page = "prereq_progress" if download else "building_package"
+            env = {"NK_UI_TEST_TOOLS": "progress"} if download else {}
+            flag = "download_cancel" if download else "package_cancelled"
+            button = str(0x4102) if download else self.BUILD_ACTION
+            move = () if download else ("KEY_DOWN",)
+            for back in (("KEY_ESCAPE",), ("KEY_BACKSPACE",), ("KEY_AC_BACK",),
+                         ("MOUSE_X1_DOWN", "MOUSE_X1_UP"), ("PAD_EAST",)):
+                with self.subTest(page=page, back=back):
+                    run = self.run_player(view, (*back, "KEY_ESCAPE"), env_extra=env)
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual(frames[1]["next_focus"], self.JOB_KEEP)
+                    self.assertEqual(frames[-1]["next_focus"], frames[0]["next_focus"])
+                    self.assertTrue(all(f["view"] == page and f[flag] == "0" for f in frames))
+            with self.subTest(button=page):
+                run = self.run_player(
+                    view, (*move, "KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+                           "KEY_RETURN", "WAIT_MS=100", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100"),
+                    env_extra=env,
+                )
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                trail = self.focus_trail(run)
+                start = trail.index(button)
+                self.assertEqual(trail[start:start + 5],
+                                 [button, self.JOB_KEEP, button, self.JOB_KEEP, self.JOB_CANCEL])
+                cancelled = next(i for i, frame in enumerate(frames) if frame[flag] == "1")
+                self.assertEqual(frames[cancelled]["next_focus"], self.JOB_CANCEL)
+                self.assertTrue(all(f["view"] == page for f in frames[:cancelled]))
+                if not download:
+                    self.assertTrue(all(f["package_building"] == "1" for f in frames[:cancelled]))
+                self.assertEqual(frames[-1]["view"], "library")
+
+    def test_cancel_job_ends_during_question(self) -> None:
+        for view in ("building", "ready"):
+            for result in ("FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN"):
+                with self.subTest(view=view, result=result):
+                    run = self.run_player(
+                        view, ("KEY_ESCAPE", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100",
+                               result, "WAIT_MS=100"),
+                        env_extra={"NK_UI_TEST_TOOLS": "progress"} if view == "ready" else {},
+                    )
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertIn(self.JOB_CANCEL, self.focus_trail(run))
+                    last = frames[-1]
+                    self.assertNotIn(last["next_focus"], (self.JOB_KEEP, self.JOB_CANCEL))
+                    self.assertTrue(all(f["package_cancelled"] == f["download_cancel"] == "0"
+                                        for f in frames))
+                    if result == "FAIL_JOB_WITH_RETURN":
+                        self.assertEqual(last["view"], "error")
+                        self.assertEqual(last["error"], "PACKAGE_BUILD_FAILED" if view == "building"
+                                         else "INSTALL_FAILED")
+                    elif view == "building":
+                        self.assertEqual(last["next_build_built"], "1")
+                        self.assertEqual(last["next_focus"], self.BUILD_ACTION)
+                    else:
+                        # Install succeeded and resumed the original request, whose title left.
+                        self.assertEqual(last["error"], "PREREQUISITE_TITLE_GONE")
+                        self.assertEqual(last["view"], "error")
+
+    def test_cancel_job_back_before_download_or_after_build(self) -> None:
+        for view in ("ready", "build-ready"):
+            run = self.run_player(view, ("KEY_ESCAPE",),
+                                  env_extra={"NK_UI_TEST_TOOLS": "consent"} if view == "ready" else {})
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            self.assertEqual(frames[0]["view"], "prereq_consent" if view == "ready" else "building_package")
+            self.assertEqual(frames[1]["view"], "library")
+            self.assertEqual(frames[1]["package_cancelled"], "0")
+
     def test_next_ui_build_screen_cancels_and_returns(self) -> None:
-        building = self.run_player("building", ("KEY_ESCAPE",))
-        frames = building["frames"]
-        assert isinstance(frames, list)
-        self.assertEqual(frames[0]["view"], "building_package")
-        self.assertEqual(frames[0]["package_building"], "1")
-        self.assertEqual(frames[1]["package_cancelled"], "1")
-        self.assertEqual(frames[1]["view"], "library")
         # Launcher review B6: CANCEL BUILD is never the default focus, so a stray
         # Enter leaves the build running; a move reaches it.
         stray = self.run_player("building", ("KEY_RETURN",))
@@ -9853,8 +9922,7 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertIn(self.BUILD_ACTION, self.focus_trail(cancel),
                       "a move from no focus reaches CANCEL BUILD")
-        self.assertEqual(frames[-1]["package_cancelled"], "1",
-                         "Enter on CANCEL BUILD cancels the build")
+        self.assertEqual(frames[-1]["package_cancelled"], "0")
         built = self.run_player("build-ready", ("KEY_RETURN",))
         frames = built["frames"]
         assert isinstance(frames, list)

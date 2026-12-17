@@ -274,6 +274,8 @@ struct PlayerUiNk {
     PlayerView last_view;   /* the view drawn last, for the focus a Settings page returns to */
     unsigned press_screen;  /* the screen a pointer press can still finish on */
     unsigned flow_screen;   /* which flow screen drew last; 0 outside them */
+    NkUiId job_focus;       /* the progress card's focus before the cancel question */
+    unsigned job_screen;
     NkUiId pre_flow_focus;  /* the library focus to give back on leaving */
     int pre_flow_game_count; /* titles in the library when the flow opened */
     /* The title page's PLAY or BUILD PACKAGE went off while it had focus
@@ -2386,6 +2388,7 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
                      build->disc_id);
         }
         model.title_line = player->flow_title;
+        model.asking_cancel = app->asking_cancel;
         model.built = build->is_complete && !build->is_failed;
         player->build_built = model.built ? 1 : 0;
         switch (build->current_stage) {
@@ -2440,6 +2443,7 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
             player->prereq_items[i].bytes = (unsigned long long)item->size_bytes;
         }
         model.in_progress = app->active_view == VIEW_PREREQ_PROGRESS;
+        model.asking_cancel = app->asking_cancel;
         model.items = player->prereq_items;
         model.item_count = count;
         model.total_bytes = (unsigned long long)pre->total_bytes;
@@ -2499,6 +2503,9 @@ static unsigned player_ui_flow_screen(const PlayerApp *app) {
     unsigned screen;
     if (!player_ui_nk_flow_view(app->active_view)) return 0u;
     screen = (unsigned)app->active_view * 64u + 1u;
+    if (app->asking_cancel && (app->active_view == VIEW_BUILDING_PACKAGE ||
+                               app->active_view == VIEW_PREREQ_PROGRESS))
+        return screen + 2u;
     switch (app->active_view) {
         case VIEW_SETUP_WIZARD:
             screen += (unsigned)app->wizard.step * 2u + (app->wizard.is_extracting ? 1u : 0u);
@@ -2676,6 +2683,15 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
     player->last_view = app->active_view;
     if (app->active_view != VIEW_CONFIRM_FACTORY_RESET) player->reset_folders_ready = false;
     if (screen == player->flow_screen) return;
+    if (app->asking_cancel && (app->active_view == VIEW_BUILDING_PACKAGE ||
+                               app->active_view == VIEW_PREREQ_PROGRESS)) {
+        player->job_screen = player->flow_screen;
+        player->job_focus = nk_ui_focused(player->ui);
+        focus = PLAYER_UI_ID_JOB_KEEP;
+    } else if (player->job_screen) {
+        if (screen == player->job_screen) focus = player->job_focus;
+        player->job_screen = 0u;
+    }
     if (player->flow_screen == 0u) {
         player->pre_flow_focus = nk_ui_focused(player->ui);
         player->pre_flow_game_count = app->game_count;
@@ -5299,6 +5315,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->press_screen = screen;
         }
     }
+    /* A press meant for the question must not activate the result card that
+       replaced it during this frame's poll. */
+    if (player->job_screen && !app->asking_cancel &&
+        player_ui_flow_screen(app) != player->job_screen)
+        nk_ui_drop_input(player->ui);
     nk_ui_begin(player->ui, now_s);
     player->shown_count = 0u;
     {

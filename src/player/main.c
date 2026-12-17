@@ -1195,8 +1195,9 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
             player_app_set_view(app, VIEW_SETTINGS);
         }
     } else if (app->active_view == VIEW_PREREQ_CONSENT ||
-               app->active_view == VIEW_PREREQ_PROGRESS) {
-        player_app_prereq_cancel(app);
+               app->active_view == VIEW_PREREQ_PROGRESS ||
+               app->active_view == VIEW_BUILDING_PACKAGE) {
+        player_app_back_from_build(app);
     } else if (app->active_view == VIEW_CONFIRM_REMOVE_TOOLS) {
         player_app_set_view(app, VIEW_BUILD_CACHE);
     } else if (app->active_view == VIEW_CHEAT_DB || app->active_view == VIEW_CHEAT_DB_BUSY ||
@@ -1226,8 +1227,6 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_close_enhanced_page(app);
     } else if (app->active_view == VIEW_DEVELOPER_LOG) {
         player_app_close_developer_log(app);
-    } else if (app->active_view == VIEW_BUILDING_PACKAGE) {
-        player_app_back_from_build(app);
     } else if (!player_view_is_library(app->active_view)) {
         player_app_set_view(app, VIEW_LIBRARY);
     } else if (from_keyboard) {
@@ -3233,9 +3232,14 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     /* The build, build tool download and error screens. */
-    if (action->kind == PLAYER_UI_ACTION_CANCEL_BUILD) {
-        player_app_cancel_package_build(app);
-        player_app_set_view(app, VIEW_LIBRARY);
+    if (action->kind == PLAYER_UI_ACTION_CANCEL_BUILD ||
+        action->kind == PLAYER_UI_ACTION_PREREQ_CANCEL) {
+        player_app_back_from_build(app);
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_KEEP_JOB ||
+        action->kind == PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB) {
+        player_app_answer_cancel_job(app, action->kind == PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_LEAVE_BUILD) {
@@ -3244,10 +3248,6 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     }
     if (action->kind == PLAYER_UI_ACTION_PREREQ_ACCEPT) {
         player_app_prereq_accept(app, app->prerequisites.bootstrap_python);
-        return;
-    }
-    if (action->kind == PLAYER_UI_ACTION_PREREQ_CANCEL) {
-        player_app_prereq_cancel(app);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_ERROR_RECOVER) {

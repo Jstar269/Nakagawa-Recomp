@@ -368,7 +368,8 @@ static const PlayerUiPrereqItem k_prereqs[] = {
 };
 
 typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CONSENT,
-               FLOW_PROGRESS, FLOW_ERROR, FLOW_ERROR_LONG, FLOW_ERROR_REASON_591,
+               FLOW_PROGRESS, FLOW_CANCEL_BUILD, FLOW_CANCEL_DOWNLOAD,
+               FLOW_ERROR, FLOW_ERROR_LONG, FLOW_ERROR_REASON_591,
                FLOW_ERROR_REASON_2047, FLOW_WIZ_WELCOME, FLOW_WIZ_CHOOSE,
                FLOW_WIZ_BAD_DISC, FLOW_WIZ_CHOSEN,
                FLOW_WIZ_COPYING, FLOW_WIZ_VERIFY, FLOW_WIZ_EXPERIMENTAL, FLOW_WIZ_FONTS,
@@ -1888,12 +1889,14 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
     if (which >= FLOW_SETTINGS) return draw_settings_case(ui, which);
     if (which >= FLOW_DISC_CHECKING) return draw_disc_case(ui, which);
     if (which >= FLOW_WIZ_WELCOME) return draw_wizard_case(ui, which);
-    if (which == FLOW_BUILD || which == FLOW_BUILT || which == FLOW_BUILD_PARTS) {
+    if (which == FLOW_BUILD || which == FLOW_BUILT || which == FLOW_BUILD_PARTS ||
+        which == FLOW_CANCEL_BUILD) {
         PlayerUiBuildModel build;
         memset(&build, 0, sizeof(build));
         build.title_line = "Synthetic Showcase Scene (TEST00007)";
         build.stage = which == FLOW_BUILT ? 4 : 2;
         build.built = which == FLOW_BUILT;
+        build.asking_cancel = which == FLOW_CANCEL_BUILD;
         build.fraction = which == FLOW_BUILD_PARTS ? 0.25f : -1.0f;
         build.message = which == FLOW_BUILD_PARTS
             ? "Compiling part 4 of 12"
@@ -1917,10 +1920,11 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         build.logical_height = g_flow_height;
         return player_ui_screen_build(ui, &build);
     }
-    if (which == FLOW_CONSENT || which == FLOW_PROGRESS) {
+    if (which == FLOW_CONSENT || which == FLOW_PROGRESS || which == FLOW_CANCEL_DOWNLOAD) {
         PlayerUiPrereqModel pre;
         memset(&pre, 0, sizeof(pre));
-        pre.in_progress = which == FLOW_PROGRESS;
+        pre.in_progress = which != FLOW_CONSENT;
+        pre.asking_cancel = which == FLOW_CANCEL_DOWNLOAD;
         pre.items = k_prereqs;
         pre.item_count = sizeof(k_prereqs) / sizeof(k_prereqs[0]);
         pre.total_bytes = 53481472ull;
@@ -13323,6 +13327,35 @@ static PlayerUiAction activate_stop_button(NkUiId id, const PlayerUiStopModel *m
     return result;
 }
 
+static void test_cancel_job_questions(void) {
+    int saved = g_flow_text_size_pct;
+    for (int download = 0; download <= 1; ++download) {
+        FlowCase which = download ? FLOW_CANCEL_DOWNLOAD : FLOW_CANCEL_BUILD;
+        for (int small = 0; small <= 1; ++small) {
+            int width = small ? 960 : 1280;
+            int height = small ? 540 : 720;
+            NkUi *ui = NULL;
+            g_flow_text_size_pct = small ? 150 : 100;
+            CHECK(flow_case_fits(which, width, height, NULL, 0u),
+                  "the cancel question fits without covering any text");
+            const NkUiDrawList *draw = flow_case_layout(which, width, height, &ui);
+            CHECK(draw_shows_whole(draw, download ? "Cancel the download?" : "Cancel the build?",
+                                   width, height), "the whole cancel question shows");
+            CHECK(draw_shows_whole(draw, download ? "Unfinished files download again."
+                                                  : "You can't resume this build.", width, height),
+                  "the explanation fits on one line");
+            CHECK(draw_shows_whole(draw, download ? "KEEP DOWNLOADING" : "KEEP BUILDING",
+                                   width, height), "the whole Keep button label shows");
+            CHECK(draw_shows_whole(draw, download ? "CANCEL DOWNLOAD" : "CANCEL BUILD",
+                                   width, height), "the whole Cancel button label shows");
+            CHECK(ui && nk_ui_focused(ui) == PLAYER_UI_ID_JOB_KEEP,
+                  "Keep has the first focus on each cancel question");
+            nk_ui_destroy(ui);
+        }
+    }
+    g_flow_text_size_pct = saved;
+}
+
 /* The walkthrough: STOP GAME ended the game at once. It asks first, as
    quitting with a game running does: KEEP PLAYING is focused first, STOP
    GAME is the danger button, and Back (the router's pop) keeps playing. */
@@ -15564,6 +15597,7 @@ int main(int argc, char **argv) {
     test_android_ready_card_deep_path_and_widths();
     test_wizard_steps_match_the_route();
     test_outcome_lines_take_their_colour();
+    test_cancel_job_questions();
     test_stop_game_asks_first();
     test_rebuild_prompt_reminder_and_banner();
     test_build_queue_screens();

@@ -26,6 +26,8 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
     char a[32];
     char b[32];
     if (ui == NULL || model == NULL) return result;
+    if (model->in_progress && model->asking_cancel)
+        return scr_cancel_job(ui, model->logical_width, model->logical_height, true);
     theme = nk_ui_theme(ui);
     inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 820.0f);

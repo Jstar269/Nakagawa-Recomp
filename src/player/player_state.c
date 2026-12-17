@@ -5830,7 +5830,10 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!app) return;
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY && app->request_launch)
         player_app_discard_launch_request(app);
-    if (app->active_view != view) app->content_flow_serial++;
+    if (app->active_view != view) {
+        app->content_flow_serial++;
+        app->asking_cancel = false;
+    }
     /* The summary of dropped files is for the library, once: it goes when the library is
        left after showing it, and not while more dropped images still wait to open. */
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY &&
@@ -9755,10 +9758,24 @@ bool player_app_rebuild_package(PlayerApp *app, int game_index) {
     return player_app_start_package_build(app, game_index);
 }
 
+static bool player_job_can_cancel(const PlayerApp *app) {
+    const PackageBuildSession *build = &app->build_session;
+    if (app->active_view == VIEW_BUILDING_PACKAGE)
+        return build->is_building && !build->is_complete && !build->is_failed &&
+               !build->is_cancelled;
+    if (app->active_view != VIEW_PREREQ_PROGRESS || app->prerequisites.cancel_requested)
+        return false;
+    if (app->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP) return true;
+    return app->prerequisites.phase == PLAYER_PREREQ_DOWNLOAD &&
+           (!app->prerequisite_fetcher_started ||
+            (build->is_building && !build->prerequisite_install_complete && !build->is_failed));
+}
+
 void player_app_poll_package_build(PlayerApp *app, uint64_t current_time_ms) {
     if (!app) return;
     bool building = app->build_session.is_building;
     package_builder_poll(&app->build_session, current_time_ms);
+    if (app->asking_cancel && !player_job_can_cancel(app)) app->asking_cancel = false;
     /* The prerequisite fetcher also uses this session. Even a failed build
        can leave new files behind. */
     if (building && !app->build_session.is_building) player_app_request_storage_sizes(app, true, false);
@@ -9771,10 +9788,37 @@ void player_app_cancel_package_build(PlayerApp *app) {
 
 void player_app_back_from_build(PlayerApp *app) {
     if (!app) return;
-    /* Back follows the visible button, even while the child finishes after PASS. */
-    if (!app->build_session.is_complete || app->build_session.is_failed)
+    if (app->asking_cancel) {
+        player_app_answer_cancel_job(app, false);
+    } else if (app->active_view == VIEW_PREREQ_CONSENT) {
+        player_app_prereq_cancel(app);
+    } else if (app->active_view == VIEW_PREREQ_PROGRESS) {
+        app->asking_cancel = player_job_can_cancel(app);
+    } else if (app->active_view == VIEW_BUILDING_PACKAGE) {
+        /* Input precedes the frame poll. A finished build just leaves (#4476),
+           even while its child is still exiting after PASS. */
+        package_builder_refresh(&app->build_session);
+        if (player_job_can_cancel(app))
+            app->asking_cancel = true;
+        else
+            player_app_set_view(app, VIEW_LIBRARY);
+    }
+}
+
+void player_app_answer_cancel_job(PlayerApp *app, bool cancel) {
+    if (!app || !app->asking_cancel) return;
+    app->asking_cancel = false;
+    if (!cancel) return;
+    /* A result can arrive between drawing the question and applying its action. */
+    if (app->active_view == VIEW_BUILDING_PACKAGE || app->prerequisite_fetcher_started)
+        package_builder_refresh(&app->build_session);
+    if (!player_job_can_cancel(app)) return;
+    if (app->active_view == VIEW_PREREQ_PROGRESS) {
+        player_app_prereq_cancel(app);
+    } else {
         player_app_cancel_package_build(app);
-    player_app_set_view(app, VIEW_LIBRARY);
+        if (app->build_session.is_cancelled) player_app_set_view(app, VIEW_LIBRARY);
+    }
 }
 
 bool player_app_build_ready_for_check(const PlayerApp *app) {
@@ -9819,6 +9863,7 @@ bool player_app_prereq_begin(PlayerApp *app, int game_index,
                              bool python_missing, bool toolchain_missing) {
     if (!app || game_index < 0 || game_index >= app->game_count ||
         (!python_missing && !toolchain_missing)) return false;
+    app->asking_cancel = false;
     memset(&app->prerequisites, 0, sizeof(app->prerequisites));
     app->prerequisites.phase = PLAYER_PREREQ_CONSENT;
     snprintf(app->prerequisites.disc_id, sizeof(app->prerequisites.disc_id), "%s",
@@ -9862,6 +9907,7 @@ void player_app_prereq_update_progress(PlayerApp *app, const char *item,
 void player_app_prereq_complete(PlayerApp *app) {
     if (!app || (app->prerequisites.phase != PLAYER_PREREQ_BOOTSTRAP &&
                  app->prerequisites.phase != PLAYER_PREREQ_DOWNLOAD)) return;
+    app->asking_cancel = false;
     app->prerequisites.phase = PLAYER_PREREQ_INSTALLED;
     app->prerequisites.resume_build_pending = true;
     app->prerequisite_job_started = false;
@@ -9880,6 +9926,7 @@ void player_app_prereq_fail(PlayerApp *app, const char *code,
              "%s", message && message[0] ? message :
              "The build tools could not be installed. Check your internet connection and free "
              "disk space, then try again.");
+    app->asking_cancel = false;
     app->prerequisites.phase = PLAYER_PREREQ_FAILED;
     if (strcmp(app->prerequisites.error_code, "CLI_NOT_FOUND") == 0) {
         player_app_set_cli_not_found_error(app, "Retry download",
@@ -9933,6 +9980,7 @@ void player_app_prereq_finish_cancel(PlayerApp *app) {
     if (!app) return;
     app->prerequisites.cancel_requested = false;
     app->prerequisites.resume_build_pending = false;
+    app->asking_cancel = false;
     app->prerequisites.phase = PLAYER_PREREQ_CANCELLED;
     app->prerequisite_job_started = false;
     app->prerequisite_fetcher_started = false;
