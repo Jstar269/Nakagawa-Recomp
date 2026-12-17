@@ -1273,7 +1273,25 @@ To verify that system fonts are in place:
 
 ## 3. Build
 
-The public checkout's end-to-end display build and player launch is:
+**Quick start.** A checkout of `main` is the development version, toward v0.1.0. To build the released version, check out the
+`v0.0.4` tag, whose player calls itself `0.0.4`.
+
+1. Get the source and build the player from its folder:
+   `git clone https://github.com/Jstar269/Nakagawa-Recomp.git`, then `cd Nakagawa-Recomp`, then
+   `mingw32-make player`.
+2. Start `build\nakagawa_player.exe`, then drag a game's `.iso` into the window or choose **START SETUP WIZARD**.
+   Later games go in through the **Add a disc image you own** tile in the library.
+3. The player checks the disc. If the game's code is encrypted, Nakagawa decrypts your own disc on your PC into that
+   game's folder. If a file can't be decrypted, the player names it and the reason, and you can add a decrypted copy
+   from your own disc instead.
+4. Press **BUILD PACKAGE**, then **PLAY**. If your PC doesn't have the build tools yet, consent once and the player
+   downloads the exact versions it needs.
+
+The release ZIP includes two showcase demos that need no game files. From a checkout,
+`mingw32-make player showcase` builds them, and the player lists them on its own. On Windows this needs WSL 2 and
+PSPDEV ([steps](#showcase-demos-on-windows-wsl-2-and-pspdev)).
+
+**The display smoke build.** The public checkout's end-to-end display build and player launch is:
 
 ```powershell
 $env:Path = "C:\msys64\ucrt64\bin;$env:Path"
