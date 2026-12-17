@@ -4166,9 +4166,13 @@ def _package_cache_check(st):
         if entry_valid and entry_schema in {2, 3}:
             _promote_cache_entry(
                 entry_package, target_dir, cache_dir, cache_key, user_root, disc_id,
-                record=lambda: _record_title_input_identity(
-                    user_root, title_input_identity, target_dir, reporter),
+                # Only the writes can undo the promotion; telling the player where an
+                # Android export is comes after, so a failed message never rolls back
+                # a package whose record is already on disk.
+                record=lambda: _write_title_input_identity(
+                    user_root, title_input_identity, target_dir),
             )
+            _announce_android_export(target_dir, reporter)
             _prune_package_cache(cache_dir, entry_root)
             if not reporter.is_json_stdout:
                 print(f"PACKAGE: {target_dir}")
@@ -4766,22 +4770,33 @@ def _package_validate(st):
     st.package_started = package_started
 
 
-def _record_title_input_identity(user_root: Path, identity: Mapping[str, Any],
-                                 target_dir: Path, reporter: Any) -> None:
-    """Record the title's input identity; an Android export also gets its own copy.
+def _write_title_input_identity(user_root: Path, identity: Mapping[str, Any],
+                                target_dir: Path) -> None:
+    """Write the title's input identity; an Android export also gets its own copy.
 
     The app's package import reads the record from title-input-identities/<disc>/ beside
     packages/<disc>/ (docs/ANDROID_DEVELOPMENT.md), so the export folder carries both.
     """
     package_cache.write_local_title_input_identity(user_root, identity)
     if _is_android_export_package(target_dir):
-        export_root = target_dir.parents[1]
-        package_cache.write_local_title_input_identity(export_root, identity)
-        message = (f"ANDROID_EXPORT: {export_root} holds packages/ and title-input-identities/; "
-                   "copy both into the Nakagawa app's files/package-import/ folder")
+        package_cache.write_local_title_input_identity(target_dir.parents[1], identity)
+
+
+def _announce_android_export(target_dir: Path, reporter: Any) -> None:
+    if _is_android_export_package(target_dir):
+        message = (f"ANDROID_EXPORT: {target_dir.parents[1]} holds packages/ and "
+                   "title-input-identities/; copy both into the Nakagawa app's "
+                   "files/package-import/ folder")
         if not reporter.is_json_stdout:
             print(message)
         reporter.log(message)
+
+
+def _record_title_input_identity(user_root: Path, identity: Mapping[str, Any],
+                                 target_dir: Path, reporter: Any) -> None:
+    """Record the title's input identity and say where an Android export's copy is."""
+    _write_title_input_identity(user_root, identity, target_dir)
+    _announce_android_export(target_dir, reporter)
 
 
 def _package_promote(st: Any) -> int:

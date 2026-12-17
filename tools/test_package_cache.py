@@ -1980,6 +1980,54 @@ class PackageCacheTests(unittest.TestCase):
                 (target_dir / "package.json").read_text(encoding="utf-8"), '{"previous": true}'
             )
 
+    def test_a_failed_export_message_never_undoes_a_recorded_package(self) -> None:
+        """#4660: telling the player where an Android export is comes after both identity
+        records are written, so a failing log write leaves the new package, whose records
+        are on disk, in place rather than pairing it with the previous package."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cache_dir = root / "cache" / "packages" / "ABCD12345"
+            key = {"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}}
+            entry_package = package_cache.cache_entry_root(cache_dir, key) / "package"
+            entry_package.mkdir(parents=True)
+            (entry_package / "package.json").write_text('{"new": true}', encoding="utf-8")
+            target_dir = nk_cli.android_export_root(root, "ABCD12345") / "packages" / "ABCD12345"
+            target_dir.mkdir(parents=True)
+            (target_dir / "package.json").write_text('{"previous": true}', encoding="utf-8")
+            reporter = mock.Mock(is_json_stdout=True)
+            reporter.log.side_effect = OSError(28, "No space left on device")
+            state = types.SimpleNamespace(
+                actual_hash="a" * 64,
+                args=mock.Mock(target="android", enhancement_package=None,
+                               experimental_60hz=False, code_hook_package=None,
+                               ace_cull=False, instruction_trace=False, aot_stage_dir=None),
+                cache_dir=cache_dir, cached_header=None, disc_id="ABCD12345",
+                entry={"title_id": "synthetic-allegrex-v1"}, manifest={},
+                manifest_cache_path=root / "manifest.json", module_dir=None,
+                reporter=reporter, stage_observer=None,
+                title_input_identity={"disc": {"id": "ABCD12345", "disc_version": None}},
+                user_root=root,
+            )
+            written: list[Path] = []
+            with mock.patch.object(nk_cli, "_select_enhancement_package",
+                                   return_value=(None, root / "packages" / "ABCD12345")), \
+                    mock.patch.object(nk_cli, "_current_package_cache_key", return_value=key), \
+                    mock.patch.object(package_cache, "validate_package_cache",
+                                      side_effect=lambda path, **_kw: (
+                                          (False, "stale") if Path(path) == target_dir
+                                          else (True, ""))), \
+                    mock.patch.object(package_cache, "package_manifest_schema_version",
+                                      return_value=3), \
+                    mock.patch.object(package_cache, "write_local_title_input_identity",
+                                      side_effect=lambda base, _identity: written.append(
+                                          Path(base))):
+                with self.assertRaises(OSError):
+                    nk_cli._package_cache_check(state)
+            self.assertEqual(written, [root, nk_cli.android_export_root(root, "ABCD12345")])
+            self.assertEqual(
+                (target_dir / "package.json").read_text(encoding="utf-8"), '{"new": true}'
+            )
+
     def test_locked_package_folder_rename_is_retried_then_named(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "staging"

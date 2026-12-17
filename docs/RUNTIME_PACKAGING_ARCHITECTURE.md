@@ -602,7 +602,8 @@ content-addressed cache entry, is validated, copied next to the package,
 validated again, and only then swapped in, with the old package moved back if
 the swap fails (`_promote_cache_entry` in `tools/nk_cli.py`). It also stays on
 disk until the title's identity record is written, and goes back if that write
-fails or the build is stopped during it. A failed or
+fails or the build is cancelled during it (a process killed outright cannot run
+this step). A failed or
 cancelled build therefore leaves the old package in place and launchable. The
 one gap is a build stopped between the swap's two renames, which leaves the old
 package in `cache/packages/<DISC_ID>/previous-<package folder>-<n>`: the next
