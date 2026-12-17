@@ -11,7 +11,7 @@ it shares with the desktop build are checked here, without an SDK:
   import and bridge, the FFmpeg H.264 subset), so a source added to one is not missing from the
   other;
 - SDL3 and SDL3_ttf are pinned to the commits hosted CI builds;
-- the app asks for no permission at all (the product is offline, AGENTS.md section 5);
+- only opt-in Online play needs a permission (INTERNET, AGENTS.md section 5);
 - the names the native and Java halves use to find each other agree;
 - machine-local Android state stays out of the repository.
 
@@ -640,13 +640,23 @@ class AndroidAppContractTests(unittest.TestCase):
                          r"\"sdl3vk: swapchain %ux%u.*?#endif", source, re.S)
         self.assertIsNotNone(line, "the swapchain line is printed on every desktop replacement")
 
-    def test_manifest_requests_no_permissions(self) -> None:
+    def test_manifest_requests_only_internet_for_online_play(self) -> None:
         manifests = sorted(ANDROID.glob("app/src/*/AndroidManifest.xml"))
-        # An empty glob (a moved source set) would otherwise pass without reading one manifest.
-        self.assertIn(ANDROID / "app" / "src" / "main" / "AndroidManifest.xml", manifests)
+        main = ANDROID / "app" / "src" / "main" / "AndroidManifest.xml"
+        self.assertIn(main, manifests)
         for manifest in manifests:
-            text = manifest.read_text(encoding="utf-8")
-            self.assertNotIn("uses-permission", text, f"{manifest} asks for a permission")
+            root = ET.parse(manifest).getroot()
+            # Include SDK-specific declarations and reject a version cap on INTERNET.
+            permissions = [(node.tag, node.attrib) for node in root if node.tag.startswith("uses-permission")]
+            internet = ("uses-permission", {ANDROID_NS + "name": "android.permission.INTERNET"})
+            self.assertEqual(permissions, [internet] if manifest == main else [], manifest)
+            app = root.find("application")
+            if manifest == main:
+                self.assertIsNotNone(app)
+            if app is not None:
+                self.assertEqual(app.get(ANDROID_NS + "usesCleartextTraffic"),
+                                 "false" if manifest == main else None, manifest)
+                self.assertNotIn(ANDROID_NS + "networkSecurityConfig", app.attrib, manifest)
 
     def test_a_tv_launcher_entry_comes_with_its_banner(self) -> None:
         """#3843 item 11: Android TV's home screen shows an app by its 320x180 dp banner, and a
