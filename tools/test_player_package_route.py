@@ -1403,6 +1403,43 @@ class TestPackageDiskSpace(unittest.TestCase):
                 "PACKAGE_DISK_FULL: At least 3 more bytes of package files remain to copy; "
                 "3 bytes are free.",
             )
+            self.assertIsInstance(raised.exception, nk_cli.PackageDiskFullError)
+
+    def _failure_event(self, error: Exception) -> dict:
+        """The FAIL event _build_package writes when its stages raise ``error``."""
+        with tempfile.TemporaryDirectory(prefix="nk-package-fail-event-") as temporary:
+            progress = Path(temporary) / "progress.jsonl"
+            reporter = nk_cli._BuildProgressReporter(str(progress))
+            args = SimpleNamespace(disc_id="TEST00001", aot_stage_dir=None)
+            with patch.object(nk_cli, "_android_export_build", return_value=False):
+                with patch.object(nk_cli, "_run_package_stages", side_effect=error):
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        status = nk_cli._build_package(args, None, reporter)
+            self.assertEqual(status, 1)
+            events: list[dict] = [
+                json.loads(line) for line in progress.read_text("utf-8").splitlines()]
+        self.assertEqual([event["status"] for event in events], ["FAIL"])
+        return events[0]
+
+    def test_disk_full_failure_event_carries_its_code(self):
+        """#4202: the player says the disk is full only from the event's typed code."""
+        message = ("PACKAGE_DISK_FULL: The package needs at least 8 bytes for its files; "
+                   "7 bytes are free.")
+        event = self._failure_event(nk_cli.PackageDiskFullError(message))
+        self.assertEqual(event["code"], "PACKAGE_DISK_FULL")
+        self.assertEqual(event["message"], message)
+
+    def test_a_quoted_disk_full_code_is_no_code(self):
+        """#4202: a compiler diagnostic that quotes the code carries none."""
+        quoted = ("PACKAGE_BUILD_FAILED: ../tag.c:1:2: error: #error PACKAGE_DISK_FULL: "
+                  "deliberate test (exit code 2)")
+        for error in (nk_cli.PackageBuildError(quoted),
+                      nk_cli.PackageBuildError("PACKAGE_DISK_FULL: quoted by a planner"),
+                      OSError(28, "No space left on device")):
+            with self.subTest(error=str(error)):
+                event = self._failure_event(error)
+                self.assertNotIn("code", event)
+                self.assertEqual(event["message"], str(error))
 
     def test_package_tree_copy_uses_same_volume_hardlinks(self):
         with tempfile.TemporaryDirectory(prefix="nk-package-hardlink-") as temporary:
