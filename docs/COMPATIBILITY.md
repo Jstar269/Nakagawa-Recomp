@@ -434,7 +434,9 @@ play at a time: the last one built is the one the player launches. Compressed im
 player keys each expanded `.cso`, `.zso` or `.chd` image by a hash of the compressed file.
 
 When two images share a disc ID, `nk_cli.py build-package` needs `--iso-path` to say which one to build, and the
-player's remove refuses to guess which of the two to take out.
+player's remove refuses to guess which of the two to take out. `--iso-path` must name an image the library holds for
+that disc ID: an image it does not hold stops the build before it compiles anything, and the message says to add
+that image to the library first.
 
 ### Catching a title that went backwards
 

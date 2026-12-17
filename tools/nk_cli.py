@@ -1348,9 +1348,10 @@ def _load_library_entry(user_root: Path, disc_id: str, iso_path: Path | None = N
     """The library record to build for ``disc_id``.
 
     Two images can share a disc ID (a retail disc and a fan translation of it, told apart by
-    their content hash). ``iso_path`` picks the record of that image; without it, or when no
-    record names it, the first record with the disc ID is used, as the player's
-    ``nk_library_find_by_disc_id`` does.
+    their content hash). ``iso_path`` (``--iso-path``) names the image to build: it must be
+    the one a record for the disc ID holds, whether one record or several have the disc ID, and
+    an image the library does not hold stops the build instead of being replaced by another.
+    Without it, the one record with the disc ID is used; two or more are never guessed between.
     """
     library_path = user_root / "library.json"
     # The per-user library is externally supplied: enforce the byte/depth/count
@@ -1376,11 +1377,31 @@ def _load_library_entry(user_root: Path, disc_id: str, iso_path: Path | None = N
     if not matches:
         raise PackageBuildError(f"Library entry {disc_id} was not found.")
     entry = matches[0]
+    named = []
+    if iso_path is not None:
+        try:
+            wanted = Path(iso_path).expanduser()
+        except RuntimeError as exc:
+            # A name that starts with "~" when no home folder can be found.
+            raise PackageBuildError(
+                f"--iso-path {iso_path} starts with ~ and the home folder it stands for could "
+                f"not be found ({exc}); name the image by its full path."
+            ) from exc
+        named = [game for game in matches if _library_same_path(game, wanted)]
+        if not named:
+            # An explicit image the library does not hold is never swapped for another one.
+            recorded = [str(game.get("iso_path", "")) for game in matches[:3]]
+            more = f" (+{len(matches) - 3} more)" if len(matches) > 3 else ""
+            instead = ("name one of those images with --iso-path"
+                       if len(matches) > 1 else "leave out --iso-path to build the recorded image")
+            raise PackageBuildError(
+                f"--iso-path names {wanted}, but no library record for {disc_id} holds that "
+                f"image (the library has {', '.join(recorded)}{more}). Nothing was built. "
+                f"Add that image to the library first (Add a game in the player), or {instead}."
+            )
     if len(matches) > 1:
         # Two images share the disc ID (a retail disc and a modified copy): build the one
         # named, never whichever comes first.
-        named = [game for game in matches if iso_path is not None
-                 and _library_same_path(game, Path(iso_path).expanduser())]
         if len(named) != 1:
             raise PackageBuildError(
                 f"Library entry {disc_id} names {len(matches)} disc images (a retail disc and a "
@@ -3762,7 +3783,11 @@ def _package_preflight(st):
     entry = _load_library_entry(user_root, disc_id, getattr(args, "iso_path", None))
     iso_path = Path(entry["iso_path"]).expanduser()
     if not iso_path.is_file():
-        raise PackageBuildError(f"The library source ISO is unavailable at {iso_path}.")
+        raise PackageBuildError(
+            f"The library source ISO is unavailable at {iso_path}. If the image moved (its drive "
+            "now has another letter, or the file was renamed), add it to the library again "
+            "(Add a game in the player) so the library records where it is now, then build again."
+        )
     metadata = inspect_iso(iso_path, user_data_root=user_root)
     # An entry made before the v2 key keeps its v1 key (docs/YOUR_OWN_GAMES.md); the
     # title list and the qualification are then those of that key.
@@ -5935,8 +5960,13 @@ def _library_content_sha1(game: object) -> str:
 
 def _library_same_path(game: dict, iso_path: Path) -> bool:
     value = game.get("iso_path")
-    return (isinstance(value, str) and bool(value)
-            and Path(value).expanduser().resolve(strict=False) == iso_path.resolve(strict=False))
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        return Path(value).expanduser().resolve(strict=False) == iso_path.resolve(strict=False)
+    except RuntimeError:
+        # A recorded "~..." path with no home folder to expand it names nothing here.
+        return False
 
 
 def _library_record_to_replace(games: list, disc_id: str, digest: disc_verify.DiscDigest | None,
@@ -8435,8 +8465,9 @@ def main() -> int:
     )
     p_build.add_argument("disc_id", help="Nine-character disc ID from the player library")
     p_build.add_argument("--iso-path", type=Path, default=None,
-                         help="The disc image to build when two images in the library share "
-                              "the disc ID (a retail disc and a modified copy)")
+                         help="The disc image to build; it must be one the library holds for "
+                              "this disc ID. Needed when two images share the disc ID "
+                              "(a retail disc and a modified copy)")
     p_build.add_argument("--user-data-root", type=Path,
                          help="Override the player per-user data directory")
     p_build.add_argument("--module-dir", type=Path,
