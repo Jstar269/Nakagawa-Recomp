@@ -93,6 +93,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ERROR_TITLE "Something went wrong"
 #define NK_UI_EN_ERROR_FAILED_STAGE_FORMAT "Failed stage: %s"
 #define NK_UI_EN_ERROR_DETAILS "Details"
+#define NK_UI_EN_ERROR_DETAILS_SCROLL_HINT "Page Up and Page Down, or the triggers, scroll these details."
 #define NK_UI_EN_ERROR_LOG_FILE_FORMAT "Log file: %s"
 #define NK_UI_EN_ERROR_DETAILS_COPIED "Details copied"
 #define NK_UI_EN_ERROR_COPY_DETAILS "Copy details"

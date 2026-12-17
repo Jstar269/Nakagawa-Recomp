@@ -368,7 +368,8 @@ static const PlayerUiPrereqItem k_prereqs[] = {
 };
 
 typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CONSENT,
-               FLOW_PROGRESS, FLOW_ERROR, FLOW_ERROR_LONG, FLOW_WIZ_WELCOME, FLOW_WIZ_CHOOSE,
+               FLOW_PROGRESS, FLOW_ERROR, FLOW_ERROR_LONG, FLOW_ERROR_REASON_591,
+               FLOW_ERROR_REASON_2047, FLOW_WIZ_WELCOME, FLOW_WIZ_CHOOSE,
                FLOW_WIZ_BAD_DISC, FLOW_WIZ_CHOSEN,
                FLOW_WIZ_COPYING, FLOW_WIZ_VERIFY, FLOW_WIZ_EXPERIMENTAL, FLOW_WIZ_FONTS,
                FLOW_WIZ_READY, FLOW_WIZ_STAGED, FLOW_WIZ_OPTIONS, FLOW_WIZ_OPTIONS_ON, FLOW_WIZ_BLOCKED,
@@ -1782,6 +1783,36 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
     return none;
 }
 
+/* The two words of a long build failure reason that no box wraps on its own: a path of folders
+   and a run of letters with no break in it. The reason is exactly `bytes` long: a lead, both
+   words, plain sentences, and END-OF-REASON last (#4662). */
+#define ERROR_REASON_PATH \
+    "C:/synthetic/work/build/generated/synthetic_recomp_unit_0001/nested_folder_name/" \
+    "synthetic_module_recomp_0007.c:1204:17:"
+#define ERROR_REASON_RUN \
+    "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz" \
+    "abcdefghijklmnopqrstuvwxyz"
+#define ERROR_REASON_END "END-OF-REASON"
+
+static const char *error_long_reason(size_t bytes) {
+    static char reasons[2][2100];
+    static const char lead[] = "compile error at " ERROR_REASON_PATH " " ERROR_REASON_RUN " ";
+    static const char filler[] = "note: see the build log for the rest of this diagnostic. ";
+    char *out = bytes == 591u ? reasons[0] : reasons[1];
+    size_t used = sizeof(lead) - 1u;
+    size_t tail = sizeof(ERROR_REASON_END) - 1u;
+    if (bytes != 591u && bytes != 2047u) return "";
+    if (out[0] != '\0') return out;
+    memcpy(out, lead, used);
+    for (size_t at = 0u; used + tail < bytes; ++used, ++at) {
+        out[used] = filler[at % (sizeof(filler) - 1u)];
+    }
+    if (out[used - 1u] != ' ') out[used - 1u] = ' ';
+    memcpy(out + used, ERROR_REASON_END, tail);
+    out[used + tail] = '\0';
+    return out;
+}
+
 static FlowCase g_flow_case;
 
 static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
@@ -1939,6 +1970,23 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         error.title = "Synthetic Long Error";
         error.message = long_message;
         error.recovery_label = "Back to library";
+        error.logical_width = g_flow_width;
+        error.logical_height = g_flow_height;
+        return player_ui_screen_error(ui, &error);
+    }
+    if (which == FLOW_ERROR_REASON_591 || which == FLOW_ERROR_REASON_2047) {
+        /* #4662: a build failure whose reason is a compiler diagnostic, with a path and a run
+           of letters no wider box can hold on one line. Synthetic text, no game data. */
+        PlayerUiErrorModel error;
+        memset(&error, 0, sizeof(error));
+        error.badge = "PACKAGE_BUILD_FAILED";
+        error.title = "The package could not be built";
+        error.message = "The compiler stopped before the package was written.";
+        error.details = error_long_reason(which == FLOW_ERROR_REASON_591 ? 591u : 2047u);
+        error.log_path = "synthetic/logs/build.log";
+        error.recovery_label = "Back to library";
+        error.retry_label = "Try again";
+        error.copy_available = true;
         error.logical_width = g_flow_width;
         error.logical_height = g_flow_height;
         return player_ui_screen_error(ui, &error);
@@ -10022,6 +10070,150 @@ static void test_error_details_fit_the_minimum_window(void) {
     nk_ui_destroy(ui);
 }
 
+/* Whether a text run holding `needle` is drawn whole in the window: unclipped, inside it. */
+static bool draw_shows_in_full(const NkUiDrawList *draw, const char *needle, int width,
+                               int height) {
+    const size_t needle_length = strlen(needle);
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+        if (cmd->kind != NK_UI_DRAW_TEXT || run == NULL || !command_shows(cmd) ||
+            run->length < needle_length) {
+            continue;
+        }
+        for (size_t at = 0u; at + needle_length <= run->length; ++at) {
+            if (memcmp(run->text + at, needle, needle_length) == 0 &&
+                cmd->clip[0] == cmd->bounds[0] && cmd->clip[1] == cmd->bounds[1] &&
+                cmd->clip[2] == cmd->bounds[2] && cmd->clip[3] == cmd->bounds[3] &&
+                cmd->bounds[0] >= 0 && cmd->bounds[1] >= 0 && cmd->bounds[2] <= width &&
+                cmd->bounds[3] <= height) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Whether no run of element `id` that shows is cut off at its sides: a word wider than its box
+   was drawn past the box's edge and clipped there. */
+static bool draw_runs_not_cut_at_sides(const NkUiDrawList *draw, NkUiId id) {
+    bool any = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != id || !command_shows(cmd)) continue;
+        any = true;
+        if (cmd->clip[0] != cmd->bounds[0] || cmd->clip[2] != cmd->bounds[2]) return false;
+    }
+    return any;
+}
+
+/* Whether `id` is a button drawn whole in the window, with nothing scrolled: every box, border
+   and word of it is unclipped and inside the window. */
+static bool draw_button_on_screen(const NkUiDrawList *draw, NkUiId id, int width, int height) {
+    bool any = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->element_id != id || cmd->kind == NK_UI_DRAW_SCISSOR_START ||
+            cmd->kind == NK_UI_DRAW_SCISSOR_END) {
+            continue;
+        }
+        any = true;
+        if (!command_shows(cmd) || cmd->clip[0] != cmd->bounds[0] ||
+            cmd->clip[1] != cmd->bounds[1] || cmd->clip[2] != cmd->bounds[2] ||
+            cmd->clip[3] != cmd->bounds[3] || cmd->bounds[0] < 0 || cmd->bounds[1] < 0 ||
+            cmd->bounds[2] > width || cmd->bounds[3] > height) {
+            return false;
+        }
+    }
+    return any;
+}
+
+/* The error card at width x height, after Page Down has been pressed to its end: its last
+   words, where a card that scrolls its reason brings them. */
+static bool error_card_paged_shows(FlowCase which, int width, int height, const char *needle) {
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw = flow_case_layout(which, width, height, &ui);
+    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    const NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+    bool shows = false;
+    for (int page = 0; ui != NULL && page < 64; ++page) {
+        NkUiEvent event;
+        memset(&event, 0, sizeof(event));
+        event.type = NK_UI_EV_PAGE;
+        event.down = true;
+        event.dir = NK_UI_DIR_RIGHT;
+        nk_ui_push_event(ui, &event);
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            g_flow_width = scale.logical_w;
+            g_flow_height = scale.logical_h;
+            (void)draw_flow_case(ui, which);
+            draw = end_frame(ui);
+        }
+    }
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    shows = draw_shows_in_full(draw, needle, width, height);
+    if (ui != NULL) nk_ui_destroy(ui);
+    return shows;
+}
+
+/* #4662: a build failure reason of 591 and 2,047 bytes, with a path and a run of letters no
+   wider box can wrap, is kept whole on the error card: every word is drawn uncut across the
+   card, the card's last words can be read by paging its Details, and Back to library, Try
+   again and Copy details stay on screen without scrolling the card. */
+static void test_error_card_keeps_a_long_reason(void) {
+    static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}, {640, 480}};
+    static const int text_sizes[] = {100, 150};
+    static const FlowCase cases[] = {FLOW_ERROR_REASON_591, FLOW_ERROR_REASON_2047};
+    static const NkUiId details_text = FLOW_ID_DETAILS + 2u;
+    CHECK(strlen(error_long_reason(591u)) == 591u && strlen(error_long_reason(2047u)) == 2047u,
+          "the synthetic reasons are 591 and 2,047 bytes");
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+                NkUi *ui = NULL;
+                const NkUiDrawList *draw =
+                    flow_case_layout(cases[c], sizes[s].w, sizes[s].h, &ui);
+                char what[200];
+                const int bytes = cases[c] == FLOW_ERROR_REASON_591 ? 591 : 2047;
+                (void)snprintf(what, sizeof(what),
+                               "%d-byte reason, %d x %d window, %d%% text: the path and the run "
+                               "of letters are drawn whole",
+                               bytes, sizes[s].w, sizes[s].h, text_sizes[t]);
+                CHECK(draw_text_holds(draw, details_text, ERROR_REASON_PATH) &&
+                          draw_text_holds(draw, details_text, ERROR_REASON_RUN),
+                      what);
+                (void)snprintf(what, sizeof(what),
+                               "%d-byte reason, %d x %d window, %d%% text: no word is cut off "
+                               "at the box's edge", bytes, sizes[s].w, sizes[s].h,
+                               text_sizes[t]);
+                CHECK(draw_runs_not_cut_at_sides(draw, details_text), what);
+                (void)snprintf(what, sizeof(what),
+                               "%d-byte reason, %d x %d window, %d%% text: the buttons stay on "
+                               "screen", bytes, sizes[s].w, sizes[s].h, text_sizes[t]);
+                CHECK(draw_button_on_screen(draw, PLAYER_UI_ID_ERROR_RECOVER, sizes[s].w,
+                                            sizes[s].h) &&
+                          draw_button_on_screen(draw, PLAYER_UI_ID_ERROR_RETRY, sizes[s].w,
+                                                sizes[s].h) &&
+                          draw_button_on_screen(draw, PLAYER_UI_ID_ERROR_COPY, sizes[s].w,
+                                                sizes[s].h),
+                      what);
+                if (ui != NULL) nk_ui_destroy(ui);
+                (void)snprintf(what, sizeof(what),
+                               "%d-byte reason, %d x %d window, %d%% text: paging the Details "
+                               "brings its last words into view", bytes, sizes[s].w,
+                               sizes[s].h, text_sizes[t]);
+                CHECK(error_card_paged_shows(cases[c], sizes[s].w, sizes[s].h,
+                                             ERROR_REASON_END),
+                      what);
+            }
+        }
+    }
+    g_flow_text_size_pct = 100;
+}
+
 static void test_screen_actions(void) {
     PlayerUiLibraryModel library;
     PlayerUiTitleModel detail;
@@ -10496,7 +10688,8 @@ static bool capture_text_size(const char *directory, const NkUiTextBackend *text
         {FLOW_CONTROLLER, "controls", PLAYER_UI_ID_CONTROLLER_BUTTON(0u)},
         /* Settings > Enhanced at its last rows, Texture scaling at 4x and the Smart 2D filter on. */
         {FLOW_SETTINGS_ACE, "enhanced-texture-scaling",
-         ENHANCED_TEST_CHOICE_ID(PLAYER_PART_SMART2D, 0)}
+         ENHANCED_TEST_CHOICE_ID(PLAYER_PART_SMART2D, 0)},
+        {FLOW_ERROR_REASON_2047, "error-reason-2047", PLAYER_UI_ID_ERROR_RECOVER}
     };
     SDL_Surface *surface = SDL_CreateSurface(pixel_w, pixel_h, SDL_PIXELFORMAT_RGBA32);
     SDL_Renderer *renderer = surface != NULL ? SDL_CreateSoftwareRenderer(surface) : NULL;
@@ -10885,6 +11078,8 @@ static int capture_screens(const char *directory) {
             {FLOW_CONSENT, "flow-prereq-consent", PLAYER_UI_ID_PREREQ_ACCEPT},
             {FLOW_PROGRESS, "flow-prereq-progress", PLAYER_UI_ID_PREREQ_CANCEL},
             {FLOW_ERROR, "flow-error", PLAYER_UI_ID_ERROR_RECOVER},
+            {FLOW_ERROR_REASON_591, "flow-error-reason-591", PLAYER_UI_ID_ERROR_RECOVER},
+            {FLOW_ERROR_REASON_2047, "flow-error-reason-2047", PLAYER_UI_ID_ERROR_RECOVER},
             {FLOW_PAGE_QUEUE, "flow-build-queue", PLAYER_UI_ID_QUEUE_PAUSE},
             {FLOW_PAGE_QUEUE_HELD, "flow-build-queue-held", PLAYER_UI_ID_QUEUE_PAUSE},
             {FLOW_WIZ_WELCOME, "wizard-welcome", PLAYER_UI_ID_WIZARD_PRIMARY},
@@ -15239,6 +15434,7 @@ int main(int argc, char **argv) {
     test_screen_actions();
     test_refresh_advice_classifier();
     test_error_details_fit_the_minimum_window();
+    test_error_card_keeps_a_long_reason();
     test_every_screen_fits_the_window();
     test_tall_title_page_scrolls();
     test_title_page_lists_256_achievements();
