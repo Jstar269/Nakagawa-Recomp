@@ -4020,6 +4020,60 @@ static int player_state_package_builder_child(int argc, char **argv) {
             "\"message\":\"Synthetic Android export written.\"}\n");
         return 0;
     }
+    /* #4202 round 7: how a build ends, for the card's disk rule
+       (test_build_card_disk_rule). */
+    static const struct { const char *mode; const char *events; int exit_code; } ends[] = {
+        {"fail-now", "{\"stage\":\"compile\",\"status\":\"FAIL\","
+                     "\"message\":\"Compiler missing.\"}\n", 1},
+        {"fail-held", "{\"stage\":\"compile\",\"status\":\"FAIL\","
+                      "\"message\":\"Compiler missing.\"}\n", 1},
+        /* The package driver's build-lock refusal (nk_cli.py), its child still running. */
+        {"refuse-held", "{\"stage\":\"preflight\",\"status\":\"FAIL\","
+                        "\"message\":\"Build refused: another build in progress.\"}\n", 2},
+        /* A refusal followed by an event that is no failure, before the child exits. */
+        {"refuse-then-event", "{\"stage\":\"preflight\",\"status\":\"FAIL\","
+                              "\"message\":\"Build refused: another build in progress.\"}\n"
+                              "{\"stage\":\"compile\",\"status\":\"START\","
+                              "\"message\":\"Cleaning up.\"}\n", 2},
+        /* The reviewer's GCC diagnostic, as nk_cli.py's compile failure quotes it. */
+        {"fail-quoted-code", "{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":"
+                             "\"PACKAGE_BUILD_FAILED: ../tag.c:1:2: error: #error "
+                             "PACKAGE_DISK_FULL: deliberate test (exit code 2)\"}\n", 1},
+        /* The code at the start of the text, with no typed code: still only text. */
+        {"fail-leading-code-text", "{\"stage\":\"package\",\"status\":\"FAIL\",\"message\":"
+                                   "\"PACKAGE_DISK_FULL: quoted by a planner\"}\n", 1},
+        /* The typed code on a START event names no failure. */
+        {"start-code-then-exit", "{\"stage\":\"package\",\"status\":\"START\",\"message\":"
+                                 "\"Copying\",\"code\":\"PACKAGE_DISK_FULL\"}\n", 1},
+        {"fail-disk-full", "{\"stage\":\"package\",\"status\":\"FAIL\",\"message\":"
+                           "\"PACKAGE_DISK_FULL: The package needs at least 1,234 bytes for "
+                           "its files; 56 bytes are free.\",\"code\":\"PACKAGE_DISK_FULL\"}\n", 1},
+        {"pass-then-exit-three", "{\"stage\":\"package\",\"status\":\"PASS\","
+                                 "\"message\":\"Package ready.\"}\n", 3},
+        {"clean-exit-unconfirmed", "{\"stage\":\"compile\",\"status\":\"START\","
+                                   "\"message\":\"Compiling.\"}\n", 0},
+    };
+    for (size_t i = 0; mode && i < sizeof(ends) / sizeof(ends[0]); i++) {
+        if (strcmp(mode, ends[i].mode) != 0) continue;
+        write_text_file(progress_path, ends[i].events);
+        if (strcmp(mode, "fail-held") == 0 || strcmp(mode, "refuse-held") == 0) {
+            /* The FAIL event is written and closed; the child stays until the test has
+               polled it (the test makes the release file), as nk_cli.py still runs after
+               its FAIL event. */
+            const char *release = getenv("NAKAGAWA_TEST_PACKAGE_RELEASE_FILE");
+            if (!release || !release[0]) return 81;
+            for (int waited = 0; !nk_platform_file_exists(release); waited += 10) {
+                if (waited >= 60000) return 82;
+#if defined(_WIN32) || defined(_WIN64)
+                Sleep(10);
+#else
+                const struct timespec delay = { 0, 10000000L };
+                (void)nanosleep(&delay, NULL);
+#endif
+            }
+        }
+        return ends[i].exit_code;
+    }
     return 93;
 }
 
@@ -4923,6 +4977,11 @@ static void test_error_cards_are_plain(void) {
     assert(strstr(app->last_error.message, "PACKAGE_BUILD_FAILED") == NULL);
     assert(strcmp(player_error_retry_label(&app->last_error), "Try again") == 0);
     assert(player_error_leads_with_message(&app->last_error));
+    /* #4202 round 7: the driver's typed code (its FAIL event's "code"), not the text,
+       makes this the disk-full card; test_build_card_disk_rule drives it end to end. */
+    app->build_session.is_failed = true;
+    snprintf(app->build_session.failure_code, sizeof(app->build_session.failure_code),
+             "PACKAGE_DISK_FULL");
     player_app_set_build_error(app, "package",
                                "PACKAGE_DISK_FULL: At least 1,234 bytes are needed for "
                                "the package files; 56 bytes are free.", NULL);
@@ -4931,13 +4990,46 @@ static void test_error_cards_are_plain(void) {
     assert(strstr(app->last_error.message, "1,234 bytes") != NULL);
     assert(strstr(app->last_error.message, "56 bytes") != NULL);
     assert(strstr(app->last_error.message, "PACKAGE_DISK_FULL") == NULL);
-    player_app_set_build_error(app, "package",
-                               "[Errno 28] No space left on device: 'package.staging'", NULL);
+    app->build_session.failure_code[0] = '\0';
+    /* #4552: a failed build's reason never says the disk is full by its words, which a
+       compiler error can quote; only the free space measured when it failed does. */
+    app->build_session.is_failed = true;
+    app->build_session.disk_nearly_full = false;
+    static const char *const kDiskWordReasons[] = {
+        "[Errno 28] No space left on device: 'package.staging'",
+        "PACKAGE_BUILD_FAILED: ../buffer.c:1:2: error: #error No space left in buffer "
+        "(exit code 2)",
+        "OSError: [WinError 112] There is not enough space on the disk",
+    };
+    for (size_t i = 0u; i < sizeof(kDiskWordReasons) / sizeof(kDiskWordReasons[0]); ++i) {
+        player_app_set_build_error(app, "compile", kDiskWordReasons[i], NULL);
+        assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") == 0);
+        assert(strstr(app->last_error.message, "disk space") == NULL);
+        assert(strstr(app->last_error.message, "The build stopped before the game was ready") != NULL);
+    }
+    /* #4202 round 7: a low measurement is an observation on a line of its own, never the
+       reason: the card no longer says compilation ran out of disk space. */
+    app->build_session.disk_free_measured = true;
+    app->build_session.disk_nearly_full = true;
+    app->build_session.disk_free_bytes = UINT64_C(12) * 1024u * 1024u + 5u;
+    player_app_set_build_error(app, "compile", "PACKAGE_BUILD_FAILED: build exited with code 2",
+                               NULL);
     assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") == 0);
     assert(strcmp(app->last_error.title, "Couldn't finish building") == 0);
-    assert(strstr(app->last_error.message, "Compilation ran out of disk space") != NULL);
-    assert(strstr(app->last_error.message, "package size could be measured") != NULL);
+    assert(strstr(app->last_error.message, "The build stopped before the game was ready.") ==
+           app->last_error.message);
+    assert(strstr(app->last_error.message, "the drive that holds Nakagawa's data had 12 MB "
+                                           "free.") != NULL);
+    assert(strstr(app->last_error.message, "ran out of disk space") == NULL);
+    assert(strcmp(app->last_error.boundary_text,
+                  "PACKAGE_BUILD_FAILED: build exited with code 2") == 0);
     assert(strcmp(player_error_retry_label(&app->last_error), "Try again") == 0);
+    /* The measurement belongs to a failed build only. */
+    app->build_session.is_failed = false;
+    player_app_set_build_error(app, "package", "Package completed without its library title.",
+                               NULL);
+    assert(strstr(app->last_error.message, "disk space") == NULL);
+    app->build_session.disk_nearly_full = false;
     player_app_set_build_error(app, "preflight",
                                "Build refused: TEST00042 is already being built by another "
                                "Nakagawa window.", NULL);
@@ -8126,6 +8218,219 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     memset(&app->outdated, 0, sizeof(app->outdated));
     memset(&app->rebuild_queue, 0, sizeof(app->rebuild_queue));
     app->settings_path[0] = '\0';
+}
+
+/* Start one build of `mode` (player_state_package_builder_child) through
+   package_builder_start, as the player does. The drive measurement's limit is the seam:
+   1 byte, which no drive with any free space is under, or UINT64_MAX, which every drive
+   is under. */
+static void start_disk_rule_build(PlayerApp *app, const char *self_executable,
+                                  const char *mode, uint64_t limit) {
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", mode);
+    package_builder_init_session(&app->build_session, "ULUS99996", "Disk rule fixture");
+    app->build_session.disk_full_limit_bytes = limit;
+    assert(package_builder_start(&app->build_session, self_executable, "nk_cli.py",
+                                 native_test_get_root(), native_test_get_root()) == NK_OK);
+    player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+}
+
+/* The card of the build that just ended, through the main loop's own call. */
+static void apply_disk_rule_outcome(PlayerApp *app, const char *mode) {
+    poll_player_package_build_to_terminal(app);
+    assert(!app->build_session.is_building && app->build_session.is_failed);
+    if (!player_app_apply_build_outcome(app)) {
+        fprintf(stderr, "  %s: no card\n", mode);
+        assert(!"the ended build shows its card");
+    }
+    assert(app->active_view == VIEW_ERROR);
+}
+
+static bool card_has_drive_line(const PlayerApp *app) {
+    return strstr(app->last_error.message, "the drive that holds Nakagawa's data had ") != NULL;
+}
+
+/* #4202 round 7, through the production path (a real child, package_builder_start,
+   player_app_poll_package_build, player_app_apply_build_outcome): the card says the disk
+   is full only from the driver's typed code; a low measurement is a separate line that
+   keeps the failure; and the card waits for the measurement, whichever comes first, the
+   child's FAIL event or its exit. */
+static void test_build_card_disk_rule(const char *self_executable) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    bool mode_was_set = false, release_was_set = false;
+    char *mode_before = capture_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE",
+                                                  &mode_was_set);
+    char *release_before = capture_environment_value("NAKAGAWA_TEST_PACKAGE_RELEASE_FILE",
+                                                     &release_was_set);
+
+    /* A low measurement keeps the failure and adds the drive line, never "ran out of disk
+       space", on every way a build ends without the driver's code. */
+    static const struct { const char *mode; const char *boundary_start; } low[] = {
+        {"fail-now", "Compiler missing."},
+        {"pass-then-exit-three", "The build helper ended unexpectedly during package (exit 3)."},
+        {"clean-exit-unconfirmed", "The build process ended without confirming a package."},
+        {"fail-quoted-code", "PACKAGE_BUILD_FAILED: ../tag.c:1:2: error: #error"},
+    };
+    for (size_t i = 0; i < sizeof(low) / sizeof(low[0]); i++) {
+        for (int full = 0; full < 2; full++) {
+            start_disk_rule_build(app, self_executable, low[i].mode, full ? UINT64_MAX : 1u);
+            apply_disk_rule_outcome(app, low[i].mode);
+            const ErrorState *card = &app->last_error;
+            bool ok = strcmp(card->error_code, "PACKAGE_BUILD_FAILED") == 0 &&
+                      strncmp(card->boundary_text, low[i].boundary_start,
+                              strlen(low[i].boundary_start)) == 0 &&
+                      strstr(card->message, "The build stopped before the game was ready.") ==
+                          card->message &&
+                      strstr(card->message, "disk space") == NULL &&
+                      card_has_drive_line(app) == (full != 0) &&
+                      app->build_session.disk_free_measured;
+            if (!ok) {
+                fprintf(stderr, "  %s (drive %s): code %s, message \"%s\", reason \"%s\"\n",
+                        low[i].mode, full ? "low" : "not low", card->error_code,
+                        card->message, card->boundary_text);
+            }
+            assert(ok);
+        }
+    }
+
+    /* No text names the disk-full card: not a quoted code (above), not the code at the
+       start of a message, not a code on an event that is no failure. */
+    static const char *const untyped[] = {"fail-leading-code-text", "start-code-then-exit"};
+    for (size_t i = 0; i < sizeof(untyped) / sizeof(untyped[0]); i++) {
+        start_disk_rule_build(app, self_executable, untyped[i], 1u);
+        apply_disk_rule_outcome(app, untyped[i]);
+        if (strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") != 0) {
+            fprintf(stderr, "  %s: code %s\n", untyped[i], app->last_error.error_code);
+        }
+        assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") == 0);
+        assert(app->build_session.failure_code[0] == '\0');
+    }
+
+    /* The driver's typed code: the disk-full card, its message without the code, on a
+       drive measured low or not. */
+    for (int full = 0; full < 2; full++) {
+        start_disk_rule_build(app, self_executable, "fail-disk-full", full ? UINT64_MAX : 1u);
+        apply_disk_rule_outcome(app, "fail-disk-full");
+        assert(strcmp(app->last_error.error_code, "PACKAGE_DISK_FULL") == 0);
+        assert(strcmp(app->last_error.title, "Not enough disk space") == 0);
+        assert(strstr(app->last_error.message, "The package needs at least 1,234 bytes") ==
+               app->last_error.message);
+        assert(strstr(app->last_error.message, "PACKAGE_DISK_FULL") == NULL);
+        assert(!card_has_drive_line(app));
+    }
+
+    /* The FAIL event is polled while its child still runs: no card yet, and nothing
+       consumed; the card comes with the measurement once the child has exited. */
+    char release[NK_MAX_PATH];
+    snprintf(release, sizeof(release), "%s%cdisk-rule-release", native_test_get_root(),
+             nk_platform_path_separator());
+    for (int full = 0; full < 2; full++) {
+        (void)nk_remove_utf8(release);
+        nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_RELEASE_FILE", release);
+        start_disk_rule_build(app, self_executable, "fail-held", full ? UINT64_MAX : 1u);
+        for (unsigned i = 0; i < 6000 && !app->build_session.is_failed; i++) {
+            player_app_poll_package_build(app, UINT64_C(5000) + i);
+            if (!app->build_session.is_failed) {
+#if defined(_WIN32) || defined(_WIN64)
+                Sleep(10);
+#else
+                const struct timespec delay = { 0, 10000000L };
+                (void)nanosleep(&delay, NULL);
+#endif
+            }
+        }
+        assert(app->build_session.is_failed && app->build_session.is_building);
+        uint64_t generation = app->build_session.session_generation;
+        for (int frame = 0; frame < 3; frame++) {
+            assert(!player_app_apply_build_outcome(app));
+            assert(app->active_view == VIEW_BUILDING_PACKAGE);
+            assert(app->build_outcome_handled_generation != generation);
+        }
+        write_text_file(release, "go\n");
+        apply_disk_rule_outcome(app, "fail-held");
+        assert(app->build_outcome_handled_generation == generation);
+        assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") == 0);
+        assert(strcmp(app->last_error.boundary_text, "Compiler missing.") == 0);
+        assert(card_has_drive_line(app) == (full != 0));
+        /* Once per session, as before. */
+        assert(!player_app_apply_build_outcome(app));
+    }
+    (void)nk_remove_utf8(release);
+
+    /* Cancelled after its FAIL event: measured before its card too, and the card and Copy
+       details keep the stage that failed, not "cancelled": a compile failure stays a failed
+       build at compile, the driver's preflight refusal stays "Build not started". The
+       desktop Cancel action, then the main loop's outcome call. */
+    static const struct {
+        const char *mode, *code, *stage, *reason;
+    } held[] = {
+        {"fail-held", "PACKAGE_BUILD_FAILED", "compile", "Compiler missing."},
+        {"refuse-held", "PACKAGE_BUILD_REFUSED", "preflight",
+         "Build refused: another build in progress."},
+    };
+    for (size_t h = 0; h < sizeof(held) / sizeof(held[0]); h++) {
+        (void)nk_remove_utf8(release);
+        nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_RELEASE_FILE", release);
+        start_disk_rule_build(app, self_executable, held[h].mode, UINT64_MAX);
+        for (unsigned i = 0; i < 6000 && !app->build_session.is_failed; i++) {
+            player_app_poll_package_build(app, UINT64_C(9000) + i);
+#if defined(_WIN32) || defined(_WIN64)
+            if (!app->build_session.is_failed) Sleep(10);
+#else
+            if (!app->build_session.is_failed) {
+                const struct timespec delay = { 0, 10000000L };
+                (void)nanosleep(&delay, NULL);
+            }
+#endif
+        }
+        assert(app->build_session.is_failed && app->build_session.is_building);
+        assert(!player_app_apply_build_outcome(app));
+        player_app_cancel_package_build(app);
+        player_app_set_view(app, VIEW_LIBRARY);
+        assert(!app->build_session.is_building && app->build_session.disk_free_measured);
+        assert(player_app_apply_build_outcome(app));
+        assert(strcmp(app->last_error.boundary_text, held[h].reason) == 0);
+        assert(card_has_drive_line(app) == (strcmp(held[h].stage, "compile") == 0));
+        char report[8192];
+        char stage_line[64];
+        snprintf(stage_line, sizeof(stage_line), "Stage: %s", held[h].stage);
+        assert(player_app_format_error_report(app, "test", report, sizeof(report)) > 0);
+        bool kept = strcmp(app->last_error.error_code, held[h].code) == 0 &&
+                    strcmp(app->last_error.failed_stage, held[h].stage) == 0 &&
+                    strstr(report, stage_line) != NULL &&
+                    strstr(report, "Stage: cancelled") == NULL;
+        if (!kept) {
+            fprintf(stderr, "  %s cancelled: code %s, stage \"%s\", message \"%s\"\n",
+                    held[h].mode, app->last_error.error_code, app->last_error.failed_stage,
+                    app->last_error.message);
+        }
+        assert(kept && "Cancel after a failure keeps its stage on the card and in Copy details");
+    }
+
+    /* An event that is no failure, after the refusal and before the child exits, does not
+       turn the refusal into a failed build either. */
+    start_disk_rule_build(app, self_executable, "refuse-then-event", UINT64_MAX);
+    apply_disk_rule_outcome(app, "refuse-then-event");
+    if (strcmp(app->last_error.error_code, "PACKAGE_BUILD_REFUSED") != 0 ||
+        strcmp(app->last_error.failed_stage, "preflight") != 0) {
+        fprintf(stderr, "  refuse-then-event: code %s, stage \"%s\"\n",
+                app->last_error.error_code, app->last_error.failed_stage);
+    }
+    assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_REFUSED") == 0);
+    assert(strcmp(app->last_error.failed_stage, "preflight") == 0);
+    assert(strcmp(app->last_error.boundary_text,
+                  "Build refused: another build in progress.") == 0);
+
+    restore_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", mode_before, mode_was_set);
+    restore_environment_value("NAKAGAWA_TEST_PACKAGE_RELEASE_FILE", release_before,
+                              release_was_set);
+    free(mode_before);
+    free(release_before);
+    (void)nk_remove_utf8(app->build_session.progress_file_path);
+    (void)nk_remove_utf8(app->build_session.log_file_path);
+    free(app);
+    printf("[PLAYER_STATE_TEST] the build card says disk full only from the driver's code, "
+           "after the drive is measured PASS\n");
 }
 
 static void build_pass_before_exit(PlayerApp *app) {
@@ -24624,6 +24929,7 @@ int main(int argc, char **argv) {
     test_android_inbox_results_hold_only_while_read();
     test_cancel_after_package_pass();
     test_build_outcome_is_shown_once_per_session();
+    test_build_card_disk_rule(self_executable);
     test_android_export_outcome();
     test_display_path_hides_profile_folder();
     test_report_this_game();
