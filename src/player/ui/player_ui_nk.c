@@ -2814,6 +2814,10 @@ const char *player_ui_nk_test_nickname(const PlayerUiNk *player, char *count, si
     return player->nickname_text;
 }
 
+bool player_ui_nk_test_nickname_refused(const PlayerUiNk *player) {
+    return player != NULL && player->nickname_open && player->nickname_refused;
+}
+
 bool player_ui_nk_test_laid_out(const PlayerUiNk *player) {
     return player != NULL && player->ui != NULL && nk_ui_laid_out(player->ui);
 }
@@ -5442,9 +5446,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_NICKNAME) {
             /* Skip keeps the value; a Save the rule refuses keeps the editor open, with the old
-               value, and says why. */
+               value, and says why. In the nickname editor, Done with nothing typed keeps what
+               the field shows (like Skip/Cancel), while only spaces is still refused (#4873). */
             char trimmed[NK_ADHOC_SERVER_MAX_LEN + 1u];
             bool save = (unsigned)action.primary == PLAYER_UI_NICKNAME_SAVE;
+            bool nickname_keep = save && !player->nickname_is_port &&
+                                 !player->nickname_is_server &&
+                                 player->nickname_text[0] == '\0';
             const char *chosen = player_ui_nickname_trimmed(player->nickname_text, trimmed,
                                                             sizeof(trimmed));
             /* Other server opens the consent card for it, as any server picked does. */
@@ -5453,8 +5461,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 : player->nickname_is_server
                 ? !save || player_app_open_online_play_card(app, chosen)
                 : player->nickname_first_launch
-                    ? player_app_nickname_prompt_answer(app, save ? chosen : NULL)
-                    : !save || player_app_set_nickname(app, chosen);
+                    ? player_app_nickname_prompt_answer(app, save && !nickname_keep ? chosen : NULL)
+                    : !save || nickname_keep || player_app_set_nickname(app, chosen);
             if (done && save && player->nickname_is_server) {
                 player->nickname_return_focus = PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW;
             }
