@@ -9169,6 +9169,23 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         package_builder_per_user_prerequisites_incomplete(cli_path, user_data_root)) {
         missing_toolchain = true;
     }
+    /* #4205: the downloaded tools are in a data folder whose path contains ';', so the
+       build's resolver rejects them (the folder cannot be one PATH entry). With no
+       developer toolchain on PATH, refuse here before the build starts instead of
+       spawning a build that can find neither gcc nor make. */
+    if (bundle_status != PACKAGE_BUNDLE_VALID &&
+        package_builder_downloaded_tools_in_separator_path(user_data_root) &&
+        (!have_gcc || !have_make)) {
+        player_app_set_error(
+            app, "BUILD_TOOLCHAIN_MISSING", "Build tools not found",
+            "Your data folder's path contains a semicolon (';'), so Nakagawa cannot use the "
+            "build tools downloaded into it: that folder cannot be one PATH entry. No other "
+            "gcc and make were found on PATH. Start Nakagawa in portable mode from a folder "
+            "whose path has no ';' (portable.txt beside nakagawa_player.exe), or put an MSYS2 "
+            "UCRT64 bin folder on PATH, then try again.",
+            "Back to library", VIEW_LIBRARY);
+        return false;
+    }
     if ((!have_python || missing_toolchain) && !package_builder_toolchain_download_available()) {
         /* No download exists off Windows: the build runs the system's python,
            gcc and make, so the card names the first one missing and the

@@ -289,6 +289,10 @@ bool package_builder_find_tool(const char *name, char *out_path, size_t out_size
  * lookup is PATH only. */
 bool package_builder_find_tool_in_root(const char *name, const char *data_root,
                                        char *out_path, size_t out_size);
+/* Whether the per-user download has a gcc under data_root but its bin folder contains
+ * the PATH list separator (';'), so the resolver rejects it as not one PATH entry and
+ * the child cannot run it (#4205). Windows only; false elsewhere. */
+bool package_builder_downloaded_tools_in_separator_path(const char *data_root);
 
 /* Read the pinned prerequisites from assets/prereq_manifest.json adjacent to
  * the source tree containing cli_path. Only ready artifacts with an HTTPS URL,
@@ -560,11 +564,10 @@ bool package_builder_compose_build_path(const char *toolchain_bin, const char *p
                                         char *out, size_t out_size);
 
 /* Start the package build as a child process with nk_platform_spawn_tool (on
- * Android only a tool in the app's native library folder can start). With
- * session->prerequisites_root set (a verified release bundle), the child's
- * VULKAN_SDK is the bundle's msys64/ucrt64 prefix and VK_SDK_PATH is removed, so
- * the build never uses an installed Vulkan SDK (#4199); otherwise both are
- * inherited unchanged. */
+ * Android only a tool in the app's native library folder can start). A verified
+ * release bundle (#4199) or a per-user download selected to lead PATH on Windows
+ * (#4205) sets the child's VULKAN_SDK to its own msys64/ucrt64 prefix and removes
+ * VK_SDK_PATH. Other builds inherit both unchanged. */
 NkResult package_builder_start(
     PackageBuildSession *session,
     const char *python_path,
