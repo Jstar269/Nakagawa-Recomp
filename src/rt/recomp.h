@@ -1745,8 +1745,11 @@ void sr_timing_package_activate(const char *package_id);
  * next VBLANK deadline and then refresh the newest pad sample the guest has not read
  * (docs/ENHANCEMENT_CONTRACT.md section 11.3.9). */
 void sr_enhancement_update_begin(void);
-/* From the scheduler when a thread blocks on a VBLANK wait: the update's work is done if it is
- * the thread that passed the boundary. */
+/* From each display wait a thread reaches, before it blocks (sched_vblank_block), where it returns
+ * at once (sched_wait_vblank in the VBLANK interval, sched_wait_vblank_cb met by a callback) and
+ * where the runtime skips it (sr_enhancement_wait_skip, nk_ace_load_skip_wait) or rejects the
+ * flip wait (h_DisplayWaitVblankStart returning CAN_NOT_WAIT): the update's work
+ * is done if it is the thread that passed the boundary. Only the first call per update counts. */
 void sr_enhancement_update_waits(void);
 int sr_enhancement_logic_slowed(unsigned *rate);
 /* A clip_x_widen site (section 10.8), from generated code right after the call at the site
@@ -2623,6 +2626,10 @@ void     gui_init(const char *title);
  * to open or it is open; 0 when the named channel cannot be used. It opens no network connection. */
 int      gui_guest_memory_channel_install(void);
 int      gui_on(void);
+/* 1 when gui_init refused the display the game window would open on: it offers no picture mode
+ * the window can show the game, its pause menu and its HUD in (#4545). gui_init named the stop
+ * (DISPLAY_UNSUPPORTED and its stop event); the driver then ends the run before the game starts. */
+int      gui_display_refused(void);
 int      gui_interactive(void);                  /* 1 when a person is at a real window: not offscreen, headless or acceptance */
 /* 1 when a system dialog (the message dialog, the savedata list) should wait on a person: one is
  * at a visible window that can draw it (dialog_ui.h dialog_ui_wanted; SR_DIALOG_UI). 0 in a
@@ -3340,7 +3347,7 @@ int      sched_current_thread_stack_range(uint32_t *base_out, uint32_t *size_out
 /* High user-partition blocks, carved from the top of the thread-stack arena (sched.c). At most
  * SR_SCHED_ARENA_HIGH_BLOCK_MAX are live at once (hle_internal.h HLE_MAX_PARTITION_BLOCKS); the
  * arena's free-range table is sized from it. */
-#define SR_SCHED_ARENA_HIGH_BLOCK_MAX 256
+#define SR_SCHED_ARENA_HIGH_BLOCK_MAX 4096
 int      sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_out);
 /* The same, the block's low address rounded down to `align` (a power of two; 1 for none). */
 int      sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t ceiling,

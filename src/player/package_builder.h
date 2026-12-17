@@ -110,6 +110,11 @@ typedef struct {
 
 #define PACKAGE_BUILD_MAX_OUTPUT_LINES 8
 #define PACKAGE_BUILD_LINE_LEN 256
+/* A failed build whose data drive has less free space than this when it ends gets a
+   line on its card saying how much was free (#4202). The line is an observation, not
+   the reason the build stopped: that stays the build's own. Above it nothing is said,
+   whatever the log says. */
+#define PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES (64u * 1024u * 1024u)
 
 typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];
@@ -117,6 +122,9 @@ typedef struct {
     /* Monotonic process-local identity for this build invocation. Disc IDs
        can be reused after a cache invalidation, so they are not a session key. */
     uint64_t session_generation;
+    /* The stage the build is in; once a failure is recorded, the stage it failed in, which
+       later events that are no failure and Cancel leave alone (#4202): the card and Copy
+       details read it. */
     PackageBuildStage current_stage;
     char current_stage_name[32];
     char current_message[512];
@@ -180,6 +188,18 @@ typedef struct {
     bool is_failed;
     bool is_cancelled;
     int exit_code;
+    /* The drive the build writes to (the user data root, else the logs folder), and
+       what was measured on it when the build failed: disk_nearly_full when fewer than
+       disk_full_limit_bytes were free (0 there means PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES).
+       It is taken in the call that ends a failed session (package_builder_poll, or
+       package_builder_cancel), so it exists before any card is built. The card adds it
+       as a line of its own; it never says the disk is full from it (only failure_code
+       PACKAGE_DISK_FULL, the driver's typed code, does). */
+    char data_volume_path[NK_MAX_PATH];
+    uint64_t disk_full_limit_bytes;
+    uint64_t disk_free_bytes;
+    bool disk_free_measured;
+    bool disk_nearly_full;
 
     /* Circular buffer of last output lines */
     char output_lines[PACKAGE_BUILD_MAX_OUTPUT_LINES][PACKAGE_BUILD_LINE_LEN];

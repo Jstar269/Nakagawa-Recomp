@@ -45,6 +45,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if !defined(_WIN32) && !defined(_WIN64)
 #include <utime.h>
@@ -3212,7 +3213,452 @@ static void test_keep_run_log(const char *base, char sep) {
 
     remove(last);
     remove(prev);
+    {
+        char lock_file[820];
+        snprintf(lock_file, sizeof(lock_file), "%s.lock", last);
+        remove(lock_file);
+    }
     test_rmdir(log_dir);
+}
+
+#if defined(NK_LAUNCH_TEST_SEAMS)
+/* usleep left POSIX in 2008, the edition this file asks for (_POSIX_C_SOURCE above), so a call is
+ * an implicit declaration: a warning in GCC 13, an error from GCC 14 on. nanosleep replaces it. */
+static void run_log_test_nap(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    Sleep(20);
+#else
+    const struct timespec nap = {0, 20L * 1000L * 1000L};
+    (void)nanosleep(&nap, NULL);
+#endif
+}
+
+/* Milliseconds on a clock that only goes forward. */
+static uint64_t run_log_test_ms(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec now;
+    assert(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
+#endif
+}
+
+/* Wait up to 60 s for a child to write its marker; the order is set by the marker, the bound
+   only turns a child that never got there into a failure. */
+static bool run_log_wait_for_file(const char *path) {
+    for (unsigned waited = 0; waited < 60000u; waited += 20u) {
+        if (nk_platform_file_exists(path)) return true;
+        run_log_test_nap();
+    }
+    return false;
+}
+
+static bool run_log_file_is(const char *path, const char *bytes) {
+    char text[4096];
+    return read_small_file(path, text, sizeof(text)) == (long)strlen(bytes) &&
+           strcmp(text, bytes) == 0;
+}
+
+/* --keep-run-log-child <mode> <events> <log_dir> <marker>: one keep in a process of its own,
+   exit 0 when it kept the log and 1 when it did not. "run" just keeps; "pause" writes the
+   marker at the publish point and waits there to be killed; "hold" opens its staging file at
+   the publish point, without delete sharing, until the keep returns. */
+static const char *s_run_log_child_marker;
+static FILE *s_run_log_child_stage;
+
+static void run_log_child_seam(NkLaunchRunLogPoint point, const char *staged_path, void *ctx) {
+    const char *mode = (const char *)ctx;
+    if (point != NK_LAUNCH_RUN_LOG_PUBLISHING) return;
+    if (strcmp(mode, "pause") == 0) {
+        write_file(s_run_log_child_marker, "paused\n");
+        for (;;) run_log_test_nap(); /* the parent kills this process here */
+    }
+    if (strcmp(mode, "hold") == 0) {
+        s_run_log_child_stage = nk_fopen_utf8(staged_path, "rb");
+        assert(s_run_log_child_stage != NULL);
+    }
+}
+
+static int keep_run_log_child(const char *mode, const char *events, const char *log_dir,
+                              const char *marker) {
+    char kept[800];
+    s_run_log_child_marker = marker;
+    nk_launch_test_set_run_log_checkpoint(run_log_child_seam, (void *)mode);
+    bool ok = nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 1024u, kept, sizeof(kept));
+    if (s_run_log_child_stage) fclose(s_run_log_child_stage);
+    return ok ? 0 : 1;
+}
+
+static void run_log_start_child(const char *self, const char *mode, const char *events,
+                                const char *log_dir, const char *marker, const char *output,
+                                NkProcessHandle *process) {
+    const char *args[] = { self, "--keep-run-log-child", mode, events, log_dir, marker, NULL };
+    remove(marker);
+    if (output) remove(output);
+    assert(nk_platform_spawn_process(self, args, NULL, NULL, output, process));
+}
+
+typedef struct {
+    NkLaunchRunLogPoint point;  /* where the checkpoint acts */
+    int action;                 /* RUN_LOG_* below */
+    const char *path;           /* TAKE: where the staging file goes; NESTED, CHILD: run B's
+                                   events; OLD_BUILD: the old build's staging file; REPLACE:
+                                   the file moved over the staging file */
+    const char *log_dir;
+    const char *self;           /* CHILD: this test program */
+    const char *output;         /* CHILD: where run B's stdout and stderr go */
+    const char *marker;         /* CHILD: run B's marker (its mode writes none) */
+    bool other_kept;            /* NESTED: run B kept its log */
+    uint64_t other_ms;          /* NESTED: how long run B's keep took */
+    int child_exit;             /* CHILD: run B's exit code */
+    int calls;
+} RunLogSeam;
+
+enum {
+    RUN_LOG_TAKE_STAGE,
+    RUN_LOG_NESTED_KEEP,
+    RUN_LOG_CHILD_KEEP,
+    RUN_LOG_OLD_BUILD,
+    RUN_LOG_REPLACE_STAGE,
+    RUN_LOG_COUNT
+};
+
+static void run_log_seam(NkLaunchRunLogPoint point, const char *staged_path, void *ctx) {
+    RunLogSeam *seam = (RunLogSeam *)ctx;
+    if (point != seam->point) return;
+    seam->calls++;
+    if (seam->action == RUN_LOG_COUNT) return;
+    /* Act once: a keep started here passes this checkpoint too. */
+    nk_launch_test_set_run_log_checkpoint(NULL, NULL);
+    if (seam->action == RUN_LOG_TAKE_STAGE) {
+        /* Something takes the staging file away, so the move to -last is refused. */
+        assert(nk_rename_utf8(staged_path, seam->path) == 0);
+    } else if (seam->action == RUN_LOG_NESTED_KEEP) {
+        /* Run B of the same disc ends, in this process, while run A has moved -last aside. */
+        char kept[800];
+        uint64_t start = run_log_test_ms();
+        seam->other_kept = nk_launch_keep_run_log_in(seam->path, seam->log_dir, "TEST00001",
+                                                     1024u, kept, sizeof(kept));
+        seam->other_ms = run_log_test_ms() - start;
+    } else if (seam->action == RUN_LOG_CHILD_KEEP) {
+        /* Run B, a process of its own, keeps while run A holds the lock, and has ended before
+           A goes on: what B did, it did against the held lock. */
+        NkProcessHandle child;
+        run_log_start_child(seam->self, "run", seam->path, seam->log_dir, seam->marker,
+                            seam->output, &child);
+        seam->child_exit = nk_platform_wait_process(&child, 60000);
+        nk_platform_close_process(&child);
+    } else if (seam->action == RUN_LOG_OLD_BUILD) {
+        /* A build from before #4450 stages its own run under the name it always used. */
+        write_file(seam->path, "old build line\n");
+    } else {
+        /* Something puts another file where the staging file was. */
+        write_file(seam->path, "replacing line\n");
+        assert(nk_rename_utf8(seam->path, staged_path) == 0);
+    }
+}
+#endif
+
+/* 22b. Keeping a run's log never loses an earlier one or another run's, a keep of a disc
+ * whose logs another keep holds fails at once instead of waiting, only bytes this keep wrote
+ * are published, and a keep that was killed part way is finished by the next (#4450). */
+static void test_keep_run_log_publish_safety(const char *self, const char *base, char sep) {
+    printf("[LAUNCH_TEST] Subtest 22b: a failed or overlapping keep loses no run log\n");
+    fflush(stdout);
+#if defined(NK_LAUNCH_TEST_SEAMS)
+    char events[700];
+    char other_events[700];
+    char log_dir[700];
+    char last[800];
+    char prev[800];
+    char part[820];
+    char old_part[820];
+    char held[820];
+    char lock_file[820];
+    char taken[800];
+    char marker[800];
+    char child_log[800];
+    char kept[800];
+    char report[4096];
+    snprintf(events, sizeof(events), "%s%crun-log-safety.events", base, sep);
+    snprintf(other_events, sizeof(other_events), "%s%crun-log-safety-other.events", base, sep);
+    snprintf(log_dir, sizeof(log_dir), "%s%crun-logs-safety", base, sep);
+    snprintf(last, sizeof(last), "%s%cgame-TEST00001-last.txt", log_dir, sep);
+    snprintf(prev, sizeof(prev), "%s%cgame-TEST00001-prev.txt", log_dir, sep);
+    snprintf(part, sizeof(part), "%s.next", last);
+    snprintf(old_part, sizeof(old_part), "%s.part", last);
+    snprintf(held, sizeof(held), "%s.held", prev);
+    snprintf(lock_file, sizeof(lock_file), "%s.lock", last);
+    snprintf(taken, sizeof(taken), "%s%ctaken-staging-file", base, sep);
+    snprintf(marker, sizeof(marker), "%s%crun-log-child.marker", base, sep);
+    snprintf(child_log, sizeof(child_log), "%s%crun-log-child.out", base, sep);
+    static const char older_log[] = "older run line\n";
+    static const char earlier_log[] = "earlier run line\n";
+    static const char run_a[] = "run A line\n";
+    static const char run_b[] = "run B line\n";
+    static const char run_c[] = "run C line\n";
+    bool published;
+
+    write_file(events, "names run line\n");
+    /* 0. Every log folder that fitted before #4450 still fits: a -last path that leaves
+       exactly the room of the old ".part" suffix in NK_MAX_PATH gets as far as the folder
+       (here the events file, so nothing is made), and one byte more is refused as before. */
+    {
+        static const char name[] = "game-TEST00001-last.txt";
+        char long_dir[NK_MAX_PATH + 8];
+        size_t fits = (size_t)NK_MAX_PATH - 1u - strlen(".part") - 1u - strlen(name);
+        int w = snprintf(long_dir, sizeof(long_dir), "%s%c", events, sep);
+        assert(w > 0 && (size_t)w < fits);
+        memset(long_dir + w, 'd', fits - (size_t)w);
+        long_dir[fits] = '\0';
+        RunLogSeam named = { NK_LAUNCH_RUN_LOG_NAMED, RUN_LOG_COUNT, NULL, NULL, NULL, NULL, NULL,
+                             false, 0, 0, 0 };
+        nk_launch_test_set_run_log_checkpoint(run_log_seam, &named);
+        assert(!nk_launch_keep_run_log_in(events, long_dir, "TEST00001", 1024u, kept,
+                                          sizeof(kept)));
+        assert(named.calls == 1);
+        long_dir[fits] = 'd';
+        long_dir[fits + 1u] = '\0';
+        assert(!nk_launch_keep_run_log_in(events, long_dir, "TEST00001", 1024u, kept,
+                                          sizeof(kept)));
+        nk_launch_test_set_run_log_checkpoint(NULL, NULL);
+        assert(named.calls == 1);
+    }
+
+    /* 1. The publish fails after the earlier -last was moved aside: both earlier logs are
+       back under their own names with their bytes, and nothing but the lock file is left. */
+    assert(nk_platform_mkdir_p(log_dir));
+    write_file(prev, older_log);
+    write_file(last, earlier_log);
+    write_file(events, "failed publish run line\n");
+    RunLogSeam fail_seam = { NK_LAUNCH_RUN_LOG_PUBLISHING, RUN_LOG_TAKE_STAGE, taken, log_dir,
+                             NULL, NULL, NULL, false, 0, 0, 0 };
+    nk_launch_test_set_run_log_checkpoint(run_log_seam, &fail_seam);
+    published = nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 1024u, kept, sizeof(kept));
+    nk_launch_test_set_run_log_checkpoint(NULL, NULL);
+    assert(fail_seam.calls == 1);
+    assert(!published);
+    assert(kept[0] == '\0');
+    assert(run_log_file_is(last, earlier_log));
+    assert(run_log_file_is(prev, older_log));
+    assert(nk_remove_utf8(taken) == 0);
+
+    /* 2. Run B of the same disc ends while run A has moved -last aside. Each run that says
+       it kept its log has it among the two kept logs; B, which cannot have the game's logs
+       then, says at once that it kept nothing (it does not wait: the launcher's window
+       thread calls this), so its caller keeps its output. */
+    write_file(events, run_a);
+    write_file(other_events, run_b);
+    RunLogSeam overlap_seam = { NK_LAUNCH_RUN_LOG_PUBLISHING, RUN_LOG_NESTED_KEEP, other_events,
+                                log_dir, NULL, NULL, NULL, false, 0, 0, 0 };
+    nk_launch_test_set_run_log_checkpoint(run_log_seam, &overlap_seam);
+    published = nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 1024u, kept, sizeof(kept));
+    nk_launch_test_set_run_log_checkpoint(NULL, NULL);
+    assert(overlap_seam.calls == 1);
+    assert(published);
+    assert(!overlap_seam.other_kept ||
+           run_log_file_is(last, run_b) || run_log_file_is(prev, run_b));
+    assert(!overlap_seam.other_kept);
+    /* Well under the 10 s a waiting keep took; a refused lock takes no time at all. */
+    assert(overlap_seam.other_ms < 5000u);
+    assert(run_log_file_is(last, run_a));
+    assert(run_log_file_is(prev, earlier_log));
+    assert(run_log_file_is(other_events, run_b));
+    assert(!nk_platform_file_exists(part));
+    assert(!nk_platform_file_exists(held));
+
+    /* 3. A build from before #4450 stages its run as -last.txt.part while this keep is
+       about to publish: this keep publishes its own bytes, never the old build's. */
+    write_file(events, run_c);
+    RunLogSeam old_seam = { NK_LAUNCH_RUN_LOG_PUBLISHING, RUN_LOG_OLD_BUILD, old_part, log_dir,
+                            NULL, NULL, NULL, false, 0, 0, 0 };
+    nk_launch_test_set_run_log_checkpoint(run_log_seam, &old_seam);
+    published = nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 1024u, kept, sizeof(kept));
+    nk_launch_test_set_run_log_checkpoint(NULL, NULL);
+    assert(old_seam.calls == 1);
+    assert(published);
+    assert(run_log_file_is(last, run_c));
+    assert(run_log_file_is(prev, run_a));
+    assert(run_log_file_is(old_part, "old build line\n"));
+    assert(nk_remove_utf8(old_part) == 0);
+
+    /* 4. Another file is put where the staging file was: it is not the file this keep wrote,
+       so it is not published (nor removed), and both earlier logs are back. */
+    write_file(events, run_b);
+    RunLogSeam replace_seam = { NK_LAUNCH_RUN_LOG_PUBLISHING, RUN_LOG_REPLACE_STAGE, taken,
+                                log_dir, NULL, NULL, NULL, false, 0, 0, 0 };
+    nk_launch_test_set_run_log_checkpoint(run_log_seam, &replace_seam);
+    published = nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 1024u, kept, sizeof(kept));
+    nk_launch_test_set_run_log_checkpoint(NULL, NULL);
+    assert(replace_seam.calls == 1);
+    assert(!published);
+    assert(run_log_file_is(last, run_c));
+    assert(run_log_file_is(prev, run_a));
+    assert(run_log_file_is(part, "replacing line\n"));
+    assert(nk_remove_utf8(part) == 0);
+
+    /* 5. Run B, a process of its own, keeps while run A holds the game's logs. B has ended
+       before A goes on, with a failure that names the busy lock: B tried the lock while A
+       held it and did not wait for it. A then keeps its own log. */
+    write_file(events, run_a);
+    write_file(other_events, run_b);
+    RunLogSeam child_seam = { NK_LAUNCH_RUN_LOG_PUBLISHING, RUN_LOG_CHILD_KEEP, other_events,
+                              log_dir, self, child_log, marker, false, 0, -2, 0 };
+    nk_launch_test_set_run_log_checkpoint(run_log_seam, &child_seam);
+    published = nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 1024u, kept, sizeof(kept));
+    nk_launch_test_set_run_log_checkpoint(NULL, NULL);
+    assert(child_seam.calls == 1);
+    assert(child_seam.child_exit == 1);
+    assert(read_small_file(child_log, report, sizeof(report)) >= 0);
+    assert(strstr(report, "[nakagawa] RUN_LOG_BUSY: ") != NULL);
+    assert(published);
+    assert(run_log_file_is(last, run_a));
+    assert(run_log_file_is(prev, run_c));
+    assert(run_log_file_is(other_events, run_b));
+    remove(child_log);
+
+    /* 6. A keep is killed with the earlier -prev set aside and the earlier -last at -prev.
+       While it lives, another keep of the disc fails and changes nothing; once it is gone the
+       OS has let go of its lock, and the next keep puts both earlier logs back first and
+       then keeps its own as usual. */
+    NkProcessHandle paused;
+    write_file(prev, older_log);
+    write_file(last, earlier_log);
+    write_file(other_events, "killed keep line\n");
+    run_log_start_child(self, "pause", other_events, log_dir, marker, NULL, &paused);
+    assert(run_log_wait_for_file(marker));
+    assert(!nk_platform_file_exists(last));
+    assert(run_log_file_is(prev, earlier_log));
+    assert(run_log_file_is(held, older_log));
+    write_file(events, run_a);
+    assert(!nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 1024u, kept, sizeof(kept)));
+    assert(!nk_platform_file_exists(last));
+    assert(run_log_file_is(held, older_log));
+    nk_platform_terminate_process(&paused);
+    nk_platform_close_process(&paused);
+    assert(nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 1024u, kept, sizeof(kept)));
+    assert(run_log_file_is(last, run_a));
+    assert(run_log_file_is(prev, earlier_log));
+    assert(!nk_platform_file_exists(part));
+    assert(!nk_platform_file_exists(held));
+
+    /* 7. The same with -last the only earlier log: the killed keep moved it to -prev and set
+       nothing aside. The next keep, which itself keeps nothing (its run left no output),
+       still puts -last back. */
+    assert(nk_remove_utf8(prev) == 0);
+    write_file(last, earlier_log);
+    run_log_start_child(self, "pause", other_events, log_dir, marker, NULL, &paused);
+    assert(run_log_wait_for_file(marker));
+    assert(!nk_platform_file_exists(last));
+    assert(run_log_file_is(prev, earlier_log));
+    assert(!nk_platform_file_exists(held));
+    nk_platform_terminate_process(&paused);
+    nk_platform_close_process(&paused);
+    remove(events);
+    assert(!nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 1024u, kept, sizeof(kept)));
+    assert(run_log_file_is(last, earlier_log));
+    assert(!nk_platform_file_exists(prev));
+    write_file(events, run_a);
+    assert(nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 1024u, kept, sizeof(kept)));
+    assert(run_log_file_is(last, run_a));
+    assert(run_log_file_is(prev, earlier_log));
+    assert(!nk_platform_file_exists(part));
+
+    /* 8. A reader holds the staging file open without delete sharing, so neither the publish
+       nor the removal can happen: the earlier logs are put back, the file left is named, and
+       the next keep replaces it. */
+#if defined(_WIN32) || defined(_WIN64)
+    {
+        NkProcessHandle holder;
+        static const char held_run[] = "held staging line\n";
+        write_file(prev, older_log);
+        write_file(last, earlier_log);
+        write_file(other_events, held_run);
+        run_log_start_child(self, "hold", other_events, log_dir, marker, child_log, &holder);
+        assert(nk_platform_wait_process(&holder, 60000) == 1);
+        nk_platform_close_process(&holder);
+        assert(run_log_file_is(last, earlier_log));
+        assert(run_log_file_is(prev, older_log));
+        assert(run_log_file_is(part, held_run));
+        assert(read_small_file(child_log, report, sizeof(report)) >= 0);
+        assert(strstr(report, "[nakagawa] RUN_LOG_PART_LEFT: ") != NULL);
+        assert(strstr(report, part) != NULL);
+        write_file(events, run_a);
+        assert(nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 1024u, kept,
+                                         sizeof(kept)));
+        assert(run_log_file_is(last, run_a));
+        assert(run_log_file_is(prev, earlier_log));
+        assert(!nk_platform_file_exists(part));
+        remove(child_log);
+    }
+#else
+    printf("[LAUNCH_TEST] Subtest 22b leg 8: NOT_RUN (POSIX lets a file another process "
+           "holds open be renamed and removed, so the staging file cannot be stranded)\n");
+#endif
+    /* 9. The staging file's file number cannot be read, so the keep cannot tell whether the
+       file it would publish is the one it wrote: nothing is published, both earlier logs
+       stay, and no staging file is left. */
+    write_file(events, run_b);
+    nk_launch_test_set_run_log_identity_unreadable(true);
+    published = nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 1024u, kept, sizeof(kept));
+    nk_launch_test_set_run_log_identity_unreadable(false);
+    assert(!published);
+    assert(run_log_file_is(last, run_a));
+    assert(run_log_file_is(prev, earlier_log));
+    assert(!nk_platform_file_exists(part));
+
+    /* 10. A folder at -last beside a real -prev is not a keep stopped part way: the keep
+       (in a process of its own, to read what it says) refuses to replace the folder, says
+       nothing of putting logs back, and -prev keeps its bytes. */
+    {
+        char inside[900];
+        NkProcessHandle runner;
+        assert(nk_remove_utf8(last) == 0);
+        assert(nk_platform_mkdir_p(last));
+        snprintf(inside, sizeof(inside), "%s%cinside", last, sep);
+        write_file(inside, "not a log\n");
+        write_file(other_events, run_b);
+        run_log_start_child(self, "run", other_events, log_dir, marker, child_log, &runner);
+        assert(nk_platform_wait_process(&runner, 60000) == 1);
+        nk_platform_close_process(&runner);
+        assert(read_small_file(child_log, report, sizeof(report)) >= 0);
+        assert(strstr(report, "RUN_LOG_NOT_RESTORED") == NULL);
+        assert(run_log_file_is(prev, earlier_log));
+        assert(nk_platform_dir_exists(last));
+        assert(!nk_platform_file_exists(part));
+        assert(!nk_platform_file_exists(held));
+        assert(nk_remove_utf8(inside) == 0);
+        assert(test_rmdir(last) == 0);
+        write_file(last, run_a);
+        remove(child_log);
+    }
+#if !defined(_WIN32) && !defined(_WIN64)
+    {
+        /* The kept log has the permissions any log made in the folder has (the umask's). */
+        struct stat kept_st;
+        struct stat plain_st;
+        char plain[800];
+        snprintf(plain, sizeof(plain), "%s%cplain-file", log_dir, sep);
+        write_file(plain, "plain\n");
+        assert(stat(last, &kept_st) == 0 && stat(plain, &plain_st) == 0);
+        assert((kept_st.st_mode & 0777) == (plain_st.st_mode & 0777));
+        assert(nk_remove_utf8(plain) == 0);
+    }
+#endif
+    assert(nk_remove_utf8(last) == 0);
+    assert(nk_remove_utf8(prev) == 0);
+    assert(nk_remove_utf8(lock_file) == 0);
+    assert(test_rmdir(log_dir) == 0);  /* no staging or set-aside file is left */
+    remove(marker);
+    remove(events);
+    remove(other_events);
+#else
+    (void)self;
+    (void)base;
+    (void)sep;
+    printf("[LAUNCH_TEST] Subtest 22b: NOT_RUN (built without NK_LAUNCH_TEST_SEAMS)\n");
+#endif
 }
 
 /* 23. The runtime opens its window on its own display that contains the centre of
@@ -7788,7 +8234,7 @@ static void test_memstick_root_guard(const char *root1, const char *good_iso) {
 
     /* The drive's top folder named directly is refused before a probe file is written. */
     char probe[NK_MAX_PATH * 2];
-    assert(prepare_with_memstick(&session, &game, root1, volume_top) == NK_ERROR_IO);
+    assert(prepare_with_memstick(&session, &game, root1, volume_top) == NK_ERROR_MEMSTICK_ROOT_REFUSED);
     printf("[LAUNCH_TEST] top folder refused: %s\n", session.last_error);
     assert(strstr(session.last_error, "Emulated Memory Stick folder refused") != NULL);
     assert(strstr(session.last_error, "top folder of a whole drive") != NULL);
@@ -7798,7 +8244,7 @@ static void test_memstick_root_guard(const char *root1, const char *good_iso) {
     /* Its extended-length spelling is the same folder. */
     char extended_top[NK_MAX_PATH + 8];
     prefix_path(extended_top, sizeof(extended_top), "\\\\?\\", volume_top);
-    assert(prepare_with_memstick(&session, &game, root1, extended_top) == NK_ERROR_IO);
+    assert(prepare_with_memstick(&session, &game, root1, extended_top) == NK_ERROR_MEMSTICK_ROOT_REFUSED);
     assert(strstr(session.last_error, "top folder of a whole drive") != NULL);
 #endif
 
@@ -7812,7 +8258,7 @@ static void test_memstick_root_guard(const char *root1, const char *good_iso) {
     }
     assert(nk_platform_volume_info(top_link, &kind, &is_root, resolved, sizeof(resolved)));
     assert(is_root);
-    assert(prepare_with_memstick(&session, &game, root1, top_link) == NK_ERROR_IO);
+    assert(prepare_with_memstick(&session, &game, root1, top_link) == NK_ERROR_MEMSTICK_ROOT_REFUSED);
     assert(strstr(session.last_error, "top folder of a whole drive") != NULL);
     assert(strstr(session.last_error, "stick-to-top") != NULL);
     assert(session.memstick_root[0] == '\0');
@@ -7925,6 +8371,11 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--image") == 0) {
         return write_launch_environment_probe();
     }
+#if defined(NK_LAUNCH_TEST_SEAMS)
+    if (argc == 6 && strcmp(argv[1], "--keep-run-log-child") == 0) {
+        return keep_run_log_child(argv[2], argv[3], argv[4], argv[5]);
+    }
+#endif
 
     native_test_create_root("launch-resolution");
     native_test_isolate_user_data_roots();
@@ -8976,6 +9427,7 @@ int main(int argc, char **argv) {
 #endif
 
     test_keep_run_log(base, sep);
+    test_keep_run_log_publish_safety(argv[0], base, sep);
 
     test_launcher_display_choice();
     test_build_identity_run_entry(base, sep);

@@ -806,12 +806,16 @@ class FontProvisioningTests(unittest.TestCase):
             self.assertEqual(res.disposition, publication_policy.EXCLUDED)
 
     def test_consumer_documentation_contracts(self) -> None:
-        """README and docs/SETUP.md document the import command, the v2 cache, and the slot status."""
-        readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
+        """The project description the README links to (docs/PROJECT_MODEL.md, "How it works, in brief",
+        which holds the README's former fonts paragraph, #4701) and docs/SETUP.md document the import
+        command, the v2 cache, and the slot status."""
+        model_text = (ROOT / "docs" / "PROJECT_MODEL.md").read_text(encoding="utf-8")
+        self.assertEqual(model_text.count("\n## How it works, in brief\n"), 1)
+        brief_text = model_text.split("\n## How it works, in brief\n", 1)[1].split("\n## ", 1)[0]
         setup_text = (ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8")
 
-        self.assertIn("tools/nk_cli.py fonts import", readme_text)
-        self.assertIn("#313", readme_text)
+        self.assertIn("tools/nk_cli.py fonts import", brief_text)
+        self.assertIn("#313", brief_text)
 
         self.assertIn("### System fonts", setup_text)
         self.assertIn("python tools/nk_cli.py fonts import <folder>", setup_text)

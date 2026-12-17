@@ -69,6 +69,7 @@ typedef struct {
      * be hidden: it shows for as long as the run applies cheats. */
     const char *cheats_marker;
     const OskOverlay *keyboard;          /* an open keyboard, or NULL */
+    OskHitMap *keyboard_hits;            /* optional output of ace_ui_record, in target pixels */
     /* The message dialog (sceUtilityMsgDialog) and the savedata list a person answers in the
      * window (#3389), in any mode: a panel in the middle of the window over a scrim, with the
      * message or the rows, the buttons with the cursor's highlighted, and the controls. An
@@ -138,6 +139,8 @@ void ace_ui_viewport(const AceUiFrame *frame, NkUiViewport *out);
 /* CPU only, for tests and for ace_ui_record: the frame's layout in an open nk_ui frame whose
  * viewport is ace_ui_viewport's. */
 void ace_ui_layout(NkUi *ui, const AceUiFrame *frame);
+/* The visible key caps of a completed layout, clipped to the target. */
+void ace_ui_keyboard_hits(OskHitMap *hits, const NkUiDrawList *list, int width, int height);
 
 /* The touch pad's shapes for `view`, in the image's pixels (CPU only; ace_ui_layout draws them
  * over the whole image). Shape i below NK_TOUCH_ZONE_COUNT is zone i's ground: its disc or its

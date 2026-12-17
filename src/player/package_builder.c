@@ -1962,6 +1962,12 @@ bool package_builder_parse_progress_line(
         if (notice) safe_str_copy(out_event->notice, sizeof(out_event->notice), notice);
         const char *speed = nk_json_get_string(nk_json_obj_get(root, "speed"));
         if (speed) safe_str_copy(out_event->speed, sizeof(out_event->speed), speed);
+        /* A failure's typed code (nk_cli.py writes "code" on a FAIL event only): the one
+           place a code is read from, never the words of the message (#4202). */
+        const char *code = nk_json_get_string(nk_json_obj_get(root, "code"));
+        if (code && strcmp(out_event->status, "FAIL") == 0) {
+            safe_str_copy(out_event->error_code, sizeof(out_event->error_code), code);
+        }
     }
     nk_json_free(root);
 
@@ -2109,7 +2115,14 @@ void package_builder_apply_event(
 ) {
     if (!session || !event) return;
 
-    if (event->stage[0]) {
+    /* A recorded failure is the session's outcome, and its stage says where the build
+       failed: the card (a preflight refusal is "Build not started") and Copy details read
+       it. The child still runs after its FAIL event, and its card waits for it to end
+       (#4202), so a later event that is no failure does not move the stage; a later FAIL
+       replaces the failure with its own stage, reason and code. */
+    const bool keeps_failed_stage =
+        session->is_failed && event->status_enum != PACKAGE_PROGRESS_STATUS_FAIL;
+    if (event->stage[0] && !keeps_failed_stage) {
         safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name), event->stage);
         session->current_stage = event->stage_enum;
     }
@@ -2151,7 +2164,9 @@ void package_builder_apply_event(
         session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
         session->is_failed = true;
         safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary), event->message);
-    } else if (event->stage_enum == PACKAGE_BUILD_STAGE_PACKAGE &&
+        /* The failure that ended the build names its own code, or none. */
+        safe_str_copy(session->failure_code, sizeof(session->failure_code), event->error_code);
+    } else if (!keeps_failed_stage && event->stage_enum == PACKAGE_BUILD_STAGE_PACKAGE &&
                event->status_enum == PACKAGE_PROGRESS_STATUS_PASS) {
         session->current_stage = PACKAGE_BUILD_STAGE_COMPLETE;
         session->is_complete = true;
@@ -2981,6 +2996,14 @@ static void package_builder_reset_run_state(PackageBuildSession *session) {
     session->exit_code = -1;
     session->start_time_ms = 0;
     session->elapsed_ms = 0;
+    session->disk_free_measured = false;
+    session->disk_nearly_full = false;
+    session->disk_free_bytes = 0u;
+    /* Why the previous run ended is not this run's reason (#4202): a kept reason
+       stopped the new run's own fallback from being written. */
+    session->failure_boundary[0] = '\0';
+    session->failure_code[0] = '\0';
+    session->prerequisite_install_complete = false;
 }
 
 NkResult package_builder_start(
@@ -3018,6 +3041,10 @@ NkResult package_builder_start(
     nk_remove_utf8(session->progress_file_path);
     nk_remove_utf8(session->log_file_path);
     session->progress_file_offset = 0;
+    /* nk_cli.py writes the build and the package under the user data root; with none
+       given, the logs folder stands in for its drive. */
+    safe_str_copy(session->data_volume_path, sizeof(session->data_volume_path),
+                  user_data_root && user_data_root[0] ? user_data_root : ldir);
 
     /* The longest command line: 10 fixed, 2 for the data root, 1 for the shared libraries,
        2 for the enhancement flags or 4 for the Android target (never both), 2 for the image,
@@ -3267,6 +3294,23 @@ static void read_new_progress_lines(PackageBuildSession *session) {
     fclose(f);
 }
 
+/* When a build fails, the free space of the drive it writes to is measured once
+   (#4202). The card shows a low measurement as a fact on a line of its own, never as
+   the reason: low space says the drive is nearly full, not why the build stopped. */
+static void package_builder_measure_disk_at_failure(PackageBuildSession *session) {
+    session->disk_free_measured = false;
+    session->disk_nearly_full = false;
+    session->disk_free_bytes = 0u;
+    uint64_t free_bytes = 0u;
+    if (!session->data_volume_path[0] ||
+        !nk_platform_available_disk_bytes(session->data_volume_path, &free_bytes)) return;
+    uint64_t limit = session->disk_full_limit_bytes ? session->disk_full_limit_bytes
+                                                    : PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES;
+    session->disk_free_measured = true;
+    session->disk_free_bytes = free_bytes;
+    session->disk_nearly_full = free_bytes < limit;
+}
+
 static void poll_build_exit(PackageBuildSession *session) {
     /* No child yet: nothing to reap. A child another caller's wait already reaped
        (is_active cleared, the handle still open) has exited, and ends the session
@@ -3296,29 +3340,16 @@ static void poll_build_exit(PackageBuildSession *session) {
                 session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
             }
             if (!session->failure_boundary[0]) {
-                /* If no boundary message was recorded from JSON, extract last error from log */
-                if (session->log_file_path[0]) {
-                    FILE *lf = nk_fopen_utf8(session->log_file_path, "rb");
-                    if (lf) {
-                        char last_line[512] = "";
-                        char cur_line[512];
-                        while (fgets(cur_line, sizeof(cur_line), lf)) {
-                            size_t l = strlen(cur_line);
-                            while (l > 0 && (cur_line[l - 1] == '\r' || cur_line[l - 1] == '\n')) {
-                                cur_line[--l] = '\0';
-                            }
-                            if (l > 0) safe_str_copy(last_line, sizeof(last_line), cur_line);
-                        }
-                        fclose(lf);
-                        if (last_line[0]) {
-                            safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary), last_line);
-                        }
-                    }
-                }
-                if (!session->failure_boundary[0]) {
-                    snprintf(session->failure_boundary, sizeof(session->failure_boundary),
-                             "The build stopped with exit code %d. Use Copy details to see why, then try again.", session->exit_code);
-                }
+                /* Only a progress event gives a reason. The log stays the place to read
+                   what happened: whatever it says, nothing is taken from it here. The
+                   drive's free space is no reason either: it is measured below and the
+                   card shows it on a line of its own. */
+                const char *stage = session->current_stage_name;
+                const char *stage_name = stage[0] && strcmp(stage, "idle") != 0 ? stage : "the build";
+                snprintf(session->failure_boundary, sizeof(session->failure_boundary),
+                         "The build helper ended unexpectedly during %s (exit %d). "
+                         "Run setup again to continue.",
+                         stage_name, session->exit_code);
             }
         } else if (!session->is_complete && !session->prerequisite_install_complete &&
                    !session->is_failed) {
@@ -3332,6 +3363,9 @@ static void poll_build_exit(PackageBuildSession *session) {
                           "The build process ended without confirming a package. "
                           "Check the build log.");
         }
+        /* Every failed end is measured here, once the child has exited, in the same
+           call that ends the session: no caller sees it ended before its measurement. */
+        if (session->is_failed) package_builder_measure_disk_at_failure(session);
     }
 }
 
@@ -3374,9 +3408,19 @@ void package_builder_cancel(PackageBuildSession *session) {
         session->is_building = false;
         session->is_complete = false;
         session->is_cancelled = true;
-        session->current_stage = PACKAGE_BUILD_STAGE_CANCELLED;
-        safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name), "cancelled");
-        safe_str_copy(session->current_message, sizeof(session->current_message), "Build cancelled.");
+        /* A build that had already reported its failure keeps it (#4202): Cancel only
+           stopped a child that was still ending, so the failed stage and message stay
+           for the card and Copy details, as when the child ends on its own. */
+        if (!session->is_failed) {
+            session->current_stage = PACKAGE_BUILD_STAGE_CANCELLED;
+            safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name),
+                          "cancelled");
+            safe_str_copy(session->current_message, sizeof(session->current_message),
+                          "Build cancelled.");
+        }
         package_builder_add_output_line(session, "[build] CANCEL: Process terminated by user");
+        /* A build that had already reported its failure still shows it: measured here
+           too, as when it ends on its own. */
+        if (session->is_failed) package_builder_measure_disk_at_failure(session);
     }
 }

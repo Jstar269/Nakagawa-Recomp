@@ -72,12 +72,12 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    The touch pad hides as long as a game controller recognized by the runtime is connected, even when you are
    not pressing its buttons. In **Settings → Controls**, set **On-screen touch pad** to **Off** to hide it
    and stop its buttons from responding to touch, for all games or just the game whose mapping you're editing.
-   During play, use Android’s **Back** button or gesture. If Android delivers it
-   to the game and the game’s keyboard is closed, it opens the pause menu. If Back dismisses a keyboard first,
-   use Back again after the keyboard closes. The touch pad has no Pause button. A controller's **Guide** button
-   also opens the menu if Android delivers it to the game. A controller's **Back** button is PSP Select by
-   default. Choose **Resume** to continue, or save in the game first and then choose **Quit to library**
-   and confirm. If you can return to the launcher that started the game, the game page offers **STOP GAME**.
+   To pause, tap the two bars between L and R. Android’s **Back** button or gesture
+   also opens the pause menu if it reaches the game. If Back dismisses a keyboard first, use Back again
+   after the keyboard closes. A controller's **Guide** button also opens the menu if Android delivers it to
+   the game. A controller's **Back** button is PSP Select by default. Choose **Resume** to continue, or save
+   in the game first and then choose **Quit to library** and confirm. If you can return to the launcher that
+   started the game, the game page offers **STOP GAME**.
    It does not save for you. If the game is saving, let it finish before stopping.
    Before leaving the PC behind, check that the game opens, the controls respond, and you can load a save.
 7. **Bring a save from a folder.** Stop the game, open its **Saves** page, and choose **Add a save**.
@@ -141,6 +141,15 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   status 126. A library that does not start (SDL cannot load it, or it has no
   `nk_android_title_main`) ends the process with exit status 127, so the player never waits for
   a run that did not begin.
+
+## Online play (Experimental)
+
+The app declares one permission, `android.permission.INTERNET`, so the game in `:title` can connect to the relay you choose.
+
+[Online play](ONLINE_FEATURES.md#online-play) is off by default. Android grants the permission to the whole app
+at install time. The player still asks you to approve each server. The relay uses unencrypted TCP through
+native sockets, so it needs no exception to Android's [cleartext policy](https://developer.android.com/reference/android/security/NetworkSecurityPolicy).
+The manifest keeps `usesCleartextTraffic="false"` for components that enforce it.
 
 ## Prerequisites
 
@@ -1212,7 +1221,7 @@ holding the import lock can refuse another disc import until its call returns or
 | Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the phone | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. Pausing the guest, its audio and its clock in the background is not done. |
-| Input | SDL gamepads reach the runtime's ordinary input path. Without a controller the game window draws an on-screen touch pad (#4211): L and R in the top corners, the D-pad and the stick on the left, the face buttons on the right, Select and Start at the bottom, kept out of a display cutout and the system's gesture strips (SDL's safe area). The drawn zones are the zones fingers press, from one table (`nk_touch_zones` in `src/core/nk_input_profile.h`). While a game controller is open the pad hides and touches on it press nothing (a finger held as the controller connects lets go; touch works again as soon as the last controller disconnects). A keyboard with arrow keys or a TV remote, which SDL opens on Android as a gamepad, does not count: the runtime counts a gamepad as a game controller only when it has a stick (two axes) or a hat, SDL's own test for a device that is a controller, so with one the pad stays; it also hides while the pause overlay or the game's on-screen keyboard has the input; `SR_TOUCH_PAD=0` turns it off, touch and drawing both. Checked by host selftests and drawn by the in-game UI's selftest on a headless device; no device has run it. |
+| Input | SDL gamepads reach the runtime's ordinary input path. Without a controller the game window draws an on-screen touch pad (#4211): L and R in the top corners with Pause between them, the D-pad and the stick on the left, the face buttons on the right, Select and Start at the bottom, kept out of a display cutout and the system's gesture strips (SDL's safe area). The drawn zones are the zones fingers press, from one table (`nk_touch_zones` in `src/core/nk_input_profile.h`). While a game controller is open the pad hides and touches on it press nothing (a finger held as the controller connects lets go; touch works again as soon as the last controller disconnects). A keyboard with arrow keys or a TV remote, which SDL opens on Android as a gamepad, does not count: the runtime counts a gamepad as a game controller only when it has a stick (two axes) or a hat, SDL's own test for a device that is a controller, so with one the pad stays; it also hides while the pause overlay or the game's on-screen keyboard has the input; `SR_TOUCH_PAD=0` turns it off, touch and drawing both. The host touch and in-game UI selftests cover the pad. Device testing is pending. |
 | Video | The FFmpeg H.264 subset builds for Android; it has not been run on a device. |
 | Devices | The showcase APK results above are from the emulator. Four retail games have started from unchanged PC exports on one phone and reached their first screens ([what was seen](#build-the-package-on-the-pc-experimental)); none was played beyond those screens in that test, so gameplay from an unchanged PC export remains unverified, and the one title screen measured drew 11.6 frames per second. Earlier retail runs on a handheld were made under other conditions (same section). The native test set has run on one physical arm64 Android 16 handheld ([Native tests on a device](#native-tests-on-a-device)). Memory and API floors have not been measured. |
 
