@@ -1274,6 +1274,104 @@ const char *nk_ui_text_break(NkUi *ui, const char *text, const NkUiTextStyle *st
     return out;
 }
 
+const char *nk_ui_text_break_path(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                                  float max_width) {
+    const char *shown;
+    char *out;
+    size_t length;
+    size_t cap;
+    size_t used = 0u;
+    size_t start = 0u;
+    if (ui == NULL || !ui->frame_open || text == NULL) return "";
+    shown = nk_ui_frame_text(ui, text);
+    if (style == NULL || !(max_width > 0.0f) || shown[0] == '\0') return shown;
+    length = strlen(shown);
+    /* Each break adds one byte, so the breaks take at most one byte per input byte. */
+    if (length > (SIZE_MAX - 1u) / 2u) return shown;
+    cap = 2u * length + 1u;
+    out = nk_ui_frame_bytes(ui, cap);
+    if (out == NULL) {
+        nk_ui_fail(ui, NK_UI_ERROR_FRAME_TEXT, "FRAME_TEXT_FULL",
+                   "No memory was left for the frame's text.");
+        return "";
+    }
+    while (start < length) {
+        size_t line_end;
+        size_t fits;
+        size_t cut;
+        bool after_separator = false;
+        if (shown[start] == '\n') {
+            out[used++] = '\n';
+            ++start;
+            continue;
+        }
+        line_end = start;
+        while (line_end < length && shown[line_end] != '\n') ++line_end;
+        if (nk_ui_measure_logical(ui, style, shown + start, line_end - start) <= max_width) {
+            memcpy(out + used, shown + start, line_end - start);
+            used += line_end - start;
+            start = line_end;
+            continue;
+        }
+        /* The longest byte prefix of this line that fits, on a character boundary. */
+        fits = start;
+        {
+            size_t over = line_end;
+            for (;;) {
+                size_t mid = fits + (over - fits) / 2u;
+                while (mid > fits && ((unsigned char)shown[mid] & 0xC0u) == 0x80u) --mid;
+                if (mid == fits) {
+                    mid = fits + 1u;
+                    while (mid < over && ((unsigned char)shown[mid] & 0xC0u) == 0x80u) ++mid;
+                    if (mid >= over) break;
+                }
+                if (nk_ui_measure_logical(ui, style, shown + start, mid - start) <= max_width) {
+                    fits = mid;
+                } else {
+                    over = mid;
+                }
+            }
+        }
+        cut = fits;
+        /* Break after the last separator that fits, unless the next line would start
+           with a space. */
+        for (size_t at = fits; at > start; --at) {
+            char c = shown[at - 1u];
+            if ((c == '/' || c == '\\' || c == '_' || c == '-' || c == '.') &&
+                shown[at] != ' ') {
+                cut = at;
+                after_separator = true;
+                break;
+            }
+        }
+        if (!after_separator) {
+            /* No separator to break at: break inside a word where neither side of the
+               cut is a space, so every space stays between two drawn characters. */
+            size_t at;
+            cut = fits > start ? fits : start + 1u;
+            while (cut < line_end && ((unsigned char)shown[cut] & 0xC0u) == 0x80u) ++cut;
+            if (cut >= line_end) cut = line_end;
+            for (at = cut; at > start; --at) {
+                if (((unsigned char)shown[at] & 0xC0u) != 0x80u &&
+                    shown[at - 1u] != ' ' && shown[at] != ' ') {
+                    cut = at;
+                    break;
+                }
+            }
+        }
+        if (cut <= start) cut = start + 1u;
+        if (cut > line_end) cut = line_end;
+        memcpy(out + used, shown + start, cut - start);
+        used += cut - start;
+        out[used++] = '\n';
+        start = cut;
+    }
+    out[used] = '\0';
+    /* What the breaks did not take goes back to the block, as nk_ui_frame_text does. */
+    ui->text_block->used -= cap - (used + 1u);
+    return out;
+}
+
 /* A list's items are joined by a middle dot between two spaces. */
 static const char nk_ui_list_join[] = " \xC2\xB7 ";
 #define NK_UI_LIST_RUN_BYTES 2048u /* one line as a run; a line that would be longer wraps */

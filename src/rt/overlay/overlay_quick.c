@@ -283,7 +283,7 @@ NkOverlayAction nk_overlay_page_settings(NkUi *ui, NkOverlayState *state,
         }
     }
     {
-        NkUiTextStyle foot = nk_ui_type(NK_UI_TYPE_FOOTNOTE, theme->dim);
+        NkUiTextStyle foot = nk_ui_type(NK_UI_TYPE_FOOTNOTE, theme->muted);
         foot.wrap = true;
         nk_ui_text(ui, QUICK_ID_FOOT, NK_UI_STR(OVERLAY_SETTINGS_FOOT), &foot);
     }

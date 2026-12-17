@@ -59,6 +59,7 @@
 #define LIBRARY_ID_FIND_FIELD LIBRARY_ID(0x000091u)
 #define LIBRARY_ID_FIND_BOX LIBRARY_ID(0x000191u)
 #define LIBRARY_ID_FIND_TEXT LIBRARY_ID(0x000092u)
+#define LIBRARY_ID_FIND_NOTE LIBRARY_ID(0x000093u) /* a paste that left something out */
 #define LIBRARY_ID_FIND_ROW_BASE LIBRARY_ID(0x0000A0u)
 #define LIBRARY_ID_FIND_ROW_BASE_SPAN 0x10u
 #define LIBRARY_ID_NO_MATCH LIBRARY_ID(0x0000B0u)
@@ -385,6 +386,14 @@ static PlayerUiAction library_find_box(NkUi *ui, const PlayerUiLibraryModel *mod
             nk_ui_end_container(ui);
         }
     }
+    if (model->find_paste != UI_KEYBOARD_PASTE_WHOLE) {
+        /* A paste that was cut or refused says so (#4542), until the next edit. */
+        nk_ui_text_role(ui, LIBRARY_ID_FIND_NOTE,
+                        model->find_paste == UI_KEYBOARD_PASTE_PART
+                            ? NK_UI_STR(SHARED_KEYBOARD_PASTE_PART)
+                            : NK_UI_STR(SHARED_KEYBOARD_PASTE_NOTHING),
+                        NK_UI_TYPE_CAPTION, theme->warning);
+    }
     if (model->find_keyboard != NULL) {
         UiKeyboardView view;
         memset(&view, 0, sizeof(view));
@@ -404,6 +413,10 @@ static PlayerUiAction library_find_box(NkUi *ui, const PlayerUiLibraryModel *mod
             break;
         case UI_KEYBOARD_CANCEL:
             result = action(PLAYER_UI_ACTION_FIND_KEY, PLAYER_UI_FIND_CANCEL,
+                            PLAYER_UI_PRIMARY_NONE);
+            break;
+        case UI_KEYBOARD_PASTE:
+            result = action(PLAYER_UI_ACTION_FIND_KEY, PLAYER_UI_FIND_PASTE,
                             PLAYER_UI_PRIMARY_NONE);
             break;
         default:

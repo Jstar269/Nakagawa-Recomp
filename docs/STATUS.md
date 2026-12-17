@@ -9,8 +9,7 @@ claim.
 
 **Live GitHub Issues are the authority for work-item state.** This summary
 describes work areas and records what past closures established. It deliberately
-carries no frozen counts: verify current state on the
-linked live issue, and read counts from the generator cited beside each area.
+carries no frozen counts: verify current state on the linked live issue.
 
 ## Releases and the development version
 
@@ -37,8 +36,7 @@ summary names none of it.
   spans and manifest-derived build settings now have one explicit owner
   ([`docs/TITLE_CODEGEN_PLAN.md`](TITLE_CODEGEN_PLAN.md)).
 - PGD-protected data stays unsupported: the runtime links
-  `src/rt/pgd_unavailable.c` and refuses it
-  ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). Of amctrl,
+  `src/rt/pgd_unavailable.c` and refuses it. Of amctrl,
   the public tree carries only a decrypt-only subset without the PGD functions,
   `src/core/nk_psp_amctrl.c`, which turns the PSN release of a UMD game
   (NPUMDIMG) into its disc image ([`docs/SETUP.md`](SETUP.md#encrypted-executables));
@@ -107,9 +105,10 @@ overstated. State it exactly this way:
   giving linked calls an explicit `resume_pc` through `dispatch_call()` instead of inferring
   the resume boundary from a live `$ra` the callee is allowed to rewrite.
 - Current evidence covers **both CALL and TAIL** tier crossings, for the **implemented
-  interpreter instruction subset only**. That subset is enumerated in
-  `src/rt/guest_interp.h` and is checked in both directions against the cells that execute
-  it ([`tests/fixtures/cosim/README.md`](../tests/fixtures/cosim/README.md)).
+  interpreter instruction subset only**. That subset is what the production decoder in
+  `src/rt/guest_interp.c` accepts, and the cosimulation form census checks it in both
+  directions against the forms the cells execute
+  ([`tests/fixtures/cosim/README.md`](../tests/fixtures/cosim/README.md#the-form-census)).
 - Unsupported forms still **fail closed** rather than being decoded as some unrelated
   arithmetic form. The cosimulation fixtures cover a three-frame nested call chain run in
   the interpreter (`rs`) and an interpreted middle frame that calls a registered native body
@@ -144,8 +143,10 @@ external oracles remain unavailable rather than passing.
 
 The machine-readable policy in [`assets/public_source_profile.json`](../assets/public_source_profile.json)
 is authoritative. [`PUBLIC_EXPORT.json`](../PUBLIC_EXPORT.json), the provenance
-ledger, release manifest, SBOMs, and `tools/publish_audit.py` must describe the
-same exact bytes. A candidate or export cannot select a relaxed private audit
+ledger, release manifest, SBOMs, and `tools/publish_audit.py` must all pass for the
+same exact tree ([Required predicates](PUBLICATION_READINESS.md#required-predicates)).
+The committed export and ledger carry no content hashes of that tree; verification
+recomputes them from it. A candidate or export cannot select a relaxed private audit
 mode or self-authorize provenance.
 
 Do not treat this summary as a release announcement. Update it only when the

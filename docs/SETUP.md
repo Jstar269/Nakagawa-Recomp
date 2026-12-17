@@ -336,25 +336,55 @@ When the folder is readable, use **Bring in** on the matching game's **Saves** p
 available. If the stick already holds a different version, it stays active and the imported copy goes to
 `Kept copies`.
 
-**Before you go back to an older player.** Close both players and their games. Back up the entire active
-`saves` folder, including the shared stick, the old per-game folders and `Kept copies`. An older player
-normally reads its per-game folders; it does not automatically read progress from the shared stick.
+**Before going back to a version that uses per-game saves.** Close both players and games. Keep your
+pre-update backup. Separately back up the new player's profile, including all of `saves`, and any custom
+Memory Stick you used. Neither player should use the backups directly.
 
-Use an independent, backed-up copy of the old profile for rollback. To keep the normal Windows layout, use a
-separate Windows user profile and restore the old backup into that user's empty Nakagawa folders. For a portable
-profile, copy the program with its `portable.txt` and whole `data` folder. For an explicit data root, copy the
-whole root and point the older player at the copy with `--user-data-root`. Check **About** before opening the
-game. Do not use the working upgrade profile or a
-custom `SR_MEMSTICK` location that the upgrade also writes to.
+Unpack the older ZIP into a new, empty folder that the Windows account running it can access. Do not copy a
+backup over an existing installation. Make a working copy that matches your pre-update backup:
 
-To try newer progress in the older player, close both players and copy only whole save folders you
-can identify as belonging to that game from `saves/Memory Stick/PSP/SAVEDATA` into the rollback copy's
-`saves/<DISC_ID>/PSP/SAVEDATA`. If a folder of the same name is already there, move it to a separate place
-and keep it, then copy the newer folder into the now-vacant name. Do not merge the contents. Keep both
-backups and load a checkpoint you recognize before saving new progress. Back up new progress from
-either copy before switching again. **Bring in** only looks at old folders in the active profile and may
-not be offered. If the shared stick already has a different version of that same save, a successful import
-keeps the active version and puts the offered version in `Kept copies`.
+- **Default Windows:** To keep the default layout without sharing the live profile, sign in as another Windows
+  user who can read the older ZIP, the backup, and the game image. Paste `%LOCALAPPDATA%` into File Explorer's
+  address bar. Set aside any existing `Nakagawa` folder intact. Copy the backed-up `Nakagawa` folder there,
+  with `saves` beside `data`. Stay signed in as that user. Use no marker or data-folder option.
+- **Portable:** If the older player supports portable mode, copy the backed-up `data` folder into the
+  newly unpacked `bin` folder beside `nakagawa_player.exe`. Copy `portable.txt` there too, or
+  [create an empty marker file](#portable-mode-portabletxt) if you no longer have it. The saves belong
+  in `bin\data\saves`. You do not need a second account or a data-folder option.
+- **Custom data folder, or portable backup without marker support:** If the older player supports
+  `--user-data-root`, copy the backup's contents (the contents of `data` for a portable backup) into an
+  empty folder. If the backup contains `saves`, it belongs directly inside that folder. Do not use the
+  `data` subfolder of a default Windows backup for this route. You do not need a second account.
+
+If you cannot make a separate working copy, stop and keep both backups.
+
+**Optional: try a newer save.** Skipping this step leaves newer progress where it is. The older player will
+not pick it up automatically and may show only the old saves, or none if you used a custom stick. With both
+players closed, look under `saves\Memory Stick\PSP\SAVEDATA` in the new profile's backup, or under
+`PSP\SAVEDATA` in the backup of the custom stick the game used. If you cannot identify the save, skip this step.
+In the working copy, open `saves`, then the folder named for the game's disc ID, then `PSP\SAVEDATA`.
+Create any missing folders. Set aside any same-name save folder intact before copying the whole newer save
+folder. Do not merge folders or change either backup.
+
+**Start the older player.** Open its `bin` folder in File Explorer. If you are sure `SR_MEMSTICK` is not set
+and are not using `--user-data-root`, open `nakagawa_player.exe` directly. Otherwise type `powershell` in the
+address bar, press Enter, and run these lines in that window:
+
+```powershell
+Remove-Item Env:SR_MEMSTICK -ErrorAction SilentlyContinue
+.\nakagawa_player.exe
+```
+
+For the custom data-folder route, use `.\nakagawa_player.exe --user-data-root="C:\path\to\rollback-data"`
+as the second line, with the full path of your working copy. This clears the stick override only for this
+PowerShell window and programs it starts. Use the same launch method whenever you reopen the older player.
+
+If **About** shows the data folder, check it before starting a game. In the default layout it shows
+`Nakagawa\data`, beside `saves`. **About** does not check the stick override. If the copied library cannot
+find the image or prepared files, keep the originals and set up the game from an image this account can read.
+Load a checkpoint you recognize before saving. If the test save fails, close the game and player, move the
+test save out of the working copy, and put the old folder back if you set one aside. Back up any new progress
+before switching versions again.
 
 **`SR_MEMSTICK` still wins.** An explicit folder accepted by the path and writability checks is used instead of the
 default, without the shared-stick copy or lock. If the checks refuse the folder, Nakagawa does not fall back to
@@ -465,7 +495,7 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 
 Before play, Nakagawa backs up the saves shown on the game's **Saves** page if they changed
 since the last automatic backup. On the shared Memory Stick these are only this game's saves,
-the ones **Back up** on that page takes, so another game's saves never start or fill one.
+the ones **Back up saves** on that page takes, so another game's saves never start or fill one.
 **Settings > Game > Auto save backups** keeps five versions per game by
 default. Use **−** and **+** to choose **Off** or one to twenty versions. **Off** stops taking and rotating
 automatic backups. Only **Before play**
@@ -627,7 +657,9 @@ and Microsoft ends support for both 7.4 and 7.5 on 2026-11-10.
 [Issue #337](https://github.com/Jstar269/nakagawa-recomp/issues/337) records the
 source inventory and the cross-version test evidence (every PowerShell-backed test passed on
 7.4, 7.5 and 7.6). Scripts treat empty and absent environment values alike. The doctor and each
-script's `#requires -Version 7.6` header refuse an older line.
+script's `#requires -Version 7.6` header refuse an older line. The one exception is
+`tools/copy_build_assets.ps1`, which requires only 5.1 because the build runs it under Windows
+PowerShell 5.1 ([Which PowerShell](#prerequisites)).
 
 The environment doctor is the executable form of this contract:
 
@@ -649,6 +681,11 @@ bundled `prereqs\msys64\ucrt64` folder and removes `VK_SDK_PATH`, so the title b
 ZIP's own Vulkan headers and loader import library whether or not a Vulkan SDK is installed. A ZIP
 whose `prereqs` folder lacks `include\vulkan\vulkan.h` or `lib\libvulkan-1.dll.a` is refused with
 `PREREQUISITE_BUNDLE_INVALID` naming the missing file.
+
+On Windows, when **BUILD PACKAGE** puts the per-user download's `bin` first on the build child's
+`PATH`, it uses that download's Vulkan headers and loader import library, even from a source
+checkout. The player sets `VULKAN_SDK` to `<data folder>\prerequisites\msys64\ucrt64` and removes
+`VK_SDK_PATH` in the child only. A checkout using your own toolchain inherits both variables unchanged.
 
 ## 1. Install the core toolchain
 
@@ -1162,7 +1199,7 @@ Nakagawa Font Copy is a small PSP app built from this project's source in `src/p
 Before you connect the PSP by USB for any step below, make sure your firmware's USB device setting (if it has one) is on **Memory Stick**.
 
 1. Build the app with the PSPSDK (`make -C src/psp_companion`; see [PSPDEV integration](PSPDEV_LOCAL_VERIFICATION.md)), then copy `src/psp_companion/build/EBOOT.PBP` to `PSP/GAME/NAKAGAWAFONTS/EBOOT.PBP` on the Memory Stick. Releases do not include the app.
-2. On the PSP, open **Game > Memory Stick > Nakagawa Font Copy** and press **X**. The app copies every `.pgf` file in `flash0:/font` and checks each copy against the original, then says how many fonts it copied. Running it again replaces the copies.
+2. On the PSP, open **Game > Memory Stick > Nakagawa Font Copy** and press **X**. The app copies every `.pgf` file in `flash0:/font` and checks each copy against the original, then says how many fonts it copied. Running it again keeps each copy that still matches the PSP's file (same size and SHA-256) and copies the rest again.
 3. Leave the app, connect the PSP to your PC with a USB cable, and turn on **Settings > USB Connection** on the PSP. The Memory Stick appears on the PC as a drive. If the drive shows folders such as `font`, `kd` and `vsh` instead of `PSP`, it is the PSP's system storage, not the Memory Stick: don't change anything on it. Eject it, press **O** on the PSP, and set the USB device setting back to **Memory Stick**.
 4. In the player, open **Settings**, then **PSP FONTS**, and choose **GET FONTS FROM MY PSP**: the player finds the Memory Stick's `NAKAGAWA\fonts` folder and imports it. You can instead choose **CHOOSE FONT FILES**, open that folder and pick its `.pgf` files. From a terminal, `python tools/nk_cli.py fonts import <drive>:\NAKAGAWA\fonts` does the same, with your PSP's drive letter in place of `<drive>`.
 5. When the import is done, eject the drive on the PC (right-click it in File Explorer, or select it and press Shift+F10, then choose **Eject**). Then press **O** on the PSP to end the USB connection.
@@ -1282,7 +1319,7 @@ python tools/nk_cli.py build-package <disc_id>
 
 This extracts the plaintext executable (or automatically uses `EBOOT.elf` and guest PRXs from `<user data>/titles/<DISC_ID>/decrypted/`), runs the build pipeline, stages runtime assets, and promotes the package to `<user data>/packages/<DISC_ID>/`. The native player (`build/nakagawa_player.exe`) discovers, validates, and launches packages from that directory ([#297](https://github.com/Jstar269/nakagawa-recomp/issues/297)). An explicit `--module-dir <directory>` can be passed when modules are located elsewhere. When a manifest reads BSS metadata from the disc's `~PSP` executable header (`bss_metadata_source: "psp-header"`), `build-package` extracts it directly from the disc image into `cache/packages/<DISC_ID>/selected.psp` and verifies the `~PSP` magic, so `--psp-header` is only needed if the file on the disc lacks that header.
 
-The built package ships its required guest modules inside `<package>/modules/` (copied under their manifest names), and the launcher sets `SR_MODULE_DIR` to `<package>/modules` so launches are self-contained without external dependencies. A run begins at the title's resolved run entry (`run_entry`: a declared `runtime_bindings.fallback_entry`, else `executable.entry`), ensuring that titles requiring a fallback entry point start there across both the native player and CLI launchers. Re-adding an already imported disc in the library preserves its completed staging and extraction state (`player_merge_readded_game`) when the disc ID, version, and image size match. `build-package` always builds with the public runtime backends; PGD-protected game data remains unavailable at run time ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). The private-backend mode (`PUBLIC_SAFE=0`) was retired on 2026-10-25, and `make` refuses it.
+The built package ships its required guest modules inside `<package>/modules/` (copied under their manifest names), and the launcher sets `SR_MODULE_DIR` to `<package>/modules` so launches are self-contained without external dependencies. A run begins at the title's resolved run entry (`run_entry`: a declared `runtime_bindings.fallback_entry`, else `executable.entry`), ensuring that titles requiring a fallback entry point start there across both the native player and CLI launchers. Re-adding an already imported disc in the library preserves its completed staging and extraction state (`player_merge_readded_game`) when the disc ID, version, and image size match. `build-package` always builds with the public runtime backends; PGD-protected game data remains unavailable at run time. The private-backend mode (`PUBLIC_SAFE=0`) was retired on 2026-10-25, and `make` refuses it.
 
 Package work is content-addressed below `<user data>/cache/packages/<DISC_ID>/`; the cache key covers executable bytes, analyzer/codegen semantics, codegen options, generated-code/runtime ABI epochs, compiler identity/target, and native flags. An unchanged key reuses the validated runtime package. A compatible native/runtime change reuses generated C from the separate AOT-stage cache, while compiled objects remain in the bounded object-key cache. New package schema v3 installs omit compiler intermediates but still validate every retained file through `completion-manifest.json`; the player continues to check v2 packages with their original generated-object list. The builder writes and verifies the manifest before an atomic directory promotion; same-volume installs share package files with their cache entry by hard link. Damage to a hard-linked installed artifact also invalidates that cache copy, so the next build verifies the AOT stage and rebuilds from the current inputs. The full contract and rebuild-component names are in [`RUNTIME_PACKAGING_ARCHITECTURE.md`](RUNTIME_PACKAGING_ARCHITECTURE.md#6-private-content-addressed-cache-contract-316).
 
@@ -1748,11 +1785,9 @@ it needs all of the following:
   even to check its version ([#3749](https://github.com/Jstar269/nakagawa-recomp/issues/3749)).
   Without one of their own, BUILD PACKAGE offers the download and **Report a problem**
   says that Python isn't available. A source checkout keeps the full search.
-- PowerShell. The unpacking of the downloaded Python archive (`Expand-Archive`)
-  uses PowerShell 7 (`pwsh`) when it is installed and otherwise the built-in
-  Windows PowerShell 5.1, so nothing needs installing; `NK_POWERSHELL` names a
-  specific one. The asset-copy step uses `powershell.exe` (5.1) through
-  `POWERSHELL` in the `Makefile`.
+- PowerShell for the asset-copy step, which uses `powershell.exe` (5.1) through
+  `POWERSHELL` in the `Makefile`. Windows' own `tar.exe` (in `System32`) unpacks the
+  downloaded Python archive, so nothing needs installing for either.
 
 A release folder can carry the pinned prerequisites itself, in `prereqs/` beside `bin/` and
 `source/` ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)). BUILD PACKAGE
@@ -1863,7 +1898,7 @@ runtime can make is listed below, and each is opt-in and off by default.
 | RetroAchievements | `retroachievements.org`, and `media.retroachievements.org` for badge pictures (HTTPS) | Only after you enable **Achievements** in Settings > Online and developer options and accept the consent screen; sign-in, achievement-set, session, unlock and Rich Presence requests follow while it is enabled, and the badge pictures of a loaded set while you are signed in | The Achievements switch and its consent screen |
 | Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc not yet cached | That switch, and **Refresh cover art** (Settings > Build tools and cache) |
 | Online play (ad hoc relay) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
-| Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
+| Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh list** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
 | Download cheat database | `raw.githubusercontent.com` (HTTPS) | Only when you select **DOWNLOAD** on **Cheat database** (Settings > Online and developer): one request for the project's list of sources, then, after you confirm the source it names, one for that database | That button and its confirmation, per download |
 
 **RetroAchievements** is off by default. Its consent card, a launcher page, names `retroachievements.org` and
@@ -1898,7 +1933,7 @@ the game's page says why. Turning the switch off sends nothing more: a request w
 Its requests identify themselves in the form RetroAchievements documents:
 `NakagawaRecomp/<version> (<operating system and version>) rcheevos/<version>`, such as
 `NakagawaRecomp/0.1.0 (Windows 10.0.26100) rcheevos/12.5`. No telemetry is sent.
-To turn it on, open **Settings > Online and developer options**, switch on **Achievements**, read the consent card and
+To turn it on, open **Settings > Online and developer**, switch on **Achievements**, read the consent card and
 choose **Agree and turn on**. The launcher's sign-in page opens: choose **Username** and **Password** (each opens the
 on-screen keyboard, which a keyboard, mouse or controller can use; the password shows as stars), then **Sign in**.
 RetroAchievements offers no sign-in web page or OAuth for other apps (rcheevos signs in only with a password or a token
@@ -1938,7 +1973,7 @@ it on. A developer who runs a game executable directly with `SR_ADHOC_ENABLED=1`
 
 The server picker shows the shipped servers and your own server's row. While Online play is on it
 also shows PPSSPP's public list of ad hoc servers, downloaded over HTTPS from `metadata.ppsspp.org`
-when you open the picker or select **Refresh** (`src/player/adhoc_servers.c`, user agent
+when you open the picker or select **Refresh list** (`src/player/adhoc_servers.c`, user agent
 `NakagawaRecomp/OnlinePlay`), and never while Online play is off. The download is capped at 64 KiB and 64 servers, read as untrusted input, and kept for that session
 only; an answer from another host is refused, and the list's icon, web, status and Discord links
 are never fetched. The download runs on its own thread and cannot be cancelled: if you turn Online
@@ -1996,8 +2031,10 @@ The update check asks GitHub's public Releases API which versions of
 Updates page then shows this version, the newest one (pre-releases count), the release page link and the
 first lines of its notes. **DOWNLOAD** first fetches the release's `.sha256` file and its two signatures,
 `.sha256.minisig` and the post-quantum `.sha256.minisig2` (three small files from the same hosts), and checks
-both signatures with the project's two update-signing public keys, which are built into the player
-([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)). Only then does it fetch the Windows ZIP, and it keeps the
+both signatures with the project's two update-signing public keys ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)),
+which a build embeds from `assets/update_signing_key.pub` and `assets/update_signing_key_pq.pub` when those files
+are present at build time (committing them is an owner step, tracked in
+[#2743](https://github.com/Jstar269/nakagawa-recomp/issues/2743)). Only then does it fetch the Windows ZIP, and it keeps the
 ZIP in the `downloads` folder of Nakagawa's data folder (`%LOCALAPPDATA%\Nakagawa\data\downloads`) only
 if its SHA-256 matches that signed checksum file, and GitHub's own checksum of the ZIP when GitHub lists
 one; on any mismatch the file is deleted. A release without both signatures, a signature that doesn't
@@ -2149,10 +2186,9 @@ which Git for Windows rejects, so that mode scanned nothing on Windows. C format
 `.clang-format` but is not currently an automatic pre-commit hook. Mypy 2.4.1 is a shared check for
 the issue #1391 import/VFPU scope. Before this work, the full `tools/` scan used
 `python -m mypy --no-incremental --no-error-summary --no-pretty --python-version 3.15 --platform linux --explicit-package-bases tools`
-and reported 353 errors in 120 modules. The full-tree per-module ratchet remains in
-`tools/mypy_baseline.json`; its entries outside the clean scope are existing typing debt, not
-suppressed errors. The current full-tree residual is 133 errors in 48 modules; their per-module
-counts are listed in `tools/mypy_baseline.json` and remain guarded by that ratchet. The clean scope
+and reported 353 errors in 120 modules. The full-tree per-module ratchet in
+`tools/mypy_baseline.json` now records zero errors, so `python tools/mypy_baseline.py` fails on any
+new error in `tools/`. The clean scope
 directly checks `tools/verify_vfpu_provenance.py`,
 `tools/hle_manifest.py`, `tools/psp_import_table.py`, `tools/import_audit_gate.py`,
 `tools/vfpu_fuzz_gen.py`, `tools/test_import_audit.py`, `tools/test_hle_manifest.py`,
@@ -2264,7 +2300,7 @@ title or launcher label. `--preview` lists the entries without writing a ZIP; `-
 | File in the ZIP | What it is |
 | --- | --- |
 | `about.txt` | Nakagawa version and source commit, tools version, OS, CPU, GPU and driver, RAM, title id and region, package state, and every file here with its size |
-| `logs/game-<DISC_ID>-last.txt` and `-prev.txt` | The title's last two runtime logs (without `--title`, the two newest of any title). A run started from the command line with `--launch-title`, `--launch-index` or `--launch-now` that ends on its own does not keep its log there yet, so after one of those these files can hold an earlier run ([#4201](https://github.com/Jstar269/nakagawa-recomp/issues/4201)) |
+| `logs/game-<DISC_ID>-last.txt` and `-prev.txt` | The title's last two runtime logs (without `--title`, the two newest of any title). A run started from the command line with `--launch-title` or `--launch-index`, or with `--launch-now --headless-launch`, keeps its log there too once it ends or is stopped (a windowed `--launch-now` opens the launcher and is kept as a run started there). When that log cannot be written, the player prints a warning naming the run's `cache/player-boot-*.events` file, which still holds the output. On Windows a start with no console prints to `logs/player-output.txt`, so when the logs folder itself is unusable the warning is lost; only a windowed `--launch-title` start, such as a Steam shortcut, also shows it in a box ([#4201](https://github.com/Jstar269/nakagawa-recomp/issues/4201)) |
 | `logs/developer-log.txt`, `logs/player-output.txt` | The launcher's logs |
 | `settings/*.json` | The `.json` files directly in the player's settings folder; a value under a key named like a token, secret or password is replaced |
 | `flight-recorder-summary.json` | The newest `flight-recorder*.json`'s scalar fields and the size of each list; never its events or memory |
