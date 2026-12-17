@@ -4277,7 +4277,7 @@ uint32_t sr_hle_test_match_events_dropped(void) {
     return n;
 }
 /* The PDP receive counts of socket id: datagrams that reached it, and those it dropped for lack of
- * buffer bytes and for lack of queue slots. 0 when id is not a PDP socket (#4740). */
+ * buffer bytes and for lack of queue slots. Returns 0 when id names no PDP socket; see #4740. */
 int sr_hle_test_adhoc_pdp_counts(int id, uint32_t *arrived, uint32_t *drop_full,
                                  uint32_t *drop_slots) {
     const AdhocSockSlot *sk = adhoc_sock_get(id);
