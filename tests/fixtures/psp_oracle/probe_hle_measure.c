@@ -3476,8 +3476,17 @@ static int hle_run(void)
    vblanks; every send and receive passes the non-blocking flag; the teardown runs on a second
    worker with its own timeout whether the first ended or was terminated, deletes every socket
    this run created and still holds, and calls a library's Term or a module's unload only when
-   that Init or load returned success in this run. Rows a worker did not reach are written by
-   the main thread as SKIP. A step marker is written before every call or burst.
+   that Init or load returned success in this run and everything that depends on it is gone.
+   A socket id is let go only when its delete returned success; a failed delete stops the
+   measuring and leaves the id for the teardown. Rows a worker did not reach are written by the
+   main thread as SKIP. A step marker is written before every call or burst.
+
+   Unsafe stop: when a worker cannot be ended (its terminate failed) or the teardown leaves the
+   handler registered with the ad hoc control library still running, code in this module could
+   still run after an unload. The main thread then clears its recorded thread id (so the shared
+   module_stop refuses), writes a pdp-unsafe-* step marker and no completion line, and parks.
+   The runner sees no completion, stops the campaign without unloading anything, and asks for a
+   power cycle.
 
    The console's MAC is read once (sceNetGetLocalEtherAddr) into a buffer and used only as a
    socket address, a destination and a comparison operand. No row carries a MAC byte: rows
@@ -3523,9 +3532,11 @@ static int hle_run(void)
    - pdp-leave (11): sceNetAdhocctlDisconnect with its events and GetState.
    - pdp-term (9): delete of the cell socket, of A and of B; DelHandler, sceNetAdhocctlTerm,
      sceNetAdhocTerm, sceNetTerm, unload ADHOC, unload COMMON; HLE_SENTINEL for a call not made.
+     PASS only when nothing is left: no socket, no handler, no library initialized, no module
+     loaded; FAIL otherwise.
    - pdp-switch-end (2): the switch and power state again.
    - pdp-watchdog (4): sceKernelWaitThreadEnd's return for each worker and the rows written
-     when it ended. */
+     when it ended; PASS only when both workers returned and pdp-term left nothing. */
 
 #include <pspnet.h>
 #include <pspnet_adhoc.h>
@@ -3627,6 +3638,7 @@ static volatile int s_pdp_id_a = -1;
 static volatile int s_pdp_id_b = -1;
 static volatile int s_pdp_cell_id = -1;  /* a socket a cell made and has not deleted yet */
 static volatile int s_pdp_loopback;
+static volatile int s_pdp_clean;   /* the teardown left no socket, handler, library or module */
 static volatile uint32_t s_pdp_t0;
 static volatile uint32_t s_pdp_event_count;
 static volatile uint32_t s_pdp_events[2][3];
@@ -3642,6 +3654,9 @@ static pdpStatStruct s_pdp_stat[HLE_PDP_STAT_MAX];
 static void hle_pdp_row(const char *status, uint32_t result, const uint32_t *out)
 {
     const uint32_t index = s_pdp_row;
+    if (index >= HLE_PDP_ROWS) {
+        return;
+    }
     volatile HlePdpResult *record = &s_pdp_results[index];
     record->status = status;
     record->result = result;
@@ -3935,23 +3950,33 @@ static void hle_pdp_buf_row(uint32_t index)
     w[9] = contiguous;
     hle_step("pdp-buf-delete");
     w[11] = (uint32_t)sceNetAdhocPdpDelete(id, 0);
-    s_pdp_cell_id = -1;
+    if (w[11] == 0u) {
+        s_pdp_cell_id = -1;
+    }
     hle_pdp_row("PASS", w[0], w);
 }
 
-/* A create that made a socket is deleted at once; w gets the create's and the delete's return. */
+/* A create that made a socket is deleted at once; w gets the create's and the delete's return.
+   While an earlier socket is still held (its delete failed), no form is tried: both words stay
+   HLE_SENTINEL and the id stays for the teardown. */
 static void hle_pdp_create_form(const char *step, unsigned char *mac, uint16_t port,
                                 uint32_t bufsize, int flag, uint32_t *w)
 {
+    w[0] = HLE_SENTINEL;
+    w[1] = HLE_SENTINEL;
+    if (s_pdp_cell_id > 0) {
+        return;
+    }
     hle_step(step);
     const int id = sceNetAdhocPdpCreate(mac, port, bufsize, flag);
     w[0] = (uint32_t)id;
-    w[1] = HLE_SENTINEL;
     if (id > 0) {
         s_pdp_cell_id = id;
         hle_step("pdp-args-delete");
         w[1] = (uint32_t)sceNetAdhocPdpDelete(id, 0);
-        s_pdp_cell_id = -1;
+        if (w[1] == 0u) {
+            s_pdp_cell_id = -1;
+        }
     }
 }
 
@@ -4033,6 +4058,9 @@ static int hle_pdp_measure_thread(SceSize args, void *argp)
     hle_pdp_create_form("pdp-args-buf0", s_pdp_mac, HLE_PDP_PORT_ARGS, 0u, 0, &w[6]);
     hle_pdp_create_form("pdp-args-flag1", s_pdp_mac, HLE_PDP_PORT_ARGS, 1024u, 1, &w[8]);
     hle_pdp_row("PASS", w[0], w);
+    if (s_pdp_cell_id > 0) {
+        return 0;  /* a form's socket was not deleted: the teardown deletes it */
+    }
 
     hle_step("pdp-create-a");
     w[0] = (uint32_t)sceNetAdhocPdpCreate(s_pdp_mac, HLE_PDP_PORT_A, HLE_PDP_SOCKET_BUF, 0);
@@ -4047,7 +4075,7 @@ static int hle_pdp_measure_thread(SceSize args, void *argp)
     hle_pdp_create_form("pdp-create-dup", s_pdp_mac, HLE_PDP_PORT_A, 1024u, 0, &w[2]);
     (void)hle_pdp_stat(s_pdp_id_a, &w[4], &w[5]);
     hle_pdp_row("PASS", w[0], w);
-    if (s_pdp_id_a <= 0 || s_pdp_id_b <= 0) {
+    if (s_pdp_id_a <= 0 || s_pdp_id_b <= 0 || s_pdp_cell_id > 0) {
         return 0;
     }
 
@@ -4062,6 +4090,9 @@ static int hle_pdp_measure_thread(SceSize args, void *argp)
     } else {
         for (uint32_t i = 0; i < HLE_PDP_BUF_CELLS; i++) {
             hle_pdp_buf_row(i);
+            if (s_pdp_cell_id > 0) {
+                return 0;  /* the cell's socket was not deleted: the teardown deletes it */
+            }
         }
         uint32_t stale_rc = 0u;
         hle_step("pdp-recv-short");
@@ -4104,7 +4135,11 @@ static int hle_pdp_measure_thread(SceSize args, void *argp)
     return 0;
 }
 
-/* The teardown worker: pdp-term and pdp-switch-end. */
+/* The teardown worker: pdp-term and pdp-switch-end. Every socket and the handler this run still
+   holds is let go first, and an id is cleared only when its call returned success. Then each
+   library is ended, and each module unloaded, only while `clear` holds: everything that
+   depends on it is gone and every step before it succeeded. A failure leaves the rest in place
+   and the row FAIL, rather than pulling a library out from under a socket or a handler. */
 static int hle_pdp_teardown_thread(SceSize args, void *argp)
 {
     (void)args;
@@ -4116,56 +4151,94 @@ static int hle_pdp_teardown_thread(SceSize args, void *argp)
     if (s_pdp_cell_id > 0) {
         hle_step("pdp-delete-cell");
         w[0] = (uint32_t)sceNetAdhocPdpDelete(s_pdp_cell_id, 0);
+        if (w[0] == 0u) {
+            s_pdp_cell_id = -1;
+        }
     }
     if (s_pdp_id_a > 0) {
         hle_step("pdp-delete-a");
         w[1] = (uint32_t)sceNetAdhocPdpDelete(s_pdp_id_a, 0);
+        if (w[1] == 0u) {
+            s_pdp_id_a = -1;
+        }
     }
     if (s_pdp_id_b > 0) {
         hle_step("pdp-delete-b");
         w[2] = (uint32_t)sceNetAdhocPdpDelete(s_pdp_id_b, 0);
+        if (w[2] == 0u) {
+            s_pdp_id_b = -1;
+        }
     }
     if (s_pdp_handler_id >= 0) {
         hle_step("pdp-del-handler");
         w[3] = (uint32_t)sceNetAdhocctlDelHandler(s_pdp_handler_id);
+        if (w[3] == 0u) {
+            s_pdp_handler_id = -1;
+        }
     }
-    if (s_pdp_ctl_inited) {
+    int clear = s_pdp_cell_id <= 0 && s_pdp_id_a <= 0 && s_pdp_id_b <= 0 && s_pdp_handler_id < 0;
+    if (clear && s_pdp_ctl_inited) {
         hle_step("pdp-adhocctl-term");
         w[4] = (uint32_t)sceNetAdhocctlTerm();
+        if (w[4] == 0u) {
+            s_pdp_ctl_inited = 0;
+        }
     }
-    if (s_pdp_adhoc_inited) {
+    clear = clear && !s_pdp_ctl_inited;
+    if (clear && s_pdp_adhoc_inited) {
         hle_step("pdp-adhoc-term");
         w[5] = (uint32_t)sceNetAdhocTerm();
+        if (w[5] == 0u) {
+            s_pdp_adhoc_inited = 0;
+        }
     }
-    if (s_pdp_net_inited) {
+    clear = clear && !s_pdp_adhoc_inited;
+    if (clear && s_pdp_net_inited) {
         hle_step("pdp-net-term");
         w[6] = (uint32_t)sceNetTerm();
+        if (w[6] == 0u) {
+            s_pdp_net_inited = 0;
+        }
     }
-    if (s_pdp_adhoc_loaded) {
+    clear = clear && !s_pdp_net_inited;
+    if (clear && s_pdp_adhoc_loaded) {
         hle_step("pdp-unload-adhoc");
         w[7] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_ADHOC);
+        if ((int)w[7] >= 0) {
+            s_pdp_adhoc_loaded = 0;
+        }
     }
-    if (s_pdp_common_loaded) {
+    clear = clear && !s_pdp_adhoc_loaded;
+    if (clear && s_pdp_common_loaded) {
         hle_step("pdp-unload-common");
         w[8] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_COMMON);
+        if ((int)w[8] >= 0) {
+            s_pdp_common_loaded = 0;
+        }
     }
-    hle_pdp_row("PASS", w[4], w);
+    clear = clear && !s_pdp_common_loaded;
+    s_pdp_clean = clear;
+    hle_pdp_row(clear ? "PASS" : "FAIL", w[4], w);
     hle_pdp_switch_row("pdp-switch-end");
     return 0;
 }
 
-/* Runs `entry` on a worker and waits at most `wait_us` for it (case 204's runner). */
+/* Runs `entry` on a worker and waits at most `wait_us` for it (case 204's runner). Returns 1
+   when the worker returned, 0 when it never started or was terminated and deleted, and -1 when
+   it timed out and the terminate failed: it may still be running, so the caller reads nothing
+   it shares and takes the unsafe stop. */
 static int hle_pdp_run_worker(const char *name, SceKernelThreadEntry entry, uint32_t wait_us,
                               uint32_t words[2])
 {
     words[0] = HLE_SENTINEL;
+    words[1] = HLE_SENTINEL;
     const SceUID worker = sceKernelCreateThread(name, entry, 0x20, 0x8000, THREAD_ATTR_USER, NULL);
     if (worker < 0) {
         words[0] = (uint32_t)worker;
         words[1] = s_pdp_row;
         return 0;
     }
-    int ended = 0;
+    int status = 0;
     const int started = sceKernelStartThread(worker, 0, NULL);
     if (started < 0) {
         words[0] = (uint32_t)started;
@@ -4174,15 +4247,25 @@ static int hle_pdp_run_worker(const char *name, SceKernelThreadEntry entry, uint
         SceUInt timeout = wait_us;
         const int waited = sceKernelWaitThreadEnd(worker, &timeout);
         words[0] = (uint32_t)waited;
-        ended = waited >= 0;
-        if (ended) {
+        if (waited >= 0) {
             (void)sceKernelDeleteThread(worker);
-        } else {
-            (void)sceKernelTerminateDeleteThread(worker);
+            status = 1;
+        } else if (sceKernelTerminateDeleteThread(worker) < 0) {
+            return -1;
         }
     }
     words[1] = s_pdp_row;
-    return ended;
+    return status;
+}
+
+/* The unsafe stop (see the header): code in this module may still run, so it must stay loaded.
+   With no main thread recorded, the shared module_stop refuses (returns 1) and never wakes
+   main; main names the stop and parks for good without a completion line. */
+static void hle_pdp_unsafe_stop(const char *step)
+{
+    s_hle_main_thread = -1;
+    hle_step(step);
+    hle_park_until_stop();
 }
 
 static int hle_run(void)
@@ -4190,14 +4273,28 @@ static int hle_run(void)
     uint32_t dog[4];
     const int measured = hle_pdp_run_worker("nk_pdp_measure", hle_pdp_measure_thread,
                                             HLE_PDP_MEASURE_WAIT_US, &dog[0]);
+    if (measured < 0) {
+        hle_pdp_unsafe_stop("pdp-unsafe-measure-worker");
+        return 0;
+    }
     hle_pdp_skip_to(HLE_PDP_MEASURE_ROWS, measured ? HLE_PDP_SKIP_SETUP : HLE_PDP_SKIP_WATCHDOG);
     hle_pdp_flush(0u);
     const int torn_down = hle_pdp_run_worker("nk_pdp_teardown", hle_pdp_teardown_thread,
                                              HLE_PDP_TEARDOWN_WAIT_US, &dog[2]);
+    if (torn_down < 0) {
+        hle_pdp_unsafe_stop("pdp-unsafe-teardown-worker");
+        return 0;
+    }
     hle_pdp_skip_to((uint32_t)HLE_PDP_ROWS - 1u, HLE_PDP_SKIP_WATCHDOG);
-    hle_pdp_row((measured && torn_down) ? "PASS" : "FAIL", dog[0] | dog[2], dog);
+    const int ok = measured && torn_down && s_pdp_clean;
+    hle_pdp_row(ok ? "PASS" : "FAIL", dog[0] | dog[2], dog);
     hle_pdp_flush(HLE_PDP_MEASURE_ROWS);
-    return measured && torn_down;
+    /* A handler still registered while the control library runs is a callback into this module. */
+    if (s_pdp_handler_id >= 0 && s_pdp_ctl_inited) {
+        hle_pdp_unsafe_stop("pdp-unsafe-handler");
+        return 0;
+    }
+    return ok;
 }
 
 #endif /* HLE_CASE_ADHOC_PDP */

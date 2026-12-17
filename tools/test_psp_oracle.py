@@ -18060,6 +18060,7 @@ int main(int argc, char **argv)
 _ADHOC_PDP_HOST_STUBS = r"""
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef unsigned SceSize;
@@ -18120,17 +18121,39 @@ static int sceKernelWaitThreadEnd(int id, unsigned *timeout)
     worker_active = 0;
     return rc;
 }
+static int is(const char *name) { return strcmp(scenario, name) == 0; }
 static int sceKernelDeleteThread(int id) { (void)id; return 0; }
-static int sceKernelTerminateDeleteThread(int id) { printf("terminated %d\n", id); return 0; }
+static int sceKernelTerminateDeleteThread(int id)
+{
+    if ((id == 1 && is("terminate-fails")) || (id == 2 && is("teardown-terminate-fails"))) {
+        printf("terminate failed %d\n", id);
+        return -1;
+    }
+    printf("terminated %d\n", id);
+    return 0;
+}
 static uint32_t sceKernelGetSystemTimeLow(void) { return now; }
 static int sceDisplayWaitVblankStart(void) { work(16666u); return 0; }
 static int sceWlanGetSwitchState(void) { return 1; }
 static int sceWlanDevIsPowerOn(void)
 {
-    if (worker == 2 && strcmp(scenario, "teardown-timeout") == 0) __builtin_longjmp(watchdog, 1);
+    if (worker == 2 && (is("teardown-timeout") || is("teardown-terminate-fails")))
+        __builtin_longjmp(watchdog, 1);
     return 0;
 }
-static void hle_step(const char *step) { (void)step; }
+/* The harness's state and park. module_stop refuses (returns 1) while no main thread is
+   recorded, so "may-unload" is s_hle_main_thread >= 0. On the PSP the park never returns. */
+static volatile SceUID s_hle_main_thread = 1;
+static int may_unload(void) { return s_hle_main_thread >= 0; }
+static void hle_park_until_stop(void)
+{
+    printf("parked may-unload %d\n", may_unload());
+    exit(0);
+}
+static void hle_step(const char *step)
+{
+    if (strncmp(step, "pdp-unsafe", 10) == 0) printf("step %s\n", step);
+}
 static void hle_record(const char *id, const char *status, uint32_t result,
                        const uint32_t *out, uint32_t count)
 {
@@ -18142,7 +18165,10 @@ static int sceUtilityLoadNetModule(int id)
 {
     return id == PSP_NET_MODULE_ADHOC && strcmp(scenario, "failed-load") == 0 ? -1 : 0;
 }
-static int sceUtilityUnloadNetModule(int id) { (void)id; return 0; }
+static int sceUtilityUnloadNetModule(int id)
+{
+    return id == PSP_NET_MODULE_ADHOC && is("unload-fails") ? -1 : 0;
+}
 static int sceNetInit(int a, int b, int c, int d, int e)
 {
     (void)a; (void)b; (void)c; (void)d; (void)e;
@@ -18157,14 +18183,19 @@ static int sceNetAdhocctlInit(int a, int b, struct productStruct *p)
     (void)a; (void)b; (void)p;
     return 0;
 }
-static int sceNetAdhocctlTerm(void) { return 0; }
+static int sceNetAdhocctlTerm(void) { return is("ctlterm-fails") ? (int)0x80410B07u : 0; }
 static int sceNetAdhocctlAddHandler(void (*fn)(int, int, void *), void *arg)
 {
     (void)arg;
     handler = fn;
     return 3;
 }
-static int sceNetAdhocctlDelHandler(int id) { (void)id; return 0; }
+static int sceNetAdhocctlDelHandler(int id)
+{
+    (void)id;
+    if (is("delhandler-hang")) __builtin_longjmp(watchdog, 1);
+    return is("delhandler-fails") ? (int)0x80410B04u : 0;
+}
 static int ctl_state;
 static int sceNetAdhocctlGetState(int *state) { *state = ctl_state; return 0; }
 static int sceNetAdhocctlCreate(const char *name)
@@ -18212,12 +18243,22 @@ static int sceNetAdhocPdpCreate(unsigned char *mac, unsigned short port, unsigne
     }
     return (int)0x8041070fu;
 }
+static int deletes;
 static int sceNetAdhocPdpDelete(int id, int flag)
 {
     (void)flag;
     if (id <= 0 || id >= 8 || !socks[id].used) return (int)0x80410708u;
+    /* delete-fails-once: the run's first delete fails; delete-fails: socket 1's always do. */
+    if ((is("delete-fails-once") && deletes++ == 0) || (is("delete-fails") && id == 1))
+        return (int)0x80410708u;
     socks[id].used = 0;
     return 0;
+}
+static int held_sockets(void)
+{
+    int n = 0;
+    for (int i = 1; i < 8; i++) n += socks[i].used;
+    return n;
 }
 static int sceNetAdhocPdpSend(int id, unsigned char *dest, unsigned short port, void *data,
                               unsigned int len, unsigned int timeout, int nonblock)
@@ -18247,7 +18288,7 @@ static int sceNetAdhocPdpRecv(int id, unsigned char *src, unsigned short *port, 
                               void *length, unsigned int timeout, int nonblock)
 {
     (void)timeout;
-    if (nonblock != 1 || strcmp(scenario, "recv-hang") == 0) __builtin_longjmp(watchdog, 1);
+    if (nonblock != 1 || is("recv-hang") || is("terminate-fails")) __builtin_longjmp(watchdog, 1);
     if (id <= 0 || id >= 8 || !socks[id].used) return (int)0x80410708u;
     Sock *s = &socks[id];
     int *len = (int *)length;
@@ -18290,6 +18331,7 @@ class HleAdhocPdpProbeTests(unittest.TestCase):
     probe: ClassVar[str]
     makefile: ClassVar[str]
     imports: ClassVar[str]
+    threadman: ClassVar[str]
     section: ClassVar[str]
 
     @classmethod
@@ -18298,6 +18340,7 @@ class HleAdhocPdpProbeTests(unittest.TestCase):
         cls.probe = probe_source(fixture / "probe_hle_measure.c")
         cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
         cls.imports = (fixture / "hle_utility_imports.S").read_text(encoding="utf-8")
+        cls.threadman = (fixture / "threadman_user_imports.S").read_text(encoding="utf-8")
         cls.section = cls.probe[cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_ADHOC_PDP\n\n"):
                                 cls.probe.index("#endif /* HLE_CASE_ADHOC_PDP */")]
 
@@ -18317,6 +18360,7 @@ int main(int argc, char **argv)
     if (argc != 2) return 2;
     scenario = argv[1];
     const int ok = hle_run();
+    printf("held %d may-unload %d\n", held_sockets(), may_unload());
     printf("complete %d\n", ok);
     return 0;
 }
@@ -18402,6 +18446,103 @@ int main(int argc, char **argv)
         self.assertEqual(runs["recv-hang"][-1], "complete 0")
         self.assertIn("terminated 2", runs["teardown-timeout"])
         self.assertEqual(runs["teardown-timeout"][-1], "complete 0")
+        for scenario in runs:
+            with self.subTest(scenario=scenario):
+                self.assertIn("held 0 may-unload 1", runs[scenario])
+
+    def test_a_failed_cleanup_or_an_unended_worker_never_passes_or_unloads(self) -> None:
+        """A worker whose terminate fails, or a handler left registered with the control
+        library running, could run code in this module after an unload: the case names an
+        unsafe stop, writes no completion and parks, and module_stop refuses. A failed delete
+        keeps its socket for the teardown; a failed teardown step stops what depends on it and
+        makes pdp-term and pdp-watchdog FAIL."""
+        runs = self._run_host(("terminate-fails", "teardown-terminate-fails", "delhandler-hang",
+                               "delhandler-fails", "ctlterm-fails", "unload-fails",
+                               "delete-fails-once", "delete-fails"))
+        names = [name for name, _ in parse_golden.HLE_ADHOC_PDP_ROWS]
+        sentinel = "a5a5a5a5"
+
+        def rows(scenario: str) -> dict[str, list[str]]:
+            return {line.split()[1]: line.split()[2:] for line in runs[scenario]
+                    if line.startswith("row ")}
+
+        # The measuring worker could not be ended: nothing it shares is read, no teardown runs.
+        self.assertEqual(runs["terminate-fails"],
+                         ["terminate failed 1", "step pdp-unsafe-measure-worker",
+                          "parked may-unload 0"])
+        # The teardown worker could not be ended: the measuring rows are out, nothing after.
+        lines = runs["teardown-terminate-fails"]
+        self.assertEqual([line.split()[1] for line in lines if line.startswith("row ")],
+                         names[:17])
+        self.assertEqual(lines[-3:], ["terminate failed 2", "step pdp-unsafe-teardown-worker",
+                                      "parked may-unload 0"])
+        # The handler is still registered with the control library running: every row is out,
+        # then the unsafe stop; no completion either way.
+        for scenario, term in (("delhandler-hang", ["SKIP", "00000002"]),
+                               ("delhandler-fails", ["FAIL", sentinel])):
+            with self.subTest(scenario=scenario):
+                got = rows(scenario)
+                self.assertEqual(list(got), names)
+                self.assertEqual(got["pdp-term"][:2], term)
+                self.assertEqual(got["pdp-watchdog"][0], "FAIL")
+                self.assertEqual(runs[scenario][-2:], ["step pdp-unsafe-handler",
+                                                       "parked may-unload 0"])
+                self.assertFalse(any(line.startswith(("complete", "held"))
+                                     for line in runs[scenario]))
+        # DelHandler failed: no Term and no unload follows it.
+        self.assertEqual(rows("delhandler-fails")["pdp-term"][2:],
+                         [sentinel, "00000000", "00000000", "80410b04"] + [sentinel] * 5)
+        # A failed Term or unload stops everything after it; the handler is gone, so the
+        # module may unload, but nothing passes.
+        for scenario, words in (
+                ("ctlterm-fails", [sentinel, "00000000", "00000000", "00000000", "80410b07"]
+                 + [sentinel] * 4),
+                ("unload-fails", [sentinel, "00000000", "00000000", "00000000", "00000000",
+                                  "00000000", "00000000", "ffffffff", sentinel])):
+            with self.subTest(scenario=scenario):
+                got = rows(scenario)
+                self.assertEqual(got["pdp-term"][0], "FAIL")
+                self.assertEqual(got["pdp-term"][2:], words)
+                self.assertEqual(got["pdp-watchdog"][0], "FAIL")
+                self.assertEqual(runs[scenario][-2:], ["held 0 may-unload 1", "complete 0"])
+        # A failed delete keeps its socket: no other form is tried, the measuring stops, and
+        # the teardown deletes it (once) or leaves it held and fails (always).
+        for scenario in ("delete-fails-once", "delete-fails"):
+            with self.subTest(scenario=scenario):
+                got = rows(scenario)
+                self.assertEqual(got["pdp-create-args"][2:],
+                                 ["80410702", sentinel, "00000001", "80410708"] + [sentinel] * 6)
+                for name in names[6:17]:
+                    self.assertEqual(got[name][:2], ["SKIP", "00000001"])
+        once = rows("delete-fails-once")
+        self.assertEqual(once["pdp-term"][0], "PASS")
+        self.assertEqual(once["pdp-term"][2:5], ["00000000", sentinel, sentinel])
+        self.assertEqual(runs["delete-fails-once"][-2:], ["held 0 may-unload 1", "complete 1"])
+        always = rows("delete-fails")
+        self.assertEqual(always["pdp-term"][0], "FAIL")
+        self.assertEqual(always["pdp-term"][2:],
+                         ["80410708", sentinel, sentinel, "00000000"] + [sentinel] * 5)
+        self.assertEqual(always["pdp-watchdog"][0], "FAIL")
+        self.assertEqual(runs["delete-fails"][-2:], ["held 1 may-unload 1", "complete 0"])
+
+    def test_module_stop_refuses_after_an_unsafe_stop(self) -> None:
+        # The shared module_stop refuses, without waking main, while no main thread is
+        # recorded; the unsafe stop clears it before it parks.
+        stop = self.probe[self.probe.index("int module_stop(SceSize args, void *argp)\n{"):]
+        stop = stop[:stop.index("\n}\n")]
+        refusal = ("const SceUID main_thread = s_hle_main_thread;\n"
+                   "    if (main_thread < 0) {\n        return 1;\n    }\n")
+        self.assertIn(refusal, stop)
+        self.assertLess(stop.index(refusal), stop.index("s_hle_stop_requested = 1;"))
+        unsafe = self._function("static void hle_pdp_unsafe_stop(")
+        self.assertLess(unsafe.index("s_hle_main_thread = -1;"),
+                        unsafe.index("hle_park_until_stop();"))
+        self.assertEqual(self.section.count("s_hle_main_thread"), 1)
+        run = self._function("static int hle_run(void)")
+        self.assertNotIn("hle_finish", run)
+        self.assertEqual(re.findall(r'hle_pdp_unsafe_stop\("([a-z-]+)"\);\n\s+return 0;', run),
+                         ["pdp-unsafe-measure-worker", "pdp-unsafe-teardown-worker",
+                          "pdp-unsafe-handler"])
 
     def test_route_and_registry(self) -> None:
         self.assertIn("else ifeq ($(CASE),hle-adhoc-pdp)\nCASE_ID = 207\n", self.makefile)
@@ -18454,17 +18595,38 @@ int main(int argc, char **argv)
 
     def test_teardown_deletes_what_the_run_holds(self) -> None:
         teardown = self._function("static int hle_pdp_teardown_thread(")
-        guarded = re.findall(r"if \((s_pdp_\w+)(?: > 0| >= 0)?\) \{\n\s+hle_step\(\"[a-z-]+\"\);\n"
-                             r"\s+w\[\d\] = \(uint32_t\)(\w+)\(", teardown)
-        self.assertEqual(guarded, [("s_pdp_cell_id", "sceNetAdhocPdpDelete"),
-                                   ("s_pdp_id_a", "sceNetAdhocPdpDelete"),
-                                   ("s_pdp_id_b", "sceNetAdhocPdpDelete"),
-                                   ("s_pdp_handler_id", "sceNetAdhocctlDelHandler"),
-                                   ("s_pdp_ctl_inited", "sceNetAdhocctlTerm"),
-                                   ("s_pdp_adhoc_inited", "sceNetAdhocTerm"),
-                                   ("s_pdp_net_inited", "sceNetTerm"),
-                                   ("s_pdp_adhoc_loaded", "sceUtilityUnloadNetModule"),
-                                   ("s_pdp_common_loaded", "sceUtilityUnloadNetModule")])
+        guarded = re.findall(r"if \((clear && )?(s_pdp_\w+)(?: > 0| >= 0)?\) \{\n"
+                             r"\s+hle_step\(\"[a-z-]+\"\);\n"
+                             r"\s+w\[(\d)\] = \(uint32_t\)(\w+)\(.*\n"
+                             r"\s+if \((\(int\))?w\[(\d)\] (?:== 0u|>= 0)\) \{\n"
+                             r"\s+(s_pdp_\w+) = (-1|0);", teardown)
+        self.assertEqual([(cond, flag, func) for cond, flag, _w, func, *_rest in guarded], [
+            ("", "s_pdp_cell_id", "sceNetAdhocPdpDelete"),
+            ("", "s_pdp_id_a", "sceNetAdhocPdpDelete"),
+            ("", "s_pdp_id_b", "sceNetAdhocPdpDelete"),
+            ("", "s_pdp_handler_id", "sceNetAdhocctlDelHandler"),
+            ("clear && ", "s_pdp_ctl_inited", "sceNetAdhocctlTerm"),
+            ("clear && ", "s_pdp_adhoc_inited", "sceNetAdhocTerm"),
+            ("clear && ", "s_pdp_net_inited", "sceNetTerm"),
+            ("clear && ", "s_pdp_adhoc_loaded", "sceUtilityUnloadNetModule"),
+            ("clear && ", "s_pdp_common_loaded", "sceUtilityUnloadNetModule")])
+        # Each step lets its id or flag go only on its own success word.
+        for _cond, flag, word, _func, _cast, checked, cleared, _value in guarded:
+            self.assertEqual((word, cleared), (checked, flag))
+        # `clear` starts from the sockets and the handler and drops at each step left undone.
+        self.assertIn("int clear = s_pdp_cell_id <= 0 && s_pdp_id_a <= 0 && s_pdp_id_b <= 0 && "
+                      "s_pdp_handler_id < 0;", teardown)
+        self.assertEqual(re.findall(r"clear = clear && !(s_pdp_\w+);", teardown),
+                         ["s_pdp_ctl_inited", "s_pdp_adhoc_inited", "s_pdp_net_inited",
+                          "s_pdp_adhoc_loaded", "s_pdp_common_loaded"])
+        self.assertIn('hle_pdp_row(clear ? "PASS" : "FAIL", w[4], w);', teardown)
+        # A measuring delete lets its id go only on success, and no form runs while one is held.
+        form = self._function("static void hle_pdp_create_form(")
+        self.assertIn("if (s_pdp_cell_id > 0) {\n        return;\n    }", form)
+        self.assertEqual(form.count("s_pdp_cell_id = -1;"), 1)
+        self.assertIn("if (w[1] == 0u) {\n            s_pdp_cell_id = -1;", form)
+        self.assertIn("if (w[11] == 0u) {\n        s_pdp_cell_id = -1;",
+                      self._function("static void hle_pdp_buf_row("))
         measure = self._function("static int hle_pdp_measure_thread(")
         gate = measure.index("if (!s_pdp_adhoc_loaded) {\n        return 0;")
         self.assertFalse(re.findall(r"\bsceNet\w+\(", measure[:gate]))
@@ -18478,6 +18640,20 @@ int main(int argc, char **argv)
         gate = self.makefile[start:self.makefile.index("\nendif\n", start)]
         exact = {name: sorted(int(nid, 16) for nid in nids.split(","))
                  for name, nids in re.findall(r"--exact-library (\w+)=(\S+)", gate)}
+        # The whole import list is pinned: fourteen libraries, nothing from any other.
+        self.assertIn("USER_MODE_IMPORT_GATE_ARGS += --only-exact-libraries\n", gate)
+        self.assertEqual(set(exact), {
+            "ThreadManForUser", "IoFileMgrForUser", "Kernel_Library", "ModuleMgrForUser",
+            "StdioForUser", "SysMemUserForUser", "LoadExecForUser", "sceDisplay", "sceUtility",
+            "sceWlanDrv", "sceNet", "sceNetInet", "sceNetAdhoc", "sceNetAdhocctl"})
+        threadman = {nid for _lib, nid, _name in HleMeasureProbeTests._imports(self.threadman)}
+        self.assertEqual(set(exact["ThreadManForUser"]), threadman)
+        self.assertEqual(exact["sceDisplay"], [0x984C27E7])
+        # The file calls: open, read, write, close, seek, the directory reads, chdir and
+        # getstat; no remove (0xF27A9C51), rename, mkdir, rmdir or other file call.
+        self.assertEqual(exact["IoFileMgrForUser"], sorted([
+            0x810C4BC3, 0x109F50BC, 0x6A638D83, 0x42EC03AC, 0x27EB27B8, 0xB29DDF9C, 0xE3EB004C,
+            0xEB092469, 0x55F4717D, 0xACE946E8]))
         self.assertEqual(exact["sceNet"], sorted([0x39AF39A6, 0x281928A9, 0x0BF0A3AE]))
         self.assertEqual(exact["sceNetAdhoc"], sorted([
             0xE1D621D7, 0xA62C6F57, 0x6F92741B, 0x7F27BB5E, 0xABED3790, 0xDFE53E03, 0xC7C1FC57]))
@@ -20911,6 +21087,33 @@ class RegistryFontSourceTests(unittest.TestCase):
             status, _out, _err = self._gate([("sceReg", read)], *bad)
             self.assertEqual(status, user_mode_imports.EXIT_UNREADABLE, bad)
 
+    def test_only_exact_libraries_refuses_any_unpinned_library(self) -> None:
+        """--only-exact-libraries pins a whole import list: an import from a library with no
+        --exact-library set fails, even a harmless user library, and so does a NID added to a
+        pinned one (the unattended ad hoc PDP case uses it)."""
+        io_pin = "IoFileMgrForUser=0x109F50BC,0x42EC03AC"
+        display = "sceDisplay=0x984C27E7"
+        pinned = [("IoFileMgrForUser", [0x109F50BC, 0x42EC03AC]), ("sceDisplay", [0x984C27E7])]
+        args = ("--only-exact-libraries", "--exact-library", io_pin, "--exact-library", display)
+        status, out, _err = self._gate(pinned, *args)
+        self.assertEqual(status, user_mode_imports.EXIT_OK, out)
+        status, _out, err = self._gate(pinned + [("sceRtc", [0x3F7AD767])], *args)
+        self.assertEqual(status, user_mode_imports.EXIT_KERNEL_IMPORT)
+        self.assertIn("sceRtc (imports from a library no --exact-library set names "
+                      "(--only-exact-libraries)): 0x3F7AD767", err)
+        status, _out, err = self._gate(
+            [("IoFileMgrForUser", [0x109F50BC, 0x42EC03AC, 0xF27A9C51]),
+             ("sceDisplay", [0x984C27E7])], *args)
+        self.assertEqual(status, user_mode_imports.EXIT_KERNEL_IMPORT)
+        self.assertIn("unexpected 0xF27A9C51", err)
+        # Without the flag the same extra library passes, as before.
+        status, _out, _err = self._gate(pinned + [("sceRtc", [0x3F7AD767])],
+                                        "--exact-library", io_pin, "--exact-library", display)
+        self.assertEqual(status, user_mode_imports.EXIT_OK)
+        # The flag pins nothing by itself.
+        status, _out, _err = self._gate(pinned, "--only-exact-libraries")
+        self.assertEqual(status, user_mode_imports.EXIT_UNREADABLE)
+
 
 def _gen_bytes(size: int, seed: int) -> bytes:
     """The io_cases_host.c generated file content: byte[i] = (i * 31 + seed) ^ (i >> 7)."""
@@ -21849,7 +22052,9 @@ class IoCasesSourceTests(unittest.TestCase):
             "size-2049-read", "size-4096-read", "size-32768-read", "size-0-read",
             "async-data",
         })
-        pin = next(line for line in self.makefile.splitlines()
+        start = self.makefile.index("\nifeq ($(CASE),umd-raw-read)\n")
+        block = self.makefile[start:self.makefile.index("\nendif\n", start)]
+        pin = next(line for line in block.splitlines()
                    if line.startswith("USER_MODE_IMPORT_GATE_ARGS += --exact-library IoFileMgrForUser="))
         actual_nids = tuple(int(value, 16)
                             for value in pin.split("IoFileMgrForUser=", 1)[1].split(","))
