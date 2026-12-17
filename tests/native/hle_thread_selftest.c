@@ -13196,6 +13196,61 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
     expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)pdp_id, 0u, 0u) == 0u,
            "adhoc loopnet: PdpDelete succeeds");
 
+    /* #4740: a PDP socket holds the bytes the game asked for in PdpCreate, drops the rest as a PSP
+     * and PPSSPP do, and counts every drop: five 484-byte datagrams into a 1444-byte socket
+     * leave two (968 bytes; a third would make 1452) and three dropped, repeated over five
+     * rounds so the log passes its tenth drop, and the total is logged when the socket closes. */
+    {
+        extern int sr_hle_test_adhoc_pdp_counts(int id, uint32_t *arrived, uint32_t *drop_full,
+                                                uint32_t *drop_slots);
+        uint8_t dgram[484];
+        for (uint32_t i = 0u; i < sizeof(dgram); i++) dgram[i] = (uint8_t)(i * 7u + 1u);
+        const int32_t sid = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x3003u, 1444u);
+        expect(sid > 0, "adhoc PDP drops: PdpCreate with a 1444-byte buffer succeeds");
+        static char drop_log[8192];
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        expect(capturing, "adhoc PDP drops: stderr capture");
+        unsigned recv_ok = 0u;
+        int first_ok = 1;
+        for (unsigned round = 0u; round < 5u; round++) {
+            for (unsigned k = 0u; k < 5u; k++)
+                first_ok &= t0->ops->pdp_send(t0, p0_pdp, self_mac, 0x3003u, dgram, sizeof(dgram)) == NK_NET_OK;
+            for (unsigned k = 0u; k < 3u; k++) {
+                MEM_W32(ADH_P2_LEN, 512u);
+                const uint32_t rc = adh_call_full(0xdfe53e03u /* PdpRecv */, cpu->r[29], (uint32_t)sid,
+                                                  ADH_P2_BUF + 64u, ADH_P2_PORT, ADH_P2_BUF + 256u,
+                                                  ADH_P2_LEN, 0u, 1u /* NONBLOCK */, 0u);
+                if (rc == 0u && MEM_R32(ADH_P2_LEN) == sizeof(dgram) && MEM_R8(ADH_P2_BUF + 256u + 483u) == dgram[483])
+                    recv_ok++;
+                else if (k < 2u)
+                    first_ok = 0; /* the two that fit are read; the third read finds none */
+            }
+        }
+        expect(first_ok, "adhoc PDP drops: the five datagrams of each round were sent and two read");
+        expect(recv_ok == 10u, "adhoc PDP drops: two datagrams per round fit the 1444-byte buffer");
+        uint32_t arrived = 0u, drop_full = 0u, drop_slots = 0u;
+        expect(sr_hle_test_adhoc_pdp_counts(sid, &arrived, &drop_full, &drop_slots) &&
+                   arrived == 25u && drop_full == 15u && drop_slots == 0u,
+               "adhoc PDP drops: the socket counts 25 arrived, 15 dropped for the buffer, 0 for slots");
+        expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)sid, 0u, 0u) == 0u,
+               "adhoc PDP drops: PdpDelete succeeds");
+        if (capturing) {
+            drop_log[0] = '\0';
+            hle_data_stderr_capture_end(capture, saved_fd, drop_log, sizeof(drop_log));
+            fprintf(stderr, "%s", drop_log);
+            expect(count_occurrences(drop_log, "HLE: PDP socket port 12291 has dropped") == 2 &&
+                       strstr(drop_log, "has dropped 1 datagram(s) of 3 so far") != NULL &&
+                       strstr(drop_log, "has dropped 10 datagram(s) of 18 so far") != NULL,
+                   "adhoc PDP drops: the log names the first drop and the tenth, not every one");
+            expect(strstr(drop_log, "HLE: PDP socket port 12291 closed: 15 of 25 received datagram(s) "
+                                    "dropped (15 did not fit its 1444-byte buffer, 0 found all 64 queue "
+                                    "slots in use)") != NULL,
+                   "adhoc PDP drops: closing the socket logs the total");
+        }
+    }
+
     /* PTP listen/PollSocket(ACCEPT)/Accept/Send/Recv + PtpOpen/Connect. */
     const int32_t ptp_srv = (int32_t)adh_call_full(0xe08bdac1u /* PtpListen */, cpu->r[29],
                                                    ADH_P2_SELF_MAC, 0x4001u, 0x1000u,
