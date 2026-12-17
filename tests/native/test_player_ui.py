@@ -2240,6 +2240,7 @@ class NativePlayerUiTests(unittest.TestCase):
         library_unwritable: bool = False,
         config_files: dict[str, str] | None = None,
         cheat_db_seed: bytes | None = None,
+        shared_library_cache: bool = False,
         extra_args: tuple[str, ...] = (),
     ) -> dict[str, object]:
         with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
@@ -2305,6 +2306,12 @@ class NativePlayerUiTests(unittest.TestCase):
                 tool_marker = runtime_root / "prerequisites" / "synthetic-tool" / "marker.txt"
                 tool_marker.parent.mkdir(parents=True)
                 tool_marker.write_text("synthetic downloaded tool", encoding="utf-8")
+            library_marker: Path | None = None
+            if shared_library_cache:
+                # A compiled library the shared library cache holds (Build tools and cache).
+                library_marker = runtime_root / "cache" / "shared-libraries" / "synthetic.o"
+                library_marker.parent.mkdir(parents=True)
+                library_marker.write_bytes(b"x")
             if profile_refusal:
                 manifest_dir = runtime_root / "manifests"
                 manifest_dir.mkdir()
@@ -2656,6 +2663,9 @@ class NativePlayerUiTests(unittest.TestCase):
                                  if save_fixture is not None else None),
                 "downloaded_tool_marker_exists": (
                     tool_marker.is_file() if tool_marker is not None else None
+                ),
+                "shared_library_cache_exists": (
+                    library_marker.is_file() if library_marker is not None else None
                 ),
             }
 
@@ -4412,6 +4422,276 @@ class NativePlayerUiTests(unittest.TestCase):
         saved = capped["settings"]
         assert isinstance(saved, dict)
         self.assertEqual(saved.get("nickname"), "x" * 32, "the editor keeps the first 32 bytes")
+
+    # What the owner's report (#4758) is about: nothing that goes online, deletes or records is on
+    # unless the player turned it on.
+    NOTHING_ON = ("developer_mode", "online_play", "online_play_consented", "cover_art", "cheats",
+                  "achievements")
+
+    def assert_nothing_on(self, run: dict[str, object], message: str = "") -> None:
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        for frame in frames:
+            for field in self.NOTHING_ON:
+                self.assertEqual(frame[field], "0", f"{field} is on in frame {frame['frame']} {message}")
+
+    def test_next_ui_a_new_data_folder_turns_nothing_on(self) -> None:
+        """#4758: with no settings file, Online play, Download cover art, Cheats, Achievements and
+        the developer log are all off, and so is the consent behind Online play. A settings file
+        that says Online play is on without the consent TURN ON writes (the server it names) is
+        read as off, and a different server in the consent is read as off too."""
+        fresh = self.next_ui_run("library", ("WAIT_MS=100",))
+        self.assert_nothing_on(fresh, "on a fresh data folder")
+        for name, settings in (
+            ("no consent", {"online_play": True, "online_play_server": "socom.cc"}),
+            ("another server's consent", {"online_play": True, "online_play_server": "socom.cc",
+                                          "online_play_consent": "elsewhere.example"}),
+        ):
+            with self.subTest(name):
+                run = self.next_ui_run("online-settings", ("WAIT_MS=100",), settings=settings)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual({frame["online_play"] for frame in frames}, {"0"})
+                self.assertEqual({frame["online_play_consented"] for frame in frames}, {"0"})
+
+    def test_next_ui_back_held_a_normal_click_goes_back_once(self) -> None:
+        """#4758: BACK on Settings > Online and developer options sits where ONLINE AND DEVELOPER
+        sits on Settings. A click held for 300 ms (a hand's click is 80 to 250) did nothing: the
+        press focused BACK and its focus ring scrolled the card by a few px, which counted as a
+        drag that cancels the click, so the owner clicked again and again. Each click now does one
+        thing: BACK goes back and stays back, the next click on the same spot opens the page, and
+        the one after goes back again; nothing the page can switch on is touched. Failing-before:
+        the held click stayed on the page."""
+        back, online = self.SETTINGS_FOCUS["back"], self.SETTINGS_FOCUS["online"]
+        held = self.next_ui_run(
+            "online-settings",
+            ("WAIT_LAID_OUT=5000", f"MOUSE_ON={back}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=300",
+             "MOUSE_UP", "WAIT_MS=500"),
+        )
+        self.assertEqual([view for view, _ in self.screens(held)], ["online_settings", "settings"])
+        self.assert_nothing_on(held)
+        # The pointer stays where BACK was; the next click lands on whatever is there.
+        again = self.next_ui_run(
+            "online-settings",
+            ("WAIT_LAID_OUT=5000", f"MOUSE_ON={back}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60",
+             "MOUSE_UP", "WAIT_MS=600",
+             "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=600",
+             "MOUSE_DOWN", "WAIT_MS=300", "MOUSE_UP", "WAIT_MS=600"),
+        )
+        self.assertEqual(
+            [view for view, _ in self.screens(again)],
+            ["online_settings", "settings", "online_settings", "settings"],
+            "one click, one page change: back, open, back",
+        )
+        self.assert_nothing_on(again)
+        self.assertEqual(self.focus_trail(again)[-1], online, "back on Settings, ONLINE has focus")
+
+    def test_next_ui_one_click_on_online_and_developer_presses_nothing_on_its_page(self) -> None:
+        """#4758, the mirror of BACK: ONLINE AND DEVELOPER on Settings sits where BACK sits on the
+        page it opens. One click, quick or held, opens the page once and leaves every switch on
+        it as it was; the same click does not also press BACK, a switch or a row there."""
+        online = self.SETTINGS_FOCUS["online"]
+        for hold_ms in (60, 300):
+            with self.subTest(hold_ms=hold_ms):
+                run = self.next_ui_run(
+                    "settings",
+                    # The row of buttons is at the page's foot: focus brings it into view.
+                    ("WAIT_LAID_OUT=5000",) + self.TO_SETTINGS_BUTTONS +
+                    ("WAIT_MS=400", f"MOUSE_ON={online}", "WAIT_MS=60", "MOUSE_DOWN",
+                     f"WAIT_MS={hold_ms}", "MOUSE_UP", "WAIT_MS=600"),
+                    settings={"nickname": "Player", "nickname_asked": True},
+                )
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["settings", "online_settings"])
+                self.assert_nothing_on(run)
+
+    def press_then_change_page(self, start_view: str, press: int, change: tuple[str, ...],
+                               release: int, *, env: dict[str, str] | None = None,
+                               **kwargs: object) -> dict[str, object]:
+        """The mouse goes down on control `press`; `change` (keys) opens the next page while it
+        is still down; it then moves to control `release` of that page and lets go."""
+        return self.next_ui_run(
+            start_view,
+            ("WAIT_LAID_OUT=5000", f"MOUSE_ON={press}", "WAIT_MS=60", "MOUSE_DOWN") + change +
+            ("WAIT_MS=300", "WAIT_LAID_OUT=5000", f"MOUSE_ON={release}", "WAIT_MS=60", "MOUSE_UP",
+             "WAIT_MS=500"),
+            env_extra=env, **kwargs,  # type: ignore[arg-type]
+        )
+
+    def test_next_ui_a_click_that_began_on_another_page_acts_on_nothing(self) -> None:
+        """#4758: the page that received the press owns the click. When the page changes under a
+        held button, the release on the new page activates nothing there, whichever control it
+        lands on: not a switch that goes online (Online play, Download cover art), not the
+        consent card's TURN ON, not Cheats, not Achievements or its AGREE AND TURN ON."""
+        focus = self.SETTINGS_FOCUS
+        back, cover, cheats = focus["back"], focus["cover_art"], self.SETTINGS_CHEATS
+        card_on, card_not_now = self.ONLINE_PLAY_TURN_ON, self.ONLINE_PLAY_NOT_NOW
+        # Online play page: the switch opens the consent card; the release lands on TURN ON.
+        for name, release in (("TURN ON", card_on), ("NOT NOW", card_not_now)):
+            with self.subTest(f"online play switch, release on {name}"):
+                run = self.press_then_change_page(
+                    "online-play-settings", int(focus["online_play_toggle"]), ("KEY_RETURN",),
+                    int(release))
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["online_play_settings", "online_play_card"])
+                self.assert_nothing_on(run)
+        # The page's BACK opens Settings > Online and developer; the release lands on each switch
+        # that page has where BACK was.
+        for name, release in (("Download cover art", cover), ("Cheats", cheats),
+                              ("Online play", focus["online_play"]),
+                              ("Developer mode", focus["developer"])):
+            with self.subTest(f"back to the options page, release on {name}"):
+                run = self.press_then_change_page(
+                    "online-play-settings", int(back), ("KEY_RETURN",), int(release))
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["online_play_settings", "online_settings"])
+                self.assert_nothing_on(run)
+        # The options page's Online play row opens the Online play page; the release lands on the
+        # switch that opens the card.
+        run = self.press_then_change_page("online-settings", int(focus["online_play"]),
+                                          ("KEY_RETURN",), int(focus["online_play_toggle"]))
+        self.assertEqual([view for view, _ in self.screens(run)],
+                         ["online_settings", "online_play_settings"])
+        self.assert_nothing_on(run)
+        if os.name == "nt":
+            run = self.press_then_change_page("online-settings", int(self.SETTINGS_ACHIEVEMENTS),
+                                              ("KEY_RETURN",), int(self.ACHIEVEMENTS_AGREE))
+            self.assertEqual([view for view, _ in self.screens(run)],
+                             ["online_settings", "achievements_card"])
+            self.assert_nothing_on(run)
+
+    def test_next_ui_a_click_that_began_on_the_cheat_database_page_confirms_nothing(self) -> None:
+        """#4758: the cheat database's confirmation is the second step before a download. A press
+        on the page's DOWNLOAD that is still held when the confirmation opens, released on its
+        confirm button, starts no database download and writes no file."""
+        host = "raw.githubusercontent.com"
+        digest = "1" * 40
+        database_url = f"https://{host}/test/fixture/{digest}/cheat.db"
+        contents = b"_S TEST-00001\n_G Synthetic\n_C0 Off\n_L 0x20001000 0x00000001\n"
+        entry = {
+            "id": "fixture", "name": "Fixture database", "maintainer": "Fixture maintainer",
+            "licence": "No licence stated", "homepage": "https://example.invalid/fixture",
+            "commit": digest, "url": database_url, "size": len(contents),
+            "sha256": hashlib.sha256(contents).hexdigest(),
+        }
+        listing = {"format": "nakagawa-cheat-db-sources", "schema_version": 1, "sources": [entry]}
+        with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
+            folder = Path(tmp)
+            (folder / "sources.json").write_text(json.dumps(listing), encoding="utf-8")
+            (folder / "database.db").write_bytes(contents)
+            env = {
+                "NK_UI_TEST_CHEAT_DB_LIST": str(folder / "sources.json"),
+                "NK_UI_TEST_CHEAT_DB_FILE": str(folder / "database.db"),
+                "NK_UI_TEST_CHEAT_DB_URL": database_url,
+            }
+            run = self.next_ui_run(
+                "online-settings",
+                ("WAIT_LAID_OUT=5000", f"MOUSE_ON={0x45B6}", "WAIT_MS=60", "MOUSE_DOWN",
+                 "WAIT_MS=60", "MOUSE_UP", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
+                 f"MOUSE_ON={0x45B7}", "WAIT_MS=60", "MOUSE_DOWN", "KEY_RETURN",
+                 "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
+                 f"MOUSE_ON={0x45B9}", "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=600"),
+                env_extra=env,
+            )
+            self.assertIn("cheat_db_confirm", [view for view, _ in self.screens(run)])
+            self.assertEqual(self.screens(run)[-1][0], "cheat_db_confirm",
+                             "the release did not confirm: the page is still asking")
+            self.assertNotIn(database_url, str(run["stdout"]))
+            self.assertIsNone(run["cheat_db_bytes"])
+            self.assert_nothing_on(run)
+
+    def test_next_ui_a_click_that_began_on_the_removal_pages_deletes_nothing(self) -> None:
+        """#4758: Remove build tools and Clear shared library cache delete files. The removal
+        card's BACK sits over Build tools and cache's CLEAR button and the page's own REMOVE
+        button's edge over the card's confirm button. A click that began on one page and ended
+        on the other leaves the downloaded tool and the cached library where they are; the
+        player's own click on CLEAR does clear it (the control exists and works)."""
+        focus = self.SETTINGS_FOCUS
+        clear, remove, confirm, back = (0x451C, int(focus["remove_tools"]),
+                                        int(focus["confirm_remove"]), int(focus["back"]))
+        def cache_kept(run: dict[str, object]) -> bool:
+            return run["shared_library_cache_exists"] is True
+        control = self.next_ui_run(
+            "build-cache",
+            ("WAIT_LAID_OUT=5000", f"MOUSE_ON={clear}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60",
+             "MOUSE_UP", "WAIT_MS=400"),
+            downloaded_tool_payload=True, shared_library_cache=True,
+        )
+        self.assertFalse(cache_kept(control), "a click on CLEAR clears the cache")
+        # A held press on REMOVE; the page changes under it (the key opens the card); the
+        # release lands on the card's confirm button.
+        run = self.press_then_change_page(
+            "build-cache", remove, ("KEY_RETURN", "WAIT_VIEW=confirm_remove_tools,5000"), confirm,
+            downloaded_tool_payload=True, shared_library_cache=True)
+        self.assertEqual(self.screens(run)[-1][0], "confirm_remove_tools", self.screens(run))
+        self.assertTrue(run["downloaded_tool_marker_exists"])
+        self.assertTrue(cache_kept(run))
+        # One click on the card's BACK returns to the page and does not also press CLEAR.
+        run = self.next_ui_run(
+            "build-cache",
+            ("WAIT_LAID_OUT=5000", f"MOUSE_ON={remove}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60",
+             "MOUSE_UP", "WAIT_VIEW=confirm_remove_tools,5000", "WAIT_LAID_OUT=5000",
+             f"MOUSE_ON={back}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=300", "MOUSE_UP",
+             "WAIT_MS=600"),
+            downloaded_tool_payload=True, shared_library_cache=True,
+        )
+        self.assertEqual([view for view, _ in self.screens(run)],
+                         ["build_cache", "confirm_remove_tools", "build_cache"])
+        self.assertTrue(run["downloaded_tool_marker_exists"])
+        self.assertTrue(cache_kept(run), "the click on BACK did not also press CLEAR")
+        # The same, with the page changing under a press that is still held.
+        run = self.next_ui_run(
+            "build-cache",
+            ("WAIT_LAID_OUT=5000", f"MOUSE_ON={remove}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60",
+             "MOUSE_UP", "WAIT_VIEW=confirm_remove_tools,5000", "WAIT_LAID_OUT=5000",
+             f"MOUSE_ON={back}", "WAIT_MS=60", "MOUSE_DOWN", "KEY_ESCAPE",
+             "WAIT_VIEW=build_cache,5000", "WAIT_LAID_OUT=5000", f"MOUSE_ON={clear}", "WAIT_MS=60",
+             "MOUSE_UP", "WAIT_MS=600"),
+            downloaded_tool_payload=True, shared_library_cache=True,
+        )
+        self.assertEqual(self.screens(run)[-1][0], "build_cache")
+        self.assertTrue(run["downloaded_tool_marker_exists"])
+        self.assertTrue(cache_kept(run), "a click that began on the removal card did not press CLEAR")
+
+    # Control ids of the consent pages (player_ui_nk.h).
+    SETTINGS_ACHIEVEMENTS = str(0x455C)
+    SETTINGS_CHEATS = str(0x4565)
+    ONLINE_PLAY_TURN_ON = str(0x4568)
+    ONLINE_PLAY_NOT_NOW = str(0x4569)
+    ACHIEVEMENTS_AGREE = str(0x45B5)
+
+    def test_next_ui_a_held_key_or_button_across_a_page_change_acts_once(self) -> None:
+        """#4758: Enter held on a control that opens a page presses it once; the key's repeat and
+        the pad button's own repeat (after 400 ms) do not press the control the new page has
+        focused (here the Online play switch, which opens the consent card), and letting go does
+        not either. The player's own second press does."""
+        row = ("WAIT_LAID_OUT=5000", "KEY_DOWN", "KEY_DOWN")
+        pad_row = ("WAIT_LAID_OUT=5000", "PAD_DPAD_DOWN", "PAD_DPAD_DOWN")
+        key = self.next_ui_run(
+            "online-settings",
+            row + ("KEY_RETURN_HOLD", "WAIT_MS=100", "KEY_RETURN_REPEAT", "WAIT_MS=50",
+                   "KEY_RETURN_REPEAT", "WAIT_MS=600", "KEY_RETURN_REPEAT", "WAIT_MS=50",
+                   "KEY_RETURN_UP", "WAIT_MS=400"),
+        )
+        self.assertEqual([view for view, _ in self.screens(key)],
+                         ["online_settings", "online_play_settings"])
+        self.assert_nothing_on(key)
+        pad = self.next_ui_run(
+            "online-settings",
+            pad_row + ("PAD_SOUTH_HOLD", "WAIT_MS=1100", "PAD_SOUTH_UP", "WAIT_MS=400"),
+        )
+        self.assertEqual([view for view, _ in self.screens(pad)],
+                         ["online_settings", "online_play_settings"])
+        self.assert_nothing_on(pad)
+        second = self.next_ui_run(
+            "online-settings",
+            row + ("KEY_RETURN_HOLD", "WAIT_MS=100", "KEY_RETURN_UP", "WAIT_MS=300", "KEY_RETURN",
+                   "WAIT_MS=300"),
+        )
+        self.assertEqual([view for view, _ in self.screens(second)],
+                         ["online_settings", "online_play_settings", "online_play_card"],
+                         "a second press of the player's own opens the card")
+        self.assert_nothing_on(second)
 
     def test_next_ui_online_play_settings(self) -> None:
         """#1139: Settings > Online and developer > Online play stays off by default and opens

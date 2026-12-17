@@ -189,6 +189,8 @@ int player_ui_test_fail_title_index(const char *disc_id) {
 /* The scripted pointer position, so a scripted click lands where it moved. */
 static float s_ui_test_mouse_x;
 static float s_ui_test_mouse_y;
+/* The token just parsed is a key or pad press that stays down (_HOLD, _REPEAT): no release follows. */
+static bool s_ui_test_hold_key;
 
 /* WAIT_MUSIC's state names, in PlayerUiMusicState order. */
 static int player_ui_test_music_state(const char *name) {
@@ -247,6 +249,7 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
     memcpy(token, script + start, token_length);
     token[token_length] = '\0';
     memset(event, 0, sizeof(*event));
+    s_ui_test_hold_key = false;
 
     if (strcmp(token, "QUIT") == 0) {
         event->type = SDL_EVENT_QUIT;
@@ -593,6 +596,22 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         s_ui_test_mouse_y = (float)y;
         return 1;
     }
+    if (strncmp(token, "MOUSE_ON=", 9) == 0) {
+        /* The pointer to the centre of control <id> (decimal), where the last frame laid it out,
+           so a click test does not hard-code a layout. The control must be on screen. */
+        uint64_t id = 0;
+        float x = 0.0f;
+        float y = 0.0f;
+        if (!player_ui_test_parse_positive_u64(token + 9, &id) || id > UINT32_MAX ||
+            g_ui_test_next_ui == NULL ||
+            !player_ui_nk_test_control_point(g_ui_test_next_ui, (unsigned)id, &x, &y)) return -1;
+        event->type = SDL_EVENT_MOUSE_MOTION;
+        event->motion.x = x;
+        event->motion.y = y;
+        s_ui_test_mouse_x = x;
+        s_ui_test_mouse_y = y;
+        return 1;
+    }
     if (strncmp(token, "MOUSE_WHEEL=", 12) == 0) {
         /* Whole wheel notches at the pointer, as SDL reports them: up is positive, so a
            negative count scrolls the page down. */
@@ -651,6 +670,37 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->key.mod = SDL_KMOD_LCTRL;
         event->key.down = true;
         return 1;
+    }
+    if (strncmp(token, "KEY_", 4) == 0 || strncmp(token, "PAD_", 4) == 0) {
+        /* A key or pad button held across frames: KEY_<name>_HOLD presses it and keeps it down,
+           KEY_<name>_REPEAT is the operating system's repeat of a key still down, and
+           KEY_<name>_UP lets go (the same with PAD_). Without a suffix a press is a whole tap. */
+        static const char *const suffixes[] = {"_HOLD", "_REPEAT", "_UP"};
+        char base[64];
+        size_t length = strlen(token);
+        for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); ++i) {
+            size_t suffix_length = strlen(suffixes[i]);
+            if (length > suffix_length && length - suffix_length < sizeof(base) &&
+                strcmp(token + length - suffix_length, suffixes[i]) == 0) {
+                size_t base_cursor = 0;
+                memcpy(base, token, length - suffix_length);
+                base[length - suffix_length] = '\0';
+                /* KEY_UP and PAD_DPAD_UP end in _UP and name a key: no base then. */
+                if (player_ui_test_next_event(base, &base_cursor, event) != 1) continue;
+                if (event->type == SDL_EVENT_KEY_DOWN) {
+                    event->key.repeat = i == 1;
+                    event->key.down = i != 2;
+                    if (i == 2) event->type = SDL_EVENT_KEY_UP;
+                } else if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && i != 1) {
+                    event->gbutton.down = i != 2;
+                    if (i == 2) event->type = SDL_EVENT_GAMEPAD_BUTTON_UP;
+                } else {
+                    return -1;
+                }
+                s_ui_test_hold_key = i != 2;
+                return 1;
+            }
+        }
     }
     if (strncmp(token, "KEY_", 4) == 0) {
         /* As SDL reports a key: its key code and, on a US layout, its position. */
@@ -934,7 +984,8 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "rebuild_queue_paused=%d prompt_version=%s "
            "input_class=%s input_files=%zu next_input_class=%s next_input_files=%zu "
            "backdrop=%d backdrop_shown=%d disc_check=%d drop_pending=%zu drop_notice=%s "
-           "music=%s game_music=%s inspect_layout=%d script_step=%u presented=%d font_bytes=%zu\n",
+           "music=%s game_music=%s inspect_layout=%d script_step=%u presented=%d font_bytes=%zu "
+           "online_play_consented=%d cover_art=%d cheats=%d achievements=%d\n",
            frame_number, (unsigned long long)SDL_GetTicks(),
            player_ui_test_view_name(app->active_view),
            app->selected_game_index,
@@ -1024,7 +1075,10 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            player_ui_nk_snd0_state_name(g_ui_test_next_ui),
            app->dev_log.inspect_layout ? 1 : 0, script_step,
            player_ui_nk_last_presented(g_ui_test_next_ui) ? 1 : 0,
-           player_ui_nk_test_font_bytes(g_ui_test_next_ui));
+           player_ui_nk_test_font_bytes(g_ui_test_next_ui),
+           player_app_online_play_consented(&app->settings) ? 1 : 0,
+           app->settings.download_cover_art ? 1 : 0, app->settings.cheats ? 1 : 0,
+           app->settings.achievements_enabled ? 1 : 0);
 
     /* RetroAchievements (#1316): its status line each time it changes, in hex so every byte
        reads back exactly. A UI regression run refuses the feature's actions, and this is where
@@ -2052,8 +2106,9 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                 fprintf(stderr, "[PLAYER_UI_TEST] Could not queue synthetic SDL event.\n");
             } else if (scripted_event.type == SDL_EVENT_QUIT) {
                 t->quit_queued = true;
-            } else if (scripted_event.type == SDL_EVENT_KEY_DOWN ||
-                       scripted_event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+            } else if ((scripted_event.type == SDL_EVENT_KEY_DOWN ||
+                        scripted_event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) &&
+                       !s_ui_test_hold_key) {
                 /* A scripted press is a whole tap: the release follows in
                    the same frame, as a person's key or button does. The
                    next UI's input model ignores a second press of a key it
