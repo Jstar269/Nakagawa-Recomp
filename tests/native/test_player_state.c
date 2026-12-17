@@ -8971,6 +8971,36 @@ static void test_android_export_outcome(void) {
     assert(app->android_export.failure_code[0] == '\0');
     assert(strcmp(app->android_export.failure_message, "The build for Android stopped.") == 0);
 
+    /* Stop build after the helper reported a FAIL, before it exited (#4643): the failure and its
+       code stay, as a PC build's does. The FAIL goes through the production event path. */
+    static const struct { const char *line; PlayerAndroidExportState state; const char *code; }
+        k_failed_then_cancelled[] = {
+        { "{\"stage\":\"preflight\",\"status\":\"FAIL\",\"message\":"
+          "\"ANDROID_NDK_MISSING: no NDK here\"}",
+          PLAYER_ANDROID_EXPORT_NDK_MISSING, "ANDROID_NDK_MISSING" },
+        { "{\"stage\":\"preflight\",\"status\":\"FAIL\",\"message\":"
+          "\"ANDROID_APK_UNUSABLE: no libSDL3.so\"}",
+          PLAYER_ANDROID_EXPORT_FAILED, "ANDROID_APK_UNUSABLE" },
+    };
+    for (size_t i = 0; i < sizeof(k_failed_then_cancelled) / sizeof(k_failed_then_cancelled[0]);
+         ++i) {
+        PackageProgressEvent fail_event;
+        package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
+        snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+                 "%s", "nakagawa.apk");
+        app->build_session.is_building = true;
+        assert(package_builder_parse_progress_line(k_failed_then_cancelled[i].line,
+                                                   strlen(k_failed_then_cancelled[i].line),
+                                                   &fail_event));
+        package_builder_apply_event(&app->build_session, &fail_event);
+        player_app_cancel_package_build(app);
+        assert(app->build_session.is_failed && app->build_session.is_cancelled);
+        assert(player_app_apply_android_export_outcome(app));
+        assert(app->android_export.state == k_failed_then_cancelled[i].state);
+        assert(strcmp(app->android_export.failure_code, k_failed_then_cancelled[i].code) == 0);
+        assert(app->android_export.failure_message[0] != '\0');
+    }
+
     /* Stop build: nothing built, nothing to report. */
     package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
     snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
