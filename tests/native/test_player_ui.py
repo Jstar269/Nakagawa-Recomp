@@ -1233,11 +1233,13 @@ class PlayerUiIdSourceTests(unittest.TestCase):
 class ErrorCodeSourceTests(unittest.TestCase):
     """#2007: every code the player raises as a card has a badge, so none falls through to a
     bare "Problem". The codes are read from the source, so a new one fails here until
-    player_error_badge (player_state.c) knows it."""
+    player_error_badge (player_state.c) knows it. The UI's own sources (src/player/ui) and a
+    code chosen into err_code first count too."""
 
     RAISERS = re.compile(
         r"player_app_(?:set_error|set_pick_again_error|set_error_with_details|prereq_fail)\(\s*&?\w+\s*,"
         r"\s*\"([A-Z][A-Z0-9_]+)\"")
+    CHOSEN = re.compile(r"\berr_code\s*=\s*\"([A-Z][A-Z0-9_]+)\"")
 
     def test_every_literal_error_code_has_a_badge(self) -> None:
         state = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
@@ -1247,8 +1249,9 @@ class ErrorCodeSourceTests(unittest.TestCase):
         prefixes = re.findall(r'\{"([A-Z][A-Z0-9_]*_)",\s*"', families_part)
         self.assertGreater(len(exact), 30)
         codes: dict[str, str] = {}
-        for path in sorted((ROOT / "src" / "player").glob("*.c")):
-            for code in self.RAISERS.findall(path.read_text(encoding="utf-8")):
+        for path in sorted((ROOT / "src" / "player").rglob("*.c")):
+            text = path.read_text(encoding="utf-8")
+            for code in self.RAISERS.findall(text) + self.CHOSEN.findall(text):
                 codes.setdefault(code, path.name)
         self.assertGreater(len(codes), 20, codes)
         missing = sorted(f"{code} ({path})" for code, path in codes.items()

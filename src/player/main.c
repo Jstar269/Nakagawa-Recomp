@@ -157,10 +157,7 @@ static bool player_populate_inspected_game(PlayerApp *app, const char *iso_path,
 static void player_show_picked_refusal(PlayerApp *app, const char *code, const char *title,
                                        const char *message) {
     if (app->active_view == VIEW_SETUP_WIZARD) {
-        player_app_wizard_reset_extraction(app);
-        app->wizard.iso_selected = false;
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                 "%.48s: %.200s", code, message);
+        player_app_wizard_refuse(app, code, message);
     } else {
         player_app_set_pick_again_error(app, code, title, message, VIEW_LIBRARY);
     }
