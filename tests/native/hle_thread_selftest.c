@@ -332,6 +332,7 @@ extern size_t sr_hle_test_data_entry_count(void);
 extern int sr_hle_test_data_key_seen(const char *key_prefix);
 extern void sr_hle_test_data_reset(int pace_ms);
 extern void sr_hle_test_data_archive_open_pace(int ms);
+extern void sr_hle_test_data_archive_open_threads(int threads, int fail_slot);
 extern long sr_hle_test_data_archive_opens_peak(void);
 extern void sr_hle_test_saves_claims_reset(void);
 extern void sr_hle_test_data_set_archive_walk_hook(void (*hook)(const wchar_t *dir));
@@ -30249,31 +30250,53 @@ static void test_archive_discovery_parallel_open_keeps_order(void) {
     if (file) made = fclose(file) == 0 && made;
     expect(made, "the parallel-open fixture was created");
 
-    prewarm_env_restore();
-    hle_test_setenv("SR_DATAROOT", good);
-    sr_hle_test_data_reset(0);
-    sr_hle_test_data_archive_open_pace(3);
-    nk_xb_test_reset_lazy_path_calls();
-    expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY,
-           "a root of 64 archives reaches READY");
-    expect(sr_hle_test_data_entry_count() == PARALLEL_ARCHIVES,
-           "every archive's member is in the index");
-    expect(nk_xb_test_lazy_path_calls() == PARALLEL_ARCHIVES,
-           "each archive is opened exactly once");
+    /* Forced 4 threads (opens overlap), forced 1 (one at a time, the fallback), and forced 4
+     * with one parallel open failing as out of memory (it is opened again alone): each gives
+     * the same READY index and the same winner of the duplicate member. */
+    static const struct { int threads, fail_slot; unsigned long long opens; const char *name; }
+        modes[] = { { 4, 0, PARALLEL_ARCHIVES, "4 threads" },
+                    { 1, 0, PARALLEL_ARCHIVES, "one at a time" },
+                    { 4, 10, PARALLEL_ARCHIVES, "4 threads, slot 10 retried" } };
+    for (size_t m = 0; m < sizeof modes / sizeof modes[0]; m++) {
+        char what[96];
+        prewarm_env_restore();
+        hle_test_setenv("SR_DATAROOT", good);
+        sr_hle_test_data_reset(0);
+        sr_hle_test_data_archive_open_pace(3);
+        sr_hle_test_data_archive_open_threads(modes[m].threads, modes[m].fail_slot);
+        nk_xb_test_reset_lazy_path_calls();
+        snprintf(what, sizeof what, "%s: a root of 64 archives reaches READY", modes[m].name);
+        expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY, what);
+        snprintf(what, sizeof what, "%s: every archive's member is in the index", modes[m].name);
+        expect(sr_hle_test_data_entry_count() == PARALLEL_ARCHIVES, what);
+        snprintf(what, sizeof what, "%s: each archive is opened exactly once", modes[m].name);
+        expect(nk_xb_test_lazy_path_calls() == modes[m].opens, what);
 #ifdef _WIN32
-    expect(sr_hle_test_data_archive_opens_peak() >= 2,
-           "Windows discovery opens archives side by side");
+        snprintf(what, sizeof what, "%s: Windows discovery opens archives side by side only "
+                 "when it has threads", modes[m].name);
+        expect(modes[m].threads > 1 ? sr_hle_test_data_archive_opens_peak() >= 2
+                                    : sr_hle_test_data_archive_opens_peak() < 2, what);
 #endif
-    expect(hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/dup.to", "body-005"),
-           "the first archive in sorted order still wins a duplicate member");
-    expect(hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m000.to", "body-000") &&
-               hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m031.to", "body-031") &&
-               hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m063.to", "body-063"),
-           "members from the first, middle and last archives are served from their own archive");
+        snprintf(what, sizeof what, "%s: the first archive in sorted order still wins a duplicate "
+                 "member", modes[m].name);
+        expect(hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/dup.to", "body-005"),
+               what);
+        snprintf(what, sizeof what, "%s: members from the first, middle and last archives are "
+                 "served from their own archive", modes[m].name);
+        expect(hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m000.to", "body-000") &&
+                   hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m009.to",
+                                                  "body-009") &&
+                   hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m031.to",
+                                                  "body-031") &&
+                   hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m063.to",
+                                                  "body-063"),
+               what);
+    }
 
     hle_test_setenv("SR_DATAROOT", bad);
     sr_hle_test_data_reset(0);
     sr_hle_test_data_archive_open_pace(3);
+    sr_hle_test_data_archive_open_threads(4, 0);
     expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_FAILED,
            "a malformed archive among 64 still fails the archive route closed");
     expect(sr_hle_test_data_state() == SR_DATA_TEST_STATE_FAILED,

@@ -274,6 +274,8 @@ static int s_data_test_fail_final_path;
 static int s_data_test_open_pace_ms;
 static volatile LONG s_data_test_opens_active;
 static volatile LONG s_data_test_opens_peak;
+static int s_data_test_open_threads;        /* 0: chosen from the processor count */
+static int s_data_test_fail_parallel_open;  /* 1-based slot a parallel open reports as out of memory */
 #endif
 #endif
 /* Per-phase wall time of the one-time index preparation, reported on one stderr line in
@@ -1055,7 +1057,10 @@ static int archive_unpack_folder_skipped(const wchar_t *child) {
  * and then mounts them on this thread in the sorted order, one by one, exactly as the
  * single-threaded loop did: the index, its precedence and the refusal on a bad archive
  * are the same (#4813). Below ARCHIVE_OPEN_PARALLEL_MIN archives a thread costs more than
- * it saves. */
+ * it saves. An archive whose parallel open failed is opened again alone on this thread
+ * after the helpers have finished, so a failure that came only from several parses
+ * holding memory at once does not refuse an archive set the one-at-a-time loop accepted;
+ * a bad archive fails again and is refused as before. */
 #define ARCHIVE_OPEN_PARALLEL_MIN 32u
 #define ARCHIVE_OPEN_THREADS_MAX 16u
 
@@ -1087,14 +1092,21 @@ static void archive_open_drain(ArchiveOpenJob *job) {
     for (;;) {
         LONG claimed = InterlockedIncrement(&job->next) - 1;
         if (claimed < 0 || (size_t)claimed >= job->count) return;
+#ifdef SR_HLE_THREAD_SELFTEST
+        if (s_data_test_fail_parallel_open == claimed + 1) {
+            job->results[claimed] = NK_ERROR_OUT_OF_MEMORY;
+            continue;
+        }
+#endif
         job->results[claimed] =
             archive_open_one(job->candidates[claimed].path, &job->archives[claimed]);
     }
 }
 
-static DWORD WINAPI archive_open_worker(LPVOID arg) {
+/* _beginthreadex, not CreateThread: the opens run C runtime file and allocation code. */
+static unsigned __stdcall archive_open_worker(void *arg) {
     archive_open_drain((ArchiveOpenJob *)arg);
-    return 0;
+    return 0u;
 }
 
 /* Mount the sorted candidates: 1 when all mounted, 0 after the first that failed (in
@@ -1107,6 +1119,10 @@ static int archive_mount_parallel(SrArchiveVfs *vfs, const ArchiveCandidate *can
     size_t threads = processors > 1u ? (size_t)processors : 1u;
     if (threads > ARCHIVE_OPEN_THREADS_MAX) threads = ARCHIVE_OPEN_THREADS_MAX;
     if (threads > count / 4u) threads = count / 4u;
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_data_test_open_threads > 0) threads = (size_t)s_data_test_open_threads;
+    if (threads > ARCHIVE_OPEN_THREADS_MAX) threads = ARCHIVE_OPEN_THREADS_MAX;
+#endif
     if (threads < 2u) return -1;
     NkXbArchive *archives = (NkXbArchive *)calloc(count, sizeof(*archives));
     NkResult *results = (NkResult *)calloc(count, sizeof(*results));
@@ -1119,9 +1135,9 @@ static int archive_mount_parallel(SrArchiveVfs *vfs, const ArchiveCandidate *can
     ArchiveOpenJob job = { candidates, count, archives, results, 0 };
     size_t started = 0;
     for (size_t i = 0; i + 1u < threads; i++) {
-        HANDLE handle = CreateThread(NULL, 0, archive_open_worker, &job, 0, NULL);
+        uintptr_t handle = _beginthreadex(NULL, 0u, archive_open_worker, &job, 0u, NULL);
         if (!handle) break;   /* fewer helpers: this thread drains the rest */
-        handles[started++] = handle;
+        handles[started++] = (HANDLE)handle;
     }
     archive_open_drain(&job);
     if (started) WaitForMultipleObjects((DWORD)started, handles, TRUE, INFINITE);
@@ -1129,10 +1145,10 @@ static int archive_mount_parallel(SrArchiveVfs *vfs, const ArchiveCandidate *can
     int ok = 1;
     size_t i = 0;
     for (; i < count && ok; i++) {
-        NkResult result = results[i];
-        if (result == NK_OK) {
-            result = sr_archive_vfs_mount_opened(vfs, &archives[i], candidates[i].variant);
-        }
+        NkResult result = results[i] == NK_OK
+            ? sr_archive_vfs_mount_opened(vfs, &archives[i], candidates[i].variant)
+            : sr_archive_vfs_mount_file(vfs, candidates[i].path, false, candidates[i].variant,
+                                        NULL);
         if (result != NK_OK) {
             fprintf(stderr, "host_data: archive mount failed for %s (%d); refusing archive route\n",
                     candidates[i].path, (int)result);
@@ -2183,6 +2199,17 @@ void sr_hle_test_data_archive_open_pace(int ms) {
     (void)ms;
 #endif
 }
+/* Force the number of threads Windows discovery opens archives on (0: automatic, 1: one at a
+ * time), and make the parallel open of the 1-based `slot` report out of memory (0: none). */
+void sr_hle_test_data_archive_open_threads(int threads, int fail_slot) {
+#ifdef _WIN32
+    s_data_test_open_threads = threads;
+    s_data_test_fail_parallel_open = fail_slot;
+#else
+    (void)threads;
+    (void)fail_slot;
+#endif
+}
 long sr_hle_test_data_archive_opens_peak(void) {
 #ifdef _WIN32
     return (long)s_data_test_opens_peak;
@@ -2215,6 +2242,8 @@ void sr_hle_test_data_reset(int pace_ms) {
     s_data_test_open_pace_ms = 0;
     s_data_test_opens_active = 0;
     s_data_test_opens_peak = 0;
+    s_data_test_open_threads = 0;
+    s_data_test_fail_parallel_open = 0;
 #endif
     memset(s_data_test_phase_ms, 0, sizeof(s_data_test_phase_ms));
 }
