@@ -1059,6 +1059,9 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     return player_ui_screen_controller(ui, &pad);
 }
 
+/* How many lines the FLOW_DEVLOG case holds (the log's own cap by default). */
+static size_t g_devlog_line_count = PLAYER_UI_DEVELOPER_LOG_LINES;
+
 static PlayerUiAction draw_developer_log_case(NkUi *ui, FlowCase which) {
     static char lines[PLAYER_UI_DEVELOPER_LOG_LINES][160];
     PlayerUiDeveloperLogModel log;
@@ -1072,7 +1075,7 @@ static PlayerUiAction draw_developer_log_case(NkUi *ui, FlowCase which) {
                            i, i);
             log.lines[i] = lines[i];
         }
-        log.line_count = PLAYER_UI_DEVELOPER_LOG_LINES;
+        log.line_count = g_devlog_line_count;
         log.notice = "Copied 256 lines.";
     }
     log.logical_width = g_flow_width;
@@ -3876,6 +3879,74 @@ static bool devlog_pages(void) {
     return ok;
 }
 
+/* #4663: the log keeps following new lines after the window is resized or the text
+   size changes, which move the box's height and the line height under an offset the
+   player never touched. A log scrolled up by the player stays where it was put. */
+static void devlog_set_window(NkUi *ui, int width, int height, int text_size_pct) {
+    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    NkUiScale scale;
+    viewport.text_size_pct = text_size_pct;
+    scale = nk_ui_scale_for_viewport(&viewport);
+    nk_ui_set_viewport(ui, &viewport);
+    g_flow_width = scale.logical_w;
+    g_flow_height = scale.logical_h;
+}
+
+static const NkUiDrawList *devlog_frames(NkUi *ui, int frames) {
+    const NkUiDrawList *draw = NULL;
+    for (int frame = 0; frame < frames; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)draw_flow_case(ui, FLOW_DEVLOG);
+        draw = end_frame(ui);
+    }
+    return draw;
+}
+
+static bool devlog_follows_resize_and_text_size(void) {
+    static const struct { int width, height, pct; } steps[] = {
+        {1280, 540, 100}, {1280, 800, 100}, {1280, 800, 150}, {960, 540, 125}, {1280, 800, 100}
+    };
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw;
+    size_t count = 120u;
+    bool ok = true;
+    g_devlog_line_count = count;
+    draw = flow_case_layout(FLOW_DEVLOG, 1280, 800, &ui);
+    ok = draw_shows(draw, "[119] [runtime]");
+    for (size_t i = 0u; ok && i < sizeof(steps) / sizeof(steps[0]); ++i) {
+        char newest[32];
+        devlog_set_window(ui, steps[i].width, steps[i].height, steps[i].pct);
+        draw = devlog_frames(ui, 3);
+        (void)snprintf(newest, sizeof(newest), "[%03zu] [runtime]", count - 1u);
+        ok = draw_shows(draw, newest);
+        count += 5u;
+        g_devlog_line_count = count;
+        draw = devlog_frames(ui, 3);
+        (void)snprintf(newest, sizeof(newest), "[%03zu] [runtime]", count - 1u);
+        ok = ok && draw_shows(draw, newest);
+    }
+    /* Scrolled up by the player, a resize and new lines leave the log where it was. */
+    if (ok) {
+        NkUiEvent page;
+        memset(&page, 0, sizeof(page));
+        page.type = NK_UI_EV_PAGE;
+        page.down = true;
+        page.dir = NK_UI_DIR_LEFT;
+        nk_ui_push_event(ui, &page);
+        draw = devlog_frames(ui, 2);
+        devlog_set_window(ui, 1280, 540, 100);
+        count += 5u;
+        g_devlog_line_count = count;
+        draw = devlog_frames(ui, 3);
+        ok = !draw_shows(draw, "[149] [runtime]");
+    }
+    g_devlog_line_count = PLAYER_UI_DEVELOPER_LOG_LINES;
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    nk_ui_destroy(ui);
+    return ok;
+}
+
 /* #1302: the card a disc gets when it is added. Every check row has a name and
    a sentence; the card never reads "Not supported" beside Add to library; a disc
    this version cannot use is not offered to the library. */
@@ -5882,6 +5953,8 @@ static void test_controller_and_developer_log_pages(void) {
               !flow_case_shows(FLOW_DEVLOG, 1280, 800, "[000] [runtime]"),
           "the log opens on its newest lines, the oldest scrolled out of view");
     CHECK(devlog_pages(), "Page Up and Page Down scroll the log a box at a time");
+    CHECK(devlog_follows_resize_and_text_size(),
+          "the developer log keeps following new lines after a resize or a text-size change (#4663)");
     CHECK(dump_flow_case(FLOW_DEVLOG_EMPTY, dump, sizeof(dump)) &&
               strstr(dump, "\"Nothing logged yet.\"") != NULL,
           "an empty log says so");
