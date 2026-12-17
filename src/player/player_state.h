@@ -726,8 +726,11 @@ typedef struct {
     char details[PLAYER_ERROR_DETAILS_MAX];
     char recovery_action_label[64];
     PlayerView return_view;
+    bool pick_again; /* Open the disc picker after returning to return_view. */
     char failed_stage[64];
-    char boundary_text[512];
+    /* As long as the launcher's own reason (NkLaunchSession.last_error), which can end with
+       the step that fixes it: Copy details carries it whole. */
+    char boundary_text[2048];
     char log_file_path[MAX_PATH_LEN];
     /* The game the card is about, for its retry action; "" for none. */
     char subject_disc_id[32];
@@ -1845,6 +1848,8 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
 
 void player_app_set_view(PlayerApp *app, PlayerView view);
 void player_app_set_error(PlayerApp *app, const char *code, const char *title, const char *msg, const char *recovery_label, PlayerView return_view);
+void player_app_set_pick_again_error(PlayerApp *app, const char *code, const char *title,
+                                     const char *message, PlayerView return_view);
 /* player_app_set_error, plus the technical text a plain card keeps in its
    details box and in Copy details (a tool's own error line, a path). */
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
@@ -2942,6 +2947,10 @@ void player_app_content_import_progress(PlayerApp *app, bool font, int percent);
 void player_app_wizard_back(PlayerApp *app);
 void player_app_wizard_cancel(PlayerApp *app);
 void player_app_wizard_reset_extraction(PlayerApp *app);
+/* The Setup wizard refuses a picked file by name: its status line is the plain sentence alone,
+ * and the code goes to the developer log, as an error card's does. The wizard is the first-run
+ * screen, so it never shows a code. */
+void player_app_wizard_refuse(PlayerApp *app, const char *code, const char *message);
 bool player_app_wizard_take_extraction_request(PlayerApp *app);
 bool player_app_wizard_cancel_requested(const PlayerApp *app);
 void player_app_wizard_set_extraction_progress(PlayerApp *app, int percent,

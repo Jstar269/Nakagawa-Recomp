@@ -1899,6 +1899,7 @@ typedef struct {
     size_t first_row;           /* the page's first row, from 0 */
     size_t total;               /* games waiting or building */
     bool paused;                /* a build could not start: Resume goes on */
+    bool tools_cancelled;       /* the first game's build tools request was cancelled */
     bool held;                  /* the person paused it: Resume goes on */
     bool building;              /* a game builds now (it finishes while paused) */
     float logical_width;
