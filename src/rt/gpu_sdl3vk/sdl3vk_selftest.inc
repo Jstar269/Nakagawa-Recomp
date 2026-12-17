@@ -1238,7 +1238,7 @@ int sdl3vk_pause_input_selftest(void) {
     const uint64_t away_ns = away_period.end_ns - away_period.start_ns;
     PAUSE_CHECK(!sdl3vk_app_backgrounded() && away_count == 1 && away_ns > 1900000000ull &&
                 away_ns <= 2000000000ull && away_period.end_ns == left_ns + 2000000000ull &&
-                away_period.start_ns >= left_ns - 1000000000ull,
+                away_period.start_ns + 1000000000ull >= left_ns,
                 "both edges in one poll reported %u period(s), %llu ns away (want one, about 2 s, "
                 "ending at the foreground event)", away_count, (unsigned long long)away_ns);
     PAUSE_CHECK(pause_test_take_periods(NULL, 0) == 0, "the time away was reported twice");
