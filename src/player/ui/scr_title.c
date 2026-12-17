@@ -34,6 +34,7 @@
 #define TITLE_ID_INBOX_WARNING TITLE_ID(0x0000D3u)
 #define TITLE_ID_INBOX_PLAYS TITLE_ID(0x0000D4u)
 #define TITLE_ID_INBOX_REASON TITLE_ID(0x0000D5u)
+#define TITLE_ID_INBOX_FOLDER TITLE_ID(0x0000D6u)
 #define TITLE_ID_NOTE TITLE_ID(0x00000Bu)
 #define TITLE_ID_NOTE_TEXT TITLE_ID(0x00000Cu)
 #define TITLE_ID_CRUMB TITLE_ID(0x000002u)
@@ -182,6 +183,26 @@ static const char *package_state_text(PlayerUiPackageState state, NkHostKind hos
             return NK_UI_STR(TITLE_PACKAGE_RUNNING);
         case PLAYER_UI_PACKAGE_MISSING:
         default: return NK_UI_STR(TITLE_PACKAGE_NOT_READY);
+    }
+}
+
+/* The title adapter calls this only for a missing package on an import-only host. */
+void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy) {
+    title->input_note = "";
+    title->build_preflight_message = "";
+    title->build_preflight_folder = "";
+    title->primary_action_enabled = copy == NK_INBOX_READY;
+    title->primary_action = title->primary_action_enabled ? PLAYER_UI_PRIMARY_PLAY : PLAYER_UI_PRIMARY_NONE;
+    title->primary_action_label = title->primary_action_enabled
+        ? NK_UI_STR(ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY) : "";
+    switch (copy) {
+    case NK_INBOX_PENDING: title->library_status_detail = NK_UI_STR(TITLE_PACKAGE_CHECKING); break;
+    case NK_INBOX_EMPTY: title->library_status_detail = NK_UI_STR(TITLE_INBOX_EMPTY); break;
+    case NK_INBOX_NESTED: title->library_status_detail = NK_UI_STR(TITLE_INBOX_NESTED); break;
+    case NK_INBOX_MISSING_IDENTITY: title->library_status_detail = NK_UI_STR(TITLE_INBOX_IDENTITY); break;
+    case NK_INBOX_MISSING_MANIFEST: title->library_status_detail = NK_UI_STR(TITLE_INBOX_MANIFEST); break;
+    case NK_INBOX_UNAVAILABLE: title->library_status_detail = NK_UI_STR(TITLE_INBOX_UNAVAILABLE); break;
+    case NK_INBOX_READY: title->library_status_detail = NK_UI_STR(TITLE_INBOX_READY); break;
     }
 }
 
@@ -838,7 +859,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                                        : NK_UI_BUTTON_DISABLED);
                     uint32_t save_flags = NK_UI_BUTTON_LARGE |
                         (title->save_folder_enabled ? 0u : NK_UI_BUTTON_DISABLED);
-                    if (!stop_in_stall_card) {
+                    /* An empty label means there is no action on this host. */
+                    if (!stop_in_stall_card &&
+                        (title->primary_action_label == NULL || title->primary_action_label[0])) {
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, primary, primary_flags));
                         if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_PRIMARY, primary, primary_flags)) {
                             result = action(PLAYER_UI_ACTION_PRIMARY, model->title_index,
@@ -896,6 +919,13 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     }
                     nk_ui_flow_end(ui, &flow);
                 }
+            }
+            if (!player_ui_host_is_pc(model->host) && model->inbox_folder && model->inbox_folder[0]) {
+                NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+                path.wrap = true;
+                float room = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside;
+                nk_ui_text(ui, TITLE_ID_INBOX_FOLDER,
+                           nk_ui_text_break_path(ui, model->inbox_folder, &path, room), &path);
             }
             /* The Android inbox notice (#4498) sits under the action row, so PLAY stays on
                screen at rest whatever the notice says; the notice scrolls with the page. */

@@ -4460,6 +4460,16 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
     PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(PlayerLaunchWork));
     assert(app != NULL && work != NULL);
     nk_library_init(&app->library);
+    assert(strcmp(player_package_not_ready_text(NK_HOST_ANDROID),
+                  "Check that both folders copied over, then try importing again.") == 0);
+    assert(strcmp(player_package_not_ready_text(NK_HOST_WINDOWS),
+                  "This game isn't ready to start yet. Build or repair its game files, then try again.") == 0);
+    work->game_index = -1;
+    work->failed_step = PLAYER_LAUNCH_STEP_PACKAGE;
+    strcpy(work->package_error, "Package staging failed.");
+    assert(!player_app_launch_finish(app, work));
+    assert(strcmp(app->last_error.message, player_package_not_ready_text(nk_platform_host_kind())) == 0);
+    assert(strcmp(app->last_error.boundary_text, work->package_error) == 0);
     for (size_t i = 0; i < sizeof(prepare) / sizeof(prepare[0]); i++) {
         memset(work, 0, sizeof(*work));
         work->game_index = -1;
@@ -5615,6 +5625,51 @@ static NkAndroidInboxReport assert_android_inbox_probe(const char *inbox, const 
     return assert_android_inbox_probe_with(inbox, root, game, save, NULL, NULL, expected);
 }
 
+static void test_android_inbox_copy(void) {
+    const char *disc = "TEST00042";
+    char root[NK_MAX_PATH], inbox[NK_MAX_PATH + 32], path[NK_MAX_PATH + 128];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    int n = snprintf(inbox, sizeof(inbox), "%s/inbox-copy", root);
+    assert(n > 0 && (size_t)n < sizeof(inbox));
+    assert(nk_title_manifest_inspect_inbox(NULL, disc) == NK_INBOX_UNAVAILABLE);
+    assert(nk_title_manifest_inspect_inbox(inbox, disc) == NK_INBOX_UNAVAILABLE);
+    assert(nk_platform_mkdir_p_private(inbox));
+    assert(nk_title_manifest_inspect_inbox(inbox, disc) == NK_INBOX_EMPTY);
+    n = snprintf(path, sizeof(path), "%s/export/packages/TEST00042", inbox);
+    assert(n > 0 && (size_t)n < sizeof(path) && nk_platform_mkdir_p_private(path));
+    n = snprintf(path, sizeof(path), "%s/export/title-input-identities/TEST00042", inbox);
+    assert(n > 0 && (size_t)n < sizeof(path) && nk_platform_mkdir_p_private(path));
+    assert(nk_title_manifest_inspect_inbox(inbox, disc) == NK_INBOX_NESTED);
+    assert(nk_title_manifest_inspect_inbox(inbox, "TEST00043") == NK_INBOX_EMPTY);
+    assert(!nk_title_manifest_inbox_ready(inbox, disc));
+
+    char manifest[NK_MAX_PATH + 128], identity[NK_MAX_PATH + 128];
+    n = snprintf(path, sizeof(path), "%s/packages/TEST00042", inbox);
+    assert(n > 0 && (size_t)n < sizeof(path) && nk_platform_mkdir_p_private(path));
+    n = snprintf(manifest, sizeof(manifest), "%s/packages/TEST00042/completion-manifest.json", inbox);
+    assert(n > 0 && (size_t)n < sizeof(manifest));
+    write_text_file(manifest, "{}");
+    assert(nk_title_manifest_inspect_inbox(inbox, disc) == NK_INBOX_MISSING_IDENTITY);
+    assert(!nk_title_manifest_inbox_ready(inbox, disc));
+    n = snprintf(path, sizeof(path), "%s/title-input-identities/TEST00042", inbox);
+    assert(n > 0 && (size_t)n < sizeof(path) && nk_platform_mkdir_p_private(path));
+    n = snprintf(path, sizeof(path), "%s/title-input-identities/TEST00042/identity.json", inbox);
+    assert(n > 0 && (size_t)n < sizeof(path));
+    write_text_file(path, "{}");
+    assert(nk_title_manifest_inspect_inbox(inbox, disc) == NK_INBOX_MISSING_IDENTITY);
+    assert(!nk_title_manifest_inbox_ready(inbox, disc));
+    n = snprintf(identity, sizeof(identity),
+                 "%s/title-input-identities/TEST00042/title-input-identity.json", inbox);
+    assert(n > 0 && (size_t)n < sizeof(identity));
+    write_text_file(identity, "{}");
+    assert(nk_title_manifest_inspect_inbox(inbox, disc) == NK_INBOX_READY);
+    assert(nk_title_manifest_inbox_ready(inbox, disc));
+    assert(nk_remove_utf8(manifest) == 0);
+    assert(nk_title_manifest_inspect_inbox(inbox, disc) == NK_INBOX_MISSING_MANIFEST);
+    assert(!nk_title_manifest_inbox_ready(inbox, disc));
+    assert(nk_platform_remove_tree(inbox, NULL));
+}
+
 static void test_android_package_import_validates_before_publish(void) {
     const NkTitleEntry *title = NULL;
     for (int i = 0; i < nk_title_catalog_count && !title; i++) {
@@ -5672,6 +5727,18 @@ static void test_android_package_import_validates_before_publish(void) {
     snprintf(installed, sizeof(installed), "%s/packages/%s", destination, disc);
     snprintf(identity, sizeof(identity), "%s/title-input-identities/%s/title-input-identity.json",
              destination, disc);
+    /* A missing record during the copy (after the page check) fails in staging. */
+    char inbox_identity[NK_MAX_PATH + 139];
+    int length = snprintf(inbox_identity, sizeof(inbox_identity),
+                          "%s/title-input-identities/%s/title-input-identity.json", inbox, disc);
+    assert(length > 0 && (size_t)length < sizeof(inbox_identity));
+    length = snprintf(path, sizeof(path), "%s/record-in-transit", inbox);
+    assert(length > 0 && (size_t)length < sizeof(path));
+    assert(nk_rename_utf8(inbox_identity, path) == 0);
+    assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    assert(strstr(reason, "title input identity") && strstr(reason, "free space"));
+    assert(nk_rename_utf8(path, inbox_identity) == 0);
     /* The package and its completion record can otherwise agree while omitting a guest module. */
     assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
         false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
@@ -5821,9 +5888,6 @@ static void test_android_package_import_validates_before_publish(void) {
     nk_title_manifest_test_set_android_inbox_checkpoint(NULL, NULL);
 #endif
     /* A different identity record: Import keeps the library's and refuses, so no steps. */
-    char inbox_identity[NK_MAX_PATH + 96];
-    snprintf(inbox_identity, sizeof(inbox_identity),
-             "%s/title-input-identities/%s/title-input-identity.json", inbox, disc);
     char *identity_bytes = read_text_file(inbox_identity);
     assert(identity_bytes);
     append = nk_fopen_utf8(inbox_identity, "ab");
@@ -25351,6 +25415,7 @@ int main(int argc, char **argv) {
         native_test_create_root("android-generic-import");
         native_test_isolate_user_data_roots();
         test_android_generic_package_uses_its_build_manifest();
+        test_android_inbox_copy();
         test_android_package_import_validates_before_publish();
         test_android_inbox_reads_the_staged_package();
         test_android_inbox_results_hold_only_while_read();
@@ -25476,6 +25541,7 @@ int main(int argc, char **argv) {
     test_windows_block_cards_name_the_block();
     test_skipped_showcase_logs_its_reason();
     test_android_demo_packages_use_the_desktop_discovery();
+    test_android_inbox_copy();
     test_android_package_import_validates_before_publish();
     test_android_generic_package_uses_its_build_manifest();
     test_android_inbox_reads_the_staged_package();

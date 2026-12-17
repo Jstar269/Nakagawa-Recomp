@@ -12356,11 +12356,13 @@ static void test_build_for_android_dialog(void) {
               /* The dump escapes each backslash. */
               strstr(dump, "C:\\\\Nakagawa data\\\\exports\\\\android\\\\TEST00005") != NULL,
           "the result card says the package is ready and where it is");
+    CHECK(dump_says(dump, "Open Nakagawa on your phone once to create the folder. Copy the packages"),
+          "the PC tells the player to open the app before copying the folders");
     /* Wrapped text is dumped a line at a time, so the phone folder is read from
        the card's runs, joined as the person reads it. */
     CHECK(flow_case_text_holds(FLOW_PAGE_ANDROID_READY, 1280, 800, FLOW_ID_DETAILS + 3u,
                                "Android/data/io.github.jstar269.nakagawa/files/package-import/") &&
-              strstr(dump, "choose Import and") != NULL,
+              dump_says(dump, "choose Import and play."),
           "the result card says where it goes on the phone and what to choose there");
     CHECK(strstr(dump, "BUILD AGAIN") != NULL, "a built game offers Build again");
     {
@@ -13849,6 +13851,51 @@ static PlayerUiAction android_fonts_frame(NkUi *ui, const PlayerUiTitleModel *ti
     return result;
 }
 
+static void test_android_inbox_page(void) {
+    static const struct { NkInboxCopy copy; const char *words; } cases[] = {
+        {NK_INBOX_EMPTY, "Copy this game's packages and title-input-identities folders here."},
+        {NK_INBOX_NESTED, "Move packages and title-input-identities up one folder."},
+        {NK_INBOX_MISSING_IDENTITY, "Copy the title-input-identities folder again."},
+        {NK_INBOX_MISSING_MANIFEST, "Copy the packages folder again to include the missing manifest."},
+        {NK_INBOX_UNAVAILABLE, "This app can't import packages on this device."},
+        {NK_INBOX_READY, "Choose Import and play to check the copied package."},
+    };
+    static const char folder[] = "Android/data/io.github.jstar269.nakagawa/files/package-import/";
+    static char dump[CASE_DUMP_CAP];
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    NkUiTextBackend text = screen_test_text_backend();
+    config.text = &text;
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create a UI for the inbox states");
+    if (!ui) return;
+    set_test_viewport(ui, 1280, 800);
+    PlayerUiTitleModel model = {0};
+    model.host = NK_HOST_ANDROID;
+    model.logical_width = 1280.0f;
+    model.logical_height = 800.0f;
+    CHECK(!title_page_can_build_here(model.host) && title_page_can_build_here(NK_HOST_WINDOWS),
+          "only the desktop offers a build for a missing package");
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        PlayerUiTitle game = k_titles[3];
+        model.title = &game;
+        model.inbox_folder = cases[i].copy == NK_INBOX_UNAVAILABLE ? NULL : folder;
+        player_ui_title_inbox(&game, cases[i].copy);
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        const NkUiDrawList *draw = end_frame(ui);
+        CHECK(dump_frame(ui, dump, sizeof(dump)) && dump_says(dump, cases[i].words), cases[i].words);
+        CHECK(draw_text_is(draw, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x0000D6u), folder) ==
+                  (model.inbox_folder != NULL), "the inbox path is its own detail line when available");
+        bool ready = cases[i].copy == NK_INBOX_READY;
+        CHECK(!strstr(dump, "BUILD PACKAGE") && (strstr(dump, "IMPORT AND PLAY") != NULL) == ready &&
+                  game.primary_action_enabled == ready &&
+                  game.primary_action == (ready ? PLAYER_UI_PRIMARY_PLAY : PLAYER_UI_PRIMARY_NONE),
+              "only a complete copy offers Import and play, never Build package");
+    }
+    nk_ui_destroy(ui);
+}
+
 static void test_android_fonts_offer_no_psp_search(void) {
     NkUiTextBackend text = screen_test_text_backend();
     NkUiConfig config;
@@ -15257,6 +15304,7 @@ int main(int argc, char **argv) {
     test_disc_verify_line_badge_and_note();
     test_binding_labels_fit();
     test_input_chip_words();
+    test_android_inbox_page();
     test_host_words_on_android();
     test_android_fonts_offer_no_psp_search();
     test_safe_area_pixel_rect();

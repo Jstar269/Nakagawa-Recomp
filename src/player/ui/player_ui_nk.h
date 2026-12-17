@@ -6,6 +6,7 @@
 
 #include "nk_ui.h"
 #include "nk_ui_input.h"  /* NkUiPromptAction: the Controls page's binding glyphs */
+#include "../../core/nk_title_manifest.h" /* NkInboxCopy */
 #include "../../core/nk_nickname.h" /* the nickname editor's default and cap (#2197) */
 #include "../../core/nk_platform.h" /* NkHostKind: the words a screen uses for the host */
 #include "ui_keyboard.h"             /* its on-screen keyboard */
@@ -434,6 +435,13 @@ typedef struct {
        a PC. Last, so positional fixture lists stay valid. */
     bool can_build_for_android;
 } PlayerUiTitle;
+
+/* becomes package_builder_build_available_here() once that function lands */
+static inline bool title_page_can_build_here(NkHostKind host) {
+    return host != NK_HOST_ANDROID;
+}
+
+void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy);
 
 typedef struct {
     const PlayerUiTitle *titles;
@@ -1291,6 +1299,7 @@ typedef struct {
 
 typedef struct {
     const PlayerUiTitle *title;
+    const char *inbox_folder; /* The destination for a missing package. */
     /* The Android inbox notice (#4498), in drawing order; NULL lines are not drawn. */
     const char *android_inbox_state;
     const char *android_inbox_plays;

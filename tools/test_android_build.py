@@ -825,7 +825,9 @@ class AndroidAppContractTests(unittest.TestCase):
         java = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
         self.assertIn('getExternalFilesDir("package-import")', java.read_text(encoding="utf-8"))
         ui = (ROOT / "src/player/ui/player_ui_nk.c").read_text(encoding="utf-8")
-        self.assertIn("ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY", ui)
+        screen = (ROOT / "src/player/ui/scr_title.c").read_text(encoding="utf-8")
+        self.assertIn("player_ui_title_inbox(out, copy)", ui)
+        self.assertIn("ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY", screen)
         # The library opens its title card through the UI router while the player
         # state stays on the library view. Only the actual title page may probe.
         title_fill = ui.split("static PlayerUiPrimaryAction player_ui_fill_title(", 1)[1]
