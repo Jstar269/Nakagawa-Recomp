@@ -890,7 +890,9 @@ typedef struct {
    its own sentence; the developer message stays in the log. */
 const char *player_preflight_label(const PlayerPreflightCheck *check);
 const char *player_preflight_status_word(const PlayerPreflightCheck *check);
+const char *player_preflight_status_word_for_host(const PlayerPreflightCheck *check, NkHostKind host);
 const char *player_preflight_plain_message(const PlayerPreflightCheck *check);
+const char *player_preflight_plain_message_for_host(const PlayerPreflightCheck *check, NkHostKind host);
 /* True for a check that keeps the game out of the library in this version: an
    unreadable disc or an executable Nakagawa cannot use. Only these rows read as
    errors; the rest are steps for later, on a card that offers ADD TO LIBRARY. */
@@ -2941,6 +2943,8 @@ bool player_psn_package_convert(const PlayerPsnPackage *package,
  * worker once it takes the request. finish restores the view the package was
  * picked from, so the ISO is then imported exactly as a picked disc. */
 void player_app_psn_conversion_begin(PlayerApp *app, const PlayerPsnPackage *package);
+void player_app_psn_conversion_begin_for_host(PlayerApp *app, const PlayerPsnPackage *package,
+                                              NkHostKind host);
 bool player_app_psn_conversion_take_request(PlayerApp *app);
 void player_app_psn_conversion_progress(PlayerApp *app, uint64_t done_bytes,
                                         uint64_t total_bytes);

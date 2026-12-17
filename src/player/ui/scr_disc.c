@@ -115,7 +115,8 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
             lead = NK_UI_STR(DISC_CHECKING_DETAILS);
             break;
         case PLAYER_UI_DISC_SUPPORTED:
-            lead = NK_UI_STR(DISC_SUPPORTED_DETAILS);
+            lead = player_ui_host_is_pc(model->host) ? NK_UI_STR(DISC_SUPPORTED_DETAILS)
+                                                     : NK_UI_STR(DISC_SUPPORTED_DETAILS_DEVICE);
             break;
         case PLAYER_UI_DISC_UNTESTED:
             marker = "?";

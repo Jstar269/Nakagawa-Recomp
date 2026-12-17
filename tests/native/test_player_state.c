@@ -25,6 +25,7 @@
 #endif
 
 #include "player_state.h"
+#include "setup_staging.h"
 #include "player_enhanced_fixture.h"
 #include "ace.h"
 #include "iso_reader.h"
@@ -14466,6 +14467,83 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
     assert(test_remove_tree(base));
 }
 
+/* #4869: check the actual copy errors, Verify rows and conversion progress.
+   Report every changed line before failing so a bad host choice cannot mask another. */
+static bool setup_text_matches(NkHostKind host, const char *actual, const char *desktop,
+                               const char *phone) {
+    static const char *const forbidden[] = {
+        "PC", "computer", "drive", "Close other programs", "BUILD PACKAGE", "Reinstall"
+    };
+    bool android = host == NK_HOST_ANDROID;
+    bool ok = strcmp(actual, android ? phone : desktop) == 0;
+    for (size_t i = 0; android && i < sizeof(forbidden) / sizeof(forbidden[0]); ++i) {
+        if (strstr(actual, forbidden[i]) != NULL) ok = false;
+    }
+    if (!ok) fprintf(stderr, "Unexpected setup text for host %d: %s\n", (int)host, actual);
+    return ok;
+}
+
+static void test_setup_text_by_host(void) {
+    static const NkHostKind hosts[] = {NK_HOST_ANDROID, NK_HOST_WINDOWS, NK_HOST_LINUX};
+    static const char advice[] =
+        "Use Build for Android in Nakagawa on a desktop or laptop, then copy the package to this phone.";
+    PlayerApp *app = calloc(1, sizeof(*app));
+    bool ok = true;
+    assert(app != NULL);
+    for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); ++i) {
+        NkHostKind host = hosts[i];
+        PlayerPsnPackage package = {0};
+        PlayerPreflightCheck check = {0};
+        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_ERROR_IO),
+            "[STAGE_STORAGE_IO] The game's files could not be written. Check that the drive has "
+            "free space and that Nakagawa's data folder is writable, then try again.",
+            "[STAGE_STORAGE_IO] Couldn't save the game files. Check that this device has free "
+            "space and Nakagawa can write to its data folder, then try again.");
+        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_ERROR_OUT_OF_MEMORY),
+            "[STAGE_MEMORY] The computer ran out of memory while setting up the game. "
+            "Close other programs and try again.",
+            "[STAGE_MEMORY] This device ran out of memory during setup. Close other apps and try again.");
+
+        strcpy(check.code, "RUNTIME_PACKAGE");
+        check.status = PREFLIGHT_MISSING;
+        ok &= setup_text_matches(host, player_preflight_plain_message_for_host(&check, host),
+            "Not built yet. After you add the game, build it from the Library.", advice);
+        check.status = PREFLIGHT_STALE;
+        ok &= setup_text_matches(host, player_preflight_status_word_for_host(&check, host),
+                                 "Build again", "Out of date");
+        ok &= setup_text_matches(host, player_preflight_plain_message_for_host(&check, host),
+            "Built by an older version of Nakagawa. Build it again from the Library.", advice);
+        strcpy(check.code, "DATA_ROOT");
+        check.status = PREFLIGHT_MISSING;
+        ok &= setup_text_matches(host, player_preflight_plain_message_for_host(&check, host),
+            "Nakagawa checks the game's files again after you build it.",
+            "Nakagawa checks the game files again when you import the package.");
+
+        strcpy(package.title, "Sample");
+        strcpy(package.disc_id, "TEST00001");
+        strcpy(package.pbp_path, "Sample.cso");
+        package.disc_format = NK_DISC_FORMAT_CSO;
+        player_app_psn_conversion_begin_for_host(app, &package, host);
+        ok &= setup_text_matches(host, app->wizard.status_message,
+            "Reading Sample.cso, then expanding it into a plain disc image on this PC unless it "
+            "was added before. That needs as much free space as the game's .iso.",
+            "Reading Sample.cso. If the game is new, this device needs enough free space for the full .iso.");
+        package.disc_format = NK_DISC_FORMAT_NONE;
+        package.homebrew = true;
+        player_app_psn_conversion_begin_for_host(app, &package, host);
+        ok &= setup_text_matches(host, app->wizard.status_message,
+            "Adding Sample from its package as a disc image on this PC…",
+            "Adding Sample as a disc image on this device…");
+        package.homebrew = false;
+        player_app_psn_conversion_begin_for_host(app, &package, host);
+        ok &= setup_text_matches(host, app->wizard.status_message,
+            "Converting Sample (TEST00001) from its PSN package into a disc image on this PC…",
+            "Converting Sample (TEST00001) to a disc image on this device…");
+    }
+    free(app);
+    assert(ok);
+}
+
 /* A synthetic PSN package imports as its ISO: converted once into
    <data>/discs/<ID>/<ID>.iso byte for byte, with progress, a cancel that keeps
    nothing, reuse of a checked conversion, and the wizard panel returning to
@@ -25416,6 +25494,7 @@ int main(int argc, char **argv) {
 
     test_remove_moved_build_tools();
     test_versioned_user_data();
+    test_setup_text_by_host();
     test_psn_package_imports_as_its_iso();
     test_damaged_psn_package_card_has_a_badge();
     test_homebrew_package_becomes_a_private_disc();

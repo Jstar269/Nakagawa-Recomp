@@ -5,6 +5,7 @@
 #define PLAYER_UI_NK_H
 
 #include "nk_ui.h"
+#include "../../core/nk_title_manifest.h" /* NkRuntimePackageStatus */
 #include "nk_ui_input.h"  /* NkUiPromptAction: the Controls page's binding glyphs */
 #include "../../core/nk_nickname.h" /* the nickname editor's default and cap (#2197) */
 #include "../../core/nk_platform.h" /* NkHostKind: the words a screen uses for the host */
@@ -435,6 +436,10 @@ typedef struct {
     bool can_build_for_android;
 } PlayerUiTitle;
 
+/* A checked package that is missing, stale or incompatible. */
+void player_ui_package_action(PlayerUiTitle *title, NkHostKind host, NkRuntimePackageStatus status,
+                              bool import_ready, bool blocked);
+
 typedef struct {
     const PlayerUiTitle *titles;
     size_t title_count;
@@ -642,6 +647,7 @@ typedef struct {
     /* Not every PSP font is the user's own: a card that offers Add to library has one
        line pointing to Settings, PSP fonts (#4031). */
     bool fonts_hint;
+    NkHostKind host;
 } PlayerUiDiscModel;
 
 /* One server the Online play picker offers (#1139): its name, its host[:ports], where it is

@@ -1122,6 +1122,7 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
     const PlayerPreflightCheck *blocking = player_preflight_blocking_check(preflight);
     PlayerUiDiscModel model;
     memset(&model, 0, sizeof(model));
+    model.host = nk_platform_host_kind();
     switch (app->active_view) {
         case VIEW_INSPECTING: model.kind = PLAYER_UI_DISC_CHECKING; break;
         case VIEW_SUPPORTED_TITLE: model.kind = PLAYER_UI_DISC_SUPPORTED; break;
@@ -1153,7 +1154,9 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
                                                   sizeof(player->disc_profile))) {
         model.profile_details = player->disc_profile;
         if (model.kind == PLAYER_UI_DISC_SUPPORTED) {
-            model.profile_note = NK_UI_STR(ADAPTER_DISC_PROFILE_FALLBACK);
+            model.profile_note = player_ui_host_is_pc(model.host)
+                ? NK_UI_STR(ADAPTER_DISC_PROFILE_FALLBACK)
+                : NK_UI_STR(ADAPTER_DISC_PROFILE_FALLBACK_DEVICE);
         }
     }
     if (model.kind != PLAYER_UI_DISC_CHECKING) {
@@ -4469,11 +4472,14 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     } else {
         out->package_state = PLAYER_UI_PACKAGE_MISSING;
     }
+    NkHostKind host = nk_platform_host_kind();
+    bool pc = player_ui_host_is_pc(host);
     bool android_import_ready = package_status == NK_RUNTIME_PACKAGE_MISSING &&
         !checking && !check_failed && !starting && !running &&
         on_title_page &&
         index == app->selected_game_index && player_app_android_package_available(app, game);
-    build_blocker = (package_ready || checking || check_failed || starting || running || android_import_ready)
+    build_blocker = (!pc || package_ready || checking || check_failed || starting || running ||
+                     android_import_ready)
         ? NULL : player_app_package_build_preflight_blocker(app, index);
     out->build_preflight_message = build_blocker
         ? player_preflight_plain_message(build_blocker) : "";
@@ -4487,7 +4493,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
        disc (#295). The title screen shows this only while the package still
        needs it. */
     out->input_note =
-        !android_import_ready && game->executable_eboot_kind == NK_ISO_EXEC_PSP_ENCRYPTED &&
+        pc && !android_import_ready && game->executable_eboot_kind == NK_ISO_EXEC_PSP_ENCRYPTED &&
         game->executable_selection == NK_ISO_EXEC_SELECTION_NONE
             ? NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY)
             : "";
@@ -4512,7 +4518,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
        plays, and the cards say what a rebuild would do, that it is queued or
        running, or that its disc is missing. */
     PlayerRebuildCard rebuild;
-    bool older = !starting && !running && player_app_rebuild_card(app, game, &rebuild);
+    bool older = pc && !starting && !running && player_app_rebuild_card(app, game, &rebuild);
     out->rebuild_offered = false;
     if (older) {
         bool queued = !rebuild.rebuilding && rebuild.queue_place > 0;
@@ -4646,28 +4652,15 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         primary = PLAYER_UI_PRIMARY_RETRY_PACKAGE_CHECK;
     } else if (checking || package_status == NK_RUNTIME_PACKAGE_UNKNOWN) {
         out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_CHECKING_PACKAGE);
-    } else if (package_status == NK_RUNTIME_PACKAGE_STALE) {
-        out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_REBUILD_PACKAGE);
-        if (!build_blocker) {
-            out->primary_action_enabled = true;
-            primary = PLAYER_UI_PRIMARY_BUILD;
+    } else if (package_status == NK_RUNTIME_PACKAGE_STALE ||
+               package_status == NK_RUNTIME_PACKAGE_MISSING ||
+               package_status == NK_RUNTIME_PACKAGE_INCOMPATIBLE) {
+        player_ui_package_action(out, host, package_status, android_import_ready, build_blocker != NULL);
+        primary = out->primary_action;
+        if (package_status == NK_RUNTIME_PACKAGE_INCOMPATIBLE) {
+            (void)player_incompatible_reason_line(reason, player->status_text[index],
+                                                  sizeof(player->status_text[index]));
         }
-    } else if (package_status == NK_RUNTIME_PACKAGE_MISSING) {
-        out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_BUILD_PACKAGE);
-        if (android_import_ready) {
-            out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY);
-            out->primary_action_enabled = true;
-            primary = PLAYER_UI_PRIMARY_PLAY;
-        } else if (!build_blocker) {
-            out->primary_action_enabled = true;
-            primary = PLAYER_UI_PRIMARY_BUILD;
-        }
-    } else if (package_status == NK_RUNTIME_PACKAGE_INCOMPATIBLE) {
-        out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_REBUILD_PACKAGE);
-        out->primary_action_enabled = true;
-        primary = PLAYER_UI_PRIMARY_REBUILD;
-        (void)player_incompatible_reason_line(reason, player->status_text[index],
-                                              sizeof(player->status_text[index]));
     } else if (game->assets_staged) {
         out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_RUNTIME_REQUIRED);
     } else {

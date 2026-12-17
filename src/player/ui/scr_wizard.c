@@ -270,7 +270,8 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             tone = theme->error;
         }
         if (model->extracting && model->converting_package) {
-            note = NK_UI_STR(WIZARD_DISC_CONVERTING_NOTE);
+            note = pc ? NK_UI_STR(WIZARD_DISC_CONVERTING_NOTE)
+                      : NK_UI_STR(WIZARD_DISC_CONVERTING_NOTE_DEVICE);
         } else if (model->extracting) {
             note = NK_UI_STR(WIZARD_DISC_COPYING_NOTE);
         } else if (model->extraction_failed && model->extraction_error != NULL &&
@@ -285,7 +286,8 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             note = NK_UI_STR(WIZARD_DISC_BLOCKED_NOTE);
             note_tone = theme->error;
         } else if (model->recorded) {
-            note = NK_UI_STR(WIZARD_DISC_RECORDED_NOTE);
+            note = pc ? NK_UI_STR(WIZARD_DISC_RECORDED_NOTE)
+                      : NK_UI_STR(DISC_SUPPORTED_DETAILS_DEVICE);
         } else if (model->experimental) {
             note = NK_UI_STR(WIZARD_DISC_EXPERIMENTAL_NOTE);
             note_tone = theme->warning;
@@ -525,7 +527,8 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
         };
         if (!model->runtime_ready) buttons[0].label = NK_UI_STR(WIZARD_SAVE_TO_LIBRARY);
         wizard_text(ui, 0u, model->runtime_ready ? NK_UI_STR(WIZARD_READY_TO_PLAY)
-                                                 : NK_UI_STR(WIZARD_FILES_STAGED_TITLE),
+                            : pc ? NK_UI_STR(WIZARD_FILES_STAGED_TITLE)
+                                 : NK_UI_STR(WIZARD_DISC_BADGE_STAGED),
                     NK_UI_TYPE_TITLE_XL, theme->paper);
         if (scr_wizard_box_begin(ui, model->runtime_ready ? theme->ready : theme->warning)) {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
@@ -551,7 +554,8 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             wizard_text(ui, 3u,
                         model->runtime_ready
                             ? NK_UI_STR(WIZARD_READY_NOTE)
-                            : NK_UI_STR(WIZARD_FILES_STAGED_NOTE),
+                            : pc ? NK_UI_STR(WIZARD_FILES_STAGED_NOTE)
+                                 : NK_UI_STR(SHARED_PACKAGE_TO_PHONE),
                         NK_UI_TYPE_BODY_S, theme->muted);
             nk_ui_end_container(ui);
         }

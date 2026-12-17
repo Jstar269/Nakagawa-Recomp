@@ -167,6 +167,32 @@ static uint32_t tier_rgba(const NkUiTheme *theme, PlayerUiTier tier) {
     }
 }
 
+void player_ui_package_action(PlayerUiTitle *title, NkHostKind host, NkRuntimePackageStatus status,
+                              bool import_ready, bool blocked) {
+    title->primary_action = PLAYER_UI_PRIMARY_NONE;
+    if (status == NK_RUNTIME_PACKAGE_MISSING && import_ready) {
+        title->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY);
+        title->primary_action = PLAYER_UI_PRIMARY_PLAY;
+    } else if (!player_ui_host_is_pc(host)) {
+        title->primary_action_label = "";
+        /* Keep any diagnostic on the package card. Without one the card
+           already shows the transfer instructions as its default sentence. */
+        if (title->library_status_detail && title->library_status_detail[0]) {
+            title->input_note = NK_UI_STR(SHARED_PACKAGE_TO_PHONE);
+        }
+    } else {
+        title->primary_action_label = status == NK_RUNTIME_PACKAGE_MISSING
+            ? NK_UI_STR(ADAPTER_TITLE_ACTION_BUILD_PACKAGE)
+            : NK_UI_STR(ADAPTER_TITLE_ACTION_REBUILD_PACKAGE);
+        if (status == NK_RUNTIME_PACKAGE_INCOMPATIBLE) {
+            title->primary_action = PLAYER_UI_PRIMARY_REBUILD;
+        } else if (!blocked) {
+            title->primary_action = PLAYER_UI_PRIMARY_BUILD;
+        }
+    }
+    title->primary_action_enabled = title->primary_action != PLAYER_UI_PRIMARY_NONE;
+}
+
 /* The package card's sentence for each package state (#1297). */
 static const char *package_state_text(PlayerUiPackageState state, NkHostKind host) {
     switch (state) {
@@ -179,9 +205,12 @@ static const char *package_state_text(PlayerUiPackageState state, NkHostKind hos
         case PLAYER_UI_PACKAGE_STARTING:
             return NK_UI_STR(TITLE_PACKAGE_STARTING);
         case PLAYER_UI_PACKAGE_RUNNING:
-            return NK_UI_STR(TITLE_PACKAGE_RUNNING);
+            return player_ui_host_is_pc(host) ? NK_UI_STR(TITLE_PACKAGE_RUNNING)
+                                              : NK_UI_STR(TITLE_PACKAGE_RUNNING_DEVICE);
         case PLAYER_UI_PACKAGE_MISSING:
-        default: return NK_UI_STR(TITLE_PACKAGE_NOT_READY);
+        default:
+            return player_ui_host_is_pc(host) ? NK_UI_STR(TITLE_PACKAGE_NOT_READY)
+                                              : NK_UI_STR(SHARED_PACKAGE_TO_PHONE);
     }
 }
 
@@ -664,8 +693,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                          : safe_text(title->library_status_detail, state_text),
                                     NK_UI_TYPE_BODY_S, theme->muted);
                 }
-                /* The decrypted-files note belongs to the steps that need those
-                   files: a built, starting or running package has them (#1297). */
+                /* Instructions for supplying a package or decrypted files are
+                   only relevant while the package is not ready. */
                 if (title->input_note != NULL && title->input_note[0] != '\0' &&
                     (title->package_state == PLAYER_UI_PACKAGE_MISSING ||
                      title->package_state == PLAYER_UI_PACKAGE_CHECKING ||
@@ -838,7 +867,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                                        : NK_UI_BUTTON_DISABLED);
                     uint32_t save_flags = NK_UI_BUTTON_LARGE |
                         (title->save_folder_enabled ? 0u : NK_UI_BUTTON_DISABLED);
-                    if (!stop_in_stall_card) {
+                    /* An empty label means there is no action on this host. */
+                    if (!stop_in_stall_card &&
+                        (title->primary_action_label == NULL || title->primary_action_label[0])) {
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, primary, primary_flags));
                         if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_PRIMARY, primary, primary_flags)) {
                             result = action(PLAYER_UI_ACTION_PRIMARY, model->title_index,
