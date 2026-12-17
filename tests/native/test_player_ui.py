@@ -10619,8 +10619,9 @@ class NativePlayerUiTests(unittest.TestCase):
         an APK: Choose APK keeps the focus and the log names the dropped reply.
         Failing before: any APK reply filled whichever dialog was open, and Build took the focus."""
         apk = str(ROOT / "build" / "synthetic-late-nakagawa.apk")
+        # As the test above: Down passes Fonts and Play mode to Build for Android.
         to_android = ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300",
-                      "KEY_DOWN", "WAIT_MS=80", "KEY_DOWN", "WAIT_MS=80")
+                      *self.DOWN_PAST_FONTS, "KEY_DOWN", "WAIT_MS=80")
         run = self.run_player(
             "library", (*to_android, "KEY_RETURN", "WAIT_MS=200",  # the dialog opens
                         "KEY_RETURN", "WAIT_MS=200",               # Choose APK: no answer yet
