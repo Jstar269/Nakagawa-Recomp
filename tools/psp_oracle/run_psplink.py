@@ -328,6 +328,9 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     # teardown worker 30 s. Stopping it earlier would leave the net modules loaded and the ad hoc
     # control library initialized.
     "hle-adhocctl-switch": 240,
+    # hle-adhoc-pdp ends itself: its watchdogs allow the measuring worker 90 s and the teardown
+    # worker 30 s; stopping it earlier would leave its sockets open and the net modules loaded.
+    "hle-adhoc-pdp": 240,
 }
 
 

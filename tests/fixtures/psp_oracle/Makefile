@@ -257,6 +257,9 @@ CASE_ID = 191
 # 204: #4084's ad hoc control calls with the WLAN switch in the position the run finds it.
 else ifeq ($(CASE),hle-adhocctl-switch)
 CASE_ID = 204
+# 207: #4740's lone-console ad hoc PDP sockets: arguments, loopback, receive buffer and lengths.
+else ifeq ($(CASE),hle-adhoc-pdp)
+CASE_ID = 207
 # 162: #1380's flash0:/ms0:/disc0: seek cells and sceIoIoctl file commands (probe_hle_measure.c).
 else ifeq ($(CASE),hle-io-seek)
 CASE_ID = 162
@@ -754,6 +757,9 @@ OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(
 else ifeq ($(CASE),hle-adhocctl-switch)
 TARGET = $(BUILD_DIR)/hle_adhocctl_switch
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
+else ifeq ($(CASE),hle-adhoc-pdp)
+TARGET = $(BUILD_DIR)/hle_adhoc_pdp
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
 else ifeq ($(CASE),hle-io-seek)
 TARGET = $(BUILD_DIR)/hle_io_seek
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
@@ -1223,6 +1229,21 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNet=0x39AF39A6,0x281928A9
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetAdhoc=0xE1D621D7,0xA62C6F57
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetAdhocctl=0xE26F226E,0x9D689E13,0x20B317A0,0x6402490B,0x75ECD386,0xEC0635C1,0x0AD043ED,0x08FFF7A0,0x34401D65,0x81AEE1BE
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetApctl --forbid-library sceNetAdhocMatching
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetResolver --forbid-library sceHttp --forbid-library sceSsl
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser --forbid-library sceOpenPSID
+endif
+# hle-adhoc-pdp (207): case 204's set plus sceNetGetLocalEtherAddr and, from sceNetAdhoc, the PDP
+# Create, Delete, Send, Recv and GetPdpStat calls. The WLAN MAC call (sceWlanGetEtherAddr), PTP,
+# game mode, matching, access point, resolver, HTTP, registry and dialog calls cannot be linked.
+ifeq ($(CASE),hle-adhoc-pdp)
+LIBS += -lpspnet_adhocctl -lpspnet_adhoc -lpspwlan
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x1579A159,0x64D50C56
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceWlanDrv=0xD7763699,0x93440B11
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNet=0x39AF39A6,0x281928A9,0x0BF0A3AE
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetAdhoc=0xE1D621D7,0xA62C6F57,0x6F92741B,0x7F27BB5E,0xABED3790,0xDFE53E03,0xC7C1FC57
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetAdhocctl=0xE26F226E,0x9D689E13,0x20B317A0,0x6402490B,0x75ECD386,0xEC0635C1,0x34401D65
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetApctl --forbid-library sceNetAdhocMatching
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetResolver --forbid-library sceHttp --forbid-library sceSsl
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser --forbid-library sceOpenPSID

@@ -7310,6 +7310,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #4084: rows written through k_hle_sw_rows; HleAdhocctlSwitchProbeTests checks them.
         ("hle-adhocctl-switch", 204, "hle_adhocctl_switch", "hle_utility_imports.S",
          "HLE_CASE_ADHOCCTL_SWITCH", "PSP-HLE-ADHOCCTL-SWITCH-001"),
+        # #4740: rows written through k_hle_pdp_rows; HleAdhocPdpProbeTests checks them.
+        ("hle-adhoc-pdp", 207, "hle_adhoc_pdp", "hle_utility_imports.S",
+         "HLE_CASE_ADHOC_PDP", "PSP-HLE-ADHOC-PDP-001"),
         # #279: 102 records named in a literal table, k_hle_arest_names.
         ("hle-audio-rest", 159, "hle_audio_rest", None,
          "HLE_CASE_AUDIO_REST", "PSP-HLE-AUDIO-REST-001"),
@@ -7493,6 +7496,11 @@ class HleMeasureProbeTests(unittest.TestCase):
             "sceUtilityLoadNetModule": 0x1579A159,
             "sceUtilityUnloadNetModule": 0x64D50C56,
         },
+        # hle-adhoc-pdp: the same net module pair and no dialog call.
+        ("hle_utility_imports.S", 207): {
+            "sceUtilityLoadNetModule": 0x1579A159,
+            "sceUtilityUnloadNetModule": 0x64D50C56,
+        },
     }
     # Calls supplied by the SDK's default IO/audio libraries, not by the hand-written
     # ThreadMan import block. Libc and CRT helpers are not sce-prefixed.
@@ -7530,6 +7538,10 @@ class HleMeasureProbeTests(unittest.TestCase):
         "sceNetAdhocctlCreate", "sceNetAdhocctlConnect", "sceNetAdhocctlScan",
         "sceNetAdhocctlDisconnect", "sceNetAdhocctlGetScanInfo",
         "sceWlanGetSwitchState", "sceWlanDevIsPowerOn",
+        # hle-adhoc-pdp: the local address and the PDP calls, linked from -lpspnet and
+        # -lpspnet_adhoc and pinned by the Makefile's --exact-library gates.
+        "sceNetGetLocalEtherAddr", "sceNetAdhocPdpCreate", "sceNetAdhocPdpDelete",
+        "sceNetAdhocPdpSend", "sceNetAdhocPdpRecv", "sceNetAdhocGetPdpStat",
     })
     MEASURED_CALL_RE = re.compile(
         r"\b(sceKernel(?:ReferSystemStatus|ReferFplStatus|CreateFpl|TryAllocateFpl|FreeFpl|"
@@ -7757,14 +7769,14 @@ class HleMeasureProbeTests(unittest.TestCase):
         hle-sysparam can import no savedata call."""
         block = "hle_utility_imports.S"
         self.assertEqual(re.findall(r"^#if PSP_ORACLE_CASE == (\d+)$", self._block_text(block),
-                                    re.MULTILINE), ["104", "180", "140", "161", "166", "189", "190", "191", "204"])
+                                    re.MULTILINE), ["104", "180", "140", "161", "166", "189", "190", "191", "204", "207"])
         self.assertIn("#define HLE_CASE_SAVEDATA_GETSIZE 104\n", self.probe)
         self.assertIn("else ifeq ($(CASE),hle-savedata-getsize)\nCASE_ID = 104\n", self.makefile)
         users = [(case, case_id) for case, case_id, _stem, linked, _macro, _test
                  in self.ALL_FAMILIES if linked == block]
         self.assertEqual(users, [("hle-sysparam", 95), ("hle-savedata-getsize", 104),
                                  ("hle-utility-none", 140), ("hle-adhocctl-switch", 204),
-                                 ("hle-savedata-nodata", 180),
+                                 ("hle-adhoc-pdp", 207), ("hle-savedata-nodata", 180),
                                  ("hle-utility-dialogs", 161),
                                  ("hle-utility-netconf-sharing", 166),
                                  ("hle-utility-attended-netconf", 189),
@@ -7898,6 +7910,13 @@ class HleMeasureProbeTests(unittest.TestCase):
         it_st_start = probe.index("static uint32_t it_st(void)")
         it_st_lines = (probe.count("\n", 0, it_st_start),
                        probe.count("\n", 0, probe.index("\n}\n", it_st_start)))
+        # hle-adhoc-pdp's send and receive helpers: a host0 write between two sends of a burst
+        # would change what the burst measures, so each caller writes its cell's step first.
+        pdp_start = probe.index("static int hle_pdp_send(int id, uint16_t port, uint32_t len)")
+        pdp_end = probe.index("\n}\n", probe.index("static int hle_pdp_recv(", pdp_start))
+        for writer in ("hle_step(", "hle_write(", "hle_record(", "hle_skip("):
+            self.assertNotIn(writer, probe[pdp_start:pdp_end])
+        pdp_lines = (probe.count("\n", 0, pdp_start), probe.count("\n", 0, pdp_end))
         checked = 0
         unstepped: list[str] = []
         for index, line in enumerate(lines):
@@ -7905,6 +7924,8 @@ class HleMeasureProbeTests(unittest.TestCase):
                 continue
             if self.PROTOTYPE_LINE_RE.fullmatch(line):
                 continue  # a whole-line prototype, not a call
+            if pdp_lines[0] <= index <= pdp_lines[1]:
+                continue  # called only after its cell's step (above)
             if callback_lines[0] <= index <= callback_lines[1] and callback_clock_line in line:
                 continue  # the callback samples time; host logging is unsafe there
             if arest_lines[0] <= index <= arest_lines[1]:
@@ -18034,6 +18055,446 @@ int main(int argc, char **argv)
         self.assertEqual(record["evidence_cases"], record["case_ids"])
         self.assertEqual(record["case_ids"][:-1],
                          [row for row, _ in parse_golden.HLE_ADHOCCTL_SWITCH_ROWS])
+
+
+_ADHOC_PDP_HOST_STUBS = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef unsigned SceSize;
+typedef unsigned SceUInt;
+typedef int SceUID;
+typedef int (*SceKernelThreadEntry)(SceSize, void *);
+struct productStruct { int type; char product[9]; };
+typedef struct pdpStatStruct {
+    struct pdpStatStruct *next;
+    int pdpId;
+    unsigned char mac[6];
+    unsigned short port;
+    unsigned int rcvdData;
+} pdpStatStruct;
+#define THREAD_ATTR_USER 1
+#define PSP_NET_MODULE_COMMON 1
+#define PSP_NET_MODULE_ADHOC 2
+#define HLE_MAX_WORDS 24u
+#define HLE_SENTINEL 0xA5A5A5A5u
+
+static int worker, worker_active;
+static const char *scenario;
+static SceKernelThreadEntry entry;
+/* GCC's builtin pair: MinGW's SEH-unwinding longjmp faults at -O2 through these frames. */
+static void *watchdog[5];
+static unsigned remaining_us, now;
+/* A MAC the rows must never carry. */
+static const unsigned char k_mac[6] = {0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc};
+
+static void work(unsigned us)
+{
+    if (us > remaining_us) __builtin_longjmp(watchdog, 1);
+    remaining_us -= us;
+    now += us;
+}
+static int sceKernelCreateThread(const char *name, SceKernelThreadEntry fn, int priority,
+                                 int stack, int attr, void *options)
+{
+    (void)name; (void)priority; (void)stack; (void)attr; (void)options;
+    entry = fn;
+    return ++worker;
+}
+static int sceKernelStartThread(int id, int size, void *arg)
+{
+    (void)id; (void)size; (void)arg;
+    return 0;
+}
+static int sceKernelWaitThreadEnd(int id, unsigned *timeout)
+{
+    (void)id;
+    remaining_us = *timeout;
+    worker_active = 1;
+    if (__builtin_setjmp(watchdog) != 0) {
+        worker_active = 0;
+        return -1;
+    }
+    const int rc = entry(0, NULL);
+    worker_active = 0;
+    return rc;
+}
+static int sceKernelDeleteThread(int id) { (void)id; return 0; }
+static int sceKernelTerminateDeleteThread(int id) { printf("terminated %d\n", id); return 0; }
+static uint32_t sceKernelGetSystemTimeLow(void) { return now; }
+static int sceDisplayWaitVblankStart(void) { work(16666u); return 0; }
+static int sceWlanGetSwitchState(void) { return 1; }
+static int sceWlanDevIsPowerOn(void)
+{
+    if (worker == 2 && strcmp(scenario, "teardown-timeout") == 0) __builtin_longjmp(watchdog, 1);
+    return 0;
+}
+static void hle_step(const char *step) { (void)step; }
+static void hle_record(const char *id, const char *status, uint32_t result,
+                       const uint32_t *out, uint32_t count)
+{
+    printf("row %s %s %08x", id, status ? status : "(null)", (unsigned)result);
+    for (uint32_t i = 0; i < count; i++) printf(" %08x", (unsigned)out[i]);
+    putchar('\n');
+}
+static int sceUtilityLoadNetModule(int id)
+{
+    return id == PSP_NET_MODULE_ADHOC && strcmp(scenario, "failed-load") == 0 ? -1 : 0;
+}
+static int sceUtilityUnloadNetModule(int id) { (void)id; return 0; }
+static int sceNetInit(int a, int b, int c, int d, int e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return 0;
+}
+static int sceNetTerm(void) { return 0; }
+static int sceNetAdhocInit(void) { return 0; }
+static int sceNetAdhocTerm(void) { return 0; }
+static void (*handler)(int, int, void *);
+static int sceNetAdhocctlInit(int a, int b, struct productStruct *p)
+{
+    (void)a; (void)b; (void)p;
+    return 0;
+}
+static int sceNetAdhocctlTerm(void) { return 0; }
+static int sceNetAdhocctlAddHandler(void (*fn)(int, int, void *), void *arg)
+{
+    (void)arg;
+    handler = fn;
+    return 3;
+}
+static int sceNetAdhocctlDelHandler(int id) { (void)id; return 0; }
+static int ctl_state;
+static int sceNetAdhocctlGetState(int *state) { *state = ctl_state; return 0; }
+static int sceNetAdhocctlCreate(const char *name)
+{
+    (void)name;
+    ctl_state = 1;
+    handler(1, 0, NULL);
+    return 0;
+}
+static int sceNetAdhocctlDisconnect(void)
+{
+    ctl_state = 0;
+    handler(2, 0, NULL);
+    return 0;
+}
+static int sceNetGetLocalEtherAddr(unsigned char *mac) { memcpy(mac, k_mac, 6); return 0; }
+
+/* The runtime's PDP rules as hle_network.c states them (PPSSPP-derived): a datagram to the
+   console's own address is delivered at once; a socket holds datagrams while their payload
+   bytes fit its buffer size and it has fewer than 64; a later one is dropped and the send
+   still returns 0; a receive shorter than the datagram answers NOT_ENOUGH_SPACE with the
+   length and keeps it. Scenario no-loopback delivers nothing. */
+typedef struct { int used; unsigned port; unsigned bufsize; unsigned count, bytes;
+                 unsigned head; unsigned len[64]; unsigned char data[64][1500];
+                 unsigned short sport[64]; } Sock;
+static Sock socks[8];
+static unsigned next_port = 0x1000u;
+static int sceNetAdhocPdpCreate(unsigned char *mac, unsigned short port, unsigned int bufsize,
+                                int flag)
+{
+    static const unsigned char zero[6];
+    if (flag != 0) return (int)0x80410711u;
+    if (memcmp(mac, zero, 6) == 0 || (mac[0] & 1u)) return (int)0x80410702u;
+    if (port == 0) port = (unsigned short)next_port++;
+    for (int i = 1; i < 8; i++)
+        if (socks[i].used && socks[i].port == port) return (int)0x8041070au;
+    for (int i = 1; i < 8; i++) {
+        if (!socks[i].used) {
+            memset(&socks[i], 0, sizeof(socks[i]));
+            socks[i].used = 1;
+            socks[i].port = port;
+            socks[i].bufsize = bufsize ? bufsize : 1444u;
+            return i;
+        }
+    }
+    return (int)0x8041070fu;
+}
+static int sceNetAdhocPdpDelete(int id, int flag)
+{
+    (void)flag;
+    if (id <= 0 || id >= 8 || !socks[id].used) return (int)0x80410708u;
+    socks[id].used = 0;
+    return 0;
+}
+static int sceNetAdhocPdpSend(int id, unsigned char *dest, unsigned short port, void *data,
+                              unsigned int len, unsigned int timeout, int nonblock)
+{
+    (void)timeout;
+    if (nonblock != 1) __builtin_longjmp(watchdog, 1);
+    if (id <= 0 || id >= 8 || !socks[id].used) return (int)0x80410708u;
+    if (port == 0) return (int)0x80410703u;
+    if (len > 65523u) return (int)0x80410705u;
+    if (memcmp(dest, k_mac, 6) != 0) return (int)0x80410702u;
+    if (strcmp(scenario, "no-loopback") == 0) return 0;
+    for (int i = 1; i < 8; i++) {
+        Sock *s = &socks[i];
+        if (!s->used || s->port != port) continue;
+        if (s->bytes + len > s->bufsize || s->count >= 64u) return 0;
+        const unsigned slot = (s->head + s->count) % 64u;
+        s->len[slot] = len;
+        s->sport[slot] = (unsigned short)socks[id].port;
+        memcpy(s->data[slot], data, len < 1500u ? len : 1500u);
+        s->count++;
+        s->bytes += len;
+        return 0;
+    }
+    return 0;
+}
+static int sceNetAdhocPdpRecv(int id, unsigned char *src, unsigned short *port, void *data,
+                              void *length, unsigned int timeout, int nonblock)
+{
+    (void)timeout;
+    if (nonblock != 1 || strcmp(scenario, "recv-hang") == 0) __builtin_longjmp(watchdog, 1);
+    if (id <= 0 || id >= 8 || !socks[id].used) return (int)0x80410708u;
+    Sock *s = &socks[id];
+    int *len = (int *)length;
+    if (s->count == 0) return (int)0x80410709u;
+    const unsigned got = s->len[s->head];
+    if ((unsigned)*len < got) { *len = (int)got; return (int)0x80400706u; }
+    memcpy(src, k_mac, 6);
+    *port = s->sport[s->head];
+    memcpy(data, s->data[s->head], got);
+    *len = (int)got;
+    s->bytes -= got;
+    s->count--;
+    s->head = (s->head + 1u) % 64u;
+    return 0;
+}
+static int sceNetAdhocGetPdpStat(int *size, pdpStatStruct *stat)
+{
+    int n = 0;
+    for (int i = 1; i < 8 && (n + 1) * (int)sizeof(*stat) <= *size; i++) {
+        if (!socks[i].used) continue;
+        memset(&stat[n], 0, sizeof(stat[n]));
+        stat[n].pdpId = i;
+        memcpy(stat[n].mac, k_mac, 6);
+        stat[n].port = (unsigned short)socks[i].port;
+        stat[n].rcvdData = socks[i].bytes;
+        n++;
+    }
+    *size = n * (int)sizeof(*stat);
+    return 0;
+}
+"""
+
+
+class HleAdhocPdpProbeTests(unittest.TestCase):
+    """CASE=hle-adhoc-pdp (207, PSP-HLE-ADHOC-PDP-001): #4740's lone-console PDP sockets. It
+    runs with nobody at the console, so every wait is bounded, the calls run on a worker the
+    main thread can end, the teardown runs either way and deletes what the run holds, no MAC
+    byte reaches a row, and every datagram goes to the console's own address."""
+
+    probe: ClassVar[str]
+    makefile: ClassVar[str]
+    imports: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.probe = probe_source(fixture / "probe_hle_measure.c")
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.imports = (fixture / "hle_utility_imports.S").read_text(encoding="utf-8")
+        cls.section = cls.probe[cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_ADHOC_PDP\n\n"):
+                                cls.probe.index("#endif /* HLE_CASE_ADHOC_PDP */")]
+
+    def _function(self, signature: str) -> str:
+        body = self.section[self.section.index(signature):]
+        return body[:body.index("\n}\n")]
+
+    def _run_host(self, scenarios: tuple[str, ...]) -> dict[str, list[str]]:
+        compiler = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
+        if compiler is None:
+            self.skipTest("TOOLCHAIN_MISSING: no host C compiler for the PDP probe")
+        case = re.sub(r"^#include <[^>]+>\n", "", self.section.split("\n", 1)[1],
+                      flags=re.MULTILINE)
+        main = r"""
+int main(int argc, char **argv)
+{
+    if (argc != 2) return 2;
+    scenario = argv[1];
+    const int ok = hle_run();
+    printf("complete %d\n", ok);
+    return 0;
+}
+"""
+        out: dict[str, list[str]] = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "adhoc_pdp.c"
+            exe = source.with_suffix(".exe")
+            source.write_text(_ADHOC_PDP_HOST_STUBS + case + main, encoding="utf-8")
+            build = subprocess.run(
+                [compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(source), "-o", str(exe)], capture_output=True, text=True, check=False, timeout=60)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            for scenario in scenarios:
+                result = subprocess.run([str(exe), scenario], capture_output=True, text=True,
+                                        check=False, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                out[scenario] = result.stdout.splitlines()
+        return out
+
+    def test_host_model_rows_and_watchdogs(self) -> None:
+        runs = self._run_host(("normal", "no-loopback", "failed-load", "recv-hang",
+                               "teardown-timeout"))
+        mac_parts = {"123456", "345678", "56789a", "789abc", "563412", "785634", "9a7856",
+                     "bc9a78"}
+        names = [name for name, _ in parse_golden.HLE_ADHOC_PDP_ROWS]
+        for scenario, lines in runs.items():
+            with self.subTest(scenario=scenario):
+                rows = {line.split()[1]: line.split()[2:] for line in lines
+                        if line.startswith("row ")}
+                order = [line.split()[1] for line in lines if line.startswith("row ")]
+                self.assertEqual(order, names)
+                self.assertEqual({name: len(rows[name]) - 2 for name in names},
+                                 dict(parse_golden.HLE_ADHOC_PDP_ROWS))
+                for name in names:
+                    for word in rows[name][1:]:
+                        self.assertFalse(any(part in word for part in mac_parts),
+                                         (scenario, name, word))
+        normal = {line.split()[1]: line.split()[2:] for line in runs["normal"]
+                  if line.startswith("row ")}
+        hexes = lambda row: [int(word, 16) for word in normal[row][2:]]  # noqa: E731
+        self.assertTrue(all(normal[name][0] == "PASS" for name in names))
+        self.assertEqual(hexes("pdp-mac"), [0, 1])
+        args = hexes("pdp-create-args")
+        self.assertEqual(args[0:2], [0x80410702, 0xA5A5A5A5])
+        self.assertEqual(args[8:10], [0x80410711, 0xA5A5A5A5])
+        self.assertEqual([args[3], args[5], args[7]], [0, 0, 0])
+        self.assertEqual(hexes("pdp-sockets")[2:4], [0x8041070A, 0xA5A5A5A5])
+        for row in ("pdp-self-nogroup", "pdp-self-group"):
+            self.assertEqual(hexes(row), [0, 0, 0, 100, 0x4E02, 1, 1, 100, 0])
+        # The runtime's model: payload bytes against the buffer size, at most 64, newest dropped.
+        for row, held, first, last, rcvd in (("pdp-buf-1024x200", 5, 0, 4, 1000),
+                                             ("pdp-buf-400x200", 2, 0, 1, 400),
+                                             ("pdp-buf-1024x4", 64, 0, 63, 256),
+                                             ("pdp-buf-128x200", 0, 0xA5A5A5A5,
+                                              0xA5A5A5A5, 0)):
+            words = hexes(row)
+            self.assertEqual(words[1:4], [words[1], 0, words[1]])
+            self.assertEqual(words[4:12], [0, rcvd, held, first, last, 1, 0x80410709, 0], row)
+        self.assertEqual(hexes("pdp-recv-short"), [0x80400706, 200, 0, 200, 1, 0x80410709])
+        self.assertEqual(hexes("pdp-send-len"), [0, 0, 0, 0x80410703, 3, 1445])
+        self.assertEqual(hexes("pdp-term")[1:3], [0, 0])
+        self.assertEqual(normal["pdp-watchdog"][0], "PASS")
+        self.assertEqual(runs["normal"][-1], "complete 1")
+        quiet = {line.split()[1]: line.split()[2:] for line in runs["no-loopback"]
+                 if line.startswith("row ")}
+        for name in names[10:15]:
+            self.assertEqual(quiet[name][:2], ["SKIP", "00000003"])
+        self.assertEqual(quiet["pdp-send-len"][0], "PASS")
+        failed = {line.split()[1]: line.split()[2:] for line in runs["failed-load"]
+                  if line.startswith("row ")}
+        for name in names[2:17]:
+            self.assertEqual(failed[name][:2], ["SKIP", "00000001"])
+        self.assertEqual(failed["pdp-term"][2:], ["a5a5a5a5"] * 8 + ["00000000"])
+        hang = {line.split()[1]: line.split()[2:] for line in runs["recv-hang"]
+                if line.startswith("row ")}
+        self.assertIn("terminated 1", runs["recv-hang"])
+        for name in names[7:17]:
+            self.assertEqual(hang[name][:2], ["SKIP", "00000002"])
+        # The teardown deletes the two sockets the ended worker held.
+        self.assertEqual(hang["pdp-term"][3:5], ["00000000", "00000000"])
+        self.assertEqual(hang["pdp-watchdog"][0], "FAIL")
+        self.assertEqual(runs["recv-hang"][-1], "complete 0")
+        self.assertIn("terminated 2", runs["teardown-timeout"])
+        self.assertEqual(runs["teardown-timeout"][-1], "complete 0")
+
+    def test_route_and_registry(self) -> None:
+        self.assertIn("else ifeq ($(CASE),hle-adhoc-pdp)\nCASE_ID = 207\n", self.makefile)
+        self.assertIn("#define HLE_CASE_ADHOC_PDP 207\n", self.probe)
+        self.assertIn('#define HLE_CAMPAIGN_ID "hle-adhoc-pdp"\n'
+                      '#define HLE_TEST_ID "PSP-HLE-ADHOC-PDP-001"\n'
+                      '#define HLE_LOG "host0:/hle_adhoc_pdp_log.txt"', self.probe)
+        spec, counts = CAMPAIGN_PROBE_CASES["hle-adhoc-pdp"]
+        rows = parse_golden.HLE_ADHOC_PDP_ROWS
+        self.assertEqual(spec.ordered_cases[:-1], tuple(row for row, _ in rows))
+        self.assertEqual(spec.terminal_case, "hle-adhoc-pdp-done")
+        self.assertEqual({row: counts[row] for row, _ in rows}, dict(rows))
+        words = {"HLE_PDP_SELF_WORDS": 9, "HLE_PDP_EVENT_WORDS": 11, "HLE_PDP_BUF_WORDS": 12}
+        table = self.section[self.section.index("static const HlePdpRow k_hle_pdp_rows[] = {"):]
+        table = table[:table.index("};")]
+        source_rows = tuple(
+            (name, words[count] if count in words else int(count.rstrip("u")))
+            for name, count in re.findall(r'\{"(pdp-[a-z0-9-]+)", (\w+)\}', table))
+        self.assertEqual(source_rows, rows)
+        self.assertEqual(re.findall(r"hle_record\(([^;]*)\);", self.section),
+                         ["row->case_id, status, result, out, row->words"])
+        self.assertIn(f"#define HLE_PDP_MEASURE_ROWS {len(rows) - 3}u\n", self.section)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "hle-adhoc-pdp").name,
+                         "hle_adhoc_pdp_log.txt")
+        from psp_oracle import run_psplink  # noqa: PLC0415
+        caps = {name: int(value) for name, value in
+                re.findall(r"#define (HLE_PDP_\w+_WAIT_US) (\d+)u", self.section)}
+        self.assertGreater(run_psplink.CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["hle-adhoc-pdp"]
+                           * 1_000_000, sum(caps.values()))
+
+    def test_every_wait_is_bounded_and_every_datagram_goes_to_the_console_itself(self) -> None:
+        self.assertNotIn("while (", self.section)
+        self.assertNotIn("for (;;)", self.section)
+        self.assertNotIn("sceKernelDelayThread", self.section)
+        self.assertEqual(self.section.count("sceDisplayWaitVblankStart()"), 1)
+        self.assertNotIn("sceKernelWaitThreadEnd(worker, NULL)", self.section)
+        # Sends and receives: one call site each, non-blocking, timeout 0, the console's own MAC.
+        self.assertEqual(re.findall(r"sceNetAdhocPdpSend\(([^;]*)\);", self.section),
+                         ["id, s_pdp_mac, port, s_pdp_tx, len, 0, 1"])
+        self.assertEqual(re.findall(r"sceNetAdhocPdpRecv\(([^;]*)\);", self.section),
+                         ["id, s_pdp_src, &sport, s_pdp_rx, &length, 0, 1"])
+        self.assertNotIn("0XFF", self.section.upper().replace("0XFFFFU", ""))
+        # GetPdpStat entries are read by index for pdpId and rcvdData only.
+        stat = self._function("static uint32_t hle_pdp_stat(")
+        self.assertEqual(set(re.findall(r"s_pdp_stat\[i\]\.(\w+)", stat)), {"pdpId", "rcvdData"})
+        self.assertNotIn(".next", self.section)
+        self.assertNotIn(".mac", self.section)
+        # Only the host0 log is written: no file, flash, registry or idStorage call.
+        self.assertFalse(re.findall(r"\bsce(?:Io|Reg|IdStorage|Flash)\w*\(", self.section))
+
+    def test_teardown_deletes_what_the_run_holds(self) -> None:
+        teardown = self._function("static int hle_pdp_teardown_thread(")
+        guarded = re.findall(r"if \((s_pdp_\w+)(?: > 0| >= 0)?\) \{\n\s+hle_step\(\"[a-z-]+\"\);\n"
+                             r"\s+w\[\d\] = \(uint32_t\)(\w+)\(", teardown)
+        self.assertEqual(guarded, [("s_pdp_cell_id", "sceNetAdhocPdpDelete"),
+                                   ("s_pdp_id_a", "sceNetAdhocPdpDelete"),
+                                   ("s_pdp_id_b", "sceNetAdhocPdpDelete"),
+                                   ("s_pdp_handler_id", "sceNetAdhocctlDelHandler"),
+                                   ("s_pdp_ctl_inited", "sceNetAdhocctlTerm"),
+                                   ("s_pdp_adhoc_inited", "sceNetAdhocTerm"),
+                                   ("s_pdp_net_inited", "sceNetTerm"),
+                                   ("s_pdp_adhoc_loaded", "sceUtilityUnloadNetModule"),
+                                   ("s_pdp_common_loaded", "sceUtilityUnloadNetModule")])
+        measure = self._function("static int hle_pdp_measure_thread(")
+        gate = measure.index("if (!s_pdp_adhoc_loaded) {\n        return 0;")
+        self.assertFalse(re.findall(r"\bsceNet\w+\(", measure[:gate]))
+
+    def test_imports_are_pinned(self) -> None:
+        block = self.imports[self.imports.index("#if PSP_ORACLE_CASE == 207\n"):]
+        block = block[:block.index("#endif")]
+        self.assertEqual(re.findall(r"IMPORT_FUNC\s+\"sceUtility\", 0x[0-9A-F]{8}, (\w+)", block),
+                         ["sceUtilityLoadNetModule", "sceUtilityUnloadNetModule"])
+        start = self.makefile.index("ifeq ($(CASE),hle-adhoc-pdp)\nLIBS")
+        gate = self.makefile[start:self.makefile.index("\nendif\n", start)]
+        exact = {name: sorted(int(nid, 16) for nid in nids.split(","))
+                 for name, nids in re.findall(r"--exact-library (\w+)=(\S+)", gate)}
+        self.assertEqual(exact["sceNet"], sorted([0x39AF39A6, 0x281928A9, 0x0BF0A3AE]))
+        self.assertEqual(exact["sceNetAdhoc"], sorted([
+            0xE1D621D7, 0xA62C6F57, 0x6F92741B, 0x7F27BB5E, 0xABED3790, 0xDFE53E03, 0xC7C1FC57]))
+        self.assertEqual(exact["sceNetAdhocctl"], sorted([
+            0xE26F226E, 0x9D689E13, 0x20B317A0, 0x6402490B, 0x75ECD386, 0xEC0635C1, 0x34401D65]))
+        self.assertEqual(set(re.findall(r"--forbid-library (\w+)", gate)),
+                         {"sceNetApctl", "sceNetAdhocMatching", "sceNetResolver", "sceHttp",
+                          "sceSsl", "sceReg", "sceUmdUser", "sceOpenPSID"})
+        called = set(re.findall(r"\b(sce(?:Net|Wlan|Utility)\w+)\(", self.section))
+        manifest = json.loads((Path(__file__).resolve().parent / "psp_oracle" / "manifest.json")
+                              .read_text(encoding="utf-8"))
+        record = next(test for test in manifest["tests"] if test["id"] == "PSP-HLE-ADHOC-PDP-001")
+        self.assertEqual(set(record["apis"]), called)
+        self.assertNotIn("sceWlanGetEtherAddr", self.section)
+        self.assertEqual(record["hardware_evidence"], "NOT_RUN")
+        self.assertEqual(record["case_ids"][:-1],
+                         [row for row, _ in parse_golden.HLE_ADHOC_PDP_ROWS])
 
 
 class HleUtilityNetconfSharingProbeTests(unittest.TestCase):
