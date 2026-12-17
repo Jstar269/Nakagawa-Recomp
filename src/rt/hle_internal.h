@@ -128,13 +128,21 @@ typedef struct { uint32_t nid, target; } LateImportEntry;
  * arena the thread stacks share (sched_partition_alloc_high) and goes back there when freed. */
 /* `part5` marks a block of partition 5, the volatile region (volatile_part_alloc). */
 typedef struct { uint32_t uid, addr, size, slot_size, prev, next; int high, part5; } Block;
-#define HLE_MAX_PARTITION_BLOCKS 256
+/* How many live partition blocks this runtime can record. A host table, not a PSP limit: a PSP
+ * keeps its block records in kernel memory, and Gran Turismo holds more than 256 blocks at once
+ * (#4614), so the table must stay far above what a game holds. How many a PSP allows, and what it
+ * returns past that, are not measured: a request past the table stops the run by name
+ * (hle_kernel_memory.c memory_block_records_full_stop). */
+#define HLE_MAX_PARTITION_BLOCKS 4096
 _Static_assert(HLE_MAX_PARTITION_BLOCKS <= SR_SCHED_ARENA_HIGH_BLOCK_MAX,
                "the scheduler's arena range table (sched.c SR_STACK_RANGE_MAX) must hold a range "
                "per live High block");
+/* 1 when the partition can record one more block (hle.c). */
+int partition_block_record_free(void);
 
 typedef struct { uint32_t uid, backing_uid; } HleMemoryBlock;
-#define HLE_MAX_MEMORY_BLOCKS 256
+/* Every memory block holds a partition block, so this table never fills before that one. */
+#define HLE_MAX_MEMORY_BLOCKS HLE_MAX_PARTITION_BLOCKS
 
 /* Free list for partition memory reuse. Real PSP firmware (SysMem) keeps partition
  * blocks sorted by address and uses First-Fit from the bottom (PSP_SMEM_Low)
@@ -148,7 +156,10 @@ typedef struct {
     uint32_t size;
 } FreeBlock;
 
-#define HLE_MAX_FREE_BLOCKS 256
+/* Sized with the block table (#4614). It is a host limit of its own: alignment gaps can leave
+ * more free ranges than live blocks, and a placement that needs one more range than the table
+ * holds fails as MEMBLOCK_ALLOC_FAILED, which a PSP is not known to return. */
+#define HLE_MAX_FREE_BLOCKS HLE_MAX_PARTITION_BLOCKS
 #define SREG_REG_SLOTS 512u
 #define SREG_CAT_SLOTS 512u
 #define SREG_MAX_NODES 1024u

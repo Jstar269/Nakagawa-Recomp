@@ -114,6 +114,25 @@ bool nk_platform_list_dir_counted(const char *dir, NkDirEntryFn fn, void *ctx,
  * stop it early by returning false. */
 bool nk_platform_list_dir_report_skipped(const char *dir, NkDirEntryFn fn,
                                         NkDirFileFn skipped_name, void *ctx);
+/* One entry of nk_platform_list_dir_sized, read from the listing itself. */
+typedef enum { NK_DIR_ENTRY_FILE, NK_DIR_ENTRY_DIR, NK_DIR_ENTRY_LINK } NkDirEntryKind;
+typedef struct {
+    const char *name;
+    NkDirEntryKind kind;
+    /* A file's length, or a link's own length, never its target's. 0 for a directory. */
+    uint64_t bytes;
+    /* A file's identity, the same under each of its hard links: the volume serial
+       number and file ID on Win32, st_dev and st_ino on POSIX. All zero when the
+       file system gives none. */
+    uint64_t volume, id_high, id_low;
+} NkDirSizedEntry;
+typedef bool (*NkDirSizedFn)(const NkDirSizedEntry *entry, void *ctx);
+/* nk_platform_list_dir_report_skipped for a walk that adds up sizes, with no call
+   per file. A symlink or a junction is a NK_DIR_ENTRY_LINK, never followed; any
+   other reparse point, a cloud file not on this computer and any other kind of
+   entry go to skipped_name (required). */
+bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn skipped_name,
+                                void *ctx);
 /* Flush f's buffered bytes and have the operating system put them on the disk
  * (fflush, then FlushFileBuffers or fsync). False when either fails. */
 bool nk_platform_sync_file(FILE *f);

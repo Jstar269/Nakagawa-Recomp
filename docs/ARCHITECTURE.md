@@ -717,7 +717,9 @@ the areas it names. Re-check live source before changing these; PR numbers are n
   neither PSP behavior nor independence. It never fills an unknown NID or unowned dispatch, enables save-data and
   flash writes whose behavior is unmeasured, or supplies behavior with no public reference; those stay named
   fail-closed boundaries, and [AGENTS.md section 3](../AGENTS.md#3-human-only-hard-stops) still forbids device writes.
-- HLE arguments 1-4 are `A0`-`A3`, 5-8 `t0`-`t3` (`stack_arg`), 9+ the stack; never read past the public signature.
+- HLE 32-bit integer and pointer argument slots 1-4 are `A0`-`A3`, 5-8 `t0`-`t3` (`stack_arg`), 9+ the stack
+  from `$sp`; a 64-bit argument takes an aligned register pair (`sceIoLseek`: `$a2`/`$a3`, whence in `$t0`), and
+  float arguments arrive in `$f12` onward. Never read past the public signature.
 
 ## Runtime Execution Model
 
@@ -1073,7 +1075,8 @@ At a PSP import/HLE boundary:
 
 1. the runtime identifies the NID/registered handler;
 2. the host implementation executes;
-3. the PSP-visible result is returned through `$v0` (`r[2]`);
+3. the PSP-visible integer result is returned through `$v0` (`r[2]`), the high word of a 64-bit result
+   through `$v1`, and a floating-point result through `$f0`;
 4. scheduler/HLE-specific state transitions occur according to that operation's semantics.
 
 Do not infer PSP correctness merely because a handler returns zero or because a route advances.

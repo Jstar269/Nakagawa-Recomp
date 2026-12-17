@@ -8,6 +8,145 @@ release qualification are tracked in [#2752](https://github.com/Jstar269/Nakagaw
 For the published release, see the [v0.0.4 release notes](RELEASE_NOTES_v0.0.4.md).
 The evidence the release must publish has its own unfilled form, the [v0.1.0 release evidence](RELEASE_EVIDENCE_v0.1.0.md).
 
+## Checking your download
+
+These steps are for the Windows ZIP, `nakagawa-recomp-0.1.0-windows-x64.zip`.
+
+<!-- Release day (owner): these steps describe an unsigned Windows build, which is what the project can make today.
+If the v0.1.0 binaries are Authenticode-signed, the build attestations no longer match the signed files
+(RELEASE_SIGNING.md, "What the attestations cover"): rewrite the SmartScreen paragraph and step 3 before publishing.
+Delete this comment before the notes are packaged or published. -->
+
+The project has no Windows code-signing certificate today
+([#1284](https://github.com/Jstar269/Nakagawa-Recomp/issues/1284)), so unless that changes before the release,
+`nakagawa_player.exe` has no publisher signature. The first time you run it, Windows SmartScreen may then say
+"Windows protected your PC". SmartScreen warns about programs it does not recognize, which includes a new program
+with no publisher signature, and also about programs reported as unsafe. The warning cannot tell you whether the
+file is the one this project published; only the checks below tell you that. Don't turn SmartScreen or your
+antivirus off. Go on only if the warning says the app is unrecognized; if Windows says the file might be malicious
+or reports a threat, stop and don't run it.
+
+If your antivirus reports a detection or quarantines a file from the download, stop and don't run it, even if the
+checks below pass. Report it privately, as [`SECURITY.md`](../SECURITY.md#report-a-vulnerability) describes, and, if
+every check passed, also report it to your antivirus vendor as a possible false positive. Choose **More info** and
+then **Run anyway** only when each of the three PowerShell checks below ends with `PASSED`, any signature check
+you run also succeeds, and no antivirus has flagged the download.
+
+To open PowerShell in a folder, open that folder in File Explorer, type `powershell` in the address bar and press
+Enter. Copy each check whole, from its first line to its last, paste it into that window, then press Enter if it has
+not run yet.
+
+1. From the release page, also download `nakagawa-recomp-0.1.0-windows-x64.zip.sha256`, published next to the
+   ZIP, into the same folder. Before you extract the ZIP, open PowerShell in that folder and run this check. Its last
+   line starts with `PASSED` only when both files are there and the ZIP's SHA-256 matches the published one;
+   otherwise it starts with `FAILED` and says why:
+
+   ```powershell
+   & {
+       $Zip = 'nakagawa-recomp-0.1.0-windows-x64.zip'
+       try {
+           $Expected = ((Get-Content -LiteralPath "$Zip.sha256" -Raw -ErrorAction Stop) -split '\s+')[0]
+           $Actual = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256 -ErrorAction Stop).Hash
+           if ($Expected -notmatch '^[0-9a-fA-F]{64}$') { "FAILED: $Zip.sha256 does not hold a SHA-256" }
+           elseif ($Actual -ne $Expected) { "FAILED: the SHA-256 of $Zip does not match $Zip.sha256" }
+           else { "PASSED: the SHA-256 of $Zip matches $Zip.sha256" }
+       } catch { "FAILED: $($_.Exception.Message)" }
+   }
+   ```
+
+2. Extract the ZIP into a new, empty folder. Before you run anything from it, open PowerShell in that folder (the
+   one with `bin\` in it). `SHA256SUMS.txt` there lists every other file in the package with its SHA-256. The list
+   comes from inside the ZIP, so trust it only if step 1 passed. This checks every file on the list, and also
+   looks for files in the folder that are not on the list, hidden files included. It prints each problem it finds.
+   Its last line starts with `PASSED` only when the list names at least one file, every listed file is there and
+   matches, and the folder holds no other file. Otherwise it starts with `FAILED`. If the only problems are files
+   that are not on the list, extract the ZIP again into a new, empty folder and run this again there:
+
+   ```powershell
+   & {
+       $Listed = 0
+       $Problems = @()
+       $Known = @{}
+       $Root = (Get-Location).ProviderPath
+       try { $Lines = @(Get-Content -LiteralPath .\SHA256SUMS.txt -Encoding UTF8 -ErrorAction Stop) }
+       catch { $Lines = @(); $Problems += 'SHA256SUMS.txt is missing or cannot be read' }
+       foreach ($Line in $Lines) {
+           if ($Line -notmatch '^([0-9a-f]{64})  (.+)$') { $Problems += "unreadable line in SHA256SUMS.txt: $Line"; continue }
+           $Hash = $Matches[1]
+           $Name = $Matches[2]
+           $Listed++
+           $Known[$Name] = $true
+           if (-not (Test-Path -LiteralPath $Name -PathType Leaf)) { $Problems += "missing: $Name"; continue }
+           try { $Actual = (Get-FileHash -LiteralPath $Name -Algorithm SHA256 -ErrorAction Stop).Hash }
+           catch { $Problems += "cannot be read: $Name"; continue }
+           if ($Actual -ne $Hash) { $Problems += "does not match: $Name" }
+       }
+       if ($Listed -eq 0) { $Problems += 'SHA256SUMS.txt lists no files' }
+       try {
+           foreach ($File in @(Get-ChildItem -LiteralPath $Root -Recurse -File -Force -ErrorAction Stop)) {
+               $Name = $File.FullName.Substring($Root.Length).TrimStart('\', '/').Replace('\', '/')
+               if ($Name -ne 'SHA256SUMS.txt' -and -not $Known.ContainsKey($Name)) { $Problems += "not on the list: $Name" }
+           }
+       } catch { $Problems += "the folder cannot be fully read: $($_.Exception.Message)" }
+       $Problems
+       if ($Problems.Count -eq 0) { "PASSED: all $Listed listed files were found and match, and there are no other files" }
+       else { "FAILED: $($Problems.Count) problem(s), listed above" }
+   }
+   ```
+
+3. With the [GitHub CLI](https://cli.github.com/), check that each file under `bin\` was built by this
+   repository's release workflow. Each file carries a signed build attestation. The GitHub CLI needs you to sign
+   in once first (`gh auth login`). You need the full 40-character commit that v0.1.0 was built from, the
+   **Full source commit** in the [v0.1.0 release evidence](RELEASE_EVIDENCE_v0.1.0.md#the-files-tested). The
+   `v0.1.0` tag on GitHub should point to the same commit. Don't use the newest commit on `main`. If you can't find
+   a full 40-character commit there, or the tag points to a different one, stop here. In the first line of the
+   check below, replace everything between the single quotes, including the angle brackets, with that commit, and
+   keep the quotes. Then run the whole check in PowerShell in the folder from step 2. It checks every file under
+   `bin\`, hidden files included. Its last line starts with `PASSED` only when it could list every file there,
+   there is at least one, and every one of them verified. Otherwise it starts with `FAILED` and says why, naming
+   each file that did not verify:
+
+   <!-- Release day (owner): fill the release evidence's "Full source commit" row and check that the v0.1.0 tag points to
+   the same commit before publishing; nothing else guarantees that the release names it. Delete this comment before
+   the notes are packaged or published. -->
+
+   ```powershell
+   $Commit = '<the full 40-character commit>'
+   & {
+       $Failed = @()
+       $Files = @()
+       if ($Commit -notmatch '^[0-9a-f]{40}$') { $Failed += 'Commit is not a full 40-character commit' }
+       elseif (-not (Get-Command gh -ErrorAction SilentlyContinue)) { $Failed += 'the GitHub CLI (gh) is not installed' }
+       else {
+           try { $Files = @(Get-ChildItem -LiteralPath .\bin -Recurse -File -Force -ErrorAction Stop) }
+           catch { $Failed += "the files under bin cannot all be listed: $($_.Exception.Message)" }
+           if ($Failed.Count -eq 0 -and $Files.Count -eq 0) { $Failed += 'there are no files under bin' }
+           foreach ($File in $Files) {
+               gh attestation verify $File.FullName --repo Jstar269/Nakagawa-Recomp `
+                   --signer-workflow Jstar269/Nakagawa-Recomp/.github/workflows/provenance-attestation.yml `
+                   --source-ref refs/heads/main --source-digest $Commit
+               if ($LASTEXITCODE -ne 0) { $Failed += $File.FullName }
+           }
+       }
+       if ($Failed.Count -eq 0) { "PASSED: all $($Files.Count) files under bin verified" }
+       else { "FAILED: $($Failed -join '; ')" }
+   }
+   ```
+
+If any check fails, don't run the file. Report it privately, as [`SECURITY.md`](../SECURITY.md#report-a-vulnerability)
+describes.
+
+**Signed checksum file, if published.** Today the repository holds none of the project's update-signing public keys
+([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#the-public-keys-in-the-build)), so there is no key to check a signature
+against. If the v0.1.0 release page also lists `nakagawa-recomp-0.1.0-windows-x64.zip.sha256.minisig` and
+`nakagawa-recomp-0.1.0-windows-x64.zip.sha256.minisig2`, they are signatures of the checksum file from step 1, one
+with each update-signing key. You can check them with minisign 2.0.0 or later against `assets/update_signing_key.pub`
+and `assets/update_signing_key_pq.pub` at the commit from step 3, with the two commands in step 3 of
+[Sign a release](RELEASE_SIGNING.md#sign-a-release). These commands do not print `PASSED`: a check succeeds when
+minisign reports the signature verified and shows the trusted comment
+`nakagawa-recomp 0.1.0 windows-x64 zip checksum` that Sign a release gives both signatures. If either check fails,
+don't run the file.
+
 ## Android ARM64 (Experimental)
 
 The APK includes only the launcher, with no games or demos. You need an ARM64 device with Android 10 or later
@@ -33,6 +172,9 @@ these four tests.
 
 The Experimental Android game runtime adds an on-screen pad with matching touch zones. The pad is hidden while
 the runtime recognizes a game controller. This does not add games to the launcher APK.
+
+[Online play](ONLINE_FEATURES.md#online-play) on Android is Experimental and off by default. To try it, go to
+**Settings > Online and developer > Online play** and choose a server. The connection is unencrypted.
 
 In the Experimental Android app, if the save-folder picker can't open, choose **Back** and try **Add a save**
 again. The **Saves** page does not offer a desktop save-folder button.
@@ -132,6 +274,12 @@ folder. A portable copy has its own data folder; follow the [portable update ste
 - If the runtime reports an FSR 1 refusal with a reason the player doesn't recognize, graphics settings show a
   generic refusal notice while the affected FSR 1 preset remains selected. The refusal does not change your
   selection.
+
+## Known issues
+
+- **Sound reverb isn't played yet.** A game that turns on the PSP's sound reverb keeps running, and you hear its
+  sound without the echo. The log says `SAS_REVERB_UNMODELED` once per run
+  ([#3413](https://github.com/Jstar269/Nakagawa-Recomp/issues/3413)).
 
 ## Player stability policy
 

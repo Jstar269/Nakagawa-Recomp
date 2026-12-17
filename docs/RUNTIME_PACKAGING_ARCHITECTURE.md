@@ -7,8 +7,9 @@
 > image, or from the decrypted `EBOOT.elf` in the title's folder for an encrypted disc (the
 > player decrypts it from the user's disc, #1494), and the
 > player consumes the resulting package. The player checks each disc against Redump's PSP
-> list, and the release ZIP carries the pinned build tools in `prereqs/`. Installers and a
-> precompiled, compiler-free end-user route (#308) are not built.
+> list, and the release ZIP carries the pinned build tools in `prereqs/`. The per-user Windows
+> installer is built by `tools/build_installer.py` and checked in CI; a precompiled,
+> compiler-free end-user route (#308) is not built.
 
 ## 1. Context and Goals
 
@@ -96,7 +97,7 @@ first and each OS is a thin wrapper around them):
 
 | Target Environment | Packaging Strategy | Binary Artifacts |
 | --- | --- | --- |
-| **Windows x86-64** | Portable ZIP, and beside it an optional per-user `Setup.exe` with the same files ([#2208](https://github.com/Jstar269/nakagawa-recomp/issues/2208), [`SETUP.md`](SETUP.md#windows-installer-setupexe)). No MSI or MSIX | `nakagawa_player.exe`, `bin/nakagawa_core.dll` (or static), `build/<game>/<game>.exe`, SDL3.dll, SDL3_ttf.dll + resolved closure, `THIRD_PARTY_NOTICES/` |
+| **Windows x86-64** | Portable ZIP, and beside it an optional per-user `Setup.exe` with the same files ([#2208](https://github.com/Jstar269/nakagawa-recomp/issues/2208), [`SETUP.md`](SETUP.md#windows-installer-setupexe)). No MSI or MSIX | `nakagawa_player.exe` (`nakagawa_core` linked statically), `build/<game>/<game>.exe`, SDL3.dll, SDL3_ttf.dll + resolved closure, `THIRD_PARTY_NOTICES/` |
 | **Linux / Steam Deck** | Tarball plus a per-user `.desktop` entry, written by the same stager (`tools/stage_install.py`). No AppImage. No Flatpak: its sandbox conflicts with the host compiler the player needs | `nakagawa_player`, `bin/<game>`, `libSDL3.so` |
 | **macOS ARM64** | Not supported; an App Bundle (`Nakagawa.app`) is the intended form | `Nakagawa.app/Contents/MacOS/nakagawa_player`, helper executables in `MacOS/` |
 | **Android** | Not supported for play; a development APK holds the launcher and the showcase demos (see `ANDROID_DEVELOPMENT.md`). The user may move their own packages and saves to their own device; Experimental: `nk_cli.py build-package --target android` builds a disc's stock package on the PC into `exports/android/<disc id>/`, laid out as the app's package inbox | the APK's native libraries |
@@ -600,7 +601,10 @@ What the player does (it suggests a rebuild and never forces one):
 A rebuild never removes the old package first. The build runs in the
 content-addressed cache entry, is validated, copied next to the package,
 validated again, and only then swapped in, with the old package moved back if
-the swap fails (`_promote_cache_entry` in `tools/nk_cli.py`). A failed or
+the swap fails (`_promote_cache_entry` in `tools/nk_cli.py`). It also stays on
+disk until the title's identity record is written, and goes back if that write
+fails or the build is cancelled during it (a process killed outright cannot run
+this step). A failed or
 cancelled build therefore leaves the old package in place and launchable. The
 one gap is a build stopped between the swap's two renames, which leaves the old
 package in `cache/packages/<DISC_ID>/previous-<package folder>-<n>`: the next
