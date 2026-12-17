@@ -247,6 +247,7 @@ _RESULT_STORE_RE = re.compile(
     r"\s*(?:(?:const\s+)?[A-Za-z_]\w*[\s*]+)?(?P<var>[A-Za-z_]\w*)\s*=\s*(?:\(\s*[A-Za-z_]\w*\s*\)\s*)?"
 )
 _C_WORD_RE = re.compile(r"[A-Za-z_]\w*")
+_MAKE_COMPILER_RE = re.compile(r"\$[({](?:[A-Z_]*CC|CXX|[A-Z_]*CXX)[)}]|(?<![\w./-])(?:gcc|g\+\+|clang(?:\+\+)?|cc|c\+\+)(?![\w./-])")
 
 #: GNU Make text the build-rule reader needs: an assignment, a `define`, a conditional, a
 #: variable reference (`$(NAME)`, `${NAME}`, `$(NAME:%.c=%.o)`), a rule head, a target-specific
@@ -529,7 +530,7 @@ def built_native_selftests(root: Path = ROOT) -> frozenset[str]:
     """The `tests/native` selftest sources that exist and that a selftest target builds.
 
     The build text is the root Makefile with its `mk/*.mk` fragments inlined
-    (`makefile_text.read_makefile`). A source counts when a rule with a recipe names it in its
+    (`makefile_text.read_makefile`). A source counts when a rule whose recipe invokes a compiler names it in its
     prerequisites or recipe, directly or through the variables those read, and a selftest target
     (`_make_selftest_rules`) reaches that rule. A name in a comment, or in a variable no such
     rule reads, does not count, so a moved, deleted, never-built or orphaned file is not
@@ -538,10 +539,17 @@ def built_native_selftests(root: Path = ROOT) -> frozenset[str]:
     """
     text = makefile_text.read_makefile(root)
     variables, rules = _make_model(text)
+    compilers = _make_holders(variables, _MAKE_COMPILER_RE)
     reads = []
     for index in sorted(_make_selftest_rules(variables, rules)):
         rule = rules[index]
-        if rule.recipe:
+        # A recipe that never invokes a compiler, directly or through a variable (an echo, a
+        # skip), builds nothing.
+        recipe = "\n".join(rule.recipe)
+        if rule.recipe and (
+            _MAKE_COMPILER_RE.search(recipe)
+            or {m.group("name") for m in _MAKE_REFERENCE_RE.finditer(recipe)} & compilers
+        ):
             read = "\n".join([rule.prerequisites, *rule.recipe])
             reads.append((read, {m.group("name") for m in _MAKE_REFERENCE_RE.finditer(read)}))
     built: set[str] = set()
@@ -633,8 +641,44 @@ def _asserted(code: str, start: int, end: int, stop: int, assertions: list[tuple
     store = _RESULT_STORE_RE.fullmatch(code, statement, start)
     if store is None:
         return False
-    variable = re.compile(r"\b" + re.escape(store.group("var")) + r"\b")
-    return any(end <= a < stop and variable.search(code, a, b) for a, b in assertions)
+    name = re.escape(store.group("var"))
+    variable = re.compile(r"\b" + name + r"\b")
+    # The assertion that first reads it must see this call's result: the variable is not
+    # assigned again, incremented or handed out by address before then.
+    changed = re.compile(
+        r"\b" + name + r"[ \t\r\n]*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)|(?:\+\+|--)[ \t\r\n]*" + name + r"\b|&[ \t]*"
+        + name + r"\b"
+    )
+    reads = sorted((a, b) for a, b in assertions if end <= a < stop and variable.search(code, a, b))
+    return bool(reads) and changed.search(code, end, reads[0][0]) is None
+
+
+def _result_forwarders(code: str, functions: list[hle_manifest.SelftestFunction]) -> set[str]:
+    """`sr_syscall` and each function whose body returns a dispatch's result, found to a fixed point.
+
+    A helper that makes the call and drops the result (`(void)sr_syscall(...); return 0;`)
+    cannot make an assertion on its return value a check of the operation.
+    """
+    forwarding = {"sr_syscall"}
+    changed = True
+    while changed:
+        changed = False
+        call = "(?:" + "|".join(map(re.escape, sorted(forwarding))) + r")[ \t\r\n]*\("
+        for f in functions:
+            if f.name in forwarding:
+                continue
+            body = code[code.index("{", f.start) : f.end]
+            for ret in re.finditer(r"\breturn\b(?P<expr>[^;]*);", body):
+                expr = ret.group("expr")
+                value = re.fullmatch(r"[ \t\r\n]*(?:\([ \t]*[A-Za-z_]\w*[ \t]*\)[ \t]*)?([A-Za-z_]\w*)[ \t\r\n]*", expr)
+                if re.search(r"\b" + call, expr) or (
+                    value is not None
+                    and re.search(r"\b" + re.escape(value.group(1)) + r"[ \t\r\n]*=[^=;]*\b" + call, body[: ret.start()])
+                ):
+                    forwarding.add(f.name)
+                    changed = True
+                    break
+    return forwarding
 
 
 def native_selftest_entries(raw: str, forwarders: dict[str, str]) -> dict[str, NativeEntries]:
@@ -652,8 +696,11 @@ def native_selftest_entries(raw: str, forwarders: dict[str, str]) -> dict[str, N
     assertion_call = re.compile(r"\b(" + "|".join(map(re.escape, sorted(checked))) + r")[ \t]*\(")
     names = {f.name for f in functions}
     calls: dict[str, set[str]] = {}
+    call_site = re.compile(r"\b(" + "|".join(map(re.escape, sorted(names))) + r")[ \t\r\n]*\(") if names else None
     for f in functions:
-        calls.setdefault(f.name, set()).update(set(_C_WORD_RE.findall(code, f.start, f.end)) & names)
+        # A call, not a mention: `(void)test_x;` or a name in a table runs nothing.
+        found = {m.group(1) for m in call_site.finditer(code, f.start, f.end)} if call_site else set()
+        calls.setdefault(f.name, set()).update(found)
     reached = {"main"} if "main" in names else set()
     todo = list(reached)
     while todo:
@@ -661,6 +708,7 @@ def native_selftest_entries(raw: str, forwarders: dict[str, str]) -> dict[str, N
             reached.add(callee)
             todo.append(callee)
     dispatches = hle_manifest.selftest_dispatches(raw)
+    forwarding = _result_forwarders(code, functions)
     entries: dict[str, NativeEntries] = {}
     for f in functions:
         if f.name not in reached or f.name == "main":
@@ -672,8 +720,9 @@ def native_selftest_entries(raw: str, forwarders: dict[str, str]) -> dict[str, N
         nids = {
             nid
             for d in dispatches
-            if f.start <= d.start < f.end and _asserted(code, d.start, d.end, f.end, assertions)
-            for nid in d.nids
+            if f.start <= d.start < f.end and d.callee in forwarding
+            and _asserted(code, d.start, d.end, f.end, assertions)
+            for nid in d.exact
         }
         handlers = {
             forwarders[m.group("wrapper")]
@@ -1129,15 +1178,18 @@ def render_markdown(ledger: dict) -> str:
         "  note` carries such a note, and a row ending `PSP-measured cells only` names the exact cells measured,",
         "  not the whole function.",
         "- A `tests/native` citation in `tools/hle_registry_meta.py` counts for a NID only when it names one",
-        "  function (`path:function`) that `main` reaches and that enters that NID itself: it hands the NID to",
-        "  `sr_syscall` or a helper that passes it on, or calls a `sr_hle_test_*` entry that only returns the",
-        "  handler's result when no other NID routes to that handler. The call has to sit in the checked",
-        "  argument of a `CHECK` or `expect` assertion (or a helper that passes it to one), or store its result in",
-        "  a variable such an argument reads later. A Makefile rule with a recipe must name the file, directly",
-        "  or through the variables it reads, and a target whose name contains `selftest` and that has a",
-        "  recipe must reach that rule through prerequisites. A registration table, a call no assertion",
-        "  checks, an unrelated function, another NID of the same handler, an unused variable and a comment",
-        "  earn nothing. The ledger does not judge what an assertion compares, does not follow a NID",
+        "  function (`path:function`) that `main` calls (a name that is only mentioned is not a call) and",
+        "  that enters that NID itself: it hands the NID to `sr_syscall` or to a helper that returns its",
+        "  result, or calls a `sr_hle_test_*` entry that only returns the handler's result when no other NID",
+        "  routes to that handler. A NID read from a table counts only through a literal index. The call",
+        "  has to sit in the checked argument of a `CHECK` or `expect` assertion (or a helper that passes it",
+        "  to one), or store its result in a variable that the first such argument reads, with no assignment",
+        "  to the variable in between. A Makefile rule whose recipe invokes a compiler, directly or through a",
+        "  variable, must name the file, directly or through the variables it reads, and a target whose name",
+        "  contains `selftest` and that has a recipe must reach that rule through prerequisites. A",
+        "  registration table, a call no assertion checks, an overwritten or dropped result, an unrelated",
+        "  function, another NID of the same handler, an unused variable, a recipe that only echoes and a",
+        "  comment earn nothing. The ledger does not judge what an assertion compares, does not follow a NID",
         "  through a coroutine or a callback, and does not prove that the recipe runs the binary it builds.",
     ]
     if ledger["vfpu_measured_rows_not_linked"]:

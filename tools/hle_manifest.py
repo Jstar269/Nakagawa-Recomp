@@ -1190,8 +1190,9 @@ _C_ASSIGNMENT_RE = re.compile(r"(?<![\w.>])(?P<sym>[A-Za-z_][A-Za-z0-9_]*)[ \t]*
 #: `name[...] = {` -- an array declaration with an initializer.
 _C_TABLE_DECL_RE = re.compile(r"\b(?P<sym>[A-Za-z_][A-Za-z0-9_]*)[ \t]*\[[^\]\[;{}]*\][ \t\r\n]*=[ \t\r\n]*\{")
 #: `table[i]` or `table[i].nid` -- one element (or one member of one row) of an initializer table.
+_C_INT_LITERAL_RE = re.compile(r"(?:0[xX][0-9A-Fa-f]+|[0-9]+)[uUlL]*")
 _SELFTEST_TABLE_ELEMENT_RE = re.compile(
-    r"(?P<table>[A-Za-z_][A-Za-z0-9_]*)\s*\[[^\[\]]+\](?:\s*\.\s*(?P<field>[A-Za-z_][A-Za-z0-9_]*))?"
+    r"(?P<table>[A-Za-z_][A-Za-z0-9_]*)\s*\[(?P<index>[^\[\]]+)\](?:\s*\.\s*(?P<field>[A-Za-z_][A-Za-z0-9_]*))?"
 )
 
 
@@ -1360,13 +1361,21 @@ class SelftestDispatch:
 
     ``start`` and ``end`` bound the call in :func:`selftest_code` (its name to just past its
     closing parenthesis), ``function`` is the definition it sits in (``None`` at file scope) and
-    ``nids`` the NIDs it can enter.
+    ``nids`` the NIDs it can enter. ``callee`` is what it calls (``sr_syscall`` or a dispatch
+    helper) and ``exact`` the NIDs it enters for certain: ``nids`` unless the NID is read from a
+    table element, where only a literal index names one row and any other index names none.
     """
 
     function: str | None
     start: int
     end: int
     nids: frozenset[int]
+    callee: str = "sr_syscall"
+    exact: frozenset[int] | None = None
+
+    def __post_init__(self) -> None:
+        if self.exact is None:
+            object.__setattr__(self, "exact", self.nids)
 
 
 def selftest_code(selftest_text: str) -> str:
@@ -1535,7 +1544,9 @@ def selftest_dispatches(selftest_text: str) -> tuple[SelftestDispatch, ...]:
             out |= resolve(where, assigned, seen | {(scope, value)})
         return out
 
-    def table_column(fn: int | None, offset: int, table: str, field: str | None) -> set[int]:
+    def table_column(
+        fn: int | None, offset: int, table: str, field: str | None, index: int | None = None
+    ) -> set[int]:
         """The NIDs one column of the initializer table ``table`` holds.
 
         The table is the array declaration with an initializer in the dispatching
@@ -1553,6 +1564,8 @@ def selftest_dispatches(selftest_text: str) -> tuple[SelftestDispatch, ...]:
         if found is None:
             return set()
         rows = _split_call_args(text, found.end() - 1)
+        if index is not None:
+            rows = rows[index : index + 1] if 0 <= index < len(rows) else []
         scope = owner(found.start())
         if field is None:
             return set().union(*(resolve(scope, row) for row in rows)) if rows else set()
@@ -1606,6 +1619,7 @@ def selftest_dispatches(selftest_text: str) -> tuple[SelftestDispatch, ...]:
     for offset, name, args in find_calls():
         fn = owner(offset)
         nids: set[int] = set()
+        exact: set[int] = set()
         for index in dispatch[name]:
             if index >= len(args):
                 continue
@@ -1613,11 +1627,20 @@ def selftest_dispatches(selftest_text: str) -> tuple[SelftestDispatch, ...]:
             subscript = _SELFTEST_TABLE_ELEMENT_RE.fullmatch(arg)
             if subscript:
                 nids |= table_column(fn, offset, subscript.group("table"), subscript.group("field"))
+                literal = _C_INT_LITERAL_RE.fullmatch(subscript.group("index").strip())
+                if literal:
+                    try:
+                        row = int(literal.group(0).rstrip("uUlL"), 0)
+                    except ValueError:   # an octal-looking literal: not resolved, no credit
+                        row = -1
+                    exact |= table_column(fn, offset, subscript.group("table"), subscript.group("field"), row)
             else:
-                nids |= resolve(fn, arg)
+                resolved = resolve(fn, arg)
+                nids |= resolved
+                exact |= resolved
         if nids:
             end = selftest_call_end(text, text.index("(", offset))
-            sites.append(SelftestDispatch(owner_name(offset), offset, end, frozenset(nids)))
+            sites.append(SelftestDispatch(owner_name(offset), offset, end, frozenset(nids), name, frozenset(exact)))
     return tuple(sites)
 
 

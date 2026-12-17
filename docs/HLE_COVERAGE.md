@@ -50,15 +50,18 @@ the rows with those dispositions.
   note` carries such a note, and a row ending `PSP-measured cells only` names the exact cells measured,
   not the whole function.
 - A `tests/native` citation in `tools/hle_registry_meta.py` counts for a NID only when it names one
-  function (`path:function`) that `main` reaches and that enters that NID itself: it hands the NID to
-  `sr_syscall` or a helper that passes it on, or calls a `sr_hle_test_*` entry that only returns the
-  handler's result when no other NID routes to that handler. The call has to sit in the checked
-  argument of a `CHECK` or `expect` assertion (or a helper that passes it to one), or store its result in
-  a variable such an argument reads later. A Makefile rule with a recipe must name the file, directly
-  or through the variables it reads, and a target whose name contains `selftest` and that has a
-  recipe must reach that rule through prerequisites. A registration table, a call no assertion
-  checks, an unrelated function, another NID of the same handler, an unused variable and a comment
-  earn nothing. The ledger does not judge what an assertion compares, does not follow a NID
+  function (`path:function`) that `main` calls (a name that is only mentioned is not a call) and
+  that enters that NID itself: it hands the NID to `sr_syscall` or to a helper that returns its
+  result, or calls a `sr_hle_test_*` entry that only returns the handler's result when no other NID
+  routes to that handler. A NID read from a table counts only through a literal index. The call
+  has to sit in the checked argument of a `CHECK` or `expect` assertion (or a helper that passes it
+  to one), or store its result in a variable that the first such argument reads, with no assignment
+  to the variable in between. A Makefile rule whose recipe invokes a compiler, directly or through a
+  variable, must name the file, directly or through the variables it reads, and a target whose name
+  contains `selftest` and that has a recipe must reach that rule through prerequisites. A
+  registration table, a call no assertion checks, an overwritten or dropped result, an unrelated
+  function, another NID of the same handler, an unused variable, a recipe that only echoes and a
+  comment earn nothing. The ledger does not judge what an assertion compares, does not follow a NID
   through a coroutine or a callback, and does not prove that the recipe runs the binary it builds.
 - Measured VFPU oracle rows that no census form cites yet: `PSP-VFPU-CONSTANTS-001`, `PSP-VFPU-MFVMTV-001`, `PSP-VFPU-ROUNDSEP-001`, `PSP-VFPU-UNMODELED-001`. Their forms keep the class
   their census row gives until the census links them.

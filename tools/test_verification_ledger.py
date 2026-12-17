@@ -357,6 +357,36 @@ int main(void) {
 }
 """
 
+#: Synthetic selftests that look asserted and are not (review of 5a6f7af3a).
+_LOOKALIKE_FIXTURE = """\
+#define NID_OVERWRITTEN 0x61111111u
+#define NID_OTHER 0x62222222u
+#define NID_DISCARDED 0x63333333u
+#define NID_UNCALLED 0x64444444u
+#define NID_INDEX0 0x65555555u
+#define NID_INDEX1 0x66666666u
+#define NID_LOOPED 0x67777777u
+#define NID_CHECKED 0x68888888u
+static int failures;
+static void expect(int ok, const char *what) { if (!ok) failures++; (void)what; }
+static uint32_t call(uint32_t nid) { CpuState cpu; return sr_syscall(&cpu, nid); }
+static uint32_t discard(uint32_t nid) { CpuState cpu; (void)sr_syscall(&cpu, nid); return 0u; }
+static uint32_t keep(uint32_t nid) { CpuState cpu; uint32_t r = sr_syscall(&cpu, nid); return r; }
+static const uint32_t s_ids[] = { NID_INDEX0, NID_INDEX1 };
+static const uint32_t s_loop[] = { NID_LOOPED };
+static void test_overwritten(void) { uint32_t r = call(NID_OVERWRITTEN); r = call(NID_OTHER); expect(r == 0u, "x"); }
+static void test_discarded(void) { expect(discard(NID_DISCARDED) == 0u, "x"); }
+static void test_uncalled(void) { expect(call(NID_UNCALLED) == 0u, "x"); }
+static void test_const_index(void) { expect(call(s_ids[0]) == 0u, "x"); }
+static void test_loop_index(void) { for (int i = 0; i < 1; i++) expect(call(s_loop[i]) == 0u, "x"); }
+static void test_checked(void) { expect(keep(NID_CHECKED) == 0u, "x"); }
+int main(void) {
+    (void)test_uncalled;
+    test_overwritten(); test_discarded(); test_const_index(); test_loop_index(); test_checked();
+    return failures != 0;
+}
+"""
+
 #: A synthetic selftest that asserts the results of three runtime test entries.
 _FORWARDERS_FIXTURE = """\
 static int failures;
@@ -538,6 +568,45 @@ class RegistrySelftestCitationTests(unittest.TestCase):
                 key = f"0x{nid:08x}"
                 rows = self._rows([(key, "h_fixture")], {"h_fixture": [f"{self.FIXTURE}:{function}"]}, native)
                 self.assertEqual(rows[key]["class"], cls)
+
+    def test_a_result_that_is_not_the_operations_earns_nothing(self) -> None:
+        # Review of 5a6f7af3a: a result overwritten before the assertion, a dispatch helper that
+        # drops the result, a test `main` only mentions, and a table index the reader cannot
+        # resolve all passed as asserted. The constant index and the forwarding helper still do.
+        native = self._fixture_native(_LOOKALIKE_FIXTURE)
+        for function, nid, cls in (
+            ("test_overwritten", 0x61111111, "unverified"),
+            ("test_overwritten", 0x62222222, "synthetic"),
+            ("test_discarded", 0x63333333, "unverified"),
+            ("test_uncalled", 0x64444444, "unverified"),
+            ("test_const_index", 0x65555555, "synthetic"),
+            ("test_const_index", 0x66666666, "unverified"),
+            ("test_loop_index", 0x67777777, "unverified"),
+            ("test_checked", 0x68888888, "synthetic"),
+        ):
+            with self.subTest(function=function, nid=hex(nid)):
+                key = f"0x{nid:08x}"
+                rows = self._rows([(key, "h_fixture")], {"h_fixture": [f"{self.FIXTURE}:{function}"]}, native)
+                self.assertEqual(rows[key]["class"], cls)
+
+    def test_a_recipe_that_skips_the_compile_builds_nothing(self) -> None:
+        # Review of 5a6f7af3a: the source is a prerequisite and the recipe only echoes.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests" / "native").mkdir(parents=True)
+            for name in ("skip", "build"):
+                (root / "tests" / "native" / f"{name}_selftest.c").write_text("int main(void) { return 0; }\n",
+                                                                              encoding="utf-8")
+            (root / "Makefile").write_text(
+                "COMPILE = $(CC) -o $@\n"
+                "skip-selftest: tests/native/skip_selftest.c\n"
+                "\t@echo SKIP compiler unavailable\n"
+                "build-selftest: tests/native/build_selftest.c\n"
+                "\t$(COMPILE) $<\n",
+                encoding="utf-8",
+            )
+            built = ledger_mod.built_native_selftests(root)
+        self.assertEqual(built, frozenset({"tests/native/build_selftest.c"}))
 
     def test_a_forwarder_counts_only_for_the_one_nid_of_its_handler(self) -> None:
         runtime = [("runtime_fixture.c",
