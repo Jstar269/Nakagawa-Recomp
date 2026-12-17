@@ -1414,11 +1414,16 @@ static void test_install_folder(void) {
        without START HERE.txt, never under that data. Failing-before: without the marker
        the new version was unpacked into bin\data\downloads, inside the folder to copy. */
     {
-        char portable_bin[NK_MAX_PATH];
-        char portable_data[NK_MAX_PATH];
-        snprintf(expected, sizeof(expected), "%s%cnakagawa-recomp-0.0.2-windows-x64", games, sep);
-        snprintf(portable_bin, sizeof(portable_bin), "%s%cbin", install, sep);
-        snprintf(portable_data, sizeof(portable_data), "%s%cdata", portable_bin, sep);
+        /* Sized for the longest install path plus "/bin" (and its trailing "/"), then "/data",
+           and each snprintf is checked, so a truncated path fails here instead of testing it. */
+        char portable_bin[NATIVE_TEST_PATH_MAX + 56];
+        char portable_data[NATIVE_TEST_PATH_MAX + 72];
+        int written = snprintf(expected, sizeof(expected), "%s%cnakagawa-recomp-0.0.2-windows-x64", games, sep);
+        assert(written > 0 && (size_t)written < sizeof(expected));
+        written = snprintf(portable_bin, sizeof(portable_bin), "%s%cbin", install, sep);
+        assert(written > 0 && (size_t)written < sizeof(portable_bin) - 1u);  /* room for the "/" below */
+        written = snprintf(portable_data, sizeof(portable_data), "%s%cdata", portable_bin, sep);
+        assert(written > 0 && (size_t)written < sizeof(portable_data));
         assert(nk_update_portable_install_folder(portable_bin, zip, out, sizeof(out)));
         assert(strcmp(out, expected) == 0);
         assert(strncmp(out, portable_data, strlen(portable_data)) != 0);
