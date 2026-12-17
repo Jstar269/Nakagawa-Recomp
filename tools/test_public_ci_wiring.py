@@ -1434,6 +1434,36 @@ def _windows_matrix_groups(block: list[str]) -> dict[str, list[str]]:
     return {name: parts for name, (parts, _timeout) in _windows_matrix_entries(block).items()}
 
 
+class JobTimeLimitTests(unittest.TestCase):
+    """Each job whose time limit #4694 changed holds exactly its limit, pinned by job name, so a
+    limit applied to the wrong job fails. The Windows groups' limits are pinned in
+    WindowsRuntimePartitionTests."""
+
+    #: The jobs' own ``timeout-minutes`` (#4694): about twice the slowest successful hosted run
+    #: of the job, except `quick_checks`, which keeps its 20.
+    JOB_LIMITS: ClassVar[dict[str, int]] = {
+        "quick_checks": 20,
+        "native_tools": 60,
+        "linux_gcc16": 35,
+        "linux_arm64": 35,
+        "c_coverage": 105,
+    }
+
+    def test_each_job_holds_its_own_limit(self) -> None:
+        blocks = _workflow_job_blocks("ci.yml")
+        actual = {}
+        for job in self.JOB_LIMITS:
+            self.assertIn(job, blocks)
+            limits = [
+                int(match.group(1))
+                for line in blocks[job]
+                if (match := re.match(r"^ {4}timeout-minutes:\s*(\d+)\s*(?:#.*)?$", line))
+            ]
+            self.assertEqual(len(limits), 1, f"{job}: expected one job-level timeout-minutes")
+            actual[job] = limits[0]
+        self.assertEqual(actual, self.JOB_LIMITS)
+
+
 class WindowsRuntimePartitionTests(unittest.TestCase):
     """#694: splitting windows_runtime into parts, and grouping them, must not weaken it."""
 

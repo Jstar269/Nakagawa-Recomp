@@ -662,7 +662,7 @@ jobs:
     if: >-
       ${{ always() && needs.classify.result == 'success' &&
           needs.classify.outputs.tier == 'light' }}
-    timeout-minutes: 35
+    timeout-minutes: 20
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1895,7 +1895,7 @@ jobs:
       ${{ always() && needs.classify.result == 'success' &&
           needs.classify.outputs.allow_substantive == 'true' &&
           needs.classify.outputs.run_native == 'true' }}
-    timeout-minutes: 20
+    timeout-minutes: 35
     # The display smoke's flight step needs the commit as its build identity
     # (mk/runtime_sources.mk). The job runs as root in the container and the checkout belongs to
     # the runner's user, so until the safe.directory step below git refuses the repository
