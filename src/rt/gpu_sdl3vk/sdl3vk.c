@@ -2418,12 +2418,15 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
     if (t->touchID == SDL_MOUSE_TOUCHID || t->touchID == SDL_PEN_TOUCHID) return;
     switch (t->type) {
     case SDL_EVENT_FINGER_DOWN: {
-        if (s_text_claim || padscript_active() || s_touch_pad_yields) return;
+        if (s_text_claim || padscript_active() || s_touch_pad_yields || s_app_background) return;
         uint32_t before = 0, after = 0;
         float x = 0.0f, y = 0.0f, aspect = 0.0f;
         touch_area_point(t, &x, &y, &aspect);
         nk_touch_controls_sample(&s_touch, &before, NULL, NULL);
-        nk_touch_controls_finger_down(&s_touch, (int64_t)t->fingerID, x, y, aspect);
+        if (nk_touch_controls_finger_down(&s_touch, (int64_t)t->fingerID, x, y, aspect)) {
+            pause_request_latch(SDL3VK_PAUSE_REQUEST_USER);
+            return;
+        }
         nk_touch_controls_sample(&s_touch, &after, NULL, NULL);
         s_button_pulse |= after & ~before;
         break;
