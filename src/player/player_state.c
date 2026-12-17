@@ -17128,8 +17128,23 @@ bool player_app_rebuild_reminder_visible(const PlayerApp *app) {
            player_app_find_game_by_disc_id(app, app->outdated.reminder_disc_id) >= 0;
 }
 
+/* A build of the reminder's game that starts under the open reminder closes it:
+   Play anyway would be refused while the package rebuilds, and the game's page
+   already says it rebuilds (REBUILDING, as for PLAY with no reminder). Closing it
+   for good, not hiding it, keeps it from coming back when the build ends (#4658). */
+static void player_rebuild_reminder_close_if_building(PlayerApp *app) {
+    if (app->outdated.reminder_visible && app->build_session.is_building &&
+        strcmp(app->build_session.disc_id, app->outdated.reminder_disc_id) == 0) {
+        app->outdated.reminder_visible = false;
+        player_dev_log_add(app, "launch", "%s: reminder closed, its package rebuilds",
+                           app->outdated.reminder_disc_id);
+    }
+}
+
 void player_app_rebuild_reminder_play_anyway(PlayerApp *app) {
-    if (!app || !app->outdated.reminder_visible) return;
+    if (!app) return;
+    player_rebuild_reminder_close_if_building(app);
+    if (!app->outdated.reminder_visible) return;
     app->outdated.reminder_visible = false;
     int index = player_app_find_game_by_disc_id(app, app->outdated.reminder_disc_id);
     if (index < 0) return;
@@ -17667,7 +17682,9 @@ static bool player_prerequisite_flow_active(const PlayerApp *app) {
 }
 
 void player_app_rebuild_queue_step(PlayerApp *app) {
-    if (!app || !app->rebuild_queue.active) return;
+    if (!app) return;
+    player_rebuild_reminder_close_if_building(app);
+    if (!app->rebuild_queue.active) return;
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     int active = player_rebuild_active_index(queue);
     if (active >= 0) {
