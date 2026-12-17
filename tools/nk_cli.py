@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import contextlib
 import copy
@@ -2892,8 +2892,15 @@ def _copy_package_tree_with_space_diagnostics(
 
 
 def _promote_cache_entry(entry_package: Path, target_dir: Path, cache_dir: Path,
-                         cache_key: dict, user_root: Path, disc_id: str) -> None:
-    """Copy a validated cache entry into place, re-validating the copy before promotion."""
+                         cache_key: dict, user_root: Path, disc_id: str,
+                         record: Callable[[], None] | None = None) -> None:
+    """Copy a validated cache entry into place, re-validating the copy before promotion.
+
+    The package the player had stays on disk until ``record`` (the title's identity
+    record) has been written. If the record fails, or the build is stopped while it is
+    written, the previous package is put back and the error goes on; the new one is
+    discarded and the cache entry still holds it for the next build.
+    """
     if target_dir.parent.is_symlink():
         raise PackageBuildError("Package destination root is a symlink; refusing to write outside per-user data.")
     target_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2921,6 +2928,23 @@ def _promote_cache_entry(entry_package: Path, target_dir: Path, cache_dir: Path,
                 f"Copied package cache entry failed validation ({staged_reason}); refusing to promote it."
             )
         backup = _swap_in_package_folder(staging, target_dir, cache_dir)
+        if record is not None:
+            try:
+                record()
+            except BaseException:
+                if backup is not None:
+                    # The new package moves aside under a fresh backup name and the
+                    # previous one moves back. If that fails too, the original error
+                    # still reaches the caller and the backup stays for
+                    # _restore_interrupted_swap.
+                    try:
+                        discarded = _swap_in_package_folder(backup, target_dir, cache_dir)
+                    except (OSError, PackageBuildError):
+                        pass
+                    else:
+                        if discarded is not None:
+                            shutil.rmtree(discarded, ignore_errors=True)
+                raise
         if backup is not None:
             shutil.rmtree(backup, ignore_errors=True)
     finally:
@@ -4140,7 +4164,11 @@ def _package_cache_check(st):
         )
         entry_schema = package_cache.package_manifest_schema_version(entry_package)
         if entry_valid and entry_schema in {2, 3}:
-            _promote_cache_entry(entry_package, target_dir, cache_dir, cache_key, user_root, disc_id)
+            _promote_cache_entry(
+                entry_package, target_dir, cache_dir, cache_key, user_root, disc_id,
+                record=lambda: _record_title_input_identity(
+                    user_root, title_input_identity, target_dir, reporter),
+            )
             _prune_package_cache(cache_dir, entry_root)
             if not reporter.is_json_stdout:
                 print(f"PACKAGE: {target_dir}")
@@ -4149,7 +4177,6 @@ def _package_cache_check(st):
             reporter.log("CACHE: content-addressed entry reused")
             reporter.report("compile", "PASS", "Nothing to compile: this code was built before")
             reporter.report("package", "PASS", f"Package ready: {target_dir}")
-            _record_title_input_identity(user_root, title_input_identity, target_dir, reporter)
             _record_aot_stage_result(args, "NOT_RUN", "PACKAGE_CACHE_REUSED")
             _report_reused_package_stages(stage_observer)
             reporter.close()
