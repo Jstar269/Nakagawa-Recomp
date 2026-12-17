@@ -18190,7 +18190,7 @@ static int sceNetAdhocctlAddHandler(void (*fn)(int, int, void *), void *arg)
     handler = fn;
     /* The registration took effect; the worker is ended before its id comes back. */
     if (is("addhandler-pending")) __builtin_longjmp(watchdog, 1);
-    return 3;
+    return 0;  /* the runtime's lowest free id; a PSP-3000 gave 0 */
 }
 static int sceNetAdhocctlDelHandler(int id)
 {
@@ -18203,6 +18203,7 @@ static int sceNetAdhocctlGetState(int *state) { *state = ctl_state; return 0; }
 static int sceNetAdhocctlCreate(const char *name)
 {
     (void)name;
+    if (is("no-group-address")) return 0;
     ctl_state = 1;
     handler(1, 0, NULL);
     return 0;
@@ -18213,7 +18214,14 @@ static int sceNetAdhocctlDisconnect(void)
     handler(2, 0, NULL);
     return 0;
 }
-static int sceNetGetLocalEtherAddr(unsigned char *mac) { memcpy(mac, k_mac, 6); return 0; }
+/* The runtime and a PSP-3000: no address (0x80410180, the buffer untouched) out of a group;
+   no-group-address: Create never brings the group up. */
+static int sceNetGetLocalEtherAddr(unsigned char *mac)
+{
+    if (ctl_state != 1) return (int)0x80410180u;
+    memcpy(mac, k_mac, 6);
+    return 0;
+}
 
 /* The runtime's PDP rules as hle_network.c states them (PPSSPP-derived): a datagram to the
    console's own address is delivered at once; a socket holds datagrams while their payload
@@ -18385,7 +18393,7 @@ int main(int argc, char **argv)
 
     def test_host_model_rows_and_watchdogs(self) -> None:
         runs = self._run_host(("normal", "no-loopback", "failed-load", "recv-hang",
-                               "teardown-timeout"))
+                               "teardown-timeout", "no-group-address"))
         mac_parts = {"123456", "345678", "56789a", "789abc", "563412", "785634", "9a7856",
                      "bc9a78"}
         names = [name for name, _ in parse_golden.HLE_ADHOC_PDP_ROWS]
@@ -18405,14 +18413,16 @@ int main(int argc, char **argv)
                   if line.startswith("row ")}
         hexes = lambda row: [int(word, 16) for word in normal[row][2:]]  # noqa: E731
         self.assertTrue(all(normal[name][0] == "PASS" for name in names))
+        # The runtime's lowest free handler id, and the address read inside the group.
+        self.assertEqual(hexes("pdp-handler"), [0, 0, 0])
+        self.assertEqual(hexes("pdp-create")[2:4], [1, 1])
         self.assertEqual(hexes("pdp-mac"), [0, 1])
         args = hexes("pdp-create-args")
         self.assertEqual(args[0:2], [0x80410702, 0xA5A5A5A5])
         self.assertEqual(args[8:10], [0x80410711, 0xA5A5A5A5])
         self.assertEqual([args[3], args[5], args[7]], [0, 0, 0])
         self.assertEqual(hexes("pdp-sockets")[2:4], [0x8041070A, 0xA5A5A5A5])
-        for row in ("pdp-self-nogroup", "pdp-self-group"):
-            self.assertEqual(hexes(row), [0, 0, 0, 100, 0x4E02, 1, 1, 100, 0])
+        self.assertEqual(hexes("pdp-self-group"), [0, 0, 0, 100, 0x4E02, 1, 1, 100, 0])
         # The runtime's model: payload bytes against the buffer size, at most 64, newest dropped.
         for row, held, first, last, rcvd in (("pdp-buf-1024x200", 5, 0, 4, 1000),
                                              ("pdp-buf-400x200", 2, 0, 1, 400),
@@ -18429,18 +18439,20 @@ int main(int argc, char **argv)
         self.assertEqual(runs["normal"][-1], "complete 1")
         quiet = {line.split()[1]: line.split()[2:] for line in runs["no-loopback"]
                  if line.startswith("row ")}
-        for name in names[10:15]:
+        self.assertEqual(names[9:14], ["pdp-buf-1024x200", "pdp-buf-400x200", "pdp-buf-1024x4",
+                                       "pdp-buf-128x200", "pdp-recv-short"])
+        for name in names[9:14]:
             self.assertEqual(quiet[name][:2], ["SKIP", "00000003"])
         self.assertEqual(quiet["pdp-send-len"][0], "PASS")
         failed = {line.split()[1]: line.split()[2:] for line in runs["failed-load"]
                   if line.startswith("row ")}
-        for name in names[2:17]:
+        for name in names[2:16]:
             self.assertEqual(failed[name][:2], ["SKIP", "00000001"])
         self.assertEqual(failed["pdp-term"][2:], ["a5a5a5a5"] * 8 + ["00000000"])
         hang = {line.split()[1]: line.split()[2:] for line in runs["recv-hang"]
                 if line.startswith("row ")}
         self.assertIn("terminated 1", runs["recv-hang"])
-        for name in names[7:17]:
+        for name in names[8:16]:
             self.assertEqual(hang[name][:2], ["SKIP", "00000002"])
         # The teardown deletes the two sockets the ended worker held.
         self.assertEqual(hang["pdp-term"][3:5], ["00000000", "00000000"])
@@ -18448,6 +18460,16 @@ int main(int argc, char **argv)
         self.assertEqual(runs["recv-hang"][-1], "complete 0")
         self.assertIn("terminated 2", runs["teardown-timeout"])
         self.assertEqual(runs["teardown-timeout"][-1], "complete 0")
+        # A PSP gives no address until the group is up: without one every row that needs it is
+        # SKIP 1, and the group is still left (Disconnect) before the teardown.
+        lone = {line.split()[1]: line.split()[2:] for line in runs["no-group-address"]
+                if line.startswith("row ")}
+        self.assertEqual(lone["pdp-mac"], ["PASS", "80410180", "80410180", "00000000"])
+        for name in names[6:15]:
+            self.assertEqual(lone[name][:2], ["SKIP", "00000001"])
+        self.assertEqual(lone["pdp-leave"][:3], ["PASS", "00000000", "00000000"])
+        self.assertEqual(lone["pdp-term"][0], "PASS")
+        self.assertEqual(runs["no-group-address"][-1], "complete 1")
         for scenario in runs:
             with self.subTest(scenario=scenario):
                 self.assertIn("held 0 may-unload 1", runs[scenario])
@@ -18475,7 +18497,7 @@ int main(int argc, char **argv)
         # The teardown worker could not be ended: the measuring rows are out, nothing after.
         lines = runs["teardown-terminate-fails"]
         self.assertEqual([line.split()[1] for line in lines if line.startswith("row ")],
-                         names[:17])
+                         names[:16])
         self.assertEqual(lines[-3:], ["terminate failed 2", "step pdp-unsafe-teardown-worker",
                                       "parked may-unload 0"])
         # The handler is still registered with the control library running: every row is out,
@@ -18519,15 +18541,17 @@ int main(int argc, char **argv)
                 self.assertEqual(got["pdp-term"][2:], words)
                 self.assertEqual(got["pdp-watchdog"][0], "FAIL")
                 self.assertEqual(runs[scenario][-2:], ["held 0 may-unload 1", "complete 0"])
-        # A failed delete keeps its socket: no other form is tried, the measuring stops, and
-        # the teardown deletes it (once) or leaves it held and fails (always).
+        # A failed delete keeps its socket: no other form is tried, the measuring stops, the
+        # group is still left, and the teardown deletes it (once) or leaves it held and fails
+        # (always).
         for scenario in ("delete-fails-once", "delete-fails"):
             with self.subTest(scenario=scenario):
                 got = rows(scenario)
                 self.assertEqual(got["pdp-create-args"][2:],
                                  ["80410702", sentinel, "00000001", "80410708"] + [sentinel] * 6)
-                for name in names[6:17]:
+                for name in names[7:15]:
                     self.assertEqual(got[name][:2], ["SKIP", "00000001"])
+                self.assertEqual(got["pdp-leave"][:3], ["PASS", "00000000", "00000000"])
         once = rows("delete-fails-once")
         self.assertEqual(once["pdp-term"][0], "PASS")
         self.assertEqual(once["pdp-term"][2:5], ["00000000", sentinel, sentinel])

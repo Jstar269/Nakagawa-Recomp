@@ -3502,30 +3502,32 @@ static int hle_run(void)
    - pdp-load (2): sceUtilityLoadNetModule of COMMON, then of ADHOC.
    - pdp-init (3): the Init of sceNet, sceNetAdhoc and sceNetAdhocctl, as in case 204.
    - pdp-handler (3): sceNetAdhocctlAddHandler; sceNetAdhocctlGetState and its state word.
-   - pdp-mac (2): sceNetGetLocalEtherAddr's return; 1 when the address read is non-zero and
-     unicast, else 0.
+   - pdp-create (11): the group Create of NKPDPBUF with its events and GetState (case 204's
+     cell layout). It comes before the address: a PSP-3000 measured 0x80410180 and no address
+     from sceNetGetLocalEtherAddr before any group (2026-12-17, as pspautotests record).
+   - pdp-mac (2), inside the group: sceNetGetLocalEtherAddr's return; 1 when the address read
+     is non-zero and unicast, else 0. Every row after it needs the address and is SKIP 1
+     without one.
    - pdp-create-args (10): sceNetAdhocPdpCreate's return, then sceNetAdhocPdpDelete's return
      when it made a socket (HLE_SENTINEL otherwise), for: the zero MAC; a project-made foreign
      unicast MAC; port 0; buffer size 0; the fourth argument 1.
    - pdp-sockets (6): socket A (own MAC, port HLE_PDP_PORT_A, 4096 bytes) and B (port
      HLE_PDP_PORT_B, 4096 bytes); a second create on A's port and the delete of what it made;
      sceNetAdhocGetPdpStat's return and the size it wrote back.
-   - pdp-self-nogroup, pdp-self-group (9 each): before any group, and inside the group made by
-     pdp-create, one 100-byte datagram from B to (own MAC, A's port): the send's return; the
-     vblanks until A's receive answered other than WOULD_BLOCK (HLE_PDP_RECV_VBLANKS when it
-     never did); that receive's return, its length word and source port; 1/0: source MAC equals
-     own; 1/0: payload intact; A's rcvdData from GetPdpStat after HLE_PDP_QUEUE_VBLANKS and
-     before the receive; the stale datagrams drained from A before the send.
-   - pdp-create (11): the group Create of NKPDPBUF with its events and GetState (case 204's
-     cell layout).
-   - pdp-buf-1024x200, pdp-buf-400x200, pdp-buf-1024x4, pdp-buf-128x200 (12 each), only when a
-     self row delivered (SKIP 3 otherwise): socket C (buffer size B) gets K datagrams of S
+   - pdp-self-group (9): inside the group, one 100-byte datagram from B to (own MAC, A's port):
+     the send's return; the vblanks until A's receive answered other than WOULD_BLOCK
+     (HLE_PDP_RECV_VBLANKS when it never did); that receive's return, its length word and
+     source port; 1/0: source MAC equals own; 1/0: payload intact; A's rcvdData from GetPdpStat
+     after HLE_PDP_QUEUE_VBLANKS and before the receive; the stale datagrams drained from A
+     before the send. (Delivery before any group is not measured: there is no address then.)
+   - pdp-buf-1024x200, pdp-buf-400x200, pdp-buf-1024x4, pdp-buf-128x200 (12 each), only when
+     the self row delivered (SKIP 3 otherwise): socket C (buffer size B) gets K datagrams of S
      bytes from B with no receive between them, each numbered in its first four bytes: C's
      create return; the sends that returned 0; the first non-zero send return and its index (0
      and K when none); GetPdpStat's return and C's rcvdData after HLE_PDP_QUEUE_VBLANKS; the
      datagrams then received; the first and last number received; 1/0: the numbers received
      were consecutive; the return that ended the drain; C's delete.
-   - pdp-recv-short (6), only when a self row delivered: one 200-byte datagram to A, then a
+   - pdp-recv-short (6), only when the self row delivered: one 200-byte datagram to A, then a
      receive with a 100-byte length: its return and the length word it left; a receive with a
      2048-byte length: its return, length word and 1/0 payload intact; the next receive's return.
    - pdp-send-len (6): sends from B to A of 0, 1444 and 1445 bytes and of 4 bytes to port 0;
@@ -3574,7 +3576,7 @@ static int hle_run(void)
 #define HLE_PDP_SKIP_SETUP 1u
 #define HLE_PDP_SKIP_WATCHDOG 2u
 #define HLE_PDP_SKIP_NO_LOOPBACK 3u
-#define HLE_PDP_MEASURE_ROWS 17u
+#define HLE_PDP_MEASURE_ROWS 16u
 #define HLE_PDP_WAIT_WOULD_BLOCK 0x80410709u
 
 typedef struct HlePdpRow {
@@ -3587,11 +3589,10 @@ static const HlePdpRow k_hle_pdp_rows[] = {
     {"pdp-load", 2u},
     {"pdp-init", 3u},
     {"pdp-handler", 3u},
+    {"pdp-create", HLE_PDP_EVENT_WORDS},
     {"pdp-mac", 2u},
     {"pdp-create-args", 10u},
     {"pdp-sockets", 6u},
-    {"pdp-self-nogroup", HLE_PDP_SELF_WORDS},
-    {"pdp-create", HLE_PDP_EVENT_WORDS},
     {"pdp-self-group", HLE_PDP_SELF_WORDS},
     {"pdp-buf-1024x200", HLE_PDP_BUF_WORDS},
     {"pdp-buf-400x200", HLE_PDP_BUF_WORDS},
@@ -3982,8 +3983,99 @@ static void hle_pdp_create_form(const char *step, unsigned char *mac, uint16_t p
     }
 }
 
+/* The rows inside the group, pdp-mac to pdp-send-len. It returns early when a call it needs
+   failed or a socket is still held; the measuring worker then leaves the group. */
+static void hle_pdp_in_group(uint32_t *w)
+{
+    hle_step("pdp-local-mac");
+    memset(s_pdp_mac, 0, sizeof(s_pdp_mac));
+    w[0] = (uint32_t)sceNetGetLocalEtherAddr(s_pdp_mac);
+    const int mac_zero = s_pdp_mac[0] == 0u && s_pdp_mac[1] == 0u && s_pdp_mac[2] == 0u &&
+                         s_pdp_mac[3] == 0u && s_pdp_mac[4] == 0u && s_pdp_mac[5] == 0u;
+    w[1] = (uint32_t)(w[0] == 0u && !mac_zero && (s_pdp_mac[0] & 1u) == 0u);
+    hle_pdp_row("PASS", w[0], w);
+    if (w[1] != 1u) {
+        return;
+    }
+
+    static unsigned char zero_mac[6];
+    static unsigned char foreign_mac[6] = {0x02u, 0x4Eu, 0x4Bu, 0x00u, 0x00u, 0x01u};
+    hle_pdp_create_form("pdp-args-zero-mac", zero_mac, HLE_PDP_PORT_ARGS, 1024u, 0, &w[0]);
+    hle_pdp_create_form("pdp-args-foreign-mac", foreign_mac, HLE_PDP_PORT_ARGS, 1024u, 0, &w[2]);
+    hle_pdp_create_form("pdp-args-port0", s_pdp_mac, 0u, 1024u, 0, &w[4]);
+    hle_pdp_create_form("pdp-args-buf0", s_pdp_mac, HLE_PDP_PORT_ARGS, 0u, 0, &w[6]);
+    hle_pdp_create_form("pdp-args-flag1", s_pdp_mac, HLE_PDP_PORT_ARGS, 1024u, 1, &w[8]);
+    hle_pdp_row("PASS", w[0], w);
+    if (s_pdp_cell_id > 0) {
+        return;  /* a form's socket was not deleted: the teardown deletes it */
+    }
+
+    hle_step("pdp-create-a");
+    w[0] = (uint32_t)sceNetAdhocPdpCreate(s_pdp_mac, HLE_PDP_PORT_A, HLE_PDP_SOCKET_BUF, 0);
+    if ((int)w[0] > 0) {
+        s_pdp_id_a = (int)w[0];
+    }
+    hle_step("pdp-create-b");
+    w[1] = (uint32_t)sceNetAdhocPdpCreate(s_pdp_mac, HLE_PDP_PORT_B, HLE_PDP_SOCKET_BUF, 0);
+    if ((int)w[1] > 0) {
+        s_pdp_id_b = (int)w[1];
+    }
+    hle_pdp_create_form("pdp-create-dup", s_pdp_mac, HLE_PDP_PORT_A, 1024u, 0, &w[2]);
+    (void)hle_pdp_stat(s_pdp_id_a, &w[4], &w[5]);
+    hle_pdp_row("PASS", w[0], w);
+    if (s_pdp_id_a <= 0 || s_pdp_id_b <= 0 || s_pdp_cell_id > 0) {
+        return;
+    }
+
+    hle_pdp_self_row("pdp-self-group", 0x1002u);
+
+    if (!s_pdp_loopback) {
+        hle_pdp_skip_to(HLE_PDP_MEASURE_ROWS - 2u, HLE_PDP_SKIP_NO_LOOPBACK);
+    } else {
+        for (uint32_t i = 0; i < HLE_PDP_BUF_CELLS; i++) {
+            hle_pdp_buf_row(i);
+            if (s_pdp_cell_id > 0) {
+                return;  /* the cell's socket was not deleted: the teardown deletes it */
+            }
+        }
+        uint32_t stale_rc = 0u;
+        hle_step("pdp-recv-short");
+        (void)hle_pdp_drain(s_pdp_id_a, &stale_rc, NULL);
+        hle_pdp_fill(0x2001u, HLE_PDP_SHORT_LEN);
+        (void)hle_pdp_send(s_pdp_id_b, HLE_PDP_PORT_A, HLE_PDP_SHORT_LEN);
+        hle_pdp_wait_vblanks(HLE_PDP_QUEUE_VBLANKS);
+        hle_step("pdp-recv-short-cap");
+        w[0] = (uint32_t)hle_pdp_recv(s_pdp_id_a, HLE_PDP_SHORT_CAP, &w[1], NULL);
+        hle_step("pdp-recv-short-full");
+        memset(s_pdp_rx, 0, sizeof(s_pdp_rx));
+        w[2] = (uint32_t)hle_pdp_recv(s_pdp_id_a, HLE_PDP_PAYLOAD_MAX, &w[3], NULL);
+        w[4] = w[2] == 0u ? (uint32_t)(w[3] == HLE_PDP_SHORT_LEN && hle_pdp_payload_ok(w[3]))
+                          : HLE_SENTINEL;
+        uint32_t next_len = 0u;
+        w[5] = (uint32_t)hle_pdp_recv(s_pdp_id_a, HLE_PDP_PAYLOAD_MAX, &next_len, NULL);
+        hle_pdp_row("PASS", w[0], w);
+    }
+
+    uint32_t stale_rc = 0u;
+    hle_step("pdp-send-len");
+    (void)hle_pdp_drain(s_pdp_id_a, &stale_rc, NULL);
+    hle_pdp_fill(0x3001u, HLE_PDP_MFS + 1u);
+    hle_step("pdp-send-len0");
+    w[0] = (uint32_t)hle_pdp_send(s_pdp_id_b, HLE_PDP_PORT_A, 0u);
+    hle_step("pdp-send-len1444");
+    w[1] = (uint32_t)hle_pdp_send(s_pdp_id_b, HLE_PDP_PORT_A, HLE_PDP_MFS);
+    hle_step("pdp-send-len1445");
+    w[2] = (uint32_t)hle_pdp_send(s_pdp_id_b, HLE_PDP_PORT_A, HLE_PDP_MFS + 1u);
+    hle_step("pdp-send-port0");
+    w[3] = (uint32_t)hle_pdp_send(s_pdp_id_b, 0u, 4u);
+    hle_pdp_wait_vblanks(HLE_PDP_QUEUE_VBLANKS);
+    w[5] = 0u;
+    w[4] = hle_pdp_drain(s_pdp_id_a, &stale_rc, &w[5]);
+    hle_pdp_row("PASS", w[0], w);
+}
+
 /* The measuring worker: rows 0 to HLE_PDP_MEASURE_ROWS - 1. It returns early when a setup
-   call fails; the main thread writes the rows left as SKIP. */
+   call before the group fails; the main thread writes the rows left as SKIP. */
 static int hle_pdp_measure_thread(SceSize args, void *argp)
 {
     (void)args;
@@ -4045,96 +4137,17 @@ static int hle_pdp_measure_thread(SceSize args, void *argp)
     w[2] = (uint32_t)state;
     hle_pdp_row("PASS", w[0], w);
 
-    hle_step("pdp-local-mac");
-    memset(s_pdp_mac, 0, sizeof(s_pdp_mac));
-    w[0] = (uint32_t)sceNetGetLocalEtherAddr(s_pdp_mac);
-    const int mac_zero = s_pdp_mac[0] == 0u && s_pdp_mac[1] == 0u && s_pdp_mac[2] == 0u &&
-                         s_pdp_mac[3] == 0u && s_pdp_mac[4] == 0u && s_pdp_mac[5] == 0u;
-    w[1] = (uint32_t)(w[0] == 0u && !mac_zero && (s_pdp_mac[0] & 1u) == 0u);
-    hle_pdp_row("PASS", w[0], w);
-    if (w[1] != 1u) {
-        return 0;
-    }
-
-    static unsigned char zero_mac[6];
-    static unsigned char foreign_mac[6] = {0x02u, 0x4Eu, 0x4Bu, 0x00u, 0x00u, 0x01u};
-    hle_pdp_create_form("pdp-args-zero-mac", zero_mac, HLE_PDP_PORT_ARGS, 1024u, 0, &w[0]);
-    hle_pdp_create_form("pdp-args-foreign-mac", foreign_mac, HLE_PDP_PORT_ARGS, 1024u, 0, &w[2]);
-    hle_pdp_create_form("pdp-args-port0", s_pdp_mac, 0u, 1024u, 0, &w[4]);
-    hle_pdp_create_form("pdp-args-buf0", s_pdp_mac, HLE_PDP_PORT_ARGS, 0u, 0, &w[6]);
-    hle_pdp_create_form("pdp-args-flag1", s_pdp_mac, HLE_PDP_PORT_ARGS, 1024u, 1, &w[8]);
-    hle_pdp_row("PASS", w[0], w);
-    if (s_pdp_cell_id > 0) {
-        return 0;  /* a form's socket was not deleted: the teardown deletes it */
-    }
-
-    hle_step("pdp-create-a");
-    w[0] = (uint32_t)sceNetAdhocPdpCreate(s_pdp_mac, HLE_PDP_PORT_A, HLE_PDP_SOCKET_BUF, 0);
-    if ((int)w[0] > 0) {
-        s_pdp_id_a = (int)w[0];
-    }
-    hle_step("pdp-create-b");
-    w[1] = (uint32_t)sceNetAdhocPdpCreate(s_pdp_mac, HLE_PDP_PORT_B, HLE_PDP_SOCKET_BUF, 0);
-    if ((int)w[1] > 0) {
-        s_pdp_id_b = (int)w[1];
-    }
-    hle_pdp_create_form("pdp-create-dup", s_pdp_mac, HLE_PDP_PORT_A, 1024u, 0, &w[2]);
-    (void)hle_pdp_stat(s_pdp_id_a, &w[4], &w[5]);
-    hle_pdp_row("PASS", w[0], w);
-    if (s_pdp_id_a <= 0 || s_pdp_id_b <= 0 || s_pdp_cell_id > 0) {
-        return 0;
-    }
-
-    hle_pdp_self_row("pdp-self-nogroup", 0x1001u);
+    /* A PSP has no local address before an ad hoc group starts (sceNetGetLocalEtherAddr answers
+       0x80410180), so the group comes first and the address is read inside it. */
     hle_step("pdp-create");
     hle_pdp_arm();
     hle_pdp_settle(sceNetAdhocctlCreate(HLE_PDP_GROUP), HLE_PDP_CREATE_CAP_MS);
-    hle_pdp_self_row("pdp-self-group", 0x1002u);
 
-    if (!s_pdp_loopback) {
-        hle_pdp_skip_to(HLE_PDP_MEASURE_ROWS - 2u, HLE_PDP_SKIP_NO_LOOPBACK);
-    } else {
-        for (uint32_t i = 0; i < HLE_PDP_BUF_CELLS; i++) {
-            hle_pdp_buf_row(i);
-            if (s_pdp_cell_id > 0) {
-                return 0;  /* the cell's socket was not deleted: the teardown deletes it */
-            }
-        }
-        uint32_t stale_rc = 0u;
-        hle_step("pdp-recv-short");
-        (void)hle_pdp_drain(s_pdp_id_a, &stale_rc, NULL);
-        hle_pdp_fill(0x2001u, HLE_PDP_SHORT_LEN);
-        (void)hle_pdp_send(s_pdp_id_b, HLE_PDP_PORT_A, HLE_PDP_SHORT_LEN);
-        hle_pdp_wait_vblanks(HLE_PDP_QUEUE_VBLANKS);
-        hle_step("pdp-recv-short-cap");
-        w[0] = (uint32_t)hle_pdp_recv(s_pdp_id_a, HLE_PDP_SHORT_CAP, &w[1], NULL);
-        hle_step("pdp-recv-short-full");
-        memset(s_pdp_rx, 0, sizeof(s_pdp_rx));
-        w[2] = (uint32_t)hle_pdp_recv(s_pdp_id_a, HLE_PDP_PAYLOAD_MAX, &w[3], NULL);
-        w[4] = w[2] == 0u ? (uint32_t)(w[3] == HLE_PDP_SHORT_LEN && hle_pdp_payload_ok(w[3]))
-                          : HLE_SENTINEL;
-        uint32_t next_len = 0u;
-        w[5] = (uint32_t)hle_pdp_recv(s_pdp_id_a, HLE_PDP_PAYLOAD_MAX, &next_len, NULL);
-        hle_pdp_row("PASS", w[0], w);
-    }
+    hle_pdp_in_group(w);
 
-    uint32_t stale_rc = 0u;
-    hle_step("pdp-send-len");
-    (void)hle_pdp_drain(s_pdp_id_a, &stale_rc, NULL);
-    hle_pdp_fill(0x3001u, HLE_PDP_MFS + 1u);
-    hle_step("pdp-send-len0");
-    w[0] = (uint32_t)hle_pdp_send(s_pdp_id_b, HLE_PDP_PORT_A, 0u);
-    hle_step("pdp-send-len1444");
-    w[1] = (uint32_t)hle_pdp_send(s_pdp_id_b, HLE_PDP_PORT_A, HLE_PDP_MFS);
-    hle_step("pdp-send-len1445");
-    w[2] = (uint32_t)hle_pdp_send(s_pdp_id_b, HLE_PDP_PORT_A, HLE_PDP_MFS + 1u);
-    hle_step("pdp-send-port0");
-    w[3] = (uint32_t)hle_pdp_send(s_pdp_id_b, 0u, 4u);
-    hle_pdp_wait_vblanks(HLE_PDP_QUEUE_VBLANKS);
-    w[5] = 0u;
-    w[4] = hle_pdp_drain(s_pdp_id_a, &stale_rc, &w[5]);
-    hle_pdp_row("PASS", w[0], w);
-
+    /* Every path that made the Create request leaves the group before the teardown: the rows
+       the group part did not write are SKIP 1, then the leave row. */
+    hle_pdp_skip_to(HLE_PDP_MEASURE_ROWS - 1u, HLE_PDP_SKIP_SETUP);
     hle_step("pdp-leave");
     hle_pdp_arm();
     hle_pdp_settle(sceNetAdhocctlDisconnect(), HLE_PDP_LEAVE_CAP_MS);
