@@ -1745,8 +1745,11 @@ void sr_timing_package_activate(const char *package_id);
  * next VBLANK deadline and then refresh the newest pad sample the guest has not read
  * (docs/ENHANCEMENT_CONTRACT.md section 11.3.9). */
 void sr_enhancement_update_begin(void);
-/* From the scheduler when a thread blocks on a VBLANK wait: the update's work is done if it is
- * the thread that passed the boundary. */
+/* From each display wait a thread reaches, before it blocks (sched_vblank_block), where it returns
+ * at once (sched_wait_vblank in the VBLANK interval, sched_wait_vblank_cb met by a callback) and
+ * where the runtime skips it (sr_enhancement_wait_skip, nk_ace_load_skip_wait) or rejects the
+ * flip wait (h_DisplayWaitVblankStart returning CAN_NOT_WAIT): the update's work
+ * is done if it is the thread that passed the boundary. Only the first call per update counts. */
 void sr_enhancement_update_waits(void);
 int sr_enhancement_logic_slowed(unsigned *rate);
 /* A clip_x_widen site (section 10.8), from generated code right after the call at the site
