@@ -21919,11 +21919,12 @@ static int sdt_dir_snapshot(const char *dir, char *out, size_t cap) {
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-        if (count == 32u || strlen(de->d_name) >= sizeof(names[0])) {
+        const size_t name_len = strlen(de->d_name);
+        if (count == 32u || name_len >= sizeof(names[0])) {
             closedir(d);
             return 0;
         }
-        snprintf(names[count++], sizeof(names[0]), "%s", de->d_name);
+        memcpy(names[count++], de->d_name, name_len + 1u);
     }
     closedir(d);
     qsort(names, count, sizeof(names[0]), sdt_cmp_names);
@@ -21933,7 +21934,8 @@ static int sdt_dir_snapshot(const char *dir, char *out, size_t cap) {
         unsigned char buf[4096];
         uint64_t hash = 1469598103934665603ull;
         size_t size = 0, n;
-        snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+        const int path_len = snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+        if (path_len < 0 || (size_t)path_len >= sizeof(path)) return 0;
         FILE *f = fopen(path, "rb");
         if (!f) return 0;
         while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
@@ -22055,6 +22057,45 @@ static void test_savedata_recovery_refused_named(void) {
                !sdt_file_has(events, "save=NKREFUSESCAN"),
            "by the save's folder name, never its host path, and only the save that stays refused");
     expect(sdt_count_lines(events, recovered) == 0, "and does not name it as recovered");
+
+    /* The refusal belongs to that one save. With NKREFUSESLOT still refused, another save of the
+     * same game, in the same run, saves, loads and saves over itself, and is named nowhere; the
+     * refused save still fails its own LOAD and SAVE with the same codes, and not one of its
+     * files has changed.
+     *
+     * MUTANT: a refusal refuses every later recovery of any save (a latch) -- the healthy save
+     * fails.
+     * MUTANT: a LOAD whose recovery is refused returns 0 (the error swallowed) -- the refused
+     * LOAD succeeds. */
+    {
+        char good[512];
+        snprintf(good, sizeof(good), "%s/PSP/SAVEDATA/NKREFUSEGOOD", root);
+        const uint32_t good_save1 = sdt_full_save_as("NKREFUSE", "GOOD", "OLDSAVE");
+        const int good_old = sdt_all(good, 1);
+        const uint32_t good_load1 = sdt_load_as("NKREFUSE", "GOOD");
+        const int good_loaded_old = !strcmp(sdt_loaded(), "OLDSAVE-DATA.BIN");
+        const uint32_t good_save2 = sdt_full_save_as("NKREFUSE", "GOOD", "NEWSAVE");
+        const int good_new = sdt_all(good, 2);
+        const uint32_t good_load2 = sdt_load_as("NKREFUSE", "GOOD");
+        const int good_loaded_new = !strcmp(sdt_loaded(), "NEWSAVE-DATA.BIN");
+        snprintf(what, sizeof(what), "with NKREFUSESLOT still refused, another save saves (0x%08x, "
+                 "0x%08x) and loads what it saved (0x%08x, 0x%08x)", (unsigned)good_save1,
+                 (unsigned)good_save2, (unsigned)good_load1, (unsigned)good_load2);
+        expect(good_save1 == 0u && good_old && good_load1 == 0u && good_loaded_old &&
+                   good_save2 == 0u && good_new && good_load2 == 0u && good_loaded_new,
+               what);
+        expect(!sdt_file_has(events, "save=NKREFUSEGOOD"),
+               "and that healthy save is named nowhere in the boot events");
+        const uint32_t load3 = sdt_load_as("NKREFUSE", "SLOT");
+        const uint32_t save2 = sdt_full_save_as("NKREFUSE", "SLOT", "NEWSAVE");
+        snprintf(what, sizeof(what), "the refused save still fails its own LOAD (0x%08x) and SAVE "
+                 "(0x%08x)", (unsigned)load3, (unsigned)save2);
+        expect(load3 == 0x80110305u && save2 == 0x80110385u, what);
+        expect(sdt_dir_snapshot(slot, after, sizeof(after)) && !strcmp(before, after),
+               "and every file in it is still exactly as it was");
+        expect(sdt_count_lines(events, refused) == 1 && sdt_count_lines(events, recovered) == 0,
+               "and it is still named once, as refused");
+    }
 
     /* The save works again: the folder is replaced by a whole save, as a Restore does. */
     nk_platform_remove_tree(slot, NULL);

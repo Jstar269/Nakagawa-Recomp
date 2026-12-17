@@ -16232,8 +16232,9 @@ static void test_save_recovery_refused_notice(void) {
                      "BOOT_EVENT phase=savedata_recovery_refused save=NKSAVEE\n");
     player_app_stop_game(app);
     char names[128];
-    snprintf(names, sizeof(names), "NKSAVEA, NKSAVEB, NKSAVEC, NKSAVED, %s",
-             NK_UI_STR(SAVE_RECOVERY_REFUSED_OTHERS));
+    n = snprintf(names, sizeof(names), "NKSAVEA, NKSAVEB, NKSAVEC, NKSAVED, %s",
+                 NK_UI_STR(SAVE_RECOVERY_REFUSED_OTHERS));
+    assert(n > 0 && (size_t)n < sizeof(names));
     n = snprintf(expected, sizeof(expected), NK_UI_STR(SAVE_RECOVERY_REFUSED_NOTICE_FORMAT),
                  title, names);
     assert(n > 0 && (size_t)n < sizeof(expected));

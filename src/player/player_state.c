@@ -8756,7 +8756,7 @@ static void player_consume_stall_event_line(PlayerApp *app, const char *line) {
    stderr shares the session file with its event file's lines, so a line can come twice; each
    name is kept once. */
 static void player_consume_savedata_event_line(PlayerApp *app, const char *line) {
-    char name[NK_SAVEDATA_EVENT_NAME_MAX];
+    char name[NK_SAVEDATA_EVENT_NAME_MAX] = {0};
     const NkSavedataEvent kind = nk_savedata_event_parse(line, name, sizeof(name));
     if (kind == NK_SAVEDATA_EVENT_NONE) return;
     size_t i = 0u;
@@ -8764,8 +8764,8 @@ static void player_consume_savedata_event_line(PlayerApp *app, const char *line)
     if (kind == NK_SAVEDATA_EVENT_REFUSED) {
         if (i < app->save_refused_count) return;
         if (app->save_refused_count < PLAYER_SAVE_REFUSED_MAX) {
-            snprintf(app->save_refused[app->save_refused_count++], sizeof(app->save_refused[0]),
-                     "%s", name);
+            /* name and each slot are NK_SAVEDATA_EVENT_NAME_MAX bytes: it always fits. */
+            memcpy(app->save_refused[app->save_refused_count++], name, sizeof(name));
         } else {
             app->save_refused_more = true;
         }
@@ -8794,13 +8794,19 @@ static void player_app_publish_save_refusals(PlayerApp *app) {
         used += (size_t)n;
     }
     if (app->save_refused_more) {
-        snprintf(names + used, sizeof(names) - used, "%s%s", used ? ", " : "",
-                 NK_UI_STR(SAVE_RECOVERY_REFUSED_OTHERS));
+        const int n = snprintf(names + used, sizeof(names) - used, "%s%s", used ? ", " : "",
+                               NK_UI_STR(SAVE_RECOVERY_REFUSED_OTHERS));
+        if (n < 0) names[used] = '\0';
     }
-    snprintf(app->save_refused_notice, sizeof(app->save_refused_notice),
-             NK_UI_STR(SAVE_RECOVERY_REFUSED_NOTICE_FORMAT),
-             app->running_title[0] ? app->running_title : NK_UI_STR(SAVE_RECOVERY_REFUSED_GAME),
-             names);
+    /* The title (under NK_MAX_TITLE_LEN) and four names fit the notice with room to spare. Only
+       an encoding error, which plain %s cannot raise, leaves it empty; the line below still
+       names the saves. */
+    const int written =
+        snprintf(app->save_refused_notice, sizeof(app->save_refused_notice),
+                 NK_UI_STR(SAVE_RECOVERY_REFUSED_NOTICE_FORMAT),
+                 app->running_title[0] ? app->running_title : NK_UI_STR(SAVE_RECOVERY_REFUSED_GAME),
+                 names);
+    if (written < 0) app->save_refused_notice[0] = '\0';
     app->save_refused_notice_visible = app->active_view == VIEW_LIBRARY;
     printf("[PLAYER] SAVEDATA_RECOVERY_REFUSED: %s: %s\n", app->launch_session.disc_id, names);
     player_dev_log_add(app, "saves", "SAVEDATA_RECOVERY_REFUSED: %s: %s",

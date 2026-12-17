@@ -547,7 +547,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_STICK_KEPT_NOTICE_LEAD "Your saves are on the shared Memory Stick. Two old save " "folders had different copies of these saves, so one copy is on the stick and the other " "is kept:"
 #define NK_UI_EN_STICK_KEPT_NOTICE_LINE_FORMAT "%s: the copy from %s is on the stick, and the copy " "from %s is in Kept copies/%s/%s."
 #define NK_UI_EN_STICK_KEPT_NOTICE_MORE_FORMAT "And %lu more, in Kept copies."
-#define NK_UI_EN_SAVE_RECOVERY_REFUSED_NOTICE_FORMAT "%s could not load or save %s. Its save folder " "holds a save that was cut off, or files changed outside the game, which Nakagawa could not " "safely finish or undo, so it kept every file as it was. On the game's Saves page, Restore " "the newest backup, or choose Open save folder to see the files."
+#define NK_UI_EN_SAVE_RECOVERY_REFUSED_NOTICE_FORMAT "%s could not load or save %s. Nakagawa kept " "every file as it was. To get a working save back, restore the newest backup on the game's " "Saves page."
 #define NK_UI_EN_SAVE_RECOVERY_REFUSED_GAME "The game"
 #define NK_UI_EN_SAVE_RECOVERY_REFUSED_OTHERS "other saves"
 #define NK_UI_EN_REMOVE_SAVES_STICK_DONE "Removed."
