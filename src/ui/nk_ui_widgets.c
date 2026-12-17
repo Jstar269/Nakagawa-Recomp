@@ -569,7 +569,7 @@ static void nk_ui_art_content(NkUi *ui, NkUiId id, NkUiArtKind art, const NkUiIm
         nk_ui_pad(&box, 0.0f, 14.0f, 0.0f, 14.0f);
         if (nk_ui_begin_container(ui, nk_ui_child_id(id, 2u), &box, &style)) {
             nk_ui_text_role(ui, nk_ui_child_id(id, 3u), placeholder, NK_UI_TYPE_MICRO,
-                            theme->dim);
+                            theme->muted);
             nk_ui_end_container(ui);
         }
     }
@@ -694,7 +694,7 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
             nk_ui_spacer(ui, nk_ui_child_id(id, 9u), nk_ui_grow(), nk_ui_fixed(1.0f));
             if (spec->disc_id != NULL && spec->disc_id[0] != '\0') {
                 nk_ui_text_role(ui, nk_ui_child_id(id, 10u), spec->disc_id,
-                                NK_UI_TYPE_LABEL_S, theme->dim);
+                                NK_UI_TYPE_LABEL_S, theme->muted);
             }
             nk_ui_end_container(ui);
         }

@@ -28,6 +28,7 @@
 #include "iso_reader.h"
 #include "ui/player_ui_nk.h"
 #include "ui/launcher_secret.h" /* Settings' launcher theme row (player_ui_cycle_launcher_theme) */
+#include "nk_input_profile.h"
 #include "nk_title_manifest.h"
 #include "nk_ui_widgets.h"
 #include "nk_disc_chd.h"
@@ -156,12 +157,9 @@ static bool player_populate_inspected_game(PlayerApp *app, const char *iso_path,
 static void player_show_picked_refusal(PlayerApp *app, const char *code, const char *title,
                                        const char *message) {
     if (app->active_view == VIEW_SETUP_WIZARD) {
-        player_app_wizard_reset_extraction(app);
-        app->wizard.iso_selected = false;
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                 "%.48s: %.200s", code, message);
+        player_app_wizard_refuse(app, code, message);
     } else {
-        player_app_set_error(app, code, title, message, "Choose another disc", VIEW_LIBRARY);
+        player_app_set_pick_again_error(app, code, title, message, VIEW_LIBRARY);
     }
 }
 
@@ -227,8 +225,8 @@ static void player_take_picked_disc_from(PlayerApp *app, const char *selected_pa
             player_show_picked_refusal(app, res.boundary_code,
                                        player_disc_refusal_title(res.boundary_code), message);
         } else {
-            player_app_set_error(app, "ISO_CORRUPT", "Not a PSP disc image",
-                                 k_invalid_disc_message, "Choose another disc", VIEW_LIBRARY);
+            player_app_set_pick_again_error(app, "ISO_CORRUPT", "Not a PSP disc image",
+                                            k_invalid_disc_message, VIEW_LIBRARY);
         }
     }
 }
@@ -1129,8 +1127,7 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
     } else if (app->active_view == VIEW_DEVELOPER_LOG) {
         player_app_close_developer_log(app);
     } else if (app->active_view == VIEW_BUILDING_PACKAGE) {
-        player_app_cancel_package_build(app);
-        player_app_set_view(app, VIEW_LIBRARY);
+        player_app_back_from_build(app);
     } else if (!player_view_is_library(app->active_view)) {
         player_app_set_view(app, VIEW_LIBRARY);
     } else if (from_keyboard) {
@@ -2890,6 +2887,9 @@ static void player_ui_controller_apply(PlayerApp *app, PlayerUiControllerOp op,
                 (void)input_settings_toggle_scope(input, player_app_selected_disc_id(app));
             }
             break;
+        case PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD:
+            input_settings_toggle_touch_pad(input);
+            break;
         case PLAYER_UI_CONTROLLER_CALIBRATION_FINISH:
             (void)input_settings_finish_calibration_extremes(input);
             break;
@@ -3121,11 +3121,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
             player_app_prereq_retry(app);
         } else {
             player_app_set_view(app, app->last_error.return_view);
-            if (strcmp(app->last_error.error_code, "ISO_CORRUPT") == 0 ||
-                strcmp(app->last_error.error_code, "SOURCE_NOT_FOUND") == 0 ||
-                strncmp(app->last_error.error_code, "PBP_", 4) == 0 ||
-                strncmp(app->last_error.error_code, "DISC_IMAGE_", 11) == 0 ||
-                strcmp(app->last_error.error_code, "DISC_NOT_PSP") == 0) {
+            if (app->last_error.pick_again) {
                 app->request_file_picker = true;
             }
         }
@@ -3639,6 +3635,13 @@ static void player_package_status_finish(PlayerApp *app,
                              *build_check_session_generation &&
                          app->build_session.session_generation ==
                              *build_check_session_generation;
+    /* The ordinary cache update above still describes the package on disk.
+       Only a successful build may take the result as its own. */
+    if (handles_build) {
+        *build_check_pending = false;
+        *build_check_cache_generation = 0;
+        handles_build = player_app_build_ready_for_check(app);
+    }
     if (handles_build) {
         player_ui_test_report_post_build_validation(
             (int)job->status, job->reason, job->build_session_generation,
@@ -3648,8 +3651,6 @@ static void player_package_status_finish(PlayerApp *app,
         /* A Rebuild all build ends in the queue: the user stays where they
            are, and a failed check leaves the old package, which still plays. */
         bool queued_build = player_app_rebuild_queue_owns_build(app);
-        *build_check_pending = false;
-        *build_check_cache_generation = 0;
         /* Keep the completed session identity as a one-shot latch. The build
            state remains complete after its view changes, and the main loop
            must not queue the same post-build validation again. */
@@ -5830,6 +5831,8 @@ struct PlayerRun {
     /* A UI action a redraw from the expose watch produced (#4308); the frame loop applies it,
        since the watch runs inside SDL's event dispatch. */
     PlayerUiAction expose_action;
+    unsigned expose_flow_serial;
+    char expose_enhanced_disc[PLAYER_DISC_ID_KEY_LEN];
     bool expose_action_pending;
     /* Entries at or after this index were not loaded from library.json: they are
        the bundled demo samples (or prepared showcase demos). */
@@ -7583,8 +7586,8 @@ static int player_load_library(PlayerRun *run) {
             fprintf(stderr, "[PLAYER] %s: %s\n", code, message);
             if (run->stage_only || app->launch_headless) return 1;
             run->populate_sample = false;
-            player_app_set_error(app, code, "Package not supported", message,
-                                 "Choose another disc", VIEW_LIBRARY);
+            player_app_set_pick_again_error(app, code, "Package not supported", message,
+                                            VIEW_LIBRARY);
             run->initial_iso_path = NULL;
         } else {
             snprintf(run->converted_iso_path, sizeof(run->converted_iso_path), "%s", package.iso_path);
@@ -7626,8 +7629,8 @@ static int player_load_library(PlayerRun *run) {
             fprintf(stderr, "[PLAYER] %s: %s\n", code, message);
             if (run->stage_only || app->launch_headless) return 1;
             run->populate_sample = false;
-            player_app_set_error(app, code, player_disc_refusal_title(code), message,
-                                 "Choose another disc", VIEW_LIBRARY);
+            player_app_set_pick_again_error(app, code, player_disc_refusal_title(code),
+                                            message, VIEW_LIBRARY);
             run->initial_iso_path = NULL;
         } else {
             snprintf(run->expanded_iso_path, sizeof(run->expanded_iso_path), "%s", package.iso_path);
@@ -7783,13 +7786,12 @@ static int player_load_library(PlayerRun *run) {
             const char *message = res.error_message[0]
                 ? res.error_message
                 : "The selected file is not a valid ISO9660 disc image.";
-            player_app_set_error(
+            player_app_set_pick_again_error(
                 app,
                 named_boundary ? res.boundary_code : "ISO_CORRUPT",
                 named_boundary ? player_disc_refusal_title(res.boundary_code)
                                : "Not a PSP disc image",
-                named_boundary ? message : k_invalid_disc_message,
-                "Choose another disc", VIEW_LIBRARY);
+                named_boundary ? message : k_invalid_disc_message, VIEW_LIBRARY);
         }
     }
 
@@ -7973,6 +7975,7 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
             player_app_set_error(app, "SOURCE_NOT_FOUND", "Game file not found",
                                  "Nakagawa could not locate the source ISO file on disk.",
                                  "Locate game ISO", VIEW_LIBRARY);
+            app->last_error.pick_again = true;
         } else if (strcmp(test_view, "wizard") == 0 || strcmp(test_view, "wizard1") == 0) {
             player_app_start_setup_wizard(app);
         } else if (strcmp(test_view, "wizard2") == 0) {
@@ -8452,6 +8455,28 @@ static int player_capture_screenshot(PlayerRun *run) {
     return PLAYER_RUN_CONTINUE;
 }
 
+static NkPadCandidate player_pad_candidate(SDL_Gamepad *pad) {
+    SDL_Joystick *joy = pad ? SDL_GetGamepadJoystick(pad) : NULL;
+    return (NkPadCandidate){pad ? SDL_GetGamepadID(pad) : 0,
+                            joy ? SDL_GetNumJoystickAxes(joy) : 0,
+                            joy ? SDL_GetNumJoystickHats(joy) : 0};
+}
+
+/* A failed open must leave both the working device and its Settings label intact.
+ * Only publish the final selection after a scan, so prompts never show a transient pad. */
+static void player_pad_consider(PlayerRun *run, SDL_JoystickID id) {
+    const NkPadCandidate current = player_pad_candidate(run->gamepad);
+    if (!id || current.id == id || nk_pad_is_controller(current)) return;
+    SDL_Gamepad *next = SDL_OpenGamepad(id);
+    if (!next) return;
+    if (!nk_pad_should_select(current, player_pad_candidate(next))) {
+        SDL_CloseGamepad(next);
+        return;
+    }
+    if (run->gamepad) SDL_CloseGamepad(run->gamepad);
+    run->gamepad = next;
+}
+
 static void player_controller_connected(PlayerSettings *settings, SDL_Gamepad *gamepad) {
     const char *name = input_settings_controller_name(SDL_GetGamepadName(gamepad),
                                                       SDL_GetGamepadVendor(gamepad),
@@ -8460,30 +8485,63 @@ static void player_controller_connected(PlayerSettings *settings, SDL_Gamepad *g
     settings->controller_connected = true;
 }
 
-/* Opens the first controller, starts the background jobs and draws the first frame. */
+/* The final selection's recognised name (#4481) labels Settings; no pad clears it. */
+static void player_pad_publish(PlayerRun *run) {
+    PlayerSettings *settings = &run->app.settings;
+    if (!run->gamepad) {
+        settings->controller_connected = false;
+        settings->controller_name[0] = '\0';
+        return;
+    }
+    player_controller_connected(settings, run->gamepad);
+    player_ui_nk_note_gamepad(run->next_ui, SDL_GetGamepadID(run->gamepad), true);
+}
+
+static void player_pad_rescan(PlayerRun *run, SDL_JoystickID removed) {
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    for (int i = 0; ids && i < count; i++) {
+        if (ids[i] != removed) player_pad_consider(run, ids[i]);
+        if (nk_pad_is_controller(player_pad_candidate(run->gamepad))) break;
+    }
+    SDL_free(ids);
+    player_pad_publish(run);
+}
+
+static void player_pad_event(PlayerRun *run, const SDL_Event *event) {
+    const SDL_JoystickID id = event->gdevice.which;
+    if (event->type == SDL_EVENT_GAMEPAD_ADDED) {
+        const SDL_JoystickID previous = run->gamepad ? SDL_GetGamepadID(run->gamepad) : 0;
+        if (previous == id) return;
+        player_pad_consider(run, id);
+        if (run->gamepad && SDL_GetGamepadID(run->gamepad) == id) {
+            /* Closing a remote need not deliver button-up events. Retire its
+             * repeats and Select chord before handing prompts to the new pad. */
+            if (previous) {
+                player_ui_nk_note_gamepad(run->next_ui, previous, false);
+                s_pad_select_held = false;
+            }
+            player_pad_publish(run);
+            printf("[PLAYER] Gamepad connected%s%s\n",
+                   run->app.settings.controller_name[0] ? ": " : "",
+                   run->app.settings.controller_name);
+        }
+    } else if (event->type == SDL_EVENT_GAMEPAD_REMOVED) {
+        player_ui_nk_note_gamepad(run->next_ui, id, false);
+        if (run->gamepad && SDL_GetGamepadID(run->gamepad) == id) {
+            s_pad_select_held = false;
+            SDL_CloseGamepad(run->gamepad);
+            run->gamepad = NULL;
+            printf("[PLAYER] Gamepad disconnected\n");
+            player_pad_rescan(run, id);
+        }
+    }
+}
+
+/* Select a controller, start the background jobs and draw the first frame. */
 static void player_loop_start(PlayerRun *run) {
     PlayerApp *app = &run->app;
-    /* Interactive Event Loop */
-    /* SDL_INIT_GAMEPAD was requested and the UI has always had a controller
-       badge and a Controller settings tab, but nothing ever opened a pad or
-       set settings.controller_connected -- the badge could only ever say
-       KEYBOARD READY, and the "gamepad input" the progress document claimed
-       did not exist. Open the first pad that appears, report its real name,
-       and map the d-pad and shoulders onto the same library selection the
-       arrow keys drive. */
-    if (SDL_HasGamepad()) {
-        int npads = 0;
-        SDL_JoystickID *ids = SDL_GetGamepads(&npads);
-        if (ids && npads > 0) {
-            run->gamepad = SDL_OpenGamepad(ids[0]);
-            if (run->gamepad) {
-                player_controller_connected(&app->settings, run->gamepad);
-                /* A pad present at start switches the prompt glyphs to it. */
-                player_ui_nk_note_gamepad(run->next_ui, ids[0], true);
-            }
-        }
-        SDL_free(ids);
-    }
+    player_pad_rescan(run, 0);
     player_package_status_queue_all(app, run->package_status_requested,
                                    run->package_status_force_requested);
     run->last_package_cache_generation =
@@ -8625,6 +8683,10 @@ static void player_redraw_from_expose(PlayerRun *run) {
        event dispatch, so a UI action the draw produces (a dialog, a launch) is not applied
        here: it waits for the frame loop (player_frame_render). */
     PlayerUiAction action = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+    /* Mode and part indices refer to the page that produced them. A redraw can
+       itself change the view, so remember that page before rendering. */
+    run->expose_flow_serial = app->content_flow_serial;
+    memcpy(run->expose_enhanced_disc, app->enhanced_page_disc, sizeof(run->expose_enhanced_disc));
     player_ui_nk_request_present(run->next_ui);
     if (player_ui_nk_view_active(run->next_ui, app)) {
         (void)player_ui_nk_render(run->next_ui, app, run->renderer, run->window, &action);
@@ -8635,6 +8697,23 @@ static void player_redraw_from_expose(PlayerRun *run) {
         run->expose_action_pending = true;
     }
     redrawing = false;
+}
+
+/* Leaving and reopening even the same page starts a new flow. Switching games
+   within Enhanced options can instead change only the disc (#4478). */
+static bool player_expose_action_current(const PlayerRun *run) {
+    if (run->expose_action.kind != PLAYER_UI_ACTION_SETTINGS) return true;
+    switch ((PlayerUiSettingsOp)run->expose_action.primary) {
+        case PLAYER_UI_SETTINGS_SET_PLAY_MODE:
+        case PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE:
+        case PLAYER_UI_SETTINGS_SET_ENHANCED_PART:
+        case PLAYER_UI_SETTINGS_CYCLE_ENHANCED_PART:
+            return run->app.active_view == VIEW_ACE_SETTINGS &&
+                   run->app.content_flow_serial == run->expose_flow_serial &&
+                   strcmp(run->app.enhanced_page_disc, run->expose_enhanced_disc) == 0;
+        default:
+            return true;
+    }
 }
 
 static bool player_window_expose_watch(void *userdata, SDL_Event *event) {
@@ -8670,29 +8749,8 @@ static void player_frame_events(PlayerRun *run) {
                launcher also takes these events for its prompts, and a consumed
                event left Settings and the wizard saying "keyboard and mouse"
                with a controller attached. */
-            if (event.type == SDL_EVENT_GAMEPAD_ADDED) {
-                if (!run->gamepad) {
-                    run->gamepad = SDL_OpenGamepad(event.gdevice.which);
-                    if (run->gamepad) {
-                        player_controller_connected(&app->settings, run->gamepad);
-                        printf("[PLAYER] Gamepad connected%s%s\n",
-                               app->settings.controller_name[0] ? ": " : "",
-                               app->settings.controller_name);
-                    }
-                }
-                if (run->gamepad && event.gdevice.which == SDL_GetGamepadID(run->gamepad)) {
-                    player_ui_nk_note_gamepad(run->next_ui, event.gdevice.which, true);
-                }
-            } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
-                player_ui_nk_note_gamepad(run->next_ui, event.gdevice.which, false);
-                if (run->gamepad && event.gdevice.which == SDL_GetGamepadID(run->gamepad)) {
-                    SDL_CloseGamepad(run->gamepad);
-                    run->gamepad = NULL;
-                    app->settings.controller_name[0] = '\0';
-                    app->settings.controller_connected = false;
-                    printf("[PLAYER] Gamepad disconnected\n");
-                }
-            }
+            if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED)
+                player_pad_event(run, &event);
             if (!player_dispatch_ui_event(app, run->next_ui, run->window, &run->running,
                                           &close_request_handled_in_batch,
                                           &event)) {
@@ -8964,17 +9022,11 @@ static void player_frame_requests(PlayerRun *run) {
         run->build_check_session_generation = 0;
         run->build_check_cache_generation = 0;
     }
-    bool build_check_session_already_handled =
-        run->build_check_session_generation != 0 &&
-        run->build_check_session_generation ==
-            app->build_session.session_generation &&
-        run->build_check_disc_id[0] && app->build_session.disc_id[0] &&
-        strcmp(run->build_check_disc_id, app->build_session.disc_id) == 0;
-
     /* Poll every loop so the child keeps progressing when another view is
        visible. Completion is keyed to the build session's disc, not the
        current library selection. */
     player_app_poll_package_build(app, SDL_GetTicks());
+    int build_game_index;
     /* nk_cli.py reports the package PASS before it has finished writing, so the
        build counts as done only once its child has exited cleanly. A finished
        tools download leaves the session complete too; that is the prerequisite
@@ -8983,21 +9035,14 @@ static void player_frame_requests(PlayerRun *run) {
         /* A build for Android (#3956): its package is the export, never this PC's, so there
            is no package check and no Play; the dialog shows where it is, once per session. */
         (void)player_app_apply_android_export_outcome(app);
-    } else if (app->build_session.is_complete && !app->build_session.is_building &&
-        !app->build_session.is_failed && !run->build_check_pending &&
-        !build_check_session_already_handled &&
-        !player_app_build_session_is_prerequisite_fetch(app)) {
-        /* The card of the image built, not another image with its disc ID. */
-        int build_game_index = player_app_find_built_game(
-            app, app->build_session.disc_id, app->build_session.iso_path);
+    } else if (!run->build_check_pending &&
+               player_app_take_build_check(app, run->build_check_disc_id,
+                                           &run->build_check_session_generation,
+                                           &build_game_index)) {
         if (build_game_index >= 0 && build_game_index < app->game_count) {
             /* The build may have bound the executable this entry was
                saved without; the check validates against that one. */
             (void)player_app_adopt_profile_executable(app, build_game_index);
-            snprintf(run->build_check_disc_id, sizeof(run->build_check_disc_id),
-                     "%s", app->build_session.disc_id);
-            run->build_check_session_generation =
-                app->build_session.session_generation;
             run->build_check_cache_generation =
                 app->runtime_package_cache_generation;
             run->build_check_pending = true;
@@ -9006,10 +9051,6 @@ static void player_frame_requests(PlayerRun *run) {
                 run->package_status_requested,
                 run->package_status_force_requested);
         } else {
-            snprintf(run->build_check_disc_id, sizeof(run->build_check_disc_id),
-                     "%s", app->build_session.disc_id);
-            run->build_check_session_generation =
-                app->build_session.session_generation;
             run->build_check_cache_generation = 0;
             if (player_app_rebuild_queue_owns_build(app)) {
                 /* Its title left the library during the rebuild. */
@@ -9050,6 +9091,7 @@ static void player_frame_game_session(PlayerRun *run) {
     /* The launcher music follows the launch: a starting game fades it out, and
        the worker below waits until it has let go of the audio device (#2207). */
     player_ui_nk_update_music(run->next_ui, app);
+    player_ui_nk_update_inbox(run->next_ui, app);
     /* A launch the worker finished becomes the running game, or its card. */
     run->launch_job = player_launch_job_poll(app, run->launch_job, false,
                                              player_ui_nk_launcher_audio_closed(run->next_ui),
@@ -9154,10 +9196,11 @@ static void player_frame_game_session(PlayerRun *run) {
    after a pass that drew nothing is. */
 static void player_frame_render(PlayerRun *run) {
     PlayerApp *app = &run->app;
-    player_ui_test_begin_frame(&run->ui_test, run->window);
+    player_ui_test_begin_frame(&run->ui_test, run->window, app);
     if (run->expose_action_pending) {
         run->expose_action_pending = false;
-        player_ui_nk_apply_action(run, app, &run->expose_action);
+        if (player_expose_action_current(run))
+            player_ui_nk_apply_action(run, app, &run->expose_action);
     }
     if (player_run_pace(run, 0u).draw)
         player_render_active_ui(run, run->next_ui, app, run->renderer, run->window);

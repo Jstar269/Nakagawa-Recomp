@@ -13,6 +13,7 @@
 
 #include <inttypes.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1380,7 +1381,9 @@ static void report_if_due(uint64_t now) {
 
 #ifdef SR_PROFILER_SELFTEST
 void sr_perf_test_set_report_sink(SrPerfReportSink sink) { s_report_sink = sink; }
+#endif
 
+#if defined(SR_PROFILER_SELFTEST) || defined(SR_VIDEOREC_SELFTEST)
 /* Make the current interval due and report it, so a selftest need not wait a second. */
 void sr_perf_test_force_report(void) {
     uint64_t now = raw_now_ns();
@@ -1655,8 +1658,37 @@ static void perf_exit(void) {
     sr_perf_shutdown();
 }
 
+#if defined(SR_SDL3VK) || defined(SR_PROFILER_SELFTEST)
+/* Registration follows sr_perf_init. Publish validity and the whole cumulative count together
+ * as count + 1, so a genuine zero is shown and 0 means no sample. The presenter never follows
+ * the guest thread's pointer. A 64-bit count cannot reach UINT64_MAX in any run (about 9.7
+ * billion years at 60 updates per second). */
+static atomic_uint_fast64_t s_hud_updates;
+static uint64_t s_hud_start_ns;
+
+void sr_perf_hud_publish_updates(int active, uint64_t count) {
+    atomic_store(&s_hud_updates, active ? count + 1u : 0u);
+}
+
+int sr_perf_hud_updates_text(char *out, size_t cap) {
+    const uint64_t sample = atomic_load(&s_hud_updates);
+    if (!sample || !s_hud_start_ns) return 0;
+    const uint64_t now = monotonic_now_ns();
+    if (now < s_hud_start_ns) return 0;
+    const uint64_t elapsed_ms = (now - s_hud_start_ns) / 1000000u;
+    int n = snprintf(out, cap, "Updates begun %" PRIu64 "  %" PRIu64 ".%03u s",
+                     sample - 1u, elapsed_ms / 1000u, (unsigned)(elapsed_ms % 1000u));
+    return n > 0 && (size_t)n < cap;
+}
+#endif
+
 void sr_perf_init(void) {
     if (s_perf.initialized) return;
+#if defined(SR_SDL3VK) || defined(SR_PROFILER_SELFTEST)
+    /* The run starts even with the profiler and F3 off. Never use the CPU-time fallback. */
+    sr_perf_hud_publish_updates(0, 0);
+    s_hud_start_ns = monotonic_now_ns();
+#endif
     memset(&s_perf, 0, sizeof(s_perf));
     memset(&s_aot_vfpu, 0, sizeof(s_aot_vfpu));
     memset(&s_windows, 0, sizeof(s_windows));

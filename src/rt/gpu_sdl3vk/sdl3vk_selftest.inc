@@ -978,12 +978,26 @@ int sdl3vk_pause_input_selftest(void) {
     PAUSE_CHECK(SDL_GetGamepadFromID(extra_id) == NULL, "the stand-in gamepad is still open");
     s_pad_filter_on = 1;
     s_pad_filter_count = 0;
+    /* A remote can arrive before a controller (#4287). It remains usable until
+     * the controller opens. Promotion is not a disconnect or a pause. */
+    SDL_VirtualJoystickDesc remote = desc;
+    remote.name = "Nakagawa virtual remote";
+    remote.naxes = 0;
+    remote.axis_mask = 0;
+    SDL_JoystickID remote_id = SDL_AttachVirtualJoystick(&remote);
+    if (remote_id) pause_test_allow_pad(remote_id);
+    (void)pause_test_sample();
+    PAUSE_CHECK(remote_id && s_pad && SDL_GetGamepadID(s_pad) == remote_id,
+                "a remote alone should remain usable");
+    (void)sdl3vk_take_pause_request();
     SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
     SDL_Joystick *joy = id ? SDL_OpenJoystick(id) : NULL;
     if (id) pause_test_allow_pad(id);
     if (!joy) {
         fprintf(stderr, "pause_input_selftest: virtual gamepad unavailable: %s\n", SDL_GetError());
         if (id) SDL_DetachVirtualJoystick(id);
+        if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
+        if (remote_id) SDL_DetachVirtualJoystick(remote_id);
         SDL_DetachVirtualJoystick(extra_id);
         s_pad_filter_on = 0;
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
@@ -997,7 +1011,24 @@ int sdl3vk_pause_input_selftest(void) {
     (void)pause_test_sample();
     PAUSE_CHECK(s_pad != NULL, "the virtual gamepad was not opened");
     PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id,
-                "the first selftest pad did not replace the pre-open gamepad");
+                "a controller did not take over from a remote");
+    PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                "promoting a controller paused the game");
+    PAUSE_CHECK(!remote_id || !SDL_GetGamepadFromID(remote_id), "the replaced remote stayed open");
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, true);
+    PAUSE_CHECK(pause_test_sample() & cross, "the promoted controller cannot play with the remote connected");
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
+    PAUSE_CHECK(!(pause_test_sample() & cross), "the promoted controller did not release Cross");
+    (void)sdl3vk_take_pad_pulses();
+    /* Repeat with both devices already present. The stand-in must still be ignored. */
+    if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
+    pad_rescan(0);
+    PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id, "startup did not prefer the controller");
+    if (remote_id) SDL_DetachVirtualJoystick(remote_id);
+    (void)pause_test_sample();
+    PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id &&
+                sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                "unplugging the replaced remote disturbed the controller");
     PAUSE_CHECK(cross && circle && cross != circle, "default mapping lacks cross/circle");
     (void)sdl3vk_take_pause_request();
     (void)sdl3vk_take_pad_pulses();
@@ -1677,14 +1708,65 @@ static const bool *tkey_state(int *count) {
     return s_tkey_state;
 }
 
-static void tkey_set(SDL_Scancode sc, bool down) {
+/* raw is the platform key code SDL puts on a pressed key (non-zero); a key SDL makes up for a
+ * soft keyboard's character has raw 0 and the global keyboard id. */
+static void tkey_raw_event(SDL_Scancode sc, SDL_Keycode key, SDL_Keymod mod, bool down, bool repeat,
+                           Uint16 raw) {
     s_tkey_state[sc] = down;
     SDL_Event ev;
     SDL_zero(ev);
     ev.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
     ev.key.scancode = sc;
+    ev.key.key = key;
+    ev.key.mod = mod;
     ev.key.down = down;
+    ev.key.repeat = repeat;
+    ev.key.raw = raw;
+    ev.key.which = raw ? 1u : 0u;   /* SDL's default and global keyboard ids */
     SDL_PushEvent(&ev);
+}
+
+static void tkey_event(SDL_Scancode sc, SDL_Keycode key, SDL_Keymod mod, bool down, bool repeat) {
+    tkey_raw_event(sc, key, mod, down, repeat, (Uint16)sc);
+}
+
+/* One made-up key press as SDL_SendKeyboardUnicodeKey sends it: key-down, key-up, raw 0. */
+static void tkey_soft(SDL_Scancode sc, SDL_Keymod mod) {
+    tkey_raw_event(sc, SDLK_UNKNOWN, mod, true, false, 0);
+    tkey_raw_event(sc, SDLK_UNKNOWN, mod, false, false, 0);
+}
+
+static void tkey_set(SDL_Scancode sc, bool down) {
+    tkey_event(sc, SDLK_UNKNOWN, SDL_KMOD_NONE, down, false);
+}
+
+static void tkey_text(const char *text) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = SDL_EVENT_TEXT_INPUT;
+    ev.text.text = text;
+    SDL_PushEvent(&ev);
+}
+
+static void tkey_mod_event(SDL_Scancode sc, SDL_Keycode key, SDL_Keymod mod, bool down) {
+    tkey_event(sc, key, mod, down, false);
+}
+
+/* What the keyboard queued since the last take, against `want` (a key, and for TEXT its
+ * character). Prints the sequence by name on a difference. */
+typedef struct { int key; uint32_t cp; } TkeyWant;
+static int tkey_queued(const char *seq, const TkeyWant *want, int n_want) {
+    Sdl3VkKeyEvent kev[16];
+    const int n = sdl3vk_take_key_events(kev, 16);
+    int same = n == n_want;
+    for (int i = 0; same && i < n; i++)
+        same = kev[i].key == want[i].key && (want[i].key != SDL3VK_KEY_TEXT || kev[i].codepoint == want[i].cp);
+    if (!same) {
+        fprintf(stderr, "text_keys_selftest: %s: queued", seq);
+        for (int i = 0; i < n; i++) fprintf(stderr, " %d/U+%04X", kev[i].key, (unsigned)kev[i].codepoint);
+        fprintf(stderr, " (want %d event(s))\n", n_want);
+    }
+    return same;
 }
 
 static int sdl3vk_text_keys_selftest(void) {
@@ -1745,6 +1827,301 @@ static int sdl3vk_text_keys_selftest(void) {
     TKEY_CHECK(seen & start, "Enter pressed again after the keyboard closed is not START (0x%x)", seen);
     tkey_set(SDL_SCANCODE_RETURN, false);
     (void)mbtn_test_sample(&lx, &ly);
+
+    /* Real event pairs, through poll_input, with the OSK owning the keyboard. ENTER is
+     * the queue action the GUI dispatches as selecting the highlighted cell. */
+    sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+    for (int remap = 0; remap <= 1; remap++) {
+        if (remap) s_input_profile.psp_keys[NK_PSP_BTN_CROSS].primary = SDL_SCANCODE_V;
+        const SDL_Scancode sc = remap ? SDL_SCANCODE_V : SDL_SCANCODE_X;
+        const SDL_Keycode key = remap ? SDLK_V : SDLK_X;
+        const char *letter = remap ? "v" : "x";
+        Sdl3VkKeyEvent kev[8];
+        tkey_event(sc, key, SDL_KMOD_NONE, true, false);
+        tkey_text(letter);
+        seen = mbtn_test_sample(&lx, &ly);
+        int n = sdl3vk_take_key_events(kev, 8);
+        TKEY_CHECK(seen == 0, "%s Cross reached the guest (0x%x)", letter, seen);
+        TKEY_CHECK(n == 1 && kev[0].key == SDL3VK_KEY_ENTER,
+                   "%s Cross: expected one select and no text, got %d event(s), first %d",
+                   letter, n, n > 0 ? kev[0].key : -1);
+
+        tkey_event(sc, key, SDL_KMOD_LSHIFT, true, true);
+        tkey_text(remap ? "V" : "X");
+        seen = mbtn_test_sample(&lx, &ly);
+        n = sdl3vk_take_key_events(kev, 8);
+        TKEY_CHECK(seen == 0 && n == 0, "%s Cross repeat: guest=0x%x, queued %d event(s)",
+                   letter, seen, n);
+        tkey_event(sc, key, SDL_KMOD_NONE, false, false);
+    }
+    {
+        static const struct { SDL_Scancode sc; SDL_Keycode key; const char *text; int want; } pad[] = {
+            { SDL_SCANCODE_Q,      SDLK_Q,      "q", SDL3VK_KEY_CASE },
+            { SDL_SCANCODE_Z,      SDLK_Z,      "z", SDL3VK_KEY_ESCAPE },
+            { SDL_SCANCODE_RETURN, SDLK_RETURN, NULL, SDL3VK_KEY_TAB },
+            { SDL_SCANCODE_UP,     SDLK_UP,     NULL, SDL3VK_KEY_UP },
+            { SDL_SCANCODE_A,      SDLK_A,      "a", SDL3VK_KEY_NONE },  /* Square has no OSK action */
+        };
+        for (size_t i = 0; i < sizeof pad / sizeof pad[0]; i++) {
+            Sdl3VkKeyEvent kev[8];
+            tkey_event(pad[i].sc, pad[i].key, SDL_KMOD_NONE, true, false);
+            if (pad[i].text) tkey_text(pad[i].text);
+            tkey_event(pad[i].sc, pad[i].key, SDL_KMOD_NONE, false, false);
+            seen = mbtn_test_sample(&lx, &ly);
+            const int n = sdl3vk_take_key_events(kev, 8);
+            TKEY_CHECK(seen == 0 && (pad[i].want ? n == 1 && kev[0].key == pad[i].want : n == 0),
+                       "bound key %d: guest=0x%x, queued %d event(s), first %d, expected %d",
+                       pad[i].sc, seen, n, n > 0 ? kev[0].key : -1, pad[i].want);
+        }
+    }
+    {
+        Sdl3VkKeyEvent kev[8];
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false);
+        tkey_text("x");
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false);
+        tkey_event(SDL_SCANCODE_B, SDLK_B, SDL_KMOD_NONE, true, false);
+        tkey_text("b");
+        tkey_event(SDL_SCANCODE_B, SDLK_B, SDL_KMOD_NONE, false, false);
+        tkey_text("\xC3\xA9");     /* IME commit, no key event */
+        tkey_event(SDL_SCANCODE_V, SDLK_V, SDL_KMOD_LCTRL, true, false);
+        tkey_text("v");           /* one-character paste, even matching the mapped key */
+        tkey_event(SDL_SCANCODE_V, SDLK_V, SDL_KMOD_LCTRL, false, false);
+        SDL_Event edit = { .edit = { .type = SDL_EVENT_TEXT_EDITING, .text = "v" } };
+        SDL_PushEvent(&edit);
+        tkey_event(SDL_SCANCODE_V, SDLK_V, SDL_KMOD_NONE, true, false);
+        tkey_text("v");           /* committing a composition can produce the same character */
+        tkey_event(SDL_SCANCODE_V, SDLK_V, SDL_KMOD_NONE, false, false);
+        seen = mbtn_test_sample(&lx, &ly);
+        const int n = sdl3vk_take_key_events(kev, 8);
+        static const uint32_t want[] = { 'x', 'b', 0xE9u, 'v', 'v' };
+        TKEY_CHECK(seen == 0 && n == 5, "free text: guest=0x%x, queued %d event(s)", seen, n);
+        for (int i = 0; i < n && i < 5; i++)
+            TKEY_CHECK(kev[i].key == SDL3VK_KEY_TEXT && kev[i].codepoint == want[i],
+                       "free text %d: got key %d, U+%04X; wanted U+%04X",
+                       i, kev[i].key, (unsigned)kev[i].codepoint, (unsigned)want[i]);
+    }
+
+    /* The event orders SDL 3.4.22 delivers for one character, default profile (X Cross, Z
+     * Circle, Q L). Each case is named for the SDL path that makes its order. */
+    nk_input_profile_init_default(&s_input_profile);
+    {
+        const SDL_Keymod sh = SDL_KMOD_LSHIFT;
+        const TkeyWant select[] = { { SDL3VK_KEY_ENTER, 0 } };
+        /* Android soft keyboard: SDLInputConnection.updateText sends each ASCII character as a
+         * made-up key-down and key-up (SDL_SendKeyboardUnicodeKey, raw 0; Shift around a
+         * capital), then the whole string as one text (nativeCommitText). One commit "zx",
+         * one "X", then two commits "x" and "x": all type, nothing acts. */
+        s_screen_keyboard_shown = 1;
+        tkey_soft(SDL_SCANCODE_Z, SDL_KMOD_NONE);
+        tkey_soft(SDL_SCANCODE_X, SDL_KMOD_NONE);
+        tkey_text("zx");
+        tkey_raw_event(SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, sh, true, false, 0);
+        tkey_soft(SDL_SCANCODE_X, sh);
+        tkey_raw_event(SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL_KMOD_NONE, false, false, 0);
+        tkey_text("X");
+        for (int i = 0; i < 2; i++) {
+            tkey_soft(SDL_SCANCODE_X, SDL_KMOD_NONE);
+            tkey_text("x");
+        }
+        seen = mbtn_test_sample(&lx, &ly);
+        const TkeyWant soft[] = { { SDL3VK_KEY_TEXT, 'z' }, { SDL3VK_KEY_TEXT, 'x' }, { SDL3VK_KEY_TEXT, 'X' },
+                                  { SDL3VK_KEY_TEXT, 'x' }, { SDL3VK_KEY_TEXT, 'x' } };
+        TKEY_CHECK(tkey_queued("android soft keyboard (made-up key-down, key-up, text)", soft, 5) && seen == 0,
+                   "android soft keyboard: the made-up keys acted (guest 0x%x)", seen);
+        /* Two polls between a made-up key-down and its key-up and text (the UI thread pushes
+         * while this thread polls): it still only types. */
+        tkey_raw_event(SDL_SCANCODE_Z, SDLK_UNKNOWN, SDL_KMOD_NONE, true, false, 0);
+        (void)mbtn_test_sample(&lx, &ly);
+        (void)mbtn_test_sample(&lx, &ly);
+        tkey_raw_event(SDL_SCANCODE_Z, SDLK_UNKNOWN, SDL_KMOD_NONE, false, false, 0);
+        tkey_text("z");
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant soft_split[] = { { SDL3VK_KEY_TEXT, 'z' } };
+        TKEY_CHECK(tkey_queued("android soft keyboard, two poll ends inside a made-up key", soft_split, 1),
+                   "see above");
+        /* A profile binding Shift (L) and Backspace (Circle): the soft keyboard's made-up Shift
+         * does not change case and its made-up Backspace deletes. */
+        s_input_profile.psp_keys[NK_PSP_BTN_LTRIGGER].secondary = SDL_SCANCODE_LSHIFT;
+        s_input_profile.psp_keys[NK_PSP_BTN_CIRCLE].secondary = SDL_SCANCODE_BACKSPACE;
+        tkey_raw_event(SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, sh, true, false, 0);
+        tkey_soft(SDL_SCANCODE_X, sh);
+        tkey_raw_event(SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL_KMOD_NONE, false, false, 0);
+        tkey_text("X");
+        tkey_raw_event(SDL_SCANCODE_BACKSPACE, SDLK_BACKSPACE, SDL_KMOD_NONE, true, false, 0);
+        tkey_raw_event(SDL_SCANCODE_BACKSPACE, SDLK_BACKSPACE, SDL_KMOD_NONE, false, false, 0);
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant soft_bound[] = { { SDL3VK_KEY_TEXT, 'X' }, { SDL3VK_KEY_BACKSPACE, 0 } };
+        TKEY_CHECK(tkey_queued("android soft keyboard, made-up Shift and Backspace bound", soft_bound, 2),
+                   "see above");
+        nk_input_profile_init_default(&s_input_profile);
+        s_screen_keyboard_shown = 0;
+
+        /* Windows: WM_KEYDOWN (raw: the scan code), the WM_CHAR TranslateMessage posts, then
+         * WM_KEYUP. */
+        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false, 0x2D);
+        tkey_text("x");
+        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 0x2D);
+        (void)mbtn_test_sample(&lx, &ly);
+        TKEY_CHECK(tkey_queued("windows (key-down, text, key-up)", select, 1), "see above");
+        /* X11 without an input method: one X11_HandleKeyEvent sends the key-down (raw: the X
+         * keycode) and its text; the key-up comes later. */
+        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false, 53);
+        tkey_text("x");
+        (void)mbtn_test_sample(&lx, &ly);
+        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 53);
+        (void)mbtn_test_sample(&lx, &ly);
+        TKEY_CHECK(tkey_queued("x11 without an input method (key-down and text, key-up later)", select, 1),
+                   "see above");
+        /* X11 with an input method: a key it takes sends no key-down (X11_XFilterEvent); its
+         * commit comes as text alone, which types. */
+        tkey_text("x");
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant typed_x[] = { { SDL3VK_KEY_TEXT, 'x' } };
+        TKEY_CHECK(tkey_queued("x11 with an input method (text alone)", typed_x, 1), "see above");
+
+        /* Android hardware keyboard: SDLActivity.handleKeyEvent sends the key-down (raw: the
+         * Android keycode) then commitText, from one UI-thread call with no lock between, so
+         * any number of polls can end between them; the key-up is a later call. */
+        for (int gap = 0; gap <= 3; gap += gap ? 2 : 1) {
+            char seq[96];
+            snprintf(seq, sizeof seq, "android hardware keyboard, %d poll end(s) between key-down and text", gap);
+            tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false, 52);
+            for (int i = 0; i < gap; i++) (void)mbtn_test_sample(&lx, &ly);
+            tkey_text("x");
+            tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 52);
+            seen = mbtn_test_sample(&lx, &ly);
+            TKEY_CHECK(tkey_queued(seq, select, 1) && seen == 0, "%s: guest 0x%x", seq, seen);
+        }
+
+        /* The drop's bounds: a different character after the key types; a text after its key-up
+         * types; the same character committed later with no key types. */
+        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false, 52);
+        tkey_text("y");
+        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 52);
+        tkey_text("x");
+        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false, 52);
+        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 52);
+        tkey_text("x");
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant bounds[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, 'y' }, { SDL3VK_KEY_TEXT, 'x' },
+                                    { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, 'x' } };
+        TKEY_CHECK(tkey_queued("drop bounds (other character; text after the key-up)", bounds, 5), "see above");
+
+        /* A dead key bound in the profile (here the grave key as Cross): it acts on its
+         * key-down; the character it composes with the next key types. */
+        s_input_profile.psp_keys[NK_PSP_BTN_CROSS].secondary = SDL_SCANCODE_GRAVE;
+        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, true, false, 0x29);
+        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, false, false, 0x29);
+        tkey_raw_event(SDL_SCANCODE_E, SDLK_E, SDL_KMOD_NONE, true, false, 0x12);
+        tkey_text("\xC3\xA8");
+        tkey_raw_event(SDL_SCANCODE_E, SDLK_E, SDL_KMOD_NONE, false, false, 0x12);
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant dead[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, 0xE8u } };
+        TKEY_CHECK(tkey_queued("dead key bound (key-down, key-up, no text)", dead, 2), "see above");
+        /* The same dead key held while the next key composes the accent alone (space): that
+         * key's key-down ends the drop, so its "`" types. */
+        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, true, false, 0x29);
+        tkey_raw_event(SDL_SCANCODE_SPACE, SDLK_SPACE, SDL_KMOD_NONE, true, false, 0x39);
+        tkey_text("`");
+        tkey_raw_event(SDL_SCANCODE_SPACE, SDLK_SPACE, SDL_KMOD_NONE, false, false, 0x39);
+        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, false, false, 0x29);
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant dead_held[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, '`' } };
+        TKEY_CHECK(tkey_queued("dead key bound and held (key-down, next key's key-down, text)", dead_held, 2),
+                   "see above");
+        nk_input_profile_init_default(&s_input_profile);
+
+        /* A profile binding keypad 2 as Cross (raw: the Windows scan code 0x50). With NumLock on
+         * the platform types "2" (WM_CHAR, XLookupString, commitText), 0, 1 or 3 polls after the
+         * key-down: it selects and the 2 is not typed. */
+        s_input_profile.psp_keys[NK_PSP_BTN_CROSS].secondary = SDL_SCANCODE_KP_2;
+        for (int gap = 0; gap <= 3; gap += gap ? 2 : 1) {
+            char seq[80];
+            snprintf(seq, sizeof seq, "keypad 2 bound, NumLock on, %d poll end(s) before its text", gap);
+            tkey_raw_event(SDL_SCANCODE_KP_2, SDLK_KP_2, SDL_KMOD_NUM, true, false, 0x50);
+            for (int i = 0; i < gap; i++) (void)mbtn_test_sample(&lx, &ly);
+            tkey_text("2");
+            tkey_raw_event(SDL_SCANCODE_KP_2, SDLK_KP_2, SDL_KMOD_NUM, false, false, 0x50);
+            (void)mbtn_test_sample(&lx, &ly);
+            TKEY_CHECK(tkey_queued(seq, select, 1), "see above");
+        }
+        /* NumLock off: keypad 2 is Down and types nothing, so nothing is armed, and a 2 that
+         * then arrives (an input method's commit, before the key is let go) types. */
+        tkey_raw_event(SDL_SCANCODE_KP_2, SDLK_KP_2, SDL_KMOD_NONE, true, false, 0x50);
+        tkey_text("2");
+        tkey_raw_event(SDL_SCANCODE_KP_2, SDLK_KP_2, SDL_KMOD_NONE, false, false, 0x50);
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant kp_off[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, '2' } };
+        TKEY_CHECK(tkey_queued("keypad 2 bound, NumLock off (acts, a later 2 types)", kp_off, 2), "see above");
+        /* An unbound keypad digit still types. */
+        tkey_raw_event(SDL_SCANCODE_KP_5, SDLK_KP_5, SDL_KMOD_NUM, true, false, 0x4C);
+        tkey_text("5");
+        tkey_raw_event(SDL_SCANCODE_KP_5, SDLK_KP_5, SDL_KMOD_NUM, false, false, 0x4C);
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant kp_unbound[] = { { SDL3VK_KEY_TEXT, '5' } };
+        TKEY_CHECK(tkey_queued("keypad 5 unbound, NumLock on (types)", kp_unbound, 1), "see above");
+
+        /* The keypad operators type their signs with or without NumLock. A Cross binding
+         * selects the highlighted cell once without typing the sign, even across polls. */
+        static const struct { SDL_Scancode sc; SDL_Keycode key; const char *text; } kp_ops[] = {
+            { SDL_SCANCODE_KP_DIVIDE,   SDLK_KP_DIVIDE,   "/" },
+            { SDL_SCANCODE_KP_MULTIPLY, SDLK_KP_MULTIPLY, "*" },
+            { SDL_SCANCODE_KP_MINUS,    SDLK_KP_MINUS,    "-" },
+            { SDL_SCANCODE_KP_PLUS,     SDLK_KP_PLUS,     "+" },
+        };
+        for (size_t op = 0; op < sizeof kp_ops / sizeof kp_ops[0]; op++) {
+            s_input_profile.psp_keys[NK_PSP_BTN_CROSS].secondary = kp_ops[op].sc;
+            for (int num = 0; num <= 1; num++) {
+                const SDL_Keymod mod = num ? SDL_KMOD_NUM : SDL_KMOD_NONE;
+                for (int gap = 0; gap <= 3; gap += gap ? 2 : 1) {
+                    char seq[80];
+                    snprintf(seq, sizeof seq, "keypad %s bound, NumLock %s, %d poll end(s) before its text",
+                             kp_ops[op].text, num ? "on" : "off", gap);
+                    tkey_event(kp_ops[op].sc, kp_ops[op].key, mod, true, false);
+                    for (int i = 0; i < gap; i++) (void)mbtn_test_sample(&lx, &ly);
+                    tkey_text(kp_ops[op].text);
+                    tkey_event(kp_ops[op].sc, kp_ops[op].key, mod, false, false);
+                    (void)mbtn_test_sample(&lx, &ly);
+                    TKEY_CHECK(tkey_queued(seq, select, 1), "see above");
+                }
+            }
+        }
+        nk_input_profile_init_default(&s_input_profile);
+
+        /* A Windows input method composing: the editing keys still edit and a bound key does
+         * not act. (X11's XIM sends no key-down for a key it takes.) */
+        SDL_Event edit = { .edit = { .type = SDL_EVENT_TEXT_EDITING, .text = "k" } };
+        SDL_PushEvent(&edit);
+        tkey_mod_event(SDL_SCANCODE_BACKSPACE, SDLK_BACKSPACE, SDL_KMOD_NONE, true);
+        tkey_mod_event(SDL_SCANCODE_BACKSPACE, SDLK_BACKSPACE, SDL_KMOD_NONE, false);
+        tkey_set(SDL_SCANCODE_X, true); tkey_set(SDL_SCANCODE_X, false);
+        tkey_mod_event(SDL_SCANCODE_ESCAPE, SDLK_ESCAPE, SDL_KMOD_NONE, true);
+        tkey_mod_event(SDL_SCANCODE_ESCAPE, SDLK_ESCAPE, SDL_KMOD_NONE, false);
+        edit.edit.text = "";
+        SDL_PushEvent(&edit);
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant composing[] = { { SDL3VK_KEY_BACKSPACE, 0 }, { SDL3VK_KEY_ESCAPE, 0 } };
+        TKEY_CHECK(tkey_queued("ime composing (editing keys during a composition)", composing, 2), "see above");
+
+        /* X11 AltGr (SDL_KMOD_MODE), as Windows' Ctrl+Alt: the AltGr character types. */
+        tkey_mod_event(SDL_SCANCODE_Q, SDLK_Q, SDL_KMOD_MODE, true);
+        tkey_text("@");
+        tkey_mod_event(SDL_SCANCODE_Q, SDLK_Q, SDL_KMOD_NONE, false);
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant altgr[] = { { SDL3VK_KEY_TEXT, '@' } };
+        TKEY_CHECK(tkey_queued("x11 altgr (key-down with MODE, text)", altgr, 1), "see above");
+
+        /* A dialog handing the claim straight to the keyboard keeps what is queued. */
+        sdl3vk_set_text_claim(SDL3VK_TEXT_DIALOG);
+        tkey_mod_event(SDL_SCANCODE_UP, SDLK_UP, SDL_KMOD_NONE, true);
+        tkey_mod_event(SDL_SCANCODE_UP, SDLK_UP, SDL_KMOD_NONE, false);
+        (void)mbtn_test_sample(&lx, &ly);
+        sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+        const TkeyWant handed[] = { { SDL3VK_KEY_UP, 0 } };
+        TKEY_CHECK(tkey_queued("dialog to keyboard claim", handed, 1), "see above");
+    }
+    sdl3vk_set_text_claim(0);
+    nk_input_profile_init_default(&s_input_profile);
 
     /* Typed text: each well-formed UTF-8 character is one SDL3VK_KEY_TEXT. A lead byte cut
      * short, a stray continuation byte, an overlong form, a surrogate and a value past
@@ -1832,6 +2209,302 @@ static int sdl3vk_text_keys_selftest(void) {
 }
 #undef TKEY_CHECK
 
+/* ---- input across a held pump (#4335); no Vulkan needed ---------------------------------
+ * Drives the real poll (poll_input) through a pump the window system holds: the inside seam
+ * reports the hold from inside the pump, as SDL's live-resize expose does, and changes what the
+ * system and SDL report "during" it. A key or click released during the hold is not held
+ * afterwards, one still down across it is still held, and an ordinary pump leaves a click to
+ * its own release event. The SDL leg (Windows' real move/size loop) is not driven here. */
+#define HOLD_CHECK(cond, ...) do { if (!(cond)) { \
+    fprintf(stderr, "held_pump_input_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
+
+static SDL_MouseButtonFlags s_hold_test_system_buttons;
+static SDL_Scancode s_hold_test_release_key = SDL_SCANCODE_UNKNOWN;
+
+static SDL_MouseButtonFlags hold_test_system_buttons(void) { return s_hold_test_system_buttons; }
+
+static void hold_test_inside_held_pump(void) {
+    pump_note_held();
+    /* SDL saw this key's release while the system held the thread. */
+    if (s_hold_test_release_key != SDL_SCANCODE_UNKNOWN) s_tkey_state[s_hold_test_release_key] = false;
+}
+
+/* One poll whose pump the window system holds, then one game sample. */
+static uint32_t hold_test_held_sample(uint8_t *lx, uint8_t *ly) {
+    s_pump_test_inside_fn = hold_test_inside_held_pump;
+    const uint32_t seen = mbtn_test_sample(lx, ly);
+    s_pump_test_inside_fn = NULL;
+    return seen;
+}
+
+static int sdl3vk_held_pump_input_selftest(void) {
+    int ok = 1;
+    if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) {
+        fprintf(stderr, "held_pump_input_selftest: SDL events unavailable: %s\n", SDL_GetError());
+        return 0;
+    }
+    const char *tmp_profile = "selftest_held_pump_profile.json";
+    char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN] = {0};
+    const uint32_t cross = NK_PSP_BTN_CROSS_BIT;
+    uint8_t lx, ly;
+    uint32_t seen;
+    NkInputProfile custom;
+    memset(s_tkey_state, 0, sizeof s_tkey_state);
+    s_key_state_fn = tkey_state;
+    s_mouse_buttons_fn = hold_test_system_buttons;
+    s_aim_relative_mode = aim_test_grab;
+    s_mouse_held = 0;
+    /* The default keys (x is Cross), and the right button bound to R. */
+    nk_input_profile_init_default(&custom);
+    custom.psp_keys[NK_PSP_BTN_RTRIGGER].secondary = NK_HOST_KEY_MOUSE_RIGHT;
+    HOLD_CHECK(nk_input_profile_save(&custom, tmp_profile, diag, sizeof(diag)) == NK_OK,
+               "profile save failed: %s", diag);
+    profile_test_setenv("NK_INPUT_PROFILE", tmp_profile);
+    sdl3vk_reset_input_profile();
+    sdl3vk_init_input_profile();
+    (void)mbtn_test_sample(&lx, &ly);
+    const uint32_t rbit = NK_PSP_BTN_RTRIGGER_BIT;
+
+    /* A key held as the hold begins and released during it. */
+    tkey_set(SDL_SCANCODE_X, true);
+    (void)mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(mbtn_test_sample(&lx, &ly) & cross, "x held before the hold is not Cross");
+    s_hold_test_release_key = SDL_SCANCODE_X;
+    (void)hold_test_held_sample(&lx, &ly);
+    s_hold_test_release_key = SDL_SCANCODE_UNKNOWN;
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(!(seen & cross), "x released during the hold is still Cross (0x%x)", seen);
+
+    /* A key held across the whole hold. */
+    tkey_set(SDL_SCANCODE_X, true);
+    (void)mbtn_test_sample(&lx, &ly);
+    (void)hold_test_held_sample(&lx, &ly);
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(seen & cross, "x held across the hold is no longer Cross (0x%x)", seen);
+    tkey_set(SDL_SCANCODE_X, false);
+    (void)mbtn_test_sample(&lx, &ly);
+
+    /* A click held as the hold begins whose release the system's loop took for itself. */
+    mbtn_test_button(SDL_BUTTON_RIGHT, true);
+    (void)mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(mbtn_test_sample(&lx, &ly) & rbit, "right held before the hold is not R");
+    s_hold_test_system_buttons = 0;
+    (void)hold_test_held_sample(&lx, &ly);
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(!(seen & rbit), "right released during the hold is still R (0x%x)", seen);
+
+    /* A click held across the whole hold. */
+    mbtn_test_button(SDL_BUTTON_RIGHT, true);
+    (void)mbtn_test_sample(&lx, &ly);
+    s_hold_test_system_buttons = SDL_BUTTON_RMASK;
+    (void)hold_test_held_sample(&lx, &ly);
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(seen & rbit, "right held across the hold is no longer R (0x%x)", seen);
+
+    /* An ordinary pump does not ask the system: the click waits for its own release event. */
+    s_hold_test_system_buttons = 0;
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(seen & rbit, "an ordinary pump let go of a held click (0x%x)", seen);
+    mbtn_test_button(SDL_BUTTON_RIGHT, false);
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(!(seen & rbit), "right released is still R (0x%x)", seen);
+
+    /* A hold that ends inside a wait (the pause screen's, a minimised window's) owes its repair
+     * to the next poll, whose own pump starts unheld. */
+    mbtn_test_button(SDL_BUTTON_RIGHT, true);
+    (void)mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(mbtn_test_sample(&lx, &ly) & rbit, "right held before a hold in a wait is not R");
+    s_hold_test_system_buttons = 0;
+    s_pump_test_inside_fn = hold_test_inside_held_pump;
+    sdl3vk_wait_events(1u);
+    s_pump_test_inside_fn = NULL;
+    seen = mbtn_test_sample(&lx, &ly);
+    HOLD_CHECK(!(seen & rbit), "right released during a hold inside a wait is still R (0x%x)", seen);
+
+    profile_test_setenv("NK_INPUT_PROFILE", NULL);
+    profile_test_use_defaults();
+    remove(tmp_profile);
+    s_key_state_fn = NULL;
+    s_mouse_buttons_fn = NULL;
+    s_pump_test_inside_fn = NULL;
+    sdl3vk_reset_input_profile();
+    s_aim_relative_mode = aim_relative_mode_default;
+    s_mouse_captured = false;
+    s_mouse_held = 0;
+    nk_input_gate_init(&s_gate);
+    s_button_pulse = s_pad_pulse = 0;
+    s_buttons = 0;
+    s_lx = s_ly = 128;
+    SDL_QuitSubSystem(SDL_INIT_EVENTS);
+    if (ok) printf("held_pump_input_selftest: OK\n");
+    return ok;
+}
+#undef HOLD_CHECK
+
+/* ---- the registered watch sees SDL's live-resize expose (#4335); no Vulkan needed --------
+ * A hidden SDL window stands in for the game's. Exposes are pushed from inside a poll's pump,
+ * and SDL hands each to the registered watch as it is pushed, as it hands the live-resize expose
+ * on during Windows' move/size loop: an ordinary expose and another window's are not a hold, this
+ * window's is, and the observer hears enter, held, leave in that order with the pump marked held
+ * when it leaves. Windows' real move/size loop is not driven here. */
+static char s_watch_test_order[8];
+static int s_watch_test_n;
+static int s_watch_test_held_at_leave;
+static int s_watch_test_ignored_ok;
+
+static void watch_test_note(char c) {
+    if (s_watch_test_n < (int)sizeof s_watch_test_order - 1) s_watch_test_order[s_watch_test_n++] = c;
+}
+static void watch_test_enter(void) { watch_test_note('E'); }
+static void watch_test_held(void) { watch_test_note('H'); }
+static void watch_test_leave(void) {
+    watch_test_note('L');
+    s_watch_test_held_at_leave = s_pump_held;
+}
+
+static void watch_test_push_expose(SDL_WindowID id, Sint32 data1) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = SDL_EVENT_WINDOW_EXPOSED;
+    ev.window.windowID = id;
+    ev.window.data1 = data1;
+    (void)SDL_PushEvent(&ev);
+}
+
+static int SDLCALL watch_test_push_elsewhere(void *data) {
+    watch_test_push_expose(*(const SDL_WindowID *)data, 1);
+    return 0;
+}
+
+static void watch_test_inside(void) {
+    SDL_WindowID id = SDL_GetWindowID(s_win);
+    watch_test_push_expose(id, 0);        /* an ordinary expose */
+    watch_test_push_expose(id + 1000u, 1); /* another window's live resize */
+    /* This window's live resize, pushed by another thread: SDL runs the watch on that thread,
+     * which is not the pumping one, so it must change nothing. */
+    SDL_Thread *const other = SDL_CreateThread(watch_test_push_elsewhere, "hold watch pusher", &id);
+    if (other) SDL_WaitThread(other, NULL);
+    else fprintf(stderr, "held_pump_watch_selftest: could not start the pushing thread: %s\n", SDL_GetError());
+    s_watch_test_ignored_ok = other && !s_pump_held && s_watch_test_n == 1;
+    watch_test_push_expose(id, 1);        /* this window's live resize */
+}
+
+static void watch_test_reset(void) {
+    s_watch_test_n = 0;
+    memset(s_watch_test_order, 0, sizeof s_watch_test_order);
+    s_watch_test_held_at_leave = 0;
+    s_watch_test_ignored_ok = 0;
+}
+
+#ifdef _WIN32
+static HWND s_watch_test_hwnd, s_watch_test_other_hwnd;
+static int s_watch_test_markers, s_watch_test_held_at_entry;
+
+static bool SDLCALL watch_test_count_markers(void *userdata, SDL_Event *ev) {
+    const SDL_WindowID *id = userdata;
+    if (ev->type == SDL_EVENT_WINDOW_EXPOSED && ev->window.data1 == 1 && ev->window.windowID == *id)
+        s_watch_test_markers++;
+    return true;
+}
+
+static void watch_test_inside_native(void) {
+    SendMessageW(s_watch_test_other_hwnd, WM_ENTERSIZEMOVE, 0, 0);
+    SendMessageW(s_watch_test_other_hwnd, WM_EXITSIZEMOVE, 0, 0);
+    s_watch_test_ignored_ok = !s_pump_held && s_watch_test_n == 1;
+    SendMessageW(s_watch_test_hwnd, WM_ENTERSIZEMOVE, 0, 0);
+    s_watch_test_held_at_entry = s_pump_held && strcmp(s_watch_test_order, "EH") == 0;
+    SendMessageW(s_watch_test_hwnd, WM_EXITSIZEMOVE, 0, 0);
+}
+
+/* Send the two native notifications back to back, during the real pump bracket. No expose
+ * is injected: SDL must call the installed hook on entry, before the matching exit is sent. */
+static int watch_test_short_win32_hold(void) {
+    s_watch_test_hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(s_win),
+                                             SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+    if (!s_watch_test_hwnd) {
+        printf("held_pump_native_selftest: SKIP: SDL video is not using a Win32 window\n");
+        return 1;
+    }
+    SDL_Window *other = SDL_CreateWindow("hold watch other window", 64, 64, SDL_WINDOW_HIDDEN);
+    if (!other) {
+        fprintf(stderr, "held_pump_native_selftest: could not create the other window: %s\n", SDL_GetError());
+        return 0;
+    }
+    s_watch_test_other_hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(other),
+                                                   SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+    SDL_WindowID id = SDL_GetWindowID(s_win);
+    int ok = 0;
+    if (s_watch_test_other_hwnd && SDL_AddEventWatch(watch_test_count_markers, &id)) {
+        watch_test_reset();
+        s_watch_test_markers = s_watch_test_held_at_entry = 0;
+        s_pump_test_inside_fn = watch_test_inside_native;
+        int quit = 0;
+        poll_input(&quit);
+        s_pump_test_inside_fn = NULL;
+        SDL_RemoveEventWatch(watch_test_count_markers, &id);
+        ok = s_watch_test_ignored_ok && s_watch_test_held_at_entry && s_watch_test_held_at_leave &&
+             strcmp(s_watch_test_order, "EHL") == 0 && s_watch_test_markers == 0;
+        if (!ok)
+            fprintf(stderr, "held_pump_native_selftest: want only the game's native entry, no expose "
+                            "(other ignored=%d, held at entry=%d, order=%s, held at leave=%d, markers=%d)\n",
+                    s_watch_test_ignored_ok, s_watch_test_held_at_entry, s_watch_test_order,
+                    s_watch_test_held_at_leave, s_watch_test_markers);
+    } else {
+        fprintf(stderr, "held_pump_native_selftest: could not set up native hold checks: %s\n", SDL_GetError());
+    }
+    SDL_DestroyWindow(other);
+    if (ok) printf("held_pump_native_selftest: OK (entry reported without an expose)\n");
+    return ok;
+}
+#endif
+
+static int sdl3vk_held_pump_watch_selftest(void) {
+    int ok = 1;
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+        printf("held_pump_watch_selftest: SKIP: SDL video unavailable: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_Window *const w = SDL_CreateWindow("held pump watch selftest", 64, 64, SDL_WINDOW_HIDDEN);
+    if (!w) {
+        printf("held_pump_watch_selftest: SKIP: no SDL window: %s\n", SDL_GetError());
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        return 1;
+    }
+    SDL_Window *const saved_win = s_win;
+    s_win = w;
+    s_hold_test_system_buttons = 0;
+    s_mouse_buttons_fn = hold_test_system_buttons;
+    sdl3vk_set_pump_observer(watch_test_enter, watch_test_held, watch_test_leave);
+#ifdef _WIN32
+    ok = watch_test_short_win32_hold();
+#endif
+    watch_test_reset();
+    s_pump_test_inside_fn = watch_test_inside;
+    int quit = 0;
+    poll_input(&quit);
+    s_pump_test_inside_fn = NULL;
+    sdl3vk_set_pump_observer(NULL, NULL, NULL);
+    if (!s_watch_test_ignored_ok) {
+        fprintf(stderr, "held_pump_watch_selftest: an ordinary expose, another window's, or one another "
+                        "thread pushed marked the pump held\n");
+        ok = 0;
+    }
+    if (strcmp(s_watch_test_order, "EHL") != 0 || !s_watch_test_held_at_leave) {
+        fprintf(stderr, "held_pump_watch_selftest: the watch did not report this window's live-resize "
+                        "expose before leave (order %s, held at leave %d)\n",
+                s_watch_test_order, s_watch_test_held_at_leave);
+        ok = 0;
+    }
+    pump_remove_hold_observers();
+    s_win = saved_win;
+    SDL_DestroyWindow(w);
+    s_mouse_buttons_fn = NULL;
+    s_mouse_held = 0;
+    s_pump_input_repair_owed = 0;
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    if (ok) printf("held_pump_watch_selftest: OK\n");
+    return ok;
+}
 /* ---- touch controls selftest (#3444 stage 5, #360); no Vulkan needed --------------------
  * Drives the real event path (poll_input) with pushed finger events. A desktop build routes no
  * finger to the touch controls, so a tap on the Cross zone presses nothing. With the routing
@@ -1898,6 +2571,105 @@ static int sdl3vk_touch_controls_selftest(void) {
     (void)mbtn_test_sample(&lx, &ly);
 #endif
     s_touch_routed = 1;
+
+    /* Like the launcher, hand the runtime a flattened mapping for this game and the global
+     * mapping for a different game. The window and SDL event path must agree about each. */
+    {
+        static NkInputProfileFile doc;
+        const char *path = "selftest_touch_profile.json";
+        const char *game_off = "TEST00001";
+        char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
+        nk_input_profile_file_init_default(&doc);
+        NkInputProfile off = doc.global;
+        off.touch_pad_off = true;
+        TOUCH_CHECK(nk_input_profile_file_set_title(&doc, game_off, &off, diag, sizeof(diag)) == NK_OK,
+                    "cannot set up this game's touch pad Off: %s", diag);
+        profile_test_setenv("NK_INPUT_PROFILE", path);
+        for (int on = 0; on <= 1; on++) {
+            const char *disc = on ? "TEST00002" : game_off;
+            const NkInputProfile *profile = nk_input_profile_file_resolve(&doc, disc, diag, sizeof(diag));
+            TOUCH_CHECK(nk_input_profile_save(profile, path, diag, sizeof(diag)) == NK_OK,
+                        "cannot save the touch profile for %s: %s", disc, diag);
+            sdl3vk_reset_input_profile();
+            sdl3vk_init_input_profile();
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 15, cross_x, cross_y);
+            seen = mbtn_test_sample(&lx, &ly);
+            NkTouchPadView view;
+            const int drawn = sdl3vk_touch_pad_view(960, 544, &view);
+            TOUCH_CHECK(drawn == on && (!drawn || (view.pressed & cross) != 0),
+                        "saved touch pad %s for %s: drawing was %s", on ? "On" : "Off", disc,
+                        drawn ? "on" : "off");
+            TOUCH_CHECK(seen == (on ? cross : 0u) && lx == 128 && ly == 128,
+                        "saved touch pad %s for %s: PSP got 0x%x, stick %u,%u",
+                        on ? "On" : "Off", disc, seen, (unsigned)lx, (unsigned)ly);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 15, cross_x, cross_y);
+            (void)mbtn_test_sample(&lx, &ly);
+            if (!on) {
+                /* The mouse SDL makes of a finger stays out of mouse aiming with the pad Off
+                 * too: Off stops the pad, it does not turn fingers into a mouse. Aiming is on
+                 * here, so a finger's motion that got through would move the PSP stick; a real
+                 * mouse's motion moving it shows aiming is live. The aim test's clock and grab
+                 * seams make the step one reference poll and keep the pointer free. */
+                NkInputProfile aiming = *profile;
+                aiming.aim.mouse = true;
+                TOUCH_CHECK(nk_input_profile_save(&aiming, path, diag, sizeof(diag)) == NK_OK,
+                            "cannot save the touch pad Off profile with aiming on: %s", diag);
+                sdl3vk_reset_input_profile();
+                sdl3vk_init_input_profile();
+                s_aim_clock_ns = aim_test_clock;
+                s_aim_relative_mode = aim_test_grab;
+                aim_test_now = 1000000000ull;
+                aim_test_step = AIM_REFERENCE_POLL_NS;
+                aim_test_grab_result = true;
+                aim_reset();
+                aim_test_stick(&lx, &ly);
+                TOUCH_CHECK(sdl3vk_get_input_profile()->touch_pad_off &&
+                                sdl3vk_get_input_profile()->aim.mouse,
+                            "the runtime did not load the touch pad Off profile with aiming on");
+                SDL_Event motion;
+                SDL_zero(motion);
+                motion.type = SDL_EVENT_MOUSE_MOTION;
+                motion.motion.which = SDL_TOUCH_MOUSEID;
+                motion.motion.xrel = 40.0f;
+                motion.motion.yrel = -25.0f;
+                const bool queued = SDL_PushEvent(&motion);
+                aim_test_stick(&lx, &ly);
+                TOUCH_CHECK(queued && lx == 128 && ly == 128,
+                            "touch-made mouse motion moved the PSP stick to %u,%u with the pad Off "
+                            "(queued=%d)", (unsigned)lx, (unsigned)ly, queued);
+                aim_test_motion(16.0f, 0.0f);
+                aim_test_stick(&lx, &ly);
+                TOUCH_CHECK(lx == 128 + 127 && ly == 128,
+                            "a real mouse did not aim with the pad Off: stick %u,%u, expected %d,128",
+                            (unsigned)lx, (unsigned)ly, 128 + 127);
+                TOUCH_CHECK(nk_input_profile_save(profile, path, diag, sizeof(diag)) == NK_OK,
+                            "cannot restore the touch pad Off profile: %s", diag);
+                sdl3vk_reset_input_profile();
+                sdl3vk_init_input_profile();
+                aim_test_stick(&lx, &ly);   /* aiming off again: the pointer is given back */
+                aim_reset();
+                s_aim_clock_ns = aim_clock_ns_default;
+                s_aim_relative_mode = aim_relative_mode_default;
+                s_mouse_captured = false;
+                pause_test_back(false);
+                (void)mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_USER,
+                            "Android Back did not reach Pause with the touch pad Off");
+                sdl3vk_set_input_claim(pause_test_sink, &sink);
+                const int before = sink.events;
+                touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 16, cross_x, cross_y);
+                touch_test_finger(SDL_EVENT_FINGER_UP, screen, 16, cross_x, cross_y);
+                (void)mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(sink.events >= before + 2,
+                            "touch did not reach the pause menu with the pad Off");
+                sdl3vk_set_input_claim(NULL, NULL);
+            }
+        }
+        remove(path);
+        profile_test_use_defaults();
+        sdl3vk_reset_input_profile();
+        sdl3vk_init_input_profile();
+    }
 
     /* A touch SDL makes up from a mouse click or a pen is not a finger. */
     {
@@ -2145,6 +2917,8 @@ static int sdl3vk_touch_controls_selftest(void) {
      * virtual gamepad: a finger held on Cross as it connects lets go; while it is connected a
      * tap presses nothing and a finger that stays down holds nothing, and the pad is not drawn;
      * once it disconnects, that finger still holds nothing and a new tap presses at once. */
+    s_pad_filter_on = 1;
+    s_pad_filter_count = 0;
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
         TOUCH_CHECK(0, "SDL gamepad subsystem unavailable: %s", SDL_GetError());
     } else {
@@ -2165,6 +2939,7 @@ static int sdl3vk_touch_controls_selftest(void) {
                     seen);
         const SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
         TOUCH_CHECK(id != 0, "the virtual gamepad is unavailable: %s", SDL_GetError());
+        if (id) pause_test_allow_pad(id);
         (void)mbtn_test_sample(&lx, &ly);
         TOUCH_CHECK(s_pad != NULL, "the virtual gamepad was not opened");
         for (int i = 0; i < 2; i++) {
@@ -2223,8 +2998,10 @@ static int sdl3vk_touch_controls_selftest(void) {
             (void)mbtn_test_sample(&lx, &ly);
             const SDL_JoystickID rid = SDL_AttachVirtualJoystick(&remote);
             TOUCH_CHECK(rid != 0, "the virtual remote is unavailable: %s", SDL_GetError());
+            if (rid) pause_test_allow_pad(rid);
             (void)mbtn_test_sample(&lx, &ly);
-            TOUCH_CHECK(s_pad != NULL, "the virtual remote was not opened as a gamepad");
+            TOUCH_CHECK(s_pad && SDL_GetGamepadID(s_pad) == rid,
+                        "the virtual remote was not opened as a gamepad");
             seen = mbtn_test_sample(&lx, &ly);
             TOUCH_CHECK(seen & cross, "a finger held on Cross as a remote connected was let go "
                         "(0x%x)", seen);
@@ -2235,11 +3012,16 @@ static int sdl3vk_touch_controls_selftest(void) {
                         seen);
             TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == 1,
                         "the pad hides with a remote connected");
+            /* Removing the only open pad, a remote, neither pauses nor interrupts touch. */
+            if (rid) SDL_DetachVirtualJoystick(rid);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                        "removing the selected remote requested a controller-lost pause");
+            TOUCH_CHECK(!s_pad && (seen & cross) && sdl3vk_touch_pad_view(960, 544, &view) == 1,
+                        "removing the remote did not leave touch visible and holding Cross (0x%x)",
+                        seen);
             touch_test_finger(SDL_EVENT_FINGER_UP, screen, 40, cross_x, cross_y);
             (void)mbtn_test_sample(&lx, &ly);
-            if (rid) SDL_DetachVirtualJoystick(rid);
-            (void)mbtn_test_sample(&lx, &ly);
-            (void)sdl3vk_take_pause_request();
 
             SDL_VirtualJoystickDesc hat_pad = remote;
             hat_pad.nhats = 1;
@@ -2248,6 +3030,7 @@ static int sdl3vk_touch_controls_selftest(void) {
             (void)mbtn_test_sample(&lx, &ly);
             const SDL_JoystickID hid = SDL_AttachVirtualJoystick(&hat_pad);
             TOUCH_CHECK(hid != 0, "the virtual hat pad is unavailable: %s", SDL_GetError());
+            if (hid) pause_test_allow_pad(hid);
             (void)mbtn_test_sample(&lx, &ly);
             seen = mbtn_test_sample(&lx, &ly);
             TOUCH_CHECK(s_pad != NULL && (seen & cross) == 0 &&
@@ -2260,6 +3043,7 @@ static int sdl3vk_touch_controls_selftest(void) {
 
             /* With the remote's buttons and no hat, one axis leaves touch on and two axes
              * make a stick that takes over. Check both sides of the boundary. */
+            s_pad_filter_count = 0;   /* The previous virtual devices have all detached. */
             for (int axes = 1; axes <= 2; axes++) {
                 const bool touch_expected = axes == 1;
                 SDL_VirtualJoystickDesc axis_pad = remote;
@@ -2278,6 +3062,7 @@ static int sdl3vk_touch_controls_selftest(void) {
                 TOUCH_CHECK(seen & cross, "Cross was not held before the %d-axis pad connected", axes);
                 const SDL_JoystickID aid = SDL_AttachVirtualJoystick(&axis_pad);
                 TOUCH_CHECK(aid != 0, "the virtual %d-axis pad is unavailable: %s", axes, SDL_GetError());
+                if (aid) pause_test_allow_pad(aid);
                 (void)mbtn_test_sample(&lx, &ly);
                 TOUCH_CHECK(s_pad && SDL_GetGamepadID(s_pad) == aid,
                             "the active gamepad is not the virtual %d-axis pad", axes);
@@ -2301,9 +3086,65 @@ static int sdl3vk_touch_controls_selftest(void) {
                 (void)mbtn_test_sample(&lx, &ly);
                 (void)sdl3vk_take_pause_request();
             }
+
+            /* A remote opened first does not hold a controller off (#4287), and the touch pad
+             * follows the pad chosen (#4235): the controller that connects is chosen without a
+             * pause and the touch pad hides, letting go of a finger held on it. Losing that
+             * controller with the remote still connected pauses, falls back to the remote and
+             * gives the touch pad back. */
+            if (s_pad) {
+                SDL_CloseGamepad(s_pad);
+                s_pad = NULL;
+                touch_pad_follow_pad();
+            }
+            const SDL_JoystickID kept = SDL_AttachVirtualJoystick(&remote);
+            TOUCH_CHECK(kept != 0, "the virtual remote is unavailable: %s", SDL_GetError());
+            if (kept) pause_test_allow_pad(kept);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(kept && s_pad && SDL_GetGamepadID(s_pad) == kept,
+                        "a remote alone was not opened");
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 45, cross_x, cross_y);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK((seen & cross) && sdl3vk_touch_pad_view(960, 544, &view) == 1,
+                        "with only a remote open the touch pad does not hold Cross (0x%x)", seen);
+            SDL_VirtualJoystickDesc after_remote = desc;
+            after_remote.name = "Nakagawa touch selftest controller after a remote";
+            const SDL_JoystickID ctl = SDL_AttachVirtualJoystick(&after_remote);
+            TOUCH_CHECK(ctl != 0, "the virtual controller is unavailable: %s", SDL_GetError());
+            if (ctl) pause_test_allow_pad(ctl);
+            (void)mbtn_test_sample(&lx, &ly);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(ctl && s_pad && SDL_GetGamepadID(s_pad) == ctl,
+                        "a controller connected while a remote was open was not chosen");
+            TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                        "a controller taking over from a remote paused the game");
+            TOUCH_CHECK((seen & cross) == 0 && sdl3vk_touch_pad_view(960, 544, &view) == 0,
+                        "the touch pad did not yield to a controller chosen over a remote (0x%x)",
+                        seen);
+            if (ctl) SDL_DetachVirtualJoystick(ctl);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_PAD_LOST,
+                        "losing the chosen controller with a remote connected did not pause");
+            TOUCH_CHECK(kept && s_pad && SDL_GetGamepadID(s_pad) == kept,
+                        "losing the controller did not fall back to the remote");
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK((seen & cross) == 0 && sdl3vk_touch_pad_view(960, 544, &view) == 1,
+                        "the touch pad did not come back clear with only the remote left (0x%x)",
+                        seen);
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 46, circle_x, circle_y);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 46, circle_x, circle_y);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(seen & circle, "a tap on Circle after falling back to the remote was not "
+                        "seen (0x%x)", seen);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 45, cross_x, cross_y);
+            if (kept) SDL_DetachVirtualJoystick(kept);
+            (void)mbtn_test_sample(&lx, &ly);
+            (void)sdl3vk_take_pause_request();
         }
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     }
+    s_pad_filter_on = 0;
+    s_pad_filter_count = 0;
 
     s_touch_routed = SDL3VK_TOUCH_ROUTED_DEFAULT;
     nk_touch_controls_init(&s_touch);
@@ -2428,7 +3269,88 @@ static int sdl3vk_display_awake_selftest(void) {
  * validation error (with validation on, vkDestroyDevice and vkDestroyInstance report any child
  * the unwind missed). Returns 0, 77 when Vulkan is unavailable, or 1. */
 static int sdl3vk_lifecycle_selftest(void) {
-    if (!sdl3vk_init("Nakagawa GPU lifecycle selftest")) return cap_test_init_failed();
+    /* Use the first real init to check a controller already attached at startup (#4458).
+     * Hold our own SDL reference across init, and let only the virtual device be opened. */
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        fprintf(stderr, "touch startup selftest: SDL gamepad unavailable: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = 2;
+    desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_LEFTX) | (1u << SDL_GAMEPAD_AXIS_LEFTY);
+    desc.name = "Nakagawa startup touch selftest controller";
+    const SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
+    if (!id) {
+        fprintf(stderr, "touch startup selftest: cannot attach virtual controller: %s\n", SDL_GetError());
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+        return 1;
+    }
+    const int saved_touch = s_touch_routed;
+    const char *touch_setting = getenv("SR_TOUCH_PAD");
+    /* Only an explicit off would override the desktop fixture's touch routing. */
+    char off_setting[4] = {0};
+    if (!sdl3vk_touch_pad_setting(touch_setting)) {
+        snprintf(off_setting, sizeof off_setting, "%s", touch_setting);
+        if (!cap_test_setenv("SR_TOUCH_PAD", "1")) {
+            fprintf(stderr, "touch startup selftest: cannot enable SR_TOUCH_PAD\n");
+            SDL_DetachVirtualJoystick(id);
+            SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+            return 1;
+        }
+    }
+    s_touch_routed = 1;
+    s_pad_filter_on = 1;
+    s_pad_filter_count = 0;
+    pause_test_allow_pad(id);
+    const int started = sdl3vk_init("Nakagawa GPU lifecycle selftest");
+    int startup_ok = 1;
+    if (started) {
+        if (!s_pad || SDL_GetGamepadID(s_pad) != id || !sdl3vk_touch_routed()) {
+            fprintf(stderr, "touch startup selftest: init did not select the virtual controller with touch enabled\n");
+            startup_ok = 0;
+        }
+        NkTouchPadView view;
+        if (sdl3vk_touch_pad_view(960, 544, &view) != 0) {
+            fprintf(stderr, "touch startup selftest: touch pad visible before the first input poll\n");
+            startup_ok = 0;
+        }
+        /* Route a finger directly: polling SDL would let the queued ADDED refresh touch
+         * and mask a missing refresh in init. Place the finger in the Cross zone. */
+        float w, h;
+        NkTouchArea area;
+        touch_window_area(&w, &h, &area);
+        SDL_TouchFingerEvent finger = { .type = SDL_EVENT_FINGER_DOWN, .touchID = 1, .fingerID = 1,
+            .x = (area.x + area.w - 0.26f * area.h) / w, .y = (area.y + 0.71f * area.h) / h };
+        touch_route(&finger);
+        uint32_t held;
+        nk_touch_controls_sample(&s_touch, &held, NULL, NULL);
+        if ((held | s_button_pulse) & NK_PSP_BTN_CROSS_BIT) {
+            fprintf(stderr, "touch startup selftest: touch pressed Cross before the first input poll\n");
+            startup_ok = 0;
+        }
+        finger.type = SDL_EVENT_FINGER_UP;
+        touch_route(&finger);
+    }
+    s_touch_routed = saved_touch;
+    if (off_setting[0] && !cap_test_setenv("SR_TOUCH_PAD", off_setting)) {
+        fprintf(stderr, "touch startup selftest: cannot restore SR_TOUCH_PAD\n");
+        startup_ok = 0;
+    }
+    if (!SDL_DetachVirtualJoystick(id)) {
+        fprintf(stderr, "touch startup selftest: cannot detach virtual controller: %s\n", SDL_GetError());
+        startup_ok = 0;
+    }
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    s_pad_filter_on = 0;
+    s_pad_filter_count = 0;
+    if (!startup_ok) {
+        if (started) sdl3vk_shutdown();
+        return 1;
+    }
+    if (!started) return cap_test_init_failed();
+    printf("touch startup selftest: OK\n");
     const int steps = s_init_steps;
     const int errors = sdl3vk_validation_error_count();
     int ok = 1;
@@ -3520,6 +4442,38 @@ static int test_ui_pass(const Sdl3VkUiPass *p) {
     return 1;
 }
 
+/* Check text on the actual HUD surface, including the separate slowdown notice. */
+static int cap_test_hud_ink(int x0, int x1, int top, Uint8 red, Uint8 green, Uint8 blue) {
+    for (int y = top; y < top + 8; y++) {
+        for (int x = x0; x < x1; x++) {
+            Uint8 r, g, b, a;
+            if (SDL_ReadSurfacePixel(s_hud_surf, x, y, &r, &g, &b, &a) &&
+                r == red && g == green && b == blue) return 1;
+        }
+    }
+    return 0;
+}
+
+static int cap_test_update_ink(int x0, int x1, int top) {
+    return cap_test_hud_ink(x0, x1, top, 120, 220, 255);
+}
+
+/* Same 43-character layout twice. Only the final 's' may put ink in its cell; with
+ * scaling removed the earlier digits still reach the edge but the unit is clipped. */
+static int cap_test_update_unit(void) {
+    char sample[] = "Updates begun 4294967295  18446744073.709 s";
+    const SDL_FRect row = { 1, 90, HUD_W - 2, 8 };
+    for (int unit = 0; unit <= 1; unit++) {
+        sample[sizeof(sample) - 2] = unit ? 's' : ' ';
+        SDL_SetRenderDrawColor(s_hud_ren, 20, 24, 32, 230);
+        SDL_RenderFillRect(s_hud_ren, &row);
+        draw_hud_updates(HUD_W, 90, sample);
+        SDL_RenderPresent(s_hud_ren);
+        if (cap_test_update_ink(HUD_W - 10, HUD_W - 4, 90) != unit) return 0;
+    }
+    return 1;
+}
+
 /* The slowed-logic notice's route: a pass that records nothing, answers `s_test_logic_drew`, and
  * keeps what the presenter asked of it. */
 static int s_test_logic_drew, s_test_logic_asked, s_test_logic_calls;
@@ -4077,6 +5031,17 @@ static int sdl3vk_capture_selftest_body(void) {
         return 1;
     }
 
+    /* ---- input across a held window pump (#4335); no Vulkan needed --------------- */
+    if (!sdl3vk_held_pump_input_selftest()) {
+        fprintf(stderr, "gpu capture selftest: held pump input selftest failed\n");
+        return 1;
+    }
+
+    /* ---- the registered watch and SDL's live-resize expose (#4335); no Vulkan needed ---- */
+    if (!sdl3vk_held_pump_watch_selftest()) {
+        fprintf(stderr, "gpu capture selftest: held pump watch selftest failed\n");
+        return 1;
+    }
     /* ---- touch controls (#3444 stage 5); no Vulkan needed -------------------------- */
     if (!sdl3vk_touch_controls_selftest()) {
         fprintf(stderr, "gpu capture selftest: touch controls selftest failed\n");
@@ -4145,6 +5110,72 @@ static int sdl3vk_capture_selftest_body(void) {
             fprintf(stderr, "touch: the layout's window %.0fx%.0f (area %.1f,%.1f %.1fx%.1f) is "
                             "not the %dx%d window's\n", (double)ww, (double)wh, (double)area.x,
                     (double)area.y, (double)area.w, (double)area.h, w, h);
+            ok = 0;
+        }
+    }
+
+    /* ---- pause overlay on a smaller canvas (#4621) ------------------------------------
+     * An image composed at two thirds of the window is uploaded at that size, not the
+     * window's, and shown scaled up by a linear blit the validation layer accepts; the same
+     * image is shown again without an upload; one larger than the extent asks to be composed
+     * again; one at the extent's size is still copied as it is. The blit the present records
+     * for the smaller image covers the whole swapchain image from the whole image, the right
+     * way up, filtered linearly (round 2: a blit to the image's own size, which left the
+     * picture in the upper-left part of the screen, passed every check above). */
+    {
+        int ow = 0, oh = 0, orgba = 0, have = 0;
+        int scaled = -9, again = -9, stale = -9, full = -9;
+        uint32_t up_w = 0, up_h = 0, full_w = 0, full_h = 0;
+        VkImageBlit shown_blit;
+        VkFilter shown_filter = VK_FILTER_NEAREST;
+        memset(&shown_blit, 0, sizeof(shown_blit));
+        const int verr0 = sdl3vk_validation_error_count();
+        int cw = 0, ch = 0;
+        if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 && ow >= 3 && oh >= 3) {
+            uint32_t *opx = (uint32_t *)malloc((size_t)(ow + 1) * (size_t)oh * 4u);
+            cw = ow * 2 / 3;
+            ch = oh * 2 / 3;
+            if (opx) {
+                have = 1;
+                for (size_t i = 0; i < (size_t)(ow + 1) * (size_t)oh; i++) opx[i] = 0xFF4080C0u;
+                scaled = sdl3vk_present_overlay_scaled(opx, cw * 4, cw, ch);
+                up_w = s_ovl_w;
+                up_h = s_ovl_h;
+                shown_filter = overlay_scale_blit(&shown_blit);
+                again = sdl3vk_present_overlay_scaled(NULL, 0, 0, 0);
+                stale = sdl3vk_present_overlay_scaled(opx, (ow + 1) * 4, ow + 1, oh);
+                full = sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
+                full_w = s_ovl_w;
+                full_h = s_ovl_h;
+            }
+            free(opx);
+            sdl3vk_overlay_release();
+        }
+        const int verrors = sdl3vk_validation_error_count() - verr0;
+        if (!have || scaled != 1 || up_w != (uint32_t)cw || up_h != (uint32_t)ch || again != 1 ||
+            stale != 2 || full != 1 || full_w != (uint32_t)ow || full_h != (uint32_t)oh ||
+            verrors != 0) {
+            fprintf(stderr, "overlay canvas: a %dx%d window: image %dx%d shown=%d (want 1), "
+                            "uploaded %ux%u (want %dx%d), shown again=%d (want 1), larger than "
+                            "the extent=%d (want 2), full size shown=%d (want 1) uploaded %ux%u, "
+                            "%d validation error(s)\n", ow, oh, cw, ch, scaled, up_w, up_h, cw,
+                    ch, again, stale, full, full_w, full_h, verrors);
+            ok = 0;
+        }
+        if (have && (shown_filter != VK_FILTER_LINEAR ||
+                     shown_blit.srcOffsets[0].x != 0 || shown_blit.srcOffsets[0].y != 0 ||
+                     shown_blit.srcOffsets[0].z != 0 || shown_blit.srcOffsets[1].x != cw ||
+                     shown_blit.srcOffsets[1].y != ch || shown_blit.srcOffsets[1].z != 1 ||
+                     shown_blit.dstOffsets[0].x != 0 || shown_blit.dstOffsets[0].y != 0 ||
+                     shown_blit.dstOffsets[0].z != 0 || shown_blit.dstOffsets[1].x != ow ||
+                     shown_blit.dstOffsets[1].y != oh || shown_blit.dstOffsets[1].z != 1)) {
+            fprintf(stderr, "overlay canvas: a %dx%d image is blitted from %d,%d-%d,%d to "
+                            "%d,%d-%d,%d with filter %d (want 0,0-%d,%d to 0,0-%d,%d, linear)\n",
+                    cw, ch, shown_blit.srcOffsets[0].x, shown_blit.srcOffsets[0].y,
+                    shown_blit.srcOffsets[1].x, shown_blit.srcOffsets[1].y,
+                    shown_blit.dstOffsets[0].x, shown_blit.dstOffsets[0].y,
+                    shown_blit.dstOffsets[1].x, shown_blit.dstOffsets[1].y, (int)shown_filter, cw,
+                    ch, ow, oh);
             ok = 0;
         }
     }
@@ -4383,6 +5414,7 @@ static int sdl3vk_capture_selftest_body(void) {
                 ok = 0;
             }
         }
+        sr_perf_hud_publish_updates(1, UINT32_MAX);
         hud_set_mode(SDL3VK_HUD_OFF);
         {
             const unsigned before = s_hud_last.copies;
@@ -4390,6 +5422,54 @@ static int sdl3vk_capture_selftest_body(void) {
                 fprintf(stderr, "hud: with the HUD off a present still copied a HUD\n");
                 ok = 0;
             }
+        }
+        int (*saved_slowed)(unsigned *) = s_logic_slowed_cb;
+        s_logic_slowed_cb = test_logic_slowed;
+#ifdef SR_VIDEOREC_SELFTEST
+        sr_perf_test_force_report();   /* close the earlier presents' mixed interval */
+        sr_perf_test_force_report();   /* a pure idle bar, without fractional segments */
+#endif
+        for (int m = 0; m < 2; m++) {
+            const int y = m ? 158 : 90;
+            hud_set_mode(sdl3vk_hud_next_mode(s_hud_enabled, s_developer));
+            if (sdl3vk_present_rgba(px) != 1 || s_hud_last.w != want_w[m] ||
+                s_hud_last.h != want_h[m] + LOGIC_NOTICE_H || !cap_test_update_ink(4, 64, y) ||
+                !cap_test_hud_ink(12, 64, want_h[m] + 6, 255, 90, 80)) {
+                fprintf(stderr, "hud: timing sample or slowdown notice missing in mode %d\n", modes[m]);
+                ok = 0;
+            } else if (!m && !cap_test_update_unit()) {
+                fprintf(stderr, "hud: elapsed seconds unit clipped or obscured in a long sample\n");
+                ok = 0;
+            }
+        }
+#ifdef SR_VIDEOREC_SELFTEST
+        /* The newest 36-pixel bar belongs above the notice, even when all rows are in use. */
+        for (int y = PROFILE_HUD_H - 44; y < PROFILE_HUD_H + LOGIC_NOTICE_H - 1; y++) {
+            Uint8 r, g, b, a;
+            const int bar = y < PROFILE_HUD_H - 8;
+            if (!SDL_ReadSurfacePixel(s_hud_surf, PROFILE_HUD_W - 14, y, &r, &g, &b, &a) ||
+                (bar ? (r != 70 || g != 80 || b != 95) : (r != 20 || g != 24 || b != 32))) {
+                fprintf(stderr, "hud: graph displaced into slowdown notice at y=%d\n", y);
+                ok = 0;
+                break;
+            }
+        }
+#endif
+        s_logic_slowed_cb = saved_slowed;
+        sr_perf_hud_publish_updates(0, 0);
+        if (sdl3vk_present_rgba(px) != 1 || cap_test_update_ink(4, 64, 158)) {
+            fprintf(stderr, "hud: stale updates after timing package removal\n");
+            ok = 0;
+        }
+        /* A replacement can retire the old counter while F3 is off as well. */
+        hud_set_mode(SDL3VK_HUD_OFF);
+        sr_perf_hud_publish_updates(1, 17u);
+        sr_perf_hud_publish_updates(0, 0);
+        hud_set_mode(sdl3vk_hud_next_mode(s_hud_enabled, s_developer));
+        if (sdl3vk_present_rgba(px) != 1 || s_hud_last.w != HUD_W || s_hud_last.h != HUD_H ||
+            cap_test_update_ink(4, 64, 90)) {
+            fprintf(stderr, "hud: opening F3 after program replacement revived the old count\n");
+            ok = 0;
         }
         /* A swapchain that is not 8-bit RGBA or BGRA (a 10-bit or a half-float surface, which
          * create_swapchain takes when the surface offers no B8G8R8A8_UNORM) gets no HUD: the

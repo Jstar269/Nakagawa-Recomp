@@ -491,8 +491,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                             NkUiTextStyle font = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
                             if (item >= model->font_line_count) break;
                             nk_ui_text(ui, (NkUiId)(WIZ_ID_TEXT + 0x60u + (NkUiId)item),
-                                       nk_ui_text_clamp(ui, safe_text(model->font_lines[item], ""),
-                                                        &font, column, 1), &font);
+                                       safe_text(model->font_lines[item], ""), &font);
                         }
                         nk_ui_end_container(ui);
                     }
