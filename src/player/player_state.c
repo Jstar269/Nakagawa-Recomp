@@ -5888,6 +5888,25 @@ static const char *player_path_base_name(const char *path) {
     return name;
 }
 
+/* A file name for a card: whole when it is at most 60 bytes, else its start and its end
+   joined by "...", so two long names that differ at the end still differ and the extension
+   stays. Each cut falls between UTF-8 characters, never inside one. out holds 64 bytes. */
+static void player_shorten_file_name(const char *name, char *out, size_t out_size) {
+    const size_t limit = 60u, tail_bytes = 24u;
+    size_t length = strlen(name);
+    size_t head;
+    const char *tail;
+    if (length <= limit) {
+        snprintf(out, out_size, "%s", name);
+        return;
+    }
+    tail = name + length - tail_bytes;
+    while (*tail && ((unsigned char)*tail & 0xC0u) == 0x80u) tail++;
+    head = limit - 3u - tail_bytes;
+    while (head > 0u && ((unsigned char)name[head] & 0xC0u) == 0x80u) head--;
+    snprintf(out, out_size, "%.*s...%s", (int)head, name, tail);
+}
+
 /* Files past the queue's limit are counted in drop_seen but not kept. A path that does not
    fit a slot is counted apart and named, never cut short: a cut path would open another
    file or none (#4737). */
@@ -5897,8 +5916,8 @@ void player_app_drop_add(PlayerApp *app, const char *path) {
     app->drop_seen++;
     if (strlen(path) >= sizeof(app->drop_paths[0])) {
         if (app->drop_too_long++ == 0u) {
-            snprintf(app->drop_long_name, sizeof(app->drop_long_name), "%s",
-                     player_path_base_name(path));
+            player_shorten_file_name(player_path_base_name(path), app->drop_long_name,
+                                     sizeof(app->drop_long_name));
         }
         return;
     }
@@ -6015,11 +6034,17 @@ void player_app_drop_show_refusal(PlayerApp *app) {
     snprintf(message, sizeof(message), NK_UI_STR(LIBRARY_DROP_LONG_PATH_BODY),
              app->drop_long_name);
     player_dev_log_add(app, "drop", "a dropped file's path is too long to read: not added");
-    if (app->active_view == VIEW_SETUP_WIZARD) {
+    if (app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SELECT_GAME) {
+        /* The step that shows the status line, where a picked file is refused the same way. */
         player_app_wizard_reset_extraction(app);
         app->wizard.iso_selected = false;
         snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
                  "%.48s: %.200s", "DISC_PATH_TOO_LONG", message);
+    } else if (app->active_view == VIEW_SETUP_WIZARD) {
+        /* Any other step shows no status line, and its chosen disc stays: the card goes back
+           to the wizard. */
+        player_app_set_error(app, "DISC_PATH_TOO_LONG", NK_UI_STR(LIBRARY_DROP_LONG_PATH_TITLE),
+                             message, "Back", VIEW_SETUP_WIZARD);
     } else {
         player_app_set_error(app, "DISC_PATH_TOO_LONG", NK_UI_STR(LIBRARY_DROP_LONG_PATH_TITLE),
                              message, "Choose another disc", VIEW_LIBRARY);

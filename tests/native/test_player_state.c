@@ -4469,8 +4469,9 @@ static void test_dropped_file_with_long_path_is_refused_by_name(void) {
     player_app_drop_show_refusal(app);
     assert(app->active_view == VIEW_LIBRARY);
 
-    /* Alone, in the setup wizard: the status line, as for a picked file. */
+    /* Alone, on the wizard's Select Game step: the status line, as for a picked file. */
     app->active_view = VIEW_SETUP_WIZARD;
+    app->wizard.step = WIZARD_STEP_SELECT_GAME;
     player_app_drop_begin(app);
     player_app_drop_add(app, big);
     player_app_drop_finish(app);
@@ -4478,6 +4479,52 @@ static void test_dropped_file_with_long_path_is_refused_by_name(void) {
     assert(app->active_view == VIEW_SETUP_WIZARD);
     assert(strstr(app->wizard.status_message, "DISC_PATH_TOO_LONG") != NULL);
     assert(strstr(app->wizard.status_message, "long_game.iso") != NULL);
+
+    /* On a later step, which shows no status line: a card, and the chosen disc stays. */
+    app->active_view = VIEW_SETUP_WIZARD;
+    app->wizard.step = WIZARD_STEP_INSPECT_VERIFY;
+    app->wizard.iso_selected = true;
+    player_app_drop_begin(app);
+    player_app_drop_add(app, big);
+    player_app_drop_finish(app);
+    player_app_drop_show_refusal(app);
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "DISC_PATH_TOO_LONG") == 0);
+    assert(app->last_error.return_view == VIEW_SETUP_WIZARD);
+    assert(app->wizard.iso_selected && app->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
+    app->wizard.iso_selected = false;
+
+    /* A long name is shortened between UTF-8 characters, keeping its end: two names that
+       differ only at the end still differ, and no character is cut in half. */
+    {
+        char a[NK_MAX_PATH * 2], b[NK_MAX_PATH * 2], name[160], first[96];
+        const char *wide = "\xE6\x97\xA5"; /* one three-byte character */
+        size_t at = 0, i;
+        name[at++] = 'a';
+        for (i = 0; i < 21u; i++) { memcpy(name + at, wide, 3u); at += 3u; }
+        memcpy(name + at, "-one.iso", 9u);
+        make_long_drop_path(a, sizeof(a), NK_MAX_PATH + 20u, "/x");
+        snprintf(a + strlen(a) - 2u, sizeof(a) - strlen(a) + 2u, "/%s", name);
+        snprintf(b, sizeof(b), "%s", a);
+        memcpy(b + strlen(b) - 7u, "two.iso", 8u);
+        app->active_view = VIEW_LIBRARY;
+        player_app_drop_begin(app);
+        player_app_drop_add(app, a);
+        player_app_drop_finish(app);
+        snprintf(first, sizeof(first), "%s", app->drop_long_name);
+        assert(strlen(first) < strlen(name) && strstr(first, "-one.iso") != NULL);
+        player_app_drop_begin(app);
+        player_app_drop_add(app, b);
+        player_app_drop_finish(app);
+        assert(strstr(app->drop_long_name, "-two.iso") != NULL);
+        assert(strcmp(first, app->drop_long_name) != 0);
+        for (const unsigned char *c = (const unsigned char *)first; *c;) {
+            size_t n = *c < 0x80u ? 1u : (*c & 0xE0u) == 0xC0u ? 2u : (*c & 0xF0u) == 0xE0u ? 3u : 4u;
+            assert(*c < 0x80u || *c >= 0xC0u);
+            for (size_t k = 1; k < n; k++) assert((c[k] & 0xC0u) == 0x80u);
+            c += n;
+        }
+    }
 
     /* An ordinary lone file asks for no card. */
     app->active_view = VIEW_LIBRARY;
