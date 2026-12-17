@@ -169,7 +169,17 @@ static unsigned g_test_pumps;
 static uint64_t g_test_pump_last_ns, g_test_pump_max_gap_ns;
 /* #4515: a pump that blocks while the app is away, as SDL's pump does on Android, then
  * returns with both lifecycle edges. The presenter reports the time away (S17). */
-static uint64_t g_test_pump_away_ns, g_test_away_reported_ns;
+static uint64_t g_test_pump_away_ns;
+/* The away periods the presenter has reported and the scheduler has not taken yet. */
+static SrAwayPeriod g_test_away_q[8];
+static unsigned g_test_away_n;
+static void test_report_away(uint64_t start_ns, uint64_t end_ns) {
+    if (g_test_away_n < sizeof(g_test_away_q) / sizeof(g_test_away_q[0])) {
+        g_test_away_q[g_test_away_n].start_ns = start_ns;
+        g_test_away_q[g_test_away_n].end_ns = end_ns;
+        g_test_away_n++;
+    }
+}
 /* The held-pump seam (#4335): the next pump "blocks" for g_test_pump_block_ns of host time, as
  * Windows' move/size loop holds the pumping thread, once. With g_test_pump_block_held the window
  * system also reports the hold from inside the pump, as SDL's live-resize expose does. */
@@ -195,8 +205,9 @@ void gui_pump(void) {
     g_test_pump_last_ns = g_test_host_ns;
     g_test_pumps++;
     if (g_test_pump_away_ns) {
+        const uint64_t away_from = g_test_host_ns;
         g_test_host_ns += g_test_pump_away_ns;
-        g_test_away_reported_ns += g_test_pump_away_ns;
+        test_report_away(away_from, g_test_host_ns);
         g_test_pump_away_ns = 0;
     }
 }
@@ -611,6 +622,8 @@ static int pause_test_stop_requested(void) { return g_pause_test_stop; }
 
 static void pause_test_reset(int paced, uint64_t host_us_now) {
     reset_sched();
+    s_away_floor_ns = 0u;
+    s_pump_away_n = 0u;
     begin_clock_fixture(paced, host_us_now);
     sr_sched_pause_host = &s_pause_test_host;
     sr_sched_stop_requested = NULL;
@@ -7457,13 +7470,11 @@ static void test_pause_s16_background_ownership(void) {
  *   before the boundary takes the two seconds, and this fails.
  * MUTANT: drop the sched_away_pending() term in sched_pause_pending -- no hold runs, and
  *   this fails. */
-static uint64_t g_test_away_before_reported_ns;   /* the part of it before the poll began */
-static uint64_t pause_test_take_away(uint64_t *before_poll_ns) {
-    const uint64_t ns = g_test_away_reported_ns;
-    *before_poll_ns = g_test_away_before_reported_ns;
-    g_test_away_reported_ns = 0;
-    g_test_away_before_reported_ns = 0;
-    return ns;
+static unsigned pause_test_take_away(SrAwayPeriod *out, unsigned cap) {
+    unsigned n = 0;
+    for (; n < g_test_away_n && n < cap; n++) out[n] = g_test_away_q[n];
+    g_test_away_n = 0;
+    return n;
 }
 
 static void pause_test_away_in_present(CpuState *s) {
@@ -7492,8 +7503,9 @@ static void pause_test_away_in_sched_pump(CpuState *s) {
 
 static SrPauseFrame pause_test_away_in_menu_frame(void) {
     g_pause_test_frame_calls++;
+    const uint64_t away_from = g_test_host_ns;
     g_test_host_ns += 2000000000ull;   /* the menu frame's poll blocked while away */
-    g_test_away_reported_ns += 2000000000ull;
+    test_report_away(away_from, g_test_host_ns);
     return SR_PAUSE_FRAME_RESUME;
 }
 
@@ -7502,12 +7514,12 @@ static void test_pause_s17_both_edges_in_one_poll(void) {
     for (int mode = IN_PRESENT; mode <= IN_MENU; mode++) {
         pause_test_reset(1, 2000u);
         SrPauseHost host = s_pause_test_host;
-        host.take_away_ns = pause_test_take_away;   /* backgrounded() never reports it */
+        host.take_away_periods = pause_test_take_away;   /* backgrounded() never reports it */
         if (mode == IN_MENU) host.frame = pause_test_away_in_menu_frame;
         sr_sched_pause_host = &host;
         g_test_gui_on = 1;
         g_test_pump_away_ns = 0;
-        g_test_away_reported_ns = 0;
+        g_test_away_n = 0;
         s_clock_epoch_ns = 1000000u;
         s_vtime_us = 1000u;
         s_vbl_next_ns = 18000000u;
@@ -7532,7 +7544,7 @@ static void test_pause_s17_both_edges_in_one_poll(void) {
                    "S17 the lone runner finishes after the hold");
             sr_sched_stop_requested = NULL;
         }
-        expect(!sched_pause_pending() && !g_test_away_reported_ns,
+        expect(!sched_pause_pending() && !g_test_away_n,
                "S17 the reported time away was taken and no hold is left pending");
         expect(g_pause_test_audio_enters == 1 && g_pause_test_audio_leaves == 1 &&
                sched_pause_total_ns() == 2000000000ull && sched_pause_count() == 1,
@@ -7557,62 +7569,81 @@ static void test_pause_s17_both_edges_in_one_poll(void) {
 }
 
 /* S18 (#4515 with #4335): the app was away and the window system held the event pump. Each is
- * an interval of host time taken out of the guest's timeline, so what is taken out is their
- * union, not the longer of the two durations. The presenter reports the away period at the
- * foreground edge its poll read inside the pump, so it ends inside the pump; it may begin
- * before the pump did (a background edge after the previous poll), and the part before the
- * pump is what the hold does not cover. The assertions are the guest's: the clock after the
- * boundary is the host time outside the union, and the next 7 ms advance it 7 ms.
+ * an interval of host time taken out of the guest's timeline, so what is taken out is the
+ * measure of their union: the pump's [entry, exit) and every reported away period, cut so no
+ * instant counts twice and nothing outside either is taken. The presenter reports each period
+ * as two timestamps on the host clock the scheduler reads, so where a poll began inside the
+ * pump does not matter. The expectation here is worked out independently, by marking each
+ * millisecond of host time that either interval covers; the assertions are the guest's: its
+ * clock after the boundary is the host time outside the union, and the next 7 ms advance it
+ * 7 ms.
  *
- * MUTANT: add the whole time away after a held pump (s_away_pending_ns += away_ns) -- the
- *   coincident case excludes it twice and this fails.
- * MUTANT: add none of it after a held pump (the hold alone, as the merge had it) -- the
- *   straddling case excludes 10 ms instead of 12, and this fails. */
-static uint64_t g_s18_away_ns, g_s18_before_ns;
+ * MUTANT: add the whole time away after a held pump -- the coincident case excludes it twice.
+ * MUTANT: a held pump adds none of it (the hold alone) -- the straddling case excludes 10 ms
+ *   instead of 12.
+ * MUTANT: measure the prefix from the poll's start instead of the pump's entry (the duration
+ *   before the inner poll began is added on top of the whole hold) -- the reviewer's delayed
+ *   inner poll cases exclude 14 ms instead of 12. */
+typedef struct { unsigned from_ms, to_ms; } S18Span;
+static const S18Span *g_s18_away;
+static unsigned g_s18_away_n;
+static uint64_t g_s18_t0;
+/* What the poll inside the pump does once it has read the edges: report every period. */
 static void s18_report_away(void) {
-    g_test_away_reported_ns += g_s18_away_ns;
-    g_test_away_before_reported_ns += g_s18_before_ns;
+    for (unsigned i = 0u; i < g_s18_away_n; i++)
+        test_report_away(g_s18_t0 + g_s18_away[i].from_ms * 1000000ull,
+                         g_s18_t0 + g_s18_away[i].to_ms * 1000000ull);
 }
 
-static void s18_case(const char *name, unsigned pre_ms, unsigned pump_ms, unsigned away_ms,
-                     unsigned before_ms, unsigned excluded_ms, int held, int nested) {
+static void s18_case(const char *name, unsigned pre_ms, unsigned pump_ms, int held, int nested,
+                     const S18Span *away, unsigned away_n) {
     const uint64_t MS = 1000000ull;
     hold_test_reset();
     SrPauseHost host = s_pause_test_host;
-    host.take_away_ns = pause_test_take_away;
+    host.take_away_periods = pause_test_take_away;
     sr_sched_pause_host = &host;
-    g_test_away_reported_ns = g_test_away_before_reported_ns = 0u;
-    s_pump_away_ns = s_pump_away_before_ns = 0u;
+    g_test_away_n = 0u;
+    s_pump_away_n = 0u;
+    s_away_floor_ns = 0u;
     disable_vblank_sources();
     g_test_host_ns += 3000u * MS;   /* room before the epoch for any backwards sample */
     vtime_refresh();
     const uint64_t start_us = s_vtime_us;
     const uint64_t epoch0 = s_clock_epoch_ns;
+    const uint64_t t0 = g_test_host_ns;   /* the previous poll ended here */
+    /* The expectation: which milliseconds of [t0, t0 + pre + pump) the union covers. */
+    unsigned excluded_ms = 0u;
+    for (unsigned ms = 0u; ms < pre_ms + pump_ms; ms++) {
+        int covered = held && ms >= pre_ms;
+        for (unsigned i = 0u; i < away_n; i++)
+            if (ms >= away[i].from_ms && ms < away[i].to_ms) covered = 1;
+        excluded_ms += (unsigned)covered;
+    }
     const uint64_t want_us = start_us + (uint64_t)(pre_ms + pump_ms - excluded_ms) * 1000u;
-    const uint64_t raw = g_test_host_ns;
-    char message[160];
+    char message[200];
     g_test_host_ns += pre_ms * MS;   /* the game ran, then the pump began */
-    g_s18_away_ns = away_ms * MS;
-    g_s18_before_ns = before_ms * MS;
     g_test_pump_block_ns = pump_ms * MS;
     g_test_pump_marker_after_ns = 1u * MS;
     g_test_pump_block_held = held;
-    g_test_pump_after_fn = s18_report_away;   /* the poll inside the pump reports the edges */
+    /* The poll inside the pump reads the edges and reports every period at its end. */
+    g_s18_away = away;
+    g_s18_away_n = away_n;
+    g_s18_t0 = t0;
+    g_test_pump_after_fn = s18_report_away;
     if (nested) sched_host_pump_enter();
     sched_pump_host_window();
     if (nested) sched_host_pump_leave();
     vtime_refresh();
-    (void)snprintf(message, sizeof(message), "S18 %s: the clock before the boundary excludes the union", name);
+    (void)snprintf(message, sizeof(message), "S18 %s: the clock before the boundary excludes the union (%u ms)", name, excluded_ms);
     expect(host_us() == want_us && s_vtime_us == want_us, message);
     if (sched_pause_pending()) expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S18 the hold ends");
     vtime_refresh();
     (void)snprintf(message, sizeof(message), "S18 %s: the guest advanced by the host time outside the union", name);
-    expect(g_test_host_ns - raw == (uint64_t)(pre_ms + pump_ms) * MS &&
+    expect(g_test_host_ns - t0 == (uint64_t)(pre_ms + pump_ms) * MS &&
            s_vtime_us == want_us && host_us() == want_us &&
            s_clock_epoch_ns - epoch0 == (uint64_t)excluded_ms * MS, message);
-    (void)snprintf(message, sizeof(message), "S18 %s: the report was consumed", name);
-    expect(!sched_pause_pending() && !g_test_away_reported_ns && !s_pump_away_ns &&
-           !s_away_pending_ns, message);
+    (void)snprintf(message, sizeof(message), "S18 %s: the reports were consumed", name);
+    expect(!sched_pause_pending() && !g_test_away_n && !s_pump_away_n && !s_away_pending_ns, message);
     g_test_host_ns += 7u * MS;
     vtime_refresh();
     (void)snprintf(message, sizeof(message), "S18 %s: the next 7 ms advance exactly 7 ms", name);
@@ -7621,15 +7652,81 @@ static void s18_case(const char *name, unsigned pre_ms, unsigned pump_ms, unsign
     sr_sched_pause_host = NULL;
 }
 
+/* Two held pumps in a row: the second pump's away period began inside the first one's tail, which
+ * the first hold already took out, so the floor keeps it from counting again. */
+static void s18_second_pump_case(void) {
+    const uint64_t MS = 1000000ull;
+    hold_test_reset();
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &host;
+    g_test_away_n = 0u;
+    s_pump_away_n = 0u;
+    s_away_floor_ns = 0u;
+    disable_vblank_sources();
+    g_test_host_ns += 3000u * MS;
+    vtime_refresh();
+    const uint64_t start_us = s_vtime_us, t0 = g_test_host_ns;
+    g_test_pump_block_ns = 10u * MS;   /* first held pump [0, 10) */
+    g_test_pump_marker_after_ns = 1u * MS;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    g_test_host_ns += 4u * MS;         /* the game ran [10, 14) */
+    g_test_pump_block_ns = 10u * MS;   /* second held pump [14, 24) */
+    g_test_pump_block_held = 1;
+    static const S18Span began_inside[] = { {8, 18} };   /* began inside the first hold */
+    g_s18_away = began_inside;
+    g_s18_away_n = 1u;
+    g_s18_t0 = t0;
+    g_test_pump_after_fn = s18_report_away;
+    s_host_pump_valid = 0;
+    sched_pump_host_window();
+    vtime_refresh();
+    /* Host time is 24 ms on. The first hold took out [0,10); the second pump [14,24); the period
+     * [8,18) reaches back into the first hold, which is cut off at its end (10), so it adds
+     * [10,14) and nothing else: the union is all 24 ms and the guest has not moved. */
+    expect(s_vtime_us == start_us && host_us() == start_us,
+           "S18 a period that began inside an earlier hold excludes nothing twice");
+    if (sched_pause_pending()) (void)sched_pause_run();
+    g_test_host_ns += 7u * MS;
+    vtime_refresh();
+    expect(s_vtime_us == start_us + 7000u, "S18 after two holds the next 7 ms advance exactly 7 ms");
+    hold_test_done();
+    sr_sched_pause_host = NULL;
+}
+
 static void test_pause_s18_away_and_held_pump_overlap(void) {
-    /*                  name         pre pump away before union held nested */
-    s18_case("straddle: away starts before the pump, ends inside it", 5, 10, 7, 2, 12, 1, 0);
-    s18_case("away wholly before the pump's poll",                  5, 10, 3, 3, 13, 1, 0);
-    s18_case("coincident",                                          0, 2000, 2000, 0, 2000, 1, 0);
-    s18_case("away contained in the pump",                          0, 2010, 2000, 0, 2010, 1, 0);
-    s18_case("nested pump, away straddles",                         5, 10, 7, 2, 12, 1, 1);
-    s18_case("no hold: the away period alone",                      5, 10, 7, 2, 7, 0, 0);
-    s18_case("held pump, no away period",                           0, 10, 0, 0, 10, 1, 0);
+    /* Times are ms after the previous poll ended; the pump begins at `pre` and runs `pump`. */
+    static const S18Span straddle[] = { {3, 10} };
+    s18_case("straddle, away [3,10) in pump [5,15)", 5, 10, 1, 0, straddle, 1);
+    static const S18Span late_poll1[] = { {5, 10} };
+    s18_case("away begins at pump entry", 5, 10, 1, 0, late_poll1, 1);
+    static const S18Span late_poll2[] = { {6, 10} };
+    s18_case("away begins 1 ms into the pump", 5, 10, 1, 0, late_poll2, 1);
+    static const S18Span late_poll3[] = { {7, 10} };
+    s18_case("away begins 2 ms into the pump", 5, 10, 1, 0, late_poll3, 1);
+    static const S18Span late_poll4[] = { {9, 10} };
+    s18_case("away begins 4 ms into the pump", 5, 10, 1, 0, late_poll4, 1);
+    static const S18Span before[] = { {1, 4} };
+    s18_case("away wholly before the pump", 5, 10, 1, 0, before, 1);
+    static const S18Span ends_at_exit[] = { {3, 15} };
+    s18_case("away ends where the pump ends", 5, 10, 1, 0, ends_at_exit, 1);
+    static const S18Span same[] = { {0, 2000} };
+    s18_case("coincident", 0, 2000, 1, 0, same, 1);
+    static const S18Span contained[] = { {5, 2000} };
+    s18_case("away contained in the pump", 0, 2010, 1, 0, contained, 1);
+    static const S18Span two[] = { {1, 3}, {8, 12} };
+    s18_case("two periods, one before and one inside", 5, 10, 1, 0, two, 2);
+    static const S18Span two_in[] = { {6, 8}, {9, 12} };
+    s18_case("two periods inside the pump", 5, 10, 1, 0, two_in, 2);
+    static const S18Span overlap2[] = { {2, 9}, {6, 12} };
+    s18_case("two overlapping periods", 5, 10, 1, 0, overlap2, 2);
+    s18_case("nested pump, away straddles", 5, 10, 1, 1, straddle, 1);
+    s18_case("nested pump, away begins 2 ms into the pump", 5, 10, 1, 1, late_poll3, 1);
+    s18_case("no hold: the away period alone", 5, 10, 0, 0, straddle, 1);
+    s18_case("no hold, two periods", 5, 10, 0, 0, two, 2);
+    s18_case("held pump, no away period", 0, 10, 1, 0, NULL, 0);
+    s18_second_pump_case();
 }
 
 #define LOAD_EXEC_RESET_PARENT_ENTRY 0x08ffde00u

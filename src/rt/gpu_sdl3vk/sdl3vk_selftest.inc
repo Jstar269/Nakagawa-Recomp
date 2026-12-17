@@ -913,6 +913,13 @@ static void pause_test_guide_release(SDL_Joystick *joy) {
 }
 
 /* One host poll followed by one game sample, the order a VBLANK sees them in. */
+/* The away periods sdl3vk_take_away_periods hands over; out may be NULL when only the count matters. */
+static unsigned pause_test_take_periods(SrAwayPeriod *out, unsigned cap) {
+    SrAwayPeriod scratch[16];
+    if (!out) { out = scratch; cap = 16u; }
+    return sdl3vk_take_away_periods(out, cap);
+}
+
 static uint32_t pause_test_sample(void) {
     int quit = 0;
     poll_input(&quit);
@@ -1207,7 +1214,7 @@ int sdl3vk_pause_input_selftest(void) {
     PAUSE_CHECK(sdl3vk_window_minimized() == 0,
                 "returning to foreground left window minimized");
     PAUSE_CHECK(!sdl3vk_app_backgrounded(), "foreground left the background hold set");
-    PAUSE_CHECK(sdl3vk_take_away_ns(NULL) == 0,
+    PAUSE_CHECK(pause_test_take_periods(NULL, 0) == 0,
                 "a background seen in its own poll was also reported as missed time");
 
     /* #4515: both edges in one poll, as Android delivers a Home trip once SDL's blocking pump
@@ -1226,15 +1233,15 @@ int sdl3vk_pause_input_selftest(void) {
     bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
     SDL_PushEvent(&bg);
     (void)pause_test_sample();
-    uint64_t away_before_ns = ~0ull;
-    const uint64_t away_ns = sdl3vk_take_away_ns(&away_before_ns);
-    PAUSE_CHECK(!sdl3vk_app_backgrounded() && away_ns > 1900000000ull && away_ns <= 2000000000ull,
-                "both edges in one poll reported %llu ns away (want about 2 s)",
-                (unsigned long long)away_ns);
-    PAUSE_CHECK(away_before_ns <= away_ns,
-                "the part of the time away before the poll (%llu ns) exceeds the total",
-                (unsigned long long)away_before_ns);
-    PAUSE_CHECK(sdl3vk_take_away_ns(NULL) == 0, "the time away was reported twice");
+    SrAwayPeriod away_period;
+    const unsigned away_count = pause_test_take_periods(&away_period, 1);
+    const uint64_t away_ns = away_period.end_ns - away_period.start_ns;
+    PAUSE_CHECK(!sdl3vk_app_backgrounded() && away_count == 1 && away_ns > 1900000000ull &&
+                away_ns <= 2000000000ull && away_period.end_ns == left_ns + 2000000000ull &&
+                away_period.start_ns >= left_ns - 1000000000ull,
+                "both edges in one poll reported %u period(s), %llu ns away (want one, about 2 s, "
+                "ending at the foreground event)", away_count, (unsigned long long)away_ns);
+    PAUSE_CHECK(pause_test_take_periods(NULL, 0) == 0, "the time away was reported twice");
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
                 "a finished away period left a pause request");
     bg.common.timestamp = 0;
@@ -1257,16 +1264,16 @@ int sdl3vk_pause_input_selftest(void) {
         /* Real time passes before the game polls again, as it does while the app is away. */
         SDL_Delay(60);
         (void)pause_test_sample();
-        uint64_t late_before_ns = 0;
-        const uint64_t late_away_ns = sdl3vk_take_away_ns(&late_before_ns);
+        SrAwayPeriod late_period;
+        const unsigned late_count = pause_test_take_periods(&late_period, 1);
+        const uint64_t late_away_ns = late_period.end_ns - late_period.start_ns;
         PAUSE_CHECK(!sdl3vk_app_backgrounded() && late_away_ns > 15000000ull &&
                     late_away_ns <= 20000000ull,
                     "both edges queued before the poll reported %llu ns away (want about 20 ms)",
                     (unsigned long long)late_away_ns);
-        PAUSE_CHECK(late_before_ns == late_away_ns,
-                    "an away period queued wholly before the poll reported %llu of %llu ns "
-                    "before it (want all)", (unsigned long long)late_before_ns,
-                    (unsigned long long)late_away_ns);
+        PAUSE_CHECK(late_count == 1 && late_period.start_ns == left_before_poll_ns &&
+                    late_period.end_ns == left_before_poll_ns + 20000000ull,
+                    "an away period queued wholly before the poll is its own two timestamps");
         PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
                     "a finished away period queued before the poll left a pause request");
         bg.common.timestamp = 0;

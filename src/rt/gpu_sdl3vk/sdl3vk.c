@@ -242,10 +242,11 @@ static uint64_t s_present_busy_surface = 0;  /* the window had no surface (Andro
  * stay 0 unless a surface is lost. */
 static int      s_surface_lost = 0;
 static int      s_app_background = 0;
-/* Away periods that began and ended within one poll (sdl3vk_take_away_ns). */
-static uint64_t s_away_missed_ns = 0;
-/* The part of it that came before the poll that read the foreground edge began. */
-static uint64_t s_away_before_poll_ns = 0;
+/* Away periods that began and ended within one poll (sdl3vk_take_away_periods). A period past
+ * the last slot is merged into it. */
+#define AWAY_PERIODS_MAX 16u
+static SrAwayPeriod s_away_periods[AWAY_PERIODS_MAX];
+static unsigned s_away_period_n = 0;
 /* When the last poll finished (SDL_GetTicksNS). The game polls every frame, so it cannot have
  * run unobserved for longer than the gap since then. */
 static uint64_t s_poll_end_ns = 0;
@@ -2581,7 +2582,6 @@ static void poll_input_on_this_stack(void *arg) {
      * before the last poll ended, because the game ran until then. Events queued while the game
      * did not poll (the app returned before this poll began) keep their own times. */
     const uint64_t last_poll_end_ns = s_poll_end_ns;
-    const uint64_t poll_start_ns = SDL_GetTicksNS();
     int away_in_poll = 0;
     uint64_t away_since_ns = 0;
     pump_begin();
@@ -2618,17 +2618,12 @@ static void poll_input_on_this_stack(void *arg) {
              * the app was paused. Nothing outside saw the background state, so report how long
              * the app was away; the scheduler holds for that long (#4515). */
             if (s_app_background && away_in_poll && ev.common.timestamp > away_since_ns) {
-                const uint64_t away = ev.common.timestamp - away_since_ns;
-                s_away_missed_ns = away > UINT64_MAX - s_away_missed_ns ? UINT64_MAX
-                                                                        : s_away_missed_ns + away;
-                /* The part before this poll began: a pump that held the thread is excluded
-                 * whole by the scheduler, and this poll ran inside it. */
-                if (away_since_ns < poll_start_ns) {
-                    const uint64_t end = ev.common.timestamp < poll_start_ns ? ev.common.timestamp
-                                                                             : poll_start_ns;
-                    const uint64_t before = end - away_since_ns;
-                    s_away_before_poll_ns = before > UINT64_MAX - s_away_before_poll_ns
-                        ? UINT64_MAX : s_away_before_poll_ns + before;
+                if (s_away_period_n < AWAY_PERIODS_MAX) {
+                    s_away_periods[s_away_period_n].start_ns = away_since_ns;
+                    s_away_periods[s_away_period_n].end_ns = ev.common.timestamp;
+                    s_away_period_n++;
+                } else {
+                    s_away_periods[AWAY_PERIODS_MAX - 1u].end_ns = ev.common.timestamp;
                 }
             }
             away_in_poll = 0;
@@ -3005,12 +3000,11 @@ int sdl3vk_take_pause_request(void) {
 
 int sdl3vk_app_backgrounded(void) { return s_app_background; }
 
-uint64_t sdl3vk_take_away_ns(uint64_t *before_poll_ns) {
-    const uint64_t away = s_away_missed_ns;
-    if (before_poll_ns) *before_poll_ns = s_away_before_poll_ns;
-    s_away_missed_ns = 0;
-    s_away_before_poll_ns = 0;
-    return away;
+unsigned sdl3vk_take_away_periods(SrAwayPeriod *out, unsigned cap) {
+    const unsigned n = s_away_period_n < cap ? s_away_period_n : cap;
+    for (unsigned i = 0; i < n; i++) out[i] = s_away_periods[i];
+    s_away_period_n = 0;
+    return n;
 }
 
 void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
@@ -5060,7 +5054,7 @@ static void shutdown_on_this_stack(void *unused) {
     s_surface_lost = 0;
     s_swapchain_resize_pending = 0;
     s_app_background = 0;
-    s_away_missed_ns = 0;
+    s_away_period_n = 0;
     s_play_paused = 0;
     s_display_kept_awake = -1;
     s_surface_proven = 1;

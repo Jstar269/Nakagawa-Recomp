@@ -309,13 +309,17 @@ static uint64_t s_pause_count;
  * and then delivers both edges together. Every clock read leaves the period
  * out until the next scheduler boundary turns it into one ordinary hold. */
 static uint64_t s_away_pending_ns;
-/* What the presenter reported while a host event pump was open (s_host_pump_depth): the time
- * away, and the part of it that came before the pump's own poll began. Whether the pump was
- * held decides how much of it is still owed, so it waits here until the outermost pump
- * returns (sched_host_pump_leave): a held pump already excludes the part of the time away
- * that lies inside it, and only the part before it is added. */
-static uint64_t s_pump_away_ns;
-static uint64_t s_pump_away_before_ns;
+/* The away periods the presenter reported while a host event pump was open
+ * (s_host_pump_depth). Whether the pump was held, and when it began and ended, decide how
+ * much of them is still owed, so they wait here until the outermost pump returns
+ * (sched_host_pump_leave). SCHED_AWAY_MAX bounds the list; a period past it is merged into the
+ * last one, which can only exclude more of the time between two away periods, never less. */
+#define SCHED_AWAY_MAX 32u
+static SrAwayPeriod s_pump_away[SCHED_AWAY_MAX];
+static unsigned s_pump_away_n;
+/* Host time before this has already been excluded or reported: the end of the last held pump
+ * and of the last away period taken. A period never counts anything before it again. */
+static uint64_t s_away_floor_ns;
 /* A host event pump the window system held (#4335, sched_host_pump_leave): how deep the pump
  * calls are nested, and the holds counted so far. */
 static unsigned s_host_pump_depth;
@@ -992,8 +996,8 @@ void sched_init(CpuState *cpu) {
     s_pause_total_ns = 0;
     s_pause_count = 0;
     s_away_pending_ns = 0;
-    s_pump_away_ns = 0;
-    s_pump_away_before_ns = 0;
+    s_pump_away_n = 0u;
+    s_away_floor_ns = 0u;
     s_pause_exit_reason = SR_PAUSE_EXIT_NONE;
     memset(s_pause_refusal_reported, 0, sizeof(s_pause_refusal_reported));
     s_pause_clock_regression_reported = 0;
@@ -1720,24 +1724,73 @@ static void sched_host_delay_ns(uint64_t ns) {
  * path is the NULL branch (a plain sched_host_clock_ns call). */
 static uint64_t (*s_host_ns_fn)(void) = NULL;
 
-/* Takes the presenter's report of a missed away period. Inside a hold the
- * hold's own interval already covers it, so it is dropped. Inside a host event pump the
- * report waits for the pump's return (s_pump_away_ns), where it is known whether the pump was
- * held; otherwise it is owed in full. */
 static uint64_t sat_add_u64(uint64_t a, uint64_t b) { return b > UINT64_MAX - a ? UINT64_MAX : a + b; }
 
+/* The host time in `list` that is owed: the measure of the union of its intervals, cut at
+ * `floor`, minus what lies inside the hold [hold_lo, hold_hi) when has_hold (a held pump took
+ * that whole interval out already). Nothing is counted twice and nothing outside the list is
+ * counted. The list is sorted by start in place. */
+static uint64_t sched_away_owed_ns(SrAwayPeriod *list, unsigned n, uint64_t floor_ns,
+                                   int has_hold, uint64_t hold_lo, uint64_t hold_hi) {
+    for (unsigned i = 1u; i < n; i++) {
+        const SrAwayPeriod key = list[i];
+        unsigned j = i;
+        while (j > 0u && list[j - 1u].start_ns > key.start_ns) { list[j] = list[j - 1u]; j--; }
+        list[j] = key;
+    }
+    uint64_t owed = 0u, cur_lo = 0u, cur_hi = 0u;
+    int open = 0;
+    for (unsigned i = 0u; i <= n; i++) {
+        uint64_t lo = 0u, hi = 0u;
+        if (i < n) {
+            lo = list[i].start_ns > floor_ns ? list[i].start_ns : floor_ns;
+            hi = list[i].end_ns;
+            if (hi <= lo) continue;
+        }
+        if (open && (i == n || lo > cur_hi)) {
+            uint64_t len = cur_hi - cur_lo;
+            if (has_hold) {
+                const uint64_t ol = cur_lo > hold_lo ? cur_lo : hold_lo;
+                const uint64_t oh = cur_hi < hold_hi ? cur_hi : hold_hi;
+                if (oh > ol) len -= oh - ol;
+            }
+            owed = sat_add_u64(owed, len);
+            open = 0;
+        }
+        if (i == n) break;
+        if (!open) { cur_lo = lo; cur_hi = hi; open = 1; }
+        else if (hi > cur_hi) cur_hi = hi;
+    }
+    return owed;
+}
+
+/* Takes the presenter's reports of missed away periods. Inside a hold the hold's own interval
+ * already covers them, so they are dropped. Inside a host event pump they wait for the pump's
+ * return (s_pump_away), where it is known whether the pump was held and over which interval;
+ * otherwise they are owed at once. Both ends are on the host clock the scheduler reads, so no
+ * conversion happens here. */
 static void sched_away_take(void) {
-    if (!sr_sched_pause_host || !sr_sched_pause_host->take_away_ns) return;
-    uint64_t before_ns = 0u;
-    const uint64_t ns = sr_sched_pause_host->take_away_ns(&before_ns);
-    if (!ns || s_pause_active) return;
-    if (before_ns > ns) before_ns = ns;
+    if (!sr_sched_pause_host || !sr_sched_pause_host->take_away_periods) return;
+    SrAwayPeriod got[SCHED_AWAY_MAX];
+    const unsigned n = sr_sched_pause_host->take_away_periods(got, SCHED_AWAY_MAX);
+    if (!n || s_pause_active) return;
     if (s_host_pump_depth) {
-        s_pump_away_ns = sat_add_u64(s_pump_away_ns, ns);
-        s_pump_away_before_ns = sat_add_u64(s_pump_away_before_ns, before_ns);
+        for (unsigned i = 0u; i < n && i < SCHED_AWAY_MAX; i++) {
+            if (s_pump_away_n < SCHED_AWAY_MAX) {
+                s_pump_away[s_pump_away_n++] = got[i];
+            } else {
+                SrAwayPeriod *last = &s_pump_away[SCHED_AWAY_MAX - 1u];
+                if (got[i].start_ns < last->start_ns) last->start_ns = got[i].start_ns;
+                if (got[i].end_ns > last->end_ns) last->end_ns = got[i].end_ns;
+            }
+        }
         return;
     }
-    s_away_pending_ns = sat_add_u64(s_away_pending_ns, ns);
+    const uint64_t owed = sched_away_owed_ns(got, n < SCHED_AWAY_MAX ? n : SCHED_AWAY_MAX,
+                                             s_away_floor_ns, 0, 0u, 0u);
+    for (unsigned i = 0u; i < n && i < SCHED_AWAY_MAX; i++)
+        if (got[i].end_ns > s_away_floor_ns) s_away_floor_ns = got[i].end_ns;
+    s_away_pending_ns = sat_add_u64(s_away_pending_ns, owed);
 }
 
 static int sched_away_pending(void) {
@@ -1745,8 +1798,11 @@ static int sched_away_pending(void) {
     return s_away_pending_ns != 0u;
 }
 
+/* The host clock before any away time is taken out of it. */
+static uint64_t host_raw_ns(void) { return s_host_ns_fn ? s_host_ns_fn() : sched_host_clock_ns(); }
+
 static uint64_t host_now_ns(void) {
-    const uint64_t now = s_host_ns_fn ? s_host_ns_fn() : sched_host_clock_ns();
+    const uint64_t now = host_raw_ns();
     sched_away_take();
     return now > s_away_pending_ns ? now - s_away_pending_ns : 0u;
 }
@@ -5180,8 +5236,8 @@ int sched_reset_for_loadexec(void) {
     s_pause_total_ns = 0u;
     s_pause_count = 0u;
     s_away_pending_ns = 0u;
-    s_pump_away_ns = 0u;
-    s_pump_away_before_ns = 0u;
+    s_pump_away_n = 0u;
+    s_away_floor_ns = 0u;
     s_pause_exit_reason = SR_PAUSE_EXIT_NONE;
     memset(s_pause_refusal_reported, 0, sizeof(s_pause_refusal_reported));
     s_pause_clock_regression_reported = 0;
@@ -6586,6 +6642,7 @@ static void sched_pause_end(uint64_t t0, int reason) {
 static int s_host_pump_held;
 static uint64_t s_host_pump_entry_host_ns;
 static uint64_t s_host_pump_entry_pace_ns;
+static uint64_t s_host_pump_entry_raw_ns;   /* the pump's entry on the raw host clock */
 static int s_host_pump_audio_stopped;     /* the device stopped for the last hold (the log's audio=) */
 static int s_host_audio_restart_owed;     /* a restart failed; it is tried once more */
 
@@ -6594,6 +6651,7 @@ void sched_host_pump_enter(void) {
         s_host_pump_held = 0;
         s_host_pump_audio_held = 0;
         s_host_pump_entry_host_ns = host_now_ns();
+        s_host_pump_entry_raw_ns = host_raw_ns();
         s_host_pump_entry_pace_ns = pace_ns_at(s_host_pump_entry_host_ns);
     }
 }
@@ -6644,10 +6702,10 @@ void sched_host_pump_leave(void) {
      * below once it is known whether the pump was held. */
     if (s_host_pump_depth == 1u) sched_away_take();
     if (--s_host_pump_depth != 0u) return;
-    const uint64_t away_ns = s_pump_away_ns;
-    const uint64_t away_before_ns = s_pump_away_before_ns;
-    s_pump_away_ns = 0u;
-    s_pump_away_before_ns = 0u;
+    SrAwayPeriod away[SCHED_AWAY_MAX];
+    const unsigned away_n = s_pump_away_n;
+    memcpy(away, s_pump_away, away_n * sizeof(away[0]));
+    s_pump_away_n = 0u;
     if (s_host_pump_audio_held) {
         s_host_pump_audio_held = 0;
         if (s_host_pump_audio_stopped || s_host_audio_restart_owed) sched_host_audio_restart();
@@ -6656,7 +6714,12 @@ void sched_host_pump_leave(void) {
     }
     if (!s_host_pump_held) {
         /* No hold: the whole time away is owed, as when nothing is pumping. */
-        if (!s_pause_active) s_away_pending_ns = sat_add_u64(s_away_pending_ns, away_ns);
+        if (!s_pause_active) {
+            const uint64_t owed = sched_away_owed_ns(away, away_n, s_away_floor_ns, 0, 0u, 0u);
+            for (unsigned i = 0u; i < away_n; i++)
+                if (away[i].end_ns > s_away_floor_ns) s_away_floor_ns = away[i].end_ns;
+            s_away_pending_ns = sat_add_u64(s_away_pending_ns, owed);
+        }
         return;
     }
     s_host_pump_held = 0;
@@ -6672,12 +6735,16 @@ void sched_host_pump_leave(void) {
         ? (s_host_pump_entry_pace_ns - s_clock_epoch_ns) / 1000u : 0u;
     if (s_readout_old_clock_us > entry_us) s_readout_old_clock_us = entry_us;
     sched_pause_exclude(held_ns, held_pace_ns);
-    /* The hold took out the pump's whole interval, so the part of the time away inside it is
-     * counted once. Only the part before the pump's poll began (a background edge that
-     * preceded the pump) is still owed: the excluded time is the union of the two intervals.
-     * The presenter reports the away period at its foreground edge, which the same pump's
-     * poll read, so no part of it lies after the pump. */
-    s_away_pending_ns = sat_add_u64(s_away_pending_ns, away_before_ns);
+    /* The hold took out the pump's whole interval [entry, leave) on the raw host clock. What is
+     * still owed of the away periods is their union outside that interval: a period that began
+     * before the pump, or ran past it, loses only the part the hold covers, however many
+     * periods or nested pumps there were. */
+    const uint64_t leave_raw_ns = host_raw_ns();
+    s_away_pending_ns = sat_add_u64(s_away_pending_ns,
+        sched_away_owed_ns(away, away_n, s_away_floor_ns, 1, s_host_pump_entry_raw_ns, leave_raw_ns));
+    if (leave_raw_ns > s_away_floor_ns) s_away_floor_ns = leave_raw_ns;
+    for (unsigned i = 0u; i < away_n; i++)
+        if (away[i].end_ns > s_away_floor_ns) s_away_floor_ns = away[i].end_ns;
     if (s_pause_count == UINT64_MAX) {
         fprintf(stderr, "SR_PAUSE: pause diagnostics overflow\n");
         fflush(stderr);
