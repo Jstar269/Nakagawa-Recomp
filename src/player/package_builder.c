@@ -1962,6 +1962,12 @@ bool package_builder_parse_progress_line(
         if (notice) safe_str_copy(out_event->notice, sizeof(out_event->notice), notice);
         const char *speed = nk_json_get_string(nk_json_obj_get(root, "speed"));
         if (speed) safe_str_copy(out_event->speed, sizeof(out_event->speed), speed);
+        /* A failure's typed code (nk_cli.py writes "code" on a FAIL event only): the one
+           place a code is read from, never the words of the message (#4202). */
+        const char *code = nk_json_get_string(nk_json_obj_get(root, "code"));
+        if (code && strcmp(out_event->status, "FAIL") == 0) {
+            safe_str_copy(out_event->error_code, sizeof(out_event->error_code), code);
+        }
     }
     nk_json_free(root);
 
@@ -2109,7 +2115,14 @@ void package_builder_apply_event(
 ) {
     if (!session || !event) return;
 
-    if (event->stage[0]) {
+    /* A recorded failure is the session's outcome, and its stage says where the build
+       failed: the card (a preflight refusal is "Build not started") and Copy details read
+       it. The child still runs after its FAIL event, and its card waits for it to end
+       (#4202), so a later event that is no failure does not move the stage; a later FAIL
+       replaces the failure with its own stage, reason and code. */
+    const bool keeps_failed_stage =
+        session->is_failed && event->status_enum != PACKAGE_PROGRESS_STATUS_FAIL;
+    if (event->stage[0] && !keeps_failed_stage) {
         safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name), event->stage);
         session->current_stage = event->stage_enum;
     }
@@ -2151,7 +2164,9 @@ void package_builder_apply_event(
         session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
         session->is_failed = true;
         safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary), event->message);
-    } else if (event->stage_enum == PACKAGE_BUILD_STAGE_PACKAGE &&
+        /* The failure that ended the build names its own code, or none. */
+        safe_str_copy(session->failure_code, sizeof(session->failure_code), event->error_code);
+    } else if (!keeps_failed_stage && event->stage_enum == PACKAGE_BUILD_STAGE_PACKAGE &&
                event->status_enum == PACKAGE_PROGRESS_STATUS_PASS) {
         session->current_stage = PACKAGE_BUILD_STAGE_COMPLETE;
         session->is_complete = true;
@@ -2525,7 +2540,12 @@ bool package_builder_find_tool_in_root(const char *name, const char *data_root,
                          nk_platform_path_separator(), nk_platform_path_separator(),
                          nk_platform_path_separator(), nk_platform_path_separator(),
                          nk_platform_path_separator(), name);
-        if (n > 0 && (size_t)n < sizeof(executable) && nk_platform_file_exists(executable)) {
+        /* #4205: a data folder whose path has the PATH list separator (';') cannot
+           be one PATH entry, so the build resolver never selects its download and
+           the child cannot run it. Do not count its tools as available here; the
+           PATH lookup below still finds a developer toolchain to fall back on. */
+        if (n > 0 && (size_t)n < sizeof(executable) && nk_platform_file_exists(executable) &&
+            strchr(executable, nk_platform_path_list_separator()) == NULL) {
             if (nk_platform_absolute_path(executable, out_path, out_size)) return true;
             safe_str_copy(out_path, out_size, executable);
             return true;
@@ -2852,12 +2872,16 @@ static bool builder_root_bin_has_gcc(const char *bin) {
     return n > 0 && (size_t)n < sizeof(gcc) && nk_platform_file_exists(gcc);
 }
 
-bool package_builder_resolve_toolchain_bin(const char *prerequisites_root,
-                                           const char *data_root,
-                                           const char *path_env,
-                                           const char *msys_hint,
-                                           const char *msys_default_prefix,
-                                           char *out, size_t out_size) {
+/* Report the download choice from the same lookup that selects gcc. */
+static bool builder_resolve_toolchain_bin(const char *prerequisites_root,
+                                          const char *data_root,
+                                          const char *path_env,
+                                          const char *msys_hint,
+                                          const char *msys_default_prefix,
+                                          char *out, size_t out_size, bool *downloaded,
+                                          bool *download_path_not_one_entry) {
+    if (downloaded) *downloaded = false;
+    if (download_path_not_one_entry) *download_path_not_one_entry = false;
     if (!out || out_size == 0) return false;
     out[0] = '\0';
 
@@ -2875,6 +2899,13 @@ bool package_builder_resolve_toolchain_bin(const char *prerequisites_root,
             int n = snprintf(bin, sizeof(bin), "%s%cprerequisites%cmsys64%cucrt64%cbin",
                              data_root, sep, sep, sep, sep);
             found = n > 0 && (size_t)n < sizeof(bin) && builder_root_bin_has_gcc(bin);
+            if (found && strchr(bin, nk_platform_path_list_separator()) != NULL) {
+                /* A path with the list separator cannot be one PATH entry: the child
+                   would get two entries and could mix this toolchain with another. */
+                found = false;
+                if (download_path_not_one_entry) *download_path_not_one_entry = true;
+            }
+            if (downloaded) *downloaded = found;
         }
         /* A system MSYS2 UCRT64 install: a UCRT64 gcc already on PATH, then an
            explicit hint, then the default prefix, the order nk_doctor_checks.py
@@ -2911,6 +2942,33 @@ bool package_builder_resolve_toolchain_bin(const char *prerequisites_root,
     return true;
 }
 
+bool package_builder_resolve_toolchain_bin(const char *prerequisites_root,
+                                           const char *data_root,
+                                           const char *path_env,
+                                           const char *msys_hint,
+                                           const char *msys_default_prefix,
+                                           char *out, size_t out_size) {
+    return builder_resolve_toolchain_bin(prerequisites_root, data_root, path_env, msys_hint,
+                                         msys_default_prefix, out, out_size, NULL, NULL);
+}
+
+/* Whether the per-user download has a gcc under data_root but the resolver must reject
+   that toolchain because its bin folder contains the PATH list separator (';') and so
+   cannot be one PATH entry (#4205). The player's preflight refuses before the build
+   starts when that download is the only toolchain and no developer one is on PATH. */
+bool package_builder_downloaded_tools_in_separator_path(const char *data_root) {
+    /* Only a host with the per-user download (Windows) can have downloaded tools. */
+    if (!package_builder_toolchain_download_available()) return false;
+    if (!data_root || !data_root[0]) return false;
+    char bin[NK_MAX_PATH];
+    const char sep = nk_platform_path_separator();
+    int n = snprintf(bin, sizeof(bin), "%s%cprerequisites%cmsys64%cucrt64%cbin",
+                     data_root, sep, sep, sep, sep);
+    return n > 0 && (size_t)n < sizeof(bin) &&
+           strchr(bin, nk_platform_path_list_separator()) != NULL &&
+           builder_root_bin_has_gcc(bin);
+}
+
 bool package_builder_compose_build_path(const char *toolchain_bin, const char *path_env,
                                         char *out, size_t out_size) {
     if (!out || out_size == 0) return false;
@@ -2938,6 +2996,14 @@ static void package_builder_reset_run_state(PackageBuildSession *session) {
     session->exit_code = -1;
     session->start_time_ms = 0;
     session->elapsed_ms = 0;
+    session->disk_free_measured = false;
+    session->disk_nearly_full = false;
+    session->disk_free_bytes = 0u;
+    /* Why the previous run ended is not this run's reason (#4202): a kept reason
+       stopped the new run's own fallback from being written. */
+    session->failure_boundary[0] = '\0';
+    session->failure_code[0] = '\0';
+    session->prerequisite_install_complete = false;
 }
 
 NkResult package_builder_start(
@@ -2975,6 +3041,10 @@ NkResult package_builder_start(
     nk_remove_utf8(session->progress_file_path);
     nk_remove_utf8(session->log_file_path);
     session->progress_file_offset = 0;
+    /* nk_cli.py writes the build and the package under the user data root; with none
+       given, the logs folder stands in for its drive. */
+    safe_str_copy(session->data_volume_path, sizeof(session->data_volume_path),
+                  user_data_root && user_data_root[0] ? user_data_root : ldir);
 
     /* The longest command line: 10 fixed, 2 for the data root, 1 for the shared libraries,
        2 for the enhancement flags or 4 for the Android target (never both), 2 for the image,
@@ -3027,7 +3097,7 @@ NkResult package_builder_start(
     char path_environment[32784];
     /* "VULKAN_SDK=" + the bundle root (shorter than NK_MAX_PATH) + the UCRT64 prefix. */
     char vulkan_environment[NK_MAX_PATH + 64];
-    /* PATH, the bundle's two Vulkan entries, and with a renamed build (#3395) its two
+    /* PATH, two Vulkan entries, and with a renamed build (#3395) its two
        settings (the Makefile reads NK_APP_NAME and NK_APP_ID: the games it builds are this
        application's windows), then the terminator. */
     const char *envp[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
@@ -3043,28 +3113,48 @@ NkResult package_builder_start(
     msys_default = "C:/msys64/ucrt64";
 #endif
     const char *old_path = getenv("PATH");
-    if (package_builder_resolve_toolchain_bin(session->prerequisites_root, user_data_root,
-                                              old_path, msys_hint, msys_default,
-                                              toolchain_bin, sizeof(toolchain_bin)) &&
+    bool downloaded;
+    bool download_path_not_one_entry = false;
+    bool toolchain_selected = false;
+    char download_prefix[NK_MAX_PATH] = "";
+    if (builder_resolve_toolchain_bin(session->prerequisites_root, user_data_root,
+                                      old_path, msys_hint, msys_default,
+                                      toolchain_bin, sizeof(toolchain_bin), &downloaded,
+                                      &download_path_not_one_entry) &&
         package_builder_compose_build_path(toolchain_bin, old_path, path_override,
                                            sizeof(path_override))) {
         int written = snprintf(path_environment, sizeof(path_environment), "PATH=%s",
                                path_override);
         if (written > 0 && (size_t)written < sizeof(path_environment)) {
             envp[envc++] = path_environment;
+            toolchain_selected = true;
+            if (downloaded && package_builder_toolchain_download_available()) {
+                /* The selected bin ends in ucrt64/bin and fits in NK_MAX_PATH. */
+                builder_parent_dir(toolchain_bin, download_prefix, sizeof(download_prefix));
+            }
         }
     }
+    /* The fallback note only when another toolchain was selected: with nothing to fall
+       back on there is no developer toolchain in use, and the note must not say so.
+       It also says how to make the downloaded tools usable again (#4205). */
+    if (download_path_not_one_entry && toolchain_selected) {
+        package_builder_add_output_line(session,
+            "[build] NOTE: the data folder's path contains ';', so the downloaded build tools "
+            "cannot be one PATH entry; using the developer's tools. To use the download "
+            "again, move the data folder to a path without ';' (or use portable mode), then "
+            "build again.");
+    }
 
-    /* A verified release bundle (#1285) builds against its own Vulkan headers and loader
-       import library (#4199), as it builds with its own gcc: VULKAN_SDK names the bundle's
-       UCRT64 prefix, so the Makefile never runs its SDK discovery and never reaches an
-       installed C:\VulkanSDK, and VK_SDK_PATH, which the runtime DLL staging also reads, is
-       removed. Any other install keeps the environment it was given. */
-    if (session->prerequisites_root[0]) {
+    /* A verified bundle (#4199) or the Windows download put first on PATH (#4205)
+       supplies its own Vulkan headers and loader, even in a source checkout.
+       Pin Make's SDK discovery and remove the alternate path read by DLL staging. */
+    if (session->prerequisites_root[0] || download_prefix[0]) {
         const char sep = nk_platform_path_separator();
-        int written = snprintf(vulkan_environment, sizeof(vulkan_environment),
-                               "VULKAN_SDK=%s%cmsys64%cucrt64", session->prerequisites_root,
-                               sep, sep);
+        int written = download_prefix[0]
+            ? snprintf(vulkan_environment, sizeof(vulkan_environment),
+                       "VULKAN_SDK=%s", download_prefix)
+            : snprintf(vulkan_environment, sizeof(vulkan_environment),
+                       "VULKAN_SDK=%s%cmsys64%cucrt64", session->prerequisites_root, sep, sep);
         if (written <= 0 || (size_t)written >= sizeof(vulkan_environment)) {
             session->is_failed = true;
             session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
@@ -3204,6 +3294,23 @@ static void read_new_progress_lines(PackageBuildSession *session) {
     fclose(f);
 }
 
+/* When a build fails, the free space of the drive it writes to is measured once
+   (#4202). The card shows a low measurement as a fact on a line of its own, never as
+   the reason: low space says the drive is nearly full, not why the build stopped. */
+static void package_builder_measure_disk_at_failure(PackageBuildSession *session) {
+    session->disk_free_measured = false;
+    session->disk_nearly_full = false;
+    session->disk_free_bytes = 0u;
+    uint64_t free_bytes = 0u;
+    if (!session->data_volume_path[0] ||
+        !nk_platform_available_disk_bytes(session->data_volume_path, &free_bytes)) return;
+    uint64_t limit = session->disk_full_limit_bytes ? session->disk_full_limit_bytes
+                                                    : PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES;
+    session->disk_free_measured = true;
+    session->disk_free_bytes = free_bytes;
+    session->disk_nearly_full = free_bytes < limit;
+}
+
 static void poll_build_exit(PackageBuildSession *session) {
     /* No child yet: nothing to reap. A child another caller's wait already reaped
        (is_active cleared, the handle still open) has exited, and ends the session
@@ -3233,29 +3340,16 @@ static void poll_build_exit(PackageBuildSession *session) {
                 session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
             }
             if (!session->failure_boundary[0]) {
-                /* If no boundary message was recorded from JSON, extract last error from log */
-                if (session->log_file_path[0]) {
-                    FILE *lf = nk_fopen_utf8(session->log_file_path, "rb");
-                    if (lf) {
-                        char last_line[512] = "";
-                        char cur_line[512];
-                        while (fgets(cur_line, sizeof(cur_line), lf)) {
-                            size_t l = strlen(cur_line);
-                            while (l > 0 && (cur_line[l - 1] == '\r' || cur_line[l - 1] == '\n')) {
-                                cur_line[--l] = '\0';
-                            }
-                            if (l > 0) safe_str_copy(last_line, sizeof(last_line), cur_line);
-                        }
-                        fclose(lf);
-                        if (last_line[0]) {
-                            safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary), last_line);
-                        }
-                    }
-                }
-                if (!session->failure_boundary[0]) {
-                    snprintf(session->failure_boundary, sizeof(session->failure_boundary),
-                             "The build stopped with exit code %d. Use Copy details to see why, then try again.", session->exit_code);
-                }
+                /* Only a progress event gives a reason. The log stays the place to read
+                   what happened: whatever it says, nothing is taken from it here. The
+                   drive's free space is no reason either: it is measured below and the
+                   card shows it on a line of its own. */
+                const char *stage = session->current_stage_name;
+                const char *stage_name = stage[0] && strcmp(stage, "idle") != 0 ? stage : "the build";
+                snprintf(session->failure_boundary, sizeof(session->failure_boundary),
+                         "The build helper ended unexpectedly during %s (exit %d). "
+                         "Run setup again to continue.",
+                         stage_name, session->exit_code);
             }
         } else if (!session->is_complete && !session->prerequisite_install_complete &&
                    !session->is_failed) {
@@ -3269,6 +3363,9 @@ static void poll_build_exit(PackageBuildSession *session) {
                           "The build process ended without confirming a package. "
                           "Check the build log.");
         }
+        /* Every failed end is measured here, once the child has exited, in the same
+           call that ends the session: no caller sees it ended before its measurement. */
+        if (session->is_failed) package_builder_measure_disk_at_failure(session);
     }
 }
 
@@ -3311,9 +3408,19 @@ void package_builder_cancel(PackageBuildSession *session) {
         session->is_building = false;
         session->is_complete = false;
         session->is_cancelled = true;
-        session->current_stage = PACKAGE_BUILD_STAGE_CANCELLED;
-        safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name), "cancelled");
-        safe_str_copy(session->current_message, sizeof(session->current_message), "Build cancelled.");
+        /* A build that had already reported its failure keeps it (#4202): Cancel only
+           stopped a child that was still ending, so the failed stage and message stay
+           for the card and Copy details, as when the child ends on its own. */
+        if (!session->is_failed) {
+            session->current_stage = PACKAGE_BUILD_STAGE_CANCELLED;
+            safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name),
+                          "cancelled");
+            safe_str_copy(session->current_message, sizeof(session->current_message),
+                          "Build cancelled.");
+        }
         package_builder_add_output_line(session, "[build] CANCEL: Process terminated by user");
+        /* A build that had already reported its failure still shows it: measured here
+           too, as when it ends on its own. */
+        if (session->is_failed) package_builder_measure_disk_at_failure(session);
     }
 }

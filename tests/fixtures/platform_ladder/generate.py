@@ -2879,7 +2879,8 @@ def validate_title2_negative_output(completed) -> None:
         )
     required = (
         "HLE: unimplemented nid 0xdead2f02 (unknown) (thread uid 0x",
-        '-> add a handler in src/rt/hle.c: sr_hle_register(0xdead2f02u, "sceUnknown", h_...);',
+        '-> add a handler in its subsystem\'s src/rt/hle_<subsystem>.c: '
+        'sr_hle_register(0xdead2f02u, "sceUnknown", h_...);',
     )
     missing = [marker for marker in required if marker not in combined]
     if missing:

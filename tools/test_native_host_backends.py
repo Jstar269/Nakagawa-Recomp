@@ -787,9 +787,10 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertNotIn("gui_window_closed_exit", gui)
         # gui_pump (SDL3, Win32), gui_present (GPU and software presenters), the pause overlay's
         # frame (poll, present) and leave (poll), its Quit to library (#1159), the pause's own
-        # quit helper, and the named stop of a renderer that turned terminal (#3741).
+        # quit helper, and the named stop of a renderer that turned terminal (#3741), after
+        # either of its two stop lines (a lost device, or a display it cannot use, #4545).
         sites = {"if (!sdl3vk_poll()) gui_quit_request();": 2,
-                 "GUI_RENDERER_LOST_BOUNDARY);\n    gui_quit_request();\n}": 1,
+                 "GUI_RENDERER_LOST_BOUNDARY);\n    }\n    gui_quit_request();\n}": 1,
                  "if (msg.message == WM_QUIT) { gui_quit_request(); continue; }": 1,
                  "if (gpu_action == GUI_GPU_CLOSED) gui_quit_request();": 1,
                  "if (cpu_result == 0) gui_quit_request();": 1,
@@ -898,11 +899,31 @@ class NativeHostExitSourceTests(unittest.TestCase):
         act = compose.index("gui_pause_act(action);", draw)
         self.assertLess(act, compose.index("if (!drawn) return 0;", draw),
                         "a choice made on a frame that could not be drawn is thrown away")
+        # #4621: with the pages up, the image is the canvas nk_overlay_canvas_for picks (a
+        # window at a high display scale is composed on fewer pixels and scaled up on the GPU),
+        # the base and the pages are composed at its size, the pages laid out for the window
+        # (the canvas passed to the host), and only that image is presented and uploaded. The
+        # native tests reach none of this, so it is pinned here (round 2: leaving out the
+        # canvas choice composed every changed frame at the window's size again, and every
+        # check passed).
+        choice = "if (s_pause_host) canvas = nk_overlay_canvas_for(w, h, display_scale);"
+        made = "s_pause_surface = SDL_CreateSurface(canvas.w, canvas.h, format);"
+        self.assertIn(choice, compose, "the pages are composed at the window's size again")
+        self.assertIn(made, compose, "the pause image is not made at the canvas's size")
+        self.assertLess(compose.index(choice), compose.index(made),
+                        "the pause image is made before its size is picked")
+        self.assertIn("gui_pause_compose_base(canvas.w, canvas.h, format, w, h)", compose)
+        self.assertIn("nk_overlay_host_draw(s_pause_host, s_pause_ren, canvas.display_scale,\n"
+                      "                                          pixels_per_point * canvas.share, &canvas, &model,",
+                      compose, "the pages are drawn for another image than the canvas")
         frame = _function_body(gui, "SrPauseFrame gui_pause_frame(void) {")
         failed = frame[frame.index("if (!gui_pause_compose(w, h, rgba)) {"):]
         failed = failed[:failed.index("px = s_pause_surface->pixels;")]
         self.assertIn("return s_pause_resume ? SR_PAUSE_FRAME_RESUME : SR_PAUSE_FRAME_CONTINUE;",
                       failed)
+        for size in ("pw = s_pause_surface->w;", "ph = s_pause_surface->h;",
+                     "sdl3vk_present_overlay_scaled(px, pitch, pw, ph);"):
+            self.assertIn(size, frame, "the presenter is not told the composed image's size")
 
         release = _function_body(gui, "static void gui_release_presenter(void) {")
         destroy = release.find("nk_overlay_host_destroy(s_pause_host);")

@@ -830,7 +830,7 @@ target_include_directories(test_cover_art PRIVATE
 )
 target_link_libraries(test_cover_art PRIVATE nakagawa_core)
 if(WIN32)
-    target_link_libraries(test_cover_art PRIVATE winhttp bcrypt)
+    target_link_libraries(test_cover_art PRIVATE winhttp bcrypt ws2_32)
 endif()
 add_test(NAME cover_art_test COMMAND test_cover_art)
 set_tests_properties(cover_art_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -848,7 +848,7 @@ target_include_directories(test_adhoc_servers PRIVATE
 )
 target_link_libraries(test_adhoc_servers PRIVATE nakagawa_core)
 if(WIN32)
-    target_link_libraries(test_adhoc_servers PRIVATE winhttp bcrypt)
+    target_link_libraries(test_adhoc_servers PRIVATE winhttp bcrypt ws2_32)
 endif()
 add_test(NAME adhoc_servers_test COMMAND test_adhoc_servers)
 

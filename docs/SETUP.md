@@ -682,6 +682,11 @@ ZIP's own Vulkan headers and loader import library whether or not a Vulkan SDK i
 whose `prereqs` folder lacks `include\vulkan\vulkan.h` or `lib\libvulkan-1.dll.a` is refused with
 `PREREQUISITE_BUNDLE_INVALID` naming the missing file.
 
+On Windows, when **BUILD PACKAGE** puts the per-user download's `bin` first on the build child's
+`PATH`, it uses that download's Vulkan headers and loader import library, even from a source
+checkout. The player sets `VULKAN_SDK` to `<data folder>\prerequisites\msys64\ucrt64` and removes
+`VK_SDK_PATH` in the child only. A checkout using your own toolchain inherits both variables unchanged.
+
 ## 1. Install the core toolchain
 
 Install [MSYS2](https://www.msys2.org/), open its **UCRT64** terminal, and run the two commands below. On a new
@@ -1273,7 +1278,25 @@ To verify that system fonts are in place:
 
 ## 3. Build
 
-The public checkout's end-to-end display build and player launch is:
+**Quick start.** A checkout of `main` is the development version, toward v0.1.0. To build the released version, check out the
+`v0.0.4` tag, whose player calls itself `0.0.4`.
+
+1. Get the source and build the player from its folder:
+   `git clone https://github.com/Jstar269/Nakagawa-Recomp.git`, then `cd Nakagawa-Recomp`, then
+   `mingw32-make player`.
+2. Start `build\nakagawa_player.exe`, then drag a game's `.iso` into the window or choose **START SETUP WIZARD**.
+   Later games go in through the **Add a disc image you own** tile in the library.
+3. The player checks the disc. If the game's code is encrypted, Nakagawa decrypts your own disc on your PC into that
+   game's folder. If a file can't be decrypted, the player names it and the reason, and you can add a decrypted copy
+   from your own disc instead.
+4. Press **BUILD PACKAGE**, then **PLAY**. If your PC doesn't have the build tools yet, consent once and the player
+   downloads the exact versions it needs.
+
+The release ZIP includes two showcase demos that need no game files. From a checkout,
+`mingw32-make player showcase` builds them, and the player lists them on its own. On Windows this needs WSL 2 and
+PSPDEV ([steps](#showcase-demos-on-windows-wsl-2-and-pspdev)).
+
+**The display smoke build.** The public checkout's end-to-end display build and player launch is:
 
 ```powershell
 $env:Path = "C:\msys64\ucrt64\bin;$env:Path"

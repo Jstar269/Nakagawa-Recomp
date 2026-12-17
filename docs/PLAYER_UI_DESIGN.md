@@ -34,9 +34,8 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
   (`docs/COMPATIBILITY.md`), never from layout code.
 - **Bring your own game.** No game data, art, music or fonts ship with the player; placeholders say where the
   user's own disc art will appear.
-- **Say it once, where the user decides.** The privacy promise ("Your games stay on this PC. Nakagawa only
-  goes online when you say yes, and it tells you first what it will send or download.")
-  appears on the setup wizard's Welcome step and on About, and nowhere else: not in prompt-bar corners, not on the
+- **Say it once, where the user decides.** The privacy promise ("Your games stay on this PC. Offline by default.")
+  appears on the setup wizard's Welcome step and nowhere else: not in prompt-bar corners, not on the
   Add card, not in page footers. A screen that asks for consent (the build-tool download) says exactly what it
   fetches, from where, and how big it is.
 - **No console trade dress.** No PSP system icons, sounds or names, no XMB-style horizontal category bar. The
@@ -456,8 +455,10 @@ FIND, beside it, opens the find box; so do the screen's Options action (the pad'
 hardware keyboard, "/" or Ctrl+F. The box takes TEST THIS PC's room: a field showing what is typed ("Type a name or
 disc ID" until then) and, 4 px under it, the player's shared on-screen keyboard (`src/player/ui/ui_keyboard.c`, the
 nickname editor's too). Its keys are small controls (34 px at 100% text) in rows 4 px apart, the last 8 px below
-the others: digits, three QWERTY rows with `'`, `,`, `.` and `-`, a row of symbols, and SHIFT, SPACE, DELETE, CANCEL
-and DONE. The letters are lower case until SHIFT, which also gives the other keys a second character
+the others: digits, three QWERTY rows with `'`, `,`, `.` and `-`, a row of symbols, and SHIFT, SPACE, DELETE, PASTE,
+CANCEL and DONE. PASTE, and Ctrl+V (Cmd+V on a Mac) from a hardware keyboard, paste the clipboard's text through the
+box's own filter and limit, never cutting a character in half; when some of it was left out, or nothing could be
+pasted, a line under the box says so (#4542). The letters are lower case until SHIFT, which also gives the other keys a second character
 (`$ % ^ = / \ ; " | ~` on the digits, `:` on `'`, ``< > ` `` on `, . -`, `[ ] { }` on `( ) _ +`), so the two layers
 type every printable ASCII character, as a RetroAchievements password may need. The field is a key's height, so a row of cards still fits under
 the box at 1280 x 720; with larger text the grid scrolls under it.
@@ -731,8 +732,8 @@ Reached from the top bar's ABOUT tab (L / R or Q / E switch tabs; Back returns t
 
 - the N1 mark at 72 px beside `NAKAGAWA RECOMP` in `DISPLAY_XL`, with the version line under it in `LABEL_L`
   accent: `v`, then `NK_PLAYER_VERSION`, then the build date as `(MM-DD-YYYY)`, for example `v0.0.2 (11-07-2026)`;
-- a `BODY_L` `muted` line saying what it is (a PSP static recompiler: your own game, recompiled to run natively),
-  followed by the privacy promise;
+- a `BODY_L` `muted` line saying what it is, one short sentence ("A new, recompiled life for your PSP games.");
+  the privacy promise is on the Welcome step, not here;
 - a LICENCE card (GNU GPL version 3, and a THIRD-PARTY NOTICES button that opens the existing licences screen) beside
   a CREDITS card (the upstream lineage in three lines, pointing at `CREDITS.md` and `NOTICE.md`);
 - the non-affiliation notice ending "No game data is included.", the project link in `DATA`, and the short source
@@ -749,10 +750,11 @@ in the dialog card the wizard and error screens use, 820 px wide. A status pill 
 `info`, CAN'T PLAY YET or NOT ON THE LIST YET `error`) with the disc ID and YOUR DISC (or BETA / UNOFFICIAL) tags; the game's name in
 `TITLE` ("PSP game" when the disc has none); one `BODY` lead saying what Nakagawa can do with it; then the checks in an
 inset box, one row each: the status word in its colour (132 px), what was checked (124 px), and the sentence in
-`muted`, two lines of it from a 680 px tall window and one below that. Every row is a player sentence from
-`player_preflight_plain_message`, never the developer message, which stays in the log. Only a check that keeps the disc
-out of the library is `error`; anything still to do (not built yet, PSP fonts missing) is `warning`, so nothing red
-sits beside ADD TO LIBRARY. A disc this version cannot use is not offered to the library: its reason replaces the
+`muted`, two lines of it from a 680 px tall window and one below that. Verify allows two lines from 720 px.
+On both screens, NOT BUILT YET, CHECKED LATER and missing or stand-in fonts use `muted`. Fonts shows the game
+page's short note. Settings > PSP fonts keeps the full list. A check the player can act on, such as an unreadable
+font import, uses `warning`. Only a check that keeps the disc out of the library uses `error`.
+A disc this version cannot use is not offered to the library: its reason replaces the
 lead's second line and the card offers CHOOSE ANOTHER DISC and BACK. While the disc is read, the card shows its path,
 an indeterminate bar and CANCEL. The whole card fits the 960 x 540 minimum window.
 
@@ -1161,7 +1163,7 @@ wording, do not exist yet.
 
 ## Accessibility
 
-- Aim for 4.5:1 for small text. Over the brightest wave, `muted` reaches 4.6:1 in Standard and 4.2:1 in the
+- Aim for 4.5:1 for small text. Over the brightest wave, `muted` reaches 4.6:1 in Standard and 4.5:1 in the
   Wave theme. Love All uses `paper` for its credits note to meet the target in both. See [Contrast](#contrast)
   for the Standard theme's measured pairs and known shortfalls.
 - Focus ring 7.2:1 on the ground, at least 6.1:1 on any surface, 4.4:1 over the brightest wave point and 3.7:1 on

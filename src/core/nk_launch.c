@@ -1891,7 +1891,7 @@ NkResult nk_launch_prepare_session_with_declarations(
             if (forced_state > 0 &&
                 !launch_memstick_root_allowed(session, forced, NK_MEMSTICK_ROOT_EXPLICIT)) {
                 nk_title_catalog_snapshot_release(&title_snapshot);
-                return NK_ERROR_IO;
+                return NK_ERROR_MEMSTICK_ROOT_REFUSED;
             }
             if (forced_state < 0 ||
                 !launch_store_writable_dir(forced, session->memstick_root,
@@ -1911,7 +1911,7 @@ NkResult nk_launch_prepare_session_with_declarations(
                              cand_ms, sizeof(cand_ms))) {
             if (!launch_store_derived_memstick(session, cand_ms)) {
                 nk_title_catalog_snapshot_release(&title_snapshot);
-                return NK_ERROR_IO;
+                return NK_ERROR_MEMSTICK_ROOT_REFUSED;
             }
         }
     }
@@ -1922,7 +1922,7 @@ NkResult nk_launch_prepare_session_with_declarations(
                              cand_ms, sizeof(cand_ms))) {
             if (!launch_store_derived_memstick(session, cand_ms)) {
                 nk_title_catalog_snapshot_release(&title_snapshot);
-                return NK_ERROR_IO;
+                return NK_ERROR_MEMSTICK_ROOT_REFUSED;
             }
         }
     }
@@ -1944,7 +1944,7 @@ NkResult nk_launch_prepare_session_with_declarations(
             nk_memstick_layout_paths(saves, &paths) &&
             !launch_memstick_root_allowed(session, paths.stick, NK_MEMSTICK_ROOT_DERIVED)) {
             nk_title_catalog_snapshot_release(&title_snapshot);
-            return NK_ERROR_IO;
+            return NK_ERROR_MEMSTICK_ROOT_REFUSED;
         }
         if (nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) &&
             nk_platform_mkdir_p(saves) &&
@@ -1965,7 +1965,7 @@ NkResult nk_launch_prepare_session_with_declarations(
             if (launch_join_path(saves_root, slot, cand_ms, sizeof(cand_ms))) {
                 if (!launch_store_derived_memstick(session, cand_ms)) {
                     nk_title_catalog_snapshot_release(&title_snapshot);
-                    return NK_ERROR_IO;
+                    return NK_ERROR_MEMSTICK_ROOT_REFUSED;
                 }
             }
         }
@@ -3306,25 +3306,90 @@ static bool launch_run_log_disc_id_ok(const char *disc_id) {
     return true;
 }
 
-bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
-                               const char *disc_id, uint64_t max_bytes,
-                               char *out_path, size_t out_size) {
-    if (out_path && out_size) out_path[0] = '\0';
-    if (!events_path || !events_path[0] || !log_dir || !log_dir[0] ||
-        !launch_run_log_disc_id_ok(disc_id) || max_bytes == 0 ||
-        !out_path || out_size == 0) return false;
+#if defined(NK_LAUNCH_TEST_SEAMS)
+static NkLaunchRunLogCheckpointFn s_run_log_checkpoint = NULL;
+static void *s_run_log_checkpoint_ctx = NULL;
+static bool s_run_log_identity_unreadable = false;
 
-    char last[NK_MAX_PATH];
-    char prev[NK_MAX_PATH];
-    char part[NK_MAX_PATH];
-    char sep = nk_platform_path_separator();
-    int w_last = snprintf(last, sizeof(last), "%s%cgame-%s-last.txt", log_dir, sep, disc_id);
-    int w_prev = snprintf(prev, sizeof(prev), "%s%cgame-%s-prev.txt", log_dir, sep, disc_id);
-    int w_part = snprintf(part, sizeof(part), "%s%cgame-%s-last.txt.part", log_dir, sep, disc_id);
-    if (w_last <= 0 || (size_t)w_last >= sizeof(last) || (size_t)w_last >= out_size ||
-        w_prev <= 0 || (size_t)w_prev >= sizeof(prev) ||
-        w_part <= 0 || (size_t)w_part >= sizeof(part)) return false;
-    if (!nk_platform_mkdir_p(log_dir)) return false;
+void nk_launch_test_set_run_log_checkpoint(NkLaunchRunLogCheckpointFn fn, void *ctx) {
+    s_run_log_checkpoint = fn;
+    s_run_log_checkpoint_ctx = ctx;
+}
+
+void nk_launch_test_set_run_log_identity_unreadable(bool unreadable) {
+    s_run_log_identity_unreadable = unreadable;
+}
+
+static void launch_run_log_checkpoint(NkLaunchRunLogPoint point, const char *staged_path) {
+    if (s_run_log_checkpoint) s_run_log_checkpoint(point, staged_path, s_run_log_checkpoint_ctx);
+}
+#define LAUNCH_RUN_LOG_CHECKPOINT(point, staged_path) launch_run_log_checkpoint(point, staged_path)
+#else
+#define LAUNCH_RUN_LOG_CHECKPOINT(point, staged_path) ((void)0)
+#endif
+
+/* The volume and file number of path (nk_platform_file_change_identity); 0 where they
+   cannot be read. */
+static void launch_run_log_identity(const char *path, uint64_t *volume, uint64_t *file_id) {
+    uint64_t changed = 0;
+    *volume = 0;
+    *file_id = 0;
+#if defined(NK_LAUNCH_TEST_SEAMS)
+    if (s_run_log_identity_unreadable) return; /* as a lookup that fails */
+#endif
+    nk_platform_file_change_identity(path, &changed, volume, file_id);
+}
+
+/* Remove the staging file; one that stays (on Windows, a reader holding it open) is named, and
+   the next keep of the same game replaces it. */
+static void launch_run_log_drop_part(const char *part) {
+    if (nk_remove_utf8(part) != 0 && !nk_platform_path_missing(part)) {
+        fprintf(stderr, "[nakagawa] RUN_LOG_PART_LEFT: %.600s could not be removed; the next "
+                        "keep of this game replaces it\n", part);
+    }
+}
+
+/* Finish what a keep that was stopped part way left (a killed player, a power cut): the
+   earlier -prev waiting at held goes back, as do the earlier -last when the stop came before
+   the new log was published. Called with the game's log lock held, so held is never a live
+   run's. False, said on stderr, when a log cannot be put back. */
+static bool launch_run_log_recover(const char *last, const char *prev, const char *held) {
+    /* Only a name that is not there at all tells of a keep stopped part way. Something at
+       -last or -prev that is not a log (a folder) is left as it is, and the publish refuses
+       to replace it. */
+    bool last_missing = nk_platform_path_missing(last);
+    bool prev_missing = nk_platform_path_missing(prev);
+    if ((!last_missing && !nk_platform_file_exists(last)) ||
+        (!prev_missing && !nk_platform_file_exists(prev))) return true;
+    bool ok;
+    if (!nk_platform_file_exists(held)) {
+        /* Stopped with the only earlier log, -last, at -prev and nothing published; a kept
+           -prev otherwise always has a -last beside it. */
+        if (!last_missing || prev_missing) return true;
+        ok = nk_rename_utf8(prev, last) == 0;
+    } else if (prev_missing) {
+        /* Stopped before the earlier -last was moved. */
+        ok = nk_rename_utf8(held, prev) == 0;
+    } else if (last_missing) {
+        /* Stopped with the earlier -last at -prev and nothing published. */
+        ok = nk_rename_utf8(prev, last) == 0 && nk_rename_utf8(held, prev) == 0;
+    } else {
+        /* Stopped after publishing: held is the log from before the previous run. */
+        ok = nk_remove_utf8(held) == 0;
+    }
+    if (!ok) {
+        fprintf(stderr, "[nakagawa] RUN_LOG_NOT_RESTORED: an earlier keep of this game was "
+                        "stopped part way and its logs could not be put back (%.600s, "
+                        "%.600s)\n", prev, held);
+    }
+    return ok;
+}
+
+/* The keep itself, with the game's log lock held. */
+static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_bytes,
+                                       const char *last, const char *prev, const char *part,
+                                       const char *held) {
+    if (!launch_run_log_recover(last, prev, held)) return false;
 
     FILE *in = nk_fopen_utf8(events_path, "rb");
     if (!in) return false;
@@ -3344,6 +3409,8 @@ bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
             if (ch == '\n') break;
         }
     }
+    /* Only the lock holder writes the staging file (no released build opens this name), so a
+       file there is one a stopped keep left; it is replaced, and never kept as a log. */
     FILE *out = nk_fopen_utf8(part, "wb");
     bool ok = out != NULL;
     if (ok && cut > 0) {
@@ -3359,12 +3426,124 @@ bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
     if (ferror(in)) ok = false;
     fclose(in);
     if (out && fclose(out) != 0) ok = false;
-    if (ok && nk_platform_file_exists(last) && nk_rename_utf8(last, prev) != 0) ok = false;
-    if (ok && nk_rename_utf8(part, last) != 0) ok = false;
     if (!ok) {
-        nk_remove_utf8(part);
+        if (out) launch_run_log_drop_part(part);
         return false;
     }
+    /* The staging file this keep wrote, by its volume and file number, read once it is closed
+       and again just before the publish. That catches another file put in its place between
+       the two; it does not catch the same file rewritten in place, which nothing else does
+       while the lock is held. A file number that cannot be read (0) cannot tell, and the log
+       is then not published. */
+    uint64_t written_volume = 0;
+    uint64_t written_id = 0;
+    launch_run_log_identity(part, &written_volume, &written_id);
+
+    /* Publish. The earlier -prev is first set aside at held, so that until the staging file
+       is -last every step can be undone and a failure leaves both earlier logs under their
+       own names (#4450). */
+    bool prev_held = false;  /* the earlier -prev is at held */
+    bool last_moved = false; /* the earlier -last is at prev */
+    if (nk_platform_file_exists(last)) {
+        if (nk_platform_file_exists(prev)) {
+            prev_held = nk_rename_utf8(prev, held) == 0;
+            ok = prev_held;
+        }
+        if (ok) {
+            last_moved = nk_rename_utf8(last, prev) == 0;
+            ok = last_moved;
+        }
+    }
+    bool stage_ours = true;
+    if (ok) LAUNCH_RUN_LOG_CHECKPOINT(NK_LAUNCH_RUN_LOG_PUBLISHING, part);
+    if (ok) {
+        uint64_t staged_volume = 0;
+        uint64_t staged_id = 0;
+        launch_run_log_identity(part, &staged_volume, &staged_id);
+        if (written_id == 0 || staged_id == 0) {
+            fprintf(stderr, "[nakagawa] RUN_LOG_STAGE_UNKNOWN: cannot tell whether %.600s is "
+                            "the file this keep wrote; it is not kept\n", part);
+            ok = false;
+        } else if (staged_volume != written_volume || staged_id != written_id) {
+            fprintf(stderr, "[nakagawa] RUN_LOG_STAGE_REPLACED: %.600s is not the file this "
+                            "keep wrote; it is not kept\n", part);
+            stage_ours = false;
+            ok = false;
+        }
+    }
+    if (ok && nk_rename_utf8(part, last) != 0) ok = false;
+    if (!ok) {
+        if (stage_ours) launch_run_log_drop_part(part);
+        /* Put the earlier logs back, -last first; -prev is put back only once it no longer
+           holds the earlier -last. */
+        bool last_back = !last_moved || nk_rename_utf8(prev, last) == 0;
+        bool prev_back = last_back && (!prev_held || nk_rename_utf8(held, prev) == 0);
+        if (!last_back) {
+            fprintf(stderr, "[nakagawa] RUN_LOG_NOT_RESTORED: the earlier -last log could not "
+                            "be put back and is at %.600s\n", prev);
+        }
+        if (prev_held && !prev_back) {
+            fprintf(stderr, "[nakagawa] RUN_LOG_NOT_RESTORED: the earlier -prev log could not "
+                            "be put back and is at %.600s\n", held);
+        }
+        return false;
+    }
+    if (prev_held && nk_remove_utf8(held) != 0) {
+        /* The new log is kept; the log from before the previous run stays at held, which no
+           reader takes for a kept log, until the next keep of this game removes it. */
+        fprintf(stderr, "[nakagawa] RUN_LOG_OLDEST_LEFT: %.600s could not be removed\n", held);
+    }
+    return true;
+}
+
+bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
+                               const char *disc_id, uint64_t max_bytes,
+                               char *out_path, size_t out_size) {
+    if (out_path && out_size) out_path[0] = '\0';
+    if (!events_path || !events_path[0] || !log_dir || !log_dir[0] ||
+        !launch_run_log_disc_id_ok(disc_id) || max_bytes == 0 ||
+        !out_path || out_size == 0) return false;
+
+    /* The staging, set-aside and lock names are the kept names and five bytes, as the one
+       staging name, -last.txt.part, was before them, so every log folder that fitted still
+       fits. Builds before #4450 write -last.txt.part and know no lock; staging under
+       another name keeps their bytes out of what this keep publishes. */
+    char last[NK_MAX_PATH];
+    char prev[NK_MAX_PATH];
+    char part[NK_MAX_PATH];
+    char held[NK_MAX_PATH];
+    char lock_path[NK_MAX_PATH];
+    char sep = nk_platform_path_separator();
+    int w_last = snprintf(last, sizeof(last), "%s%cgame-%s-last.txt", log_dir, sep, disc_id);
+    int w_prev = snprintf(prev, sizeof(prev), "%s%cgame-%s-prev.txt", log_dir, sep, disc_id);
+    if (w_last <= 0 || (size_t)w_last >= sizeof(last) || (size_t)w_last >= out_size ||
+        w_prev <= 0 || (size_t)w_prev >= sizeof(prev)) return false;
+    int w_part = snprintf(part, sizeof(part), "%s.next", last);
+    int w_held = snprintf(held, sizeof(held), "%s.held", prev);
+    int w_lock = snprintf(lock_path, sizeof(lock_path), "%s.lock", last);
+    if (w_part <= 0 || (size_t)w_part >= sizeof(part) ||
+        w_held <= 0 || (size_t)w_held >= sizeof(held) ||
+        w_lock <= 0 || (size_t)w_lock >= sizeof(lock_path)) return false;
+    LAUNCH_RUN_LOG_CHECKPOINT(NK_LAUNCH_RUN_LOG_NAMED, part);
+    if (!nk_platform_mkdir_p(log_dir)) return false;
+
+    /* One keep of a game's logs at a time, across processes: two runs that end together
+       never move each other's logs, and each success is a log that is kept. The lock is
+       tried once and never waited for, since the launcher's window thread calls this: a
+       keep that finds it taken fails at once and its caller keeps the run's output. The
+       OS lock goes with a holder that is killed, and the next keep finishes what it left.
+       A file system call that stalls (a network share) is not bounded here. */
+    NkFileLock lock;
+    if (!nk_platform_file_lock_acquire(&lock, lock_path, 0u)) {
+        fprintf(stderr, "[nakagawa] RUN_LOG_BUSY: %.600s was not kept: %s\n", last,
+                lock.failure == NK_FILE_LOCK_HELD
+                    ? "another run of this game was keeping its log"
+                    : "its lock file could not be used");
+        return false;
+    }
+    bool kept = launch_run_log_keep_locked(events_path, max_bytes, last, prev, part, held);
+    nk_platform_file_lock_release(&lock);
+    if (!kept) return false;
     snprintf(out_path, out_size, "%s", last);
     return true;
 }

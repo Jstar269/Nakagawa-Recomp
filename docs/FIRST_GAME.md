@@ -66,10 +66,17 @@ attestation check for `nakagawa_player.exe`. That check needs the GitHub CLI; pl
 4. If **Choose a nickname** opens, choose **Skip** to keep **Player**. To use a different nickname, type it and
    choose **Done**. This is the name games see for your PSP, not an account sign-in.
 
-The player is not code-signed, so Windows SmartScreen may show a warning the first time. That warning is about the
-missing publisher signature. Do the checks in section 2 first, and do not turn SmartScreen off. If your antivirus
-program reports or quarantines a file, stop and follow the [README's guidance](../README.md#download) on a
-detection; it is not the same thing as the SmartScreen warning.
+The player is not code-signed, so Windows SmartScreen may say "Windows protected your PC" the first time.
+SmartScreen warns about programs it does not recognize, which includes a new program with no publisher signature,
+and also about programs reported as unsafe. The warning cannot tell you whether your copy is the one the project
+published; only the checks in section 2 tell you that. Do those checks first, and do not turn SmartScreen off.
+A detection by your antivirus program is not the same thing as the SmartScreen warning: if it reports or
+quarantines a file, stop.
+
+**If your antivirus flags the player**, use the commands in the
+[release notes](RELEASE_NOTES_v0.0.4.md#checking-your-download) to compare the ZIP's SHA-256 with
+the published checksum and verify the build attestation for `nakagawa_player.exe`. If both checks pass, report
+the detection as a possible false positive to your antivirus vendor.
 
 **Normal or portable.** By default the library, settings and saves live in your Windows profile (section 7). To keep
 them beside this copy of the program instead, close the player and create an empty file named `portable.txt` in
@@ -204,6 +211,18 @@ hold saves from other games. If you use `SR_MEMSTICK`, look under `PSP\SAVEDATA`
 **Open save folder** does not follow that setting. Back up a custom stick outside the profile separately.
 
 ## 8. Update without leaving your data behind
+
+**Updating from v0.0.3 or older:** close the old player, then extract v0.0.4 into a new folder. It finds your
+library, saves and settings in your per-user data folder, and **Rebuild all** queues games built by an older
+version. A portable copy (one with `portable.txt` beside `nakagawa_player.exe`) keeps them in its own `bin\data`
+folder instead. A new folder does not find them: follow [portable mode](SETUP.md#portable-mode-portabletxt)
+before you start the new version. Keep the old folder and a separate backup until the new player can start your
+games without the old folder and load the saves you expect. To look for a newer release, open **Settings**. On the
+**Updates** row, choose **Check for updates** to open the Updates card and ask GitHub whether a newer release is
+available. Wait for the result. If the card says you have the newest version or the check failed, choose
+**Check again** to retry.
+
+The steps in full:
 
 With both players and games closed, make the backup above, check the ZIP (section 2), and extract it into
 a new program folder. Before opening it:
