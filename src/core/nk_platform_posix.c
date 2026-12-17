@@ -346,6 +346,47 @@ bool nk_platform_list_dir_report_skipped(const char *dir, NkDirEntryFn fn,
     return skipped_name && posix_list_dir(dir, fn, ctx, NULL, skipped_name);
 }
 
+/* The lstat the listing makes for each entry also gives its size and identity. */
+bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn skipped_name,
+                                void *ctx) {
+    if (!dir || !*dir || !fn || !skipped_name) return false;
+    DIR *handle = opendir(dir);
+    if (!handle) return false;
+    bool ok = true;
+    for (;;) {
+        errno = 0;
+        struct dirent *item = readdir(handle);
+        if (!item) {
+            if (errno != 0) ok = false;
+            break;
+        }
+        if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0) continue;
+        char path[4096];
+        struct stat st;
+        NkDirSizedEntry entry;
+        int written = snprintf(path, sizeof(path), "%s/%s", dir, item->d_name);
+        bool sized = written >= 0 && (size_t)written < sizeof(path) && lstat(path, &st) == 0;
+        memset(&entry, 0, sizeof(entry));
+        entry.name = item->d_name;
+        if (sized && S_ISREG(st.st_mode)) {
+            entry.kind = NK_DIR_ENTRY_FILE;
+            entry.bytes = st.st_size > 0 ? (uint64_t)st.st_size : 0u;
+            entry.volume = (uint64_t)st.st_dev;
+            entry.id_low = (uint64_t)st.st_ino;
+        } else if (sized && S_ISDIR(st.st_mode)) {
+            entry.kind = NK_DIR_ENTRY_DIR;
+        } else if (sized && S_ISLNK(st.st_mode)) {
+            entry.kind = NK_DIR_ENTRY_LINK;
+            entry.bytes = st.st_size > 0 ? (uint64_t)st.st_size : 0u;
+        } else {
+            sized = false;
+        }
+        if (!(sized ? fn(&entry, ctx) : skipped_name(item->d_name, ctx))) break;
+    }
+    closedir(handle);
+    return ok;
+}
+
 bool nk_platform_sync_file(FILE *f) {
     if (!f || fflush(f) != 0) return false;
     int fd = fileno(f);

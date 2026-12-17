@@ -513,6 +513,133 @@ bool nk_platform_list_dir_report_skipped(const char *dir, NkDirEntryFn fn,
     return skipped_name && win32_list_dir(dir, fn, ctx, NULL, skipped_name);
 }
 
+/* The reparse tags a sized listing reports as a link. Any other tag, such as a
+   cloud file's, is an entry the listing cannot size. */
+static bool reparse_tag_is_link(DWORD tag) {
+    return tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT;
+}
+
+/* One folder handle returns names, sizes, attributes and file IDs in batches, so
+   the walk makes no call per file. */
+bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn skipped_name,
+                                void *ctx) {
+    enum { LISTING_BYTES = 64 * 1024 };
+    const DWORD cloud = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN |
+                        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    TreePath tree = {NULL, 0u};
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    BY_HANDLE_FILE_INFORMATION folder;
+    unsigned char *listing;
+    bool ok = false;
+    if (!dir || !*dir || !fn || !skipped_name) return false;
+    tree.path = (WCHAR *)malloc(TREE_PATH_CAP * sizeof(WCHAR));
+    listing = (unsigned char *)malloc(LISTING_BYTES);
+    if (tree.path && listing && utf8_to_wide(dir, tree.path, TREE_PATH_CAP)) {
+        tree.length = wcslen(tree.path);
+        /* The folder itself: a link in its place is not listed through. */
+        if (tree_path_extend(&tree)) {
+            handle = CreateFileW(tree.path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                 OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        }
+    }
+    if (handle != INVALID_HANDLE_VALUE && GetFileInformationByHandle(handle, &folder)) {
+        /* 128-bit file IDs (ReFS needs them); a file system without that level
+           gives NTFS's 64-bit IDs. */
+        FILE_INFO_BY_HANDLE_CLASS level = FileIdExtdDirectoryInfo;
+        bool extended = true, first = true, stopped = false;
+        ok = true;
+        while (!stopped) {
+            if (!GetFileInformationByHandleEx(handle, level, listing, LISTING_BYTES)) {
+                DWORD error = GetLastError();
+                if (error == ERROR_NO_MORE_FILES || (first && error == ERROR_FILE_NOT_FOUND)) break;
+                if (first && extended && (error == ERROR_INVALID_PARAMETER ||
+                                          error == ERROR_NOT_SUPPORTED ||
+                                          error == ERROR_INVALID_LEVEL)) {
+                    extended = false;
+                    level = FileIdBothDirectoryRestartInfo;
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            first = false;
+            if (!extended) level = FileIdBothDirectoryInfo;
+            for (size_t offset = 0u; offset < LISTING_BYTES;) {
+                const unsigned char *at = listing + offset;
+                DWORD next, attributes, name_bytes, tag;
+                LONGLONG end;
+                const WCHAR *wide;
+                NkDirSizedEntry entry;
+                char name[1024];
+                memset(&entry, 0, sizeof(entry));
+                if (extended) {
+                    const FILE_ID_EXTD_DIR_INFO *info = (const FILE_ID_EXTD_DIR_INFO *)at;
+                    next = info->NextEntryOffset;
+                    attributes = info->FileAttributes;
+                    name_bytes = info->FileNameLength;
+                    tag = info->ReparsePointTag;
+                    end = info->EndOfFile.QuadPart;
+                    wide = info->FileName;
+                    memcpy(&entry.id_low, info->FileId.Identifier, 8u);
+                    memcpy(&entry.id_high, info->FileId.Identifier + 8, 8u);
+                } else {
+                    const FILE_ID_BOTH_DIR_INFO *info = (const FILE_ID_BOTH_DIR_INFO *)at;
+                    next = info->NextEntryOffset;
+                    attributes = info->FileAttributes;
+                    name_bytes = info->FileNameLength;
+                    /* EaSize holds the reparse tag of a reparse point (MS-FSCC 2.4.17). */
+                    tag = info->EaSize;
+                    end = info->EndOfFile.QuadPart;
+                    wide = info->FileName;
+                    entry.id_low = (uint64_t)info->FileId.QuadPart;
+                }
+                int units = (int)(name_bytes / sizeof(WCHAR));
+                int written = units > 0 ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide,
+                                                              units, name, (int)sizeof(name) - 1,
+                                                              NULL, NULL)
+                                        : 0;
+                /* A name this build cannot carry fails the listing, as in the strict walk. */
+                if (written <= 0) {
+                    ok = false;
+                    stopped = true;
+                    break;
+                }
+                name[written] = '\0';
+                if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
+                    bool sized = true;
+                    entry.name = name;
+                    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                        sized = reparse_tag_is_link(tag);
+                        entry.kind = NK_DIR_ENTRY_LINK;
+                        entry.id_low = entry.id_high = 0u;
+                    } else if (attributes & cloud) {
+                        sized = false;
+                    } else if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
+                        entry.kind = NK_DIR_ENTRY_DIR;
+                        entry.id_low = entry.id_high = 0u;
+                    } else {
+                        entry.kind = NK_DIR_ENTRY_FILE;
+                        if (entry.id_low | entry.id_high) entry.volume = folder.dwVolumeSerialNumber;
+                    }
+                    if (entry.kind != NK_DIR_ENTRY_DIR) entry.bytes = end > 0 ? (uint64_t)end : 0u;
+                    if (!(sized ? fn(&entry, ctx) : skipped_name(name, ctx))) {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if (next == 0u) break;
+                offset += next;
+            }
+        }
+    }
+    if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    free(listing);
+    free(tree.path);
+    return ok;
+}
+
 bool nk_platform_sync_file(FILE *f) {
     if (!f || fflush(f) != 0) return false;
     intptr_t os = _get_osfhandle(_fileno(f));

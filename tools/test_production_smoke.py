@@ -2843,7 +2843,8 @@ class TestPresenterContract(unittest.TestCase):
             f"DISPLAY_SMOKE_BASE0_NAME    := {display_generator.BASE0_ARTIFACT_STEM}\n", makefile)
         run_recipe = makefile.split("\ndisplay-smoke-run: display-smoke\n", 1)[1].split("\n\n", 1)[0]
         self.assertTrue(run_recipe.rstrip().endswith(
-            "\t$(MAKE) display-smoke-cheats-base0\n\t$(MAKE) display-smoke-twin-refusal-run"), run_recipe)
+            "\t$(MAKE) display-smoke-cheats-base0\n\t$(MAKE) display-smoke-twin-refusal-run"
+            "\n\t$(MAKE) display-smoke-display-refusal-run"), run_recipe)
         recipe = makefile.split("\ndisplay-smoke-cheats-base0:\n", 1)[1].split("\n\n", 1)[0]
         for part in (
             "generate --out-dir $(DISPLAY_SMOKE_BASE0_FIXTURE)",
@@ -2927,6 +2928,91 @@ class TestPresenterContract(unittest.TestCase):
                             display_generator.twin_refusal(Path(temp))
                 self.assertEqual(envs[0]["SR_ACE"], display_generator.TWIN_REFUSAL_ACE_LINE)
                 self.assertNotIn("SR_GPU_TWIN_COLOR", envs[0])
+
+    def test_display_refusal_route_links_the_display_smoke_runtime_with_the_format_query_wrapped(self):
+        """#4545: the route's link is the display-smoke title's runtime, driver.o (its main) included,
+        with only vkGetPhysicalDeviceSurfaceFormatsKHR wrapped, and it starts the title in a window."""
+        makefile = read_makefile(ROOT)
+        run = makefile.split("\ndisplay-smoke-display-refusal-run:\n", 1)[1].split("\n\n", 1)[0]
+        for part in ("display-refusal-title --out $(DISPLAY_SMOKE_DISPLAY_REFUSAL_TITLE).c",
+                     "$(MAKE) $(DISPLAY_SMOKE_TITLE_ARGS) display-smoke-display-refusal-link",
+                     "display-refusal --build-dir $(DISPLAY_SMOKE_DIR)",
+                     "DISPLAY_SMOKE_DISPLAY_REFUSAL status=SKIP reason=no_link_wrap"):
+            self.assertIn(part, run)
+        link = makefile.split("\ndisplay-smoke-display-refusal-link:", 1)[1].split("\n\n", 1)[0]
+        # The wrap is a host-conditional option (no --wrap in Apple's ld64), and the only one.
+        self.assertIn("$(DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS) ", link)
+        self.assertNotIn("--wrap", link)
+        self.assertIn("DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS := "
+                      "-Wl,--wrap=vkGetPhysicalDeviceSurfaceFormatsKHR\n", makefile)
+        self.assertIn("$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS)", link)
+        self.assertNotIn("filter-out", link)
+        source = display_generator.display_refusal_title_source()
+        self.assertIn(f"sr_register(0x{display_generator.ENTRY:08x}u, display_refusal_entry);", source)
+        self.assertIn("VkResult VKAPI_CALL __wrap_vkGetPhysicalDeviceSurfaceFormatsKHR(", source)
+        self.assertIn("formats[0].format = VK_FORMAT_B8G8R8A8_SRGB;", source)
+        self.assertIn("return VK_INCOMPLETE;", source)
+
+    def test_display_refusal_judgement_needs_a_named_stop_before_the_game(self):
+        """#4545: a window launch whose surface format list never settles passes only with status 2,
+        the DISPLAY_UNSUPPORTED line, one display-unsupported stop event and no start of the game
+        or of a window; a run that never read the list (no Vulkan window) is NOT_RUN, not a pass."""
+        stop = display_generator.DISPLAY_REFUSAL_STOP
+        reads = "DISPLAY_REFUSAL_TITLE surface_formats=count\nDISPLAY_REFUSAL_TITLE surface_formats=read\n" * 8
+        refused = (reads + "sdl3vk: no swapchain: ...; the list was still incomplete after 8 reads; "
+                   "the game window does not open\n"
+                   "DISPLAY_UNSUPPORTED: display-unsupported: the display's list of picture modes kept "
+                   "changing while it was read, so ...; the game is not started\n")
+        cases = {
+            "pass": (2, [stop], "", refused, None),
+            "no window on this host": (0, ["BOOT_EVENT phase=guest_start mode=scheduler"],
+                                       "DISPLAY_REFUSAL_TITLE guest_started=1\n",
+                                       "gui_init: SDL3/Vulkan init failed\n", "NOT_RUN"),
+            "game ran without a window": (0, ["BOOT_EVENT phase=window_unavailable backend=none",
+                                              "BOOT_EVENT phase=guest_start mode=scheduler"],
+                                          "DISPLAY_REFUSAL_TITLE guest_started=1\n",
+                                          reads + "gui_init: ... running without a window\n",
+                                          "exited 0, not 2"),
+            "no stop event": (2, [], "", refused, "not exactly one"),
+            "a lost device instead": (2, [stop.replace("display-unsupported", "graphics-device-lost")],
+                                      "", refused, "not exactly one"),
+            "window ready first": (2, ["BOOT_EVENT phase=window_ready backend=vulkan", stop], "",
+                                   refused, "and no start"),
+            "no named line": (2, [stop], "", reads + "the list was still incomplete after 8 reads\n",
+                              "omits"),
+            "wrap never reached": (0, ["BOOT_EVENT phase=window_ready backend=vulkan",
+                                       "BOOT_EVENT phase=guest_start mode=scheduler"],
+                                   "DISPLAY_REFUSAL_TITLE guest_started=1\n", "", "tested nothing"),
+        }
+        for name, (code, events, stdout, stderr, failure) in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
+                envs: list[dict[str, str]] = []
+                commands: list[list[str]] = []
+
+                def fake_run(command, *, envs=envs, commands=commands, events=events, code=code,
+                             stdout=stdout, stderr=stderr, **kwargs):
+                    envs.append(kwargs["env"])
+                    commands.append(command)
+                    lines = ["BOOT_EVENT phase=init public_safe=1", *events]
+                    Path(kwargs["env"]["SR_BOOT_EVENT_FILE"]).write_text(
+                        "".join(line + "\n" for line in lines), encoding="utf-8")
+                    return subprocess.CompletedProcess(command, code, stdout, stderr)
+
+                printed = io.StringIO()
+                with mock.patch.object(display_generator.subprocess, "run", fake_run), \
+                        contextlib.redirect_stdout(printed), contextlib.redirect_stderr(io.StringIO()):
+                    if failure in (None, "NOT_RUN"):
+                        self.assertEqual(display_generator.display_refusal(Path(temp)), 0)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, failure):
+                            display_generator.display_refusal(Path(temp))
+                if failure is None:
+                    self.assertIn("DISPLAY_SMOKE_DISPLAY_REFUSAL status=PASS", printed.getvalue())
+                if failure == "NOT_RUN":
+                    self.assertIn("DISPLAY_SMOKE_DISPLAY_REFUSAL status=NOT_RUN", printed.getvalue())
+                self.assertEqual(commands[0][-2:], ["--sched", "--gui"])
+                self.assertNotIn("SR_VIDEO", envs[0])
+                self.assertNotIn("SR_OFFSCREEN", envs[0])
 
     def test_display_smoke_run_includes_the_timing_package_route(self):
         # #3946: hosted CI runs display-smoke-run, so the timing-package route is part of it.
@@ -6477,8 +6563,7 @@ class TestProductStatusCopy(unittest.TestCase):
         about = launcher_c_source(ROOT / "src/player/ui/scr_about.c")
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*ABOUT_ID_LEAD,", "ABOUT_INTRO",
-            "A PSP static recompiler: your own game, recompiled to run natively. Your games "
-            "stay on this PC, and Nakagawa only goes online when you say yes.", english,
+            "A new, recompiled life for your PSP games.", english,
         )
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*0x50000201u,", "ABOUT_LICENCE_VERSION",
@@ -6486,9 +6571,7 @@ class TestProductStatusCopy(unittest.TestCase):
         )
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*0x50000202u,", "ABOUT_LICENCE_SUMMARY",
-            "Free software. Nakagawa's own code also allows later GPL versions; two "
-            "included parts are version 3 only. Third-party parts keep their own licences.",
-            english,
+            "Free and open source. Third-party parts keep their own licences.", english,
         )
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*ABOUT_ID_NOTICE,", "ABOUT_TRADEMARK_NOTICE",
@@ -6502,24 +6585,22 @@ class TestProductStatusCopy(unittest.TestCase):
         # The note names the host: "this PC" on a desktop, "this device" on Android.
         self.assertEqual(
             english["WIZARD_PRIVACY_NOTE"],
-            '"Your games stay on this PC. Nakagawa only goes online when you say yes, and it '
-            'tells you first what it will send or download. Your disc is decrypted right '
-            'here, and firmware is refused."',
+            '"Your games stay on this PC. Offline by default."',
         )
         self._assert_ui_copy(
             wizard, r"\bwizard_text\(ui,\s*6u,\s*pc\s*\?\s*NK_UI_STR\(WIZARD_PRIVACY_NOTE\)\s*:",
             "WIZARD_PRIVACY_NOTE_DEVICE",
-            "Your games stay on this device. Nakagawa only goes online when you say yes, "
-            "and it tells you first what it will send or download. Your disc is decrypted "
-            "right here, and firmware is refused.", english,
+            "Your games stay on this device. Offline by default.", english,
         )
         # The opt-in network features upload and download more than build tools (docs/SETUP.md,
         # "Network use"), so the privacy promise names what holds in every configuration (#4089).
+        # About keeps only the one-line opening and the Welcome page carries the promise (#4754).
         for key in ("ABOUT_INTRO", "WIZARD_PRIVACY_NOTE", "WIZARD_PRIVACY_NOTE_DEVICE"):
             with self.subTest(key=key):
                 self.assertNotIn("never uploads", english[key])
                 self.assertNotIn("only the build tools", english[key])
-                self.assertIn("only goes online when you say yes", english[key])
+                if key != "ABOUT_INTRO":
+                    self.assertIn("Offline by default", english[key])
         wizard_copy = re.sub(r"\bNK_UI_STR\((\w+)\)", lambda match: english[match[1]], wizard)
         self.assertNotIn("key file", wizard_copy)
         self.assertNotIn("or create runtime packages", wizard_copy)

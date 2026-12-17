@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import contextlib
 import copy
@@ -390,6 +390,17 @@ class PackageBuildError(ValueError):
     def __init__(self, message: str, *, status: int = 1):
         super().__init__(message)
         self.status = status
+
+
+class PackageDiskFullError(PackageBuildError):
+    """The package files did not fit on the destination drive (#4202).
+
+    Its failure event carries ``"code": "PACKAGE_DISK_FULL"``: the player says the disk
+    is full only from that field, never from the words of a message, which a compiler
+    diagnostic can quote.
+    """
+
+    code = "PACKAGE_DISK_FULL"
 
 
 class ExperimentalProfileBuildError(PackageBuildError):
@@ -1337,9 +1348,10 @@ def _load_library_entry(user_root: Path, disc_id: str, iso_path: Path | None = N
     """The library record to build for ``disc_id``.
 
     Two images can share a disc ID (a retail disc and a fan translation of it, told apart by
-    their content hash). ``iso_path`` picks the record of that image; without it, or when no
-    record names it, the first record with the disc ID is used, as the player's
-    ``nk_library_find_by_disc_id`` does.
+    their content hash). ``iso_path`` (``--iso-path``) names the image to build: it must be
+    the one a record for the disc ID holds, whether one record or several have the disc ID, and
+    an image the library does not hold stops the build instead of being replaced by another.
+    Without it, the one record with the disc ID is used; two or more are never guessed between.
     """
     library_path = user_root / "library.json"
     # The per-user library is externally supplied: enforce the byte/depth/count
@@ -1365,11 +1377,31 @@ def _load_library_entry(user_root: Path, disc_id: str, iso_path: Path | None = N
     if not matches:
         raise PackageBuildError(f"Library entry {disc_id} was not found.")
     entry = matches[0]
+    named = []
+    if iso_path is not None:
+        try:
+            wanted = Path(iso_path).expanduser()
+        except RuntimeError as exc:
+            # A name that starts with "~" when no home folder can be found.
+            raise PackageBuildError(
+                f"--iso-path {iso_path} starts with ~ and the home folder it stands for could "
+                f"not be found ({exc}); name the image by its full path."
+            ) from exc
+        named = [game for game in matches if _library_same_path(game, wanted)]
+        if not named:
+            # An explicit image the library does not hold is never swapped for another one.
+            recorded = [str(game.get("iso_path", "")) for game in matches[:3]]
+            more = f" (+{len(matches) - 3} more)" if len(matches) > 3 else ""
+            instead = ("name one of those images with --iso-path"
+                       if len(matches) > 1 else "leave out --iso-path to build the recorded image")
+            raise PackageBuildError(
+                f"--iso-path names {wanted}, but no library record for {disc_id} holds that "
+                f"image (the library has {', '.join(recorded)}{more}). Nothing was built. "
+                f"Add that image to the library first (Add a game in the player), or {instead}."
+            )
     if len(matches) > 1:
         # Two images share the disc ID (a retail disc and a modified copy): build the one
         # named, never whichever comes first.
-        named = [game for game in matches if iso_path is not None
-                 and _library_same_path(game, Path(iso_path).expanduser())]
         if len(named) != 1:
             raise PackageBuildError(
                 f"Library entry {disc_id} names {len(matches)} disc images (a retail disc and a "
@@ -2814,7 +2846,7 @@ def _require_package_staging_space(package_dir: Path, destination_dir: Path) -> 
     needed_bytes = _package_tree_file_bytes(package_dir)
     free_bytes = shutil.disk_usage(destination_dir).free
     if not _same_volume(package_dir, destination_dir) and needed_bytes > free_bytes:
-        raise PackageBuildError(_package_disk_space_message(needed_bytes, free_bytes))
+        raise PackageDiskFullError(_package_disk_space_message(needed_bytes, free_bytes))
     return needed_bytes
 
 
@@ -2886,14 +2918,21 @@ def _copy_package_tree_with_space_diagnostics(
             0, copy_stats["fallback_bytes"] - copy_stats["copied_bytes"]
         )
         free_bytes = shutil.disk_usage(destination_dir).free
-        raise PackageBuildError(
+        raise PackageDiskFullError(
             _package_disk_space_message(remaining_bytes, free_bytes, remaining=True)
         ) from exc
 
 
 def _promote_cache_entry(entry_package: Path, target_dir: Path, cache_dir: Path,
-                         cache_key: dict, user_root: Path, disc_id: str) -> None:
-    """Copy a validated cache entry into place, re-validating the copy before promotion."""
+                         cache_key: dict, user_root: Path, disc_id: str,
+                         record: Callable[[], None] | None = None) -> None:
+    """Copy a validated cache entry into place, re-validating the copy before promotion.
+
+    The package the player had stays on disk until ``record`` (the title's identity
+    record) has been written. If the record fails, or the build is stopped while it is
+    written, the previous package is put back and the error goes on; the new one is
+    discarded and the cache entry still holds it for the next build.
+    """
     if target_dir.parent.is_symlink():
         raise PackageBuildError("Package destination root is a symlink; refusing to write outside per-user data.")
     target_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2905,7 +2944,7 @@ def _promote_cache_entry(entry_package: Path, target_dir: Path, cache_dir: Path,
         if not _is_disk_full_error(exc):
             raise
         free_bytes = shutil.disk_usage(target_dir.parent).free
-        raise PackageBuildError(
+        raise PackageDiskFullError(
             _package_disk_space_message(needed_bytes, free_bytes)
         ) from exc
     shutil.rmtree(staging)
@@ -2921,6 +2960,23 @@ def _promote_cache_entry(entry_package: Path, target_dir: Path, cache_dir: Path,
                 f"Copied package cache entry failed validation ({staged_reason}); refusing to promote it."
             )
         backup = _swap_in_package_folder(staging, target_dir, cache_dir)
+        if record is not None:
+            try:
+                record()
+            except BaseException:
+                if backup is not None:
+                    # The new package moves aside under a fresh backup name and the
+                    # previous one moves back. If that fails too, the original error
+                    # still reaches the caller and the backup stays for
+                    # _restore_interrupted_swap.
+                    try:
+                        discarded = _swap_in_package_folder(backup, target_dir, cache_dir)
+                    except (OSError, PackageBuildError):
+                        pass
+                    else:
+                        if discarded is not None:
+                            shutil.rmtree(discarded, ignore_errors=True)
+                raise
         if backup is not None:
             shutil.rmtree(backup, ignore_errors=True)
     finally:
@@ -2967,13 +3023,17 @@ class _BuildProgressReporter:
     def report(self, stage: str, status: str, message: str,
                detail: str | None = None, *, completed: int | None = None,
                total: int | None = None, notice: str | None = None,
-               speed: str | None = None) -> None:
+               speed: str | None = None, code: str | None = None) -> None:
         self.current_stage = stage
         if status == "FAIL":
             self._failed = True
         payload: dict[str, str | int] = {"stage": stage, "status": status, "message": message}
         if detail:
             payload["detail"] = detail
+        # A failure's typed code (PackageDiskFullError.code): the only place the player
+        # reads why a build failed from, since a message can quote any code (#4202).
+        if code and status == "FAIL":
+            payload["code"] = code
         if completed is not None and total is not None:
             payload["completed"] = completed
             payload["total"] = total
@@ -2991,9 +3051,10 @@ class _BuildProgressReporter:
                 self._log_stream.write(f"DETAIL: {detail}\n")
             self._log_stream.flush()
 
-    def report_failure(self, message: str, detail: str | None = None) -> None:
+    def report_failure(self, message: str, detail: str | None = None,
+                       code: str | None = None) -> None:
         if not self._failed:
-            self.report(self.current_stage, "FAIL", message, detail=detail)
+            self.report(self.current_stage, "FAIL", message, detail=detail, code=code)
 
     def log(self, text: str) -> None:
         if self._log_stream is not None:
@@ -3722,7 +3783,11 @@ def _package_preflight(st):
     entry = _load_library_entry(user_root, disc_id, getattr(args, "iso_path", None))
     iso_path = Path(entry["iso_path"]).expanduser()
     if not iso_path.is_file():
-        raise PackageBuildError(f"The library source ISO is unavailable at {iso_path}.")
+        raise PackageBuildError(
+            f"The library source ISO is unavailable at {iso_path}. If the image moved (its drive "
+            "now has another letter, or the file was renamed), add it to the library again "
+            "(Add a game in the player) so the library records where it is now, then build again."
+        )
     metadata = inspect_iso(iso_path, user_data_root=user_root)
     # An entry made before the v2 key keeps its v1 key (docs/YOUR_OWN_GAMES.md); the
     # title list and the qualification are then those of that key.
@@ -4140,7 +4205,15 @@ def _package_cache_check(st):
         )
         entry_schema = package_cache.package_manifest_schema_version(entry_package)
         if entry_valid and entry_schema in {2, 3}:
-            _promote_cache_entry(entry_package, target_dir, cache_dir, cache_key, user_root, disc_id)
+            _promote_cache_entry(
+                entry_package, target_dir, cache_dir, cache_key, user_root, disc_id,
+                # Only the writes can undo the promotion; telling the player where an
+                # Android export is comes after, so a failed message never rolls back
+                # a package whose record is already on disk.
+                record=lambda: _write_title_input_identity(
+                    user_root, title_input_identity, target_dir),
+            )
+            _announce_android_export(target_dir, reporter)
             _prune_package_cache(cache_dir, entry_root)
             if not reporter.is_json_stdout:
                 print(f"PACKAGE: {target_dir}")
@@ -4149,7 +4222,6 @@ def _package_cache_check(st):
             reporter.log("CACHE: content-addressed entry reused")
             reporter.report("compile", "PASS", "Nothing to compile: this code was built before")
             reporter.report("package", "PASS", f"Package ready: {target_dir}")
-            _record_title_input_identity(user_root, title_input_identity, target_dir, reporter)
             _record_aot_stage_result(args, "NOT_RUN", "PACKAGE_CACHE_REUSED")
             _report_reused_package_stages(stage_observer)
             reporter.close()
@@ -4739,22 +4811,33 @@ def _package_validate(st):
     st.package_started = package_started
 
 
-def _record_title_input_identity(user_root: Path, identity: Mapping[str, Any],
-                                 target_dir: Path, reporter: Any) -> None:
-    """Record the title's input identity; an Android export also gets its own copy.
+def _write_title_input_identity(user_root: Path, identity: Mapping[str, Any],
+                                target_dir: Path) -> None:
+    """Write the title's input identity; an Android export also gets its own copy.
 
     The app's package import reads the record from title-input-identities/<disc>/ beside
     packages/<disc>/ (docs/ANDROID_DEVELOPMENT.md), so the export folder carries both.
     """
     package_cache.write_local_title_input_identity(user_root, identity)
     if _is_android_export_package(target_dir):
-        export_root = target_dir.parents[1]
-        package_cache.write_local_title_input_identity(export_root, identity)
-        message = (f"ANDROID_EXPORT: {export_root} holds packages/ and title-input-identities/; "
-                   "copy both into the Nakagawa app's files/package-import/ folder")
+        package_cache.write_local_title_input_identity(target_dir.parents[1], identity)
+
+
+def _announce_android_export(target_dir: Path, reporter: Any) -> None:
+    if _is_android_export_package(target_dir):
+        message = (f"ANDROID_EXPORT: {target_dir.parents[1]} holds packages/ and "
+                   "title-input-identities/; copy both into the Nakagawa app's "
+                   "files/package-import/ folder")
         if not reporter.is_json_stdout:
             print(message)
         reporter.log(message)
+
+
+def _record_title_input_identity(user_root: Path, identity: Mapping[str, Any],
+                                 target_dir: Path, reporter: Any) -> None:
+    """Record the title's input identity and say where an Android export's copy is."""
+    _write_title_input_identity(user_root, identity, target_dir)
+    _announce_android_export(target_dir, reporter)
 
 
 def _package_promote(st: Any) -> int:
@@ -4784,7 +4867,7 @@ def _package_promote(st: Any) -> int:
         if _is_disk_full_error(exc):
             needed_bytes = _package_tree_file_bytes(build_dir)
             free_bytes = shutil.disk_usage(user_root).free
-            raise PackageBuildError(
+            raise PackageDiskFullError(
                 _package_disk_space_message(needed_bytes, free_bytes)
             ) from exc
         raise
@@ -4796,7 +4879,7 @@ def _package_promote(st: Any) -> int:
     except OSError as exc:
         if _is_disk_full_error(exc):
             free_bytes = shutil.disk_usage(packages_root).free
-            raise PackageBuildError(
+            raise PackageDiskFullError(
                 _package_disk_space_message(needed_bytes, free_bytes)
             ) from exc
         raise
@@ -4877,7 +4960,10 @@ def _build_package(args: argparse.Namespace, stage_observer,
             reporter.report_failure(exc.user_message, detail=exc.detail)
             stderr_message = exc.user_message
         else:
-            reporter.report_failure(str(exc))
+            reporter.report_failure(
+                str(exc),
+                code=exc.code if isinstance(exc, PackageDiskFullError) else None,
+            )
             stderr_message = str(exc)
         reporter.close()
         sys.stderr.write(f"Package build refused: {stderr_message}\n")
@@ -5874,8 +5960,13 @@ def _library_content_sha1(game: object) -> str:
 
 def _library_same_path(game: dict, iso_path: Path) -> bool:
     value = game.get("iso_path")
-    return (isinstance(value, str) and bool(value)
-            and Path(value).expanduser().resolve(strict=False) == iso_path.resolve(strict=False))
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        return Path(value).expanduser().resolve(strict=False) == iso_path.resolve(strict=False)
+    except RuntimeError:
+        # A recorded "~..." path with no home folder to expand it names nothing here.
+        return False
 
 
 def _library_record_to_replace(games: list, disc_id: str, digest: disc_verify.DiscDigest | None,
@@ -8374,8 +8465,9 @@ def main() -> int:
     )
     p_build.add_argument("disc_id", help="Nine-character disc ID from the player library")
     p_build.add_argument("--iso-path", type=Path, default=None,
-                         help="The disc image to build when two images in the library share "
-                              "the disc ID (a retail disc and a modified copy)")
+                         help="The disc image to build; it must be one the library holds for "
+                              "this disc ID. Needed when two images share the disc ID "
+                              "(a retail disc and a modified copy)")
     p_build.add_argument("--user-data-root", type=Path,
                          help="Override the player per-user data directory")
     p_build.add_argument("--module-dir", type=Path,
