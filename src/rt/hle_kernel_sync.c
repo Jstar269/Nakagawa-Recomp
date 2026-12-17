@@ -2311,6 +2311,10 @@ typedef struct {
 } SceKernelMutexInfo;
 size_t  s_mutex_cap = 0;
 
+/* The table has no fixed count, as the semaphore table (hle.c) has none (#3745). A PSP creates
+ * 1024 mutexes in a row (PSPAutotests tests/threads/mutex/create.expected at 2ed7c9c5,
+ * "Create 1024: OK"); its limit is kernel memory, and no public reference gives it as a count.
+ * A host that cannot grow the table answers SCE_KERNEL_ERROR_NO_MEMORY. */
 static Mutex *mutex_alloc(void) {
     if (s_mutex_len >= s_mutex_cap) {
         size_t next;

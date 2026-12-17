@@ -21,9 +21,15 @@
 //   Without either the app has the launcher only.
 //   nk.abis     comma-separated ABIs, default arm64-v8a,x86_64.
 //   nk.depsDir  where the pinned SDL3 and SDL3_ttf sources live, default <repo>/build/android-deps.
+//   nk.depsFetch false: the sources in nk.depsDir are declared by the builder (a distribution's
+//               build): never fetched, deleted or written, only checked offline against the pinned
+//               commits (deps.cmake). Default true: fetched once, then reused.
 //   nk.toolchain the --out folder of tools/android_toolchain.py: the on-device clang, lld, make and
 //               Python, their sysroot, standard library and notices (android/toolchain/PROVENANCE.md),
 //               bundled for arm64-v8a. Without it the app carries no toolchain.
+//   nk.signing.storeFile, nk.signing.keyAlias  the release keystore (an absolute path outside the
+//               repository) and its key's alias; with the passwords in the environment they sign the
+//               release APK (releaseSigning, below). Without them assembleRelease writes it unsigned.
 
 import java.io.File
 
@@ -34,6 +40,12 @@ plugins {
 val repoRoot: File = rootDir.parentFile
 val depsDir: String = File((findProperty("nk.depsDir") as String?) ?: File(repoRoot, "build/android-deps").path)
     .invariantSeparatorsPath
+val depsFetch: Boolean = when (val value = (findProperty("nk.depsFetch") as String?) ?: "true") {
+    "true" -> true
+    "false" -> false
+    else -> throw IllegalArgumentException("nk.depsFetch is '$value', not true or false")
+}
+val depsFetchFlag: String = "-DNK_ANDROID_DEPS_FETCH=${if (depsFetch) "ON" else "OFF"}"
 val abis: List<String> = ((findProperty("nk.abis") as String?) ?: "arm64-v8a,x86_64")
     .split(",").map { it.trim() }.filter { it.isNotEmpty() }
 /** A package's package.json, or a refusal naming the property, the package and the reason. */
@@ -146,6 +158,212 @@ val demoPackages: List<DemoPackage> = (findProperty("nk.demos") as String?)?.let
 val demos: File? = (findProperty("nk.demos") as String?)?.let { File(it) }
 val nativeTargets: List<String> =
     listOf("nakagawa_player", "SDL3-shared", "SDL3_ttf-shared") + titles.map { "nk_title_${it.id}" }
+// NK_ANDROID_TITLES for CMakeLists.txt: one <title-id>=<code-name>=<package-dir> entry per title,
+// as a CMake list; empty without nk.titles. Joined here, outside the cmake { } block, so the call
+// has no DSL receiver around it.
+val nativeTitleEntries: String = titles.joinToString(";") {
+    "${it.id}=${it.codeName}=${it.dir.invariantSeparatorsPath}"
+}
+// The app's version is the player's: NK_PLAYER_VERSION in src/player/ui/player_ui_nk.h, the
+// number the About page shows and the Windows executables carry (tools/make_app_icon.py reads it
+// there too). Android shows versionName in Settings > Apps; it compares versionCode, and refuses
+// an update whose code is lower than the installed one's, so the code follows the version's
+// order: (MAJOR*100 + MINOR)*100 + PATCH, times 1000, plus 0 for X.Y.Z-dev, N for X.Y.Z-rc.N
+// and 999 for the release X.Y.Z. So 0.0.4 is 4999, 0.1.0-dev is 100000, 0.1.0-rc.1 is 100001,
+// and 0.1.0 is 100999. Any other form of version stops the build here, with the version it read.
+// The header must define it once, as one string literal with at most a comment after it: C joins
+// adjacent literals, so `"0.1.0" "-dev"` is the player's 0.1.0-dev, and a reader that took the
+// first literal would give that dev build the release's versionCode. Any other form stops too.
+val playerVersionHeader = File(repoRoot, "src/player/ui/player_ui_nk.h")
+
+/** The version NK_PLAYER_VERSION's one definition in [header] spells, or a refusal saying why. */
+fun playerVersionFrom(header: String, source: String): String {
+    val definitions = Regex("""(?m)^[ \t]*#[ \t]*define[ \t]+NK_PLAYER_VERSION\b.*$""")
+        .findAll(header.replace("\r\n", "\n")).map { it.value }.toList()
+    require(definitions.size == 1) {
+        "$source defines NK_PLAYER_VERSION ${definitions.size} times; the Android build reads exactly one definition"
+    }
+    return Regex("""#define[ \t]+NK_PLAYER_VERSION[ \t]+"([^"\\]+)"[ \t]*(?://.*|/\*(?:[^*]|\*(?!/))*\*/[ \t]*)?""")
+        .matchEntire(definitions[0])?.groupValues?.get(1)
+        ?: throw IllegalArgumentException(
+            "$source: '${definitions[0]}' is not #define NK_PLAYER_VERSION \"<version>\" with at most a comment " +
+                "after it; the Android build reads no other form")
+}
+
+val playerVersion: String = playerVersionFrom(playerVersionHeader.readText(), playerVersionHeader.path)
+
+/** The versionCode of a player version (above), or a refusal naming the version. */
+fun androidVersionCode(version: String): Int {
+    val parts = Regex("""(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(dev|rc\.([1-9][0-9]*)))?""")
+        .matchEntire(version)?.groupValues
+        ?: throw IllegalArgumentException(
+            "NK_PLAYER_VERSION '$version' is not X.Y.Z, X.Y.Z-dev or X.Y.Z-rc.N; android/app/build.gradle.kts " +
+                "has no versionCode for it")
+    val (major, minor, patch) = parts.subList(1, 4).map { it.toLong() }
+    require(major <= 209 && minor <= 99 && patch <= 99) {
+        "NK_PLAYER_VERSION '$version' is past the versionCode scheme's range (MAJOR 209, MINOR and PATCH 99)"
+    }
+    val stage = when {
+        parts[4].isEmpty() -> 999L
+        parts[4] == "dev" -> 0L
+        else -> parts[5].toLong().also {
+            require(it <= 998) { "NK_PLAYER_VERSION '$version': a release candidate number above 998" }
+        }
+    }
+    return (((major * 100 + minor) * 100 + patch) * 1000 + stage).toInt()
+}
+
+// Checked on every build, so a change to either reader or to the scheme fails here, not on a
+// device. The reader takes these headers, and the version each spells:
+mapOf(
+    "#define NK_PLAYER_VERSION \"0.1.0\"\n" to "0.1.0",
+    "/* the player */\r\n#define NK_PLAYER_VERSION \"0.1.0-dev\" /* the next release */\r\n" to "0.1.0-dev",
+    "#define NK_PLAYER_VERSION\t\"0.1.0-rc.2\"  // a candidate\n" to "0.1.0-rc.2",
+).forEach { (header, version) ->
+    check(playerVersionFrom(header, "a check") == version) { "the version reader does not read $version" }
+}
+// and refuses these: a second literal or a macro after the first, a continued line or comment, an
+// escape, a second definition, and none.
+listOf(
+    "#define NK_PLAYER_VERSION \"0.1.0\" \"-dev\"\n",
+    "#define NK_PLAYER_VERSION \"0.1.0\" NK_SUFFIX\n",
+    "#define NK_PLAYER_VERSION \"0.1.0\" /* a */ \"-dev\"\n",
+    "#define NK_PLAYER_VERSION \"0.1.0\" \\\n    \"-dev\"\n",
+    "#define NK_PLAYER_VERSION \"0.1.0\" /* to be\n   continued */\n",
+    "#define NK_PLAYER_VERSION \"0.1\\x2e0\"\n",
+    "#define NK_PLAYER_VERSION \"0.1.0\"\n#define NK_PLAYER_VERSION \"0.2.0\"\n",
+    "#define NK_PLAYER_VERSION_MAJOR 0\n",
+).forEach { header ->
+    check(runCatching { playerVersionFrom(header, "a check") }.isFailure) {
+        "the version reader takes a header it must refuse: $header"
+    }
+}
+// The scheme orders the project's versions as the update check does (tests/native/test_update_check.c),
+// edges included: a two-digit and the last release candidate come before their release, and the
+// last version the range allows comes last.
+listOf("0.0.3", "0.0.4", "0.1.0-dev", "0.1.0-rc.1", "0.1.0-rc.2", "0.1.0-rc.10", "0.1.0-rc.998", "0.1.0",
+    "0.1.1-dev", "0.2.0-dev", "1.0.0", "209.99.99")
+    .map { androidVersionCode(it) }.zipWithNext().forEach { (older, newer) ->
+        check(older < newer) { "the versionCode scheme does not increase from $older to $newer" }
+    }
+// The codes the comment above names, and the largest, under Google Play's 2,100,000,000.
+mapOf("0.0.4" to 4999, "0.1.0-dev" to 100000, "0.1.0-rc.1" to 100001, "0.1.0-rc.998" to 100998,
+    "0.1.0" to 100999, "209.99.99" to 2099999999).forEach { (version, code) ->
+    check(androidVersionCode(version) == code) { "the versionCode of $version is not $code" }
+}
+// The versions the scheme refuses.
+listOf("0.1", "v0.1.0", "0.1.0-beta.1", "0.1.0+build.7", "0.1.0-rc.0", "0.1.0-rc.999", "0.100.0", "210.0.0")
+    .forEach { version ->
+        check(runCatching { androidVersionCode(version) }.isFailure) {
+            "the versionCode scheme takes $version, which it must refuse"
+        }
+    }
+
+// Release signing (#4004). assembleRelease writes app-release-unsigned.apk: the default, the file the
+// owner signs offline (docs/RELEASE_SIGNING.md, "Android APK") and the one two builds of a commit are
+// compared by. Gradle signs the release APK only when the builder names all four settings below from
+// outside the repository: the keystore, by its absolute path, and the key's alias as a Gradle property
+// (-P, or ~/.gradle/gradle.properties) or an environment variable; the two passwords only as
+// environment variables, so that neither is in a command line, a shell history or a properties file.
+// Some of the four without the others, a password given as a property, a keystore inside the
+// checkout or not a file, and nk.demos or nk.titles (local builds that carry the build machine's
+// paths and are never shared) stop the build, naming the settings and never printing a value.
+data class ReleaseSigning(val storeFile: File, val storePassword: String, val keyAlias: String, val keyPassword: String) {
+    override fun toString(): String = "ReleaseSigning(storeFile=$storeFile, keyAlias=<set>, passwords=<set>)"
+}
+
+/** The release signing the settings name, null for an unsigned release APK, or a refusal saying why. */
+fun releaseSigningFrom(
+    propertyOf: (String) -> String?,
+    environmentOf: (String) -> String?,
+    checkout: File,
+    localBundles: List<String>,
+    isFile: (File) -> Boolean,
+): ReleaseSigning? {
+    for (name in listOf("nk.signing.storePassword", "nk.signing.keyPassword")) {
+        require(propertyOf(name) == null) {
+            "$name is set: the release signing passwords are read only from the environment " +
+                "(NK_ANDROID_SIGNING_STORE_PASSWORD, NK_ANDROID_SIGNING_KEY_PASSWORD), never from a Gradle property"
+        }
+    }
+    fun setting(propertyName: String?, variable: String): String? =
+        (propertyName?.let(propertyOf) ?: environmentOf(variable))?.takeIf { it.isNotEmpty() }
+    val named = linkedMapOf(
+        "nk.signing.storeFile or NK_ANDROID_SIGNING_STORE_FILE" to setting("nk.signing.storeFile", "NK_ANDROID_SIGNING_STORE_FILE"),
+        "nk.signing.keyAlias or NK_ANDROID_SIGNING_KEY_ALIAS" to setting("nk.signing.keyAlias", "NK_ANDROID_SIGNING_KEY_ALIAS"),
+        "NK_ANDROID_SIGNING_STORE_PASSWORD" to setting(null, "NK_ANDROID_SIGNING_STORE_PASSWORD"),
+        "NK_ANDROID_SIGNING_KEY_PASSWORD" to setting(null, "NK_ANDROID_SIGNING_KEY_PASSWORD"),
+    )
+    if (named.values.all { it == null }) return null
+    val missing = named.filterValues { it == null }.keys
+    require(missing.isEmpty()) {
+        "release signing is half named: ${missing.joinToString(", ")} not set. Name all four to sign the " +
+            "release APK, or none for the unsigned one"
+    }
+    require(localBundles.isEmpty()) {
+        "release signing with ${localBundles.joinToString(" and ")}: an APK that bundles them is a local build " +
+            "that carries the build machine's paths and is never signed for release"
+    }
+    val (store, alias, storePassword, keyPassword) = named.values.map { it!! }
+    val storeFile = File(store)
+    // Each refusal names the setting, never its value: not even the keystore's path is printed.
+    val storeSetting = "nk.signing.storeFile or NK_ANDROID_SIGNING_STORE_FILE"
+    require(storeFile.isAbsolute) { "$storeSetting is not an absolute path; name the release keystore by its absolute path" }
+    require(!storeFile.canonicalFile.toPath().startsWith(checkout.canonicalFile.toPath())) {
+        "$storeSetting names a keystore inside the checkout; keep the release keystore outside the repository"
+    }
+    require(isFile(storeFile)) { "$storeSetting does not name a file" }
+    return ReleaseSigning(storeFile, storePassword, alias, keyPassword)
+}
+
+// Checked on every build, as the version scheme is. The settings each case gives, by name:
+run {
+    val outside = File(repoRoot.absoluteFile.parentFile, "nk-release-check.keystore").path
+    val all = mapOf(
+        "nk.signing.storeFile" to outside, "nk.signing.keyAlias" to "check-alias",
+        "NK_ANDROID_SIGNING_STORE_PASSWORD" to "check-store-secret", "NK_ANDROID_SIGNING_KEY_PASSWORD" to "check-key-secret",
+    )
+    fun signing(settings: Map<String, String>, bundles: List<String> = emptyList(), isFile: Boolean = true) =
+        runCatching {
+            releaseSigningFrom({ settings[it] }, { settings[it] }, repoRoot, bundles) { isFile }
+        }
+    check(signing(emptyMap()).getOrThrow() == null) { "release signing is not off when nothing names it" }
+    check(signing(all).getOrThrow() == ReleaseSigning(File(outside), "check-store-secret", "check-alias", "check-key-secret")) {
+        "release signing does not take the four settings it is given"
+    }
+    val environmentOnly = all.mapKeys { (name, _) ->
+        mapOf("nk.signing.storeFile" to "NK_ANDROID_SIGNING_STORE_FILE", "nk.signing.keyAlias" to "NK_ANDROID_SIGNING_KEY_ALIAS")[name] ?: name
+    }
+    check(signing(environmentOnly).getOrNull()?.keyAlias == "check-alias") { "release signing does not read the environment" }
+    // Refused: each setting missing in turn, a password as a property, a keystore inside the checkout,
+    // a relative path, a missing file, and a local bundle. No refusal repeats any value its case
+    // gives (a path, the alias, a password), nor the checkout's path.
+    val refusals = (all.keys.map { name -> all - name } + listOf(
+        all + ("nk.signing.storePassword" to "check-store-secret"),
+        all + ("nk.signing.keyPassword" to "check-key-secret"),
+        mapOf("NK_ANDROID_SIGNING_STORE_PASSWORD" to "check-store-secret"),
+        all + ("nk.signing.storeFile" to File(repoRoot, "android/nk-release-check.keystore").path),
+        all + ("nk.signing.storeFile" to "nk-release-check.keystore"),
+    )).map { it to signing(it) } + listOf(all to signing(all, isFile = false), all to signing(all, bundles = listOf("nk.demos")))
+    refusals.forEachIndexed { index, (settings, result) ->
+        val message = result.exceptionOrNull()?.message
+        check(message != null) { "release signing takes settings it must refuse (case $index)" }
+        check((settings.values + repoRoot.path).none { message.contains(it) }) {
+            "a release signing refusal repeats a value it was given (case $index)"
+        }
+    }
+}
+
+val releaseSigning: ReleaseSigning? = releaseSigningFrom(
+    { name -> findProperty(name) as String? },
+    { name -> System.getenv(name) },
+    repoRoot,
+    listOfNotNull(
+        "nk.demos".takeIf { findProperty("nk.demos") != null },
+        "nk.titles".takeIf { !(findProperty("nk.titles") as String?).isNullOrBlank() },
+    ),
+) { it.isFile }
+
 val bundledAssets: File = layout.buildDirectory.dir("generated/nk-assets").get().asFile
 val toolchain: File? = (findProperty("nk.toolchain") as String?)?.let { File(it) }?.also { dir ->
     require(File(dir, "toolchain-manifest.json").isFile) {
@@ -157,18 +375,81 @@ val toolchain: File? = (findProperty("nk.toolchain") as String?)?.let { File(it)
 // SDL's android-project Java classes are compiled from the pinned checkout, so it must exist
 // before Java compiles; the native build reuses the same checkout.
 val fetchNativeDeps = tasks.register<Exec>("fetchNativeDeps") {
-    description = "Fetches the pinned SDL3 and SDL3_ttf sources"
-    commandLine("cmake", "-DNK_ANDROID_DEPS_DIR=$depsDir", "-P", File(projectDir, "deps.cmake").path)
+    description = "Fetches the pinned SDL3 and SDL3_ttf sources, or checks the declared ones (nk.depsFetch=false)"
+    commandLine("cmake", "-DNK_ANDROID_DEPS_DIR=$depsDir", depsFetchFlag, "-P", File(projectDir, "deps.cmake").path)
 }
 
-// The files the app unpacks on first start (LauncherActivity): the UI fonts, the launcher music's
-// track (#2207), the bundled Redump PSP list the disc check reads, and for each bundled title its
-// flat image and package description.
+// The runtime's VFPU lookup tables. A Sync skips a missing source without an error, and a title
+// without its tables stops at its first transcendental VFPU instruction, so check them here.
+val vfpuTables = File(repoRoot, "assets/vfpu")
+require(File(vfpuTables, "PROVENANCE.json").isFile) {
+    "$vfpuTables holds no PROVENANCE.json; the app bundles the runtime's VFPU tables from there"
+}
+
+// The project's replacement PSP fonts (#4012), which a game draws its text with when the user has
+// not imported their PSP's own: the 18 PGFs `make project-fonts` generates from the pinned sources
+// (mk/housekeeping.mk), each with its licence text (<name>-OFL.txt) and manifest (<name>.json), as
+// the desktop player ships them. Make runs with the Python the build names (nk.python, else python
+// on Windows and python3 elsewhere) and writes under the checkout's build/ tree (the Makefile
+// refuses a BUILD_ROOT elsewhere in the checkout); nk.make names another make program. The app unpacks them to <files>/font, the folder a title launch names as
+// SR_FONTDIR (src/core/nk_launch.c, nk_launch_project_font_root).
+val projectFonts: List<String> = listOf(
+    "nkjpn", "nkkr", "nkltn", "nkltns",
+    "nkltn1", "nkltn2", "nkltn3", "nkltn4", "nkltn5", "nkltn6", "nkltn7",
+    "nkltn9", "nkltn10", "nkltn11", "nkltn12", "nkltn13", "nkltn14", "nkltn15",
+)
+val projectFontBuildRoot: File = File(repoRoot, "build/android-project-fonts")
+val projectFontDir = File(projectFontBuildRoot, "project-font")
+val onWindows: Boolean = System.getProperty("os.name").startsWith("Windows")
+val makeProgram: String = (findProperty("nk.make") as String?) ?: if (onWindows) "mingw32-make" else "make"
+val pythonProgram: String = (findProperty("nk.python") as String?) ?: if (onWindows) "python" else "python3"
+val generateProjectFonts = tasks.register<Exec>("generateProjectFonts") {
+    description = "Generates the project's replacement PSP fonts (make project-fonts)"
+    workingDir = repoRoot
+    commandLine(
+        makeProgram, "--no-print-directory", "project-fonts",
+        "BUILD_ROOT=${projectFontBuildRoot.invariantSeparatorsPath}", "PYTHON=$pythonProgram",
+    )
+    // A Sync skips a missing source without an error, so an APK would ship without a font.
+    doLast {
+        for (name in projectFonts) {
+            for (file in listOf("$name.pgf", "$name.json", "$name-OFL.txt")) {
+                if (!File(projectFontDir, file).isFile) {
+                    throw GradleException("make project-fonts wrote no $file in $projectFontDir")
+                }
+            }
+        }
+    }
+}
+
+// The files the app unpacks on first start (LauncherActivity): the UI fonts, the project's
+// replacement PSP fonts, the launcher music's track (#2207), the bundled Redump PSP list the disc
+// check reads, the runtime's VFPU lookup tables (assets/vfpu, with their PROVENANCE.json), and for
+// each bundled title its flat image and package description.
 val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
+    // The licence texts below are read from the pinned checkout the native build compiles.
+    dependsOn(fetchNativeDeps)
+    dependsOn(generateProjectFonts)
     into(bundledAssets)
     from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }
+    from(projectFontDir) {
+        include(projectFonts.flatMap { listOf("$it.pgf", "$it.json", "$it-OFL.txt") })
+        into("app/font")
+    }
+    // libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL), HarfBuzz (MIT), plutosvg and plutovg
+    // (MIT); the APK ships their licence texts, the same texts the pinned checkout holds. The fonts'
+    // own OFL texts sit beside them.
+    from(File(depsDir, "SDL_ttf/LICENSE.txt")) { into("app/assets/licenses"); rename { "SDL_ttf-LICENSE.txt" } }
+    from(File(depsDir, "SDL_ttf/external/freetype/LICENSE.TXT")) { into("app/assets/licenses"); rename { "FreeType-LICENSE.TXT" } }
+    from(File(depsDir, "SDL_ttf/external/freetype/docs/FTL.TXT")) { into("app/assets/licenses"); rename { "FreeType-FTL.TXT" } }
+    from(File(depsDir, "SDL_ttf/external/harfbuzz/COPYING")) { into("app/assets/licenses"); rename { "HarfBuzz-COPYING" } }
+    from(File(depsDir, "SDL_ttf/external/plutosvg/LICENSE")) { into("app/assets/licenses"); rename { "plutosvg-LICENSE" } }
+    from(File(depsDir, "SDL_ttf/external/plutovg/LICENSE")) { into("app/assets/licenses"); rename { "plutovg-LICENSE" } }
     from(File(repoRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }
     from(File(repoRoot, "assets/redump")) { into("app/assets/redump") }
+    // TitleActivity runs from the app files directory. The runtime loads these
+    // tables there, including when the PC-built library lives in a package.
+    from(vfpuTables) { into("app/assets/vfpu") }
     for (title in titles) {
         from(title.image) { into("app/titles/${title.id}"); rename { "${title.id}_image.bin" } }
         from(File(title.dir, "package.json")) { into("app/titles/${title.id}") }
@@ -182,6 +463,16 @@ val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
             into("app/demos/packages/${demo.dir.name}")
         }
         from(File(demo.dir.parentFile.parentFile, "images/${demo.dir.name}.iso")) { into("app/demos/images") }
+    }
+}
+
+dependencies {
+    constraints {
+        // AGP resolves lint's Maven tools separately from its buildscript classpath.
+        rootProject.buildscript.configurations.getByName("classpath")
+            .dependencyConstraints.forEach { constraint ->
+                add("androidLintTool", "${constraint.group}:${constraint.name}:${constraint.version}")
+            }
     }
 }
 
@@ -199,8 +490,8 @@ android {
         // scoped storage. 32-bit ABIs are out of scope (#360).
         minSdk = 29
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0-dev"
+        versionCode = androidVersionCode(playerVersion)
+        versionName = playerVersion
         ndk {
             abiFilters += abis
         }
@@ -208,9 +499,8 @@ android {
             cmake {
                 arguments += listOf(
                     "-DNK_ANDROID_DEPS_DIR=$depsDir",
-                    "-DNK_ANDROID_TITLES=" + titles.joinToString(";") {
-                        "${it.id}=${it.codeName}=${it.dir.invariantSeparatorsPath}"
-                    },
+                    depsFetchFlag,
+                    "-DNK_ANDROID_TITLES=$nativeTitleEntries",
                     // SDL3's HID layer and HarfBuzz are C++; each library links the static
                     // runtime, and no C++ type crosses a library boundary.
                     "-DANDROID_STL=c++_static",
@@ -267,9 +557,23 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    // Only when the builder names a release keystore (releaseSigning, above); otherwise there is no
+    // signing configuration and the release APK is unsigned.
+    signingConfigs {
+        releaseSigning?.let { signing ->
+            create("nkRelease") {
+                storeFile = signing.storeFile
+                storePassword = signing.storePassword
+                keyAlias = signing.keyAlias
+                keyPassword = signing.keyPassword
+            }
+        }
+    }
+
     buildTypes {
         getByName("release") {
             isMinifyEnabled = false
+            signingConfig = releaseSigning?.let { signingConfigs.getByName("nkRelease") }
         }
     }
 }

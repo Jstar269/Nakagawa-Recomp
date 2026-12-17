@@ -419,11 +419,18 @@ int main(void) {
 
     @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: no host C compiler on PATH")
     def test_ins_nonzero_positions(self):
-        for pos, size, expected in [(8, 8, 0x1234CD78), (4, 12, 0x1234BCD8), (0, 8, 0x123456CD)]:
+        cases = [
+            (8, 8, 0x1234ABCD, 0x12345678, 0x1234CD78),
+            (4, 12, 0x1234ABCD, 0x12345678, 0x1234BCD8),
+            (0, 8, 0x1234ABCD, 0x12345678, 0x123456CD),
+            # Insert A5 in bits 5..12. Keep the set bits on both sides.
+            (5, 8, 0xFF00FFA5, 0xA5A55A5B, 0xA5A554BB),
+        ]
+        for pos, size, source, dest, expected in cases:
             with self.subTest(pos=pos, size=size):
                 msb = pos + size - 1
                 stmt, _, _ = codegen.effect(0, (0x1F << 26) | (9 << 21) | (10 << 16) | (msb << 11) | (pos << 6) | 0x04)
-                got = self._run_snippet_printf(stmt, {9: 0x1234ABCD, 10: 0x12345678}, "%08x", print_reg=10)
+                got = self._run_snippet_printf(stmt, {9: source, 10: dest}, "%08x", print_reg=10)
                 self.assertEqual(int(got, 16), expected)
 
 

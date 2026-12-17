@@ -73,6 +73,8 @@ class TitleManifestParityTests(unittest.TestCase):
             # engine (nk_psp_fail), which reads the key store.
             "src/core/nk_pbp_homebrew.c", "src/core/nk_psp_crypto.c", "src/core/nk_psp_keystore.c",
             "src/core/nk_psp_builtin_keys.c",
+            # A package launch prepares and locks the shared Memory Stick (#2744).
+            "src/core/nk_memstick_layout.c",
             PLATFORM_SRC,
             "tests/native/test_manifest_parser.c",
             *(["-lshell32", "-lole32", "-luuid"] if _WINDOWS else []),

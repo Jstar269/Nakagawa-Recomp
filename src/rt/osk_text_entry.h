@@ -15,7 +15,8 @@
  *     SR_OSK_TEXT_PENDING (the arguments are not read again). Once the person answered it
  *     returns 1 (confirmed; `out` holds the text, at most cap - 1 units and a terminator) or
  *     0 (cancelled, or the Windows host UI failed; `out` is untouched), or
- *     SR_OSK_TEXT_UNAVAILABLE (no live host can present this field). The caller asks
+ *     SR_OSK_TEXT_UNAVAILABLE (no live host can present this field; `out` is untouched and
+ *     the caller declines the field as a cancel). The caller asks
  *     for one field at a time, in order.
  *
  *   sr_osk_text_entry_abandon()
@@ -35,8 +36,9 @@
  *   - the offscreen presenter (SR_VIDEO=offscreen): nobody. Headless bring-up has no person
  *     and opens no window, so the request stays pending and the keyboard stays open, as on a
  *     PSP nobody is typing at; an automated route answers it with SR_OSK_SCRIPT/SR_OSK_TEXT.
- *   - a host without a native input box and without the overlay: no host answer is
- *     available. The HLE stops by name before completing or writing the field.
+ *   - a host without a native input box and without the overlay: nobody. The poll returns
+ *     SR_OSK_TEXT_UNAVAILABLE at once, without touching `out`, and the HLE declines the field
+ *     as a cancel, by name (hle_utility.c, osk_decline_field); a recording keeps that cancel.
  */
 #ifndef SR_OSK_TEXT_ENTRY_H
 #define SR_OSK_TEXT_ENTRY_H

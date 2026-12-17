@@ -3,7 +3,8 @@
 
 """Unit tests for the private<->public drift classifier."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -79,6 +80,37 @@ class ClassifyTests(unittest.TestCase):
         result = self._classify({}, {"font/ltn0.pgf": "aa"})
         self.assertEqual(result["font/ltn0.pgf"], "UNKNOWN")
 
+    def test_public_only_paths_can_differ_or_be_absent_from_export(self):
+        """Intentional public wording and regenerated manifests must not block reconciliation."""
+        for path in ("README.md", "PUBLIC_EXPORT.json"):
+            for export in ({path: "export"}, {}):
+                with self.subTest(path=path, export=export):
+                    self.assertEqual(self._classify(export, {path: "public"})[path], "EXPECTED_PUBLIC_ONLY")
+
+    def test_excluded_finding_identifies_both_affected_trees(self):
+        """The report tells maintainers when both trees need attention."""
+        path = "fixture/excluded.txt"
+        files = {path: "same"}
+        finding, = drift.classify(files, files, frozenset({path}), [])
+        self.assertEqual(finding["category"], "UNKNOWN")
+        self.assertIn("(export+public)", finding["detail"])
+
+    def test_drift_detail_distinguishes_export_and_public_digests(self):
+        """Maintainers can match each displayed prefix to the right tree."""
+        path = "fixture.txt"
+        export_digest = hashlib.sha256(b"synthetic export").hexdigest()
+        public_digest = hashlib.sha256(b"synthetic public").hexdigest()
+        finding, = drift.classify({path: export_digest}, {path: public_digest}, frozenset(), [])
+        self.assertIn(f"export {export_digest[:12]}", finding["detail"])
+        self.assertIn(f"public {public_digest[:12]}", finding["detail"])
+
+    def test_nested_build_output_is_identified_in_export(self):
+        """The diagnostic explains why nested build output must be removed."""
+        path = "fixture/build/output.txt"
+        finding, = drift.classify({path: "synthetic"}, {}, frozenset(), [])
+        self.assertEqual(finding["category"], "UNKNOWN")
+        self.assertIn("build output", finding["detail"])
+
 
 class LineEndingTests(unittest.TestCase):
     """The exporter writes host line endings; a git clone applies eol=lf."""
@@ -105,6 +137,29 @@ class LineEndingTests(unittest.TestCase):
             (root / "b.txt").write_bytes(b"beta\n")
             self.assertNotEqual(drift.sha256_file(root / "a.txt"), drift.sha256_file(root / "b.txt"))
 
+    def test_digest_is_sha256_of_normalized_content(self):
+        """Callers can compare the digest with a SHA-256 of the LF checkout."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fixture.txt"
+            path.write_bytes(b"synthetic\r\ntext\r\n")
+            self.assertEqual(drift.sha256_file(path), hashlib.sha256(b"synthetic\ntext\n").hexdigest())
+
+
+class IndexTreeTests(unittest.TestCase):
+    def test_nested_caches_are_ignored_even_when_build_is_kept(self):
+        """Local bookkeeping must not obscure real content differences between trees."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for directory in (".git", "__pycache__", ".ruff_cache"):
+                _write(root, f"fixture/{directory}/cached.txt", "cached")
+            source = "fixture/source.txt"
+            build = "fixture/build/output.txt"
+            _write(root, source, "source")
+            _write(root, build, "output")
+
+            self.assertEqual(set(drift.index_tree(root)), {source})
+            self.assertEqual(set(drift.index_tree(root, keep_build=True)), {source, build})
+
 
 class RenderTests(unittest.TestCase):
     def test_unknown_findings_fail_closed(self):
@@ -124,6 +179,17 @@ class RenderTests(unittest.TestCase):
         self.assertFalse(failed)
         self.assertIn("RESULT: OK", text)
 
+    def test_unknown_rows_show_total_and_individual_details(self):
+        """The human report gives maintainers both the extent and the cause of unknown findings."""
+        findings = [
+            {"path": "first.txt", "category": "UNKNOWN", "detail": "first reason"},
+            {"path": "second.txt", "category": "UNKNOWN", "detail": "second reason"},
+        ]
+        text, failed = drift.render(findings)
+        self.assertTrue(failed)
+        self.assertIn("UNKNOWN: 2", text.splitlines())
+        self.assertIn("first.txt: first reason", text)
+        self.assertIn("second.txt: second reason", text)
 
 
 class ExcludedPathLoadingTests(unittest.TestCase):
@@ -174,6 +240,50 @@ class ExcludedPathLoadingTests(unittest.TestCase):
             self.assertEqual([f["category"] for f in findings
                               if f["path"] == "private[1]/notes.txt"], ["UNKNOWN"])
 
+    def test_empty_exact_list_keeps_the_recorded_globs(self):
+        """An empty excluded_paths beside recorded globs is still the manifest's answer."""
+        with tempfile.TemporaryDirectory() as tmp:
+            export, source = Path(tmp) / "export", Path(tmp) / "source"
+            _write(export, drift.EXPORT_MANIFEST, json.dumps(
+                {"excluded_paths": [], "excluded_globs": ["font/*.pgf"]}))
+            _write(source, drift.PROFILE_PATH, json.dumps(
+                {"exclude_paths": ["other.c"], "exclude_globs": ["profile/*.bin"],
+                 "exclude_prefixes": ["private[1]/"]}))
+            exact, globs = drift.load_excluded_paths(export, source_root=source)
+            self.assertEqual(exact, frozenset())
+            self.assertTrue(drift.is_excluded("font/x.pgf", exact, globs))
+            self.assertTrue(drift.is_excluded("private[1]/notes.txt", exact, globs))
+            self.assertFalse(drift.is_excluded("profile/x.bin", exact, globs))
+
+    def test_empty_exact_list_keeps_the_recorded_globs_without_a_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root, drift.EXPORT_MANIFEST, json.dumps(
+                {"excluded_paths": [], "excluded_globs": ["font/*.pgf"]}))
+            exact, globs = drift.load_excluded_paths(root, source_root=root)
+            self.assertEqual((exact, globs), (frozenset(), ["font/*.pgf"]))
+
+    def test_manifest_with_nothing_recorded_still_falls_back_to_the_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            export, source = Path(tmp) / "export", Path(tmp) / "source"
+            _write(export, drift.EXPORT_MANIFEST, json.dumps(
+                {"excluded_paths": [], "excluded_globs": []}))
+            _write(source, drift.PROFILE_PATH, json.dumps(
+                {"exclude_paths": ["other.c"], "exclude_globs": ["profile/*.bin"]}))
+            exact, globs = drift.load_excluded_paths(export, source_root=source)
+            self.assertIn("other.c", exact)
+            self.assertTrue(drift.is_excluded("profile/x.bin", exact, globs))
+
+    def test_manifest_that_is_not_a_json_object_is_a_named_error(self):
+        for text in ("[]", '"text"', "7", "null"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _write(root, drift.EXPORT_MANIFEST, text)
+                with self.assertRaises(ValueError) as caught:
+                    drift.load_excluded_paths(root, source_root=root)
+                self.assertIn(drift.EXPORT_MANIFEST, str(caught.exception))
+                self.assertIn("not a JSON object", str(caught.exception))
+
     def test_globs_match_the_whole_path_as_the_publication_policy_does(self):
         """Policy.resolve uses fnmatchcase over the whole path, not right-anchored matching."""
         self.assertTrue(drift.is_excluded("font/ltn0.pgf", frozenset(), GLOBS))
@@ -189,6 +299,39 @@ class ExcludedPathLoadingTests(unittest.TestCase):
         self.assertIn("src/rt/pgd.c", exact)
         self.assertIn("src/rt/pgf.c", exact)
         self.assertIn("font/*.pgf", globs)
+
+    def test_only_string_list_elements_become_exclusions(self):
+        """An incidental scalar or null must not become an exclusion rule or break matching."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for raw_globs, expected_globs in ((["fixtures/*.tmp", None], ["fixtures/*.tmp"]), ("*", [])):
+                with self.subTest(raw_globs=raw_globs):
+                    _write(root, drift.PROFILE_PATH, json.dumps({
+                        "exclude_paths": ["fixture.txt", None],
+                        "exclude_globs": raw_globs,
+                    }))
+                    exact, globs = drift.load_excluded_paths(root / "export", source_root=root)
+                    self.assertEqual(exact, frozenset({"fixture.txt"}))
+                    self.assertEqual(globs, expected_globs)
+                    self.assertFalse(drift.is_excluded("ordinary.txt", exact, globs))
+
+    def test_current_manifest_works_without_a_source_profile(self):
+        """An export with recorded paths and globs can be checked outside its source checkout."""
+        with tempfile.TemporaryDirectory() as tmp:
+            export, source = Path(tmp) / "export", Path(tmp) / "source"
+            _write(export, drift.EXPORT_MANIFEST, json.dumps({
+                "excluded_paths": ["fixture.txt"], "excluded_globs": ["fixtures/*.tmp"],
+            }))
+            exact, globs = drift.load_excluded_paths(export, source_root=source)
+            self.assertEqual(exact, frozenset({"fixture.txt"}))
+            self.assertTrue(drift.is_excluded("fixtures/example.tmp", exact, globs))
+
+    def test_globs_are_case_sensitive_on_every_host(self):
+        """A differently cased path must not be treated as excluded by a narrow rule."""
+        exact = frozenset()
+        globs = ["fixtures/*.tmp"]
+        self.assertTrue(drift.is_excluded("fixtures/example.tmp", exact, globs))
+        self.assertFalse(drift.is_excluded("Fixtures/example.tmp", exact, globs))
 
 
 class EndToEndTests(unittest.TestCase):
@@ -224,6 +367,93 @@ class EndToEndTests(unittest.TestCase):
         code, result = self._run({"Makefile": "m"}, {"Makefile": "m", "build/demo/demo.exe": "bin"})
         self.assertNotIn("build/demo/demo.exe", result)
         self.assertEqual(code, 0)
+
+    def _run_with_manifest(self, manifest: str, files: dict[str, str]) -> tuple[int, str, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            export_root, public_root = Path(tmp) / "export", Path(tmp) / "public"
+            for root in (export_root, public_root):
+                _write(root, drift.EXPORT_MANIFEST, manifest)
+                for rel, text in files.items():
+                    _write(root, rel, text)
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = drift.main(["--export-dir", str(export_root), "--public-dir", str(public_root), "--json"])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_glob_excluded_font_is_a_leak_when_the_exact_list_is_empty(self):
+        """The glob is one the tracked profile does not carry, so only the manifest can supply it."""
+        manifest = json.dumps({"excluded_paths": [], "excluded_globs": ["synthetic/*.held"]})
+        code, out, _ = self._run_with_manifest(manifest, {"synthetic/x.held": "held"})
+        self.assertEqual(code, 1)
+        found = {f["path"]: f["category"] for f in json.loads(out)["findings"]}
+        self.assertEqual(found.get("synthetic/x.held"), "UNKNOWN")
+
+    def test_manifest_that_is_not_a_json_object_is_a_usage_error_not_a_traceback(self):
+        code, out, err = self._run_with_manifest("[]", {"Makefile": "m"})
+        self.assertEqual(code, 2)
+        self.assertNotIn("RESULT: OK", out)
+        self.assertIn("not a JSON object", err)
+
+    def test_cli_requires_a_public_directory(self):
+        """A mistyped checkout path is an input error rather than an empty tree."""
+        with tempfile.TemporaryDirectory() as tmp:
+            export = Path(tmp) / "export"
+            public = Path(tmp) / "missing"
+            export.mkdir()
+            _write(export, drift.EXPORT_MANIFEST, json.dumps({
+                "excluded_paths": ["fixture.txt"], "excluded_globs": [],
+            }))
+            err = io.StringIO()
+            with redirect_stderr(err), redirect_stdout(io.StringIO()):
+                code = drift.main(["--export-dir", str(export), "--public-dir", str(public)])
+            self.assertEqual(code, 2)
+            self.assertIn("--public-dir is not a directory", err.getvalue())
+
+    def test_cli_rejects_invalid_manifest_json(self):
+        """A damaged export manifest must be reported instead of silently using other rules."""
+        with tempfile.TemporaryDirectory() as tmp:
+            export, public = Path(tmp) / "export", Path(tmp) / "public"
+            _write(export, drift.EXPORT_MANIFEST, "{")
+            public.mkdir()
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = drift.main(["--export-dir", str(export), "--public-dir", str(public)])
+            self.assertEqual(code, 2)
+            self.assertIn("PUBLIC_EXPORT.json is not valid JSON", err.getvalue())
+            self.assertEqual(out.getvalue(), "")
+
+    def test_cli_json_includes_failure_flag(self):
+        """JSON consumers can read the same verdict as callers checking the exit status."""
+        with tempfile.TemporaryDirectory() as tmp:
+            export, public = Path(tmp) / "export", Path(tmp) / "public"
+            manifest = json.dumps({"excluded_paths": ["fixture.txt"], "excluded_globs": []})
+            _write(export, drift.EXPORT_MANIFEST, manifest)
+            _write(public, drift.EXPORT_MANIFEST, manifest)
+            argv = ["--export-dir", str(export), "--public-dir", str(public), "--json"]
+            for failed in (False, True):
+                with self.subTest(failed=failed):
+                    if failed:
+                        _write(public, "missing-from-export.txt", "synthetic")
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        code = drift.main(argv)
+                    self.assertEqual(code, int(failed))
+                    self.assertIs(json.loads(out.getvalue())["failed"], failed)
+
+    def test_cli_prints_text_report_by_default(self):
+        """A caller reading stdout without --json can see why reconciliation failed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            export, public = Path(tmp) / "export", Path(tmp) / "public"
+            _write(export, drift.EXPORT_MANIFEST, json.dumps({
+                "excluded_paths": ["fixture.txt"], "excluded_globs": [],
+            }))
+            _write(public, "missing-from-export.txt", "synthetic")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = drift.main(["--export-dir", str(export), "--public-dir", str(public)])
+            self.assertEqual(code, 1)
+            self.assertIn("missing-from-export.txt:", out.getvalue())
+            self.assertIn("RESULT: FAIL", out.getvalue())
 
 
 if __name__ == "__main__":

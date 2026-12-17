@@ -548,6 +548,36 @@ int main(int argc, char **argv) {
         }
     }
 
+#if defined(_WIN32) || defined(_WIN64)
+    /* Test 10: a PSP_ISO that names a Windows device is refused by name and opens nothing
+     * (#3337). Each spelling names this test's own image (iso_path is absolute), so a missing
+     * refusal opens it through the device namespace instead of failing. */
+    {
+        static const char *const prefixes[] = { "\\\\.\\", "\\??\\", "//./" };
+        char device_iso[1024];
+        for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+            int written = snprintf(device_iso, sizeof(device_iso), "%s%s", prefixes[i], iso_path);
+            if (written < 0 || (size_t)written >= sizeof(device_iso)) {
+                fprintf(stderr, "FAIL: the device spelling of the test image does not fit\n");
+                return 1;
+            }
+            set_env_iso(device_iso);
+            uint32_t d_lba = 0, d_sz = 0;
+            if (iso_init() == 0 ||
+                iso_lookup("disc0:/PSP_GAME/SYSDIR/EBOOT.BIN", &d_lba, &d_sz) != -1) {
+                fprintf(stderr, "FAIL: a PSP_ISO naming a device should open no image: %s\n",
+                        device_iso);
+                return 1;
+            }
+        }
+        set_env_iso(iso_path);
+        if (iso_init() != 0) {
+            fprintf(stderr, "FAIL: the image's own path should open after a device refusal\n");
+            return 1;
+        }
+    }
+#endif
+
     printf("iso_vfs_test: OK\n");
     return 0;
 }
@@ -598,6 +628,11 @@ class TestPublicIsoVfsC(unittest.TestCase):
         )
         self.assertEqual(result.stderr.count("ISO_PATH_TOO_LONG: PSP_ISO is 1100 bytes"), 1,
                          result.stderr)
+        # A PSP_ISO naming a Windows device (Test 10, Windows only) is named once, however
+        # many times it is refused.
+        self.assertEqual(
+            result.stderr.count("DISC_PATH_IS_DEVICE: PSP_ISO names a Windows device"),
+            1 if sys.platform == "win32" else 0, result.stderr)
 
 
 class TestSelftestHarness(unittest.TestCase):

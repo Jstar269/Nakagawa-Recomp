@@ -101,26 +101,38 @@ static int g_failures = 0;
  * invokes on the cases below; the tested path uses only the real code. */
 uint32_t g_sr_debug = 0;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count = 0;
+int g_sr_mem_watch_count_storage = 0;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_metadata_watch = 0;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
 unsigned g_sr_mem_watch_context_count = 0;
 int g_sr_mem_watch_context_fpr = -1;
 uint32_t g_sr_mem_watch_context_fpr_value = 0;
-uint32_t g_sr_store_context_pc = 0;
+uint32_t g_sr_store_context_pc_storage = 0;
 unsigned g_sr_store_context_count = 0;
 unsigned g_sr_store_context_limit = 0;
 int g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset = 0;
 unsigned g_sr_store_context_mem_words = 0;
-int g_sr_last_writer_enabled = 0;
+int g_sr_last_writer_enabled_storage = 0;
+static struct { uint32_t address, width, value, pc; } memory_writes[16];
+static unsigned memory_write_count;
+
 void sr_note_mem_write(uint32_t addr, uint32_t width, uint32_t val, uint32_t pc) {
-    (void)addr; (void)width; (void)val; (void)pc;
+    if (g_sr_last_writer_enabled &&
+        memory_write_count < sizeof memory_writes / sizeof memory_writes[0]) {
+        memory_writes[memory_write_count].address = addr;
+        memory_writes[memory_write_count].width = width;
+        memory_writes[memory_write_count].value = val;
+        memory_writes[memory_write_count].pc = pc;
+        memory_write_count++;
+    }
 }
 CpuState *s_cpu = NULL;
 int sr_sched_on = 0;
 atomic_int_least32_t sr_timeslice;
+atomic_int_least32_t sr_preempt_due;
 
 uint32_t sched_current_uid(void) { return 0u; }
 void sched_exit_current(int32_t status) { (void)status; }
@@ -288,6 +300,110 @@ static int check_quad_wb_measured(void) {
               MEM_R32(base + 32u) == 0xc0de0200u && MEM_R32(base + 60u) == 0xc0de0303u,
               "a run of sv.q wb stores each quad at its own offset");
     }
+    return bad;
+}
+
+static int check_generated_vfpu_memory(void) {
+    const uint32_t base = 0x08001000u;
+    /* The scalar trace field cannot describe partial quads. The write observer
+     * records each committed word, including the left store below its EA. */
+    static const struct { unsigned instruction, offset; uint32_t value; } expected[] = {
+        {2, 4, 0xc0c00016u},
+        {4, 32, 0xdead0010u}, {4, 36, 0xdead0014u}, {4, 40, 0xdead0018u}, {4, 44, 0xdead001cu},
+        {5, 52, 0xc0c00033u}, {5, 48, 0xc0c00032u},
+        {6, 68, 0xc0c00030u}, {6, 72, 0xc0c00031u}, {6, 76, 0xc0c00032u},
+    };
+    int bad = 0;
+    for (unsigned lane = 0; lane < 3; lane++) {
+        CpuState s;
+        setup_state(&s);
+        s.r[4] = base;
+        s.r[5] = base + 16u;
+        for (unsigned i = 0; i < 128; i++) s.vi[i] = 0xc0c00000u | i;
+        for (unsigned i = 0; i <= 84; i += 4) MEM_W32(base + i, 0xdead0000u | i);
+
+        sr_cpu_lle_set_enabled(lane != 0);
+        memory_write_count = 0;
+        sr_set_last_writer_enabled(1);
+        if (lane == 0) {
+            generated_vfpu_memory_default(&s);
+        } else if (lane == 1) {
+            generated_vfpu_memory_lle(&s);
+        } else {
+            for (unsigned i = 0;
+                 i < sizeof generated_vfpu_memory_words / sizeof generated_vfpu_memory_words[0]; i++) {
+                const uint32_t word = generated_vfpu_memory_words[i];
+                const unsigned kind = (word >> 26) >= 0x3au ? SR_VFPU_STATE : SR_VFPU_COMPUTE;
+                s.pc = GENERATED_VFPU_MEMORY_PC + 4u * i;
+                CHECKB(bad, (unsigned)sr_vfpu_interp(&s, word) == kind, "VFPU memory operation executes");
+            }
+        }
+        sr_set_last_writer_enabled(0);
+        sr_cpu_lle_set_enabled(0);
+
+        const unsigned count = sizeof expected / sizeof expected[0];
+        CHECKB(bad, memory_write_count == count, "VFPU includes only the actual store words");
+        for (unsigned i = 0; i < count && i < memory_write_count; i++) {
+            CHECKB(bad, memory_writes[i].pc == GENERATED_VFPU_MEMORY_PC + 4u * expected[i].instruction &&
+                   memory_writes[i].address == base + expected[i].offset &&
+                   memory_writes[i].width == 4u && memory_writes[i].value == expected[i].value,
+                   "VFPU ordered write event");
+        }
+        for (unsigned offset = 0; offset <= 84; offset += 4) {
+            uint32_t want = 0xdead0000u | offset;
+            for (unsigned i = 0; i < count; i++)
+                if (expected[i].offset == offset) want = expected[i].value;
+            CHECKB(bad, MEM_R32(base + offset) == want, "VFPU memory word or untouched neighbor");
+        }
+        CHECKB(bad, s.vi[9] == 0xdead000cu, "lv.s split register and positive offset");
+        CHECKB(bad, s.vi[13] == 0xdead000cu, "lv.s split register and negative offset");
+        for (unsigned i = 0; i < 4; i++) {
+            CHECKB(bad, s.vi[17u + 4u * i] == 0xdead0010u + 4u * i, "lv.q transposed displaced lane");
+            CHECKB(bad, s.vi[32u + i] == (i < 3 ? 0xc0c00030u + i : 0xc0c00023u),
+                   "lvr.q changes only the three active lanes");
+        }
+    }
+    return bad;
+}
+
+static int check_generated_svq_alignment(void) {
+    /* PSP-A3-13: even a word-aligned sv.q at +8 traps with AdES and no writes.
+     * Both the alignment helper and the interpreter fallback are linked here. */
+    const uint32_t base = 0x08001000u;
+    const uint32_t vector = 0x80000180u;
+    int bad = 0;
+    sr_exec_span_reset();
+    CHECKB(bad, sr_exec_span_register(vector, vector + 4u), "SV.Q exception vector is owned");
+    sr_cpu_lle_set_enabled(1);
+    for (unsigned skew = 0; skew <= 8u; skew += 8u) {
+        CpuState s;
+        setup_state(&s);
+        s.r[5] = base + skew;
+        for (unsigned i = 0; i < 6; i++) MEM_W32(base + 4u * i, 0xdead0000u + i);
+        for (unsigned i = 0; i < 4; i++) s.vi[20u + i] = 0xface0000u + i;
+        memory_write_count = 0;
+        sr_set_last_writer_enabled(1);
+        generated_vfpu_svq_guard(&s);
+        sr_set_last_writer_enabled(0);
+        if (skew) {
+            CHECKB(bad, s.flow_kind == SR_FLOW_EXCEPTION && s.flow_target == vector &&
+                   ((s.cop0[SR_CP0_CAUSE] >> 2) & 31u) == SR_EXC_ADES &&
+                   s.cop0[SR_CP0_EPC] == GENERATED_VFPU_GUARD_PC &&
+                   s.cop0[SR_CP0_BADVADDR] == base + skew && s.r[7] == 0u,
+                   "generated misaligned sv.q traps before its successor");
+            CHECKB(bad, memory_write_count == 0, "misaligned sv.q commits no writes");
+        } else {
+            CHECKB(bad, s.flow_kind == SR_FLOW_NONE && s.r[7] == 1u,
+                   "generated aligned sv.q completes");
+            CHECKB(bad, memory_write_count == 4, "aligned sv.q commits four words");
+        }
+        for (unsigned i = 0; i < 6; i++) {
+            const uint32_t expected = (skew == 0u && i < 4 ? 0xface0000u : 0xdead0000u) + i;
+            CHECKB(bad, MEM_R32(base + 4u * i) == expected, "sv.q span and neighbors");
+        }
+    }
+    sr_cpu_lle_set_enabled(0);
+    sr_exec_span_reset();
     return bad;
 }
 
@@ -616,6 +732,23 @@ static int check_overlap_diff(void) {
         }
         sr_vfpu_thread_ctrl_init(&s0); /* identity prefixes, thread-entry RCX0-7 */
         s0.vfpuCtrl[3] = 0u;
+        if (strcmp(name, "vcmovt-p-cc5-set") == 0) {
+            s0.vfpuCtrl[3] = 0x20u;
+        } else if (strcmp(name, "vcmovt-p-cc5-clear") == 0) {
+            s0.vfpuCtrl[3] = 0x02u;  /* bit 1 deliberately disagrees with bit 5 */
+        } else if (strcmp(name, "vrot-p-transposed-sine-alias") == 0) {
+            /* The second active lane is the aliased sine source. At 0.25,
+             * sin(angle) and cos(angle) differ, so index 0 cannot stand in. */
+            s0.v[20] = 0.25f;
+        } else if (strcmp(name, "vmscl-p-last-row-prefix") == 0 ||
+                   strcmp(name, "vmmov-p-last-row-prefix") == 0 ||
+                   strcmp(name, "vzero-q-masked") == 0 || strcmp(name, "vone-q-masked") == 0) {
+            s0.vfpuCtrl[2] = 0x200u;  /* mask lane 1, with all other lanes writable */
+        } else if (strstr(name, "-s-scale7-positive") != NULL) {
+            s0.v[32] = 0.02734375f;  /* 128 * 0.02734375 = 3.5 */
+        } else if (strstr(name, "-s-scale7-negative") != NULL) {
+            s0.v[32] = -0.02734375f;
+        }
 
         s1 = s0;
         s2 = s0;
@@ -648,6 +781,45 @@ static int check_overlap_diff(void) {
             }
         }
         if (case_bad) bad = 1;
+    }
+    return bad;
+}
+
+static int find_overlap_diff_case(const char *name);
+
+static int check_integer_pack_generated(void) {
+    static const struct {
+        const char *name;
+        unsigned first;
+        unsigned count;
+        uint32_t result[2];
+    } cases[] = {
+        {"vi2c-q-byte-order", 12, 1, {0xfaab7812u}},
+        {"vi2us-q-clamp", 16, 2, {0xf1352468u, 0}},
+        {"vi2s-q-two-words", 16, 2, {0x789a1234u, 0xfabcabcdu}},
+    };
+    static const uint32_t words[] = {0x12345678u, 0x789abc31u, 0xabcdef42u, 0xfabc8152u};
+    int bad = 0;
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const int c = find_overlap_diff_case(cases[i].name);
+        CHECKB(bad, c >= 0, "integer pack case exists");
+        if (c < 0) continue;
+        CpuState aot, interp;
+        setup_identity_compute(&aot);
+        for (unsigned j = 0; j < 128; j++) aot.vi[j] = 0xa5a5a500u + j;
+        memcpy(&aot.vi[32], words, sizeof words);
+        interp = aot;
+        overlap_diff_run_codegen(&aot, c);
+        CHECKB(bad, sr_vfpu_interp(&interp, overlap_diff_cases[c].w) == SR_VFPU_COMPUTE,
+               "integer pack interpreter executes");
+        CHECKB(bad, memcmp(aot.vi, interp.vi, sizeof aot.vi) == 0,
+               cases[i].name);
+        const unsigned first = cases[i].first;
+        for (unsigned j = 0; j < 4; j++) {
+            const uint32_t expected = j < cases[i].count ? cases[i].result[j] :
+                                      0xa5a5a500u + first + j;
+            CHECKB(bad, aot.vi[first + j] == expected, cases[i].name);
+        }
     }
     return bad;
 }
@@ -790,8 +962,6 @@ static uint32_t vf2i(unsigned mode, unsigned scale) {
     return (0x34u << 26) | ((16u + (mode & 3u)) << 21) |
            ((scale & 31u) << 16) | 1u;
 }
-
-static int find_overlap_diff_case(const char *name);
 
 /* PSP-VFPU-CONVERT-001 (PSP-3000, 2026-11-08, issue #326, probe case vfpu-convert, vf2in/vf2iz/
  * vf2iu/vf2id.s at scale 0, both lanes): a denormal input of either sign converts as zero in all four modes,
@@ -4266,6 +4436,40 @@ static void wd_place(CpuState *s, int f, uint32_t w, const uint32_t *src) {
     }
 }
 
+static int check_vmmul_pair_asymmetric(void) {
+    const int c = find_overlap_diff_case("vmmul-p-asymmetric");
+    CHECK(c >= 0, "vmmul.p is in the overlap-diff header");
+    if (c < 0) return 1;
+
+    CpuState aot, interp;
+    setup_identity_compute(&aot);
+    /* S columns (1,2), (3,4); T columns (5,7), (11,13). Slot 1 uses
+     * S's second column, giving 3*5 + 4*7. */
+    aot.v[16] = 1.0f; aot.v[17] = 2.0f;
+    aot.v[20] = 3.0f; aot.v[21] = 4.0f;
+    aot.v[32] = 5.0f; aot.v[33] = 7.0f;
+    aot.v[36] = 11.0f; aot.v[37] = 13.0f;
+    interp = aot;
+    overlap_diff_run_codegen(&aot, c);
+    const int kind = sr_vfpu_interp(&interp, overlap_diff_cases[c].w);
+    CHECK(kind == SR_VFPU_COMPUTE, "vmmul.p interpreter executes");
+    int bad = kind != SR_VFPU_COMPUTE;
+
+    static const unsigned slots[] = {0, 1, 4, 5};
+    static const uint32_t expected[] = {0x41980000u, 0x422c0000u, 0x42140000u, 0x42aa0000u};
+    for (unsigned i = 0; i < sizeof(slots) / sizeof(slots[0]); i++) {
+        const unsigned slot = slots[i];
+        const int ok = aot.vi[slot] == expected[i] && interp.vi[slot] == expected[i];
+        CHECK(ok, "vmmul.p output word");
+        if (!ok) {
+            fprintf(stderr, "vmmul.p v[%u]: want 0x%08x aot=0x%08x interp=0x%08x\n",
+                    slot, expected[i], aot.vi[slot], interp.vi[slot]);
+            bad = 1;
+        }
+    }
+    return bad;
+}
+
 static int check_vfpu_wide_dot_measured(void) {
     int bad = 0, reported = 0;
     const uint32_t *p = wd_stream, *end = wd_stream + sizeof(wd_stream) / sizeof(wd_stream[0]);
@@ -4412,6 +4616,209 @@ static int check_vfpu_wide_dot_quoted_cells(void) {
     return bad;
 }
 
+/* The sum-of-products adder in 32-bit integers (issue #3997) against the 64-bit version it
+ * replaced, kept here verbatim (renamed) as the reference. The two must return the same word
+ * for every operand set: directed edge cases (signed zeros, denormals, Inf, NaN, the overflow
+ * and underflow edges, cancellation and every alignment distance with ties at each rounding
+ * position) at each width 1-4, then a fixed-seed random sweep. The model reads no rounding or
+ * flag state (it always rounds to nearest even, flushes denormal operands and gives the
+ * canonical NaN), so the directed set also runs under every host rounding mode, which neither
+ * version may follow. */
+static uint32_t vdot_bits_64_reference(const uint32_t *a, const uint32_t *b, int n) {
+    enum { GUARD = 2 };
+    int32_t ex[4];
+    uint64_t mt[4];
+    int sg[4], inf_sign = -1, emax = 0;
+    for (int i = 0; i < n; i++) {
+        const uint32_t ae = (a[i] >> 23) & 0xffu, be = (b[i] >> 23) & 0xffu;
+        sg[i] = (int)(((a[i] ^ b[i]) >> 31) & 1u);
+        ex[i] = 0;
+        mt[i] = 0;
+        if (ae == 255u || be == 255u) {
+            if ((ae == 255u && ((a[i] & 0x7fffffu) || be == 0u)) ||
+                (be == 255u && ((b[i] & 0x7fffffu) || ae == 0u)))
+                return 0x7f800001u;
+            if (inf_sign >= 0 && inf_sign != sg[i]) return 0x7f800001u;
+            inf_sign = sg[i];
+            continue;
+        }
+        if (ae == 0u || be == 0u) continue;
+        const uint64_t am = (uint64_t)((a[i] & 0x7fffffu) | 0x800000u) << GUARD;
+        const uint64_t bm = (uint64_t)((b[i] & 0x7fffffu) | 0x800000u) << GUARD;
+        mt[i] = (am * bm) >> (23 + GUARD);
+        ex[i] = (int32_t)ae + (int32_t)be - 127;
+    }
+    if (inf_sign >= 0) return 0x7f800000u | ((uint32_t)inf_sign << 31);
+    for (int i = 0; i < n; i++)
+        if (mt[i] && ex[i] > emax) emax = ex[i];
+    int64_t total = 0;
+    for (int i = 0; i < n; i++) {
+        const int d = emax - ex[i];
+        const int64_t m = d >= 32 ? 0 : (int64_t)(mt[i] >> d);
+        total += sg[i] ? -m : m;
+    }
+    uint32_t sign = 0u;
+    if (total < 0) {
+        sign = 0x80000000u;
+        total = -total;
+    }
+    uint64_t mag = (uint64_t)total >> GUARD;
+    if (mag == 0u || emax <= 0) return 0u;
+    int width = 64 - __builtin_clzll(mag);
+    if (width > 24) {
+        const int sh = width - 24;
+        const uint64_t half = 1ull << (sh - 1), low = mag & ((1ull << sh) - 1u);
+        if (low > half || (low == half && ((mag >> sh) & 1u))) mag += half;
+        width = 64 - __builtin_clzll(mag);
+        mag >>= width - 24;
+        emax += width - 24;
+    } else {
+        mag <<= 24 - width;
+        emax -= 24 - width;
+    }
+    if (emax >= 255) return sign | 0x7f800000u;
+    if (emax <= 0) return 0u;
+    return sign | ((uint32_t)emax << 23) | ((uint32_t)mag & 0x7fffffu);
+}
+
+static unsigned long g_vdot32_cases, g_vdot32_bad;
+
+static void vdot32_compare(const uint32_t *a, const uint32_t *b, int n, const char *set) {
+    const uint32_t want = vdot_bits_64_reference(a, b, n), got = sr_vfpu_dot_bits(a, b, n);
+    g_vdot32_cases++;
+    if (got != want && g_vdot32_bad++ < 12) {
+        fprintf(stderr, "FAIL: 32-bit dot %s n=%d a=", set, n);
+        for (int i = 0; i < n; i++) fprintf(stderr, "%08x ", a[i]);
+        fprintf(stderr, "b=");
+        for (int i = 0; i < n; i++) fprintf(stderr, "%08x ", b[i]);
+        fprintf(stderr, "64-bit=0x%08x 32-bit=0x%08x\n", want, got);
+    }
+}
+
+static uint32_t vdot32_rng_state = 0x2545f491u;
+static uint32_t vdot32_rng(void) {
+    uint32_t x = vdot32_rng_state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    return vdot32_rng_state = x;
+}
+
+static void vdot32_directed(void) {
+    static const uint32_t sp[] = {
+        0x00000000u, 0x00000001u, 0x007fffffu, 0x00800000u, 0x00800001u, 0x00ffffffu, /* zero, denormals, min normals */
+        0x1f800000u, 0x1fffffffu, 0x20000000u, 0x20000001u,                           /* product underflow edge */
+        0x33800000u, 0x34000000u, 0x3f7fffffu, 0x3f800000u, 0x3f800001u, 0x3f800003u, /* 2^-24, 2^-23, around 1 */
+        0x3fc00000u, 0x3fffffffu, 0x40000000u, 0x4b800000u, 0x4cbebc20u,               /* 1.5, 2, 2^24, 1e8 */
+        0x5f000000u, 0x5f7fffffu, 0x5f800000u, 0x5f800001u,                           /* product overflow edge */
+        0x7e800000u, 0x7f000000u, 0x7f7fffffu,                                        /* large, FLT_MAX */
+        0x7f800000u, 0x7f800001u, 0x7fc00000u, 0x7fffffffu,                           /* Inf, NaNs */
+    };
+    enum { NSP = (int)(sizeof(sp) / sizeof(sp[0])) };
+    const uint32_t one = 0x3f800000u;
+    /* Every pair of specials, both signs, in one lane; the other lanes zero, one, the same
+     * product negated (exact cancellation) or another special. */
+    for (int n = 1; n <= 4; n++)
+        for (int i = 0; i < NSP; i++)
+            for (int j = 0; j < NSP; j++)
+                for (uint32_t s = 0; s < 4; s++)
+                    for (int fill = 0; fill < 4; fill++) {
+                        uint32_t a[4], b[4];
+                        a[0] = sp[i] | ((s & 1u) << 31);
+                        b[0] = sp[j] | ((s & 2u) << 30);
+                        for (int k = 1; k < 4; k++) {
+                            switch (fill) {
+                            case 0: a[k] = 0u; b[k] = 0u; break;
+                            case 1: a[k] = one; b[k] = one | ((uint32_t)(k & 1) << 31); break;
+                            case 2: a[k] = a[0] ^ 0x80000000u; b[k] = b[0]; break;
+                            default:
+                                a[k] = sp[(i + 7 * k) % NSP];
+                                b[k] = sp[(j + 11 * k) % NSP] ^ ((uint32_t)k << 31);
+                                break;
+                            }
+                        }
+                        vdot32_compare(a, b, n, "special-pairs");
+                    }
+    /* Alignment and rounding: a term near 1 plus terms 2^-d smaller (d = 0..34), with mantissa
+     * tails that land exactly on, below and above each rounding tie, added and subtracted. */
+    static const uint32_t tails[] = {0u, 1u, 2u, 3u, 5u, 7u, 0x3fffffu, 0x400000u, 0x400001u, 0x7ffffeu, 0x7fffffu};
+    enum { NT = (int)(sizeof(tails) / sizeof(tails[0])) };
+    for (int n = 2; n <= 4; n++)
+        for (int d = 0; d <= 34; d++)
+            for (int t0 = 0; t0 < NT; t0++)
+                for (int t1 = 0; t1 < NT; t1++)
+                    for (uint32_t s = 0; s < 8; s++) {
+                        uint32_t a[4], b[4];
+                        const uint32_t e1 = (uint32_t)(127 - d);
+                        a[0] = 0x3f800000u | tails[t0];
+                        a[1] = ((s & 1u) << 31) | (e1 << 23) | tails[t1];
+                        a[2] = ((s & 2u) << 30) | (e1 << 23) | tails[(t0 + t1) % NT];
+                        a[3] = ((s & 4u) << 29) | ((uint32_t)(127 - d / 2) << 23) | tails[(t1 + 3) % NT];
+                        for (int k = 0; k < 4; k++) b[k] = one;
+                        vdot32_compare(a, b, n, "alignment");
+                        /* The same sums with the scale moved into b, and near the exponent edges. */
+                        uint32_t a2[4], b2[4];
+                        for (int k = 0; k < 4; k++) {
+                            a2[k] = (a[k] & 0x807fffffu) | 0x3f800000u;
+                            b2[k] = (a[k] & 0x7f800000u) + ((s & 1u) ? 0x3e800000u : 0u);
+                            const uint32_t ea = a[k] & 0x7f800000u;
+                            if (s & 2u) b2[k] = ea - (ea > 0x3e800000u ? 0x3e000000u : 0u);
+                        }
+                        vdot32_compare(a2, b2, n, "alignment-scaled");
+                    }
+}
+
+static int check_vfpu_dot_32bit_equivalence(void) {
+    static const int host_modes[] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    const int saved_mode = fegetround();
+    g_vdot32_cases = 0;
+    g_vdot32_bad = 0;
+    for (unsigned m = 0; m < sizeof(host_modes) / sizeof(host_modes[0]); m++) {
+        CHECK(fesetround(host_modes[m]) == 0, "host rounding mode is available for the 32-bit dot check");
+        vdot32_directed();
+    }
+    if (saved_mode != -1) (void)fesetround(saved_mode);
+    const unsigned long directed = g_vdot32_cases;
+    /* Random operands with a bias toward the interesting exponents: equal exponents
+     * (cancellation), the underflow and overflow edges of a product, zero and 255. */
+    vdot32_rng_state = 0x2545f491u;
+    for (unsigned long k = 0; k < 1000000ul; k++) {
+        const int n = 1 + (int)(k % 4u);
+        const uint32_t base = 100u + vdot32_rng() % 56u;
+        uint32_t a[4], b[4];
+        for (int i = 0; i < n; i++) {
+            uint32_t e[2];
+            for (int h = 0; h < 2; h++) {
+                const uint32_t r = vdot32_rng();
+                switch (r % 12u) {
+                case 0: e[h] = 0u; break;
+                case 1: e[h] = 255u; break;
+                case 2: e[h] = 1u + (r >> 8) % 4u; break;
+                case 3: e[h] = 250u + (r >> 8) % 5u; break;
+                case 4: e[h] = 60u + (r >> 8) % 10u; break;
+                case 5: e[h] = 190u + (r >> 8) % 10u; break;
+                case 6: case 7: e[h] = h ? 127u : base; break;
+                case 8: e[h] = (h ? 127u : base) + (r >> 8) % 3u - 1u; break;
+                default: e[h] = 100u + (r >> 8) % 56u; break;
+                }
+            }
+            const uint32_t r = vdot32_rng(), r2 = vdot32_rng();
+            static const uint32_t fixed_mant[] = {0u, 0x7fffffu, 1u, 0x400000u};
+            const uint32_t ma = (r & 7u) < 4u ? fixed_mant[r & 3u] : (r2 & 0x7fffffu);
+            const uint32_t mb = ((r >> 3) & 7u) < 4u ? fixed_mant[(r >> 3) & 3u] : (vdot32_rng() & 0x7fffffu);
+            a[i] = (r & 0x80000000u) | (e[0] << 23) | ma;
+            b[i] = ((r << 1) & 0x80000000u) | (e[1] << 23) | mb;
+        }
+        vdot32_compare(a, b, n, "random");
+    }
+    printf("32-bit dot equivalence: %lu directed (4 host rounding modes) + %lu random operand sets, "
+           "seed 0x2545f491: %lu differ from the 64-bit reference\n",
+           directed, g_vdot32_cases - directed, g_vdot32_bad);
+    CHECK(g_vdot32_bad == 0,
+          "sr_vfpu_dot_bits in 32-bit integers returns the 64-bit reference's word for every operand set");
+    return g_vdot32_bad != 0;
+}
+
 /* vlog2's interpolation knots (src/rt/recomp.c sr_log2_approx, issue #326). sr_vfpu_log2's
  * upper knot (i+64)&~63 reaches the end point 0x800000 for mantissas from 0x7FFFC0 up, FLT_MAX
  * among them, where the old code also read the entry after the 129-entry table and the entry
@@ -4545,6 +4952,8 @@ int main(void) {
     bad |= check_vcmp_denormal_operands();
     bad |= check_vcmp_special_operands();
     bad |= check_quad_memops();
+    bad |= check_generated_vfpu_memory();
+    bad |= check_generated_svq_alignment();
     bad |= check_quad_wb_measured();
     bad |= check_vcrs_widths();
     bad |= check_vasin_measured_domain_words();
@@ -4557,13 +4966,16 @@ int main(void) {
     bad |= check_vrot_overlap();
     bad |= check_vhdp_vmscl_overlap();
     bad |= check_overlap_diff();
+    bad |= check_integer_pack_generated();
     bad |= check_vfpu3_compare_parity();
     bad |= check_vhdp_signed_zero_corpus();
     bad |= check_vf2i_conversions();
     bad |= check_vf2i_measured_cells();
     bad |= check_vi2f_scales();
     bad |= check_vfpu_wide_dot_measured();
+    bad |= check_vmmul_pair_asymmetric();
     bad |= check_vfpu_wide_dot_quoted_cells();
+    bad |= check_vfpu_dot_32bit_equivalence();
     bad |= check_log2_top_knot();
     bad |= check_alias_edge_sweep();
     bad |= g_failures != 0;

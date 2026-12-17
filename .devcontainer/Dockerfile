@@ -15,7 +15,7 @@ RUN apt-get update \
 # Keep the SDL3 revision and build options in sync with docs/LINUX_DEVELOPMENT.md.
 RUN git init /opt/SDL \
     && git -C /opt/SDL remote add origin https://github.com/libsdl-org/SDL.git \
-    && git -C /opt/SDL fetch --depth 1 origin f00dc919ca35b9756316e86c4777392de442f9b2 \
+    && git -C /opt/SDL fetch --depth 1 origin 4efb4a0d95e8187a77f2574d197e6843e483c5bf \
     && git -C /opt/SDL checkout --detach FETCH_HEAD \
     && cmake -S /opt/SDL -B /opt/SDL/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_UNIX_CONSOLE_BUILD=ON \
@@ -23,7 +23,7 @@ RUN git init /opt/SDL \
     && cmake --build /opt/SDL/build --parallel 4 \
     && cmake --install /opt/SDL/build \
     && ldconfig \
-    && test "$(pkg-config --modversion sdl3)" = 3.4.20 \
+    && test "$(pkg-config --modversion sdl3)" = 3.4.22 \
     && rm -rf /opt/SDL
 
 # contrib-check runs markdownlint through npx --no-install.

@@ -89,6 +89,29 @@ def _init_synthetic_repo(root: Path, sensitive: bool) -> None:
         _git(["commit", "-qm", "legacy artifact"], root)
 
 
+def _small_public_safe_source(root: Path) -> Path:
+    """A small source index under the real public-safe profile, for tests of the export's own procedure.
+
+    It holds the real profile and release manifest, one published file and one file the profile
+    excludes, all staged. A test of how the export promotes, rejects or quarantines its staging tree
+    needs an export, not this repository's 2,000 files: writing those out and reading them back costs
+    about a minute per export on Windows. The export of this repository itself is covered by the
+    shared read-only export, ``export_b`` and the real candidate-tree audit's promotion test.
+    """
+    root.mkdir()
+    _git(["init", "-q"], root)
+    assets = root / "assets"
+    assets.mkdir()
+    for name in ("public_source_profile.json", "release_manifest.json"):
+        shutil.copy2(ROOT / "assets" / name, assets / name)
+    (root / "README.md").write_text("readme\n", encoding="utf-8", newline="\n")
+    excluded = root / "src" / "rt" / "pgf.c"
+    excluded.parent.mkdir(parents=True)
+    excluded.write_text("/* excluded by the profile */\n", encoding="utf-8", newline="\n")
+    _git(["add", "-A"], root)
+    return root
+
+
 _READ_ONLY_EXPORT: tuple[bool, Path] | None = None
 
 # The export commits under the operator's own Git identity and refuses without one. A
@@ -402,6 +425,84 @@ class TestPublicExport(unittest.TestCase):
             self.assertIn("included-content digest does not match the audited bytes", output)
 
 
+class TestExportStaging(unittest.TestCase):
+    def test_missing_index_entry_stops_before_audit_and_promotion(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            source = Path(tmpdir) / "source"
+            source.mkdir()
+            _git(["init", "-q"], source)
+            (source / ".gitignore").write_bytes(b"ignored.txt\n")
+            (source / "ignored.txt").write_bytes(b"tracked in source\n")
+            _git(["add", "-f", ".gitignore", "ignored.txt"], source)
+            target = Path(tmpdir) / "export"
+            errors = io.StringIO()
+            audit = mock.Mock(return_value=GateResult("candidate", True, "ok"))
+            with mock.patch.object(build_public_export, "ROOT", source), contextlib.redirect_stderr(errors):
+                self.assertFalse(export_sanitized_public_tree(target, audit_candidate=audit))
+            audit.assert_not_called()
+            self.assertFalse(target.exists())
+            self.assertIn("missing", errors.getvalue())
+            self.assertIn("ignored.txt", errors.getvalue())
+
+    def test_deep_release_layouts_keep_the_same_tree_and_executable(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            source = root / "source"
+            source.mkdir()
+            _git(["init", "-q"], source)
+            rel = "tools/" + "nested/" * 15 + "sample-script.sh"
+            script = source / rel
+            script.parent.mkdir(parents=True)
+            script.write_bytes(b"#!/bin/sh\nexit 0\n")
+            _git(["-c", "core.longpaths=true", "add", "."], source)
+            _git(["-c", "core.longpaths=true", "update-index", "--chmod=+x", "--", rel], source)
+            expected = run_git(["write-tree"], cwd=source, check=True, capture_output=True).stdout
+
+            artifacts = root / ("a" * max(1, 125 - len(str(root))))
+            with mock.patch.object(build_public_export, "ROOT", source):
+                for layout in ("expected-windows-layout", "nakagawa-recomp-0.1.0-windows-x64"):
+                    with self.subTest(layout=layout):
+                        target = artifacts / layout / "source"
+                        self.assertGreater(len(str(target / rel)), 260)
+                        self.assertTrue(export_sanitized_public_tree(target))
+                        actual = run_git(["rev-parse", "HEAD^{tree}"], cwd=target,
+                                         check=True, capture_output=True).stdout
+                        self.assertEqual(actual, expected)
+                        self.assertEqual((target / rel).read_bytes(), script.read_bytes())
+                        self.assertEqual(run_git(["config", "--local", "--get", "core.longpaths"],
+                                                 cwd=target, capture_output=True).returncode, 1)
+
+    def test_failed_add_reports_the_git_reason_and_never_promotes(self):
+        def fail_add(args, **kwargs):
+            if "add" in args:
+                raise subprocess.CalledProcessError(
+                    128, ["git", *args],
+                    stderr=b"warning: exporter-account\nfatal: unable to stat 'sample.h': Filename too long\n",
+                )
+            return run_git(args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            source = Path(tmpdir) / "source"
+            source.mkdir()
+            _git(["init", "-q"], source)
+            (source / "sample.h").write_bytes(b"/* sample */\n")
+            _git(["add", "."], source)
+            target = Path(tmpdir) / "release"
+            audit = mock.Mock()
+            errors = io.StringIO()
+            with mock.patch.object(build_public_export, "ROOT", source), \
+                    mock.patch.object(build_public_export, "run_git", side_effect=fail_add), \
+                    mock.patch.dict(os.environ, USERNAME="exporter-account"), \
+                    contextlib.redirect_stderr(errors):
+                self.assertFalse(export_sanitized_public_tree(target, audit_candidate=audit))
+            audit.assert_not_called()
+            self.assertFalse(target.exists())
+            self.assertFalse(list(target.parent.glob(".release.staging-*")))
+            self.assertIn("Filename too long", errors.getvalue())
+            self.assertIn("128", errors.getvalue())
+            self.assertNotIn("exporter-account", errors.getvalue())
+
+
 class TestCandidateImmutability293(unittest.TestCase):
     """Issue #293: candidate bytes are frozen when PUBLIC_EXPORT.json is written.
 
@@ -417,6 +518,32 @@ class TestCandidateImmutability293(unittest.TestCase):
     manifest_b: ClassVar[dict[str, Any]]
     trusted_ledger: ClassVar[Path]
     tampered: ClassVar[Path]
+    _tampered_audit_result: ClassVar[subprocess.CompletedProcess[str] | None]
+
+    @classmethod
+    def _tampered_audit(cls) -> subprocess.CompletedProcess[str]:
+        """The candidate-tree audit of the tampered copy against the trusted ledger, run once per class.
+
+        Two tests judge this run. Its command and inputs are fixed in ``setUpClass`` and no test
+        changes them, so a second run would audit the same bytes the same way, at a minute or more
+        on Windows.
+        """
+        if cls._tampered_audit_result is None:
+            cls._tampered_audit_result = subprocess.run(
+                [
+                    sys.executable,
+                    "tools/publish_audit.py",
+                    "--candidate-root", str(cls.tampered),
+                    "--candidate-tree",
+                    "--public-scope",
+                    "--provenance-ledger", str(cls.trusted_ledger),
+                ],
+                cwd=ROOT,
+                env=isolated_git_env(root=cls.tampered),
+                capture_output=True,
+                text=True,
+            )
+        return cls._tampered_audit_result
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -443,9 +570,12 @@ class TestCandidateImmutability293(unittest.TestCase):
         shutil.copytree(cls.export_a, cls.tampered, ignore=shutil.ignore_patterns(".git"))
         pre_commit = cls.tampered / ".pre-commit-config.yaml"
         pre_commit.write_bytes(pre_commit.read_bytes() + b"# tampered after freeze\n")
+        cls._tampered_audit_result = None
 
     @classmethod
     def tearDownClass(cls) -> None:
+        # The cached audit judged the tampered copy this cleanup removes.
+        cls._tampered_audit_result = None
         cls._tmp.cleanup()
         super().tearDownClass()
 
@@ -513,20 +643,7 @@ class TestCandidateImmutability293(unittest.TestCase):
     def test_tampered_candidate_fails_the_candidate_tree_audit(self):
         # Property: any post-freeze byte change is detected by re-auditing the
         # materialized candidate against the trusted ledger.
-        res = subprocess.run(
-            [
-                sys.executable,
-                "tools/publish_audit.py",
-                "--candidate-root", str(self.tampered),
-                "--candidate-tree",
-                "--public-scope",
-                "--provenance-ledger", str(self.trusted_ledger),
-            ],
-            cwd=ROOT,
-            env=isolated_git_env(root=self.tampered),
-            capture_output=True,
-            text=True,
-        )
+        res = self._tampered_audit()
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("PROVENANCE_CONTENT_MISMATCH", res.stdout + res.stderr)
 
@@ -607,20 +724,7 @@ class TestCandidateImmutability293(unittest.TestCase):
         self.assertIn("PROVENANCE_UNVERIFIED", no_authority_out)
         self.assertNotIn("PROVENANCE_CONTENT_MISMATCH", no_authority_out)
 
-        invalid = subprocess.run(
-            [
-                sys.executable,
-                "tools/publish_audit.py",
-                "--candidate-root", str(self.tampered),
-                "--candidate-tree",
-                "--public-scope",
-                "--provenance-ledger", str(self.trusted_ledger),
-            ],
-            cwd=ROOT,
-            env=isolated_git_env(root=self.tampered),
-            capture_output=True,
-            text=True,
-        )
+        invalid = self._tampered_audit()
         self.assertNotEqual(invalid.returncode, 0)
         invalid_out = invalid.stdout + invalid.stderr
         self.assertIn("PROVENANCE_CONTENT_MISMATCH", invalid_out)
@@ -674,10 +778,12 @@ class TestCandidateImmutability293(unittest.TestCase):
             return GateResult("Candidate-Tree Audit", True, "synthetic clear")
 
         with tempfile.TemporaryDirectory() as tmpdir:
+            source = _small_public_safe_source(Path(tmpdir) / "source")
             target = Path(tmpdir) / "cleared"
-            ok = export_sanitized_public_tree(
-                target, public_safe_profile=True, audit_candidate=_clear
-            )
+            with mock.patch.object(build_public_export, "ROOT", source):
+                ok = export_sanitized_public_tree(
+                    target, public_safe_profile=True, audit_candidate=_clear
+                )
             self.assertTrue(ok)
             self.assertTrue(target.is_dir())
             self.assertEqual(seen["tree"], _tree_bytes(target))
@@ -699,10 +805,12 @@ class TestCandidateImmutability293(unittest.TestCase):
             return GateResult("Candidate-Tree Audit", False, "synthetic reject")
 
         with tempfile.TemporaryDirectory() as tmpdir:
+            source = _small_public_safe_source(Path(tmpdir) / "source")
             target = Path(tmpdir) / "rejected"
-            ok = export_sanitized_public_tree(
-                target, public_safe_profile=True, audit_candidate=_reject
-            )
+            with mock.patch.object(build_public_export, "ROOT", source):
+                ok = export_sanitized_public_tree(
+                    target, public_safe_profile=True, audit_candidate=_reject
+                )
             self.assertFalse(ok)
             self.assertIn("root", audited)
             self.assertNotEqual(audited["root"], target)
@@ -720,8 +828,9 @@ class TestCandidateImmutability293(unittest.TestCase):
         # fails, the requested path is never created -- staging is cleaned up
         # and no partially promoted candidate survives anywhere releasable.
         with tempfile.TemporaryDirectory() as tmpdir:
+            source = _small_public_safe_source(Path(tmpdir) / "source")
             target = Path(tmpdir) / "quarantine_boom"
-            with mock.patch.object(
+            with mock.patch.object(build_public_export, "ROOT", source), mock.patch.object(
                 build_public_export,
                 "_quarantine_failed_export",
                 side_effect=OSError("simulated quarantine failure"),

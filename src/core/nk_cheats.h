@@ -102,7 +102,21 @@
  * on some frame, or into translated code, holds its cheat for that frame: what the cheat had
  * already written on that frame is put back. Each cause is reported once for each cheat, and
  * the first time the cheat applies again once; a cheat that is held and released frame after
- * frame says no more than that, and nk_cheats_report_holds gives the counts. */
+ * frame says no more than that, and nk_cheats_report_holds gives the counts.
+ *
+ * Saved choices (this project's own; no CWCheat tool has them). The player's Cheats panel
+ * turns a cheat on or off without rewriting the user's file: it writes a choices text, and
+ * NkCheatConfig hands that text to the reader. With choices, a cheat is on only when the
+ * choices name it, whatever its _C line says; without them the _C lines decide. A choice names
+ * a cheat by its key (NkCheatInfo.key), which is made from the cheat's name and its code lines,
+ * so a cheat whose codes were edited is a new cheat and starts off. Two cheats with the same
+ * name and the same lines share a key and a choice. The text:
+ *   nakagawa-cheat-choices 1         the first line that is not blank or a # comment
+ *   on <16 hexadecimal digits> ...   one cheat that is on; what follows the key is for people
+ * Any other line, more than NK_CHEATS_MAX_CHEATS choices or a text over
+ * NK_CHEATS_MAX_CHOICES_BYTES refuses the load whole, by name: a choices text read in part
+ * could run a cheat the user turned off. A choice that names no cheat of the file is counted
+ * (NkCheatSummary.choices_unmatched) and changes nothing. */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -146,6 +160,9 @@ extern "C" {
 #define NK_CHEATS_REASON_MAX 224u
 /* File notes kept (lines that belong to no cheat); the summary counts every one. */
 #define NK_CHEATS_MAX_NOTES 32u
+/* Saved choices: the first line of the text, and the most the text may hold. */
+#define NK_CHEATS_CHOICES_HEADER "nakagawa-cheat-choices 1"
+#define NK_CHEATS_MAX_CHOICES_BYTES (1024u * 1024u)
 
 typedef enum {
     NK_CHEAT_OFF = 0,     /* _C0: in the file for this disc, not turned on */
@@ -166,6 +183,7 @@ typedef struct {
     uint64_t held_frames;
     bool held;              /* held on the last frame */
     bool over_frame_limit;  /* refused because the file's cheats together pass the frame limit */
+    uint64_t key;           /* what a saved choice names it by: its name and its code lines */
 } NkCheatInfo;
 
 typedef struct {
@@ -177,6 +195,8 @@ typedef struct {
     uint32_t over_frame_limit;       /* of the refused: those refused for the frame limit */
     uint32_t over_frame_limit_line;  /* the _C line of the first of them */
     uint32_t not_kept;      /* cheats past NK_CHEATS_MAX_CHEATS: not read, not in the list */
+    bool chosen;            /* saved choices decided what is on, not the file's _C lines */
+    uint32_t choices_unmatched;      /* saved choices that name no cheat of the file */
 } NkCheatSummary;
 
 /* What a cheat may touch. disc_id selects the _S sections; NULL or "" matches none, so only a
@@ -193,7 +213,11 @@ typedef struct {
  * pointer a code follows is the game's own, read from this run's memory, and is used as it is;
  * one that is null holds its cheat, because null plus an offset is not an address the game set
  * up: offsets are not moved with the image, so in this run it can land on the moved image's own
- * bytes or on its heap. (A PSP holds such a cheat only for an offset below 0x08800000.) */
+ * bytes or on its heap. (A PSP holds such a cheat only for an offset below 0x08800000.)
+ *
+ * choices is the saved choices text (above), choices_size bytes of it, or NULL when there are
+ * none and the file's _C lines decide. An empty text is not a choices text and refuses the
+ * load. */
 typedef struct {
     const char *disc_id;
     uint32_t user_base;
@@ -203,6 +227,8 @@ typedef struct {
     uint32_t psp_image_base;
     uint32_t image_base;
     uint32_t image_size;
+    const char *choices;
+    size_t choices_size;
 } NkCheatConfig;
 
 /* The guest, as the applier sees it. read and write are called only for spans the applier has
@@ -242,6 +268,13 @@ void nk_cheats_summary(const NkCheatSet *set, NkCheatSummary *out);
 /* File notes ("line 12: a code line before any _C line"), at most NK_CHEATS_MAX_NOTES kept. */
 size_t nk_cheats_note_count(const NkCheatSet *set);
 const char *nk_cheats_note(const NkCheatSet *set, size_t index);
+
+/* The saved choices text for a list as the panel shows it: on[i] nonzero says cheat i is on
+ * (i below on_count and below nk_cheats_count; a cheat past on_count is off). Writes at most
+ * cap bytes with a terminator and returns the length of the whole text without it, so a
+ * result of cap or more says the text was cut and must not be saved. */
+size_t nk_cheats_choices_text(const NkCheatSet *set, const uint8_t *on, size_t on_count, char *out,
+                              size_t cap);
 
 /* Applies every cheat that is on, once, in file order. Returns how many applied completely;
  * the others were held and left memory as they found it. */

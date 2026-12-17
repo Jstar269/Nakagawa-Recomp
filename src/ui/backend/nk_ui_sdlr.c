@@ -18,8 +18,45 @@
 
 #include "nk_ui_sdlr.h"
 
+#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* ---- draw arithmetic (no SDL; exposed for the selftest) ---- */
+
+bool nk_ui_sdlr_image_upload_size(uint32_t image_w, uint32_t image_h, const int bounds[4],
+                                  int *out_w, int *out_h) {
+    int64_t box_w;
+    int64_t box_h;
+    int width;
+    int height;
+    if (bounds == NULL || out_w == NULL || out_h == NULL || image_w == 0u || image_h == 0u ||
+        image_w > (uint32_t)INT_MAX || image_h > (uint32_t)INT_MAX ||
+        bounds[2] <= bounds[0] || bounds[3] <= bounds[1]) {
+        return false;
+    }
+    /* Shrunk by more than a quarter: upload an area-averaged copy at the drawn
+       size, so a 64 px glyph drawn at 24 px does not alias. Only a shrinking
+       axis takes the drawn size; one drawn larger keeps the image's own, so the
+       copy is never bigger than the image and the linear filter stretches it.
+       The extents are 64-bit, so a box side past INT_MAX / 5 cannot overflow. */
+    width = (int)image_w;
+    height = (int)image_h;
+    box_w = (int64_t)bounds[2] - (int64_t)bounds[0];
+    box_h = (int64_t)bounds[3] - (int64_t)bounds[1];
+    if (box_w * 5 < (int64_t)width * 4 || box_h * 5 < (int64_t)height * 4) {
+        if (box_w < (int64_t)width) {
+            width = (int)box_w;
+        }
+        if (box_h < (int64_t)height) {
+            height = (int)box_h;
+        }
+    }
+    *out_w = width;
+    *out_h = height;
+    return true;
+}
 
 #if !defined(NK_UI_WITH_SDL)
 
@@ -65,7 +102,6 @@ void nk_ui_sdlr_get_stats(const NkUiSdlr *renderer, NkUiSdlrStats *out) {
 
 #include "nk_ui_waves.h"
 
-#include <limits.h>
 #include <math.h>
 
 #define NK_UI_SDLR_PAGE_SIZE 1024
@@ -125,6 +161,7 @@ typedef struct {
 
 struct NkUiSdlr {
     SDL_Renderer *renderer;
+    bool software;
     NkUiTextBackend text;
     int page_size;
     int max_texture_side; /* the renderer's texture limit, 0 when it names none */
@@ -450,13 +487,25 @@ static void nk_ui_sdlr_restore_clip(NkUiSdlr *r, NkUiSdlrClip *clip) {
    bounds, so neighbours still draw as one batch. */
 static bool nk_ui_sdlr_clip_command(NkUiSdlr *r, const NkUiDrawCmd *cmd) {
     SDL_Rect rect;
-    if (cmd->clip[2] <= cmd->clip[0] || cmd->clip[3] <= cmd->clip[1]) {
-        return false;
-    }
+    int x1 = cmd->clip[2];
+    int y1 = cmd->clip[3];
     rect.x = cmd->clip[0];
     rect.y = cmd->clip[1];
-    rect.w = cmd->clip[2] - cmd->clip[0];
-    rect.h = cmd->clip[3] - cmd->clip[1];
+    if ((int64_t)x1 - rect.x > INT_MAX || (int64_t)y1 - rect.y > INT_MAX) {
+        SDL_Rect view;
+        if (!SDL_GetRenderViewport(r->renderer, &view)) {
+            return false;
+        }
+        rect.x = SDL_max(rect.x, 0);
+        rect.y = SDL_max(rect.y, 0);
+        x1 = SDL_min(x1, view.w);
+        y1 = SDL_min(y1, view.h);
+    }
+    if (x1 <= rect.x || y1 <= rect.y) {
+        return false;
+    }
+    rect.w = x1 - rect.x;
+    rect.h = y1 - rect.y;
     SDL_SetRenderClipRect(r->renderer, &rect);
     return true;
 }
@@ -633,6 +682,7 @@ NkUiSdlr *nk_ui_sdlr_create(struct SDL_Renderer *renderer, const NkUiTextBackend
     NkUiSdlr *r;
     SDL_PropertiesID props;
     Sint64 max_texture;
+    const char *driver;
     if (renderer == NULL) {
         return NULL;
     }
@@ -641,6 +691,8 @@ NkUiSdlr *nk_ui_sdlr_create(struct SDL_Renderer *renderer, const NkUiTextBackend
         return NULL;
     }
     r->renderer = renderer;
+    driver = SDL_GetRendererName(renderer);
+    r->software = driver != NULL && strcmp(driver, "software") == 0;
     if (text != NULL) {
         r->text = *text;
     }
@@ -730,33 +782,125 @@ void nk_ui_sdlr_get_stats(const NkUiSdlr *r, NkUiSdlrStats *out) {
     out->atlas_glyphs = (uint32_t)r->entry_count;
 }
 
-/* The texture for an image, uploaded on first use. A full cache gives up the
-   entry drawn longest ago; one drawn in this render is never evicted, so an
+/* SDL's software renderer can scale the whole box into a temporary surface
+   before clipping it, even if only a few pixels will be visible (#3538).
+   SDL_BlitSurfaceUncheckedScaled accepts at most UINT16_MAX pixels per side.
+   For boxes that need clipping, also bound the temporary surface to 256 MiB of RGBA
+   pixels, or two viewports for targets that are already that large. Keep the
+   original SDL draw within those limits, preserving its sampling exactly.
+   A nonempty crop requests a one-to-one copy of the visible pixels instead. */
+static bool nk_ui_sdlr_texture_box(NkUiSdlr *r, const NkUiDrawCmd *cmd, SDL_Rect *crop) {
+    const int *box = cmd->bounds;
+    const int *clip = cmd->clip;
+    int64_t w = (int64_t)box[2] - box[0];
+    int64_t h = (int64_t)box[3] - box[1];
+    SDL_Rect view;
+    int x0;
+    int y0;
+    int x1;
+    int y1;
+    int64_t budget;
+    const int64_t min_budget = INT64_C(64) * 1024 * 1024;
+    *crop = (SDL_Rect){0, 0, 0, 0};
+    if (w <= 0 || h <= 0) {
+        return false;
+    }
+    if (!SDL_GetRenderViewport(r->renderer, &view) || view.w <= 0 || view.h <= 0) {
+        return true;
+    }
+    x0 = SDL_max(0, SDL_max(box[0], clip[0]));
+    y0 = SDL_max(0, SDL_max(box[1], clip[1]));
+    x1 = SDL_min(view.w, SDL_min(box[2], clip[2]));
+    y1 = SDL_min(view.h, SDL_min(box[3], clip[3]));
+    if (x1 <= x0 || y1 <= y0) {
+        return false;
+    }
+    budget = SDL_max(min_budget, 2 * (int64_t)view.w * view.h);
+    if (r->software && (w > UINT16_MAX || h > UINT16_MAX || w > budget / h)) {
+        *crop = (SDL_Rect){x0, y0, x1 - x0, y1 - y0};
+    }
+    return true;
+}
+
+static double nk_ui_sdlr_sample_coordinate(double pixel, double step, int texels) {
+    double coord = pixel * step - 0.5;
+    return SDL_clamp(coord, 0.0, (double)(texels - 1));
+}
+
+/* Sample the original box at device pixel centers. SDL's software renderer
+   truncates fractional source rects and UVs to integer texels, which changes
+   the phase when a texture is cropped. A viewport-sized texture keeps both
+   the original filter phase and the texels on both sides of each crop edge. */
+static SDL_Texture *nk_ui_sdlr_sample_texture(NkUiSdlr *r, const uint8_t *source, int w, int h,
+                                              const int box[4], const SDL_Rect *crop) {
+    double step_x = w / ((double)box[2] - box[0]);
+    double step_y = h / ((double)box[3] - box[1]);
+    SDL_Texture *texture = SDL_CreateTexture(r->renderer, SDL_PIXELFORMAT_RGBA32,
+                                             SDL_TEXTUREACCESS_STREAMING, crop->w, crop->h);
+    void *pixels;
+    int pitch;
+    if (texture == NULL) {
+        return NULL;
+    }
+    if (!SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND_PREMULTIPLIED) ||
+        !SDL_LockTexture(texture, NULL, &pixels, &pitch)) {
+        SDL_DestroyTexture(texture);
+        return NULL;
+    }
+    for (int y = 0; y < crop->h; ++y) {
+        double sy = nk_ui_sdlr_sample_coordinate(crop->y + y + 0.5 - box[1], step_y, h);
+        int y0 = (int)sy;
+        int y1 = SDL_min(y0 + 1, h - 1);
+        double fy = sy - y0;
+        const uint8_t *top = source + (size_t)y0 * (size_t)w * 4u;
+        const uint8_t *bottom = source + (size_t)y1 * (size_t)w * 4u;
+        uint8_t *out = (uint8_t *)pixels + (size_t)y * (size_t)pitch;
+        for (int x = 0; x < crop->w; ++x, out += 4) {
+            double sx = nk_ui_sdlr_sample_coordinate(crop->x + x + 0.5 - box[0], step_x, w);
+            int x0 = (int)sx * 4;
+            int x1 = SDL_min((int)sx + 1, w - 1) * 4;
+            double fx = sx - (int)sx;
+            for (int c = 0; c < 4; ++c) {
+                double a = top[x0 + c] + fx * (top[x1 + c] - top[x0 + c]);
+                double b = bottom[x0 + c] + fx * (bottom[x1 + c] - bottom[x0 + c]);
+                out[c] = (uint8_t)(a + fy * (b - a) + 0.5);
+            }
+        }
+    }
+    SDL_UnlockTexture(texture);
+    return texture;
+}
+
+/* Uncut images are uploaded on first use. A sampled crop is specific to this
+   draw and always transient. A full cache gives up the entry drawn longest ago; one drawn in this render is never evicted, so an
    image beyond that is uploaded for this draw only (*transient is set). */
 static SDL_Texture *nk_ui_sdlr_image_texture(NkUiSdlr *r, const NkUiImage *image,
-                                             int width, int height, bool *transient) {
+                                             int width, int height, const int bounds[4],
+                                             const SDL_Rect *crop, bool *transient) {
     NkUiSdlrImageEntry *slot = NULL;
     SDL_Texture *texture;
     uint8_t *shrunk = NULL;
     const uint8_t *pixels = image->rgba_pm;
     size_t i;
-    *transient = false;
-    for (i = 0; i < NK_UI_SDLR_IMAGE_CACHE; ++i) {
-        if (r->images[i].serial == image->serial && r->images[i].texture != NULL &&
-            r->images[i].width == width && r->images[i].height == height) {
-            r->images[i].last_used = r->render_count;
-            return r->images[i].texture;
+    *transient = crop->w > 0;
+    if (!*transient) {
+        for (i = 0; i < NK_UI_SDLR_IMAGE_CACHE; ++i) {
+            if (r->images[i].serial == image->serial && r->images[i].texture != NULL &&
+                r->images[i].width == width && r->images[i].height == height) {
+                r->images[i].last_used = r->render_count;
+                return r->images[i].texture;
+            }
         }
-    }
-    for (i = 0; i < NK_UI_SDLR_IMAGE_CACHE; ++i) {
-        NkUiSdlrImageEntry *entry = &r->images[i];
-        if (entry->texture == NULL) {
-            slot = entry;
-            break;
-        }
-        if (entry->last_used != r->render_count &&
-            (slot == NULL || entry->last_used < slot->last_used)) {
-            slot = entry;
+        for (i = 0; i < NK_UI_SDLR_IMAGE_CACHE; ++i) {
+            NkUiSdlrImageEntry *entry = &r->images[i];
+            if (entry->texture == NULL) {
+                slot = entry;
+                break;
+            }
+            if (entry->last_used != r->render_count &&
+                (slot == NULL || entry->last_used < slot->last_used)) {
+                slot = entry;
+            }
         }
     }
     if (width != (int)image->width || height != (int)image->height) {
@@ -768,20 +912,24 @@ static SDL_Texture *nk_ui_sdlr_image_texture(NkUiSdlr *r, const NkUiImage *image
         }
         pixels = shrunk;
     }
-    texture = SDL_CreateTexture(r->renderer, SDL_PIXELFORMAT_RGBA32,
-                                SDL_TEXTUREACCESS_STATIC, width, height);
-    if (texture == NULL) {
-        free(shrunk);
-        return NULL;
-    }
-    SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND_PREMULTIPLIED);
-    SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR);
-    if (!SDL_UpdateTexture(texture, NULL, pixels, width * 4)) {
-        SDL_DestroyTexture(texture);
-        free(shrunk);
-        return NULL;
+    if (*transient) {
+        texture = nk_ui_sdlr_sample_texture(r, pixels, width, height, bounds, crop);
+    } else {
+        texture = SDL_CreateTexture(r->renderer, SDL_PIXELFORMAT_RGBA32,
+                                    SDL_TEXTUREACCESS_STATIC, width, height);
+        if (texture != NULL) {
+            SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND_PREMULTIPLIED);
+            SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR);
+            if (!SDL_UpdateTexture(texture, NULL, pixels, width * 4)) {
+                SDL_DestroyTexture(texture);
+                texture = NULL;
+            }
+        }
     }
     free(shrunk);
+    if (texture == NULL) {
+        return NULL;
+    }
     ++r->stats.image_uploads;
     if (slot == NULL) {
         *transient = true;
@@ -802,48 +950,41 @@ static bool nk_ui_sdlr_draw_image(NkUiSdlr *r, const NkUiDrawCmd *cmd) {
     const NkUiImage *image = (const NkUiImage *)cmd->custom;
     static const int indices[6] = {0, 1, 2, 0, 2, 3};
     NkUiSdlrQuadVertex q[4];
+    SDL_Rect crop;
     SDL_Texture *texture;
     SDL_FColor color;
     bool transient = false;
     bool drawn;
-    int64_t box_w;
-    int64_t box_h;
     int width;
     int height;
+    float x0;
+    float y0;
+    float x1;
+    float y1;
     int k;
-    if (image == NULL || image->rgba_pm == NULL || image->width == 0u || image->height == 0u ||
+    if (image == NULL || image->rgba_pm == NULL ||
         image->width > (uint32_t)NK_UI_SDLR_IMAGE_MAX_SIDE ||
         image->height > (uint32_t)NK_UI_SDLR_IMAGE_MAX_SIDE ||
-        cmd->bounds[2] <= cmd->bounds[0] || cmd->bounds[3] <= cmd->bounds[1]) {
+        !nk_ui_sdlr_image_upload_size(image->width, image->height, cmd->bounds, &width, &height)) {
         return true;
     }
-    /* Shrunk by more than a quarter: upload an area-averaged copy at the drawn
-       size, so a 64 px glyph drawn at 24 px does not alias. Only a shrinking
-       axis takes the drawn size; one drawn larger keeps the image's own, so the
-       copy is never bigger than the image and the linear filter stretches it.
-       The extents are 64-bit, so a box side past INT_MAX / 5 cannot overflow. */
-    width = (int)image->width;
-    height = (int)image->height;
-    box_w = (int64_t)cmd->bounds[2] - (int64_t)cmd->bounds[0];
-    box_h = (int64_t)cmd->bounds[3] - (int64_t)cmd->bounds[1];
-    if (box_w * 5 < (int64_t)width * 4 || box_h * 5 < (int64_t)height * 4) {
-        if (box_w < (int64_t)width) {
-            width = (int)box_w;
-        }
-        if (box_h < (int64_t)height) {
-            height = (int)box_h;
-        }
+    if (!nk_ui_sdlr_texture_box(r, cmd, &crop)) {
+        return true; /* nothing of it is on the target */
     }
-    texture = nk_ui_sdlr_image_texture(r, image, width, height, &transient);
+    texture = nk_ui_sdlr_image_texture(r, image, width, height, cmd->bounds, &crop, &transient);
     if (texture == NULL) {
         ++r->stats.images_failed;
         return true; /* an image that cannot upload is left out, never fatal */
     }
+    x0 = (float)(crop.w > 0 ? crop.x : cmd->bounds[0]);
+    y0 = (float)(crop.w > 0 ? crop.y : cmd->bounds[1]);
+    x1 = (float)(crop.w > 0 ? crop.x + crop.w : cmd->bounds[2]);
+    y1 = (float)(crop.w > 0 ? crop.y + crop.h : cmd->bounds[3]);
     color = nk_ui_sdlr_color(cmd->rgba_pm);
-    q[0].x = (float)cmd->bounds[0]; q[0].y = (float)cmd->bounds[1]; q[0].u = 0.0f; q[0].v = 0.0f;
-    q[1].x = (float)cmd->bounds[2]; q[1].y = (float)cmd->bounds[1]; q[1].u = 1.0f; q[1].v = 0.0f;
-    q[2].x = (float)cmd->bounds[2]; q[2].y = (float)cmd->bounds[3]; q[2].u = 1.0f; q[2].v = 1.0f;
-    q[3].x = (float)cmd->bounds[0]; q[3].y = (float)cmd->bounds[3]; q[3].u = 0.0f; q[3].v = 1.0f;
+    q[0].x = x0; q[0].y = y0; q[0].u = 0.0f; q[0].v = 0.0f;
+    q[1].x = x1; q[1].y = y0; q[1].u = 1.0f; q[1].v = 0.0f;
+    q[2].x = x1; q[2].y = y1; q[2].u = 1.0f; q[2].v = 1.0f;
+    q[3].x = x0; q[3].y = y1; q[3].u = 0.0f; q[3].v = 1.0f;
     for (k = 0; k < 4; ++k) {
         q[k].color = color;
     }
@@ -864,22 +1005,21 @@ static bool nk_ui_sdlr_draw_image(NkUiSdlr *r, const NkUiDrawCmd *cmd) {
    or palette changed, so a held-still frame costs one textured quad. */
 static bool nk_ui_sdlr_draw_waves(NkUiSdlr *r, const NkUiDrawCmd *cmd) {
     const NkUiWavesCommand *command = (const NkUiWavesCommand *)cmd->custom;
-    int bw = cmd->bounds[2] - cmd->bounds[0];
-    int bh = cmd->bounds[3] - cmd->bounds[1];
+    int64_t bw = (int64_t)cmd->bounds[2] - cmd->bounds[0];
+    int64_t bh = (int64_t)cmd->bounds[3] - cmd->bounds[1];
     int w;
     int h;
     SDL_FRect dst;
+    SDL_Rect crop;
     if (command == NULL || bw <= 0 || bh <= 0) {
         return true;
     }
-    w = (bw + NK_UI_SDLR_WAVES_DIVISOR - 1) / NK_UI_SDLR_WAVES_DIVISOR;
-    if (w > NK_UI_SDLR_WAVES_MAX_W) {
-        w = NK_UI_SDLR_WAVES_MAX_W;
+    if (!nk_ui_sdlr_texture_box(r, cmd, &crop)) {
+        return true; /* nothing of it is on the target */
     }
-    h = (int)((long long)bh * w / bw);
-    if (h > NK_UI_SDLR_WAVES_MAX_H) {
-        h = NK_UI_SDLR_WAVES_MAX_H;
-    }
+    w = (int)SDL_min((bw + NK_UI_SDLR_WAVES_DIVISOR - 1) / NK_UI_SDLR_WAVES_DIVISOR,
+                     NK_UI_SDLR_WAVES_MAX_W);
+    h = (int)SDL_min(bh * w / bw, NK_UI_SDLR_WAVES_MAX_H);
     if (r->max_texture_side > 0 && h > r->max_texture_side) {
         h = r->max_texture_side;
     }
@@ -917,11 +1057,20 @@ static bool nk_ui_sdlr_draw_waves(NkUiSdlr *r, const NkUiDrawCmd *cmd) {
         r->waves_valid = true;
         ++r->stats.waves_rendered;
     }
-    dst.x = (float)cmd->bounds[0];
-    dst.y = (float)cmd->bounds[1];
-    dst.w = (float)bw;
-    dst.h = (float)bh;
     ++r->stats.waves_drawn;
+    if (crop.w > 0) {
+        SDL_Texture *texture = nk_ui_sdlr_sample_texture(r, r->waves_pixels, w, h,
+                                                         cmd->bounds, &crop);
+        bool drawn;
+        if (texture == NULL) {
+            return false;
+        }
+        dst = (SDL_FRect){(float)crop.x, (float)crop.y, (float)crop.w, (float)crop.h};
+        drawn = SDL_RenderTexture(r->renderer, texture, NULL, &dst);
+        SDL_DestroyTexture(texture);
+        return drawn;
+    }
+    dst = (SDL_FRect){(float)cmd->bounds[0], (float)cmd->bounds[1], (float)bw, (float)bh};
     return SDL_RenderTexture(r->renderer, r->waves_texture, NULL, &dst);
 }
 

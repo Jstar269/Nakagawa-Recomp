@@ -25,6 +25,8 @@ ROOT = regen_all.ROOT
 
 class StepInventoryTests(unittest.TestCase):
     def test_outputs_are_tracked_files_owned_by_one_step(self) -> None:
+        self.assertTrue(any(step.outputs for step in regen_all.STEPS),
+                        "no generator steps declare outputs apart from the provenance refresh")
         seen: dict[str, str] = {}
         for step in (*regen_all.STEPS, regen_all.PROVENANCE):
             for output in step.outputs:
@@ -43,6 +45,8 @@ class StepInventoryTests(unittest.TestCase):
         self.assertEqual(sorted(set(seen) - set(listed)), [], "regen_all names outputs Git does not track")
 
     def test_every_step_either_runs_or_says_why_not(self) -> None:
+        self.assertTrue(any(not step.skip for step in regen_all.STEPS),
+                        "no public generators were selected for verification")
         for step in regen_all.STEPS:
             with self.subTest(step=step.name):
                 self.assertNotEqual(step.render is None, not step.skip, "a step runs, or it is skipped with a reason")
@@ -70,11 +74,12 @@ class StepInventoryTests(unittest.TestCase):
 
 class RenderTests(unittest.TestCase):
     def test_each_public_generator_reproduces_its_committed_output(self) -> None:
+        steps = [step for step in regen_all.STEPS if not step.skip]
+        self.assertTrue(steps, "no runnable generators were selected")
         with tempfile.TemporaryDirectory() as tmp:
-            for step in regen_all.STEPS:
-                if step.skip:
-                    continue
+            for step in steps:
                 with self.subTest(step=step.name):
+                    self.assertTrue(step.outputs, "runnable generator declares no committed outputs")
                     scratch = Path(tmp) / step.name.replace(" ", "_")
                     scratch.mkdir()
                     rendered = step.render(scratch)

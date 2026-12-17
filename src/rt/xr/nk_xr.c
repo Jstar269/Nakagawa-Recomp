@@ -4,7 +4,7 @@
 // OpenXR module loaded at run time; see nk_xr.h.
 
 #include "xr/nk_xr.h"
-
+#include "../../core/nk_platform.h"  /* NK_APP_NAME, NK_UPSTREAM_NAME: the identity (#3395) */
 #include <stdlib.h>
 #include <string.h>
 
@@ -269,9 +269,9 @@ NkXrRefusal nk_xr_probe(NkXrFns *f, const char *app_name, XrInstance *instance, 
     memset(&ci, 0, sizeof(ci));
     ci.type = XR_TYPE_INSTANCE_CREATE_INFO;
     nk_xr_copy_utf8(ci.applicationInfo.applicationName, sizeof(ci.applicationInfo.applicationName),
-                    app_name != NULL ? app_name : "Nakagawa Recomp");
+                    app_name != NULL ? app_name : NK_APP_NAME);
     ci.applicationInfo.applicationVersion = 1;
-    strncpy(ci.applicationInfo.engineName, "Nakagawa Recomp", XR_MAX_ENGINE_NAME_SIZE - 1);
+    strncpy(ci.applicationInfo.engineName, NK_UPSTREAM_NAME, XR_MAX_ENGINE_NAME_SIZE - 1);
     ci.applicationInfo.engineVersion = 1;
     ci.applicationInfo.apiVersion = XR_CURRENT_API_VERSION;
     ci.enabledExtensionCount = 1;

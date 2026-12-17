@@ -79,16 +79,23 @@
 
 /* Memory-allocation backend selection for the imported libavutil/mem.c.
  * Windows builds use _aligned_malloc; POSIX builds use posix_memalign. */
-#if defined(_WIN32)
+#if defined(__3DS__)
+/* devkitARM newlib exports memalign from <malloc.h>. */
+#define HAVE_ALIGNED_MALLOC 0
+#define HAVE_POSIX_MEMALIGN 0
+#define HAVE_MALLOC_H 1
+#define HAVE_MEMALIGN 1
+#elif defined(_WIN32)
 #define HAVE_ALIGNED_MALLOC 1
 #define HAVE_POSIX_MEMALIGN 0
 #define HAVE_MALLOC_H 1
+#define HAVE_MEMALIGN 0
 #else
 #define HAVE_ALIGNED_MALLOC 0
 #define HAVE_POSIX_MEMALIGN 1
 #define HAVE_MALLOC_H 0
-#endif
 #define HAVE_MEMALIGN 0
+#endif
 
 /* Feature flags the imported files test with #if but that the lines above do
  * not set (libavutil/intmath.h HAVE_FAST_CLZ, libavutil/mem.c HAVE_FAST_64BIT,

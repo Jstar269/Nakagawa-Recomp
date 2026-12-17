@@ -1827,6 +1827,17 @@ NkResult nk_xb_unpack(const char *archive_path, const char *destination_root,
         return xb_fail(error_message, error_message_size,
                        "invalid XB unpack destination");
     }
+    /* The folder is the archive's alone. A disc folder of the same name (FOO.XB.d beside
+       FOO.XB) or an earlier unpack would otherwise share it, and a member written with the
+       same name as one already there would replace it. */
+    if (nk_platform_dir_exists(destination_root) || nk_platform_file_exists(destination_root)) {
+        const char *folder = destination_root + strlen(destination_root);
+        while (folder > destination_root && folder[-1] != '/' && folder[-1] != '\\') folder--;
+        xb_error(error_message, error_message_size,
+                 "the archive's unpack folder %s already exists, so nothing was unpacked "
+                 "into it", folder);
+        return NK_ERROR_ALREADY_EXISTS;
+    }
     if (!nk_platform_mkdir_p_private(destination_root)) {
         if (nk_platform_path_exceeds_limit(destination_root, true)) {
             xb_error(error_message, error_message_size,

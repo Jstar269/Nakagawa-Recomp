@@ -6,6 +6,7 @@
 #include "cheat_db.h"
 #include "nk_cheats.h"
 #include "nk_json.h"
+#include "nk_launch.h"
 #include "nk_platform.h"
 #include "nk_shared_helpers.h"
 
@@ -534,4 +535,146 @@ NkCheatDbStatus nk_cheat_db_import_file(const char *source_path, const char *des
     }
     free(body);
     return status;
+}
+
+/* ---- The Cheats panel (cheat_db.h) --------------------------------------------------------- */
+
+/* The memory a listed cheat is checked against: a PSP's user memory, with the game's image
+ * where a PSP loads it. These are the runtime's own bounds for that layout (CHEATS_USER_END in
+ * src/rt/cheats.c); the run checks every address again against the layout it really has. */
+#define CHEAT_PANEL_USER_END 0x0C000000u
+
+/* Reads the cheat file, with the saved choices when the game has them, into panel->set. */
+static void panel_load(NkCheatPanel *panel, const char *disc_id) {
+    NkCheatConfig config;
+    unsigned char *choices = NULL;
+    size_t choices_size = 0u;
+    char error[NK_CHEATS_REASON_MAX];
+    nk_cheats_free(panel->set);
+    free(panel->on);
+    panel->set = NULL;
+    panel->on = NULL;
+    panel->count = 0u;
+    panel->chosen = false;
+    panel->problem[0] = '\0';
+    panel->has_file = panel->file[0] != '\0' && nk_platform_file_exists(panel->file);
+    if (!panel->has_file) return;
+    memset(&config, 0, sizeof(config));
+    config.disc_id = disc_id;
+    config.user_base = NK_CHEATS_ADDRESS_BASE;
+    config.user_end = CHEAT_PANEL_USER_END;
+    if (panel->choices[0] && nk_platform_file_exists(panel->choices)) {
+        if (nk_read_file_bounded(panel->choices, NK_CHEATS_MAX_CHOICES_BYTES, &choices, &choices_size) !=
+            NK_READ_FILE_OK) {
+            snprintf(panel->problem, sizeof(panel->problem),
+                     "The saved choices for this game cannot be read. A game started now applies no "
+                     "cheats. Change a cheat here to save new choices.");
+        } else {
+            config.choices = (const char *)choices;
+            config.choices_size = choices_size;
+        }
+    }
+    error[0] = '\0';
+    panel->set = nk_cheats_load_file(panel->file, &config, NULL, error, sizeof(error));
+    if (!panel->set && config.choices) {
+        /* The choices are not a text this version reads: the list is the cheat file's own, and
+           the next change here writes choices that are. */
+        snprintf(panel->problem, sizeof(panel->problem),
+                 "The saved choices for this game cannot be used (%s). A game started now applies no "
+                 "cheats. Change a cheat here to save new choices.", error);
+        config.choices = NULL;
+        config.choices_size = 0u;
+        panel->set = nk_cheats_load_file(panel->file, &config, NULL, error, sizeof(error));
+    }
+    free(choices);
+    if (!panel->set) {
+        snprintf(panel->problem, sizeof(panel->problem), "The cheat file cannot be used: %s.", error);
+        return;
+    }
+    panel->chosen = config.choices != NULL;
+    panel->count = nk_cheats_count(panel->set);
+    if (panel->count > 0u) {
+        panel->on = (uint8_t *)calloc(panel->count, 1u);
+        if (!panel->on) {
+            nk_cheats_free(panel->set);
+            panel->set = NULL;
+            panel->count = 0u;
+            snprintf(panel->problem, sizeof(panel->problem), "The cheat file cannot be used: out of memory.");
+            return;
+        }
+    }
+    for (size_t i = 0u; i < panel->count; i++) {
+        NkCheatInfo info;
+        panel->on[i] = nk_cheats_info(panel->set, i, &info) && info.state != NK_CHEAT_OFF;
+    }
+}
+
+bool nk_cheat_panel_open(NkCheatPanel *panel, const char *data_root, const char *disc_id) {
+    char database[NK_MAX_PATH];
+    if (!panel) return false;
+    memset(panel, 0, sizeof(*panel));
+    if (!nk_launch_title_cheats_file(data_root, disc_id, panel->file, sizeof(panel->file)) ||
+        !nk_launch_cheat_choices_path(data_root, disc_id, panel->choices, sizeof(panel->choices))) {
+        panel->file[0] = '\0';
+        panel->choices[0] = '\0';
+        return false;
+    }
+    panel->database = nk_cheat_db_path(data_root, database, sizeof(database)) &&
+                      strcmp(database, panel->file) == 0;
+    /* The disc ID is kept for the reloads a change makes: the reader matches _S lines by it. */
+    snprintf(panel->disc_id, sizeof(panel->disc_id), "%s", disc_id);
+    panel_load(panel, panel->disc_id);
+    return true;
+}
+
+void nk_cheat_panel_close(NkCheatPanel *panel) {
+    if (!panel) return;
+    nk_cheats_free(panel->set);
+    free(panel->on);
+    memset(panel, 0, sizeof(*panel));
+}
+
+bool nk_cheat_panel_set(NkCheatPanel *panel, size_t index, bool on, char *error, size_t error_size) {
+    NkCheatInfo info;
+    char status[160] = "";
+    char *text;
+    size_t length;
+    uint8_t was;
+    if (error && error_size > 0u) error[0] = '\0';
+    if (!panel || !panel->set || index >= panel->count || !nk_cheats_info(panel->set, index, &info)) {
+        if (error && error_size > 0u) snprintf(error, error_size, "That cheat is not in the list.");
+        return false;
+    }
+    if (on && info.refused_line != 0u && !info.over_frame_limit) {
+        if (error && error_size > 0u) {
+            snprintf(error, error_size, "This cheat cannot run: line %lu %s.", (unsigned long)info.refused_line,
+                     info.reason);
+        }
+        return false;
+    }
+    was = panel->on[index];
+    panel->on[index] = on ? 1u : 0u;
+    length = nk_cheats_choices_text(panel->set, panel->on, panel->count, NULL, 0u);
+    text = (char *)malloc(length + 1u);
+    if (!text || nk_cheats_choices_text(panel->set, panel->on, panel->count, text, length + 1u) != length ||
+        write_atomic(panel->choices, text, length, true, status, sizeof(status)) != NK_CHEAT_DB_OK) {
+        free(text);
+        panel->on[index] = was;
+        if (error && error_size > 0u) {
+            snprintf(error, error_size, "The choice could not be saved (%s).",
+                     status[0] ? status : "out of memory");
+        }
+        return false;
+    }
+    free(text);
+    panel_load(panel, panel->disc_id);
+    return true;
+}
+
+void nk_cheat_panel_counts(const NkCheatPanel *panel, uint32_t *on, uint32_t *refused) {
+    NkCheatSummary summary;
+    memset(&summary, 0, sizeof(summary));
+    if (panel && panel->set) nk_cheats_summary(panel->set, &summary);
+    if (on) *on = summary.on;
+    if (refused) *refused = summary.refused;
 }

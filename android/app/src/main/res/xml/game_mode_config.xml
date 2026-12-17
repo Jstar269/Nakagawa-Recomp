@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (C) 2026 the Nakagawa Recomp authors -->
+<!-- Game Mode (meta-data android.game_mode_config). The runtime does not read GameManager's
+     mode, so it declares neither mode. It opts out of the manufacturer's downscaling and
+     frame-rate override interventions, which have not been measured with the runtime's
+     presenter and timing. -->
+<game-mode-config xmlns:android="http://schemas.android.com/apk/res/android"
+    android:supportsBatteryGameMode="false"
+    android:supportsPerformanceGameMode="false"
+    android:allowGameDownscaling="false"
+    android:allowGameFpsOverride="false" />

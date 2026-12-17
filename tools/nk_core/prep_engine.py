@@ -5,15 +5,20 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
+import errno
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 import time
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
+import uuid
 
 from . import disc_expand_tool
 from .iso_inspect import (
@@ -199,6 +204,308 @@ class PreparationOutputError(RuntimeError):
     """Staged preparation outputs failed validation before atomic promotion."""
 
 
+class PreparationBusyError(RuntimeError):
+    """Another preparation already holds this title's filesystem transaction."""
+
+
+class PreparationRecoveryError(RuntimeError):
+    """An interrupted preparation needs attention before another can proceed."""
+
+
+def _plain_directory_present(path: Path) -> bool:
+    """Check without following a link, including a dangling link or Windows junction."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(mode) or getattr(path, "is_junction", lambda: False)():
+        raise PreparationRecoveryError(
+            f"The preparation folder {path.name} is not a plain directory. "
+            "Keep it and move it aside before running preparation again."
+        )
+    return True
+
+
+def _windows_delete_keeping_attributes(path: str) -> None:
+    """Delete one name on Windows even when it is read-only, changing nothing else.
+
+    A staged ``disc/game.iso`` is a hard link to the user's own image and shares
+    its attributes, so clearing the read-only attribute to delete the link would
+    change the user's file. This request removes only the one name and leaves the
+    attribute alone. The handle is opened on the entry itself, never through a
+    link.
+    """
+    if sys.platform != "win32":
+        raise OSError(errno.ENOSYS, "this delete request exists only on Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    class _DispositionInfoEx(ctypes.Structure):
+        _fields_ = [("Flags", wintypes.DWORD)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.SetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+    ]
+    kernel32.SetFileInformationByHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    delete_access = 0x00010000
+    share_all = 0x1 | 0x2 | 0x4
+    open_existing = 3
+    # FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS (the latter opens a folder).
+    open_flags = 0x00200000 | 0x02000000
+    handle = kernel32.CreateFileW(
+        os.fspath(path), delete_access, share_all, None, open_existing, open_flags, None
+    )
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        # FILE_DISPOSITION_FLAG_DELETE | _POSIX_SEMANTICS | _IGNORE_READONLY_ATTRIBUTE
+        info = _DispositionInfoEx(0x1 | 0x2 | 0x10)
+        file_disposition_info_ex = 21
+        if not kernel32.SetFileInformationByHandle(
+            handle, file_disposition_info_ex, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _remove_read_only_entry(function: Callable[..., object], path: str, exc: BaseException) -> None:
+    """``shutil.rmtree`` error hook: remove a read-only file or folder on Windows.
+
+    Windows refuses to delete a name whose read-only attribute is set, and a
+    hard-linked ``disc/game.iso`` carries the attribute of the user's image.
+    Every other refusal is raised again, so the caller reports it by name.
+    """
+    if sys.platform != "win32" or not isinstance(exc, PermissionError):
+        raise exc
+    try:
+        info = os.lstat(path)
+    except OSError:
+        raise exc from None
+    plain_file = stat.S_ISREG(info.st_mode)
+    plain_folder = (
+        function is os.rmdir and stat.S_ISDIR(info.st_mode) and not os.path.isjunction(path)
+    )
+    if not (plain_file or plain_folder) or not info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY:
+        raise exc
+    try:
+        _windows_delete_keeping_attributes(path)
+        return
+    except OSError as request_exc:
+        # An older system or another filesystem may not offer that request.
+        if plain_file and info.st_nlink > 1:
+            # The attribute belongs to every name of the file, the user's image
+            # included. Report it instead of changing a file outside this folder.
+            raise PermissionError(
+                errno.EACCES,
+                "the file is read-only and shares its data with a file outside this folder "
+                "(a hard link), and it could not be deleted without changing that file "
+                f"({request_exc}). Clear the read-only attribute of the disc image, or "
+                "delete the folder yourself",
+                os.fspath(path),
+            ) from request_exc
+    # Only this folder names the entry, so its attribute is this folder's to change.
+    # If the plain delete below is refused too, that refusal is the one reported.
+    os.chmod(path, stat.S_IWRITE | stat.S_IREAD, follow_symlinks=False)
+    if plain_file:
+        os.unlink(path)
+    else:
+        os.rmdir(path)
+
+
+def _remove_tree(path: Path) -> None:
+    """Remove one title-owned tree. Never follows a link or junction out of it."""
+    shutil.rmtree(path, onexc=_remove_read_only_entry)
+
+
+def _remove_title_folder(
+    path: Path,
+    emit: Callable[..., None],
+    *,
+    stage: PrepStage = PrepStage.EXTRACTING_CONTAINERS,
+    label: str = "interrupted preparation folder",
+    context: str = "",
+) -> None:
+    """Remove one checked title-owned folder, naming a partial cleanup failure."""
+    _plain_directory_present(path)
+    emit(stage, f"Removing {label}", current_item=path.name, cancellable=False)
+    try:
+        _remove_tree(path)
+    except OSError as exc:
+        raise PreparationRecoveryError(
+            f"{context}Could not remove {path.name}: {exc}. Keep the remaining folders, "
+            "resolve the error and run preparation again."
+        ) from exc
+    emit(stage, f"Removed {label}", current_item=path.name, cancellable=False)
+
+
+def _recover_interrupted_preparation(
+    games_root: Path,
+    disc_id: str,
+    emit: Callable[..., None],
+    incomplete_reason: Callable[[Path], Optional[str]],
+) -> list[Path]:
+    """Recover under the title lock, before a new staging tree is created.
+
+    The lock now spans staging as well as promotion: an unlocked title cannot
+    have a live staging tree from another current preparer. Only the immediate
+    children named by this Python route are candidates, never the native
+    stager's ``.staging_<disc>`` or another title's folders. Timestamp-only
+    retirees from before the unique retirement suffix are also recoverable.
+
+    A retired folder can hold the user's previous install. It is deleted only
+    while the title folder passes the output check (``incomplete_reason`` returns
+    ``None``). Otherwise it is kept, named, and returned so the caller can remove
+    it once a new, checked install is in place.
+    """
+    target = games_root / disc_id
+    installed = _plain_directory_present(target)
+    retired_pattern = re.compile(rf"{re.escape(disc_id)}\.retired-[0-9]+(?:-[0-9a-f]{{8}})?")
+    staging_pattern = re.compile(rf"\.staging_{re.escape(disc_id)}_[a-z0-9_]+")
+    entries = sorted(games_root.iterdir())
+    retired = [path for path in entries if retired_pattern.fullmatch(path.name)]
+    staging = [path for path in entries if staging_pattern.fullmatch(path.name)]
+    # Inspect the whole candidate set before changing any of it. A linked or
+    # unexpected entry must not turn recovery into deletion outside this root.
+    for path in retired + staging:
+        _plain_directory_present(path)
+    if not installed and len(retired) > 1:
+        names = ", ".join(path.name for path in retired)
+        raise PreparationRecoveryError(
+            f"There is no installed {disc_id}, and more than one retired folder remains: "
+            f"{names}. Nothing was removed. Keep these folders and choose which one "
+            "to restore before preparing again."
+        )
+    if not installed and retired:
+        previous = retired.pop()
+        emit(PrepStage.EXTRACTING_CONTAINERS, "Restoring interrupted preparation",
+             current_item=previous.name, message=f"Restoring it to {disc_id}.",
+             cancellable=False)
+        try:
+            previous.rename(target)
+        except OSError as exc:
+            raise PreparationRecoveryError(
+                f"Could not restore {previous.name} to {disc_id}: {exc}. "
+                "Keep the remaining folders, resolve the error and run preparation again."
+            ) from exc
+        emit(PrepStage.EXTRACTING_CONTAINERS, "Restored interrupted preparation",
+             current_item=previous.name, message=f"The previous install is back at {disc_id}.",
+             cancellable=False)
+    # Restore first. If cleanup, staging, validation or cancellation then fails,
+    # the previous install is already back at the normal title path. An abandoned
+    # staging folder never held an install, so it goes whatever the title folder is.
+    for path in staging:
+        _remove_title_folder(path, emit)
+    if not retired:
+        return []
+    reason = incomplete_reason(target)
+    if reason is not None:
+        for path in retired:
+            emit(PrepStage.EXTRACTING_CONTAINERS, "Keeping retired folder",
+                 current_item=path.name,
+                 message=(f"{disc_id} is not a complete install ({reason}), so {path.name} "
+                          "is kept until a new install is in place."),
+                 severity=EventSeverity.WARN, cancellable=False)
+        return retired
+    for path in retired:
+        _remove_title_folder(path, emit)
+    return []
+
+
+def _reported_install_folder(requested_root: Path, games_root: Path, disc_id: str) -> Path:
+    """The folder a successful preparation reports for ``disc_id``.
+
+    The whole transaction ran in ``games_root``, the games folder resolved once at
+    the start. The caller's own spelling (``requested_root``, possibly a link or
+    junction) is reported only while it still reaches that very install, so a
+    caller that kept it sees nothing change. If the link was pointed elsewhere
+    meanwhile, or its target is gone, the real folder is reported instead.
+
+    The chosen folder and its manifest are checked before they are returned. If
+    either is missing (the install was removed or moved after promotion), this
+    raises ``PreparationOutputError`` so the caller gets the named failure rather
+    than a success that points at nothing.
+    """
+    real = games_root / disc_id
+    named = requested_root / disc_id
+    chosen = real
+    try:
+        if os.path.samefile(named, real):
+            chosen = named
+    except OSError:
+        pass
+    if not chosen.is_dir() or not (chosen / "manifest.json").is_file():
+        raise PreparationOutputError(
+            f"The new {disc_id} install is no longer at its folder (its folder or manifest "
+            "is missing), so no ready result is reported. Run preparation again."
+        )
+    return chosen
+
+
+@contextmanager
+def _promotion_lock(games_root: Path, disc_id: str) -> Iterator[Path]:
+    """Hold a non-blocking OS-level promotion lock for ``disc_id`` in ``games_root``.
+
+    The lock file is left in place on release so another writer cannot lock a
+    newly created file while a holder still owns the old one; the OS releases
+    the lock automatically if the holding process terminates unexpectedly.
+    """
+    lock_path = games_root / f".promote_{disc_id}.lock"
+    if lock_path.is_symlink() or getattr(lock_path, "is_junction", lambda: False)():
+        raise ValueError(
+            f"The promotion lock file for {disc_id} is a link; refusing to follow it."
+        )
+    with lock_path.open("a+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        if sys.platform == "win32":
+            import msvcrt
+
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise PreparationBusyError(
+                        f"Another preparation is already setting up files for {disc_id}. Try again when it finishes."
+                    ) from exc
+                raise
+            try:
+                yield lock_path
+            finally:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise PreparationBusyError(
+                        f"Another preparation is already setting up files for {disc_id}. Try again when it finishes."
+                    ) from exc
+                raise
+            try:
+                yield lock_path
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 #: The file in the per-title folder that records which build of the executable
 #: was imported and what that means for it (#2140).
 BUILD_RECORD_NAME = "build.json"
@@ -280,9 +587,25 @@ def _unlisted_build_message(profile: TitleProfile, build: dict) -> str:
 def _write_build_record(directory: Path, build: dict) -> None:
     """Write the per-title build record atomically."""
     target = directory / BUILD_RECORD_NAME
-    temporary = directory / (BUILD_RECORD_NAME + ".tmp")
-    temporary.write_text(json.dumps(build, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(temporary, target)
+    payload = json.dumps(build, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        dir=directory, prefix=f"{BUILD_RECORD_NAME}.", suffix=".tmp"
+    )
+    temporary = Path(tmp_name)
+    try:
+        try:
+            stream = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 class PreparationEngine:
@@ -340,8 +663,11 @@ class PreparationEngine:
         try:
             with open(manifest_path, "r", encoding="utf-8") as f:
                 staged = json.load(f)
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
+            # ValueError covers both malformed JSON and bytes that are not UTF-8.
             raise PreparationOutputError(f"staged manifest is unreadable: {exc}") from exc
+        if not isinstance(staged, dict):
+            raise PreparationOutputError("staged manifest is not a JSON object")
 
         if staged.get("schema_version") != MANIFEST_SCHEMA_VERSION:
             raise PreparationOutputError("staged manifest schema_version mismatch")
@@ -369,11 +695,16 @@ class PreparationEngine:
         destination_root: Optional[Path],
         emit: Callable[..., None],
         start_time: float,
+        build: dict,
     ) -> PreparationResult:
         def refuse(code: str, message: str) -> PreparationResult:
             emit(PrepStage.FAILED, message, severity=EventSeverity.ERROR)
             return PreparationResult(
-                success=False, disc_id=disc_id, error_code=code, error_message=message
+                success=False,
+                disc_id=disc_id,
+                error_code=code,
+                error_message=message,
+                build=build,
             )
 
         if self.native_stager is None:
@@ -404,6 +735,15 @@ class PreparationEngine:
                  cancellable=False)
 
         result = self.native_stager(iso, disc_id, on_progress)
+        result.build = build
+        if result.success and result.prepared_root is not None and result.prepared_root.is_dir():
+            # The lock sits beside the folder the record is written in; in the standard layout that is the games
+            # root, the same lock file stage 5 takes.
+            try:
+                with _promotion_lock(result.prepared_root.parent, disc_id):
+                    _write_build_record(result.prepared_root, build)
+            except PreparationBusyError as exc:
+                return refuse("PREPARATION_BUSY", str(exc))
         result.elapsed_ms = int((time.monotonic() - start_time) * 1000)
         if result.success:
             emit(PrepStage.READY, "The game's files are in place.", completed=100,
@@ -453,7 +793,25 @@ class PreparationEngine:
                 on_progress(event)
 
         staging_dir: Optional[Path] = None
+        transaction = ExitStack()
         disc_id = "UNKNOWN"
+
+        def discard_staging() -> str:
+            """Remove this run's unpromoted staging folder; say so when it stays."""
+            if staging_dir is None or not staging_dir.exists():
+                return ""
+            try:
+                _remove_tree(staging_dir)
+            except OSError as exc:
+                note = (
+                    f" The staging folder {staging_dir.name} could not be removed ({exc}); "
+                    "the next preparation removes it or names it again."
+                )
+                emit(PrepStage.FAILED, "Staging folder left in place",
+                     current_item=staging_dir.name, message=note.strip(),
+                     severity=EventSeverity.WARN, cancellable=False)
+                return note
+            return ""
         try:
             # Stage 1: Inspect ISO
             emit(PrepStage.INSPECTING_ISO, "Inspecting disc image", completed=0, total=100)
@@ -558,16 +916,11 @@ class PreparationEngine:
             # native staging transaction, never by a Python copy of it. Without
             # a stager the route refuses before any filesystem mutation.
             if profile.archive_format not in SUPPORTED_ARCHIVE_FORMATS:
-                staged = self._prepare_with_native_staging(
-                    iso, disc_id, profile, destination_root, emit, start_time
+                return self._prepare_with_native_staging(
+                    iso, disc_id, profile, destination_root, emit, start_time, build
                 )
-                staged.build = build
-                if staged.success and staged.prepared_root is not None and staged.prepared_root.is_dir():
-                    _write_build_record(staged.prepared_root, build)
-                return staged
 
-            games_root = destination_root or (self.base_dir / "games")
-            target_dir = games_root / disc_id
+            requested_root = destination_root or (self.base_dir / "games")
 
             # A one-second timestamp is not a unique name. Two preparations of
             # the same disc started within the same second computed the same
@@ -575,7 +928,29 @@ class PreparationEngine:
             # staging tree before both interleaved writes into it. mkdtemp
             # creates the directory atomically and fails rather than colliding,
             # so concurrent preparations cannot share one.
-            games_root.mkdir(parents=True, exist_ok=True)
+            requested_root.mkdir(parents=True, exist_ok=True)
+            # The games folder itself may be a link or junction (a library kept on
+            # another drive). Resolve it once: the lock, recovery and every rename
+            # and removal below then work in that one real folder, whatever happens
+            # to the link meanwhile. Links inside it are still refused.
+            games_root = requested_root.resolve(strict=True)
+            target_dir = games_root / disc_id
+
+            def incomplete_reason(folder: Path) -> Optional[str]:
+                """Why ``folder`` is not a complete install of this disc, or ``None``."""
+                try:
+                    self._validate_staged_outputs(folder, iso, profile, disc_id)
+                except PreparationOutputError as exc:
+                    return str(exc)
+                return None
+
+            # Recovery must not mistake another run's live staging for leftovers.
+            # Keep this lock through staging, promotion and exception cleanup; the
+            # OS releases it even when the preparer is killed (#3778).
+            transaction.enter_context(_promotion_lock(games_root, disc_id))
+            kept_retired = _recover_interrupted_preparation(
+                games_root, disc_id, emit, incomplete_reason
+            )
             staging_dir = Path(
                 tempfile.mkdtemp(prefix=f".staging_{disc_id}_", dir=games_root)
             )
@@ -636,69 +1011,123 @@ class PreparationEngine:
 
             cancel_token.check()
 
-            # Stage 5: Atomic Promotion
+            # Stage 5: Atomic Promotion (still holding the title lock).
             emit(PrepStage.READY, "Promoting staged game data", completed=5, total=5)
-            # Keep any previous preparation until the new one is in place.
-            # Deleting it first meant a failed or partial rename left the user
-            # with neither the working install nor the new one -- and the outer
-            # handler then removed the staging tree too. Moving it aside keeps
-            # a rollback available for the one operation that can still fail.
-            retired_dir = None
+            # Keep any previous preparation until the new one is in place. A
+            # failed rename rolls back now; a killed process is recovered by the
+            # next run before it stages anything.
+            retired_dir: Optional[Path] = None
             if target_dir.exists():
-                retired_dir = target_dir.with_name(target_dir.name + ".retired-" + str(int(time.time())))
+                retired_dir = target_dir.with_name(
+                    f"{target_dir.name}.retired-{int(time.time())}-{uuid.uuid4().hex[:8]}"
+                )
                 target_dir.rename(retired_dir)
             try:
                 staging_dir.rename(target_dir)
-            except OSError:
-                # Promotion failed: restore what the user already had rather
-                # than leaving the title with nothing.
-                if retired_dir is not None and not target_dir.exists():
+            except OSError as exc:
+                if retired_dir is None:
+                    raise
+                if os.path.lexists(target_dir):
+                    raise PreparationRecoveryError(
+                        f"Could not move the new files into {disc_id}: {exc}. Something else "
+                        f"created {disc_id} meanwhile, so the previous install was not moved "
+                        f"back: it is kept in {retired_dir.name}. Nothing was removed. Check "
+                        f"the folder {disc_id}, then run preparation again."
+                    ) from exc
+                try:
                     retired_dir.rename(target_dir)
+                except OSError as rollback_exc:
+                    raise PreparationRecoveryError(
+                        f"Could not move the new files into {disc_id} ({exc}), and the "
+                        f"previous install could not be moved back from {retired_dir.name} "
+                        f"({rollback_exc}). It is kept there, and nothing was removed. "
+                        "Resolve the error and run preparation again to restore it."
+                    ) from rollback_exc
                 raise
-            if retired_dir is not None:
-                shutil.rmtree(retired_dir, ignore_errors=True)
-
-            final_manifest = target_dir / "manifest.json"
-            elapsed_ms = int((time.monotonic() - start_time) * 1000)
+            # A retired folder is deleted only here and in recovery, and only while
+            # the title folder passes the output check.
+            leftovers = kept_retired + ([retired_dir] if retired_dir is not None else [])
+            if leftovers:
+                reason = incomplete_reason(target_dir)
+                if reason is not None:
+                    names = ", ".join(path.name for path in leftovers)
+                    raise PreparationRecoveryError(
+                        f"The new {disc_id} folder did not pass the output check after it "
+                        f"was moved into place ({reason}). Nothing was removed: {names} "
+                        "is kept. Resolve the error and run preparation again."
+                    )
+                in_place = f"The new {disc_id} install is in place. "
+                for path in kept_retired:
+                    _remove_title_folder(path, emit, stage=PrepStage.READY, context=in_place)
+                if retired_dir is not None:
+                    _remove_title_folder(
+                        retired_dir, emit, stage=PrepStage.READY,
+                        label="replaced install folder", context=in_place,
+                    )
 
             emit(PrepStage.READY, "Preparation complete! Ready to play.", completed=5, total=5)
+
+            # Decided last, after the completion callback and every other step
+            # that can change where the install is reachable, and verified: a
+            # path that does not exist is never reported as a success.
+            installed_root = _reported_install_folder(requested_root, games_root, disc_id)
+            final_manifest = installed_root / "manifest.json"
+            elapsed_ms = int((time.monotonic() - start_time) * 1000)
 
             return PreparationResult(
                 success=True,
                 disc_id=disc_id,
-                prepared_root=target_dir,
+                # The caller's spelling while it still reaches this install, else the real folder.
+                prepared_root=installed_root,
                 manifest_path=final_manifest,
                 elapsed_ms=elapsed_ms,
                 build=build,
             )
 
         except InterruptedError:
-            if staging_dir and staging_dir.exists():
-                shutil.rmtree(staging_dir, ignore_errors=True)
+            leftover = discard_staging()
             emit(PrepStage.CANCELLED, "Preparation cancelled by user", severity=EventSeverity.WARN)
             return PreparationResult(
                 success=False,
                 disc_id=disc_id,
                 error_code="PREPARATION_CANCELLED",
-                error_message="Preparation was cancelled by user.",
+                error_message="Preparation was cancelled by user." + leftover,
+            )
+        except PreparationBusyError as exc:
+            leftover = discard_staging()
+            emit(PrepStage.FAILED, str(exc), severity=EventSeverity.ERROR)
+            return PreparationResult(
+                success=False,
+                disc_id=disc_id,
+                error_code="PREPARATION_BUSY",
+                error_message=str(exc) + leftover,
+            )
+        except PreparationRecoveryError as exc:
+            leftover = discard_staging()
+            emit(PrepStage.FAILED, str(exc), severity=EventSeverity.ERROR)
+            return PreparationResult(
+                success=False,
+                disc_id=disc_id,
+                error_code="PREPARATION_RECOVERY_REQUIRED",
+                error_message=str(exc) + leftover,
             )
         except PreparationOutputError as exc:
-            if staging_dir and staging_dir.exists():
-                shutil.rmtree(staging_dir, ignore_errors=True)
+            leftover = discard_staging()
             emit(PrepStage.FAILED, f"Preparation failed: {exc}", severity=EventSeverity.ERROR)
             return PreparationResult(
                 success=False,
                 disc_id=disc_id,
                 error_code="PREPARATION_OUTPUT_INVALID",
-                error_message=str(exc),
+                error_message=str(exc) + leftover,
             )
         except Exception as exc:
-            if staging_dir and staging_dir.exists():
-                shutil.rmtree(staging_dir, ignore_errors=True)
+            leftover = discard_staging()
             emit(PrepStage.FAILED, f"Preparation failed: {exc}", severity=EventSeverity.ERROR)
             return PreparationResult(
                 success=False,
                 disc_id=disc_id,
                 error_code="PREPARATION_FAILED",
-                error_message=str(exc),
+                error_message=str(exc) + leftover,
             )
+        finally:
+            transaction.close()

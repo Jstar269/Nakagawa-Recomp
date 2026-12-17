@@ -59,6 +59,7 @@
 #define LIBRARY_ID_FIND_FIELD LIBRARY_ID(0x000091u)
 #define LIBRARY_ID_FIND_BOX LIBRARY_ID(0x000191u)
 #define LIBRARY_ID_FIND_TEXT LIBRARY_ID(0x000092u)
+#define LIBRARY_ID_FIND_NOTE LIBRARY_ID(0x000093u) /* a paste that left something out */
 #define LIBRARY_ID_FIND_ROW_BASE LIBRARY_ID(0x0000A0u)
 #define LIBRARY_ID_FIND_ROW_BASE_SPAN 0x10u
 #define LIBRARY_ID_NO_MATCH LIBRARY_ID(0x0000B0u)
@@ -237,6 +238,18 @@ size_t player_ui_library_demo_count(const PlayerUiTitle *titles, size_t count) {
     return demos;
 }
 
+bool player_ui_library_right_edge(const NkUi *ui, float *right) {
+    static const NkUiId parts[] = {LIBRARY_ID_ROOT, LIBRARY_ID_BODY, LIBRARY_ID_EMPTY};
+    bool found = false;
+    for (size_t i = 0u; i < sizeof(parts) / sizeof(parts[0]); ++i) {
+        NkUiRect rect;
+        if (!nk_ui_element_rect(ui, parts[i], &rect)) continue;
+        if (!found || rect.x + rect.w > *right) *right = rect.x + rect.w;
+        found = true;
+    }
+    return found;
+}
+
 size_t player_ui_library_grid_count(const PlayerUiLibraryModel *model) {
     if (model == NULL || model->titles == NULL) return 0u;
     if (model->grid != NULL) return model->grid_count;
@@ -354,6 +367,14 @@ static PlayerUiAction library_find_box(NkUi *ui, const PlayerUiLibraryModel *mod
             nk_ui_end_container(ui);
         }
     }
+    if (model->find_paste != UI_KEYBOARD_PASTE_WHOLE) {
+        /* A paste that was cut or refused says so (#4542), until the next edit. */
+        nk_ui_text_role(ui, LIBRARY_ID_FIND_NOTE,
+                        model->find_paste == UI_KEYBOARD_PASTE_PART
+                            ? NK_UI_STR(SHARED_KEYBOARD_PASTE_PART)
+                            : NK_UI_STR(SHARED_KEYBOARD_PASTE_NOTHING),
+                        NK_UI_TYPE_CAPTION, theme->warning);
+    }
     if (model->find_keyboard != NULL) {
         UiKeyboardView view;
         memset(&view, 0, sizeof(view));
@@ -373,6 +394,10 @@ static PlayerUiAction library_find_box(NkUi *ui, const PlayerUiLibraryModel *mod
             break;
         case UI_KEYBOARD_CANCEL:
             result = action(PLAYER_UI_ACTION_FIND_KEY, PLAYER_UI_FIND_CANCEL,
+                            PLAYER_UI_PRIMARY_NONE);
+            break;
+        case UI_KEYBOARD_PASTE:
+            result = action(PLAYER_UI_ACTION_FIND_KEY, PLAYER_UI_FIND_PASTE,
                             PLAYER_UI_PRIMARY_NONE);
             break;
         default:
@@ -519,8 +544,25 @@ static bool library_demo_card(NkUi *ui, NkUiId id, const PlayerUiTitle *title, f
             } else {
                 (void)snprintf(meta, sizeof(meta), NK_UI_STR(LIBRARY_STATUS_FORMAT), status_word);
             }
-            nk_ui_text_role(ui, nk_ui_child_id(id, 5u), meta, NK_UI_TYPE_LABEL_S,
-                            title->status_rgba != 0u ? title->status_rgba : theme->muted);
+            if (title->render_notice != NULL && title->render_notice[0] != '\0') {
+                /* The latest launch left a render notice (#2151): its status line also names
+                   a GRAPHICS NOTE, a word in the render notice's brand blue, and the title
+                   page holds the full text. The line keeps its height, so the card keeps
+                   its size. */
+                NkUiLayout line = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
+                                              NK_UI_SPACE_2);
+                if (nk_ui_begin_container(ui, nk_ui_child_id(id, 7u), &line, NULL)) {
+                    nk_ui_text_role(ui, nk_ui_child_id(id, 5u), meta, NK_UI_TYPE_LABEL_S,
+                                    title->status_rgba != 0u ? title->status_rgba : theme->muted);
+                    nk_ui_text_role(ui, nk_ui_child_id(id, 6u),
+                                    nk_ui_caps(ui, NK_UI_STR(LIBRARY_GRAPHICS_NOTE)),
+                                    NK_UI_TYPE_LABEL_S, theme->accent_dark);
+                    nk_ui_end_container(ui);
+                }
+            } else {
+                nk_ui_text_role(ui, nk_ui_child_id(id, 5u), meta, NK_UI_TYPE_LABEL_S,
+                                title->status_rgba != 0u ? title->status_rgba : theme->muted);
+            }
             nk_ui_end_container(ui);
         }
     }
@@ -859,8 +901,13 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
            empty library without a word: the notice says why no games are listed. */
         bool has_notice = model->library_notice != NULL && model->library_notice[0] != '\0';
         if (has_notice) {
-            nk_ui_text_role(ui, LIBRARY_ID_NOTICE, model->library_notice, NK_UI_TYPE_BODY,
-                            theme->warning);
+            /* A file name in it may have no space to wrap at (a dragged file the command line
+               named), so a word wider than the page breaks rather than widen the page. */
+            NkUiTextStyle notice = nk_ui_type(NK_UI_TYPE_BODY, theme->warning);
+            nk_ui_text(ui, LIBRARY_ID_NOTICE,
+                       nk_ui_text_break(ui, model->library_notice, &notice,
+                                        width - 2.0f * gutter),
+                       &notice);
         }
 
         if (model->find_open) {
@@ -924,6 +971,11 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                                 ? NK_UI_STR(LIBRARY_SHOWCASE_BADGE) : title->badge;
                             /* Enhanced or Ace is in effect for the title (#2055). */
                             tile.badge_right = title->play_badge;
+                            /* The latest launch left a render notice (#2151): a badge names
+                               it, and the title page holds the full text. */
+                            if (title->render_notice != NULL && title->render_notice[0] != '\0') {
+                                tile.note_badge = NK_UI_STR(LIBRARY_GRAPHICS_NOTE);
+                            }
                             tile.art = title->cover != NULL ? NK_UI_ART_NONE
                                                             : (NkUiArtKind)title->art_kind;
                             tile.icon = title->cover != NULL ? title->cover : title->icon;

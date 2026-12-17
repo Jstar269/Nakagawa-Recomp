@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from typing import Any
 from unittest import mock
@@ -20,6 +21,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
+import build_profile
 import publication_policy
 import publish_audit
 import nk_cli
@@ -390,6 +392,89 @@ class PackageCacheTests(unittest.TestCase):
         self.assertTrue(compatible.generated_c_reusable)
         self.assertIn("aot:runtime_abi_epoch", compatible.reasons)
 
+    def test_a_host_key_is_unchanged_without_an_android_sdl3_library(self) -> None:
+        """#3967: the SDL3 component is added only for an Android build, so a host key keeps
+        its components and both digests byte for byte. The digests are pinned from the key
+        before #3967, with the epochs given so that a later epoch bump does not move them."""
+        values: dict[str, Any] = {
+            "input_hashes": self.inputs,
+            "title_input_identity": None,
+            "codegen_options": {"profile": "none", "funcs_per_chunk": 2000},
+            "analyzer_sha256": "3" * 64,
+            "codegen_sha256": "4" * 64,
+            "compiler": "gcc:test",
+            "target": "x86_64-test",
+            "runtime_source_digest": "5" * 64,
+            "compile_flags": "-O0",
+            "link_flags": "-lm",
+            "analyzer_codegen_epoch": "analyzer-codegen-v1",
+            "generated_code_abi_epoch": 3,
+            "runtime_abi_epoch": 2,
+        }
+        key = package_cache.build_cache_key(**values)
+        self.assertEqual(key["aot"]["digest"],
+                         "37eeb1f45616bb77b668e532d5fd5059c9aea0aa27ffd8bd6d4ff0cce066c384")
+        self.assertEqual(key["native"]["digest"],
+                         "ff945bb764288a822a7861b8383306081125524aaca70ea533039b7f8594b5b3")
+        self.assertEqual(sorted(key["native"]["components"]), [
+            "compile_flags", "compiler_identity", "compiler_target", "generated_code_digest",
+            "link_flags", "runtime_abi_epoch", "runtime_source_digest",
+        ])
+        self.assertEqual(package_cache.build_cache_key(**values, sdl3_library_sha256=None), key)
+
+    def test_the_android_sdl3_library_is_a_native_component(self) -> None:
+        """#3967: an Android package links the APK's libSDL3.so, so another library relinks
+        it (generated C is reused), and an Android key from before the component is never
+        reused."""
+        libraries = []
+        for name, data in (("first", b"\x7fELF synthetic SDL3 one"),
+                           ("second", b"\x7fELF synthetic SDL3 two")):
+            folder = self.root / name
+            folder.mkdir()
+            (folder / "libSDL3.so").write_bytes(data)
+            libraries.append(folder)
+        digests = [
+            package_cache.android_sdl3_library_sha256(
+                {"ANDROID_SDL3_LIBDIR": str(folder)}, target="android")
+            for folder in libraries
+        ]
+        self.assertEqual(digests, [package_cache.sha256_file(folder / "libSDL3.so")
+                                   for folder in libraries])
+        # A host build links no APK library, whatever the environment names.
+        self.assertIsNone(package_cache.android_sdl3_library_sha256(
+            {"ANDROID_SDL3_LIBDIR": str(libraries[0])}, target="host"))
+        for environment in ({}, {"ANDROID_SDL3_LIBDIR": ""},
+                            {"ANDROID_SDL3_LIBDIR": str(self.root / "no-such-folder")}):
+            with self.subTest(environment=environment), \
+                    self.assertRaisesRegex(package_cache.PackageCacheError, "ANDROID_SDL3_LIBDIR"):
+                package_cache.android_sdl3_library_sha256(environment, target="android")
+
+        android = "aarch64-unknown-linux-android29"
+        first = self.key(target=android, sdl3_library_sha256=digests[0])
+        second = self.key(target=android, sdl3_library_sha256=digests[1])
+        self.assertEqual(first["native"]["components"]["sdl3_library_sha256"], digests[0])
+        self.assertEqual(first["aot"], second["aot"])
+        self.assertNotEqual(first["native"]["digest"], second["native"]["digest"])
+        self.assertEqual(package_cache.compare_cache_keys(first, first).action, "reuse")
+        changed = package_cache.compare_cache_keys(first, second)
+        self.assertEqual(changed.action, "native-recompile")
+        self.assertTrue(changed.generated_c_reusable)
+        self.assertEqual(changed.reasons, ("native:sdl3_library_sha256",))
+        # An Android package built before the component names no library: it is relinked.
+        older = self.key(target=android)
+        self.assertNotIn("sdl3_library_sha256", older["native"]["components"])
+        for previous, current in ((older, first), (first, older)):
+            decision = package_cache.compare_cache_keys(previous, current)
+            self.assertEqual(decision.action, "native-recompile")
+            self.assertEqual(decision.reasons, ("native:sdl3_library_sha256",))
+        # Two host keys carry no component and are still reused.
+        self.assertNotIn("sdl3_library_sha256", self.key()["native"]["components"])
+        self.assertEqual(package_cache.compare_cache_keys(self.key(), self.key()).action, "reuse")
+        for malformed in ("", "A" * 64, "a" * 63, "g" * 64, 64):
+            with self.subTest(malformed=malformed), \
+                    self.assertRaisesRegex(package_cache.PackageCacheError, "sdl3_library_sha256"):
+                self.key(target=android, sdl3_library_sha256=malformed)
+
     def test_title_input_identity_binds_source_media_revisions(self) -> None:
         source_media = {
             "executable": {
@@ -464,6 +549,96 @@ class PackageCacheTests(unittest.TestCase):
                 else:
                     with self.assertRaises(package_cache.PackageCacheError):
                         package_cache._validate_source_iso_path(path, "test")
+
+    def test_cache_key_names_the_exact_app_identity(self) -> None:
+        # A renamed build (#3395) compiles its display name into every window caption and two
+        # names may share one application ID, so one package folder: the native key tells the
+        # exact pairs apart, and a default build's key stays what it was.
+        default = package_cache.native_compile_flags(environment={})
+        self.assertNotIn("APP_IDENTITY", default)
+        self.assertEqual(
+            package_cache.native_compile_flags(environment={"NK_APP_NAME": "", "NK_APP_ID": ""}),
+            default,
+        )
+        spaced = package_cache.native_compile_flags(
+            environment={"NK_APP_NAME": "Example Port", "NK_APP_ID": "Example.Port"}
+        )
+        underscored = package_cache.native_compile_flags(
+            environment={"NK_APP_NAME": "Example_Port", "NK_APP_ID": "Example.Port"}
+        )
+        self.assertEqual(len({default, spaced, underscored}), 3)
+        renamed = package_cache.compare_cache_keys(
+            self.key(compile_flags=underscored), self.key(compile_flags=spaced)
+        )
+        self.assertEqual(renamed.action, "native-recompile")
+        self.assertIn("native:compile_flags", renamed.reasons)
+        self.assertTrue(renamed.generated_c_reusable)
+        self.assertEqual(
+            package_cache.compare_cache_keys(
+                self.key(compile_flags=default), self.key(compile_flags=spaced)
+            ).action,
+            "native-recompile",
+        )
+
+        # The CLI's own key (what its reuse branch compares with the package already in the
+        # one destination the shared application ID gives both names): the second name is
+        # never "reuse".
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text("{}", encoding="utf-8")
+        manifest = {"modules": [], "executable": {"base": 0x08804000, "entry": 0x08804000}}
+        identity = package_cache.build_title_input_identity(
+            manifest={"id": "synthetic-cache-test", "schema_version": 1},
+            executable_name="EBOOT.BIN",
+            executable_sha256="2" * 64,
+            modules=[],
+        )
+
+        def cli_key(name: str):
+            with mock.patch.dict(os.environ, {"NK_APP_NAME": name, "NK_APP_ID": "Example.Port"}):
+                return nk_cli._current_package_cache_key(
+                    manifest, manifest_path, "2" * 64, None, None, identity
+                )
+
+        built, current = cli_key("Example Port"), cli_key("Example_Port")
+        self.assertEqual(package_cache.compare_cache_keys(built, built).action, "reuse")
+        self.assertEqual(package_cache.compare_cache_keys(built, current).action, "native-recompile")
+
+    def test_both_spellings_of_the_default_identity_share_one_key(self) -> None:
+        # Nakagawa Recomp's own name and ID, spelled out, are the default build
+        # (build_profile.app_identity), so the package built with neither set is reused.
+        upstream = build_profile.default_app_identity()
+        spelled = {"NK_APP_NAME": upstream.name, "NK_APP_ID": upstream.user_model_id}
+        default = package_cache.native_compile_flags(environment={})
+        self.assertEqual(package_cache.native_compile_flags(environment=spelled), default)
+        # One differing letter is a renamed pair, or a refused one: never the default's key.
+        for name, app_id in ((upstream.name, upstream.user_model_id + "2"),
+                             (upstream.name.lower(), upstream.user_model_id)):
+            with self.subTest(name=name, app_id=app_id):
+                self.assertNotEqual(
+                    package_cache.native_compile_flags(environment={"NK_APP_NAME": name, "NK_APP_ID": app_id}),
+                    default,
+                )
+
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text("{}", encoding="utf-8")
+        manifest = {"modules": [], "executable": {"base": 0x08804000, "entry": 0x08804000}}
+        identity = package_cache.build_title_input_identity(
+            manifest={"id": "synthetic-cache-test", "schema_version": 1},
+            executable_name="EBOOT.BIN",
+            executable_sha256="2" * 64,
+            modules=[],
+        )
+
+        def cli_key(environment: dict[str, str]):
+            with mock.patch.dict(os.environ, environment):
+                for unset in {"NK_APP_NAME", "NK_APP_ID"} - set(environment):
+                    os.environ.pop(unset, None)
+                return nk_cli._current_package_cache_key(
+                    manifest, manifest_path, "2" * 64, None, None, identity
+                )
+
+        decision = package_cache.compare_cache_keys(cli_key({}), cli_key(spelled))
+        self.assertEqual(decision.action, "reuse", decision.reasons)
 
     def test_cache_key_differs_by_public_safe_mode(self) -> None:
         key_public = self.key(compile_flags=package_cache.native_compile_flags(public_safe=True))
@@ -645,6 +820,25 @@ class PackageCacheTests(unittest.TestCase):
         )
         package_cache.write_completion_manifest(package_dir, key)
         return package_dir, key
+
+    def test_package_and_completion_manifest_must_name_the_same_cache_key(self) -> None:
+        # #3659: the completion manifest's key was checked only against an optional caller key,
+        # so it could name another build's key than package.json without invalidating the package.
+        package_dir, key = self._completed_package("disagreeing-keys")
+        valid, reason = package_cache.validate_package_cache(package_dir)
+        self.assertTrue(valid, reason)
+        other = self.key(compiler="gcc:other")
+        self.assertNotEqual(other, key)
+        # Both manifests agree, so only the caller-key guard can refuse a caller that wants another key.
+        valid, reason = package_cache.validate_package_cache(package_dir, expected_key=other)
+        self.assertFalse(valid)
+        self.assertEqual(reason, "package cache key does not match the expected key")
+        package_cache.write_completion_manifest(package_dir, other)
+        for expected in (None, other):
+            with self.subTest(expected_key="none" if expected is None else "completion manifest's"):
+                valid, reason = package_cache.validate_package_cache(package_dir, expected_key=expected)
+                self.assertFalse(valid)
+                self.assertIn("key", reason)
 
     def test_completion_validation_reads_each_artifact_once_and_keeps_the_set_check(self) -> None:
         # Fast path: the artifact-set check enumerates paths and reads no bytes.
@@ -1277,6 +1471,44 @@ class PackageCacheTests(unittest.TestCase):
             shutil.copyfile(root / "nk-fake-cc", moved / "nk-fake-cc")
             self.assertEqual(self._identity(environment, moved_programs, root=moved), first)
 
+    def test_object_key_tracks_the_compiler_and_assembler_only(self) -> None:
+        environment, programs = self._fake_toolchain(self.root)
+        driver = self.root / environment["CC"]
+        command = package_cache.parse_compile_command("nk-fake-cc -c a.c -o a.o")
+
+        def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "-v":
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="fixed version")
+            name = argv[1].removeprefix("-print-prog-name=")
+            return subprocess.CompletedProcess(argv, 0, stdout=str(programs[name]), stderr="")
+
+        def key() -> str:
+            identity = package_cache.object_compiler_identity(environment["CC"], environment=environment)
+            assert identity is not None
+            return str(package_cache.object_cache_key(
+                command, compiler_identity_text=identity, build_dir="", preprocessed=b"int x;\n",
+            ))
+
+        with mock.patch.object(package_cache.shutil, "which", return_value=str(driver)), \
+                mock.patch.object(package_cache.subprocess, "run", side_effect=run):
+            original = key()
+            for name in ("cc1", "as", "ld"):
+                with self.subTest(program=name):
+                    path = programs[name]
+                    before = path.read_bytes()
+                    path.write_bytes(before.upper())
+                    changed = key()
+                    path.write_bytes(before)
+                    if name == "ld":
+                        self.assertEqual(changed, original)
+                    else:
+                        self.assertNotEqual(changed, original)
+                    self.assertEqual(key(), original)
+
+            programs["as"].unlink()
+            self.assertIsNone(package_cache.object_compiler_identity(environment["CC"], environment=environment))
+        self.assertIn("|as:unavailable|", self._identity(environment, programs, root=self.root))
+
     def test_compiler_identity_changes_the_native_key_alone(self) -> None:
         old = self.key(compiler="gcc:" + "1" * 64)
         new = self.key(compiler="gcc:" + "1" * 64 + "|version=16.2.0|as:" + "2" * 64)
@@ -1793,6 +2025,61 @@ class PackageCacheTests(unittest.TestCase):
                 nk_cli._try_lock_file(contender)
                 nk_cli._unlock_file(contender)
 
+    def test_a_lock_folder_is_accepted_under_a_root_spelled_through_a_link(self) -> None:
+        # A root may be given unresolved (a short 8.3 TEMP, or a link); the lock folder resolves to the
+        # real path, so the containment check must resolve the root too or it refuses a folder inside it.
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real"
+            real.mkdir()
+            link = Path(tmp) / "link"
+            try:
+                os.symlink(real, link, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("symbolic links are unavailable on this host")
+            handle = nk_cli._open_user_lock_file(link, "build-package-ABCD12345.lock", "Build lock")
+            handle.close()
+            self.assertTrue((real / "locks" / "build-package-ABCD12345.lock").is_file())
+
+    def test_a_child_that_escapes_the_root_through_dotdot_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            inside = nk_cli._require_child(root, root / "locks", "Build lock folder")
+            self.assertEqual(inside, (root / "locks").resolve())
+            with self.assertRaisesRegex(nk_cli.PackageBuildError,
+                                        "Build lock folder escaped the per-user data directory"):
+                nk_cli._require_child(root, root / "locks" / ".." / ".." / "elsewhere",
+                                      "Build lock folder")
+
+    def test_a_sibling_folder_of_the_root_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            sibling = Path(tmp) / "root-sibling"
+            root.mkdir()
+            sibling.mkdir()
+            for child in (sibling, sibling / "locks", Path(tmp)):
+                with self.subTest(child=child.name):
+                    with self.assertRaisesRegex(nk_cli.PackageBuildError,
+                                                "Build lock folder escaped the per-user data directory"):
+                        nk_cli._require_child(root, child, "Build lock folder")
+
+    def test_a_link_inside_the_root_that_points_outside_it_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            outside = Path(tmp) / "outside"
+            root.mkdir()
+            outside.mkdir()
+            link = root / "locks"
+            try:
+                os.symlink(outside, link, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("symbolic links are unavailable on this host")
+            for child in (link, link / "build.lock"):
+                with self.subTest(child=child.name):
+                    with self.assertRaisesRegex(nk_cli.PackageBuildError,
+                                                "Build lock folder escaped the per-user data directory"):
+                        nk_cli._require_child(root, child, "Build lock folder")
+
     def test_second_build_of_a_title_is_refused_while_one_runs(self) -> None:
         import argparse
         import contextlib
@@ -1930,6 +2217,42 @@ class PackageCacheTests(unittest.TestCase):
             _aot_gap_report(cache, 0), encoding="utf-8"
         )
         return package_dir, key, cache
+
+    def test_experimental_package_stages_its_exact_build_manifest(self) -> None:
+        """The production package stage carries the planner input through cleanup and hashing;
+        the fixture supplies compiled artifacts, so this needs no Android SDK or device."""
+        manifest = json.loads((ROOT / "assets/titles/display-smoke.json").read_text(encoding="utf-8"))
+        manifest["id"] = self.identity["manifest"]["id"]
+        manifest["game_name"] = "synthetic"
+        manifest_path = self.root / "manifest.json"
+        manifest_bytes = (nk_cli.title_manifest.canonical_json(manifest) + "\n").encode("utf-8")
+        manifest_path.write_bytes(manifest_bytes)
+        self.inputs["manifest"]["sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
+        for experimental in (False, True):
+            with self.subTest(experimental=experimental):
+                package_dir, key, _cache = self._runtime_v3_package(f"manifest-{experimental}")
+                state = types.SimpleNamespace(
+                    actual_hash=self.inputs["executable"]["sha256"], build_dir=package_dir,
+                    cache_key=key, entry={"title_id": manifest["id"], "is_experimental": experimental},
+                    manifest=manifest, manifest_cache_path=manifest_path, module_dir=None,
+                    reporter=mock.Mock(), stage_observer=None, title_input_identity=self.identity,
+                    args=types.SimpleNamespace(target="android"), cache_stage_dir=None,
+                )
+                nk_cli._package_validate(state)
+                packaged = package_dir / "title-manifest.json"
+                self.assertEqual(packaged.exists(), experimental)
+                if experimental:
+                    self.assertEqual(packaged.read_bytes(), manifest_bytes)
+                    completion = package_cache.read_bounded_json(package_dir / "completion-manifest.json")
+                    artifact = next(item for item in completion["artifacts"]
+                                    if item["path"] == "title-manifest.json")
+                    self.assertEqual(artifact["sha256"], self.inputs["manifest"]["sha256"])
+                valid, reason = package_cache.validate_package_cache(package_dir, expected_key=key)
+                self.assertTrue(valid, reason)
+        # A file changed after the planner hashed it must not get a fresh completion record.
+        manifest_path.write_bytes(manifest_bytes + b" ")
+        with self.assertRaisesRegex(nk_cli.PackageBuildError, "manifest differs from the build input"):
+            nk_cli._package_validate(state)
 
     def _write_build_outputs(self, package_dir: Path) -> None:
         for name, text in {
@@ -2979,6 +3302,210 @@ class AnalyzerSourcesKeyTests(unittest.TestCase):
             with self.subTest(module=module.__name__):
                 self.assertIn("analyzer_sources_sha256(", source)
                 self.assertNotIn('sha256_file(ROOT / "tools" / "analyze.py")', source)
+
+
+def _write_synthetic_capture(folder: Path, target: int, words: tuple[int, ...]) -> Path:
+    """A synthetic code capture (tools/code_capture.py format) under the name the runtime gives
+    its bytes. No game bytes: the words are made up."""
+    import code_capture
+
+    data = b"".join(word.to_bytes(4, "little") for word in words)
+    capture = code_capture.Capture(load=target, target=target, pc=target, ra=0, data=data)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / str(code_capture.capture_file_name(capture))
+    path.write_bytes(code_capture.capture_bytes(capture))
+    return path
+
+
+class CodeCaptureBuildRouteTests(unittest.TestCase):
+    """The player's BUILD PACKAGE translates the code captures its runs recorded (#4010), with
+    the same check as bring-up, on synthetic captures; the stages after the identity are faked
+    at the cache check, where the build's codegen arguments and cache options are read."""
+
+    DISC = "ULUS99998"
+    MANIFEST = {"executable": {"base": 0x08804000, "entry": 0x08804100}}
+    PLAN = {
+        "environment": {"GAME_BASE": "0x08804000", "GAME_ENTRY": "0x08804100", "TITLE_EXTRA_SPANS": ""},
+        "codegen_profile": "none",
+    }
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.user_root = self.root / "user-data"
+        self.user_root.mkdir()
+        self.folder = nk_cli.bringup_capture_dir(self.user_root, self.DISC)
+        environment = mock.patch.dict(os.environ, {}, clear=False)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("CODEGEN_USER_ARGS", None)
+
+    def _build(self, **extra: Any) -> dict[str, Any]:
+        import argparse
+        import contextlib
+        import io
+
+        seen: dict[str, Any] = {"cache_checks": 0}
+        user_root = self.user_root
+
+        def preflight(st: Any) -> None:
+            # The real preflight's last check (_package_preflight); the rest needs a disc image.
+            st.code_captures = nk_cli._package_code_captures(st, user_root)
+            st.user_root = user_root
+
+        def cache_check(st: Any) -> int:
+            seen["cache_checks"] += 1
+            seen["user_args"] = os.environ.get("CODEGEN_USER_ARGS")
+            seen["options"] = nk_cli._package_codegen_options(self.MANIFEST, dict(os.environ))
+            return 0
+
+        progress = self.root / f"progress-{len(list(self.root.iterdir()))}.jsonl"
+        log_file = progress.with_suffix(".log")
+        args = argparse.Namespace(
+            disc_id=self.DISC.lower(), user_data_root=self.user_root, module_dir=None,
+            psp_header=None, instruction_trace=False, register_local_compatibility_record=False,
+            progress_json=progress, log_file=log_file, **extra,
+        )
+        stderr = io.StringIO()
+        callers_value = os.environ.get("CODEGEN_USER_ARGS")
+        with mock.patch.object(nk_cli, "_package_preflight", side_effect=preflight), \
+                mock.patch.object(nk_cli, "_package_extract"), \
+                mock.patch.object(nk_cli, "_package_identity"), \
+                mock.patch.object(nk_cli, "_package_cache_check", side_effect=cache_check), \
+                contextlib.redirect_stderr(stderr):
+            seen["status"] = nk_cli.cmd_build_package(args)
+        self.assertEqual(os.environ.get("CODEGEN_USER_ARGS"), callers_value,
+                         "the build restores the variable")
+        if callers_value is None:
+            self.assertNotIn("CODEGEN_USER_ARGS", os.environ, "the build restores the variable")
+        seen["stderr"] = stderr.getvalue()
+        seen["log"] = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
+        seen["events"] = ([json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+                          if progress.exists() else [])
+        return seen
+
+    @staticmethod
+    def _codegen_args(paths: list[Path]) -> str:
+        return " ".join(f"--code-capture={path.as_posix()}" for path in paths)
+
+    def test_build_package_translates_the_titles_recorded_captures_in_name_order(self) -> None:
+        later = _write_synthetic_capture(self.folder, 0x08A20000, (0x03E00008, 0))
+        first = _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
+        (self.folder / "code_capture_08a30000_0000000000000000.nkcap.part").write_bytes(b"partial")
+        seen = self._build()
+        self.assertEqual(seen["status"], 0, seen["stderr"])
+        self.assertEqual(seen["user_args"], self._codegen_args(sorted([later, first])))
+        self.assertEqual(seen["options"]["code_captures"], 2)
+        self.assertIn(f"CODE_CAPTURES: translating 2 recorded code capture(s) of {self.DISC}",
+                      seen["log"])
+
+    def test_a_title_without_captures_builds_exactly_as_before(self) -> None:
+        stock = nk_cli._package_codegen_options(self.MANIFEST, dict(os.environ))
+        for make_folder in (False, True):
+            with self.subTest(empty_folder=make_folder):
+                if make_folder:
+                    self.folder.mkdir(parents=True)
+                seen = self._build()
+                self.assertEqual(seen["status"], 0, seen["stderr"])
+                self.assertIsNone(seen["user_args"])
+                self.assertEqual(seen["options"], stock)
+                self.assertNotIn("code_captures", seen["options"])
+                self.assertNotIn("CODE_CAPTURES", seen["log"])
+
+    def test_a_new_capture_changes_the_key_and_an_unchanged_set_keeps_it(self) -> None:
+        _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
+        digest = lambda seen: package_cache.build_cache_key(  # noqa: E731
+            input_hashes={"executable": {"sha256": "1" * 64}, "manifest": {"sha256": "2" * 64},
+                          "modules": [], "psp_header": None},
+            codegen_options=seen["options"], analyzer_sha256="3" * 64, codegen_sha256="4" * 64,
+            compiler="gcc", target="x86_64-w64-mingw32", runtime_source_digest="5" * 64,
+        )["aot"]["digest"]
+        one = digest(self._build())
+        self.assertEqual(digest(self._build()), one, "an unchanged set reuses the cached package")
+        _write_synthetic_capture(self.folder, 0x08A20000, (0x03E00008, 0))
+        self.assertNotEqual(digest(self._build()), one, "a new capture rebuilds")
+
+    def test_a_damaged_capture_is_refused_by_name_and_nothing_is_built(self) -> None:
+        _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
+        damaged = self.folder / "code_capture_08a20000_0123456789abcdef.nkcap"
+        damaged.write_bytes(b"NKCODE01" + bytes(28))
+        seen = self._build()
+        self.assertEqual(seen["status"], 1)
+        self.assertEqual(seen["cache_checks"], 0, "no stage after the identity ran")
+        self.assertIn(f"PACKAGE_CODE_CAPTURE_INVALID: Recorded code capture {damaged.name} is "
+                      "damaged", seen["stderr"])
+        self.assertEqual(seen["events"][-1]["status"], "FAIL")
+        self.assertIn("PACKAGE_CODE_CAPTURE_INVALID", seen["events"][-1]["message"])
+
+    def test_a_capture_whose_name_does_not_match_its_bytes_is_refused(self) -> None:
+        real = _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
+        foreign = self.folder / "code_capture_08a10000_0000000000000001.nkcap"
+        real.rename(foreign)
+        seen = self._build()
+        self.assertEqual(seen["status"], 1)
+        self.assertEqual(seen["cache_checks"], 0)
+        self.assertIn(f"PACKAGE_CODE_CAPTURE_INVALID: Recorded code capture {foreign.name} does not "
+                      f"hold the bytes its name records (its contents would be named {real.name})",
+                      seen["stderr"])
+
+    def test_a_set_the_caller_checked_is_used_as_given(self) -> None:
+        # Bring-up hands over the set its round checked; the build does not read the folder again.
+        given = _write_synthetic_capture(self.root / "elsewhere", 0x08A10000, (0x03E00008, 0))
+        (self.folder).mkdir(parents=True)
+        (self.folder / "code_capture_08a20000_0123456789abcdef.nkcap").write_bytes(b"damaged")
+        seen = self._build(code_captures=[given])
+        self.assertEqual(seen["status"], 0, seen["stderr"])
+        self.assertEqual(seen["user_args"], self._codegen_args([given]))
+
+    def test_the_callers_own_codegen_arguments_are_kept_and_restored(self) -> None:
+        # A value the caller set (here an --omit-aot) stays in front of the captures during the
+        # build and is the variable's value again afterwards, captures or none.
+        callers = "--omit-aot=0x08804000"
+        os.environ["CODEGEN_USER_ARGS"] = callers
+        seen = self._build()
+        self.assertEqual(seen["status"], 0, seen["stderr"])
+        self.assertEqual(seen["user_args"], callers)
+        capture = _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
+        seen = self._build()
+        self.assertEqual(seen["status"], 0, seen["stderr"])
+        self.assertEqual(seen["user_args"], f"{callers} {self._codegen_args([capture])}")
+        self.assertEqual(seen["options"]["code_captures"], 1)
+        self.assertEqual(os.environ.get("CODEGEN_USER_ARGS"), callers)
+
+    def test_the_callers_value_is_restored_when_the_build_fails(self) -> None:
+        callers = "--omit-aot=0x08804000"
+        capture = _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
+        with mock.patch.dict(os.environ, {"CODEGEN_USER_ARGS": callers}):
+            with self.assertRaises(RuntimeError):
+                with nk_cli._code_captures_in_codegen_args([capture]):
+                    self.assertEqual(os.environ["CODEGEN_USER_ARGS"],
+                                     f"{callers} {self._codegen_args([capture])}")
+                    raise RuntimeError("the build stopped")
+            self.assertEqual(os.environ.get("CODEGEN_USER_ARGS"), callers)
+        os.environ.pop("CODEGEN_USER_ARGS", None)
+        with self.assertRaises(RuntimeError):
+            with nk_cli._code_captures_in_codegen_args([capture]):
+                raise RuntimeError("the build stopped")
+        self.assertNotIn("CODEGEN_USER_ARGS", os.environ)
+
+    def test_both_option_builders_count_captures_identically(self) -> None:
+        paths = [Path("/data/a/code_capture_08a10000_0123456789abcdef.nkcap"),
+                 Path("/data/a/code_capture_08a20000_fedcba9876543210.nkcap")]
+        for environment in ({}, {"CODEGEN_USER_ARGS": "--omit-aot=0x1"},
+                            {"CODEGEN_USER_ARGS": self._codegen_args(paths)}):
+            with self.subTest(environment=environment):
+                cli = nk_cli._package_codegen_options(self.MANIFEST, environment)
+                with mock.patch.dict(os.environ, environment, clear=True):
+                    planner = title_codegen_plan._cache_codegen_options(
+                        self.PLAN, selected_optional=set(), funcs_per_chunk=2000
+                    )
+                self.assertEqual(cli.get("code_captures"), planner.get("code_captures"))
+                if "--code-capture=" in environment.get("CODEGEN_USER_ARGS", ""):
+                    self.assertEqual(cli["code_captures"], 2)
+                else:
+                    self.assertNotIn("code_captures", cli)
+                    self.assertNotIn("code_captures", planner)
 
 
 if __name__ == "__main__":

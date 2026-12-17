@@ -61,7 +61,7 @@ class RetryPolicyTests(unittest.TestCase):
         return standard
 
     def test_each_transient_windows_error_is_retried_until_removal_succeeds(self) -> None:
-        for winerror in sorted(scratch_dir.TRANSIENT_WINERRORS):
+        for winerror in (5, ERROR_SHARING_VIOLATION, 145):
             with self.subTest(winerror=winerror):
                 self.pauses.clear()
                 standard = self.run_cleanup(windows_error(winerror), windows_error(winerror), None)

@@ -179,11 +179,11 @@ typedef enum {
  * this file (0x00200000 time-domain block) and other test-owned regions. Nothing
  * here comes from a title profile. */
 enum {
-    IC_SCRATCH  = 0x00240000u,  /* generic out-parameter word */
-    IC_LWWORK   = 0x00240100u,  /* lightweight-mutex work area */
-    IC_PADBUF   = 0x00240400u,  /* SceCtrlData[64] = 1024 bytes */
-    IC_NAMEBUF  = 0x00240900u,  /* NUL object name */
-    IC_IOBUF    = 0x00240a00u
+    IC_SCRATCH  = FIXTURE_LOW_RAM(0x00240000u),  /* generic out-parameter word */
+    IC_LWWORK   = FIXTURE_LOW_RAM(0x00240100u),  /* lightweight-mutex work area */
+    IC_PADBUF   = FIXTURE_LOW_RAM(0x00240400u),  /* SceCtrlData[64] = 1024 bytes */
+    IC_NAMEBUF  = FIXTURE_LOW_RAM(0x00240900u),  /* NUL object name */
+    IC_IOBUF    = FIXTURE_LOW_RAM(0x00240a00u)
 };
 
 /* Guest handler entry the VBLANK sub-interrupt registration points at. The

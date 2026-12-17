@@ -68,12 +68,13 @@ extern uint32_t ge_run_list(uint32_t addr, int resume);
 uint8_t *g_mem;
 CpuState *s_cpu;
 uint32_t g_sr_debug;
-int g_sr_heap_watch;
+int g_sr_heap_watch_storage;
 int g_sr_metadata_watch;
-int g_sr_last_writer_enabled;
-int g_sr_mem_watch_count;
+int g_sr_last_writer_enabled_storage;
+int g_sr_mem_watch_count_storage;
+atomic_uint_least32_t g_sr_store_armed;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-uint32_t g_sr_store_context_pc;
+uint32_t g_sr_store_context_pc_storage;
 unsigned g_sr_store_context_count;
 unsigned g_sr_store_context_limit;
 uint32_t g_sr_mem_watch_context_pc;
@@ -104,8 +105,18 @@ void sr_heap_note_bulk_write(uint32_t addr, uint32_t width, uint32_t pc) {
     (void)width; (void)pc;
     unexpected("sr_heap_note_bulk_write", addr);
 }
+static uint32_t s_clear_watch_addr;
+static uint32_t s_clear_watch_value;
+static unsigned s_clear_watch_writes;
+
 void sr_note_mem_write(uint32_t addr, uint32_t width, uint32_t value, uint32_t pc) {
-    (void)width; (void)value; (void)pc;
+    (void)pc;
+    if (s_clear_watch_addr && width == 4u &&
+        addr >= s_clear_watch_addr && addr < s_clear_watch_addr + 2u * 512u * 4u) {
+        if (addr == s_clear_watch_addr) s_clear_watch_value = value;
+        s_clear_watch_writes++;
+        return;
+    }
     unexpected("sr_note_mem_write", addr);
 }
 int sr_find_last_writer(uint32_t addr, uint32_t width, uint32_t *write_addr,
@@ -841,6 +852,289 @@ static void test_ge_fb_direct_access(void) {
            "colour accesses that overlap the depth surface keep the accessor path");
 }
 
+/* RGB-only clears (#3492). fill_sprite writes an eligible one in place (fill_rect_clear_rgb8888)
+ * and composes every other one pixel by pixel; both must leave the bytes and counts the
+ * composition gives. Each scenario seeds the first four rows of its target, clears the 2x2
+ * pixels (1..2, 1..2) with colour writes on and alpha writes off, and checks every seeded byte:
+ * each cleared pixel takes the sprite's RGB and keeps its own alpha, and nothing else changes.
+ * The others pin the rules that send a clear back to the composition: an armed last-writer
+ * probe sees each store, a colour mask keeps its component, dithering moves the colour, a
+ * scissor clips the rectangle's last or first corner, a 16-bit target keeps 16-bit pixels,
+ * and a dirty depth surface that overlaps the second row is written back before that row's
+ * colour store and dropped after it, so a later write-back cannot restore the old bytes.
+ * Two more run the in-place clear at colour strides 513 and 1024, above the 512 drawable
+ * columns: each row starts one full stride after the last, and the padding columns past 512
+ * in every seeded row keep their bytes. */
+enum {
+    RGB_CLEAR, RGB_CLEAR_WATCHED, RGB_CLEAR_MASKED, RGB_CLEAR_DITHERED, RGB_CLEAR_CLIPPED,
+    RGB_CLEAR_CLIPPED_LOW, RGB_CLEAR_5551, RGB_CLEAR_STRIDE_513, RGB_CLEAR_STRIDE_1024,
+    RGB_CLEAR_DEPTH_ALIAS, RGB_CLEAR_SCENARIOS
+};
+
+static void test_ge_rgb_only_clear(void) {
+    static const char *const names[RGB_CLEAR_SCENARIOS] = {
+        "rgb_clear", "rgb_clear_watched", "rgb_clear_masked", "rgb_clear_dithered",
+        "rgb_clear_clipped", "rgb_clear_clipped_low", "rgb_clear_5551", "rgb_clear_stride_513",
+        "rgb_clear_stride_1024", "rgb_clear_depth_alias",
+    };
+    const uint32_t color = 0x80775533u;           /* r 0x33, g 0x55, b 0x77, alpha 0x80 */
+    const uint32_t rgb_mask = 0x0000FF00u;
+    const uint32_t sprite = VRAM_TEST_VERTS + 0x500u;
+    uint32_t vertex = depth_test_vertex(sprite, 1u, 1u, 0u, color);
+    (void)depth_test_vertex(vertex, 3u, 3u, 0u, color);
+    const int old_twin = ge_twin_mode();
+    ge_twin_set_mode(0);
+    extern unsigned long g_list_writes, g_list_nonblack, g_list_clearpx;
+
+    for (unsigned i = 0; i < RGB_CLEAR_SCENARIOS; i++) {
+        const char *scenario = names[i];
+        const uint32_t stride = i == RGB_CLEAR_STRIDE_513 ? 513u : i == RGB_CLEAR_STRIDE_1024 ? 1024u : 512u;
+        /* The alias target sits 0x1000 below the depth surface at 0x04110000 (zbw 512, whose
+         * span starts there), so row 1 is clear of it and row 2 inside it. */
+        const uint32_t fb = i == RGB_CLEAR_DEPTH_ALIAS ? 0x0410F000u : 0x04000000u;
+        const uint32_t mask = i == RGB_CLEAR_MASKED ? rgb_mask : 0u;
+        const int wide = i != RGB_CLEAR_5551;
+        /* The first and last cleared column and row. */
+        const unsigned lo = i == RGB_CLEAR_CLIPPED_LOW ? 2u : 1u, hi = i == RGB_CLEAR_CLIPPED ? 1u : 2u;
+        const unsigned cleared = (hi - lo + 1u) * (hi - lo + 1u);
+        const int add = i == RGB_CLEAR_DITHERED ? 3 : 0;          /* every dither matrix entry */
+        /* The first four rows of the target, padding included, at the widest stride. */
+        uint8_t expected[4u * 1024u * 4u];
+        const size_t window = 4u * stride * 4u;
+        for (unsigned b = 0; b < window; b++)
+            expected[b] = (uint8_t)(0x5Au ^ (b * 37u) ^ (b >> 7));
+        memcpy(SR_HOST(fb), expected, window);
+        const int r = 0x33 + add, g = 0x55 + add, bl = 0x77 + add;
+        for (unsigned y = lo; y <= hi; y++) {
+            for (unsigned x = lo; x <= hi; x++) {
+                if (wide) {
+                    uint32_t old;
+                    memcpy(&old, expected + 4u * (y * stride + x), 4);
+                    const uint32_t rgb = (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)bl << 16);
+                    const uint32_t value = (old & (0xFF000000u | mask)) | (rgb & ~mask);
+                    memcpy(expected + 4u * (y * stride + x), &value, 4);
+                } else {
+                    uint16_t old;
+                    memcpy(&old, expected + 2u * (y * stride + x), 2);
+                    const uint16_t value = (uint16_t)((r >> 3) | ((g >> 3) << 5) | ((bl >> 3) << 10) |
+                                                      (old & 0x8000u));
+                    memcpy(expected + 2u * (y * stride + x), &value, 2);
+                }
+            }
+        }
+        s_pc = LIST_FB_DIRECT;
+        W(0x10, 0x080000u);
+        W(0x9C, fb & 0x00FFFFFFu);
+        W(0x9D, stride);
+        W(0xD2, wide ? 3u : 1u);                                  /* 8888, or 5551 */
+        W(0xD4, i == RGB_CLEAR_CLIPPED_LOW ? (2u << 10) | 2u : 0u);
+        W(0xD5, i == RGB_CLEAR_CLIPPED ? (1u << 10) | 1u : (271u << 10) | 479u);
+        W(0x23, 0u);
+        W(0x20, i == RGB_CLEAR_DITHERED ? 1u : 0u);               /* dithering */
+        for (uint32_t row = 0; row < 4u; row++)
+            W(0xE2 + row, i == RGB_CLEAR_DITHERED ? 0x3333u : 0u);
+        W(0xE8, mask);
+        W(0xE9, 0u);
+        if (i == RGB_CLEAR_DEPTH_ALIAS) {
+            W(0x9E, 0x110000u);
+            W(0x9F, 512u);
+        }
+        W(0x12, (7u << 2) | (2u << 7) | (1u << 23));
+        /* Clear mode with colour writes; the alias scenario also clears depth, which leaves
+         * the depth surface installed and dirty when the colour pixels are written. */
+        W(0xD3, i == RGB_CLEAR_DEPTH_ALIAS ? 0x501u : 0x101u);
+        prim(6u, 2u, sprite);
+        W(0xD3, 0u);
+        W(0x20, 0u);
+        W(0x0C, 0u);
+
+        const uint32_t first = fb + (stride + 1u) * 4u;
+        s_clear_watch_addr = i == RGB_CLEAR_WATCHED ? first : 0u;
+        s_clear_watch_writes = 0;
+        s_clear_watch_value = 0;
+        sr_set_last_writer_enabled(s_clear_watch_addr != 0u);
+        unsigned long long direct0, accessor0, direct1, accessor1;
+        const unsigned long pixels0 = g_ge_pixels;
+        ge_fb_access_counts(&direct0, &accessor0);
+        expect(ge_run_list(LIST_FB_DIRECT, 0) == 0, scenario, "clear list did not reach END");
+        ge_fb_access_counts(&direct1, &accessor1);
+        sr_set_last_writer_enabled(0);
+        s_clear_watch_addr = 0;
+        /* A depth surface still installed and dirty would be written back here, over the
+         * second row's new colour. */
+        expect(ge_zbuf_materialize_current(), scenario, "depth write-back failed");
+        expect(memcmp(SR_HOST(fb), expected, window) == 0, scenario,
+               "the clear wrote other bytes than the composition gives");
+        expect(g_list_writes == cleared && g_list_nonblack == cleared && g_list_clearpx == cleared &&
+               g_ge_pixels - pixels0 == cleared,
+               scenario, "the clear did not count each written pixel once");
+        /* Each cleared pixel is one load and one store of the colour target. */
+        const unsigned long long direct = direct1 - direct0, accessor = accessor1 - accessor0;
+        if (i == RGB_CLEAR_WATCHED)
+            expect(direct == 0u && accessor == 2u * cleared, scenario,
+                   "a watched clear bypassed the guest accessors");
+        else if (i == RGB_CLEAR_DEPTH_ALIAS)
+            /* Pixel (1, 2) is the first access inside the dirty surface: it takes the
+             * accessors, which write the depth back and drop it, and (2, 2) is then direct. */
+            expect(direct == 2u * cleared - 2u && accessor == 2u, scenario,
+                   "a colour access inside the dirty depth surface did not take the accessors");
+        else
+            expect(direct == 2u * cleared && accessor == 0u, scenario,
+                   "an unobserved clear did not stay in place");
+        expect(s_clear_watch_writes == (i == RGB_CLEAR_WATCHED ? cleared : 0u), scenario,
+               "the clear bypassed the last-writer observer");
+        if (i == RGB_CLEAR_WATCHED) {
+            uint32_t composed;
+            memcpy(&composed, expected + 4u * (stride + 1u), 4);
+            expect(s_clear_watch_value == composed, scenario,
+                   "the last-writer observer did not receive the composed pixel");
+        }
+    }
+    ge_twin_set_mode(old_twin);
+}
+
+/* With the host twin on (#2050), an RGB-only clear is composed pixel by pixel, so the twin
+ * takes every cleared pixel. A dithered sprite leaves the guest's pixels C + 3 and the twin's
+ * C; a clear to exactly C + 3 writes the same guest bytes, and the twin must then show C + 3,
+ * not its old C, whose witness those bytes still match. */
+static void test_ge_rgb_clear_twin(void) {
+    const char *scenario = "rgb_clear_twin";
+    const uint32_t fb = 0x04000000u, stride = 512u;
+    /* Alpha stays 0: the seeded pixels hold 0 and neither list writes alpha. */
+    const uint32_t twin_before = 0x00404040u, dithered = 0x00434343u;
+    const int old_twin = ge_twin_mode();
+    if (ge_twin_set_mode(1) != 1) {
+        expect(0, scenario, "the host twin did not turn on");
+        ge_twin_set_mode(old_twin);
+        return;
+    }
+    memset(SR_HOST(fb), 0, 4u * stride * 4u);
+    const uint32_t sprite = VRAM_TEST_VERTS + 0x600u, clear = VRAM_TEST_VERTS + 0x680u;
+    uint32_t vertex = depth_test_vertex(sprite, 1u, 1u, 0u, twin_before);
+    (void)depth_test_vertex(vertex, 3u, 3u, 0u, twin_before);
+    vertex = depth_test_vertex(clear, 1u, 1u, 0u, dithered);
+    (void)depth_test_vertex(vertex, 3u, 3u, 0u, dithered);
+
+    for (int pass = 0; pass < 2; pass++) {
+        s_pc = LIST_FB_DIRECT;
+        W(0x10, 0x080000u);
+        W(0x9C, fb & 0x00FFFFFFu);
+        W(0x9D, stride);
+        W(0xD2, 3u);
+        W(0xD4, 0u);
+        W(0xD5, (271u << 10) | 479u);
+        for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);   /* every unit off */
+        W(0xE8, 0u);
+        W(0xE9, 0u);
+        W(0x12, (7u << 2) | (2u << 7) | (1u << 23));
+        if (pass == 0) {
+            W(0x20, 1u);
+            for (uint32_t row = 0; row < 4u; row++) W(0xE2 + row, 0x3333u);   /* +3 everywhere */
+            prim(6u, 2u, sprite);
+            W(0x20, 0u);
+        } else {
+            W(0xD3, 0x101u);
+            prim(6u, 2u, clear);
+            W(0xD3, 0u);
+        }
+        W(0x0C, 0u);
+        expect(ge_run_list(LIST_FB_DIRECT, 0) == 0, scenario, "list did not reach END");
+        uint32_t guest, shown[4] = { 0 };
+        memcpy(&guest, SR_HOST(fb + 4u * (2u * stride + 2u)), 4);
+        expect(guest == dithered, scenario, "the guest pixel is not the dithered colour");
+        expect(ge_twin_present_row(fb, 3, stride, 2, shown, 4) && shown[1] == shown[2],
+               scenario, "the twin row was not presented");
+        if (pass == 0)
+            expect(shown[2] == twin_before, scenario, "the twin did not keep the undithered colour");
+        else
+            expect(shown[2] == dithered, scenario, "the twin kept its colour from before the clear");
+    }
+    ge_twin_set_mode(old_twin);
+}
+
+static uint16_t raw_depth_word(uint32_t address) {
+    uint16_t value;
+    memcpy(&value, SR_HOST(address), sizeof value);
+    return value;
+}
+
+/* A dirty depth owner flushes on intersection with its half-open XOR span. Rebinding to a
+ * different base and stride must drop the old span, including when adopting a linear depth
+ * buffer externally. A CPU mirror write must invalidate and reload the installed owner. */
+static void test_ge_zbuf_installed_span(void) {
+    const char *scenario = "zbuf_installed_span";
+    const uint32_t a = 0x04060018u, b = 0x04160018u;
+    const uint32_t word_a = a ^ 0x2040u, word_b = b ^ 0x2040u;
+    const GeState seed = { .zbp = a, .zbw = 256u };
+    static const uint16_t seed_depth[272u * 512u];
+    ge_replay_restore(&seed, seed_depth);
+    MEM_W16(word_a, 0x1280u);
+    MEM_W16(word_b, 0x3490u);
+
+    uint16_t *depth = ge_zbuf_ptr();
+    expect(depth && depth[0] == 0x1280u, scenario, "initial depth owner did not load");
+    if (!depth) return;
+    depth[0] = 0x56A0u;
+    ge_zbuf_note_external_write();
+
+    uint32_t first = 0, end = 0;
+    if (!ge_zbuf_guest_span_bounds(a, 256u, &first, &end)) {
+        expect(0, scenario, "fixture depth span was refused");
+        return;
+    }
+    sr_ge_vram_read_prepare(first, 0);
+    sr_ge_vram_read_prepare(first - 1u, 1u);
+    sr_ge_vram_read_prepare(end, 2u);
+    expect(g_sr_vram_read_pending && raw_depth_word(word_a) == 0x1280u, scenario,
+           "an empty or touching range flushed the depth owner");
+    sr_ge_vram_read_prepare(first - 1u, 2u);
+    expect(!g_sr_vram_read_pending && raw_depth_word(word_a) == 0x56A0u, scenario,
+           "a range intersecting the first byte did not flush depth");
+
+    GeState *live = ge_state_ptr();
+    live->zbp = b;
+    live->zbw = 128u;
+    ge_state_note_external_write();
+    depth = ge_zbuf_ptr();
+    expect(depth && depth[0] == 0x3490u, scenario, "depth owner did not reload after rebind");
+    if (!depth) return;
+    /* Mark the rebound depth owner dirty through the rasterizer. Calling external-write
+     * adoption here would publish a new span and hide a broken normal rebind. */
+    const uint32_t sprite = VRAM_TEST_VERTS + 0x580u;
+    uint32_t vertex = depth_test_vertex(sprite, 0u, 0u, 0x78B0u, 0u);
+    (void)depth_test_vertex(vertex, 1u, 1u, 0x78B0u, 0u);
+    s_pc = LIST_FB_DIRECT;
+    W(0x10, 0x080000u);
+    W(0xD4, 0u);
+    W(0xD5, (271u << 10) | 479u);
+    W(0xE7, 0u);
+    W(0x12, (7u << 2) | (2u << 7) | (1u << 23));
+    W(0xD3, 0x401u);
+    prim(6u, 2u, sprite);
+    W(0xD3, 0u);
+    W(0x0C, 0u);
+    expect(ge_run_list(LIST_FB_DIRECT, 0) == 0 && depth[0] == 0x78B0u, scenario,
+           "the depth-only clear did not dirty the rebound owner");
+    sr_ge_vram_read_prepare(word_a, 2u);
+    expect(raw_depth_word(word_b) == 0x3490u && g_sr_vram_read_pending, scenario,
+           "a read of the old owner's span flushed the rebound owner");
+
+    MEM_W16(b + 0x00200000u, 0x9AC0u);
+    depth = ge_zbuf_ptr();
+    expect(depth && depth[0] == 0x9AC0u && raw_depth_word(word_b) == 0x9AC0u, scenario,
+           "the mirrored CPU write did not invalidate and reload the rebound owner");
+
+    live->zbp = a;
+    live->zbw = 256u;
+    ge_state_note_external_write();
+    ge_zbuf_note_external_write();
+    sr_ge_vram_read_prepare(word_b, 2u);
+    expect(g_sr_vram_read_pending && raw_depth_word(word_a) == 0x56A0u, scenario,
+           "external adoption kept the old owner's span");
+    expect(MEM_R16(a + 0x00200000u) == 0x9AC0u && !g_sr_vram_read_pending, scenario,
+           "the adopted depth layout did not publish the linear depth data");
+}
+
 /* Immediate-mode vertices arrive as VSCX/VSCY/VSCZ/VTCS/VTCT/VTCQ/VCV/VFC/VSCV
  * register writes followed by a VAP submit. VAP bit 10:8 names PRIM type 0-6,
  * or 7 to continue the previous stream; bits 23:11 carry the primitive flags
@@ -1043,6 +1337,144 @@ static void expect(int ok, const char *scenario, const char *what) {
         s_failures++;
         fprintf(stderr, "FAIL %s: %s\n", scenario, what);
     }
+}
+
+/* ---- Black specular terms (#1296) ----
+ *
+ * light_vertex skips the power of a specular term where, in each channel, the light's or the
+ * material's specular colour is zero, so the term adds +0, but only for ndh <= 1, where the power is
+ * finite. One lit triangle per case through the production T&L, its lit vertex colours read at
+ * a backend stand-in: a red-only, a green-only and a blue-only material specular (the skip must
+ * test every channel), the specular colour from the vertex (MATERIALUPDATE bit 2) over a black
+ * register, a black material specular beside a lit diffuse colour, and a black specular term
+ * whose power is infinite. Two cases also read g_ge_specular_skips, the power calls avoided (the
+ * output alone cannot show a skip that never happens): light 0 with a black specular beside light
+ * 1 with a white one, where each vertex avoids light 0's power call and makes light 1's (3), and
+ * a black material at coefficients 0 and -1, where no path calls a power, so none is avoided (0). The
+ * infinite normal is (t, 0, t) with t = (1 + 2^-10) * 2^-72: t * t rounds in the
+ * subnormal range, the normalized normal comes out longer than 1, and against light (1, 0, 0)
+ * ndh is about 1.001, so a 2^100 coefficient makes the power infinite, the term 0 * inf NaN
+ * and the vertex non-finite: the triangle must stay dropped. ge-specular-skip-mutants requires
+ * each SR_GE_SPECULAR_SKIP_MUTANT to fail here with its own message. */
+#define LIST_SPECULAR  0x08140000u
+#define SPECULAR_VERTS 0x08148000u
+
+static GeVtx s_spec_vtx[3];
+static unsigned s_spec_tris;
+static int spec_tri(const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp) {
+    (void)persp;
+    if (s_spec_tris++ == 0) { s_spec_vtx[0] = *a; s_spec_vtx[1] = *b; s_spec_vtx[2] = *c; }
+    return 1;
+}
+
+typedef struct {
+    const char *name;
+    uint32_t mat_update, mat_diffuse, mat_specular, light_specular, vertex_color;
+    float normal[3], light[3], coef;
+    int drawn;          /* 0: the triangle must be dropped as non-finite */
+    int r, g, b;        /* the lit colour of every vertex when drawn */
+    int skips;          /* the power calls the draw must avoid, or -1: not checked */
+    int light1;         /* 1: light 1 on too, directional along +z, specular light1_specular */
+    uint32_t light1_specular;
+} SpecCase;
+
+static void spec_run(const SpecCase *k) {
+    s_pc = LIST_SPECULAR;
+    emit_setup();
+    W(0x1D, 0);                                        /* no culling */
+    W(0x50, 1);                                        /* gouraud */
+    W(0x17, 1);                                        /* LIGHTINGENABLE */
+    W(0x18, 1); W(0x19, (uint32_t)k->light1); W(0x1A, 0); W(0x1B, 0);  /* light 0, maybe 1 */
+    W(0x5F, 1);                                        /* light 0 directional, diffuse + specular */
+    W(0x63, f24(k->light[0])); W(0x64, f24(k->light[1])); W(0x65, f24(k->light[2]));
+    W(0x8F, 0); W(0x90, 0xFFFFFF); W(0x91, k->light_specular);
+    W(0x60, 1);                                        /* light 1 directional, diffuse + specular */
+    W(0x66, f24(0.0f)); W(0x67, f24(0.0f)); W(0x68, f24(1.0f));
+    W(0x92, 0); W(0x93, 0); W(0x94, k->light1_specular);
+    W(0x53, k->mat_update);
+    W(0x54, 0);                                        /* emissive */
+    W(0x56, k->mat_diffuse);                           /* also sets the ambient register */
+    W(0x55, 0);                                        /* ambient */
+    W(0x57, k->mat_specular);
+    W(0x58, 0xFF);                                     /* material alpha */
+    W(0x5B, f24(k->coef));
+    W(0x5C, 0); W(0x5D, 0xFF);                         /* scene ambient black, alpha 255 */
+    W(0x12, VT_TRANSFORM);
+    static const float pos[3][2] = { { -1.0f, -1.0f }, { 1.0f, -1.0f }, { 0.0f, 1.0f } };
+    for (uint32_t i = 0; i < 3u; i++) {
+        uint32_t addr = SPECULAR_VERTS + i * VSTRIDE;
+        float p[3] = { pos[i][0], pos[i][1], FRONT };
+        memcpy(SR_HOST(addr), &k->vertex_color, 4);
+        memcpy(SR_HOST(addr + 4u), k->normal, sizeof k->normal);
+        memcpy(SR_HOST(addr + 16u), p, sizeof p);
+    }
+    prim(3, 3, SPECULAR_VERTS);
+    W(0x17, 0);
+    W(0x0F, 0);                                        /* FINISH */
+    W(0x0C, 0);                                        /* END */
+
+    GeGpuHooks hooks;
+    memset(&hooks, 0, sizeof hooks);
+    hooks.tri = spec_tri;
+    hooks.flush = hook_flush;
+    hooks.vram_dirty = hook_vram_dirty;
+    s_spec_tris = 0;
+    const unsigned long skips_before = g_ge_specular_skips;
+    ge_set_gpu_hooks(&hooks);
+    char scenario[64];
+    snprintf(scenario, sizeof scenario, "specular_skip[%s]", k->name);
+    expect(ge_run_list(LIST_SPECULAR, 0) == 0, scenario, "list did not reach END");
+    ge_set_gpu_hooks(NULL);
+    s_scenarios++;
+    if (!k->drawn) {
+        expect(s_spec_tris == 0u, scenario, "a vertex whose specular power is infinite was drawn");
+        return;
+    }
+    if (s_spec_tris != 1u) {
+        expect(0, scenario, "the lit triangle did not reach the backend once");
+        return;
+    }
+    int bad = 0;
+    for (int i = 0; i < 3; i++) {
+        const GeVtx *v = &s_spec_vtx[i];
+        if (v->r != k->r || v->g != k->g || v->b != k->b || v->a != 255) {
+            fprintf(stderr, "specular_skip[%s]: vertex %d lit %d,%d,%d,%d, want %d,%d,%d,255\n",
+                    k->name, i, v->r, v->g, v->b, v->a, k->r, k->g, k->b);
+            bad = 1;
+        }
+    }
+    expect(!bad, scenario, "a lit colour is not the specular term's");
+    if (k->skips >= 0 && g_ge_specular_skips - skips_before != (unsigned long)k->skips) {
+        fprintf(stderr, "specular_skip[%s]: %lu specular powers skipped, want %d\n", k->name,
+                g_ge_specular_skips - skips_before, k->skips);
+        expect(0, scenario, k->skips > 0 ? "a black specular term's power was computed"
+                                         : "a power call no path makes was counted as avoided");
+    }
+}
+
+static void test_ge_specular_skip(void) {
+    const float t = ldexpf(1.0f + ldexpf(1.0f, -10), -72);
+    const SpecCase cases[] = {
+        { "red-material", 0u, 0x000000u, 0x0000FFu, 0xFFFFFFu, 0xFFFFFFFFu,
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 0, 0, -1, 0, 0u },
+        { "green-material", 0u, 0x000000u, 0x00FF00u, 0xFFFFFFu, 0xFFFFFFFFu,
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 0, 255, 0, -1, 0, 0u },
+        { "blue-material", 0u, 0x000000u, 0xFF0000u, 0xFFFFFFu, 0xFFFFFFFFu,
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 0, 0, 255, -1, 0, 0u },
+        { "vertex-colour", 4u, 0x000000u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 255, 255, -1, 0, 0u },
+        { "black-material", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 128, 0, 0, -1, 0, 0u },
+        { "mixed-lights", 0u, 0x000000u, 0xFFFFFFu, 0x000000u, 0xFFFFFFFFu,
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 255, 255, 3, 1, 0xFFFFFFu },
+        { "black-material-coef0", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 0.0f, 1, 128, 0, 0, 0, 0, 0u },
+        { "black-material-coef-negative", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, -1.0f, 1, 128, 0, 0, 0, 0, 0u },
+        { "infinite-power", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
+          { t, 0.0f, t }, { 1.0f, 0.0f, 0.0f }, ldexpf(1.0f, 100), 0, 0, 0, 0, -1, 0, 0u },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) spec_run(&cases[i]);
 }
 
 /* Widescreen Fill (#1881), the software rasterizer's wing canvases. One list on a display
@@ -1483,6 +1915,65 @@ static void test_ge_wide_fill(void) {
     free(on);
 }
 
+/* An RGB-only clear (#3492) that touches the screen's left edge, 32 pixels wide and 16 rows
+ * high, is written in place on the frame, and its wing pass draws only the left wing: canvas
+ * columns 0 to WIDE_D - 1 take its colour and keep their alpha, and guest VRAM must equal what
+ * Fill off leaves, beyond the sprite's 32 columns too. */
+static void test_ge_wide_rgb_clear(void) {
+    const char *scenario = "wide_rgb_clear";
+    const uint32_t through = (7u << 2) | (3u << 7) | (1u << 23);
+    uint8_t *frames[2] = { (uint8_t *)malloc(WIDE_VRAM_SIZE), (uint8_t *)malloc(WIDE_VRAM_SIZE) };
+    const int old_twin = ge_twin_mode();
+    ge_twin_set_mode(0);
+    for (int on = 0; on < 2 && frames[0] && frames[1]; on++) {
+        memset(SR_HOST(WIDE_VRAM), 0, WIDE_VRAM_SIZE);
+        expect(ge_wide_set_wing(on ? WIDE_D : 0) == (on ? WIDE_D : 0), scenario,
+               "the wing width is taken as given");
+        ge_wide_note_display(WIDE_FB);
+        s_pc = LIST_WIDE;
+        s_wide_vc = WIDE_VERTS;
+        W(0x10, 0x080000u);
+        W(0x13, 0u);
+        W(0x9C, WIDE_FB & 0x00FFFFFFu);
+        W(0x9D, 512u);
+        W(0xD2, 3u);
+        W(0xD4, 0u);
+        W(0xD5, (271u << 10) | 479u);
+        for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);   /* every unit off */
+        W(0xE8, 0u);
+        W(0xE9, 0u);
+        const uint32_t at = s_wide_vc;
+        wide_vtx(WIDE_BG, 0.0f, 0.0f);
+        wide_vtx(WIDE_BG, 32.0f, 16.0f);
+        W(0xD3, 0x101u);                       /* clear colour, keep alpha */
+        W(0x12, through);
+        W(0x01, at & 0x00FFFFFFu);
+        W(0x04, (6u << 16) | 2u);
+        W(0xD3, 0u);
+        W(0x0C, 0u);
+        expect(ge_run_list(LIST_WIDE, 0) == 0, scenario, "list did not reach END");
+        memcpy(frames[on], SR_HOST(WIDE_VRAM), WIDE_VRAM_SIZE);
+    }
+    if (frames[0] && frames[1]) {
+        const uint32_t *frame = (const uint32_t *)frames[0];
+        expect(frame[15u * 512u + 31u] == (WIDE_BG & 0x00FFFFFFu) && frame[32u] == 0u &&
+               frame[16u * 512u] == 0u, scenario, "the clear did not cover exactly its rectangle");
+        const uint32_t *canvas = ge_wide_canvas(WIDE_FB, NULL);
+        expect(ge_wide_drawn(WIDE_FB) && canvas &&
+               canvas[15u * GE_WIDE_CANVAS_W + WIDE_D - 1u] == (WIDE_BG & 0x00FFFFFFu) &&
+               canvas[15u * GE_WIDE_CANVAS_W + WIDE_D] == 0u, scenario,
+               "the left wing does not hold the clear");
+        expect(memcmp(frames[0], frames[1], WIDE_VRAM_SIZE) == 0, scenario,
+               "the wing pass wrote guest VRAM");
+    } else {
+        expect(0, scenario, "no memory");
+    }
+    ge_wide_set_wing(0);
+    ge_twin_set_mode(old_twin);
+    free(frames[0]);
+    free(frames[1]);
+}
+
 /* The GE clock charges a sprite for the columns ge.c rasterizes (#2193): on a 512 stride a
  * scissor to x 511 times the 32 columns past 480 too, on a 500 stride the 20 up to its last
  * column, and on a 480 stride 480 columns, as before. One through-mode sprite, x 0-512, rows
@@ -1734,13 +2225,11 @@ static void test_ge_raster_stride_bounds(void) {
  * alpha-flat-shading pins a choice of ge.c, not a PSP measurement (flat shading is unmeasured): the
  * coverage replaces the alpha flat shading picks (the second vertex's), as the published rule
  * replaces the vertex alpha outright.
- * Through and transform mode draw the same steep line at the same drawing coordinates. Not covered:
- * the measured steep line's pixel (41, 17), which the PSP lights and this file's line rule
- * (PSP-GE-RASTER-001 e-line0..2) leaves out (#3340), the joins of a line strip (each segment is a
- * single line; the measured strip was not analysed), mip levels, wrap modes, and clear mode, which
- * is unmeasured and where ge.c's choice (the bit off) cannot show yet: a clear-mode line there
- * writes no fragment alpha (#3249). ge-aa-line-mutants requires these cases to kill each
- * SR_GE_AA_LINE_MUTANT in ge.c. */
+ * Through and transform mode draw the same steep line at the same drawing coordinates; the steep
+ * line's last pixel (41, 17) is drawn, as measured, by the diamond-exit rule (#3340, below). Not
+ * covered: mip levels, wrap modes, and clear mode, which is unmeasured and where ge.c's choice (the
+ * bit off) cannot show yet: a clear-mode line there writes no fragment alpha (#3249).
+ * ge-aa-line-mutants requires these cases to kill each SR_GE_AA_LINE_MUTANT in ge.c. */
 #define AAL_FB     0x04000000u   /* 8888, 512 wide, 512 rows (the self-texture case reads all of them) */
 #define AAL_ZB     0x04180000u
 #define AAL_COORD  0x09000000u   /* 512x512 8888: R = u & 255, G = v & 255, B = u >> 8 | (v >> 8) << 1 */
@@ -1870,7 +2359,7 @@ typedef struct { int x, y; float d; int alpha; } AalPx;
 static const AalPx k_aal_steep[] = {
     {38, 6, +0.026f, 122}, {38, 7, -0.291f, 53}, {39, 8, +0.392f, 28}, {39, 9, +0.074f, 109},
     {39, 10, -0.243f, 65}, {40, 11, +0.440f, 16}, {40, 12, +0.123f, 97}, {40, 13, -0.195f, 78},
-    {41, 14, +0.488f, 4}, {41, 15, +0.171f, 85}, {41, 16, -0.146f, 90},
+    {41, 14, +0.488f, 4}, {41, 15, +0.171f, 85}, {41, 16, -0.146f, 90}, {41, 17, -0.463f, 9},
 };
 #define AAL_NSTEEP ((int)(sizeof k_aal_steep / sizeof k_aal_steep[0]))
 /* The measured texel u at the steep line's pixels (nearest, a 512-texel u axis): x - sign(d). */
@@ -1916,12 +2405,11 @@ static void aal_coord_at(int x, int y, int *u, int *v) {
 }
 
 /* The steep line's alphas (R of the readout) against the measurement; every other pixel of the
- * window x 30..50, y 0..24 stays black, except (41, 17) (see above). want_r overrides the expected R
+ * window x 30..50, y 0..24 stays black. want_r overrides the expected R
  * of a drawn pixel when nonnegative; msg, when set, replaces the failure text of a wrong alpha. */
 static void aal_check_steep_alpha_msg(const char *scenario, int want_r, const char *msg) {
     for (int y = 0; y < 25; y++)
         for (int x = 30; x < 51; x++) {
-            if (x == 41 && y == 17) continue;
             const AalPx *m = aal_steep_at(x, y);
             const int r = (int)(aal_px(x, y) & 0xFFu);
             if (!m) {
@@ -1989,12 +2477,141 @@ static void test_ge_aa_lines_mode(int transform) {
     }
 }
 
+/* Which pixels a line or line strip draws (#3340): a segment draws pixel (x, y) when it leaves the
+ * pixel's diamond |X - (x + 0.5)| + |Y - (y + 0.5)| < 1/2 past its start and strictly before its
+ * end, exact ties broken as if the vertices sat an infinitesimal step toward +x and +y, and a strip
+ * draws each segment on its own, so a pixel two segments both leave is drawn twice. The rule was
+ * fitted to and predicts every measured draw of PSP-GE-AALINE-001 (PSP-3000, system software 6.61;
+ * #3340, issuecomment-7290360090 and issuecomment-7291340849), antialiased or not, through or
+ * transform mode. The measured geometries are private; these are this file's lines of the measured
+ * kinds, and each pixel set below is the rule's:
+ *   st            the measured steep line of #3325, whose last pixel (41, 17) the PSP lights;
+ *   py13 .. nx2   lines whose last major-axis pixel is the end vertex's own: +y ending 13/16 into
+ *                 the row and pyb 4/16 (measured: left out), +y 14/16 and 15/16, +x 14/16, -y and -x
+ *                 2/16 into the pixel (measured: drawn);
+ *   s0 .. s9      a zero-length line and lines of 0.28, 0.53, 0.81, 1.03, 1.56, 2.14, 2.80 and 1.31
+ *                 px (also reversed): measured none, none, none, 1, 1, 2, 2, 2, 1 and 1 pixels;
+ *   sk1, sk2      five-vertex strips of 1.6 to 1.8 px and 0.6 to 0.7 px segments: measured 6 and 2;
+ *   strip2        a strip whose first and second segments both draw (39, 15), measured drawn twice.
+ * Each draw adds a fixed 0x40 grey (fixed blend factors, A 0x404040 and B 0xFFFFFF) over black, so a
+ * pixel drawn once reads one value and a pixel drawn twice another. The 1/16 grid a vertex is rounded
+ * to is ge.c's choice; every vertex here lies on it. */
+typedef struct {
+    const char *name;
+    int n;
+    float v[5][2];
+    int npx;
+    int px[28][3];   /* x, y, how many times it is drawn */
+} LinePixCase;
+static const LinePixCase k_line_pix[] = {
+    {"st", 2, {{38.375f, 6.1875f}, {42.0625f, 17.8125f}},
+     12, {{38, 6, 1}, {38, 7, 1}, {39, 8, 1}, {39, 9, 1}, {39, 10, 1}, {40, 11, 1}, {40, 12, 1}, {40, 13, 1},
+      {41, 14, 1}, {41, 15, 1}, {41, 16, 1}, {41, 17, 1}}},
+    {"py14", 2, {{40.3125f, 6.25f}, {41.3125f, 15.875f}},
+     10, {{40, 6, 1}, {40, 7, 1}, {40, 8, 1}, {40, 9, 1}, {40, 10, 1}, {40, 11, 1}, {40, 12, 1}, {41, 13, 1},
+      {41, 14, 1}, {41, 15, 1}}},
+    {"py13", 2, {{38.3125f, 6.25f}, {39.3125f, 16.8125f}},
+     10, {{38, 6, 1}, {38, 7, 1}, {38, 8, 1}, {38, 9, 1}, {38, 10, 1}, {38, 11, 1}, {38, 12, 1}, {38, 13, 1},
+      {39, 14, 1}, {39, 15, 1}}},
+    {"py15", 2, {{42.3125f, 5.25f}, {43.3125f, 17.9375f}},
+     13, {{42, 5, 1}, {42, 6, 1}, {42, 7, 1}, {42, 8, 1}, {42, 9, 1}, {42, 10, 1}, {42, 11, 1}, {42, 12, 1},
+      {42, 13, 1}, {43, 14, 1}, {43, 15, 1}, {43, 16, 1}, {43, 17, 1}}},
+    {"px14", 2, {{36.25f, 10.3125f}, {46.875f, 11.3125f}},
+     11, {{36, 10, 1}, {37, 10, 1}, {38, 10, 1}, {39, 10, 1}, {40, 10, 1}, {41, 10, 1}, {42, 10, 1}, {43, 10, 1},
+      {44, 11, 1}, {45, 11, 1}, {46, 11, 1}}},
+    {"ny2", 2, {{44.3125f, 17.75f}, {45.3125f, 7.125f}},
+     11, {{45, 7, 1}, {45, 8, 1}, {45, 9, 1}, {44, 10, 1}, {44, 11, 1}, {44, 12, 1}, {44, 13, 1}, {44, 14, 1},
+      {44, 15, 1}, {44, 16, 1}, {44, 17, 1}}},
+    {"nx2", 2, {{47.75f, 14.3125f}, {38.125f, 15.3125f}},
+     10, {{41, 14, 1}, {42, 14, 1}, {43, 14, 1}, {44, 14, 1}, {45, 14, 1}, {46, 14, 1}, {47, 14, 1}, {38, 15, 1},
+      {39, 15, 1}, {40, 15, 1}}},
+    {"pyb", 2, {{37.3125f, 6.75f}, {38.3125f, 13.25f}},
+     7, {{37, 6, 1}, {37, 7, 1}, {37, 8, 1}, {37, 9, 1}, {37, 10, 1}, {38, 11, 1}, {38, 12, 1}}},
+    {"s0", 2, {{40.3125f, 10.3125f}, {40.3125f, 10.3125f}},
+     0, {{0, 0, 0}}},
+    {"s1", 2, {{40.3125f, 10.3125f}, {40.5625f, 10.4375f}},
+     0, {{0, 0, 0}}},
+    {"s2", 2, {{40.3125f, 10.3125f}, {40.8125f, 10.5f}},
+     0, {{0, 0, 0}}},
+    {"s3", 2, {{40.3125f, 10.3125f}, {41.0625f, 10.625f}},
+     1, {{40, 10, 1}}},
+    {"s4", 2, {{40.3125f, 10.3125f}, {41.3125f, 10.5625f}},
+     1, {{40, 10, 1}}},
+    {"s5", 2, {{40.6875f, 10.3125f}, {42.1875f, 10.75f}},
+     2, {{40, 10, 1}, {41, 10, 1}}},
+    {"s6", 2, {{40.4375f, 10.4375f}, {42.4375f, 11.1875f}},
+     2, {{40, 10, 1}, {41, 10, 1}}},
+    {"s7", 2, {{40.125f, 10.125f}, {42.625f, 11.375f}},
+     2, {{40, 10, 1}, {41, 10, 1}}},
+    {"s8", 2, {{40.3125f, 10.3125f}, {40.6875f, 11.5625f}},
+     1, {{40, 10, 1}}},
+    {"s9", 2, {{40.6875f, 11.5625f}, {40.3125f, 10.3125f}},
+     1, {{40, 11, 1}}},
+    {"sk1", 5, {{36.25f, 12.25f}, {37.75f, 12.875f}, {39.0625f, 11.6875f}, {40.5f, 12.5f}, {41.25f, 13.875f}},
+     6, {{39, 11, 1}, {36, 12, 1}, {37, 12, 1}, {38, 12, 1}, {40, 12, 1}, {41, 13, 1}}},
+    {"sk2", 5, {{44.25f, 8.25f}, {44.8125f, 8.5f}, {45.25f, 8.9375f}, {45.5f, 9.625f}, {45.9375f, 10.0f}},
+     2, {{44, 8, 1}, {45, 9, 1}}},
+    {"strip2", 4, {{36.25f, 6.25f}, {39.3125f, 15.875f}, {47.875f, 17.3125f}, {44.3125f, 7.125f}},
+     28, {{36, 6, 1}, {36, 7, 1}, {44, 7, 1}, {36, 8, 1}, {44, 8, 1}, {37, 9, 1}, {45, 9, 1}, {37, 10, 1}, {45, 10, 1},
+      {37, 11, 1}, {45, 11, 1}, {38, 12, 1}, {46, 12, 1}, {38, 13, 1}, {46, 13, 1}, {38, 14, 1}, {46, 14, 1},
+      {39, 15, 2}, {47, 15, 1}, {40, 16, 1}, {41, 16, 1}, {42, 16, 1}, {43, 16, 1}, {44, 16, 1}, {45, 16, 1},
+      {47, 16, 1}, {46, 17, 1}, {47, 17, 1}}},
+};
+
+static void test_ge_line_pixels_mode(int transform, int aa) {
+    char name[64];
+    s_aal_transform = transform;
+    for (size_t k = 0; k < sizeof k_line_pix / sizeof k_line_pix[0]; k++) {
+        const LinePixCase *c = &k_line_pix[k];
+        aal_fill(aal_black, 32);
+        aal_begin(aa);
+        W(0x21, 1u);
+        W(0xDF, 10u | (10u << 4));                                    /* fixed A and B, add */
+        W(0xE0, 0x404040u);
+        W(0xE1, 0xFFFFFFu);
+        const uint32_t at = s_wide_vc;
+        for (int i = 0; i < c->n; i++) aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, c->v[i][0], c->v[i][1]);
+        W(0x01, at & 0x00FFFFFFu);
+        W(0x04, (2u << 16) | (uint32_t)c->n);                         /* line strip */
+        snprintf(name, sizeof name, "line_pixels[%s-%s-%s]", c->name, transform ? "transform" : "through",
+                 aa ? "aa" : "plain");
+        aal_end(name);
+        uint32_t once = 0u, twice = 0u;
+        for (int y = 0; y < 25; y++)
+            for (int x = 30; x < 51; x++) {
+                int want = 0;
+                for (int i = 0; i < c->npx; i++)
+                    if (c->px[i][0] == x && c->px[i][1] == y) want = c->px[i][2];
+                const uint32_t got = aal_px(x, y) & 0x00FFFFFFu;
+                uint32_t *seen = want == 1 ? &once : want == 2 ? &twice : NULL;
+                const int bad = want == 0 ? got != 0u : got == 0u || (*seen != 0u && got != *seen);
+                if (!bad && seen) *seen = got;
+                if (bad || (once != 0u && once == twice)) {
+                    fprintf(stderr, "%s: pixel (%d,%d) reads %06x, the rule draws it %d time%s\n", name, x, y,
+                            got, want, want == 1 ? "" : "s");
+                    expect(0, name, want == 0   ? "a pixel the segment never leaves the diamond of was drawn"
+                                    : got == 0u ? "a pixel the segment leaves the diamond of was not drawn"
+                                                : "a pixel is not drawn as many times as the rule says");
+                    s_aal_transform = 0;
+                    return;
+                }
+            }
+    }
+    s_aal_transform = 0;
+}
+
+static void test_ge_line_pixels(void) {
+    for (int transform = 0; transform < 2; transform++)
+        for (int aa = 0; aa < 2; aa++) test_ge_line_pixels_mode(transform, aa);
+}
+
 static void test_ge_aa_lines(void) {
     ge_wide_set_wing(0);
     aal_textures();
     test_ge_aa_lines_mode(0);
     test_ge_aa_lines_mode(1);
     s_aal_transform = 0;
+    test_ge_line_pixels();
 
     /* alpha 80 along y = 12.3125 and 128 on a 45-degree line through pixel centres */
     aal_fill(aal_black, 272);
@@ -2258,17 +2875,21 @@ static void test_ge_aa_lines(void) {
             expect(0, "aa_line[choice-grid]", "a vertex off the 1/16 grid is not rounded to the nearest 1/16");
             break;
         }
-    /* a line with no length on the grid still has a distance: (100, 60.1875) to itself draws
-     * (100, 60), whose centre lies 0.3125 below the point, alpha 48 */
+    /* a line with no length on the grid leaves no pixel's diamond, so it draws nothing: measured in
+     * the coverage readout (#3340, issuecomment-7291340849) */
     aal_fill(aal_black, 272);
     aal_begin(1);
     aal_alpha_readout();
     aal_line(0xFFFFFFFFu, 100.0f, 60.1875f, 100.0f, 60.1875f);
-    aal_end("aa_line[choice-zero-length]");
-    if ((aal_px(100, 60) & 0xFFu) != 48u) {
-        fprintf(stderr, "aa_line[choice-zero-length]: pixel (100,60) alpha %u, the rule's 48\n", aal_px(100, 60) & 0xFFu);
-        expect(0, "aa_line[choice-zero-length]", "a line with no length on the grid lost its distance");
-    }
+    aal_end("aa_line[zero-length]");
+    for (int y = 59; y < 62; y++)
+        for (int x = 99; x < 102; x++)
+            if ((aal_px(x, y) & 0x00FFFFFFu) != 0u) {
+                fprintf(stderr, "aa_line[zero-length]: pixel (%d,%d) is %08x\n", x, y, aal_px(x, y));
+                expect(0, "aa_line[zero-length]", "a line with no length drew a pixel");
+                y = 62;
+                break;
+            }
     /* a centre more than half a pixel off the line takes alpha 0, not less: on the grid the line
      * (100, 51.03125) to (116, 50.02) passes (100, 50)'s centre 0.53 below it, and an alpha test
      * that passes alpha 0 alone draws that pixel */
@@ -5515,6 +6136,7 @@ int main(int argc, char **argv) {
     test_ge_immediate_mode();
     test_ge_immediate_stream();
     test_ge_wide_fill();
+    test_ge_wide_rgb_clear();
     test_ge_wide_raster_timing();
     test_ge_raster_stride_bounds();
     test_ge_aa_lines();
@@ -5665,6 +6287,10 @@ int main(int argc, char **argv) {
     test_ge_list_window_depth();
     test_ge_list_window_backend();
     test_ge_vertex_cache_benchmark();
+    test_ge_zbuf_installed_span();
+    test_ge_rgb_only_clear();
+    test_ge_rgb_clear_twin();
+    test_ge_specular_skip();
 
     printf("ge_cpu_profile_validate_selftest: strip_cache=%s vertex_cache=%s scenarios=%u faults=%u "
            "failures=%d\n", strip_cache ? "on" : "off", vertex_cache ? "on" : "off", s_scenarios,

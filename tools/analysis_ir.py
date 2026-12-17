@@ -265,6 +265,7 @@ def build_ir(report: dict) -> dict:
             "owners": list(owners_of[row["address"]]),
             "classification": row.get("classification"),
             "delay_slot_of": delay_owner.get(row["address"], row.get("delay_slot_of")),
+            "delay_slot_annulled_when_not_taken": bool(row.get("delay_slot_annulled_when_not_taken")),
             "branch_likely": bool(row.get("branch_likely")),
             "gpr_known": effect["known"],
             "gpr_reads": effect["reads"],
@@ -551,7 +552,10 @@ def explain(ir: dict, address: int, annotation_report: dict | None = None) -> li
         lines.append(f"  word 0x{insn['word']:08x} {insn['mnemonic']}, block 0x{insn['block']:08x}, "
                      f"classification {insn['classification']}")
         if insn["delay_slot_of"] is not None:
-            lines.append(f"  delay slot of 0x{insn['delay_slot_of']:08x}")
+            delay = f"  delay slot of 0x{insn['delay_slot_of']:08x}"
+            if insn.get("delay_slot_annulled_when_not_taken"):
+                delay += " (annulled when the branch is not taken)"
+            lines.append(delay)
         if insn["gpr_known"]:
             lines.append(f"  reads {insn['gpr_reads'] or '-'}, writes {insn['gpr_writes'] or '-'}"
                          + (f", {insn['memory']['access']} {insn['memory']['width']} bytes" if insn["memory"] else ""))

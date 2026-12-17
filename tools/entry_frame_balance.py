@@ -41,18 +41,23 @@ from dataclasses import dataclass
 
 from analyze import (
     BRANCH_LINK,
+    BRANCH_UNCOND,
+    branch_kind,
     branch_target,
     code_pointer_evidence,
     direct_branch_edges,
     direct_j_edges,
     in_ranges,
     is_hard_terminator,
+    jump_target,
     linked_branch_target,
+    reserved_encoding,
     span_index,
     span_key,
     trace_function,
 )
 from imports import ImportTableError, format_boundary
+from prxload import ProgramImage
 
 SP = 29
 RA = 31
@@ -131,6 +136,8 @@ def sp_effect(word):
         return 0, True
     if (0x08 <= op <= 0x0F or 0x20 <= op <= 0x26 or op in (0x30, 0x38)) and rt == SP:
         return 0, True  # ALU immediates, loads, lwl/lwr, ll/sc writing $sp
+    if op == 0x10 and rs == 0x00 and rt == SP:
+        return 0, True  # mfc0 writes rt; mtc0 only reads it
     if op == 0x11 and rs in (0x00, 0x02) and rt == SP:
         return 0, True  # mfc1, cfc1 writing $sp
     if op == 0x12 and rs == 0x03 and rt == SP:
@@ -323,7 +330,7 @@ def linked_branch_is_call(elf, source, word, ranges, limit=DEFAULT_STEP_LIMIT):
     ``bltzal``/``bgezal`` (``bal`` is ``bgezal $zero``) and their likely forms
     write ``$ra`` with the link ``source + 8``.  They are calls wearing a branch
     encoding, so their target is a function entry and both paths continue at the
-    link -- except in the two shapes where the link is not a return address:
+    link -- except where the link is not a return address:
 
     * ``bal .+8`` reads the PC; the target is the link itself
       (:func:`analyze.linked_branch_target` returns ``None``);
@@ -333,18 +340,189 @@ def linked_branch_is_call(elf, source, word, ranges, limit=DEFAULT_STEP_LIMIT):
       is a jump that also writes ``$ra`` (``bal`` over inline data, PC-relative
       addressing into the function's own tail), and a call there could not be
       exact.
+    * a straight-line ``bal`` veneer whose computed ``jr`` target is a proven
+      offset from the link (:func:`linked_branch_continuation`, #3625).
 
     Every other target, including one this image cannot walk, is called, which
     is the o32 default ``jal`` has.  Every walker -- the analyzer's trace, the
     frame profile, codegen's flow and its emission -- asks this one question, so
-    they agree on each site.
+    they agree on each site.  Whether a branch that is no call can fall through
+    to the link is :func:`linked_branch_is_jump`'s question.
     """
     target = linked_branch_target(source, word)
     if target is None:
         return False
     if not in_ranges(target, ranges):
         return True
+    if linked_branch_continuation(elf, source, word, ranges, limit) is not None:
+        return False
     return linked_target_role(elf, target, ranges, limit) != CONTINUATION
+
+
+def _link_offset_step(word, offsets):
+    """Track link-relative register values through a veneer's plain integer words.
+
+    Other instructions are outside this proof, not assumed harmless. In particular a
+    load may supply a different target, and a stack write changes the entry contract.
+    """
+    if word is None:
+        return False
+    if word == 0:
+        return True
+    op, fn = word >> 26, word & 0x3F
+    rs, rt, rd = (word >> 21) & 31, (word >> 16) & 31, (word >> 11) & 31
+    offset = None
+    if op == 0x09:  # addiu, with wrapping 32-bit arithmetic
+        dest = rt
+        if rs in offsets:
+            imm = (word & 0xFFFF) - (0x10000 if word & 0x8000 else 0)
+            offset = (offsets[rs] + imm) & 0xFFFFFFFF
+    elif op == 0 and fn in (0x21, 0x23, 0x25) and ((word >> 6) & 31) == 0:
+        dest = rd  # addu, subu, or; only moves retain a link-relative value
+        if rt == 0:
+            offset = offsets.get(rs)
+        elif rs == 0 and fn != 0x23:
+            offset = offsets.get(rt)
+    else:
+        return False
+    if dest == SP:
+        return False
+    if dest != 0:
+        if offset is None:
+            offsets.pop(dest, None)
+        else:
+            offsets[dest] = offset
+    return True
+
+
+def _link_variable_sites(elf):
+    """Runtime linker writes in an immutable Elf, parsed once for all veneer proofs."""
+    cached = getattr(elf, "_link_variable_sites", None)
+    if cached is not None:
+        return cached
+    sec = getattr(elf, "sec", None)
+    if not callable(sec) or (
+            getattr(elf, "reloc", None) is None and sec(".rodata.sceModuleInfo") is None):
+        return frozenset()
+    from imports import variable_imports
+    sites = frozenset(site for item in variable_imports(elf) for _kind, site in item.references)
+    elf._link_variable_sites = sites
+    return sites
+
+
+def linked_branch_continuation(elf, source, word, ranges, limit=DEFAULT_STEP_LIMIT):
+    """Prove a ``bal`` veneer's non-link continuation, or return ``None`` (#3625).
+
+    Only an always-taken plain ``bal`` over a fixed reserved word at the link and a
+    short straight-line integer veneer are covered. An executable link may survive
+    in untracked state and become a callee's return target. The branch writes the
+    link before its slot; the veneer latches a non-RA ``jr`` target before its slot.
+    Every visited instruction is readable executable code, no stack
+    write or other control transfer is admitted, and the continuation is inside the
+    supplied ranges. A tracked RA that still returns to the ordinary link after
+    the JR slot, including alignment of its low bits, keeps the call contract.
+    Loader-patched instruction words are not static evidence. A missed proof leaves
+    the existing classification unchanged. The scan covers sixteen instruction
+    positions, with the JR slot checked separately; exceeding the bound is no
+    evidence about guest behavior.
+    """
+    if word >> 16 != 0x0411:  # bgezal $zero, displacement (bal)
+        return None
+    ranges = span_index(ranges)
+    target = linked_branch_target(source, word)
+    if target is None or not in_ranges(target, ranges):
+        return None
+    # ProgramImage retains unapplied relocations and incomplete import metadata;
+    # even an empty list cannot establish fixed words (notably for stripped PRXs).
+    # The authoritative Elf reader supplies the loader metadata this proof needs.
+    if isinstance(elf, ProgramImage):
+        return None
+    # A base-zero PRX is the link-space image of a runtime-placed module. Its
+    # relocated fields change at load time; a concrete nonzero base has applied them.
+    relocated = (getattr(elf, "relocated_words", None) or {}) if not getattr(elf, "base", None) else {}
+    variable_sites = _link_variable_sites(elf)
+
+    def patched(pc):
+        return any(site in relocated or site in variable_sites for site in range(pc - 3, pc + 4))
+
+    def fixed_word(pc):
+        return None if patched(pc) else read32(elf, pc)
+
+    if patched(source):
+        return None
+    link = (source + 8) & 0xFFFFFFFF
+    # A callee can recover the link from untracked state. Require inline data
+    # before dropping the ordinary call boundary, even when the destination is fixed.
+    link_word = fixed_word(link) if in_ranges(link, ranges) else None
+    if link_word is None or reserved_encoding(link_word) is None:
+        return None
+    offsets = {RA: 0}
+    if (not in_ranges(source + 4, ranges)
+            or not _link_offset_step(fixed_word(source + 4), offsets)):
+        return None
+    pc = target
+    for _ in range(min(limit, 16)):
+        if not in_ranges(pc, ranges):
+            return None
+        insn = fixed_word(pc)
+        if insn is None:
+            return None
+        reg = (insn >> 21) & 31
+        if (insn & 0xFC1FFFFF) == 0x00000008 and reg not in (0, RA):
+            offset = offsets.get(reg)
+            if (offset is None or not in_ranges(pc + 4, ranges)
+                    or not _link_offset_step(fixed_word(pc + 4), offsets)):
+                return None
+            # A fixed destination may be a callee that returns to the BAL link.
+            # The JR slot can restore that link, including its aligned low-bit aliases.
+            return_offset = offsets.get(RA)
+            if (return_offset is not None
+                    and ((link + return_offset) & 0xFFFFFFFC) == link):
+                return None
+            continuation = ((link + offset) & 0xFFFFFFFF) & ~3
+            if (continuation == link or not in_ranges(continuation, ranges)
+                    or read32(elf, continuation) is None):
+                return None
+            return continuation
+        if not _link_offset_step(insn, offsets):
+            return None
+        pc += 4
+    return None
+
+
+#: REGIMM ``rt`` selectors of the linking branches that ``rs == $zero`` makes
+#: always taken: ``bgezal`` (``bal`` is ``bgezal $zero``) and ``bgezall``.
+_ALWAYS_TAKEN_LINK_RT = frozenset({0x11, 0x13})
+
+
+def linked_branch_is_jump(elf, source, word, ranges, limit=DEFAULT_STEP_LIMIT):
+    """Is the linking branch ``word`` at ``source`` a jump with no fall-through (#3585)?
+
+    ``bal`` (``bgezal $zero``) and ``bgezall $zero`` are always taken.  When
+    :func:`linked_branch_is_call` finds one no call because its target releases
+    a frame it never allocated, control goes to the target and never reaches
+    ``source + 8``: the words between the delay slot and the target are the
+    data the target reads through ``$ra`` (``bal`` over inline data), not code.
+    Like the ``b`` idiom, such a branch has its taken edge only, and the words
+    after its delay slot belong to a body only when another edge reaches them.
+
+    Every other linking branch keeps ``source + 8``: a call returns there,
+    ``bal .+8`` targets it, and a form with ``rs`` set may not be taken.  The
+    answer rests on a :data:`CONTINUATION` verdict or a proven link-relative
+    veneer. A target the image cannot walk, or one whose role is indeterminate
+    without that proof, is called (the o32 default
+    of :func:`linked_branch_is_call`), so an unproven case keeps its
+    fall-through: the words after the slot stay code, and one that does not
+    decode is still refused by name.  Every walker -- the analyzer's trace and
+    body walk, the frame profile, codegen's flow and its frame walk -- asks
+    this one question.
+    """
+    if (word >> 26 != 1 or (word >> 21) & 0x1F != 0
+            or (word >> 16) & 0x1F not in _ALWAYS_TAKEN_LINK_RT):
+        return False
+    if linked_branch_target(source, word) is None:  # `bal .+8`: its target is the link
+        return False
+    return not linked_branch_is_call(elf, source, word, ranges, limit)
 
 
 def linked_target_role(elf, target, ranges, limit=DEFAULT_STEP_LIMIT):
@@ -432,7 +610,7 @@ def _walk_frame(elf, addr, ranges, limit, gated, exact_paths=False):
             if op == 2:  # j
                 unknown = unknown or slot_unknown
                 delta += slot_step
-                target = (pc & 0xF0000000) | ((word & 0x3FFFFFF) << 2)
+                target = jump_target(pc, word)
                 if in_ranges(target, ranges):
                     stack.append((target, delta))
                 break
@@ -465,10 +643,12 @@ def _walk_frame(elf, addr, ranges, limit, gated, exact_paths=False):
                 unknown = unknown or slot_unknown
                 if in_ranges(target, ranges) and not (is_likely and drop_taken):
                     stack.append((target, delta + slot_step))
-                if (op in (4, 20) and ((word >> 21) & 0x1F) == 0 and ((word >> 16) & 0x1F) == 0) or (
-                    op == 1 and ((word >> 21) & 0x1F) == 0 and ((word >> 16) & 0x1F) in (1, 3)
+                if branch_kind(word) == BRANCH_UNCOND or (
+                    gated and linked_branch_is_jump(elf, pc, word, ranges, limit)
                 ):
-                    break  # unconditional `b` / `beql $0,$0` / `bgez(l) $0`: no fall-through path
+                    # A statically taken branch, or a `bal` that is a jump, has
+                    # no fall-through path after its delay slot.
+                    break
                 # A branch-likely nullifies its delay slot when not taken.
                 delta += 0 if is_likely else slot_step
                 pc += 8

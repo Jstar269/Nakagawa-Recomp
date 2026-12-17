@@ -7,6 +7,7 @@
 
 #include "nk_platform.h"
 #include "nk_data_migrate.h"
+#include "nk_shared_helpers.h"
 #include "nk_types.h"
 #include <windows.h>
 #include <sddl.h>
@@ -500,22 +501,51 @@ bool nk_platform_sync_dir(const char *dir) {
     return nk_platform_dir_exists(dir);
 }
 
+/* Stops a card reader with no card raising a system dialog while the calling thread works on
+ * drives: it answers "not ready" instead. quiet_drive_errors_end puts the old mode back. */
+static BOOL quiet_drive_errors_begin(DWORD *previous_mode) {
+    *previous_mode = 0;
+    return SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, previous_mode);
+}
+
+static void quiet_drive_errors_end(BOOL mode_set, DWORD previous_mode) {
+    if (mode_set) SetThreadErrorMode(previous_mode, NULL);
+}
+
+/* The drive type of a volume root (a drive letter's root, a share's root or a mounted-folder
+ * root), asked with no system dialog. The drive scan below and nk_platform_volume_info both ask here. */
+static UINT drive_type_quiet(const WCHAR *volume_root) {
+    DWORD previous_mode;
+    const BOOL mode_set = quiet_drive_errors_begin(&previous_mode);
+    const UINT type = GetDriveTypeW(volume_root);
+    quiet_drive_errors_end(mode_set, previous_mode);
+    return type;
+}
+
+NkVolumeKind nk_platform_volume_kind_from_drive_type(unsigned int drive_type) {
+    switch (drive_type) {
+        case DRIVE_FIXED:
+        case DRIVE_RAMDISK:   return NK_VOLUME_FIXED;
+        case DRIVE_REMOVABLE: return NK_VOLUME_REMOVABLE;
+        case DRIVE_REMOTE:    return NK_VOLUME_REMOTE;
+        default:              return NK_VOLUME_OTHER; /* CD-ROM, unknown, no root */
+    }
+}
+
 void nk_platform_list_drive_roots(NkDirFileFn fn, void *ctx) {
     if (!fn) return;
     const DWORD drives = GetLogicalDrives();
-    /* A card reader with no card answers "not ready" instead of opening a dialog. */
-    DWORD previous_mode = 0;
-    const BOOL mode_set = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX,
-                                             &previous_mode);
+    DWORD previous_mode;
+    const BOOL mode_set = quiet_drive_errors_begin(&previous_mode);
     for (int letter = 0; letter < 26; letter++) {
         if ((drives & (1ul << letter)) == 0) continue;
         const WCHAR wroot[4] = { (WCHAR)(L'A' + letter), L':', L'\\', 0 };
-        const UINT type = GetDriveTypeW(wroot);
+        const UINT type = drive_type_quiet(wroot);
         if (type != DRIVE_REMOVABLE && type != DRIVE_FIXED) continue;
         const char root[4] = { (char)('A' + letter), ':', '\\', 0 };
         if (!fn(root, ctx)) break;
     }
-    if (mode_set) SetThreadErrorMode(previous_mode, NULL);
+    quiet_drive_errors_end(mode_set, previous_mode);
 }
 
 int64_t nk_platform_get_file_size(const char *path) {
@@ -595,7 +625,28 @@ FILE *nk_platform_fopen_private(const char *path, const char *mode) {
     WCHAR wmode[32];
     if (!utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0])) ||
         !utf8_to_wide(mode, wmode, sizeof(wmode) / sizeof(wmode[0]))) return NULL;
-    return _wfopen(wpath, wmode);
+    if (!strchr(mode, 'x')) return _wfopen(wpath, wmode);
+    /* CREATE_NEW, not the CRT's "x": an older msvcrt.dll refuses that mode letter. It fails
+       when a file already answers to the name, by its long name, its 8.3 short name or any
+       letter case of either. */
+    HANDLE handle = CreateFileW(wpath, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD why = GetLastError();
+        errno = why == ERROR_FILE_EXISTS || why == ERROR_ALREADY_EXISTS     ? EEXIST
+                : why == ERROR_ACCESS_DENIED                                ? EACCES
+                : why == ERROR_FILE_NOT_FOUND || why == ERROR_PATH_NOT_FOUND ? ENOENT
+                                                                          : EIO;
+        return NULL;
+    }
+    int fd = _open_osfhandle((intptr_t)handle, _O_WRONLY | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(handle);
+        return NULL;
+    }
+    FILE *file = _fdopen(fd, "wb");
+    if (!file) _close(fd);
+    return file;
 }
 
 /* RtlGetVersion reports the real version; GetVersionEx reports what the program's manifest
@@ -1016,6 +1067,7 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
     memset(lock, 0, sizeof(*lock));
     lock->fd = -1;
     WCHAR wpath[32768];
+    lock->failure = NK_FILE_LOCK_IO;
     if (!path || !*path || !utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) {
         return false;
     }
@@ -1043,18 +1095,27 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
                 UnlockFileEx(handle, 0, 1, 0, &at_zero);
                 CloseHandle(handle);
                 handle = INVALID_HANDLE_VALUE;
+                /* Another holder deleted the file while this one waited: the lock was in use
+                   for the whole wait, not a file that cannot be locked. */
+                if (GetTickCount64() - start >= timeout_ms) {
+                    lock->failure = NK_FILE_LOCK_HELD;
+                    return false;
+                }
                 continue;
             }
             break;
         }
-        if (GetLastError() != ERROR_LOCK_VIOLATION || GetTickCount64() - start >= timeout_ms) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_LOCK_VIOLATION || GetTickCount64() - start >= timeout_ms) {
             CloseHandle(handle);
+            if (error == ERROR_LOCK_VIOLATION) lock->failure = NK_FILE_LOCK_HELD;
             return false;
         }
         Sleep(50);
     }
     lock->native_handle = handle;
     lock->held = true;
+    lock->failure = NK_FILE_LOCK_OK;
     return true;
 }
 
@@ -1066,6 +1127,11 @@ void nk_platform_file_lock_release(NkFileLock *lock) {
     CloseHandle((HANDLE)lock->native_handle);
     lock->native_handle = NULL;
     lock->held = false;
+}
+
+/* Nothing inherits the handle here: dropping it releases the lock. */
+void nk_platform_file_lock_drop(NkFileLock *lock) {
+    nk_platform_file_lock_release(lock);
 }
 
 /* FNV-1a over the name as Windows compares paths: ASCII case folded, '/' read as '\\', and
@@ -1298,7 +1364,7 @@ static bool resolve_windows_path(NkPathType type, char *out_path,
         default:             subdir = "data"; break;
     }
 
-    int written = snprintf(out_path, max_len, "%s\\Nakagawa\\%s", base, subdir);
+    int written = snprintf(out_path, max_len, "%s\\" NK_APP_DATA_FOLDER "\\%s", base, subdir);
     return written > 0 && (size_t)written < max_len;
 }
 
@@ -1344,7 +1410,7 @@ bool nk_platform_get_legacy_app_data_dir(char *out_path, size_t max_len) {
     if (!out_path || max_len == 0) return false;
     char profile[32768];
     if (!env_get_utf8(L"USERPROFILE", profile, sizeof(profile))) return false;
-    int written = snprintf(out_path, max_len, "%s\\Nakagawa\\data", profile);
+    int written = snprintf(out_path, max_len, "%s\\" NK_APP_DATA_FOLDER "\\data", profile);
     return written > 0 && (size_t)written < max_len;
 }
 
@@ -1584,6 +1650,22 @@ bool nk_platform_process_priority(const NkProcessHandle *process, NkProcessPrior
     if (priority_class == 0) return false;
     *out = priority_class == BELOW_NORMAL_PRIORITY_CLASS || priority_class == IDLE_PRIORITY_CLASS
         ? NK_PROCESS_PRIORITY_LOW : NK_PROCESS_PRIORITY_NORMAL;
+    return true;
+}
+
+/* The launcher's LockFileEx handle holds the stick; the child runs in its kill-on-close job, so
+   a launcher that ends takes the game and the lock with it. */
+bool nk_platform_spawn_locked_process(const char *executable_path,
+                                      const char *const *argv, const char *const *envp,
+                                      const char *working_directory, const char *output_log_path,
+                                      const NkFileLock *lock, NkProcessHandle *out_process) {
+    return lock && lock->held &&
+           nk_platform_spawn_process(executable_path, argv, envp, working_directory,
+                                     output_log_path, out_process);
+}
+
+/* The game dies with the launcher's job, and the lock with the launcher (nk_platform.h). */
+bool nk_platform_title_holds_launch_lock(void) {
     return true;
 }
 
@@ -1876,6 +1958,12 @@ bool nk_platform_get_tool_dir(char *out_path, size_t max_len) {
     return false;
 }
 
+/* The desktop installs its bundled files beside the program, not in an unpacked folder. */
+bool nk_platform_get_bundled_files_dir(char *out_path, size_t max_len) {
+    if (out_path && max_len) out_path[0] = '\0';
+    return false;
+}
+
 /* No bundled tool folder, so no program is in one. */
 bool nk_platform_path_is_tool_in_dir(const char *dir, const char *path) {
     (void)dir;
@@ -1980,6 +2068,46 @@ bool nk_platform_real_path(const char *path, char *out_path, size_t max_len) {
         ok = wide_to_utf8(start, out_path, max_len);
     }
     free(final_path);
+    return ok;
+}
+
+bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volume_root,
+                             char *resolved, size_t resolved_size) {
+    if (!path || !*path || !kind || !is_volume_root || !resolved || resolved_size == 0) {
+        return false;
+    }
+    DWORD previous_mode;
+    const BOOL mode_set = quiet_drive_errors_begin(&previous_mode);
+    char *real = (char *)malloc(NK_FINAL_PATH_CHARS * 3u);
+    WCHAR *wreal = (WCHAR *)malloc(NK_FINAL_PATH_CHARS * sizeof(WCHAR));
+    WCHAR *volume = (WCHAR *)malloc(NK_FINAL_PATH_CHARS * sizeof(WCHAR));
+    bool ok = real && wreal && volume &&
+              nk_platform_real_path(path, real, NK_FINAL_PATH_CHARS * 3u) &&
+              strlen(real) < resolved_size &&
+              utf8_to_wide(real, wreal, NK_FINAL_PATH_CHARS) &&
+              GetVolumePathNameW(wreal, volume, NK_FINAL_PATH_CHARS);
+    if (ok) {
+        /* GetVolumePathNameW ends the root with a separator (a drive letter's or a share's root); the
+           resolved folder is that root when it differs only by that last separator. */
+        size_t real_len = wcslen(wreal);
+        size_t volume_len = wcslen(volume);
+        while (real_len > 0 && (wreal[real_len - 1] == L'\\' || wreal[real_len - 1] == L'/')) {
+            real_len--;
+        }
+        while (volume_len > 0 &&
+               (volume[volume_len - 1] == L'\\' || volume[volume_len - 1] == L'/')) {
+            volume_len--;
+        }
+        *is_volume_root = real_len == volume_len &&
+                          CompareStringOrdinal(wreal, (int)real_len, volume, (int)volume_len,
+                                               TRUE) == CSTR_EQUAL;
+        *kind = nk_platform_volume_kind_from_drive_type(drive_type_quiet(volume));
+        memcpy(resolved, real, strlen(real) + 1u);
+    }
+    free(volume);
+    free(wreal);
+    free(real);
+    quiet_drive_errors_end(mode_set, previous_mode);
     return ok;
 }
 
@@ -2168,6 +2296,10 @@ bool nk_platform_can_front_process_windows(void) {
     return true;
 }
 
+const char *nk_platform_android_package_inbox(void) {
+    return NULL;
+}
+
 NkHostKind nk_platform_host_kind(void) {
     return NK_HOST_WINDOWS;
 }
@@ -2183,87 +2315,10 @@ bool nk_platform_path_is_absolute(const char *path) {
            (nk_platform_is_path_separator(path[0]) && nk_platform_is_path_separator(path[1]));
 }
 
-/* Whether the first `len` bytes of `s` equal the upper-case ASCII `upper`, ignoring ASCII
-   case. Stops at the first mismatch, so it never reads past a terminator in `s`. */
-static bool win32_ascii_iequal(const char *s, size_t len, const char *upper) {
-    for (size_t i = 0; i < len; i++) {
-        unsigned char u = (unsigned char)s[i];
-        if (u >= 'a' && u <= 'z') u = (unsigned char)(u - ('a' - 'A'));
-        if (upper[i] == '\0' || u != (unsigned char)upper[i]) return false;
-    }
-    return upper[len] == '\0';
-}
-
-/* The names Windows opens as a device in any folder: CON, PRN, AUX, NUL, CONIN$, CONOUT$,
-   and COM or LPT followed by 1-9 or by the superscript digits 1, 2 or 3 (U+00B9, U+00B2,
-   U+00B3, written as UTF-8). */
-static bool win32_is_reserved_device_stem(const char *s, size_t len) {
-    static const char *const names[] = { "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$" };
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        if (win32_ascii_iequal(s, len, names[i])) return true;
-    }
-    if (len != 4u && len != 5u) return false;
-    if (!win32_ascii_iequal(s, 3u, "COM") && !win32_ascii_iequal(s, 3u, "LPT")) return false;
-    unsigned char d = (unsigned char)s[3];
-    if (len == 4u) return d >= '1' && d <= '9';
-    unsigned char e = (unsigned char)s[4];
-    return d == 0xC2u && (e == 0xB9u || e == 0xB2u || e == 0xB3u);
-}
-
+/* The rule is nk_shared_path_is_device's, so the readers linked without this backend (the
+   disc reader in nk_iso.c) refuse the same paths (#3337). */
 bool nk_platform_path_is_device(const char *path) {
-    if (path == NULL || path[0] == '\0') return false;
-    const char *start = path;
-    /* Two separators, then '.' or '?', then a separator or the end: the device namespace
-       (\\.\) or the extended-length prefix (\\?\), in any slash mix. Every device-namespace
-       path is refused. An extended-length path stays allowed only in its two file forms,
-       a drive (a drive letter, ':' and a separator after the prefix) and a share
-       (\\?\UNC\server\...), and its last component is checked below like any other path;
-       every other \\?\ target (a volume, a disk, a port, GLOBALROOT) is refused. */
-    if (nk_platform_is_path_separator(path[0]) &&
-        nk_platform_is_path_separator(path[1]) &&
-        (path[2] == '.' || path[2] == '?') &&
-        (nk_platform_is_path_separator(path[3]) || path[3] == '\0')) {
-        if (path[2] == '.' || path[3] == '\0') return true;
-        const char *rest = path + 4;
-        if (((rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= 'a' && rest[0] <= 'z')) &&
-            rest[1] == ':' && nk_platform_is_path_separator(rest[2])) {
-            start = rest;
-        } else if (win32_ascii_iequal(rest, 3u, "UNC") &&
-                   nk_platform_is_path_separator(rest[3]) &&
-                   rest[4] != '\0' && !nk_platform_is_path_separator(rest[4])) {
-            start = rest + 4;
-        } else {
-            return true;
-        }
-    }
-    /* \??\ is the object-manager prefix that Win32 passes through unchanged. */
-    if (nk_platform_is_path_separator(path[0]) && path[1] == '?' && path[2] == '?' &&
-        (nk_platform_is_path_separator(path[3]) || path[3] == '\0')) {
-        return true;
-    }
-    if (((start[0] >= 'A' && start[0] <= 'Z') || (start[0] >= 'a' && start[0] <= 'z')) &&
-        start[1] == ':') {
-        start += 2;
-    }
-    size_t len = strlen(start);
-    while (len > 0u && nk_platform_is_path_separator(start[len - 1u])) {
-        len--;
-    }
-    if (len == 0u) return false;
-    size_t comp_start = len;
-    while (comp_start > 0u && !nk_platform_is_path_separator(start[comp_start - 1u])) {
-        comp_start--;
-    }
-    const char *comp = start + comp_start;
-    size_t comp_len = len - comp_start;
-    size_t stem_len = 0u;
-    while (stem_len < comp_len && comp[stem_len] != '.' && comp[stem_len] != ':') {
-        stem_len++;
-    }
-    while (stem_len > 0u && comp[stem_len - 1u] == ' ') {
-        stem_len--;
-    }
-    return win32_is_reserved_device_stem(comp, stem_len);
+    return nk_shared_path_is_device(path);
 }
 
 bool nk_platform_path_chars_equal(char a, char b) {

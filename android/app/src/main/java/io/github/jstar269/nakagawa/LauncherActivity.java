@@ -4,10 +4,18 @@
 package io.github.jstar269.nakagawa;
 
 import android.app.AlertDialog;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.AssetFileDescriptor;
+import android.database.Cursor;
+import android.net.Uri;
 import android.graphics.Color;
 import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.provider.DocumentsContract;
+import android.provider.DocumentsContract.Document;
+import android.provider.OpenableColumns;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -22,7 +30,26 @@ import android.widget.TextView;
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
 
+import java.io.File;
+import java.io.FilterInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The launcher: SDL runs the player's main() from libmain.so (src/player/main.c) on its thread.
@@ -54,6 +81,418 @@ public class LauncherActivity extends SDLActivity {
      */
     private static native void nativeImportEnvironment();
 
+    /** Called by the import worker. A document ID can be opaque, and a pipe has no seekable size. */
+    private byte[][] queryImportMetadata(String uri) {
+        byte[][] metadata = new byte[2][];
+        String[] columns = { OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE };
+        try (Cursor cursor = getContentResolver().query(Uri.parse(uri), columns, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int name = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                int size = cursor.getColumnIndex(OpenableColumns.SIZE);
+                if (name >= 0 && !cursor.isNull(name)) {
+                    metadata[0] = cursor.getString(name).getBytes(StandardCharsets.UTF_8);
+                }
+                if (size >= 0 && !cursor.isNull(size)) {
+                    long bytes = cursor.getLong(size);
+                    if (bytes >= 0) {
+                        metadata[1] = Long.toString(bytes).getBytes(StandardCharsets.US_ASCII);
+                    }
+                }
+            }
+        } catch (RuntimeException failure) {
+            Log.w(NakagawaHost.TAG, "Optional document metadata is unavailable");
+        }
+        return metadata;
+    }
+
+    /** A single, complete copy of the selected tree. Provider IDs are only lookup keys.
+     * The native save writer still decides ownership, replacement and backup. */
+    static final class SaveTree {
+        interface Source {
+            Entry root() throws IOException;
+            void children(String id, Visitor visitor) throws IOException;
+            OpenFile open(String id) throws IOException;
+        }
+
+        static final class OpenFile extends FilterInputStream {
+            final long length;
+
+            OpenFile(InputStream stream, long length) {
+                super(stream);
+                this.length = length;
+            }
+        }
+
+        interface Visitor {
+            void visit(Entry entry) throws IOException;
+        }
+
+        static final class Entry {
+            final String id, name;
+            final boolean directory;
+            final long size;
+
+            Entry(String id, String name, boolean directory, long size) {
+                this.id = id;
+                this.name = name;
+                this.directory = directory;
+                this.size = size;
+            }
+        }
+
+        private final int maxDepth;
+        private int remainingEntries;
+        private long remainingBytes;
+        private final byte[] buffer = new byte[65536];
+        private final Set<String> seen = new HashSet<>();
+        private volatile boolean cancelled;
+        private volatile InputStream reading;
+        private File prepared;
+        private String result;
+
+        SaveTree(int depth, int entries, long bytes) {
+            maxDepth = depth;
+            remainingEntries = entries;
+            remainingBytes = bytes;
+        }
+
+        synchronized String poll() {
+            return result;
+        }
+
+        synchronized void failed(String reason) {
+            if (!cancelled) result = reason;
+        }
+
+        /** A worker still in flight owns its own cleanup until publication. */
+        synchronized File cancel() {
+            cancelled = true;
+            result = null;
+            File folder = prepared;
+            prepared = null;
+            return folder;
+        }
+
+        // Called off both UI threads. A provider may block even while closing a pipe.
+        void closeInput() {
+            InputStream input = reading;
+            if (input != null) {
+                try {
+                    input.close();
+                } catch (IOException | RuntimeException ignored) {
+                    // The cancelled worker cannot publish its copy.
+                }
+            }
+        }
+
+        private void check() throws IOException {
+            if (cancelled) throw new IOException("Save selection closed");
+        }
+
+        void prepare(Source source, File inbox) {
+            File work = null;
+            try {
+                check();
+                Entry root = source.root();
+                if (!root.directory || root.name == null || !root.name.matches("[A-Za-z0-9_-]{1,64}")) {
+                    throw new IOException("Select one save folder");
+                }
+                seen.add(root.id);
+                Files.createDirectories(inbox.toPath());
+                work = Files.createTempDirectory(inbox.toPath(), "pick-").toFile();
+                File save = new File(work, root.name);
+                copyDirectory(source, root, save, 1);
+                if (!new File(save, "PARAM.SFO").isFile()) throw new IOException("Missing PARAM.SFO");
+                synchronized (this) {
+                    check();
+                    prepared = work;
+                    result = save.getAbsolutePath();
+                    work = null;
+                }
+            } catch (IOException | RuntimeException e) {
+                failed("unreadable");
+            } finally {
+                if (work != null) remove(work);
+            }
+        }
+
+        private void copyDirectory(Source source, Entry parent, File folder, int depth) throws IOException {
+            check();
+            if (depth > maxDepth || !folder.mkdir()) throw new IOException("Cannot create save folder");
+            source.children(parent.id, entry -> {
+                check();
+                String name = entry.name;
+                if (--remainingEntries < 0 || !seen.add(entry.id) || name == null || name.isEmpty()
+                        || name.equals(".") || name.equals("..") || name.indexOf('/') >= 0
+                        || name.indexOf('\\') >= 0 || name.indexOf('\0') >= 0
+                        || !StandardCharsets.UTF_8.newEncoder().canEncode(name)) {
+                    throw new IOException("Invalid save entry");
+                }
+                File child = new File(folder, name);
+                if (entry.directory) copyDirectory(source, entry, child, depth + 1);
+                else copyFile(source, entry, child);
+            });
+        }
+
+        private void copyFile(Source source, Entry entry, File file) throws IOException {
+            if (entry.size > remainingBytes) throw new IOException("Save too large");
+            MessageDigest digest;
+            try {
+                digest = MessageDigest.getInstance("SHA-256");
+            } catch (NoSuchAlgorithmException impossible) {
+                throw new IOException(impossible);
+            }
+            long count = 0;
+            try (OpenFile in = source.open(entry.id);
+                 OutputStream out = Files.newOutputStream(file.toPath(), StandardOpenOption.CREATE_NEW)) {
+                if (in == null) throw new IOException("Cannot open document");
+                if (in.length >= 0 && entry.size >= 0 && in.length != entry.size) {
+                    throw new IOException("Document length changed");
+                }
+                long expected = in.length >= 0 ? in.length : entry.size;
+                if (expected > remainingBytes) throw new IOException("Save too large");
+                reading = in;
+                check();
+                for (int n; (n = in.read(buffer)) != -1;) {
+                    check();
+                    if (n <= 0 || n > remainingBytes || (expected >= 0 && n > expected - count)) {
+                        throw new IOException("Unexpected save size");
+                    }
+                    count += n;
+                    remainingBytes -= n;
+                    out.write(buffer, 0, n);
+                    digest.update(buffer, 0, n);
+                }
+                if (expected >= 0 && expected != count) throw new IOException("Incomplete document");
+            } finally {
+                reading = null;
+            }
+            byte[] received = digest.digest();
+            try (InputStream local = Files.newInputStream(file.toPath())) {
+                for (int n; (n = local.read(buffer)) != -1;) {
+                    check();
+                    digest.update(buffer, 0, n);
+                }
+            }
+            if (!MessageDigest.isEqual(received, digest.digest())) throw new IOException("Incomplete save copy");
+        }
+
+        static void remove(File folder) {
+            File[] files = folder.listFiles();
+            if (files != null) {
+                for (File file : files) {
+                    if (file.isDirectory() && !Files.isSymbolicLink(file.toPath())) remove(file);
+                    else file.delete();
+                }
+            }
+            // A delete failure leaves only this private scratch directory for the next start.
+            folder.delete();
+        }
+    }
+
+    private static final class SaveDocuments implements SaveTree.Source {
+        private final ContentResolver resolver;
+        private final Uri tree;
+        private final CancellationSignal signal;
+        private static final String[] COLUMNS = {
+            Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
+            Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE, Document.COLUMN_FLAGS
+        };
+
+        SaveDocuments(ContentResolver resolver, Uri tree, CancellationSignal signal) {
+            this.resolver = resolver;
+            this.tree = tree;
+            this.signal = signal;
+        }
+
+        private Uri document(String id) {
+            return DocumentsContract.buildDocumentUriUsingTree(tree, id);
+        }
+
+        private static SaveTree.Entry entry(Cursor cursor) throws IOException {
+            String id = cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID));
+            String name = cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME));
+            String mime = cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE));
+            int flags = cursor.getColumnIndexOrThrow(Document.COLUMN_FLAGS);
+            if (cursor.isNull(flags) || (cursor.getInt(flags) & Document.FLAG_PARTIAL) != 0) {
+                throw new IOException("Document is not complete");
+            }
+            if (id == null || id.isEmpty() || mime == null || mime.isEmpty()) {
+                throw new IOException("Missing document metadata");
+            }
+            int column = cursor.getColumnIndex(Document.COLUMN_SIZE);
+            long size = column < 0 || cursor.isNull(column) ? -1 : cursor.getLong(column);
+            return new SaveTree.Entry(id, name, Document.MIME_TYPE_DIR.equals(mime), size);
+        }
+
+        private Cursor query(Uri uri) throws IOException {
+            Cursor cursor = resolver.query(uri, COLUMNS, null, null, null, signal);
+            if (cursor == null) throw new IOException("No document listing");
+            return cursor;
+        }
+
+        private static void complete(Cursor cursor) throws IOException {
+            Bundle extras = cursor.getExtras();
+            if (extras.getBoolean(DocumentsContract.EXTRA_LOADING)
+                    || extras.containsKey(DocumentsContract.EXTRA_ERROR)) {
+                throw new IOException("Incomplete document listing");
+            }
+        }
+
+        @Override
+        public SaveTree.Entry root() throws IOException {
+            String id = DocumentsContract.getTreeDocumentId(tree);
+            try (Cursor cursor = query(document(id))) {
+                if (cursor.getCount() != 1 || !cursor.moveToFirst()) throw new IOException("No save folder");
+                SaveTree.Entry root = entry(cursor);
+                complete(cursor);
+                if (!id.equals(root.id)) throw new IOException("Folder changed");
+                return root;
+            }
+        }
+
+        @Override
+        public void children(String id, SaveTree.Visitor visitor) throws IOException {
+            try (Cursor cursor = query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, id))) {
+                complete(cursor);
+                int count = cursor.getCount();
+                for (int i = 0; i < count; i++) {
+                    if (!cursor.moveToNext()) throw new IOException("Incomplete folder");
+                    visitor.visit(entry(cursor));
+                }
+                complete(cursor);
+            }
+        }
+
+        @Override
+        public SaveTree.OpenFile open(String id) throws IOException {
+            AssetFileDescriptor file = resolver.openAssetFileDescriptor(document(id), "r", signal);
+            if (file == null) throw new IOException("Cannot open document");
+            try {
+                long length = file.getLength();
+                return new SaveTree.OpenFile(file.createInputStream(), length); // owns the descriptor
+            } catch (IOException | RuntimeException e) {
+                file.close();
+                throw e;
+            }
+        }
+    }
+
+    // A cancelled provider can outlive the card, even through activity recreation.
+    // Leave room for a retry, refuse overload immediately, and never queue a copy
+    // or local cleanup behind a blocked read.
+    private static ExecutorService saveWorkers() {
+        return new ThreadPoolExecutor(0, 2, 30, TimeUnit.SECONDS, new SynchronousQueue<>());
+    }
+
+    private static final ExecutorService sSaveCopies = saveWorkers();
+    private static final ExecutorService sSaveCancels = saveWorkers();
+    private static final ExecutorService sSaveCleanup = Executors.newSingleThreadExecutor();
+    private static final AtomicBoolean sSweepStarted = new AtomicBoolean();
+    private static final AtomicInteger sSaveCode = new AtomicInteger(0x7000);
+
+    private static final class SaveRequest {
+        final long id;
+        final int code = sSaveCode.getAndUpdate(i -> i == 0x7fff ? 0x7000 : i + 1);
+        final SaveTree copy;
+        final CancellationSignal signal = new CancellationSignal();
+        boolean awaitingResult;
+        boolean copying;
+
+        SaveRequest(long id, int depth, int entries, long bytes) {
+            this.id = id;
+            copy = new SaveTree(depth, entries, bytes);
+        }
+
+        void close() {
+            boolean interrupt = copying && copy.poll() == null;
+            File prepared = copy.cancel();
+            if (prepared != null) {
+                sSaveCleanup.execute(() -> SaveTree.remove(prepared));
+            } else if (interrupt) {
+                try {
+                    sSaveCancels.execute(() -> {
+                        copy.closeInput();
+                        signal.cancel();
+                    });
+                } catch (RejectedExecutionException busy) {
+                    Log.w(NakagawaHost.TAG, "Save providers are still cancelling");
+                }
+            }
+        }
+    }
+
+    private final Object mSaveLock = new Object();
+    private SaveRequest mSave;
+    private File mSaveInbox;
+
+    private void startSavePicker(SaveRequest request) {
+        synchronized (mSaveLock) {
+            if (mSave != request) return;
+            if (sCurrent != this || isFinishing() || isDestroyed()) {
+                request.copy.failed("cancelled");
+                return;
+            }
+            try {
+                Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                request.awaitingResult = true;
+                startActivityForResult(pick, request.code);
+            } catch (RuntimeException failure) {
+                request.awaitingResult = false;
+                request.copy.failed("unavailable");
+            }
+        }
+    }
+
+    /** Called by player_host_save_folder on SDL's thread. Null means pending.
+     * A prepared path stays valid across both native questions until release. */
+    private String saveFolder(long id, int action, int depth, int entries, long bytes) {
+        synchronized (mSaveLock) {
+            if (action == 1) {
+                if (mSave != null || sCurrent != this) return "unavailable";
+                SaveRequest request = new SaveRequest(id, depth, entries, bytes);
+                mSave = request;
+                runOnUiThread(() -> startSavePicker(request));
+            }
+            if (mSave == null || mSave.id != id) return "cancelled";
+            if (action == 2) {
+                mSave.close();
+                mSave = null;
+                return "cancelled";
+            }
+            if (sCurrent != this) return "cancelled";
+            return mSave.copy.poll();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        synchronized (mSaveLock) {
+            SaveRequest request = mSave;
+            if (request != null && request.awaitingResult && requestCode == request.code) {
+                request.awaitingResult = false;
+                if (resultCode == RESULT_CANCELED || sCurrent != this) {
+                    request.copy.failed("cancelled");
+                } else if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                    request.copy.failed("unreadable");
+                } else {
+                    SaveDocuments documents = new SaveDocuments(getApplicationContext().getContentResolver(),
+                            data.getData(), request.signal);
+                    File inbox = mSaveInbox;
+                    try {
+                        sSaveCopies.execute(() -> request.copy.prepare(documents, inbox));
+                        request.copying = true;
+                    } catch (RejectedExecutionException busy) {
+                        request.copy.failed("unreadable");
+                    }
+                }
+                return;
+            }
+        }
+        super.onActivityResult(requestCode, resultCode, data);
+    }
+
     private UnpackPanel mUnpackPanel;
 
     @Override
@@ -63,6 +502,23 @@ public class LauncherActivity extends SDLActivity {
             sClosing = false;
         }
         NakagawaHost.prepare(this);
+        File inbox = new File(getNoBackupFilesDir(), "save-import");
+        mSaveInbox = inbox;
+        if (sSweepStarted.compareAndSet(false, true)) {
+            // Snapshot before the first request. Never sweep another live activity's copy.
+            File[] old = inbox.listFiles();
+            sSaveCleanup.execute(() -> {
+                if (old != null) {
+                    for (File file : old) {
+                        if (file.getName().startsWith("pick-") && file.isDirectory()
+                                && !Files.isSymbolicLink(file.toPath())) SaveTree.remove(file);
+                    }
+                }
+            });
+        }
+        File packageInbox = getExternalFilesDir("package-import");
+        NakagawaHost.setenv("NK_ANDROID_PACKAGE_INBOX",
+                packageInbox == null ? "" : packageInbox.getAbsolutePath());
         super.onCreate(savedInstanceState);
         String unpackFailure = NakagawaHost.bundledFilesError();
         if (unpackFailure != null && !mBrokenLibraries) showBundledFilesFailure(unpackFailure);
@@ -91,6 +547,13 @@ public class LauncherActivity extends SDLActivity {
     @Override
     protected void onDestroy() {
         if (sCurrent == this) sCurrent = null;
+        synchronized (mSaveLock) {
+            // An unpublished copy cannot be in use by the native save writer.
+            if (mSave != null && mSave.copy.poll() == null) {
+                mSave.close();
+                mSave = null;
+            }
+        }
         if (mUnpackPanel != null) mUnpackPanel.close();
         // SDL's onDestroy asks the player's main() to quit; a main() still waiting for the unpack
         // has not started it, so it is told here instead.
@@ -99,6 +562,11 @@ public class LauncherActivity extends SDLActivity {
             if (sWaiter != null) sWaiter.interrupt();
         }
         super.onDestroy();
+        // SDL has stopped the player. A worker still reading from a provider cleans up itself.
+        synchronized (mSaveLock) {
+            if (mSave != null) mSave.close();
+            mSave = null;
+        }
     }
 
     /**

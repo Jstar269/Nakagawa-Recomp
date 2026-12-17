@@ -37,9 +37,9 @@ PSPDEV_LOCK_PATH = ROOT / "assets" / "upstream" / "pspdev.lock.json"
 COMPATIBLE_LICENSES = frozenset({"BSD-3-Clause", "BSD-2-Clause", "MIT", "Apache-2.0", "Zlib", "CC0-1.0", "Unlicense"})
 MIN_PROGRAMS = 3
 
-_SHA1 = re.compile(r"^[0-9a-f]{40}$")
-_SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_ID = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+_SHA1 = re.compile(r"[0-9a-f]{40}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_ID = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 _TARGET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 
 
@@ -80,7 +80,7 @@ def _check_file_entry(program_id: str, entry: dict[str, Any], seen: set[str]) ->
     if path in seen:
         _fail(f"{program_id}: {path} is listed twice")
     seen.add(path)
-    if not _SHA1.match(str(entry.get("git_blob_sha1", ""))):
+    if not _SHA1.fullmatch(str(entry.get("git_blob_sha1", ""))):
         _fail(f"{program_id}: {path} has no 40-hex git_blob_sha1")
     upstream = entry.get("upstream_path")
     if not _is_contained_relative(upstream) or not upstream.startswith("src/samples/"):
@@ -94,12 +94,12 @@ def validate(corpus: dict[str, Any], lock: dict[str, Any] | None = None) -> None
     source = corpus.get("source", {})
     if source.get("license_expression") not in COMPATIBLE_LICENSES:
         _fail(f"licence {source.get('license_expression')!r} is not GPL-3.0-or-later compatible")
-    if not re.match(r"^[0-9a-f]{40}$", str(source.get("commit", ""))):
+    if not _SHA1.fullmatch(str(source.get("commit", ""))):
         _fail("source.commit must be an exact 40-hex revision, never a branch or tag")
-    if not _SHA1.match(str(source.get("license_blob_sha1", ""))):
+    if not _SHA1.fullmatch(str(source.get("license_blob_sha1", ""))):
         _fail("source.license_blob_sha1 is missing")
     delivery = source.get("delivery", {})
-    if not _SHA256.match(str(delivery.get("archive_sha256", ""))):
+    if not _SHA256.fullmatch(str(delivery.get("archive_sha256", ""))):
         _fail("source.delivery.archive_sha256 is missing")
 
     if lock is None:
@@ -121,7 +121,7 @@ def validate(corpus: dict[str, Any], lock: dict[str, Any] | None = None) -> None
     ids: set[str] = set()
     for program in programs:
         program_id = program.get("id", "")
-        if not _ID.match(program_id) or program_id in ids:
+        if not isinstance(program_id, str) or not _ID.fullmatch(program_id) or program_id in ids:
             _fail(f"program id {program_id!r} is malformed or repeated")
         ids.add(program_id)
         seen: set[str] = set()

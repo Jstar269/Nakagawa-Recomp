@@ -38,7 +38,18 @@ records the identity of every executable and DLL in the folder: its size, its
 SHA-256 and the non-system DLLs it imports. Writing it fails closed when an
 import resolves to no file in the folder, and ``--verify-runtime-manifest``
 re-checks a staged or extracted folder against it, so a release cannot ship a
-changed, missing, extra or unlisted runtime library unnoticed.
+changed, missing, extra or unlisted runtime library unnoticed. With
+``--require-identical NAME=SOURCE`` the same run also proves that a staged file
+has the bytes of a named source, which is how the release job ties the staged
+``SDL3.dll`` to the locked toolchain install (#4120).
+
+The Linux install (``tools/stage_install.py``, #306) stages the same roots as ELF
+shared libraries, ``libSDL3.so.0`` and ``libSDL3_ttf.so.0``
+(:func:`stage_linux_runtime_libraries`): their ``DT_NEEDED`` closure, stopping at
+the host libraries of ``native.host_library_patterns``, copied as regular files
+under their sonames beside the player, whose run path is ``$ORIGIN``. The runtime
+manifest covers ELF files by content: one with a ``DT_SONAME`` is a runtime
+library, one without is an executable.
 """
 
 from __future__ import annotations
@@ -51,6 +62,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
@@ -68,6 +80,65 @@ RUNTIME_ROOTS: tuple[tuple[str, str], ...] = (
     ("SDL3.dll", "SDL3_DLL"),
     ("SDL3_ttf.dll", "SDL3_TTF_DLL"),
 )
+
+#: The Linux install's roots, as ``(soname, environment override)`` pairs, the
+#: ``SDL3_DLL`` pattern again: an override names the exact file (for example
+#: ``/usr/local/lib/libSDL3.so.0.4.20``), which is copied under the soname.
+LINUX_RUNTIME_ROOTS: tuple[tuple[str, str], ...] = (
+    ("libSDL3.so.0", "SDL3_SO"),
+    ("libSDL3_ttf.so.0", "SDL3_TTF_SO"),
+)
+
+#: How a staged Linux library's release is read from its file name, by soname: SDL3 and
+#: SDL3_ttf build with CMake ``SOVERSION 0`` and ``VERSION 0.<minor>.<micro>``, so the file a
+#: soname link resolves to is ``<soname>.<minor>.<micro>`` for release
+#: ``<major>.<minor>.<micro>``. The value is the major release the soname stands for. A name
+#: is only a name: where :data:`LINUX_LIBRARY_CONTENT_RELEASE` has a rule, the library's own
+#: bytes decide, and a name that names a release must agree with them.
+LINUX_LIBRARY_RELEASE_MAJOR: Mapping[str, str] = {
+    "libSDL3.so.0": "3",
+    "libSDL3_ttf.so.0": "3",
+}
+
+#: Libraries whose own bytes carry their release, by soname, as ``(pattern, description)``.
+#: SDL3 compiles ``SDL_GetRevision``'s string into its read-only data: ``SDL-`` and the
+#: release, then ``-`` and the git description or the source release's ``REVISION.txt``, or
+#: `` (<vendor>)``, NUL-terminated (``SDL-3.4.22-4efb4a0``). The bytes are only read, never
+#: run. For these the release staged is the one the content carries: none, or more than one,
+#: is ``RUNTIME_LIBRARY_VERSION_UNKNOWN`` (an ``SDL_REVISION`` set by hand without the
+#: ``SDL-<release>`` form is too). SDL3_ttf carries no such string (``TTF_Version`` returns a
+#: constant compiled into code, and its symbol version is ``SDL3_ttf_0.0.0`` in every
+#: release), so its release is read from its file name only (:data:`LINUX_LIBRARY_RELEASE_MAJOR`):
+#: a file of another release renamed to the recorded one is not detected. A library with a
+#: recorded ``version`` and neither rule cannot be staged: its notice would claim a release
+#: nothing checked.
+LINUX_LIBRARY_CONTENT_RELEASE: Mapping[str, tuple[re.Pattern[bytes], str]] = {
+    "libSDL3.so.0": (
+        re.compile(rb"(?<![0-9A-Za-z])SDL-([0-9]{1,4})\.([0-9]{1,4})\.([0-9]{1,4})(?=[-\0 ])"),
+        "the SDL_GetRevision string, SDL-<major>.<minor>.<micro>",
+    ),
+}
+
+#: What a release's ``libSDL3.so.0`` must be able to open on a user's desktop (#4055), as
+#: ``(what it is for, the library SDL3 opens for it)``. SDL3 picks its video, audio and input
+#: backends when it is built, from the development packages present then, and opens each
+#: one's library at run time by name, so none is a ``DT_NEEDED`` entry and the runtime
+#: manifest cannot show which exist: an SDL3 built on a machine without them stages and
+#: audits like any other and then opens no window or plays no sound. The name SDL3 would
+#: open is compiled into its data, and a backend linked directly is a ``DT_NEEDED`` string
+#: instead; either way the NUL-terminated name is in the file. The bytes are only read.
+LINUX_DESKTOP_BACKENDS: Mapping[str, tuple[tuple[str, str], ...]] = {
+    "libSDL3.so.0": (
+        ("X11 video", "libX11.so.6"),
+        ("Wayland video", "libwayland-client.so.0"),
+        ("Wayland window decorations", "libdecor-0.so.0"),
+        ("PipeWire audio", "libpipewire-0.3.so.0"),
+        ("PulseAudio audio", "libpulse.so.0"),
+        ("ALSA audio", "libasound.so.2"),
+        ("udev device discovery (controllers)", "libudev.so.1"),
+        ("D-Bus desktop services", "libdbus-1.so.3"),
+    ),
+}
 
 #: Default toolchain bin directory used when no override resolves.
 DEFAULT_TOOLCHAIN_BIN = Path("C:/msys64/ucrt64/bin")
@@ -420,13 +491,320 @@ def stage_runtime_dlls(
     return sorted(staged)
 
 
+# ---- Linux shared libraries (#306) -----------------------------------------
+
+#: Folders searched after pkg-config's ``libdir``, in order; the multiarch folder
+#: (``/usr/lib/<gcc -print-multiarch>``) comes between the two groups.
+_LINUX_LOCAL_LIBRARY_DIRS = (Path("/usr/local/lib"), Path("/usr/local/lib64"))
+_LINUX_SYSTEM_LIBRARY_DIRS = (Path("/usr/lib64"), Path("/usr/lib"))
+_DEFAULT_MULTIARCH = "x86_64-linux-gnu"
+
+
+def _command_line(command: Sequence[str]) -> str:
+    """The first line ``command`` prints, or "" when it is missing or fails."""
+    try:
+        completed = subprocess.run(list(command), capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if completed.returncode != 0:
+        return ""
+    lines = completed.stdout.strip().splitlines()
+    return lines[0].strip() if lines else ""
+
+
+def default_linux_search_dirs(run_command: Callable[[Sequence[str]], str] = _command_line) -> list[Path]:
+    """Folders searched for the Linux install's shared libraries, in order.
+
+    ``pkg-config --variable=libdir`` of ``sdl3`` and ``sdl3-ttf`` first (the build's own
+    SDL3), then ``/usr/local/lib``, ``/usr/local/lib64``, the multiarch folder
+    (``gcc -print-multiarch``, else ``x86_64-linux-gnu``), ``/usr/lib64`` and ``/usr/lib``.
+    The loader's cache is never consulted: a library is staged from a file, not a guess.
+    """
+    dirs: list[Path] = []
+
+    def add(directory: Path) -> None:
+        if directory not in dirs:
+            dirs.append(directory)
+
+    for package in ("sdl3", "sdl3-ttf"):
+        libdir = run_command(["pkg-config", "--variable=libdir", package])
+        if libdir:
+            add(Path(libdir))
+    for directory in _LINUX_LOCAL_LIBRARY_DIRS:
+        add(directory)
+    add(Path("/usr/lib") / (run_command(["gcc", "-print-multiarch"]) or _DEFAULT_MULTIARCH))
+    for directory in _LINUX_SYSTEM_LIBRARY_DIRS:
+        add(directory)
+    return dirs
+
+
+def _find_linux_library(name: str, search_dirs: Sequence[Path]) -> Path | None:
+    """The first ``<dir>/<name>`` that is a file (through links); ELF names are case-sensitive."""
+    for directory in search_dirs:
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _linux_library_needs(name: str, path: Path) -> tuple[str, ...]:
+    """``DT_NEEDED`` of the file staged as ``name``, after checking its ``DT_SONAME`` is ``name``."""
+    try:
+        dynamic = package_notices.parse_elf_dynamic(path)
+    except package_notices.PackageRouteError as exc:
+        raise StageError(
+            f"RUNTIME_LIBRARY_NOT_ELF: {name} resolved to {path}, which is not a readable ELF "
+            f"shared library ({exc})"
+        ) from exc
+    if dynamic.soname != name:
+        raise StageError(
+            f"RUNTIME_LIBRARY_SONAME_MISMATCH: {path}, resolved for {name}, records the soname "
+            f"{dynamic.soname!r}; the loader would not accept it under that name"
+        )
+    needed: tuple[str, ...] = dynamic.needed
+    return needed
+
+
+def _linux_real_file_name(path: Path) -> str:
+    """The name of the file ``path`` resolves to through its links (the versioned file)."""
+    return Path(os.path.realpath(path)).name
+
+
+def linux_library_file_name_release(name: str, path: Path) -> str | None:
+    """The release the name of the file ``path`` resolves to gives the library staged as
+    ``name`` (:data:`LINUX_LIBRARY_RELEASE_MAJOR`), or ``None`` when that name does not carry
+    one (a plain copy under the soname, or a soname with no rule)."""
+    major = LINUX_LIBRARY_RELEASE_MAJOR.get(name)
+    if major is None:
+        return None
+    match = re.fullmatch(re.escape(name) + r"\.(\d+)\.(\d+)", _linux_real_file_name(path))
+    if match is None:
+        return None
+    return f"{major}.{match.group(1)}.{match.group(2)}"
+
+
+def linux_library_content_releases(name: str, path: Path) -> tuple[str, ...] | None:
+    """The distinct releases the bytes of the library staged as ``name`` carry, sorted
+    (:data:`LINUX_LIBRARY_CONTENT_RELEASE`), or ``None`` for a soname with no content rule.
+    The file is read, never loaded or run."""
+    rule = LINUX_LIBRARY_CONTENT_RELEASE.get(name)
+    if rule is None:
+        return None
+    pattern, _description = rule
+    data = Path(path).read_bytes()
+    return tuple(sorted({b".".join(match.groups()).decode("ascii") for match in pattern.finditer(data)}))
+
+
+def _check_linux_library_releases(resolved: Mapping[str, Path], records: Mapping[str, Mapping[str, object]]) -> None:
+    """Every staged library whose licence record names a ``version`` must be that release.
+
+    The notices describe each library by its record (version, upstream revision, licence
+    texts read at that revision); a library of another release would ship under a notice
+    that names a different source. Where the library's bytes carry its release
+    (:data:`LINUX_LIBRARY_CONTENT_RELEASE`, SDL3) that release decides, and a file name that
+    names a release must agree with it; elsewhere (SDL3_ttf) the file name is all there is.
+    Raises ``RUNTIME_LIBRARY_VERSION_UNKNOWN`` when the release cannot be read and
+    ``RUNTIME_LIBRARY_VERSION_MISMATCH`` when it differs.
+    """
+    overrides = dict(LINUX_RUNTIME_ROOTS)
+    for name in sorted(resolved):
+        expected = records[name.lower()].get("version")
+        if not expected:
+            continue
+        path = resolved[name]
+        file_name = _linux_real_file_name(path)
+        hint = f"set {overrides[name]} to that file, or " if name in overrides else ""
+        remedy = f"{hint}install release {expected} as docs/LINUX_DEVELOPMENT.md builds it"
+        named = linux_library_file_name_release(name, path)
+        try:
+            carried = linux_library_content_releases(name, path)
+        except OSError as exc:
+            raise StageError(
+                f"RUNTIME_LIBRARY_VERSION_UNKNOWN: {name} resolved to {path}, which cannot be read ({exc})"
+            ) from exc
+        if carried is not None:
+            description = LINUX_LIBRARY_CONTENT_RELEASE[name][1]
+            if len(carried) != 1:
+                what = "none" if not carried else "more than one (" + ", ".join(carried) + ")"
+                raise StageError(
+                    f"RUNTIME_LIBRARY_VERSION_UNKNOWN: {name} resolved to {path} ({file_name}), whose "
+                    f"content carries {what} of {description}, so the release staged cannot be read from "
+                    f"the library itself; its licence record in {package_notices.COMPONENTS_IDENTITY} "
+                    f"describes {expected}, so {remedy}"
+                )
+            found, source = carried[0], f"read from its content ({description})"
+        elif named is not None:
+            found, source = named, "read from its file name"
+        else:
+            raise StageError(
+                f"RUNTIME_LIBRARY_VERSION_UNKNOWN: {name} resolved to {path}, whose file "
+                f"{file_name!r} does not name its release ({name}.<minor>.<micro>); "
+                f"its licence record in {package_notices.COMPONENTS_IDENTITY} describes {expected}, "
+                f"so {remedy}"
+            )
+        if found != expected:
+            raise StageError(
+                f"RUNTIME_LIBRARY_VERSION_MISMATCH: {name} resolved to {path} ({file_name}), release "
+                f"{found} {source}, but its licence record in {package_notices.COMPONENTS_IDENTITY} "
+                f"describes {expected}; {remedy}"
+            )
+        if named is not None and named != found:
+            raise StageError(
+                f"RUNTIME_LIBRARY_VERSION_MISMATCH: {name} resolved to {path} ({file_name}), whose file "
+                f"name names release {named} but whose content carries {found}; {remedy}"
+            )
+
+
+def resolve_linux_closure(
+    roots: Sequence[tuple[str, Path]],
+    *,
+    search_dirs: Sequence[Path],
+    is_host: Callable[[str], bool] = package_notices.is_host_library,
+) -> list[tuple[str, Path]]:
+    """The ``DT_NEEDED`` closure of the ``(soname, file)`` roots, as sorted ``(soname, file)`` pairs.
+
+    Walks each library's ``DT_NEEDED`` names recursively and stops at host libraries
+    (``is_host``). A root satisfies another root's need. Every file must carry the soname it
+    is staged under. Raises :class:`StageError` naming every non-host library that resolves
+    to no file (``RUNTIME_LIBRARY_UNRESOLVED``) and every staged library with no licence record
+    in ``assets/third_party_components.json`` (``RUNTIME_LIBRARY_LICENCE_RECORD_MISSING``):
+    a half closure would fail on the user's machine instead. A library whose record names a
+    ``version`` must be that release (``RUNTIME_LIBRARY_VERSION_MISMATCH``, or
+    ``RUNTIME_LIBRARY_VERSION_UNKNOWN`` when it cannot be read), read from the library's bytes
+    where they carry it and from its file name elsewhere, so the notices never describe a
+    library other than the one staged.
+    """
+    resolved: dict[str, Path] = {}
+    importer: dict[str, str] = {}
+    pending: deque[str] = deque()
+    for name, path in roots:
+        if name not in resolved:
+            resolved[name] = path
+            pending.append(name)
+    unresolved: dict[str, str] = {}
+    while pending:
+        current = pending.popleft()
+        for needed in _linux_library_needs(current, resolved[current]):
+            if is_host(needed) or needed in resolved or needed in unresolved:
+                continue
+            found = _find_linux_library(needed, search_dirs)
+            if found is None:
+                unresolved[needed] = current
+                continue
+            resolved[needed] = found
+            importer[needed] = current
+            pending.append(needed)
+    if unresolved:
+        detail = ", ".join(f"{name} (needed by {by})" for name, by in sorted(unresolved.items()))
+        searched = ", ".join(str(d) for d in search_dirs) or "(no search directories)"
+        raise StageError(
+            f"RUNTIME_LIBRARY_UNRESOLVED: {detail}; searched {searched}; it is not a host library "
+            f"(native.host_library_patterns), so the install cannot rely on the user's system for it"
+        )
+    records = package_notices.known_runtime_dlls()
+    unlicensed = [name for name in sorted(resolved) if name.lower() not in records]
+    if unlicensed:
+        detail = ", ".join(
+            f"{name} (needed by {importer[name]})" if name in importer else name for name in unlicensed
+        )
+        raise StageError(
+            f"RUNTIME_LIBRARY_LICENCE_RECORD_MISSING: {detail} has no record in "
+            f"{package_notices.COMPONENTS_IDENTITY}; record its licence before it can be staged"
+        )
+    _check_linux_library_releases(resolved, records)
+    return sorted(resolved.items())
+
+
+def stage_linux_runtime_libraries(
+    target_dir: Path,
+    *,
+    roots: Sequence[str] | None = None,
+    search_dirs: Sequence[Path] | None = None,
+    env: Mapping[str, str] | None = None,
+    is_host: Callable[[str], bool] = package_notices.is_host_library,
+    notices: bool = True,
+    repo_root: Path = ROOT,
+    include_ui_fonts: bool = False,
+    runtime_manifest: bool = False,
+) -> list[str]:
+    """Stage the Linux install's shared-library closure into ``target_dir`` (its ``bin/``).
+
+    The Linux counterpart of :func:`stage_runtime_dlls`. ``roots`` defaults to
+    :data:`LINUX_RUNTIME_ROOTS`; each resolves through its override (``SDL3_SO``,
+    ``SDL3_TTF_SO``) or ``search_dirs`` (default :func:`default_linux_search_dirs`). The
+    player's run path is ``$ORIGIN``, so a library in ``bin/`` is found on a machine without
+    SDL3. Each library is copied as a regular file under its soname, with the bytes of the
+    file its links resolve to (never a link, which an archive or a copy could drop), and a
+    staged copy whose bytes differ is replaced. Host libraries (``is_host``) are never
+    staged. Notices and the runtime manifest follow as on Windows. Returns the sorted
+    names of every file staged.
+    """
+    target_dir.mkdir(parents=True, exist_ok=True)
+    names = list(roots) if roots is not None else [name for name, _ in LINUX_RUNTIME_ROOTS]
+    overrides = dict(LINUX_RUNTIME_ROOTS)
+    environ = os.environ if env is None else env
+    dirs = list(search_dirs) if search_dirs is not None else default_linux_search_dirs()
+    searched = ", ".join(str(d) for d in dirs) or "(no search directories)"
+
+    root_files: list[tuple[str, Path]] = []
+    for name in names:
+        override_env = overrides.get(name)
+        override = environ.get(override_env, "").strip() if override_env else ""
+        if override:
+            path = Path(override)
+            if not path.is_file():
+                raise StageError(
+                    f"RUNTIME_LIBRARY_UNRESOLVED: {name} override {override_env}={override} does not "
+                    f"name an existing file; fix the override or unset it"
+                )
+        else:
+            found = _find_linux_library(name, dirs)
+            if found is None:
+                hint = f"set {override_env} to the exact file, or " if override_env else ""
+                raise StageError(
+                    f"RUNTIME_LIBRARY_UNRESOLVED: {name} could not be resolved; {hint}install it "
+                    f"under {searched}"
+                )
+            path = found
+        root_files.append((name, path))
+
+    staged: set[str] = set()
+    for name, source in resolve_linux_closure(root_files, search_dirs=dirs, is_host=is_host):
+        destination = target_dir / name
+        if destination.is_symlink():
+            destination.unlink()
+        elif destination.exists() and not destination.is_file():
+            raise StagingCollisionError(
+                f"{name} staging collision: {destination.name} is a directory; "
+                f"remove or move the directory to stage the runtime library"
+            )
+        if not destination.is_file() or not _files_equal(source, destination):
+            try:
+                shutil.copyfile(source, destination)
+            except OSError as exc:
+                raise StageError(f"RUNTIME_LIBRARY_STAGE_FAILED: {name} -> {destination}: {exc}") from exc
+        staged.add(name)
+
+    if include_ui_fonts:
+        fonts, music, redump = _stage_bundled_player_data(target_dir, repo_root=repo_root)
+        staged.update(fonts)
+        staged.update(music)
+        staged.update(redump)
+    if notices:
+        package_notices.generate_package_notices(target_dir, repo_root=repo_root)
+    if runtime_manifest:
+        write_runtime_manifest(target_dir)
+    return sorted(staged)
+
+
 # ---- Runtime manifest (#324) ---------------------------------------------
 
 #: The manifest's file name, beside the executables it describes.
 RUNTIME_MANIFEST_NAME = "runtime-manifest.json"
 RUNTIME_MANIFEST_FORMAT = "nakagawa-runtime-manifest"
 RUNTIME_MANIFEST_SCHEMA_VERSION = 1
-#: The binaries the manifest covers, by suffix, and the kind each is recorded as.
+#: The PE binaries the manifest covers, by suffix, and the kind each is recorded as.
+#: ELF files are covered by content (:func:`_runtime_kind`) with the same two kinds.
 RUNTIME_BINARY_KINDS = {".exe": "executable", ".dll": "runtime-library"}
 _SHA256_TEXT = re.compile(r"[0-9a-f]{64}")
 _ENTRY_KEYS = {"path", "kind", "size", "sha256", "imports"}
@@ -457,13 +835,94 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def parse_identical_requirement(text: str) -> tuple[str, Path]:
+    """Split one ``--require-identical`` value, ``NAME=SOURCE``, at its first ``=``.
+
+    ``NAME`` is a file name in the target folder, never a path, and ``SOURCE`` is the file it
+    must equal. An empty half is refused: a shell substitution that failed leaves one.
+    """
+    name, separator, source = text.partition("=")
+    if not separator or not name or not source.strip():
+        raise StageError(f"STAGED_FILE_REQUIREMENT_INVALID: expected NAME=SOURCE, got {text!r}")
+    if Path(name).name != name or name in (".", ".."):
+        raise StageError(
+            f"STAGED_FILE_REQUIREMENT_INVALID: {name!r} must be a file name in the target folder, not a path"
+        )
+    return name, Path(source)
+
+
+def verify_staged_identical(target_dir: Path, name: str, source: Path) -> str:
+    """Check that ``target_dir/name`` has the bytes of ``source``; return their SHA-256.
+
+    The release job uses it to prove that the staged ``SDL3.dll`` is the one the locked
+    toolchain install holds (#4120). Both files are read by this interpreter, so the answer
+    does not depend on which ``cmp`` a runner's ``PATH`` reaches or on how that program maps
+    a POSIX path. A file that cannot be read is ``STAGED_FILE_UNREADABLE``, never a
+    difference and never a match; different bytes are ``STAGED_FILE_MISMATCH``.
+    """
+    staged = target_dir / name
+    identities: list[tuple[int, str]] = []
+    for role, path in (("the staged file", staged), ("its required source", source)):
+        try:
+            if not path.is_file():
+                raise FileNotFoundError("not an existing file")
+            # The size is the count of the bytes hashed, so one read decides both.
+            size = 0
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    size += len(chunk)
+                    digest.update(chunk)
+        except OSError as exc:
+            raise StageError(
+                f"STAGED_FILE_UNREADABLE: {role} {path} could not be read ({type(exc).__name__}: {exc}); "
+                f"{staged} was not compared with {source}"
+            ) from exc
+        identities.append((size, digest.hexdigest()))
+    (staged_size, staged_sha256), (source_size, source_sha256) = identities
+    if (staged_size, staged_sha256) != (source_size, source_sha256):
+        raise StageError(
+            f"STAGED_FILE_MISMATCH: {staged} ({staged_size} bytes, SHA-256 {staged_sha256}) must have the "
+            f"bytes of {source} ({source_size} bytes, SHA-256 {source_sha256})"
+        )
+    return staged_sha256
+
+
+def _is_host_import(name: str, host: frozenset[str]) -> bool:
+    """A library the host provides: a recorded host-resolved DLL, or a Linux host library
+    (``native.host_library_patterns``: the C library family, the GCC runtime, the Vulkan loader)."""
+    return name.lower() in host or package_notices.is_host_library(name)
+
+
+def _runtime_kind(path: Path) -> str | None:
+    """The manifest kind of ``path``: by suffix for PE (``.exe``, ``.dll``), by content for ELF.
+
+    An ELF file with a ``DT_SONAME`` is a runtime library and one without is an executable
+    (``bin/nakagawa_player``). Anything else is not a runtime binary (``None``).
+    """
+    kind = RUNTIME_BINARY_KINDS.get(path.suffix.lower())
+    if kind is not None:
+        return kind
+    if not package_notices.is_elf_file(path):
+        return None
+    try:
+        soname = package_notices.parse_elf_dynamic(path).soname
+    except package_notices.PackageRouteError as exc:
+        raise RuntimeManifestError(f"RUNTIME_FILE_UNREADABLE: {path.name}: {exc}") from exc
+    return "runtime-library" if soname else "executable"
+
+
 def _runtime_binaries(target_dir: Path) -> list[Path]:
-    """Every executable and DLL directly in ``target_dir``, sorted by lower-case name."""
+    """Every executable and runtime library directly in ``target_dir``, sorted by lower-case name.
+
+    PE files by suffix (``.exe``, ``.dll``); ELF files (the Linux player and its shared
+    libraries) by their magic, whatever their name.
+    """
     if not target_dir.is_dir():
         raise RuntimeManifestError(f"RUNTIME_MANIFEST_FOLDER_MISSING: {target_dir} is not a folder")
     found: list[Path] = []
     for entry in target_dir.iterdir():
-        if entry.suffix.lower() not in RUNTIME_BINARY_KINDS:
+        if entry.suffix.lower() not in RUNTIME_BINARY_KINDS and not package_notices.is_elf_file(entry):
             continue
         if entry.is_symlink() or not entry.is_file():
             raise RuntimeManifestError(
@@ -487,8 +946,11 @@ def build_runtime_manifest(
     would only load on a machine with a developer toolchain on ``PATH``.
     """
     binaries = _runtime_binaries(target_dir)
-    if not any(path.suffix.lower() == ".exe" for path in binaries):
-        raise RuntimeManifestError(f"RUNTIME_MANIFEST_NO_EXECUTABLE: {target_dir} holds no .exe")
+    kinds = {path: _runtime_kind(path) for path in binaries}
+    if not any(kind == "executable" for kind in kinds.values()):
+        raise RuntimeManifestError(
+            f"RUNTIME_MANIFEST_NO_EXECUTABLE: {target_dir} holds no .exe and no ELF executable"
+        )
     present = {path.name.lower() for path in binaries}
     host = host_resolved_libraries() if host_libraries is None else host_libraries
     files: list[dict] = []
@@ -500,13 +962,13 @@ def build_runtime_manifest(
         for name in imports:
             if name.lower() in present:
                 continue
-            if name.lower() in host:
+            if _is_host_import(name, host):
                 required_from_host.add(name.lower())
             else:
                 unresolved.append(f"{name} (imported by {path.name})")
         files.append({
             "path": path.name,
-            "kind": RUNTIME_BINARY_KINDS[path.suffix.lower()],
+            "kind": kinds[path],
             "size": path.stat().st_size,
             "sha256": _sha256_file(path),
             "imports": imports,
@@ -560,10 +1022,15 @@ def _load_runtime_manifest(target_dir: Path) -> dict:
         if not isinstance(entry, dict) or set(entry) != _ENTRY_KEYS:
             raise invalid("a files entry does not have exactly path, kind, size, sha256 and imports")
         name = entry["path"]
-        if (not isinstance(name, str) or not name or Path(name).name != name or "/" in name
-                or "\\" in name or ":" in name
-                or RUNTIME_BINARY_KINDS.get(Path(name).suffix.lower()) != entry["kind"]):
-            raise invalid(f"entry {name!r} is not a plain .exe or .dll name of its recorded kind")
+        # PE kinds follow the suffix; an ELF name (no .exe or .dll) may record either
+        # kind, which verification checks against the file's own DT_SONAME.
+        plain = (isinstance(name, str) and bool(name) and Path(name).name == name and "/" not in name
+                 and "\\" not in name and ":" not in name)
+        suffix_kind = RUNTIME_BINARY_KINDS.get(Path(name).suffix.lower()) if plain else None
+        if (not plain
+                or (suffix_kind is not None and entry["kind"] != suffix_kind)
+                or (suffix_kind is None and entry["kind"] not in set(RUNTIME_BINARY_KINDS.values()))):
+            raise invalid(f"entry {name!r} is not a plain .exe, .dll or ELF name of its recorded kind")
         if name.lower() in seen:
             raise invalid(f"{name} is listed twice")
         seen.add(name.lower())
@@ -595,7 +1062,7 @@ def verify_runtime_manifest(
     manifest = _load_runtime_manifest(target_dir)
     listed = {entry["path"].lower(): entry for entry in manifest["files"]}
     host = host_resolved_libraries() if host_libraries is None else host_libraries
-    stray_host = sorted(set(manifest["host_libraries"]) - host)
+    stray_host = sorted(name for name in set(manifest["host_libraries"]) if not _is_host_import(name, host))
     if stray_host:
         raise RuntimeManifestError(
             f"RUNTIME_MANIFEST_INVALID: {', '.join(stray_host)} is not a recorded host-resolved library"
@@ -612,6 +1079,12 @@ def verify_runtime_manifest(
         if path.stat().st_size != entry["size"] or _sha256_file(path) != entry["sha256"]:
             raise RuntimeManifestError(
                 f"RUNTIME_FILE_CHANGED: {entry['path']} does not match its recorded size and SHA-256"
+            )
+        actual_kind = _runtime_kind(path)
+        if actual_kind != entry["kind"]:
+            raise RuntimeManifestError(
+                f"RUNTIME_MANIFEST_INVALID: {entry['path']} is recorded as {entry['kind']} "
+                f"but the file is {actual_kind or 'not a runtime binary'}"
             )
         for name in entry["imports"]:
             if name.lower() not in listed and name.lower() not in manifest["host_libraries"]:
@@ -642,6 +1115,36 @@ def verify_runtime_manifest(
                     "THIRD_PARTY_NOTICES/index.json"
                 )
     return manifest
+
+
+def missing_desktop_backends(library: Path, backends: Sequence[tuple[str, str]]) -> list[str]:
+    """The entries of ``backends`` whose library name ``library``'s bytes do not carry."""
+    data = library.read_bytes()
+    return [f"{purpose} ({name})" for purpose, name in backends
+            if b"\0" + name.encode("ascii") + b"\0" not in data]
+
+
+def verify_desktop_backends(target_dir: Path) -> list[str]:
+    """Refuse a staged library that lacks a backend a desktop needs; return the names checked.
+
+    For each library of :data:`LINUX_DESKTOP_BACKENDS` in ``target_dir``: a missing file is
+    ``RUNTIME_FILE_MISSING``, a backend its bytes do not name ``RUNTIME_LIBRARY_BACKEND_MISSING``.
+    A release stage runs this; a development install may carry a console build of SDL3.
+    """
+    checked = []
+    for soname, backends in LINUX_DESKTOP_BACKENDS.items():
+        library = target_dir / soname
+        if not library.is_file():
+            raise StageError(f"RUNTIME_FILE_MISSING: {soname} is not in {target_dir}")
+        missing = missing_desktop_backends(library, backends)
+        if missing:
+            raise StageError(
+                f"RUNTIME_LIBRARY_BACKEND_MISSING: {library} was built without {', '.join(missing)}; "
+                "a release needs every one of them, so build it where their development packages "
+                "are installed (docs/PREVIEW_RELEASE.md, \"Linux archive\")"
+            )
+        checked.append(soname)
+    return checked
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -690,7 +1193,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help=f"stage nothing; check the target against its {RUNTIME_MANIFEST_NAME}",
     )
+    manifest_mode.add_argument(
+        "--verify-desktop-backends",
+        action="store_true",
+        help="stage nothing; check that the target's libSDL3.so.0 was built with the video, audio and "
+             "controller backends a Linux desktop needs (a release stage)",
+    )
+    parser.add_argument(
+        "--require-identical",
+        action="append",
+        default=[],
+        metavar="NAME=SOURCE",
+        help="with --verify-runtime-manifest: also fail unless the target's file NAME has the same "
+             "bytes as the file SOURCE (repeatable); a file that cannot be read fails too",
+    )
     args = parser.parse_args(argv)
+    if args.require_identical and not args.verify_runtime_manifest:
+        parser.error("--require-identical is a check of --verify-runtime-manifest; it stages nothing")
+
+    if args.verify_desktop_backends:
+        try:
+            checked = verify_desktop_backends(args.target)
+        except (StageError, OSError) as exc:
+            print(f"stage_runtime_dlls: FAIL: {exc}", file=sys.stderr)
+            return 1
+        print(f"stage_runtime_dlls: desktop backends present in {', '.join(checked)} in {args.target}")
+        return 0
 
     if args.verify_runtime_manifest or args.write_runtime_manifest_only:
         try:
@@ -705,6 +1233,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         print(f"stage_runtime_dlls: {verb} {RUNTIME_MANIFEST_NAME} for "
               f"{len(manifest['files'])} file(s) in {args.target}")
+        try:
+            for requirement in args.require_identical:
+                name, source = parse_identical_requirement(requirement)
+                sha256 = verify_staged_identical(args.target, name, source)
+                print(f"stage_runtime_dlls: {name} in {args.target} has the bytes of {source} (SHA-256 {sha256})")
+        except StageError as exc:
+            print(f"stage_runtime_dlls: FAIL: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     if os.name != "nt":

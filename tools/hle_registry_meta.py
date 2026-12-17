@@ -240,9 +240,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/sysmem/memblock.expected (2ed7c9c5, recorded on a PSP): names, types, sizes, option sizes and type-1 placement deltas",
             "uOFW src/kd/sysmem/memblock.c (MIT): validation order and the AllocPartitionMemory call",
             "tests/native/hle_thread_selftest.c:test_memory_block_high_in_low_based_partition",
+            "tests/native/hle_thread_selftest.c:test_memory_blocks_past_256_live",
             "PSPAutotests tests/sysmem/memblock.expected lines 9 and 25 to 33 (774dfddc467ae0cbb7d3d8b22fc271f74135cd38, a third-party recording made on a PSP): type 1 allocates, and a second type-1 block lies its size rounded up to 0x100 below the first",
         ],
-        "limitation": "types 0 (Low, the partition's bump and free-list path) and 1 (High, from the top of the arena thread stacks share, 0x100 granularity) allocate, and the type, size, option-size and NULL-name codes are pspautotests-recorded; in a partition based below the runtime stacks a High block lies above the bump region, so the free sizes, which measure that region, do not count it (#2640); the code for an unmapped name or option pointer is uOFW's 0x800200D3, not measured; memory-block UIDs are separate from partition-block UIDs here, while the PSP shares them (memblock.expected Partition usage)",
+        "limitation": "types 0 (Low, the partition's bump and free-list path) and 1 (High, from the top of the arena thread stacks share, 0x100 granularity) allocate, and the type, size, option-size and NULL-name codes are pspautotests-recorded; in a partition based below the runtime stacks a High block lies above the bump region, so the free sizes, which measure that region, do not count it (#2640); the code for an unmapped name or option pointer is uOFW's 0x800200D3, not measured; memory-block UIDs are separate from partition-block UIDs here, while the PSP shares them (memblock.expected Partition usage); the runtime records at most 4096 live blocks, and a request past that stops by name because how many blocks a PSP allows is not measured (#4614)",
     },
     "h_GetMemoryBlockAddr": {
         "status": "partial",
@@ -416,6 +417,53 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): first and repeated Resolver Term return 0 after Init and deletion of the resolver objects",
         ],
         "limitation": "clears active Resolver and permits repeated Term in the same disconnected Inet lifetime with WLAN on; Term without successful Init in this lifetime stops by name; LoadExec resets the lifecycle state",
+    },
+    "h_NetApctlInit": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): with stack 0x1600 priorities 0x08, 0x30 and 0x77 succeed, 0x07 and 0x78 return 0x80020193. At priority 0x30 stacks 0x1ff and 0x200 return 0x80410a0e",
+            "PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): after Net and Inet setup with no access point, sceNetApctlInit(0x1600, 0x30) returns 0, again 0x80410a01, and Init after Term 0 in the same Inet lifetime",
+            "PPSSPP Core/HLE/sceNet.cpp:sceNetApctlInit (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): Init consults only the initialized flag, whatever its stack size and priority",
+        ],
+        "limitation": "disconnected Inet with WLAN on only. No thread is created. The smallest successful stack is unknown. Other successes above 0x200 within priorities 0x08-0x77 are PPSSPP-derived and log once. Unsupported arguments, later Inet lifetimes and Inet Term while active stop by name",
+    },
+    "h_NetApctlTerm": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): Term before the first Init returns 0",
+            "PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): Term after Init returns 0 and Term again returns 0, with no handler left added",
+        ],
+        "limitation": "disconnected Inet with WLAN on only. Term with handlers still added or in a later Inet lifetime stops by name. LoadExec resets Apctl and its handlers",
+    },
+    "h_NetApctlGetState": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): GetState returns 0 and writes state 0",
+        ],
+        "limitation": "only initialized, disconnected Apctl with WLAN on. Unsupported ordering or an invalid output span stops by name",
+    },
+    "h_NetApctlAddHandler": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): the same callback gets ids 0 and 1. After deleting id 1 a distinct callback gets 1, then a third returns 0x80410a0f",
+            "PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): with Apctl initialized and disconnected, a first and a second handler get ids; with those two added, the second function again and NULL return 0x80410a0f; a freed id is given again",
+            "PPSSPP Core/HLE/sceNet.cpp:sceNetApctlAddHandler and NetApctl_AddHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): two handlers for a game, checked first, and the lowest free id from 0",
+        ],
+        "limitation": "callbacks never run while disconnected. A full table takes precedence even over an unmapped handler (PPSSPP-derived). NULL or unmapped handlers with space available and calls outside initialized Apctl stop by name",
+    },
+    "h_NetApctlDelHandler": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): ids 2 and 99 return 0x80410a82. Deleting the duplicate registration succeeds",
+            "PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): DelHandler of an added id returns 0, again on the freed id 0x80410a09, and ids 100 and -1 return 0x80410a82",
+            "PPSSPP Core/HLE/sceNet.cpp:sceNetApctlDelHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): every id from the two-handler limit up returns 0x80410a82",
+        ],
+        "limitation": "0x80410a82 for ids from 2 up other than 2, 99, 100 and -1 is PPSSPP-derived. Each modelled error logs once. Calls outside initialized Apctl stop by name",
     },
     "h_NetGetLocalEtherAddr": {
         "status": "partial",
@@ -880,7 +928,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     # command pairs remain visible per pair and are tracked under issue #341.
     "h_IoDevctl": {
         "status": "partial",
-        "limitation": "Memory Stick insert/eject callbacks, including the mscmhc0: 0x02015804/0x02015805 forms, are notified once, with argument 1, when registered; no later insert or eject event exists, and the 32-entry bound, duplicate entries and 0x80010016 refusals follow PPSSPP's model, not a hardware measurement (#1378); the GETDEV capacity under SR_DETERMINISTIC_CLOCK=1 is a project-chosen virtual card (2 GiB, 32 KiB clusters, minus the Memory Stick folder's files), not a measured one (#2161)",
+        "limitation": "Memory Stick insert/eject callbacks, including the mscmhc0: 0x02015804/0x02015805 forms, are notified once, with argument 1, when registered; no later insert or eject event exists, and the 32-entry bound, duplicate entries and 0x80010016 refusals follow PPSSPP's model, not a hardware measurement (#1378); the GETDEV capacity is a project-chosen card (65535 clusters of 32 KiB, one short of 2 GiB, minus the Memory Stick folder's files), not a measured one, and its free space is also the write limit (#2161, #3745)",
     },
     "h_NetEtherNtostr": {
         "status": "partial",
@@ -1021,7 +1069,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
             "tests/native/hle_thread_selftest.c:test_io_memory_stick_cells_through_syscall",
         ],
-        "limitation": "PSP-IO-001 measures a 64-byte write that returns 64 on a created host0 file and a 32-byte write through an append-mode descriptor that returns 32; PSP-HLE-IO-SEEK-001 measures a write through a PSP_O_RDONLY Memory Stick descriptor as 0x80020323 with the file unchanged (#1380); PSP-HLE-IO-SEEK-002 measures sceIoWriteAsync on an idle PSP_O_RDONLY ms0: descriptor returning 0x80020323 at once with nothing queued; with a request pending both calls answer the busy error first (unmeasured), and a fatms0: sceIoWriteAsync queues and completes with this write's refusal (unmeasured); read-only descriptors on other devices, short writes, zero-length writes, unreadable source buffers and raw devices remain unmeasured (#341); PSP-HLE-STDIO-001 measures a one-byte write through the Stdout and the Stderr handle returning 1 in both launch contexts, a larger standard-stream write and a write to descriptor 0, 1 or 2 named by number return the count unmeasured, and a write through the Stdin handle is unmeasured and stops at the named boundary IO_STD_HANDLE_OPERATION (0x80010086); a write that would carry the 32-bit position past its range fails closed with IO_WRITE_OUT_OF_RANGE (#1380)",
+        "limitation": "PSP-IO-001 measures a 64-byte write that returns 64 on a created host0 file and a 32-byte write through an append-mode descriptor that returns 32; PSP-HLE-IO-SEEK-001 measures a write through a PSP_O_RDONLY Memory Stick descriptor as 0x80020323 with the file unchanged (#1380); PSP-HLE-IO-SEEK-002 measures sceIoWriteAsync on an idle PSP_O_RDONLY ms0: descriptor returning 0x80020323 at once with nothing queued; with a request pending both calls answer the busy error first (unmeasured), and a fatms0: sceIoWriteAsync queues and completes with this write's refusal (unmeasured); read-only descriptors on other devices, short writes, zero-length writes, unreadable source buffers and raw devices remain unmeasured (#341); PSP-HLE-STDIO-001 measures a one-byte write through the Stdout and the Stderr handle returning 1 in both launch contexts, a larger standard-stream write and a write to descriptor 0, 1 or 2 named by number return the count unmeasured, and a write through the Stdin handle is unmeasured and stops at the named boundary IO_STD_HANDLE_OPERATION (0x80010086); a write that would carry the 32-bit position past its range fails closed with IO_WRITE_OUT_OF_RANGE (#1380); a Memory Stick write that would need more clusters than the card has free answers 0x8001001C with a named MEMSTICK_FULL line and writes nothing, a result that is unmeasured on a PSP (#3745)",
     },
     # Async IoFileMgr requests retain per-fd results and callbacks. Their
     # deterministic import-boundary service interval is synthetic timing, not
@@ -1972,8 +2020,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-B3-01: ReleaseWaitThread wakes a blocked target with WAIT_RELEASE)",
+            "PSPAutotests tests/threads/threads/release.expected at e614d1e0 (a thread that exited and one never started answer 0x800201a6)",
+            "tests/native/hle_thread_selftest.c:test_cancel_release_wake_results",
         ],
-        "limitation": "the cited cell covers releasing one blocked target and the waiter's WAIT_RELEASE result; self/UID-zero targets, already-finished targets, and multiple-waiter ordering are not established; a DelayThread wait is released with WAIT_RELEASE as PPSSPP does (PPSSPP-derived, not PSP-measured), and a ready, dormant or runtime-internally delayed target stops by name",
+        "limitation": "the cited cells cover releasing one blocked target and the waiter's WAIT_RELEASE result, and NOT_WAIT for a dormant target; multiple-waiter ordering is not established; a DelayThread wait is released with WAIT_RELEASE, and a ready or runtime-internally delayed target answers NOT_WAIT, as PPSSPP does (PPSSPP-derived, not PSP-measured); the thread an interrupt handler interrupted stops by name",
     },
     "h_TryAllocateFpl": {
         "status": "partial",
@@ -2373,7 +2423,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_partition_unknown_block_codes",
             "tests/native/hle_thread_selftest.c:test_td28_partition_free_reuse",
         ],
-        "limitation": "returns a live block's base and 0 for a freed, zero or unknown UID, as recorded; block placement itself follows the runtime allocator, whose High and aligned types do not yet match partition.expected (sceKernelAllocPartitionMemory stays unreviewed)",
+        "limitation": "returns a live block's base and 0 for a freed, zero or unknown UID, as recorded; block placement itself follows the runtime allocator, whose Low, High, LowAligned and HighAligned placement in the user partition follows the PSP-3000 measurement PSP-KERNEL-PARTITION-001; LowAligned's 256-byte minimum, either aligned type in fragmented free memory and where an alignment of 0x1000000 places a block are inferred, not measured (sceKernelAllocPartitionMemory stays unreviewed)",
     },
     "h_FreePartitionMemory": {
         "status": "partial",
@@ -2398,9 +2448,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-NULLCODE-001: sceGeSetCallback with a {NULL, NULL} struct returned ID 1 and queued no handler)",
+            "uOFW src/kd/ge/ge.c (f7b0623168842f02cddbdbf9437ac0c2380c51c8, MIT): with all 16 IDs set, sceGeSetCallback returns 0x80000022 and registers nothing",
             "tests/native/hle_thread_selftest.c:test_ge_guest_sentinel",
+            "tests/native/hle_thread_selftest.c:test_ge_set_callback_full_table_refuses",
         ],
-        "limitation": "registration with null handlers returning an ID is captured on the PSP-3000 (the P1/P2 envelope is CAPTURED, not acceptance-eligible); the PSP returned 1 for the first registration it saw while this runtime hands out the lowest free ID from 0, the table size (16 here) and the full-table result are not measured, and a struct that is not readable returns the illegal-address code unmeasured (#341)",
+        "limitation": "registration with null handlers returning an ID is captured on the PSP-3000 (the P1/P2 envelope is CAPTURED, not acceptance-eligible); the PSP returned 1 for the first registration it saw while this runtime hands out the lowest free ID from 0, the table size (16 here) is not measured, a full table returns 0x80000022 following uOFW and recorded by no PSP cell, and a struct that is not readable returns the illegal-address code unmeasured (#341)",
     },
     "h_GeUnsetCallback": {
         "status": "partial",
@@ -2509,8 +2561,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_partition_unknown_block_codes",
             "tests/native/hle_thread_selftest.c:test_td23_guest_pointer_validation",
             "tests/native/hle_thread_selftest.c:test_td28_partition_free_reuse",
+            "tests/native/hle_thread_selftest.c:test_memory_blocks_past_256_live",
         ],
-        "limitation": "partition and type refusals, the volatile-partition cells and the unplaceable-Addr code match the recorded cells; where a PSP places a partition-6 block is unmeasured, partitions 2 and 6 accept a NULL name that the PSP refuses (existing callers rely on it), and blocks are placed from a bump heap rather than the kernel's allocator (#341)",
+        "limitation": "partition and type refusals, the volatile-partition cells and the unplaceable-Addr code match the recorded cells; where a PSP places a partition-6 block is unmeasured, partitions 2 and 6 accept a NULL name that the PSP refuses (existing callers rely on it), and blocks are placed from a bump heap rather than the kernel's allocator (#341); past the runtime's 4096 live blocks a request stops by name, the PSP's own limit not being measured (#4614)",
     },
     "h_CtrlReadBuffer": {
         "status": "partial",
@@ -2779,7 +2832,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/threads/threads/terminate.expected (unknown and deleted ids 0x80020198; 0 and the current thread 0x80020197; created and finished threads 0x800201a2; ready, suspended and waiting threads 0; a thread waiting for the end wakes with 0x800201ac)",
             "tests/native/hle_thread_selftest.c:test_issue339_terminate_waiting_thread",
         ],
-        "limitation": "the recorded thread states and the waiter's wake code are reproduced; terminating a thread that holds a mutex or is blocked inside an HLE I/O wait is not measured (#341); from an interrupt handler the call answers ILLEGAL_CONTEXT for a compiled SDK version of 3.08 or later (PPSSPP-derived, not PSP-measured) and stops by name for an earlier one",
+        "limitation": "the recorded thread states and the waiter's wake code are reproduced; terminating a thread that holds a mutex or is blocked inside an HLE I/O wait is not measured (#341); from an interrupt handler the call answers ILLEGAL_CONTEXT for a compiled SDK version of 3.08 or later and, for an earlier one, stops a thread the handler did not interrupt (PPSSPP-derived, not PSP-measured); the interrupted thread itself stops by name",
     },
     "h_TerminateDeleteThread": {
         "status": "partial",
@@ -2787,7 +2840,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/threads/threads/terminate.expected (sceKernelTerminateDeleteThread: created, ready, finished, suspended and waiting threads 0; 0 and the current thread 0x80020197; the id answers 0x80020198 afterwards)",
             "tests/native/hle_thread_selftest.c:test_issue339_terminate_waiting_thread",
         ],
-        "limitation": "as sceKernelTerminateThread; the release of the thread's stack partition is not observed by any cell (#341)",
+        "limitation": "as sceKernelTerminateThread, except that from an interrupt handler a thread the handler did not interrupt is stopped and deleted whatever the SDK version (PPSSPP-derived, not PSP-measured), and the call stops by name with SDK 3.08 or later and dispatch disabled; the release of the thread's stack partition is not observed by any cell (#341)",
     },
     "h_GetThreadStackFreeSize": {
         "status": "partial",
@@ -3263,6 +3316,22 @@ for _kind, _oracle_cell, _selftest_cell, *_kind_handlers in _UTILITY_NONE_KINDS:
                 f"separate handlers, reviewed on the same cell for their own calls only (#2807)"
             ),
         }
+
+# The gamedata install's first Update while RUNNING declines the install (#3387): nothing is copied
+# from PSP_GAME/INSDIR and nothing is created on the Memory Stick, and the dialog finishes with the
+# common result 1 (CANCEL) instead of the result 0 it once gave after copying nothing.
+HANDLER_METADATA["h_GamedataDialogUpdate"]["limitation"] += (
+    "; after an InitStart, the first Update while RUNNING declines the install (#3387): nothing is "
+    "copied from PSP_GAME/INSDIR and no folder or PARAM.SFO is created, the decline is named on "
+    "stderr (GAMEDATA_INSTALL_UNMEASURED), a person at the window is told in a notice, and the "
+    "dialog finishes with the common result 1 (CANCEL); result 1 for a gamedata install that "
+    "stopped without installing is PPSSPP-derived, not PSP-measured (derived-translated from "
+    "hrydgard/ppsspp 22ceb12c0afa96a801a48feb4f9f69bcbb986d19, "
+    "Core/Dialog/PSPGamedataInstallDialog.cpp PSPGamedataInstallDialog::Abort), and the status "
+    "sequence to it (RUNNING, then FINISHED at the next Update) is the runtime's shared dialog "
+    "model, UNMEASURED for this dialog (selftest: "
+    "test_gamedata_install_declines_and_run_goes_on, test_gamedata_install_notice_in_window)"
+)
 
 # Opt-in online ad hoc handlers (#1139): PPSSPP-derived, not PSP-measured; fail closed with
 # 0x80010086 unless SR_ADHOC_ENABLED=1.

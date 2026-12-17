@@ -19,6 +19,8 @@
 // imports no InitStart call, and hle-utility-dialogs (PSP-HLE-UTILITY-DIALOG-001), which opens
 // the savedata, gamedata install, netconf and game sharing dialogs in game context and never
 // answers them (cases 189-191 open one of them each and wait for a person to dismiss it), and
+// hle-module-nostart (PSP-HLE-MODULE-NOSTART-001, case 196: start, stop, unload and reload of
+// helper modules with no start routine, cases 197-199), and
 // hle-nickname-limit (PSP-HLE-NICKNAME-001, case 164), which reads the owner_name
 // key's type and size and the system-parameter string's length refusals and records no value bytes,
 // and hle-io-trunc (PSP-HLE-IO-TRUNC-001, case 105), which records what PSP_O_TRUNC shows on a
@@ -92,12 +94,15 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_UTILITY_NONE 140
 #define HLE_CASE_STD_HANDLES 156
 #define HLE_CASE_AUDIO_REST 159
+#define HLE_CASE_AUDIO_REST_SHORT 206
 #define HLE_CASE_SELF_STOP 167
+#define HLE_CASE_MODULE_NOSTART 196
 #define HLE_CASE_UTILITY_DIALOGS 161
 #define HLE_CASE_UTILITY_NETCONF_SHARING 166
 #define HLE_CASE_UTILITY_ATTENDED_NETCONF 189
 #define HLE_CASE_UTILITY_ATTENDED_SHARING 190
 #define HLE_CASE_UTILITY_ATTENDED_GAMEDATA 191
+#define HLE_CASE_ADHOCCTL_SWITCH 204
 #define HLE_CASE_IO_SEEK 162
 #define HLE_CASE_IO_SEEK_EDGES 186
 #define HLE_CASE_NICKNAME_LIMIT 164
@@ -182,10 +187,18 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-self-stop-unload"
 #define HLE_TEST_ID "PSP-HLE-SELFSTOP-001"
 #define HLE_LOG "host0:/hle_self_stop_unload_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_MODULE_NOSTART
+#define HLE_CAMPAIGN_ID "hle-module-nostart"
+#define HLE_TEST_ID "PSP-HLE-MODULE-NOSTART-001"
+#define HLE_LOG "host0:/hle_module_nostart_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_AUDIO_REST
 #define HLE_CAMPAIGN_ID "hle-audio-rest"
 #define HLE_TEST_ID "PSP-HLE-AUDIO-REST-001"
 #define HLE_LOG "host0:/hle_audio_rest_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_AUDIO_REST_SHORT
+#define HLE_CAMPAIGN_ID "hle-audio-rest-short"
+#define HLE_TEST_ID "PSP-HLE-AUDIO-REST-002"
+#define HLE_LOG "host0:/hle_audio_rest_short_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_UTILITY_DIALOGS
 #define HLE_CAMPAIGN_ID "hle-utility-dialogs"
 #define HLE_TEST_ID "PSP-HLE-UTILITY-DIALOG-001"
@@ -206,6 +219,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-utility-attended-gamedata"
 #define HLE_TEST_ID "PSP-HLE-UTILITY-DIALOG-005"
 #define HLE_LOG "host0:/hle_utility_attended_gamedata_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_ADHOCCTL_SWITCH
+#define HLE_CAMPAIGN_ID "hle-adhocctl-switch"
+#define HLE_TEST_ID "PSP-HLE-ADHOCCTL-SWITCH-001"
+#define HLE_LOG "host0:/hle_adhocctl_switch_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_IO_SEEK
 #define HLE_CAMPAIGN_ID "hle-io-seek"
 #define HLE_TEST_ID "PSP-HLE-IO-SEEK-001"
@@ -3053,6 +3070,401 @@ static int hle_run(void)
 #endif /* HLE_CASE_STD_HANDLES */
 
 /* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_ADHOCCTL_SWITCH
+
+/* #4084: what the ad hoc control library answers with the WLAN switch in the position the run
+   finds it. The first and the last row record sceWlanGetSwitchState and sceWlanDevIsPowerOn, so
+   one build serves a launch with the switch off and a launch with it on, and a run whose switch
+   moved shows it. No value is interpreted: every row is raw return words.
+
+   Unattended-safe by construction. The calls run on a worker thread while the main thread
+   waits for it with a timeout (HLE_SW_MEASURE_WAIT_US); every wait for an event is a bounded
+   poll of at most HLE_SW_POLL_LIMIT vblanks; the teardown runs on a second worker with its own timeout (HLE_SW_TEARDOWN_WAIT_US)
+   whether the first ended or was terminated, and calls a library's Term or a module's unload
+   only when that library's Init or that module's load returned success in this run (an
+   unloaded module's import must never be called). Rows a worker did not reach are written by
+   the main thread as SKIP, so the record shape is fixed. A step marker is written before every
+   call and every row is written as soon as its cell ends.
+
+   The build can link no socket, matching, game mode, access point or dialog call (Makefile
+   gate) and never reads the console's MAC. With the switch on, Create, Connect and Scan use
+   the radio as on any lone console (a group with nobody else in it, left again by Disconnect).
+
+   Rows, in order (k_hle_sw_rows):
+   - adhocsw-switch-begin (2): sceWlanGetSwitchState, sceWlanDevIsPowerOn.
+   - adhocsw-load (2): sceUtilityLoadNetModule of COMMON, then of ADHOC.
+   - adhocsw-init (4): sceNetInit with a 0x20000 pool, priorities 42 and 0x1000 stacks; an
+     empty-name sceNetAdhocctlConnect before any ad hoc Init; sceNetAdhocInit; and
+     sceNetAdhocctlInit with a 0x2000 stack, priority 0x20 and id type 0, made whatever
+     sceNetAdhocInit returned.
+   - adhocsw-handler (3): sceNetAdhocctlAddHandler; sceNetAdhocctlGetState and its state word.
+   - adhocsw-create, adhocsw-connect, adhocsw-scan, adhocsw-connect-empty and the
+     Disconnect after each of Create, Connect and the empty-name Connect (-leave), 11 words
+     each: the call's return; milliseconds waited; handler events seen; the first event's
+     code, error and milliseconds after the call; the second event's three; GetState's return
+     and its state word. Create and Connect name the group NKSWITCH; connect-empty passes "".
+     A cell waits HLE_SW_SETTLE_MS after its first event, or to its cap with none
+     (HLE_SW_ERR_WAIT_MS when the call returned non-zero).
+   - adhocsw-scan-info (2): sceNetAdhocctlGetScanInfo with a NULL buffer, and its size word.
+   - adhocsw-term (6): DelHandler, sceNetAdhocctlTerm, sceNetAdhocTerm, sceNetTerm, unload
+     ADHOC, unload COMMON; HLE_SENTINEL for a call not made.
+   - adhocsw-switch-end (2): the switch and power state again.
+   - adhocsw-watchdog (4): sceKernelWaitThreadEnd's return for the measuring worker and the
+     rows written when it ended, and the same pair for the teardown worker. */
+
+#include <pspnet.h>
+#include <pspnet_adhoc.h>
+#include <pspnet_adhocctl.h>
+#include <psputility_netmodules.h>
+#include <pspwlan.h>
+
+#define HLE_SW_GROUP "NKSWITCH"
+#define HLE_SW_PRODUCT "NKOR00000"
+#define HLE_SW_CELL_WORDS 11u
+#define HLE_SW_POLL_LIMIT 1200u
+#define HLE_SW_SETTLE_MS 500u
+#define HLE_SW_ERR_WAIT_MS 1000u
+#define HLE_SW_CREATE_CAP_MS 4000u
+#define HLE_SW_CONNECT_CAP_MS 9000u
+#define HLE_SW_SCAN_CAP_MS 6000u
+#define HLE_SW_LEAVE_CAP_MS 2000u
+#define HLE_SW_MEASURE_WAIT_US 120000000u
+#define HLE_SW_TEARDOWN_WAIT_US 30000000u
+#define HLE_SW_SKIP_SETUP 1u
+#define HLE_SW_SKIP_WATCHDOG 2u
+#define HLE_SW_MEASURE_ROWS 12u
+
+typedef struct HleSwRow {
+    const char *case_id;
+    uint32_t words;
+} HleSwRow;
+
+static const HleSwRow k_hle_sw_rows[] = {
+    {"adhocsw-switch-begin", 2u},
+    {"adhocsw-load", 2u},
+    {"adhocsw-init", 4u},
+    {"adhocsw-handler", 3u},
+    {"adhocsw-create", HLE_SW_CELL_WORDS},
+    {"adhocsw-create-leave", HLE_SW_CELL_WORDS},
+    {"adhocsw-connect", HLE_SW_CELL_WORDS},
+    {"adhocsw-connect-leave", HLE_SW_CELL_WORDS},
+    {"adhocsw-scan", HLE_SW_CELL_WORDS},
+    {"adhocsw-scan-info", 2u},
+    {"adhocsw-connect-empty", HLE_SW_CELL_WORDS},
+    {"adhocsw-connect-empty-leave", HLE_SW_CELL_WORDS},
+    {"adhocsw-term", 6u},
+    {"adhocsw-switch-end", 2u},
+    {"adhocsw-watchdog", 4u},
+};
+#define HLE_SW_ROWS (sizeof(k_hle_sw_rows) / sizeof(k_hle_sw_rows[0]))
+
+typedef struct HleSwResult {
+    const char *status;
+    uint32_t result;
+    uint32_t out[HLE_SW_CELL_WORDS];
+} HleSwResult;
+
+static volatile HleSwResult s_sw_results[HLE_SW_ROWS];
+static volatile uint32_t s_sw_row;        /* complete results staged in table order */
+static volatile int s_sw_common_loaded;
+static volatile int s_sw_adhoc_loaded;
+static volatile int s_sw_net_inited;
+static volatile int s_sw_adhoc_inited;
+static volatile int s_sw_ctl_inited;
+static volatile int s_sw_handler_id = -1;
+static volatile uint32_t s_sw_t0;
+static volatile uint32_t s_sw_event_count;
+static volatile uint32_t s_sw_events[2][3];
+static struct productStruct s_sw_product;
+
+/* A worker may be terminated at any time. Publish the cursor only after all volatile
+   stores to the row so the supervisor can replace an interrupted row with SKIP. */
+static void hle_sw_row(const char *status, uint32_t result, const uint32_t *out)
+{
+    const uint32_t index = s_sw_row;
+    volatile HleSwResult *record = &s_sw_results[index];
+    record->status = status;
+    record->result = result;
+    for (uint32_t i = 0; i < k_hle_sw_rows[index].words; i++) {
+        record->out[i] = out[i];
+    }
+    s_sw_row = index + 1u;
+}
+
+/* Only the supervisor emits records, after the worker has ended or been terminated. */
+static void hle_sw_flush(uint32_t begin)
+{
+    for (uint32_t index = begin; index < s_sw_row; index++) {
+        const HleSwRow *row = &k_hle_sw_rows[index];
+        const volatile HleSwResult *record = &s_sw_results[index];
+        const char *status = record->status;
+        const uint32_t result = record->result;
+        uint32_t out[HLE_SW_CELL_WORDS];
+        for (uint32_t i = 0; i < row->words; i++) {
+            out[i] = record->out[i];
+        }
+        hle_record(row->case_id, status, result, out, row->words);
+    }
+}
+
+/* Rows up to (not including) `end` that no worker wrote. */
+static void hle_sw_skip_to(uint32_t end, uint32_t reason)
+{
+    uint32_t zeros[HLE_MAX_WORDS];
+    memset(zeros, 0, sizeof(zeros));
+    for (uint32_t row = s_sw_row; row < end; row++) {
+        hle_sw_row("SKIP", reason, zeros);
+    }
+}
+
+/* Runs on the library's own thread. Stores words only. */
+static void hle_sw_handler(int event, int error, void *arg)
+{
+    (void)arg;
+    const uint32_t n = s_sw_event_count;
+    if (n < 2u) {
+        s_sw_events[n][0] = (uint32_t)event;
+        s_sw_events[n][1] = (uint32_t)error;
+        s_sw_events[n][2] = (sceKernelGetSystemTimeLow() - s_sw_t0) / 1000u;
+    }
+    s_sw_event_count = n + 1u;
+}
+
+/* Before a request: forget the last cell's events and start its clock. */
+static void hle_sw_arm(void)
+{
+    s_sw_event_count = 0u;
+    for (uint32_t i = 0; i < 2u; i++) {
+        s_sw_events[i][0] = s_sw_events[i][1] = s_sw_events[i][2] = HLE_SENTINEL;
+    }
+    s_sw_t0 = sceKernelGetSystemTimeLow();
+}
+
+/* After a request returned `rc`: wait for its events, one vblank at a time, to `cap_ms`
+   (HLE_SW_ERR_WAIT_MS for a non-zero return), or HLE_SW_SETTLE_MS past the first event, and
+   never more than HLE_SW_POLL_LIMIT vblanks; then write the cell's row. */
+static void hle_sw_settle(int rc, uint32_t cap_ms)
+{
+    uint32_t out[HLE_SW_CELL_WORDS];
+    const uint32_t t0 = s_sw_t0;
+    uint32_t limit = rc == 0 ? cap_ms : HLE_SW_ERR_WAIT_MS;
+    uint32_t waited = 0u;
+    int settling = 0;
+    for (uint32_t polls = 0; polls < HLE_SW_POLL_LIMIT && waited < limit; polls++) {
+        (void)sceDisplayWaitVblankStart();
+        waited = (sceKernelGetSystemTimeLow() - t0) / 1000u;
+        if (!settling && s_sw_event_count != 0u) {
+            settling = 1;
+            limit = waited + HLE_SW_SETTLE_MS;
+        }
+    }
+    int state = (int)HLE_SENTINEL;
+    out[0] = (uint32_t)rc;
+    out[1] = waited;
+    out[2] = s_sw_event_count;
+    for (uint32_t i = 0; i < 2u; i++) {
+        out[3u + i * 3u] = s_sw_events[i][0];
+        out[4u + i * 3u] = s_sw_events[i][1];
+        out[5u + i * 3u] = s_sw_events[i][2];
+    }
+    hle_step("adhocsw-cell-state");
+    out[9] = (uint32_t)sceNetAdhocctlGetState(&state);
+    out[10] = (uint32_t)state;
+    hle_sw_row("PASS", (uint32_t)rc, out);
+}
+
+static void hle_sw_switch_row(const char *step)
+{
+    uint32_t w[2];
+    hle_step(step);
+    w[0] = (uint32_t)sceWlanGetSwitchState();
+    w[1] = (uint32_t)sceWlanDevIsPowerOn();
+    hle_sw_row("PASS", w[0], w);
+}
+
+/* The measuring worker: rows 0 to HLE_SW_MEASURE_ROWS - 1. It returns early when a setup
+   call fails; the main thread writes the rows left as SKIP. */
+static int hle_sw_measure_thread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    uint32_t w[4];
+    hle_sw_switch_row("adhocsw-switch-begin");
+
+    w[0] = w[1] = HLE_SENTINEL;
+    hle_step("adhocsw-load-common");
+    w[0] = (uint32_t)sceUtilityLoadNetModule(PSP_NET_MODULE_COMMON);
+    if ((int)w[0] >= 0) {
+        s_sw_common_loaded = 1;
+        hle_step("adhocsw-load-adhoc");
+        w[1] = (uint32_t)sceUtilityLoadNetModule(PSP_NET_MODULE_ADHOC);
+        if ((int)w[1] >= 0) {
+            s_sw_adhoc_loaded = 1;
+        }
+    }
+    hle_sw_row("PASS", w[0], w);
+    if (!s_sw_adhoc_loaded) {
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < 4u; i++) {
+        w[i] = HLE_SENTINEL;
+    }
+    memset(&s_sw_product, 0, sizeof(s_sw_product));
+    memcpy(s_sw_product.product, HLE_SW_PRODUCT, sizeof(s_sw_product.product));
+    hle_step("adhocsw-net-init");
+    w[0] = (uint32_t)sceNetInit(128 * 1024, 42, 4 * 1024, 42, 4 * 1024);
+    if (w[0] == 0u) {
+        s_sw_net_inited = 1;
+        hle_step("adhocsw-connect-before-init");
+        w[1] = (uint32_t)sceNetAdhocctlConnect("");
+        hle_step("adhocsw-adhoc-init");
+        w[2] = (uint32_t)sceNetAdhocInit();
+        if (w[2] == 0u) {
+            s_sw_adhoc_inited = 1;
+        }
+        hle_step("adhocsw-adhocctl-init");
+        w[3] = (uint32_t)sceNetAdhocctlInit(0x2000, 0x20, &s_sw_product);
+        if (w[3] == 0u) {
+            s_sw_ctl_inited = 1;
+        }
+    }
+    hle_sw_row("PASS", w[3], w);
+    if (!s_sw_ctl_inited) {
+        return 0;
+    }
+
+    int state = (int)HLE_SENTINEL;
+    hle_step("adhocsw-add-handler");
+    w[0] = (uint32_t)sceNetAdhocctlAddHandler(hle_sw_handler, NULL);
+    if ((int)w[0] >= 0) {
+        s_sw_handler_id = (int)w[0];
+    }
+    hle_step("adhocsw-get-state");
+    w[1] = (uint32_t)sceNetAdhocctlGetState(&state);
+    w[2] = (uint32_t)state;
+    hle_sw_row("PASS", w[0], w);
+
+    hle_step("adhocsw-create");
+    hle_sw_arm();
+    hle_sw_settle(sceNetAdhocctlCreate(HLE_SW_GROUP), HLE_SW_CREATE_CAP_MS);
+    hle_step("adhocsw-create-leave");
+    hle_sw_arm();
+    hle_sw_settle(sceNetAdhocctlDisconnect(), HLE_SW_LEAVE_CAP_MS);
+    hle_step("adhocsw-connect");
+    hle_sw_arm();
+    hle_sw_settle(sceNetAdhocctlConnect(HLE_SW_GROUP), HLE_SW_CONNECT_CAP_MS);
+    hle_step("adhocsw-connect-leave");
+    hle_sw_arm();
+    hle_sw_settle(sceNetAdhocctlDisconnect(), HLE_SW_LEAVE_CAP_MS);
+    hle_step("adhocsw-scan");
+    hle_sw_arm();
+    hle_sw_settle(sceNetAdhocctlScan(), HLE_SW_SCAN_CAP_MS);
+
+    int size = (int)HLE_SENTINEL;
+    hle_step("adhocsw-scan-info");
+    w[0] = (uint32_t)sceNetAdhocctlGetScanInfo(&size, NULL);
+    w[1] = (uint32_t)size;
+    hle_sw_row("PASS", w[0], w);
+
+    hle_step("adhocsw-connect-empty");
+    hle_sw_arm();
+    hle_sw_settle(sceNetAdhocctlConnect(""), HLE_SW_CONNECT_CAP_MS);
+    hle_step("adhocsw-connect-empty-leave");
+    hle_sw_arm();
+    hle_sw_settle(sceNetAdhocctlDisconnect(), HLE_SW_LEAVE_CAP_MS);
+    return 0;
+}
+
+/* The teardown worker: adhocsw-term and adhocsw-switch-end. */
+static int hle_sw_teardown_thread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    uint32_t w[6];
+    for (uint32_t i = 0; i < 6u; i++) {
+        w[i] = HLE_SENTINEL;
+    }
+    if (s_sw_handler_id >= 0) {
+        hle_step("adhocsw-del-handler");
+        w[0] = (uint32_t)sceNetAdhocctlDelHandler(s_sw_handler_id);
+    }
+    if (s_sw_ctl_inited) {
+        hle_step("adhocsw-adhocctl-term");
+        w[1] = (uint32_t)sceNetAdhocctlTerm();
+    }
+    if (s_sw_adhoc_inited) {
+        hle_step("adhocsw-adhoc-term");
+        w[2] = (uint32_t)sceNetAdhocTerm();
+    }
+    if (s_sw_net_inited) {
+        hle_step("adhocsw-net-term");
+        w[3] = (uint32_t)sceNetTerm();
+    }
+    if (s_sw_adhoc_loaded) {
+        hle_step("adhocsw-unload-adhoc");
+        w[4] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_ADHOC);
+    }
+    if (s_sw_common_loaded) {
+        hle_step("adhocsw-unload-common");
+        w[5] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_COMMON);
+    }
+    hle_sw_row("PASS", w[1], w);
+    hle_sw_switch_row("adhocsw-switch-end");
+    return 0;
+}
+
+/* Runs `entry` on a worker and waits at most `wait_us` for it. words[0] is the wait's return
+   (0 when the worker ended), words[1] the rows written when it ended. A worker still running at the
+   timeout is terminated; whatever call it was in is named by the log's last step marker. */
+static int hle_sw_run_worker(const char *name, SceKernelThreadEntry entry, uint32_t wait_us,
+                             uint32_t words[2])
+{
+    words[0] = HLE_SENTINEL;
+    const SceUID worker = sceKernelCreateThread(name, entry, 0x20, 0x8000, THREAD_ATTR_USER, NULL);
+    if (worker < 0) {
+        words[0] = (uint32_t)worker;
+        words[1] = s_sw_row;
+        return 0;
+    }
+    int ended = 0;
+    const int started = sceKernelStartThread(worker, 0, NULL);
+    if (started < 0) {
+        words[0] = (uint32_t)started;
+        (void)sceKernelDeleteThread(worker);
+    } else {
+        SceUInt timeout = wait_us;
+        const int waited = sceKernelWaitThreadEnd(worker, &timeout);
+        words[0] = (uint32_t)waited;
+        ended = waited >= 0;
+        if (ended) {
+            (void)sceKernelDeleteThread(worker);
+        } else {
+            (void)sceKernelTerminateDeleteThread(worker);
+        }
+    }
+    words[1] = s_sw_row;
+    return ended;
+}
+
+static int hle_run(void)
+{
+    uint32_t dog[4];
+    const int measured = hle_sw_run_worker("nk_sw_measure", hle_sw_measure_thread,
+                                           HLE_SW_MEASURE_WAIT_US, &dog[0]);
+    hle_sw_skip_to(HLE_SW_MEASURE_ROWS, measured ? HLE_SW_SKIP_SETUP : HLE_SW_SKIP_WATCHDOG);
+    hle_sw_flush(0u);
+    const int torn_down = hle_sw_run_worker("nk_sw_teardown", hle_sw_teardown_thread,
+                                            HLE_SW_TEARDOWN_WAIT_US, &dog[2]);
+    hle_sw_skip_to((uint32_t)HLE_SW_ROWS - 1u, HLE_SW_SKIP_WATCHDOG);
+    hle_sw_row((measured && torn_down) ? "PASS" : "FAIL", dog[0] | dog[2], dog);
+    hle_sw_flush(HLE_SW_MEASURE_ROWS);
+    return measured && torn_down;
+}
+
+#endif /* HLE_CASE_ADHOCCTL_SWITCH */
+
+/* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_SELF_STOP
 
 /* #341 (W-HLE-2, part 2): sceKernelSelfStopUnloadModule called by a helper module's own
@@ -3170,6 +3582,471 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_SELF_STOP */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_MODULE_NOSTART
+
+/* #3939: the module manager's lifecycle for modules that declare no start routine. Three
+   helper PRXs (probe_hle_nostart_helper.c), each linked without crt0_prx and with no ELF entry,
+   are loaded from host0 beside this probe:
+   - hle_nostart_helper.prx (case 197): no module_start, no module_stop; exports only
+     module_info.
+   - hle_nostart_lib_helper.prx (case 199): the same plus one user library export, as a plain
+     library module on a game disc has.
+   - hle_stoponly_helper.prx (case 198): a module_stop and no start routine. Its module_stop
+     writes a marker, the argument size and a call count into s_ns_stop_words; every
+     sceKernelStopModule here passes a 4-byte argument block holding that buffer's address.
+   No helper has a thread, so nothing here waits on one.
+
+   Every cell loads its own instance (the first three share one) and records raw return
+   values; a status word is preset to HLE_SENTINEL, so a status the call did not write reads
+   0xa5a5a5a5. Each instance is tracked until an unload succeeds, and nostart-cleanup stops and
+   unloads whatever is left, so the probe leaves the module list as it found it. The text
+   address is sceKernelQueryModuleInfo's text_addr; "id-by-addr" is
+   sceKernelGetModuleIdByAddress of that address. Cells, in the order run:
+
+   nostart-load-query          load, query (rc, entry_addr, gp, text_addr, text_size, data,
+                               bss, attribute, nsegment), id-by-addr after the load
+   nostart-start               start rc, status, id-by-addr after the start
+   nostart-unload-started      unload right after the start: rc, id-by-addr after, query rc
+   nostart-unload-started-stop only if that unload was refused: stop rc, status, unload rc,
+                               id-by-addr (else every word is the sentinel)
+   nostart-stop-unload         fresh: load, start rc, status, stop rc, status, unload rc,
+                               id-by-addr
+   nostart-stop-loaded         fresh: stop before any start (rc, status), then unload rc,
+                               id-by-addr
+   nostart-start-twice         fresh: start rc, status, a second start rc, status, then stop
+                               rc, unload rc
+   nostart-reload-loaded       load A; load B of the same path while A is loaded and not
+                               started; unload B, unload A
+   nostart-reload-started      load A, start A; load B while A is started; start, stop and
+                               unload B if it loaded; stop and unload A
+   nostart-reload-after-unload load A, unload A; load C, start, stop, unload C; load D,
+                               unload D (are the UIDs and text addresses reused?)
+   nostart-lib-load-start      the library helper: load, query, start rc, status
+   nostart-lib-reload-started  a second load of it while the first is started; unload it
+   nostart-lib-unload-started  unload the started first instance (rc), then stop and unload
+                               if refused
+   stoponly-load-query         the stop-only helper: load, query
+   stoponly-unload-started     start rc, status, unload rc with no stop, the stop marker
+                               words, id-by-addr
+   stoponly-unload-started-stop only if that unload was refused: stop rc, status, marker
+                               words, unload rc
+   stoponly-stop-unload        fresh: start, stop rc, status, marker words, unload rc,
+                               id-by-addr
+   nostart-cleanup             instances left before the cleanup, then per instance (up to
+                               four) stop rc and unload rc */
+
+#define NS_PATH "host0:/hle_nostart_helper.prx"
+#define NS_LIB_PATH "host0:/hle_nostart_lib_helper.prx"
+#define NS_STOP_PATH "host0:/hle_stoponly_helper.prx"
+#define NS_MAX_LIVE 12u
+#define NS_WORDS 16u
+
+static SceUID s_ns_live[NS_MAX_LIVE];
+static uint32_t s_ns_stop_words[4] __attribute__((aligned(64)));
+static SceKernelModuleInfo s_ns_info __attribute__((aligned(16)));
+
+static void ns_track(SceUID uid)
+{
+    if (uid < 0) {
+        return;
+    }
+    for (unsigned i = 0; i < NS_MAX_LIVE; i++) {
+        if (s_ns_live[i] < 0) {
+            s_ns_live[i] = uid;
+            return;
+        }
+    }
+}
+
+static SceUID ns_load(const char *path, const char *step)
+{
+    hle_step(step);
+    const SceUID uid = sceKernelLoadModule(path, 0, NULL);
+    ns_track(uid);
+    return uid;
+}
+
+static uint32_t ns_unload(SceUID uid)
+{
+    const int rc = sceKernelUnloadModule(uid);
+    if (rc >= 0) {
+        for (unsigned i = 0; i < NS_MAX_LIVE; i++) {
+            if (s_ns_live[i] == uid) {
+                s_ns_live[i] = -1;
+            }
+        }
+    }
+    return (uint32_t)rc;
+}
+
+static uint32_t ns_start(SceUID uid, uint32_t *status_out)
+{
+    int status = (int)HLE_SENTINEL;
+    const int rc = sceKernelStartModule(uid, 0, NULL, &status, NULL);
+    *status_out = (uint32_t)status;
+    return (uint32_t)rc;
+}
+
+static uint32_t ns_stop(SceUID uid, uint32_t *status_out)
+{
+    int status = (int)HLE_SENTINEL;
+    uint32_t arg = (uint32_t)(uintptr_t)s_ns_stop_words;
+    const int rc = sceKernelStopModule(uid, sizeof(arg), &arg, &status, NULL);
+    *status_out = (uint32_t)status;
+    return (uint32_t)rc;
+}
+
+/* sceKernelQueryModuleInfo into s_ns_info; returns its rc. */
+static uint32_t ns_query(SceUID uid)
+{
+    memset(&s_ns_info, 0xA5, sizeof(s_ns_info));
+    s_ns_info.size = sizeof(s_ns_info);
+    return (uint32_t)sceKernelQueryModuleInfo(uid, &s_ns_info);
+}
+
+static uint32_t ns_text(SceUID uid)
+{
+    if (uid < 0 || (int)ns_query(uid) < 0) {
+        return HLE_SENTINEL;
+    }
+    return s_ns_info.text_addr;
+}
+
+static uint32_t ns_id_by_addr(uint32_t address)
+{
+    if (address == HLE_SENTINEL) {
+        return HLE_SENTINEL;
+    }
+    return (uint32_t)sceKernelGetModuleIdByAddress((const void *)(uintptr_t)address);
+}
+
+static void ns_fill(uint32_t *out)
+{
+    for (unsigned i = 0; i < NS_WORDS; i++) {
+        out[i] = HLE_SENTINEL;
+    }
+}
+
+static void ns_marker_reset(void)
+{
+    s_ns_stop_words[0] = HLE_SENTINEL;
+    s_ns_stop_words[1] = HLE_SENTINEL;
+    s_ns_stop_words[2] = 0;
+    s_ns_stop_words[3] = HLE_SENTINEL;
+}
+
+/* Load and query one instance: out[0] load, out[1] query rc, out[2..9] the info fields,
+   out[10] id-by-addr of the text address. Returns the text address (or the sentinel). */
+static uint32_t ns_load_query(const char *path, const char *step, SceUID *uid, uint32_t *out)
+{
+    *uid = ns_load(path, step);
+    out[0] = (uint32_t)*uid;
+    if (*uid < 0) {
+        return HLE_SENTINEL;
+    }
+    out[1] = ns_query(*uid);
+    if ((int)out[1] < 0) {
+        return HLE_SENTINEL;
+    }
+    out[2] = s_ns_info.entry_addr;
+    out[3] = s_ns_info.gp_value;
+    out[4] = s_ns_info.text_addr;
+    out[5] = s_ns_info.text_size;
+    out[6] = s_ns_info.data_size;
+    out[7] = s_ns_info.bss_size;
+    out[8] = s_ns_info.attribute;
+    out[9] = (uint32_t)(uint8_t)s_ns_info.nsegment;
+    out[10] = ns_id_by_addr(s_ns_info.text_addr);
+    return s_ns_info.text_addr;
+}
+
+static void ns_plain_cells(void)
+{
+    uint32_t out[NS_WORDS];
+    uint32_t status;
+
+    /* The first instance: load, start, unload with no stop. */
+    SceUID first;
+    ns_fill(out);
+    const uint32_t text = ns_load_query(NS_PATH, "nostart-load", &first, out);
+    hle_record("nostart-load-query", "PASS", out[0], out, 11);
+    if (first < 0) {
+        return;
+    }
+
+    ns_fill(out);
+    hle_step("nostart-start");
+    out[0] = ns_start(first, &status);
+    out[1] = status;
+    out[2] = ns_id_by_addr(text);
+    hle_record("nostart-start", "PASS", out[0], out, 3);
+
+    ns_fill(out);
+    hle_step("nostart-unload-started");
+    out[0] = ns_unload(first);
+    out[1] = ns_id_by_addr(text);
+    out[2] = ns_query(first);
+    hle_record("nostart-unload-started", "PASS", out[0], out, 3);
+
+    /* Whether that unload was refused is read from the live list (an unload that succeeds
+       untracks the instance). */
+    ns_fill(out);
+    int still_loaded = 0;
+    for (unsigned i = 0; i < NS_MAX_LIVE; i++) {
+        if (s_ns_live[i] == first) {
+            still_loaded = 1;
+        }
+    }
+    if (still_loaded) {
+        hle_step("nostart-unload-started-stop");
+        out[0] = ns_stop(first, &status);
+        out[1] = status;
+        out[2] = ns_unload(first);
+        out[3] = ns_id_by_addr(text);
+    }
+    hle_record("nostart-unload-started-stop", "PASS", out[0], out, 4);
+
+    /* Start, stop, then unload, on a fresh instance. */
+    SceUID uid;
+    ns_fill(out);
+    uid = ns_load(NS_PATH, "nostart-stop-unload");
+    out[0] = (uint32_t)uid;
+    if (uid >= 0) {
+        const uint32_t t = ns_text(uid);
+        out[1] = ns_start(uid, &status);
+        out[2] = status;
+        out[3] = ns_stop(uid, &status);
+        out[4] = status;
+        out[5] = ns_unload(uid);
+        out[6] = ns_id_by_addr(t);
+    }
+    hle_record("nostart-stop-unload", "PASS", out[3], out, 7);
+
+    /* A stop before any start, then an unload of the never-started instance. */
+    ns_fill(out);
+    uid = ns_load(NS_PATH, "nostart-stop-loaded");
+    out[0] = (uint32_t)uid;
+    if (uid >= 0) {
+        const uint32_t t = ns_text(uid);
+        out[1] = ns_stop(uid, &status);
+        out[2] = status;
+        out[3] = ns_unload(uid);
+        out[4] = ns_id_by_addr(t);
+    }
+    hle_record("nostart-stop-loaded", "PASS", out[1], out, 5);
+
+    /* A second start of a started instance. */
+    ns_fill(out);
+    uid = ns_load(NS_PATH, "nostart-start-twice");
+    out[0] = (uint32_t)uid;
+    if (uid >= 0) {
+        out[1] = ns_start(uid, &status);
+        out[2] = status;
+        out[3] = ns_start(uid, &status);
+        out[4] = status;
+        out[5] = ns_stop(uid, &status);
+        out[6] = ns_unload(uid);
+    }
+    hle_record("nostart-start-twice", "PASS", out[3], out, 7);
+
+    /* A second load of the same path while the first is loaded and not started. */
+    ns_fill(out);
+    SceUID a = ns_load(NS_PATH, "nostart-reload-loaded");
+    out[0] = (uint32_t)a;
+    if (a >= 0) {
+        out[2] = ns_text(a);
+        const SceUID b = ns_load(NS_PATH, "nostart-reload-loaded-second");
+        out[1] = (uint32_t)b;
+        if (b >= 0) {
+            out[3] = ns_text(b);
+            out[4] = ns_unload(b);
+        }
+        out[5] = ns_unload(a);
+    }
+    hle_record("nostart-reload-loaded", "PASS", out[1], out, 6);
+
+    /* A second load while the first is started. */
+    ns_fill(out);
+    a = ns_load(NS_PATH, "nostart-reload-started");
+    out[0] = (uint32_t)a;
+    if (a >= 0) {
+        out[2] = ns_text(a);
+        out[3] = ns_start(a, &status);
+        const SceUID b = ns_load(NS_PATH, "nostart-reload-started-second");
+        out[1] = (uint32_t)b;
+        if (b >= 0) {
+            out[4] = ns_text(b);
+            out[5] = ns_start(b, &status);
+            out[6] = ns_stop(b, &status);
+            out[7] = ns_unload(b);
+        }
+        out[8] = ns_stop(a, &status);
+        out[9] = ns_unload(a);
+    }
+    hle_record("nostart-reload-started", "PASS", out[1], out, 10);
+
+    /* Loads after an unload: are the UID and the text address reused? */
+    ns_fill(out);
+    a = ns_load(NS_PATH, "nostart-reload-after-unload");
+    out[0] = (uint32_t)a;
+    if (a >= 0) {
+        out[1] = ns_text(a);
+        out[2] = ns_unload(a);
+        const SceUID c = ns_load(NS_PATH, "nostart-reload-after-unload-c");
+        out[3] = (uint32_t)c;
+        if (c >= 0) {
+            out[4] = ns_text(c);
+            out[5] = ns_start(c, &status);
+            out[6] = ns_stop(c, &status);
+            out[7] = ns_unload(c);
+            const SceUID d = ns_load(NS_PATH, "nostart-reload-after-unload-d");
+            out[8] = (uint32_t)d;
+            if (d >= 0) {
+                out[9] = ns_text(d);
+                out[10] = ns_unload(d);
+            }
+        }
+    }
+    hle_record("nostart-reload-after-unload", "PASS", out[3], out, 11);
+}
+
+static void ns_library_cells(void)
+{
+    uint32_t out[NS_WORDS];
+    uint32_t status;
+    SceUID first;
+
+    ns_fill(out);
+    const uint32_t text = ns_load_query(NS_LIB_PATH, "nostart-lib-load", &first, out);
+    if (first >= 0) {
+        out[11] = ns_start(first, &status);
+        out[12] = status;
+        out[13] = ns_id_by_addr(text);
+    }
+    hle_record("nostart-lib-load-start", "PASS", out[11], out, 14);
+    if (first < 0) {
+        return;
+    }
+
+    ns_fill(out);
+    const SceUID b = ns_load(NS_LIB_PATH, "nostart-lib-reload-started");
+    out[0] = (uint32_t)b;
+    if (b >= 0) {
+        out[1] = ns_text(b);
+        out[2] = ns_unload(b);
+    }
+    hle_record("nostart-lib-reload-started", "PASS", out[0], out, 3);
+
+    ns_fill(out);
+    hle_step("nostart-lib-unload-started");
+    out[0] = ns_unload(first);
+    out[1] = ns_id_by_addr(text);
+    if ((int)out[0] < 0) {
+        out[2] = ns_stop(first, &status);
+        out[3] = status;
+        out[4] = ns_unload(first);
+        out[5] = ns_id_by_addr(text);
+    }
+    hle_record("nostart-lib-unload-started", "PASS", out[0], out, 6);
+}
+
+static void ns_stop_only_cells(void)
+{
+    uint32_t out[NS_WORDS];
+    uint32_t status;
+    SceUID first;
+
+    ns_fill(out);
+    const uint32_t text = ns_load_query(NS_STOP_PATH, "stoponly-load", &first, out);
+    hle_record("stoponly-load-query", "PASS", out[0], out, 11);
+    if (first < 0) {
+        return;
+    }
+
+    ns_fill(out);
+    ns_marker_reset();
+    hle_step("stoponly-unload-started");
+    out[0] = ns_start(first, &status);
+    out[1] = status;
+    out[2] = ns_unload(first);
+    out[3] = s_ns_stop_words[0];
+    out[4] = s_ns_stop_words[1];
+    out[5] = s_ns_stop_words[2];
+    out[6] = ns_id_by_addr(text);
+    const int refused = (int)out[2] < 0;
+    hle_record("stoponly-unload-started", "PASS", out[2], out, 7);
+
+    ns_fill(out);
+    if (refused) {
+        ns_marker_reset();
+        hle_step("stoponly-unload-started-stop");
+        out[0] = ns_stop(first, &status);
+        out[1] = status;
+        out[2] = s_ns_stop_words[0];
+        out[3] = s_ns_stop_words[1];
+        out[4] = s_ns_stop_words[2];
+        out[5] = ns_unload(first);
+        out[6] = ns_id_by_addr(text);
+    }
+    hle_record("stoponly-unload-started-stop", "PASS", out[0], out, 7);
+
+    ns_fill(out);
+    ns_marker_reset();
+    const SceUID uid = ns_load(NS_STOP_PATH, "stoponly-stop-unload");
+    out[0] = (uint32_t)uid;
+    if (uid >= 0) {
+        const uint32_t t = ns_text(uid);
+        out[1] = ns_start(uid, &status);
+        out[2] = ns_stop(uid, &status);
+        out[3] = status;
+        out[4] = s_ns_stop_words[0];
+        out[5] = s_ns_stop_words[1];
+        out[6] = s_ns_stop_words[2];
+        out[7] = ns_unload(uid);
+        out[8] = ns_id_by_addr(t);
+    }
+    hle_record("stoponly-stop-unload", "PASS", out[2], out, 9);
+}
+
+static int hle_run(void)
+{
+    for (unsigned i = 0; i < NS_MAX_LIVE; i++) {
+        s_ns_live[i] = -1;
+    }
+    ns_marker_reset();
+    ns_plain_cells();
+    ns_library_cells();
+    ns_stop_only_cells();
+
+    /* Leave the module list as found: stop and unload every instance still loaded. */
+    uint32_t out[NS_WORDS];
+    ns_fill(out);
+    uint32_t left = 0;
+    uint32_t slot = 1;
+    hle_step("nostart-cleanup");
+    for (unsigned i = 0; i < NS_MAX_LIVE; i++) {
+        const SceUID uid = s_ns_live[i];
+        if (uid < 0) {
+            continue;
+        }
+        left++;
+        uint32_t status;
+        const uint32_t stop_rc = ns_stop(uid, &status);
+        const uint32_t unload_rc = ns_unload(uid);
+        if (slot + 1u < 9u) {
+            out[slot] = stop_rc;
+            out[slot + 1u] = unload_rc;
+            slot += 2u;
+        }
+    }
+    out[0] = left;
+    hle_record("nostart-cleanup", "PASS", left, out, 9);
+    return 1;
+}
+
+#endif /* HLE_CASE_MODULE_NOSTART */
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_AUDIO_REST
@@ -3320,6 +4197,322 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_AUDIO_REST */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_AUDIO_REST_SHORT
+
+/* #2361: what a short-period channel holds when its blocking output returns. hle-audio-rest
+   (case 159, PSP-HLE-AUDIO-REST-001) measured regular stereo channels of 1024, 2048 and 4096
+   frames: at each return the channel holds one block (F or F - 64), never two. The titles of
+   #2361 output in shorter periods (256-frame blocks; 768-frame blocks, one title on the
+   Output2/SRC slot), where the runtime's release rule (#67) matters most. This case repeats
+   case 159's measurement for those shapes, in five sections:
+
+   - `ch256`, `ch768`: a regular stereo channel, sceAudioChReserve(-1, F, stereo), fed with
+     sceAudioOutputBlocking; the two rest reads are sceAudioGetChannelRestLen and
+     sceAudioGetChannelRestLength.
+   - `out2-256`, `out2-768`: the Output2 slot, sceAudioOutput2Reserve(F), fed with
+     sceAudioOutput2OutputBlocking; both rest reads are sceAudioOutput2GetRestSample, back to
+     back.
+   - `src768`: the SRC channel, sceAudioSRCChReserve(768, 44100, 2), fed with
+     sceAudioSRCOutputBlocking. It shares the Output2 slot, and the public NID corpus has no SRC
+     rest query, so both rest reads are sceAudioOutput2GetRestSample: what that query answers
+     for an SRC reservation is itself the observation.
+
+   Each section reserves, makes HLE_ASHORT_BLOCKS back-to-back blocking outputs of the same
+   F-frame buffer at volume 0x8000 and reads the rest and the system time right after each
+   return. Nothing is written to host0 between the reserve and the release (a host0 write can
+   take longer than a 256-frame block, 5.8 ms, and would starve the channel): hle_ashort_measure
+   does the reserve, the outputs, the drain and the release and writes nothing; the section's
+   one step comes before it and the records after it.
+
+   The drain and the release are bounded by count, not by time. After the last output the probe
+   reads the section's first rest query once, then while it reads more than 0 waits 1 ms and
+   reads it again, at most HLE_ASHORT_DRAIN_POLLS times (at most 501 reads). It then releases;
+   a refused release (Output2 refuses one while samples are queued, 0x80268002) is tried again
+   after a 1 ms wait, at most HLE_ASHORT_RELEASE_TRIES attempts in all. Each wait is one
+   sceKernelDelayThread of 1 ms, which returns no sooner than that. The blocking outputs have no
+   probe-side time limit: one that never returns stops the probe there, and the section's step
+   is then the log's last line.
+
+   A drain or a release the probe did not see finish is a named failure, never a pass:
+   - the rest still above 0 after the last poll: step `audio-short-<S>-drain-exhausted`;
+   - the rest query answering an error: step `audio-short-<S>-drain-refused`;
+   - every release attempt refused: step `audio-short-<S>-release-exhausted`.
+   In each case the drain record is FAIL and keeps the raw values. A section whose release was
+   never accepted leaves its reservation outstanding: the later sections reserve nothing, each
+   writes step `audio-short-<S>-not-run-reservation-outstanding` and SKIP for its cells, and the
+   run's completion status is FAIL.
+
+   The buffer is a project-written ramp of amplitude 64 (of 32767), as in case 159: quiet on the
+   speaker, no game data.
+
+   Cells, per section S (`audio-short-<S>-...`):
+   - `-reserve` (3 words): the reserve's return, F, the section kind (0 regular channel,
+     1 Output2, 2 SRC). result: the reserve's return; FAIL when the reserve fails.
+   - `-bNN`, NN = 00..31 (5 words): the time the call took (us), the time since the previous
+     return (us; for b00 the time since the reserve), the first and the second rest read, the
+     reserve's return. result: what the blocking output returned.
+   - `-drain` (5 words): the delayed polls taken, the rest at the last read, the time from the
+     last return to that read (us), the release attempts, the last attempt's return. result: the
+     last attempt's return. PASS only when the last read was 0 and the release was accepted;
+     FAIL otherwise (above).
+   A reserve that fails gives SKIP for that section's other cells; nothing else is called for
+   that section, and nothing is left reserved, so the next section runs. */
+
+#define HLE_ASHORT_SECTIONS 5u
+#define HLE_ASHORT_BLOCKS 32u
+#define HLE_ASHORT_MAX_FRAMES 768u
+#define HLE_ASHORT_AMPLITUDE 64
+#define HLE_ASHORT_DRAIN_POLLS 500u
+#define HLE_ASHORT_RELEASE_TRIES 500u
+#define HLE_ASHORT_POLL_US 1000u
+#define HLE_ASHORT_SRC_FREQUENCY 44100
+#define HLE_ASHORT_SRC_CHANNELS 2
+#define HLE_ASHORT_REGULAR 0u
+#define HLE_ASHORT_OUTPUT2 1u
+#define HLE_ASHORT_SRC 2u
+
+/* Every record name, literal, in record order: per section, the reserve, b00..b31 and the
+   drain. */
+static const char *const k_hle_ashort_names[HLE_ASHORT_SECTIONS][HLE_ASHORT_BLOCKS + 2u] = {
+    {"audio-short-ch256-reserve", "audio-short-ch256-b00", "audio-short-ch256-b01",
+     "audio-short-ch256-b02", "audio-short-ch256-b03", "audio-short-ch256-b04",
+     "audio-short-ch256-b05", "audio-short-ch256-b06", "audio-short-ch256-b07",
+     "audio-short-ch256-b08", "audio-short-ch256-b09", "audio-short-ch256-b10",
+     "audio-short-ch256-b11", "audio-short-ch256-b12", "audio-short-ch256-b13",
+     "audio-short-ch256-b14", "audio-short-ch256-b15", "audio-short-ch256-b16",
+     "audio-short-ch256-b17", "audio-short-ch256-b18", "audio-short-ch256-b19",
+     "audio-short-ch256-b20", "audio-short-ch256-b21", "audio-short-ch256-b22",
+     "audio-short-ch256-b23", "audio-short-ch256-b24", "audio-short-ch256-b25",
+     "audio-short-ch256-b26", "audio-short-ch256-b27", "audio-short-ch256-b28",
+     "audio-short-ch256-b29", "audio-short-ch256-b30", "audio-short-ch256-b31",
+     "audio-short-ch256-drain"},
+    {"audio-short-ch768-reserve", "audio-short-ch768-b00", "audio-short-ch768-b01",
+     "audio-short-ch768-b02", "audio-short-ch768-b03", "audio-short-ch768-b04",
+     "audio-short-ch768-b05", "audio-short-ch768-b06", "audio-short-ch768-b07",
+     "audio-short-ch768-b08", "audio-short-ch768-b09", "audio-short-ch768-b10",
+     "audio-short-ch768-b11", "audio-short-ch768-b12", "audio-short-ch768-b13",
+     "audio-short-ch768-b14", "audio-short-ch768-b15", "audio-short-ch768-b16",
+     "audio-short-ch768-b17", "audio-short-ch768-b18", "audio-short-ch768-b19",
+     "audio-short-ch768-b20", "audio-short-ch768-b21", "audio-short-ch768-b22",
+     "audio-short-ch768-b23", "audio-short-ch768-b24", "audio-short-ch768-b25",
+     "audio-short-ch768-b26", "audio-short-ch768-b27", "audio-short-ch768-b28",
+     "audio-short-ch768-b29", "audio-short-ch768-b30", "audio-short-ch768-b31",
+     "audio-short-ch768-drain"},
+    {"audio-short-out2-256-reserve", "audio-short-out2-256-b00", "audio-short-out2-256-b01",
+     "audio-short-out2-256-b02", "audio-short-out2-256-b03", "audio-short-out2-256-b04",
+     "audio-short-out2-256-b05", "audio-short-out2-256-b06", "audio-short-out2-256-b07",
+     "audio-short-out2-256-b08", "audio-short-out2-256-b09", "audio-short-out2-256-b10",
+     "audio-short-out2-256-b11", "audio-short-out2-256-b12", "audio-short-out2-256-b13",
+     "audio-short-out2-256-b14", "audio-short-out2-256-b15", "audio-short-out2-256-b16",
+     "audio-short-out2-256-b17", "audio-short-out2-256-b18", "audio-short-out2-256-b19",
+     "audio-short-out2-256-b20", "audio-short-out2-256-b21", "audio-short-out2-256-b22",
+     "audio-short-out2-256-b23", "audio-short-out2-256-b24", "audio-short-out2-256-b25",
+     "audio-short-out2-256-b26", "audio-short-out2-256-b27", "audio-short-out2-256-b28",
+     "audio-short-out2-256-b29", "audio-short-out2-256-b30", "audio-short-out2-256-b31",
+     "audio-short-out2-256-drain"},
+    {"audio-short-out2-768-reserve", "audio-short-out2-768-b00", "audio-short-out2-768-b01",
+     "audio-short-out2-768-b02", "audio-short-out2-768-b03", "audio-short-out2-768-b04",
+     "audio-short-out2-768-b05", "audio-short-out2-768-b06", "audio-short-out2-768-b07",
+     "audio-short-out2-768-b08", "audio-short-out2-768-b09", "audio-short-out2-768-b10",
+     "audio-short-out2-768-b11", "audio-short-out2-768-b12", "audio-short-out2-768-b13",
+     "audio-short-out2-768-b14", "audio-short-out2-768-b15", "audio-short-out2-768-b16",
+     "audio-short-out2-768-b17", "audio-short-out2-768-b18", "audio-short-out2-768-b19",
+     "audio-short-out2-768-b20", "audio-short-out2-768-b21", "audio-short-out2-768-b22",
+     "audio-short-out2-768-b23", "audio-short-out2-768-b24", "audio-short-out2-768-b25",
+     "audio-short-out2-768-b26", "audio-short-out2-768-b27", "audio-short-out2-768-b28",
+     "audio-short-out2-768-b29", "audio-short-out2-768-b30", "audio-short-out2-768-b31",
+     "audio-short-out2-768-drain"},
+    {"audio-short-src768-reserve", "audio-short-src768-b00", "audio-short-src768-b01",
+     "audio-short-src768-b02", "audio-short-src768-b03", "audio-short-src768-b04",
+     "audio-short-src768-b05", "audio-short-src768-b06", "audio-short-src768-b07",
+     "audio-short-src768-b08", "audio-short-src768-b09", "audio-short-src768-b10",
+     "audio-short-src768-b11", "audio-short-src768-b12", "audio-short-src768-b13",
+     "audio-short-src768-b14", "audio-short-src768-b15", "audio-short-src768-b16",
+     "audio-short-src768-b17", "audio-short-src768-b18", "audio-short-src768-b19",
+     "audio-short-src768-b20", "audio-short-src768-b21", "audio-short-src768-b22",
+     "audio-short-src768-b23", "audio-short-src768-b24", "audio-short-src768-b25",
+     "audio-short-src768-b26", "audio-short-src768-b27", "audio-short-src768-b28",
+     "audio-short-src768-b29", "audio-short-src768-b30", "audio-short-src768-b31",
+     "audio-short-src768-drain"},
+};
+
+static int16_t s_hle_ashort_ramp[HLE_ASHORT_MAX_FRAMES * 2u] __attribute__((aligned(64)));
+static uint32_t s_hle_ashort_rc[HLE_ASHORT_BLOCKS];
+static uint32_t s_hle_ashort_call_us[HLE_ASHORT_BLOCKS];
+static uint32_t s_hle_ashort_gap_us[HLE_ASHORT_BLOCKS];
+static uint32_t s_hle_ashort_rest_a[HLE_ASHORT_BLOCKS];
+static uint32_t s_hle_ashort_rest_b[HLE_ASHORT_BLOCKS];
+
+/* Written through the uncached mirror (address | 0x40000000), so the audio DMA reads it
+   without a cache write-back. */
+static void hle_ashort_fill(void)
+{
+    volatile int16_t *ramp =
+        (volatile int16_t *)((uintptr_t)s_hle_ashort_ramp | 0x40000000u);
+    for (uint32_t i = 0; i < HLE_ASHORT_MAX_FRAMES; i++) {
+        const int16_t v = (int16_t)((int)(i % 128u) - HLE_ASHORT_AMPLITUDE);
+        ramp[2u * i] = v;
+        ramp[2u * i + 1u] = v;
+    }
+}
+
+/* What hle_ashort_measure saw, for the section's records. */
+struct hle_ashort_run {
+    int reserved;      /* the reserve's return */
+    uint32_t polls;    /* the delayed drain polls taken */
+    int rest;          /* the rest at the last drain read */
+    uint32_t drain_us; /* the time from the last return to that read */
+    uint32_t tries;    /* the release attempts */
+    int release_rc;    /* the last attempt's return */
+};
+
+/* One section's reserve, blocking outputs, drain and release. It writes nothing to host0:
+   hle_ashort_section writes the section's one step before it and the records after it. */
+static void hle_ashort_measure(uint32_t kind, uint32_t frames, struct hle_ashort_run *run)
+{
+    run->polls = 0u;
+    run->rest = 0;
+    run->drain_us = 0u;
+    run->tries = 0u;
+    run->release_rc = 0;
+    int reserved;
+    if (kind == HLE_ASHORT_REGULAR) {
+        reserved = sceAudioChReserve(PSP_AUDIO_NEXT_CHANNEL, (int)frames, PSP_AUDIO_FORMAT_STEREO);
+    } else if (kind == HLE_ASHORT_OUTPUT2) {
+        reserved = sceAudioOutput2Reserve((int)frames);
+    } else {
+        reserved = sceAudioSRCChReserve((int)frames, HLE_ASHORT_SRC_FREQUENCY,
+                                        HLE_ASHORT_SRC_CHANNELS);
+    }
+    run->reserved = reserved;
+    if (reserved < 0) {
+        return;
+    }
+    uint32_t prev = sceKernelGetSystemTimeLow();
+    for (uint32_t b = 0; b < HLE_ASHORT_BLOCKS; b++) {
+        const uint32_t start = sceKernelGetSystemTimeLow();
+        int rc;
+        if (kind == HLE_ASHORT_REGULAR) {
+            rc = sceAudioOutputBlocking(reserved, PSP_AUDIO_VOLUME_MAX, s_hle_ashort_ramp);
+        } else if (kind == HLE_ASHORT_OUTPUT2) {
+            rc = sceAudioOutput2OutputBlocking(PSP_AUDIO_VOLUME_MAX, s_hle_ashort_ramp);
+        } else {
+            rc = sceAudioSRCOutputBlocking(PSP_AUDIO_VOLUME_MAX, s_hle_ashort_ramp);
+        }
+        const uint32_t end = sceKernelGetSystemTimeLow();
+        if (kind == HLE_ASHORT_REGULAR) {
+            s_hle_ashort_rest_a[b] = (uint32_t)sceAudioGetChannelRestLen(reserved);
+            s_hle_ashort_rest_b[b] = (uint32_t)sceAudioGetChannelRestLength(reserved);
+        } else {
+            s_hle_ashort_rest_a[b] = (uint32_t)sceAudioOutput2GetRestSample();
+            s_hle_ashort_rest_b[b] = (uint32_t)sceAudioOutput2GetRestSample();
+        }
+        s_hle_ashort_rc[b] = (uint32_t)rc;
+        s_hle_ashort_call_us[b] = end - start;
+        s_hle_ashort_gap_us[b] = end - prev;
+        prev = end;
+    }
+    int rest = kind == HLE_ASHORT_REGULAR ? sceAudioGetChannelRestLen(reserved)
+                                          : sceAudioOutput2GetRestSample();
+    uint32_t polls = 0;
+    for (; rest > 0 && polls < HLE_ASHORT_DRAIN_POLLS; polls++) {
+        sceKernelDelayThread(HLE_ASHORT_POLL_US);
+        rest = kind == HLE_ASHORT_REGULAR ? sceAudioGetChannelRestLen(reserved)
+                                          : sceAudioOutput2GetRestSample();
+    }
+    run->drain_us = sceKernelGetSystemTimeLow() - prev;
+    run->polls = polls;
+    run->rest = rest;
+    for (uint32_t t = 0; t < HLE_ASHORT_RELEASE_TRIES; t++) {
+        if (t > 0u) {
+            sceKernelDelayThread(HLE_ASHORT_POLL_US);
+        }
+        if (kind == HLE_ASHORT_REGULAR) {
+            run->release_rc = sceAudioChRelease(reserved);
+        } else if (kind == HLE_ASHORT_OUTPUT2) {
+            run->release_rc = sceAudioOutput2Release();
+        } else {
+            run->release_rc = sceAudioSRCChRelease();
+        }
+        run->tries = t + 1u;
+        if (run->release_rc >= 0) {
+            break;
+        }
+    }
+}
+
+/* One section: its step, hle_ashort_measure, then its records. `clean` is 0 when an earlier
+   section left its reservation outstanding; this section then reserves nothing, names why and
+   records SKIP. Returns 0 when a reservation is outstanding after this section, else 1. */
+static int hle_ashort_section(uint32_t idx, const char *label, uint32_t kind, uint32_t frames,
+                              int clean)
+{
+    const char *const *names = k_hle_ashort_names[idx];
+    static char step[64];
+    if (!clean) {
+        snprintf(step, sizeof(step), "audio-short-%s-not-run-reservation-outstanding", label);
+        hle_step(step);
+        hle_skip(names[0], 3);
+        for (uint32_t b = 0; b < HLE_ASHORT_BLOCKS; b++) {
+            hle_skip(names[1u + b], 5);
+        }
+        hle_skip(names[1u + HLE_ASHORT_BLOCKS], 5);
+        return 0;
+    }
+    snprintf(step, sizeof(step), "audio-short-%s-run", label);
+    hle_step(step);
+    struct hle_ashort_run run;
+    hle_ashort_measure(kind, frames, &run);
+
+    const uint32_t reserve[3] = {(uint32_t)run.reserved, frames, kind};
+    hle_record(names[0], run.reserved < 0 ? "FAIL" : "PASS", (uint32_t)run.reserved, reserve, 3);
+    for (uint32_t b = 0; b < HLE_ASHORT_BLOCKS; b++) {
+        if (run.reserved < 0) {
+            hle_skip(names[1u + b], 5);
+            continue;
+        }
+        const uint32_t out[5] = {s_hle_ashort_call_us[b], s_hle_ashort_gap_us[b],
+                                 s_hle_ashort_rest_a[b], s_hle_ashort_rest_b[b],
+                                 (uint32_t)run.reserved};
+        hle_record(names[1u + b], "PASS", s_hle_ashort_rc[b], out, 5);
+    }
+    if (run.reserved < 0) {
+        hle_skip(names[1u + HLE_ASHORT_BLOCKS], 5);
+        return 1;
+    }
+    const int drained = run.rest == 0;
+    const int released = run.release_rc >= 0;
+    if (!drained) {
+        snprintf(step, sizeof(step), "audio-short-%s-drain-%s", label,
+                 run.rest > 0 ? "exhausted" : "refused");
+        hle_step(step);
+    }
+    if (!released) {
+        snprintf(step, sizeof(step), "audio-short-%s-release-exhausted", label);
+        hle_step(step);
+    }
+    const uint32_t drain[5] = {run.polls, (uint32_t)run.rest, run.drain_us, run.tries,
+                               (uint32_t)run.release_rc};
+    hle_record(names[1u + HLE_ASHORT_BLOCKS], drained && released ? "PASS" : "FAIL",
+               (uint32_t)run.release_rc, drain, 5);
+    return released;
+}
+
+static int hle_run(void)
+{
+    hle_ashort_fill();
+    int clean = 1;
+    clean = hle_ashort_section(0u, "ch256", HLE_ASHORT_REGULAR, 256u, clean);
+    clean = hle_ashort_section(1u, "ch768", HLE_ASHORT_REGULAR, 768u, clean);
+    clean = hle_ashort_section(2u, "out2-256", HLE_ASHORT_OUTPUT2, 256u, clean);
+    clean = hle_ashort_section(3u, "out2-768", HLE_ASHORT_OUTPUT2, 768u, clean);
+    clean = hle_ashort_section(4u, "src768", HLE_ASHORT_SRC, 768u, clean);
+    return clean;
+}
+
+#endif /* HLE_CASE_AUDIO_REST_SHORT */
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_UTILITY_DIALOGS || PSP_ORACLE_CASE == HLE_CASE_UTILITY_NETCONF_SHARING || PSP_ORACLE_CASE == HLE_CASE_UTILITY_ATTENDED_NETCONF || PSP_ORACLE_CASE == HLE_CASE_UTILITY_ATTENDED_SHARING || PSP_ORACLE_CASE == HLE_CASE_UTILITY_ATTENDED_GAMEDATA

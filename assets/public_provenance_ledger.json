@@ -623,11 +623,55 @@
       }
     },
     {
+      "path": "android/app/src/main/res/drawable/ic_launcher_foreground.xml",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "android_device_resources_20261208",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "android/app/src/main/res/mipmap-anydpi/ic_launcher.xml",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "android_device_resources_20261208",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "android/app/src/main/res/values/strings.xml",
       "classification": "project_authored_attested",
       "evidence": {
         "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
         "record_id": "android_host_360_20261029",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "android/app/src/main/res/xml/data_extraction_rules.xml",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "android_device_resources_20261208",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "android/app/src/main/res/xml/game_mode_config.xml",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "android_device_resources_20261208",
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
@@ -653,6 +697,17 @@
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
+      }
+    },
+    {
+      "path": "android/gradle/verification-metadata.xml",
+      "classification": "generated_from_public_source",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "gradle-verify-3545-20261202",
+        "evidence_tier": "S",
+        "generator": "documented public-source data path",
+        "source_family": "public source data"
       }
     },
     {
@@ -1573,6 +1628,14 @@
       }
     },
     {
+      "path": "docs/FIRST_GAME.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
       "path": "docs/FORKING.md",
       "classification": "reviewed_documentation",
       "evidence": {
@@ -1699,6 +1762,14 @@
       }
     },
     {
+      "path": "docs/PLATFORMS.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
       "path": "docs/PLATFORM_PORTABILITY.md",
       "classification": "reviewed_documentation",
       "evidence": {
@@ -1809,6 +1880,14 @@
       }
     },
     {
+      "path": "docs/RELEASE_EVIDENCE_v0.1.0.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
       "path": "docs/RELEASE_NOTES_v0.0.1.md",
       "classification": "reviewed_documentation",
       "evidence": {
@@ -1826,6 +1905,22 @@
     },
     {
       "path": "docs/RELEASE_NOTES_v0.0.3.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
+      "path": "docs/RELEASE_NOTES_v0.0.4.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
+      "path": "docs/RELEASE_NOTES_v0.1.0.md",
       "classification": "reviewed_documentation",
       "evidence": {
         "source": "public documentation review",
@@ -2220,6 +2315,60 @@
       }
     },
     {
+      "path": "fastlane/metadata/android/en-US/changelogs/100999.txt",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
+      "path": "fastlane/metadata/android/en-US/full_description.txt",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
+      "path": "fastlane/metadata/android/en-US/images/featureGraphic.png",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "android_store_images_20261208",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "fastlane/metadata/android/en-US/images/icon.png",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "android_store_images_20261208",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "fastlane/metadata/android/en-US/short_description.txt",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
+      "path": "fastlane/metadata/android/en-US/title.txt",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
       "path": "font/README.md",
       "classification": "reviewed_documentation",
       "evidence": {
@@ -2284,6 +2433,17 @@
         "upstream": "documented upstream family",
         "license": "GPL-2.0-or-later",
         "modification_status": "modified_or_translated; see trusted record"
+      }
+    },
+    {
+      "path": "mk/lite_3ds.mk",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "lite-3ds-bringup-20261201",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
       }
     },
     {
@@ -2897,6 +3057,17 @@
       }
     },
     {
+      "path": "src/core/nk_platform_n3ds.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "lite-3ds-bringup-20261201",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "src/core/nk_platform_posix.c",
       "classification": "project_authored_attested",
       "evidence": {
@@ -3404,6 +3575,50 @@
       "evidence": {
         "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
         "record_id": "nk-zip-save-backups-1883",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "src/platform/n3ds/lite_frame.h",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "lite-3ds-bringup-20261201",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "src/platform/n3ds/lite_log.h",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "lite-3ds-bringup-20261201",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "src/platform/n3ds/lite_main.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "lite-3ds-bringup-20261201",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "src/platform/n3ds/lite_present.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "lite-3ds-bringup-20261201",
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
@@ -5605,6 +5820,17 @@
       }
     },
     {
+      "path": "src/rt/ge_renderer.h",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "render-seam-3493-20261201",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "src/rt/ge_replay.c",
       "classification": "project_authored_attested",
       "evidence": {
@@ -5670,6 +5896,50 @@
         "upstream": "documented upstream family",
         "license": "GPL-2.0-or-later",
         "modification_status": "modified_or_translated; see trusted record"
+      }
+    },
+    {
+      "path": "src/rt/gpu_fixed/ff_plan.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "pica-plan-3494-20261202",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "src/rt/gpu_fixed/ff_plan.h",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "pica-plan-3494-20261202",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "src/rt/gpu_gl/gl_present.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "gl-present-3493-20261202",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "src/rt/gpu_gl/gl_present.h",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "gl-present-3493-20261202",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
       }
     },
     {
@@ -6402,6 +6672,17 @@
         "upstream": "documented upstream family",
         "license": "GPL-2.0-or-later",
         "modification_status": "modified_or_translated; see trusted record"
+      }
+    },
+    {
+      "path": "src/rt/gpu_sdl3vk/ge_renderer_vk.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "render-seam-3493-20261201",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
       }
     },
     {
@@ -12364,6 +12645,17 @@
       }
     },
     {
+      "path": "tests/fixtures/psp_oracle/probe_hle_nostart_helper.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "psp-oracle-hle-nostart-helper-20261208",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "tests/fixtures/psp_oracle/probe_hle_self_stop_helper.c",
       "classification": "project_authored_attested",
       "evidence": {
@@ -13463,6 +13755,17 @@
       }
     },
     {
+      "path": "tests/native/lite_frame_selftest.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "lite-3ds-bringup-20261201",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "tests/native/motion_match_selftest.c",
       "classification": "project_authored_attested",
       "evidence": {
@@ -13679,6 +13982,39 @@
       "evidence": {
         "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
         "record_id": "hle-pure-state-helpers-moved-1531",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tests/native/sdl3_headless.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "sdl3-headless-3586-20261202",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tests/native/sdl3_headless.h",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "sdl3-headless-3586-20261202",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tests/native/sdl3_headless_selftest.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "sdl3-headless-3586-20261202",
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
@@ -16582,6 +16918,18 @@
       }
     },
     {
+      "path": "third_party/licenses/freetype/FTL-VER-2-13-2.txt",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "license-text-freetype-ftl-sdl-ttf-vendored-20261208",
+        "evidence_tier": "S",
+        "upstream": "documented upstream family",
+        "license": "FTL",
+        "modification_status": "upstream-third-party record; byte-identical or LOCAL DELTA status is not recorded here"
+      }
+    },
+    {
       "path": "third_party/licenses/freetype/bdf-README.txt",
       "classification": "upstream_derived",
       "evidence": {
@@ -16674,6 +17022,30 @@
         "evidence_tier": "S",
         "upstream": "documented upstream family",
         "license": "libpng-2.0",
+        "modification_status": "upstream-third-party record; byte-identical or LOCAL DELTA status is not recorded here"
+      }
+    },
+    {
+      "path": "third_party/licenses/plutosvg/plutosvg-LICENSE.txt",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "license-text-plutosvg-sdl-ttf-vendored-20261208",
+        "evidence_tier": "S",
+        "upstream": "documented upstream family",
+        "license": "MIT",
+        "modification_status": "upstream-third-party record; byte-identical or LOCAL DELTA status is not recorded here"
+      }
+    },
+    {
+      "path": "third_party/licenses/plutovg/plutovg-LICENSE.txt",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "license-text-plutovg-sdl-ttf-vendored-20261208",
+        "evidence_tier": "S",
+        "upstream": "documented upstream family",
+        "license": "MIT",
         "modification_status": "upstream-third-party record; byte-identical or LOCAL DELTA status is not recorded here"
       }
     },
@@ -19860,6 +20232,14 @@
       }
     },
     {
+      "path": "tools/test_app_identity.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
+      }
+    },
+    {
       "path": "tools/test_asset_index_c.py",
       "classification": "project_authored_attested",
       "evidence": {
@@ -20011,6 +20391,14 @@
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/test_codegen_control_effects.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
       }
     },
     {
@@ -20433,6 +20821,14 @@
       }
     },
     {
+      "path": "tools/test_enhancement_package_build.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
+      }
+    },
+    {
       "path": "tools/test_entry_frame_balance.py",
       "classification": "project_authored_attested",
       "evidence": {
@@ -20697,6 +21093,14 @@
       }
     },
     {
+      "path": "tools/test_ge_renderer_table.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
+      }
+    },
+    {
       "path": "tools/test_ge_stat_windows.py",
       "classification": "project_authored_attested",
       "evidence": {
@@ -20771,6 +21175,22 @@
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/test_git_history.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
+      }
+    },
+    {
+      "path": "tools/test_gl_present.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
       }
     },
     {
@@ -20860,6 +21280,14 @@
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/test_hle_permission_probes.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
       }
     },
     {
@@ -21127,7 +21555,31 @@
       }
     },
     {
+      "path": "tools/test_lite_3ds.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
+      }
+    },
+    {
+      "path": "tools/test_lite_offline.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
+      }
+    },
+    {
       "path": "tools/test_lite_pause_pacing.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
+      }
+    },
+    {
+      "path": "tools/test_lite_profile.py",
       "classification": "synthetic_fixture",
       "evidence": {
         "source": "test-file class rule",
@@ -22070,6 +22522,14 @@
       }
     },
     {
+      "path": "tools/test_release_notes_download_checks.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
+      }
+    },
+    {
       "path": "tools/test_relocated_clone.py",
       "classification": "project_authored_attested",
       "evidence": {
@@ -22192,6 +22652,14 @@
       }
     },
     {
+      "path": "tools/test_sdl3_headless.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
+      }
+    },
+    {
       "path": "tools/test_second_title_ingest.py",
       "classification": "project_authored_attested",
       "evidence": {
@@ -22200,6 +22668,22 @@
         "evidence_tier": "N",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/test_selftest_link_once.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
+      }
+    },
+    {
+      "path": "tools/test_selftest_objects.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
       }
     },
     {
@@ -22516,6 +23000,14 @@
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/test_two_step_sp_load.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
       }
     },
     {

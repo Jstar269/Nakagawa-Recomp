@@ -21,10 +21,12 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#define SR_PERF_HUD_CLIENT 1   /* request the timing HUD declarations even in a standalone compile */
 #include "../ace.h"   /* Ace Mode: texture filtering asks for samplerAnisotropy */
 #include "sdl3vk.h"
 #include "nk_platform.h"
 #include "../../core/nk_display_size.h"
+#include "../../core/nk_shared_helpers.h"
 #include "../perf.h"
 #include "../fbcap_policy.h"
 #include "../fbcap.h"
@@ -87,10 +89,68 @@ static int              s_window_hidden;      /* SR_WINDOW_HIDDEN: created hidde
 static unsigned         s_selftest_present_clear_commands;
 #endif
 static SDL_Gamepad     *s_pad;
+/* Which pads the input layer may open (#4322). Off, any connected pad is taken. The pause input
+ * selftest turns it on and allows only the virtual pads it attaches itself, so a real controller
+ * plugged into the PC is never read during its check. */
+static int              s_pad_filter_on;
+static SDL_JoystickID   s_pad_filter_ids[4];
+static int              s_pad_filter_count;
+
+/* Whether the input layer may open this pad: always, unless the pad filter is on and the pad is
+ * not one it allows. Check before opening even a temporary candidate. */
+static int pad_allowed(SDL_JoystickID id) {
+    if (!s_pad_filter_on) return 1;
+    for (int i = 0; i < s_pad_filter_count; i++)
+        if (s_pad_filter_ids[i] == id) return 1;
+    return 0;
+}
+
+static NkPadCandidate pad_candidate(SDL_Gamepad *pad) {
+    SDL_Joystick *joy = pad ? SDL_GetGamepadJoystick(pad) : NULL;
+    return (NkPadCandidate){pad ? SDL_GetGamepadID(pad) : 0,
+                            joy ? SDL_GetNumJoystickAxes(joy) : 0,
+                            joy ? SDL_GetNumJoystickHats(joy) : 0};
+}
+
+/* SDL opens Android HID devices through Java. Keep a working remote until a
+ * controller actually opens, and never displace a controller for a peer. */
+static void pad_consider_on_this_stack(void *arg) {
+    const SDL_JoystickID id = *(const SDL_JoystickID *)arg;
+    if (!id || !pad_allowed(id)) return;
+    const NkPadCandidate current = pad_candidate(s_pad);
+    if (current.id == id || nk_pad_is_controller(current)) return;
+    SDL_Gamepad *next = SDL_OpenGamepad(id);
+    if (!next) return;
+    if (!nk_pad_should_select(current, pad_candidate(next))) {
+        SDL_CloseGamepad(next);
+        return;
+    }
+    if (s_pad) SDL_CloseGamepad(s_pad);
+    s_pad = next;
+}
+
+static void pad_consider(SDL_JoystickID id) {
+    sr_coro_call_on_thread_stack(pad_consider_on_this_stack, &id);
+}
+
+/* An earlier remote must not mask a controller at startup or after a loss. */
+static void pad_rescan(SDL_JoystickID removed) {
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    for (int i = 0; ids && i < count; i++) {
+        if (ids[i] != removed) pad_consider(ids[i]);
+        if (nk_pad_is_controller(pad_candidate(s_pad))) break;
+    }
+    SDL_free(ids);
+}
+
 static VkInstance       s_inst;
 static VkSurfaceKHR     s_surf;
 static VkPhysicalDevice s_pdev;
 static bool             s_cpu_device;
+static Sdl3VkFeatureSupport s_feature_support;
+static int              s_requested_af;
+static bool             s_interlock_asked;
 static VkDevice         s_dev;
 static uint32_t         s_qfam;
 static VkQueue          s_queue;
@@ -238,6 +298,13 @@ void sdl3vk_present_fault_inject(int vk_result) {
     s_present_fault_result = (VkResult)vk_result;
 }
 
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+void sdl3vk_dialog_test_fail_submit(void) {
+    s_pstep_fault = PSTEP_SUBMIT;
+    s_pstep_fault_result = VK_ERROR_DEVICE_LOST;
+}
+#endif
+
 void sdl3vk_present_fault_clear(void) {
     s_present_fault_armed = 0;
     s_present_fault_result = VK_SUCCESS;
@@ -322,6 +389,7 @@ const char *sdl3vk_logic_notice_text(char *out, size_t cap, unsigned rate) {
 }
 
 static int (*s_ui_pass)(const Sdl3VkUiPass *frame);
+static void (*s_ui_done)(int presented, int terminal);
 static Sdl3VkShowPass s_show_pass;
 static Sdl3VkShowDone s_show_done;
 static uint64_t s_present_submitted;  /* present submissions made, the newest one's serial */
@@ -377,6 +445,10 @@ void sdl3vk_set_record_upscale_pass(Sdl3VkUpscalePass pass) {
 
 void sdl3vk_set_ui_pass(int (*pass)(const Sdl3VkUiPass *frame)) {
     s_ui_pass = pass;
+}
+
+void sdl3vk_set_ui_done(void (*done)(int presented, int terminal)) {
+    s_ui_done = done;
 }
 
 static uint32_t s_buttons;
@@ -551,6 +623,59 @@ static int init_step_fails(void);
  * steps, as it was when the semaphores were per frame, so the init unwind reaches every one. */
 static int s_swapchain_in_init = 0;
 
+/* Set when the swapchain was made with a transform other than the surface's current one (the
+ * identity transform on a rotated surface): the compositor rotates its images. */
+static int s_swap_rotated_by_compositor = 0;
+
+/* Surface seam for the lifecycle selftest: the next look at the surface in
+ * swap_suboptimal_needs_rebuild finds it asking for a wider swapchain than the one made, as a
+ * window resized under a rotated swapchain does. One-shot; 0 in production. */
+static int s_swap_want_wider_fault = 0;
+
+/* Whether a suboptimal result asks for a rebuild. Android reports a swapchain whose transform
+ * differs from the display's as suboptimal on every frame; when the compositor rotates it by
+ * design, only a change of the window's own size needs a new swapchain, so a rebuild per frame
+ * is not made. Everywhere else a suboptimal result rebuilds. */
+static int swap_suboptimal_needs_rebuild(void) {
+    if (!s_swap_rotated_by_compositor) return 1;
+    VkSurfaceCapabilitiesKHR caps;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_pdev, s_surf, &caps) != VK_SUCCESS) return 1;
+    unsigned w = 0, h = 0;
+    int win_w = 0, win_h = 0;
+    if (s_win) (void)SDL_GetWindowSizeInPixels(s_win, &win_w, &win_h);
+    /* The extent create_swapchain would pick now, clamped as it clamps, against the clamped
+     * extent the swapchain has: a surface whose largest image is smaller than its current extent
+     * must not look changed on every frame. */
+    (void)sdl3vk_swap_extent((int)caps.supportedTransforms, (int)caps.currentTransform,
+                             caps.currentExtent.width, caps.currentExtent.height,
+                             (unsigned)win_w, (unsigned)win_h,
+                             caps.minImageExtent.width, caps.minImageExtent.height,
+                             caps.maxImageExtent.width, caps.maxImageExtent.height, &w, &h);
+    if (s_swap_want_wider_fault) { s_swap_want_wider_fault = 0; w += 1u; }
+    return sdl3vk_suboptimal_needs_rebuild(1, w, h, s_swap_ext.width, s_swap_ext.height);
+}
+
+/* Set (Android only) when SDL reports a new pixel size or display orientation for the window: the
+ * Android driver does not report a rotated or resized window as suboptimal or out of date on every
+ * device (the emulator never does), so the swapchain it made for the old size would go on showing
+ * the picture stretched into the new window. The next present or overlay query rebuilds it. */
+static int s_swapchain_resize_pending = 0;
+
+/* Rebuilds the swapchain for a window size change SDL reported. 0 when the renderer can go on
+ * (rebuilt, kept as it was because the window is minimized, or the surface was lost and the
+ * present replaces it); -1 when the rebuild made the renderer terminal. */
+static int create_swapchain(void);
+static void touch_apply_setting(void);
+static void touch_pad_follow_pad(void);
+static int apply_pending_resize(void) {
+    if (!sdl3vk_resize_rebuild_due(s_swapchain_resize_pending, s_swap != VK_NULL_HANDLE,
+                                   s_app_background, s_surface_lost)) return 0;
+    s_swapchain_resize_pending = 0;
+    fprintf(stderr, "sdl3vk: the window changed size; the swapchain is rebuilt\n");
+    if (!create_swapchain() && s_renderer_terminal) return -1;
+    return 0;
+}
+
 /* Creates the swapchain, or replaces the current one: the old swapchain is retired into the new
  * one and destroyed once its images are no longer in use, and its present semaphores with it. */
 static int create_swapchain(void) {
@@ -572,16 +697,25 @@ static int create_swapchain(void) {
         return 0;
     }
 
+    /* The picture is drawn upright and letterboxed in the swapchain image, never pre-rotated, so
+     * the swapchain asks for the identity transform and the window's own orientation and the
+     * compositor rotates it to the display. Creating it with the surface's current transform (as
+     * a rotated Android window reports) left the image unrotated on a rotated display: the
+     * picture lay on its side and filled the whole screen. */
     VkExtent2D ext = caps.currentExtent;
-    if (ext.width == UINT32_MAX) {   /* surface lets us choose: use the window pixel size */
-        int w = 0, h = 0;
-        SDL_GetWindowSizeInPixels(s_win, &w, &h);
-        ext.width  = (uint32_t)w;  ext.height = (uint32_t)h;
-    }
-    if (ext.width  < caps.minImageExtent.width)  ext.width  = caps.minImageExtent.width;
-    if (ext.width  > caps.maxImageExtent.width)  ext.width  = caps.maxImageExtent.width;
-    if (ext.height < caps.minImageExtent.height) ext.height = caps.minImageExtent.height;
-    if (ext.height > caps.maxImageExtent.height) ext.height = caps.maxImageExtent.height;
+    const int cur_xform = (int)caps.currentTransform;
+    int win_w = 0, win_h = 0;
+    if (s_win) (void)SDL_GetWindowSizeInPixels(s_win, &win_w, &win_h);
+    unsigned xw = 0, xh = 0;
+    const int pre_xform = sdl3vk_swap_extent((int)caps.supportedTransforms, cur_xform,
+                                             ext.width, ext.height, (unsigned)win_w,
+                                             (unsigned)win_h, caps.minImageExtent.width,
+                                             caps.minImageExtent.height,
+                                             caps.maxImageExtent.width,
+                                             caps.maxImageExtent.height, &xw, &xh);
+    ext.width = xw;
+    ext.height = xh;
+    s_swap_rotated_by_compositor = pre_xform != cur_xform;
     if (s_swap_extent_zero_fault) { s_swap_extent_zero_fault = 0; ext.width = ext.height = 0; }
     /* Minimized: the old swapchain is kept, so nothing waits for its frames or the queue. A
      * present to a minimized window comes back here every frame. */
@@ -623,7 +757,7 @@ static int create_swapchain(void) {
     sci.imageArrayLayers = 1;
     sci.imageUsage       = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    sci.preTransform     = caps.currentTransform;
+    sci.preTransform     = (VkSurfaceTransformFlagBitsKHR)pre_xform;
     sci.compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     /* Game speed is paced by the scheduler's vblank clock (sched.c vblank_pace), not by
      * presentation. MAILBOX (no tearing, never blocks) avoids beating against the monitor
@@ -673,6 +807,20 @@ static int create_swapchain(void) {
         return 0;
     }
     s_swap = made;
+#if defined(__ANDROID__)
+    /* What the surface reported and what the swapchain was made with: the facts a rotated
+     * display turns on. Desktop output stays as it was unless the surface is turned. */
+    fprintf(stderr, "sdl3vk: swapchain %ux%u (surface %ux%u, transform %d, created with %d)%s\n",
+            (unsigned)ext.width, (unsigned)ext.height, (unsigned)caps.currentExtent.width,
+            (unsigned)caps.currentExtent.height, cur_xform, pre_xform,
+            old ? ", replacing the previous one" : "");
+#else
+    if (cur_xform != 1 || pre_xform != cur_xform)
+        fprintf(stderr, "sdl3vk: swapchain %ux%u (surface %ux%u, transform %d, created with %d)%s\n",
+                (unsigned)ext.width, (unsigned)ext.height, (unsigned)caps.currentExtent.width,
+                (unsigned)caps.currentExtent.height, cur_xform, pre_xform,
+                old ? ", replacing the previous one" : "");
+#endif
     if (sdl3vk_present_mode_log_due(&s_present_logged_mode, &s_present_logged_vsync,
                                     (int)sci.presentMode, vsync_on))
         fprintf(stderr, "%s\n", present_line);
@@ -916,6 +1064,64 @@ int sdl3vk_pick_present_mode(int vsync, const int *available, int count) {
     return fifo;
 }
 
+/* Guard the Vulkan surface transform bits sdl3vk_pick_swap_transform compares against. */
+typedef char sdl3vk_xform_identity_is_1[(int)VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR == 1 ? 1 : -1];
+typedef char sdl3vk_xform_rot90_is_2[(int)VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR == 2 ? 1 : -1];
+typedef char sdl3vk_xform_rot270_is_8[(int)VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR == 8 ? 1 : -1];
+typedef char sdl3vk_xform_mrot90_is_32[(int)VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_90_BIT_KHR == 32 ? 1 : -1];
+typedef char sdl3vk_xform_mrot270_is_128[(int)VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_270_BIT_KHR == 128 ? 1 : -1];
+
+int sdl3vk_pick_swap_transform(int supported, int current, unsigned cur_w, unsigned cur_h,
+                               unsigned win_w, unsigned win_h, unsigned *out_w, unsigned *out_h) {
+    const int identity = 1;
+    const int turned = 2 | 8 | 32 | 128;   /* the 90 and 270 degree transforms, mirrored or not */
+    unsigned w = cur_w, h = cur_h;
+    int pre = current;
+    if (supported & identity) {
+        pre = identity;
+        /* A turned surface may report its extent in the display's native orientation: the window's
+         * own orientation is the one the picture is drawn in. */
+        if ((current & turned) && cur_w != cur_h &&
+            (win_w == 0u || win_h == 0u || (cur_w > cur_h) != (win_w > win_h))) {
+            w = cur_h;
+            h = cur_w;
+        }
+    }
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    return pre;
+}
+
+int sdl3vk_swap_extent(int supported, int current, unsigned cur_w, unsigned cur_h,
+                       unsigned win_w, unsigned win_h, unsigned min_w, unsigned min_h,
+                       unsigned max_w, unsigned max_h, unsigned *out_w, unsigned *out_h) {
+    unsigned w = cur_w, h = cur_h;
+    const int pre = sdl3vk_pick_swap_transform(supported, current, cur_w, cur_h, win_w, win_h,
+                                               &w, &h);
+    if (cur_w == UINT32_MAX) {   /* the surface lets the swapchain choose: the window's pixel size */
+        w = win_w;
+        h = win_h;
+    }
+    if (w < min_w) w = min_w;
+    if (w > max_w) w = max_w;
+    if (h < min_h) h = min_h;
+    if (h > max_h) h = max_h;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    return pre;
+}
+
+int sdl3vk_suboptimal_needs_rebuild(int rotated_by_compositor, unsigned want_w, unsigned want_h,
+                                    unsigned have_w, unsigned have_h) {
+    if (!rotated_by_compositor) return 1;
+    return want_w != have_w || want_h != have_h;
+}
+
+int sdl3vk_resize_rebuild_due(int pending, int have_swapchain, int in_background,
+                              int surface_lost) {
+    return pending && have_swapchain && !in_background && !surface_lost;
+}
+
 /* Guard the Vulkan values sdl3vk_pick_surface_format compares against (passed as plain
  * ints, see sdl3vk.h): VK_SUCCESS, VK_INCOMPLETE, VK_FORMAT_B8G8R8A8_UNORM and
  * VK_FORMAT_R8G8B8A8_UNORM. */
@@ -1052,6 +1258,130 @@ static SDL_DisplayID sdl3vk_launcher_display(void) {
     return display;
 }
 
+/* Android's game window is always fullscreen (sdl3vk_wants_fullscreen, #4001). The host and the
+ * call are variables only so the selftest can run sdl3vk_apply_window_mode, the step init takes,
+ * as an Android host and see what it asks of SDL; nothing else changes them. */
+#ifdef SDL_PLATFORM_ANDROID
+#define SDL3VK_HOST_ANDROID 1
+#else
+#define SDL3VK_HOST_ANDROID 0
+#endif
+static int s_host_android = SDL3VK_HOST_ANDROID;
+static bool (SDLCALL *s_set_window_fullscreen)(SDL_Window *, bool) = SDL_SetWindowFullscreen;
+
+/* Settings > Fullscreen (SR_FULLSCREEN), or always on Android (#4001), applied before the Vulkan
+ * surface is created so the swapchain picks up the right extent. Desktop fullscreen takes the
+ * display the window is on, which is the launcher's. On Android SDL makes it immersive mode:
+ * both system bars hidden, the window over the whole display (TitleActivity also lets it into a
+ * display cutout), and the present scaling fits the picture to all of it. A refusal is reported
+ * and the game goes on in the window it has. */
+static void sdl3vk_apply_window_mode(void) {
+    if (sdl3vk_wants_fullscreen(getenv("SR_FULLSCREEN"), s_host_android) &&
+        !s_set_window_fullscreen(s_win, true)) {
+        fprintf(stderr, "sdl3vk: the fullscreen window could not be applied: %s\n",
+                SDL_GetError());
+    }
+}
+
+/* The game window's display cutout in its pixels (#4038), which the next present keeps the picture
+ * clear of. Read on each input poll, on the thread's own stack, because Android may move it (a
+ * turn from one landscape to the other) without changing the window's size. The reader is a
+ * variable only so the selftest can stand in for Android; nothing else changes it. */
+static Sdl3VkInsets s_cutout;
+#ifdef SDL_PLATFORM_ANDROID
+#include <jni.h>
+
+/* NakagawaHost.Surface.sCutoutInsets: the display cutout's safe insets in the game window, in its
+ * pixels, as Android last gave them to the window (WindowInsets.getDisplayCutout), 16 bits each,
+ * left, top, right and bottom from the low bits up, in one long so a read never mixes two sets.
+ * SDL's own safe area is not used: SDL 3.4 adds the system gesture areas to the cutout, which stay
+ * set in immersive mode, and reports it from Android 11 only. A class or field that cannot be
+ * found is reported once, and the picture then fills the window as before. */
+static Sdl3VkInsets sdl3vk_android_cutout(void) {
+    static jclass s_class;
+    static jfieldID s_field;
+    static int s_unavailable;
+    const Sdl3VkInsets none = { 0, 0, 0, 0 };
+    if (s_unavailable) return none;
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    if (!env) return none;
+    if (!s_field) {
+        /* The app's classes come from the activity's class loader; JNI's FindClass on a thread
+         * Java did not start sees only the system's. */
+        jclass found = NULL;
+        jobject activity = (jobject)SDL_GetAndroidActivity();
+        if (activity) {
+            jclass activity_class = (*env)->GetObjectClass(env, activity);
+            jmethodID get_loader = (*env)->GetMethodID(env, activity_class, "getClassLoader",
+                                                       "()Ljava/lang/ClassLoader;");
+            jobject loader = get_loader ? (*env)->CallObjectMethod(env, activity, get_loader) : NULL;
+            if (loader && !(*env)->ExceptionCheck(env)) {
+                jclass loader_class = (*env)->GetObjectClass(env, loader);
+                jmethodID load_class = (*env)->GetMethodID(env, loader_class, "loadClass",
+                                                           "(Ljava/lang/String;)Ljava/lang/Class;");
+                jstring name = (*env)->NewStringUTF(env, "io.github.jstar269.nakagawa.NakagawaHost$Surface");
+                if (load_class && name)
+                    found = (jclass)(*env)->CallObjectMethod(env, loader, load_class, name);
+                if (name) (*env)->DeleteLocalRef(env, name);
+                (*env)->DeleteLocalRef(env, loader_class);
+            }
+            if (loader) (*env)->DeleteLocalRef(env, loader);
+            (*env)->DeleteLocalRef(env, activity_class);
+            (*env)->DeleteLocalRef(env, activity);
+        }
+        jfieldID field = NULL;
+        if (found && !(*env)->ExceptionCheck(env))
+            field = (*env)->GetStaticFieldID(env, found, "sCutoutInsets", "J");
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            field = NULL;
+        }
+        if (field) s_class = (jclass)(*env)->NewGlobalRef(env, found);
+        if (found) (*env)->DeleteLocalRef(env, found);
+        if (!field || !s_class) {
+            fprintf(stderr, "sdl3vk: the display cutout cannot be read (NakagawaHost.Surface."
+                            "sCutoutInsets not found); the picture may lie under it\n");
+            s_unavailable = 1;
+            return none;
+        }
+        s_field = field;
+    }
+    const uint64_t packed = (uint64_t)(*env)->GetStaticLongField(env, s_class, s_field);
+    const Sdl3VkInsets in = { (int)(packed & 0xFFFFu), (int)((packed >> 16) & 0xFFFFu),
+                              (int)((packed >> 32) & 0xFFFFu), (int)((packed >> 48) & 0xFFFFu) };
+    return in;
+}
+static Sdl3VkInsets (*s_read_cutout)(void) = sdl3vk_android_cutout;
+#else
+static Sdl3VkInsets (*s_read_cutout)(void) = NULL;
+#endif
+
+static void sdl3vk_refresh_cutout(void) {
+    if (s_read_cutout) s_cutout = s_read_cutout();
+}
+
+Sdl3VkInsets sdl3vk_present_inset(int dw, int dh) {
+    Sdl3VkInsets in = s_cutout;
+    int ww = 0, wh = 0;
+    /* The swapchain's extent is the window's pixel size on Android; should they differ, the
+     * strips scale with it, rounded up so they still cover the cutout. */
+    if (s_win && SDL_GetWindowSizeInPixels(s_win, &ww, &wh) && ww > 0 && wh > 0 && dw > 0 &&
+        dh > 0 && (ww != dw || wh != dh)) {
+        in.left = (int)(((long long)in.left * dw + ww - 1) / ww);
+        in.right = (int)(((long long)in.right * dw + ww - 1) / ww);
+        in.top = (int)(((long long)in.top * dh + wh - 1) / wh);
+        in.bottom = (int)(((long long)in.bottom * dh + wh - 1) / wh);
+    }
+    return in;
+}
+
+/* Where the window's picture goes in a dw x dh swapchain image: the present scaling's fit, clear
+ * of a display cutout (#4038). */
+static Sdl3VkPresentPlan sdl3vk_window_plan(int srcw, int srch, int dw, int dh) {
+    return sdl3vk_present_plan_inset(s_scaling, srcw, srch, dw, dh, sdl3vk_present_inset(dw, dh),
+                                     (int)s_max_image_dim);
+}
+
 /* The game window, created centred on the launcher's display so it never appears on
  * another one first. */
 static SDL_Window *sdl3vk_create_window(const char *title) {
@@ -1059,7 +1389,7 @@ static SDL_Window *sdl3vk_create_window(const char *title) {
     SDL_PropertiesID props = SDL_CreateProperties();
     if (!props) return NULL;
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING,
-                          title ? title : "Nakagawa Recomp");
+                          title ? title : NK_APP_NAME);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER,
                           SDL_WINDOWPOS_CENTERED_DISPLAY(display));
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER,
@@ -1076,11 +1406,11 @@ static SDL_Window *sdl3vk_create_window(const char *title) {
 
 /* The launcher's identity (#2006), so the game's window joins the launcher's taskbar group on
  * Windows and its application on Linux instead of showing as an unrelated program. These are
- * NK_APP_USER_MODEL_ID, NK_APP_DESKTOP_ID and NK_APP_NAME in src/core/nk_launch.h, which the
- * runtime does not include; tools/test_stage_install.py keeps the copies equal. */
-#define SDL3VK_APP_USER_MODEL_ID "Nakagawa.Recomp"
-#define SDL3VK_APP_DESKTOP_ID "nakagawa-recomp"
-#define SDL3VK_APP_NAME "Nakagawa Recomp"
+ * the launcher's own values, from the one place both read (src/core/nk_platform.h, "The
+ * application's identity"), so a renamed build (#3395) cannot give the two different IDs. */
+#define SDL3VK_APP_USER_MODEL_ID NK_APP_USER_MODEL_ID
+#define SDL3VK_APP_DESKTOP_ID NK_APP_DESKTOP_ID
+#define SDL3VK_APP_NAME NK_APP_NAME
 
 /* Before SDL_Init and before the window exists: Windows reads the process's ID when the
  * window's taskbar button is made, and SDL reads its metadata at initialisation. A refusal
@@ -1099,6 +1429,9 @@ static void sdl3vk_set_app_identity(void) {
 int sdl3vk_init(const char *title) {
     s_init_steps = 0;
     s_init_found_device = 0;
+    memset(&s_feature_support, 0, sizeof(s_feature_support));
+    s_requested_af = 0;
+    s_interlock_asked = false;
     sdl3vk_set_app_identity();
     /* Android (#3220): Back is the game's pause, not the end of the run. Untrapped, a Back that
      * reaches SDL's onBackPressed lets the system finish TitleActivity, and the game ends
@@ -1112,16 +1445,7 @@ int sdl3vk_init(const char *title) {
     s_window_hidden = hidden_env && hidden_env[0] && strcmp(hidden_env, "0") != 0;
     INIT_OK((s_win = sdl3vk_create_window(title)) != NULL,
             "sdl3vk: SDL_CreateWindow failed: %s\n", SDL_GetError());
-    {
-        /* Settings > Fullscreen (SR_FULLSCREEN), applied before the Vulkan
-         * surface is created so the swapchain picks up the right extent. Desktop
-         * fullscreen takes the display the window is on, which is the launcher's. */
-        const char *fs = getenv("SR_FULLSCREEN");
-        if (fs && fs[0] && atoi(fs) != 0 && !SDL_SetWindowFullscreen(s_win, true)) {
-            fprintf(stderr, "sdl3vk: SR_FULLSCREEN=1 could not be applied: %s\n",
-                    SDL_GetError());
-        }
-    }
+    sdl3vk_apply_window_mode();
 
     Uint32 next = 0;
     {
@@ -1172,7 +1496,7 @@ int sdl3vk_init(const char *title) {
     VkDebugUtilsMessengerCreateInfoEXT inst_mci = mci;
     inst_mci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
     VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO };
-    ai.pApplicationName = "psp_recomp";
+    ai.pApplicationName = NK_APP_VULKAN_NAME;
     ai.apiVersion = VK_API_VERSION_1_1;
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     ici.pNext = s_validation_on ? &inst_mci : NULL;
@@ -1255,16 +1579,27 @@ int sdl3vk_init(const char *title) {
     {
         uint32_t nx = 0;
         VkExtensionProperties *xs = NULL;
-        if (vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, NULL) == VK_SUCCESS && nx)
-            xs = (VkExtensionProperties *)calloc(nx, sizeof(*xs));
+        int extensions_known = 0;
+        if (vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, NULL) == VK_SUCCESS) {
+            if (nx) xs = (VkExtensionProperties *)calloc(nx, sizeof(*xs));
+            else extensions_known = 1;
+        }
         int have = 0, have_interlock = 0;
-        if (xs && vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, xs) == VK_SUCCESS)
+        if (xs && vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, xs) == VK_SUCCESS) {
+            extensions_known = 1;
             for (uint32_t i = 0; i < nx; i++) {
                 if (strcmp(xs[i].extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME) == 0) have = 1;
                 if (strcmp(xs[i].extensionName, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME) == 0)
                     have_interlock = 1;
             }
+        }
         free(xs);
+        s_feature_support.extensions_known = extensions_known != 0;
+        s_feature_support.float_controls = have != 0;
+        s_feature_support.interlock = have_interlock != 0;
+        if (!extensions_known)
+            fprintf(stderr, "sdl3vk: optional device extensions could not be queried; "
+                            "missing extensions are unknown\n");
         /* The destination-read path (#2109, sdl3vk.h). A forced path the device lacks is refused
          * with its reason, and the snapshot runs. */
         s_dst_read = SDL3VK_DST_READ_SNAPSHOT;
@@ -1275,10 +1610,12 @@ int sdl3vk_init(const char *title) {
                             "default: the interlock where the device has it\n", dst_env);
             dst_want = -2;
         }
-        if (dst_want != SDL3VK_DST_READ_SNAPSHOT) {
+        s_interlock_asked = dst_want != SDL3VK_DST_READ_SNAPSHOT;
+        if (s_interlock_asked) {
             const char *why = NULL;
             if (!have_interlock) {
-                why = "no VK_EXT_fragment_shader_interlock";
+                why = extensions_known ? "no VK_EXT_fragment_shader_interlock"
+                                       : "device extensions could not be queried";
             } else {
                 VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT il = {
                     .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT };
@@ -1287,6 +1624,11 @@ int sdl3vk_init(const char *title) {
                 VkFormatProperties fp;
                 vkGetPhysicalDeviceFeatures2(s_pdev, &f2);
                 vkGetPhysicalDeviceFormatProperties(s_pdev, VK_FORMAT_R8G8B8A8_UNORM, &fp);
+                /* Keep every queried prerequisite, not just the first log reason. */
+                s_feature_support.pixel_interlock = il.fragmentShaderPixelInterlock != VK_FALSE;
+                s_feature_support.fragment_stores_atomics = f2.features.fragmentStoresAndAtomics != VK_FALSE;
+                s_feature_support.rgba8_storage =
+                    (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
                 if (!il.fragmentShaderPixelInterlock) why = "no fragmentShaderPixelInterlock";
                 else if (!f2.features.fragmentStoresAndAtomics) why = "no fragmentStoresAndAtomics";
                 else if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
@@ -1306,6 +1648,7 @@ int sdl3vk_init(const char *title) {
                                                .pNext = &fc };
             vkGetPhysicalDeviceProperties2(s_pdev, &p2);
             s_denorm_preserve_f32 = fc.shaderDenormPreserveFloat32 == VK_TRUE;
+            s_feature_support.denorm_preserve_f32 = s_denorm_preserve_f32 != 0;
         }
     }
     const char *dev_ext[3] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
@@ -1327,8 +1670,11 @@ int sdl3vk_init(const char *title) {
     if (g_ace_on && ace_effective()->af > 0) {
         VkPhysicalDeviceFeatures have;
         VkPhysicalDeviceProperties pp;
+        s_requested_af = ace_effective()->af;
         vkGetPhysicalDeviceFeatures(s_pdev, &have);
         vkGetPhysicalDeviceProperties(s_pdev, &pp);
+        s_feature_support.sampler_anisotropy = have.samplerAnisotropy != VK_FALSE;
+        s_feature_support.max_sampler_anisotropy = pp.limits.maxSamplerAnisotropy;
         if (have.samplerAnisotropy && pp.limits.maxSamplerAnisotropy >= 2.0f) {
             int device_max = pp.limits.maxSamplerAnisotropy >= 16.0f ? 16
                            : pp.limits.maxSamplerAnisotropy >= 8.0f ? 8
@@ -1455,14 +1801,11 @@ int sdl3vk_init(const char *title) {
     if (hud_env && hud_env[0] && strcmp(hud_env, "0") != 0) {
         sdl3vk_hud_set_enabled(1);
     }
+    touch_apply_setting();
 
     sdl3vk_init_input_profile();
-    if (SDL_HasGamepad()) {
-        int npads = 0;
-        SDL_JoystickID *ids = SDL_GetGamepads(&npads);
-        if (ids && npads > 0) s_pad = SDL_OpenGamepad(ids[0]);
-        SDL_free(ids);
-    }
+    pad_rescan(0);
+    touch_pad_follow_pad();
     fprintf(stderr, "sdl3vk: init ok (%ux%u swapchain, fmt %d, gamepad=%s)\n",
             s_swap_ext.width, s_swap_ext.height, (int)s_swap_fmt, s_pad ? "yes" : "no");
     return 1;
@@ -1626,6 +1969,7 @@ static uint32_t s_button_pulse;
  * from s_button_pulse, which the guest's sample consumes, so both see every press. */
 static uint32_t s_pad_pulse;
 static int      s_text_claim;
+static bool     s_text_composing;
 /* Keyboard keys the on-screen keyboard has (sdl3vk.h, text entry): every key held while it
  * is open, and once it closes each key still held, until that key is let go or pressed anew.
  * The game sees none of them, so a key typed into the field, or the Enter that confirmed it,
@@ -1666,9 +2010,20 @@ static void key_queue_push(int key, uint32_t codepoint) {
     s_key_count++;
 }
 
+/* Whether the system's screen keyboard is up (#4003): SDL's SHOWN and HIDDEN events, which
+ * Android sends as its soft keyboard comes and goes. A desktop has none. */
+static int            s_screen_keyboard_shown;
+
+static int screen_keyboard_shown(void) {
+    return s_screen_keyboard_shown || (s_win && SDL_ScreenKeyboardShown(s_win));
+}
+
 /* The editing keys the keyboard uses. Auto-repeat is kept for the movement and backspace
- * keys, as on a real keyboard; typing is not repeated. */
-static int text_entry_key(SDL_Keycode k, int *repeats) {
+ * keys, as on a real keyboard. An unbound physical Enter types the highlighted key,
+ * as Cross does; the system screen keyboard's Enter (Android's soft keyboard
+ * sends its Enter or Done as SDLK_RETURN) is that keyboard's "finished", so it is DONE (#4003):
+ * a touch-only player has no other way to answer, and the grid's own OK row is under it. */
+static int text_entry_key(SDL_Keycode k, int screen_keyboard, int *repeats) {
     *repeats = 0;
     switch (k) {
     case SDLK_UP:        *repeats = 1; return SDL3VK_KEY_UP;
@@ -1677,7 +2032,7 @@ static int text_entry_key(SDL_Keycode k, int *repeats) {
     case SDLK_RIGHT:     *repeats = 1; return SDL3VK_KEY_RIGHT;
     case SDLK_BACKSPACE: *repeats = 1; return SDL3VK_KEY_BACKSPACE;
     case SDLK_RETURN:
-    case SDLK_KP_ENTER:  return SDL3VK_KEY_ENTER;
+    case SDLK_KP_ENTER:  return screen_keyboard ? SDL3VK_KEY_DONE : SDL3VK_KEY_ENTER;
     case SDLK_ESCAPE:    return SDL3VK_KEY_ESCAPE;
     case SDLK_TAB:       return SDL3VK_KEY_TAB;
     default:             return SDL3VK_KEY_NONE;
@@ -1731,6 +2086,87 @@ static uint32_t keyboard_button(SDL_Scancode sc) {
     return sdl3vk_map_key(prof, (int)sc);
 }
 
+/* Match the OSK's pad actions. A bound button with no OSK action still owns its key. */
+static void queue_osk_buttons(uint32_t buttons, bool repeat) {
+    static const struct { uint32_t bit; int key; bool repeats; } map[] = {
+        { NK_PSP_BTN_UP_BIT,       SDL3VK_KEY_UP,     true },
+        { NK_PSP_BTN_DOWN_BIT,     SDL3VK_KEY_DOWN,   true },
+        { NK_PSP_BTN_LEFT_BIT,     SDL3VK_KEY_LEFT,   true },
+        { NK_PSP_BTN_RIGHT_BIT,    SDL3VK_KEY_RIGHT,  true },
+        { NK_PSP_BTN_CROSS_BIT,    SDL3VK_KEY_ENTER,  false },
+        { NK_PSP_BTN_CIRCLE_BIT,   SDL3VK_KEY_ESCAPE, false },
+        { NK_PSP_BTN_START_BIT,    SDL3VK_KEY_TAB,    false },
+        { NK_PSP_BTN_LTRIGGER_BIT, SDL3VK_KEY_CASE,   false },
+        { NK_PSP_BTN_RTRIGGER_BIT, SDL3VK_KEY_CASE,   false },
+    };
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) {
+        if ((buttons & map[i].bit) && (!repeat || map[i].repeats))
+            key_queue_push(map[i].key, 0);
+    }
+}
+
+/* The character a bound key types under the current layout and modifiers, or 0 when it types
+ * none or its text is not known. The keypad keys have keycodes of their own: its operators
+ * type their sign; its digits and point type only with NumLock on, and with Shift held as well
+ * the platform may turn them into the navigation keys, so their text is not known then. The
+ * point is armed as '.', so a layout whose keypad point types ',' still types it. */
+static uint32_t osk_key_echo(const SDL_KeyboardEvent *key) {
+    const SDL_Keycode ch = SDL_GetKeyFromScancode(key->scancode, key->mod, false);
+    switch (ch) {
+    case SDLK_KP_DIVIDE:   return '/';
+    case SDLK_KP_MULTIPLY: return '*';
+    case SDLK_KP_MINUS:    return '-';
+    case SDLK_KP_PLUS:     return '+';
+    default: break;
+    }
+    if (ch >= SDLK_KP_1 && ch <= SDLK_KP_PERIOD) {
+        if ((key->mod & (SDL_KMOD_NUM | SDL_KMOD_SHIFT)) != SDL_KMOD_NUM) return 0;
+        return ch == SDLK_KP_PERIOD ? '.' : ch == SDLK_KP_0 ? '0' : '1' + (uint32_t)(ch - SDLK_KP_1);
+    }
+    return ch >= 0x20 && ch != 0x7F && ch <= 0x10FFFF ? ch : 0;
+}
+
+/* Modifiers under which a key types or edits instead of acting (paste, AltGr, menu keys). */
+#define OSK_TYPING_MODS (SDL_KMOD_CTRL | SDL_KMOD_GUI | SDL_KMOD_ALT | SDL_KMOD_MODE)
+
+/* A bound key while the on-screen keyboard is open (#4234). A key a person pressed carries its
+ * platform key code in raw (a Windows scan code, an X11 keycode, an Android keycode); a key SDL
+ * makes up for a soft keyboard's character carries raw 0 (SDL_SendKeyboardUnicodeKey), and only
+ * types. A pressed key acts on its key-down, and the character it types is dropped: every SDL
+ * path sends that text before the key's key-up (WM_CHAR, X11_HandleKeyEvent,
+ * SDLActivity.handleKeyEvent's commitText), however many polls later. So the drop waits for the
+ * first text event, and ends at the key's key-up, the next key-down, a focus loss or a claim
+ * change; a different character is never dropped. */
+static struct {
+    bool         armed;
+    SDL_Scancode scancode;
+    char         text[5];
+    SDL_WindowID window;
+} s_osk_drop;
+
+static void osk_key_reset(void) {
+    s_osk_drop.armed = false;
+    s_text_composing = false;
+}
+
+static void osk_bound_key(const SDL_KeyboardEvent *key, uint32_t buttons) {
+    const uint32_t ch = osk_key_echo(key);
+    queue_osk_buttons(buttons, key->repeat);
+    s_osk_drop.armed = ch != 0;
+    if (!ch) return;
+    *SDL_UCS4ToUTF8(ch, s_osk_drop.text) = '\0';
+    s_osk_drop.scancode = key->scancode;
+    s_osk_drop.window = key->windowID;
+}
+
+/* The first text after a pressed bound key: its own character is dropped, anything else types.
+ * Returns 1 when the text was dropped. */
+static int osk_key_text(const SDL_TextInputEvent *t) {
+    if (!s_osk_drop.armed) return 0;
+    s_osk_drop.armed = false;
+    return s_osk_drop.window == t->windowID && strcmp(s_osk_drop.text, t->text) == 0;
+}
+
 static uint32_t gamepad_button(Uint8 button) {
     if (button >= NK_HOST_BUTTON_COUNT) return 0;
     bool host_buttons[NK_HOST_BUTTON_COUNT] = {false};
@@ -1753,9 +2189,17 @@ static uint32_t gamepad_button(Uint8 button) {
 static uint64_t aim_clock_ns_default(void) { return SDL_GetTicksNS(); }
 /* Test seams: the clock, and the call that grabs or frees the pointer. */
 static uint64_t (*s_aim_clock_ns)(void) = aim_clock_ns_default;
+typedef struct AimRelativeCall { bool want, done; } AimRelativeCall;
+static void aim_relative_mode_on_this_stack(void *arg) {
+    AimRelativeCall *call = (AimRelativeCall *)arg;
+    call->done = SDL_SetWindowRelativeMouseMode(s_win, call->want);
+}
+/* Android grabs the pointer through Java: the thread stack, as in poll_input. */
 static bool aim_relative_mode_default(bool want) {
     if (!s_win || s_window_hidden) return false;   /* headless runs never grab the pointer */
-    return SDL_SetWindowRelativeMouseMode(s_win, want);
+    AimRelativeCall call = {want, false};
+    sr_coro_call_on_thread_stack(aim_relative_mode_on_this_stack, &call);
+    return call.done;
 }
 static bool (*s_aim_relative_mode)(bool) = aim_relative_mode_default;
 static uint64_t s_aim_last_ns;                    /* 0 = no previous aim poll */
@@ -1853,11 +2297,287 @@ static void back_key_as_escape(SDL_Event *ev) {
     }
 }
 
+/* Touch controls (#3444 stage 5, #360; nk_input_profile.h). Fingers press PSP buttons and move
+ * the stick on Android only, where the in-game UI draws the pad (sdl3vk_touch_pad_view, #4211).
+ * On a desktop a touchscreen or a pen does what it did before (nothing the game reads); the
+ * selftests turn the routing on there to test it. The Controls profile or SR_TOUCH_PAD=0 can
+ * turn the pad off on Android, routing and drawing both. While a game controller is open the
+ * pad is neither drawn nor pressed: a finger held as it connects lets go, and once the last one
+ * goes fingers press the pad again at once. Every finger is let go when the window stops getting the
+ * touches: a focus loss, the background, the overlay or the on-screen keyboard taking the
+ * input. */
+#if defined(__ANDROID__)
+#define SDL3VK_TOUCH_ROUTED_DEFAULT 1
+#else
+#define SDL3VK_TOUCH_ROUTED_DEFAULT 0
+#endif
+/* The platform and legacy environment gate also govern SDL's synthesized mouse motion. */
+static int             s_touch_routed = SDL3VK_TOUCH_ROUTED_DEFAULT;
+static NkTouchControls s_touch;
+/* Test seam, set only by the touch selftest: a window of this many pixels, with the pad in
+ * `area`, stands in for the real window and its safe area while w is above 0. */
+static struct { float w, h; NkTouchArea area; } s_touch_test_window;
+/* Whether the open gamepad is a game controller, which takes over from the touch pad (#4211). */
+static int             s_touch_pad_yields;
+
+/* Follows the open gamepad: a game controller turns the touch pad off, letting go of every
+ * finger as it does, and its going turns the pad back on. On Android SDL also opens a keyboard
+ * with arrow keys or a TV remote as a gamepad (SDL_HINT_TV_REMOTE_AS_JOYSTICK, on by default,
+ * and SDLControllerManager.isDeviceSDLJoystick taking any SOURCE_DPAD device); with that hint
+ * off SDL's Android joystick driver drops a device with fewer than 2 axes and no hat as "not
+ * actually a controller". The same test here keeps the touch pad for such a device and leaves
+ * it the gamepad it is, so a remote still plays as SDL makes it. */
+static void touch_pad_follow_pad(void) {
+    /* The same rule picks the pad (nk_pad_is_controller), so selection and touch agree. */
+    const int yields = nk_pad_is_controller(pad_candidate(s_pad));
+    if (yields && !s_touch_pad_yields) nk_touch_controls_init(&s_touch);
+    s_touch_pad_yields = yields;
+}
+
+int sdl3vk_touch_pad_setting(const char *value) {
+    return !(value && (strcmp(value, "0") == 0 || SDL_strcasecmp(value, "off") == 0));
+}
+
+/* The touch pad's setting (#4211), read when the window opens: off turns the routing off, and
+ * with it the drawing. */
+static void touch_apply_setting(void) {
+    if (!sdl3vk_touch_pad_setting(getenv("SR_TOUCH_PAD"))) s_touch_routed = 0;
+}
+
+/* The window's size in pixels and the area the touch pad lies in, in those pixels: the window
+ * less the strips SDL's safe area leaves along its edges (a display cutout, and on Android the
+ * system's gesture strips), so no zone lies where the system takes the touches. With no window,
+ * the PSP screen's shape at unit height and no strips. */
+static void touch_window_area(float *win_w, float *win_h, NkTouchArea *area) {
+    int pw = 0, ph = 0, w = 0, h = 0;
+    SDL_Rect safe;
+    if (s_touch_test_window.w > 0.0f) {
+        *win_w = s_touch_test_window.w;
+        *win_h = s_touch_test_window.h;
+        *area = s_touch_test_window.area;
+        return;
+    }
+    *win_w = NK_TOUCH_DEFAULT_ASPECT;
+    *win_h = 1.0f;
+    if (s_win && SDL_GetWindowSizeInPixels(s_win, &pw, &ph) && pw > 0 && ph > 0) {
+        *win_w = (float)pw;
+        *win_h = (float)ph;
+    }
+    area->x = 0.0f;
+    area->y = 0.0f;
+    area->w = *win_w;
+    area->h = *win_h;
+    /* The safe area is in the window's points; its pixels may be more. */
+    if (s_win && pw > 0 && ph > 0 && SDL_GetWindowSize(s_win, &w, &h) && w > 0 && h > 0 &&
+        SDL_GetWindowSafeArea(s_win, &safe) && safe.w > 0 && safe.h > 0) {
+        const float sx = (float)pw / (float)w, sy = (float)ph / (float)h;
+        area->x = (float)safe.x * sx;
+        area->y = (float)safe.y * sy;
+        area->w = (float)safe.w * sx;
+        area->h = (float)safe.h * sy;
+    }
+}
+
+/* A finger's position in the pad's area, and the area's aspect, for the touch controls. */
+static void touch_area_point(const SDL_TouchFingerEvent *t, float *x, float *y, float *aspect) {
+    float ww = 0.0f, wh = 0.0f;
+    NkTouchArea area;
+    touch_window_area(&ww, &wh, &area);
+    nk_touch_area_point(&area, ww, wh, t->x, t->y, x, y, aspect);
+}
+
+int sdl3vk_touch_routed(void) {
+    return s_touch_routed && !sdl3vk_get_input_profile()->touch_pad_off;
+}
+
+int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
+    float ww = 0.0f, wh = 0.0f;
+    NkTouchArea area;
+    if (!out || pixel_w <= 0 || pixel_h <= 0) return 0;
+    /* Drawn only where fingers reach the game: not with a controller to play with, nor while
+     * the overlay or the on-screen keyboard has the input, nor in the background. */
+    if (!sdl3vk_touch_routed() || s_touch_pad_yields || s_text_claim || s_claim_sink || s_app_background)
+        return 0;
+    touch_window_area(&ww, &wh, &area);
+    if (ww <= 0.0f || wh <= 0.0f || area.w <= 0.0f || area.h <= 0.0f) return 0;
+    const float sx = (float)pixel_w / ww, sy = (float)pixel_h / wh;
+    out->area.x = area.x * sx;
+    out->area.y = area.y * sy;
+    out->area.w = area.w * sx;
+    out->area.h = area.h * sy;
+    nk_touch_controls_sample(&s_touch, &out->pressed, &out->lx, &out->ly);
+    return 1;
+}
+
+/* One finger event for the touch controls. A touch SDL makes up from a mouse or a pen is not
+ * a finger. A finger going down under SR_PADSCRIPT, while the on-screen keyboard has the input
+ * or while a controller is open (the pad is not drawn then, #4211) is not tracked, so it is
+ * neither a press now nor held later, after the controller goes too; one that goes down for
+ * the game is a press too, so a tap shorter than one poll still reaches the game. */
+static void touch_route(const SDL_TouchFingerEvent *t) {
+    if (t->touchID == SDL_MOUSE_TOUCHID || t->touchID == SDL_PEN_TOUCHID) return;
+    switch (t->type) {
+    case SDL_EVENT_FINGER_DOWN: {
+        if (s_text_claim || padscript_active() || s_touch_pad_yields || s_app_background) return;
+        uint32_t before = 0, after = 0;
+        float x = 0.0f, y = 0.0f, aspect = 0.0f;
+        touch_area_point(t, &x, &y, &aspect);
+        nk_touch_controls_sample(&s_touch, &before, NULL, NULL);
+        if (nk_touch_controls_finger_down(&s_touch, (int64_t)t->fingerID, x, y, aspect)) {
+            pause_request_latch(SDL3VK_PAUSE_REQUEST_USER);
+            return;
+        }
+        nk_touch_controls_sample(&s_touch, &after, NULL, NULL);
+        s_button_pulse |= after & ~before;
+        break;
+    }
+    case SDL_EVENT_FINGER_MOTION: {
+        float x = 0.0f, y = 0.0f, aspect = 0.0f;
+        touch_area_point(t, &x, &y, &aspect);
+        nk_touch_controls_finger_motion(&s_touch, (int64_t)t->fingerID, x, y, aspect);
+        break;
+    }
+    default:   /* SDL_EVENT_FINGER_UP, SDL_EVENT_FINGER_CANCELED */
+        nk_touch_controls_finger_up(&s_touch, (int64_t)t->fingerID);
+        break;
+    }
+}
+
+/* ---- a pump the window system holds (#4335) -------------------------------------------------
+ * On Windows, moving or resizing the window, or holding its title bar, keeps the pumping thread in
+ * the system's move/size loop until release, and the game's guest threads are fibers of that
+ * thread. The observer (sdl3vk_set_pump_observer: the scheduler) measures every pump and takes a
+ * held one out of the guest timeline. On Windows, SDL's native message hook reports entry to
+ * the move/size loop. The live-resize expose watch is a fallback and handles other SDL hosts.
+ * Both only mark the pump held and notify the observer once, which can stop audio. Neither
+ * draws: the last presented picture stays as the window system shows it until the pump returns. */
+static void (*s_pump_enter_fn)(void);
+static void (*s_pump_held_fn)(void);
+static void (*s_pump_leave_fn)(void);
+static unsigned s_pump_depth;
+static int s_pump_held;          /* the window system held the pump now running or last run */
+static int s_pump_watch_added;
+
+void sdl3vk_set_pump_observer(void (*enter)(void), void (*held)(void), void (*leave)(void)) {
+    s_pump_enter_fn = enter;
+    s_pump_held_fn = held;
+    s_pump_leave_fn = leave;
+}
+
+/* A native entry and an expose in the same pump are one hold. */
+static void pump_note_held(void) {
+    if (!s_pump_depth || s_pump_held) return;
+    s_pump_held = 1;
+    if (s_pump_held_fn) s_pump_held_fn();
+}
+
+#ifdef _WIN32
+static HWND s_pump_hook_window;
+
+static bool SDLCALL pump_hold_message(void *userdata, MSG *msg) {
+    /* The outermost pump's return ends the hold, not WM_EXITSIZEMOVE. */
+    if (msg->hwnd == (HWND)userdata && msg->message == WM_ENTERSIZEMOVE)
+        pump_note_held();
+    return true;
+}
+#endif
+
+/* The thread that pumps the window's events, the runtime thread, recorded before the watch is
+ * added. SDL calls a watch on whichever thread pushes an event, so the watch acts only on this
+ * one: there it runs inside a pump, where no guest thread runs (the runtime host-thread audit,
+ * docs/ARCHITECTURE.md). An event another thread pushes is left alone, whatever it is. */
+static SDL_ThreadID s_pump_thread;
+
+static bool SDLCALL pump_hold_watch(void *userdata, SDL_Event *ev) {
+    (void)userdata;
+    if (SDL_GetCurrentThreadID() != s_pump_thread) return true;
+    if (ev->type == SDL_EVENT_WINDOW_EXPOSED && ev->window.data1 == 1 && s_win &&
+        ev->window.windowID == SDL_GetWindowID(s_win))
+        pump_note_held();
+    return true;   /* a watch's return value is ignored; the event stays queued */
+}
+
+/* Selftest seams for a held pump, NULL in production; only sdl3vk_selftest.inc, included below,
+ * sets them. s_pump_test_inside_fn runs inside every pump (a poll, a wait, a window sync), where
+ * SDL's live-resize expose would come; s_mouse_buttons_fn stands in the system's own button state. */
+static void (*s_pump_test_inside_fn)(void) = NULL;
+static SDL_MouseButtonFlags (*s_mouse_buttons_fn)(void) = NULL;
+/* A held pump's input repair is owed to the next input poll: a hold can end inside a wait or a
+ * window sync, which read no input, and the next poll's pump starts unheld. */
+static int s_pump_input_repair_owed;
+
+static void pump_remove_hold_observers(void) {
+#ifdef _WIN32
+    if (s_pump_hook_window) {
+        SDL_SetWindowsMessageHook(NULL, NULL);
+        s_pump_hook_window = NULL;
+    }
+#endif
+    if (s_pump_watch_added) {
+        SDL_RemoveEventWatch(pump_hold_watch, NULL);
+        s_pump_watch_added = 0;
+    }
+}
+
+static void pump_begin(void) {
+#ifdef _WIN32
+    if (!s_pump_hook_window && s_win) {
+        s_pump_hook_window = SDL_GetPointerProperty(SDL_GetWindowProperties(s_win),
+                                                    SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+        if (s_pump_hook_window) SDL_SetWindowsMessageHook(pump_hold_message, s_pump_hook_window);
+    }
+#endif
+    if (!s_pump_watch_added && s_win) {
+        s_pump_thread = SDL_GetCurrentThreadID();   /* before the watch can run */
+        s_pump_watch_added = SDL_AddEventWatch(pump_hold_watch, NULL) ? 1 : 0;
+        static int watch_failure_reported;
+        if (!s_pump_watch_added && !watch_failure_reported) {
+            watch_failure_reported = 1;
+            fprintf(stderr, "sdl3vk: the window-hold expose watch could not be added: %s\n", SDL_GetError());
+        }
+    }
+    if (s_pump_depth++ == 0u) s_pump_held = 0;
+    if (s_pump_enter_fn) s_pump_enter_fn();
+    if (s_pump_test_inside_fn) s_pump_test_inside_fn();
+}
+
+static void pump_end(void) {
+    if (s_pump_leave_fn) s_pump_leave_fn();
+    if (s_pump_depth && --s_pump_depth == 0u && s_pump_held) s_pump_input_repair_owed = 1;
+}
+
+/* The clicks still held after a hold: of `held` (s_mouse_held), the buttons the system reports
+ * down now. The system's move/size loop can take a button's release for itself, so the release
+ * event that clears s_mouse_held may never come; a button still down stays held. */
+static uint32_t pump_held_mouse_buttons(uint32_t held, SDL_MouseButtonFlags down) {
+    for (Uint8 b = SDL_BUTTON_LEFT; b <= SDL_BUTTON_X2; b++) {
+        const int key = mouse_button_key(b);
+        if (key != NK_HOST_KEY_NONE && !(down & SDL_BUTTON_MASK(b)))
+            held &= ~(1u << (key - NK_HOST_KEY_MOUSE_FIRST));
+    }
+    return held;
+}
+
+/* After a held pump: the aim's accumulated motion starts over, and the clicks are what the system
+ * reports down now (SDL_GetGlobalMouseState asks the system, not SDL's event-fed state), so a
+ * click released during the hold is not held afterwards and one still down is. Keys and gamepad
+ * buttons are read from SDL's own state after every pump, so they need nothing here: a release SDL
+ * saw during the hold is a release, and a key still down is still down. */
+static void pump_held_release_input(void) {
+    aim_reset();
+    const SDL_MouseButtonFlags down =
+        s_mouse_buttons_fn ? s_mouse_buttons_fn() : SDL_GetGlobalMouseState(NULL, NULL);
+    s_mouse_held = pump_held_mouse_buttons(s_mouse_held, down);
+}
+
 static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
     SDL_Event ev;
+    pump_begin();
+    sdl3vk_refresh_cutout();
     while (SDL_PollEvent(&ev)) {
         back_key_as_escape(&ev);
+        if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) osk_key_reset();
         /* Device bookkeeping and quit are the window's own, claimed or not. */
         switch (ev.type) {
         case SDL_EVENT_QUIT: s_quit_requested = 1; break;
@@ -1866,31 +2586,45 @@ static void poll_input_on_this_stack(void *arg) {
          * once the app returns to the foreground. */
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
         case SDL_EVENT_DID_ENTER_BACKGROUND:
+            nk_touch_controls_init(&s_touch);
             if (!s_app_background) pause_request_latch(SDL3VK_PAUSE_REQUEST_BACKGROUND);
             s_app_background = 1;
             s_surface_lost = 1;
             s_surface_proven = 1;
             break;
         case SDL_EVENT_DID_ENTER_FOREGROUND: s_app_background = 0; break;
+        case SDL_EVENT_SCREEN_KEYBOARD_SHOWN: s_screen_keyboard_shown = 1; break;
+        case SDL_EVENT_SCREEN_KEYBOARD_HIDDEN: s_screen_keyboard_shown = 0; break;
+#if defined(__ANDROID__)
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            if (s_win && ev.window.windowID == SDL_GetWindowID(s_win)) s_swapchain_resize_pending = 1;
+            break;
+        case SDL_EVENT_DISPLAY_ORIENTATION:
+            if (s_win && ev.display.displayID == SDL_GetDisplayForWindow(s_win))
+                s_swapchain_resize_pending = 1;
+            break;
+#endif
         case SDL_EVENT_GAMEPAD_ADDED:
-            if (!s_pad) s_pad = SDL_OpenGamepad(ev.gdevice.which);
+            /* Considered even while a remote is open (#4287). A game controller that is
+             * selected takes over from the touch pad: a finger held as it connects lets go,
+             * so no touch button stays held (#4211). */
+            pad_consider(ev.gdevice.which);
+            touch_pad_follow_pad();
             break;
         case SDL_EVENT_GAMEPAD_REMOVED:
             if (s_pad && SDL_GetGamepadID(s_pad) == ev.gdevice.which) {
+                /* Remember whether this was a controller while it was still attached. The
+                 * touch flag records that classification even when touch is disabled. */
+                const bool lost_controller = s_touch_pad_yields;
                 SDL_CloseGamepad(s_pad); s_pad = NULL;
-                /* A gamepad still connected takes over, so the player can answer the pause
-                 * with it: its own ADDED event came while this one was open, and was passed by. */
-                int npads = 0;
-                SDL_JoystickID *ids = SDL_GetGamepads(&npads);
-                for (int i = 0; ids && i < npads && !s_pad; i++)
-                    if (ids[i] != ev.gdevice.which) s_pad = SDL_OpenGamepad(ids[i]);
-                SDL_free(ids);
-                /* The controller in use went away mid-game either way: the game pauses. */
-                pause_request_latch(SDL3VK_PAUSE_REQUEST_PAD_LOST);
+                pad_rescan(ev.gdevice.which);
+                touch_pad_follow_pad();
+                if (lost_controller) pause_request_latch(SDL3VK_PAUSE_REQUEST_PAD_LOST);
             }
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             aim_reset();
+            nk_touch_controls_init(&s_touch);
             s_mouse_held = 0;
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP: {
@@ -1910,6 +2644,20 @@ static void poll_input_on_this_stack(void *arg) {
         }
         switch (ev.type) {
         case SDL_EVENT_KEY_DOWN:
+            s_osk_drop.armed = false;
+            /* While an input method composes, every key is the composition's. A made-up key
+             * (raw 0) types, or edits as its key does. */
+            if (s_text_claim == SDL3VK_TEXT_OSK && !s_text_composing && ev.key.raw != 0) {
+                const bool soft_enter = (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) &&
+                                        screen_keyboard_shown();
+                if (!soft_enter && !(ev.key.mod & OSK_TYPING_MODS)) {
+                    const uint32_t buttons = keyboard_button(ev.key.scancode);
+                    if (buttons) {
+                        osk_bound_key(&ev.key, buttons);
+                        break;
+                    }
+                }
+            }
             /* Esc and F1 ask for the pause and are consumed. While the on-screen keyboard is
              * open Esc cancels it instead; F1 still asks, and the scheduler refuses with the
              * keyboard reason. */
@@ -1938,15 +2686,26 @@ static void poll_input_on_this_stack(void *arg) {
             }
             if (s_text_claim) {
                 int repeats;
-                int key = text_entry_key(ev.key.key, &repeats);
+                int key = text_entry_key(ev.key.key, screen_keyboard_shown(), &repeats);
                 if (key != SDL3VK_KEY_NONE && (!ev.key.repeat || repeats))
                     key_queue_push(key, 0);
             }
             break;
+        case SDL_EVENT_KEY_UP:
+            /* The key's text would have come by now: a later one is not its. */
+            if (s_osk_drop.armed && ev.key.scancode == s_osk_drop.scancode) s_osk_drop.armed = false;
+            break;
+        case SDL_EVENT_TEXT_EDITING:
+            if (s_text_claim == SDL3VK_TEXT_OSK) s_text_composing = ev.edit.text && *ev.edit.text;
+            break;
         case SDL_EVENT_TEXT_INPUT:
-            if (s_text_claim) queue_text_utf8(ev.text.text);
+            if (s_text_claim && !osk_key_text(&ev.text)) queue_text_utf8(ev.text.text);
+            s_text_composing = false;
             break;
         case SDL_EVENT_MOUSE_MOTION:
+            /* Where fingers are touch controls, the mouse SDL also makes of a finger is not
+             * the aim: a stick finger would take the nub from the touch stick. */
+            if (s_touch_routed && ev.motion.which == SDL_TOUCH_MOUSEID) break;
             s_mouse_fx += ev.motion.xrel;
             s_mouse_fy += ev.motion.yrel;
             break;
@@ -1973,9 +2732,16 @@ static void poll_input_on_this_stack(void *arg) {
             s_pad_pulse |= bit;
             break;
         }
+        case SDL_EVENT_FINGER_DOWN:
+        case SDL_EVENT_FINGER_MOTION:
+        case SDL_EVENT_FINGER_UP:
+        case SDL_EVENT_FINGER_CANCELED:
+            if (sdl3vk_touch_routed()) touch_route(&ev.tfinger);
+            break;
         default: break;
         }
     }
+    pump_end();
 
     int key_count = 0;
     const bool *k = s_key_state_fn ? s_key_state_fn(&key_count) : SDL_GetKeyboardState(&key_count);
@@ -1983,6 +2749,10 @@ static void poll_input_on_this_stack(void *arg) {
      * (gui.c read_keys); SR_PADSCRIPT keeps the defaults, as it does for the gamepad. */
     const NkInputProfile *key_prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
     bool keys[NK_HOST_KEY_LIMIT];
+    if (s_pump_input_repair_owed && !s_pump_depth) {
+        s_pump_input_repair_owed = 0;
+        pump_held_release_input();
+    }
     host_key_state(k, key_count, s_mouse_held, keys);
     /* The on-screen keyboard's keys are its own (s_text_keys): neither its buttons nor its
      * stick keys reach the game while it is open, nor a key still held as it closes. */
@@ -2038,6 +2808,20 @@ static void poll_input_on_this_stack(void *arg) {
             aim_reset();
         }
     }
+    /* Touch controls (#3444 stage 5, #360): the buttons every finger holds, and the touch stick
+     * when the controller, the stick keys and the aim all leave the nub centred. Never under
+     * SR_PADSCRIPT, nor while a game controller is open (#4211): no finger is tracked then
+     * anyway (touch_pad_follow_pad, touch_route), so this check is a second guard by design. */
+    if (!padscript_active() && !s_touch_pad_yields) {
+        uint32_t touch_buttons = 0;
+        uint8_t touch_lx = 128, touch_ly = 128;
+        nk_touch_controls_sample(&s_touch, &touch_buttons, &touch_lx, &touch_ly);
+        b |= touch_buttons;
+        if (lx == 128 && ly == 128) {
+            lx = touch_lx;
+            ly = touch_ly;
+        }
+    }
     s_raw_buttons = b;
     s_raw_lx = lx; s_raw_ly = ly;
     nk_input_gate_apply(&s_gate, &b, &s_button_pulse, &lx, &ly);
@@ -2059,11 +2843,81 @@ static void poll_input_on_this_stack(void *arg) {
    accepts a JNI call only from the stack it registered for the thread, so a present or a
    controller read made from a guest coroutine pumps on the thread's own stack (sr_coro.h). On
    the desktop backends this is a plain call. */
+/* The display may sleep unless the game is being played (#3750). SDL keeps it awake from video
+ * start; a paused game (sdl3vk_set_play_paused) or a minimised or backgrounded window gives the
+ * system its screen saver and display sleep back, and play takes them again. Checked after every
+ * event pump, so a minimise or restore is seen at the next frame; SDL is told only of a change. */
+static int s_play_paused;
+static int s_display_kept_awake = -1;   /* what SDL was last told: 1 awake, 0 may sleep, -1 not yet */
+
+/* Run on the thread's own stack (sr_coro_call_on_thread_stack): on Android the setting goes
+ * through Java. */
+static void display_awake_on_this_stack(void *arg) {
+    int *awake = (int *)arg;
+    if (!(*awake ? SDL_DisableScreenSaver() : SDL_EnableScreenSaver())) *awake = -1;
+}
+
+static void display_awake_sync(void) {
+    if (!SDL_WasInit(SDL_INIT_VIDEO)) return;
+    const int awake = !s_play_paused && !sdl3vk_window_minimized();
+    if (awake == s_display_kept_awake) return;
+    int result = awake;
+    sr_coro_call_on_thread_stack(display_awake_on_this_stack, &result);
+    /* SDL records the request even when the video driver cannot pass it on (it then says the
+     * operation is unsupported), so the request is what is remembered; the log says it once. */
+    s_display_kept_awake = awake;
+    static int reported;
+    if (result < 0 && !reported) {
+        reported = 1;
+        fprintf(stderr, "sdl3vk: the display's sleep setting could not be passed on: %s\n",
+                SDL_GetError());
+    }
+}
+
+void sdl3vk_set_play_paused(int paused) {
+    s_play_paused = paused != 0;
+    display_awake_sync();
+}
+
 static void poll_input(int *quit) {
     sr_coro_call_on_thread_stack(poll_input_on_this_stack, quit);
+    display_awake_sync();
 }
 
 bool sdl3vk_uses_cpu(void) { return s_dev && s_cpu_device; }
+
+uint32_t sdl3vk_missing_features_for(const Sdl3VkFeatureSupport *support, bool gpu_ge_asked,
+                                     bool gpu_tnl_asked, int requested_af, bool interlock_asked) {
+    uint32_t missing = 0u;
+    if (!support || !gpu_ge_asked) return 0u;
+    if (requested_af > 0) {
+        if (!support->sampler_anisotropy)
+            missing |= 1u << NK_RENDER_FEATURE_SAMPLER_ANISOTROPY;
+        else if (support->max_sampler_anisotropy < (float)requested_af)
+            missing |= 1u << NK_RENDER_FEATURE_ANISOTROPY_LEVEL;
+    }
+    /* A failed query is unknown, and an absent extension leaves its feature bits unqueried. */
+    if (support->extensions_known) {
+        if (gpu_tnl_asked) {
+            if (!support->float_controls) missing |= 1u << NK_RENDER_FEATURE_FLOAT_CONTROLS;
+            else if (!support->denorm_preserve_f32) missing |= 1u << NK_RENDER_FEATURE_DENORM_PRESERVE_F32;
+        }
+        if (interlock_asked) {
+            if (!support->interlock) missing |= 1u << NK_RENDER_FEATURE_INTERLOCK;
+            else {
+                if (!support->pixel_interlock) missing |= 1u << NK_RENDER_FEATURE_PIXEL_INTERLOCK;
+                if (!support->fragment_stores_atomics) missing |= 1u << NK_RENDER_FEATURE_FRAGMENT_STORES_ATOMICS;
+                if (!support->rgba8_storage) missing |= 1u << NK_RENDER_FEATURE_RGBA8_STORAGE;
+            }
+        }
+    }
+    return missing;
+}
+
+uint32_t sdl3vk_missing_features(bool gpu_ge_asked, bool gpu_tnl_asked) {
+    return s_dev ? sdl3vk_missing_features_for(&s_feature_support, gpu_ge_asked, gpu_tnl_asked,
+                                               s_requested_af, s_interlock_asked) : 0u;
+}
 
 int sdl3vk_get_vk(Sdl3VkInfo *out) {
     if (!s_dev || !out) return 0;
@@ -2114,6 +2968,7 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
         }
         s_claim_sink = sink;
         s_claim_user = user;
+        nk_touch_controls_init(&s_touch);
         s_buttons = 0;
         s_lx = 128; s_ly = 128;
         return;
@@ -2135,19 +2990,111 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
 
 int sdl3vk_input_claimed(void) { return s_claim_sink != NULL; }
 
+/* Android shows and hides its system keyboard through Java, so the switch goes through the
+ * thread stack as event pumping does (poll_input). The keyboard and the system dialogs claim the
+ * text input from the guest's VBLANK, on a guest coroutine. */
+static int s_text_area_y0, s_text_area_y1;   /* frame rows kept above a screen keyboard */
+
+static int text_area_rect_scaled(const Sdl3VkPresentPlan *plan, double image_w, double image_h,
+                                 SDL_Point window, int y0, int y1, int *x, int *y, int *w, int *h) {
+    if (!plan || plan->w <= 0 || plan->h <= 0 || !(image_w > 0.0) || !(image_h > 0.0))
+        return 0;
+    if (y0 < 0) y0 = 0;
+    if (y1 > PSP_H) y1 = PSP_H;
+    if (y1 <= y0) return 0;
+    /* Frame rows to swapchain pixels by the picture's own scale, then map each axis to
+     * window points before rounding the rectangle outward. */
+    const double top = plan->y + (double)y0 * plan->h / PSP_H;
+    const double bottom = plan->y + (double)y1 * plan->h / PSP_H;
+    const int rx = (int)floor((double)plan->x * window.x / image_w);
+    const int ry = (int)floor(top * window.y / image_h);
+    const int rr = (int)ceil(((double)plan->x + plan->w) * window.x / image_w);
+    const int rb = (int)ceil(bottom * window.y / image_h);
+    if (x) *x = rx;
+    if (y) *y = ry;
+    if (w) *w = rr - rx;
+    if (h) *h = rb - ry;
+    return 1;
+}
+
+int sdl3vk_text_area_rect(const Sdl3VkPresentPlan *plan, float pixels_per_point, int y0, int y1,
+                          int *x, int *y, int *w, int *h) {
+    return text_area_rect_scaled(plan, pixels_per_point, pixels_per_point, (SDL_Point){ 1, 1 },
+                                 y0, y1, x, y, w, h);
+}
+
+void sdl3vk_set_text_area_rows(int y0, int y1) {
+    s_text_area_y0 = y0;
+    s_text_area_y1 = y1;
+}
+
+#ifdef SR_VIDEOREC_SELFTEST
+/* Intercept only SDL's point query in the setter. A pixel query must still see the real
+ * offscreen drawable, even when the test simulates a high-density window. */
+static SDL_Point s_selftest_text_area_window_size;
+
+static bool selftest_get_window_size(SDL_Window *window, int *w, int *h) {
+    if (s_selftest_text_area_window_size.x > 0) {
+        *w = s_selftest_text_area_window_size.x;
+        *h = s_selftest_text_area_window_size.y;
+        return true;
+    }
+    return SDL_GetWindowSize(window, w, h);
+}
+#define SDL_GetWindowSize selftest_get_window_size
+#endif
+
+/* SDL hands the text input area to Android when the screen keyboard is shown, which pans the
+ * window so the area stays above it; set it first. No area set leaves SDL's default. */
+static void set_text_input_area(void) {
+    SDL_Rect area;
+    int pw = 0, ph = 0, ww = 0, wh = 0;
+    if (s_text_area_y1 <= s_text_area_y0) {
+        (void)SDL_SetTextInputArea(s_win, NULL, 0);
+        return;
+    }
+    if (!SDL_GetWindowSizeInPixels(s_win, &pw, &ph) || !SDL_GetWindowSize(s_win, &ww, &wh) ||
+        pw <= 0 || ph <= 0 || ww <= 0 || wh <= 0)
+        return;
+    const int dw = s_swap_ext.width ? (int)s_swap_ext.width : pw;
+    const int dh = s_swap_ext.height ? (int)s_swap_ext.height : ph;
+    /* The picture's real place, clear of a display cutout (#4038), so the area is where it is drawn. */
+    const Sdl3VkPresentPlan plan = sdl3vk_window_plan(PSP_W, PSP_H, dw, dh);
+    if (text_area_rect_scaled(&plan, dw, dh, (SDL_Point){ ww, wh }, s_text_area_y0, s_text_area_y1,
+                              &area.x, &area.y, &area.w, &area.h))
+        (void)SDL_SetTextInputArea(s_win, &area, 0);
+}
+
+#ifdef SR_VIDEOREC_SELFTEST
+#undef SDL_GetWindowSize
+#endif
+
+static void set_text_input_on_this_stack(void *arg) {
+    if (*(const int *)arg) {
+        set_text_input_area();
+        SDL_StartTextInput(s_win);
+    } else {
+        SDL_StopTextInput(s_win);
+    }
+}
+
 /* Start or stop the window's text input with the keyboard. Claiming also clears any queued
  * keys, so a keyboard opened now does not act on keys pressed before it. */
-void sdl3vk_set_text_claim(int on) {
-    on = on != 0;
-    if (on == s_text_claim) return;
-    s_text_claim = on;
+void sdl3vk_set_text_claim(int mode) {
+    if (mode == s_text_claim) return;
+    const int was_on = s_text_claim != SDL3VK_TEXT_NONE;
+    int on = mode != SDL3VK_TEXT_NONE;
+    s_text_claim = mode;
+    osk_key_reset();
+    if (on == was_on) return;     /* a dialog handing over to the keyboard keeps the claim */
     if (on) {
         s_key_head = 0;
         s_key_count = 0;
-        if (s_win) SDL_StartTextInput(s_win);
-    } else if (s_win) {
-        SDL_StopTextInput(s_win);
+        /* A finger holding a button lets go: the game keeps none of it while the keyboard is
+         * open, nor after, as with a key held then. */
+        nk_touch_controls_init(&s_touch);
     }
+    if (s_win) sr_coro_call_on_thread_stack(set_text_input_on_this_stack, &on);
 }
 
 int sdl3vk_take_key_events(Sdl3VkKeyEvent *out, int max) {
@@ -2505,6 +3452,28 @@ int sdl3vk_present_needs_clear(const Sdl3VkPresentPlan *plan, int dw, int dh) {
     return plan->x != 0 || plan->y != 0 || plan->w != dw || plan->h != dh;
 }
 
+Sdl3VkPresentPlan sdl3vk_present_plan_inset(int mode, int srcw, int srch, int dw, int dh,
+                                            Sdl3VkInsets inset, int max_dim) {
+    int l = inset.left > 0 ? inset.left : 0, t = inset.top > 0 ? inset.top : 0;
+    int r = inset.right > 0 ? inset.right : 0, b = inset.bottom > 0 ? inset.bottom : 0;
+    if ((long long)l + r >= dw || (long long)t + b >= dh) l = t = r = b = 0;
+    Sdl3VkPresentPlan p = sdl3vk_present_plan(mode, srcw, srch, dw - l - r, dh - t - b, max_dim);
+    if (p.w <= 0 || p.h <= 0) return p;
+    /* Centred in the whole image, as without a cutout, unless that puts it over a strip. */
+    p.x = (dw - p.w) / 2;
+    if (p.x < l) p.x = l;
+    else if (p.x + p.w > dw - r) p.x = dw - r - p.w;
+    p.y = (dh - p.h) / 2;
+    if (p.y < t) p.y = t;
+    else if (p.y + p.h > dh - b) p.y = dh - b - p.h;
+    return p;
+}
+
+int sdl3vk_wants_fullscreen(const char *value, int android) {
+    if (android) return 1;
+    return value && value[0] && atoi(value) != 0;
+}
+
 /* A transfer image (TRANSFER_DST | TRANSFER_SRC, device-local), made again only when its size
  * changes: the window's sharp-scaling image, and the recording's target and its own. */
 typedef struct RecImage {
@@ -2810,6 +3779,17 @@ static void draw_profile_hud(SDL_Renderer *ren, int w, int h, double game_fps, d
 
 static int overlay_format_order(VkFormat fmt, int *rgba);
 
+static void draw_hud_updates(int hud_w, float y, const char *updates) {
+    /* Long runs can outgrow the 29 full-width glyphs inside the performance HUD's border. */
+    const float width = (float)strlen(updates) * SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE;
+    const float scale = width > hud_w - 8 ? (hud_w - 8) / width : 1.0f;
+    const float x = width <= hud_w - 24 ? 12.0f : 4.0f;
+    SDL_SetRenderDrawColor(s_hud_ren, 120, 220, 255, 255);
+    SDL_SetRenderScale(s_hud_ren, scale, 1.0f);
+    SDL_RenderDebugText(s_hud_ren, x / scale, y, updates);
+    SDL_SetRenderScale(s_hud_ren, 1.0f, 1.0f);
+}
+
 /* With `with_hud` the HUD, else the slowed-logic notice alone in a box of its own (`slowed`,
  * at `slow_rate` updates/s), copied at the top left. Its surface is 8-bit RGBA or BGRA, so a
  * swapchain in any other format (10-bit, half float) gets no HUD, as it gets no pause overlay.
@@ -2861,9 +3841,13 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
     SDL_SetRenderDrawColor(s_hud_ren, 70, 90, 130, 255);
     SDL_RenderRect(s_hud_ren, &bg);
 
+    char updates[64];
+    const int show_updates = with_hud && sr_perf_hud_updates_text(updates, sizeof(updates));
     if (profile) {
-        draw_profile_hud(s_hud_ren, hud_w, hud_h, game_fps, per_frame, vblank_hz);
+        /* The graph ends inside the profile panel, above any slowdown notice. */
+        draw_profile_hud(s_hud_ren, hud_w, PROFILE_HUD_H, game_fps, per_frame, vblank_hz);
     } else {
+        const float step = show_updates ? 16.0f : 20.0f;
         /* -1: no backend query registered, so the status is unknown. */
         int audio_active = s_audio_active_cb ? (s_audio_active_cb() ? 1 : 0) : -1;
         char line[64];
@@ -2875,13 +3859,13 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
             snprintf(line, sizeof(line), "Per frame: %.1f VBlanks", per_frame);
         else
             snprintf(line, sizeof(line), "Per frame: -");
-        SDL_RenderDebugText(s_hud_ren, 12, 30, line);
+        SDL_RenderDebugText(s_hud_ren, 12, 10 + step, line);
 
         snprintf(line, sizeof(line), "Presents:  %.1f/s", presents);
-        SDL_RenderDebugText(s_hud_ren, 12, 50, line);
+        SDL_RenderDebugText(s_hud_ren, 12, 10 + 2 * step, line);
 
         snprintf(line, sizeof(line), "VBlank:    %.1f Hz", vblank_hz);
-        SDL_RenderDebugText(s_hud_ren, 12, 70, line);
+        SDL_RenderDebugText(s_hud_ren, 12, 10 + 3 * step, line);
 
         if (audio_active > 0) {
             SDL_SetRenderDrawColor(s_hud_ren, 80, 240, 120, 255);
@@ -2890,8 +3874,9 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
         }
         snprintf(line, sizeof(line), "Audio:     %s",
                  audio_active > 0 ? "Active" : (audio_active == 0 ? "Inactive" : "Unknown"));
-        SDL_RenderDebugText(s_hud_ren, 12, 90, line);
+        SDL_RenderDebugText(s_hud_ren, 12, 10 + 4 * step, line);
     }
+    if (show_updates) draw_hud_updates(hud_w, profile ? 158 : 90, updates);
     if (slowed) {
         char notice[64];
         sdl3vk_logic_notice_text(notice, sizeof(notice), slow_rate);
@@ -2942,17 +3927,23 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
 static int present_common(VkImage src, int srcw, int srch, const uint32_t *upload) {
     const int movie = s_present_movie;   /* for this present only, whatever happens to it */
     s_present_movie = 0;
-    if (s_renderer_terminal) { sr_capture_fail("renderer is terminal"); return -1; }
+    if (s_renderer_terminal) {
+        if (s_ui_done) s_ui_done(0, 1);
+        sr_capture_fail("renderer is terminal");
+        return -1;
+    }
     const char *why = NULL;
     int quit = 0;
     int presented = 0;
     int pass_ran = 0;                /* the show pass recorded into this present (Sdl3VkShowDone) */
+    int ui_ran = 0;                  /* the UI pass ran during this present (sdl3vk_set_ui_done) */
     uint64_t pass_submission = 0;
     poll_input(&quit);
     if (quit) { why = "window closed during present"; goto fail_quit; }
     /* A lost window surface is replaced first; while there is none (the app is in the
      * background, or the platform has no window surface) the frame is not shown and nothing
      * failed (#360). */
+    if (apply_pending_resize() < 0) { why = "swapchain rebuild after a window size change failed"; goto fail; }
     if (s_app_background || s_surface_lost || !s_swap) {
         const int ready = surface_ready();
         if (ready < 0) { why = "the window's surface could not be replaced"; goto fail; }
@@ -3092,10 +4083,9 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         }
         if (!show) { why = "nothing to show"; goto fail_acquired; }
 
-        /* fb image -> swapchain, aspect-correct letterbox blit. */
+        /* fb image -> swapchain, aspect-correct letterbox blit, clear of a display cutout. */
         int dw = (int)s_swap_ext.width, dh = (int)s_swap_ext.height;
-        Sdl3VkPresentPlan plan = sdl3vk_present_plan(s_scaling, showw, showh, dw, dh,
-                                                     (int)s_max_image_dim);
+        Sdl3VkPresentPlan plan = sdl3vk_window_plan(showw, showh, dw, dh);
         barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -3197,6 +4187,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             ui.swapchain_gen = s_swapchain_gen;
             ui.logic_slowed = slowed && !hud_drawn;
             ui.logic_rate = slow_rate;
+            ui_ran = 1;
             slowed_shown = s_ui_pass(&ui) && ui.logic_slowed;
         }
         if (slowed && !hud_drawn && !slowed_shown && f->hud_staging_map) {
@@ -3309,6 +4300,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
 
         case PRESENT_ENQUEUED_REBUILD:
             presented = 1;
+            if (!swap_suboptimal_needs_rebuild()) break;
             /* create_swapchain makes the renderer terminal itself whenever a failure loses the
              * swapchain. A window minimized to a 0x0 extent, or a surface query that failed,
              * keeps the old one, which the next acquire reports again and rebuilds then: this
@@ -3406,6 +4398,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             sr_capture_publish_recorded(s_cap.map, s_cap_w * 4u, s_cap_order);
     }
     if (pass_ran && s_show_done) s_show_done(1, pass_submission);
+    if ((ui_ran || s_renderer_terminal) && s_ui_done) s_ui_done(1, s_renderer_terminal);
     return 1;
 
 display_busy:
@@ -3429,6 +4422,7 @@ fail:
         terminal_line("sdl3vk: %s; the renderer is terminal\n", why ? why : "present failed");
     sr_capture_fail(why);
     if (pass_ran && s_show_done) s_show_done(-1, pass_submission);
+    if ((ui_ran || s_renderer_terminal) && s_ui_done) s_ui_done(0, s_renderer_terminal);
     return -1;
 fail_quit:
     sr_capture_fail(why);
@@ -3507,11 +4501,14 @@ int sdl3vk_wait_image(void *vk_image) {
 }
 
 /* ---- pause overlay (#1159) ----------------------------------------------------------
- * While the game is stopped the pause presenter shows one image the size of the swapchain,
- * composed on the CPU (the frozen game frame, the scrim and the overlay screens). It is
- * uploaded once per change into a device-local image and copied to each acquired swapchain
- * image, so a present that shows the same image again costs no upload. None of this is a
- * game frame: it never serves a capture or counts as a present. */
+ * While the game is stopped the pause presenter shows one image, composed on the CPU (the
+ * frozen game frame, the scrim and the overlay screens) at the swapchain's size or smaller
+ * (#4621). It is uploaded once per change into a device-local image and copied, or scaled
+ * with a linear blit, to each acquired swapchain image, so a present that shows the same
+ * image again costs no upload. The four formats overlay_format_order accepts must support
+ * that blit (blit source and destination, linear filtering) in optimal tiling on every
+ * Vulkan device, as the game's own present blit relies on. None of this is a game frame:
+ * it never serves a capture or counts as a present. */
 
 static VkImage        s_ovl_img;
 static VkDeviceMemory s_ovl_img_mem;
@@ -3519,6 +4516,7 @@ static VkBuffer       s_ovl_buf;
 static VkDeviceMemory s_ovl_buf_mem;
 static void          *s_ovl_buf_map;
 static uint32_t       s_ovl_w, s_ovl_h;
+static uint32_t       s_ovl_for_w, s_ovl_for_h;   /* the swapchain extent it was composed for */
 static VkFormat       s_ovl_fmt = VK_FORMAT_UNDEFINED;
 static int            s_ovl_valid;
 
@@ -3566,13 +4564,23 @@ int sdl3vk_set_fullscreen(int on) {
     }
     /* SDL applies the mode asynchronously; wait for it so the next overlay frame reads the
      * state the person chose. A window manager that never confirms only costs SDL's timeout. */
+    pump_begin();   /* the sync pumps the window's events while it waits (#4335) */
     (void)SDL_SyncWindow(s_win);
+    pump_end();
     fprintf(stderr, "sdl3vk: fullscreen %s\n", on ? "on" : "off");
     return 1;
 }
 
-void sdl3vk_wait_events(uint32_t timeout_ms) {
+static void wait_events_on_this_stack(void *arg) {
+    uint32_t timeout_ms = *(const uint32_t *)arg;
+    pump_begin();
     (void)SDL_WaitEventTimeout(NULL, timeout_ms > (uint32_t)INT32_MAX ? INT32_MAX : (Sint32)timeout_ms);
+    pump_end();
+}
+
+/* Waiting pumps the events, which reaches Java on Android (poll_input). */
+void sdl3vk_wait_events(uint32_t timeout_ms) {
+    sr_coro_call_on_thread_stack(wait_events_on_this_stack, &timeout_ms);
 }
 
 int sdl3vk_present_scaling(void) { return s_scaling; }
@@ -3608,6 +4616,7 @@ int sdl3vk_overlay_extent(int *w, int *h, int *rgba) {
     /* A lost window surface is replaced first, as a game present does (#360). A replacement
      * that turns the renderer terminal is told to the pause caller, as a failed overlay present
      * is, so the pause ends instead of waiting on a window it can no longer draw. */
+    if (s_dev && !s_renderer_terminal) (void)apply_pending_resize();
     if (s_dev && !s_renderer_terminal && (s_app_background || s_surface_lost || !s_swap))
         (void)surface_ready();
     if (s_renderer_terminal) return -1;
@@ -3634,6 +4643,7 @@ void sdl3vk_overlay_release(void) {
     s_ovl_img = VK_NULL_HANDLE;
     s_ovl_img_mem = VK_NULL_HANDLE;
     s_ovl_w = s_ovl_h = 0;
+    s_ovl_for_w = s_ovl_for_h = 0;
     s_ovl_fmt = VK_FORMAT_UNDEFINED;
     s_ovl_valid = 0;
 }
@@ -3688,8 +4698,12 @@ static int overlay_upload(const void *px, int pitch) {
     const size_t row = (size_t)s_ovl_w * 4u;
     if (pitch < 0 || (size_t)pitch < row) return 0;
     if (!wait_all_present_frames()) return 0;
-    for (uint32_t y = 0; y < s_ovl_h; y++)
-        memcpy((uint8_t *)s_ovl_buf_map + y * row, (const uint8_t *)px + (size_t)y * (size_t)pitch, row);
+    if ((size_t)pitch == row)
+        memcpy(s_ovl_buf_map, px, row * s_ovl_h);   /* rows without padding: one copy */
+    else
+        for (uint32_t y = 0; y < s_ovl_h; y++)
+            memcpy((uint8_t *)s_ovl_buf_map + y * row, (const uint8_t *)px + (size_t)y * (size_t)pitch,
+                   row);
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vkResetCommandBuffer(s_cmd, 0) != VK_SUCCESS) return 0;
@@ -3722,6 +4736,27 @@ static int overlay_upload(const void *px, int pitch) {
 }
 
 int sdl3vk_present_overlay(const void *px, int pitch) {
+    return sdl3vk_present_overlay_scaled(px, pitch, (int)s_swap_ext.width, (int)s_swap_ext.height);
+}
+
+/* The blit that shows an overlay image smaller than the swapchain (#4621): all of the image,
+ * the right way up, over the whole swapchain image, filtered linearly. Returns the filter to
+ * blit with. The capture selftest checks the region and filter the present uses. */
+static VkFilter overlay_scale_blit(VkImageBlit *ib) {
+    memset(ib, 0, sizeof(*ib));
+    ib->srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    ib->srcSubresource.layerCount = 1;
+    ib->dstSubresource = ib->srcSubresource;
+    ib->srcOffsets[1].x = (int32_t)s_ovl_w;
+    ib->srcOffsets[1].y = (int32_t)s_ovl_h;
+    ib->srcOffsets[1].z = 1;
+    ib->dstOffsets[1].x = (int32_t)s_swap_ext.width;
+    ib->dstOffsets[1].y = (int32_t)s_swap_ext.height;
+    ib->dstOffsets[1].z = 1;
+    return VK_FILTER_LINEAR;
+}
+
+int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
     if (s_renderer_terminal || !s_dev) return -1;
     if (s_quit_requested) return 0;
     /* A window surface replaced here means a new swapchain: the image is composed again. None
@@ -3731,12 +4766,17 @@ int sdl3vk_present_overlay(const void *px, int pitch) {
     const uint32_t w = s_swap_ext.width, h = s_swap_ext.height;
     if (!overlay_format_order(s_swap_fmt, &order)) return -1;
     if (px) {
-        if (!overlay_ensure(w, h) || !overlay_upload(px, pitch)) {
+        /* An image larger than the extent was composed for another one: composed again. */
+        if (iw <= 0 || ih <= 0) return -1;
+        if ((uint32_t)iw > w || (uint32_t)ih > h) return 2;
+        if (!overlay_ensure((uint32_t)iw, (uint32_t)ih) || !overlay_upload(px, pitch)) {
             s_ovl_valid = 0;
             return -1;
         }
+        s_ovl_for_w = w;
+        s_ovl_for_h = h;
     }
-    if (!s_ovl_valid || s_ovl_w != w || s_ovl_h != h || s_ovl_fmt != s_swap_fmt) return 2;
+    if (!s_ovl_valid || s_ovl_for_w != w || s_ovl_for_h != h || s_ovl_fmt != s_swap_fmt) return 2;
 
     PresentFrame *f = &s_frame[s_frame_cursor];
     if (!wait_present_frame(f)) return -1;
@@ -3783,13 +4823,21 @@ int sdl3vk_present_overlay(const void *px, int pitch) {
     barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             0, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    VkImageCopy ic = {0};
-    ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    ic.srcSubresource.layerCount = 1;
-    ic.dstSubresource = ic.srcSubresource;
-    ic.extent.width = w; ic.extent.height = h; ic.extent.depth = 1;
-    vkCmdCopyImage(cmd, s_ovl_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    if (s_ovl_w == w && s_ovl_h == h) {
+        VkImageCopy ic = {0};
+        ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ic.srcSubresource.layerCount = 1;
+        ic.dstSubresource = ic.srcSubresource;
+        ic.extent.width = w; ic.extent.height = h; ic.extent.depth = 1;
+        vkCmdCopyImage(cmd, s_ovl_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    } else {
+        /* A smaller canvas (#4621): scaled up over the whole swapchain image. */
+        VkImageBlit ib;
+        const VkFilter filter = overlay_scale_blit(&ib);
+        vkCmdBlitImage(cmd, s_ovl_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ib, filter);
+    }
     barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
             VK_ACCESS_TRANSFER_WRITE_BIT, 0,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
@@ -3832,6 +4880,7 @@ int sdl3vk_present_overlay(const void *px, int pitch) {
     case PRESENT_ENQUEUED_REBUILD:
     case PRESENT_OUT_OF_DATE:
         s_frame_cursor = (s_frame_cursor + 1) % PRESENT_FRAMES;
+        if (disp == PRESENT_ENQUEUED_REBUILD && !swap_suboptimal_needs_rebuild()) return 1;
         if (!create_swapchain()) {
             /* The rebuild found the surface lost: it is replaced here (#360). */
             if (s_surface_lost) return surface_ready() > 0 ? 2 : -1;
@@ -3868,12 +4917,22 @@ int sdl3vk_present_overlay(const void *px, int pitch) {
  * use this file's state directly, so they are included here rather than compiled separately. */
 #include "sdl3vk_selftest.inc"
 
+static void shutdown_on_this_stack(void *unused);
+
 /* Releases everything sdl3vk_init and the presenter created, in reverse creation order (each
  * child before its parent), and clears every handle and the renderer state. It is also
  * sdl3vk_init's unwind, so it acts only on what exists; a second call does nothing (#1377). Its
  * SDL_Init is undone with SDL_QuitSubSystem, not SDL_Quit, so the audio backend's subsystem
- * (audio_sdl3.c) stays up until that backend's own cleanup. */
+ * (audio_sdl3.c) stays up until that backend's own cleanup. Closing the window, the gamepad and
+ * the video subsystem reaches Java on Android, and a guest coroutine can end the run (a route
+ * stop, the pause menu's quit), so the teardown runs on the thread stack, as event pumping does
+ * (poll_input). */
 void sdl3vk_shutdown(void) {
+    sr_coro_call_on_thread_stack(shutdown_on_this_stack, NULL);
+}
+
+static void shutdown_on_this_stack(void *unused) {
+    (void)unused;
     if (s_present_busy_image || s_present_busy_slot) {
         fprintf(stderr, "sdl3vk: %llu game frame(s) not shown rather than waited for: %llu with "
                         "every swapchain image still held by the presentation engine, %llu with "
@@ -3954,6 +5013,9 @@ void sdl3vk_shutdown(void) {
     s_dev = VK_NULL_HANDLE;
     s_pdev = VK_NULL_HANDLE;
     s_cpu_device = false;
+    memset(&s_feature_support, 0, sizeof(s_feature_support));
+    s_requested_af = 0;
+    s_interlock_asked = false;
     if (s_surf)        vkDestroySurfaceKHR(s_inst, s_surf, NULL);
     s_surf = VK_NULL_HANDLE;
     if (s_validation_msgr && s_validation_destroy) {
@@ -3966,6 +5028,8 @@ void sdl3vk_shutdown(void) {
         s_inst = VK_NULL_HANDLE;
     }
     if (s_pad)         { SDL_CloseGamepad(s_pad); s_pad = NULL; }
+    touch_pad_follow_pad();
+    pump_remove_hold_observers();
     if (s_win)         { SDL_DestroyWindow(s_win); s_win = NULL; }
     s_mouse_captured = false;                      /* the window took its grab with it */
     s_mouse_held = 0;                              /* and no click outlives it */
@@ -3978,8 +5042,12 @@ void sdl3vk_shutdown(void) {
     s_terminal_reported = 0;
     s_terminal_lines = 0;
     s_swap_extent_zero_fault = 0;
+    s_swap_want_wider_fault = 0;
     s_surface_lost = 0;
+    s_swapchain_resize_pending = 0;
     s_app_background = 0;
+    s_play_paused = 0;
+    s_display_kept_awake = -1;
     s_surface_proven = 1;
 #ifdef SR_VIDEOREC_SELFTEST
     s_window_minimized_fault = 0;

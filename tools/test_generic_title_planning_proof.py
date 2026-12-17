@@ -413,8 +413,12 @@ class HstProfileIsolation(unittest.TestCase):
 class InvalidManifestsFailClosed(unittest.TestCase):
     def test_malformed_manifests_are_rejected_by_validator(self) -> None:
         base = _load(SYNTHETIC2)
+        with self.subTest(case="duplicate_key"), self.assertRaisesRegex(
+            title_manifest.TitleManifestError, "duplicate"
+        ):
+            title_manifest.loads_manifest('{"schema_version":1,"schema_version":1}')
+
         cases = [
-            ("duplicate_key", lambda m: None, "duplicate"),  # handled via loads
             ("unknown_field", lambda m: m.update({"unexpected": True}), "unknown field"),
             ("bad_kind", lambda m: m.update({"kind": "arcade"}), "unsupported title kind"),
             ("retail_without_disc", lambda m: (m.update({"kind": "retail"}), m.pop("disc", None)), "require disc"),
@@ -428,16 +432,7 @@ class InvalidManifestsFailClosed(unittest.TestCase):
         for label, mutate, fragment in cases:
             with self.subTest(case=label):
                 mutated = copy.deepcopy(base)
-                try:
-                    mutate(mutated)
-                except Exception:
-                    pass
-                # Special case duplicate key needs raw JSON
-                if label == "duplicate_key":
-                    raw = '{"schema_version":1,"schema_version":1}'
-                    with self.assertRaises(title_manifest.TitleManifestError):
-                        title_manifest.loads_manifest(raw)
-                    continue
+                mutate(mutated)
                 with self.assertRaises(title_manifest.TitleManifestError) as cm:
                     title_manifest.validate_manifest(mutated)
                 self.assertIn(fragment.lower(), str(cm.exception).lower())

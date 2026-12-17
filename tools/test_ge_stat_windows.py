@@ -23,6 +23,7 @@ assuming it.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from pathlib import Path
 import re
@@ -283,6 +284,73 @@ class GeStatWindowParserTests(unittest.TestCase):
     def test_window_before_the_first_boundary_fails_closed(self) -> None:
         with self.assertRaisesRegex(ge_stat_windows.GeStatWindowError, "before the first"):
             ge_stat_windows.parse_windows("GESTAT f=59 tri3d=1\n")
+
+    def test_counter_parsing_keeps_zeros_word_names_and_numeric_prefixes_without_frame_key(self) -> None:
+        """Callers read zero counters, timing prefixes, and word-char names without 'f' leaking."""
+        windows = ge_stat_windows.parse_windows(self.LOG)
+        self.assertEqual(windows[0].counters["tri2d"], 0)
+        self.assertEqual(windows[0].counters["wall"], 12)
+        self.assertEqual(windows[0].counters["ge"], 3)
+        self.assertNotIn("f", windows[0].counters)
+
+        custom = ge_stat_windows.parse_windows("GESTAT f=60 tri_3d=5 PX_2D=7\n")
+        self.assertEqual(len(custom), 1)
+        self.assertEqual(custom[0].counters["tri_3d"], 5)
+        self.assertEqual(custom[0].counters["PX_2D"], 7)
+
+    def test_window_line_requires_space_delimiter_and_allows_empty_counter_payload(self) -> None:
+        """A space separates the frame label from counters; empty counter payloads still close a window."""
+        self.assertEqual(ge_stat_windows.parse_windows("GESTAT f=61x=1 tri3d=5\n"), [])
+        windows = ge_stat_windows.parse_windows("GESTAT f=60 \n")
+        self.assertEqual(windows, [ge_stat_windows.GeStatWindow(60, {})])
+
+    def test_error_type_and_window_immutability_contracts(self) -> None:
+        """GeStatWindowError is a ValueError and GeStatWindow records are immutable."""
+        self.assertTrue(issubclass(ge_stat_windows.GeStatWindowError, ValueError))
+        window = ge_stat_windows.GeStatWindow(60, {"tri3d": 1})
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            window.frame = 120  # type: ignore[misc]
+
+    def test_vblank_zero_fails_closed_before_first_boundary(self) -> None:
+        """Vblank 0 precedes the first 60-vblank boundary and must not pass as a zero-modulus hit."""
+        with self.assertRaisesRegex(ge_stat_windows.GeStatWindowError, "before the first"):
+            ge_stat_windows.parse_windows("GESTAT f=0 tri3d=1\n")
+
+    def test_monotonic_boundary_checks_reject_regressions_and_late_duplicates_while_allowing_stalls(
+        self,
+    ) -> None:
+        """Windows must advance past the previous boundary, reject regressions, and allow stalls."""
+        stalled = ge_stat_windows.parse_windows("GESTAT f=61 tri3d=1\nGESTAT f=185 tri3d=2\n")
+        self.assertEqual([window.frame for window in stalled], [61, 185])
+
+        with self.assertRaisesRegex(ge_stat_windows.GeStatWindowError, "does not cross"):
+            ge_stat_windows.parse_windows("GESTAT f=120 tri3d=1\nGESTAT f=60 tri3d=2\n")
+
+        with self.assertRaisesRegex(ge_stat_windows.GeStatWindowError, "does not cross"):
+            ge_stat_windows.parse_windows(
+                "GESTAT f=61 tri3d=1\nGESTAT f=120 tri3d=2\nGESTAT f=125 tri3d=3\n"
+            )
+
+        with self.assertRaisesRegex(ge_stat_windows.GeStatWindowError, "before the first"):
+            ge_stat_windows.parse_windows("GESTAT f=120 tri3d=1\nGESTAT f=30 tri3d=2\n")
+
+    def test_first_window_requires_all_requested_counters_to_be_nonzero(self) -> None:
+        """A gate requiring multiple counters must skip windows where only a subset is non-zero."""
+        log = (
+            "GESTAT f=61 tri3d=10 px3d=0\n"
+            "GESTAT f=121 tri3d=0 px3d=500\n"
+            "GESTAT f=181 tri3d=4 px3d=200\n"
+        )
+        window = ge_stat_windows.first_window(log, require=("tri3d", "px3d"))
+        self.assertIsNotNone(window)
+        assert window is not None
+        self.assertEqual(window.frame, 181)
+
+    def test_first_window_validates_entire_log_even_after_an_early_match(self) -> None:
+        """first_window checks the whole log against the contract before returning an earlier match."""
+        log = "GESTAT f=61 tri3d=12 px3d=4000\nGESTAT f=62 tri3d=0 px3d=0\n"
+        with self.assertRaisesRegex(ge_stat_windows.GeStatWindowError, "does not cross"):
+            ge_stat_windows.first_window(log, require=("tri3d", "px3d"))
 
 
 if __name__ == "__main__":

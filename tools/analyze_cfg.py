@@ -664,6 +664,7 @@ def canonical_cfg_state(image, ranges=None, entries=None):
     # The branch decode stays in analyze.py, where tests patch its constants; analyze.py imports
     # this module, so the names are read here, when the walk runs, and not at import time.
     from analyze import BRANCH_LINK, BRANCH_UNCOND, branch_kind, branch_target
+    from entry_frame_balance import linked_branch_continuation
     reader = getattr(image, "read_at_vaddr", None)
     if not callable(reader):
         raise ValueError("CFG image must provide read_at_vaddr(address, size)")
@@ -808,7 +809,12 @@ def canonical_cfg_state(image, ranges=None, entries=None):
             target = branch_target(address, word)
             if target is not None:
                 kind = branch_kind(word)
-                if kind == BRANCH_LINK:
+                if (kind == BRANCH_LINK and linked_branch_continuation(
+                        image, address, word, effective_ranges) is not None):
+                    # A proven BAL veneer transfers through its computed continuation,
+                    # not the link. Match discovery and lowering without a CALL edge.
+                    add_edge(source_index, target, "direct-branch", "unconditional-branch")
+                elif kind == BRANCH_LINK:
                     add_edge(source_index, target, "call", "linking-branch")
                     if node_index.get(address + 8) is not None:
                         add_edge(source_index, address + 8, "fallthrough", "call-return")

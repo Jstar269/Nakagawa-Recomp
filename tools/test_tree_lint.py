@@ -83,8 +83,11 @@ class TreeLintTests(unittest.TestCase):
         return status, buffer.getvalue()
 
     def _allowlist(self, entries: list[dict[str, str]]) -> pathlib.Path:
+        return self._allowlist_document({"schema_version": 1, "entries": entries})
+
+    def _allowlist_document(self, document: object) -> pathlib.Path:
         path = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())) / "allow.json"
-        path.write_text(json.dumps({"schema_version": 1, "entries": entries}), encoding="utf-8")
+        path.write_text(json.dumps(document), encoding="utf-8")
         return path
 
     def test_unreferenced_file_is_reported(self) -> None:
@@ -461,6 +464,124 @@ class TreeLintTests(unittest.TestCase):
         for pattern, reason in allowed.items():
             self.assertTrue(reason.strip(), f"{pattern} needs a reason")
         self.assertTrue(any("*" in pattern for pattern in allowed), "the discovery glob family must be recorded")
+
+    def test_a_reference_without_its_extension_is_still_a_reference(self) -> None:
+        statuses = self._statuses({
+            "docs/README.md": "see [the census](../provenance/HST_PUBLIC_CENSUS)\n",
+            "docs/provenance/HST_PUBLIC_CENSUS.md": "census\n",
+        })
+        self.assertNotIn("docs/provenance/HST_PUBLIC_CENSUS.md", statuses)
+
+    def test_a_reference_two_directories_up_is_still_a_reference(self) -> None:
+        statuses = self._statuses({
+            "docs/guide/deep.md": "see [the source](../../src/live.c)\n",
+            "src/live.c": "int live(void) { return 0; }\n",
+        })
+        self.assertNotIn("src/live.c", statuses)
+
+    def test_a_hyphenated_path_is_matched_as_one_token(self) -> None:
+        statuses = self._statuses({
+            "docs/README.md": "see design-notes/README.md first\n",
+            "design-notes/README.md": "design\n",
+        })
+        self.assertNotIn("design-notes/README.md", statuses)
+
+    def test_a_directory_named_as_the_allowlist_is_no_allowlist(self) -> None:
+        self.assertEqual(tree_lint.load_allowlist(pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))), {})
+
+    def test_a_non_string_allowlist_description_is_refused(self) -> None:
+        allowlist = self._allowlist_document({"schema_version": 1, "description": 5, "entries": []})
+        with self.assertRaises(tree_lint.TreeLintError):
+            tree_lint.load_allowlist(allowlist)
+
+    def test_an_entries_field_that_is_not_a_list_is_refused(self) -> None:
+        allowlist = self._allowlist_document({"schema_version": 1, "entries": 5})
+        with self.assertRaises(tree_lint.TreeLintError):
+            tree_lint.load_allowlist(allowlist)
+
+    def test_an_allowlist_entry_must_hold_a_string_path_and_a_string_reason(self) -> None:
+        for entry in ({"path": 5, "reason": "reviewed"}, {"path": "src/orphan.c", "reason": 5}):
+            with self.subTest(entry=entry):
+                allowlist = self._allowlist_document({"schema_version": 1, "entries": [entry]})
+                with self.assertRaises(tree_lint.TreeLintError):
+                    tree_lint.load_allowlist(allowlist)
+
+    def test_an_allowlist_pattern_that_would_excuse_a_whole_level_is_refused(self) -> None:
+        allowlist = self._allowlist_document({"schema_version": 1, "entries": [{"path": "*", "reason": "everything"}]})
+        with self.assertRaises(tree_lint.TreeLintError):
+            tree_lint.load_allowlist(allowlist)
+
+    def test_an_allowlist_path_must_hold_no_backslash_and_no_control_character(self) -> None:
+        for pattern in ("src\\orphan.c", "src/\x7f.c"):
+            with self.subTest(pattern=pattern):
+                allowlist = self._allowlist_document({"schema_version": 1, "entries": [{"path": pattern, "reason": "reviewed"}]})
+                with self.assertRaises(tree_lint.TreeLintError):
+                    tree_lint.load_allowlist(allowlist)
+
+    def test_an_exact_allowlist_path_does_not_excuse_a_longer_path(self) -> None:
+        allowlist = self._allowlist([{"path": "src/orphan.c", "reason": "reviewed"}])
+        findings = self._findings({
+            "src/orphan.c": "int keeper(void) { return 0; }\n",
+            "src/orphan.c.backup": "an older copy of the file\n",
+        }, allowlist)
+        self.assertEqual(
+            {entry["path"]: bool(entry["allowlisted"]) for entry in findings},
+            {"src/orphan.c": True, "src/orphan.c.backup": False},
+        )
+
+    def test_the_text_report_labels_each_class_and_names_the_dead_files(self) -> None:
+        holder = self._repo({
+            "index.md": "see Makefile for the build\n",
+            "fixtures/one/Makefile": "all:\n",
+            "fixtures/two/Makefile": "all:\n",
+            "src/orphan.c": "int orphan(void) { return 0; }\n",
+        })
+        status, report = self._run(["--root", holder.name, "--allowlist", str(self._absent_allowlist())])
+        self.assertEqual(status, 0)
+        self.assertIn("  unreferenced: src/orphan.c", report)
+        self.assertIn("  ambiguous-basename: fixtures/one/Makefile", report)
+        self.assertNotIn("unreferenced: fixtures/one/Makefile", report)
+
+    def test_the_summary_counts_referenced_files_by_subtraction(self) -> None:
+        holder = self._repo({
+            "index.md": "compile src/live.c\n",
+            "src/live.c": "int live(void) { return 0; }\n",
+            "src/orphan.c": "int orphan(void) { return 0; }\n",
+        })
+        _, report = self._run(["--root", holder.name, "--allowlist", str(self._absent_allowlist())])
+        self.assertIn("tree-lint: 3 tracked file(s); 1 referenced; 2 unreferenced", report)
+
+    def test_json_tracked_count_is_the_whole_tree(self) -> None:
+        holder = self._repo({
+            "index.md": "compile src/live.c\n",
+            "src/live.c": "int live(void) { return 0; }\n",
+            "src/orphan.c": "int orphan(void) { return 0; }\n",
+        })
+        _, report = self._run(["--root", holder.name, "--allowlist", str(self._absent_allowlist()), "--json"])
+        self.assertEqual(json.loads(report)["tracked"], 3)
+
+    def test_json_separates_allowlisted_findings_from_the_dead_list(self) -> None:
+        allowlist = self._allowlist([{"path": "src/orphan.c", "reason": "consumed by an external tool"}])
+        holder = self._repo({
+            "src/orphan.c": "int orphan(void) { return 0; }\n",
+            "src/other.c": "int other(void) { return 0; }\n",
+        })
+        _, report = self._run(["--root", holder.name, "--allowlist", str(allowlist), "--json"])
+        document = json.loads(report)
+        self.assertEqual([entry["path"] for entry in document["unreferenced"]], ["src/other.c"])
+        self.assertEqual([entry["path"] for entry in document["allowlisted_unreferenced"]], ["src/orphan.c"])
+
+    def test_json_names_the_two_finding_classes_in_their_published_words(self) -> None:
+        holder = self._repo({
+            "index.md": "see Makefile for the build\n",
+            "fixtures/one/Makefile": "all:\n",
+            "fixtures/two/Makefile": "all:\n",
+            "src/orphan.c": "int orphan(void) { return 0; }\n",
+        })
+        _, report = self._run(["--root", holder.name, "--allowlist", str(self._absent_allowlist()), "--json"])
+        statuses = {entry["path"]: entry["status"] for entry in json.loads(report)["unreferenced"]}
+        self.assertEqual(statuses["src/orphan.c"], "unreferenced")
+        self.assertEqual(statuses["fixtures/one/Makefile"], "ambiguous-basename")
 
 
 if __name__ == "__main__":

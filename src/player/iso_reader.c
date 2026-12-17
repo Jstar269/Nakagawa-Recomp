@@ -3,6 +3,7 @@
 
 #include "iso_reader.h"
 #include "nk_iso.h"
+#include "nk_platform.h"
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -181,6 +182,8 @@ NkIconStatus nk_iso_read_image_entry(const char *iso_path, const char *rel_path,
     if (out_h) *out_h = 0;
     if (!iso_path || !iso_path[0] || !rel_path || !rel_path[0] ||
         !out_data || !out_size) return NK_ICON_ERR_INVALID_PARAM;
+    /* Named before the open, which refuses it too (#3337). */
+    if (nk_platform_path_is_device(iso_path)) return NK_ICON_ERR_DEVICE_PATH;
 
     NkIsoReader *reader = nk_iso_reader_open(iso_path);
     if (!reader) return NK_ICON_ERR_MISSING;
@@ -200,6 +203,7 @@ NkIconStatus nk_iso_read_bounded_entry(const char *iso_path, const char *rel_pat
         return NK_ICON_ERR_INVALID_PARAM;
     }
     if (cancel && cancel(cancel_user)) return NK_ICON_ERR_CANCELLED;
+    if (nk_platform_path_is_device(iso_path)) return NK_ICON_ERR_DEVICE_PATH;
     NkIsoReader *reader = nk_iso_reader_open(iso_path);
     if (!reader) return NK_ICON_ERR_MISSING;
     uint32_t lba = 0;
@@ -260,6 +264,11 @@ void nk_iso_read_game_art(const char *iso_path, unsigned wanted,
     bool want_background = (wanted & NK_ISO_ART_PICTURE) != 0;
     if (!want_icon && !want_background) return;
 
+    if (nk_platform_path_is_device(iso_path)) {
+        if (want_icon) icon->status = NK_ICON_ERR_DEVICE_PATH;
+        if (want_background) background->status = NK_ICON_ERR_DEVICE_PATH;
+        return;
+    }
     NkIsoReader *reader = nk_iso_reader_open(iso_path);
     if (!reader) {
         if (want_icon) icon->status = NK_ICON_ERR_MISSING;

@@ -669,8 +669,8 @@ class MalformedNegativeCoverageTests(unittest.TestCase):
         self.pos=set(generate_synthetic_corpus())
         self.neg=generate_malformed_corpus()
     def test_malformed_outside_positive(self):
-        for w in self.neg:
-            self.assertNotIn(w,self.pos, f"0x{w:08x} malformed must be outside positive")
+        self.assertTrue(self.neg, "the malformed instruction corpus is empty")
+        self.assertEqual(self.pos.intersection(self.neg), set())
     def test_old_vfim_shape_is_malformed(self):
         from vfpu_synth_gen import _malformed_vfim_old_shape, classify_word_production
         for vd,imm in [(0,0x3F),(32,0x80)]:

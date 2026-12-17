@@ -45,15 +45,15 @@
 #include "gpu_sdl3vk/ge_gpu.h"
 #include "gpu_sdl3vk/ace_smooth.h" /* Ace Mode's in-between frames */
 #include "gpu_sdl3vk/ace_hud.h"    /* ... and the HUD mask and depth they read */
+#include "gpu_sdl3vk/ace_ui.h"     /* Ace Mode's in-game UI: notice, readout, crisp keyboard, dialogs */
 #include "gpu_sdl3vk/fsr1_pass.h"  /* the presentation upscaler (SR_PRESENT_UPSCALE) */
 #include "gpu_sdl3vk/anime4k_pass.h" /* the movie upscaler (SR_MOVIE_UPSCALE) */
+#include "nk_platform.h"           /* the system's Reduce motion, and SR_UI_ROOT in UTF-8 */
+#include "nk_ui_image.h"           /* an achievement toast's badge picture (#1316) */
 #endif
 #if defined(SR_SDL3VK) && !defined(SR_GUI_PRESENT_SELFTEST)
 #include "nk_ui_theme.h"         /* the pause overlay's scrim token */
 #include "overlay/overlay_host.h" /* the pause overlay's pages (C9c) */
-#include "gpu_sdl3vk/ace_ui.h"   /* Ace Mode's in-game UI: notice, readout, crisp keyboard */
-#include "nk_platform.h"         /* the system's Reduce motion, and SR_UI_ROOT in UTF-8 */
-#include "nk_ui_image.h"         /* an achievement toast's badge picture (#1316) */
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_render.h>
 /* The per-user data folder the launcher named (hle_host.c): the player's badge folder is in it. */
@@ -61,6 +61,9 @@ void flash0_user_data_root(char *dst, size_t capacity);
 #endif
 #ifdef SR_GUI_PRESENT_SELFTEST
 #include "overlay/nk_overlay.h"  /* the pause display rows' actions and pacing choices */
+#ifdef SR_SDL3VK
+bool nk_overlay_reduce_motion(const char *choice, bool system);
+#endif
 #endif
 #ifdef _WIN32
 #include <windows.h>
@@ -98,7 +101,8 @@ enum {
  * state it fills (SR_GUI_INPUT_PATH) run against the sdl3vk and runtime stubs in the selftest
  * block at the end of this file; each stub the test does not expect to be called fails it. So do
  * smooth motion's show pass and what gui_present does for Ace Mode after its presents, against a
- * stubbed renderer.
+ * stubbed renderer. Upscaler startup and its registered passes run against the FSR API boundary
+ * too, so a missing refusal callback cannot leave the preset silently selected (#2150).
  * The presenters themselves need guest memory, the scheduler, perf telemetry and the Vulkan
  * backend, so they stay out of that binary: a pacing regression must not depend on a stubbed
  * presenter. */
@@ -147,6 +151,7 @@ static int      s_headless_accept_parsed;
 static int      s_headless_accept_requested;
 static int      s_headless_accept_invalid;
 static int      s_headless_accept_ace;   /* refused: an Ace Mode run (ace.h) */
+static int      s_headless_accept_timing;   /* refused: a timing package is active (ace.h) */
 static int      s_headless_accept_ready;
 static int      s_headless_accept_complete;
 static uint32_t s_headless_accept_target;
@@ -174,6 +179,20 @@ static void sr_gui_boot_event(const char *format, ...) {
     nk_shared_boot_event_vwrite(stderr, timestamp_ns, format, args);
     va_end(args);
 }
+
+#if defined(SR_SDL3VK) || defined(_WIN32)
+/* Shared by startup and gui-present-selftest: assemble the status and write the real event
+ * before any overlay is created. The in-window notice uses the same returned fallback. */
+static NkRenderPath gui_emit_render_path(bool vulkan_asked, bool vulkan_started, bool gpu_ge_asked,
+                                          bool gpu_ge_started, bool vulkan_cpu, uint32_t missing_features) {
+    NkRenderPath path = nk_render_path_from_init(vulkan_asked, vulkan_started, gpu_ge_asked,
+                                                 gpu_ge_started, vulkan_cpu);
+    path.missing_features = path.vulkan ? missing_features : 0u;
+    char line[512];
+    if (nk_render_path_event_format(&path, line, sizeof(line)) > 0) sr_gui_boot_event("%s", line);
+    return path;
+}
+#endif
 #endif /* SR_GUI_INPUT_PATH */
 
 #ifndef SR_GUI_PRESENT_SELFTEST
@@ -188,6 +207,15 @@ static void gui_headless_acceptance_parse(void) {
         fprintf(stderr, "ACE_MODE: the acceptance checkpoint needs an authentic run; refused\n");
         s_headless_accept_invalid = 1;
         s_headless_accept_ace = 1;
+        return;
+    }
+    /* So is a run whose timing package is active (#3946): its game logic is rewritten whether or
+     * not the launch line asks for Ace. The generated startup sets the switch before this is read
+     * (sr_register_all runs before gui_init and the driver's acceptance check). */
+    if (g_timing_package_on) {
+        fprintf(stderr, "TIMING_PACKAGE: the acceptance checkpoint needs an authentic run; refused\n");
+        s_headless_accept_invalid = 1;
+        s_headless_accept_timing = 1;
         return;
     }
     errno = 0;
@@ -391,6 +419,7 @@ static int gui_present_busy(int gpu_action, int cpu_result) {
     return gpu_action == GUI_GPU_NOT_SHOWN || cpu_result == SDL3VK_PRESENT_DISPLAY_BUSY;
 }
 
+#ifndef SR_GUI_DIALOG_RENDER_SELFTEST
 /* ---- Ace Mode's smooth motion: the show pass and what became of its present (ace.h,
  * gpu_sdl3vk/ace_smooth.h) ------------------------------------------------------------------------
  * gui-present-selftest compiles these with the renderer's calls stubbed, so its runs drive this
@@ -601,6 +630,7 @@ static void gui_render_fallback_presented(int accepted) {
         if (nk_render_fallback_event_format(&e, line, sizeof(line)) > 0) sr_gui_boot_event("%s", line);
     }
 }
+#endif /* !SR_GUI_DIALOG_RENDER_SELFTEST */
 #endif
 
 #if defined(SR_SDL3VK) || defined(_WIN32) || defined(SR_GUI_PRESENT_SELFTEST)
@@ -698,6 +728,20 @@ static int render_notice_draw_result(RenderNotice *n, int asked, int drawn, char
     return 1;
 }
 #endif
+#endif
+
+static int s_dialog_ui_unavailable;
+#if defined(SR_SDL3VK) || defined(SR_GUI_PRESENT_SELFTEST)
+/* A presented frame's UI pass asked to draw a message dialog or save list (`asked`) and did or did
+ * not record draws for it (`drawn`, ace_ui_record; #3507). On a failed draw, mark the dialog UI
+ * unavailable so gui_dialog_host answers 0 for later dialogs, and abandon the open dialog at once
+ * so the pad returns to the title and the pause is no longer refused. A successful record is
+ * acknowledged to dialog_ui only after vkQueuePresentKHR succeeds (gui_ace_ui_done). */
+static void gui_dialog_draw_result(int asked, int drawn) {
+    if (!asked || drawn) return;
+    s_dialog_ui_unavailable = 1;
+    sr_dialog_ui_drawn(0);
+}
 #endif
 
 #ifdef SR_SDL3VK
@@ -979,7 +1023,14 @@ static void gdi_notice_end(HDC dc, int client_w, int client_h, int band_h, const
  * gives Cross and Circle (the dialog's key switch is copied from pataport 8c47d59a, Danilo
  * Civati's, with the calls renamed). */
 static void sr_gui_feed_keyboard(void) {
-    sdl3vk_set_text_claim(sr_osk_overlay_active() || sr_dialog_ui_active());
+    /* A system screen keyboard (Android's) leaves the in-window keyboard's OK row and controls
+     * line in view (#4003); a dialog asks for nothing. Read as the claim starts. */
+    if (sr_osk_overlay_active())
+        sdl3vk_set_text_area_rows(OSK_PAINT_OK_ROW_TOP, PSP_H);
+    else
+        sdl3vk_set_text_area_rows(0, 0);
+    sdl3vk_set_text_claim(sr_osk_overlay_active() ? SDL3VK_TEXT_OSK :
+                         sr_dialog_ui_active() ? SDL3VK_TEXT_DIALOG : SDL3VK_TEXT_NONE);
     Sdl3VkKeyEvent ev[32];
     int n = sdl3vk_take_key_events(ev, 32);
     for (int i = 0; i < n; i++) {
@@ -989,7 +1040,8 @@ static void sr_gui_feed_keyboard(void) {
             case SDL3VK_KEY_DOWN:   sr_dialog_ui_key(MSGDIALOG_KEY_DOWN); break;
             case SDL3VK_KEY_LEFT:   sr_dialog_ui_key(MSGDIALOG_KEY_LEFT); break;
             case SDL3VK_KEY_RIGHT:  sr_dialog_ui_key(MSGDIALOG_KEY_RIGHT); break;
-            case SDL3VK_KEY_ENTER:  sr_dialog_ui_key(MSGDIALOG_KEY_SELECT); break;
+            case SDL3VK_KEY_ENTER:
+            case SDL3VK_KEY_DONE:   sr_dialog_ui_key(MSGDIALOG_KEY_SELECT); break;
             case SDL3VK_KEY_ESCAPE: sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL); break;
             case SDL3VK_KEY_TEXT:
                 if (ev[i].codepoint == 'x' || ev[i].codepoint == 'X')
@@ -1002,6 +1054,7 @@ static void sr_gui_feed_keyboard(void) {
             continue;
         }
         switch (ev[i].key) {
+        case SDL3VK_KEY_CASE:      sr_osk_overlay_key(OSK_KEY_CASE); break;
         case SDL3VK_KEY_UP:        sr_osk_overlay_key(OSK_KEY_UP); break;
         case SDL3VK_KEY_DOWN:      sr_osk_overlay_key(OSK_KEY_DOWN); break;
         case SDL3VK_KEY_LEFT:      sr_osk_overlay_key(OSK_KEY_LEFT); break;
@@ -1009,6 +1062,9 @@ static void sr_gui_feed_keyboard(void) {
         case SDL3VK_KEY_ENTER:     sr_osk_overlay_key(OSK_KEY_SELECT); break;
         case SDL3VK_KEY_ESCAPE:    sr_osk_overlay_key(OSK_KEY_CANCEL); break;
         case SDL3VK_KEY_TAB:       sr_osk_overlay_key(OSK_KEY_CONFIRM); break;
+        /* The system screen keyboard's Enter finishes the field (#4003): the guest's OSK gets
+         * the text as if OK were chosen. */
+        case SDL3VK_KEY_DONE:      sr_osk_overlay_key(OSK_KEY_CONFIRM); break;
         case SDL3VK_KEY_BACKSPACE: sr_osk_overlay_key(OSK_KEY_BACKSPACE); break;
         case SDL3VK_KEY_TEXT:      sr_osk_overlay_type(ev[i].codepoint); break;
         default: break;
@@ -1134,8 +1190,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 #if defined(SR_SDL3VK) || defined(_WIN32)
 static void gui_release_presenter(void);
+#endif
+#endif /* !SR_GUI_PRESENT_SELFTEST */
 
-#if defined(SR_SDL3VK) && !defined(SR_GUI_PRESENT_SELFTEST)
+#ifdef SR_SDL3VK
 /* ---- Ace Mode's in-game UI (ace.h, gpu_sdl3vk/ace_ui.h) ---------------------------------------
  * Made once at start in an Ace run that shows any of it, for the render notice (#2151) when
  * one is due, or for the cheats marker (#2639) in a run that applies cheats; an authentic run
@@ -1144,9 +1202,11 @@ static void gui_release_presenter(void);
  * once, and the keyboard keeps today's path; cheats are then refused (gui_cheats_marker_init). */
 #define ACE_NOTICE_NS 3000000000ull              /* the launch notice stays 3 s */
 #define HOST_TOAST_NS 3000000000ull              /* a local host message stays 3 s */
+#ifndef SR_GUI_PRESENT_SELFTEST
 static NkOverlayFonts *s_ace_fonts;
-static AceUi *s_ace_ui;
 static int s_ui_ready;                            /* the UI exists and its pass is registered */
+#endif
+static AceUi *s_ace_ui;
 static int s_ace_ui_ready;                        /* ... and it is Ace Mode's: its features are on */
 static int s_ace_keyboard_now;                    /* this present's keyboard is the UI pass's */
 static uint64_t s_ace_first_frame_ns;             /* the first accepted present: the notice starts */
@@ -1173,6 +1233,9 @@ static char s_host_toast_game_title[NK_GUEST_MEMORY_NOTIFICATION_TITLE_MAX];
 static char s_host_toast_detail[64];
 static NkUiImage s_host_toast_badge;
 static int s_host_toast_has_badge;
+static int s_ui_dialog_asked; /* the in-progress present asked to draw a dialog (#3507) */
+static int s_ui_dialog_drawn; /* ... and ace_ui_record recorded at least one draw for it */
+#ifndef SR_GUI_PRESENT_SELFTEST
 static int s_host_toast_badge_refusal_named;
 static int s_host_toast_worker_missing_named;
 
@@ -1412,12 +1475,17 @@ static bool sr_host_notification(char *out, size_t out_size) {
                                                                out, out_size);
 }
 
+#endif /* !SR_GUI_PRESENT_SELFTEST */
+
 static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     const AceConfig *ace = ace_effective();
     AceUiFrame f;
     AceReadoutView view;
+    NkTouchPadView touch_pad;
     char logic[64];
     uint64_t now = SDL_GetTicksNS();
+    s_ui_dialog_asked = 0;
+    s_ui_dialog_drawn = 0;
     memset(&f, 0, sizeof(f));
     f.pixel_w = (int)p->width;
     f.pixel_h = (int)p->height;
@@ -1499,6 +1567,10 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
         if (!f.reduce_motion && s_host_toast_until_ns - now < 300000000ull)
             f.host_toast_alpha = (float)(s_host_toast_until_ns - now) / 300000000.0f;
     }
+    /* The on-screen touch pad (#4211), in any mode, while fingers reach the game and no
+     * controller is open: drawn from the zones the fingers are pressed by. */
+    if (sdl3vk_touch_pad_view(f.pixel_w, f.pixel_h, &touch_pad)) f.touch_pad = &touch_pad;
+    s_ui_dialog_asked = f.dialog != NULL || f.save_list != NULL;
     if (!ace_ui_frame_wants(&f)) return 0;
     AceUiTarget t;
     memset(&t, 0, sizeof(t));
@@ -1512,11 +1584,14 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     t.image_index = p->image_index;
     t.swapchain_gen = p->swapchain_gen;
     {
-        const int drawn = ace_ui_record(s_ace_ui, &t, &f);
+        int dialog_drawn;
+        const int drawn = ace_ui_record(s_ace_ui, &t, &f, &dialog_drawn);
         char notice_line[256];
         /* A present that asked for the cheats marker and did not get it drawn (the pass, its
          * targets or its vertex data could not be made): the cheats stop (cheats.h). */
         if (f.cheats_marker) sr_cheats_marker_drawn(drawn);
+        /* Keep this frame's dialog result until the presenter reports its disposition. */
+        s_ui_dialog_drawn = dialog_drawn;
         /* The same for the render notice: the run said at start that it is shown, so it says
          * once when a present could not draw it (#2151). */
         if (render_notice_draw_result(&s_render_notice, f.host_notice != NULL, drawn, notice_line,
@@ -1526,6 +1601,31 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     }
 }
 
+static void gui_ace_ui_done(int presented, int terminal) {
+    const int asked = s_ui_dialog_asked;
+    const int drawn = s_ui_dialog_drawn;
+    s_ui_dialog_asked = 0;
+    s_ui_dialog_drawn = 0;
+    if (terminal && sr_dialog_ui_active()) {
+        s_dialog_ui_unavailable = 1;
+        sr_dialog_ui_abandon("the renderer is terminal");
+    } else if (asked && presented) {
+        if (sr_dialog_ui_msg_awaiting_draw()) {
+            /* present_common polls before drawing. Collect events that arrived while drawing
+             * too, then forget the queued dialogue input. SDL quit remains latched for gui_pump. */
+            (void)sdl3vk_poll();
+            Sdl3VkKeyEvent queued[32];
+            while (sdl3vk_take_key_events(queued, 32) == 32) { }
+            (void)sdl3vk_take_pad_pulses();
+        }
+        gui_dialog_draw_result(asked, drawn);
+        if (drawn) sr_dialog_ui_drawn(1);
+    }
+}
+#endif /* SR_SDL3VK */
+
+#ifdef SR_SDL3VK
+#ifndef SR_GUI_PRESENT_SELFTEST
 static void gui_ace_ui_off(const char *why) {
     char reason[200];
     snprintf(reason, sizeof(reason), "the in-game UI is unavailable: %s", why);
@@ -1572,6 +1672,7 @@ static int gui_ui_create(char *error, size_t error_size) {
         return 0;
     }
     sdl3vk_set_ui_pass(gui_ace_ui_pass);
+    sdl3vk_set_ui_done(gui_ace_ui_done);
     s_ui_ready = 1;
     return 1;
 }
@@ -1598,6 +1699,18 @@ static void gui_ace_ui_init(void) {
     ace_confirm(ACE_FEATURE_TEXT);
     ace_confirm(ACE_FEATURE_READOUT);
     ace_confirm(ACE_FEATURE_NOTICE);
+}
+
+/* The on-screen touch pad (#4211) is drawn by the same UI pass, in an authentic run too, where
+ * fingers reach the game (Android). The UI is made here, at start, unless an earlier step made
+ * it, whether or not a controller is open now. A window that cannot make it says so once: the
+ * fingers still press the zones, unseen. */
+static void gui_touch_pad_init(void) {
+    char error[256] = "";
+    if (s_ui_ready || !sdl3vk_touch_routed()) return;
+    if (!gui_ui_create(error, sizeof(error)))
+        fprintf(stderr, "TOUCH_PAD: the on-screen pad cannot be drawn (%s); touch still reaches "
+                        "the game\n", error[0] ? error : "unknown");
 }
 
 /* The cheats marker (cheats.h, #2639) is drawn by the same UI pass, in an authentic run too. The
@@ -1682,6 +1795,7 @@ static void gui_wide_release(void) {
     ge_wide_set_cull(0);
     s_wide_on = 0;
 }
+#endif /* !SR_GUI_PRESENT_SELFTEST */
 
 static unsigned long long s_fsr1_presents;  /* presents the upscaler made, said at shutdown */
 
@@ -1832,6 +1946,11 @@ static void *gui_record_upscale_pass(void *cmd, void *src, int w, int h, int out
  * Anime4K's CNN stages then FSR 1, whatever SR_PRESENT_UPSCALE says. Both are presentation only:
  * the guest's frame, the decoded movie, guest VRAM and captures are untouched. Both are off by
  * default. */
+static void gui_fsr1_record_refused(bool image_limit) {
+    sr_gui_boot_event("%s", nk_fsr1_refusal_event(image_limit ? NK_FSR1_REFUSAL_IMAGE_LIMIT
+                                                           : NK_FSR1_REFUSAL_IMAGE_ALLOCATION));
+}
+
 static void gui_upscale_init(void) {
     const char *value = getenv("SR_PRESENT_UPSCALE");
     int mode = fsr1_parse_mode(value);
@@ -1850,6 +1969,7 @@ static void gui_upscale_init(void) {
     if (mode == 1) {
         bool queue_lacks_compute;
         s_fsr1 = gui_fsr1_make(error, sizeof(error), &queue_lacks_compute);
+        fsr1_set_record_refusal(s_fsr1, gui_fsr1_record_refused);
         if (!s_fsr1) {
             fprintf(stderr, "sdl3vk: FSR 1 upscaling is unavailable (%s); the window scales as before\n",
                     error[0] ? error : "no Vulkan device");
@@ -1914,6 +2034,7 @@ static void gui_upscale_release(void) {
     s_fsr1 = NULL;
 }
 
+#ifndef SR_GUI_PRESENT_SELFTEST
 static void gui_ace_smooth_release(void) {
     if (s_ace_smooth) {
         sdl3vk_set_show_pass(NULL);
@@ -1925,19 +2046,24 @@ static void gui_ace_smooth_release(void) {
 }
 
 static void gui_ace_ui_release(void) {
-    if (s_ui_ready) sdl3vk_set_ui_pass(NULL);
+    if (s_ui_ready) {
+        sdl3vk_set_ui_pass(NULL);
+        sdl3vk_set_ui_done(NULL);
+    }
     gui_host_toast_release();
     s_ui_ready = 0;
     s_ace_ui_ready = 0;
+    s_ui_dialog_asked = 0;
+    s_ui_dialog_drawn = 0;
     ace_ui_destroy(s_ace_ui);
     s_ace_ui = NULL;
     nk_overlay_fonts_destroy(s_ace_fonts);
     s_ace_fonts = NULL;
 }
-#endif
+#endif /* !SR_GUI_PRESENT_SELFTEST */
+#endif /* SR_SDL3VK */
 
-#endif
-
+#ifndef SR_GUI_PRESENT_SELFTEST
 /* Releases what gui_init set up: called by the driver once the scheduler has returned, and at
  * process exit for a run that ends any other way (sceKernelExitGame's exit()). The SR_PERF
  * summary is written first, while the GPU GE it samples still exists; each step clears what it
@@ -1954,13 +2080,9 @@ void gui_shutdown(void) {
  * path than the one asked for. */
 #if defined(SR_SDL3VK) || defined(_WIN32)
 static void gui_report_render_path(bool vulkan_asked, bool vulkan_started, bool gpu_ge_asked,
-                                   bool gpu_ge_started, bool vulkan_cpu) {
-    NkRenderPath path = nk_render_path_from_init(vulkan_asked, vulkan_started, gpu_ge_asked,
-                                                 gpu_ge_started, vulkan_cpu);
-    char line[128];
-    if (nk_render_path_event_format(&path, line, sizeof(line)) > 0) {
-        sr_gui_boot_event("%s", line);
-    }
+                                   bool gpu_ge_started, bool vulkan_cpu, uint32_t missing_features) {
+    NkRenderPath path = gui_emit_render_path(vulkan_asked, vulkan_started, gpu_ge_asked,
+                                              gpu_ge_started, vulkan_cpu, missing_features);
     /* The same fact goes over the picture (#2151). On the Vulkan presenter the UI pass draws it:
      * the UI is made here, at start, unless an Ace run made it already, so no present pays for
      * it. A run that cannot make it says so; the boot event above still carries the fact. */
@@ -2002,6 +2124,10 @@ void gui_init(const char *title) {
     if (g_ace_on) sr_gui_boot_event("BOOT_EVENT phase=ace_mode on=1");
     if (s_headless_accept_requested && s_headless_accept_ace) {
         sr_gui_boot_event("BOOT_EVENT phase=headless_acceptance status=FAIL reason=ace_mode");
+        return;
+    }
+    if (s_headless_accept_requested && s_headless_accept_timing) {
+        sr_gui_boot_event("BOOT_EVENT phase=headless_acceptance status=FAIL reason=timing_package");
         return;
     }
     if (s_headless_accept_requested && s_headless_accept_invalid) {
@@ -2083,6 +2209,10 @@ void gui_init(const char *title) {
                 s_sdl3 = 1;
                 s_last_ns = SDL_GetTicksNS();
                 s_on = 1;
+                /* Every pump the window makes, a present's included, is measured: one the window
+                 * system held (moving or resizing the window) is a pause for the guest (#4335). */
+                sdl3vk_set_pump_observer(sched_host_pump_enter, sched_host_pump_held,
+                                         sched_host_pump_leave);
                 if (s_headless_accept_requested) s_headless_accept_ready = 1;
                 /* The window draws the on-screen keyboard, so no native box is needed; a
                  * presenter that cannot draw keeps the box as the fallback (osk_text_entry.c). */
@@ -2091,6 +2221,7 @@ void gui_init(const char *title) {
                 gui_ace_ui_init();
                 gui_host_toast_init();
                 gui_cheats_marker_init();
+                gui_touch_pad_init();
                 gui_ace_smooth_init();
                 gui_wide_init();   /* after smooth motion, which it steps aside for */
                 gui_upscale_init();
@@ -2109,7 +2240,9 @@ void gui_init(const char *title) {
                      * CPU, which the movie upscaler takes without them. */
                     if (!gpu_ge_started) sr_movie_set_tracking(0);
                     gui_report_render_path(true, true, gpu_ge_asked, gpu_ge_started,
-                                           sdl3vk_uses_cpu());
+                                           sdl3vk_uses_cpu(),
+                                           sdl3vk_missing_features(gpu_ge_asked,
+                                                                   ge_tnl_enabled() != 0));
                     /* Soft shadows (shadow=soft) are made only by the Vulkan GE renderer. */
                     if (!gpu_ge_started && g_ace_on && ace_effective()->shadow)
                         ace_feature_unavailable(ACE_FEATURE_SHADOW, ACE_SOFT_SHADOW_SOFTWARE);
@@ -2217,7 +2350,7 @@ void gui_init(const char *title) {
         IsWindowVisible(s_hwnd), s_hwnd,
         sr_gui_raise_gdi_window, "gdi");
     /* Here when SR_VIDEO=gdi asked for this window, or when Vulkan did not start. */
-    gui_report_render_path(vulkan_asked, false, gpu_ge_asked, false, false);
+    gui_report_render_path(vulkan_asked, false, gpu_ge_asked, false, false, 0u);
     /* This window has no in-game UI pass, so it cannot show the cheats marker (cheats.h). */
     sr_cheats_marker_unavailable("the GDI window has no in-game UI");
 #ifdef SR_SDL3VK
@@ -2253,7 +2386,7 @@ int gui_interactive(void) {
     return 1;
 }
 #endif /* !SR_GUI_PRESENT_SELFTEST */
-#ifdef SR_GUI_INPUT_PATH
+#if defined(SR_GUI_INPUT_PATH) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
 uint32_t gui_buttons(void) { return s_buttons; }
 uint64_t gui_input_poll_ns(void) { return s_input_poll_ns; }
 void gui_analog(uint8_t *lx, uint8_t *ly) { if (lx) *lx = s_lx; if (ly) *ly = s_ly; }
@@ -2501,7 +2634,20 @@ static int display_cpu_source_current(uint32_t fbaddr, int fmt, uint32_t stride)
     return sr_guest_span_readable_current(fbaddr, total_bytes);
 }
 
-#ifdef SR_GUI_INPUT_PATH
+#if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
+static void gui_renderer_lost_check(void);
+
+/* gui_present's end with the SDL3 presenter, after whichever present ran (the GPU's, the CPU's
+ * or none): Ace's pacing step, the render-fallback window, and the stop of a renderer that has
+ * turned terminal (#3741). One step, so the selftest runs the code every flip ends with. */
+static void gui_present_end(int accepted, int display_busy) {
+    gui_ace_presented(accepted, display_busy);
+    gui_render_fallback_presented(accepted);
+    gui_renderer_lost_check();
+}
+#endif
+
+#if defined(SR_GUI_INPUT_PATH) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
 /* The VBLANK after an in-between: its held frame goes to the screen. Nothing of the guest runs
  * and no capture can be armed here, and the VBLANK's timing is the host's present cost, like any
  * other. The present reads the window's events, so, as after every present, they go to the
@@ -2519,6 +2665,7 @@ void gui_ace_vblank(uint32_t vcount) {
     int result = sdl3vk_present_held();
     sync_sdl_input();
     if (result == 0) gui_quit_request();
+    gui_renderer_lost_check();
     /* Shown, or not: a display too busy to take it leaves the frame owed, tried again at the
      * next VBLANK or shown by the next flip (ace.h); a failed present or a closed window gives it
      * up, and it is counted. */
@@ -2727,8 +2874,7 @@ pace:
     if (accepted && s_ace_ui_ready && !s_ace_first_frame_ns) s_ace_first_frame_ns = SDL_GetTicksNS();
 #endif
 #ifdef SR_SDL3VK
-    gui_ace_presented(accepted, gui_present_busy(gpu_action, cpu_result));
-    gui_render_fallback_presented(accepted);
+    gui_present_end(accepted, gui_present_busy(gpu_action, cpu_result));
 #endif
     if (accepted) {
         s_shown_fb.addr = fbaddr;
@@ -2806,12 +2952,15 @@ static int gui_pause_freeze(void) {
     return 1;
 }
 
-/* Composes the base at the swapchain's size: the frozen frame placed where a game frame
- * would be (with the scaling in force), then the scrim over all of it. */
-static int gui_pause_compose_base(int w, int h, SDL_PixelFormat format) {
-    if (!s_pause_base || s_pause_base->w != w || s_pause_base->h != h || s_pause_base->format != format) {
+/* Composes the base at the overlay image's size (cw x ch, the swapchain's w x h or the smaller
+ * canvas the GPU scales up to it, #4621): the frozen frame placed where a game frame would be
+ * on the swapchain (with the scaling in force), then the scrim over all of it. In a smaller
+ * canvas the frame is placed in proportion and filtered linearly, since it is scaled again. */
+static int gui_pause_compose_base(int cw, int ch, SDL_PixelFormat format, int w, int h) {
+    if (!s_pause_base || s_pause_base->w != cw || s_pause_base->h != ch ||
+        s_pause_base->format != format) {
         if (s_pause_base) SDL_DestroySurface(s_pause_base);
-        s_pause_base = SDL_CreateSurface(w, h, format);
+        s_pause_base = SDL_CreateSurface(cw, ch, format);
         if (!s_pause_base) return 0;
     }
     SDL_Renderer *ren = SDL_CreateSoftwareRenderer(s_pause_base);
@@ -2826,10 +2975,16 @@ static int gui_pause_compose_base(int w, int h, SDL_PixelFormat format) {
         if (!tex || !SDL_UpdateTexture(tex, NULL, s_px, PSP_W * 4)) {
             ok = 0;
         } else {
-            Sdl3VkPresentPlan plan = sdl3vk_present_plan(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h, INT32_MAX);
+            Sdl3VkPresentPlan plan = sdl3vk_present_plan_inset(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h,
+                                                               sdl3vk_present_inset(w, h), INT32_MAX);
             if (plan.w > 0 && plan.h > 0) {
-                SDL_FRect dst = { (float)plan.x, (float)plan.y, (float)plan.w, (float)plan.h };
-                SDL_SetTextureScaleMode(tex, plan.nearest ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);
+                const int same = cw == w && ch == h;
+                const float sx = same ? 1.0f : (float)cw / (float)w;
+                const float sy = same ? 1.0f : (float)ch / (float)h;
+                SDL_FRect dst = { (float)plan.x * sx, (float)plan.y * sy, (float)plan.w * sx,
+                                  (float)plan.h * sy };
+                SDL_SetTextureScaleMode(tex, plan.nearest && same ? SDL_SCALEMODE_NEAREST
+                                                                  : SDL_SCALEMODE_LINEAR);
                 SDL_RenderTexture(ren, tex, NULL, &dst);
             }
         }
@@ -3097,13 +3252,19 @@ static void gui_pause_act(NkOverlayAction action) {
     }
 }
 
-/* Draws the overlay image at the swapchain's size: the base, then the pages over it. */
+/* Draws the overlay image for a w x h swapchain: the base, then the pages over it. The pages
+ * are composed on the canvas nk_overlay_canvas_for picks, which the presenter scales up to the
+ * swapchain (#4621); the notice shown without them is composed at the swapchain's size. */
 static int gui_pause_compose(int w, int h, int rgba) {
     SDL_PixelFormat format = rgba ? SDL_PIXELFORMAT_RGBA32 : SDL_PIXELFORMAT_BGRA32;
-    if (!s_pause_surface || s_pause_surface->w != w || s_pause_surface->h != h ||
+    float display_scale = 1.0f, pixels_per_point = 1.0f;
+    (void)sdl3vk_window_scales(&display_scale, &pixels_per_point);
+    NkOverlayCanvas canvas = { w, h, display_scale, 1.0f, 0.0f, 0.0f };
+    if (s_pause_host) canvas = nk_overlay_canvas_for(w, h, display_scale);
+    if (!s_pause_surface || s_pause_surface->w != canvas.w || s_pause_surface->h != canvas.h ||
         s_pause_surface->format != format) {
         gui_pause_free_canvas();
-        s_pause_surface = SDL_CreateSurface(w, h, format);
+        s_pause_surface = SDL_CreateSurface(canvas.w, canvas.h, format);
         s_pause_ren = s_pause_surface ? SDL_CreateSoftwareRenderer(s_pause_surface) : NULL;
         if (!s_pause_ren) {
             gui_pause_free_canvas();
@@ -3112,7 +3273,7 @@ static int gui_pause_compose(int w, int h, int rgba) {
         s_pause_base_dirty = 1;
     }
     if (s_pause_base_dirty) {
-        if (!gui_pause_compose_base(w, h, format)) return 0;
+        if (!gui_pause_compose_base(canvas.w, canvas.h, format, w, h)) return 0;
         s_pause_base_dirty = 0;
     }
     SDL_SetSurfaceBlendMode(s_pause_base, SDL_BLENDMODE_NONE);
@@ -3121,8 +3282,6 @@ static int gui_pause_compose(int w, int h, int rgba) {
         NkOverlayModel model;
         NkOverlayAction action;
         char game_title[SR_WINDOW_TITLE_GAME_MAX + 1];
-        float display_scale = 1.0f, pixels_per_point = 1.0f;
-        (void)sdl3vk_window_scales(&display_scale, &pixels_per_point);
         gui_pause_describe_controls();
         memset(&model, 0, sizeof(model));
         /* The launcher's SR_GAME_TITLE, cleaned as the window caption cleans it. */
@@ -3168,16 +3327,15 @@ static int gui_pause_compose(int w, int h, int rgba) {
         /* The host consumed this frame's events to make its choice, whether or not the frame
          * could then be drawn (overlay_host.h), so the choice is carried out either way: a
          * Resume or Quit chosen on a failed frame is never lost. */
-        bool drawn = nk_overlay_host_draw(s_pause_host, s_pause_ren, display_scale,
-                                          pixels_per_point, &model, &action);
+        bool drawn = nk_overlay_host_draw(s_pause_host, s_pause_ren, canvas.display_scale,
+                                          pixels_per_point * canvas.share, &canvas, &model,
+                                          &action);
         if (drawn) SDL_RenderPresent(s_pause_ren);
         gui_pause_act(action);
         if (!drawn) return 0;
     } else {
         /* No pages: the notice says why and how to resume (#3403). */
         PauseNotice notice;
-        float display_scale = 1.0f, pixels_per_point = 1.0f;
-        (void)sdl3vk_window_scales(&display_scale, &pixels_per_point);
         if (!pause_notice_layout(&notice, w, h, display_scale, s_pause_host_error)) {
             if (!s_pause_notice_unfit_reported) {
                 s_pause_notice_unfit_reported = 1;
@@ -3242,19 +3400,11 @@ int gui_pause_presenter(void) {
 #endif
 }
 
-int gui_pause_busy_reason(void) {
-    if (sr_osk_overlay_active()) return SR_PAUSE_REFUSED_KEYBOARD;
-    if (sr_dialog_ui_active()) return SR_PAUSE_REFUSED_DIALOG;   /* Esc answers the dialog instead */
-#ifdef SR_SDL3VK
-    if (s_sdl3 && sdl3vk_renderer_terminal()) return SR_PAUSE_REFUSED_STOPPING;
-#endif
-    return 0;
-}
-
 void gui_pause_enter(void) {
 #ifdef SR_SDL3VK
     if (!s_sdl3 || s_pause_open) return;
     s_pause_open = 1;
+    sdl3vk_set_play_paused(1);   /* the display may sleep while paused (#3750) */
     gui_render_notice_dismiss();   /* any pause hides the render notice (#2151) */
     s_pause_resume = 0;
     s_pause_dirty = 1;
@@ -3321,7 +3471,7 @@ SrPauseFrame gui_pause_frame(void) {
     if (extent < 0) return SR_PAUSE_FRAME_RESUME;
     if (extent == 0) return SR_PAUSE_FRAME_CONTINUE;
     const void *px = NULL;
-    int pitch = 0;
+    int pitch = 0, pw = 0, ph = 0;
     if (s_pause_dirty) {
         s_pause_dirty = 0;
         if (!gui_pause_compose(w, h, rgba)) {
@@ -3337,8 +3487,10 @@ SrPauseFrame gui_pause_frame(void) {
         if (s_pause_resume) return SR_PAUSE_FRAME_RESUME;
         px = s_pause_surface->pixels;
         pitch = s_pause_surface->pitch;
+        pw = s_pause_surface->w;
+        ph = s_pause_surface->h;
     }
-    int presented = sdl3vk_present_overlay(px, pitch);
+    int presented = sdl3vk_present_overlay_scaled(px, pitch, pw, ph);
     if (presented == 0) return gui_pause_quit();
     if (presented == 2) {
         s_pause_dirty = 1;
@@ -3367,6 +3519,7 @@ void gui_pause_leave(void) {
     nk_overlay_host_close(s_pause_host);
     gui_pause_free_canvas();
     s_pause_open = 0;
+    sdl3vk_set_play_paused(0);
     s_pause_resume = 0;
     s_buttons = sdl3vk_buttons();
     sdl3vk_analog(&s_lx, &s_ly);
@@ -3414,6 +3567,15 @@ static void gui_release_presenter(void) {
 #endif
 #endif /* !SR_GUI_PRESENT_SELFTEST */
 
+int gui_pause_busy_reason(void) {
+    if (sr_osk_overlay_active()) return SR_PAUSE_REFUSED_KEYBOARD;
+    if (sr_dialog_ui_active()) return SR_PAUSE_REFUSED_DIALOG;   /* Esc answers the dialog instead */
+#ifdef SR_SDL3VK
+    if (s_sdl3 && sdl3vk_renderer_terminal()) return SR_PAUSE_REFUSED_STOPPING;
+#endif
+    return 0;
+}
+
 /* SR_WINDOW_HIDDEN, read as sdl3vk.c reads it: the window was made hidden for a headless route. */
 static int gui_window_hidden_env(void) {
     const char *hidden = getenv("SR_WINDOW_HIDDEN");
@@ -3433,6 +3595,40 @@ static int gui_dialog_automation(void) {
     return 0;
 }
 
+#if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
+/* A renderer that has turned terminal (sdl3vk_renderer_terminal: the graphics device was lost,
+ * or presenting could not be recovered) never shows another frame, so the game would go on
+ * running behind a frozen picture (#3741). The first present that finds it so makes it a named
+ * stop: one RENDERER_LOST line, the stop event the player names the run's end by
+ * (player_read_semantic_stop; written with no t_ns, the shape that reader accepts), and then the
+ * orderly quit that closing the window makes (gui_quit_request), so the guest's exit callback is
+ * still notified and the driver returns. The window closes, and the launcher shows the stop as
+ * its "Graphics device lost" card (player_app_set_game_stop_error). The runtime opens no box of
+ * its own: every message box opens through the player's host seam (player_host.c, #3533), and
+ * the lost device leaves the window nothing to draw one with. */
+#define GUI_RENDERER_LOST_BOUNDARY "graphics-device-lost"
+static int s_renderer_lost_stopped;
+
+static void gui_stop_event(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, 0u, format, args);
+    va_end(args);
+}
+
+static void gui_renderer_lost_check(void) {
+    if (s_renderer_lost_stopped || !s_sdl3 || !sdl3vk_renderer_terminal()) return;
+    s_renderer_lost_stopped = 1;
+    fprintf(stderr, "RENDERER_LOST: %s: the renderer is terminal and can show no more frames; "
+                    "the run stops\n", GUI_RENDERER_LOST_BOUNDARY);
+    fflush(stderr);
+    gui_stop_event("BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s",
+                   GUI_RENDERER_LOST_BOUNDARY);
+    gui_quit_request();
+}
+#endif
+
+#ifndef SR_GUI_DIALOG_RENDER_SELFTEST
 /* What gui_dialog_host asks of the presenter: whether the SDL3/Vulkan window is up, and the
  * in-game UI the dialogs are drawn by (made on the first dialog unless the run made it at
  * start). The present selftest supplies its own, so the decision below is the code it runs. */
@@ -3447,7 +3643,7 @@ static int gui_dialog_ui_make(char *error, size_t error_size) {
     return s_stub_dialog_ui_ok;
 }
 #elif defined(SR_SDL3VK)
-static int gui_dialog_presenter_on(void) { return s_sdl3 && s_on; }
+static int gui_dialog_presenter_on(void) { return s_sdl3 && s_on && !sdl3vk_renderer_terminal(); }
 static int gui_dialog_ui_make(char *error, size_t error_size) {
     return s_ui_ready || gui_ui_create(error, error_size);
 }
@@ -3462,9 +3658,8 @@ static int gui_dialog_ui_make(char *error, size_t error_size) {
 
 /* Whether the message dialog and the save list wait on a person (recomp.h; the rule is
  * dialog_ui_wanted). A hidden window, a headless presenter and an automated run answer 0 before
- * anything is made, so their dialogs keep the answer given at once. A window that cannot make
- * the in-game UI says so once, and its dialogs keep that answer too. */
-static int s_dialog_ui_unavailable;
+ * anything is made, so their dialogs keep the answer given at once. Failure to make a wanted
+ * window UI reports a presenter failure for the dialog's fallback. */
 int gui_dialog_host(void) {
     if (!gui_dialog_presenter_on() || s_dialog_ui_unavailable) return 0;
     if (!dialog_ui_wanted(getenv("SR_DIALOG_UI"), gui_interactive(), gui_window_hidden_env(),
@@ -3473,15 +3668,53 @@ int gui_dialog_host(void) {
     char error[256] = "";
     if (!gui_dialog_ui_make(error, sizeof(error))) {
         s_dialog_ui_unavailable = 1;
-        fprintf(stderr, "DIALOG_UI: the message dialog and the save list are not shown in the "
-                        "window: the in-game UI is unavailable (%s); each dialog is answered at "
-                        "once, as in a headless run\n", error[0] ? error : "unknown");
+        char reason[320];
+        snprintf(reason, sizeof(reason), "the in-game UI is unavailable (%s)", error[0] ? error : "unknown");
+        sr_dialog_ui_abandon(reason);
         return 0;
     }
     return 1;
 }
 
-#ifdef SR_GUI_PRESENT_SELFTEST
+#endif /* !SR_GUI_DIALOG_RENDER_SELFTEST */
+
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+/* Synthetic window fixture for the HLE test. Use the same pass, completion and key
+ * routing as the game window, with a fixed font and an already-created presenter. */
+int gui_dialog_render_test_start(const NkUiTextBackend *text) {
+    Sdl3VkInfo vk;
+    char error[128];
+    if (!sdl3vk_get_vk(&vk)) return 0;
+    AceUiInit init = {
+        .get_instance_proc_addr = (PFN_vkGetInstanceProcAddr)vk.get_instance_proc_addr,
+        .instance = (VkInstance)vk.instance, .physical_device = (VkPhysicalDevice)vk.physical,
+        .device = (VkDevice)vk.device, .queue = (VkQueue)vk.queue, .queue_family = vk.queue_family,
+        .frames_in_flight = SDL3VK_PRESENT_FRAMES, .text = text,
+    };
+    s_ace_ui = ace_ui_create(&init, error, sizeof(error));
+    if (!s_ace_ui) {
+        fprintf(stderr, "dialog renderer selftest: %s\n", error);
+        return 0;
+    }
+    s_sdl3 = 1;
+    s_dialog_ui_unavailable = 0;
+    sdl3vk_set_ui_pass(gui_ace_ui_pass);
+    sdl3vk_set_ui_done(gui_ace_ui_done);
+    return 1;
+}
+
+void gui_dialog_render_test_keys(void) {
+    sr_gui_feed_keyboard();
+}
+
+void gui_dialog_render_test_stop(void) {
+    sdl3vk_set_ui_pass(NULL);
+    sdl3vk_set_ui_done(NULL);
+    ace_ui_destroy(s_ace_ui);
+    s_ace_ui = NULL;
+    s_sdl3 = 0;
+}
+#elif defined(SR_GUI_PRESENT_SELFTEST)
 /* A gate, not a debug aid: keep the assertions under release CFLAGS. */
 #undef NDEBUG
 #include <assert.h>
@@ -3891,8 +4124,33 @@ const NkInputProfile *sdl3vk_get_input_profile(void) { return s_stub_profile; }
  * what the test sets. */
 static uint64_t s_stub_now_ns;
 uint64_t sched_host_now_ns(void) { return s_stub_now_ns; }
-void sdl3vk_set_text_claim(int on) { if (on) selftest_unexpected("sdl3vk_set_text_claim(1)"); }
-int sdl3vk_take_key_events(Sdl3VkKeyEvent *out, int max) { (void)out; (void)max; return 0; }
+/* The keyboard hand-off (sr_gui_feed_keyboard): only the test that opens a keyboard or a dialog
+ * expects the claim, queues keys and reads what the keyboard and the dialog were given. */
+static int      s_stub_osk_active;
+static int      s_stub_text_claim_expected;
+static int      s_stub_text_claim;
+static int      s_stub_text_rows[2];
+static Sdl3VkKeyEvent s_stub_keys[8];
+static int      s_stub_key_count;
+static int      s_stub_keys_expected;
+static int      s_stub_osk_keys[8];
+static int      s_stub_osk_key_count;
+static int      s_stub_dialog_keys[8];
+static int      s_stub_dialog_key_count;
+void sdl3vk_set_text_claim(int on) {
+    if (on && !s_stub_text_claim_expected) selftest_unexpected("sdl3vk_set_text_claim(1)");
+    s_stub_text_claim = on != SDL3VK_TEXT_NONE;
+}
+void sdl3vk_set_text_area_rows(int y0, int y1) {
+    s_stub_text_rows[0] = y0;
+    s_stub_text_rows[1] = y1;
+}
+int sdl3vk_take_key_events(Sdl3VkKeyEvent *out, int max) {
+    int n = s_stub_key_count < max ? s_stub_key_count : max;
+    for (int i = 0; i < n; i++) out[i] = s_stub_keys[i];
+    s_stub_key_count = 0;
+    return n;
+}
 /* The presenter's latched pause request, taken once; a request passed on to the scheduler is
  * expected only by the test that sets one. */
 static int s_stub_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
@@ -3904,10 +4162,14 @@ int sdl3vk_take_pause_request(void) {
     s_stub_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
     return request;
 }
-int sr_osk_overlay_active(void) { return 0; }
-int sr_dialog_ui_active(void) { return 0; }
-void sr_dialog_ui_key(MsgDialogKey key) { (void)key; selftest_unexpected("sr_dialog_ui_key"); }
-void sr_osk_overlay_key(OskKey key) { (void)key; selftest_unexpected("sr_osk_overlay_key"); }
+void sr_dialog_ui_key(MsgDialogKey key) {
+    if (!s_stub_keys_expected || s_stub_dialog_key_count == 8) selftest_unexpected("sr_dialog_ui_key");
+    s_stub_dialog_keys[s_stub_dialog_key_count++] = (int)key;
+}
+void sr_osk_overlay_key(OskKey key) {
+    if (!s_stub_keys_expected || s_stub_osk_key_count == 8) selftest_unexpected("sr_osk_overlay_key");
+    s_stub_osk_keys[s_stub_osk_key_count++] = (int)key;
+}
 void sr_osk_overlay_type(uint32_t codepoint) { (void)codepoint; selftest_unexpected("sr_osk_overlay_type"); }
 SrPauseVerdict sched_pause_request(SrPauseSource source) {
     if (!s_stub_sched_pause_expected) selftest_unexpected("sched_pause_request");
@@ -4810,6 +5072,38 @@ void gegpu_color_test_counts(GeGpuColorTestCounts *out) { *out = s_stub_ctest; }
 
 static char s_fallback_events_path[1024];
 
+/* After selftest_render_fallback_rule has set the event file, exercise startup's actual
+ * record assembly and writer. Keeping the CPU fallback must not drop the feature list. */
+static void selftest_render_path_features(void) {
+    const uint32_t missing = (1u << NK_RENDER_FEATURE_SAMPLER_ANISOTROPY) |
+                             (1u << NK_RENDER_FEATURE_FRAGMENT_STORES_ATOMICS);
+    for (int cpu = 0; cpu < 2; ++cpu) {
+        FILE *f = fopen(s_fallback_events_path, "wb");
+        assert(f && fclose(f) == 0);
+        NkRenderPath sent = gui_emit_render_path(true, true, true, true, cpu != 0, missing);
+        NkRenderPath read = {0};
+        char line[512];
+        f = fopen(s_fallback_events_path, "rb");
+        assert(f && fgets(line, sizeof(line), f));
+        assert(fgetc(f) == EOF && fclose(f) == 0);
+        assert(sent.missing_features == missing);
+        assert(strstr(line, "missing_features=samplerAnisotropy,fragmentStoresAndAtomics"));
+        assert(nk_render_path_event_parse(line, &read) && read.missing_features == missing);
+        assert(read.fallback == (cpu ? NK_RENDER_FALLBACK_VULKAN_CPU : NK_RENDER_FALLBACK_NONE));
+    }
+    /* A failed Vulkan start must not publish the failed device's feature list on GDI. */
+    FILE *f = fopen(s_fallback_events_path, "wb");
+    assert(f && fclose(f) == 0);
+    NkRenderPath sent = gui_emit_render_path(true, false, true, false, true, missing);
+    char line[512];
+    f = fopen(s_fallback_events_path, "rb");
+    assert(f && fgets(line, sizeof(line), f));
+    assert(fgetc(f) == EOF && fclose(f) == 0);
+    assert(sent.fallback == NK_RENDER_FALLBACK_GDI_PRESENTER && sent.missing_features == 0u);
+    assert(strstr(line, "missing_features=") == NULL);
+    assert(remove(s_fallback_events_path) == 0);
+}
+
 static void fallback_reset(void) {
     FILE *f = fopen(s_fallback_events_path, "wb");
     assert(f);
@@ -5318,6 +5612,122 @@ static void selftest_dialog_env(const char *name, const char *value) {
 #endif
 }
 
+static int s_stub_msg_active;
+static int s_stub_list_active;
+static unsigned s_stub_dialog_draw_fails;
+static unsigned s_stub_dialog_draw_oks;
+#ifdef SR_SDL3VK
+int sr_osk_overlay_active(void) { return s_stub_osk_active; }
+#else
+int sr_osk_overlay_active(void) { return 0; }
+#endif
+int sr_dialog_ui_active(void) { return s_stub_msg_active || s_stub_list_active; }
+void sr_dialog_ui_abandon(const char *why) {
+    (void)why;
+    s_stub_dialog_draw_fails++;
+    s_stub_msg_active = 0;
+    s_stub_list_active = 0;
+}
+void sr_dialog_ui_drawn(int drawn) {
+    if (drawn) {
+        s_stub_dialog_draw_oks++;
+        return;
+    }
+    sr_dialog_ui_abandon(NULL);
+}
+
+#ifdef SR_SDL3VK
+static MsgDialogOverlay s_stub_msg_view;
+static SaveListOverlay s_stub_list_view;
+static int s_stub_ace_ui_record_result = 1;
+static unsigned s_stub_ace_ui_record_calls;
+static int s_stub_ace_ui_last_had_dialog;
+static int s_stub_ace_ui_last_had_list;
+
+int sr_msgdialog_overlay_active(void) { return s_stub_msg_active; }
+int sr_dialog_ui_msg_awaiting_draw(void) { return 0; }
+int sdl3vk_poll(void) { return 1; }
+uint32_t sdl3vk_take_pad_pulses(void) { return 0u; }
+const MsgDialogOverlay *sr_msgdialog_overlay_view(void) { return &s_stub_msg_view; }
+int sr_savelist_overlay_active(void) { return s_stub_list_active; }
+const SaveListOverlay *sr_savelist_overlay_view(void) { return &s_stub_list_view; }
+const OskOverlay *sr_osk_overlay_view(void) { return NULL; }
+const char *sr_cheats_marker(void) { return NULL; }
+void sr_cheats_marker_drawn(int drawn) { (void)drawn; }
+int sdl3vk_window_scales(float *display_scale, float *pixels_per_point) {
+    if (display_scale) *display_scale = 1.0f;
+    if (pixels_per_point) *pixels_per_point = 1.0f;
+    return 1;
+}
+int sdl3vk_hud_mode(void) { return SDL3VK_HUD_OFF; }
+int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
+    (void)pixel_w;
+    (void)pixel_h;
+    (void)out;
+    return 0;
+}
+const char *sdl3vk_logic_notice_text(char *buf, size_t cap, unsigned rate) {
+    (void)rate;
+    if (buf && cap) buf[0] = '\0';
+    return NULL;
+}
+bool nk_platform_prefers_reduced_motion(void) { return false; }
+bool nk_overlay_reduce_motion(const char *choice, bool system) { (void)choice; return system; }
+int ace_ui_frame_wants(const AceUiFrame *frame) {
+    return frame && (frame->dialog != NULL || frame->save_list != NULL ||
+                     frame->host_notice != NULL || frame->cheats_marker != NULL);
+}
+int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame, int *dialog_drawn) {
+    (void)ui;
+    (void)target;
+    s_stub_ace_ui_record_calls++;
+    s_stub_ace_ui_last_had_dialog = frame && frame->dialog != NULL;
+    s_stub_ace_ui_last_had_list = frame && frame->save_list != NULL;
+    *dialog_drawn = s_stub_ace_ui_record_result;
+    return s_stub_ace_ui_record_result;
+}
+
+/* ---- the system screen keyboard's Enter (#4003): sr_gui_feed_keyboard as the presenter calls
+ * it. With the in-window keyboard open, a physical Enter types the highlighted key (SELECT), and
+ * the screen keyboard's Enter (DONE) and Tab answer with the text (CONFIRM), the same confirm
+ * Start gives, so the guest's OSK gets its text; the keyboard's OK row and controls line are the
+ * rows kept above the screen keyboard. A dialog takes DONE as its select, and asks for no rows. */
+static void selftest_screen_keyboard_enter_finishes(void) {
+    static const int sent[] = { SDL3VK_KEY_ENTER, SDL3VK_KEY_DONE, SDL3VK_KEY_TAB };
+    s_stub_osk_active = 1;
+    s_stub_text_claim_expected = 1;
+    s_stub_keys_expected = 1;
+    s_stub_key_count = 0;
+    for (int i = 0; i < 3; i++) s_stub_keys[s_stub_key_count++] = (Sdl3VkKeyEvent){ sent[i], 0u };
+    s_stub_osk_key_count = s_stub_dialog_key_count = 0;
+    sr_gui_feed_keyboard();
+    assert(s_stub_text_claim == 1);
+    assert(s_stub_text_rows[0] == OSK_PAINT_OK_ROW_TOP && s_stub_text_rows[1] == PSP_H);
+    assert(OSK_PAINT_OK_ROW_TOP > 0 && OSK_PAINT_OK_ROW_TOP < PSP_H);
+    assert(s_stub_osk_key_count == 3 && s_stub_dialog_key_count == 0);
+    assert(s_stub_osk_keys[0] == OSK_KEY_SELECT);
+    assert(s_stub_osk_keys[1] == OSK_KEY_CONFIRM);
+    assert(s_stub_osk_keys[2] == OSK_KEY_CONFIRM);
+
+    s_stub_osk_active = 0;
+    s_stub_msg_active = 1;
+    s_stub_keys[0] = (Sdl3VkKeyEvent){ SDL3VK_KEY_DONE, 0u };
+    s_stub_key_count = 1;
+    s_stub_osk_key_count = s_stub_dialog_key_count = 0;
+    sr_gui_feed_keyboard();
+    assert(s_stub_text_claim == 1);
+    assert(s_stub_text_rows[0] == 0 && s_stub_text_rows[1] == 0);
+    assert(s_stub_osk_key_count == 0 && s_stub_dialog_key_count == 1);
+    assert(s_stub_dialog_keys[0] == MSGDIALOG_KEY_SELECT);
+
+    s_stub_msg_active = 0;
+    sr_gui_feed_keyboard();
+    assert(s_stub_text_claim == 0);
+    s_stub_keys_expected = 0;
+    s_stub_text_claim_expected = 0;
+}
+#endif
+
 static void selftest_dialog_host_wiring(void) {
     static const char *const automation[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
                                               "SR_PAUSE_SCRIPT", "SR_RECORD", "SR_REPLAY" };
@@ -5369,22 +5779,310 @@ static void selftest_dialog_host_wiring(void) {
     selftest_dialog_env("SR_PADSCRIPT", NULL);
     selftest_dialog_env("SR_WINDOW_HIDDEN", NULL);
 
-    /* A window that cannot make the in-game UI answers at once from then on, and asks once. */
+    /* A window that cannot make the in-game UI reports a presenter failure once. Hidden and
+     * automated runs that deliberately skipped construction do not report this failure. */
     {
         const unsigned makes = s_stub_dialog_ui_makes;
+        assert(s_stub_dialog_draw_fails == 0u);
         s_stub_dialog_ui_ok = 0;
-        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes + 1u);
+        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes + 1u &&
+               s_stub_dialog_draw_fails == 1u);
         s_stub_dialog_ui_ok = 1;
-        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes + 1u);
+        assert(gui_dialog_host() == 0 && s_stub_dialog_ui_makes == makes + 1u &&
+               s_stub_dialog_draw_fails == 1u);
     }
     s_dialog_ui_unavailable = 0;
+
+    /* A present that asked for a dialog and failed to draw it (#3507) marks the UI unavailable,
+     * notifies the dialog session, and releases the production pause busy check; a present that
+     * did not ask, or drew it, changes nothing until presentation completes. */
+    s_stub_msg_active = 0;
+    s_stub_list_active = 0;
+    s_stub_dialog_draw_fails = 0u;
+    s_stub_dialog_draw_oks = 0u;
+    assert(gui_pause_busy_reason() == 0);
+    gui_dialog_draw_result(0, 0);
+    assert(gui_dialog_host() == 1 && s_stub_dialog_draw_fails == 0u);
+    gui_dialog_draw_result(1, 1);
+    assert(gui_dialog_host() == 1 && s_stub_dialog_draw_fails == 0u && s_stub_dialog_draw_oks == 0u);
+    s_stub_msg_active = 1;
+    assert(gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG);
+    gui_dialog_draw_result(1, 0);
+    assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 1u &&
+           gui_pause_busy_reason() == 0);
+    s_dialog_ui_unavailable = 0;
+
+#ifdef SR_SDL3VK
+    /* Exercise the production UI pass (gui_ace_ui_pass) and post-present callback
+     * (gui_ace_ui_done) end-to-end against stubbed ace_ui_record, so disconnecting either from
+     * dialog_ui fails this selftest. */
+    {
+        Sdl3VkUiPass pass;
+        memset(&pass, 0, sizeof(pass));
+        pass.width = 480u;
+        pass.height = 272u;
+        s_stub_dialog_draw_fails = 0u;
+        s_stub_dialog_draw_oks = 0u;
+        s_stub_ace_ui_record_calls = 0u;
+
+        /* Recorded draw is not acknowledged until vkQueuePresentKHR succeeds (gui_ace_ui_done(1, 0));
+         * a failed present (gui_ace_ui_done(0, 0)) neither acknowledges nor latches unavailability. */
+        s_stub_msg_active = 1;
+        s_stub_ace_ui_record_result = 1;
+        assert(gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG);
+        assert(gui_ace_ui_pass(&pass) == 1 && s_stub_ace_ui_record_calls == 1u &&
+               s_stub_ace_ui_last_had_dialog && !s_stub_ace_ui_last_had_list);
+        assert(s_stub_dialog_draw_oks == 0u && s_stub_dialog_draw_fails == 0u);
+        gui_ace_ui_done(0, 0);
+        assert(s_stub_dialog_draw_oks == 0u && s_stub_dialog_draw_fails == 0u &&
+               gui_dialog_host() == 1 && gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG);
+
+        assert(gui_ace_ui_pass(&pass) == 1 && s_stub_dialog_draw_oks == 0u);
+        gui_ace_ui_done(1, 0);
+        assert(s_stub_dialog_draw_oks == 1u && s_stub_dialog_draw_fails == 0u &&
+               gui_dialog_host() == 1);
+
+        /* A presented frame that missed the message dialog releases the pad and pause. */
+        s_stub_ace_ui_record_result = 0;
+        assert(gui_ace_ui_pass(&pass) == 0);
+        gui_ace_ui_done(1, 0);
+        assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 1u &&
+               gui_pause_busy_reason() == 0 && s_stub_dialog_draw_oks == 1u);
+
+        /* Same for an open save list. */
+        s_dialog_ui_unavailable = 0;
+        s_stub_list_active = 1;
+        assert(gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG);
+        assert(gui_ace_ui_pass(&pass) == 0 && s_stub_ace_ui_last_had_list);
+        gui_ace_ui_done(1, 0);
+        assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 2u &&
+               gui_pause_busy_reason() == 0);
+        s_dialog_ui_unavailable = 0;
+        s_stub_ace_ui_record_result = 1;
+    }
+#endif
     selftest_dialog_env("SR_WINDOW_HIDDEN", "1");   /* as the gate set it */
 }
+
+#ifdef SR_SDL3VK
+/* Lines of path that are exactly line. */
+static int selftest_count_lines(const char *path, const char *line) {
+    char text[512];
+    int n = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    while (fgets(text, sizeof(text), f)) {
+        if (strcmp(text, line) == 0) n++;
+    }
+    fclose(f);
+    return n;
+}
+
+/* The FSR API boundary for gui_upscale_init and the two callbacks it installs in the
+ * presenter. fsr1-selftest separately runs the real Vulkan allocation/size failure paths;
+ * this stand-in only delivers their callback and checks which GUI instance owns it. */
+struct Fsr1Pass { void (*refused)(bool image_limit); unsigned records; };
+static Fsr1Pass s_stub_fsr[4];
+static unsigned s_stub_fsr_makes;
+static int s_stub_fsr_result;  /* 0 succeeds, 1 reports the image limit, 2 reports allocation */
+static Sdl3VkUpscalePass s_stub_upscale, s_stub_record_upscale;
+
+int sdl3vk_get_vk(Sdl3VkInfo *out) {
+    memset(out, 0, sizeof(*out));
+    out->get_instance_proc_addr = (void *)(uintptr_t)1;
+    out->instance = out->physical = out->device = (void *)(uintptr_t)1;
+    return 1;
+}
+void sdl3vk_set_upscale_pass(Sdl3VkUpscalePass pass) { s_stub_upscale = pass; }
+void sdl3vk_set_record_upscale_pass(Sdl3VkUpscalePass pass) { s_stub_record_upscale = pass; }
+void sr_movie_set_tracking(int on) { (void)on; }
+#if defined(SR_FLIGHT_RECORDER_LINKED) && !defined(SR_FLIGHT_RECORDER_STANDALONE)
+void sr_flight_set_present_upscale(const char *mode) { (void)mode; }
+#endif
+int fsr1_parse_mode(const char *value) {
+    assert(!value || strcmp(value, "off") == 0 || strcmp(value, "fsr1") == 0);
+    return value && strcmp(value, "fsr1") == 0;
+}
+Fsr1Pass *fsr1_create(const Fsr1Init *init, char *error, size_t cap, bool *no_compute) {
+    (void)error; (void)cap;
+    assert(init && init->get_instance_proc_addr && init->instance && init->physical_device &&
+           init->device && s_stub_fsr_makes < sizeof(s_stub_fsr) / sizeof(s_stub_fsr[0]));
+    if (no_compute) *no_compute = false;
+    Fsr1Pass *pass = &s_stub_fsr[s_stub_fsr_makes++];
+    memset(pass, 0, sizeof(*pass));
+    return pass;
+}
+void fsr1_destroy(Fsr1Pass *pass) { if (pass) memset(pass, 0, sizeof(*pass)); }
+void fsr1_set_record_refusal(Fsr1Pass *pass, void (*report)(bool image_limit)) {
+    if (pass) pass->refused = report;
+}
+VkImage fsr1_record(Fsr1Pass *pass, VkCommandBuffer cmd, VkImage src, int w, int h, int out_w,
+                    int out_h, float sharpness) {
+    (void)cmd; (void)sharpness;
+    assert(pass && src && w > 0 && h > 0 && out_w > w && out_h > h);
+    pass->records++;
+    if (!s_stub_fsr_result) return src;
+    if (pass->refused) pass->refused(s_stub_fsr_result == 1);
+    return VK_NULL_HANDLE;
+}
+int anime4k_parse_movie_mode(const char *value) {
+    assert(!value || strcmp(value, "off") == 0 || strcmp(value, "fsr1") == 0);
+    return value && strcmp(value, "fsr1") == 0 ? MOVIE_UPSCALE_FSR1 : MOVIE_UPSCALE_OFF;
+}
+Anime4kPass *anime4k_create(const Anime4kInit *init, char *error, size_t cap) {
+    (void)init; (void)error; (void)cap;
+    selftest_unexpected("anime4k_create");
+    return NULL;
+}
+void anime4k_destroy(Anime4kPass *pass) { assert(!pass); }
+int anime4k_stages_for(int w, int h, int out_w, int out_h) {
+    (void)w; (void)h; (void)out_w; (void)out_h;
+    selftest_unexpected("anime4k_stages_for");
+    return 0;
+}
+VkImage anime4k_record(Anime4kPass *pass, VkCommandBuffer cmd, VkImage src, int w, int h, int stages) {
+    (void)pass; (void)cmd; (void)src; (void)w; (void)h; (void)stages;
+    selftest_unexpected("anime4k_record");
+    return VK_NULL_HANDLE;
+}
+
+static void selftest_upscale_refusal_wiring(const char *self) {
+    static const char limit[] =
+        "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_limit\n";
+    static const char allocation[] =
+        "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_allocation\n";
+    char path[1024];
+    (void)snprintf(path, sizeof(path), "%s.upscale.events", self);
+    (void)remove(path);
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", path);
+    selftest_dialog_env("SR_MOVIE_UPSCALE", NULL);
+    selftest_dialog_env("SR_PRESENT_UPSCALE", NULL);
+    s_stub_fsr_makes = 0u;
+    s_stub_fsr_result = 0;
+
+    /* Off creates no pass and installs no callbacks. The supported window pass also
+     * reports no refusal; it must be the production callback registered during init. */
+    gui_upscale_init();
+    assert(!s_stub_upscale && !s_stub_record_upscale && s_stub_fsr_makes == 0u);
+    assert(selftest_count_lines(path, limit) == 0 && selftest_count_lines(path, allocation) == 0);
+    selftest_dialog_env("SR_PRESENT_UPSCALE", "fsr1");
+    gui_upscale_init();
+    assert(s_stub_fsr_makes == 1u && s_stub_upscale && s_stub_record_upscale);
+    void *src = (void *)(uintptr_t)1;
+    assert(s_stub_upscale(NULL, src, 480, 272, 960, 544, SDL3VK_FRAME_GE, NULL) == src);
+    assert(s_fsr1->records == 1u);
+    assert(selftest_count_lines(path, limit) == 0 && selftest_count_lines(path, allocation) == 0);
+
+    /* Both late failure reasons go through the real registered GUI callback and boot
+     * event writer. Removing fsr1_set_record_refusal from init must fail these checks. */
+    s_stub_fsr_result = 1;
+    assert(!s_stub_upscale(NULL, src, 480, 272, 960, 544, SDL3VK_FRAME_GE, NULL));
+    assert(selftest_count_lines(path, limit) == 1 && selftest_count_lines(path, allocation) == 0);
+    s_stub_fsr_result = 2;
+    assert(!s_stub_upscale(NULL, src, 480, 272, 1000, 566, SDL3VK_FRAME_GE, NULL));
+    assert(selftest_count_lines(path, limit) == 1 && selftest_count_lines(path, allocation) == 1);
+
+    /* Recording has its own pass and reports no window-preset refusal. A later supported
+     * window frame remains usable; the note describes the earlier affected frames. */
+    assert(!s_stub_record_upscale(NULL, src, 480, 272, 960, 544, SDL3VK_FRAME_GE, NULL));
+    assert(s_stub_fsr_makes == 2u && s_fsr1_rec && s_fsr1_rec != s_fsr1 &&
+           s_fsr1_rec->records == 1u && !s_fsr1_rec->refused);
+    assert(selftest_count_lines(path, limit) == 1 && selftest_count_lines(path, allocation) == 1);
+    s_stub_fsr_result = 0;
+    assert(s_stub_upscale(NULL, src, 480, 272, 1200, 680, SDL3VK_FRAME_GE, NULL) == src);
+    gui_upscale_release();
+    assert(!s_stub_upscale && !s_stub_record_upscale && !s_fsr1 && !s_fsr1_rec);
+
+    /* A separately requested movie upscaler never claims that the window preset failed. */
+    selftest_dialog_env("SR_PRESENT_UPSCALE", NULL);
+    selftest_dialog_env("SR_MOVIE_UPSCALE", "fsr1");
+    s_stub_fsr_makes = 0u;
+    gui_upscale_init();
+    assert(!s_fsr1 && s_movie.fsr1 && !s_movie.fsr1->refused);
+    s_stub_fsr_result = 1;
+    assert(!s_stub_upscale(NULL, src, 480, 272, 960, 544, SDL3VK_FRAME_MOVIE, NULL));
+    assert(!s_stub_record_upscale(NULL, src, 480, 272, 960, 544, SDL3VK_FRAME_MOVIE, NULL));
+    assert(s_movie_rec.fsr1 && !s_movie_rec.fsr1->refused);
+    assert(selftest_count_lines(path, limit) == 1 && selftest_count_lines(path, allocation) == 1);
+    gui_upscale_release();
+    selftest_dialog_env("SR_MOVIE_UPSCALE", NULL);
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", NULL);
+    (void)remove(path);
+    printf("gui-present-selftest: FSR refusal wiring OK (off, supported, size, allocation, "
+           "recording, movie)\n");
+}
+
+/* #3741: a renderer that turns terminal (the graphics device was lost) is a named, visible
+ * stop, not a frozen picture over a game that keeps running. The first present that finds it
+ * writes the stop event the player names the run's end by, in the exact shape its reader takes
+ * (no t_ns), and makes the quit request a closed window makes, once. Both presents check: a
+ * flip's (gui_present_end, the end of every gui_present) and Ace's held frame (gui_ace_vblank).
+ * A failed present from a renderer that can still present is not a stop. */
+static void selftest_renderer_lost_is_a_named_stop(const char *self) {
+    static const char stop[] =
+        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=graphics-device-lost\n";
+    char path[1024];
+    (void)snprintf(path, sizeof(path), "%s.lost.events", self);
+    (void)remove(path);
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", path);
+
+    /* A flip, the present every run makes: a failed one from a renderer that can go on (an
+     * out-of-date swapchain) is no stop; the same failed flip with the device lost is. */
+    s_renderer_lost_stopped = 0;
+    s_quit_requested = 0;
+    s_stub_stop_due_calls = 0;
+    s_stub_terminal = 0;
+    gui_present_end(0, 0);
+    assert(!gui_quit_requested());
+    assert(selftest_count_lines(path, stop) == 0);
+    s_stub_terminal = 1;
+    gui_present_end(0, 0);
+    assert(gui_quit_requested());
+    assert(s_stub_stop_due_calls == 1u);
+    assert(selftest_count_lines(path, stop) == 1);
+    /* Once: a later present says nothing more. */
+    gui_present_end(0, 0);
+    gui_renderer_lost_check();
+    assert(selftest_count_lines(path, stop) == 1);
+
+    /* Ace's held frame at the VBLANK: the same rule. */
+    (void)remove(path);
+    s_renderer_lost_stopped = 0;
+    s_quit_requested = 0;
+    s_stub_stop_due_calls = 0;
+    s_stub_terminal = 0;
+    selftest_hold_frame(-1);
+    gui_ace_vblank(1u);
+    assert(!gui_quit_requested());
+    assert(selftest_count_lines(path, stop) == 0);
+    s_stub_terminal = 1;
+    selftest_hold_frame(-1);
+    gui_ace_vblank(1u);
+    assert(gui_quit_requested());
+    assert(s_stub_stop_due_calls == 1u);
+    assert(selftest_count_lines(path, stop) == 1);
+    /* After the quit no held frame is presented, and nothing more is said. */
+    selftest_hold_frame(-2);
+    gui_ace_vblank(1u);
+    assert(selftest_count_lines(path, stop) == 1);
+
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", NULL);
+    (void)remove(path);
+    s_stub_terminal = 0;
+    s_quit_requested = 0;
+    s_stub_held_result = -2;
+    g_ace_on = 0;
+}
+#endif
 
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
 #ifdef SR_SDL3VK
+    if (argc == 2 && strcmp(argv[1], "--upscale-refusal") == 0) {
+        selftest_upscale_refusal_wiring(argv[0]);
+        return 0;
+    }
     selftest_auto_load_host_poll_veto();
 #endif
     s_present_cap = present_cap_from_value(NULL);
@@ -5423,15 +6121,19 @@ int main(int argc, char **argv) {
     selftest_gdi_notice(argv[0]);
 #endif
 #ifdef SR_SDL3VK
+    selftest_upscale_refusal_wiring(argv[0]);
     selftest_display_busy_frames();
     selftest_held_present_passes_a_tap_to_the_game();
     selftest_held_present_window_closed_requests_quit();
+    selftest_renderer_lost_is_a_named_stop(argv[0]);
     selftest_stick_dead_zone_from_profile();
     selftest_busy_display_keeps_real_frames();
     selftest_consecutive_flips_are_not_held();
     selftest_render_fallback_rule(argc, argv);
+    selftest_render_path_features();
     selftest_render_fallback_line();
     selftest_render_notice_pause_request_hides();
+    selftest_screen_keyboard_enter_finishes();
 #endif
     return 0;
 }

@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **560** (declared in `recomp.h`: 475)
-- reach class: emitter-reached 91, production-runtime-only 427, selftest-only 0, address-only 8, none 34
-- provenance class of the home definition: declared-only 1, project_authored_attested 54, upstream_derived 505
+- helpers: **577** (declared in `recomp.h`: 492)
+- reach class: emitter-reached 96, production-runtime-only 438, selftest-only 0, address-only 8, none 35
+- provenance class of the home definition: declared-only 1, project_authored_attested 82, upstream_derived 494
 
 ## Helpers
 
@@ -85,39 +85,40 @@ does not make this file stale. `--details` prints them to stdout.
 | `ge_run_list` | `rt/ge.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived |
 | `ge_run_list_until` | `rt/ge.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived |
 | `ge_scanout_cpu_written` | `rt/ge.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived |
+| `ge_take_signal_dispatches` | `rt/ge.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived |
 | `ge_take_signal_fault` | `rt/ge.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived |
 | `ge_timing_list_clk` | `rt/ge.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived |
 | `ge_timing_run_clk` | `rt/ge.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived |
 | `ge_timing_set_enabled` | `rt/ge.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived |
 | `ge_transition_trace_check` | `rt/ge.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived |
 | `ge_watch_cpu_scanout` | `rt/ge.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived |
-| `gui_ace_vblank` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_analog` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_buttons` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_consume_button_pulses` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_dialog_host` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_guest_memory_channel_install` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_headless_acceptance_complete` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_headless_acceptance_presented_frames` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_headless_acceptance_ready` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_headless_acceptance_requested` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_init` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_input_poll_ns` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_interactive` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_on` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_pad_present` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_pad_pulses_take` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_pause_busy_reason` | `rt/gui.c` | yes | address-only | `rt/gui.c`: upstream_derived |
-| `gui_pause_enter` | `rt/gui.c` | yes | address-only | `rt/gui.c`: upstream_derived |
-| `gui_pause_frame` | `rt/gui.c` | yes | address-only | `rt/gui.c`: upstream_derived |
-| `gui_pause_leave` | `rt/gui.c` | yes | address-only | `rt/gui.c`: upstream_derived |
-| `gui_pause_presenter` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_present` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_pump` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_quit_requested` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_shutdown` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_stick_dead_zone` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
-| `gui_stop_requested` | `rt/gui.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived |
+| `gui_ace_vblank` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_analog` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_buttons` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_consume_button_pulses` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_dialog_host` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_guest_memory_channel_install` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_headless_acceptance_complete` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_headless_acceptance_presented_frames` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_headless_acceptance_ready` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_headless_acceptance_requested` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_init` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_input_poll_ns` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_interactive` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_on` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_pad_present` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_pad_pulses_take` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_pause_busy_reason` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_pause_enter` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | address-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_pause_frame` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | address-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_pause_leave` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | address-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_pause_presenter` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_present` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_pump` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_quit_requested` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_shutdown` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_stick_dead_zone` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_stop_requested` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `nk_ace_load_skip_wait` | `rt/hle_display.c` | yes | emitter-reached (direct) | `rt/hle_display.c`: upstream_derived |
 | `nk_ace_load_update` | `rt/ace.c` | yes | emitter-reached (direct) | `rt/ace.c`: project_authored_attested |
 | `prof_find` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
@@ -170,6 +171,9 @@ does not make this file stale. `--details` prints them to stdout.
 | `sched_guest_stack_overlaps` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_guest_thread_running` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_host_now_ns` | `rt/gui.c`, `rt/sched.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived; `rt/sched.c`: upstream_derived |
+| `sched_host_pump_enter` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
+| `sched_host_pump_held` | `rt/sched.c` | yes | address-only | `rt/sched.c`: upstream_derived |
+| `sched_host_pump_leave` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_host_work_abandon` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_host_work_done` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_host_work_finish` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
@@ -183,7 +187,8 @@ does not make this file stale. `--details` prints them to stdout.
 | `sched_mark_code_pointer_entry` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_module_range_busy` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_note_import_return` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
-| `sched_partition_alloc_high` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
+| `sched_partition_alloc_high` | `rt/sched.c` | yes | none | `rt/sched.c`: upstream_derived |
+| `sched_partition_alloc_high_aligned` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_partition_release_high` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_pause_active` | `rt/sched.c` | yes | none | `rt/sched.c`: upstream_derived |
 | `sched_pause_count` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
@@ -208,6 +213,9 @@ does not make this file stale. `--details` prints them to stdout.
 | `sched_root_uid` | `rt/sched.c` | yes | none | `rt/sched.c`: upstream_derived |
 | `sched_rotate_thread_ready_queue` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_run` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
+| `sched_scanout_batch_clean` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
+| `sched_scanout_invalidate` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
+| `sched_scanout_mark_clean` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_service_kick` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_service_wait` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_servicing_interrupts` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
@@ -284,6 +292,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_aot_return_boundary_begin_at` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_aot_return_boundary_capture_resume` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_aot_return_boundary_capture_return` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `sr_aot_return_boundary_capture_tail_return` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_aot_return_boundary_discard_to_floor` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_aot_return_boundary_encloses_resume` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_aot_return_boundary_end` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
@@ -311,11 +320,14 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_callback_pack_args` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_clamp` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_clz32` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `sr_code_tables_changed` | `rt/guest_interp.c` | yes | production-runtime-only | `rt/guest_interp.c`: project_authored_attested |
 | `sr_compat_fired` | `rt/title_config.c` | yes | emitter-reached (direct) | `rt/title_config.c`: project_authored_attested |
 | `sr_cp0_status_ptr` | `rt/recomp.h` | yes | none | `rt/recomp.h`: upstream_derived |
 | `sr_cpu_for_callbacks` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sr_cpu_link_clear` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_ctrl_live_buttons` | `rt/hle_input.c` | yes | production-runtime-only | `rt/hle_input.c`: upstream_derived |
+| `sr_dcache_all_notify_gpu` | `rt/hle_cache_dma.c` | yes | emitter-reached (direct) | `rt/hle_cache_dma.c`: upstream_derived |
+| `sr_dcache_line_notify_gpu` | `rt/hle_cache_dma.c` | yes | emitter-reached (direct) | `rt/hle_cache_dma.c`: upstream_derived |
 | `sr_display_advance_vcount` | `rt/hle_route.c` | yes | production-runtime-only | `rt/hle_route.c`: upstream_derived |
 | `sr_display_bounds_field` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_display_note_gpu_present` | `rt/hle_display.c` | yes | production-runtime-only | `rt/hle_display.c`: upstream_derived |
@@ -326,6 +338,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_enhancement_register_updates` | `rt/hle_route.c` | yes | emitter-reached (direct) | `rt/hle_route.c`: upstream_derived |
 | `sr_enhancement_update_begin` | `rt/hle_route.c` | yes | emitter-reached (direct) | `rt/hle_route.c`: upstream_derived |
 | `sr_enhancement_update_waits` | `rt/hle_route.c` | yes | production-runtime-only | `rt/hle_route.c`: upstream_derived |
+| `sr_enhancement_wait_skip` | `rt/hle_display.c` | yes | emitter-reached (direct) | `rt/hle_display.c`: upstream_derived |
 | `sr_enhancement_widen_clip_x` | `rt/ge.c` | yes | emitter-reached (direct) | `rt/ge.c`: upstream_derived |
 | `sr_exec_span_overlaps` | `rt/guest_interp.c` | yes | production-runtime-only | `rt/guest_interp.c`: project_authored_attested |
 | `sr_exec_span_owns_fetch` | `rt/guest_interp.c` | yes | production-runtime-only | `rt/guest_interp.c`: project_authored_attested |
@@ -419,6 +432,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_inrange` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_inrange_n` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_isqrt23` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `sr_lite_window_remaining` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_load_segment` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_loaded_base` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_loaded_end` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
@@ -504,11 +518,13 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_resume_validate` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_rsqrt_fixed` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_rsqrt_floor22` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `sr_set_heap_watch` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_sin_fixed` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_sin_quantum` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_sin_truncate_bits` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_size_add_ok` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_size_mul_ok` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
+| `sr_slice_tick` | `rt/recomp.h` | yes | emitter-reached (via `SR_YIELD`, via `SR_YIELD_PARK`) | `rt/recomp.h`: upstream_derived |
 | `sr_sqrt_fixed` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_stack_census_begin` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
 | `sr_stack_census_enter` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
@@ -536,6 +552,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_tail_release_bound` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_thread_dispatch_callbacks` | `rt/hle.c` | yes | production-runtime-only | `rt/hle.c`: upstream_derived |
 | `sr_thread_has_pending_callbacks` | `rt/hle.c` | yes | production-runtime-only | `rt/hle.c`: upstream_derived |
+| `sr_timing_package_activate` | `rt/hle_route.c` | yes | emitter-reached (direct) | `rt/hle_route.c`: upstream_derived |
 | `sr_trace_close` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_trace_open` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_unimplemented` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |

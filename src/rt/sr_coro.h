@@ -34,7 +34,26 @@
 /* Guest AOT CALLs are native C calls (TAIL transfers are drained, not nested), so the
  * scheduler reserves this host stack size for each guest thread. Keep the size in the coroutine contract so runtime
  * stack guards and scheduler tests use the same production value. */
+#ifdef __3DS__
+/* Initial Lite capacity: the 128 KiB dispatch stop plus 256 KiB of call
+ * space. The gu-cube ARM sizing run found a 75,920-byte direct host chain.
+ * The device logger reports workload-specific high water and free space. */
+#ifndef SR_LITE_CORO_STACK_BYTES
+#define SR_LITE_CORO_STACK_BYTES (384u * 1024u)
+#endif
+#define SR_GUEST_CORO_STACK_SIZE ((size_t)SR_LITE_CORO_STACK_BYTES)
+/* Read on the scheduler OS thread. Free/peak values are observations, not
+ * guarantees about deeper future calls. Ignore them before the first sample. */
+typedef struct SrCoro3dsStackStats {
+    size_t guest_budget, guest_peak, guest_min_free, guest_live;
+    unsigned long guest_observations;
+    size_t main_budget, main_peak, main_min_free;
+    unsigned long main_observations;
+} SrCoro3dsStackStats;
+void sr_coro_3ds_stack_stats(SrCoro3dsStackStats *out);
+#else
 #define SR_GUEST_CORO_STACK_SIZE ((size_t)64u << 20)
+#endif
 
 /* POSIX stacks get this much PROT_NONE address space below their usable range (rounded up to
  * the page size), so a frame that overruns the stack faults instead of writing into the next
@@ -80,9 +99,13 @@ int sr_coro_stack_top(uintptr_t *top_out);
  * return to the calling coroutine. A host call that can enter a managed runtime must use it:
  * Android's JVM checks that a JNI call's frame lies within the stack it registered for the
  * thread, and a coroutine's mmap'ed stack does not, so SDL calls that reach Java (event pumping,
- * device polling) raise StackOverflowError from a guest coroutine. fn must not switch
- * coroutines. Called from the main coroutine, or on a backend whose coroutines need no such
- * care (Win32 fibers, ucontext), it calls fn(arg) directly. */
+ * device polling, the text input, window and audio teardown) raise StackOverflowError from a
+ * guest coroutine. SDL does not check for it, so the error stays pending and the next JNI call
+ * the thread makes aborts the process (CheckJNI). fn must not switch coroutines and must
+ * return (no longjmp out of it). A call made from inside fn is already on the thread stack and
+ * runs in place; one made on a coroutine's own stack always switches. Called from the main
+ * coroutine, or on a backend whose coroutines need no such care (Win32 fibers, ucontext), it
+ * calls fn(arg) directly. */
 void sr_coro_call_on_thread_stack(void (*fn)(void *arg), void *arg);
 
 /* 1 when sr_coro_call_on_thread_stack moves a coroutine's call onto the thread stack (the

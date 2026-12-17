@@ -134,6 +134,24 @@ int sr_h264_au_take(int id, int eos, uint64_t *psConsumed, int64_t *pts);
 /* The presentation time of the access unit sr_h264_au_take would hand out next: 1 with *pts
  * (-1 when the unit carries none), 0 when no complete unit is queued. */
 int sr_h264_au_peek_pts(int id, int64_t *pts);
+/* The bytes of a program-stream packet (a pack header, system header or PES packet) whose start
+ * was fed and whose end has not arrived: the demux parses every whole packet as it is fed, so 0
+ * says the fed bytes end at a packet boundary. 0 for an unknown or failed instance. Reads only. */
+uint64_t sr_h264_ps_partial_packet_bytes(int id);
+/* Start a stream that was told it ended over at the bytes fed next, for a movie whose feed goes
+ * on after its end (mpeg.c, #3588). The demux starts over. A decoder asked to drain since it was
+ * created or reset is reset too, and the stream's last SPS and PPS of each id, byte for byte as
+ * the stream gave them, go to it once, ahead of the next unit (after its access unit delimiter);
+ * a decoder never asked to drain goes on as it is. Returns 1 when the parameter sets will be
+ * sent, 0 when the decoder goes on as it is, -1 when sr_h264_can_reopen is 0 or the reset fails.
+ * The caller must have taken every queued unit first (sr_h264_au_peek_pts is 0). */
+int sr_h264_reopen(int id);
+/* 1 when sr_h264_reopen can start the stream over: the instance works, and its decoder was not
+ * asked to drain or the stream has given an SPS and a PPS to send it again. Reads only. */
+int sr_h264_can_reopen(int id);
+/* 1 when the decoder was asked to drain (sr_h264_frame_ex with eos) since it was created or
+ * reset, so sr_h264_reopen resets it. Reads only. */
+int sr_h264_drain_requested(int id);
 int64_t sr_h264_first_audio_pts(int id);
 
 #endif

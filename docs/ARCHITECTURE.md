@@ -123,9 +123,14 @@ flow exits are reported as excluded and keep the result `PARTIAL`, while an
 ordinary unexplained stack delta reports `FAILED`. An unobserved workload reports
 `NOT_OBSERVED`; a balanced workload that misses generated callable entries reports
 `PARTIAL` with `unobserved=N`, so `COMPLETE` requires observing every expected entry.
-A callable body that loads `$sp` owns its exit `$sp`, so the census leaves it unwrapped:
-it is not an expected entry, and the report counts it as `unwrapped=N`, which also keeps
-the result `PARTIAL`.
+A callable body that loads `$sp`, or writes it from two registers (#3576, as in
+`addu sp, sp, v1`; an alloca's `subu sp, sp, v0` is not such a write unless `v0` is known to be
+negative, #3858), owns its exit `$sp`,
+so the census leaves it unwrapped: it is not an expected entry, and the report counts it as
+`unwrapped=N`, which also keeps the result `PARTIAL`. A body that moves `$sp` by a register
+(`addu sp, sp, reg`, or a `subu` of a register known to be negative) keeps the run-time verdict
+described under tail transfers, so its tail
+transfers still carry the restore of an alloca by a negative size.
 These diagnostics are source-owned runtime evidence and make no physical PSP
 correctness claim. The cosimulation harness classifies its source-owned
 `spleak` cell as a positive control and passes only when that cell is the sole observed
@@ -645,6 +650,20 @@ The live Makefile currently uses:
   adding a compressed disc image or a PSN package hashes every byte of it there, five to six
   times faster than at `-O0` on a 1 to 4 GiB file. `CMakeLists.txt` gives that file the same level, and
   `tools/test_build_system_parity.py` checks that the two agree.
+- **The UI units in the player:** the nk_ui sources and the player's screens (`PLAYER_NK_UI_SRCS`) are
+  compiled on their own at `NK_UI_OPT` (`-O2 -ffp-contract=off`, `mk/nk_ui.mk`), in the player, in its
+  UI test builds and in the UI selftests that compare the committed goldens (#4027). The launcher
+  lays out and draws on the CPU, and at `-O0` a frame of its background waves took about twice as
+  long (26 ms against 13 ms for a 480 x 270 frame on a Ryzen 9 5900X). `-ffp-contract=off` stops
+  the compiler joining a multiply and an add into one operation where the target has one (arm64),
+  which would round differently from x86-64. `CMakeLists.txt` sets the same options on the same
+  units and the parity test checks both. The same sources in a title's build keep `$(CFLAGS)`, so
+  `RUNTIME_OPT` and the package build's level still decide there.
+  A profile stamp named after the hash of each program's whole UI compile command (`.player-ui-flags-*`
+  in the build root: the options, the defines, the SDL3_ttf feature and the include paths) makes Make
+  rebuild the UI objects of the player, its UI test and the pseudo-launcher when any of them changes
+  and when it changes back, and the parity test reads the command each build system would run for
+  every one of these units.
 
 The opt-in guest-PC profiler uses an explicit occupied bit, so guest PC `0x00000000` is a valid
 profile key for zero-based images. Its bounded 64-probe lookup reports `lookup_drops` in every
@@ -659,7 +678,13 @@ A package build compiles the runtime at `-O2` and generated code at `-O1` for ev
 on HST and two other titles: `-O1` ran generated guest code 11-33% faster than `-O0` outside the
 GE, and `-O2` was no faster than `-O1` beyond run-to-run noise while taking up to 3.3 times the
 build CPU time. A body too large for its unit compiles alone at `-O0`
-([packaging](RUNTIME_PACKAGING_ARCHITECTURE.md)).
+([packaging](RUNTIME_PACKAGING_ARCHITECTURE.md)). A title bundled in the Android APK
+(`nk_add_title_runtime` in `CMakeLists.txt`) reads the same two levels from `package_cache.py` and
+each unit's fallback from `<game>_recomp_opt.mk`, and compiles generated C with the Makefile's
+`RECOMP_FLAGS`, `-fno-strict-aliasing` included. Both Android title routes compile every object
+with `-fvisibility=hidden` and link with `-Wl,-Bsymbolic`, so calls between generated bodies and
+reads of runtime globals bind inside the library instead of through the PLT and GOT
+(`tools/test_android_build.py` checks a built library).
 Runtime, generated-code, and codegen profile changes have separate content-addressed invalidation
 stamps. C objects emit `-MMD -MP` dependency files so transitive headers participate in freshness.
 The [`Makefile`](../Makefile) is the source of truth for the current optimization split and
@@ -707,6 +732,27 @@ callable target) is a nested native call: the callee's frame lives on the guest 
 until its `jr $ra` returns, so host stack use follows guest call depth. A linking branch whose
 target is its own link (`bal .+8`, which reads the PC) or a frame-releasing continuation is a jump
 that also writes `$ra`, not a call; the analyzer, the frame walk and codegen share that one rule.
+Such a jump to a continuation that is always taken (`bal`, which is `bgezal $zero`, or `bgezall
+$zero`) has no fall-through either (#3585): the words after its delay slot are the data its target
+reads through `$ra`, not code. A plain `bal` also takes this path when its link holds a fixed
+reserved word and a short, straight-line integer veneer proves a computed continuation at a
+fixed offset from the link (#3625). The link word must be readable in the executable ranges
+and rejected by `analyze.reserved_encoding`, the same narrow judgment used for non-code
+withdrawal. An ordinary return link can survive in another register or through untracked
+arithmetic, so a fixed computed destination alone does not justify this additional proof.
+`entry_frame_balance.linked_branch_continuation` follows the link through the branch's delay
+slot and the veneer, latching the `jr` target before its slot. It admits no stack write, memory
+operation or other control transfer. It scans at most sixteen veneer instructions, including
+the terminal `jr`, and checks the `jr` delay slot separately. Load-dependent
+relocations and variable-import patch sites cannot supply fixed words for this proof, including
+the reserved word at the link.
+The raw `ProgramImage` view does not use this additional proof because its patch-site metadata is incomplete.
+The analyzer gives the proven continuation an entry; the veneer and its computed transfer still execute normally.
+The proof does not cover a continuation at the ordinary link. It also refuses a veneer whose
+tracked `$ra` after the `jr` delay slot still names that link once bits 1:0 are cleared, because
+the veneer can call a function that returns there. A target without either proof is called,
+so `PC+8` stays code and a word there that does not decode is still refused by name
+(`entry_frame_balance.linked_branch_is_jump`).
 A pseudo-direct `jal .+8` also reads the PC (#2574). It writes `$ra = PC+8` before executing its
 delay slot, then continues at the link without starting a nested host call. The analyzer keeps
 the next word executable and keeps any independently established entry there. An independently
@@ -746,10 +792,26 @@ drains it:
 - `sr_call_body`, for runtime direct calls;
 - the stack-census and title profile wrappers, for the bodies they wrap.
 
+In the default CPU lane, the specified execution contract for a raw syscall in a non-`$ra`
+`jr` delay slot (#3790) latches and checks the register target, runs the syscall once, then
+records the TAIL. The latched target survives a syscall that changes its register.
+[Synthetic C and LLVM execution tests](../tools/test_codegen_control_effects.py) cover this
+ordering and preservation of the live stack; this is specified behavior, not PSP-measured
+evidence. The LLE lane keeps its existing delay-slot exception path.
+
 Each drained body may record the next transfer, so a loop of tail transfers runs in constant host
 stack. A transfer to a computed target is one dispatch (`dispatch_tail_step`). That dispatch runs
 the direct transfers that follow it and handles the exception and ERET flow they raise. It hands
-only the next computed transfer back to the enclosing drain.
+only the next computed transfer back to the enclosing drain. One computed transfer is a return,
+not a dispatch: a jump onto the resume PC of a live linked call, with `$sp` exactly that call's
+entry `$sp`, as a swapcontext-style switch ends with `jr $a1`. It ends the drain as that call's
+return (`sr_aot_return_boundary_capture_tail_return`), and the call site's end check unwinds the
+frames in between. Only the innermost live call with that resume PC counts, and never past a
+dispatch-owned call or a callback or interrupt floor. A linked call the interpreter makes from a
+TAIL step, or from a run a checked generated site began, is a checked call too, so such a return
+can unwind through it. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load
+of `$sp`, in generated code and in the interpreter alike. A link write replaces any loaded word
+in its destination register before the delay slot can read it.
 
 A callable body's entry-SP restore travels with its transfer, and each drain applies the first
 one recorded in its chain: the value the nested returns used to leave. A computed target still
@@ -760,18 +822,34 @@ restore (#1935). A body whose `$sp` load left its frame, a context switch or a l
 moved the guest out of frames entered before it: its record releases them (`SR_TAIL_RELEASES`),
 bounded by the `$sp` it loaded. A load below where `$sp` was leaves every frame. A load at or
 above the body's entry `$sp` leaves only the frames whose restore is at or below that `$sp`, so an
-alloca free in a piece keeps the restore of the body that handed it the frame. Once a restore is
-void, the first restore recorded after the release is the chain's. A body that leaves that way by
-returning tells the drain that ran it (`sr_tail_note_exit`), and so does a computed step's chain,
-for the enclosing drain and for an interpreted caller's continuation.
+alloca free in a piece keeps the restore of the body that handed it the frame. A write of `$sp`
+from two other registers gets the same verdict as a load. A write that moves `$sp` by a
+register, `addu sp, sp, reg` or `add`, leaves the frame only when it lands at or above the
+body's entry `$sp`, as GCC's `eh_return` epilogue `addu sp, sp, v1` does (#3576), and its
+bound is where it landed; a move down is an alloca by a negative size and keeps the restore.
+An alloca's `subu sp, sp, v0` is not checked: it is an ordinary frame adjustment and keeps the
+restore. A `subu sp, sp, reg` whose register the frame walk knows to hold the same negative
+value on every path, set by `addiu`, `lui` and `ori` or a move, moves `$sp` up as that `addu`
+does, so it is a write of `$sp` from two registers and checked as one; for a move up that verdict
+is the `addu`'s. Under the census it keeps the run-time verdict as that `addu` does, so a partial
+alloca free written that way keeps the restore (#3858). The walk finds those values in a pass of
+its own before it decides any write of `$sp`, so a subu where a path that gives its register
+another value joins one that gives it a negative one is an alloca, whichever path it walks
+first; a subu that is a delay slot and a branch target is decided by both ways in (review
+of #3873). The walk forgets a value at a call and does not follow one through memory, so a subu of
+a value it cannot see stays an alloca. Once a restore is void, the first restore recorded after
+the release is the chain's. A body that leaves that way by returning tells the drain that ran it
+(`sr_tail_note_exit`), and so does a computed step's chain, for the enclosing drain and for an
+interpreted caller's continuation.
 
 The slot is never live across a yield, syscall, dispatch entry or unwind; each of those refuses a
 live transfer with a named `TAIL_TRANSFER_FAULT`.
 
-**What a body owns.** A body owns exactly the words its entry can run. `j`, `jr`, `jalr $zero` and
-the `b` idiom (`beq $zero, $zero`, which the analyzer's CFG also gives no fall-through) end a
-straight line after their delay slot, so the words after it belong to the body only when another
-edge reaches them (#1730). Walking on past `b` used to copy the next function into every body that
+**What a body owns.** A body owns exactly the words its entry can run. `j`, `jr`, `jalr $zero`,
+a statically taken non-linking branch (`beq`/`beql` with equal registers, `blez`/`blezl $zero`,
+or `bgez`/`bgezl $zero`; #3629) and a `bal` that is a jump, not a call (#3585),
+end a straight line after their delay slot, so the words after
+it belong to the body only when another edge reaches them (#1730). Walking on past `b` used to copy the next function into every body that
 reached it: on one compilation disc a module of about 100,000 instructions became 2 GB of C. A
 branch may also land on the delay slot of such a transfer; on that path the slot is an ordinary
 instruction, so the body owns the word after it too, whichever the walk meets first. The emitter
@@ -1145,6 +1223,13 @@ Clock ownership:
   is not PSP suspend and raises no power callback. Losing focus or minimizing the window does
   not pause the guest.
 
+  The launcher and the SDL3/Vulkan presenter share the controller selection rule in
+  `src/core/nk_input_profile.h`. SDL can report a keyboard or TV remote as a gamepad.
+  Keep it usable until a device with at least two axes or one hat opens successfully.
+  A second controller does not displace the first. Both callers scan at startup and
+  after the selected device disconnects. Each owns its SDL handles. Switching from
+  a remote to a controller releases held launcher input and does not pause the game.
+
   In the SDL3/Vulkan window, `Esc`, `F1` or the controller's Guide button asks for the pause,
   and so does losing the open controller (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). On
   Android the system's Back (`SDLK_AC_BACK`) is `Esc`, in the game and in the overlay: the
@@ -1245,11 +1330,12 @@ cannot observe it ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/11
 | Android output pump (`src/core/nk_platform_posix.c`, [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)) | A native thread, Android only, started by `nk_platform_host_startup` | An app process's stdout and stderr go nowhere on Android, so it copies their text, line by line, to the system log and to the run log. It reads no guest memory and writes nothing the guest reads, so a paused guest observes nothing. |
 | Texture-scaling workers (`src/rt/gpu_sdl3vk/tex_scale.c`, [#1273](https://github.com/Jstar269/nakagawa-recomp/issues/1273)) | Two native threads, started at the first scaling job of an Enhanced or Ace run with `texscale` on | They scale a host copy of texels the renderer already decoded and write only a host buffer. The runtime thread takes a finished copy at a later texture lookup, so nothing reaches guest memory except through the GE rendering row below, and a paused guest observes nothing. |
 | RetroAchievements frame service (`src/core/nk_platform_win32.c`, [#1316](https://github.com/Jstar269/nakagawa-recomp/issues/1316)) | A native thread in the player's process, not the runtime's, Windows only, started when a game is launched with achievements on | At each delivered VBLANK the runtime signals it and waits on the runtime thread (`sched_set_vblank_host`) until it answers, so the guest is stopped while it reads the shared guest memory once for that frame through rcheevos. It writes no guest memory. When the player stops serving, the runtime's next VBLANK sees the stop and turns its hook off. |
-| Preemption timer (`src/rt/sched.c`, [#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)) | A native thread, paced runs started by the driver | It sleeps until the earliest timed wait of a thread stronger than the running one runs out, then ends the running slice so the next yield point enters the scheduler. It reads no guest memory and writes only the slice counter, which the runtime thread resets at every switch, so a paused guest observes nothing. The timer's thread and the runtime thread that starts it ask the host for high priority. On Windows that needs no privilege; on Linux it means nice -10, which an ordinary session refuses (and which threads the runtime thread creates later inherit when it is granted). A refusal leaves normal priority and is logged once, with its cause. |
+| Preemption timer (`src/rt/sched.c`, [#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)) | A native thread, paced runs started by the driver | It sleeps until the earliest timed wait of a thread stronger than the running one runs out, then ends the running slice so the next yield point enters the scheduler. It reads no guest memory and writes only the slice counter and `sr_preempt_due`, which the runtime thread resets at every switch, so a paused guest observes nothing. A yield point counts the slice with a plain load and store, not a locked read-modify-write, and also ends it while `sr_preempt_due` is raised, so a count that overwrites the timer's store still ends the slice ([#3983](https://github.com/Jstar269/nakagawa-recomp/issues/3983)). The timer's thread and the runtime thread that starts it ask the host for high priority. On Windows that needs no privilege; on Linux it means nice -10, which an ordinary session refuses (and which threads the runtime thread creates later inherit when it is granted). A refusal leaves normal priority and is logged once, with its cause. |
 | Host worker (`src/rt/sched.c` `sched_host_work_*`, [#2361](https://github.com/Jstar269/nakagawa-recomp/issues/2361)) | A native thread, started at the first item of a paced run | It makes a host call that would block the runtime thread: today a `sceIoRead`'s read of the disc image (`io_disc_fetch_run` in `src/rt/hle_io.c`), into a host buffer. It reads and writes no guest memory. The guest thread that asked waits in the scheduler and copies the bytes itself when its wait ends, so a paused guest, whose threads do not run, takes nothing; the read's results, refusals and position are the same call's as without the worker. Under the turbo and deterministic clocks nothing is handed over. |
 | SDL audio output (`src/rt/audio_sdl3.c`) | SDL's audio device thread consumes the bound channel streams | The guest reads only the queue depth, on its own calls. A pause stashes each queue and puts back exactly that depth on resume. If the stash fails, the device is paused, so nothing is consumed (`audio-selftest`). The device, and with it SDL's device thread, is opened on the runtime thread by the driver once, before the scheduler runs the guest's first instruction ([#2361](https://github.com/Jstar269/nakagawa-recomp/issues/2361)): the open takes 45 to 92 ms, and no guest call waits on it. In a paced run it follows the scheduler thread's priority raise, so the device thread inherits it where the host passes priority on (Linux); the turbo and deterministic clocks raise nothing. The paced clock starts no later than that raise, so the open's time passes on it before the guest's first instruction: guest time, the VBLANK count and the VBLANK episodes owed start 45 to 92 ms in (3 to 5 VBLANKs), where they started near zero and the same time passed at the first audio call. Under the turbo and deterministic clocks no host time reaches the guest. `SR_AUDIO_DISABLED=1`, `SR_AUDIO_BACKEND=null` (or `none`, `0`, `off`), or `SR_HEADLESS=1` without `SR_AUDIO_BACKEND` opens no device. A run without the scheduler opens the device at its first audio call. |
 | Audio dump (`SR_AUDIODUMP`, postmix callback) | SDL's audio device thread | It writes the mixed output to a host WAV file and reads no guest memory. |
 | Audio pull reports (each channel stream's get-callback) | SDL's audio device thread | It reads its stream's queue depth and records the size of the device's pulls and whether the channel has been played dry. It reads no guest memory; its results are host atomics, which the guest's audio calls read as they read the queue depth, and a paused guest makes none. |
+| Window-hold watch (`src/rt/gpu_sdl3vk/sdl3vk.c` `pump_hold_watch`, [#4335](https://github.com/Jstar269/nakagawa-recomp/issues/4335)) | SDL calls it on whichever thread pushes an event; it acts only on the thread that pumps the window's events, the runtime thread, recorded before the watch is added | Inside a pump, where no guest thread runs, it takes this window's live-resize expose as a report that the window system holds the pump (moving or resizing the window): it marks the pump held and stops the audio device. It reads no guest memory. The scheduler takes the hold out of the guest timeline when the pump returns, on the same thread, so the guest resumes where it stood. An event another thread pushes changes nothing (the held-pump watch check of `gpu-capture-selftest`). |
 | Asynchronous file I/O (`sceIoReadAsync` and related calls) | The runtime thread | A request completes in `io_async_dispatch_tick`, which runs at guest syscall entry and counts syscalls, not host time. A paused guest makes no syscalls. |
 | Media decode (ATRAC3+, H.264, MP3) | The runtime thread, inside the guest's decode call | Nothing runs between calls. |
 | GE rendering and readback (`src/rt/gpu_sdl3vk/ge_gpu.c`) | The host GPU | Results reach guest memory only through the read barrier the runtime thread takes before a guest read or a present. Its timing changes when bytes are copied, never what the guest reads. |
@@ -1292,7 +1378,8 @@ the maintained references for exact behavior.
 | `SR_MSGLOG` | present/unset | Bounded message-pipe diagnostics |
 | `PSP_VFPU_TABLES` | path | Override VFPU lookup-table directory |
 | `PSP_ISO` | path | Private ISO path where a route consumes it |
-| `SR_MEMSTICK` | path | Canonical host Memory Stick root shared by ordinary `sceIo*` `ms0:` I/O and savedata (default `memstick/`) |
+| `SR_MEMSTICK` | path | Canonical host Memory Stick root shared by ordinary `sceIo*` `ms0:` I/O and savedata (default `memstick/`). Point it at a folder on the computer, never at a real Memory Stick, an SD card or a network drive |
+| `SR_SAVES_CLAIMS` | path, unset or empty | The saves claims record, `<saves>/.nakagawa-claims/<DISC_ID>.json`, set by the launcher ([#2744](https://github.com/Jstar269/nakagawa-recomp/issues/2744)). The runtime records in it, names only, each savedata game name of a save the game wrote (a write mode that succeeded; never a name it only read, listed or sized) and each file it creates on `ms0:` outside `PSP/SAVEDATA`, rewriting it only when a new name appears (`src/rt/hle_data.c`, `src/core/nk_memstick_layout.h`). Unset or empty records nothing. A newer or damaged record is never replaced, and a failure is one named note on stderr (`SAVES_CLAIMS_NEWER`, `SAVES_CLAIMS_DAMAGED`, `SAVES_CLAIMS_WRITE_FAILED`, ...) that names no path or save; the guest's call returns what it would without the variable |
 | `SR_FSDIR` | path | Legacy flat `fs/` source for one-time read-open import into the unified Memory Stick root (default `fs/`) |
 | `SR_HOST_TIME_ZONE` | `<minutes>,<0\|1>` | The host's standard offset from UTC and whether daylight saving is on now, set by the launcher; adopted as the console's time zone only on the first run, when the registry overlay does not exist yet or is invalid (the invalid file is moved to `system.json.corrupt`), never over an overlay that cannot be read (#1382) |
 | `SR_SYSTEM_REGISTRY` | path | Per-user overlay file of the virtual PSP system registry that `sceRegFlush*` writes (default `registry/system.json` in the per-user data directory) |

@@ -27,13 +27,13 @@ hosted rows come from reading each workflow, because a clone that is never pushe
 | `provenance-attestation.yml`, **Fork provenance check** | Did not exist | | Runs on a fork's pull requests into its default branch, with no secret (below). |
 | `ci-trust-verdict.yml`, **Compute trusted CI verdict** | Fails | It requires **Trusted provenance attestation** to succeed. `VERDICT_READ_TOKEN` is optional; without it the reads use `GITHUB_TOKEN`. | Requires **Fork provenance check** in a fork, everything else unchanged. Advisory unless you add a ruleset (rulesets are not copied). |
 | `ci-trust-verdict.yml`, **Record, carry or withdraw CI-change approval** | Never triggers | It reacts to the `ci-change-approved` label, and a fork has no labels. A pull request that changes CI files fails the verdict with `CI_CHANGE_UNAPPROVED` until someone with write access applies it. | Same; create the label once (`gh label create ci-change-approved`). |
-| `provenance-attestation-merge-group.yml` | Never triggers | It runs only for merge-queue groups, which a fork has only if it sets up a merge queue. If you set one up, this job needs the upstream's secret and fails. | Same. A fork does not need a merge queue. |
+| `provenance-attestation-merge-group.yml` | Starts after each `CI` run; its job is skipped | Its job runs only for merge-queue groups, which a fork has only if it sets up a merge queue. If you set one up, this job needs the upstream's secret and fails. | Same. A fork does not need a merge queue. |
 | `ci.yml`, all jobs (**Classify change** to **CI required**) | Run | GitHub-hosted runners. The self-hosted pool is used only in the upstream (`tools/ci_paths.py`, `SELF_HOSTED_REPOSITORY`), and `NK_SELF_HOSTED_*` variables are unset in a fork. On a pull request that adds a file, **Hygiene and security** (publication safety) and **Public export audit** fail until the path is admitted, as they do upstream. | Same. Once you admit the path in your fork (below), they pass. |
 | `codeql.yml`, **Trusted CodeQL** | Runs on pushes to the default branch | Pull requests are scanned only on `batch/` branches and merge groups, the upstream's landing routes. | Same. |
 | `dependency-review.yml`, `osv-scanner.yml`, `clusterfuzzlite.yml` | Run | No secret or repository condition. | Same. |
 | `pages.yml`, **Deploy to GitHub Pages** | Fails on pushes to the default branch | The fork has GitHub Pages turned off. **Build site** passes. | Same; turn Pages on (**Settings**, **Pages**, source **GitHub Actions**) or ignore the job. |
 | `scorecards.yml` | Off | Scheduled only (manual runs work). | Same. |
-| `provenance-attestation.yml`, **Showcase demo PRXs**, **Candidate binary build and SLSA Build L2** | Manual, from the default branch | Release-candidate jobs. Not run in this measurement. | Same. |
+| `provenance-attestation.yml`, **Showcase demo PRXs (PSPDEV)**, **Candidate binary build and SLSA Build L2** | Manual, from a branch named `main` | Release-candidate jobs. Not run in this measurement. | Same, with a `candidate_sha` input. Two later jobs, **Candidate Linux binary build and SLSA Build L2** and **Staged Linux bundle starts offscreen without system SDL3 (dummy audio, no controller test)**, start the same way. |
 
 ### Local gates
 
@@ -72,10 +72,89 @@ hosted rows come from reading each workflow, because a clone that is never pushe
    binary, a VFPU table, any other binary or a publication rule, which only your own push may change.
    Then follow [After your own push](#after-your-own-push).
 
+## Give your build its own name
+
+A build is Nakagawa Recomp unless you name it. Two build settings rename it, and you set both:
+
+- `APP_NAME` is the display name, such as `Example Port`.
+- `APP_ID` is the application ID, such as `Example.Port` or `io.github.example.Port`.
+
+```powershell
+mingw32-make APP_NAME="Example Port" APP_ID=Example.Port player
+cmake -S . -B build/cmake -DAPP_NAME="Example Port" -DAPP_ID=Example.Port
+```
+
+On Linux, use `make CC=gcc` in place of `mingw32-make`. Pass the same two settings to every `make`
+command of that build. You edit no source file and no test, so merging `upstream/main` does not
+conflict with your name.
+
+A renamed build is a separate application. It installs and runs beside a Nakagawa Recomp install,
+and neither one reads or writes the other's shortcut, taskbar group, settings, games or saves:
+
+| What | Nakagawa Recomp | A build with `APP_NAME="Example Port"`, `APP_ID=Example.Port` |
+| --- | --- | --- |
+| Launcher and game window captions; the Vulkan and OpenXR application names | `Nakagawa Recomp` (Vulkan: `psp_recomp`) | `Example Port` |
+| Product name in the executables' version resource (Task Manager, Properties) | `Nakagawa Recomp` | `Example Port` |
+| Windows application user model ID (taskbar group, shortcuts) | `Nakagawa.Recomp` | `Example.Port` |
+| Linux desktop ID: the `.desktop` entry, its icon, the window's app ID and class | `nakagawa-recomp` | `example-port` |
+| Shortcut name; the installer's name, default folder and uninstall entry | `Nakagawa Recomp` | `Example Port` |
+| Installer identity (Inno Setup `AppId`), which decides what an installer upgrades | fixed | its own, derived from `APP_ID` |
+| Per-user data folder (Windows `%LOCALAPPDATA%`, Linux `$XDG_DATA_HOME`, macOS `Application Support`) | `Nakagawa` | `Example.Port` |
+| Linux cache and state folders | `nakagawa-recomp` | `example-port` |
+| Name the RetroAchievements login is stored under | `NakagawaRecomp/RetroAchievements` | `ExamplePort/RetroAchievements` |
+
+Because the data folder is its own, a renamed build starts with an empty library. It never opens a
+Nakagawa Recomp data folder, and its uninstaller never offers to delete one.
+
+**What keeps the name Nakagawa Recomp.** The About page's credits, the licence notice, the
+copyright line in the version resource and the OpenXR engine name name the upstream in every build.
+Those are credit and licence text, not your application's identity, and the licence asks you to keep
+them. The sentences inside the launcher, the executable and release file names, the update source
+and the Android package are not changed by the two settings either.
+
+**Values that are refused.** The build stops and names the reason; it never falls back to the
+default identity. `APP_NAME` holds ASCII letters, digits, single spaces and `. _ + -`, starts and ends
+with a letter or digit, and is at most 64 characters. `APP_ID` is two or more parts joined by dots,
+each part ASCII letters and digits starting with a letter, at most 64 characters in all.
+
+| Reason | Meaning |
+| --- | --- |
+| `APP_IDENTITY_INCOMPLETE` | Only one of the two settings is set. |
+| `APP_IDENTITY_INVALID_CHARACTER`, `APP_NAME_INVALID_CHARACTER`, `APP_ID_INVALID_CHARACTER` | A character a file name, a registry key or a desktop ID cannot hold. |
+| `APP_NAME_INVALID_SHAPE`, `APP_ID_INVALID_SHAPE` | A leading, trailing or doubled space; an ID with one part, an empty part or a part that starts with a digit. |
+| `APP_NAME_TOO_LONG`, `APP_ID_TOO_LONG` | More than 64 characters. |
+| `APP_NAME_RESERVED`, `APP_ID_RESERVED` | A Windows device name such as `NUL` or `COM1`. |
+| `APP_NAME_IS_UPSTREAM`, `APP_ID_IS_UPSTREAM` | The name or an ID that Nakagawa Recomp itself uses, with a different other half. |
+| `APP_IDENTITY_UNSUPPORTED_TARGET` | An Android build, whose identity is the Gradle project's `applicationId`. |
+| `APP_IDENTITY_UNRESOLVED` | Python could not run the check. |
+
+**Release tools.** `tools/stage_install.py`, `tools/build_installer.py`, `tools/verify_installer.py`
+and `tools/make_app_icon.py` read the same two values from the environment variables `NK_APP_NAME`
+and `NK_APP_ID`. `make` sets them for the commands it runs. When you run a tool yourself, set them
+first, or the tool stages Nakagawa Recomp's shortcut and installer for your program:
+
+```powershell
+$env:NK_APP_NAME = "Example Port"; $env:NK_APP_ID = "Example.Port"
+python tools/stage_install.py --dest "<install folder>" --start-menu-shortcut
+```
+
+`make` reads `APP_NAME` and `APP_ID` from its command line, or from a line you add to the
+`Makefile`, and otherwise `NK_APP_NAME` and `NK_APP_ID` from the environment. It ignores
+environment variables named `APP_NAME` and `APP_ID`, because CI systems set unrelated values under
+those names. The games a renamed player builds on a user's PC get the player's own two values, so a
+game's window joins your application's taskbar group.
+
+The defaults are one block in [`src/core/nk_platform.h`](../src/core/nk_platform.h)
+("The application's identity"), and `python tools/build_profile.py app-identity --name "Example Port"
+--id Example.Port` prints every value a pair gives. A build with neither setting is byte for byte
+the build it was before the settings existed.
+
 ## Become your fork's provenance authority
 
 Every public file has a provenance entry in `assets/public_provenance_ledger.json`, and every new
-file needs an admission before the gates pass. Upstream, admissions come from the maintainer's
+file needs an admission before the gates pass, except a new test that the
+[test-file class rule](../CONTRIBUTING.md#new-test-files) covers: `make contrib-refresh` publishes
+such a test with no record and no admission. Upstream, admissions come from the maintainer's
 private ledger. In your fork, they come from an authority you create once:
 
 ```powershell
@@ -357,7 +436,8 @@ constants in `tools/provenance_mode.py` are changed to its own.
   (section 2), and section 10 defines Authentic, Enhanced and Ace. Enhanced parts are project code in
   the player and runtime (`src/rt/ace.h`, `src/rt/gpu_sdl3vk/ace_ui.h`). Ace adds a title's own
   package, today its 60 FPS game logic package (section 9): draft one with
-  `python tools/enhancement_package.py --draft`, validate it, and build it with
+  `python tools/enhancement_package.py --draft <selected.elf> --title-id <title_id> --out <package.json>`,
+  validate it with `python tools/enhancement_package.py <package.json>`, and build it with
   `python tools/nk_cli.py build-package <DISC_ID> --enhancement-package <package>`.
 - **Title profiles.** Public title manifests live in [`assets/titles/`](../assets/titles/README.md),
   validated by `python tools/title_manifest.py <manifest>`; they hold configuration only, never game
@@ -376,8 +456,9 @@ public issue ([`AGENTS.md`](../AGENTS.md#5-private-and-public-boundaries)).
 
 1. **Add the disc and read its checklist.** Add the `.iso` in the player, or run
    `python tools/nk_cli.py bringup <game.iso> --work-dir <private folder> --report <report.json>`.
-   A valid disc with no profile yet comes in as **EXPERIMENTAL**; its checklist names whatever is
-   missing ([`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md#when-something-is-not-supported-yet)).
+   The player shows a valid disc with no profile yet as **Not tested yet**, and its library card
+   reads **Untested** until its package is ready; the disc's checklist names whatever is missing
+   ([`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md#when-something-is-not-supported-yet)).
 2. **Read the report.** The bring-up builds a package, launches it under a time limit and writes a
    public-safe report. Its `failure_class` names the stage and reason it stopped
    ([`FAILURE_CODES.md`](FAILURE_CODES.md)). When the game installs code at run time, `--capture-rounds`
@@ -386,7 +467,7 @@ public issue ([`AGENTS.md`](../AGENTS.md#5-private-and-public-boundaries)).
    ([`DEBUGGING.md`](DEBUGGING.md#the-hle-lines-on-stderr)):
    - `HLE: unimplemented nid 0x<nid> (<name>)` means the game called an import with no handler; the
      next line names where to add one in `src/rt/hle.c`.
-   - `UNSUPPORTED_IMPORT: <name> <detail>; the run stops here (#308)` is an unmodelled stop: a handler
+   - `UNSUPPORTED_IMPORT: <name> <detail>; the run stops here (#<issue>)` is an unmodelled stop: a handler
      met a case the runtime does not model. The run exits with code 7 and the player shows an
      `unsupported-import-<name>` card. Model the case; never work around the stop.
    - `controlled refusal`, `compatibility exception` and `unverified` lines say how far to trust what
@@ -418,4 +499,7 @@ public issue ([`AGENTS.md`](../AGENTS.md#5-private-and-public-boundaries)).
    over: the upstream maintainer admits paths in the upstream's own authority, and **Trusted provenance
    attestation** stays red until then. That is expected. Do not include your fork's
    `assets/public_source_profile.json`, `assets/public_provenance_ledger.json` or `PUBLIC_EXPORT.json`
-   changes for new paths; for edits to existing files, `make contrib-refresh` is enough.
+   changes for new paths; for edits to existing files, `make contrib-refresh` is enough. A new test
+   that the [test-file class rule](../CONTRIBUTING.md#new-test-files) covers is the exception: run
+   `make contrib-refresh` on the branch, which adds it to those files, and the attestation passes
+   with no admission.

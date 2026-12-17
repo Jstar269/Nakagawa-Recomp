@@ -6,16 +6,21 @@ for open work. Private run notes and legal review documents are kept outside thi
 public repository on purpose, while pages clearly marked as historical stay here
 as a record.
 
+> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.0.4`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.0.4/docs).
+
 ## For players
 
 Start here if you want to play or try the project rather than change it:
 
 - [`../README.md`](../README.md): what the project is, the download and the quick start.
+- [`FIRST_GAME.md`](FIRST_GAME.md): your first game on Windows, from the download to your saves.
 - [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md): playing a game you own.
 - [`COMPATIBILITY.md`](COMPATIBILITY.md): which games work.
-- [`RELEASE_NOTES_v0.0.3.md`](RELEASE_NOTES_v0.0.3.md): what the current release does, and how to check the download.
+- [`RELEASE_NOTES_v0.0.4.md`](RELEASE_NOTES_v0.0.4.md): what the current release does, and how to check the download.
 - [`SETUP.md`](SETUP.md#windows-host-pitfalls): troubleshooting on Windows.
 - [`SHOWCASE.md`](SHOWCASE.md): the two demo programs.
+- [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#10-play-modes-authentic-enhanced-and-ace): the three play
+  modes, Authentic, Enhanced and Ace, and how their parts are enabled.
 - [`../ACCESSIBILITY.md`](../ACCESSIBILITY.md): what the player supports for accessibility, and how to report a barrier.
 - [`../.github/SUPPORT.md`](../.github/SUPPORT.md): where to take a question, including
   [GitHub Discussions](https://github.com/Jstar269/nakagawa-recomp/discussions).
@@ -27,7 +32,7 @@ Each row is something you are about to do. Find yours and read what it points to
 | When you are about to | Read |
 | --- | --- |
 | Get the project building at all | [`README.md`](../README.md), [`SETUP.md`](SETUP.md), [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md), [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md) |
-| Play a game you own in the native player | [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md) |
+| Play a game you own in the native player | [`FIRST_GAME.md`](FIRST_GAME.md) (the first-time walkthrough on Windows), then [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md) |
 | Run the source-owned showcase demos right now | [`SHOWCASE.md`](SHOWCASE.md) |
 | Check title and subsystem compatibility | [`COMPATIBILITY.md`](COMPATIBILITY.md) |
 | Audit user-supplied parser limits and hostile-input evidence | [`PARSER_SAFETY_INVENTORY.json`](PARSER_SAFETY_INVENTORY.json) — per-boundary evidence for #319; an inventory is not issue completion |
@@ -39,7 +44,7 @@ Each row is something you are about to do. Find yours and read what it points to
 | Find your way around the code for the first time | [`CODE_TOUR.md`](CODE_TOUR.md) — one game from disc image to a frame on screen, file by file |
 | Change runtime, codegen, or the two-phase build | [`ARCHITECTURE.md`](ARCHITECTURE.md) |
 | Pick up work, or check whether something is already known | [`STATUS.md`](STATUS.md) (live GitHub Issues win) |
-| Check what may be committed (game titles and disc IDs yes; game data, keys and firmware no) or how firmware and the user's own console files are handled | [`../AGENTS.md`](../AGENTS.md) — Hard limits and section 5; [`SETUP.md`](SETUP.md#system-fonts) for the user-supplied fonts |
+| Check what may be committed (game titles and disc IDs yes; game data, keys and firmware no) or how firmware and the user's own console files are handled | [`../AGENTS.md`](../AGENTS.md) — Hard limits and section 5; [`SETUP.md`](SETUP.md#system-fonts) for the user-supplied fonts and [`SETUP.md`](SETUP.md#your-own-firmware) for the user's own firmware |
 | Reopen a design choice that looks settled | [`decisions/README.md`](decisions/README.md) — one-page records of decisions already made, with their reasons |
 | **Add a tracked file that did not exist before** | [`PROVENANCE_MERGE_GATE.md`](PROVENANCE_MERGE_GATE.md) — a new implementation path needs its *own* record; blanket records such as `tools/*` are deliberately inert and will not cover it |
 | **Change a `*_posix.c` / `*_win32.c` pair, or code behind a `!_WIN32` guard** | [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md) — hosted CI compiles the POSIX backend on Linux; a Windows-green change can still fail there |
@@ -72,12 +77,14 @@ Each row is something you are about to do. Find yours and read what it points to
   records the schema history.
 - [`DEBUGGING.md`](DEBUGGING.md) — diagnostics and safe local troubleshooting.
 - [`PORTING.md`](PORTING.md) — generic title-manifest/code-generation boundaries.
+- [`PLATFORMS.md`](PLATFORMS.md) covers platform support tiers, the host contract and how to add a target.
 - [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md) — portability plan.
 - [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md) — Linux/WSL development commands and gate inventory (issue #306).
 - [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md) — building and running the Android app (issue #360).
 - [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md) — authentic-vs-enhanced
   boundary, declarative frame-rate rescale packages, fail-closed stock-digest verification,
-  and separate AOT cache epochs.
+  and separate AOT cache epochs. It also defines the three play modes (Authentic, Enhanced and Ace) and how their
+  parts are enabled.
 - [`STATIC_VERIFY.md`](STATIC_VERIFY.md) — oracle-free verification and blocked
   external-input gates.
 - [`LLVM_BACKEND.md`](LLVM_BACKEND.md) — the opt-in LLVM IR code generation backend (#330):
@@ -131,8 +138,15 @@ a target and what isn't built yet.
 - [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md) — scope, packaging and qualification
   guide for each release. Creating a tag or release needs the maintainer's
   explicit authorization in the current turn (`AGENTS.md` section 3).
+- [`RELEASE_NOTES_v0.1.0.md`](RELEASE_NOTES_v0.1.0.md) — draft notes for v0.1.0, which is not released;
+  the player stability policy entry is written, and the full release notes are tracked in
+  [#2752](https://github.com/Jstar269/Nakagawa-Recomp/issues/2752).
+- [`RELEASE_EVIDENCE_v0.1.0.md`](RELEASE_EVIDENCE_v0.1.0.md) — an unfilled DRAFT form for the evidence the v0.1.0
+  release must publish (files tested, computer, route, measured quantities); it claims no result.
+- [`RELEASE_NOTES_v0.0.4.md`](RELEASE_NOTES_v0.0.4.md) — the notes of the
+  v0.0.4 release, the latest. `main` is the development version, toward v0.1.0.
 - [`RELEASE_NOTES_v0.0.3.md`](RELEASE_NOTES_v0.0.3.md) — the notes of the
-  v0.0.3 release, the latest. `main` is the development version, `0.1.0-dev`, toward v0.1.0.
+  v0.0.3 release, kept as released.
 - [`RELEASE_NOTES_v0.0.2.md`](RELEASE_NOTES_v0.0.2.md) — the notes of the
   v0.0.2 release, kept as released.
 - [`RELEASE_NOTES_v0.0.1.md`](RELEASE_NOTES_v0.0.1.md) — the notes of the
@@ -215,6 +229,7 @@ Every substantial document carries one status.
 | `CODE_TOUR.md` | CURRENT | Newcomer route through the code, disc image to frame on screen (source remains authoritative) |
 | `ARCHIVE_VFS.md` | CURRENT | Read-only archive-backed VFS: XB mounts, member lookup and loose-content routes (#298) |
 | `SETUP.md` | CURRENT | Supported toolchain; declared authority for setup claims, including the optional local symbol reference (`FindSymbol`) |
+| `FIRST_GAME.md` | CURRENT | User guide: your first game on Windows, from the download to your saves |
 | `YOUR_OWN_GAMES.md` | CURRENT | User guide: own-game input, unencrypted files, ownership and current limits |
 | `COMPATIBILITY.md` | CURRENT | Per-title and subsystem compatibility states and semantic boundaries |
 | `STATUS.md` | CURRENT | Project status summary: live work areas, execution-contract state and evidence boundary; live GitHub Issues win |
@@ -236,10 +251,11 @@ Every substantial document carries one status.
 | `FAILURE_CODES.md` | CURRENT | Failure-code taxonomy: every emitted code by stage; `assets/failure_codes.json` is its machine-readable form |
 | `PORTING.md` | CURRENT | Title-manifest/codegen boundaries; second-title readiness record |
 | `TITLE_CODEGEN_PLAN.md` | CURRENT | Manifest-to-build ownership chain |
+| `PLATFORMS.md` | CURRENT | Platform support tiers, host contract and bring-up order |
 | `PLATFORM_PORTABILITY.md` | CURRENT | Portability plan; host-neutral gate is not platform support |
 | `LINUX_DEVELOPMENT.md` | CURRENT | Linux/WSL dev commands and gate inventory (issue #306) |
 | `ANDROID_DEVELOPMENT.md` | CURRENT | Android build, emulator run and status (issue #360) |
-| `ENHANCEMENT_CONTRACT.md` | CURRENT | Enhancement contract, package validator, and declarative 60 Hz frame-rate rescale AOT epoch |
+| `ENHANCEMENT_CONTRACT.md` | CURRENT | Enhancement contract, package validator, and declarative 60 Hz frame-rate rescale AOT epoch; the three play modes |
 | `STATIC_VERIFY.md` | CURRENT | Oracle-free verification and blocked external-input gates |
 | `LLVM_BACKEND.md` | CURRENT | Opt-in LLVM IR backend (#330): design, first-stage scope, verification and the in-process stage |
 | `COMPILER_COMPARISON.md` | CURRENT | GCC/Clang and default/lld experiment results; correctness veto governs performance reporting (#317) |
@@ -260,7 +276,10 @@ Every substantial document carries one status.
 | `NATIVE_UI_REGRESSION_MATRIX.md` | CURRENT | Authoritative capability disposition table plus the native slice functional checklist |
 | `NATIVE_PLAYER_IMPLEMENTATION_PROGRESS.md` | CURRENT | Native player implementation narrative and launch-path evidence; per-capability status is maintained in `NATIVE_UI_REGRESSION_MATRIX.md` |
 | `PREVIEW_RELEASE.md` | CURRENT | Release scope and qualification guide; tags and releases are maintainer-only |
-| `RELEASE_NOTES_v0.0.3.md` | CURRENT | Notes of the v0.0.3 release |
+| `RELEASE_NOTES_v0.1.0.md` | DRAFT | Unreleased v0.1.0 notes: player stability policy; full release notes tracked in #2752 |
+| `RELEASE_EVIDENCE_v0.1.0.md` | DRAFT | Unfilled form for the v0.1.0 release evidence; claims no result |
+| `RELEASE_NOTES_v0.0.4.md` | CURRENT | Notes of the v0.0.4 release |
+| `RELEASE_NOTES_v0.0.3.md` | HISTORICAL | Notes of the v0.0.3 release, kept as released |
 | `RELEASE_NOTES_v0.0.2.md` | HISTORICAL | Notes of the v0.0.2 release, kept as released |
 | `RELEASE_NOTES_v0.0.1.md` | HISTORICAL | Notes of the v0.0.1 release, kept as released |
 | `RELEASE_SIGNING.md` | CURRENT | Update-signing key procedure (minisign, offline) and what the player checks before an update download |

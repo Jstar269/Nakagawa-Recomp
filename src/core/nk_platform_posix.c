@@ -461,7 +461,8 @@ bool nk_platform_mkdir_p_private(const char *dir_path) {
 
 FILE *nk_platform_fopen_private(const char *path, const char *mode) {
     if (!path || !mode || mode[0] != 'w' || strchr(mode, '+') != NULL) return NULL;
-    int flags = O_WRONLY | O_CREAT | O_TRUNC;
+    bool exclusive = strchr(mode, 'x') != NULL;
+    int flags = O_WRONLY | O_CREAT | (exclusive ? O_EXCL : O_TRUNC);
 #ifdef O_CLOEXEC
     flags |= O_CLOEXEC;
 #endif
@@ -470,7 +471,8 @@ FILE *nk_platform_fopen_private(const char *path, const char *mode) {
 #endif
     int fd = open(path, flags, 0600);
     if (fd < 0) return NULL;
-    FILE *file = fdopen(fd, mode);
+    /* The descriptor already carries O_EXCL, so fdopen gets the mode without its 'x'. */
+    FILE *file = fdopen(fd, "wb");
     if (!file) close(fd);
     return file;
 }
@@ -588,10 +590,18 @@ bool nk_platform_guest_memory_channel_read_notification(NkGuestMemoryChannel *ch
     return false;
 }
 
+static long long posix_elapsed_ms(const struct timespec *start) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)(now.tv_sec - start->tv_sec) * 1000LL +
+           (now.tv_nsec - start->tv_nsec) / 1000000L;
+}
+
 bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned timeout_ms) {
     if (!lock) return false;
     memset(lock, 0, sizeof(*lock));
     lock->fd = -1;
+    lock->failure = NK_FILE_LOCK_IO;
     if (!path || !*path) return false;
     int flags = O_RDWR | O_CREAT;
 #ifdef O_CLOEXEC
@@ -620,18 +630,21 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
                 flock(fd, LOCK_UN);
                 close(fd);
                 fd = -1;
+                /* Another holder removed or replaced the file while this one waited: the lock
+                   was in use for the whole wait, not a file that cannot be locked. */
+                if (posix_elapsed_ms(&start) >= (long long)timeout_ms) {
+                    lock->failure = NK_FILE_LOCK_HELD;
+                    return false;
+                }
                 continue;
             }
             break;
         }
         int error = errno;
         if (error == EINTR) continue;
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long long elapsed_ms = (long long)(now.tv_sec - start.tv_sec) * 1000LL +
-                               (now.tv_nsec - start.tv_nsec) / 1000000L;
-        if (error != EWOULDBLOCK || elapsed_ms >= (long long)timeout_ms) {
+        if (error != EWOULDBLOCK || posix_elapsed_ms(&start) >= (long long)timeout_ms) {
             close(fd);
+            if (error == EWOULDBLOCK) lock->failure = NK_FILE_LOCK_HELD;
             return false;
         }
         struct timespec pause = {0, 50L * 1000000L};
@@ -639,6 +652,7 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
     }
     lock->fd = fd;
     lock->held = true;
+    lock->failure = NK_FILE_LOCK_OK;
     return true;
 }
 
@@ -658,6 +672,14 @@ void nk_platform_single_instance_release(NkSingleInstance *instance) {
 void nk_platform_file_lock_release(NkFileLock *lock) {
     if (!lock || !lock->held) return;
     flock(lock->fd, LOCK_UN);
+    close(lock->fd);
+    lock->fd = -1;
+    lock->held = false;
+}
+
+/* No LOCK_UN: a child that inherited the description keeps the flock until it exits. */
+void nk_platform_file_lock_drop(NkFileLock *lock) {
+    if (!lock || !lock->held) return;
     close(lock->fd);
     lock->fd = -1;
     lock->held = false;
@@ -707,22 +729,22 @@ static bool resolve_old_layout_path(NkPathType type, char *out_path, size_t max_
     int written = 0;
     switch (type) {
         case NK_PATH_CONFIG:
-            written = snprintf(out_path, max_len, "%s/Library/Application Support/NakagawaRecomp/config", home);
+            written = snprintf(out_path, max_len, "%s/Library/Application Support/" NK_APP_COMPACT_ID "/config", home);
             break;
         case NK_PATH_DATA:
-            written = snprintf(out_path, max_len, "%s/Library/Application Support/NakagawaRecomp/data", home);
+            written = snprintf(out_path, max_len, "%s/Library/Application Support/" NK_APP_COMPACT_ID "/data", home);
             break;
         case NK_PATH_CACHE:
-            written = snprintf(out_path, max_len, "%s/Library/Caches/NakagawaRecomp", home);
+            written = snprintf(out_path, max_len, "%s/Library/Caches/" NK_APP_COMPACT_ID, home);
             break;
         case NK_PATH_LOGS:
-            written = snprintf(out_path, max_len, "%s/Library/Logs/NakagawaRecomp", home);
+            written = snprintf(out_path, max_len, "%s/Library/Logs/" NK_APP_COMPACT_ID, home);
             break;
         case NK_PATH_SAVES:
-            written = snprintf(out_path, max_len, "%s/Library/Application Support/NakagawaRecomp/saves", home);
+            written = snprintf(out_path, max_len, "%s/Library/Application Support/" NK_APP_COMPACT_ID "/saves", home);
             break;
         default:
-            written = snprintf(out_path, max_len, "%s/Library/Application Support/NakagawaRecomp", home);
+            written = snprintf(out_path, max_len, "%s/Library/Application Support/" NK_APP_COMPACT_ID, home);
             break;
     }
 #else
@@ -734,41 +756,41 @@ static bool resolve_old_layout_path(NkPathType type, char *out_path, size_t max_
         case NK_PATH_CONFIG:
             env_val = getenv("XDG_CONFIG_HOME");
             if (env_val && *env_val) {
-                written = snprintf(out_path, max_len, "%s/nakagawa-recomp", env_val);
+                written = snprintf(out_path, max_len, "%s/" NK_APP_DESKTOP_ID, env_val);
             } else if (home && *home) {
-                written = snprintf(out_path, max_len, "%s/.config/nakagawa-recomp", home);
+                written = snprintf(out_path, max_len, "%s/.config/" NK_APP_DESKTOP_ID, home);
             }
             break;
         case NK_PATH_DATA:
             env_val = getenv("XDG_DATA_HOME");
             if (env_val && *env_val) {
-                written = snprintf(out_path, max_len, "%s/nakagawa-recomp", env_val);
+                written = snprintf(out_path, max_len, "%s/" NK_APP_DESKTOP_ID, env_val);
             } else if (home && *home) {
-                written = snprintf(out_path, max_len, "%s/.local/share/nakagawa-recomp", home);
+                written = snprintf(out_path, max_len, "%s/.local/share/" NK_APP_DESKTOP_ID, home);
             }
             break;
         case NK_PATH_CACHE:
             env_val = getenv("XDG_CACHE_HOME");
             if (env_val && *env_val) {
-                written = snprintf(out_path, max_len, "%s/nakagawa-recomp", env_val);
+                written = snprintf(out_path, max_len, "%s/" NK_APP_DESKTOP_ID, env_val);
             } else if (home && *home) {
-                written = snprintf(out_path, max_len, "%s/.cache/nakagawa-recomp", home);
+                written = snprintf(out_path, max_len, "%s/.cache/" NK_APP_DESKTOP_ID, home);
             }
             break;
         case NK_PATH_LOGS:
             env_val = getenv("XDG_STATE_HOME");
             if (env_val && *env_val) {
-                written = snprintf(out_path, max_len, "%s/nakagawa-recomp/logs", env_val);
+                written = snprintf(out_path, max_len, "%s/" NK_APP_DESKTOP_ID "/logs", env_val);
             } else if (home && *home) {
-                written = snprintf(out_path, max_len, "%s/.local/state/nakagawa-recomp/logs", home);
+                written = snprintf(out_path, max_len, "%s/.local/state/" NK_APP_DESKTOP_ID "/logs", home);
             }
             break;
         case NK_PATH_SAVES:
             env_val = getenv("XDG_DATA_HOME");
             if (env_val && *env_val) {
-                written = snprintf(out_path, max_len, "%s/nakagawa-recomp/saves", env_val);
+                written = snprintf(out_path, max_len, "%s/" NK_APP_DESKTOP_ID "/saves", env_val);
             } else if (home && *home) {
-                written = snprintf(out_path, max_len, "%s/.local/share/nakagawa-recomp/saves", home);
+                written = snprintf(out_path, max_len, "%s/.local/share/" NK_APP_DESKTOP_ID "/saves", home);
             }
             break;
         default:
@@ -813,11 +835,11 @@ static bool resolve_new_layout_path(NkPathType type, char *out_path, size_t max_
     if (!home || !home[0]) return false;
     const char *rest = NULL;
     switch (type) {
-        case NK_PATH_CONFIG: rest = "/Library/Application Support/Nakagawa/config"; break;
-        case NK_PATH_DATA:   rest = "/Library/Application Support/Nakagawa/data"; break;
-        case NK_PATH_SAVES:  rest = "/Library/Application Support/Nakagawa/saves"; break;
-        case NK_PATH_CACHE:  rest = "/Library/Application Support/Nakagawa/cache"; break;
-        case NK_PATH_LOGS:   rest = "/Library/Application Support/Nakagawa/logs"; break;
+        case NK_PATH_CONFIG: rest = "/Library/Application Support/" NK_APP_DATA_FOLDER "/config"; break;
+        case NK_PATH_DATA:   rest = "/Library/Application Support/" NK_APP_DATA_FOLDER "/data"; break;
+        case NK_PATH_SAVES:  rest = "/Library/Application Support/" NK_APP_DATA_FOLDER "/saves"; break;
+        case NK_PATH_CACHE:  rest = "/Library/Application Support/" NK_APP_DATA_FOLDER "/cache"; break;
+        case NK_PATH_LOGS:   rest = "/Library/Application Support/" NK_APP_DATA_FOLDER "/logs"; break;
         default: return false;
     }
     return join_path(out_path, max_len, home, rest);
@@ -826,19 +848,19 @@ static bool resolve_new_layout_path(NkPathType type, char *out_path, size_t max_
     switch (type) {
         case NK_PATH_CACHE:
             return xdg_base("XDG_CACHE_HOME", "/.cache", base, sizeof(base)) &&
-                   join_path(out_path, max_len, base, "/nakagawa-recomp");
+                   join_path(out_path, max_len, base, "/" NK_APP_DESKTOP_ID);
         case NK_PATH_LOGS:
             return xdg_base("XDG_STATE_HOME", "/.local/state", base, sizeof(base)) &&
-                   join_path(out_path, max_len, base, "/nakagawa-recomp/logs");
+                   join_path(out_path, max_len, base, "/" NK_APP_DESKTOP_ID "/logs");
         case NK_PATH_CONFIG:
             return xdg_base("XDG_DATA_HOME", "/.local/share", base, sizeof(base)) &&
-                   join_path(out_path, max_len, base, "/Nakagawa/config");
+                   join_path(out_path, max_len, base, "/" NK_APP_DATA_FOLDER "/config");
         case NK_PATH_DATA:
             return xdg_base("XDG_DATA_HOME", "/.local/share", base, sizeof(base)) &&
-                   join_path(out_path, max_len, base, "/Nakagawa/data");
+                   join_path(out_path, max_len, base, "/" NK_APP_DATA_FOLDER "/data");
         case NK_PATH_SAVES:
             return xdg_base("XDG_DATA_HOME", "/.local/share", base, sizeof(base)) &&
-                   join_path(out_path, max_len, base, "/Nakagawa/saves");
+                   join_path(out_path, max_len, base, "/" NK_APP_DATA_FOLDER "/saves");
         default:
             return false;
     }
@@ -994,8 +1016,66 @@ bool nk_platform_get_app_data_dir(char *out_path, size_t max_len) {
     return nk_platform_get_path(NK_PATH_DATA, out_path, max_len);
 }
 
+bool nk_platform_get_bundled_files_dir(char *out_path, size_t max_len) {
+    if (!out_path || max_len == 0) return false;
+    out_path[0] = '\0';
+#if defined(__ANDROID__)
+    /* NakagawaHost.prepare sets it in the launcher's and the title's process alike. */
+    const char *app_dir = getenv("NK_ANDROID_APP_DIR");
+    if (!app_dir || !app_dir[0]) return false;
+    int written = snprintf(out_path, max_len, "%s", app_dir);
+    if (written <= 0 || (size_t)written >= max_len) {
+        out_path[0] = '\0';
+        return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+const char *nk_platform_android_package_inbox(void) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    const char *path = getenv("NK_ANDROID_PACKAGE_INBOX");
+    return path && *path ? path : NULL;
+#else
+    return NULL;
+#endif
+}
+
 bool nk_platform_real_path(const char *path, char *out_path, size_t max_len) {
     return nk_platform_absolute_path(path, out_path, max_len);
+}
+
+/* Removable and network volumes are not told apart here: nothing as cheap and as reliable as
+   Windows' drive type exists on every POSIX host, so the kind is NK_VOLUME_NOT_CHECKED. A
+   volume's top folder is: "/" (its parent is itself) or a mount point (its device differs
+   from its parent's), such as /media/<user>/<card> or /Volumes/<card>. */
+bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volume_root,
+                             char *resolved, size_t resolved_size) {
+    if (!path || !*path || !kind || !is_volume_root || !resolved || resolved_size == 0) {
+        return false;
+    }
+    char real[PATH_MAX];
+    char parent[PATH_MAX + 4];
+    struct stat self_st;
+    struct stat parent_st;
+    if (!nk_platform_real_path(path, real, sizeof(real)) || strlen(real) >= resolved_size ||
+        stat(real, &self_st) != 0) {
+        return false;
+    }
+    bool root = false;
+    if (S_ISDIR(self_st.st_mode)) {
+        int written = snprintf(parent, sizeof(parent), "%s/..", real);
+        if (written <= 0 || (size_t)written >= sizeof(parent) || stat(parent, &parent_st) != 0) {
+            return false;
+        }
+        root = self_st.st_dev != parent_st.st_dev || self_st.st_ino == parent_st.st_ino;
+    }
+    *kind = NK_VOLUME_NOT_CHECKED;
+    *is_volume_root = root;
+    memcpy(resolved, real, strlen(real) + 1u);
+    return true;
 }
 
 FILE *nk_platform_open_regular_file(const char *path) {
@@ -1175,6 +1255,7 @@ static bool posix_child_spawn(
     const char *working_directory,
     const char *output_log_path,
     NkProcessPriority priority,
+    int inherited_lock_fd,
     NkProcessHandle *out_process
 ) {
     if (!executable_path || !out_process) return false;
@@ -1207,6 +1288,10 @@ static bool posix_child_spawn(
 
     if (pid == 0) {
         close(status_pipe[0]);
+        /* The shared Memory Stick's lock (#2744): a duplicate without close-on-exec, on the
+           same open file description, keeps the flock held while the runtime lives. */
+        if (inherited_lock_fd >= 0 && fcntl(inherited_lock_fd, F_DUPFD, 3) < 0)
+            posix_child_fail(status_pipe[1]);
         /* Child process: establish own process group to allow tree-wide signals */
         (void)setpgid(0, 0);
 
@@ -1524,7 +1609,21 @@ bool nk_platform_spawn_process(const char *executable_path, const char * const *
                                const char * const *envp, const char *working_directory,
                                const char *output_log_path, NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             NK_PROCESS_PRIORITY_NORMAL, out_process);
+                             NK_PROCESS_PRIORITY_NORMAL, -1, out_process);
+}
+
+bool nk_platform_spawn_locked_process(const char *executable_path,
+                                      const char *const *argv, const char *const *envp,
+                                      const char *working_directory, const char *output_log_path,
+                                      const NkFileLock *lock, NkProcessHandle *out_process) {
+    if (!lock || !lock->held || lock->fd < 0) return false;
+    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
+                             NK_PROCESS_PRIORITY_NORMAL, lock->fd, out_process);
+}
+
+/* The child keeps a duplicate of the locked descriptor across exec (nk_platform.h). */
+bool nk_platform_title_holds_launch_lock(void) {
+    return true;
 }
 
 bool nk_platform_spawn_process_at_priority(const char *executable_path, const char * const *argv,
@@ -1534,7 +1633,7 @@ bool nk_platform_spawn_process_at_priority(const char *executable_path, const ch
                                            NkProcessPriority priority,
                                            NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             priority, out_process);
+                             priority, -1, out_process);
 }
 
 /* Every desktop program is an ordinary child, a tool included (nk_platform.h). */
@@ -1542,7 +1641,7 @@ bool nk_platform_spawn_tool(const char *executable_path, const char * const *arg
                             const char * const *envp, const char *working_directory,
                             const char *output_log_path, NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             NK_PROCESS_PRIORITY_NORMAL, out_process);
+                             NK_PROCESS_PRIORITY_NORMAL, -1, out_process);
 }
 
 bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char * const *argv,
@@ -1550,7 +1649,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
                                         const char *output_log_path, NkProcessPriority priority,
                                         NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             priority, out_process);
+                             priority, -1, out_process);
 }
 
 bool nk_platform_process_priority(const NkProcessHandle *process, NkProcessPriority *out) {
@@ -1651,7 +1750,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
         return false;
     }
     if (!posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                           priority, out_process)) {
+                           priority, -1, out_process)) {
         return false;
     }
     out_process->tool_child = true;
@@ -1661,6 +1760,9 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
 static JavaVM *s_android_vm;
 static jclass s_android_launcher_class;
 static jmethodID s_android_start_title;
+/* android.animation.ValueAnimator and its areAnimatorsEnabled (nk_platform_prefers_reduced_motion). */
+static jclass s_android_animator_class;
+static jmethodID s_android_animators_enabled;
 static unsigned s_android_launch_serial;
 
 /* The player's libmain.so is loaded by System.loadLibrary from app code, so FindClass here sees
@@ -1753,6 +1855,19 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     s_android_vm = vm;
     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK || !env) return JNI_VERSION_1_6;
     (void)android_import_environment(env);
+    jclass animator = (*env)->FindClass(env, "android/animation/ValueAnimator");
+    jmethodID enabled = animator
+        ? (*env)->GetStaticMethodID(env, animator, "areAnimatorsEnabled", "()Z") : NULL;
+    if (enabled) {
+        s_android_animator_class = (jclass)(*env)->NewGlobalRef(env, animator);
+        s_android_animators_enabled = enabled;
+    } else {
+        (*env)->ExceptionClear(env);
+        __android_log_print(ANDROID_LOG_ERROR, "nakagawa",
+                            "NK_REDUCED_MOTION_UNREAD: ValueAnimator.areAnimatorsEnabled not found; "
+                            "Reduce motion \"Automatic\" does not follow Remove animations");
+    }
+    if (animator) (*env)->DeleteLocalRef(env, animator);
     jclass cls = (*env)->FindClass(env, "io/github/jstar269/nakagawa/LauncherActivity");
     if (!cls) {
         (*env)->ExceptionClear(env);
@@ -1819,6 +1934,25 @@ bool nk_platform_spawn_process(
     return nk_platform_spawn_process_at_priority(executable_path, argv, envp,
                                                  working_directory, output_log_path,
                                                  NK_PROCESS_PRIORITY_NORMAL, out_process);
+}
+
+/* The title is an app process of its own: no descriptor reaches it, so the lock stays in the
+   launcher's process, which Android may end while the title plays. Until the lock is handed
+   to the title process, a package launch here keeps the game's own save folder (nk_platform.h,
+   SHARED_STICK_DEFERRED). */
+bool nk_platform_title_holds_launch_lock(void) {
+    return false;
+}
+
+/* The title runs in its own app process, not a child: the launcher's descriptor holds the
+   stick's lock, checked held here, as on Win32. */
+bool nk_platform_spawn_locked_process(const char *executable_path,
+                                      const char *const *argv, const char *const *envp,
+                                      const char *working_directory, const char *output_log_path,
+                                      const NkFileLock *lock, NkProcessHandle *out_process) {
+    return lock && lock->held &&
+           nk_platform_spawn_process(executable_path, argv, envp, working_directory,
+                                     output_log_path, out_process);
 }
 
 bool nk_platform_spawn_process_at_priority(
@@ -2224,9 +2358,30 @@ bool nk_platform_local_time_zone(int *standard_minutes, bool *daylight_now) {
     return true;
 }
 
+#if defined(__ANDROID__)
+/* "Remove animations" (Settings > Accessibility) sets the system's animator duration scale to 0,
+   and this process's ValueAnimator follows that setting as it changes: areAnimatorsEnabled is
+   false while it is 0 (API 26; the app's minimum is 29). Called on a thread Java knows (the
+   player's loop runs on SDL's); any other thread, or a call that throws, reads false. */
+bool nk_platform_prefers_reduced_motion(void) {
+    JNIEnv *env = NULL;
+    if (!s_android_vm || !s_android_animator_class ||
+        (*s_android_vm)->GetEnv(s_android_vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK || !env) {
+        return false;
+    }
+    jboolean enabled = (*env)->CallStaticBooleanMethod(env, s_android_animator_class,
+                                                       s_android_animators_enabled);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return false;
+    }
+    return !enabled;
+}
+#else
 bool nk_platform_prefers_reduced_motion(void) {
     return false;
 }
+#endif
 
 bool nk_platform_high_contrast(void) {
     return false;

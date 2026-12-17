@@ -12,6 +12,7 @@ that selects code.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -29,6 +30,44 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # The player's own target and the libraries whose PUBLIC include directories it inherits.
 CMAKE_PLAYER_TARGET = "nakagawa_player"
+# The TEST-ONLY minisign 2 (SLH-DSA-SHA2-128s) public key line of
+# tests/native/test_nk_sig.c, which checks it; it signs nothing outside the tests.
+TEST_ONLY_MINISIGN2_PUBLIC_KEY = "U0z7SEbtFknfl8IE+9TtdBSuyfqGxBStgKIL1LMB4q7hFr5uzBzoXoJQ"
+# The TEST-ONLY minisign (Ed25519) public key line of tests/native/test_nk_sig.c; it signs
+# nothing outside the tests.
+TEST_ONLY_MINISIGN_PUBLIC_KEY = "RWSeDEzFopmm0LdwefFMjtRkQtZckksdhfycG9vMHzmHiu5pl16/wA81"
+TEST_ONLY_KEY_COMMENT = "untrusted comment: minisign public key D0A699A2C54C0C9E"
+
+
+def update_key_reader_cases() -> tuple[tuple[str, dict[str, str]], ...]:
+    """Key files and the line each build's key reader takes from them ("" stops the
+    build), per kind: "Ed" for the Ed25519 key, "SL" for the SLH-DSA one."""
+    line, comment = TEST_ONLY_MINISIGN_PUBLIC_KEY, TEST_ONLY_KEY_COMMENT
+    pq_line = TEST_ONLY_MINISIGN2_PUBLIC_KEY
+    cases = {
+        f"{comment}\r\n{line}\r\n": line,
+        f"{comment}\n{line}": line,
+        f"{line}\n": line,
+        f"  {comment}\n{line}\n": line,
+        f"{comment}\n": "",
+        f"{comment}\n{line[:-1]}\n": "",
+        f"{comment}\n{line}\n{line}\n": "",
+        f"another comment\n{line}\n": "",
+        f"{comment}\nRU{line[2:]}\n": "",
+        f"{comment}\n{line[:-1]}!\n": "",
+        # 56 base64 characters that decode, but to "E`" rather than "Ed".
+        f"{comment}\nRWA{line[3:]}\n": "",
+    }
+    pq_cases = {
+        f"{comment}\n{pq_line}\n": pq_line,
+        f"{pq_line}": pq_line,
+        f"{comment}\n{line}\n": "",
+        f"{comment}\n{pq_line[:-1]}\n": "",
+        f"{comment}\n{pq_line}\n{pq_line}\n": "",
+        # 56 base64 characters that decode, but to "S@" rather than "SL".
+        f"{comment}\nU0A{pq_line[3:]}\n": "",
+    }
+    return (("Ed", cases), ("SL", pq_cases))
 CMAKE_PLAYER_LIBRARIES = ("nakagawa_core", "nk_update_sig")
 # CMake adds this folder only for the generated version resource script; the Makefile
 # passes it to windres as --include-dir, not to the C compiler.
@@ -134,6 +173,124 @@ def cmake_disc_expand_opt(cmake_text: str) -> str | None:
     return match.group(1) if match else None
 
 
+# The Make variables whose files are the player's UI units, and the CMake lists that hold the
+# same files (mk/nk_ui.mk and the "Keep this explicit source inventory in sync" block).
+MAKE_UI_UNIT_LISTS = ("$(NK_UI_CORE_SRCS)", "$(NK_UI_EDGE_SRCS)", "src/ui/backend/nk_ui_sdlr.c",
+                      "$(NK_UI_PLAYER_C5_SRCS)", "$(NK_UI_PLAYER_HOST_SRCS)")
+CMAKE_UI_UNIT_LISTS = ("${NK_UI_CORE_SOURCES}", "${NK_UI_EDGE_SOURCES}", "${NK_UI_BACKEND_SOURCES}",
+                       "${NK_UI_PLAYER_C5_SOURCES}", "${NK_UI_PLAYER_HOST_SOURCES}")
+# Each player program and the UI objects it links: its own folder, compiled with its defines.
+MAKE_UI_PROGRAMS = (
+    ("$(PLAYER_EXE):", "$(PLAYER_UI_OBJS)", ""),
+    ("$(PLAYER_UI_TEST_EXE):", "$(PLAYER_UI_TEST_OBJS)", "-DNK_PLAYER_UI_REGRESSION_TEST"),
+    ("$(PLAYER_UI_PSEUDO_EXE):", "$(PLAYER_UI_PSEUDO_OBJS)", "$(PLAYER_UI_PSEUDO_DEFS)"),
+)
+
+
+def _make_rule(makefile_text: str, head: str) -> list[str] | None:
+    """The rule whose first line starts with head: that line, then its recipe lines."""
+    start = makefile_text.find(f"\n{head}")
+    if start < 0:
+        return None
+    lines = makefile_text[start + 1:].split("\n")
+    recipe_end = next((index for index, line in enumerate(lines[1:], 1) if not line.startswith("\t")),
+                      len(lines))
+    return lines[:recipe_end]
+
+
+def make_ui_opt(makefile_text: str) -> list[str] | None:
+    """The options the Makefile compiles the player's UI units with, when each player program
+    links UI objects of its own that are compiled with those options and its defines, and no
+    program compiles a UI source on its link line."""
+    match = re.search(r"^NK_UI_OPT\s*\?=\s*(.+?)\s*$", makefile_text, re.MULTILINE)
+    if match is None:
+        return None
+    if "\nPLAYER_UI_UNIT_SRCS := $(PLAYER_NK_UI_SRCS)\n" not in makefile_text:
+        return None
+    unit_list = re.search(r"^PLAYER_NK_UI_SRCS\s*:=\s*(.+)$", makefile_text, re.MULTILINE)
+    if unit_list is None or tuple(unit_list.group(1).split()) != MAKE_UI_UNIT_LISTS:
+        return None
+    compile_line = re.search(r"^PLAYER_UI_UNIT_COMPILE\s*=\s*(.+)$", makefile_text, re.MULTILINE)
+    if compile_line is None or not compile_line.group(1).startswith("$(CC) $(NK_UI_OPT) "):
+        return None
+    if "RUNTIME_OPT" in compile_line.group(1):
+        return None
+    link_srcs = re.search(r"^PLAYER_LINK_SRCS\s*=\s*(.+)$", makefile_text, re.MULTILINE)
+    if link_srcs is None or not link_srcs.group(1).startswith(
+            "$(filter-out $(PLAYER_DISC_EXPAND_SRC) $(PLAYER_UI_UNIT_SRCS),$(PLAYER_SRCS))"):
+        return None
+    for program, objects, defines in MAKE_UI_PROGRAMS:
+        link_rule = _make_rule(makefile_text, f"{program} $(PLAYER_SRCS) {objects} ")
+        if link_rule is None:
+            return None
+        link_command = " ".join(link_rule[1:])
+        if f"{objects} $(PLAYER_LINK_SRCS)" not in link_command or "$(PLAYER_SRCS)" in link_command:
+            return None
+        object_rule = _make_rule(makefile_text, f"{objects}: ")
+        if object_rule is None:
+            return None
+        commands = [line for line in object_rule[1:] if "$(PLAYER_UI_UNIT_COMPILE)" in line]
+        if len(commands) != 1 or " -c $< -o $@" not in commands[0]:
+            return None
+        if commands[0].split("$(PLAYER_UI_UNIT_COMPILE)")[1].split(" -c ")[0].strip() != defines:
+            return None
+    return match.group(1).split()
+
+
+def cmake_ui_opt(cmake_text: str) -> list[str] | None:
+    """The options CMake gives the same UI units through their source COMPILE_OPTIONS."""
+    options = re.search(r"^set\(NK_UI_COMPILE_OPTIONS\s+([^)]+)\)$", cmake_text, re.MULTILINE)
+    applied = re.search(r"set_source_files_properties\(\s*([^)]*?)\s+PROPERTIES\s+COMPILE_OPTIONS\s+"
+                        r"\"\$\{NK_UI_COMPILE_OPTIONS\}\"\)", cmake_text)
+    if options is None or applied is None:
+        return None
+    if not set(CMAKE_UI_UNIT_LISTS) <= set(applied.group(1).split()):
+        return None
+    return options.group(1).split()
+
+
+def ui_selftest_compiles(makefile_text: str) -> list[str]:
+    """Every compile command of a UI selftest that builds the nk_ui core from source: the
+    whole command, its continuation lines joined."""
+    joined = makefile_text.replace("\\\n", " ")
+    return [line for line in joined.split("\n")
+            if "$(CC) -std=c99" in line
+            and ("$(NK_UI_CORE_SRCS)" in line or "$(NK_UI_NATIVE_CORE_SRCS)" in line or "$$host_srcs" in line)]
+
+
+def effective_ui_flags(command: str) -> tuple[str | None, str | None]:
+    """The optimisation level and the floating-point contraction setting a compile command ends
+    up with: the last of each wins, as the compiler reads them."""
+    level = contraction = None
+    for token in command.split():
+        if re.fullmatch(r"-O(\d|s|g|fast)?", token):
+            level = token
+        elif token.startswith("-ffp-contract="):
+            contraction = token
+    return level, contraction
+
+
+def make_effective_ui_commands(make: str, assignments: list[str], build_root: str) -> dict[str, str]:
+    """Each player UI object's compile command as Make would run it with every object rebuilt
+    (a dry run), keyed by the source it compiles. The command is what Make expands from the
+    effective options, not the text of the Makefile."""
+    common = ["--no-print-directory", "NK_INFO_ONLY=1", "GAME_NAME=probe"]
+    listing = subprocess.run(
+        [make, "-s", *common, f"BUILD_ROOT={build_root}", *assignments,
+         "--eval=nkprint:;@echo $(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS)", "nkprint"],
+        cwd=ROOT, capture_output=True, text=True, timeout=120, check=True)
+    objects = listing.stdout.split()
+    dry = subprocess.run([make, "-n", "-B", "-o", "player-vulkan-check", "-o", "sdl3-check",
+                          *common, f"BUILD_ROOT={build_root}", *assignments, *objects],
+                         cwd=ROOT, capture_output=True, text=True, timeout=120, check=True)
+    commands: dict[str, str] = {}
+    for line in dry.stdout.splitlines():
+        found = re.search(r" -c (\S+\.c) -o (\S+\.o)", line)
+        if found:
+            commands[f"{found.group(2)}"] = line
+    return commands
+
+
 class BuildSystemParityTests(unittest.TestCase):
     def setUp(self) -> None:
         self.makefile_text = read_makefile(ROOT)
@@ -156,6 +313,354 @@ class BuildSystemParityTests(unittest.TestCase):
         self.assertNotEqual(make_disc_expand_opt(self.makefile_text), cmake_disc_expand_opt(mutated))
         unlinked = self.makefile_text.replace("$(PLAYER_LINK_SRCS)", "$(PLAYER_SRCS)")
         self.assertIsNone(make_disc_expand_opt(unlinked))
+
+    def test_ui_units_are_optimised_in_both(self) -> None:
+        """Layout, text measuring, the draw list and the waves run on every launcher frame
+        (#4027), so both build systems compile the UI units at one optimised level, apart from
+        the player's RUNTIME_OPT, and neither lets the level fuse floating-point operations."""
+        make_options = make_ui_opt(self.makefile_text)
+        cmake_options = cmake_ui_opt(self.cmake_text)
+        self.assertIsNotNone(make_options, "the Makefile does not build the player's UI units as "
+                             "objects of each program at NK_UI_OPT")
+        assert make_options is not None
+        self.assertIn(make_options[0], ("-O1", "-O2", "-O3"))
+        self.assertIn("-ffp-contract=off", make_options)
+        self.assertEqual(make_options, cmake_options,
+                         "Make and CMake compile the UI units with different options")
+
+    def test_ui_unit_comparison_sees_a_one_sided_change(self) -> None:
+        """The comparison above can fail: an option changed in one build file only differs, and
+        a program that goes back to compiling the UI sources on its link line is not counted."""
+        self.assertIsNotNone(make_ui_opt(self.makefile_text))
+        self.assertIsNotNone(cmake_ui_opt(self.cmake_text))
+        mutated = self.cmake_text.replace("set(NK_UI_COMPILE_OPTIONS -O2 -ffp-contract=off)",
+                                          "set(NK_UI_COMPILE_OPTIONS -O2)")
+        self.assertNotEqual(mutated, self.cmake_text)
+        self.assertNotEqual(make_ui_opt(self.makefile_text), cmake_ui_opt(mutated))
+        unlisted = self.cmake_text.replace("${NK_UI_PLAYER_C5_SOURCES} ${NK_UI_PLAYER_HOST_SOURCES} ",
+                                           "${NK_UI_PLAYER_HOST_SOURCES} ")
+        self.assertNotEqual(unlisted, self.cmake_text)
+        self.assertIsNone(cmake_ui_opt(unlisted))
+        for program, objects, defines in MAKE_UI_PROGRAMS:
+            with self.subTest(program=program):
+                relinked = self.makefile_text.replace(f"{objects} $(PLAYER_LINK_SRCS)", "$(PLAYER_LINK_SRCS)")
+                self.assertNotEqual(relinked, self.makefile_text)
+                self.assertIsNone(make_ui_opt(relinked))
+                if defines:
+                    bare = self.makefile_text.replace(f"$(PLAYER_UI_UNIT_COMPILE) {defines} -c",
+                                                      "$(PLAYER_UI_UNIT_COMPILE) -c")
+                    self.assertNotEqual(bare, self.makefile_text)
+                    self.assertIsNone(make_ui_opt(bare))
+        unfiltered = self.makefile_text.replace(
+            "$(filter-out $(PLAYER_DISC_EXPAND_SRC) $(PLAYER_UI_UNIT_SRCS),$(PLAYER_SRCS))",
+            "$(filter-out $(PLAYER_DISC_EXPAND_SRC),$(PLAYER_SRCS))")
+        self.assertNotEqual(unfiltered, self.makefile_text)
+        self.assertIsNone(make_ui_opt(unfiltered))
+        slow = self.makefile_text.replace("PLAYER_UI_UNIT_COMPILE = $(CC) $(NK_UI_OPT) ",
+                                          "PLAYER_UI_UNIT_COMPILE = $(CC) $(RUNTIME_OPT) ")
+        self.assertNotEqual(slow, self.makefile_text)
+        self.assertIsNone(make_ui_opt(slow))
+
+    def test_ui_golden_selftests_build_at_the_ui_level(self) -> None:
+        """The draw-list goldens are compared by selftests that compile the nk_ui core from
+        source; each builds at NK_UI_OPT, so the goldens hold for the code the player runs."""
+        compiles = ui_selftest_compiles(self.makefile_text)
+        self.assertGreaterEqual(len(compiles), 12)
+        for command in compiles:
+            self.assertIn("$(CC) -std=c99 $(NK_UI_OPT) ", command)
+        dropped = self.makefile_text.replace("$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror \\\n"
+                                             "\t\t-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui",
+                                             "$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror \\\n"
+                                             "\t\t-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui")
+        self.assertNotEqual(dropped, self.makefile_text)
+        self.assertTrue(any("$(NK_UI_OPT)" not in command for command in ui_selftest_compiles(dropped)))
+
+    def test_effective_flags_read_the_last_option(self) -> None:
+        """A later option wins, so a per-source override after the group's is seen."""
+        self.assertEqual(effective_ui_flags("gcc -O2 -ffp-contract=off -c a.c"), ("-O2", "-ffp-contract=off"))
+        self.assertEqual(effective_ui_flags("gcc -O2 -ffp-contract=off -O0 -c a.c"), ("-O0", "-ffp-contract=off"))
+        self.assertEqual(effective_ui_flags("gcc -O2 -ffp-contract=off -ffp-contract=fast -c a.c"),
+                         ("-O2", "-ffp-contract=fast"))
+        self.assertEqual(effective_ui_flags("gcc -c a.c"), (None, None))
+
+    def test_every_ui_unit_compiles_at_the_same_effective_flags_in_make_and_cmake(self) -> None:
+        """What each build system would run for each UI unit, not the text that sets it: Make's
+        dry-run command for every UI object of the player and its UI test, and CMake's compile
+        database for every target that compiles those sources, all end with one level and with
+        contraction off, so an override of a single unit (the waves, the costliest) is seen."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        cmake = shutil.which("cmake")
+        if not make or not cmake:
+            self.skipTest("GNU Make and CMake are required")
+        make_options = make_ui_opt(self.makefile_text)
+        self.assertIsNotNone(make_options)
+        assert make_options is not None
+        wanted = (make_options[0], "-ffp-contract=off")
+        generator = "MinGW Makefiles" if sys.platform == "win32" else "Unix Makefiles"
+        with tempfile.TemporaryDirectory(prefix="nk-uiflags-") as tmp:
+            build_root = Path(tmp).resolve().as_posix()
+            commands = make_effective_ui_commands(make, [], build_root)
+            self.assertGreaterEqual(len(commands), 2 * 30, sorted(commands))
+            for obj, command in commands.items():
+                with self.subTest(make_object=obj):
+                    self.assertEqual(effective_ui_flags(command), wanted, command)
+            cmake_dir = Path(tmp) / "cmake"
+            # This test only generates compile commands. Give CMake its fallback link name
+            # so it can still generate the player target on hosts without the SDL3 package.
+            configured = subprocess.run(
+                [cmake, "-S", str(ROOT), "-B", str(cmake_dir), "-G", generator,
+                 "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-DNK_BOOTSTRAP_SDL3=OFF",
+                 "-DSDL3_LIBRARIES=SDL3"],
+                capture_output=True, text=True, timeout=600)
+            self.assertEqual(configured.returncode, 0, configured.stdout + configured.stderr)
+            database = json.loads((cmake_dir / "compile_commands.json").read_text(encoding="utf-8"))
+        units = {re.search(r" -c (\S+\.c) -o ", command).group(1)  # type: ignore[union-attr]
+                 for command in commands.values()}
+        by_unit: dict[str, list[str]] = {}
+        for entry in database:
+            relative = Path(entry["file"]).resolve().relative_to(ROOT).as_posix() \
+                if Path(entry["file"]).is_absolute() else entry["file"]
+            if relative in units:
+                by_unit.setdefault(relative, []).append(entry.get("command") or " ".join(entry["arguments"]))
+        self.assertEqual(set(by_unit), units, "CMake does not compile these UI units")
+        for unit, unit_commands in sorted(by_unit.items()):
+            for command in unit_commands:
+                with self.subTest(cmake_unit=unit):
+                    self.assertEqual(effective_ui_flags(command), wanted, command)
+            self.assertTrue(any("nakagawa_player.dir" in command for command in unit_commands),
+                            f"the player target does not compile {unit}")
+
+    # Every input of the UI objects' compile command that a build can change without touching a
+    # source: (name, the two settings, the object sets a change must rebuild). The list comes from
+    # the command itself (PLAYER_UI_UNIT_COMPILE and what each program adds to it): NK_UI_OPT, the
+    # compiler (CC), the defines of PLAYER_NK_UI_DEFS (SDL3_TTF_AVAILABLE decides one, the identity
+    # defines are the player's identity stamp's), PLAYER_INCLUDES, and the pseudo-launcher's own
+    # defines. test_ui_stamp_hashes_the_whole_compile_command checks the command against the hashed
+    # text, so an input added to the command without being listed here fails there.
+    UI_OBJECT_INPUTS: ClassVar[tuple[tuple[str, tuple[str, str], tuple[str, ...]], ...]] = (
+        ("NK_UI_OPT", ("NK_UI_OPT=-O2 -ffp-contract=off", "NK_UI_OPT=-O1"), ("ui", "ui-test", "ui-pseudo")),
+        ("SDL3_TTF_AVAILABLE", ("SDL3_TTF_AVAILABLE=no", "SDL3_TTF_AVAILABLE=yes"),
+         ("ui", "ui-test", "ui-pseudo")),
+        ("PLAYER_UI_PSEUDO_DIR (a define of the pseudo-launcher only)",
+         ("PLAYER_UI_PSEUDO_DIR=@ROOT@/pseudo-a", "PLAYER_UI_PSEUDO_DIR=@ROOT@/pseudo-b"), ("ui-pseudo",)),
+    )
+
+    def _ui_make_tool(self) -> str:
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("GNU Make is required")
+        if not (shutil.which("gcc") or shutil.which("cc")):
+            self.skipTest("TOOLCHAIN_MISSING: no C compiler on PATH")
+        return make
+
+    def test_player_links_fit_the_windows_command_limit_with_a_long_build_root(self) -> None:
+        make = self._ui_make_tool()
+        exe_ext = ".exe" if os.name == "nt" else ""
+        programs = (
+            ("nakagawa_player", "ui", "player-link.rsp"),
+            ("nakagawa_player_ui_test", "ui-test", "player-ui-test-link.rsp"),
+            ("nakagawa_player_ui_pseudo_test", "ui-pseudo", "player-ui-pseudo-link.rsp"),
+        )
+        with tempfile.TemporaryDirectory(prefix="nk-player-link-") as tmp:
+            root = Path(tmp) / ("long-build-root-" * 6)
+            root.mkdir()
+            build_root = root.resolve().as_posix()
+            targets = [f"{build_root}/{name}{exe_ext}" for name, _, _ in programs]
+            dry = subprocess.run(
+                [make, "--no-print-directory", "-n", "-o", "player-vulkan-check", "-o", "sdl3-check",
+                 "NK_INFO_ONLY=1", "GAME_NAME=probe", f"BUILD_ROOT={build_root}", *targets],
+                cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            commands = dry.stdout.splitlines()
+            for target, (_, folder, response_name) in zip(targets, programs, strict=True):
+                with self.subTest(program=Path(target).name):
+                    links = [line for line in commands if line.endswith(f" -o {target}")]
+                    self.assertEqual(len(links), 1, links)
+                    self.assertLessEqual(len(links[0]), 8191)
+                    self.assertIn(f"@{build_root}/{response_name}", links[0])
+                    inputs = (root / response_name).read_text(encoding="utf-8").split()
+                    object_dir = f"{build_root}/player-objects/{folder}/"
+                    objects = [command.rpartition(" -o ")[2] for command in commands
+                               if f" -o {object_dir}" in command]
+                    self.assertGreaterEqual(len(objects), 30)
+                    self.assertEqual(inputs[:len(objects)], objects)
+                    self.assertIn("src/player/main.c", inputs)
+
+    def test_title_compile_inputs_do_not_write_player_ui_build_files(self) -> None:
+        make = self._ui_make_tool()
+        with tempfile.TemporaryDirectory(prefix="nk-title-without-player-") as tmp:
+            root = Path(tmp).resolve()
+            build_root = root.as_posix()
+            title_dir = root / "title"
+            prepared = subprocess.run(
+                [make, "--no-print-directory", "GAME_NAME=probe", f"BUILD_ROOT={build_root}",
+                 f"BUILD_DIR={title_dir.as_posix()}", "compile-inputs"],
+                cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
+            self.assertTrue((title_dir / "sr_title_config.h").is_file())
+            player_files = [file.relative_to(root).as_posix() for file in root.rglob("*")
+                            if file.name.startswith(".player-ui-")
+                            or (file.name.startswith("player-") and file.suffix == ".rsp")]
+            self.assertEqual(player_files, [])
+
+    def test_display_smoke_player_rebuilds_ui_when_profile_changes(self) -> None:
+        make = self._ui_make_tool()
+        for goals in (["display-smoke-player"], ["compile-inputs", "display-smoke-player"]):
+            with self.subTest(goals=goals), tempfile.TemporaryDirectory(prefix="nk-display-profile-") as tmp:
+                root = Path(tmp).resolve()
+                build_root = root.as_posix()
+                title_dir = root / "title"
+                waves = root / "player-objects/ui/src/ui/nk_ui_waves.o"
+                command = [make, "--no-print-directory", "-o", "player-vulkan-check", "-o", "sdl3-check",
+                           "-o", "display-smoke-run", "GAME_NAME=probe", f"BUILD_ROOT={build_root}",
+                           f"BUILD_DIR={title_dir.as_posix()}"]
+                built = subprocess.run([*command, "NK_UI_OPT=-O2", waves.as_posix()], cwd=ROOT,
+                                       capture_output=True, text=True, timeout=120)
+                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+
+                plan = [*command, "-n", "NK_UI_OPT=-O1", *goals]
+                if sys.platform == "win32":
+                    earlier = waves.read_bytes()
+                    with waves.open("rb"):
+                        blocked = subprocess.run(plan, cwd=ROOT, capture_output=True, text=True, timeout=120)
+                        self.assertNotEqual(blocked.returncode, 0, "planned a link with a stale UI object")
+                        self.assertIn("PermissionError", blocked.stderr)
+                        self.assertIn("Could not install player UI compile profile", blocked.stderr)
+                        self.assertNotIn("/player-link.rsp", blocked.stdout)
+                        self.assertEqual(waves.read_bytes(), earlier)
+
+                rebuilt = subprocess.run(plan, cwd=ROOT, capture_output=True, text=True, timeout=120)
+                self.assertEqual(rebuilt.returncode, 0, rebuilt.stderr)
+                self.assertEqual(self._ui_recompiled(rebuilt, build_root), {"ui"})
+                entries = (root / ".player-ui-flags-entries").read_text(encoding="utf-8").splitlines()
+                self.assertIn("-O1", entries[0].split())
+                self.assertFalse((title_dir / ".player-ui-flags-entries").exists())
+
+    def _ui_make_run(self, make: str, build_root: str, assignments: list[str], *, dry: bool = False,
+                     force: bool = False) -> subprocess.CompletedProcess:
+        goals = [f"{build_root}/player-objects/{folder}/src/ui/nk_ui_waves.o"
+                 for folder in ("ui", "ui-test", "ui-pseudo")]
+        # A commit between Make invocations changes the player identity stamp
+        # and would rebuild all three objects even with identical flags (#4421).
+        command = [make, "--no-print-directory", "-o", "player-vulkan-check", "-o", "sdl3-check",
+                   "SR_SOURCE_COMMIT=0123456789abcdef0123456789abcdef01234567", "SOURCE_DATE_EPOCH=1700000000",
+                   "GAME_NAME=probe", f"BUILD_ROOT={build_root}", f"BUILD_DIR={build_root}/title",
+                   *(["-n"] if dry else []), *(["-B"] if force else []),
+                   *[item.replace("@ROOT@", build_root) for item in assignments], *goals]
+        return subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=600)
+
+    @staticmethod
+    def _ui_recompiled(proc: subprocess.CompletedProcess, build_root: str) -> set[str]:
+        """The object folders whose waves object a run compiles."""
+        folders = set()
+        for line in proc.stdout.splitlines():
+            found = re.search(r" -c src/ui/nk_ui_waves\.c -o \S*/player-objects/([\w-]+)/src/ui/nk_ui_waves\.o",
+                              line)
+            if found:
+                folders.add(found.group(1))
+        return folders
+
+    def test_changed_ui_object_inputs_rebuild_every_program_that_has_them(self) -> None:
+        """An object does not depend on the command it was compiled with, so the command is a
+        stamp: for each input a build can change, objects built under one setting are rebuilt under
+        the other, and again when it goes back, in the folders that have the input (the player's, the
+        UI test's, the pseudo-launcher's; one stamp invalidates all three), and a build under unchanged settings has nothing to do."""
+        make = self._ui_make_tool()
+        for name, (first, second), expected in self.UI_OBJECT_INPUTS:
+            with self.subTest(input=name), tempfile.TemporaryDirectory(prefix="nk-uistamp-") as tmp:
+                build_root = Path(tmp).resolve().as_posix()
+                built = self._ui_make_run(make, build_root, [first])
+                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                self.assertEqual(self._ui_recompiled(built, build_root), {"ui", "ui-test", "ui-pseudo"})
+                self.assertEqual(self._ui_recompiled(self._ui_make_run(make, build_root, [first], dry=True),
+                                                     build_root), set(), "a build under the same settings rebuilt")
+                other = self._ui_make_run(make, build_root, [second])
+                self.assertEqual(other.returncode, 0, other.stdout + other.stderr)
+                self.assertLessEqual(set(expected), self._ui_recompiled(other, build_root))
+                self.assertEqual(self._ui_recompiled(self._ui_make_run(make, build_root, [second], dry=True),
+                                                     build_root), set(), "a build under the same settings rebuilt")
+                back = self._ui_make_run(make, build_root, [first], dry=True)
+                self.assertLessEqual(set(expected), self._ui_recompiled(back, build_root),
+                                 f"the objects built under {second} would be kept when it goes back to {first}")
+
+    def test_changed_ui_header_rebuilds_each_program(self) -> None:
+        """A header in GCC's dependency file rebuilds all three copies without changing the flags."""
+        make = self._ui_make_tool()
+        with tempfile.TemporaryDirectory(prefix="nk-uiheader-") as tmp:
+            build_root = Path(tmp).resolve().as_posix()
+            header = Path(tmp) / "waves-fixture.h"
+            header.write_text("#define NK_UI_TEST_HEADER 1\n", encoding="ascii")
+            options = ["NK_UI_OPT=-O2 -ffp-contract=off -include @ROOT@/waves-fixture.h"]
+            folders = {"ui", "ui-test", "ui-pseudo"}
+            built = self._ui_make_run(make, build_root, options)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(self._ui_recompiled(built, build_root), folders)
+            idle = self._ui_make_run(make, build_root, options, dry=True)
+            self.assertEqual(idle.returncode, 0, idle.stdout + idle.stderr)
+            self.assertEqual(self._ui_recompiled(idle, build_root), set())
+
+            newest_object = max(
+                (Path(tmp) / "player-objects" / folder / "src/ui/nk_ui_waves.o").stat().st_mtime_ns
+                for folder in folders
+            )
+            header.write_text("#define NK_UI_TEST_HEADER 2\n", encoding="ascii")
+            modified = max(header.stat().st_mtime_ns, newest_object + 1_000_000)
+            os.utime(header, ns=(modified, modified))
+            rebuilt = self._ui_make_run(make, build_root, options)
+            self.assertEqual(rebuilt.returncode, 0, rebuilt.stdout + rebuilt.stderr)
+            self.assertEqual(self._ui_recompiled(rebuilt, build_root), folders, rebuilt.stdout + rebuilt.stderr)
+
+    def test_ui_objects_require_the_requested_profile_on_windows(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("Windows refuses to unlink an open object")
+        make = self._ui_make_tool()
+        with tempfile.TemporaryDirectory(prefix="nk-uilock-") as tmp:
+            build_root = Path(tmp).resolve().as_posix()
+            built = self._ui_make_run(make, build_root, ["NK_UI_OPT=-O2"])
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            waves = Path(tmp) / "player-objects/ui/src/ui/nk_ui_waves.o"
+            earlier = waves.read_bytes()
+            with waves.open("rb"):
+                blocked = self._ui_make_run(make, build_root, ["NK_UI_OPT=-O1"])
+                self.assertNotEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
+                self.assertIn("PermissionError", blocked.stderr)
+                self.assertEqual(waves.read_bytes(), earlier)
+            retried = self._ui_make_run(make, build_root, ["NK_UI_OPT=-O1"])
+            self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+            self.assertEqual(self._ui_recompiled(retried, build_root), {"ui", "ui-test", "ui-pseudo"})
+
+    def test_ui_stamp_hashes_the_whole_compile_command(self) -> None:
+        """The stamp's text is the command each program's UI objects are compiled with, whatever
+        it is made of: the part of the command Make runs before ' -c' (but for the dependency-file
+        names) is the hashed entry of that program, so an input that is in the command and not in
+        the stamp fails here, whatever input it is."""
+        make = self._ui_make_tool()
+
+        def normal(text: str) -> str:
+            return " ".join(re.sub(r"-MF\s+(?:[^\s-]\S*\s+)?-MT\s+(?:[^\s-]\S*\s*)?", "", text).split())
+
+        with tempfile.TemporaryDirectory(prefix="nk-uistamp-") as tmp:
+            build_root = Path(tmp).resolve().as_posix()
+            built = self._ui_make_run(make, build_root, [])
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertFalse((Path(build_root) / "title" / ".player-ui-flags-entries").exists())
+            entries = {}
+            for line in (Path(build_root) / ".player-ui-flags-entries").read_text(
+                    encoding="utf-8").splitlines():
+                key, _, value = line.partition("=")
+                entries[key] = normal(value)
+            self.assertEqual(set(entries), {"PLAYER", "TEST", "PSEUDO"})
+            forced = self._ui_make_run(make, build_root, [], dry=True, force=True)
+            self.assertEqual(forced.returncode, 0, forced.stdout + forced.stderr)
+            commands = {}
+            for line in forced.stdout.splitlines():
+                found = re.search(r"^(.*?) -c src/ui/nk_ui_waves\.c -o \S*/player-objects/([\w-]+)/", line)
+                if found:
+                    commands[found.group(2)] = normal(found.group(1))
+            self.assertEqual(set(commands), {"ui", "ui-test", "ui-pseudo"}, forced.stdout)
+            for folder, key in (("ui", "PLAYER"), ("ui-test", "TEST"), ("ui-pseudo", "PSEUDO")):
+                with self.subTest(program=key):
+                    self.assertEqual(commands[folder], entries[key])
 
     def test_disc_expand_malloc_wrap_is_conditional_in_both(self) -> None:
         """test_disc_expand's failing-allocator case links with -Wl,--wrap=malloc, which Apple's
@@ -236,6 +741,61 @@ class BuildSystemParityTests(unittest.TestCase):
                 inside.add(number)
         return inside
 
+    #: mk fragments that link only with one fixed cross linker, never the host's, keyed to that
+    #: linker's driver: a --wrap there needs no host conditional, only that driver's command.
+    FIXED_LINKER_FRAGMENTS = {
+        "mk/lite_3ds.mk": "$(LITE_ARM)-gcc",  # devkitARM's GNU ld, the New 3DS build (#3492)
+    }
+
+    @classmethod
+    def _wrap_problems(cls, relative: str, text: str) -> list[str]:
+        """Each --wrap in *text* that a host whose linker lacks the option could be asked to take."""
+        lines = text.splitlines()
+        inside = cls._make_lines_inside_conditionals(text)
+        driver = cls.FIXED_LINKER_FRAGMENTS.get(relative)
+        problems = []
+        for number, line in enumerate(lines, 1):
+            if "--wrap" not in line.split("#", 1)[0]:
+                continue
+            if driver is not None:
+                start = number
+                while start > 1 and lines[start - 2].rstrip().endswith("\\"):
+                    start -= 1
+                # The command the option belongs to: the logical line up to the option, after its
+                # last shell separator, so a host command chained onto the driver is not covered.
+                pieces = [text.rstrip().removesuffix("\\") for text in lines[start - 1:number - 1]]
+                pieces.append(line.split("--wrap", 1)[0])
+                command = re.split(r";|&&|\|", " ".join(pieces))[-1]
+                if not command.lstrip().startswith(driver + " "):
+                    problems.append(f"{relative}:{number} passes --wrap outside a {driver} command: "
+                                    f"{line.strip()}")
+            elif number not in inside:
+                problems.append(f"{relative}:{number} passes --wrap outside a host conditional: "
+                                f"{line.strip()}")
+        return problems
+
+    def test_a_fixed_linker_fragment_keeps_its_wraps_in_its_linker_command(self) -> None:
+        """mk/lite_3ds.mk links only with devkitARM's GNU ld, so its wraps need no host
+        conditional, but only that linker's own command may pass one."""
+        continued = " \\"  # a Make line continuation
+        linked = "\n".join(("app.elf: a.o", "\t$(LITE_ARM)-gcc -specs=x.specs" + continued,
+                            "\t\t-Wl,--wrap=exit" + continued, "\t\ta.o -o $@", ""))
+        self.assertEqual(self._wrap_problems("mk/lite_3ds.mk", linked), [])
+        for refused in (
+            "app.elf: a.o\n\t$(CC) -Wl,--wrap=exit a.o -o $@\n",
+            "LITE_WRAPS := -Wl,--wrap=exit\n",
+            "app.elf: a.o\n\t$(LITE_ARM)-gcc a.o -o $@\n\t$(CC) -Wl,--wrap=exit a.o\n",
+            "app.elf: a.o\n\t$(LITE_ARM)-gcc-ar rcs x.a -Wl,--wrap=exit\n",
+            "\n".join(("app.elf: a.o", "\t$(LITE_ARM)-gcc a.o -o $@ &&" + continued,
+                       "\t\t$(CC) -Wl,--wrap=exit b.o -o host", "")),
+            "app.elf: a.o\n\t$(LITE_ARM)-gcc a.o -o $@; $(CC) -Wl,--wrap=exit b.o\n",
+            "app.elf: a.o\n\t$(LITE_ARM)-gcc -E a.c | $(CC) -Wl,--wrap=exit -x c -\n",
+        ):
+            with self.subTest(text=refused):
+                self.assertEqual(len(self._wrap_problems("mk/lite_3ds.mk", refused)), 1)
+        # Any other fragment still needs a host conditional for the same command.
+        self.assertEqual(len(self._wrap_problems("mk/selftests.mk", linked)), 1)
+
     def test_ge_patch_tess_malloc_wrap_is_conditional_in_the_makefile(self) -> None:
         """ge-patch-tess-selftest's failing-allocator case links with -Wl,--wrap=malloc, which
         Apple's ld64 and MSVC's linker lack: the Makefile adds it only off a Mac
@@ -257,17 +817,15 @@ class BuildSystemParityTests(unittest.TestCase):
         self.assertIn("GE_PATCH_TESS_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc",
                       choice.group(2))
         # Every --wrap option in the Makefile and the mk fragments sits inside a conditional, so
-        # no host whose linker lacks the option is asked to take one.
+        # no host whose linker lacks the option is asked to take one. A fragment that links only
+        # with one fixed cross linker keeps its wraps in that linker's command instead.
         for path in (ROOT / "Makefile", *sorted((ROOT / "mk").glob("*.mk"))):
-            text = path.read_text(encoding="utf-8")
-            inside = self._make_lines_inside_conditionals(text)
-            for number, line in enumerate(text.splitlines(), 1):
-                if "--wrap" not in line.split("#", 1)[0]:
-                    continue
-                with self.subTest(file=path.relative_to(ROOT).as_posix(), line=number):
-                    self.assertIn(number, inside,
-                                  f"{path.relative_to(ROOT).as_posix()}:{number} passes --wrap "
-                                  f"outside a host conditional: {line.strip()}")
+            relative = path.relative_to(ROOT).as_posix()
+            with self.subTest(file=relative):
+                self.assertEqual(self._wrap_problems(relative, path.read_text(encoding="utf-8")), [])
+        for relative in self.FIXED_LINKER_FRAGMENTS:
+            with self.subTest(fixed_linker_fragment=relative):
+                self.assertTrue((ROOT / relative).is_file(), f"{relative} no longer exists")
         # CMake builds no GE patch-tessellation selftest. A future target there must guard its
         # wrap like test_disc_expand's, and this test must learn to read that guard.
         self.assertNotIn("ge_patch_tess_selftest.c", self.cmake_text,
@@ -391,8 +949,8 @@ class BuildSystemParityTests(unittest.TestCase):
             self.assertIn(library, self.cmake_text)
 
     def test_update_signature_sources_and_key_parity(self) -> None:
-        """Both build systems link the update signature check into the player and its
-        test, and read the update-signing key from the same one committed file."""
+        """Both build systems link the update signature checks into the player and its
+        test, and read the two update-signing keys from the same committed files."""
         for src in (
             "src/core/nk_sig.c",
             "third_party/monocypher/monocypher.c",
@@ -402,48 +960,50 @@ class BuildSystemParityTests(unittest.TestCase):
             self.assertIn(src, self.cmake_text, f"Missing {src} in CMakeLists.txt")
         for text in (self.makefile_text, self.cmake_text):
             self.assertIn("assets/update_signing_key.pub", text)
+            self.assertIn("assets/update_signing_key_pq.pub", text)
             self.assertIn("NK_UPDATE_SIGNING_KEY", text)
+            self.assertIn("NK_UPDATE_SIGNING_KEY_PQ", text)
+            self.assertIn("NK_SIG_TEST_SIGNER", text)
         self.assertIn("test_nk_sig", self.cmake_text)
+        # The TEST-ONLY signer is the tests' alone: the player links the plain library.
+        player_cmake = self.cmake_text.split("add_executable(nakagawa_player", 1)[1]
+        self.assertNotIn("nk_update_sig_test", player_cmake.split("add_executable(", 1)[0])
         # The Makefile passes the key to the player, the regression player and the test.
         self.assertEqual(self.makefile_text.count("$(NK_UPDATE_KEY_DEFS)"), 3)
         self.assertIn("nk_update_sig", self.cmake_text.split("add_executable(nakagawa_player", 1)[1])
 
     def test_update_signing_key_reader(self) -> None:
-        """The Makefile's key reader takes a minisign public key file or its bare line,
-        and prints nothing (which stops the build) for anything else."""
-        match = re.search(
-            r'^NK_UPDATE_KEY_LINE := .*?"\$\(PYTHON\)" -c "(.*?)" "\$\(NK_UPDATE_KEY_FILE\)"',
-            self.makefile_text, re.MULTILINE,
-        )
-        self.assertIsNotNone(match, "the Makefile reads the key with one Python command")
+        """The Makefile's key reader takes a minisign public key file of the asked kind or
+        its bare line, and prints nothing (which stops the build) for anything else; one
+        key without the other stops the build too."""
+        match = re.search(r'^NK_UPDATE_KEY_READER := (.*)$', self.makefile_text, re.MULTILINE)
+        self.assertIsNotNone(match, "the Makefile reads the keys with one Python command")
         assert match is not None
         code = match.group(1)
+        for name, kind in (("NK_UPDATE_KEY_FILE", "Ed"), ("NK_UPDATE_KEY_PQ_FILE", "SL")):
+            self.assertRegex(
+                self.makefile_text,
+                rf'"\$\(PYTHON\)" -c "\$\(NK_UPDATE_KEY_READER\)" "\$\({name}\)" {kind}\)',
+            )
         python = shutil.which("python") or shutil.which("python3")
         if not python:
             self.skipTest("Python is required for the behavioural check")
-        # The TEST-ONLY minisign public key of tests/native/test_nk_sig.c; it signs
-        # nothing outside the tests.
-        line = "RWSeDEzFopmm0LdwefFMjtRkQtZckksdhfycG9vMHzmHiu5pl16/wA81"
-        comment = "untrusted comment: minisign public key D0A699A2C54C0C9E"
-        cases = {
-            f"{comment}\r\n{line}\r\n": line,
-            f"{comment}\n{line}": line,
-            f"{line}\n": line,
-            f"{comment}\n": "",
-            f"{comment}\n{line[:-1]}\n": "",
-            f"{comment}\n{line}\n{line}\n": "",
-            f"another comment\n{line}\n": "",
-            f"{comment}\nRU{line[2:]}\n": "",
-            f"{comment}\n{line[:-1]}!\n": "",
-        }
+        line, comment = TEST_ONLY_MINISIGN_PUBLIC_KEY, TEST_ONLY_KEY_COMMENT
+        pq_line = TEST_ONLY_MINISIGN2_PUBLIC_KEY
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "update_signing_key.pub"
-            for content, expected in cases.items():
-                with self.subTest(content=content):
-                    path.write_bytes(content.encode("ascii"))
-                    proc = subprocess.run([python, "-c", code, str(path)],
-                                          capture_output=True, text=True, timeout=60)
-                    self.assertEqual(proc.stdout.strip(), expected, proc.stderr)
+            for kind, table in update_key_reader_cases():
+                for content, expected in table.items():
+                    with self.subTest(kind=kind, content=content):
+                        path.write_bytes(content.encode("ascii"))
+                        proc = subprocess.run([python, "-c", code, str(path), kind],
+                                              capture_output=True, text=True, timeout=60)
+                        self.assertEqual(proc.stdout.strip(), expected, proc.stderr)
+            # An Ed key is not accepted as the post-quantum one.
+            path.write_bytes(f"{comment}\n{line}\n".encode("ascii"))
+            proc = subprocess.run([python, "-c", code, str(path), "SL"],
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.stdout.strip(), "", proc.stderr)
             # A malformed committed key stops the build at parse time, even for help.
             path.write_bytes(f"{comment}\nnot a key\n".encode("ascii"))
             make = shutil.which("mingw32-make") or shutil.which("make")
@@ -456,6 +1016,68 @@ class BuildSystemParityTests(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0, proc.stdout)
             self.assertIn("is not a minisign public key", proc.stdout + proc.stderr)
+            # A good key without its post-quantum partner stops the build as well.
+            path.write_bytes(f"{comment}\n{line}\n".encode("ascii"))
+            missing = Path(tmp) / "absent_pq.pub"
+            proc = subprocess.run(
+                [make, "--no-print-directory", "help", f"NK_UPDATE_KEY_FILE={path.as_posix()}",
+                 f"NK_UPDATE_KEY_PQ_FILE={missing.as_posix()}",
+                 f"BUILD_DIR={(Path(tmp) / 'help-build').as_posix()}"],
+                cwd=ROOT, capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout)
+            self.assertIn("committed together or not at all", proc.stdout + proc.stderr)
+            # Both keys together pass the parse.
+            pq_path = Path(tmp) / "update_signing_key_pq.pub"
+            pq_path.write_bytes(f"{comment}\n{pq_line}\n".encode("ascii"))
+            proc = subprocess.run(
+                [make, "--no-print-directory", "help", f"NK_UPDATE_KEY_FILE={path.as_posix()}",
+                 f"NK_UPDATE_KEY_PQ_FILE={pq_path.as_posix()}",
+                 f"BUILD_DIR={(Path(tmp) / 'help-build').as_posix()}"],
+                cwd=ROOT, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_cmake_update_signing_key_reader_matches_the_makefile(self) -> None:
+        """CMakeLists.txt's key reader, run in CMake script mode with the prefixes its
+        own calls pass, takes the same line as the Makefile's reader from every key
+        file, and stops the configure (exit 1) where the Makefile's prints nothing."""
+        cmake = shutil.which("cmake")
+        if not cmake:
+            self.skipTest("CMake is required for the behavioural check")
+        function = re.search(r"^function\(nk_read_update_key .*?^endfunction\(\)$",
+                             self.cmake_text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(function, "CMakeLists.txt reads the keys with one function")
+        assert function is not None
+        prefixes = {}
+        for name, kind in (("NK_UPDATE_KEY_FILE", "Ed"), ("NK_UPDATE_KEY_PQ_FILE", "SL")):
+            call = re.search(rf'nk_read_update_key\("\$\{{{name}\}}" "([^"]+)"', self.cmake_text)
+            self.assertIsNotNone(call, f"CMakeLists.txt reads {name}")
+            assert call is not None
+            prefixes[kind] = call.group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "read_key.cmake"
+            script.write_text(function.group(0) + "\n"
+                              'nk_read_update_key("${KEY_FILE}" "${KEY_PREFIX}" key)\n'
+                              'message("KEY=${key}")\n', encoding="ascii")
+            path = Path(tmp) / "update_signing_key.pub"
+            for kind, table in update_key_reader_cases():
+                for content, expected in table.items():
+                    with self.subTest(kind=kind, content=content):
+                        path.write_bytes(content.encode("ascii"))
+                        proc = subprocess.run(
+                            [cmake, f"-DKEY_FILE={path.as_posix()}",
+                             f"-DKEY_PREFIX={prefixes[kind]}", "-P", str(script)],
+                            capture_output=True, text=True, timeout=60,
+                        )
+                        if expected:
+                            self.assertEqual(proc.returncode, 0, proc.stderr)
+                            self.assertIn(f"KEY={expected}", proc.stderr.splitlines())
+                        else:
+                            self.assertNotEqual(proc.returncode, 0, proc.stderr)
+                            # CMake wraps its error text.
+                            self.assertIn("is not a minisign public key of its kind",
+                                          " ".join(proc.stderr.split()))
 
     def test_test_targets_parity(self) -> None:
         """Verify all native core test targets exist in both build systems."""
@@ -476,6 +1098,31 @@ class BuildSystemParityTests(unittest.TestCase):
                              f"CMakeLists.txt builds no {target}")
             self.assertRegex(self.cmake_text, rf"add_test\(NAME \S+ COMMAND {target}\b",
                              f"CMakeLists.txt runs no {target}")
+
+    def test_package_builder_test_definitions_parity(self) -> None:
+        """test_package_builder gets the same compile definitions from both builds (#3924).
+
+        NK_PLAYER_UI_REGRESSION_TEST compiles the switch that keeps find_python_pass off the
+        host's own interpreters. Without it the CMake binary found a host CPython 3.15 and its
+        store-stub probe case failed, while the Makefile binary passed. Each build names its
+        own scratch directory, so only SR_SELFTEST_BUILD_ROOT's value may differ.
+        """
+        recipe = re.search(r"^define PACKAGE_BUILDER_TEST_BIN_CMD\n(.*?)^endef",
+                           (ROOT / "mk/native_ui_tests.mk").read_text(encoding="utf-8"),
+                           re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(recipe, "mk/native_ui_tests.mk has no PACKAGE_BUILDER_TEST_BIN_CMD")
+        assert recipe is not None
+        make_defs = dict(re.findall(r"(?<!\S)-D([A-Za-z_]\w*)(?:=(\S+))?", recipe.group(1)))
+        block = re.search(r"^target_compile_definitions\(test_package_builder PRIVATE\n(.*?)^\)",
+                          self.cmake_text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(block, "CMakeLists.txt gives test_package_builder no compile definitions")
+        assert block is not None
+        cmake_defs = dict(re.findall(r"^\s*([A-Za-z_]\w*)(?:=(\S+))?\s*$", block.group(1), re.MULTILINE))
+        self.assertIn("NK_PLAYER_UI_REGRESSION_TEST", make_defs)
+        self.assertEqual(set(cmake_defs), set(make_defs))
+        for name in set(make_defs) - {"SR_SELFTEST_BUILD_ROOT"}:
+            with self.subTest(name=name):
+                self.assertEqual(cmake_defs[name], make_defs[name])
 
     def test_public_pgf_backend_and_test_sources(self) -> None:
         """Public Make builds and both test systems compile the same reader test."""
@@ -774,18 +1421,33 @@ class BuildSystemParityTests(unittest.TestCase):
         if not make or not python:
             self.skipTest("GNU Make and Python are required for the behavioural check")
         with tempfile.TemporaryDirectory() as tmp:
-            build_dir = Path(tmp) / "help-build"
+            build_root = Path(tmp) / "help-build"
+            build_dir = build_root / "probe"
+            command = [make, "--no-print-directory", f"BUILD_ROOT={build_root.as_posix()}",
+                       f"BUILD_DIR={build_dir.as_posix()}"]
             proc = subprocess.run(
-                [make, "--no-print-directory", "help", f"BUILD_DIR={build_dir.as_posix()}"],
+                [*command, "help"],
                 cwd=ROOT, capture_output=True, text=True, timeout=120,
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("help - list every public Make target", proc.stdout)
+            # Make can report success even when a parse-time shell command failed.
+            self.assertNotIn("build_profile:", proc.stderr)
             self.assertFalse(
-                build_dir.exists(),
+                build_root.exists(),
                 "make help created build state: "
-                + ", ".join(sorted(p.name for p in build_dir.rglob("*"))),
+                + ", ".join(sorted(p.name for p in build_root.rglob("*"))),
             )
+
+            # Even in a dry run, Make remakes included profile stamps for a build.
+            mixed = subprocess.run(
+                [*command, "-n", "help", "portable-core-objects"],
+                cwd=ROOT, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(mixed.returncode, 0, mixed.stdout + mixed.stderr)
+            names = "\n".join(p.name for p in build_dir.iterdir())
+            for profile in ("codegen", "runtime", "recomp"):
+                self.assertRegex(names, rf"(?m)^\.{profile}-profile-[0-9a-f]{{20}}$")
 
 
 _RULE_LINE = re.compile(r"^([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+)*)[ \t]*:(?![:=])[ \t]*(.*)$")
@@ -874,7 +1536,51 @@ class HostNeutralSelftestWiringTests(unittest.TestCase):
 
 
 _COUNT_WORDS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
-                "nine": 9, "ten": 10, "eleven": 11, "twelve": 12}
+                "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+                "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+                "twenty": 20, "thirty": 30}
+
+
+def _help_counts(description: str) -> list[int]:
+    """The variant counts a ``make help`` line states: ``fourteen broken``, ``14 broken``, ``builds
+    thirteen binaries``, ``twenty-eight broken`` (28, not the ``eight`` inside it).  A word before
+    ``binaries`` that is not a count (``linked binaries``) is no count.  A word before ``broken`` is
+    always a count, and a hyphenated word only part of which is a count word (``ninety-four``)
+    always one too, so either raises when this table cannot read it: a count this table cannot read
+    never passes unchecked (review of #3706: ``kills forty broken`` and ``13 broken`` were skipped)."""
+    counts = []
+    for phrase, noun in re.findall(r"(?<![\w-])(\d+|[a-z]+(?:-[a-z]+)*) (broken|binaries)\b", description):
+        if phrase.isdigit():
+            counts.append(int(phrase))
+            continue
+        parts = phrase.split("-")
+        known = [part in _COUNT_WORDS for part in parts]
+        if not any(known) and noun == "binaries":
+            continue
+        if not all(known):
+            raise ValueError(f"cannot read the count {phrase!r}; add its words to _COUNT_WORDS")
+        counts.append(sum(_COUNT_WORDS[part] for part in parts))
+    return counts
+
+
+#: The mutant targets whose ``make help`` line states how many broken variants they kill.
+_COUNTED_MUTANT_TARGETS = frozenset({
+    "ge-vertex-cache-mutants", "ge-list-window-mutants", "ge-aa-line-mutants", "ge-specular-skip-mutants",
+    "gpu-coherence-selftest-snapbar-mutants", "gpu-coherence-twin-mutants", "gpu-dst-read-mutants",
+    "gpu-stencil-once-mutants", "gpu-logic-op-mutants", "gpu-line-mutants", "gpu-mips-mutant",
+})
+
+
+def _recipe_variant_count(makefile: str, target: str) -> int | None:
+    """How many variants the ``for m in ...; do`` list of *target*'s recipe runs, or None when the
+    makefile has no recipe for *target* or the recipe has no such list."""
+    start = re.search(rf"(?m)^{re.escape(target)}:", makefile)
+    if start is None:
+        return None
+    end = makefile.find("\n\n", start.start())
+    recipe = makefile[start.start():end if end != -1 else len(makefile)]
+    loop = re.search(r"for [mn] in ((?:[^;\\]|\\\n)+); do", recipe)
+    return None if loop is None else len(loop.group(1).replace("\\", " ").split())
 
 
 class GpuCoherenceMutantWiringTests(unittest.TestCase):
@@ -927,6 +1633,73 @@ class GpuCoherenceMutantWiringTests(unittest.TestCase):
             with self.subTest(target=target):
                 self.assertIn(target, documented, f"gpu-coherence-selftest runs {target}, which docs/CI.md does not list")
         self.assertEqual(len(run), len(set(run)), f"gpu-coherence-selftest runs a mutant target twice: {run}")
+
+    def test_make_help_counts_match_the_variants_each_mutant_recipe_runs(self) -> None:
+        """``make help`` says how many broken variants a mutant target kills; the recipe's
+        ``for m in ...`` list is the number it runs (#3602: the lines target said twelve, ran 14)."""
+        makefile = (ROOT / "mk/selftests.mk").read_text(encoding="utf-8")
+        public = (ROOT / "mk/public_targets.mk").read_text(encoding="utf-8")
+        checked = []
+        for target, description in re.findall(r"(?m)^HELP_DESCRIPTION_(\S+) := (.+)$", public):
+            said = _help_counts(description)
+            if not said:
+                continue
+            with self.subTest(target=target):
+                variants = _recipe_variant_count(makefile, target)
+                self.assertIsNotNone(
+                    variants, f"make help counts {target}'s variants, but mk/selftests.mk has no recipe for "
+                    "it with a `for m in ...; do` variant list")
+                for count in said:
+                    self.assertEqual(
+                        count, variants, f"make help says {target} runs {count} variants; its recipe runs {variants}")
+                checked.append(target)
+        # A count dropped from, or reworded out of, one of these lines would take its target out of
+        # the check above without a failure (review of #3706).
+        self.assertLessEqual(_COUNTED_MUTANT_TARGETS, set(checked),
+                             "make help no longer states a count this check reads for these targets")
+
+    def test_make_help_reports_both_ge_line_and_specular_mutant_counts(self) -> None:
+        """The public help must retain the line and specular counts when their table rows merge."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make:
+            self.skipTest("GNU Make is required to read public help")
+        proc = subprocess.run(
+            [make, "--no-print-directory", "help"], cwd=ROOT, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        recipes = (ROOT / "mk/selftests.mk").read_text(encoding="utf-8")
+        help_entries = re.findall(r"(?m)^[ \t]*(\S+) - (.*)$", proc.stdout)
+        for target in ("ge-aa-line-mutants", "ge-specular-skip-mutants"):
+            with self.subTest(target=target):
+                descriptions = [description for name, description in help_entries if name == target]
+                self.assertEqual(len(descriptions), 1, f"make help must list {target} once")
+                variants = _recipe_variant_count(recipes, target)
+                self.assertIsNotNone(variants, f"{target} needs a mutant loop")
+                self.assertEqual(
+                    _help_counts(descriptions[0]), [variants], f"make help count for {target} differs from its recipe"
+                )
+
+    def test_help_counts_read_whole_count_words(self) -> None:
+        """A hyphenated count is the whole number, not its last word (review of #3706: ``twenty-eight
+        broken`` read as eight), and a count this table cannot read fails instead of passing."""
+        self.assertEqual(_help_counts("kills fourteen broken variants (builds fourteen binaries)"), [14, 14])
+        self.assertEqual(_help_counts("kills twenty-eight broken variants"), [28])
+        self.assertEqual(_help_counts("kills 13 broken textured-line variants"), [13])
+        with self.assertRaisesRegex(ValueError, "'forty'"):
+            _help_counts("kills forty broken variants")
+        with self.assertRaisesRegex(ValueError, "'kills'"):
+            _help_counts("kills broken textured-line variants")
+        self.assertEqual(_help_counts("remove intermediates while preserving linked binaries"), [])
+        with self.assertRaisesRegex(ValueError, "ninety-four"):
+            _help_counts("kills ninety-four broken variants")
+
+    def test_recipe_variant_count_names_a_missing_recipe(self) -> None:
+        """A counted target with no recipe is None (a named failure above), not a bare ``str.index`` error."""
+        continued = "\\" + "\n"  # a backslash continuation, as the twin target's list has
+        makefile = f"a-mutants:\n\t@for m in 1 2 {continued}\t\t3; do echo $$m; done\n\nb-mutants:\n\t@echo none\n"
+        self.assertEqual(_recipe_variant_count(makefile, "a-mutants"), 3)
+        self.assertIsNone(_recipe_variant_count(makefile, "b-mutants"))
+        self.assertIsNone(_recipe_variant_count(makefile, "c-mutants"))
 
 
 # The gpu-coherence mutant families that build one binary per mutant, each with the macro it switches on.
@@ -1102,6 +1875,69 @@ class GpuMutantSharedObjectTests(unittest.TestCase):
                 self.assertIn(f"and not in {self.TU} alone", done.stderr)
                 self.assertEqual(calls, [])
                 self.assertFalse(Path(objdir).exists())
+
+
+class SdlBootstrapWarningScopeTests(unittest.TestCase):
+    """NK_BOOTSTRAP_SDL3 builds SDL3 with SDL's own warnings, not the project's -Werror (#3614).
+
+    Runs CMakeLists.txt's own warning block and SDL3 bootstrap block in a scratch project, with
+    FETCHCONTENT_SOURCE_DIR_SDL3 pointing at a stand-in SDL source, so nothing is downloaded.
+    The stand-in, and a project target declared after the bootstrap, each compile a signed and
+    unsigned comparison: GCC 13 refused SDL's own k_rem_pio2.c for the same -Wsign-compare.
+    """
+
+    WARNING = "int nk_compare(int a, unsigned b) { return a < b; }\n"
+
+    @staticmethod
+    def _block(cmake_text: str, opener: str, indent: str) -> str:
+        start = cmake_text.index(opener)
+        end = cmake_text.index(f"\n{indent}endif()", start) + len(f"\n{indent}endif()")
+        return cmake_text[start:end]
+
+    def _harness(self, root: Path) -> Path:
+        cmake_text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        warnings = self._block(cmake_text, "if(MSVC)\n", "")
+        bootstrap = self._block(cmake_text, "    if(NOT SDL3_FOUND AND NK_BOOTSTRAP_SDL3)", "    ")
+        self.assertIn("-Werror", warnings)
+        self.assertIn("FetchContent_MakeAvailable(SDL3)", bootstrap)
+        sdl = root / "sdl"
+        sdl.mkdir()
+        (sdl / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\nproject(SDL3 LANGUAGES C)\n"
+            "add_library(sdl_stand_in STATIC k_rem_pio2.c)\n", encoding="utf-8")
+        (sdl / "k_rem_pio2.c").write_text(self.WARNING, encoding="utf-8")
+        project = root / "project"
+        project.mkdir()
+        (project / "after.c").write_text(self.WARNING, encoding="utf-8")
+        (project / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\nproject(nk_bootstrap_harness LANGUAGES C)\n"
+            f"{warnings}\noption(NK_BOOTSTRAP_SDL3 \"\" ON)\n{bootstrap}\n"
+            "add_library(nk_after STATIC after.c)\n", encoding="utf-8")
+        build = root / "build"
+        configured = subprocess.run(
+            ["cmake", "-S", str(project), "-B", str(build), "-DNK_BOOTSTRAP_SDL3=ON",
+             f"-DFETCHCONTENT_SOURCE_DIR_SDL3={sdl}", "-DFETCHCONTENT_FULLY_DISCONNECTED=ON"],
+            capture_output=True, text=True, timeout=300, check=False)
+        self.assertEqual(configured.returncode, 0, configured.stdout + configured.stderr)
+        return build
+
+    def _build(self, build: Path, target: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["cmake", "--build", str(build), "--target", target],
+                              capture_output=True, text=True, timeout=300, check=False)
+
+    @unittest.skipIf(os.name == "nt", "the stand-in warning is the GCC and Clang -Wsign-compare one")
+    @unittest.skipUnless(shutil.which("cmake"), "cmake is not installed")
+    def test_the_bootstrapped_sdl_builds_without_the_projects_werror(self):
+        with tempfile.TemporaryDirectory(prefix="nk-sdl-bootstrap-") as temporary:
+            build = self._harness(Path(temporary))
+            sdl = self._build(build, "sdl_stand_in")
+            self.assertEqual(sdl.returncode, 0,
+                             "the project's -Werror reached the bootstrapped SDL3:\n"
+                             + sdl.stdout + sdl.stderr)
+            # The project's own targets declared after the bootstrap still build with -Werror.
+            after = self._build(build, "nk_after")
+            self.assertNotEqual(after.returncode, 0, after.stdout + after.stderr)
+            self.assertIn("sign-compare", after.stdout + after.stderr)
 
 
 if __name__ == "__main__":

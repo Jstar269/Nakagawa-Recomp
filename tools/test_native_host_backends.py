@@ -20,6 +20,7 @@ job already uses, which is where the POSIX half actually means something.
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 from pathlib import Path
@@ -106,6 +107,7 @@ def _build_and_run(
     exe_stem: str,
     extra_sources: tuple[str, ...] = (),
     extra_runs: tuple[tuple[str, ...], ...] = (),
+    passed_marker: str | None = None,
 ) -> str:
     owner = type(test_case)
     if shutil.which("gcc") is None:
@@ -162,24 +164,83 @@ def _build_and_run(
         "XDG_DATA_HOME": str(home / ".local" / "share"),
         "XDG_STATE_HOME": str(home / ".local" / "state"),
     })
-    run = subprocess.run([str(out)], cwd=ROOT, env=env, capture_output=True, text=True,
-                         timeout=300)
-    test_case.assertEqual(
-        run.returncode, 0,
-        f"{test_source} failed:\n{run.stdout}\n{run.stderr}",
-    )
+    return _run_harness([str(out)], env, test_case, test_source, profile, extra_runs,
+                        passed_marker)
+
+
+def _run_harness(
+    argv: list[str],
+    env: dict[str, str],
+    test_case: unittest.TestCase,
+    label: str,
+    profile: Path,
+    extra_runs: tuple[tuple[str, ...], ...] = (),
+    passed_marker: str | None = None,
+) -> str:
+    """Run one harness and apply the gate's contract to it (see _finish_harness_run).
+
+    This is the spawn step of _build_and_run, which every native test below goes through,
+    so a test that drives this with a real command covers the delegation that carries the
+    contract to the real harnesses.
+    """
+    run = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
+    return _finish_harness_run(test_case, run, argv, env, label, profile, extra_runs,
+                               passed_marker)
+
+
+def _named_not_run(returncode: int, stdout: str) -> str | None:
+    """The harness's own NOT_RUN reason, or None.
+
+    A harness that could not run one leg on this host names that leg with a "SKIP " line
+    and exits 77. A bare 77 names nothing and is a failure, so this cannot be used to hide
+    one: the reason text must come from the harness itself.
+    """
+    if returncode != 77:
+        return None
+    named = [line.strip() for line in stdout.splitlines()
+             if line.startswith("SKIP ") and line[len("SKIP "):].strip()]
+    return " ".join(named[:2]) if named else None
+
+
+def _finish_harness_run(
+    test_case: unittest.TestCase,
+    run: subprocess.CompletedProcess[str],
+    argv: list[str],
+    env: dict[str, str],
+    label: str,
+    profile: Path,
+    extra_runs: tuple[tuple[str, ...], ...] = (),
+    passed_marker: str | None = None,
+) -> str:
+    """The gate's contract for one harness run. Returns its stdout.
+
+    A named NOT_RUN (see _named_not_run) is reported as a unittest skip carrying the
+    harness's reason, after the extra modes and the developer-profile check still run, so
+    a red run never stands for a missing leg and a green one never does either. A bare
+    non-zero exit fails, and a 0 run must print `passed_marker` when one is given.
+    """
+    reason = _named_not_run(run.returncode, run.stdout)
+    if reason is None:
+        test_case.assertEqual(
+            run.returncode, 0,
+            f"{label} failed:\n{run.stdout}\n{run.stderr}",
+        )
+        if passed_marker is not None:
+            test_case.assertIn(passed_marker, run.stdout)
     # Other command-line modes of the same binary run against the same profile.
     for args in extra_runs:
-        mode = subprocess.run([str(out), *args], cwd=ROOT, env=env, capture_output=True,
+        mode = subprocess.run([*argv, *args], cwd=ROOT, env=env, capture_output=True,
                               text=True, timeout=300)
         test_case.assertEqual(
             mode.returncode, 0,
-            f"{test_source} {args[0]} failed:\n{mode.stdout}\n{mode.stderr}",
+            f"{label} {args[0]} failed:\n{mode.stdout}\n{mode.stderr}",
         )
     leaked = sorted(str(path.relative_to(profile)) for path in profile.rglob("*")
                     if "nakagawa" in path.name.lower())
     test_case.assertEqual(
-        leaked, [], f"{test_source} wrote into the developer's profile before isolating it")
+        leaked, [], f"{label} wrote into the developer's profile before isolating it")
+    if reason is not None:
+        test_case.skipTest(reason)
     return cast(str, run.stdout)
 
 
@@ -189,6 +250,120 @@ def _function_body(source: str, head: str) -> str:
         raise AssertionError(f"expected exactly one definition: {head}")
     start = source.index(head)
     return source[start:source.index("\n}\n", start) + 3]
+
+
+class HarnessExitContractTests(unittest.TestCase):
+    """The gate's contract for one native harness run (#3862).
+
+    A harness that names a leg it could not run prints "SKIP ..." and exits 77; the gate
+    reports that as a skip carrying the reason. A bare 77 fails, and a 0 run must print
+    the passed marker its test names. Each outcome is asserted here against a fake run,
+    so deleting any half of the handling breaks a test on every host.
+    """
+
+    _MARKER = "ALL LAUNCH RESOLUTION TESTS PASSED"
+
+    def _finish(self, returncode: int, stdout: str, marker: str | None = None) -> str:
+        proxy = unittest.TestCase()
+        with tempfile.TemporaryDirectory(prefix="nk_backend_contract_") as tmp:
+            root = Path(tmp)
+            run = subprocess.CompletedProcess(["harness"], returncode, stdout, "")
+            return _finish_harness_run(proxy, run, [str(root / "harness")], {}, "harness",
+                                       root, (), marker)
+
+    def test_only_a_skip_line_names_a_not_run(self) -> None:
+        self.assertIsNone(_named_not_run(77, "nothing was skipped\n"))
+        self.assertIsNone(_named_not_run(0, "SKIP a zero exit is not a not-run\n"))
+        reason = _named_not_run(77, "SKIP ms-limit-over: the test folder is already 200 characters\n")
+        self.assertIsNotNone(reason)
+        self.assertIn("SKIP ms-limit-over", cast(str, reason))
+
+    def test_a_named_not_run_is_reported_as_a_skip(self) -> None:
+        with self.assertRaises(unittest.SkipTest) as caught:
+            self._finish(77, "SKIP ms-limit-over: the test folder is already 200 characters\n")
+        self.assertIn("SKIP ms-limit-over", str(caught.exception))
+
+    def test_a_77_without_a_named_skip_fails(self) -> None:
+        with self.assertRaises(AssertionError):
+            self._finish(77, "the harness stopped without naming a leg\n")
+
+    def test_a_skip_line_with_no_reason_names_nothing(self) -> None:
+        # A SKIP line must name its leg or reason: the prefix alone, however many spaces
+        # follow it, is a bare 77.
+        for text in ("SKIP \n", "SKIP    \n", "SKIP \t\n", "before\nSKIP  \nafter\n"):
+            with self.subTest(text=text):
+                self.assertIsNone(_named_not_run(77, text))
+                with self.assertRaises(AssertionError):
+                    self._finish(77, text)
+
+    def test_a_zero_run_without_the_marker_fails(self) -> None:
+        with self.assertRaises(AssertionError):
+            self._finish(0, "[LAUNCH_TEST] every subtest ran\n", self._MARKER)
+
+    def test_a_zero_run_with_the_marker_passes(self) -> None:
+        text = self._MARKER + "\n"
+        self.assertEqual(self._finish(0, text, self._MARKER), text)
+
+    def test_a_named_not_run_still_checks_the_profile_first(self) -> None:
+        # A leg the harness could not run must not hide a developer-profile leak: the
+        # profile check runs before the skip, so a leaked "nakagawa" folder fails the run
+        # instead of being skipped past.
+        with tempfile.TemporaryDirectory(prefix="nk_backend_contract_") as tmp:
+            root = Path(tmp)
+            (root / "nakagawa-leak").mkdir()
+            run = subprocess.CompletedProcess(
+                ["harness"], 77, "SKIP ms-limit-over: the test folder is already 200 characters\n", ""
+            )
+            # A SkipTest here would be reported as a skip, not a failure, so it is caught
+            # by name: the skip must come after the leak check, not before it.
+            try:
+                _finish_harness_run(unittest.TestCase(), run, [str(root / "harness")], {},
+                                    "harness", root)
+            except unittest.SkipTest:
+                self.fail("the skip was raised before the developer-profile check")
+            except AssertionError:
+                pass
+            else:
+                self.fail("a leaked developer-profile folder did not fail the run")
+
+    def test_a_real_command_is_held_to_the_same_contract(self) -> None:
+        # Drives the one function the gate spawns a harness through, with a real process.
+        # That _build_and_run uses it is held by the next test.
+        command = [sys.executable, "-c",
+                   "print('SKIP ms-limit-over: the test folder is already 200 characters'); "
+                   "raise SystemExit(77)"]
+        with tempfile.TemporaryDirectory(prefix="nk_backend_contract_") as tmp:
+            with self.assertRaises(unittest.SkipTest) as caught:
+                _run_harness(command, {}, unittest.TestCase(), "harness", Path(tmp))
+        self.assertIn("SKIP ms-limit-over", str(caught.exception))
+
+    def test_a_failed_extra_run_fails_even_after_a_named_skip(self) -> None:
+        # The first run names a leg it could not run and exits 77; the extra mode of the
+        # same binary then exits 17. The skip must not stand for that failure.
+        script = ("import sys\n"
+                  "if '--extra' in sys.argv:\n"
+                  "    raise SystemExit(17)\n"
+                  "print('SKIP ms-limit-over: the test folder is already 200 characters')\n"
+                  "raise SystemExit(77)\n")
+        command = [sys.executable, "-c", script]
+        with tempfile.TemporaryDirectory(prefix="nk_backend_contract_") as tmp:
+            try:
+                _run_harness(command, {}, unittest.TestCase(), "harness", Path(tmp),
+                             (("--extra",),))
+            except unittest.SkipTest:
+                self.fail("a failed extra run was reported as a skip")
+            except AssertionError as error:
+                self.assertIn("17", str(error))
+            else:
+                self.fail("a failed extra run did not fail the gate")
+
+    def test_every_native_harness_is_spawned_through_the_contract(self) -> None:
+        # _build_and_run is what every native test below runs its harness through. One that
+        # spawned the harness itself would run without this contract, and a host that names a
+        # NOT_RUN would then fail there while every test above stays green.
+        body = inspect.getsource(_build_and_run)
+        self.assertIn("return _run_harness(", body)
+        self.assertNotIn("subprocess.run([str(out)]", body)
 
 
 class NativeHostBackendTests(unittest.TestCase):
@@ -272,7 +447,8 @@ class NativeHostBackendTests(unittest.TestCase):
     def test_launch_resolution(self) -> None:
         """Sibling image discovery and writable save routing, on this host."""
         stdout = _build_and_run(
-            self, "tests/native/test_launch_resolution.c", "test_launch_resolution"
+            self, "tests/native/test_launch_resolution.c", "test_launch_resolution",
+            passed_marker="ALL LAUNCH RESOLUTION TESTS PASSED",
         )
         self.assertIn("ALL LAUNCH RESOLUTION TESTS PASSED", stdout)
 
@@ -593,7 +769,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
                      "void gui_pause_leave(void) {",
                      "static void gui_quit_request(void) {",
                      "static SrPauseFrame gui_pause_quit(void) {",
-                     "int gui_stop_requested(void) {"):
+                     "int gui_stop_requested(void) {",
+                     "static void gui_renderer_lost_check(void) {"):
             body = _function_body(gui, head)
             code = [line.split("//", 1)[0] for line in body.splitlines()
                     if not line.lstrip().startswith("*")]
@@ -602,9 +779,10 @@ class NativeHostExitSourceTests(unittest.TestCase):
             self.assertEqual(exits, [], f"{head} ends the process from inside the presenter")
         self.assertNotIn("gui_window_closed_exit", gui)
         # gui_pump (SDL3, Win32), gui_present (GPU and software presenters), the pause overlay's
-        # frame (poll, present) and leave (poll), its Quit to library (#1159), and the pause's
-        # own quit helper.
+        # frame (poll, present) and leave (poll), its Quit to library (#1159), the pause's own
+        # quit helper, and the named stop of a renderer that turned terminal (#3741).
         sites = {"if (!sdl3vk_poll()) gui_quit_request();": 2,
+                 "GUI_RENDERER_LOST_BOUNDARY);\n    gui_quit_request();\n}": 1,
                  "if (msg.message == WM_QUIT) { gui_quit_request(); continue; }": 1,
                  "if (gpu_action == GUI_GPU_CLOSED) gui_quit_request();": 1,
                  "if (cpu_result == 0) gui_quit_request();": 1,
@@ -626,6 +804,14 @@ class NativeHostExitSourceTests(unittest.TestCase):
         present = _function_body(gui, "int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {")
         self.assertLess(present.index("if (s_quit_requested) {"), present.index("present_slot_due()"),
                         "a frame is presented after a quit request")
+        # A renderer that turns terminal is a named stop (#3741) on both presents: every flip ends
+        # in gui_present_end, which the selftest drives, and Ace's held frame checks after its own.
+        self.assertIn("gui_present_end(accepted, gui_present_busy(gpu_action, cpu_result));",
+                      present)
+        end = _function_body(gui, "static void gui_present_end(int accepted, int display_busy) {")
+        self.assertIn("gui_renderer_lost_check();", end)
+        held = _function_body(gui, "void gui_ace_vblank(uint32_t vcount) {")
+        self.assertIn("if (result == 0) gui_quit_request();\n    gui_renderer_lost_check();", held)
 
         shutdown = _function_body(gui, "void gui_shutdown(void) {")
         self.assertLess(shutdown.index("sr_perf_shutdown();"), shutdown.index("gui_release_presenter();"),
@@ -705,11 +891,31 @@ class NativeHostExitSourceTests(unittest.TestCase):
         act = compose.index("gui_pause_act(action);", draw)
         self.assertLess(act, compose.index("if (!drawn) return 0;", draw),
                         "a choice made on a frame that could not be drawn is thrown away")
+        # #4621: with the pages up, the image is the canvas nk_overlay_canvas_for picks (a
+        # window at a high display scale is composed on fewer pixels and scaled up on the GPU),
+        # the base and the pages are composed at its size, the pages laid out for the window
+        # (the canvas passed to the host), and only that image is presented and uploaded. The
+        # native tests reach none of this, so it is pinned here (round 2: leaving out the
+        # canvas choice composed every changed frame at the window's size again, and every
+        # check passed).
+        choice = "if (s_pause_host) canvas = nk_overlay_canvas_for(w, h, display_scale);"
+        made = "s_pause_surface = SDL_CreateSurface(canvas.w, canvas.h, format);"
+        self.assertIn(choice, compose, "the pages are composed at the window's size again")
+        self.assertIn(made, compose, "the pause image is not made at the canvas's size")
+        self.assertLess(compose.index(choice), compose.index(made),
+                        "the pause image is made before its size is picked")
+        self.assertIn("gui_pause_compose_base(canvas.w, canvas.h, format, w, h)", compose)
+        self.assertIn("nk_overlay_host_draw(s_pause_host, s_pause_ren, canvas.display_scale,\n"
+                      "                                          pixels_per_point * canvas.share, &canvas, &model,",
+                      compose, "the pages are drawn for another image than the canvas")
         frame = _function_body(gui, "SrPauseFrame gui_pause_frame(void) {")
         failed = frame[frame.index("if (!gui_pause_compose(w, h, rgba)) {"):]
         failed = failed[:failed.index("px = s_pause_surface->pixels;")]
         self.assertIn("return s_pause_resume ? SR_PAUSE_FRAME_RESUME : SR_PAUSE_FRAME_CONTINUE;",
                       failed)
+        for size in ("pw = s_pause_surface->w;", "ph = s_pause_surface->h;",
+                     "sdl3vk_present_overlay_scaled(px, pitch, pw, ph);"):
+            self.assertIn(size, frame, "the presenter is not told the composed image's size")
 
         release = _function_body(gui, "static void gui_release_presenter(void) {")
         destroy = release.find("nk_overlay_host_destroy(s_pause_host);")
@@ -719,6 +925,44 @@ class NativeHostExitSourceTests(unittest.TestCase):
                         "the overlay host's fonts must go before SDL shuts down")
         self.assertIn("s_pause_host = NULL;", release)
         self.assertIn("s_pause_host_tried = 0;", release)
+
+    def test_an_active_timing_package_refuses_the_acceptance_checkpoint(self) -> None:
+        """#3946 review: an active timing package rewrites game logic, so the acceptance checkpoint
+        must refuse it by name and never reach PASS. No selftest reaches gui_init or the checkpoint's
+        parse (both are outside gui-present-selftest); the full runtime is run for it, without a
+        window, by display-smoke-timing-package. This pins the source beside that run, as the Ace
+        refusal is pinned: dropping or inverting either check in these lines fails here."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        parse = _function_body(gui, "static void gui_headless_acceptance_parse(void) {")
+        refusal = ("    if (g_timing_package_on) {\n"
+                   '        fprintf(stderr, "TIMING_PACKAGE: the acceptance checkpoint needs an '
+                   'authentic run; refused\\n");\n'
+                   "        s_headless_accept_invalid = 1;\n"
+                   "        s_headless_accept_timing = 1;\n"
+                   "        return;\n"
+                   "    }\n")
+        self.assertTrue(refusal in parse, "an active timing package no longer refuses the checkpoint")
+        self.assertLess(parse.index("s_headless_accept_requested = 1;"), parse.index(refusal),
+                        "the timing refusal runs before the checkpoint is known to be asked for")
+        self.assertLess(parse.index(refusal), parse.index("strtoull("),
+                        "a frame target is read for a run whose timing package is active")
+        self.assertEqual(gui.count("s_headless_accept_timing = 1;"), 1,
+                         "the timing refusal is set somewhere other than the checkpoint's parse")
+        ready = _function_body(gui, "int gui_headless_acceptance_ready(void) {")
+        self.assertTrue("return s_headless_accept_requested && !s_headless_accept_invalid &&" in ready,
+                      "a refused checkpoint can still become ready")
+
+        init = _function_body(gui, "void gui_init(const char *title) {")
+        event = ("    if (s_headless_accept_requested && s_headless_accept_timing) {\n"
+                 '        sr_gui_boot_event("BOOT_EVENT phase=headless_acceptance status=FAIL '
+                 'reason=timing_package");\n'
+                 "        return;\n"
+                 "    }\n")
+        self.assertTrue(event in init, "a timing-package refusal is no longer named in the boot events")
+        self.assertLess(init.index("gui_headless_acceptance_parse();"), init.index(event))
+        for later in ("reason=invalid_frame_target", "reason=offscreen_presenter"):
+            self.assertLess(init.index(event), init.index(later),
+                            f"a timing-package run is reported as {later} instead")
 
 
     def test_pause_notice_is_wired_when_the_menu_is_unavailable(self) -> None:
@@ -788,6 +1032,236 @@ class NativeHostSetupGuardTests(unittest.TestCase):
         self.assertFalse(objects.exists(), "a failed setUpClass left its object directory in temp")
 
 
+class LiteCoroutineGuardTests(unittest.TestCase):
+    """Exercise the guard backend against a synthetic same-process page map."""
+
+    def test_guard_creation_refusal_and_release(self) -> None:
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not compiler:
+            self.skipTest("TOOLCHAIN_MISSING: C compiler unavailable")
+        source = (ROOT / "src/rt/sr_coro.c").read_text(encoding="utf-8")
+        helpers = "\n".join(_function_body(source, head) for head in (
+            "void __wrap_mappableInit(",
+            "static int ctr_check_span(", "static void ctr_release_stack(",
+            "static int ctr_map_stack(",
+            "static int ctr_allocate_stack(", "static size_t ctr_observe_peak(",
+        ))
+        harness = r"""
+#include "sr_coro.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { SR_CTR_PAGE_BYTES = 4096, SR_CTR_STACK_PATTERN = 0xab, MEMPERM_READWRITE = 3 };
+enum { MEMOP_MAP, MEMOP_UNMAP };
+typedef enum { MEMSTATE_FREE, MEMSTATE_PRIVATE, MEMSTATE_ALIAS, MEMSTATE_ALIASED } MemState;
+typedef struct { uintptr_t base_addr; size_t size; uint32_t perm; MemState state; } MemInfo;
+typedef int PageInfo;
+typedef int Result;
+#define R_FAILED(x) ((x) < 0)
+struct SrCoro { void *map, *stack; SrCoro *slot_next; size_t map_size, stack_size, observed_peak; };
+static size_t s_guest_min_free = SIZE_MAX;
+static unsigned long s_guest_observations;
+
+enum { MAX_BACKINGS = 4, MAX_STACK_BYTES = 2 * SR_CTR_PAGE_BYTES };
+enum { ARENA_HALF = (MAX_BACKINGS + 1) * (SR_CORO_STACK_GUARD_BYTES + MAX_STACK_BYTES) };
+static _Alignas(SR_CTR_PAGE_BYTES) unsigned char arena[2 * ARENA_HALF];
+static _Alignas(SR_CTR_PAGE_BYTES) unsigned char storage[MAX_BACKINGS][MAX_STACK_BYTES];
+#define OS_MAP_AREA_BEGIN ((uintptr_t)arena)
+#define OS_MAP_AREA_END (OS_MAP_AREA_BEGIN + sizeof arena)
+#define SR_CTR_STACK_ARENA_BEGIN (OS_MAP_AREA_BEGIN + (OS_MAP_AREA_END - OS_MAP_AREA_BEGIN) / 2u)
+static SrCoro *s_stack_slots;
+static int s_stack_arena_lock = 1, s_stack_arena_ready;
+static int defect, released, maps, allocator_inits;
+static struct {
+    size_t bytes;
+    uintptr_t alias;
+    uint32_t perm;
+    unsigned unmap_calls;
+} backings[MAX_BACKINGS];
+
+static void LightLock_Lock(int *lock) { if (*lock != 1) exit(20); *lock = 0; }
+static void LightLock_Unlock(int *lock) { if (*lock != 0) exit(21); *lock = 1; }
+static void __real_mappableInit(uintptr_t min, uintptr_t max) {
+    if (min != OS_MAP_AREA_BEGIN || max != SR_CTR_STACK_ARENA_BEGIN || s_stack_arena_lock) exit(22);
+    ++allocator_inits;
+}
+static void *memalign(size_t alignment, size_t bytes) {
+    if (alignment != SR_CTR_PAGE_BYTES || !bytes || bytes > MAX_STACK_BYTES ||
+        bytes % SR_CTR_PAGE_BYTES) return NULL;
+    for (int i = 0; i < MAX_BACKINGS; ++i) {
+        if (backings[i].bytes) continue;
+        backings[i].bytes = bytes;
+        backings[i].perm = MEMPERM_READWRITE;
+        backings[i].unmap_calls = 0;
+        return storage[i];
+    }
+    return NULL;
+}
+static void release_bytes(void *p) {
+    for (int i = 0; i < MAX_BACKINGS; ++i) {
+        if (p != storage[i] || !backings[i].bytes || backings[i].alias) continue;
+        if (backings[i].perm != MEMPERM_READWRITE) exit(26);
+        backings[i].bytes = 0;
+        ++released;
+        return;
+    }
+    exit(7);
+}
+#define free release_bytes
+static Result svcControlMemory(uint32_t *out, uintptr_t dst, uintptr_t src, size_t n, int op, int perm) {
+    if (s_stack_arena_lock || dst < SR_CTR_STACK_ARENA_BEGIN + SR_CORO_STACK_GUARD_BYTES ||
+        dst + n > OS_MAP_AREA_END || dst % SR_CTR_PAGE_BYTES) exit(23);
+    for (int i = 0; i < MAX_BACKINGS; ++i) {
+        if (src != (uintptr_t)storage[i] || n != backings[i].bytes) continue;
+        if (op == MEMOP_MAP) {
+            if (backings[i].alias || perm != MEMPERM_READWRITE || defect == 1) return -1;
+            backings[i].alias = dst;
+            ++maps;
+            if (defect == 14) return -1;
+        } else {
+            ++backings[i].unmap_calls;
+            if (defect == 16 && backings[i].unmap_calls > 1) exit(25);
+            if (backings[i].alias != dst || defect == 4 ||
+                (defect == 6 && backings[i].unmap_calls == 1))
+                return -1;
+            if (defect != 13) backings[i].alias = 0;
+            /* The New 3DS reported PRIVATE with the unmap permission, even
+             * when passing zero returned success. Apply that result here. */
+            if (defect == 6 || defect == 15) backings[i].perm = perm;
+            if (defect == 16) return -1;
+        }
+        *out = defect == 5 && op == MEMOP_MAP ? 0 : (uint32_t)dst;
+        return 0;
+    }
+    exit(24);
+}
+static Result svcQueryMemory(MemInfo *info, PageInfo *page, uintptr_t p) {
+    (void)page;
+    uintptr_t query_page = p & ~((uintptr_t)SR_CTR_PAGE_BYTES - 1u);
+    for (int i = 0; i < MAX_BACKINGS; ++i) {
+        uintptr_t alias = backings[i].alias;
+        size_t bytes = backings[i].bytes;
+        if (p - (uintptr_t)storage[i] < bytes) {
+            /* Source descriptors can retain RW after MAP. The usable stack is elsewhere. */
+            MemState state = alias ? MEMSTATE_ALIASED : MEMSTATE_PRIVATE;
+            if (defect == 3) state = MEMSTATE_ALIAS;
+            *info = (MemInfo){query_page, SR_CTR_PAGE_BYTES, backings[i].perm, state};
+            return 0;
+        }
+        if (alias && p - alias < bytes) {
+            uint32_t perm = defect == 8 && p - alias >= bytes - SR_CTR_PAGE_BYTES
+                ? 0 : MEMPERM_READWRITE;
+            *info = (MemInfo){query_page, SR_CTR_PAGE_BYTES, perm, MEMSTATE_ALIAS};
+            return 0;
+        }
+        if (alias && defect == 2 && query_page == alias - SR_CTR_PAGE_BYTES) {
+            *info = (MemInfo){query_page, SR_CTR_PAGE_BYTES, MEMPERM_READWRITE, MEMSTATE_PRIVATE};
+            return 0;
+        }
+    }
+    if (p - OS_MAP_AREA_BEGIN >= sizeof arena) return -1;
+    if (defect == 7 && query_page == SR_CTR_STACK_ARENA_BEGIN + SR_CORO_STACK_GUARD_BYTES - SR_CTR_PAGE_BYTES) {
+        *info = (MemInfo){query_page, SR_CTR_PAGE_BYTES, MEMPERM_READWRITE, MEMSTATE_PRIVATE};
+    } else {
+        *info = (MemInfo){query_page, SR_CTR_PAGE_BYTES, 0, MEMSTATE_FREE};
+    }
+    return 0;
+}
+"""
+        # The harness's synthetic addresses are actual pointers, including on 64-bit hosts.
+        helpers = helpers.replace(
+            "void __wrap_mappableInit(uint32_t addr_min, uint32_t addr_max)",
+            "void __wrap_mappableInit(uintptr_t addr_min, uintptr_t addr_max)",
+        )
+        main = r"""
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    defect = atoi(argv[1]);
+    if (defect != 9) {
+        __wrap_mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
+        __wrap_mappableInit(OS_MAP_AREA_BEGIN, UINTPTR_MAX);
+        __wrap_mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
+        if (allocator_inits != 1) return 11;
+    }
+    SrCoro c = {.stack_size = MAX_STACK_BYTES - 16};
+    if (defect == 11) {
+        c.stack_size = 0;
+        if (ctr_allocate_stack(&c) || maps || released || backings[0].bytes) return 15;
+        return 0;
+    }
+    if (ctr_allocate_stack(&c)) {
+        if (defect && defect != 4 && defect != 5 && defect != 6 &&
+            defect != 10 && defect != 12 && defect != 13 &&
+            defect != 15 && defect != 16) return 3;
+        if ((uintptr_t)c.stack != SR_CTR_STACK_ARENA_BEGIN + SR_CORO_STACK_GUARD_BYTES ||
+            c.map != storage[0] || c.map_size != MAX_STACK_BYTES || maps != 1) return 5;
+        ((uint8_t *)c.stack)[c.stack_size - 192] = 0;
+        if (ctr_observe_peak(&c) != 192 || s_guest_min_free != c.stack_size - 192) return 6;
+        if (defect == 10) {
+            SrCoro left = {.stack_size = SR_CTR_PAGE_BYTES};
+            SrCoro hole = {.stack_size = SR_CTR_PAGE_BYTES};
+            SrCoro right = {.stack_size = SR_CTR_PAGE_BYTES};
+            if (!ctr_allocate_stack(&left) || !ctr_allocate_stack(&hole) || !ctr_allocate_stack(&right))
+                return 12;
+            void *retired_stack = hole.stack;
+            ctr_release_stack(&hole);
+            /* A larger replacement fits only when accounting for the right
+             * coroutine's inaccessible guard as occupied address space. */
+            SrCoro larger = {.stack_size = MAX_STACK_BYTES};
+            if (!ctr_allocate_stack(&larger) ||
+                (uintptr_t)larger.stack != (uintptr_t)right.stack + right.map_size + SR_CORO_STACK_GUARD_BYTES)
+                return 13;
+            ctr_release_stack(&larger);
+            SrCoro same = {.stack_size = SR_CTR_PAGE_BYTES};
+            if (!ctr_allocate_stack(&same) || same.stack != retired_stack) return 14;
+            ctr_release_stack(&same);
+            ctr_release_stack(&right);
+            ctr_release_stack(&left);
+        }
+        if (defect == 12) {
+            SrCoro impostor = c;
+            ctr_release_stack(&impostor);
+            return 16;
+        }
+        ctr_release_stack(&c);
+        if (defect == 6 && backings[0].unmap_calls != 2) return 17;
+        if (defect == 15 && backings[0].unmap_calls != 1) return 18;
+    } else if (!defect || defect == 4 || defect == 5 || defect == 6 ||
+               defect == 10 || defect >= 12) return 9;
+    int expected_maps = defect == 10 ? 6 : (defect != 1 && defect != 3 && defect != 7 && defect != 9);
+    return released == (defect == 10 ? 6 : 1) && maps == expected_maps && !s_stack_slots ? 0 : 10;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            code = directory / "guard.c"
+            exe = directory / "guard.exe"
+            code.write_text(harness + helpers + main, encoding="utf-8")
+            build = subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                                    f"-I{ROOT / 'src/rt'}", str(code), "-o", str(exe)],
+                                   capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            for defect, status, diagnostic in (
+                (0, 0, ""), (1, 0, "LITE_STACK_GUARD_MAPPING_UNAVAILABLE"),
+                (2, 0, "LITE_STACK_GUARD_PERMISSIONS_UNAVAILABLE"),
+                (3, 0, "LITE_STACK_BACKING_PERMISSIONS_UNAVAILABLE"),
+                (4, 1, "LITE_STACK_GUARD_UNMAP_FAILED"), (5, 0, ""), (6, 0, ""),
+                (7, 0, "LITE_STACK_GUARD_ADDRESS_UNAVAILABLE"),
+                (8, 0, "LITE_STACK_GUARD_PERMISSIONS_UNAVAILABLE"),
+                (9, 0, "LITE_STACK_ARENA_UNAVAILABLE"), (10, 0, ""),
+                (11, 0, "LITE_STACK_SIZE_INVALID"), (12, 1, "LITE_STACK_SLOT_NOT_OWNED"),
+                (13, 1, "LITE_STACK_GUARD_UNMAP_FAILED"),
+                (14, 1, "LITE_STACK_GUARD_MAP_STATE_UNCERTAIN"),
+                (15, 0, ""), (16, 1, "LITE_STACK_GUARD_UNMAP_FAILED"),
+            ):
+                with self.subTest(defect=defect):
+                    run = subprocess.run([str(exe), str(defect)], capture_output=True, text=True)
+                    self.assertEqual(run.returncode, status, run.stderr)
+                    self.assertIn(diagnostic, run.stderr)
+
+
 class CoroutineAsmTargetTests(unittest.TestCase):
     """The stack-switch routine in src/rt/sr_coro.c, assembled for each object format it
     serves: ELF for Linux and Android, Mach-O for macOS (#329). Mach-O prefixes C names with an
@@ -799,6 +1273,7 @@ class CoroutineAsmTargetTests(unittest.TestCase):
     asks for the routine, as `make coro-selftest-asm` does."""
 
     TARGETS = {
+        "armv6k-none-eabihf": ("sr_coro_stack_switch", "sr_coro_call_with_stack"),
         "arm64-apple-macos11": ("_sr_coro_stack_switch", "_sr_coro_call_with_stack"),
         "x86_64-apple-macos11": ("_sr_coro_stack_switch", "_sr_coro_call_with_stack"),
         "aarch64-linux-android29": ("sr_coro_stack_switch", "sr_coro_call_with_stack"),
@@ -833,6 +1308,8 @@ class CoroutineAsmTargetTests(unittest.TestCase):
             (stubs / header).parent.mkdir(parents=True, exist_ok=True)
             (stubs / header).touch()
         selection = ["-DSR_CORO_BACKEND_ASM"] if target.endswith("-linux-gnu") else []
+        if target == "armv6k-none-eabihf":
+            selection = ["-D__3DS__", "-mfpu=vfp", "-mfloat-abi=hard"]
         completed = subprocess.run(
             [self.clang, f"--target={target}", "-E", "-P", "-nostdinc", f"-I{stubs}",
              f"-I{ROOT / 'src' / 'rt'}", *selection, str(source)],
@@ -854,7 +1331,8 @@ class CoroutineAsmTargetTests(unittest.TestCase):
                 self.assertTrue(assembly, f"{target} selects no stack-switch routine")
                 (directory / "coro.s").write_text(assembly, encoding="utf-8")
                 assembled = subprocess.run(
-                    [self.clang, f"--target={target}", "-c", str(directory / "coro.s"),
+                    [self.clang, f"--target={target}", *(["-mfpu=vfp"] if target.startswith("armv6k") else []),
+                     "-c", str(directory / "coro.s"),
                      "-o", str(directory / "coro.o")],
                     capture_output=True, text=True, check=False,
                 )

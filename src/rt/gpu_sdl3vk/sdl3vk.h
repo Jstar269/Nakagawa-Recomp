@@ -33,6 +33,23 @@ int  sdl3vk_init(const char *title);
 /* Whether the running Vulkan presenter selected a CPU device. */
 bool sdl3vk_uses_cpu(void);
 
+/* Missing capabilities for this run, one bit per NkRenderFeature (nk_shared_helpers.h).
+ * Only a live device and requested GPU GE path report them; GPU T&L capabilities are
+ * included only when requested. Anisotropy and destination reads follow their init choices. */
+uint32_t sdl3vk_missing_features(bool gpu_ge_asked, bool gpu_tnl_asked);
+
+/* Queried support and the pure request policy used by that getter. Like the present-mode
+ * picker, this stays Vulkan-free so synthetic device cases need no window or driver. */
+typedef struct Sdl3VkFeatureSupport {
+    bool extensions_known;
+    bool float_controls, denorm_preserve_f32;
+    bool interlock, pixel_interlock, fragment_stores_atomics, rgba8_storage;
+    bool sampler_anisotropy;
+    float max_sampler_anisotropy;
+} Sdl3VkFeatureSupport;
+uint32_t sdl3vk_missing_features_for(const Sdl3VkFeatureSupport *support, bool gpu_ge_asked,
+                                     bool gpu_tnl_asked, int requested_af, bool interlock_asked);
+
 /* Raise the initialized SDL window. On Windows, also request OS foreground activation. */
 bool sdl3vk_raise_window(void);
 
@@ -43,6 +60,46 @@ bool sdl3vk_raise_window(void);
  * IMMEDIATE, then FIFO as the guaranteed fallback. available may be NULL when
  * count == 0. */
 int sdl3vk_pick_present_mode(int vsync, const int *available, int count);
+
+/* Swapchain pre-transform and extent for a surface (pure, Vulkan-free like the picker above).
+ * `supported` and `current` are VkSurfaceTransformFlagsKHR bit masks as plain ints (1 =
+ * identity, 2 = rotate 90, 8 = rotate 270, and the mirrored rotations 0x20 and 0x80), and
+ * cur_w x cur_h is the surface's current extent. The presenter draws its picture upright
+ * and letterboxed in the swapchain image and does not pre-rotate it, so it asks for the
+ * identity transform whenever the surface offers it: the compositor then rotates the image
+ * to the display, as Android needs once a phone is turned to landscape. The extent is the
+ * window's own orientation, win_w x win_h being the window's size in pixels (0 when unknown):
+ * some Android drivers report a rotated surface's current extent in the display's native
+ * orientation (a portrait extent for a landscape window) and others in the window's, so a 90
+ * or 270 degree transform swaps the extent only when its orientation differs from the
+ * window's (or, with no window size, always). When the surface does not offer the identity
+ * transform the current transform and extent are kept. Returns the transform to create the
+ * swapchain with. */
+int sdl3vk_pick_swap_transform(int supported, int current, unsigned cur_w, unsigned cur_h,
+                               unsigned win_w, unsigned win_h, unsigned *out_w, unsigned *out_h);
+
+/* The swapchain's transform and extent as create_swapchain makes them (pure): the transform and
+ * extent of sdl3vk_pick_swap_transform, with a surface that lets the swapchain choose
+ * (cur_w == 0xFFFFFFFF) taking the window's pixel size, and the extent clamped to the surface's
+ * minimum and maximum image extent. A later comparison against the swapchain's own (clamped)
+ * extent must use this same result, so a surface whose largest image is smaller than its current
+ * extent does not look changed. Returns the transform. */
+int sdl3vk_swap_extent(int supported, int current, unsigned cur_w, unsigned cur_h,
+                       unsigned win_w, unsigned win_h, unsigned min_w, unsigned min_h,
+                       unsigned max_w, unsigned max_h, unsigned *out_w, unsigned *out_h);
+
+/* Whether a VK_SUBOPTIMAL_KHR present asks for a new swapchain (pure). Android reports a swapchain
+ * whose transform differs from the display's as suboptimal on every frame; when the compositor
+ * rotates it by design (rotated_by_compositor), only a change of the extent it would be made
+ * with (want, from sdl3vk_swap_extent) against the one it has (have) needs a rebuild. Everywhere
+ * else a suboptimal result rebuilds. */
+int sdl3vk_suboptimal_needs_rebuild(int rotated_by_compositor, unsigned want_w, unsigned want_h,
+                                    unsigned have_w, unsigned have_h);
+
+/* Whether a window size change SDL reported (pending) is rebuilt now (pure): there is a swapchain
+ * to replace, the app is in the foreground and the surface is not lost. */
+int sdl3vk_resize_rebuild_due(int pending, int have_swapchain, int in_background,
+                              int surface_lost);
 
 /* The stderr line the presenter prints when it creates the first swapchain and when a
  * recreation changes the mode (sdl3vk_present_mode_log_due); pure and Vulkan-free like the
@@ -120,6 +177,32 @@ Sdl3VkPresentPlan sdl3vk_present_plan(int mode, int srcw, int srch, int dw, int 
 /* Whether the blit destination leaves any swapchain pixels to clear before presenting. */
 int sdl3vk_present_needs_clear(const Sdl3VkPresentPlan *plan, int dw, int dh);
 
+/* The strips along each edge of the swapchain image that no picture pixel may cover, in its
+ * pixels: on Android, a display cutout the game window lies over (#4038). */
+typedef struct {
+    int left, top, right, bottom;
+} Sdl3VkInsets;
+
+/* sdl3vk_present_plan for a dw x dh image whose inset strips stay clear (pure): the picture is
+ * fitted to the area between them and centred in the whole image, moved off the centre only as
+ * far as it must to leave the strips clear. Insets of zero give sdl3vk_present_plan's result;
+ * negative ones count as zero, and insets that leave no area are ignored. */
+Sdl3VkPresentPlan sdl3vk_present_plan_inset(int mode, int srcw, int srch, int dw, int dh,
+                                            Sdl3VkInsets inset, int max_dim);
+/* The game window's cutout insets in a dw x dh image of it, as the last input poll read them
+ * from Android; all zero on other hosts and before the first poll. */
+Sdl3VkInsets sdl3vk_present_inset(int dw, int dh);
+
+/* Whether the game window is made fullscreen (#4001), for the SR_FULLSCREEN value (Settings >
+ * Fullscreen) and whether the host is Android. On a desktop the setting chooses: set and not 0
+ * is fullscreen, anything else a window. On Android the game always takes the whole screen,
+ * whatever the setting says: a phone has nothing else to share it with, and SDL's Android layer
+ * turns a fullscreen window into immersive mode: the status and navigation bars are hidden (a
+ * swipe from an edge shows them for a moment), and the window covers the whole display, the
+ * bars' places and any display cutout included. The picture is then fitted to that window by
+ * the present scaling, as on a desktop's fullscreen, outside the cutout (#4038). */
+int sdl3vk_wants_fullscreen(const char *value, int android);
+
 /* In-game performance HUD control (F3 / SR_HUD=1) */
 int  sdl3vk_hud_is_enabled(void);
 void sdl3vk_hud_set_enabled(int enabled);
@@ -139,6 +222,11 @@ int  sdl3vk_hud_mode(void);
  * in developer mode, then off again. */
 int  sdl3vk_hud_next_mode(int mode, int developer);
 void sdl3vk_set_audio_active_cb(int (*cb)(void));
+/* Every call that pumps the window's events (an input poll, a present's poll, a wait) is
+ * bracketed by enter and leave (#4335). held is called at most once per pump, from inside it,
+ * when the window system reports that it holds the thread (Windows' move/size loop, seen as
+ * SDL's live-resize expose); it must only set state and stop the audio device. Any may be NULL. */
+void sdl3vk_set_pump_observer(void (*enter)(void), void (*held)(void), void (*leave)(void));
 /* Whether an enhancement build's 60 FPS logic has fallen behind, and its rate in updates/s
  * (sr_enhancement_logic_slowed in the runtime). With a query that answers yes the presenter
  * shows a notice whether or not the HUD is on: in the HUD while it shows, else through the UI
@@ -177,6 +265,9 @@ typedef struct {
     unsigned logic_rate;          /* its rate in updates/s */
 } Sdl3VkUiPass;
 void sdl3vk_set_ui_pass(int (*pass)(const Sdl3VkUiPass *frame));
+/* Whether the frame reached the presentation engine, and whether the renderer stopped.
+ * Called after a present with a UI pass, or when a present encounters a terminal renderer. */
+void sdl3vk_set_ui_done(void (*done)(int presented, int terminal));
 
 /* Ace Mode's smooth motion (src/rt/gpu_sdl3vk/ace_smooth.h). Called on every present, before the
  * frame blit, with `src` in TRANSFER_SRC_OPTIMAL, or VK_NULL_HANDLE when the present is
@@ -238,6 +329,9 @@ void sdl3vk_set_record_upscale_pass(Sdl3VkUpscalePass pass);
 
 /* Pumps the SDL event loop without presenting a frame. Returns 0 on quit, 1 otherwise. */
 int  sdl3vk_poll(void);
+/* Nonzero while the game is paused (the pause overlay): the display may sleep then, as it may
+ * while the window is minimised; in play the game keeps it awake (#3750). */
+void sdl3vk_set_play_paused(int paused);
 
 /* Present one 480x272 frame. px points to 480*272 little-endian BGRA words (the same
  * packing gui.c already produces for StretchDIBits: (r<<16)|(g<<8)|b). Pumps the SDL
@@ -334,6 +428,7 @@ int      sdl3vk_pad_present(void);
  * queued here instead of reaching the guest. Keys are neutral codes, not SDL keycodes. */
 typedef enum {
     SDL3VK_KEY_NONE = 0,
+    SDL3VK_KEY_CASE,
     SDL3VK_KEY_UP,
     SDL3VK_KEY_DOWN,
     SDL3VK_KEY_LEFT,
@@ -342,7 +437,9 @@ typedef enum {
     SDL3VK_KEY_ESCAPE,
     SDL3VK_KEY_TAB,
     SDL3VK_KEY_BACKSPACE,
-    SDL3VK_KEY_TEXT        /* codepoint holds one Unicode character typed */
+    SDL3VK_KEY_TEXT,       /* codepoint holds one Unicode character typed */
+    SDL3VK_KEY_DONE        /* the system screen keyboard's Enter (Android's soft keyboard):
+                            * finish the entry (#4003). A physical Enter stays ENTER. */
 } Sdl3VkKey;
 
 typedef struct {
@@ -350,12 +447,44 @@ typedef struct {
     uint32_t codepoint;    /* SDL3VK_KEY_TEXT only */
 } Sdl3VkKeyEvent;
 
-void sdl3vk_set_text_claim(int on);
+/* Only the OSK interprets the active profile's keyboard bindings as pad actions. */
+enum { SDL3VK_TEXT_NONE, SDL3VK_TEXT_DIALOG, SDL3VK_TEXT_OSK };
+void sdl3vk_set_text_claim(int mode);
+/* The rows of the PSP frame, y0 (inclusive) to y1 (exclusive), that a system screen keyboard
+ * must leave in view while the text input is claimed (#4003): the in-window keyboard's OK row
+ * and controls line. They become SDL's text input area as the claim starts, so Android pans the
+ * window to keep them above its soft keyboard instead of covering them. y1 <= y0 asks for
+ * nothing (SDL's default area). */
+void sdl3vk_set_text_area_rows(int y0, int y1);
+/* The window rectangle (in window points) of frame rows y0..y1 across the picture's width, for
+ * a picture placed at plan in a swapchain of pixels_per_point pixels per window point (pure).
+ * Returns 0 and leaves the rectangle alone for an empty plan, an empty band or a scale that is
+ * not positive. */
+int  sdl3vk_text_area_rect(const Sdl3VkPresentPlan *plan, float pixels_per_point, int y0, int y1,
+                           int *x, int *y, int *w, int *h);
 /* Drains up to max queued key and text events in order. Returns the count. */
 int  sdl3vk_take_key_events(Sdl3VkKeyEvent *out, int max);
 /* PSP button bits of gamepad buttons that went down since the last take. The keyboard's pad
  * input: a press between two samples is not lost the way a held state would be. */
 uint32_t sdl3vk_take_pad_pulses(void);
+
+/* ---- the on-screen touch pad (#4211) ---------------------------------------------------
+ * What the in-game UI draws (ace_ui.h, AceUiFrame.touch_pad) for a pixel_w x pixel_h image of
+ * the window: the area the pad lies in, in the image's pixels, and what fingers hold now.
+ * Returns 1 when the pad shows: fingers reach the game (Android, SR_TOUCH_PAD not off), no
+ * game controller is open, neither the overlay nor the on-screen keyboard has the input, and the
+ * app is in the foreground; 0 otherwise, with *out untouched. The zones are nk_touch_zones of
+ * that area, the table fingers are mapped by, so the drawing and the presses cannot drift.
+ * While a game controller is open (a gamepad with a stick or a hat; a keyboard or TV remote
+ * that SDL opens as a gamepad is not one) fingers press nothing either: a finger held as it
+ * connects lets go, and once the last controller goes the pad shows and presses again at once. */
+int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out);
+/* Whether fingers reach the game at all this run (Android, SR_TOUCH_PAD not off; read when the
+ * window opens), so the pad may show once no controller is open. */
+int sdl3vk_touch_routed(void);
+/* SR_TOUCH_PAD (pure): 0 for "0" or "off" (any case), which turns the pad off, routing and
+ * drawing both; 1 for anything else, unset included. */
+int sdl3vk_touch_pad_setting(const char *value);
 
 /* ---- in-game pause (#1159) ----------------------------------------------------------
  * Esc, F1 and the pad's Guide button ask for the pause overlay. They are consumed: none of
@@ -395,6 +524,11 @@ int  sdl3vk_overlay_extent(int *w, int *h, int *rgba);
  * window surface now (the app in the background), which is not one. sdl3vk_renderer_terminal()
  * tells a failure the renderer cannot go on from. */
 int  sdl3vk_present_overlay(const void *px, int pitch);
+/* As sdl3vk_present_overlay, for an image of w x h pixels composed for the current extent and
+ * at most that size (nk_overlay_canvas_for, #4621): a smaller image is scaled up to the
+ * swapchain on the GPU with linear filtering, an image of the extent's size is copied as it is.
+ * Only those pixels are uploaded. w and h are read only with px. */
+int  sdl3vk_present_overlay_scaled(const void *px, int pitch, int w, int h);
 /* Frees the overlay image when the pause ends. */
 void sdl3vk_overlay_release(void);
 int  sdl3vk_window_minimized(void);

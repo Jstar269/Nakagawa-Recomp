@@ -61,7 +61,12 @@ enum {
     PLAYER_UI_TEST_ACTION_WAIT_LAID_OUT = -20261110,
     PLAYER_UI_TEST_ACTION_WAIT_MUSIC = -20261112,
     PLAYER_UI_TEST_ACTION_PICK_FILE = -20261117,
-    PLAYER_UI_TEST_ACTION_ASSERT_DEVICE_RESETS = -20261120
+    PLAYER_UI_TEST_ACTION_ASSERT_DEVICE_RESETS = -20261120,
+    PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN = -20261204,
+    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE = -20261208,
+    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN = -20261211,
+    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT = -20261215,
+    PLAYER_UI_TEST_ACTION_CLIPBOARD = -20261216
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -91,11 +96,14 @@ int player_ui_test_fail_title_index(const char *disc_id);
 int player_ui_test_next_event(const char *script, size_t *cursor, SDL_Event *event);
 bool player_ui_test_start_synthetic_build(PlayerApp *app, unsigned game_index);
 const char *player_ui_test_view_name(PlayerView view);
+/* script_step is how many steps of the script the run has taken: the test harness stops a
+   run whose script stays on one step too long, however slowly its frames come. */
 void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
                                  SDL_Renderer *renderer, bool running,
                                  uint64_t render_elapsed_ns,
                                  uint64_t validation_calls,
-                                 const char *invalid_disc_message);
+                                 const char *invalid_disc_message,
+                                 unsigned script_step);
 
 /* One run's harness state, kept here rather than in main() locals. */
 typedef struct PlayerUiTest {
@@ -108,8 +116,14 @@ typedef struct PlayerUiTest {
     bool failed;
     bool quit_queued;
     size_t event_cursor;
+    unsigned script_step;    /* the script's steps taken so far, in every frame record */
     int frame;
     bool waiting_for_time;
+    /* WAIT_OUTDATED_SCAN: until the outdated-games scan has been applied, with the time and
+       frame it began, for its report */
+    bool waiting_for_outdated_scan;
+    uint64_t wait_started_ms;
+    int wait_started_frame;
     bool waiting_for_view;
     bool waiting_for_package_status;
     NkRuntimePackageStatus wait_package_status_target;
@@ -124,6 +138,7 @@ typedef struct PlayerUiTest {
     uint64_t wait_deadline;
     uint32_t wait_view_mask;
     bool fake_game_running;
+    bool modal_expose_before_render;
     char *drop_data;         /* a scripted file drop's data, until its event is handled */
     SDL_Texture *render_target;
     uint64_t first_frame_started_ns;
@@ -172,10 +187,10 @@ const char *player_ui_test_report_data_root(void);
 /* True when the script asked the Problem report worker thread to fail to start. */
 bool player_ui_test_fail_report_thread_create(void);
 /* One frame's scripted step: the waits, the assertions and the next event. */
-void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, bool *running,
+void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
                                 bool background_pending);
 void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event);
-void player_ui_test_begin_frame(PlayerUiTest *t);
+void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app);
 void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Renderer *renderer,
                               bool running, const char *invalid_disc_message);
 /* The launcher's factory reset restarts a new copy; a scripted run says it skipped it. */
@@ -222,7 +237,7 @@ PackageHttpOpen player_ui_test_update_transport(void);
 PackageHttpOpen player_ui_test_cover_art_transport(void);
 PackageHttpOpen player_ui_test_adhoc_list_transport(void);
 PackageHttpOpen player_ui_test_cheat_db_transport(void);
-bool player_ui_test_update_signing_key(NkMinisignKey *out, bool *handled);
+bool player_ui_test_update_signing_keys(NkUpdateSigningKeys *out, bool *handled);
 
 #else /* shipped player: the hooks do nothing */
 
@@ -271,13 +286,16 @@ static inline void player_ui_test_report_update_phase(const PlayerUiTest *t,
 static inline const char *player_ui_test_report_data_root(void) { return NULL; }
 static inline bool player_ui_test_fail_report_thread_create(void) { return false; }
 static inline void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app,
-                                              bool *running, bool background_pending) {
-    (void)t; (void)app; (void)running; (void)background_pending;
+                                              SDL_Window *window, bool *running,
+                                              bool background_pending) {
+    (void)t; (void)app; (void)window; (void)running; (void)background_pending;
 }
 static inline void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event) {
     (void)t; (void)event;
 }
-static inline void player_ui_test_begin_frame(PlayerUiTest *t) { (void)t; }
+static inline void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app) {
+    (void)t; (void)window; (void)app;
+}
 static inline void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app,
                                             SDL_Renderer *renderer, bool running,
                                             const char *invalid_disc_message) {
@@ -348,7 +366,7 @@ static inline PackageHttpOpen player_ui_test_update_transport(void) { return NUL
 static inline PackageHttpOpen player_ui_test_cover_art_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_adhoc_list_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_cheat_db_transport(void) { return NULL; }
-static inline bool player_ui_test_update_signing_key(NkMinisignKey *out, bool *handled) {
+static inline bool player_ui_test_update_signing_keys(NkUpdateSigningKeys *out, bool *handled) {
     (void)out;
     *handled = false;
     return false;

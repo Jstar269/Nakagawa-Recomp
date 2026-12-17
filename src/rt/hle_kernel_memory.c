@@ -63,6 +63,15 @@ static int memory_block_name(uint32_t addr, char *out, int max) {
  * ILLEGAL_MEMBLOCKTYPE, which wins over a NULL name and a zero size. The allocations do not
  * depend on the volatile lock: pspautotests allocates partition 5 with the lock free and creates
  * pools there while holding it. */
+/* Every live partition block is recorded in a host table (hle_internal.h HLE_MAX_PARTITION_BLOCKS).
+ * A request past it is not a PSP refusal: how many blocks a PSP allows and what it answers past
+ * that are not measured, and Gran Turismo kept retrying a refused block behind a dark screen
+ * (#4614). So the request stops the run by name. */
+static uint32_t memory_block_records_full_stop(const char *import_name) {
+    return hle_unmodelled_stop(import_name, "with %d partition blocks live, the most this runtime "
+                               "records", HLE_MAX_PARTITION_BLOCKS);
+}
+
 #define VOLATILE_PART_ID   5u
 #define VOLATILE_PART_BASE 0x08400000u
 #define VOLATILE_PART_END  0x08800000u
@@ -94,7 +103,8 @@ static uint32_t volatile_part_alloc(uint32_t type, uint32_t size, uint32_t arg) 
     for (int i = 0; i < s_nblocks; i++)
         if (s_blocks[i].uid == 0u) { slot = i; break; }
     if (slot < 0) {
-        if (s_nblocks >= HLE_MAX_PARTITION_BLOCKS) return HLE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED;
+        if (s_nblocks >= HLE_MAX_PARTITION_BLOCKS)
+            return memory_block_records_full_stop("sceKernelAllocPartitionMemory");
         slot = s_nblocks;
     }
     int found = 0;
@@ -130,21 +140,27 @@ static uint32_t volatile_part_alloc(uint32_t type, uint32_t size, uint32_t arg) 
 
 /* sceKernelAllocPartitionMemory(partition, name, type, size, addr): the 5th
  * argument arrives in t0 (r8) under MIPS EABI (see stack_arg), not at sp+16.
- * Type dispatch today:
- *   0 Low        -> alloc_block first-fit/bump (the PSP_SMEM_Low contract).
- *   1 High       -> NOT implemented top-down: falls through to the Low path
- *                   and allocates bottom-up exactly like type 0. This fake is
- *                   pre-existing behaviour, documented here, and unchanged by
- *                   the fixed-address work (no live reservation can sit above
- *                   s_heap, so leaving High as Low cannot hand out reserved
- *                   space; see sr_alloc_block_at).
+ * Type dispatch, measured on a PSP-3000 6.61 in partition 2 by PSP-KERNEL-PARTITION-001
+ * (docs/HARDWARE_ORACLE.md, 2026-12-08):
+ *   0 Low        -> alloc_block first-fit/bump: bottom-up and packed, a gap below a later block
+ *                   reused; the 5th argument is ignored.
+ *   1 High       -> alloc_block_high: top-down and packed, the end of the highest free range
+ *                   that holds the size rounded up to 256 bytes (two 0x100 blocks 0x100 apart, the
+ *                   second below; 0x101 takes 0x200); the 5th argument is ignored.
  *   2 Addr       -> sr_alloc_block_at: reserve exactly [addr, addr+size), fail
  *                   with the 0xFFFFFFFFu sentinel when overlapped/out of range
  *                   (the exact firmware error for this case is UNMEASURED, so
  *                   the existing allocator sentinel is propagated exactly as
  *                   the current OOM path already does).
- *   3 LowAligned / 4 HighAligned -> fall through to the Low path, ignoring the
- *                   alignment argument (pre-existing behaviour, unchanged).
+ *   3 LowAligned -> alloc_block_low_aligned: the lowest free address rounded up to the alignment
+ *                   (the 5th argument).
+ *   4 HighAligned -> alloc_block_high_aligned: (top - size) rounded down to the alignment.
+ *   For 3 and 4 an alignment of 0 or one that is not a power of two (measured: 0, 3, 0x60) is
+ *   ILLEGAL_ALIGNMENT_SIZE (0x800200E4), and 0x1000000 is accepted (measured; where the PSP
+ *   places that block was not recorded, so the rules above placing it are inferred).
+ *   Inferred, not measured: LowAligned's 256-byte minimum for an alignment under 0x100, and which
+ *   free range either aligned type takes when free memory is fragmented (alloc_block_low_aligned,
+ *   sched_partition_alloc_high_aligned).
  * Partitions (pspautotests tests/sysmem/partition.expected at f573fe8c, recorded on a PSP): 2,
  * 5 and 6 allocate; 1, 3 and 4 answer ILLEGAL_PARTITION (0x800200D6) and every other number
  * ILLEGAL_ARGUMENT (0x800200D2), and a type past 4 ILLEGAL_MEMBLOCKTYPE. Partition 5 is the
@@ -174,9 +190,16 @@ static uint32_t h_AllocPartitionMemory(CpuState *s) {
      * records it for sceKernelAllocMemoryBlock, which uOFW forwards to this call on partition 2,
      * and the volatile partition answers the same. */
     if (size == 0u || size > UINT32_MAX - 0xffu) return HLE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED;
-    uint32_t uid = (type == 2u)
-        ? sr_alloc_block_at(stack_arg(s, 0), size, name)
-        : alloc_block(size);
+    const uint32_t arg = stack_arg(s, 0);
+    if ((type == 3u || type == 4u) && (arg == 0u || (arg & (arg - 1u)) != 0u))
+        return HLE_KERNEL_ERROR_ILLEGAL_ALIGNMENT_SIZE;   /* PSP-KERNEL-PARTITION-001 */
+    if (!partition_block_record_free())
+        return memory_block_records_full_stop("sceKernelAllocPartitionMemory");
+    uint32_t uid = type == 2u ? sr_alloc_block_at(arg, size, name)
+                 : type == 1u ? alloc_block_high(size)
+                 : type == 3u ? alloc_block_low_aligned(size, arg)
+                 : type == 4u ? alloc_block_high_aligned(size, arg)
+                 : alloc_block(size);
     if (pool_trace_on())
         fprintf(stderr, "sceKernelAllocPartitionMemory: uid=0x%x addr=0x%08x (heap_bump_now=0x%08x)\n",
                 uid, sr_last_alloc_addr, s_heap);
@@ -231,7 +254,8 @@ static uint32_t h_AllocMemoryBlock(CpuState *s) {
     for (int i = 0; i < HLE_MAX_MEMORY_BLOCKS; i++) {
         if (s_memory_blocks[i].uid == 0u) { slot = i; break; }
     }
-    if (slot < 0) return HLE_KERNEL_ERROR_NO_MEMORY;
+    if (slot < 0 || !partition_block_record_free())
+        return memory_block_records_full_stop("sceKernelAllocMemoryBlock");
     uint32_t backing_uid = kind == 1u ? alloc_block_high(size) : alloc_block(size);
     if (backing_uid == 0xffffffffu) return HLE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED;
     uint32_t uid = sr_alloc_uid();
@@ -278,7 +302,11 @@ static uint32_t partition_free(void) {
 static uint32_t h_TotalFreeMemSize(CpuState *s) {
     (void)s;
     uint32_t f = partition_free();
-    return f > (uint32_t)s_nblocks*0x100u ? f - (uint32_t)s_nblocks*0x100u : f;
+    /* s_nblocks is the table's high-water mark. The tail was always at most 256 blocks' worth
+     * while the table held 256; the larger table (#4614) must not make a game that once held
+     * thousands of blocks see a megabyte less free memory for the rest of the run. */
+    const uint32_t tail_blocks = s_nblocks > 256 ? 256u : (uint32_t)s_nblocks;
+    return f > tail_blocks * 0x100u ? f - tail_blocks * 0x100u : f;
 }
 /* sceKernelMaxFreeMemSize: returns the largest contiguous free block across both the unallocated
  * space (from current s_heap to s_part_top) and the host-side free list blocks. */

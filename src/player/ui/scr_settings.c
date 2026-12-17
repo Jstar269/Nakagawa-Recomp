@@ -75,13 +75,12 @@ static bool settings_row(NkUi *ui, uint32_t k, NkUiId button, const char *name,
     return pressed;
 }
 
-/* A named level with a - and a + either side of it (Game volume, Music volume). */
-static void settings_level_row(NkUi *ui, uint32_t k, const char *name, int level, NkUiId down,
+/* A named level with a - and a + either side of it. */
+static void settings_level_row(NkUi *ui, uint32_t k, const char *name, const char *value, NkUiId down,
                                NkUiId up, NkUiId text_id, PlayerUiSettingsOp down_op,
                                PlayerUiSettingsOp up_op, float name_width,
                                PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
-    char line[16];
     NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
     NkUiId base = (NkUiId)(SET_ID_ROWS + k * 4u);
     row.align_y = NK_UI_ALIGN_CENTER;
@@ -94,11 +93,10 @@ static void settings_level_row(NkUi *ui, uint32_t k, const char *name, int level
             nk_ui_end_container(ui);
         }
         if (nk_ui_button(ui, down, NK_UI_STR(SETTINGS_DECREASE), NK_UI_BUTTON_SMALL)) *result = settings_op(down_op);
-        (void)snprintf(line, sizeof(line), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT), level);
         cell.width = sizing_fixed(52.0f);
         cell.align_x = NK_UI_ALIGN_CENTER;
         if (nk_ui_begin_container(ui, base + 3u, &cell, NULL)) {
-            nk_ui_text_role(ui, text_id, line, NK_UI_TYPE_DATA, theme->paper);
+            nk_ui_text_role(ui, text_id, value, NK_UI_TYPE_DATA, theme->paper);
             nk_ui_end_container(ui);
         }
         if (nk_ui_button(ui, up, NK_UI_STR(SETTINGS_INCREASE), NK_UI_BUTTON_SMALL)) *result = settings_op(up_op);
@@ -244,12 +242,22 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                              model->enhanced_library_on, name_width)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ACE);
             }
+            char count[16];
+            snprintf(count, sizeof(count), "%d", model->save_backup_keep);
+            settings_level_row(ui, 17u, NK_UI_STR(SETTINGS_SAVE_BACKUPS),
+                               model->save_backup_keep ? count : settings_on_off(false),
+                               PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN,
+                               PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, SET_ID_TEXT + 0x13u,
+                               PLAYER_UI_SETTINGS_SAVE_BACKUPS_DOWN,
+                               PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP, name_width, result);
             nk_ui_end_container(ui);
         }
         if (nk_ui_card_begin(ui, SET_ID_LAUNCHER, sizing_fixed(card), sizing_grow(),
                              NK_UI_SPACE_2)) {
             nk_ui_eyebrow(ui, SET_ID_TEXT + 0x20u, NK_UI_STR(SETTINGS_LAUNCHER_AND_SOUND));
-            settings_level_row(ui, 5u, NK_UI_STR(SETTINGS_GAME_VOLUME), model->volume,
+            char volume[16];
+            snprintf(volume, sizeof(volume), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT), model->volume);
+            settings_level_row(ui, 5u, NK_UI_STR(SETTINGS_GAME_VOLUME), volume,
                                PLAYER_UI_ID_SETTINGS_VOLUME_DOWN, PLAYER_UI_ID_SETTINGS_VOLUME_UP,
                                SET_ID_TEXT + 0x11u, PLAYER_UI_SETTINGS_VOLUME_DOWN,
                                PLAYER_UI_SETTINGS_VOLUME_UP, name_width, result);
@@ -284,7 +292,9 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                              model->launcher_music, name_width)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_MUSIC);
             }
-            settings_level_row(ui, 15u, NK_UI_STR(SETTINGS_MUSIC_VOLUME), model->music_volume,
+            snprintf(volume, sizeof(volume), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT),
+                     model->music_volume);
+            settings_level_row(ui, 15u, NK_UI_STR(SETTINGS_MUSIC_VOLUME), volume,
                                PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN,
                                PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_UP, SET_ID_TEXT + 0x12u,
                                PLAYER_UI_SETTINGS_MUSIC_VOLUME_DOWN,
@@ -521,6 +531,37 @@ static void settings_update_text(NkUi *ui, NkUiId id, const char *content, NkUiT
     }
 }
 
+/* A portable copy, or one started with --user-data-root, keeps its library, saves and
+   settings where a new version started from its own folder doesn't look (#4583). */
+static bool settings_update_data_stays(const PlayerUiSettingsModel *model) {
+    return model->update_data_folder != NULL && model->update_data_folder[0] != '\0';
+}
+
+/* A --user-data-root folder under the user's own folder is shown from "~" (the display
+   rule keeps the user name off the page), which no command line reads: the note then
+   says what to type in its place, so the whole folder can be given again (#4583). */
+static void settings_update_tilde_note(const PlayerUiSettingsModel *model, char *text, size_t cap) {
+    size_t used = strlen(text);
+    if (!model->update_data_portable && model->update_data_folder[0] == '~' && used < cap) {
+        (void)snprintf(text + used, cap - used, "%s", NK_UI_STR(SETTINGS_UPDATE_TILDE_IS_HOME));
+    }
+}
+
+/* The folder as the notes write it inside --user-data-root="..." (#4583): with no separator
+   before the closing quote, which Windows reads as an escaped quote, so the player would get
+   a folder ending in a quote. A drive root keeps its separator, a backslash doubled ("C:\\"),
+   as a bare "C:" is the current folder on that drive: the Steam launch options' rule
+   (player_state.c). */
+static void settings_update_root_option(const char *folder, char *out, size_t cap) {
+    size_t length;
+    (void)snprintf(out, cap, "%s", folder);
+    length = strlen(out);
+    while (length > 1u && (out[length - 1u] == '\\' || out[length - 1u] == '/')) out[--length] = '\0';
+    if (length == 2u && out[1] == ':' && (folder[2] == '\\' || folder[2] == '/')) {
+        (void)snprintf(out + 2, cap - 2u, "%s", folder[2] == '\\' ? "\\\\" : "/");
+    }
+}
+
 /* Settings > Updates: one card that says where the check is, with the next step
    first. Nothing here reaches the network on its own: every button is a click. */
 static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float inner,
@@ -653,17 +694,62 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                                NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_FORMAT), folder);
                 nk_ui_text(ui, SET_ID_TEXT + 0xD2u,
                            nk_ui_text_clamp(ui, summary, &text, inner - 32.0f, 4), &text);
+                if (settings_update_data_stays(model)) {
+                    /* Before Install: where the data is and what to do after it, whole. The
+                       folder is never shortened: a path wider than the card breaks across
+                       lines (nk_ui_text_break), as the player needs all of it to find the
+                       data or to type it after --user-data-root (#4583). */
+                    const char *data = model->update_data_folder;
+                    char option[NK_MAX_PATH + 2u];
+                    char note[2u * NK_MAX_PATH + sizeof(NK_UI_STR(SETTINGS_UPDATE_PORTABLE_DATA_FORMAT)) +
+                              sizeof(NK_UI_STR(SETTINGS_UPDATE_DATA_ROOT_FORMAT)) +
+                              sizeof(NK_UI_STR(SETTINGS_UPDATE_TILDE_IS_HOME))];
+                    NkUiTextStyle step = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+                    if (model->update_data_portable) {
+                        (void)snprintf(note, sizeof(note), NK_UI_STR(SETTINGS_UPDATE_PORTABLE_DATA_FORMAT),
+                                       data);
+                    } else {
+                        settings_update_root_option(data, option, sizeof(option));
+                        (void)snprintf(note, sizeof(note), NK_UI_STR(SETTINGS_UPDATE_DATA_ROOT_FORMAT), data,
+                                       option);
+                        settings_update_tilde_note(model, note, sizeof(note));
+                    }
+                    nk_ui_text(ui, SET_ID_TEXT + 0xD6u, nk_ui_text_break(ui, note, &step, inner - 32.0f),
+                               &step);
+                }
                 break;
             }
             case PLAYER_UI_UPDATE_INSTALLED: {
-                char folder[600];
-                char summary[sizeof(folder) + sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT))];
-                settings_shorten_words(ui, safe_text(model->update_folder, NK_UI_STR(SETTINGS_A_NEW_FOLDER)), folder,
-                                       sizeof(folder), 72u);
-                (void)snprintf(summary, sizeof(summary),
-                               NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT), folder);
-                nk_ui_text(ui, SET_ID_TEXT + 0xD2u,
-                           nk_ui_text_clamp(ui, summary, &text, inner - 32.0f, 5), &text);
+                if (settings_update_data_stays(model)) {
+                    /* After Install: the step that brings the data along, in place of the
+                       per-user copy's "carry over". Both folders whole, never shortened:
+                       a path wider than the card breaks across lines (#4583). */
+                    const char *folder = safe_text(model->update_folder, NK_UI_STR(SETTINGS_A_NEW_FOLDER));
+                    char steps[2u * NK_MAX_PATH +
+                               sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_PORTABLE_FORMAT)) +
+                               sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT)) +
+                               sizeof(NK_UI_STR(SETTINGS_UPDATE_TILDE_IS_HOME))];
+                    NkUiTextStyle step = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+                    char option[NK_MAX_PATH + 2u];
+                    settings_update_root_option(model->update_data_folder, option, sizeof(option));
+                    (void)snprintf(steps, sizeof(steps),
+                                   model->update_data_portable
+                                       ? NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_PORTABLE_FORMAT)
+                                       : NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT),
+                                   folder, model->update_data_portable ? model->update_data_folder : option);
+                    settings_update_tilde_note(model, steps, sizeof(steps));
+                    nk_ui_text(ui, SET_ID_TEXT + 0xD2u, nk_ui_text_break(ui, steps, &step, inner - 32.0f),
+                               &step);
+                } else {
+                    char folder[600];
+                    char summary[sizeof(folder) + sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT))];
+                    settings_shorten_words(ui, safe_text(model->update_folder, NK_UI_STR(SETTINGS_A_NEW_FOLDER)),
+                                           folder, sizeof(folder), 72u);
+                    (void)snprintf(summary, sizeof(summary),
+                                   NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT), folder);
+                    nk_ui_text(ui, SET_ID_TEXT + 0xD2u,
+                               nk_ui_text_clamp(ui, summary, &text, inner - 32.0f, 5), &text);
+                }
                 break;
             }
             case PLAYER_UI_UPDATE_FAILED:
@@ -2455,7 +2541,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         const char *online_line = model->achievements_enabled ? NULL
             : model->achievements_available
             ? NK_UI_STR(SETTINGS_ACHIEVEMENTS_OFF_PENDING_CONSENT)
-            : SCR_ONLINE_NOT_BUILT_LINE;
+            : SCR_ONLINE_OFF_UNTIL_ON_LINE;
         if (online_line != NULL) {
             nk_ui_text_role(ui, FLOW_ID_LEAD, online_line, NK_UI_TYPE_BODY_S, theme->warning);
         }
@@ -3452,9 +3538,13 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 }
             }
             if (model->notice != NULL && model->notice[0] != '\0') {
+                /* Shown whole, never cut: after Remove build tools on a moved tools folder the
+                   notice ends with the folder they are still in (#4562), the part the player
+                   acts on. A path wider than the card breaks across lines (nk_ui_text_break),
+                   and the card scrolls where the notice makes it taller than the window. */
                 NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);
                 nk_ui_text(ui, SET_ID_TEXT + 0xCCu,
-                           nk_ui_text_clamp(ui, model->notice, &text, inner - 32.0f, 2), &text);
+                           nk_ui_text_break(ui, model->notice, &text, inner - 32.0f), &text);
             }
             nk_ui_end_container(ui);
         }
@@ -3488,8 +3578,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                            of the PSP's Latin fonts, Cyrillic included (--latin-cyrillic-text
                            in mk/housekeeping.mk); the Japanese one lacks about 2,200 of the
                            PSP font's characters, all outside code page 932, and the Korean
-                           one 512, none of them Hangul. */
-                        NK_UI_STR(SETTINGS_PSP_FONTS_LEAD),
+                           one 512, none of them Hangul. A device copies the files to
+                           itself (#4031). */
+                        player_ui_host_is_pc(model->host)
+                            ? NK_UI_STR(SETTINGS_PSP_FONTS_LEAD)
+                            : NK_UI_STR(SETTINGS_PSP_FONTS_LEAD_DEVICE),
                         NK_UI_TYPE_BODY_S, theme->muted);
         if (model->font_summary != NULL && model->font_summary[0] != '\0') {
             nk_ui_text_role(ui, SET_ID_TEXT + 0xDDu, model->font_summary, NK_UI_TYPE_BODY_S,
@@ -3512,8 +3605,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                         NkUiTextStyle font = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
                         if (item >= model->font_line_count) break;
                         nk_ui_text(ui, (NkUiId)(SET_ID_TEXT + 0xE0u + (NkUiId)item),
-                                   nk_ui_text_clamp(ui, safe_text(model->font_lines[item], ""),
-                                                    &font, column, 1), &font);
+                                   safe_text(model->font_lines[item], ""), &font);
                     }
                     nk_ui_end_container(ui);
                 }
@@ -3533,12 +3625,17 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                          NK_UI_SPACE_3);
             row.padding_top = NK_UI_SPACE_1;
             if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_PSP_FONTS, NK_UI_STR(SETTINGS_GET_FONTS_FROM_MY_PSP),
-                                 NK_UI_BUTTON_PRIMARY)) {
+                /* Get fonts from my PSP looks for a PSP among a PC's drives
+                   (nk_font_find_psp_folder); a device has none it can read, so
+                   there Choose font files is the way in (#4031). */
+                const bool pc = player_ui_host_is_pc(model->host);
+                if (pc && nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_PSP_FONTS,
+                                       NK_UI_STR(SETTINGS_GET_FONTS_FROM_MY_PSP),
+                                       NK_UI_BUTTON_PRIMARY)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_PSP_FONTS);
                 }
                 if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_IMPORT_FONTS, NK_UI_STR(SETTINGS_CHOOSE_FONT_FILES),
-                                 0u)) {
+                                 pc ? 0u : NK_UI_BUTTON_PRIMARY)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_IMPORT_FONTS);
                 }
                 if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_REMOVE_FONTS, NK_UI_STR(SETTINGS_REMOVE_IMPORTED_FONTS),

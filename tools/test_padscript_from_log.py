@@ -303,6 +303,237 @@ class TestPadscriptFromLog(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "end_vcount"):
             padscript.pulses_from_transitions([], end_vcount=-1)
 
+    def test_parse_transitions_skips_noise_and_reads_prefixed_uppercase_hex_lines(self):
+        """Stderr logs mix noise lines, prefixes, uppercase hex masks, and same-vcount latches."""
+        transitions = padscript.parse_transitions(
+            [
+                "boot: initializing controller\n",
+                "[hle] ctrl_latch: vcount=10 buttons 0x000A -> 0x00BC lx=128 ly=128\n",
+                "debug: unrelated message\n",
+                "ctrl_latch: vcount=10 buttons 0x00BC -> 0x0000 lx=128 ly=128\n",
+            ]
+        )
+        self.assertEqual(
+            transitions,
+            [
+                padscript.Transition(10, 0x000A, 0x00BC, 128, 128),
+                padscript.Transition(10, 0x00BC, 0x0000, 128, 128),
+            ],
+        )
+
+    def test_parse_transitions_defaults_missing_stick_columns_to_centre(self):
+        """Log lines without lx/ly columns must default both stick axes to centred (128)."""
+        transitions = padscript.parse_transitions(
+            [
+                "ctrl_latch: vcount=10 buttons 0x0000 -> 0x4000\n",
+                "ctrl_latch: vcount=20 buttons 0x4000 -> 0x0000\n",
+            ]
+        )
+        self.assertEqual(
+            transitions,
+            [
+                padscript.Transition(10, 0x0000, 0x4000, 128, 128),
+                padscript.Transition(20, 0x4000, 0x0000, 128, 128),
+            ],
+        )
+
+    def test_parse_transitions_validates_mask_and_stick_bounds_with_line_numbers(self):
+        """Range checks must accept max valid values, reject bad old_mask/ly, and report 1-based lines."""
+        valid = padscript.parse_transitions(
+            ["ctrl_latch: vcount=10 buttons 0xFFFFFFFF -> 0xFFFFFFFF lx=255 ly=255\n"]
+        )
+        self.assertEqual(valid, [padscript.Transition(10, 0xFFFFFFFF, 0xFFFFFFFF, 255, 255)])
+
+        with self.assertRaisesRegex(ValueError, "button mask out of range at input line 2"):
+            padscript.parse_transitions(
+                [
+                    "noise line\n",
+                    "ctrl_latch: vcount=10 buttons 0x100000000 -> 0x0000\n",
+                ]
+            )
+        with self.assertRaisesRegex(ValueError, "stick position out of range at input line 2"):
+            padscript.parse_transitions(
+                [
+                    "noise line\n",
+                    "ctrl_latch: vcount=10 buttons 0x0000 -> 0x0000 lx=128 ly=256\n",
+                ]
+            )
+
+    def test_leading_centred_release_does_not_shift_following_stick_move(self):
+        """A leading released+centred latch must not fold into and shift an early stick move."""
+        transitions = [
+            padscript.Transition(10, 0, 0, 128, 128),
+            padscript.Transition(12, 0, 0, 200, 128),
+            padscript.Transition(30, 0, 0, 128, 128),
+        ]
+        self.assertEqual(
+            padscript.pulses_from_transitions(transitions, stick_min_width=4),
+            [padscript.Pulse(12, 0, 18, 200, 128)],
+        )
+
+    def test_redundant_state_before_stick_move_does_not_shift_stick_start(self):
+        """Identical states must coalesce before folding so a following stick move keeps its start frame."""
+        transitions = [
+            padscript.Transition(10, 0, 0x8, 128, 128),
+            padscript.Transition(14, 0x8, 0x8, 128, 128),
+            padscript.Transition(16, 0x8, 0x8, 200, 128),
+            padscript.Transition(30, 0x8, 0, 128, 128),
+        ]
+        self.assertEqual(
+            padscript.pulses_from_transitions(transitions, minimum_width=1, stick_min_width=4),
+            [
+                padscript.Pulse(10, 0x8, 6, 128, 128),
+                padscript.Pulse(16, 0x8, 14, 200, 128),
+            ],
+        )
+
+    def test_minimum_width_below_one_is_rejected(self):
+        """A minimum_width below 1 cannot emit valid replay rows and must fail fast."""
+        with self.assertRaisesRegex(ValueError, "minimum_width must be at least 1"):
+            padscript.pulses_from_transitions([], minimum_width=0)
+
+    def test_end_vcount_boundary_and_generator_input(self):
+        """Single-use iterators and end_vcount equal to 0 or the final transition must work."""
+        self.assertEqual(padscript.pulses_from_transitions(iter([]), end_vcount=0), [])
+
+        stick_at_zero = (t for t in [padscript.Transition(0, 0, 0, 255, 128)])
+        self.assertEqual(
+            padscript.pulses_from_transitions(stick_at_zero, end_vcount=0),
+            [padscript.Pulse(0, 0, 1, 255, 128)],
+        )
+
+        stick_at_end = (t for t in [padscript.Transition(50, 0, 0, 200, 128)])
+        self.assertEqual(
+            padscript.pulses_from_transitions(stick_at_end, end_vcount=50),
+            [padscript.Pulse(50, 0, 1, 200, 128)],
+        )
+
+    def test_end_vcount_short_hold_widens_button_but_not_stick_only(self):
+        """With a short end_vcount, a held button still meets minimum_width while a stick-only row stops at end_vcount."""
+        button = [padscript.Transition(100, 0, 0x4000)]
+        self.assertEqual(
+            padscript.pulses_from_transitions(button, minimum_width=8, end_vcount=102),
+            [padscript.Pulse(100, 0x4000, 8)],
+        )
+
+        stick = [padscript.Transition(100, 0, 0, 255, 128)]
+        self.assertEqual(
+            padscript.pulses_from_transitions(stick, minimum_width=8, end_vcount=102),
+            [padscript.Pulse(100, 0, 2, 255, 128)],
+        )
+
+    def test_long_split_press_held_at_end_of_log_keeps_positive_width(self):
+        """A trailing split of a press that already met minimum_width must still keep width >= 1."""
+        transitions = [
+            padscript.Transition(10, 0, 0x4000),
+            padscript.Transition(20, 0x4000, 0x4000, 255, 128),
+        ]
+        warning = io.StringIO()
+        self.assertEqual(
+            padscript.pulses_from_transitions(
+                transitions, minimum_width=8, warning_stream=warning
+            ),
+            [
+                padscript.Pulse(10, 0x4000, 10),
+                padscript.Pulse(20, 0x4000, 1, 255, 128),
+            ],
+        )
+
+    def test_held_at_end_warning_honours_warning_stream_and_reports_stick(self):
+        """Held-at-end warnings must go to warning_stream and include off-centre stick coordinates."""
+        transitions = [padscript.Transition(25, 0, 0, 10, 240)]
+        warning = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            pulses = padscript.pulses_from_transitions(
+                transitions, minimum_width=6, warning_stream=warning
+            )
+        self.assertEqual(pulses, [padscript.Pulse(25, 0, 6, 10, 240)])
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertIn("vcount=25", warning.getvalue())
+        self.assertIn("lx=10 ly=240", warning.getvalue())
+
+    def test_widened_press_stops_before_later_stick_only_row(self):
+        """Widening a short press must stop before a subsequent stick-only row to avoid overlap."""
+        transitions = [
+            padscript.Transition(10, 0, 0x4000),
+            padscript.Transition(11, 0x4000, 0),
+            padscript.Transition(15, 0, 0, 255, 128),
+            padscript.Transition(25, 0, 0, 128, 128),
+        ]
+        self.assertEqual(
+            padscript.pulses_from_transitions(transitions, minimum_width=8),
+            [
+                padscript.Pulse(10, 0x4000, 5),
+                padscript.Pulse(15, 0, 10, 255, 128),
+            ],
+        )
+
+    def test_widened_press_leaves_released_vblank_before_overlapping_chord(self):
+        """A widened press must leave a released vblank before a later chord sharing any button bit."""
+        transitions = [
+            padscript.Transition(10, 0, 0x4000),
+            padscript.Transition(11, 0x4000, 0),
+            padscript.Transition(13, 0, 0x6000),
+            padscript.Transition(25, 0x6000, 0),
+        ]
+        self.assertEqual(
+            padscript.pulses_from_transitions(transitions, minimum_width=8),
+            [
+                padscript.Pulse(10, 0x4000, 2),
+                padscript.Pulse(13, 0x6000, 12),
+            ],
+        )
+
+    def test_render_padscript_handles_empty_list_and_ly_only_offset(self):
+        """Empty pulse lists render to empty strings, and ly-only offsets still emit five columns."""
+        self.assertEqual(padscript.render_padscript([]), "")
+        self.assertEqual(
+            padscript.render_padscript([padscript.Pulse(10, 0, 5, 128, 255)]),
+            "10 0x0000 5 128 255\n",
+        )
+
+    def test_command_line_stdout_minimum_width_and_invalid_utf8(self):
+        """CLI must tolerate non-UTF-8 bytes in logs, honour --minimum-width, and write exact stdout."""
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "stderr.log"
+            log.write_bytes(
+                b"noise \xff\xfe bytes\n"
+                b"ctrl_latch: vcount=10 buttons 0x0000 -> 0x4000 lx=128 ly=128\n"
+                b"ctrl_latch: vcount=11 buttons 0x4000 -> 0x0000 lx=128 ly=128\n"
+            )
+            argv = ["padscript_from_log.py", str(log), "--minimum-width", "5"]
+            stdout = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(stdout):
+                self.assertEqual(padscript.main(), 0)
+            self.assertEqual(stdout.getvalue(), "10 0x4000 5\n")
+
+    def test_command_line_creates_output_parent_dirs_and_reports_missing_input(self):
+        """CLI must create missing parent directories for -o and report missing inputs via argparse."""
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "stderr.log"
+            log.write_text(
+                "ctrl_latch: vcount=10 buttons 0x0000 -> 0x4000\n"
+                "ctrl_latch: vcount=20 buttons 0x4000 -> 0x0000\n",
+                encoding="utf-8",
+            )
+            out = Path(temp) / "nested" / "dir" / "route.pad"
+            argv = ["padscript_from_log.py", str(log), "-o", str(out)]
+            with mock.patch.object(sys, "argv", argv):
+                self.assertEqual(padscript.main(), 0)
+            self.assertEqual(out.read_text(encoding="utf-8"), "10 0x4000 10\n")
+
+            missing = Path(temp) / "does_not_exist.log"
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(sys, "argv", ["padscript_from_log.py", str(missing)]),
+                contextlib.redirect_stderr(stderr),
+                self.assertRaises(SystemExit) as ctx,
+            ):
+                padscript.main()
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("error:", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

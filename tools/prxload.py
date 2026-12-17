@@ -1375,7 +1375,10 @@ class Prx:
         self.mem[o:o + 4] = struct.pack("<I", val & 0xFFFFFFFF)
 
     def relocate(self):
-        if getattr(self, "e_type", None) == 2 and getattr(self, "base", 0) != 0 and getattr(self, "address_bias", 0) == 0:
+        # A fixed-address ET_EXEC laid out at its own p_vaddr (base 0, or the base
+        # that names its lowest PT_LOAD) already holds its link-time addresses;
+        # adding the segment address to its words again would double them.
+        if getattr(self, "e_type", None) == 2 and getattr(self, "address_bias", 0) == 0:
             for sec in self.sections:
                 if sec["typ"] in (0x700000a0, 0x700000a1) and sec["size"] > 0:
                     raise ValueError(

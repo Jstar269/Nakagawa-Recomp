@@ -103,7 +103,7 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_ROWS_SPAN 0x10u
 #define FLOW_ID_ROWS_MORE FLOW_ID(0x000150u)       /* "and 3 more" under the rows */
 #define FLOW_ID_ITEMS FLOW_ID(0x000200u)           /* Remove: + 0x10 * part + item */
-#define FLOW_ID_ITEMS_SPAN 0x40u
+#define FLOW_ID_ITEMS_SPAN 0x50u                   /* parts 0-3: a row; part 4: an imported disc */
 #define FLOW_ID_TOTAL FLOW_ID(0x000070u)
 #define FLOW_ID_ACTIONS FLOW_ID(0x000080u)
 #define FLOW_ID_DETAILS FLOW_ID(0x000090u)
@@ -145,10 +145,10 @@ typedef struct {
     bool stacked;
 } WizardColumn;
 
-/* The online options are not built yet, so the wizard and Settings say so in one
-   line where the Online mode switch and its News and Reports buttons were (#2007).
+/* The wizard and Settings show this one line, telling the user to turn on online features in
+   Settings, where the Online mode switch and its News and Reports buttons were (#2007).
    The stored online_mode setting is unchanged; docs/ONLINE_FEATURES.md has the plan. */
-#define SCR_ONLINE_NOT_BUILT_LINE NK_UI_STR(SHARED_ONLINE_NOT_BUILT)
+#define SCR_ONLINE_OFF_UNTIL_ON_LINE NK_UI_STR(SHARED_ONLINE_OFF_UNTIL_ON)
 /* The Nickname row in Settings (#2197): its button opens the nickname editor. */
 #define SCR_NICKNAME_SENTENCE NK_UI_STR(SHARED_NICKNAME_DESCRIPTION)
 /* A user whose stored online_mode is On still gets the switch, with what it does now, so

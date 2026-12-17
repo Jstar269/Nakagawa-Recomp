@@ -1,14 +1,15 @@
 # Release candidate scope and qualification guide
 
-Status: CURRENT. The maintained release candidate specification. The current release is v0.0.3; its [release notes](RELEASE_NOTES_v0.0.3.md) say what it holds. The release in development is v0.1.0 ([milestone](https://github.com/Jstar269/nakagawa-recomp/milestone/3)). This document does not create a Git tag, GitHub Release or release asset (AGENTS.md § 3).
+Status: CURRENT. The maintained release candidate specification. The current release is v0.0.4; its [release notes](RELEASE_NOTES_v0.0.4.md) say what it holds. The release in development is v0.1.0 ([milestone](https://github.com/Jstar269/nakagawa-recomp/milestone/3)). This document does not create a Git tag, GitHub Release or release asset (AGENTS.md § 3).
 
 ## Release version
 
-`v0.0.3`, published on 2026-11-15, is the third experimental release. Like `v0.0.1`, published on 2026-10-28, and `v0.0.2`, published on
-2026-11-08, it is built from an exact, reproducible, publication-clean commit on `main`, whose release manifest and
-player version read `0.0.3`. `v0.0.3` is published as the portable ZIP only: the Windows installer this guide
-describes is not built or attached for it, and is planned for v0.1.0.
-`main` now builds `0.1.0-dev`, and the next release, v0.1.0, follows the same procedure.
+`v0.0.4` is the fourth experimental release, an interim release of the fixes landed on `main` since `v0.0.3`. Like
+`v0.0.1`, published on 2026-10-28, `v0.0.2`, published on 2026-11-08, and `v0.0.3`, published on 2026-11-15, it is
+built from an exact, reproducible, publication-clean commit on `main`, whose release manifest and player version
+read `0.0.4`. Like `v0.0.3`, `v0.0.4` is published as the portable Windows ZIP only: the Windows installer this
+guide describes is not built or attached for it.
+After it, `main` builds `0.1.0-dev` again, and the next release, v0.1.0, follows the same procedure.
 Each release follows the procedure below and updates the supported-versions table in
 [`SECURITY.md`](../SECURITY.md#supported-versions). An older proposal for a `0.1.0-preview.1` version is withdrawn.
 
@@ -31,14 +32,14 @@ The release is a Windows public-source and reproducibility package built from th
 
 The package includes both `nakagawa_player.exe` (native player desktop application) and `production_smoke.exe` (synthetic verification binary) under `bin/`.
 
-The package also includes the public documentation selected by the packaging command, `LICENSE`, `NOTICE.md`, and the reviewed third-party notice files. It excludes generated build intermediates and title inputs.
+The package also includes the public documentation selected by the packaging command, `LICENSE`, `NOTICE.md`, `CREDITS.md`, and the reviewed third-party notice files. It excludes generated build intermediates and title inputs.
 
 ## What this release does not do
 
 This is the limitations section, not a footnote:
 
-- **Not an end-user "ISO -> click Play" product release.** This release is an experimental platform milestone. Going from any disc to Play in one step is tracked in [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308).
-- **Generic raw-ISO to Play coverage is limited.** The player decrypts the encrypted executable and modules of a UMD disc image you own, locally ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)); one it can't decrypt fails closed by name, and PGD-protected content remains unavailable within the broader ISO-to-Play work ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). The in-product staging wizard and **BUILD PACKAGE** action are connected ([#487](https://github.com/Jstar269/nakagawa-recomp/pull/487)). On a clean `PATH`, the player offers one consent to download and verify pinned build prerequisites from their declared official hosts ([#547](https://github.com/Jstar269/nakagawa-recomp/pull/547)); unsupported title profiles and imports stop at named boundaries ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)).
+- **Not every disc goes from image to Play.** This release is an experimental preview. The player takes a disc image you own through setup, **BUILD PACKAGE** and **PLAY**, and few titles are playable yet. Going from any disc to Play in one step is tracked in [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308).
+- **Generic raw-ISO to Play coverage is limited.** The player decrypts the encrypted executable and modules of a UMD disc image you own, locally ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)); one it can't decrypt fails closed by name, and PGD-protected content remains unavailable within the broader ISO-to-Play work ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). The in-product staging wizard and **BUILD PACKAGE** action are connected ([#487](https://github.com/Jstar269/nakagawa-recomp/pull/487)). The release ZIP carries the build tools under `prereqs/`, so **BUILD PACKAGE** downloads nothing. A source build without them offers one consent to download and verify the pinned build prerequisites from their declared official hosts ([#547](https://github.com/Jstar269/nakagawa-recomp/pull/547)); unsupported title profiles and imports stop at named boundaries ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)).
 - **Audio output requires a connected audio device.** Public builds drive one SDL3 audio stream per sceAudio channel ([#301](https://github.com/Jstar269/nakagawa-recomp/issues/301), [#411](https://github.com/Jstar269/nakagawa-recomp/pull/411)); with no audio device the game runs silently after one message.
 - **Windows 11 x64 only.** Verified on Windows 11 x64 only. It makes no Linux ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)), macOS ([#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)), or Android ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)) support claim.
 - **Synthetic executables prove synthetic contracts only.** They do not prove commercial-title compatibility, complete Allegrex interpreter coverage, software/Vulkan agreement with a PSP, or physical PSP correctness.
@@ -87,9 +88,20 @@ mingw32-make --no-print-directory display-smoke
 
 ## Recreate the package
 
+Start from the fresh clone above. The full-history check visits every local ref, including stashes,
+so a long-lived development checkout can make it much slower.
+
+Before running the recipe, set `$env:TEMP` in this PowerShell session to an existing, writable folder
+with a short absolute path near a drive root. Do not change the system-wide setting. Both layouts
+are built beneath this directory before the ZIP is written. The default per-user temp directory can
+make the staging path too long for Git for Windows. If the export stops at `git add .` with exit code
+128 and the staging path is long, use a shorter temp path and start again with a new artifact directory.
+[Issue #4194](https://github.com/Jstar269/Nakagawa-Recomp/issues/4194) records why the second layout
+can fail even if the first succeeds.
+
 The binary staging step passes `-ExcludeOptionalFonts` to `tools/copy_build_assets.ps1`, so the optional repository font directory is not copied into the attested bundle.
 
-The attestation workflow runs `"$PYTHON" tools/stage_runtime_dlls.py --target dist/bin --include-ui-fonts --runtime-manifest` (Windows CPython 3.15.2) under `set -euo pipefail`, then checks the result with `--verify-runtime-manifest`; a nonzero exit aborts the job before artifact upload. The runtime manifest, `bin/runtime-manifest.json`, is attested with the binaries ([layout](RUNTIME_PACKAGING_ARCHITECTURE.md#8-portable-layout-runtime-identity-and-user-state)). Packaging copies the verified runtime files byte-for-byte and does not run the stager again.
+The attestation workflow runs `"$PYTHON" tools/stage_runtime_dlls.py --target dist/bin --include-ui-fonts --runtime-manifest` (Windows CPython 3.15.2) under `set -euo pipefail`, then checks the result with `--verify-runtime-manifest`, which with `--require-identical` also fails unless `dist/bin/SDL3.dll` has the bytes of the locked UCRT64 install's `SDL3.dll` (`STAGED_FILE_MISMATCH`, or `STAGED_FILE_UNREADABLE` when one of the two cannot be read); a nonzero exit aborts the job before artifact upload. The runtime manifest, `bin/runtime-manifest.json`, is attested with the binaries ([layout](RUNTIME_PACKAGING_ARCHITECTURE.md#8-portable-layout-runtime-identity-and-user-state)). Packaging copies the verified runtime files byte-for-byte and does not run the stager again.
 
 Complete the exact candidate's local release gates and hosted CI before packaging. The binary bundle must come from the [Trusted provenance attestation workflow](../.github/workflows/provenance-attestation.yml), which runs on `main` only after a maintainer freezes the exact candidate SHA. It checks that the required `candidate_sha` equals the workflow's checked-out commit, builds `nakagawa_player.exe` and `production_smoke.exe`, stages their runtime files and `toolchain.json`, builds the two showcase demos into `dist/bin/demos/` (where the player finds them and lists them under **Test this PC**), creates SLSA Build L2 attestations for every file under `dist/`, and uploads a workflow artifact. The demos' PSP programs need PSPDEV, so its `showcase_prx` job first builds them on Linux with the PSPDEV pinned in `assets/upstream/pspdev.lock.json` (`tests/fixtures/showcase/showcase.py build-prx`); the Windows job then builds their packages from those PRXs with its own toolchain (`showcase.py build --prebuilt-prx-dir`). This workflow does not create a tag, release, or release asset.
 
@@ -143,7 +155,7 @@ The packaged player binaries and runtime closure are copied byte-for-byte from t
 At candidate freeze, the maintainer-selected trust anchor is the detailed `IMPLEMENTATION_PROVENANCE.json` from the external authority repository, never a candidate-committed public ledger. Verify the frozen main commit's admissions, commit and push truthful authority changes, then copy the ledger from that exact authority commit to an external immutable file. Record the full candidate SHA, authority commit SHA, and copied ledger SHA-256 together in #278. Set `NAKAGAWA_TRUSTED_PUBLIC_LEDGER` to that detailed copy and do not edit or regenerate it. Different source bytes require a fresh freeze and binding. The export audit consumes a hashed public `entries` projection; the commands below independently generate and verify that projection from the selected detailed authority instead of trusting the candidate's copy, which carries claims only.
 
 ```powershell
-$Version = '0.0.3'
+$Version = '0.0.4'
 $CandidateSha = $env:NAKAGAWA_CANDIDATE_SHA
 $FrozenCandidateSha = (git rev-parse HEAD).Trim()
 if ($CandidateSha -notmatch '^[0-9a-f]{40}$' -or $FrozenCandidateSha -ne $CandidateSha) {
@@ -244,11 +256,11 @@ function New-WindowsReleaseLayout([string]$Layout) {
     if (Test-Path -LiteralPath $SigningRecord -PathType Leaf) {
         Copy-Item -LiteralPath $SigningRecord -Destination (Join-Path $Layout 'signing-record.json')
     }
-    Copy-Item LICENSE, NOTICE.md (Join-Path $Layout '.')
+    Copy-Item LICENSE, NOTICE.md, CREDITS.md (Join-Path $Layout '.')
     Copy-Item README.md (Join-Path $Layout '.')
     # RecompLauncher reads its setup file at the top of the ZIP, beside bin\ (docs/SETUP.md).
     Copy-Item recomplauncher.json (Join-Path $Layout '.')
-    Copy-Item docs\PREVIEW_RELEASE.md, docs\SETUP.md, docs\SMOKE_TEST.md, docs\RELEASE_NOTES_v0.0.3.md $PackageDocs
+    Copy-Item docs\PREVIEW_RELEASE.md, docs\SETUP.md, docs\SMOKE_TEST.md, docs\RELEASE_NOTES_v0.0.4.md $PackageDocs
     # The pictures the root README shows, at the same relative paths, so the packaged README displays them.
     $ReadmeImages = Select-String -LiteralPath README.md -Pattern 'docs/(?:images|media)/[A-Za-z0-9._/-]+' -AllMatches |
         ForEach-Object { $_.Matches.Value } | Sort-Object -Unique
@@ -261,8 +273,9 @@ function New-WindowsReleaseLayout([string]$Layout) {
     @(
         "Nakagawa Recomp $Version",
         '',
-        'To start: open the bin folder and run nakagawa_player.exe.',
-        'To check the download first, see docs\RELEASE_NOTES_v0.0.3.md, "Checking your download".',
+        'Extract the whole ZIP into a new folder first. This can take a few minutes.',
+        'When extraction finishes, open the bin folder and run nakagawa_player.exe.',
+        'To check the download first, see docs\RELEASE_NOTES_v0.0.4.md, "Checking your download".',
         'You need your own copy of a PSP game; nothing in this folder contains game data.'
     ) | Set-Content -LiteralPath (Join-Path $Layout 'START HERE.txt') -Encoding utf8NoBOM
     Copy-Item (Join-Path $Bin 'THIRD_PARTY_NOTICES') $Layout -Recurse
@@ -326,9 +339,9 @@ Write-Output $Zip, "$Zip.sha256", $SourceZip, "$SourceZip.sha256"
 Write-Output "Record: $ZipRecord"
 ```
 
-The package contains the native player and synthetic verification binary under `bin/`, the showcase demos under `bin/demos/`, the mechanically resolved SDL3/SDL3_ttf runtime DLL closures and their notices, the public-safe source export under `source/`, setup and smoke instructions, root README/license/notices, `recomplauncher.json` (the [RecompLauncher](SETUP.md#recomplauncher) setup file, at the top of the ZIP beside `bin/`), `SOURCE.txt`, LGPL relinking material, the third-party notice bundle, three SBOM formats (each records the SHA-256 of every executable and DLL directly in `bin/`, from `bin/runtime-manifest.json`), and `SHA256SUMS.txt`. It does not copy the whole `build/` tree, generated translation units, fixture PRXs, Vulkan SDK files, local databases, or title outputs. `SHA256SUMS.txt` covers every staged file except itself, in ordinal path order. Two runs of this script on the same commit with the same attested bundle, trusted ledger and prerequisite pins give a byte-identical ZIP when the same CPython writes it (Deflate output depends on the zlib build, which `--portable-zip` reports as `zlib`). Attach `nakagawa-recomp-<version>-windows-x64.zip.sha256` to the release next to the ZIP: the release binaries are not Authenticode-signed, so the published checksum and the per-file build attestations are how a user checks a download.
+The package contains the native player and synthetic verification binary under `bin/`, the showcase demos under `bin/demos/`, the mechanically resolved SDL3/SDL3_ttf runtime DLL closures and their notices, the public-safe source export under `source/`, setup and smoke instructions, root README/license/notices/credits, `recomplauncher.json` (the [RecompLauncher](SETUP.md#recomplauncher) setup file, at the top of the ZIP beside `bin/`), `SOURCE.txt`, LGPL relinking material, the third-party notice bundle, three SBOM formats (each records the SHA-256 of every executable and DLL directly in `bin/`, from `bin/runtime-manifest.json`), and `SHA256SUMS.txt`. It does not copy the whole `build/` tree, generated translation units, fixture PRXs, Vulkan SDK files, local databases, or title outputs. `SHA256SUMS.txt` covers every staged file except itself, in ordinal path order. Two runs of this script on the same commit with the same attested bundle, trusted ledger and prerequisite pins give a byte-identical ZIP when the same CPython writes it (Deflate output depends on the zlib build, which `--portable-zip` reports as `zlib`). Attach `nakagawa-recomp-<version>-windows-x64.zip.sha256` to the release next to the ZIP: the release binaries are not Authenticode-signed, so the published checksum and the per-file build attestations are how a user checks a download.
 
-Then sign that checksum file on the offline signing machine, as [`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#sign-a-release) describes, and attach `nakagawa-recomp-<version>-windows-x64.zip.sha256.minisig` next to it. The player's update download (v0.0.2 and later) trusts the checksum only under a valid signature from the update-signing key built into it; a release without the `.minisig` is not downloaded by the player, which offers its release page instead. Build the release only from a commit that has `assets/update_signing_key.pub`: the build then embeds the key, and `test_update_check` in `native-core-tests` checks that the embedded key reads back. A player built without the file can't download any later update itself. No release so far (v0.0.2 and v0.0.3) is built with the file, because `assets/update_signing_key.pub` does not exist yet, so each of their players links to the release page for every later version.
+Then sign that checksum file twice on the offline signing machine, once with each update-signing key, as [`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#sign-a-release) describes, and attach `nakagawa-recomp-<version>-windows-x64.zip.sha256.minisig` (Ed25519) and `nakagawa-recomp-<version>-windows-x64.zip.sha256.minisig2` (post-quantum SLH-DSA) next to it. The player's update download (v0.0.2 and later) trusts the checksum only under valid signatures from the update-signing keys built into it; from v0.1.0 it needs both, so a release without the `.minisig` or the `.minisig2` is not downloaded by the player, which offers its release page instead. Build the release only from a commit that has `assets/update_signing_key.pub` and `assets/update_signing_key_pq.pub`: the build then embeds both keys, and `test_update_check` in `native-core-tests` checks that the embedded keys read back. A player built without the files can't download any later update itself. No release so far (v0.0.2 and v0.0.3) is built with the file, because `assets/update_signing_key.pub` does not exist yet, so each of their players links to the release page for every later version. By the owner's decision of 2026-12-04, v0.0.4 follows that v0.0.3 precedent: it is built without the file and published without a `.minisig`, so its player, too, links to the release page.
 
 `prereqs/` carries the pinned build prerequisites from `assets/prereq_manifest.json`, CPython and the MSYS2 UCRT64 packages, unpacked in the layout the per-user download installs, plus `installed.json` and `bundle-inventory.txt` ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)). BUILD PACKAGE uses it without a consent card or a download ([`SETUP.md`](SETUP.md#player-build-package-prerequisites)). The staging step downloads each archive from its pinned host into the cache, or reuses a cached copy, checks its exact size and SHA-256, unpacks it with the per-user installer's path and link rules (a package link becomes a copy of its target, because a ZIP cannot carry links), removes the documentation folders `share/doc`, `share/info` and `share/man`, writes `notices/SOURCES.txt`, and then verifies the whole tree, file contents included. It prints the bundle's `file_count`, `unpacked_bytes` and `stripped_documentation`: record the first two in the release notes. The ZIP's own size and SHA-256 go on the release page, not in the notes, because the notes are inside the ZIP. The bundled third-party executables keep their upstream bytes and are not re-signed. From the source checkout, `python -m tools.nk_core.prereq_fetcher --manifest assets/prereq_manifest.json --verify-bundle <extracted folder>/prereqs` repeats the full check on an extracted copy. A ZIP that contains `prereqs/` is published only together with its prerequisite source archive, in the same release ([policy below](#bundled-prerequisite-licensing-policy)).
 
@@ -337,6 +350,93 @@ The source archive step writes `nakagawa-recomp-<version>-prerequisite-sources.z
 The artifact auditor binds all finished ZIP members to their paths, expected roles, sizes, and SHA-256 values. It derives the ZIP's checksum list from the independent layout. The approved release inputs pin the host executables and both bundled source-owned showcase demos. The artifact auditor checks those `bin/` members directly against the approved bundle. The source tree's `assets/release_manifest.json` records presentation assets separately. For an older bundle without a runtime manifest, the packer verifies the derived manifest against those same runtime files. It checks the prerequisite subtree against the separate reconstruction from the pinned archives. When the approved bundle includes `signing-record.json`, both layouts carry those exact bytes at the root. For a signed release, keep the complete, verified pre-sign workflow bundle and pass it as `--attested-bundle`. The audit binds the signing record's original executable and inventory hashes to that bundle and its signed or refreshed hashes to the archive. The signing record may use an explicit `null` for the inventory's original hash only when the verified pre-sign bundle had no inventory. The toolchain record identifies the frozen source commit in both layouts and the bundle. `--artifact-reference` can also read an independently reviewed pin JSON with `format` set to `nakagawa-release-artifact-reference`, `schema_version` set to 1, `source_commit`, an `empty_folders` list with trailing slashes, and `files` rows containing `path`, `role`, `size` and `sha256`. The roles are `runtime` under `bin/`, `showcase` under `bin/demos/`, `prerequisite` under `prereqs/`, `source` under `source/`, and `distribution` elsewhere. Omit `SHA256SUMS.txt` from the pin rows. Keep both reference forms outside the staged folder and release archive.
 
 Repeating the same layout and ZIP proves reproducibility. The workflow attestation, frozen source export and pinned prerequisite reconstruction establish the origin of the inputs. A matching copy of the candidate supplies no such evidence.
+
+### Linux archive
+
+The optional `nakagawa-recomp-<version>-linux-x64.tar.gz` ([asset names](#release-asset-names)) is written the same way, on Linux ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)).
+
+Its binaries come from the same dispatch of the [Trusted provenance attestation workflow](../.github/workflows/provenance-attestation.yml) as the Windows bundle ([#4052](https://github.com/Jstar269/Nakagawa-Recomp/issues/4052)). The `candidate_linux_binary_l2` job builds the player on Ubuntu 24.04, so the binaries need glibc 2.39 or newer; it fails when the runner's glibc is another one or a staged file needs a newer symbol version. It builds the pinned SDL3 and SDL3_ttf in the run, stages the player with `tools/stage_install.py` and keeps that install's `bin/` (the player, `libSDL3.so.0` and `libSDL3_ttf.so.0` as regular files, their notices, the UI fonts and `runtime-manifest.json`), adds SDL3's public headers from that build as `bin/include/SDL3` (Ubuntu 24.04 packages no SDL3, so a package build there compiles against these), the showcase demos and `toolchain.json`, attests the bundle and uploads it as `nakagawa-linux-x64-binaries-<SHA>`. The `candidate_linux_start` job then starts that bundle on a runner with no SDL3 installed.
+
+SDL3 picks its video, audio and controller backends when it is built, from the development packages installed then, and opens them at run time by library name, so a library built without them looks like any other to the runtime manifest. Before the attestation the job runs `python tools/stage_runtime_dlls.py --target dist/bin --verify-desktop-backends`, which reads `libSDL3.so.0` and refuses one that does not name the X11, Wayland, libdecor, PipeWire, PulseAudio, ALSA, udev and D-Bus libraries (`RUNTIME_LIBRARY_BACKEND_MISSING`, [#4055](https://github.com/Jstar269/Nakagawa-Recomp/issues/4055)). It checks that SDL3 can open each one, not that a given desktop has it. Run the same command on any stage built outside that job.
+
+Download and verify the artifact as for the Windows bundle (`gh attestation verify` for every file). A workflow artifact keeps no file modes, so set them again on a Linux file system before the stage is assembled: 0755 for each ELF file, 0644 for every other file.
+
+```sh
+find "$BUNDLE" -type f -exec chmod 0644 {} +
+find "$BUNDLE/bin" -type f -exec sh -c 'for f; do if [ "$(head -c 4 "$f" | od -An -tx1 | tr -d "[:space:]")" = 7f454c46 ]; then chmod 0755 "$f"; fi; done' sh {} +
+```
+
+Assemble the stage and its independent reference layout as for the ZIP, without `prereqs/` (the Linux package build uses the system's compiler, Make and CPython): `bin/` and `toolchain.json` from the bundle, `source/` from the frozen export, and the root release files. Then write the archive, with the downloaded bundle as `--approved-bundle`:
+
+```sh
+python3 tools/stage_install.py --portable-tar "$OUT/nakagawa-recomp-$VERSION-linux-x64.tar.gz" \
+  --archive-stage "$STAGE" --revision "$CANDIDATE_SHA" --record "$OUT/portable-tar-record.json" \
+  --artifact-reference "$REFERENCE" --approved-bundle "$BUNDLE"
+```
+
+`--archive-stage` and `--zip-stage` are the same option. The checks are the ZIP's: `SHA256SUMS.txt` is rewritten, the runtime manifest in `bin/` is verified, links, special files and `.git` are refused, and the closed archive is audited against the reference before it gets its final name. Every entry sits under one folder named after the archive (`nakagawa-recomp-<version>-linux-x64/`), so unpacking it never spreads files into the current folder; each folder has its own entry. Entries are PAX, in ordinal path order, owned by user and group 0 with no names, dated `SOURCE_DATE_EPOCH`, with mode 0755 for folders and for files that have an execute bit in the stage and 0644 for the rest; the gzip stream carries no file name and time 0. The audit holds the archive to that form: it reads the gzip stream through its CRC-32 and length trailer and refuses anything after it, and it refuses a folder that is not 0755, a file that is neither 0644 nor 0755, and a `bin/nakagawa_player` that is not 0755. An output name that is a link to another file name is refused (`PORTABLE_TAR_ALIAS`), because the top-level folder is named after the file the archive lands in. Write it on a Linux file system: on Windows the tool refuses (`PORTABLE_TAR_MODE_UNKNOWN`), because the stage's execute bits are not known there. `python tools/publish_audit.py --artifact <archive> --artifact-reference <pins>` repeats the audit on a downloaded copy.
+
+What is not there yet: the two Linux jobs have not run on a candidate, because they run only on a dispatch from `main` for a frozen candidate; the first such run is their first test, and a failure there is a defect in the job, not a reason to skip it. Without `--approved-bundle` the reference must be a separately approved pin map (the `nakagawa-release-artifact-reference` JSON above). The Linux archive has no `production_smoke` binary.
+
+#### Start the finished Linux archive
+
+Before publishing, run this Bash check on a clean Ubuntu 24.04 host with `xvfb`, `xauth` and the X11 runtime libraries. Use the same `OUT`, `VERSION` and full `CANDIDATE_SHA` as above. The hosted `candidate_linux_start` check exercises the staged folder offscreen. This check opens an X server and starts the player from the audited download in a fresh folder, without repairing any file modes.
+
+```bash
+(
+  set -euo pipefail
+  name="nakagawa-recomp-${VERSION:?}-linux-x64"
+  archive="${OUT:?}/$name.tar.gz"
+  digest=$(sha256sum < "$archive" | cut -d' ' -f1)
+  python3 - "$OUT/portable-tar-record.json" "${CANDIDATE_SHA:?}" "$digest" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    record = json.load(f)
+if (record["source_commit"], record["sha256"]) != tuple(sys.argv[2:]):
+    sys.exit("Wrong candidate or archive digest")
+PY
+  work=$(mktemp -d)
+  work=$(realpath "$work")
+  trap 'rm -rf -- "$work"' EXIT
+  mkdir "$work/test install" "$work/home"
+  tar -xzf "$archive" -C "$work/test install"
+  bin="$work/test install/$name/bin"
+  (cd "$bin/.." && sha256sum --quiet -c SHA256SUMS.txt)
+  player="$bin/nakagawa_player"
+  test -x "$player"
+  for file in "$player" "$bin/libSDL3.so.0" "$bin/libSDL3_ttf.so.0"; do
+    test -f "$file"
+    test ! -L "$file"
+  done
+  cd "$work"
+  env -i PATH=/usr/bin:/bin ldd "$player" | grep -F "libSDL3.so.0 => $bin/libSDL3.so.0 (" >/dev/null
+  clean=(env -i PATH=/usr/bin:/bin HOME="$work/home" SDL_VIDEO_DRIVER=x11
+         SDL_AUDIO_DRIVER=dummy SDL_LOGGING=trace)
+  rc=0
+  "${clean[@]}" timeout 60s "$player" --screenshot "$work/no-display.bmp" >control.log 2>&1 || rc=$?
+  test "$rc" = 1
+  grep -Fq 'SDL_Init failed' control.log
+  "${clean[@]}" xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+    timeout 60s "$player" --screenshot "$work/player.bmp" >player.log 2>&1
+  grep -F "SDL chose video backend 'x11'" player.log
+  python3 - <<'PY'
+import pathlib, struct, sys
+bmp = pathlib.Path("player.bmp").read_bytes()
+if bmp[:2] != b"BM" or len(bmp) < 54:
+    sys.exit("Missing BMP header")
+width, height = struct.unpack_from("<ii", bmp, 18)
+offset, = struct.unpack_from("<I", bmp, 10)
+bits, = struct.unpack_from("<H", bmp, 28)
+stride = ((width * bits + 31) // 32) * 4
+if width <= 0 or height == 0 or bits not in (24, 32) or len(bmp) < offset + stride * abs(height):
+    sys.exit("Incomplete screenshot")
+print(f"Player image {width}x{abs(height)}")
+PY
+  echo "PASS candidate=$CANDIDATE_SHA archive=$name.tar.gz sha256=$digest SDL_video=x11"
+)
+```
+
+Keep the final line, SDL's backend message and the image dimensions with the candidate's release evidence. The first launch must fail at video initialization with no display. The second must report X11 and render the player. A screenshot alone can succeed with a dummy driver. A failed command or missing result blocks this check. Audio output and controller input still need a person to try them on a desktop.
 
 ### Build the Windows installer
 
@@ -537,6 +637,9 @@ name, and refuses a file whose checksum changed after it first recorded it. The 
   `nakagawa-recomp-<version>-linux-x64.tar.gz` is optional and preserves Linux executable permissions.
   Each archive requires its own `.sha256`. The Windows installer below is the only extra download
   allowed for the same platform.
+- **One Android APK when shipping Android.** Use `nakagawa-recomp-<version>-android-arm64.apk`
+  and its `.sha256`. Obtainium selects the APK separately from the desktop archives. Leave debug and
+  showcase APKs out of the release. Follow the [Android signing steps](RELEASE_SIGNING.md) before publishing.
 - **The installer, optional, beside the ZIP and never alone**:
   `nakagawa-recomp-<version>-windows-x64-setup.exe` with its `.sha256` (and optional `.minisig`). It is not a name
   a filter drops, so the contract relies on how a launcher ranks files: Quiver Launcher ranks a ZIP ahead of an
@@ -547,7 +650,8 @@ name, and refuses a file whose checksum changed after it first recorded it. The 
   that carries both files, open it in a catalogue launcher that applies this contract (Quiver Launcher) and
   confirm it offers the ZIP only; if it offers the installer, publish the ZIP alone.
 - **Every other file carries a word a name filter drops**: `.sha256` (`...zip.sha256`), `.minisig`
-  (`...zip.sha256.minisig`, a signature of the checksum file, optional), and `source`
+  (`...zip.sha256.minisig` and the post-quantum `...zip.sha256.minisig2`, the two signatures of the checksum
+  file, optional), and `source`
   (`nakagawa-recomp-<version>-prerequisite-sources.zip` and its `.sha256`). The SBOMs and
   `SHA256SUMS.txt` live inside the ZIP, not beside it.
 - **One version** in every name.
@@ -568,8 +672,11 @@ With the installer, add `$SetupExe` and `"$SetupExe.sha256"` to that list. If th
 the Linux archive, add its `.tar.gz` and `.tar.gz.sha256` files as well (see
 [the Linux asset-name starter task](https://github.com/Jstar269/Nakagawa-Recomp/issues/2648)).
 
-Run it before the signature exists, and again with `"$Zip.sha256.minisig"` added, before anything is
-attached to a release. `tools/test_stage_install.py` keeps the rule from drifting.
+For Android, add `$Apk` and `"$Apk.sha256"`, where `$Apk` names the signed Android package.
+Check the list before signing the checksums. Check it again with `"$Zip.sha256.minisig"` and
+`"$Zip.sha256.minisig2"` and, for Android, `"$Apk.sha256.minisig"` and `"$Apk.sha256.minisig2"`.
+Do both checks before attaching files to a release. The check validates names only.
+`tools/test_stage_install.py` keeps the rule from drifting.
 
 Wine and Proton: the Windows ZIP is the build used there. The smoke run and its known limits are in
 [`SETUP.md`](SETUP.md#wine-and-proton).
@@ -624,7 +731,7 @@ Steps:
 4. Check the download and extract it:
 
    ```powershell
-   $Zip = Join-Path $env:USERPROFILE 'Acceptance\nakagawa-recomp-0.0.3-windows-x64.zip'
+   $Zip = Join-Path $env:USERPROFILE 'Acceptance\nakagawa-recomp-0.0.4-windows-x64.zip'
    $Expected = (Get-Content -LiteralPath "$Zip.sha256" -Raw).Split(' ')[0]
    if ((Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Expected) { throw 'ZIP hash mismatch' }
    Expand-Archive -LiteralPath $Zip -DestinationPath (Join-Path $env:USERPROFILE 'Nakagawa')
@@ -637,14 +744,25 @@ Steps:
    .\prereqs\python\python.exe -c "import runpy, sys; sys.path.insert(0, 'source'); sys.argv = ['prereq_fetcher', '--manifest', 'source/assets/prereq_manifest.json', '--verify-bundle', 'prereqs']; runpy.run_module('tools.nk_core.prereq_fetcher', run_name='__main__')"
    ```
 
-6. Start `%USERPROFILE%\Nakagawa\bin\nakagawa_player.exe` from Explorer. Releases are not Authenticode-signed, so a SmartScreen or antivirus prompt is possible: record its exact text for [#1284](https://github.com/Jstar269/nakagawa-recomp/issues/1284), allow it, and continue. It is not a download prompt.
-7. Click **START SETUP WIZARD** and add your game image. If its game card names an encrypted executable, place your own unencrypted files in the folder the card names, as [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md#what-the-player-does-automatically) describes.
+6. Start `%USERPROFILE%\Nakagawa\bin\nakagawa_player.exe` from Explorer. Releases are not Authenticode-signed, so a SmartScreen warning is possible: record its exact text for [#1284](https://github.com/Jstar269/nakagawa-recomp/issues/1284), check the download as the release notes describe, and continue only when those checks pass. An antivirus detection or quarantine is a separate result, not something to allow: stop, record the exact detection and treat it as a failure to investigate. Neither is a download prompt.
+7. Click **START SETUP WIZARD** and add your game image. The player decrypts an encrypted executable itself, on this PC ([Encrypted executables](SETUP.md#encrypted-executables)). If the game card names a file it could not decrypt, record the card's text.
 8. Select **BUILD PACKAGE**. Pass: no consent card and no download prompt appear, and the build completes. A `PREREQUISITE_BUNDLE_INVALID` card names the damaged file: record the name, it is a failure. Any build-tool consent card is a failure.
 9. Select **Play**. Pass: the title reaches its first interactive screen and accepts input.
-10. Open **Settings → About & Licenses**. Pass: it lists the bundled components, and **OPEN LICENSE TEXTS** opens `%USERPROFILE%\Nakagawa\prereqs\notices`, which contains `SOURCES.txt`.
+10. Open **Settings → Third-party notices**. Pass: under **Build tools and their licences** it lists the bundled components, and **OPEN LICENCE TEXTS** opens `%USERPROFILE%\Nakagawa\prereqs\notices`, which contains `SOURCES.txt`.
 11. Repeat the commands of step 2. Expected: still no adapter up.
 
 Report the result in the release pull request: the ZIP SHA-256, the Windows build and VM type, the GPU, the time for extraction and for BUILD PACKAGE, and `PASS`, `FAIL` or `BLOCKED` for each step. Evidence about the title stays private (AGENTS.md section 5): report the title's catalog name and the step results only, with no captures, logs or paths from the run.
+
+## Check the final Windows player with a multi-engine scanner
+
+Before publishing, look up the SHA-256 of `nakagawa_player.exe` extracted from the final release ZIP on a
+multi-engine scanner. Submit only the hash for the lookup. If a scan is needed, upload only that exact release
+binary built by the project. Keep the SHA-256, scan date, detections out of the total engines, and each detecting
+engine's name and label with the release records. Report each false positive to the vendor of the detecting engine.
+
+In the release notes, point readers who get an antivirus detection to the download's checksum and build
+attestation checks. If both checks pass, ask them to report the detection as a possible false positive to their
+antivirus vendor. [Download guidance](../README.md#download)
 
 ## Withdraw a harmful release
 
@@ -657,7 +775,7 @@ Only the maintainer changes GitHub releases. Contributors can draft the notice a
    stop-use notice with the affected version, symptoms, immediate action, and the safe version to use.
    Post it in a public issue or discussion. For a security issue, coordinate the notice through the
    [security advisory process](../SECURITY.md#how-reports-are-handled). If the signing key was
-   exposed, follow the [signing key replacement procedure](RELEASE_SIGNING.md#replace-the-key).
+   exposed, follow the [signing key replacement procedure](RELEASE_SIGNING.md#replace-a-key).
    Mark the version withdrawn in its `docs/RELEASE_NOTES_v<version>.md` and update the current
    release references in the [README](../README.md) and [compatibility guide](COMPATIBILITY.md).
 2. **Remove the download and verify.** Delete the affected GitHub release entry. Preserve the Git
@@ -677,7 +795,7 @@ Only the maintainer changes GitHub releases. Contributors can draft the notice a
 
 Close the affected player and start the last safe version from its own installation folder. If
 needed, download that version from the link in the withdrawal notice and install it separately.
-The Windows in-app ZIP installer creates a new folder and leaves per-user data where it is.
+A newer ZIP unpacks into a new folder and leaves per-user data where it is.
 
 If the older player refuses a settings or controls file written by the affected version, close
 both players. In the [user data folders](RUNTIME_PACKAGING_ARCHITECTURE.md#7-per-user-data-formats-and-versions), copy the current file

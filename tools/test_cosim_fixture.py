@@ -174,7 +174,8 @@ class FixtureDeterminismTests(unittest.TestCase):
         self.assertEqual(cosim.fpu_corpus_header(), cosim.fpu_corpus_header())
 
     def test_manifest_header_is_pure_ascii(self):
-        cosim.manifest_header().decode("ascii")
+        header = cosim.manifest_header().decode("ascii")
+        self.assertRegex(header, r"(?m)^[ \t]*#[ \t]*define[ \t]+COSIM_ENTRY\b")
 
 
 class FpuOracleStructureTests(unittest.TestCase):
@@ -468,17 +469,19 @@ class FixtureRelocationTests(unittest.TestCase):
         """
         text = cosim.build_text_segment()
         recorded = {offset for offset, _info in cosim.relocation_records()}
-        for offset in range(0, len(text), 4):
-            word = struct.unpack_from("<I", text, offset)[0]
-            if (word >> 26) in (0x02, 0x03):
-                self.assertIn(
-                    offset, recorded,
-                    f"transfer at text+0x{offset:x} has no R_MIPS_26 record",
-                )
+        transfers = {
+            4 * index for index, (word,) in enumerate(struct.iter_unpack("<I", text))
+            if (word >> 26) in (0x02, 0x03)
+        }
+        self.assertTrue(transfers, "the fixture text has no j/jal transfers to relocate")
+        missing = sorted(transfers - recorded)
+        self.assertEqual(missing, [], "j/jal byte offsets without R_MIPS_26 records")
 
     def test_relocation_records_are_only_for_transfers(self):
         text = cosim.build_text_segment()
-        for offset, _info in cosim.relocation_records():
+        records = cosim.relocation_records()
+        self.assertTrue(records, "the fixture has no relocation records")
+        for offset, _info in records:
             word = struct.unpack_from("<I", text, offset)[0]
             self.assertIn((word >> 26), (0x02, 0x03))
 

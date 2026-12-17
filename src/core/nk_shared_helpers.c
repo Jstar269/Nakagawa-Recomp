@@ -170,6 +170,108 @@ bool nk_shared_text_copy(char *out, size_t out_capacity, const char *text,
     return true;
 }
 
+#if defined(_WIN32) || defined(_WIN64)
+/* Whether the first `len` bytes of `s` equal the upper-case ASCII `upper`, ignoring ASCII
+   case. Stops at the first mismatch, so it never reads past a terminator in `s`. */
+static bool win32_ascii_iequal(const char *s, size_t len, const char *upper) {
+    for (size_t i = 0; i < len; i++) {
+        unsigned char u = (unsigned char)s[i];
+        if (u >= 'a' && u <= 'z') u = (unsigned char)(u - ('a' - 'A'));
+        if (upper[i] == '\0' || u != (unsigned char)upper[i]) return false;
+    }
+    return upper[len] == '\0';
+}
+
+/* The names Windows opens as a device in any folder: CON, PRN, AUX, NUL, CONIN$, CONOUT$,
+   and COM or LPT followed by 1-9 or by the superscript digits 1, 2 or 3 (U+00B9, U+00B2,
+   U+00B3, written as UTF-8). */
+static bool win32_is_reserved_device_stem(const char *s, size_t len) {
+    static const char *const names[] = { "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$" };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (win32_ascii_iequal(s, len, names[i])) return true;
+    }
+    if (len != 4u && len != 5u) return false;
+    if (!win32_ascii_iequal(s, 3u, "COM") && !win32_ascii_iequal(s, 3u, "LPT")) return false;
+    unsigned char d = (unsigned char)s[3];
+    if (len == 4u) return d >= '1' && d <= '9';
+    unsigned char e = (unsigned char)s[4];
+    return d == 0xC2u && (e == 0xB9u || e == 0xB2u || e == 0xB3u);
+}
+
+/* Whether one path component (`len` bytes, no separator) is a reserved device name: its stem,
+   the text before the first '.' or ':' less trailing spaces, is one of the names above. So
+   "NUL", "nul.txt", "LPT1. ", "CON :x" are devices and "CONSOLE", "COM10", "aux_data",
+   ".nul" and "CON foo" are not. */
+static bool win32_component_is_reserved_device(const char *comp, size_t len) {
+    size_t stem_len = 0u;
+    while (stem_len < len && comp[stem_len] != '.' && comp[stem_len] != ':') {
+        stem_len++;
+    }
+    while (stem_len > 0u && comp[stem_len - 1u] == ' ') {
+        stem_len--;
+    }
+    return win32_is_reserved_device_stem(comp, stem_len);
+}
+#endif
+
+bool nk_shared_path_is_device(const char *path) {
+#if defined(_WIN32) || defined(_WIN64)
+    if (path == NULL || path[0] == '\0') return false;
+    const char *start = path;
+    /* Two separators, then '.' or '?', then a separator or the end: the device namespace
+       (\\.\) or the extended-length prefix (\\?\), in any slash mix. Every device-namespace
+       path is refused. An extended-length path stays allowed only in its two file forms,
+       a drive (a drive letter, ':' and a separator after the prefix) and a share
+       (\\?\UNC\server\...), and its components are checked below like any other path's;
+       every other \\?\ target (a volume, a disk, a port, GLOBALROOT) is refused. */
+    if (path_separator_byte(path[0]) &&
+        path_separator_byte(path[1]) &&
+        (path[2] == '.' || path[2] == '?') &&
+        (path_separator_byte(path[3]) || path[3] == '\0')) {
+        if (path[2] == '.' || path[3] == '\0') return true;
+        const char *rest = path + 4;
+        if (((rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= 'a' && rest[0] <= 'z')) &&
+            rest[1] == ':' && path_separator_byte(rest[2])) {
+            start = rest;
+        } else if (win32_ascii_iequal(rest, 3u, "UNC") &&
+                   path_separator_byte(rest[3]) &&
+                   rest[4] != '\0' && !path_separator_byte(rest[4])) {
+            start = rest + 4;
+        } else {
+            return true;
+        }
+    }
+    /* \??\ is the object-manager prefix that Win32 passes through unchanged. */
+    if (path_separator_byte(path[0]) && path[1] == '?' && path[2] == '?' &&
+        (path_separator_byte(path[3]) || path[3] == '\0')) {
+        return true;
+    }
+    if (((start[0] >= 'A' && start[0] <= 'Z') || (start[0] >= 'a' && start[0] <= 'z')) &&
+        start[1] == ':') {
+        start += 2;
+    }
+    /* Every component is checked, not only the last (#3631): "C:\path\NUL\disc.iso" is
+       refused as well as "C:\path\NUL". Win32 opens a device only for a reserved last
+       component, but a folder of that name cannot be made through Win32 paths, so a path
+       through one is refused by name rather than sent to an open. What is walked: after a
+       drive letter and ':' (also after \\?\), and every component of a UNC or \\?\UNC\ path,
+       its server and share names included. Either separator ends a component; empty
+       components (doubled or trailing separators) are skipped. */
+    const char *p = start;
+    for (;;) {
+        while (path_separator_byte(*p)) p++;
+        if (*p == '\0') return false;
+        const char *comp = p;
+        while (*p != '\0' && !path_separator_byte(*p)) p++;
+        if (win32_component_is_reserved_device(comp, (size_t)(p - comp))) return true;
+    }
+#else
+    /* POSIX has no Win32 device namespace or reserved DOS device path names. */
+    (void)path;
+    return false;
+#endif
+}
+
 /* This common-source primitive is also linked by tools that do not link a host backend. */
 FILE *nk_fopen_utf8(const char *path, const char *mode) {
     if (!path || !mode) return NULL;
@@ -368,7 +470,7 @@ static const char *const k_render_fallback_names[NK_RENDER_FALLBACK_COUNT] = {
 
 NkRenderPath nk_render_path_from_init(bool vulkan_asked, bool vulkan_started,
                                       bool gpu_ge_asked, bool gpu_ge_started, bool vulkan_cpu) {
-    NkRenderPath path;
+    NkRenderPath path = {0};
     /* The GPU GE renderer draws only into the Vulkan presenter. */
     path.vulkan = vulkan_asked && vulkan_started;
     path.gpu_ge = path.vulkan && gpu_ge_asked && gpu_ge_started;
@@ -389,15 +491,50 @@ const char *nk_render_fallback_name(NkRenderFallback fallback) {
                                                           : NULL;
 }
 
-int nk_render_path_event_format(const NkRenderPath *path, char *out, size_t out_capacity) {
-    const char *fallback = path ? nk_render_fallback_name(path->fallback) : NULL;
+const char *nk_render_feature_name(NkRenderFeature feature) {
+    static const char *const names[NK_RENDER_FEATURE_COUNT] = {
+        "samplerAnisotropy", "maxSamplerAnisotropy", "VK_KHR_shader_float_controls",
+        "shaderDenormPreserveFloat32", "VK_EXT_fragment_shader_interlock",
+        "fragmentShaderPixelInterlock", "fragmentStoresAndAtomics", "rgba8StorageImage"
+    };
+    return (unsigned)feature < NK_RENDER_FEATURE_COUNT ? names[feature] : NULL;
+}
+
+int nk_render_features_format(uint32_t features, char *out, size_t out_capacity) {
+    size_t used = 0u;
     if (!out || out_capacity == 0u) return 0;
     out[0] = '\0';
-    if (!fallback) return 0;
+    if (features & ~((1u << NK_RENDER_FEATURE_COUNT) - 1u)) return 0;
+    if (features == 0u) {
+        if (out_capacity < sizeof("none")) return 0;
+        memcpy(out, "none", sizeof("none"));
+        return 4;
+    }
+    for (int i = 0; i < NK_RENDER_FEATURE_COUNT; ++i) {
+        if (!(features & (1u << i))) continue;
+        int n = snprintf(out + used, out_capacity - used, "%s%s", used ? "," : "",
+                         nk_render_feature_name((NkRenderFeature)i));
+        if (n <= 0 || (size_t)n >= out_capacity - used) {
+            out[0] = '\0';
+            return 0;
+        }
+        used += (size_t)n;
+    }
+    return (int)used;
+}
+
+int nk_render_path_event_format(const NkRenderPath *path, char *out, size_t out_capacity) {
+    const char *fallback = path ? nk_render_fallback_name(path->fallback) : NULL;
+    char features[384];
+    if (!out || out_capacity == 0u) return 0;
+    out[0] = '\0';
+    if (!fallback || !nk_render_features_format(path->missing_features, features,
+                                                sizeof(features))) return 0;
     int written = snprintf(out, out_capacity,
-                           "BOOT_EVENT phase=render_path presenter=%s ge=%s fallback=%s",
+                           "BOOT_EVENT phase=render_path presenter=%s ge=%s fallback=%s%s%s",
                            path->vulkan ? "vulkan" : "gdi", path->gpu_ge ? "gpu" : "software",
-                           fallback);
+                           fallback, path->missing_features ? " missing_features=" : "",
+                           path->missing_features ? features : "");
     if (written <= 0 || (size_t)written >= out_capacity) {
         out[0] = '\0';
         return 0;
@@ -426,7 +563,7 @@ bool nk_render_path_event_parse(const char *line, NkRenderPath *out) {
     static const char prefix[] = "BOOT_EVENT phase=render_path ";
     const char *value;
     size_t length;
-    NkRenderPath path;
+    NkRenderPath path = {0};
     if (!line || !out || strncmp(line, prefix, sizeof(prefix) - 1u) != 0) return false;
     if (!event_value(line, "presenter", &value, &length)) return false;
     if (event_value_is(value, length, "vulkan")) {
@@ -452,6 +589,26 @@ bool nk_render_path_event_parse(const char *line, NkRenderPath *out) {
         }
     }
     if (path.fallback == NK_RENDER_FALLBACK_COUNT) return false;
+    if (event_value(line, "missing_features", &value, &length)) {
+        if (length == 0u) return false;
+        if (!event_value_is(value, length, "none")) {
+            size_t at = 0u;
+            while (at < length) {
+                size_t end = at;
+                while (end < length && value[end] != ',') ++end;
+                if (end == at || event_value_is(value + at, end - at, "none")) return false;
+                for (int i = 0; i < NK_RENDER_FEATURE_COUNT; ++i) {
+                    if (event_value_is(value + at, end - at,
+                                       nk_render_feature_name((NkRenderFeature)i))) {
+                        path.missing_features |= 1u << i;
+                    }
+                }
+                if (end == length) break;
+                at = end + 1u;
+                if (at == length) return false;
+            }
+        }
+    }
     *out = path;
     return true;
 }
@@ -461,6 +618,8 @@ const char *nk_fsr1_refusal_event(NkFsr1Refusal reason) {
     switch (reason) {
     case NK_FSR1_REFUSAL_QUEUE_NO_COMPUTE: return NK_FSR1_REFUSAL_PREFIX "queue_no_compute";
     case NK_FSR1_REFUSAL_STARTUP: return NK_FSR1_REFUSAL_PREFIX "startup_failed";
+    case NK_FSR1_REFUSAL_IMAGE_LIMIT: return NK_FSR1_REFUSAL_PREFIX "image_limit";
+    case NK_FSR1_REFUSAL_IMAGE_ALLOCATION: return NK_FSR1_REFUSAL_PREFIX "image_allocation";
     default: return NULL;
     }
 }
@@ -472,9 +631,38 @@ NkFsr1Refusal nk_fsr1_refusal_event_parse(const char *line) {
     const size_t length = strcspn(reason, " \r\n");
     if (event_value_is(reason, length, "queue_no_compute")) return NK_FSR1_REFUSAL_QUEUE_NO_COMPUTE;
     if (event_value_is(reason, length, "startup_failed")) return NK_FSR1_REFUSAL_STARTUP;
-    return NK_FSR1_REFUSAL_NONE;
+    if (event_value_is(reason, length, "image_limit")) return NK_FSR1_REFUSAL_IMAGE_LIMIT;
+    if (event_value_is(reason, length, "image_allocation")) return NK_FSR1_REFUSAL_IMAGE_ALLOCATION;
+    if (!length) return NK_FSR1_REFUSAL_NONE;
+    for (size_t i = 0; i < length; ++i) {
+        if ((unsigned char)reason[i] <= ' ' || reason[i] == '=' || reason[i] == '\x7f')
+            return NK_FSR1_REFUSAL_NONE;
+    }
+    return NK_FSR1_REFUSAL_UNKNOWN;
 }
 #undef NK_FSR1_REFUSAL_PREFIX
+
+#define NK_TWIN_REFUSAL_PREFIX "BOOT_EVENT phase=twin_refused reason="
+const char *nk_twin_refusal_event(NkTwinRefusal reason) {
+    switch (reason) {
+    case NK_TWIN_REFUSAL_FORMAT_BLIT: return NK_TWIN_REFUSAL_PREFIX "format_blit";
+    case NK_TWIN_REFUSAL_STARTUP: return NK_TWIN_REFUSAL_PREFIX "startup_failed";
+    case NK_TWIN_REFUSAL_ALLOCATION: return NK_TWIN_REFUSAL_PREFIX "allocation_failed";
+    default: return NULL;
+    }
+}
+
+NkTwinRefusal nk_twin_refusal_event_parse(const char *line) {
+    const size_t prefix = sizeof(NK_TWIN_REFUSAL_PREFIX) - 1u;
+    if (!line || strncmp(line, NK_TWIN_REFUSAL_PREFIX, prefix) != 0) return NK_TWIN_REFUSAL_NONE;
+    const char *reason = line + prefix;
+    const size_t length = strcspn(reason, " \r\n");
+    if (event_value_is(reason, length, "format_blit")) return NK_TWIN_REFUSAL_FORMAT_BLIT;
+    if (event_value_is(reason, length, "startup_failed")) return NK_TWIN_REFUSAL_STARTUP;
+    if (event_value_is(reason, length, "allocation_failed")) return NK_TWIN_REFUSAL_ALLOCATION;
+    return NK_TWIN_REFUSAL_UNKNOWN;
+}
+#undef NK_TWIN_REFUSAL_PREFIX
 
 static const char *const k_render_effect_names[NK_RENDER_EFFECT_COUNT] = {
     "stencil", "color_test", "logic_op", "write_mask", "ram_fb", "wide_stride", "mips", "line",

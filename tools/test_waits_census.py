@@ -4,10 +4,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -293,6 +297,223 @@ class LiveManifestTests(unittest.TestCase):
         a = waits_census.render_markdown(self.census)
         b = waits_census.render_markdown(waits_census.build_census())
         self.assertEqual(a, b)
+
+
+def _reg(nid: str, classification: str, status: str, name: str = "sceKernelCreateMbx") -> dict:
+    return {
+        "nid": nid,
+        "name": name,
+        "handler": f"h_{nid}",
+        "classification": classification,
+        "status": status,
+    }
+
+
+def _owner_row(registrations: list[dict]) -> dict:
+    census = waits_census.build_census(SAMPLE_MATRIX, manifest={"registrations": registrations})
+    return next(r for r in census["rows"] if r["api"] == "sceKernelCreateMbx")
+
+
+class ExtractApisEdgeTests(unittest.TestCase):
+    def test_bare_prefix_and_newline_bodies_are_not_names(self) -> None:
+        """A bare `sce` or a body spanning a line break is prose, not an export.
+
+        A bare prefix would join the census as a `missing` row no NID can satisfy,
+        and a trailing newline would put a name with a newline in it into the
+        generated table.
+        """
+        text = "`sce` and `__sce` and `sceFoo\n` and `sceBar\nbaz`."
+        self.assertEqual(waits_census.extract_apis(text), [])
+
+    def test_inner_underscore_and_digit_names_are_exact_names(self) -> None:
+        """Real exports carry digits and inner underscores; dropping them hides rows."""
+        text = "`sceFoo_Bar` and `sceUtility2Dialog` and `sceX9`."
+        self.assertEqual(
+            waits_census.extract_apis(text),
+            ["sceFoo_Bar", "sceUtility2Dialog", "sceX9"],
+        )
+
+    def test_duplicates_collapse_to_one_name(self) -> None:
+        text = "`sceKernelDelayThread` then `sceKernelDelayThread` again."
+        self.assertEqual(waits_census.extract_apis(text), ["sceKernelDelayThread"])
+
+
+class SeverityTests(unittest.TestCase):
+    """One name with several NIDs reports the most severe registration."""
+
+    def test_fake_success_beats_unreviewed_whatever_the_nid_order(self) -> None:
+        row = _owner_row([_reg("0x00000010", "dedicated", "unreviewed"), _reg("0x00000020", "fake_success", "stub")])
+        self.assertEqual((row["owner"], row["nid"]), ("#363", "0x00000020"))
+
+    def test_unreviewed_beats_settled_whatever_the_nid_order(self) -> None:
+        low_settled = _owner_row([_reg("0x00000010", "dedicated", "partial"), _reg("0x00000020", "dedicated", "unreviewed")])
+        self.assertEqual((low_settled["owner"], low_settled["nid"]), ("#341", "0x00000020"))
+        low_unreviewed = _owner_row([_reg("0x00000010", "dedicated", "unreviewed"), _reg("0x00000020", "dedicated", "partial")])
+        self.assertEqual((low_unreviewed["owner"], low_unreviewed["nid"]), ("#341", "0x00000010"))
+
+    def test_controlled_unsupported_ties_with_settled_by_lowest_nid(self) -> None:
+        row = _owner_row([_reg("0x00000020", "dedicated", "partial"), _reg("0x00000010", "controlled_unsupported", "controlled_unsupported")])
+        self.assertEqual((row["disposition"], row["nid"]), ("controlled-unsupported", "0x00000010"))
+
+
+class CensusShapeTests(unittest.TestCase):
+    def test_missing_row_is_fully_described(self) -> None:
+        """Consumers read every field of a missing row; each must be present and empty."""
+        census = waits_census.build_census("`sceKernelCreateMbx`", manifest={"registrations": []})
+        self.assertEqual(
+            census["rows"],
+            [
+                {
+                    "api": "sceKernelCreateMbx",
+                    "disposition": "missing",
+                    "owner": "#339",
+                    "classification": "missing",
+                    "status": None,
+                    "handler": None,
+                    "nid": None,
+                }
+            ],
+        )
+
+    def test_header_fields_identify_schema_and_sources(self) -> None:
+        census = waits_census.build_census(SAMPLE_MATRIX, manifest={"registrations": []})
+        self.assertEqual(census["schema"], 1)
+        self.assertEqual(census["source"], "docs/PSP_INTR_WAITS_MATRIX.md")
+        self.assertEqual(census["manifest_source"], waits_census.MANIFEST_SOURCE)
+        self.assertTrue(census["manifest_source"])
+
+    def test_owner_counts_are_sorted_by_owner(self) -> None:
+        """The rendered open-owner list must not depend on matrix row order."""
+        matrix = "`sceAaa` `sceBbb` `sceCcc`"
+        manifest = {
+            "registrations": [
+                _reg("0x00000001", "fake_success", "stub", "sceAaa"),
+                _reg("0x00000002", "dedicated", "unreviewed", "sceBbb"),
+            ]
+        }
+        census = waits_census.build_census(matrix, manifest=manifest)
+        self.assertEqual(list(census["summary"]["by_owner"].items()), [("#339", 1), ("#341", 1), ("#363", 1)])
+
+    def test_settled_rows_are_not_counted_as_open_owners(self) -> None:
+        census = waits_census.build_census(
+            SAMPLE_MATRIX, manifest={"registrations": [_reg("0x00000001", "dedicated", "partial")]}
+        )
+        self.assertEqual(census["summary"]["by_owner"], {"#339": 1})
+        self.assertEqual(census["summary"]["by_disposition"]["implemented"], 1)
+
+
+class RenderTests(unittest.TestCase):
+    def test_empty_fields_render_as_dash_and_filled_fields_are_quoted(self) -> None:
+        """The Markdown table has a fixed seven-column shape with `-` for empty cells."""
+        census = waits_census.build_census("`sceKernelCreateMbx`", manifest={"registrations": []})
+        census["rows"].append(
+            {
+                "api": "sceX",
+                "disposition": "implemented",
+                "owner": "-",
+                "classification": None,
+                "status": None,
+                "handler": None,
+                "nid": None,
+            }
+        )
+        census["rows"].append(
+            {
+                "api": "sceY",
+                "disposition": "implemented",
+                "owner": "-",
+                "classification": "dedicated",
+                "status": "partial",
+                "handler": "h_Y",
+                "nid": "0x00000001",
+            }
+        )
+        lines = waits_census.render_markdown(census).split("\n")
+        self.assertIn("| `sceKernelCreateMbx` | missing | #339 | missing | - | - | - |", lines)
+        self.assertIn("| `sceX` | implemented | - | - | - | - | - |", lines)
+        self.assertIn("| `sceY` | implemented | - | dedicated | partial | `h_Y` | `0x00000001` |", lines)
+
+    def test_open_owner_section_appears_only_with_open_owners(self) -> None:
+        none_open = waits_census.build_census(
+            SAMPLE_MATRIX, manifest={"registrations": [_reg("0x00000001", "dedicated", "partial")]}
+        )
+        none_open["summary"]["by_owner"] = {}
+        self.assertNotIn("Open-owner counts:", waits_census.render_markdown(none_open))
+        text = waits_census.render_markdown(
+            waits_census.build_census(SAMPLE_MATRIX, manifest={"registrations": []})
+        )
+        self.assertIn("Open-owner counts:\n\n- #339: 2\n", text)
+        self.assertTrue(text.endswith("|\n"))
+
+
+class MainTests(unittest.TestCase):
+    """The CLI contract: exit codes, messages, and what it does or does not write."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.census = waits_census.build_census(SAMPLE_MATRIX, manifest={"registrations": []})
+        self.text = waits_census.render_markdown(self.census)
+        patcher = mock.patch.object(waits_census, "build_census", lambda: self.census)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _run(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = waits_census.main(list(argv))
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_write_creates_parent_directories_and_lf_only_file(self) -> None:
+        target = self.dir / "nested" / "deeper" / "census.md"
+        rc, out, _ = self._run("--out", str(target))
+        self.assertEqual(rc, 0)
+        self.assertIn("wrote", out)
+        self.assertEqual(target.read_bytes(), self.text.encode("utf-8"))
+        self.assertNotIn(b"\r", target.read_bytes())
+
+    def test_check_never_writes_a_missing_file(self) -> None:
+        target = self.dir / "census.md"
+        rc, out, err = self._run("--check", "--out", str(target))
+        self.assertEqual(rc, 1)
+        self.assertIn("missing", err)
+        self.assertEqual(out, "")
+        self.assertFalse(target.exists())
+
+    def test_check_reports_a_stale_file_and_leaves_it_alone(self) -> None:
+        target = self.dir / "census.md"
+        target.write_text("old\n", encoding="utf-8")
+        rc, out, err = self._run("--check", "--out", str(target))
+        self.assertEqual(rc, 1)
+        self.assertIn("stale", err)
+        self.assertEqual(out, "")
+        self.assertEqual(target.read_text(encoding="utf-8"), "old\n")
+
+    def test_check_accepts_a_current_file(self) -> None:
+        target = self.dir / "census.md"
+        self.assertEqual(self._run("--out", str(target))[0], 0)
+        rc, out, err = self._run("--check", "--out", str(target))
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn("is current", out)
+
+    def test_any_generation_failure_is_exit_2_with_the_reason(self) -> None:
+        """Fail closed on any error, not only a known type, and name the cause."""
+        target = self.dir / "census.md"
+        for exc in (RuntimeError("boom"), KeyError("k"), OSError("disk")):
+            with self.subTest(exc=type(exc).__name__):
+                with mock.patch.object(waits_census, "build_census", side_effect=exc):
+                    rc, out, err = self._run("--out", str(target))
+                self.assertEqual(rc, 2)
+                self.assertEqual(out, "")
+                self.assertTrue(err.startswith("waits_census: "), err)
+                self.assertFalse(target.exists())
+
+    def test_generation_failure_beats_check(self) -> None:
+        with mock.patch.object(waits_census, "build_census", side_effect=RuntimeError("boom")):
+            rc, _, err = self._run("--check", "--out", str(self.dir / "census.md"))
+        self.assertEqual(rc, 2)
+        self.assertIn("boom", err)
 
 
 class CommittedDocTests(unittest.TestCase):

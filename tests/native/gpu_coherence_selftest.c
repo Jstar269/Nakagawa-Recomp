@@ -16,18 +16,48 @@
 #endif
 #include <vulkan/vulkan.h>
 
+/* `--twin-refusal software-allocation` (#2150): while armed, the software renderer's twin slots
+ * (ge.c ge_twin_alloc: 0x100000 slots of 8 bytes) are refused as out of memory, so the
+ * production allocation-failure path runs. The link wraps calloc (Make's
+ * GPU_COHERENCE_WRAP_CALLOC_*); a linker without --wrap gets -1, and the leg prints a SKIP. */
+int coherence_twin_calloc_fail(int arm);
+#ifdef NK_TEST_WRAP_CALLOC
+void *__real_calloc(size_t count, size_t size);
+void *__wrap_calloc(size_t count, size_t size);
+static int s_twin_calloc_armed = 0, s_twin_calloc_refused = 0;
+void *__wrap_calloc(size_t count, size_t size) {
+    if (s_twin_calloc_armed && count == 0x00100000u && size == 8u) {
+        s_twin_calloc_refused++;
+        return NULL;
+    }
+    return __real_calloc(count, size);
+}
+int coherence_twin_calloc_fail(int arm) {
+    const int refused = s_twin_calloc_refused;
+    s_twin_calloc_armed = arm;
+    s_twin_calloc_refused = 0;
+    return refused;
+}
+#else
+int coherence_twin_calloc_fail(int arm) {
+    (void)arm;
+    return -1;
+}
+#endif
+
 /* Standalone support required by recomp.h and the production GE object. The test owns a
  * synthetic guest arena and never consumes game binaries, captures, or private inputs. */
 uint8_t *g_mem;
 uint32_t g_sr_debug;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count;
+int g_sr_mem_watch_count_storage;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_metadata_watch;
-int g_sr_heap_watch;
+int g_sr_heap_watch_storage;
 int g_hle_depth;
 CpuState *s_cpu;
-int g_sr_last_writer_enabled;
-uint32_t g_sr_store_context_pc;
+int g_sr_last_writer_enabled_storage;
+uint32_t g_sr_store_context_pc_storage;
 unsigned g_sr_store_context_count;
 unsigned g_sr_store_context_limit;
 uint32_t g_sr_mem_watch_context_pc;
@@ -118,6 +148,39 @@ static int set_env(const char *name, const char *value) {
 #endif
 }
 
+/* Is the Khronos validation layer installed? `--validation` asks before it turns the layer on,
+ * because sdl3vk_init refuses to start when the layer was asked for and is missing. */
+static int validation_layer_installed(void) {
+    uint32_t n = 0;
+    if (vkEnumerateInstanceLayerProperties(&n, NULL) != VK_SUCCESS || n == 0u) return 0;
+    VkLayerProperties *lp = (VkLayerProperties *)calloc(n, sizeof *lp);
+    if (!lp) return 0;
+    int have = 0;
+    const VkResult vr = vkEnumerateInstanceLayerProperties(&n, lp);
+    for (uint32_t i = 0; (vr == VK_SUCCESS || vr == VK_INCOMPLETE) && i < n && !have; i++)
+        have = strcmp(lp[i].layerName, "VK_LAYER_KHRONOS_validation") == 0;
+    free(lp);
+    return have;
+}
+
+/* A run under the validation layer (SR_VULKAN_VALIDATION, which `--validation` sets) fails when the
+ * layer reported an error: a message that only prints leaves a run "green" with undefined behaviour
+ * in it, and standing messages hide new ones (#3479). The count is the process's, so it is read
+ * after the renderer and the instance are gone and includes what their teardown reported. With the
+ * layer off the count is 0 and nothing is printed. */
+static int validation_clean(void) {
+    const char *on = getenv("SR_VULKAN_VALIDATION");
+    if (!on || !on[0] || atoi(on) == 0) return 1;
+    const int errors = sdl3vk_validation_error_count();
+    if (errors != 0) {
+        fprintf(stderr, "gpu coherence selftest: FAIL the Vulkan validation layer reported %d error(s) "
+                "(the [VulkanValidation] lines above)\n", errors);
+        return 0;
+    }
+    puts("gpu coherence selftest: PASS validation: the Vulkan validation layer reported no error");
+    return 1;
+}
+
 /* `--scale N`, `--case NAME`, `--readback-full 1` and `--gpu-timestamps VALUE|unset` set SR_GPU_SCALE,
  * SR_GPU_COHERENCE_CASE, SR_GPU_READBACK_FULL and SR_GPU_TIMESTAMPS before the backend starts;
  * `--twin 1|native` and `--twin-ref PATH` set SR_GPU_TWIN_COLOR (the host twin, #2050) and
@@ -154,10 +217,18 @@ static int set_env(const char *name, const char *value) {
  * launch line's key, and no variable turns it on. In the texture scaling build the line always
  * carries texscale (2 unless `--tex-scale` names another) and smart2d=on; in the coherence build
  * the soft-shadow, twin, depth and supersampling lines carry texscale=N when it is given.
+ * `--validation` runs the leg under the Khronos validation layer with synchronization validation on
+ * (SR_VULKAN_VALIDATION=1 and the layer's own VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true), where a
+ * reported error fails the run (validation_clean); a machine without the layer prints a SKIP line
+ * and runs nothing; it also turns on the layer's shader-access heuristic unless the shell set
+ * VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC. SR_VULKAN_VALIDATION from the shell is
+ * held to the same rule, with the layer settings the shell chose.
  * Recipes pass arguments, not a `VAR=value` prefix, which cmd.exe does not accept. */
 int main(int argc, char **argv) {
     int twin_arg = 0, twin_key = 0, twin_key_on = 0, authentic = 0, repl_only = 0, pcache_arg = 0, depth_arg = 0;
-    int ssaa_arg = 0, ssaa_expect = 0, scene_hash = 0, tex_scale_arg = 0, init_fail = 0;
+    int ssaa_arg = 0, ssaa_expect = 0, scene_hash = 0, tex_scale_arg = 0, init_fail = 0, validation_arg = 0;
+    int twin_refusal = 0;
+    const char *twin_event_path = NULL;
     char tex_scale_key[24] = "";   /* ";texscale=N" for the Ace line, or "" */
     unsigned long long ssaa_budget_mb = 0;
     unsigned ssaa_dim = 0;
@@ -167,6 +238,33 @@ int main(int argc, char **argv) {
      * SR_ACE) must not change the configuration a cell expects. */
     if (!set_env("SR_ACE", "unset")) return 2;
     for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--twin-refusal") == 0) {
+#ifdef SR_GPU_COHERENCE_SELFTEST
+            if (i + 2 >= argc) return 2;
+            const char *mode = argv[++i];
+            twin_refusal = strcmp(mode, "format") == 0 ? 1 : strcmp(mode, "startup") == 0 ? 2
+                           : strcmp(mode, "allocation") == 0 ? 3 : strcmp(mode, "supported") == 0 ? 4
+                           : strcmp(mode, "authentic") == 0 ? 5 : strcmp(mode, "off") == 0 ? 6
+                           : strcmp(mode, "renderer-failed") == 0 ? 7
+                           : strcmp(mode, "software-allocation") == 0 ? 8
+                           : strcmp(mode, "software-fallback") == 0 ? 9 : 0;
+            if (!twin_refusal) return 2;
+            twin_event_path = argv[++i];
+            twin_key = 1;
+            twin_key_on = twin_refusal != 6;
+            authentic = twin_refusal == 5;
+            if (!set_env("SR_GPU_TWIN_COLOR", "unset") ||
+                !set_env("SR_BOOT_EVENT_FILE", twin_event_path)) return 2;
+            FILE *f = fopen(twin_event_path, "wb");
+            if (!f) return 2;
+            if (fclose(f) != 0) return 2;
+            gegpu_selftest_twin_refusal_prepare(twin_refusal);
+            continue;
+#else
+            fprintf(stderr, "twin-refusal requires the coherence selftest build\n");
+            return 2;
+#endif
+        }
         if (strcmp(argv[i], "--soft-shadow") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "gpu coherence selftest: --soft-shadow takes on, off or undeclared\n");
@@ -176,6 +274,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (strcmp(argv[i], "--authentic") == 0) { authentic = 1; continue; }
+        if (strcmp(argv[i], "--validation") == 0) { validation_arg = 1; continue; }
         if (strcmp(argv[i], "--init-fail") == 0) { init_fail = 1; continue; }
         if (strcmp(argv[i], "--scene-hash") == 0) { scene_hash = 1; continue; }
         if (strcmp(argv[i], "--glyphs") == 0) {
@@ -263,10 +362,31 @@ int main(int argc, char **argv) {
         }
     }
     if (!set_env("SR_GPU_PIPELINE_CACHE", pcache_arg ? "on" : "off")) return 2;
+    if (validation_arg) {
+        if (!validation_layer_installed()) {
+            puts("gpu coherence selftest: SKIP --validation: VK_LAYER_KHRONOS_validation is not installed, so "
+                 "this leg checked nothing");
+            return 0;
+        }
+        if (!set_env("SR_VULKAN_VALIDATION", "1") || !set_env("VK_KHRONOS_VALIDATION_VALIDATE_SYNC", "true")) return 2;
+        /* The layer's newer releases (SDK 1.4.363) check what a draw reads through its descriptors,
+         * the sampled render targets of #3479 among them, only with the shader-access heuristic,
+         * which the FSR 3 selftests turn on too (fsr3_pass_selftest.c); 1.3.275 checks those reads
+         * by default and has no such setting. So a `--validation` leg turns it on, unless the shell
+         * set it (false compares with the layer's default). A run under SR_VULKAN_VALIDATION from
+         * the shell keeps what the shell chose: on the SDK layer the heuristic also reports the
+         * interlock path's draws writing the target's storage image, which the fragment shader
+         * interlock orders (docs/DEBUGGING.md). */
+        static const char heuristic[] = "VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC";
+        const char *set = getenv(heuristic);
+        if ((!set || !set[0]) && !set_env(heuristic, "true")) return 2;
+    }
     (void)repl_only;   /* read only in the texture scaling build */
     (void)scene_hash;  /* read only in the sharp game text build */
     (void)glyphs_key;
     (void)soft_mode;   /* read only in the coherence build, not the mips or Ace filtering build */
+    (void)twin_refusal;
+    (void)twin_event_path;
     if (!host_mem_type_selection_ok()) return 1;
     uint8_t *arena = (uint8_t *)calloc(0x0c000000u, 1);
     if (!arena) return 2;
@@ -391,7 +511,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         puts("gpu coherence selftest: PASS init-fail a failed init confirmed no Ace part and released every object");
-        return 0;
+        return validation_clean() ? 0 : 1;
     }
     if (!sdl3vk_init("Nakagawa GPU coherence selftest")) {
         fprintf(stderr, "gpu coherence selftest: SKIP (Vulkan initialization unavailable)\n");
@@ -401,7 +521,18 @@ int main(int argc, char **argv) {
     }
     /* Vulkan is present from here on: a renderer that cannot set itself up (its buffers,
      * pipelines or Ace Mode resources) is the project's failure, not an environment skip. */
-    if (!gegpu_init()) {
+    const int gpu_started = gegpu_init();
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (twin_refusal) {
+        const int ok = gpu_started == (twin_refusal < 7) &&
+                       gegpu_selftest_twin_refusal_check(twin_refusal, twin_event_path);
+        gegpu_shutdown();
+        sdl3vk_shutdown();
+        free(arena);
+        return ok && validation_clean() ? 0 : 1;
+    }
+#endif
+    if (!gpu_started) {
         fprintf(stderr, "gpu coherence selftest: FAIL gegpu_init failed with Vulkan present\n");
         sdl3vk_shutdown();
         free(arena);
@@ -453,6 +584,7 @@ int main(int argc, char **argv) {
     gegpu_shutdown();
     sdl3vk_shutdown();
     free(arena);
+    if (!validation_clean()) ok = 0;
     if (!ok) return 1;
 #if defined(SR_GPU_MIPS_SELFTEST)
     puts("gpu mips selftest: OK");

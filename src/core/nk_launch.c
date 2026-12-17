@@ -14,6 +14,9 @@
 #include "nk_launch.h"
 #include "nk_adhoc_relay.h"
 #include "nk_pbp_homebrew.h"
+#include "nk_memstick_layout.h"
+#include "nk_library.h"
+#include "nk_iso.h"
 #include "nk_shared_helpers.h"
 #include "nk_font_slots.h"
 #include "../rt/prx_loader.h"
@@ -86,9 +89,8 @@ bool nk_launch_adhoc_off_path(const char *boot_event_path, char *out, size_t out
    So the launcher asks the executable: a runtime that reads the switch holds the name of the
    variable its file comes from in its data. An executable that cannot be read (or no memory
    to read it with) answers true, so the launch itself reports what is wrong with it. */
-bool nk_launch_runtime_reads_cheats(const char *executable_path) {
-    static const char marker[] = "SR_CHEATS_" "FILE";
-    const size_t marker_len = sizeof(marker) - 1u;
+static bool launch_runtime_names(const char *executable_path, const char *marker) {
+    const size_t marker_len = strlen(marker);
     const size_t block_size = 65536u;
     unsigned char *block;
     size_t kept = 0u;
@@ -122,26 +124,37 @@ bool nk_launch_runtime_reads_cheats(const char *executable_path) {
     return found;
 }
 
+bool nk_launch_runtime_reads_cheats(const char *executable_path) {
+    return launch_runtime_names(executable_path, "SR_CHEATS_" "FILE");
+}
+
+/* The same question for the Cheats panel's saved choices: a runtime built before them reads the
+   cheat file and ignores the choices, so it would run a cheat the user turned off. */
+bool nk_launch_runtime_reads_cheat_choices(const char *executable_path) {
+    return launch_runtime_names(executable_path, "SR_CHEATS_" "CHOICES");
+}
+
 /* The cheat file a launch with cheats on names (#2639): the one the session names, else
    <user_data_root>/cheats/<DISC>.ini with the disc ID as the package folders spell it
    (ULUS12345), or, when that file does not exist, <user_data_root>/cheats/cheat.db if that
    does. False, with `out_path` empty, when the session names none and has no per-user
    data directory or no PSP disc ID, or the path does not fit; the runtime then says that no
    file is named and applies nothing. */
-static bool launch_cheats_file(const NkLaunchSession *session, char *out_path, size_t out_size) {
+static bool launch_cheats_file_for(const char *named, const char *user_data_root, const char *disc_id,
+                                   char *out_path, size_t out_size) {
     int written;
     if (!out_path || out_size == 0u) return false;
     out_path[0] = '\0';
-    if (session->config.cheats_file[0]) {
-        written = snprintf(out_path, out_size, "%s", session->config.cheats_file);
+    if (named && named[0]) {
+        written = snprintf(out_path, out_size, "%s", named);
     } else {
         char disc[NK_MAX_DISC_ID_LEN + 8];
         char sep = nk_platform_path_separator();
-        if (!session->user_data_root[0] ||
-            !nk_title_manifest_package_dir_name(session->disc_id, NULL, disc, sizeof(disc))) {
+        if (!user_data_root || !user_data_root[0] || !disc_id ||
+            !nk_title_manifest_package_dir_name(disc_id, NULL, disc, sizeof(disc))) {
             return false;
         }
-        written = snprintf(out_path, out_size, "%s%ccheats%c%s.ini", session->user_data_root, sep,
+        written = snprintf(out_path, out_size, "%s%ccheats%c%s.ini", user_data_root, sep,
                            sep, disc);
         /* No file of the title's own, but a cheat database (cheats/cheat.db, which Settings
            downloads or imports; src/player/cheat_db.h): the runtime reads this disc's _S
@@ -149,7 +162,7 @@ static bool launch_cheats_file(const NkLaunchSession *session, char *out_path, s
         if (written >= 0 && (size_t)written < out_size && !nk_platform_file_exists(out_path)) {
             char database[NK_MAX_PATH];
             int db_written = snprintf(database, sizeof(database), "%s%ccheats%ccheat.db",
-                                      session->user_data_root, sep, sep);
+                                      user_data_root, sep, sep);
             if (db_written > 0 && (size_t)db_written < sizeof(database) &&
                 (size_t)db_written < out_size && nk_platform_file_exists(database)) {
                 memcpy(out_path, database, (size_t)db_written + 1u);
@@ -157,6 +170,35 @@ static bool launch_cheats_file(const NkLaunchSession *session, char *out_path, s
             }
         }
     }
+    if (written < 0 || (size_t)written >= out_size) {
+        out_path[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+static bool launch_cheats_file(const NkLaunchSession *session, char *out_path, size_t out_size) {
+    return launch_cheats_file_for(session->config.cheats_file, session->user_data_root, session->disc_id,
+                                  out_path, out_size);
+}
+
+bool nk_launch_title_cheats_file(const char *user_data_root, const char *disc_id, char *out_path,
+                                 size_t out_size) {
+    return launch_cheats_file_for(NULL, user_data_root, disc_id, out_path, out_size);
+}
+
+bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_id, char *out_path,
+                                  size_t out_size) {
+    char disc[NK_MAX_DISC_ID_LEN + 8];
+    char sep = nk_platform_path_separator();
+    int written;
+    if (!out_path || out_size == 0u) return false;
+    out_path[0] = '\0';
+    if (!user_data_root || !user_data_root[0] || !disc_id ||
+        !nk_title_manifest_package_dir_name(disc_id, NULL, disc, sizeof(disc))) {
+        return false;
+    }
+    written = snprintf(out_path, out_size, "%s%ccheats%c%s.choices", user_data_root, sep, sep, disc);
     if (written < 0 || (size_t)written >= out_size) {
         out_path[0] = '\0';
         return false;
@@ -357,6 +399,147 @@ static bool launch_store_writable_dir(const char *candidate, char *out_path,
         return false;
     }
     safe_copy_path(out_path, out_size, absolute);
+    return true;
+}
+
+NkMemstickRootVerdict nk_launch_memstick_root_verdict(NkMemstickRootOrigin origin, bool resolved,
+                                                      NkVolumeKind kind, bool is_volume_root) {
+    const bool named = origin == NK_MEMSTICK_ROOT_EXPLICIT;
+    if (!resolved) return named ? NK_MEMSTICK_ROOT_REFUSED_UNRESOLVED : NK_MEMSTICK_ROOT_ALLOWED;
+    if (is_volume_root) return NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT;
+    if (!named) return NK_MEMSTICK_ROOT_ALLOWED;
+    switch (kind) {
+        case NK_VOLUME_FIXED:
+        case NK_VOLUME_NOT_CHECKED: return NK_MEMSTICK_ROOT_ALLOWED;
+        case NK_VOLUME_REMOVABLE:   return NK_MEMSTICK_ROOT_REFUSED_REMOVABLE;
+        case NK_VOLUME_REMOTE:      return NK_MEMSTICK_ROOT_REFUSED_REMOTE;
+        default:                    return NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME;
+    }
+}
+
+/* Cuts `path` back to its parent folder, in place. A root stays whole ("/", "C:\", "\\?\C:\"),
+ * a UNC or extended path ends at its share or drive, and a lone relative name becomes ".".
+ * False when there is no parent left to try. */
+static bool launch_cut_to_parent(char *path) {
+    const size_t length = strlen(path);
+    size_t end = length;
+    while (end > 1u && nk_platform_is_path_separator(path[end - 1u])) end--;
+    size_t cut = end;
+    while (cut > 0u && !nk_platform_is_path_separator(path[cut - 1u])) cut--;
+    if (cut == 0u) {
+        if ((end == 1u && path[0] == '.') || memchr(path, ':', end) != NULL) return false;
+        path[0] = '.';
+        path[1] = '\0';
+        return true;
+    }
+    size_t keep = cut - 1u;
+    while (keep > 0u && nk_platform_is_path_separator(path[keep - 1u])) keep--;
+    if (keep == 0u || path[keep - 1u] == ':') keep = cut;
+    if (keep >= length) return false;
+    path[keep] = '\0';
+    if (nk_platform_is_path_separator(path[0]) && nk_platform_is_path_separator(path[1])) {
+        const char *rest = path + 2;
+        while (*rest && !nk_platform_is_path_separator(*rest)) rest++;
+        if (*rest == '\0') return false; /* "\\server", "\\?" or "\\": no folder */
+    }
+    return true;
+}
+
+/* The reason= word of the MEMSTICK_ROOT_REFUSED log line. Lowercase like the player's other
+ * reason= values: these words name a log detail, not a problem-report code, and an uppercase
+ * literal in this file is read as one (tools/test_failure_codes.py). */
+static const char *launch_memstick_verdict_reason(NkMemstickRootVerdict verdict) {
+    switch (verdict) {
+        case NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT:  return "volume_root";
+        case NK_MEMSTICK_ROOT_REFUSED_REMOVABLE:    return "removable";
+        case NK_MEMSTICK_ROOT_REFUSED_REMOTE:       return "remote";
+        case NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME: return "other_volume";
+        case NK_MEMSTICK_ROOT_REFUSED_UNRESOLVED:   return "unresolved";
+        default:                                    return "allowed";
+    }
+}
+
+/* Applies nk_launch_memstick_root_verdict to a Memory Stick root candidate before anything is
+ * created or written through it (#3739). A candidate that does not exist yet is judged by its
+ * nearest existing folder, resolved through links, junctions and subst drives. On refusal
+ * last_error tells the user what to choose instead, a MEMSTICK_ROOT_REFUSED line goes to the
+ * log, and false is returned. */
+static bool launch_memstick_root_allowed(NkLaunchSession *session, const char *candidate,
+                                         NkMemstickRootOrigin origin) {
+    char probe[NK_MAX_PATH * 2];
+    char resolved[NK_MAX_PATH * 2];
+    NkVolumeKind kind = NK_VOLUME_OTHER;
+    bool is_root = false;
+    bool found = false;
+    bool is_candidate = true;
+    resolved[0] = '\0';
+    if (!nk_platform_absolute_path(candidate, probe, sizeof(probe))) {
+        size_t length = strlen(candidate);
+        if (length >= sizeof(probe)) length = 0u;
+        memcpy(probe, candidate, length);
+        probe[length] = '\0';
+    }
+    while (probe[0] != '\0') {
+        if (nk_platform_volume_info(probe, &kind, &is_root, resolved, sizeof(resolved))) {
+            found = true;
+            break;
+        }
+        if (!launch_cut_to_parent(probe)) break;
+        is_candidate = false;
+    }
+    /* A folder still to be made below an existing one is never a volume's top folder. */
+    const NkMemstickRootVerdict verdict = nk_launch_memstick_root_verdict(
+        origin, found, kind, found && is_candidate && is_root);
+    if (verdict == NK_MEMSTICK_ROOT_ALLOWED) return true;
+
+    const bool named = origin == NK_MEMSTICK_ROOT_EXPLICIT;
+    const char *what = named ? "SR_MEMSTICK names" : "The save folder Nakagawa chose for this game is";
+    const char *fix = named
+        ? "Nothing was written there. Unset SR_MEMSTICK, or set it to a folder of its own on "
+          "this computer's own disk, such as a new folder in your Documents."
+        : "Nothing was written there. Move Nakagawa, or its data folder, into a folder of its "
+          "own on this computer's own disk and start the game again.";
+    const char *where = "";
+    switch (verdict) {
+        case NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT:
+            where = "the top folder of a whole drive or volume, not a folder of its own";
+            break;
+        case NK_MEMSTICK_ROOT_REFUSED_REMOVABLE:
+            where = "a folder on a removable drive: a USB stick, or a card such as a PSP Memory "
+                    "Stick or an SD card. Nakagawa never uses a real card as its emulated Memory "
+                    "Stick";
+            break;
+        case NK_MEMSTICK_ROOT_REFUSED_REMOTE:
+            where = "a folder on a network drive or share. Nakagawa keeps its emulated Memory "
+                    "Stick on this computer";
+            break;
+        case NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME:
+            where = "a folder on a drive that is not this computer's own disk (a CD or DVD "
+                    "drive, or a drive whose type Windows could not tell)";
+            break;
+        default:
+            where = "a folder whose drive could not be checked: no part of its path could be "
+                    "found";
+            break;
+    }
+    snprintf(session->last_error, sizeof(session->last_error),
+             "Emulated Memory Stick folder refused: %.600s. %s %s. %s",
+             candidate, what, where, fix);
+    fprintf(stderr, "[LAUNCH] MEMSTICK_ROOT_REFUSED reason=%s origin=%s path=%.600s "
+                    "resolved=%.600s\n",
+            launch_memstick_verdict_reason(verdict), named ? "SR_MEMSTICK" : "derived",
+            candidate, found ? resolved : "(none)");
+    return false;
+}
+
+/* A Memory Stick root candidate inside Nakagawa's own folders: checked
+ * (NK_MEMSTICK_ROOT_DERIVED), then stored when it is writable. False only when the check
+ * refuses it, with last_error set; an unwritable candidate leaves memstick_root empty for the
+ * next one. */
+static bool launch_store_derived_memstick(NkLaunchSession *session, const char *candidate) {
+    if (!launch_memstick_root_allowed(session, candidate, NK_MEMSTICK_ROOT_DERIVED)) return false;
+    (void)launch_store_writable_dir(candidate, session->memstick_root,
+                                    sizeof(session->memstick_root));
     return true;
 }
 
@@ -589,6 +772,31 @@ static const char *launch_effective_root(const char *root, char *buffer, size_t 
     return ".";
 }
 
+/* True, with `root` copied to out_root, when <root>/font is a folder. */
+static bool launch_project_font_root_at(const char *root, char *out_root, size_t out_size) {
+    char font_dir[NK_MAX_PATH * 2];
+    if (!root || !root[0]) return false;
+    int written = snprintf(font_dir, sizeof(font_dir), "%s%c%s", root,
+                           nk_platform_path_separator(), NK_FONT_PROJECT_SUBDIR);
+    if (written <= 0 || (size_t)written >= sizeof(font_dir) || !nk_platform_dir_exists(font_dir)) {
+        return false;
+    }
+    written = snprintf(out_root, out_size, "%s", root);
+    return written > 0 && (size_t)written < out_size;
+}
+
+bool nk_launch_project_font_root(const char *asset_root, const char *bundled_root,
+                                 char *out_root, size_t out_size) {
+    if (!out_root || out_size == 0) return false;
+    out_root[0] = '\0';
+    if (launch_project_font_root_at(asset_root, out_root, out_size) ||
+        launch_project_font_root_at(bundled_root, out_root, out_size)) {
+        return true;
+    }
+    out_root[0] = '\0';
+    return false;
+}
+
 static NkLaunchDataRootStatus launch_resolve_data_root(
     const NkGameEntry *game,
     const NkTitleEntry *entry,
@@ -670,9 +878,17 @@ NkLaunchDataRootStatus nk_launch_game_data_root_status(
     bool selected = false;
     if (game->is_experimental) {
         char profile_hash[65];
-        selected = nk_title_manifest_read_experimental_profile(
-            root, game->disc_id, game->title_id, game->selected_executable,
-            &snapshot, profile_hash, identity_error, sizeof(identity_error));
+        /* This answers only whether a declared data root is present. Full
+         * source/artifact validation stays in prepare and the pre-spawn gate;
+         * a library display must not hash every game to ask about its folder. */
+        selected = nk_title_manifest_read_package_title_for_display(
+            root, game->disc_id, game->enhancement_package_id, game->title_id,
+            SR_CPUSTATE_ABI_VERSION, &snapshot, identity_error, sizeof(identity_error));
+        if (!selected) {
+            selected = nk_title_manifest_read_experimental_profile(
+                root, game->disc_id, game->title_id, game->selected_executable,
+                &snapshot, profile_hash, identity_error, sizeof(identity_error));
+        }
     } else {
         selected = launch_select_entry(game, &snapshot, identity_error,
                                        sizeof(identity_error));
@@ -1101,6 +1317,21 @@ bool nk_launch_package_dir_name(const NkGameEntry *game, char *out, size_t out_s
                                               out, out_size);
 }
 
+bool nk_launch_import_android_package(const char *inbox, const char *user_data_root,
+                                      const NkGameEntry *game, char *reason, size_t reason_size) {
+    if (!game || !memchr(game->iso_path, '\0', sizeof(game->iso_path)) ||
+        nk_platform_path_is_device(game->iso_path) || game->enhancement_package_id[0] ||
+        game->is_sample || game->is_showcase_package) {
+        if (reason && reason_size) snprintf(reason, reason_size,
+            "An Android package requires a stock library disc with a valid source path.");
+        return false;
+    }
+    return nk_title_manifest_import_android_package(
+        inbox, user_data_root, game->disc_id, game->title_id, game->is_experimental,
+        game->selected_executable, game->disc_version, game->iso_path,
+        SR_CPUSTATE_ABI_VERSION, reason, reason_size);
+}
+
 NkRuntimePackageStatus nk_launch_validate_runtime_package(
     const char *user_data_root,
     const NkGameEntry *game,
@@ -1237,6 +1468,15 @@ bool nk_launch_runtime_package_cache_identity(
         return false;
     }
     const char *source_iso_path = game->is_showcase_package ? NULL : game->iso_path;
+    /* The checks nk_launch_validate_runtime_package makes, before the path is read: a field
+       with no terminator, or a path that names a Windows device, has no cache identity
+       (#3337). The package-status worker then validates the package, which refuses either
+       by name. */
+    if (source_iso_path && (!memchr(game->iso_path, '\0', sizeof(game->iso_path)) ||
+                            nk_platform_path_is_device(source_iso_path))) {
+        if (out_identity) out_identity[0] = '\0';
+        return false;
+    }
     return nk_title_manifest_aot_package_cache_identity(
         user_data_root, game->disc_id, game->enhancement_package_id, game->title_id,
         game->is_experimental,
@@ -1271,6 +1511,23 @@ bool nk_launch_runtime_package_cache_identity_for_launch(
     }
     out_identity[64] = '\0';
     return true;
+}
+
+#if defined(NK_SAVES_TEST_SEAMS)
+static int s_test_title_holds_lock = -1;
+
+void nk_launch_test_set_title_holds_lock(int holds) {
+    s_test_title_holds_lock = holds;
+}
+#endif
+
+/* nk_platform_title_holds_launch_lock (#2744); a saves test build can stand in for a platform
+   whose game runs in a process of its own (nk_launch_test_set_title_holds_lock). */
+static bool launch_title_holds_stick_lock(void) {
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (s_test_title_holds_lock >= 0) return s_test_title_holds_lock != 0;
+#endif
+    return nk_platform_title_holds_launch_lock();
 }
 
 NkResult nk_launch_prepare_session(
@@ -1414,10 +1671,15 @@ NkResult nk_launch_prepare_session_with_declarations(
     NkTitleEntrySnapshot title_snapshot = {0};
     if (game->is_experimental) {
         char profile_hash[65];
-        if (!nk_title_manifest_read_experimental_profile(
+        bool selected = package_info.launch_manifest_path[0]
+            ? nk_title_manifest_read_package_title(
+                &package_info, game->disc_id, game->title_id, &title_snapshot,
+                identity_error, sizeof(identity_error))
+            : nk_title_manifest_read_experimental_profile(
                 root, game->disc_id, game->title_id, game->selected_executable,
                 &title_snapshot, profile_hash, identity_error,
-                sizeof(identity_error))) {
+                sizeof(identity_error));
+        if (!selected) {
             nk_title_catalog_snapshot_release(&title_snapshot);
             snprintf(session->last_error, sizeof(session->last_error), "%s",
                      identity_error[0] ? identity_error : "Experimental profile is invalid.");
@@ -1562,14 +1824,25 @@ NkResult nk_launch_prepare_session_with_declarations(
         return NK_ERROR_FILE_NOT_FOUND;
     }
 
-    /* 5. Resolve the project font directory, <asset_root>/font. The user-imported cache is not
+    /* 5. Resolve the project font directory: <asset_root>/font, else the app's bundled
+       <files>/font (Android, #4012: the APK's project fonts are unpacked there, and a package
+       launch's asset root, the per-user data folder, holds none). The user-imported cache is not
        named here: SR_USER_DATA_ROOT carries that root to the runtime, which reads the import through
        it. Naming the cache as SR_FONTDIR would make the runtime refuse the project source, so a
        partial import would drop the slots it does not cover. */
     {
+        char bundled_root[NK_MAX_PATH];
+        char font_root[NK_MAX_PATH];
         char cand_font[NK_MAX_PATH * 2];
-        int fw = snprintf(cand_font, sizeof(cand_font), "%s%cfont", asset_root, sep);
-        if (fw > 0 && (size_t)fw < sizeof(cand_font) && nk_platform_dir_exists(cand_font)) {
+        int fw = -1;
+        if (!nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root))) {
+            bundled_root[0] = '\0';
+        }
+        if (nk_launch_project_font_root(asset_root, bundled_root, font_root, sizeof(font_root))) {
+            fw = snprintf(cand_font, sizeof(cand_font), "%s%c%s", font_root, sep,
+                          NK_FONT_PROJECT_SUBDIR);
+        }
+        if (fw > 0 && (size_t)fw < sizeof(cand_font)) {
             char absolute_font[NK_MAX_PATH];
             if (nk_platform_absolute_path(cand_font, absolute_font, sizeof(absolute_font))) {
                 safe_copy_path(session->font_dir, sizeof(session->font_dir), absolute_font);
@@ -1588,9 +1861,11 @@ NkResult nk_launch_prepare_session_with_declarations(
      * was routed into the same unintended root. Prefer the title catalog's own
      * memory_stick_root when that location is genuinely writable, which keeps
      * the documented per-title developer layout working from a repository
-     * checkout; otherwise use the platform per-user save directory with a
-     * per-disc subdirectory, which is writable by construction and keeps
-     * titles apart. */
+     * checkout. A package launch uses the per-user shared stick,
+     * <saves>/Memory Stick (#2744), which nk_launch_start makes ready under the
+     * stick lock: it is not created here. Any other launch without a root
+     * uses the platform per-user save directory with a per-disc subdirectory,
+     * which is writable by construction and keeps titles apart. */
     session->memstick_root[0] = 0;
     /* An explicit SR_MEMSTICK in the launcher's own environment wins, so a
      * wrapper such as tools/isolated_run.py can point a launched title at a
@@ -1611,6 +1886,13 @@ NkResult nk_launch_prepare_session_with_declarations(
                 nk_title_catalog_snapshot_release(&title_snapshot);
                 return NK_ERROR_IO;
             }
+            /* A real card, a network share or a drive's top folder is refused before any
+               folder or probe file is made there (#3739). */
+            if (forced_state > 0 &&
+                !launch_memstick_root_allowed(session, forced, NK_MEMSTICK_ROOT_EXPLICIT)) {
+                nk_title_catalog_snapshot_release(&title_snapshot);
+                return NK_ERROR_MEMSTICK_ROOT_REFUSED;
+            }
             if (forced_state < 0 ||
                 !launch_store_writable_dir(forced, session->memstick_root,
                                            sizeof(session->memstick_root))) {
@@ -1627,8 +1909,10 @@ NkResult nk_launch_prepare_session_with_declarations(
         char cand_ms[NK_MAX_PATH * 2];
         if (launch_join_path(game->prepared_root, "memstick",
                              cand_ms, sizeof(cand_ms))) {
-            (void)launch_store_writable_dir(cand_ms, session->memstick_root,
-                                            sizeof(session->memstick_root));
+            if (!launch_store_derived_memstick(session, cand_ms)) {
+                nk_title_catalog_snapshot_release(&title_snapshot);
+                return NK_ERROR_MEMSTICK_ROOT_REFUSED;
+            }
         }
     }
     if (!session->package_launch && session->memstick_root[0] == 0 &&
@@ -1636,19 +1920,53 @@ NkResult nk_launch_prepare_session_with_declarations(
         char cand_ms[NK_MAX_PATH * 2];
         if (launch_join_path(session->working_directory, entry->memory_stick_root,
                              cand_ms, sizeof(cand_ms))) {
-            (void)launch_store_writable_dir(cand_ms, session->memstick_root,
-                                            sizeof(session->memstick_root));
+            if (!launch_store_derived_memstick(session, cand_ms)) {
+                nk_title_catalog_snapshot_release(&title_snapshot);
+                return NK_ERROR_MEMSTICK_ROOT_REFUSED;
+            }
         }
     }
-    if (session->memstick_root[0] == 0) {
+    if (session->memstick_root[0] == 0 && session->package_launch &&
+        !launch_title_holds_stick_lock()) {
+        /* One named note, with no path: the game keeps its own folder (nk_launch.h). */
+        session->shared_stick_deferred = true;
+        fprintf(stderr, "[nakagawa] SHARED_STICK_DEFERRED: on this platform the game runs in a "
+                "process of its own that cannot hold the shared Memory Stick yet, so it keeps "
+                "its own save folder\n");
+    }
+    if (session->memstick_root[0] == 0 && session->package_launch &&
+        !session->shared_stick_deferred) {
+        char saves[NK_MAX_PATH];
+        NkMemstickPaths paths;
+        /* The shared stick is a derived root like the others: checked (#3739) before the
+           saves folder or anything in it is made. */
+        if (nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) &&
+            nk_memstick_layout_paths(saves, &paths) &&
+            !launch_memstick_root_allowed(session, paths.stick, NK_MEMSTICK_ROOT_DERIVED)) {
+            nk_title_catalog_snapshot_release(&title_snapshot);
+            return NK_ERROR_MEMSTICK_ROOT_REFUSED;
+        }
+        if (nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) &&
+            nk_platform_mkdir_p(saves) &&
+            nk_platform_real_path(saves, session->shared_stick_saves,
+                                  sizeof(session->shared_stick_saves)) &&
+            nk_memstick_layout_paths(session->shared_stick_saves, &paths) &&
+            strlen(paths.stick) < sizeof(session->memstick_root)) {
+            snprintf(session->memstick_root, sizeof(session->memstick_root), "%s", paths.stick);
+        } else {
+            session->shared_stick_saves[0] = '\0';
+        }
+    } else if (session->memstick_root[0] == 0) {
         char saves_root[NK_MAX_PATH];
         if (nk_platform_get_path(NK_PATH_SAVES, saves_root, sizeof(saves_root))) {
             const char *slot = session->disc_id[0] ? session->disc_id
                              : (session->title_id[0] ? session->title_id : "unidentified");
             char cand_ms[NK_MAX_PATH * 2];
             if (launch_join_path(saves_root, slot, cand_ms, sizeof(cand_ms))) {
-                (void)launch_store_writable_dir(cand_ms, session->memstick_root,
-                                                sizeof(session->memstick_root));
+                if (!launch_store_derived_memstick(session, cand_ms)) {
+                    nk_title_catalog_snapshot_release(&title_snapshot);
+                    return NK_ERROR_MEMSTICK_ROOT_REFUSED;
+                }
             }
         }
     }
@@ -1714,16 +2032,491 @@ static const char *launch_ace_auto_field(const char *spec) {
     return field;
 }
 
-NkResult nk_launch_start(NkLaunchSession *session) {
-    if (!session || session->executable_path[0] == '\0') {
-        return NK_ERROR_GENERIC;
-    }
+/* ---- The shared Memory Stick (#2744): its lock and its first move ---- */
 
-    if (session->is_running) {
-        if (nk_launch_is_running(session)) {
-            return NK_ERROR_ALREADY_EXISTS;
+static unsigned char launch_stick_fold(unsigned char c) {
+    return c >= 'A' && c <= 'Z' ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static bool launch_stick_slot_same(const char *a, const char *b) {
+    while (*a && launch_stick_fold((unsigned char)*a) == launch_stick_fold((unsigned char)*b)) {
+        ++a;
+        ++b;
+    }
+    return launch_stick_fold((unsigned char)*a) == launch_stick_fold((unsigned char)*b);
+}
+
+static bool launch_stick_slot_portable(const char *slot) {
+    if (!slot || !*slot || nk_memstick_layout_is_reserved_name(slot)) return false;
+    for (; *slot; ++slot) {
+        unsigned char c = launch_stick_fold((unsigned char)*slot);
+        if ((c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_')
+            return false;
+    }
+    return true;
+}
+
+/* The old per-game folders the library and the catalog name, and the homebrew programs whose
+   seed record owns a PSP/GAME folder in them. The stock planner adds every stock-form folder
+   on disk besides. */
+typedef struct {
+    NkMemstickPlanInput inputs[NK_MEMSTICK_LAYOUT_MAX_SOURCES - 1u];
+    NkMemstickHomebrewOwner owners[2u * (NK_MAX_GAMES + 1u)];
+    char owner_names[2u * (NK_MAX_GAMES + 1u)][NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
+    size_t input_count;
+    size_t owner_count;
+    bool overflow;
+} LaunchStickInventory;
+
+static void launch_stick_add_game(LaunchStickInventory *inventory, const NkMemstickPaths *paths,
+                                  const char *disc_id, const char *title_id, const char *iso) {
+    const char *slots[] = {disc_id, title_id};
+    const char *disc = launch_stick_slot_portable(disc_id) &&
+                       !nk_disc_id_is_non_retail_key(disc_id) ? disc_id : NULL;
+    char folder[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
+    bool homebrew = iso && *iso && nk_pbp_homebrew_find_view(iso, folder, sizeof(folder)) ==
+                                   NK_PBP_HB_VIEW_FOUND;
+    for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); ++i) {
+        const char *slot = slots[i];
+        if (!launch_stick_slot_portable(slot)) continue;
+        size_t j = 0u;
+        while (j < inventory->input_count &&
+               !launch_stick_slot_same(inventory->inputs[j].slot, slot)) ++j;
+        if (j == sizeof(inventory->inputs) / sizeof(inventory->inputs[0])) {
+            inventory->overflow = true;
+            return;
+        }
+        if (j == inventory->input_count)
+            inventory->inputs[inventory->input_count++] = (NkMemstickPlanInput){slot, disc};
+        if (!homebrew) continue;
+        char old[NK_MAX_PATH];
+        if (inventory->owner_count == sizeof(inventory->owners) / sizeof(inventory->owners[0])) {
+            inventory->overflow = true;
+            return;
+        }
+        if (!launch_join_path(paths->saves, slot, old, sizeof(old)) ||
+            nk_pbp_homebrew_stick_owner(iso, folder, old) != NK_PBP_HB_STICK_SEEDED) continue;
+        size_t k = inventory->owner_count++;
+        snprintf(inventory->owner_names[k], sizeof(inventory->owner_names[k]), "%s", folder);
+        inventory->owners[k] = (NkMemstickHomebrewOwner){slot, inventory->owner_names[k]};
+    }
+}
+
+static bool launch_stick_plan(const NkLaunchSession *session, const NkMemstickPaths *paths,
+                              NkMemstickSavePlan *out) {
+    NkLibrary *library = malloc(sizeof(*library));
+    LaunchStickInventory *inventory = calloc(1u, sizeof(*inventory));
+    bool ok = false;
+    memset(out, 0, sizeof(*out));
+    if (library && inventory) {
+        nk_library_init(library);
+        if (nk_library_load(library, NULL) == NK_OK) {
+            launch_stick_add_game(inventory, paths, session->disc_id, session->title_id,
+                                  session->iso_path);
+            for (int i = 0; i < library->count; ++i) {
+                const NkGameEntry *game = nk_library_get(library, i);
+                if (game) launch_stick_add_game(inventory, paths, game->disc_id, game->title_id,
+                                                game->iso_path);
+            }
+            for (int i = 0; i < nk_title_catalog_count; ++i) {
+                const NkTitleEntry *title = &nk_title_catalog_entries[i];
+                launch_stick_add_game(inventory, paths, title->primary_disc_id, title->id, NULL);
+            }
+            ok = !inventory->overflow &&
+                 nk_memstick_plan_stock_legacy(paths->saves, inventory->inputs,
+                                               inventory->input_count, inventory->owners,
+                                               inventory->owner_count, out);
         }
     }
+    free(inventory);
+    free(library);
+    return ok;
+}
+
+/* The layout record names the player that wrote it: the caller's version, or "unknown" for a
+   caller that names none, never a guess. */
+static const char *launch_stick_written_by(const NkLaunchSession *session) {
+    return session->stick_written_by[0] ? session->stick_written_by : "unknown";
+}
+
+/* Append `name` as one line of `list`; false when it does not fit. */
+static bool launch_stick_list_add(char *list, size_t size, const char *name) {
+    size_t used = strlen(list);
+    int n = snprintf(list + used, size - used, "%s%s", used ? "\n" : "", name);
+    if (n < 0 || (size_t)n >= size - used) {
+        list[used] = '\0';
+        return false;
+    }
+    return true;
+}
+
+static bool launch_stick_list_has(const char *list, const char *name) {
+    size_t length = strlen(name);
+    for (const char *line = list; *line;) {
+        size_t span = strcspn(line, "\n");
+        if (span == length && !strncmp(line, name, length)) return true;
+        line += span;
+        if (*line) ++line;
+    }
+    return false;
+}
+
+/* Whether the folder `slot` holds the same units in both plans. */
+static bool launch_stick_slot_units_same(const NkMemstickSavePlan *a, const NkMemstickSavePlan *b,
+                                         const char *slot) {
+    size_t i = 0u, j = 0u;
+    for (;;) {
+        while (i < a->unit_count && strcmp(a->units[i].slot, slot) != 0) ++i;
+        while (j < b->unit_count && strcmp(b->units[j].slot, slot) != 0) ++j;
+        if (i == a->unit_count || j == b->unit_count)
+            return i == a->unit_count && j == b->unit_count;
+        const NkMemstickPlanUnit *x = &a->units[i++], *y = &b->units[j++];
+        if (x->kind != y->kind || strcmp(x->parent, y->parent) || strcmp(x->name, y->name) ||
+            memcmp(x->digest, y->digest, sizeof(x->digest)) != 0) return false;
+    }
+}
+
+static const NkMemstickPlanSource *launch_stick_source(const NkMemstickSavePlan *plan,
+                                                       const char *slot) {
+    for (size_t i = 0; i < plan->source_count; ++i) {
+        if (!strcmp(plan->sources[i].slot, slot)) return &plan->sources[i];
+    }
+    return NULL;
+}
+
+/* The folders that changed between two plans of the same saves folder, one per line. */
+static void launch_stick_changed(const NkMemstickSavePlan *before, const NkMemstickSavePlan *after,
+                                 bool unreadable, char *list, size_t size) {
+    for (int pass = 0; pass < 2; ++pass) {
+        const NkMemstickSavePlan *one = pass ? after : before, *other = pass ? before : after;
+        for (size_t i = 0; i < one->source_count; ++i) {
+            const NkMemstickPlanSource *source = &one->sources[i];
+            const NkMemstickPlanSource *peer = launch_stick_source(other, source->slot);
+            const NkMemstickPlanSource *current = pass ? source : peer;
+            if (unreadable != (current && current->status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE))
+                continue;
+            bool changed = !peer || peer->status != source->status ||
+                           !launch_stick_slot_units_same(one, other, source->slot);
+            if (changed && !launch_stick_list_has(list, source->slot) &&
+                !launch_stick_list_add(list, size, source->slot)) {
+                /* Unreadable folders surface again on the next plan. A change may not,
+                   so refuse without offering a partial choice in that case. */
+                if (!unreadable) list[0] = '\0';
+                return;
+            }
+        }
+    }
+}
+
+/* Record the card's entire selection before planning, even if a listed folder is readable
+   again. Each nonempty name takes at least two bytes including its newline or final NUL. */
+static bool launch_stick_leave_out(NkLaunchSession *session, const NkMemstickPaths *paths) {
+    char copy[sizeof(session->stick_leave_out)];
+    const char *slots[sizeof(copy) / 2u];
+    size_t count = 0u;
+    snprintf(copy, sizeof(copy), "%s", session->stick_leave_out);
+    session->stick_leave_out[0] = '\0';
+    for (char *line = copy; *line;) {
+        size_t span = strcspn(line, "\n");
+        char *next = line + span + (line[span] ? 1u : 0u);
+        line[span] = '\0';
+        if (*line) slots[count++] = line;
+        line = next;
+    }
+    const char *reason = session->stick_leave_out_unreadable ? "MIGRATION_SOURCE_UNREADABLE"
+                                                             : "MIGRATION_SOURCE_CHANGING";
+    return nk_memstick_leave_out_sources(paths->saves, slots, count, reason,
+                                         launch_stick_written_by(session), session->last_error,
+                                         sizeof(session->last_error)) == NK_MEMSTICK_LAYOUT_OK;
+}
+
+/* No frozen plan yet: plan the first move and freeze it. */
+static NkMemstickSharedResult launch_stick_begin(NkLaunchSession *session,
+                                                 const NkMemstickPaths *paths) {
+    if (session->stick_leave_out[0] && !launch_stick_leave_out(session, paths))
+        return NK_MEMSTICK_SHARED_REFUSED;
+
+    char *err = session->last_error;
+    const size_t err_size = sizeof(session->last_error);
+    NkMemstickSavePlan plan;
+    if (!launch_stick_plan(session, paths, &plan)) {
+        snprintf(err, err_size, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE");
+        return NK_MEMSTICK_SHARED_REFUSED;
+    }
+    /* Offer only whole names. Any remaining unreadable folders get the next card. */
+    char *folders = session->stick_move_folders;
+    const size_t size = sizeof(session->stick_move_folders);
+    for (size_t i = 0; i < plan.source_count; ++i) {
+        if (plan.sources[i].status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE &&
+            !launch_stick_list_add(folders, size, plan.sources[i].slot)) break;
+    }
+    if (folders[0]) {
+        nk_memstick_save_plan_free(&plan);
+        snprintf(err, err_size, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE");
+        return NK_MEMSTICK_SHARED_REFUSED;
+    }
+    NkMemstickSharedResult result = nk_memstick_open_shared(
+        paths->saves, &plan, launch_stick_written_by(session), err, err_size);
+    if (result == NK_MEMSTICK_SHARED_REFUSED && strstr(err, "MIGRATION_SOURCE_CHANGING")) {
+        NkMemstickSavePlan again;
+        if (launch_stick_plan(session, paths, &again)) {
+            launch_stick_changed(&plan, &again, false, folders, size);
+            nk_memstick_save_plan_free(&again);
+        }
+    }
+    nk_memstick_save_plan_free(&plan);
+    return result;
+}
+
+static const char *launch_stick_copy_code(NkMemstickCollisionResult result) {
+    switch (result) {
+    case NK_MEMSTICK_COLLISION_SOURCE_CHANGING: return "MIGRATION_SOURCE_CHANGING";
+    case NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE: return "MIGRATION_SOURCE_UNREADABLE";
+    case NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT: return "MIGRATION_DESTINATION_CONFLICT";
+    case NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED: return "MIGRATION_JOURNAL_DAMAGED";
+    case NK_MEMSTICK_COLLISION_PATH_TOO_LONG: return "MIGRATION_PATH_TOO_LONG";
+    default: return "MIGRATION_COPY_INCOMPLETE";
+    }
+}
+
+/* A refusal of the frozen plan's copy because old folders changed or cannot be read: it names
+   them, for the card that offers to start without them. */
+static NkMemstickSharedResult launch_stick_copy_refused(NkLaunchSession *session,
+                                                        const NkMemstickPaths *paths,
+                                                        const char *code) {
+    NkMemstickSavePlan frozen, now;
+    session->stick_move_folders[0] = '\0';
+    if (nk_memstick_savedata_move_rescan(paths->saves, &frozen, &now) ==
+        NK_MEMSTICK_COLLISION_COPIED) {
+        launch_stick_changed(&frozen, &now, !strcmp(code, "MIGRATION_SOURCE_UNREADABLE"),
+                             session->stick_move_folders,
+                             sizeof(session->stick_move_folders));
+        nk_memstick_save_plan_free(&now);
+        nk_memstick_save_plan_free(&frozen);
+    }
+    snprintf(session->last_error, sizeof(session->last_error), "SAVES_NOT_MOVED: %s", code);
+    return NK_MEMSTICK_SHARED_REFUSED;
+}
+
+/* The frozen plan's copy, one group at a time, with the step callback before each group and once
+   after the last, then the promotion. When `restart` is given and the first check of this copy finds the old folders no
+   longer as the plan froze them, it asks for one restart instead of refusing. */
+static NkMemstickSharedResult launch_stick_copy(NkLaunchSession *session,
+                                                const NkMemstickPaths *paths, bool *restart) {
+    for (bool first = true;; first = false) {
+        size_t done = 0u, total = 0u;
+        (void)nk_memstick_savedata_move_progress(paths->saves, &done, &total);
+        if (session->stick_move_step &&
+            !session->stick_move_step(session->stick_move_context, done, total)) {
+            snprintf(session->last_error, sizeof(session->last_error), "SAVES_MOVE_CANCELLED");
+            return NK_MEMSTICK_SHARED_REFUSED;
+        }
+        bool complete = false;
+        NkMemstickCollisionResult result = nk_memstick_savedata_move_resume(paths->saves, 1u,
+                                                                            &complete);
+        if (result == NK_MEMSTICK_COLLISION_SOURCE_CHANGING ||
+            result == NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE) {
+            if (first && restart) {
+                *restart = true;
+                return NK_MEMSTICK_SHARED_REFUSED;
+            }
+            return launch_stick_copy_refused(session, paths, launch_stick_copy_code(result));
+        }
+        if (result != NK_MEMSTICK_COLLISION_COPIED) {
+            snprintf(session->last_error, sizeof(session->last_error), "SAVES_NOT_MOVED: %s",
+                     launch_stick_copy_code(result));
+            return NK_MEMSTICK_SHARED_REFUSED;
+        }
+        if (complete) {
+            /* A Cancel pressed while the last group copied is honoured here, before the
+               promotion: the copy stays logged as done and the next start promotes it. */
+            (void)nk_memstick_savedata_move_progress(paths->saves, &done, &total);
+            if (session->stick_move_step &&
+                !session->stick_move_step(session->stick_move_context, done, total)) {
+                snprintf(session->last_error, sizeof(session->last_error),
+                         "SAVES_MOVE_CANCELLED");
+                return NK_MEMSTICK_SHARED_REFUSED;
+            }
+            break;
+        }
+    }
+    NkMemstickSharedResult promoted = nk_memstick_prepare_shared(
+        paths->saves, NULL, launch_stick_written_by(session), session->last_error,
+        sizeof(session->last_error));
+    /* The promotion checks the old folders once more. */
+    if (promoted == NK_MEMSTICK_SHARED_REFUSED) {
+        if (strstr(session->last_error, "MIGRATION_SOURCE_CHANGING"))
+            return launch_stick_copy_refused(session, paths, "MIGRATION_SOURCE_CHANGING");
+        if (strstr(session->last_error, "MIGRATION_SOURCE_UNREADABLE"))
+            return launch_stick_copy_refused(session, paths, "MIGRATION_SOURCE_UNREADABLE");
+    }
+    return promoted;
+}
+
+/* Set the unfinished first move aside so the next plan starts from the old folders as they are
+   now (nk_memstick_savedata_move_set_aside). NEEDS_PLAN on success. */
+static NkMemstickSharedResult launch_stick_set_aside(NkLaunchSession *session,
+                                                     const NkMemstickPaths *paths) {
+    if (nk_memstick_savedata_move_set_aside(paths->saves, NULL, 0u, session->last_error,
+                                            sizeof(session->last_error)) != NK_MEMSTICK_LAYOUT_OK)
+        return NK_MEMSTICK_SHARED_REFUSED;
+    session->stick_move_restarted = true;
+    session->last_error[0] = '\0';
+    /* One named note, with no path. */
+    fprintf(stderr, "[nakagawa] MIGRATION_RESTARTED: the old save folders no longer match the "
+            "unfinished first move, so it was set aside and the move planned again from them\n");
+    return NK_MEMSTICK_SHARED_NEEDS_PLAN;
+}
+
+/* What this start's first move kept beside the stick, for the player's notice. */
+static void launch_stick_report_kept(NkLaunchSession *session, const NkMemstickPaths *paths) {
+    NkMemstickKeptCopy *kept = NULL;
+    size_t count = 0u;
+    if (nk_memstick_first_move_kept(paths->saves, &kept, &count) != NK_MEMSTICK_COLLISION_COPIED)
+        return;
+    session->stick_kept_count = count;
+    size_t used = 0u;
+    for (size_t i = 0; i < count; ++i) {
+        size_t room = sizeof(session->stick_kept) - used;
+        int n = snprintf(session->stick_kept + used, room, "%s%s\t%s\t%s", used ? "\n" : "",
+                         kept[i].path, kept[i].stick_slot, kept[i].kept_slot);
+        if (n < 0 || (size_t)n >= room) {
+            session->stick_kept[used] = '\0';
+            break;
+        }
+        used += (size_t)n;
+    }
+    free(kept);
+}
+
+/* A separate hint lets a contender name the holder without touching the locked file. A damaged
+   or missing hint never changes the lock. */
+static void launch_stick_write_owner(const char *file, const char *title) {
+    if (!nk_platform_path_missing(file)) (void)nk_remove_utf8(file);
+    if (!nk_platform_path_missing(file)) return;
+    FILE *out = nk_platform_fopen_private(file, "wb");
+    if (!out) return;
+    for (size_t i = 0; title[i] && i < NK_MAX_TITLE_LEN; ++i) {
+        unsigned char c = (unsigned char)title[i];
+        if (c >= 0x20u && c != 0x7fu) (void)fputc(c, out);
+    }
+    (void)fclose(out);
+}
+
+/* The holder's title, printable and with no path: a hint that names a folder is not shown. */
+static void launch_stick_read_owner(const char *file, char *title, size_t size) {
+    title[0] = '\0';
+    FILE *in = nk_platform_open_regular_file(file);
+    if (!in) return;
+    size_t n = fread(title, 1u, size - 1u, in);
+    (void)fclose(in);
+    title[n] = '\0';
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)title[i];
+        if (c < 0x20u || c == 0x7fu) title[i] = ' ';
+    }
+    if (strchr(title, '/') || strchr(title, '\\')) title[0] = '\0';
+}
+
+/* A refusal says its named codes ("SAVES_NOT_MOVED: MIGRATION_SOURCE_CHANGING") and nothing
+   after them: the layout's own messages name files in <saves>, and a saves path is never shown
+   on a card or written to the player's output. */
+static void launch_stick_keep_codes(char *text) {
+    size_t keep = 0u;
+    for (size_t at = 0u;;) {
+        size_t end = at;
+        if (text[end] < 'A' || text[end] > 'Z') break;
+        while ((text[end] >= 'A' && text[end] <= 'Z') || (text[end] >= '0' && text[end] <= '9') ||
+               text[end] == '_') ++end;
+        if (text[end] != '\0' && text[end] != ':') break;
+        keep = end;
+        if (text[end] != ':' || text[end + 1u] != ' ') break;
+        at = end + 2u;
+    }
+    if (!keep) snprintf(text, 32u, "SAVES_NOT_MOVED");
+    else text[keep] = '\0';
+}
+
+/* Take the stick lock with no wait, then make the shared stick READY: open or resume the first
+   move, plan it when it has not begun, copy it in bounded steps and promote it. */
+static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths *paths) {
+    session->stick_move_folders[0] = '\0';
+    session->stick_move_restarted = false;
+    session->stick_kept[0] = '\0';
+    session->stick_kept_count = 0u;
+    /* Refuse an unreadable or newer record before making any launch metadata. */
+    NkMemstickLayout existing;
+    NkMemstickLayoutResult read = nk_memstick_layout_read(paths->saves, &existing,
+                                      session->last_error, sizeof(session->last_error));
+    const bool first_move = read == NK_MEMSTICK_LAYOUT_ABSENT ||
+                            (read == NK_MEMSTICK_LAYOUT_OK &&
+                             existing.state == NK_MEMSTICK_STATE_MOVING);
+    nk_memstick_layout_free(&existing);
+    if (read != NK_MEMSTICK_LAYOUT_ABSENT && read != NK_MEMSTICK_LAYOUT_OK) {
+        launch_stick_keep_codes(session->last_error);
+        return false;
+    }
+    session->last_error[0] = '\0';
+    if (!nk_platform_file_lock_acquire(&session->shared_stick_lock, paths->lock, 0u)) {
+        /* Only another holder is "in use": a lock file that cannot be opened is the saves
+           folder's own failure. */
+        if (session->shared_stick_lock.failure != NK_FILE_LOCK_HELD) {
+            snprintf(session->last_error, sizeof(session->last_error), "SAVES_LAYOUT_IO");
+            return false;
+        }
+        char title[NK_MAX_TITLE_LEN];
+        launch_stick_read_owner(paths->owner, title, sizeof(title));
+        snprintf(session->last_error, sizeof(session->last_error), "STICK_IN_USE%s%s",
+                 title[0] ? ": " : "", title);
+        return false;
+    }
+    /* A set-aside that a stop left part way is finished first, with the same named note as any
+       set-aside, and counts as this start's one restart. */
+    NkMemstickSharedResult ready =
+        nk_memstick_savedata_move_set_aside_pending(paths->saves)
+            ? launch_stick_set_aside(session, paths)
+            : nk_memstick_open_shared(paths->saves, NULL, NULL, session->last_error,
+                                      sizeof(session->last_error));
+    /* "Start without these saves" after a refusal during the copy. */
+    if (ready == NK_MEMSTICK_SHARED_MOVING && session->stick_leave_out[0])
+        ready = launch_stick_set_aside(session, paths);
+    if (ready == NK_MEMSTICK_SHARED_NEEDS_PLAN) ready = launch_stick_begin(session, paths);
+    if (ready == NK_MEMSTICK_SHARED_MOVING) {
+        /* One restart a start at most: an attempt whose frozen plan no longer matches the old
+           folders is set aside and planned again from them, which loses nothing, since the old
+           folders stay the saves until the promotion. */
+        bool restart = false;
+        ready = launch_stick_copy(session, paths,
+                                  session->stick_move_restarted ? NULL : &restart);
+        if (restart) {
+            ready = launch_stick_set_aside(session, paths);
+            if (ready == NK_MEMSTICK_SHARED_NEEDS_PLAN) ready = launch_stick_begin(session, paths);
+            if (ready == NK_MEMSTICK_SHARED_MOVING) ready = launch_stick_copy(session, paths, NULL);
+        }
+    }
+    if (ready != NK_MEMSTICK_SHARED_READY) {
+        launch_stick_keep_codes(session->last_error);
+        return false;
+    }
+    if (first_move) launch_stick_report_kept(session, paths);
+    session->last_error[0] = '\0';
+    launch_stick_write_owner(paths->owner,
+                             session->game_title[0] ? session->game_title : session->disc_id);
+    return true;
+}
+
+/* Give the stick back. Its holder clears the owner hint first, so no later contender names a
+   game that has ended. */
+static void launch_stick_give_back(NkLaunchSession *session) {
+    NkMemstickPaths paths;
+    if (session->shared_stick_lock.held && session->shared_stick_saves[0] &&
+        nk_memstick_layout_paths(session->shared_stick_saves, &paths) &&
+        !nk_platform_path_missing(paths.owner))
+        (void)nk_remove_utf8(paths.owner);
+    nk_platform_file_lock_drop(&session->shared_stick_lock);
+}
+
+static NkResult launch_start_child(NkLaunchSession *session) {
     if (!memchr(session->iso_path, '\0', sizeof(session->iso_path))) {
         snprintf(session->last_error, sizeof(session->last_error),
                  "iso_path is not NUL-terminated within its native field.");
@@ -1838,6 +2631,7 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     char env_adhoc_off_file[NK_MAX_PATH + 32];
     char env_guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX + 32u];
     char env_cheats_file[NK_MAX_PATH + 24];
+    char env_cheats_choices[NK_MAX_PATH + 24];
     char sep = nk_platform_path_separator();
 
     if (!memchr(session->config.guest_memory_channel, '\0',
@@ -1858,7 +2652,7 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     } else {
         snprintf(env_fps, sizeof(env_fps), "SR_FPS_CAP=%d", session->config.fps_cap);
     }
-    snprintf(env_ge, sizeof(env_ge), "SR_GPU_GE=1");
+    snprintf(env_ge, sizeof(env_ge), "SR_GPU_GE=%s", NK_PLAY_GPU_GE);
     snprintf(env_scale, sizeof(env_scale), "SR_RESOLUTION_SCALE=%d", session->config.resolution_scale);
     snprintf(env_present_scaling, sizeof(env_present_scaling), "SR_PRESENT_SCALING=%s",
              session->config.present_scaling == NK_PRESENT_SCALING_INTEGER ? "integer" :
@@ -1870,6 +2664,27 @@ NkResult nk_launch_start(NkLaunchSession *session) {
              session->config.master_volume);
     snprintf(env_fs, sizeof(env_fs), "SR_FSDIR=fs");
     snprintf(env_memstick, sizeof(env_memstick), "SR_MEMSTICK=%s", session->memstick_root);
+    /* The shared stick (#2744): held from here for the game's lifetime, made READY first, and
+       the game's claims record named to the runtime. An explicit SR_MEMSTICK is the caller's
+       own stick and takes none of this. */
+    char env_saves_claims[NK_MAX_PATH + 32];
+    env_saves_claims[0] = '\0';
+    if (session->shared_stick_saves[0]) {
+        NkMemstickPaths shared_paths;
+        if (!nk_memstick_layout_paths(session->shared_stick_saves, &shared_paths)) {
+            snprintf(session->last_error, sizeof(session->last_error), "SAVES_LAYOUT_IO");
+            return NK_ERROR_IO;
+        }
+        if (strcmp(session->memstick_root, shared_paths.stick) == 0) {
+            if (!launch_stick_acquire(session, &shared_paths)) return NK_ERROR_IO;
+            char claims[NK_MAX_PATH];
+            if (nk_memstick_claims_disc_id_valid(session->disc_id) &&
+                nk_memstick_claims_file(shared_paths.saves, session->disc_id, claims)) {
+                snprintf(env_saves_claims, sizeof(env_saves_claims), "SR_SAVES_CLAIMS=%s",
+                         claims);
+            }
+        }
+    }
     snprintf(env_tables, sizeof(env_tables), "PSP_VFPU_TABLES=assets%cvfpu", sep);
 
     const char *envp[64];
@@ -1890,7 +2705,9 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     if (session->iso_path[0]) {
         NkPbpHomebrewView view = nk_pbp_homebrew_find_view(session->iso_path, homebrew_folder,
                                                            sizeof(homebrew_folder));
-        char problem[512] = "";
+        /* Room for the seed's longest sentence: a path of up to 400 characters, then the
+         * reason. The reason is the part the player needs, so it is never cut. */
+        char problem[1024] = "";
         if (view == NK_PBP_HB_VIEW_MISSING) {
             snprintf(session->last_error, sizeof(session->last_error),
                      "The homebrew program in %.300s has no copy of its Memory Stick folder "
@@ -1904,12 +2721,22 @@ NkResult nk_launch_start(NkLaunchSession *session) {
                      "Add the program's EBOOT.PBP again.", session->iso_path);
             return NK_ERROR_FILE_NOT_FOUND;
         }
+        if (view == NK_PBP_HB_VIEW_FOUND && session->shared_stick_lock.held) {
+            /* A PSP/GAME folder of that name that another program owns is never seeded over. */
+            NkPbpHomebrewStickOwner owned = nk_pbp_homebrew_stick_owner(
+                session->iso_path, homebrew_folder, session->memstick_root);
+            if (owned == NK_PBP_HB_STICK_OTHER_PROGRAM || owned == NK_PBP_HB_STICK_UNREADABLE) {
+                snprintf(session->last_error, sizeof(session->last_error),
+                         "HOMEBREW_FOLDER_TAKEN: PSP/GAME/%s", homebrew_folder);
+                return NK_ERROR_ALREADY_EXISTS;
+            }
+        }
         if (view == NK_PBP_HB_VIEW_FOUND &&
             !nk_pbp_homebrew_seed_memstick(session->iso_path, homebrew_folder,
                                            session->memstick_root, problem, sizeof(problem))) {
             snprintf(session->last_error, sizeof(session->last_error),
                      "The homebrew program's folder could not be put on its Memory Stick: "
-                     "%.400s", problem);
+                     "%s", problem);
             return NK_ERROR_IO;
         }
     }
@@ -2068,6 +2895,8 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     if (session->memstick_root[0]) {
         envp[env_count++] = env_memstick;
     }
+    /* Only a shared-stick launch records its claims; any other masks an inherited value. */
+    envp[env_count++] = env_saves_claims[0] ? env_saves_claims : "SR_SAVES_CLAIMS";
     envp[env_count++] = env_tables;
 
     /* SR_DATAROOT, SR_FONTDIR, SR_MODULE_DIR and NK_INPUT_PROFILE are always
@@ -2105,12 +2934,14 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     snprintf(env_guest_memory_channel, sizeof env_guest_memory_channel,
              "SR_GUEST_MEMORY_CHANNEL=%s", session->config.guest_memory_channel);
     envp[env_count++] = env_guest_memory_channel;
-    /* Cheats (#2639, src/rt/cheats.h): the switch and the file, both always exported so an
-       inherited value cannot turn them on or name a file. The acceptance checkpoint is evidence
+    /* Cheats (#2639, src/rt/cheats.h): the switch, the file and the saved choices, all always
+       exported so an inherited value cannot turn them on or name a file. The acceptance checkpoint is evidence
        of the game as it is, so a session with one refuses to launch with cheats on. */
     {
         char cheats_file[NK_MAX_PATH];
+        char cheats_choices[NK_MAX_PATH];
         cheats_file[0] = '\0';
+        cheats_choices[0] = '\0';
         if (session->config.cheats) {
             if (session->config.headless_accept_presented_frames > 0u) {
                 snprintf(session->last_error, sizeof(session->last_error),
@@ -2126,10 +2957,29 @@ NkResult nk_launch_start(NkLaunchSession *session) {
                 return NK_ERROR_GENERIC;
             }
             (void)launch_cheats_file(session, cheats_file, sizeof(cheats_file));
+            /* The Cheats panel's saved choices for the title (nk_cheats.h), when it has any and
+               the file is the title's own or the database's: a file the session names
+               (--cheats-file) is read as it is written. A package built before the choices
+               existed would read the cheat file and ignore them. It is not started that way. */
+            if (session->config.cheats_file[0] ||
+                !nk_launch_cheat_choices_path(session->user_data_root, session->disc_id, cheats_choices,
+                                              sizeof(cheats_choices)) ||
+                !nk_platform_file_exists(cheats_choices)) {
+                cheats_choices[0] = '\0';
+            }
+            if (cheats_choices[0] && !nk_launch_runtime_reads_cheat_choices(session->executable_path)) {
+                snprintf(session->last_error, sizeof(session->last_error),
+                         "Cheats are on with choices from the Cheats panel, but this game's package was "
+                         "built before the panel existed and would ignore them. Rebuild the package, or "
+                         "turn cheats off.");
+                return NK_ERROR_GENERIC;
+            }
         }
         envp[env_count++] = session->config.cheats ? "SR_CHEATS=1" : "SR_CHEATS=0";
         snprintf(env_cheats_file, sizeof(env_cheats_file), "SR_CHEATS_FILE=%s", cheats_file);
         envp[env_count++] = env_cheats_file;
+        snprintf(env_cheats_choices, sizeof(env_cheats_choices), "SR_CHEATS_CHOICES=%s", cheats_choices);
+        envp[env_count++] = env_cheats_choices;
     }
     /* What the pause overlay shows and draws with, beside the game's name (SR_GAME_TITLE
      * below): the disc ID and the player's folder for the UI fonts. Always exported, so an
@@ -2304,14 +3154,13 @@ NkResult nk_launch_start(NkLaunchSession *session) {
        here first. The live-child case returned above. */
     nk_platform_close_process(&session->process);
 
-    bool ok = nk_platform_spawn_process(
-        session->executable_path,
-        argv,
-        envp,
-        session->working_directory[0] ? session->working_directory : NULL,
-        boot_event_path && *boot_event_path ? boot_event_path : NULL,
-        &session->process
-    );
+    const char *cwd = session->working_directory[0] ? session->working_directory : NULL;
+    const char *output = boot_event_path && *boot_event_path ? boot_event_path : NULL;
+    bool ok = session->shared_stick_lock.held
+        ? nk_platform_spawn_locked_process(session->executable_path, argv, envp, cwd, output,
+                                           &session->shared_stick_lock, &session->process)
+        : nk_platform_spawn_process(session->executable_path, argv, envp, cwd, output,
+                                    &session->process);
 
     if (!ok) {
         snprintf(session->last_error, sizeof(session->last_error),
@@ -2334,6 +3183,21 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     }
     session->is_running = true;
     return NK_OK;
+}
+
+NkResult nk_launch_start(NkLaunchSession *session) {
+    if (!session || session->executable_path[0] == '\0') {
+        return NK_ERROR_GENERIC;
+    }
+    if (session->is_running) {
+        if (nk_launch_is_running(session)) {
+            return NK_ERROR_ALREADY_EXISTS;
+        }
+    }
+    NkResult result = launch_start_child(session);
+    /* Every start that did not leave a child running gives the stick back. */
+    if (result != NK_OK) launch_stick_give_back(session);
+    return result;
 }
 
 bool nk_launch_format_input_profile_env(
@@ -2366,6 +3230,7 @@ bool nk_launch_is_running(NkLaunchSession *session) {
            reported every runtime exit as 0. */
         session->exit_code = nk_platform_wait_process(&session->process, 0);
         session->is_running = false;
+        launch_stick_give_back(session);
     }
     return running;
 }
@@ -2401,6 +3266,7 @@ int nk_launch_wait_status(NkLaunchSession *session, int timeout_ms, bool *timed_
 
     session->exit_code = code;
     session->is_running = false;
+    launch_stick_give_back(session);
     return code;
 }
 
@@ -2411,6 +3277,7 @@ void nk_launch_stop(NkLaunchSession *session) {
         session->is_running = false;
     }
     nk_platform_close_process(&session->process);
+    launch_stick_give_back(session);
 }
 
 static bool launch_run_log_disc_id_ok(const char *disc_id) {
@@ -2425,25 +3292,90 @@ static bool launch_run_log_disc_id_ok(const char *disc_id) {
     return true;
 }
 
-bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
-                               const char *disc_id, uint64_t max_bytes,
-                               char *out_path, size_t out_size) {
-    if (out_path && out_size) out_path[0] = '\0';
-    if (!events_path || !events_path[0] || !log_dir || !log_dir[0] ||
-        !launch_run_log_disc_id_ok(disc_id) || max_bytes == 0 ||
-        !out_path || out_size == 0) return false;
+#if defined(NK_LAUNCH_TEST_SEAMS)
+static NkLaunchRunLogCheckpointFn s_run_log_checkpoint = NULL;
+static void *s_run_log_checkpoint_ctx = NULL;
+static bool s_run_log_identity_unreadable = false;
 
-    char last[NK_MAX_PATH];
-    char prev[NK_MAX_PATH];
-    char part[NK_MAX_PATH];
-    char sep = nk_platform_path_separator();
-    int w_last = snprintf(last, sizeof(last), "%s%cgame-%s-last.txt", log_dir, sep, disc_id);
-    int w_prev = snprintf(prev, sizeof(prev), "%s%cgame-%s-prev.txt", log_dir, sep, disc_id);
-    int w_part = snprintf(part, sizeof(part), "%s%cgame-%s-last.txt.part", log_dir, sep, disc_id);
-    if (w_last <= 0 || (size_t)w_last >= sizeof(last) || (size_t)w_last >= out_size ||
-        w_prev <= 0 || (size_t)w_prev >= sizeof(prev) ||
-        w_part <= 0 || (size_t)w_part >= sizeof(part)) return false;
-    if (!nk_platform_mkdir_p(log_dir)) return false;
+void nk_launch_test_set_run_log_checkpoint(NkLaunchRunLogCheckpointFn fn, void *ctx) {
+    s_run_log_checkpoint = fn;
+    s_run_log_checkpoint_ctx = ctx;
+}
+
+void nk_launch_test_set_run_log_identity_unreadable(bool unreadable) {
+    s_run_log_identity_unreadable = unreadable;
+}
+
+static void launch_run_log_checkpoint(NkLaunchRunLogPoint point, const char *staged_path) {
+    if (s_run_log_checkpoint) s_run_log_checkpoint(point, staged_path, s_run_log_checkpoint_ctx);
+}
+#define LAUNCH_RUN_LOG_CHECKPOINT(point, staged_path) launch_run_log_checkpoint(point, staged_path)
+#else
+#define LAUNCH_RUN_LOG_CHECKPOINT(point, staged_path) ((void)0)
+#endif
+
+/* The volume and file number of path (nk_platform_file_change_identity); 0 where they
+   cannot be read. */
+static void launch_run_log_identity(const char *path, uint64_t *volume, uint64_t *file_id) {
+    uint64_t changed = 0;
+    *volume = 0;
+    *file_id = 0;
+#if defined(NK_LAUNCH_TEST_SEAMS)
+    if (s_run_log_identity_unreadable) return; /* as a lookup that fails */
+#endif
+    nk_platform_file_change_identity(path, &changed, volume, file_id);
+}
+
+/* Remove the staging file; one that stays (on Windows, a reader holding it open) is named, and
+   the next keep of the same game replaces it. */
+static void launch_run_log_drop_part(const char *part) {
+    if (nk_remove_utf8(part) != 0 && !nk_platform_path_missing(part)) {
+        fprintf(stderr, "[nakagawa] RUN_LOG_PART_LEFT: %.600s could not be removed; the next "
+                        "keep of this game replaces it\n", part);
+    }
+}
+
+/* Finish what a keep that was stopped part way left (a killed player, a power cut): the
+   earlier -prev waiting at held goes back, as do the earlier -last when the stop came before
+   the new log was published. Called with the game's log lock held, so held is never a live
+   run's. False, said on stderr, when a log cannot be put back. */
+static bool launch_run_log_recover(const char *last, const char *prev, const char *held) {
+    /* Only a name that is not there at all tells of a keep stopped part way. Something at
+       -last or -prev that is not a log (a folder) is left as it is, and the publish refuses
+       to replace it. */
+    bool last_missing = nk_platform_path_missing(last);
+    bool prev_missing = nk_platform_path_missing(prev);
+    if ((!last_missing && !nk_platform_file_exists(last)) ||
+        (!prev_missing && !nk_platform_file_exists(prev))) return true;
+    bool ok;
+    if (!nk_platform_file_exists(held)) {
+        /* Stopped with the only earlier log, -last, at -prev and nothing published; a kept
+           -prev otherwise always has a -last beside it. */
+        if (!last_missing || prev_missing) return true;
+        ok = nk_rename_utf8(prev, last) == 0;
+    } else if (prev_missing) {
+        /* Stopped before the earlier -last was moved. */
+        ok = nk_rename_utf8(held, prev) == 0;
+    } else if (last_missing) {
+        /* Stopped with the earlier -last at -prev and nothing published. */
+        ok = nk_rename_utf8(prev, last) == 0 && nk_rename_utf8(held, prev) == 0;
+    } else {
+        /* Stopped after publishing: held is the log from before the previous run. */
+        ok = nk_remove_utf8(held) == 0;
+    }
+    if (!ok) {
+        fprintf(stderr, "[nakagawa] RUN_LOG_NOT_RESTORED: an earlier keep of this game was "
+                        "stopped part way and its logs could not be put back (%.600s, "
+                        "%.600s)\n", prev, held);
+    }
+    return ok;
+}
+
+/* The keep itself, with the game's log lock held. */
+static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_bytes,
+                                       const char *last, const char *prev, const char *part,
+                                       const char *held) {
+    if (!launch_run_log_recover(last, prev, held)) return false;
 
     FILE *in = nk_fopen_utf8(events_path, "rb");
     if (!in) return false;
@@ -2463,6 +3395,8 @@ bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
             if (ch == '\n') break;
         }
     }
+    /* Only the lock holder writes the staging file (no released build opens this name), so a
+       file there is one a stopped keep left; it is replaced, and never kept as a log. */
     FILE *out = nk_fopen_utf8(part, "wb");
     bool ok = out != NULL;
     if (ok && cut > 0) {
@@ -2478,12 +3412,124 @@ bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
     if (ferror(in)) ok = false;
     fclose(in);
     if (out && fclose(out) != 0) ok = false;
-    if (ok && nk_platform_file_exists(last) && nk_rename_utf8(last, prev) != 0) ok = false;
-    if (ok && nk_rename_utf8(part, last) != 0) ok = false;
     if (!ok) {
-        nk_remove_utf8(part);
+        if (out) launch_run_log_drop_part(part);
         return false;
     }
+    /* The staging file this keep wrote, by its volume and file number, read once it is closed
+       and again just before the publish. That catches another file put in its place between
+       the two; it does not catch the same file rewritten in place, which nothing else does
+       while the lock is held. A file number that cannot be read (0) cannot tell, and the log
+       is then not published. */
+    uint64_t written_volume = 0;
+    uint64_t written_id = 0;
+    launch_run_log_identity(part, &written_volume, &written_id);
+
+    /* Publish. The earlier -prev is first set aside at held, so that until the staging file
+       is -last every step can be undone and a failure leaves both earlier logs under their
+       own names (#4450). */
+    bool prev_held = false;  /* the earlier -prev is at held */
+    bool last_moved = false; /* the earlier -last is at prev */
+    if (nk_platform_file_exists(last)) {
+        if (nk_platform_file_exists(prev)) {
+            prev_held = nk_rename_utf8(prev, held) == 0;
+            ok = prev_held;
+        }
+        if (ok) {
+            last_moved = nk_rename_utf8(last, prev) == 0;
+            ok = last_moved;
+        }
+    }
+    bool stage_ours = true;
+    if (ok) LAUNCH_RUN_LOG_CHECKPOINT(NK_LAUNCH_RUN_LOG_PUBLISHING, part);
+    if (ok) {
+        uint64_t staged_volume = 0;
+        uint64_t staged_id = 0;
+        launch_run_log_identity(part, &staged_volume, &staged_id);
+        if (written_id == 0 || staged_id == 0) {
+            fprintf(stderr, "[nakagawa] RUN_LOG_STAGE_UNKNOWN: cannot tell whether %.600s is "
+                            "the file this keep wrote; it is not kept\n", part);
+            ok = false;
+        } else if (staged_volume != written_volume || staged_id != written_id) {
+            fprintf(stderr, "[nakagawa] RUN_LOG_STAGE_REPLACED: %.600s is not the file this "
+                            "keep wrote; it is not kept\n", part);
+            stage_ours = false;
+            ok = false;
+        }
+    }
+    if (ok && nk_rename_utf8(part, last) != 0) ok = false;
+    if (!ok) {
+        if (stage_ours) launch_run_log_drop_part(part);
+        /* Put the earlier logs back, -last first; -prev is put back only once it no longer
+           holds the earlier -last. */
+        bool last_back = !last_moved || nk_rename_utf8(prev, last) == 0;
+        bool prev_back = last_back && (!prev_held || nk_rename_utf8(held, prev) == 0);
+        if (!last_back) {
+            fprintf(stderr, "[nakagawa] RUN_LOG_NOT_RESTORED: the earlier -last log could not "
+                            "be put back and is at %.600s\n", prev);
+        }
+        if (prev_held && !prev_back) {
+            fprintf(stderr, "[nakagawa] RUN_LOG_NOT_RESTORED: the earlier -prev log could not "
+                            "be put back and is at %.600s\n", held);
+        }
+        return false;
+    }
+    if (prev_held && nk_remove_utf8(held) != 0) {
+        /* The new log is kept; the log from before the previous run stays at held, which no
+           reader takes for a kept log, until the next keep of this game removes it. */
+        fprintf(stderr, "[nakagawa] RUN_LOG_OLDEST_LEFT: %.600s could not be removed\n", held);
+    }
+    return true;
+}
+
+bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
+                               const char *disc_id, uint64_t max_bytes,
+                               char *out_path, size_t out_size) {
+    if (out_path && out_size) out_path[0] = '\0';
+    if (!events_path || !events_path[0] || !log_dir || !log_dir[0] ||
+        !launch_run_log_disc_id_ok(disc_id) || max_bytes == 0 ||
+        !out_path || out_size == 0) return false;
+
+    /* The staging, set-aside and lock names are the kept names and five bytes, as the one
+       staging name, -last.txt.part, was before them, so every log folder that fitted still
+       fits. Builds before #4450 write -last.txt.part and know no lock; staging under
+       another name keeps their bytes out of what this keep publishes. */
+    char last[NK_MAX_PATH];
+    char prev[NK_MAX_PATH];
+    char part[NK_MAX_PATH];
+    char held[NK_MAX_PATH];
+    char lock_path[NK_MAX_PATH];
+    char sep = nk_platform_path_separator();
+    int w_last = snprintf(last, sizeof(last), "%s%cgame-%s-last.txt", log_dir, sep, disc_id);
+    int w_prev = snprintf(prev, sizeof(prev), "%s%cgame-%s-prev.txt", log_dir, sep, disc_id);
+    if (w_last <= 0 || (size_t)w_last >= sizeof(last) || (size_t)w_last >= out_size ||
+        w_prev <= 0 || (size_t)w_prev >= sizeof(prev)) return false;
+    int w_part = snprintf(part, sizeof(part), "%s.next", last);
+    int w_held = snprintf(held, sizeof(held), "%s.held", prev);
+    int w_lock = snprintf(lock_path, sizeof(lock_path), "%s.lock", last);
+    if (w_part <= 0 || (size_t)w_part >= sizeof(part) ||
+        w_held <= 0 || (size_t)w_held >= sizeof(held) ||
+        w_lock <= 0 || (size_t)w_lock >= sizeof(lock_path)) return false;
+    LAUNCH_RUN_LOG_CHECKPOINT(NK_LAUNCH_RUN_LOG_NAMED, part);
+    if (!nk_platform_mkdir_p(log_dir)) return false;
+
+    /* One keep of a game's logs at a time, across processes: two runs that end together
+       never move each other's logs, and each success is a log that is kept. The lock is
+       tried once and never waited for, since the launcher's window thread calls this: a
+       keep that finds it taken fails at once and its caller keeps the run's output. The
+       OS lock goes with a holder that is killed, and the next keep finishes what it left.
+       A file system call that stalls (a network share) is not bounded here. */
+    NkFileLock lock;
+    if (!nk_platform_file_lock_acquire(&lock, lock_path, 0u)) {
+        fprintf(stderr, "[nakagawa] RUN_LOG_BUSY: %.600s was not kept: %s\n", last,
+                lock.failure == NK_FILE_LOCK_HELD
+                    ? "another run of this game was keeping its log"
+                    : "its lock file could not be used");
+        return false;
+    }
+    bool kept = launch_run_log_keep_locked(events_path, max_bytes, last, prev, part, held);
+    nk_platform_file_lock_release(&lock);
+    if (!kept) return false;
     snprintf(out_path, out_size, "%s", last);
     return true;
 }
@@ -2514,10 +3560,12 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
             snprintf(out->title, sizeof(out->title), "Windows blocked the %s", program_title);
             snprintf(out->message, sizeof(out->message),
                      "Windows refused to start %s (access denied). This is often a Microsoft "
-                     "Defender attack surface reduction rule. Those rules block programs that are "
-                     "new to Windows, and every game Nakagawa builds on this PC is new. Protection "
-                     "history in Windows Security names the rule. Whoever manages it can exclude "
-                     "Nakagawa's folders. Don't turn Windows Security off.",
+                     "Defender attack surface reduction rule, which blocks programs new to "
+                     "Windows; Nakagawa builds each game on this PC from your own disc, so each "
+                     "is new. Protection history in Windows Security names the rule. Check your "
+                     "Nakagawa download against the SHA-256 on its release page and rebuild the "
+                     "game's package. If it happens again, report it on Nakagawa's issue "
+                     "tracker. Don't turn Windows Security off.",
                      program);
             break;
         case NK_SPAWN_BLOCK_THREAT:
@@ -2526,9 +3574,11 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
                      program_title);
             snprintf(out->message, sizeof(out->message),
                      "Windows Security says %s contains a threat, so Windows would not start it. "
-                     "Protection history in Windows Security names the detection. If you checked "
-                     "your download, you can allow it there and try again. Don't turn "
-                     "Windows Security off.",
+                     "Protection history in Windows Security names the detection. Nakagawa "
+                     "builds each game on this PC from your own disc. Check your Nakagawa "
+                     "download against the SHA-256 on its release page and rebuild the game's "
+                     "package. If it is still flagged, report a possible false positive on "
+                     "Nakagawa's issue tracker and to Microsoft. Don't turn Windows Security off.",
                      program);
             break;
         case NK_SPAWN_BLOCK_POLICY:
@@ -2538,7 +3588,8 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
             snprintf(out->message, sizeof(out->message),
                      "A Windows policy on this PC does not allow %s to start. Whoever manages "
                      "this PC sets that policy (AppLocker, App Control or a software restriction "
-                     "policy). Ask them to allow Nakagawa's folders.",
+                     "policy), and only they can change it. Show them this message and its "
+                     "details. Don't turn Windows Security off.",
                      program);
             break;
     }

@@ -185,12 +185,35 @@ size_t ace_every_part_line(char *out, size_t cap);
 /* ---- the run's switch ----------------------------------------------------------------------- */
 
 extern int g_ace_on;   /* the run's switch: 1 only after a valid line with Ace on */
+/* 1 once the generated startup activated a timing package (SR_EXPERIMENTAL_60HZ=1 with a
+ * timing_frame_presentation package built in; sr_timing_package_activate, recomp.h), with or
+ * without an Ace line (#3946). Such a run executes rewritten game logic, so, like an Ace run, it
+ * is never Authentic evidence: the acceptance checkpoint (gui.c) refuses it. */
+extern int g_timing_package_on;
 
 /* Reads SR_ACE once (and SR_ACE_REPORT when on), prints the start stamp or the refusal, and
  * sets g_ace_on. SR_ACE_LOAD_AUTO=1 selects Automatic for a valid enabled line with no load key.
  * Returns g_ace_on. ace_init_spec initializes a given line without reading the environment.
  * A retired variable that is set (ace_retired_env) stops the run first: the named line and exit 1. */
 int ace_init_from_env(void);
+/* ---- Nakagawa Lite (#3492) ------------------------------------------------------------------ */
+
+/* A Lite build (SR_LITE_PROFILE, `make LITE_PROFILE=1`) is one game whose settings are fixed when
+ * it is built: Authentic play at native resolution, as the player's launcher exports it for an
+ * Authentic launch (src/core/nk_launch.c), with no launcher to export it. The fixed settings are a
+ * table of variable names and values; "" means exported empty, which every reader takes as unset,
+ * and each reader takes an unset variable as the table's value.
+ * ace_lite_fixed_* read the table: its size, and the name and value of entry i (NULL past the end). */
+size_t ace_lite_fixed_count(void);
+const char *ace_lite_fixed_name(size_t i);
+const char *ace_lite_fixed_value(size_t i);
+/* Sets every fixed variable to its value, in this process, before anything reads one. Each that
+ * the environment set to another value is named on its own "LITE_PROFILE: <name> ignored"
+ * line (never its value, which may be a private path); then one "LITE_PROFILE: on" line. Returns
+ * how many inherited values it replaced, or -1 when the host refused to set one, after a
+ * "LITE_PROFILE: refused" line naming it; the caller stops the run then. */
+int ace_lite_profile_apply(void);
+
 /* SR_GLYPHS (its value, NULL or "" for unset) once switched sharp game text; the launch line's glyphs
  * key replaced it. Returns 1 and writes the line that names the key to `why` when it is set, else 0. */
 int ace_retired_env(const char *glyphs, char *why, size_t why_cap);
@@ -730,9 +753,11 @@ void ace_smooth_aux_report(const AceSmoothAuxStats *s);
  * shortly before the next VBLANK deadline, and the newest pad sample, which the guest has not
  * read yet, is refreshed from the host's input when the hold ends. The update computes what it
  * would have computed with that input, and the VBLANK schedule is unchanged: the hold only moves
- * the update's start later inside its own period. A hold whose update then overruns its
- * deadline lets the next VBLANK's sample in first (the next read returns one sample more) and
- * costs that update's frame (the contract's Timing item). The refreshed sample is built as a
+ * the update's start later inside its own period. A late verdict alone says nothing about
+ * frame loss. A VBLANK delivered before the next read can add a sample. At a test-first
+ * flip wait a delivered edge can save the wait. With the counter still zero and an edge pending,
+ * a permitted wait blocks until the following edge (for example, 17 ms from a VBLANK becomes
+ * 33.4 ms including the wait). The refreshed sample is built as a
  * VBLANK latch of the same host input would be (hle_route.c, ctrl_host_sample: buttons, stick
  * and stick=<counts> remap). It keeps every press the sample carried (a pulse, a button down in
  * it and up in the sample before, an unread earlier sample's press still down), so a press that
@@ -741,8 +766,9 @@ void ace_smooth_aux_report(const AceSmoothAuxStats *s);
  * (hle_input.c) leaves it as it was.
  *
  * The plan decides how long to hold. An update's work is the time from the end of its hold to
- * its thread's first VBLANK wait. The hold leaves room for the longest work of the last
- * ACE_PAD_COSTS updates, a quarter of it again and ACE_PAD_MARGIN_NS, and holds only once
+ * its thread's first VBLANK wait. A flip wait ends measurement even if skipped or rejected
+ * with CAN_NOT_WAIT (sr_enhancement_update_waits). The hold leaves room for the longest
+ * work of the last ACE_PAD_COSTS updates, a quarter of it again and ACE_PAD_MARGIN_NS, and holds only once
  * ACE_PAD_WARM updates in a row were measured. An update whose work ends after the deadline it
  * was held for is late: holding stops for ACE_PAD_BACKOFF_UPDATES updates and the margin grows
  * by ACE_PAD_MARGIN_STEP_NS, the added part up to ACE_PAD_MARGIN_MAX_NS. An update whose

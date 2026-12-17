@@ -493,6 +493,40 @@ static void test_open_headers_and_sections(void) {
     CHECK(pgf_has_char(pgf, 70) && pgf_has_char(pgf, 65) && pgf_has_char(pgf, 66));
     CHECK(!pgf_has_char(pgf, 67) && !pgf_has_char(pgf, 68));
     pgf_close(pgf);
+    /* Ranges (65,2) then (70,1): 70 is entry 2, the map's last, so the walk must still read
+       the second range when one map entry is left. */
+    config.subcharmap[0][0] = 65u;
+    config.subcharmap[0][1] = 2u;
+    config.subcharmap[1][0] = 70u;
+    config.subcharmap[1][1] = 1u;
+    CHECK(test_build_font(&font, &config));
+    pgf = test_open(&font);
+    CHECK(pgf != NULL);
+    CHECK(pgf_has_char(pgf, 65) && pgf_has_char(pgf, 66));
+    CHECK(pgf_has_char(pgf, 70));
+    CHECK(!pgf_has_char(pgf, 67) && !pgf_has_char(pgf, 69));
+    pgf_close(pgf);
+    /* Overlapping ranges (65,1) then (65,3): the first range that holds 65 decides it (entry
+       0), and the second still counts its whole length, so 66 is entry 2 and 67 entry 3,
+       past the three-entry map. Entries 0, 1 and 2 name glyphs of widths 1, 2 and 3, so the
+       width shows which entry a code took: had the last range won, 65 would read entry 1. */
+    config.subcharmap[0][0] = 65u;
+    config.subcharmap[0][1] = 1u;
+    config.subcharmap[1][0] = 65u;
+    config.subcharmap[1][1] = 3u;
+    config.code_span = 0u;
+    config.glyphs[1].width = 2u;
+    config.glyphs[2].width = 3u;
+    CHECK(test_build_font(&font, &config));
+    pgf = test_open(&font);
+    CHECK(pgf != NULL);
+    CHECK(pgf_has_char(pgf, 65) && pgf_has_char(pgf, 66));
+    CHECK(!pgf_has_char(pgf, 67) && !pgf_has_char(pgf, 64));
+    CHECK(pgf_get_char_info(pgf, 65, 0, TEST_INFO_ADDR));
+    CHECK(test_u32(test_guest(TEST_INFO_ADDR)) == 1u);
+    CHECK(pgf_get_char_info(pgf, 66, 0, TEST_INFO_ADDR));
+    CHECK(test_u32(test_guest(TEST_INFO_ADDR)) == 3u);
+    pgf_close(pgf);
     /* Filler ranges that hold none of the font's codes leave every character absent. */
     test_default_config(&config);
     config.revision = 3u;
@@ -2604,6 +2638,119 @@ static void test_validate_memory_verdicts(void) {
     }
 }
 
+/* A revision-3 font of 1,048,576 glyphs that share one record whose shadow names code 0,
+   behind 65,535 subcharmap ranges: 65,534 empty ones, then (0x41, 0x21), so the font is
+   Latin. No range holds code 0, so a walk per lookup passes every range for every glyph
+   (68,718,428,160 steps). Validation must read each range a bounded number of times and
+   each lookup once (#3417). native-core-tests builds with PGF_COUNT_RANGE_STEPS, so the
+   bound is checked there; other builds of this file run the cell without the count. */
+static void test_rev3_range_walk_is_bounded(void) {
+    const uint32_t ranges = 65535u;
+    const uint32_t glyphs = 1048576u;
+    const size_t shadow_map = TEST_REV3_HEADER_SIZE;
+    const size_t range_table = shadow_map + 4u;
+    const size_t char_map = range_table + (size_t)ranges * 4u;
+    const size_t pointers = char_map + 8u;
+    const size_t record = pointers + glyphs / 8u;
+    const size_t size = record + 12u;
+    /* Width 1, height 1, row order 1, the four metric groups by table index 255, shadow 1. */
+    static const uint8_t glyph_record[12] = {
+        0x00u, 0x40u, 0x20u, 0x00u, 0x00u, 0xf4u, 0x80u, 0x00u, 0xffu, 0xffu, 0xffu, 0xffu
+    };
+    PgfVerdict verdict;
+    uint8_t *image = (uint8_t *)calloc(1u, size);
+
+    CHECK(size == 393648u);
+    CHECK(image != NULL);
+    if (!image) return;
+    test_put_u16(image + 0x002u, (uint16_t)TEST_REV3_HEADER_SIZE);
+    memcpy(image + 0x004u, "PGF0", 4u);
+    test_put_u32(image + 0x008u, 3u);
+    test_put_u32(image + 0x010u, 0x21u);
+    test_put_u32(image + 0x014u, glyphs);
+    test_put_u32(image + 0x018u, 1u);
+    test_put_u32(image + 0x01cu, 1u);
+    test_put_u16(image + 0x0b6u, 0u);
+    test_put_u16(image + 0x0b8u, 0x7fu);
+    test_put_u32(image + 0x16cu, 1u);
+    test_put_u32(image + 0x170u, 16u);
+    test_put_u16(image + 0x18cu, (uint16_t)ranges);
+    test_put_u16(image + range_table + (size_t)(ranges - 1u) * 4u, 0x41u);
+    test_put_u16(image + range_table + (size_t)(ranges - 1u) * 4u + 2u, 0x21u);
+    memcpy(image + record, glyph_record, sizeof(glyph_record));
+
+#ifdef PGF_COUNT_RANGE_STEPS
+    pgf_range_steps = 0u;
+#endif
+    memset(&verdict, 0, sizeof(verdict));
+    CHECK(pgf_validate_memory(image, size, &verdict) == 1);
+#ifdef PGF_COUNT_RANGE_STEPS
+    CHECK(pgf_range_steps <= 65535ull + 4ull * 1048576ull);
+#endif
+    CHECK(verdict.refusal == PGF_REFUSE_NONE);
+    CHECK(verdict.glyph_count == glyphs && verdict.char_map_count == 0x21u);
+    CHECK(verdict.has_latin == 1u && verdict.has_kana == 0u && verdict.has_hangul == 0u);
+    free(image);
+}
+
+/* A revision-3 font of one glyph behind 65,535 subcharmap ranges that each cover every code but
+   0, (1, 0xFFFF), over a 128-entry character map; code 0 stays in no range because the glyph's
+   shadow names it, as in test_rev3_range_walk_is_bounded. The first range alone already reaches
+   past the map, so the reader walks only that range and writes 65,535 index entries; without
+   that bound it would write every range's 65,535 codes, 4.3 x 10^9 writes for each validation.
+   The step count includes the index writes, so the bound is checked where PGF_COUNT_RANGE_STEPS
+   is set. */
+static void test_rev3_overlapping_full_ranges_are_bounded(void) {
+    const uint32_t ranges = 65535u;
+    const uint32_t map_count = 128u;
+    const size_t shadow_map = TEST_REV3_HEADER_SIZE;
+    const size_t range_table = shadow_map + 4u;
+    const size_t char_map = range_table + (size_t)ranges * 4u;
+    const size_t pointers = char_map + map_count / 8u;
+    const size_t record = pointers + 4u;
+    const size_t size = record + 12u;
+    /* Width 1, height 1, row order 1, the four metric groups by table index 255, shadow 1. */
+    static const uint8_t glyph_record[12] = {
+        0x00u, 0x40u, 0x20u, 0x00u, 0x00u, 0xf4u, 0x80u, 0x00u, 0xffu, 0xffu, 0xffu, 0xffu
+    };
+    PgfVerdict verdict;
+    uint32_t range;
+    uint8_t *image = (uint8_t *)calloc(1u, size);
+
+    CHECK(image != NULL);
+    if (!image) return;
+    test_put_u16(image + 0x002u, (uint16_t)TEST_REV3_HEADER_SIZE);
+    memcpy(image + 0x004u, "PGF0", 4u);
+    test_put_u32(image + 0x008u, 3u);
+    test_put_u32(image + 0x010u, map_count);
+    test_put_u32(image + 0x014u, 1u);
+    test_put_u32(image + 0x018u, 1u);
+    test_put_u32(image + 0x01cu, 1u);
+    test_put_u16(image + 0x0b6u, 0u);
+    test_put_u16(image + 0x0b8u, 0x7fu);
+    test_put_u32(image + 0x16cu, 1u);
+    test_put_u32(image + 0x170u, 16u);
+    test_put_u16(image + 0x18cu, (uint16_t)ranges);
+    for (range = 0u; range < ranges; ++range) {
+        test_put_u16(image + range_table + (size_t)range * 4u, 1u);
+        test_put_u16(image + range_table + (size_t)range * 4u + 2u, 0xffffu);
+    }
+    memcpy(image + record, glyph_record, sizeof(glyph_record));
+
+#ifdef PGF_COUNT_RANGE_STEPS
+    pgf_range_steps = 0u;
+#endif
+    memset(&verdict, 0, sizeof(verdict));
+    CHECK(pgf_validate_memory(image, size, &verdict) == 1);
+#ifdef PGF_COUNT_RANGE_STEPS
+    CHECK(pgf_range_steps <= 4ull * 65536ull);
+#endif
+    CHECK(verdict.refusal == PGF_REFUSE_NONE);
+    CHECK(verdict.glyph_count == 1u && verdict.char_map_count == map_count);
+    CHECK(verdict.has_latin == 1u);
+    free(image);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--write-base") == 0) {
         TestConfig config;
@@ -2638,6 +2785,8 @@ int main(int argc, char **argv) {
     test_production_file_path_metrics_and_render();
     test_deterministic_mutations();
     test_validate_memory_verdicts();
+    test_rev3_range_walk_is_bounded();
+    test_rev3_overlapping_full_ranges_are_bounded();
     free(g_mem);
     if (failures != 0) {
         fprintf(stderr, "%d PGF public tests failed\n", failures);

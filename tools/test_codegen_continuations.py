@@ -417,6 +417,164 @@ class ContinuationFlowTests(unittest.TestCase):
         self.assertIn("sr_tail_record(s, _t, NULL,", text)
         self.assertNotIn("if (dispatch_call_checked(s, _t, 0x00001208u)) return;", text)
 
+    def test_bal_veneer_skips_its_inline_literal(self):
+        """#3625: a proven link-relative jump is a TAIL, not a call to PC+8."""
+        import analyze
+        import entry_frame_balance
+        from test_entry_frame_balance import WordImage
+
+        words = {
+            0x1000: 0x03E04821,  # move t1, ra
+            0x1004: regimm(0x11, 0, 0x1004, 0x1018),
+            0x1008: 0,
+            0x100C: 1,           # inline literal, no instruction
+            0x1010: 0x03E00008,  # jr ra
+            0x1014: 0x24020007,  # li v0, 7
+            0x1018: 0x27E80004,  # addiu t0, ra, 4
+            0x101C: 0x01000008,  # jr t0
+            0x1020: 0x0120F821,  # move ra, t1 (slot)
+        }
+        elf, ranges = WordImage(words), [(0x1000, 0x1024)]
+        self.assertFalse(entry_frame_balance.linked_branch_is_call(
+            elf, 0x1004, words[0x1004], ranges))
+        calls, covered = set(), set()
+        analyze.trace_function(elf, 0x1000, ranges, covered, calls, {0x1000})
+        self.assertIn(0x1010, calls, "the proven continuation needs a dispatch entry")
+        self.assertIn(0x101C, covered, "the trace follows the veneer itself")
+        self.assertNotIn(0x100C, covered, "the BAL does not return to its literal")
+        insns, labels, _ = codegen.function_flow(elf, 0x1000, ranges, {0x1000, *calls})
+        self.assertNotIn(0x100C, insns)
+        self.assertIn(0x1018, labels)
+        text = "\n".join(codegen.emit_function(elf, 0x1000, ranges, {0x1000, *calls}))
+        self.assertNotIn("sr_aot_return_boundary_begin", text)
+        self.assertIn("sr_tail_record", text)
+        cfg = analyze.canonical_cfg_report(elf, ranges, {0x1000, *calls})
+        self.assertEqual(analyze.canonical_cfg_gate(cfg), [])
+        self.assertFalse(any(edge["source"] == 0x1004 and edge["kind"] == "call"
+                             for edge in cfg["edges"]))
+
+        from test_lowering_plan import c_signature, plan_signature
+        import lowering_plan
+
+        plan = lowering_plan.plan_function(codegen, elf, 0x1000, ranges, {0x1000, *calls})
+        self.assertEqual(plan_signature(plan), c_signature(text))
+
+    def test_bal_veneer_executes_with_the_production_dispatcher(self):
+        from test_dispatch_call_boundary import (
+            CC, _PROBE_SP, _build_depth_probe, _probe_program, _run_depth_probe,
+        )
+        import scratch_dir
+
+        if not CC:
+            self.skipTest("TOOLCHAIN_MISSING: gcc is required for the generated-C proof")
+        words = _probe_program([
+            0x03E04821, 0x04110004, 0, 1, 0x03E00008, 0x24020007,
+            0x27E80004, 0x01000008, 0x0120F821,
+        ])
+        for args in ((), ("--stack-census",), ("--region-split-threshold=1",),
+                     ("--lle-cpu",), ("--omit-aot=0x00001020",)):
+            with self.subTest(args=args), scratch_dir.TemporaryDirectory(prefix="bal_veneer_") as tmp:
+                exe, output = _build_depth_probe(words, Path(tmp), codegen_args=args)
+                self.assertIsNotNone(exe, output)
+                rc, output, fields = _run_depth_probe(exe, 0)
+                self.assertEqual(rc, 0, output)
+                self.assertEqual(fields.get("v0"), 7, output)
+                self.assertEqual(fields.get("v1"), _PROBE_SP, output)
+                self.assertEqual(fields.get("sp"), _PROBE_SP, output)
+                self.assertEqual(fields.get("fatal"), 0, output)
+                self.assertEqual(fields.get("interp", 0) > 0,
+                                 bool(args and args[0].startswith("--omit-aot=")), output)
+
+    def test_bal_thunk_with_a_live_link_returns_to_its_call_site(self):
+        from test_dispatch_call_boundary import (
+            CC, _PROBE_SP, _build_depth_probe, _probe_program, _run_depth_probe,
+        )
+        import scratch_dir
+
+        if not CC:
+            self.skipTest("TOOLCHAIN_MISSING: gcc is required for the generated-C proof")
+        # F first returns to the JAL's link. The BAL thunk then calls that same F through
+        # a link-relative address, keeping RA live so F returns to L at 0x1024. L restores
+        # the outer link and adds three: two visits to F (+2 each) and one to L give seven.
+        words = _probe_program([
+            0x03E04821,  # 0x1010: move t1, ra
+            0x0C00040F,  # 0x1014: jal F (0x103c)
+            0x24020000,  # 0x1018: li v0, 0 (slot)
+            0x04110004,  # 0x101c: bal V (0x1030)
+            0x00000000,  # 0x1020: nop (slot)
+            0x0120F821,  # 0x1024: L: move ra, t1
+            0x03E00008,  # 0x1028: jr ra
+            0x24420003,  # 0x102c: addiu v0, v0, 3 (slot)
+            0x27E80018,  # 0x1030: V: addiu t0, ra, 0x18
+            0x01000008,  # 0x1034: jr t0
+            0x00000000,  # 0x1038: nop (slot leaves RA holding the BAL link)
+            0x03E00008,  # 0x103c: F: jr ra
+            0x24420002,  # 0x1040: addiu v0, v0, 2 (slot)
+        ])
+        variants = {}
+        for return_offset in range(4):
+            # JR masks RA's low two bits, so the three tagged links return to L too.
+            variant = list(words)
+            if return_offset:
+                variant[(0x1038 - 0x1000) // 4] = 0x27FF0000 | return_offset  # addiu ra,ra,tag
+            variants[f"ra_plus_{return_offset}"] = tuple(variant)
+
+        untracked_ra = list(words)
+        untracked_ra[(0x1020 - 0x1000) // 4] = 0x240A0000  # li t2, 0 (BAL slot)
+        # The offset tracker forgets RA, although adding this zero preserves the link.
+        untracked_ra[(0x1038 - 0x1000) // 4] = 0x03EAF821  # addu ra, ra, t2 (JR slot)
+        variants["untracked_ra"] = tuple(untracked_ra)
+
+        copied_link = list(words)
+        for slot in (0x1018, 0x1020):
+            copied_link[(slot - 0x1000) // 4] = 0x03E05021  # move t2, ra (each call slot)
+        copied_link[(0x1038 - 0x1000) // 4] = 0x0120F821  # move ra, t1 (JR slot)
+        # RA now holds the outer link, but F can still return to L through its saved copy.
+        copied_link.insert((0x103C - 0x1000) // 4, 0x0140F821)  # F: move ra, t2
+        variants["link_in_t2"] = tuple(copied_link)
+
+        for args in ((), ("--stack-census",), ("--lle-cpu",)):
+            for name, variant in variants.items():
+                with self.subTest(args=args, link=name), \
+                        scratch_dir.TemporaryDirectory(prefix="bal_live_link_") as tmp:
+                    exe, output = _build_depth_probe(variant, Path(tmp), codegen_args=args)
+                    self.assertIsNotNone(exe, output)
+                    rc, output, fields = _run_depth_probe(exe, 0)
+                    self.assertEqual(rc, 0, output)
+                    self.assertEqual(fields.get("v0"), 7, output)
+                    self.assertEqual(fields.get("v1"), _PROBE_SP, output)
+                    self.assertEqual(fields.get("sp"), _PROBE_SP, output)
+                    self.assertEqual(fields.get("fatal"), 0, output)
+                    self.assertEqual(fields.get("interp"), 0, output)
+                    if "--stack-census" in args:
+                        self.assertIn("mismatches=0", output)
+
+    def test_bal_veneer_continuation_releases_the_callers_frame(self):
+        from test_dispatch_call_boundary import (
+            CC, _PROBE_SP, _build_depth_probe, _probe_program, _run_depth_probe,
+        )
+        import scratch_dir
+
+        if not CC:
+            self.skipTest("TOOLCHAIN_MISSING: gcc is required for the generated-C proof")
+        # F allocates its frame, the BAL slot adds one, the veneer adds six, and the
+        # continuation releases F's frame in its return slot. Every piece runs once.
+        words = _probe_program([
+            0x27BDFFF0, 0x03E04821, 0x04110004, 0x24420001,
+            1, 0x03E00008, 0x27BD0010,
+            0x27E80004, 0x24420006, 0x01000008, 0x0120F821,
+        ])
+        for args in ((), ("--stack-census",), ("--omit-aot=0x00001024",)):
+            with self.subTest(args=args), scratch_dir.TemporaryDirectory(prefix="bal_frame_") as tmp:
+                exe, output = _build_depth_probe(words, Path(tmp), codegen_args=args)
+                self.assertIsNotNone(exe, output)
+                rc, output, fields = _run_depth_probe(exe, 0)
+                self.assertEqual(rc, 0, output)
+                self.assertEqual(fields.get("v0"), 7, output)
+                self.assertEqual(fields.get("v1"), _PROBE_SP, output)
+                self.assertEqual(fields.get("sp"), _PROBE_SP, output)
+                self.assertEqual(fields.get("fatal"), 0, output)
+
     def test_omitted_direct_jump_remains_a_tail_dispatch_boundary(self):
         elf = FakeElf(
             {
@@ -888,8 +1046,8 @@ class StraightLineEndTests(unittest.TestCase):
         self.assertEqual(continuations, {})
         self.assertNotIn("0x0000100cu", self.emit(words))
 
-    def test_any_other_beq_keeps_its_not_taken_successor(self):
-        for rs, rt in ((0, 5), (5, 0), (5, 5)):
+    def test_beq_between_distinct_registers_keeps_its_not_taken_successor(self):
+        for rs, rt in ((0, 5), (5, 0), (5, 6)):
             with self.subTest(rs=rs, rt=rt):
                 words = {0x1000: beq(rs, rt, 0x1000, 0x1010), 0x1004: NOP,
                          0x1008: JR_RA, 0x100C: NOP, 0x1010: JR_RA, 0x1014: NOP}

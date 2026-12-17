@@ -13,7 +13,17 @@
 # before target freshness is evaluated (avoiding timestamp-resolution races).
 ifeq ($(strip $(filter clean-preview,$(MAKECMDGOALS))),)
 ifeq ($(strip $(filter clean distclean,$(MAKECMDGOALS))$(NK_INFO_ONLY)),)
--include $(CODEGEN_PROFILE_STAMP) $(RUNTIME_PROFILE_STAMP) $(RECOMP_PROFILE_STAMP) $(TITLE_CONFIG_STAMP)
+-include $(CODEGEN_PROFILE_STAMP) $(RUNTIME_PROFILE_STAMP) $(RECOMP_PROFILE_STAMP) $(TITLE_CONFIG_STAMP) $(PLAYER_UI_FLAGS_STAMP)
+# Make ignores a failed optional include even when another target needs that file. A successful
+# remake restarts parsing and removes this check. If the stamp is still missing, fail UI builds.
+ifdef PLAYER_UI_FLAGS_STAMP
+ifeq ($(wildcard $(PLAYER_UI_FLAGS_STAMP)),)
+.PHONY: $(PLAYER_UI_FLAGS_STAMP).required
+$(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_PSEUDO_OBJS): | $(PLAYER_UI_FLAGS_STAMP).required
+$(PLAYER_UI_FLAGS_STAMP).required:
+	$(error Could not install player UI compile profile $(PLAYER_UI_FLAGS_STAMP))
+endif
+endif
 endif
 endif
 -include $(DEP_FILES)
@@ -150,7 +160,7 @@ PROJECT_LATIN_4_SPACING := --ppem 19 --scale-x 1125 --embolden-x 7 --embolden-y 
 PROJECT_LATIN_5_SPACING := --tracking 1
 PROJECT_LATIN_6_SPACING := --scale-x 1080 --embolden-x 8 --embolden-y 2 --tracking -2 --digit-advance 904
 PROJECT_LATIN_7_SPACING := --tracking 2
-PROJECT_LATIN_8_SPACING := --scale-x 1200 --embolden-x 1 --embolden-y 2 --tracking -6 --digit-advance 659 --horizontal-metrics $(PSP_MEASURED_LATIN_METRICS) --horizontal-metrics-slot ltn8
+PROJECT_LATIN_8_SPACING := --scale-x 1200 --embolden-x 1 --embolden-y 2 --tracking -6 --digit-advance 659 --horizontal-metrics $(PSP_MEASURED_LATIN_METRICS) --horizontal-metrics-slot ltn8 --balance-edges
 PROJECT_LATIN_9_SPACING := --tracking 3
 PROJECT_LATIN_10_SPACING := --scale-x 1030 --tracking 5 --digit-advance 571 --embolden-y 4
 PROJECT_LATIN_11_SPACING := --tracking 4

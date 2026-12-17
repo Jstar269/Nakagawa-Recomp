@@ -18,22 +18,32 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef SR_GE_RENDERER_SEAM
+#include "ge_renderer.h"
+#define REPLAY_RENDERER(op) (ge_renderer_get()->op)
+#define REPLAY_RENDERER_HOOKS() ge_renderer_get()->hooks()
+#else
+#define REPLAY_RENDERER(op) gegpu_##op
+#define REPLAY_RENDERER_HOOKS() ge_get_gpu_hooks()
+#endif
+
 /* Standalone support required by recomp.h's checked memory accessors. The replay owns a
  * private guest arena and deliberately does not link generated game code or HLE state. */
 uint8_t *g_mem;
 uint32_t g_sr_debug;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count;
+int g_sr_mem_watch_count_storage;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_metadata_watch;
-int g_sr_heap_watch;
+int g_sr_heap_watch_storage;
 int g_hle_depth;
 CpuState *s_cpu;
 
 /* Store-context / last-writer diagnostic state referenced by ge.c. The replay links the
  * production GE object but not debug.c, so it supplies the same inert definitions that
  * gpu_coherence_selftest.c does. Without these the target does not link at all. */
-int g_sr_last_writer_enabled;
-uint32_t g_sr_store_context_pc;
+int g_sr_last_writer_enabled_storage;
+uint32_t g_sr_store_context_pc_storage;
 int g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset;
 unsigned g_sr_store_context_mem_words;
@@ -741,7 +751,7 @@ static int mut_tnl_prim(const struct GeTnlPrim *p) {
 }
 
 static const GeGpuHooks *fbd_vulkan_hooks(void) {
-    s_mut_real = ge_get_gpu_hooks();
+    s_mut_real = REPLAY_RENDERER_HOOKS();
     if (!s_mut_real) return NULL;
     s_mut_hooks = *s_mut_real;
     if (s_mut_hooks.tri) s_mut_hooks.tri = mut_tri;
@@ -751,7 +761,7 @@ static const GeGpuHooks *fbd_vulkan_hooks(void) {
     return &s_mut_hooks;
 }
 #else
-static const GeGpuHooks *fbd_vulkan_hooks(void) { return ge_get_gpu_hooks(); }
+static const GeGpuHooks *fbd_vulkan_hooks(void) { return REPLAY_RENDERER_HOOKS(); }
 #endif
 
 /* Returns 0 for NO_DIFFERENCE or RULE_ONLY, 1 for a first bad draw (or INITIAL_STATE), 3 when
@@ -1321,21 +1331,21 @@ int main(int argc, char **argv) {
     sr_perf_init();
 
     if (vulkan) {
-        if (!sdl3vk_init("Nakagawa GE replay") || !gegpu_init()) {
+        if (!sdl3vk_init("Nakagawa GE replay") || !REPLAY_RENDERER(init)()) {
             fprintf(stderr, "ge_replay: Vulkan initialization failed\n");
             ge_capture_free(&fixture); free(arena);
             /* --first-bad-draw has nothing to compare without Vulkan: a skip, not a pass. */
             if (fbd_mode) { puts("GE_FIRST_BAD_DRAW result=SKIP reason=no-vulkan"); return 77; }
             return 2;
         }
-        gegpu_replay_stats_reset();
+        REPLAY_RENDERER(replay_stats_reset)();
     }
     if (fbd_mode) {
         char report[1024];
         if (fbd_report) snprintf(report, sizeof report, "%s", fbd_report);
         else snprintf(report, sizeof report, "%s.first-bad-draw", fixture_path);
         int rc = fbd_run(&fixture, fbd_mode, report);
-        gegpu_shutdown(); sdl3vk_shutdown();
+        REPLAY_RENDERER(shutdown)(); sdl3vk_shutdown();
         ge_capture_free(&fixture);
         free(arena);
         return rc;
@@ -1350,7 +1360,7 @@ int main(int argc, char **argv) {
     for (unsigned long i = 0; i < repeat; i++) {
         uint64_t frame_started = wall_phase_begin(wall_profile);
         uint64_t phase_started = wall_phase_begin(wall_profile);
-        if (vulkan && !gegpu_replay_reset()) return 3;
+        if (vulkan && !REPLAY_RENDERER(replay_reset)()) return 3;
         wall_phase_end(&wall_stats[REPLAY_WALL_RESET], wall_profile, phase_started);
         phase_started = wall_phase_begin(wall_profile);
         if (!ge_capture_apply(&fixture, ge_state_ptr(), replay_apply_zbuf())) return 3;
@@ -1385,7 +1395,7 @@ int main(int argc, char **argv) {
         }
     }
     uint64_t materialize_started = wall_phase_begin(wall_profile);
-    if (vulkan && !gegpu_capture_materialize()) return 3;
+    if (vulkan && !REPLAY_RENDERER(capture_materialize)()) return 3;
     wall_phase_end(&wall_stats[REPLAY_WALL_MATERIALIZE], wall_profile, materialize_started);
     uint64_t elapsed = SDL_GetTicksNS() - started;
     if (!write_ppm(output, ge_state_ptr())) {
@@ -1394,10 +1404,10 @@ int main(int argc, char **argv) {
     }
     GeGpuReplayStats stats;
     memset(&stats, 0, sizeof(stats));
-    if (vulkan) gegpu_replay_stats_get(&stats);
+    if (vulkan) REPLAY_RENDERER(replay_stats_get)(&stats);
     GeGpuCpuProfileStats cpu_stats;
     memset(&cpu_stats, 0, sizeof(cpu_stats));
-    if (vulkan) gegpu_cpu_profile_stats_get(&cpu_stats);
+    if (vulkan) REPLAY_RENDERER(cpu_profile_stats_get)(&cpu_stats);
     GeCpuProfileStats ge_cpu_stats;
     memset(&ge_cpu_stats, 0, sizeof(ge_cpu_stats));
     ge_cpu_profile_get(&ge_cpu_stats);
@@ -1702,7 +1712,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
 
-    if (vulkan) { gegpu_shutdown(); sdl3vk_shutdown(); }
+    if (vulkan) { REPLAY_RENDERER(shutdown)(); sdl3vk_shutdown(); }
     ge_capture_free(&fixture);
     free(arena);
     return ge_cpu_failed ? 4 : 0;

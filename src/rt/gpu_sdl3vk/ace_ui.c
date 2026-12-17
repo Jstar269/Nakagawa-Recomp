@@ -12,6 +12,7 @@
 #include "nk_ui_widgets.h"
 #include "backend/nk_ui_vk.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -545,7 +546,6 @@ static const char *message_line(NkUi *ui, const char **rest, const NkUiTextStyle
     if (after == text + end && after[0] == '\n') after++;
     if (last && after[0]) {
         strcat(run, ellipsis);
-        after = "";
     }
     *rest = after;
     /* An empty line keeps its height: a no-break space. */
@@ -576,11 +576,11 @@ static float dialog_panel_width(float logical_w) {
 /* The message dialog: an optional heading (the save a question is about), the message wrapped
  * to at most ACE_UI_DIALOG_LINES lines, OK alone or Yes and No with the cursor's highlighted,
  * and the controls. An error dialog shows its code. */
-static void dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverlay *d,
-                          const char *head, float logical_w, int high_contrast) {
+static int dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverlay *d,
+                         const char *head, float logical_w, int high_contrast) {
     const float panel_w = dialog_panel_width(logical_w);
     const float inner = panel_w - 2.0f * NK_UI_SPACE_5;
-    if (!dialog_panel_begin(ui, theme, ACE_UI_ID_DIALOG, panel_w, high_contrast)) return;
+    if (!dialog_panel_begin(ui, theme, ACE_UI_ID_DIALOG, panel_w, high_contrast)) return 0;
 
     if (head && head[0]) {
         NkUiTextStyle head_style = nk_ui_type(NK_UI_TYPE_LABEL_S, theme->muted);
@@ -643,6 +643,7 @@ static void dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverl
                                              &hint, inner, 1)),
                &hint);
     nk_ui_end_container(ui);
+    return !rest[0];
 }
 
 /* `text` as one run no wider than `width`, measured as it is drawn (its spaces no-break): cut
@@ -765,8 +766,276 @@ void ace_ui_viewport(const AceUiFrame *f, NkUiViewport *vp) {
     vp->min_logical_h = ACE_UI_MIN_LOGICAL_H;
 }
 
-void ace_ui_layout(NkUi *ui, const AceUiFrame *f) {
-    if (!ui || !f) return;
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+/* Omit only the confirmation panel, while the real renderer still draws the scrim. */
+static int s_test_scrim_only;
+void ace_ui_test_scrim_only(int enabled) { s_test_scrim_only = enabled; }
+#endif
+
+/* ---- the on-screen touch pad (#4211) ------------------------------------------------------ */
+
+/* The pad's colours, 0xRRGGBBAA: a zone's ground, translucent so the game shows through it, and
+ * brighter while a finger holds it; the symbols and words over it; and the face buttons'
+ * symbols in the PSP's own colours. */
+#define TOUCH_PAD_GROUND 0xFFFFFF2Eu
+#define TOUCH_PAD_GROUND_HELD 0xFFFFFF6Bu
+#define TOUCH_PAD_INK 0xFFFFFFB8u
+#define TOUCH_PAD_INK_HELD 0xFFFFFFF2u
+#define TOUCH_PAD_TRIANGLE 0x4CD9A6D9u
+#define TOUCH_PAD_CIRCLE 0xF2667FD9u
+#define TOUCH_PAD_CROSS 0x80A6F2D9u
+#define TOUCH_PAD_SQUARE 0xE699D1D9u
+/* Segments of a drawn ring. */
+#define TOUCH_PAD_RING_SEGMENTS 20
+/* How much larger than first drawn the face buttons' symbols and the D-pad's arrows are, each
+ * about its own middle (the owner's look review, #4211): a little larger, stroke and all. */
+#define TOUCH_PAD_SYMBOL_SCALE 1.15f
+
+typedef struct {
+    NkUiShape *out;
+    size_t n, max;
+} TouchPadShapes;
+
+static void pad_add(TouchPadShapes *s, const NkUiShape *shape) {
+    if (s->n < s->max) s->out[s->n] = *shape;
+    s->n++;
+}
+
+static void pad_disc(TouchPadShapes *s, uint32_t rgba, float cx, float cy, float r) {
+    NkUiShape shape;
+    memset(&shape, 0, sizeof(shape));
+    shape.kind = NK_UI_SHAPE_CIRCLE;
+    shape.rgba = rgba;
+    shape.v[0] = cx;
+    shape.v[1] = cy;
+    shape.v[2] = r;
+    pad_add(s, &shape);
+}
+
+static void pad_rect(TouchPadShapes *s, uint32_t rgba, float x, float y, float w, float h) {
+    NkUiShape shape;
+    memset(&shape, 0, sizeof(shape));
+    shape.kind = NK_UI_SHAPE_RECT;
+    shape.rgba = rgba;
+    shape.v[0] = x;
+    shape.v[1] = y;
+    shape.v[2] = w;
+    shape.v[3] = h;
+    pad_add(s, &shape);
+}
+
+static void pad_poly(TouchPadShapes *s, uint32_t rgba, const float *xy, unsigned count) {
+    NkUiShape shape;
+    memset(&shape, 0, sizeof(shape));
+    shape.kind = NK_UI_SHAPE_POLY;
+    shape.rgba = rgba;
+    shape.count = count;
+    memcpy(shape.v, xy, sizeof(float) * 2u * count);
+    pad_add(s, &shape);
+}
+
+/* A stroke `t` wide from (x0, y0) to (x1, y1), as one convex quad. */
+static void pad_bar(TouchPadShapes *s, uint32_t rgba, float x0, float y0, float x1, float y1,
+                    float t) {
+    const float dx = x1 - x0, dy = y1 - y0;
+    const float len = sqrtf(dx * dx + dy * dy);
+    if (len <= 0.0f) return;
+    const float nx = -dy / len * t * 0.5f, ny = dx / len * t * 0.5f;
+    const float xy[8] = {x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny};
+    pad_poly(s, rgba, xy, 4u);
+}
+
+/* A ring of radius r (to the middle of its stroke) and stroke t, from quads. */
+static void pad_ring(TouchPadShapes *s, uint32_t rgba, float cx, float cy, float r, float t) {
+    const float step = 6.28318531f / (float)TOUCH_PAD_RING_SEGMENTS;
+    const float outer = r + t * 0.5f, inner = r - t * 0.5f;
+    for (int i = 0; i < TOUCH_PAD_RING_SEGMENTS; i++) {
+        const float a0 = step * (float)i, a1 = step * (float)(i + 1);
+        const float xy[8] = {cx + outer * cosf(a0), cy + outer * sinf(a0),
+                             cx + outer * cosf(a1), cy + outer * sinf(a1),
+                             cx + inner * cosf(a1), cy + inner * sinf(a1),
+                             cx + inner * cosf(a0), cy + inner * sinf(a0)};
+        pad_poly(s, rgba, xy, 4u);
+    }
+}
+
+/* One of the D-pad's arrows, pointing (ux, uy) away from its middle: TOUCH_PAD_SYMBOL_SCALE
+ * times its first size about its own middle, which stays where it was. */
+static void pad_arrow(TouchPadShapes *s, uint32_t rgba, const NkTouchZone *z, float ux, float uy) {
+    const float k = TOUCH_PAD_SYMBOL_SCALE;
+    const float mid = (0.84f + 2.0f * 0.52f) / 3.0f * z->r;
+    const float tip = mid + k * (0.84f * z->r - mid), base = mid + k * (0.52f * z->r - mid);
+    const float half = k * 0.2f * z->r;
+    const float xy[6] = {z->cx + ux * tip, z->cy + uy * tip,
+                         z->cx + ux * base - uy * half, z->cy + uy * base + ux * half,
+                         z->cx + ux * base + uy * half, z->cy + uy * base - ux * half};
+    pad_poly(s, rgba, xy, 3u);
+}
+
+/* One stick byte as a deflection from -1 to 1 (128 is the middle). */
+static float pad_stick_axis(uint8_t v) {
+    return v >= 128 ? (float)(v - 128) / 127.0f : (float)((int)v - 128) / 128.0f;
+}
+
+size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_t max) {
+    NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+    TouchPadShapes s;
+    if (!view || !out) return 0;
+    s.out = out;
+    s.n = 0;
+    s.max = max;
+    nk_touch_zones(&view->area, z);
+    const int stick_held = view->lx != 128 || view->ly != 128;
+    /* Every zone's ground first, in zone order: exactly what fingers press. */
+    for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
+        const NkTouchZone *q = &z[i];
+        const int held = i == NK_TOUCH_ZONE_STICK ? stick_held : (view->pressed & q->buttons) != 0u;
+        const uint32_t ground = held ? TOUCH_PAD_GROUND_HELD : TOUCH_PAD_GROUND;
+        if (q->round) pad_disc(&s, ground, q->cx, q->cy, q->r);
+        else pad_rect(&s, ground, q->x, q->y, q->w, q->h);
+    }
+    /* The face buttons' symbols, each TOUCH_PAD_SYMBOL_SCALE times its first size about its
+     * zone's middle. */
+    const float k = TOUCH_PAD_SYMBOL_SCALE;
+    {
+        const NkTouchZone *q = &z[NK_TOUCH_ZONE_TRIANGLE];
+        const float t = k * 0.11f * q->r;
+        const uint32_t ink = (view->pressed & q->buttons) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_TRIANGLE;
+        const float ax = q->cx, ay = q->cy - k * 0.5f * q->r;
+        const float bx = q->cx - k * 0.46f * q->r, by = q->cy + k * 0.3f * q->r;
+        const float cx = q->cx + k * 0.46f * q->r, cy = q->cy + k * 0.3f * q->r;
+        pad_bar(&s, ink, ax, ay, bx, by, t);
+        pad_bar(&s, ink, bx, by, cx, cy, t);
+        pad_bar(&s, ink, cx, cy, ax, ay, t);
+    }
+    {
+        const NkTouchZone *q = &z[NK_TOUCH_ZONE_CIRCLE];
+        const uint32_t ink = (view->pressed & q->buttons) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_CIRCLE;
+        pad_ring(&s, ink, q->cx, q->cy, k * 0.42f * q->r, k * 0.11f * q->r);
+    }
+    {
+        const NkTouchZone *q = &z[NK_TOUCH_ZONE_CROSS];
+        const uint32_t ink = (view->pressed & q->buttons) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_CROSS;
+        const float e = k * 0.36f * q->r, t = k * 0.11f * q->r;
+        pad_bar(&s, ink, q->cx - e, q->cy - e, q->cx + e, q->cy + e, t);
+        pad_bar(&s, ink, q->cx - e, q->cy + e, q->cx + e, q->cy - e, t);
+    }
+    {
+        const NkTouchZone *q = &z[NK_TOUCH_ZONE_SQUARE];
+        const uint32_t ink = (view->pressed & q->buttons) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_SQUARE;
+        const float e = k * 0.36f * q->r, t = k * 0.11f * q->r;
+        pad_rect(&s, ink, q->cx - e, q->cy - e, 2.0f * e, t);
+        pad_rect(&s, ink, q->cx - e, q->cy + e - t, 2.0f * e, t);
+        pad_rect(&s, ink, q->cx - e, q->cy - e + t, t, 2.0f * e - 2.0f * t);
+        pad_rect(&s, ink, q->cx + e - t, q->cy - e + t, t, 2.0f * e - 2.0f * t);
+    }
+    /* The D-pad's arrows, each brighter while its direction is held. */
+    {
+        const NkTouchZone *q = &z[NK_TOUCH_ZONE_DPAD];
+        const uint32_t p = view->pressed;
+        pad_arrow(&s, (p & NK_PSP_BTN_UP_BIT) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_INK, q, 0.0f, -1.0f);
+        pad_arrow(&s, (p & NK_PSP_BTN_DOWN_BIT) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_INK, q, 0.0f, 1.0f);
+        pad_arrow(&s, (p & NK_PSP_BTN_LEFT_BIT) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_INK, q, -1.0f, 0.0f);
+        pad_arrow(&s, (p & NK_PSP_BTN_RIGHT_BIT) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_INK, q, 1.0f, 0.0f);
+    }
+    /* Pause opens the host menu on touch-down, so it has no held state. */
+    {
+        const NkTouchZone *q = &z[NK_TOUCH_ZONE_PAUSE];
+        const float bar = 0.25f * q->r;
+        pad_rect(&s, TOUCH_PAD_INK, q->cx - 1.5f * bar, q->cy - 2 * bar, bar, 4 * bar);
+        pad_rect(&s, TOUCH_PAD_INK, q->cx + 0.5f * bar, q->cy - 2 * bar, bar, 4 * bar);
+    }
+    /* The stick's knob, moved as far as the stick is: a full deflection puts its edge on the
+     * zone's rim. */
+    {
+        const NkTouchZone *q = &z[NK_TOUCH_ZONE_STICK];
+        const float knob = 0.45f * q->r, reach = q->r - knob;
+        pad_disc(&s, stick_held ? TOUCH_PAD_INK : TOUCH_PAD_GROUND_HELD,
+                 q->cx + pad_stick_axis(view->lx) * reach, q->cy + pad_stick_axis(view->ly) * reach,
+                 knob);
+    }
+    return s.n < s.max ? s.n : s.max;
+}
+
+/* The words on L, R, Select and Start, each centred in its zone: a layer over the whole window
+ * whose padding puts a box of the zone's size where the zone is. They are the overlay's label
+ * type (NK_UI_TYPE_LABEL) at size_px logical px, its tracking scaled with it (the owner's look
+ * reviews, #4211); every case the selftest draws, the smallest included, keeps them inside
+ * their zones with room to spare. */
+static void touch_pad_label(NkUi *ui, const NkTouchZone *q, int zone, const char *words,
+                            uint32_t rgba, int size_px, float logical_w, float logical_h,
+                            float density) {
+    NkUiLayout layer = layout(NK_UI_LAYOUT_COLUMN, sizing(NK_UI_SIZE_FIXED, logical_w),
+                              sizing(NK_UI_SIZE_FIXED, logical_h), 0.0f);
+    layer.padding_left = q->x / density;
+    layer.padding_top = q->y / density;
+    NkUiLayout box = layout(NK_UI_LAYOUT_ROW, sizing(NK_UI_SIZE_FIXED, q->w / density),
+                            sizing(NK_UI_SIZE_FIXED, q->h / density), 0.0f);
+    box.align_x = NK_UI_ALIGN_CENTER;
+    box.align_y = NK_UI_ALIGN_CENTER;
+    const NkUiId id = ACE_UI_ID_TOUCH_PAD_LABEL + (NkUiId)(4 * zone);
+    if (!nk_ui_begin_overlay(ui, id, &layer, NULL, 4)) return;
+    if (nk_ui_begin_container(ui, id + 1u, &box, NULL)) {
+        NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_LABEL, rgba);
+        const float grow = (float)size_px / (float)text.size_px;
+        text.size_px = size_px;
+        text.letter_spacing *= grow;
+        text.wrap = false;
+        nk_ui_text(ui, id + 2u, words, &text);
+        nk_ui_end_container(ui);
+    }
+    nk_ui_end_container(ui);
+}
+
+/* The pad over the whole window: its shapes in one layer whose view box is the image, so a
+ * shape's pixel is the image's, then the words on the zones that have them. */
+static void touch_pad_layout(NkUi *ui, const AceUiFrame *f, const NkUiScale *scale) {
+    static NkUiShape shapes[ACE_UI_TOUCH_PAD_SHAPES];
+    const NkTouchPadView *view = f->touch_pad;
+    const size_t count = ace_ui_touch_pad_shapes(view, shapes, ACE_UI_TOUCH_PAD_SHAPES);
+    if (count == 0u || scale->logical_w <= 0.0f || f->pixel_w <= 0 || f->pixel_h <= 0) return;
+    const float density = (float)f->pixel_w / scale->logical_w;
+    NkUiLayout layer = layout(NK_UI_LAYOUT_COLUMN, sizing(NK_UI_SIZE_FIXED, scale->logical_w),
+                              sizing(NK_UI_SIZE_FIXED, scale->logical_h), 0.0f);
+    NkUiShapeArt art;
+    memset(&art, 0, sizeof(art));
+    art.view_w = (float)f->pixel_w;
+    art.view_h = (float)f->pixel_h;
+    art.shapes = shapes;
+    art.count = count;
+    if (nk_ui_begin_overlay(ui, ACE_UI_ID_TOUCH_PAD, &layer, NULL, 3)) {
+        (void)nk_ui_shapes(ui, ACE_UI_ID_TOUCH_PAD_ART, sizing(NK_UI_SIZE_FIXED, scale->logical_w),
+                           sizing(NK_UI_SIZE_FIXED, scale->logical_h), &art);
+        nk_ui_end_container(ui);
+    }
+    NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+    nk_touch_zones(&view->area, z);
+    static const struct {
+        int zone;
+        const char *words;
+    } labels[] = {
+        {NK_TOUCH_ZONE_L, "L"},
+        {NK_TOUCH_ZONE_R, "R"},
+        {NK_TOUCH_ZONE_SELECT, "SELECT"},
+        {NK_TOUCH_ZONE_START, "START"},
+    };
+    for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
+        const NkTouchZone *q = &z[labels[i].zone];
+        const uint32_t ink = (view->pressed & q->buttons) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_INK;
+        /* L and R, single letters in a large button, are sized from it; Select and Start keep
+         * the label size. */
+        int size_px = ACE_UI_TOUCH_PAD_LABEL_PX;
+        if (labels[i].zone == NK_TOUCH_ZONE_L || labels[i].zone == NK_TOUCH_ZONE_R) {
+            const int shoulder_px = (int)(ACE_UI_TOUCH_PAD_SHOULDER_TYPE * q->h / density + 0.5f);
+            if (shoulder_px > size_px) size_px = shoulder_px;
+        }
+        touch_pad_label(ui, q, labels[i].zone, labels[i].words, ink, size_px, scale->logical_w,
+                        scale->logical_h, density);
+    }
+}
+
+static int ace_ui_layout_frame(NkUi *ui, const AceUiFrame *f) {
+    if (!ui || !f) return 0;
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiViewport vp;
     ace_ui_viewport(f, &vp);
@@ -781,7 +1050,10 @@ void ace_ui_layout(NkUi *ui, const AceUiFrame *f) {
     NkUiStyle scrim;
     memset(&scrim, 0, sizeof(scrim));
     scrim.fill_rgba = theme->scrim;
-    if (!nk_ui_begin_container(ui, ACE_UI_ID_ROOT, &root, modal ? &scrim : NULL)) return;
+    if (!nk_ui_begin_container(ui, ACE_UI_ID_ROOT, &root, modal ? &scrim : NULL)) return 0;
+    int message_complete = 1;
+    /* The touch pad floats over the whole window, so it moves nothing else. */
+    if (f->touch_pad) touch_pad_layout(ui, f, &scale);
 
     int show_readout = f->readout && f->readout[0];
     int show_logic = f->logic_notice && f->logic_notice[0];
@@ -876,9 +1148,12 @@ void ace_ui_layout(NkUi *ui, const AceUiFrame *f) {
                                  sizing(NK_UI_SIZE_GROW, 0.0f), 0.0f);
         if (nk_ui_begin_container(ui, ACE_UI_ID_DIALOG_FILL_TOP, &fill, NULL)) nk_ui_end_container(ui);
         if (dialog_open(f)) {
-            dialog_layout(ui, theme, f->dialog, NULL, scale.logical_w, f->high_contrast);
+            message_complete = dialog_layout(ui, theme, f->dialog, NULL, scale.logical_w, f->high_contrast);
         } else if (f->save_list->status == SAVELIST_OVERLAY_CONFIRM) {
             const SaveListOverlay *l = f->save_list;
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+            if (!s_test_scrim_only)
+#endif
             dialog_layout(ui, theme, &l->confirm, save_list_title(&l->rows[l->cursor]),
                           scale.logical_w, f->high_contrast);
         } else {
@@ -894,7 +1169,10 @@ void ace_ui_layout(NkUi *ui, const AceUiFrame *f) {
         host_notice_layout(ui, theme, f, scale.logical_w);
     }
     nk_ui_end_container(ui);
+    return message_complete;
 }
+
+void ace_ui_layout(NkUi *ui, const AceUiFrame *f) { (void)ace_ui_layout_frame(ui, f); }
 
 int ace_ui_frame_wants(const AceUiFrame *f) {
     if (!f || f->pixel_w <= 0 || f->pixel_h <= 0) return 0;
@@ -905,7 +1183,7 @@ int ace_ui_frame_wants(const AceUiFrame *f) {
            (f->host_toast && f->host_toast[0] && f->host_toast_alpha > 0.0f) ||
            (f->keyboard && f->keyboard->status == OSK_OVERLAY_OPEN) ||
            dialog_open(f) || save_list_open(f) ||
-           (f->host_notice && f->host_notice[0]);
+           (f->host_notice && f->host_notice[0]) || f->touch_pad != NULL;
 }
 
 /* ---- Vulkan ------------------------------------------------------------------------------- */
@@ -1112,7 +1390,35 @@ void ace_ui_destroy(AceUi *ui) {
     free(ui);
 }
 
-int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f) {
+/* What a present must draw to count as showing the open dialog. OK-only notices and save lists
+ * count when their panels draw. Yes/No messages (#3714) and save-list confirmations (#3507) need
+ * the question and both labels, with no character omitted by a missing glyph. A save-list
+ * confirmation also needs the save's title. The scrim, panel and hint do not count. */
+#if ACE_UI_DIALOG_LINES - 1 > NK_UI_VK_TRACK_MAX || NK_UI_VK_TRACK_MAX < 4
+#error "a question's lines and labels must fit one NkUiVkTrack"
+#endif
+static void dialog_track(const AceUiFrame *f, NkUiVkTrack *track) {
+    memset(track, 0, sizeof(*track));
+    const int message = dialog_open(f);
+    const int save_confirm = !message && save_list_open(f) && f->save_list->status == SAVELIST_OVERLAY_CONFIRM;
+    if ((message && f->dialog->yesno) || save_confirm) {
+        const MsgDialogOverlay *q = message ? f->dialog : &f->save_list->confirm;
+        if (save_confirm) track->required[track->required_count++] = ACE_UI_ID_DIALOG_HEAD;
+        track->required[track->required_count++] = ACE_UI_ID_DIALOG_TEXT;
+        track->required[track->required_count++] = ACE_UI_ID_DIALOG_BUTTON + 1u;
+        if (q->yesno) track->required[track->required_count++] = ACE_UI_ID_DIALOG_BUTTON + 3u;
+        /* The lines after the first are drawn when the question wraps onto them. */
+        for (NkUiId line = 1; line < ACE_UI_DIALOG_LINES; line++)
+            track->optional[track->optional_count++] = ACE_UI_ID_DIALOG_TEXT + line;
+    } else if (message) {
+        track->required[track->required_count++] = ACE_UI_ID_DIALOG;
+    } else if (save_list_open(f)) {
+        track->required[track->required_count++] = ACE_UI_ID_SAVE_LIST;
+    }
+}
+
+int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f, int *dialog_drawn) {
+    if (dialog_drawn) *dialog_drawn = 0;
     if (!ui || !t || !t->cmd || !f || !ace_ui_frame_wants(f)) return 0;
     if (t->image_index >= t->image_count || t->frame_slot >= ui->init.frames_in_flight) return 0;
     if (!ensure_pass(ui, t->format) || !ensure_targets(ui, t)) return 0;
@@ -1130,19 +1436,25 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f) {
     nk_ui_set_viewport(ui->ui, &vp);
     nk_ui_vk_set_scale(ui->vk, scale.density);
     nk_ui_begin(ui->ui, f->now_s);
-    ace_ui_layout(ui->ui, &frame);
+    const int message_complete = ace_ui_layout_frame(ui->ui, &frame);
     const NkUiDrawList *list = nk_ui_end(ui->ui);
     if (!list) return 0;
     struct VkCommandBuffer_T *cmd = (struct VkCommandBuffer_T *)t->cmd;
-    if (!nk_ui_vk_prepare(ui->vk, list, cmd, t->frame_slot)) return 0;
+    NkUiVkTrack track;
+    dialog_track(f, &track);
+    if (!nk_ui_vk_prepare_tracked(ui->vk, list, cmd, t->frame_slot, &track)) return 0;
     VkRenderPassBeginInfo rbi;
     memset(&rbi, 0, sizeof(rbi));
     rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rbi.renderPass = ui->pass;
     rbi.framebuffer = ui->fbs[t->image_index];
     rbi.renderArea.extent = t->extent;
+    NkUiVkDrawResult result;
     ui->CmdBeginRenderPass(t->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-    int drew = nk_ui_vk_render(ui->vk, list, cmd, t->extent.width, t->extent.height) ? 1 : 0;
+    nk_ui_vk_render_tracked(ui->vk, list, cmd, t->extent.width, t->extent.height, &result);
     ui->CmdEndRenderPass(t->cmd);
-    return drew;
+    if (dialog_drawn) {
+        *dialog_drawn = result.tracked && (message_complete || !dialog_open(f) || !f->dialog->yesno);
+    }
+    return result.any;
 }

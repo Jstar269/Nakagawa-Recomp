@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 from pathlib import Path
 import sys
 import struct
@@ -622,6 +623,411 @@ class AuditAnalyzerParityTests(unittest.TestCase):
         self.assertEqual(self._analyze(blob)[1], expected)
         with self.assertRaisesRegex(psp_import_table.ImportTableError, "not inside any loaded file range"):
             psp_import_table.parse_import_table(blob)
+
+
+def _vaddr_offset(blob: bytes, vaddr: int) -> int:
+    """File offset of a mapped guest address in a synthetic fixture."""
+    e_phoff = struct.unpack_from("<I", blob, 28)[0]
+    e_phnum = struct.unpack_from("<H", blob, 44)[0]
+    for index in range(e_phnum):
+        head = e_phoff + 32 * index
+        kind, offset, segment, _paddr, filesz = struct.unpack_from("<IIIII", blob, head)
+        if kind == 1 and segment <= vaddr < segment + filesz:
+            return int(offset) + (vaddr - int(segment))
+    raise KeyError(hex(vaddr))
+
+
+def _module_info_offset(blob: bytes) -> int:
+    """File offset of the fixture's SceModuleInfo record."""
+    return _vaddr_offset(blob, Elf(blob, base=0).sec(".rodata.sceModuleInfo")["addr"])
+
+
+def _stub_entry_offset(blob: bytes, index: int) -> int:
+    """File offset of PspLibStubEntry ``index``."""
+    libstub = struct.unpack_from("<I", blob, _module_info_offset(blob) + 44)[0]
+    return _vaddr_offset(blob, libstub) + 20 * index
+
+
+def _export_entry_offset(blob: bytes, index: int) -> int:
+    """File offset of SceLibraryEntryTable entry ``index``."""
+    entries = struct.unpack_from("<I", blob, _module_info_offset(blob) + 36)[0]
+    return _vaddr_offset(blob, entries) + 16 * index
+
+
+def _export_table_offset(blob: bytes, index: int) -> int:
+    """File offset of entry ``index``'s NID-and-address table."""
+    entry = _export_entry_offset(blob, index)
+    table = struct.unpack_from("<I", blob, entry + 12)[0]
+    return _vaddr_offset(blob, table)
+
+
+def _patch_entry_word(blob: bytes, index: int, offset: int, fmt: str, value: int) -> bytes:
+    """Copy ``blob`` with one PspLibStubEntry field replaced."""
+    image = bytearray(blob)
+    struct.pack_into(fmt, image, _stub_entry_offset(blob, index) + offset, value)
+    return bytes(image)
+
+
+class _RelativePointerImage:
+    """A synthetic mapped guest image whose import pointers are stored relative to its base.
+
+    The analyzer rebases every pointer below the load base, so the records here hold
+    image offsets while the read contract serves absolute addresses: the unrelocated
+    form a relocatable PRX has before the loader fixes it up.
+    """
+
+    def __init__(self, data: bytes, base: int = 0x08800000) -> None:
+        self.data = bytes(data)
+        self.base = base
+
+    def sec(self, name: str):
+        if name == ".rodata.sceModuleInfo":
+            return {"addr": self.base, "size": 52}
+        if name in (".sceStub.text", ".rodata.sceNid"):
+            return {"addr": self.base + 0x40, "size": 0}
+        return None
+
+    def read_at_vaddr(self, address: int, size: int):
+        start = address - self.base
+        if start < 0 or start + size > len(self.data):
+            return None
+        return self.data[start:start + size]
+
+    def read_mapped_span(self, address: int, size: int):
+        return self.read_at_vaddr(address, size)
+
+
+class _SectionImage:
+    """A mapped guest image that serves one named section verbatim."""
+
+    def __init__(self, data: bytes, name: str, offset: int, size: int,
+                 base: int = 0x08800000) -> None:
+        self.data = bytes(data)
+        self.base = base
+        self.name = name
+        self.offset = offset
+        self.size = size
+
+    def sec(self, name: str):
+        if name != self.name:
+            return None
+        return {"addr": self.base + self.offset, "size": self.size}
+
+    def read_at_vaddr(self, address: int, size: int):
+        start = address - self.base
+        if start < 0 or start + size > len(self.data):
+            return None
+        return self.data[start:start + size]
+
+    def read_mapped_span(self, address: int, size: int):
+        return self.read_at_vaddr(address, size)
+
+
+def _variable_image(
+    references: list[tuple[int, int]],
+    *,
+    size_words: int = 6,
+    libstub_words: int | None = None,
+    vstub_offset: int = 0x200,
+    name_pointer: int = 0x100,
+    num_variables: int = 1,
+) -> _RelativePointerImage:
+    """One variable import whose reference list is ``references`` as (relocation type, site offset)."""
+    entry, name, refs, nid = 0x40, 0x100, 0x300, 0x51000001
+    span = size_words if libstub_words is None else libstub_words
+    data = bytearray(0x10000)
+    struct.pack_into("<HH28sI4I", data, 0, 0, 0x0101, b"SynthVariables", 0x8000,
+                     0, 0, entry, entry + span * 4)
+    struct.pack_into("<IHHBBHII", data, entry, name_pointer, 0x0101, 0x0009,
+                     size_words, num_variables, 0, 0, 0)
+    struct.pack_into("<I", data, entry + 20, vstub_offset)
+    if vstub_offset:
+        struct.pack_into("<II", data, vstub_offset, refs, nid)
+    data[name:name + 15] = b"SynthVariables\0"
+    for index, (kind, offset) in enumerate(references):
+        struct.pack_into("<I", data, refs + 4 * index, (kind << 26) | (offset >> 2))
+        struct.pack_into("<I", data, offset, 0)
+    struct.pack_into("<I", data, refs + 4 * len(references), 0)
+    return _RelativePointerImage(bytes(data))
+
+
+class ReadContractPinTests(unittest.TestCase):
+    """The read contract at the edges of the 32-bit guest space and of a span."""
+
+    def test_a_one_byte_span_at_the_top_of_the_address_space_is_mapped(self) -> None:
+        class TopByteImage:
+            def read_at_vaddr(self, address: int, size: int) -> bytes | None:
+                return b"\0" if (address, size) == (0xFFFFFFFF, 1) else None
+
+        self.assertEqual(imports._read_mapped(TopByteImage(), 0xFFFFFFFF, 1), b"\0")
+
+    def test_a_zero_byte_span_is_mapped_and_reads_empty(self) -> None:
+        class EmptyImage:
+            def read_at_vaddr(self, address: int, size: int) -> bytes:
+                return b""
+
+        self.assertEqual(imports._read_mapped(EmptyImage(), 0x1000, 0), b"")
+
+    def test_a_negative_address_is_refused_before_the_image_is_asked(self) -> None:
+        class PermissiveImage:
+            def read_at_vaddr(self, address: int, size: int) -> bytes:
+                return bytes(size)
+
+        self.assertIsNone(imports._read_mapped(PermissiveImage(), -4, 4))
+
+    def test_an_over_long_read_is_unmapped(self) -> None:
+        class LongImage:
+            def read_at_vaddr(self, address: int, size: int) -> bytes:
+                return bytes(size + 4)
+
+        self.assertIsNone(imports._read_mapped(LongImage(), 0x1000, 4))
+
+    def test_the_image_span_contract_wins_over_a_start_only_reader(self) -> None:
+        class DisagreeingImage:
+            def read_at_vaddr(self, address: int, size: int) -> bytes:
+                return bytes(size)
+
+            def read_mapped_span(self, address: int, size: int) -> None:
+                return None
+
+        self.assertIsNone(imports._read_mapped(DisagreeingImage(), 0x1000, 4))
+
+    def test_the_last_guest_string_byte_is_readable(self) -> None:
+        class TopByteImage:
+            def read_at_vaddr(self, address: int, size: int) -> bytes | None:
+                return b"\0" if (address, size) == (0xFFFFFFFF, 1) else None
+
+        self.assertEqual(imports._read_guest_cstr(TopByteImage(), 0xFFFFFFFF, max_bytes=8), "")
+
+    def test_a_zero_max_bytes_budget_is_refused(self) -> None:
+        class ZeroFilledImage:
+            def read_at_vaddr(self, address: int, size: int) -> bytes:
+                return bytes(size)
+
+        with self.assertRaises(ValueError):
+            imports._read_guest_cstr(ZeroFilledImage(), 0x1000, max_bytes=0)
+
+    def test_a_pointer_at_or_above_the_base_is_already_absolute(self) -> None:
+        self.assertEqual(imports._rebase(0, BASE_VADDR), 0)
+        self.assertEqual(imports._rebase(0x40, BASE_VADDR), BASE_VADDR + 0x40)
+        self.assertEqual(imports._rebase(BASE_VADDR, BASE_VADDR), BASE_VADDR)
+        self.assertEqual(imports._rebase(BASE_VADDR + 8, BASE_VADDR), BASE_VADDR + 8)
+
+
+class LibraryNamePinTests(unittest.TestCase):
+    """Guest library names cross a trust boundary: bounded, deterministic, reversible."""
+
+    def test_a_name_of_exactly_128_bytes_is_accepted(self) -> None:
+        name = "L" * 128
+        blob = build_import_elf([(name, [0x22000001])])
+        self.assertEqual(list(imports.parse_imports(Elf(blob, base=0)).values()),
+                         [(name, 0x22000001)])
+
+    def test_a_name_of_129_bytes_is_refused(self) -> None:
+        blob = build_import_elf([("L" * 129, [0x22000001])])
+        with self.assertRaises(imports.ImportTableError) as raised:
+            imports.parse_imports(Elf(blob, base=0))
+        self.assertEqual(raised.exception.code, "ANALYZER_IMPORT_TABLE_INVALID")
+
+    def test_a_name_escapes_every_byte_outside_the_safe_alphabet(self) -> None:
+        blob = build_import_elf([("Synth*F\\le", [0x22000001])])
+        self.assertEqual(list(imports.parse_imports(Elf(blob, base=0)).values()),
+                         [("Synth%2AF%5Cle", 0x22000001)])
+
+    def test_a_dash_stays_unescaped(self) -> None:
+        blob = build_import_elf([("Synth-Alpha", [0x22000001])])
+        self.assertEqual(list(imports.parse_imports(Elf(blob, base=0)).values()),
+                         [("Synth-Alpha", 0x22000001)])
+
+    def test_the_decoder_is_the_encoder_inverse(self) -> None:
+        self.assertEqual(imports.decode_import_library_name("Synth%2D%2A%25"), b"Synth-*%")
+        self.assertEqual(imports.decode_import_library_name("plain_name"), b"plain_name")
+        self.assertEqual(imports.decode_import_library_name("caf\u00e9"), b"caf\xe9")
+
+
+class VariableImportPinTests(unittest.TestCase):
+    """Variable imports name their library, NID and every reference site the loader patches."""
+
+    def test_each_relocation_type_names_its_own_site(self) -> None:
+        image = _variable_image([(2, 0x8000), (5, 0x8004), (6, 0x8008)])
+        (imported,) = imports.variable_imports(image)
+        self.assertEqual((imported.library, imported.nid), ("SynthVariables", 0x51000001))
+        self.assertEqual(imported.references, (
+            ("word32", 0x08800000 + 0x8000),
+            ("hi16", 0x08800000 + 0x8004),
+            ("lo16", 0x08800000 + 0x8008),
+        ))
+
+    def test_the_reference_list_holds_4096_sites_and_refuses_4097(self) -> None:
+        (at_limit,) = imports.variable_imports(_variable_image([(2, 0x8000)] * 4096))
+        self.assertEqual(len(at_limit.references), 4096)
+        with self.assertRaises(imports.ImportTableError):
+            imports.variable_imports(_variable_image([(2, 0x8000)] * 4097))
+
+    def test_a_variable_stub_table_may_start_at_any_word(self) -> None:
+        (imported,) = imports.variable_imports(_variable_image([(2, 0x8000)], vstub_offset=0x204))
+        self.assertEqual(len(imported.references), 1)
+
+    def test_a_variable_entry_needs_six_words_and_a_stub_table_pointer(self) -> None:
+        with self.assertRaises(imports.ImportTableError) as short:
+            imports.variable_imports(_variable_image([(2, 0x8000)], size_words=5))
+        self.assertIn("variable-stub table", str(short.exception))
+        with self.assertRaises(imports.ImportTableError) as null:
+            imports.variable_imports(_variable_image([(2, 0x8000)], vstub_offset=0))
+        self.assertIn("misaligned", str(null.exception))
+
+    def test_a_variable_only_window_without_a_name_is_refused(self) -> None:
+        with self.assertRaises(imports.ImportTableError) as raised:
+            imports.variable_imports(_variable_image([(2, 0x8000)], name_pointer=0))
+        self.assertEqual(raised.exception.code, "ANALYZER_IMPORT_LIBRARY_NAME_UNMAPPED")
+
+    def test_a_variable_only_table_with_empty_sections_has_no_findings(self) -> None:
+        stubs, findings, tables = imports.function_import_model(_variable_image([(2, 0x8000)]))
+        self.assertEqual((stubs, findings), ({}, []))
+        self.assertEqual([(t.library, t.count) for t in tables], [("SynthVariables", 1)])
+
+
+class ExportTablePinTests(unittest.TestCase):
+    """Exports pair a NID with its own address and refuse a NID with two meanings."""
+
+    def test_variable_exports_pair_each_nid_with_its_own_address(self) -> None:
+        blob = build_module_elf([("SynthLib", 0, [0x1001, 0x3000], [0x2001, 0x3001])])
+        image = bytearray(blob)
+        # The fixture writes one address for every NID; give the two variables their own
+        # (the address run follows the four NIDs in the entry table).
+        table = _export_table_offset(blob, 0)
+        for position, address in ((6, 0x60), (7, 0x61)):
+            struct.pack_into("<I", image, table + 4 * position, address)
+        exports = imports.variable_exports(Elf(bytes(image), base=0))
+        self.assertEqual([(e.library, e.nid, e.address) for e in exports],
+                         [("SynthLib", 0x2001, 0x60), ("SynthLib", 0x3001, 0x61)])
+
+    def test_function_exports_are_sorted_by_nid(self) -> None:
+        blob = build_module_elf([("SynthLib", 0, [0x3000, 0x1001], [])])
+        exports = imports.function_exports(Elf(blob, base=0), {})
+        self.assertEqual([nid for nid, _address in exports], [0x1001, 0x3000])
+
+    def test_a_reexported_stub_is_left_out_only_for_the_same_nid(self) -> None:
+        blob = build_module_elf([("SynthLib", 0, [0x1001], [])])
+        ((nid, address),) = imports.function_exports(Elf(blob, base=0), {})
+        self.assertEqual(imports.function_exports(Elf(blob, base=0), {address: ("SynthLib", nid)}), ())
+        self.assertEqual(imports.function_exports(Elf(blob, base=0), {address: ("SynthLib", nid + 1)}),
+                         ((nid, address),))
+
+    def test_one_nid_exported_at_two_addresses_is_refused(self) -> None:
+        blob = build_module_elf([("SynthA", 0, [0x1001], []), ("SynthB", 0, [0x1001], [])])
+        image = bytearray(blob)
+        for index, address in ((0, 0x40), (1, 0x80)):
+            struct.pack_into("<I", image, _export_table_offset(blob, index) + 4, address)
+        with self.assertRaises(imports.ImportTableError) as raised:
+            imports.function_exports(Elf(bytes(image), base=0), {})
+        self.assertEqual(raised.exception.code, "ANALYZER_IMPORT_TABLE_INVALID")
+
+    def test_a_one_function_entry_table_is_read_in_full(self) -> None:
+        blob = build_module_elf([("SynthLib", 0, [0x1001], [])])
+        self.assertEqual(len(imports.function_exports(Elf(blob, base=0), {})), 1)
+
+    def test_a_record_shorter_than_its_header_ends_the_export_table(self) -> None:
+        # A record that declares three words ends the table; the bytes that a longer walk
+        # would read as a valid record after it must never become exports.
+        base, offset, table = 0x08800000, 0x100, 0x340
+        data = bytearray(0x1000)
+        struct.pack_into("<IHHBBHI", data, offset, 0, 0x0101, 0, 3, 0, 0, 0)
+        struct.pack_into("<IHHBBHI", data, offset + 12, base + 0x300, 0x0101, 0, 4, 0, 1,
+                         base + table)
+        data[0x300:0x309] = b"SynthLib\0"
+        struct.pack_into("<II", data, table, 0x1001, 0x40)
+        image = _SectionImage(bytes(data), ".lib.ent", offset, 40)
+        self.assertEqual(imports.function_exports(image, {}), ())
+
+    def test_a_variable_only_library_still_exports_its_variables(self) -> None:
+        blob = build_module_elf([("SynthVars", 0, [], [0x2001])])
+        objects = imports.variable_exports(Elf(blob, base=0))
+        self.assertEqual([(e.library, e.nid) for e in objects], [("SynthVars", 0x2001)])
+
+
+class ImportEntryPinTests(unittest.TestCase):
+    """PspLibStubEntry bounds and the named boundary a wrapping window reads as."""
+
+    def test_entry_size_bounds_are_five_to_thirty_two_words(self) -> None:
+        too_long = _variable_image([(2, 0x8000)], size_words=33, libstub_words=33)
+        with self.assertRaises(imports.ImportTableError) as raised:
+            imports.variable_imports(too_long)
+        self.assertIn("outside [5, 32]", str(raised.exception))
+
+        too_short = _variable_image([(2, 0x8000)], size_words=4, libstub_words=5)
+        with self.assertRaises(imports.ImportTableError) as undersized:
+            imports.variable_imports(too_short)
+        self.assertIn("outside [5, 32]", str(undersized.exception))
+
+    def test_a_one_function_window_must_name_its_nid_table(self) -> None:
+        blob = build_import_elf([("SynthAlpha", [0x22000001])])
+        blob = _patch_entry_word(blob, 0, 12, "<I", 0)
+        with self.assertRaises(imports.ImportTableError) as raised:
+            imports.parse_imports(Elf(blob, base=0))
+        self.assertEqual(raised.exception.code, "ANALYZER_IMPORT_NID_TABLE_MISSING")
+
+    def test_a_wrapping_stub_span_reads_as_address_arithmetic(self) -> None:
+        blob = build_import_elf([("SynthAlpha", [0x22000001])])
+        blob = _patch_entry_word(blob, 0, 16, "<I", 0xFFFFFFF8)
+        with self.assertRaises(imports.ImportTableError) as raised:
+            imports.parse_imports(Elf(blob, base=0))
+        self.assertIn("address arithmetic", str(raised.exception))
+
+
+class CliBoundaryPinTests(unittest.TestCase):
+    """The analyzer CLI's argument, base and output boundaries."""
+
+    @staticmethod
+    def _fixture(tmp: str) -> Path:
+        path = Path(tmp) / "fixture.elf"
+        path.write_bytes(build_import_elf([("SynthAlpha", [0x22000001])]))
+        return path
+
+    def test_a_bare_hexadecimal_base_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="imports-cli-") as tmp:
+            path = self._fixture(tmp)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = imports.main(["imports.py", str(path), "08804000"])
+            self.assertEqual(rc, 0)
+            self.assertIn("1 stubs across 1 libraries", out.getvalue())
+
+    def test_the_load_base_still_maps_an_absolute_fixture(self) -> None:
+        blob = build_import_elf(PRIMARY)
+        self.assertEqual(imports.parse_imports(Elf(blob, base=BASE_VADDR)),
+                         imports.parse_imports(Elf(blob, base=0)))
+
+    def test_an_unknown_toml_spelling_is_not_a_toml_option(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(imports.main(["imports.py", "--tomlfoo"]), 2)
+
+    def test_env_elf_takes_exactly_one_positional(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="imports-cli-") as tmp:
+            path = self._fixture(tmp)
+            with unittest.mock.patch.dict(os.environ, {"GAME_ELF": str(path)}):
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    rc = imports.main(["imports.py", "--env-elf", "0x0", "extra"])
+                self.assertEqual(rc, 2)
+                self.assertIn("exactly one positional", err.getvalue())
+
+    def test_an_empty_toml_path_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="imports-cli-") as tmp:
+            path = self._fixture(tmp)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = imports.main(["imports.py", str(path), "0x0", "--toml="])
+            self.assertEqual(rc, 0)
+            self.assertNotIn("wrote", out.getvalue())
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["fixture.elf"])
+
+    def test_a_named_boundary_renders_an_empty_subject(self) -> None:
+        exc = imports.ImportTableError("ANALYZER_IMPORT_TABLE_INVALID", "bad table")
+        self.assertEqual(exc.format_boundary("SynthLib"),
+                         "ANALYZER_IMPORT_TABLE_INVALID: SynthLib: bad table")
+        self.assertEqual(exc.format_boundary(), "ANALYZER_IMPORT_TABLE_INVALID: bad table")
+        self.assertEqual(exc.format_boundary(""), "ANALYZER_IMPORT_TABLE_INVALID: : bad table")
 
 
 if __name__ == "__main__":

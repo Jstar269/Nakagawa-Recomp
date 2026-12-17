@@ -153,8 +153,9 @@ class RedactionTests(unittest.TestCase):
                 self.assertEqual(rb._newest([vanished, present]), [present])
 
     def test_unrelated_text_is_unchanged(self) -> None:
+        # A drive path is a local path, so it is replaced (#4327); the other lines stay.
         text = "[PLAYER] boot ok\nD:/Games/psp/game.iso\n/opt/nakagawa/bin\n"
-        self.assertEqual(rb.redact_text(text, IDENTITY), text)
+        self.assertEqual(rb.redact_text(text, IDENTITY), "[PLAYER] boot ok\n<path>\n/opt/nakagawa/bin\n")
 
     def test_environment_identity_reads_the_account(self) -> None:
         env = {"USERPROFILE": f"C:\\{USERS}\\Zed", "HOME": f"/{HOMEDIR}/zed", "USERNAME": "Zed", "USER": "zed",
@@ -164,6 +165,77 @@ class RedactionTests(unittest.TestCase):
         self.assertIn(f"C:\\{USERS}\\Zed", identity.home_dirs)
         self.assertIn("Zed", identity.user_names)
         self.assertIn("ZED-PC", identity.host_names)
+
+    def test_environment_identity_uses_homedrive_and_homepath(self) -> None:
+        """HOMEDRIVE+HOMEPATH must be collected so Windows shells without USERPROFILE still redact."""
+        env = {"HOMEDRIVE": "Z:", "HOMEPATH": f"\\{USERS}\\DriveUser"}
+        with mock.patch.dict(os.environ, env, clear=False):
+            identity = rb.Identity.from_environment()
+        self.assertIn(f"Z:\\{USERS}\\DriveUser", identity.home_dirs)
+
+    def test_short_home_dir_is_not_redacted_and_windows_drive_is_case_insensitive(self) -> None:
+        """Too-short paths must not corrupt logs, while custom Windows drives must match any case."""
+        identity = rb.Identity(home_dirs=("/a", "D:\\Profiles\\exampleuser"))
+        self.assertEqual(rb.redact_text("flag /a/b stays", identity), "flag /a/b stays")
+        self.assertEqual(rb.redact_text("d:\\profiles\\EXAMPLEUSER\\games", identity), "~\\games")
+
+    def test_short_names_redact_beside_underscores_and_longest_values_win(self) -> None:
+        """Two-char names redact beside underscores, and longer homes/names win over shorter prefixes."""
+        identity = rb.Identity(
+            home_dirs=("D:\\Profiles\\al", "D:\\Profiles\\al\\work"),
+            user_names=("al", "al-smith"),
+        )
+        self.assertEqual(rb.redact_text("D:\\Profiles\\al\\work\\log.txt", identity), "~\\log.txt")
+        self.assertEqual(rb.redact_text("user al-smith and al_run", identity), "user <user> and <user>_run")
+
+    def test_scrub_json_recurses_into_lists_of_objects(self) -> None:
+        """Sensitive keys nested inside JSON arrays must be scrubbed like top-level keys."""
+        marker = "SYNTHETIC-" + "LIST-SECRET"
+        scrubbed = rb._scrub_json({"accounts": [{"name": "ok", "password": marker}]})
+        self.assertEqual(scrubbed, {"accounts": [{"name": "ok", "password": "<removed>"}]})
+        self.assertNotIn(marker, json.dumps(scrubbed))
+
+
+class OutsideProfilePathTests(unittest.TestCase):
+    """A path outside the profile folder (a drive, a UNC share, a WSL drive mount) is replaced by
+    ``<path>`` to the end of its line, as a profile folder is; other text stays (#4327)."""
+
+    def test_drive_unc_and_mount_paths_are_replaced(self) -> None:
+        cases = {
+            "D:\\Games\\SyntheticTitle\\EBOOT.PBP": "<path>",
+            "D:/Games/SyntheticTitle/EBOOT.PBP": "<path>",
+            "d:\\\\Games\\\\SyntheticTitle\\\\x": "<path>",                 # JSON-escaped
+            "\\\\\\\\NASBOX\\\\media\\\\games": "<path>",                  # JSON-escaped UNC share
+            "\\\\NASBOX\\media\\games\\x.iso": "<path>",
+            "\\\\?\\D:\\Games\\x": "<path>",
+            "file:///D:/Games/x": "<path>",
+            "/mnt/d/Games/SyntheticTitle/x": "<path>",
+            "step 3 ok: D:\\Games\\x, then done": "step 3 ok: <path>, then done",
+            "[Errno 2] No such file or directory: 'D:\\Games\\x.py'":
+                "[Errno 2] No such file or directory: '<path>'",
+            "D:\\Program Files (x86)\\Games\\x": "<path>",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(rb.redact_text(text, rb.Identity()), expected)
+
+    def test_a_posix_home_of_another_account_is_a_home_folder(self) -> None:
+        out = rb.redact_text(f"/{HOMEDIR}/otheruser/games/x and /{USERS}/otheruser/y", IDENTITY)
+        self.assertEqual(out, "~/games/x and ~/y")
+        self.assertNotIn("otheruser", out)
+
+    def test_other_text_and_the_disc_id_stay_readable(self) -> None:
+        keep = [
+            "nk_doctor printed nothing (exit 1): ModuleNotFoundError: No module named 'nk_core'",
+            "disc ULUS10591 region NA, 2.5/3 frames at 60 fps",
+            "src/player/main.c:2389 and tools/nk_cli.py:4991",
+            "time 12:30:44, a note: ok, a/b and /usr/lib/x",
+            "https://example.invalid/page and file:/x",
+            f"C:\\{USERS}\\Public\\Documents",          # a generic profile folder keeps its shape
+        ]
+        for text in keep:
+            with self.subTest(text=text):
+                self.assertEqual(rb.redact_text(text, IDENTITY), text)
 
 
 class ExclusionTests(unittest.TestCase):
@@ -189,6 +261,20 @@ class ExclusionTests(unittest.TestCase):
     def test_binary_renamed_to_text_is_not_text(self) -> None:
         self.assertFalse(rb.looks_like_text(b"~PSP\x00\x01\x02" + bytes(range(256))))
         self.assertTrue(rb.looks_like_text("plain log line\nwith é\r\n".encode("utf-8")))
+
+    def test_empty_path_and_firmware_elf_and_secure_install_are_refused(self) -> None:
+        """Empty paths, firmware flash0 folders, .elf files and secure_install names must be refused."""
+        for name in ("", "///", "flash0/font/ltn0.txt", "boot.elf", "secure_install_info.txt"):
+            with self.subTest(name=name):
+                self.assertIsNotNone(rb.exclusion_reason(name))
+
+    def test_looks_like_text_guards_nul_control_ratio_and_empty_files(self) -> None:
+        """Empty files are valid text; a single NUL byte or >1% control bytes must be rejected."""
+        self.assertTrue(rb.looks_like_text(b""))
+        # Single NUL in a long otherwise-ASCII buffer (<1% control bytes) must still be refused.
+        self.assertFalse(rb.looks_like_text(b"a" * 500 + b"\x00" + b"b" * 500))
+        # >1% non-whitespace control bytes with no NUL must also be refused.
+        self.assertFalse(rb.looks_like_text(b"a" * 90 + b"\x07" * 5))
 
 
 class Fixture:
@@ -227,7 +313,9 @@ class Fixture:
         (self.data / "titles" / "TEST00001" / "decrypted" / "boot.bin").write_bytes(b"GAME-MARKER")
         (self.data / "discs").mkdir()
         (self.data / "discs" / "TEST00001.iso").write_bytes(b"GAME-MARKER")
-        (self.data / "packages" / "TEST00001-authentic").mkdir(parents=True)
+        self.package = self.data / "packages" / "TEST00001" / "package.json"
+        self.package.parent.mkdir(parents=True)
+        self.package.write_text("{}", encoding="utf-8")
         (self.logs / "flight-recorder.json").write_text(json.dumps({
             "schema": 7, "reason": "fault", "build": f"{home}\\build", "events": [{"pc": 1}] * 500,
             "memory": {"0x1000": "MEMORY-MARKER"}}), encoding="utf-8")
@@ -326,11 +414,90 @@ class BundleTests(unittest.TestCase):
         with self.written(plan) as archive:
             self.assertEqual({i.filename: i.file_size for i in archive.infolist()}, preview)
 
+    def test_about_dates_logs_in_utc_and_flags_only_game_logs_older_than_the_package(self) -> None:
+        stamp = int(NOW.timestamp())
+        for name, seconds in (("game-TEST00001-last.txt", 10), ("game-TEST00001-prev.txt", 70),
+                              ("player-output.txt", 80), ("developer-log.txt", 90)):
+            os.utime(self.fx.logs / name, (stamp, stamp - seconds))
+        for age in (5, 10, 20):
+            with self.subTest(package_age=age):
+                os.utime(self.fx.package, (stamp, stamp - age))
+                with self.written(build(self.fx.inputs())) as archive:
+                    about = archive.read("about.txt").decode()
+                self.assertIn("Made: 2026-11-02 12:30:44Z", about)
+                last = next(line for line in about.splitlines() if "game-TEST00001-last.txt" in line)
+                self.assertIn("last written 2026-11-02 12:30:34Z", last)
+                self.assertEqual("older than the package" in last, age < 10)
+                self.assertRegex(about, r"game-TEST00001-prev.txt .*last written 2026-11-02 12:29:34Z"
+                                        r".*older than the package")
+                self.assertRegex(about, r"player-output.txt .*last written 2026-11-02 12:29:24Z")
+                self.assertRegex(about, r"developer-log.txt .*last written 2026-11-02 12:29:14Z")
+                self.assertEqual(about.count("older than the package"), 2 if age < 10 else 1)
+
+    def test_about_does_not_infer_age_from_a_directory_or_another_title(self) -> None:
+        self.fx.package.unlink()
+        for suffix in ("0", "-backup", "0-enhanced-fast", "-enhanced-", "-enhanced-.bad",
+                       "-enhanced-a+a", "-enhanced-a+b+c", "-enhanced-" + "a" * 65):
+            other = self.fx.package.parent.with_name("TEST00001" + suffix)
+            other.mkdir()
+            (other / "package.json").touch()
+        os.utime(self.fx.logs / "game-TEST00001-last.txt", (1, 1))
+        with self.written(build(self.fx.inputs())) as archive:
+            about = archive.read("about.txt").decode()
+        self.assertIn("package not built", about)
+        self.assertNotIn("older than the package", about)
+
+    def test_about_compares_game_logs_with_every_installed_variant(self) -> None:
+        def about() -> str:
+            with self.written(build(self.fx.inputs())) as archive:
+                text = archive.read("about.txt").decode()
+            self.assertIn("package built", text)
+            return next(line for line in text.splitlines() if "game-TEST00001-last.txt" in line)
+
+        os.utime(self.fx.logs / "game-TEST00001-last.txt", (80, 80))
+        self.fx.package.unlink()
+        for variant in ("fast", "fast+hook"):
+            with self.subTest(variant=variant):
+                folder = self.fx.package.parent.with_name("TEST00001-enhanced-" + variant)
+                folder.mkdir()
+                enhanced = folder / "package.json"
+                enhanced.touch()
+                os.utime(enhanced, (100, 100))
+                self.assertIn("older than the package", about())
+                self.fx.package.touch()
+                os.utime(self.fx.package, (60, 60))
+                self.assertNotIn("older than", about())
+                os.utime(self.fx.package, (100, 100))
+                self.assertIn("older than all installed packages", about())
+                os.utime(enhanced, (60, 60))
+                self.assertNotIn("older than", about())
+                enhanced.unlink()
+                self.fx.package.unlink()
+
+    def test_about_skips_age_if_one_package_time_is_unavailable(self) -> None:
+        folder = self.fx.package.parent.with_name("TEST00001-enhanced-fast")
+        folder.mkdir()
+        os.utime(self.fx.logs / "game-TEST00001-last.txt", (80, 80))
+        original = Path.stat
+
+        def unavailable(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if path == folder / "package.json":
+                raise PermissionError()
+            return original(path, follow_symlinks=follow_symlinks)
+
+        with mock.patch.object(Path, "stat", unavailable), self.written(build(self.fx.inputs())) as archive:
+            about = archive.read("about.txt").decode()
+        self.assertIn("package built", about)
+        self.assertNotIn("older than", about)
+
     def test_without_a_title_the_newest_runtime_logs_are_taken(self) -> None:
         os.utime(self.fx.logs / "game-TEST00001-last.txt", (1, 1))
         plan = build(self.fx.inputs(title_id="", title_name=""))
         names = {e.arcname for e in plan.entries}
         self.assertIn("logs/game-TEST00002-last.txt", names)
+        about = next(e.data for e in plan.entries if e.arcname == "about.txt")
+        self.assertIn(b"last written 1970-01-01 00:00:01Z", about)
+        self.assertNotIn(b"older than the package", about)
         self.assertEqual(plan.archive_name, "20261102T123044Z-launcher.zip")
 
     def test_settings_that_are_not_json_are_left_out(self) -> None:
@@ -357,6 +524,89 @@ class BundleTests(unittest.TestCase):
         plan = build(self.fx.inputs())
         self.assertNotIn("logs/game-TEST00001-prev.txt", {e.arcname for e in plan.entries})
         self.assertIn(("logs/game-TEST00001-prev.txt", "is not plain text"), plan.skipped)
+
+    def test_utf16_logs_are_included_as_redacted_utf8(self) -> None:
+        label = "logs/player-output.txt"
+        text = f"boot {WIN_HOME}{BS}data\r\nuser {USER} on {HOST}; caf\u00e9\r\n"
+        expected = f"boot ~{BS}data\r\nuser <user> on <host>; caf\u00e9\r\n"
+        for encoding, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+            with self.subTest(encoding=encoding):
+                (self.fx.logs / "player-output.txt").write_bytes(bom + text.encode(encoding))
+                plan = build(self.fx.inputs())
+                self.assertNotIn(label, {name for name, _ in plan.skipped})
+                with self.written(plan) as archive:
+                    self.assertIn(label, archive.namelist())
+                    self.assertEqual(archive.read(label), expected.encode("utf-8"))
+
+    def test_utf16_settings_are_scrubbed_after_decoding(self) -> None:
+        text = json.dumps({"library_dir": f"{WIN_HOME}\\Games", "volume": 5,
+                           "nickname": "Synthetic Bom User", "update_token": "SYNTHETIC-TOKEN"})
+        for encoding, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+            with self.subTest(encoding=encoding):
+                (self.fx.config / "settings.json").write_bytes(bom + text.encode(encoding))
+                plan = build(self.fx.inputs())
+                entries = {e.arcname: e.data for e in plan.entries}
+                self.assertIn("settings/settings.json", entries)
+                self.assertEqual(json.loads(entries["settings/settings.json"]), {
+                    "library_dir": "~\\Games", "volume": 5, "nickname": "<removed>",
+                    "update_token": "<removed>",
+                })
+
+    def test_utf16_logs_keep_aligned_tails_and_original_byte_counts(self) -> None:
+        # These characters also contain newline bytes at non-code-unit boundaries.
+        symbols = "\u0a41\u0100\u4100\u0a01"
+        cases = ("".join(f"line {i:04d} {symbols}\r\n" for i in range(40)), symbols * 40)
+        for encoding, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+            for text in cases:
+                with self.subTest(encoding=encoding, lines="\n" in text):
+                    raw = bom + text.encode(encoding)
+                    (self.fx.logs / "player-output.txt").write_bytes(raw)
+                    with mock.patch.object(rb, "MAX_LOG_BYTES", 193), \
+                            mock.patch.object(rb, "_LOG_TAIL_MARGIN", 8):
+                        plan = build(self.fx.inputs())
+                    entries = {e.arcname: e for e in plan.entries}
+                    self.assertIn("logs/player-output.txt", entries)
+                    entry = entries["logs/player-output.txt"]
+                    header, body = entry.data.decode("utf-8").split("\n", 1)
+                    retained = body.encode(encoding)
+                    cut = len(raw) - len(retained)
+                    self.assertLessEqual(len(retained), 193)
+                    self.assertTrue(text.endswith(body))
+                    self.assertTrue(body)
+                    self.assertEqual(header, f"[{cut} earlier bytes left out]")
+                    self.assertEqual(entry.note, f"first {cut} bytes left out")
+                    if "\n" in text:
+                        self.assertTrue(body.startswith("line "))
+                        self.assertTrue(body.endswith(f"line 0039 {symbols}\r\n"))
+                    else:
+                        self.assertEqual(body, text[-96:])
+
+    def test_utf16_tail_keeps_whole_surrogate_pairs(self) -> None:
+        label = "logs/player-output.txt"
+        text = "x" * 16 + "\U0001f642AB"
+        for encoding, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+            raw = bom + text.encode(encoding)
+            (self.fx.logs / "player-output.txt").write_bytes(raw)
+            for limit, expected in ((6, "AB"), (8, "\U0001f642AB")):
+                with self.subTest(encoding=encoding, limit=limit), \
+                        mock.patch.object(rb, "MAX_LOG_BYTES", limit), \
+                        mock.patch.object(rb, "_LOG_TAIL_MARGIN", 8):
+                    plan = build(self.fx.inputs())
+                    cut = len(raw) - len(expected.encode(encoding))
+                    with self.written(plan) as archive:
+                        self.assertEqual(archive.read(label).decode(), f"[{cut} earlier bytes left out]\n{expected}")
+
+    def test_utf16_marker_does_not_admit_binary_controls(self) -> None:
+        for encoding, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+            cases = (bom + "log\x00payload".encode(encoding),
+                     bom + ("line" + "\x07" * 5).encode(encoding),
+                     "unmarked log\r\n".encode(encoding))
+            for raw in cases:
+                with self.subTest(encoding=encoding, raw=raw):
+                    (self.fx.logs / "player-output.txt").write_bytes(raw)
+                    plan = build(self.fx.inputs())
+                    self.assertNotIn("logs/player-output.txt", {e.arcname for e in plan.entries})
+                    self.assertIn(("logs/player-output.txt", "is not plain text"), plan.skipped)
 
     def test_long_log_keeps_its_tail_from_a_whole_line(self) -> None:
         lines = "".join(f"line {i:07d}\n" for i in range(300000))
@@ -414,6 +664,331 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(rb.resolve_layout(self.fx.data)[0], self.fx.data / "logs")  # --user-data-root layout
         given = self.base / "somewhere"
         self.assertEqual(rb.resolve_layout(self.fx.data, given, given)[0], given)
+
+    def test_without_a_title_runtime_logs_are_capped_at_two_newest(self) -> None:
+        """Without a title, the bundle must include the two newest runtime logs and drop older ones."""
+        (self.fx.logs / "game-TEST00003-last.txt").write_text("third title\n", encoding="utf-8")
+        os.utime(self.fx.logs / "game-TEST00001-last.txt", (10, 10))
+        os.utime(self.fx.logs / "game-TEST00002-last.txt", (20, 20))
+        os.utime(self.fx.logs / "game-TEST00003-last.txt", (30, 30))
+        plan = build(self.fx.inputs(title_id="", title_name=""))
+        names = {e.arcname for e in plan.entries}
+        self.assertIn("logs/game-TEST00003-last.txt", names)
+        self.assertIn("logs/game-TEST00002-last.txt", names)
+        self.assertNotIn("logs/game-TEST00001-last.txt", names)
+
+    def test_utf8_bom_settings_file_parses_and_redacts_cleanly(self) -> None:
+        """A UTF-8 BOM in settings.json must be stripped so valid JSON is scrubbed instead of left out."""
+        raw = json.dumps({"volume": 5, "nickname": "Synthetic Bom User"}).encode("utf-8")
+        (self.fx.config / "settings.json").write_bytes(b"\xef\xbb\xbf" + raw)
+        plan = build(self.fx.inputs())
+        entry = next(e for e in plan.entries if e.arcname == "settings/settings.json")
+        parsed = json.loads(entry.data.decode("utf-8"))
+        self.assertEqual(parsed["volume"], 5)
+        self.assertEqual(parsed["nickname"], "<removed>")
+
+    def test_tail_keeps_exact_limit_and_handles_newline_free_logs_and_reports_total_cut(self) -> None:
+        """Exact-limit logs stay intact, newline-free tails keep bytes, and total omitted bytes include seek."""
+        exact = b"line1\nline2\n"
+        self.assertEqual(rb._tail(exact, len(exact)), (exact, 0))
+        no_nl = b"x" * 20
+        self.assertEqual(rb._tail(no_nl, 8), (b"x" * 8, 12))
+        lines = "".join(f"line {i:07d}\n" for i in range(300000)).encode("utf-8")
+        (self.fx.logs / "player-output.txt").write_bytes(lines)
+        plan = build(self.fx.inputs())
+        entry = next(e for e in plan.entries if e.arcname == "logs/player-output.txt")
+        header, body = entry.data.decode("utf-8").split("\n", 1)
+        reported_cut = int(header.split()[0].lstrip("["))
+        self.assertEqual(reported_cut, len(lines) - len(body.encode("utf-8")))
+
+    def test_preview_includes_entry_notes(self) -> None:
+        """The launcher preview must surface per-file notes so users see trimmed or summarised scope."""
+        plan = build(self.fx.inputs())
+        notes = {item["name"]: item["note"] for item in plan.preview()}
+        self.assertEqual(notes["flight-recorder-summary.json"], "scalar fields and sizes only")
+
+    def test_resolve_layout_picks_config_dir_inside_root_or_explicit(self) -> None:
+        """resolve_layout must honour <user_data_root>/config and an explicit config_dir argument."""
+        (self.fx.data / "config").mkdir()
+        self.assertEqual(rb.resolve_layout(self.fx.data)[1], self.fx.data / "config")
+        given = self.base / "custom-config"
+        self.assertEqual(rb.resolve_layout(self.fx.data, config_dir=given)[1], given)
+
+    def test_overlong_title_id_is_refused_and_title_id_names_archive_without_title_name(self) -> None:
+        """Title IDs over 32 characters are refused, and a valid title ID names the archive when title_name is empty."""
+        with self.assertRaises(rb.ReportError):
+            build(self.fx.inputs(title_id="A" * 33))
+        plan = build(self.fx.inputs(title_id="TEST00001", title_name=""))
+        self.assertEqual(plan.archive_name, "20261102T123044Z-test00001.zip")
+
+    def test_unreadable_log_is_recorded_in_skipped(self) -> None:
+        """An OSError reading an allow-listed file must record it in plan.skipped instead of aborting."""
+        plan = rb.BundlePlan("synthetic.zip")
+        missing = self.fx.logs / "does-not-exist.txt"
+        entry = rb._read_allowed(missing, rb.MAX_LOG_BYTES, plan, "logs/does-not-exist.txt", IDENTITY)
+        self.assertIsNone(entry)
+        self.assertEqual(len(plan.skipped), 1)
+        self.assertEqual(plan.skipped[0][0], "logs/does-not-exist.txt")
+        self.assertIn("could not be read", plan.skipped[0][1])
+
+    def test_flight_recorder_summary_scrubs_secrets_and_notes_non_object_json(self) -> None:
+        """Flight-recorder summaries must scrub sensitive scalar keys and note non-object JSON files."""
+        secret_rec = self.fx.logs / "rec-secret.json"
+        secret_rec.write_text(json.dumps({"api_key": "SYNTHETIC-API-KEY", "ok": 1}), encoding="utf-8")
+        scrubbed = json.loads(rb.flight_recorder_summary(secret_rec, IDENTITY))
+        self.assertEqual(scrubbed["api_key"], "<removed>")
+        list_rec = self.fx.logs / "rec-list.json"
+        list_rec.write_text("[1, 2, 3]", encoding="utf-8")
+        noted = json.loads(rb.flight_recorder_summary(list_rec, IDENTITY))
+        self.assertEqual(noted["note"], "the file is not a JSON object")
+
+    def test_flight_recorder_excluded_name_and_corrupt_json_are_skipped(self) -> None:
+        """A flight recorder matching an exclusion rule or containing invalid JSON must be skipped."""
+        bad_name = self.fx.logs / "secret-recorder.json"
+        bad_name.write_text('{"schema": 1}', encoding="utf-8")
+        plan_excl = build(self.fx.inputs(flight_recorder=bad_name))
+        self.assertNotIn("flight-recorder-summary.json", {e.arcname for e in plan_excl.entries})
+        self.assertTrue(any(label == "flight-recorder summary" for label, _ in plan_excl.skipped))
+
+        corrupt = self.fx.logs / "flight-recorder-bad.json"
+        corrupt.write_text("{not valid json", encoding="utf-8")
+        plan_bad = build(self.fx.inputs(flight_recorder=corrupt))
+        self.assertNotIn("flight-recorder-summary.json", {e.arcname for e in plan_bad.entries})
+        self.assertTrue(any(label == "flight-recorder summary" and "could not be summarised" in why
+                            for label, why in plan_bad.skipped))
+
+    def test_settings_files_ignores_directories_ending_in_json(self) -> None:
+        """Subdirectories named *.json in config_dir must be ignored rather than treated as settings files."""
+        (self.fx.config / "subdir.json").mkdir()
+        found = rb.settings_files(self.fx.config)
+        self.assertNotIn(self.fx.config / "subdir.json", found)
+
+    def test_run_doctor_handles_missing_script_and_empty_output(self) -> None:
+        """run_doctor must report a clear message when nk_doctor.py is missing or prints nothing."""
+        empty_root = self.base / "no-doctor-root"
+        empty_root.mkdir()
+        self.assertIn("not installed", rb.run_doctor(empty_root))
+        silent_root = self.base / "silent-doctor-root"
+        (silent_root / "tools").mkdir(parents=True)
+        (silent_root / "tools" / "nk_doctor.py").write_text("import sys\nsys.exit(3)\n", encoding="utf-8")
+        self.assertEqual(rb.run_doctor(silent_root), "nk_doctor printed nothing (exit 3).")
+
+    def test_about_handles_missing_ram_multiple_gpus_and_no_title_package_state(self) -> None:
+        """about.txt must handle unknown RAM, list secondary GPUs, and report no title chosen when title_id is empty."""
+        plan = rb.build_plan(
+            self.fx.inputs(title_id="", title_name=""),
+            IDENTITY,
+            ROOT,
+            now=NOW,
+            doctor=no_doctor,
+            gpu=lambda: ["Primary GPU | driver 1.0", "Secondary GPU | driver 2.0"],
+            memory=lambda: None,
+        )
+        about = next(e for e in plan.entries if e.arcname == "about.txt").data.decode("utf-8")
+        self.assertIn("RAM: unknown", about)
+        self.assertIn("Primary GPU | driver 1.0", about)
+        self.assertIn("Secondary GPU | driver 2.0", about)
+        self.assertIn("Package state: no title chosen", about)
+
+    def test_doctor_and_about_outputs_are_redacted(self) -> None:
+        """Identity strings in nk_doctor.txt and about.txt must be redacted before entering the bundle."""
+        plan = rb.build_plan(
+            self.fx.inputs(title_name=f"Title for {USER}"),
+            IDENTITY,
+            ROOT,
+            now=NOW,
+            doctor=lambda _r: f"doctor path {WIN_HOME}\\bin on {HOST}",
+            gpu=lambda: [f"GPU on {HOST}"],
+            memory=lambda: None,
+        )
+        doctor_out = next(e for e in plan.entries if e.arcname == "nk_doctor.txt").data.decode("utf-8")
+        about_out = next(e for e in plan.entries if e.arcname == "about.txt").data.decode("utf-8")
+        self.assertIn("~\\bin", doctor_out)
+        self.assertIn("<host>", doctor_out)
+        self.assertNotIn(USER.lower(), doctor_out.lower())
+        self.assertIn("Title name: Title for <user>", about_out)
+        self.assertIn("GPU on <host>", about_out)
+        self.assertNotIn(HOST.lower(), about_out.lower())
+
+    def test_doctor_output_drive_and_unc_paths_never_reach_nk_doctor_txt(self) -> None:
+        """A drive or UNC path in what nk_doctor prints (#4327) is replaced in nk_doctor.txt."""
+        doctor_text = ('{"checks": [{"name": "toolchain", "detail": "D:\\\\Games\\\\SyntheticTitle\\\\x.iso"}],'
+                       ' "share": "\\\\\\\\NASBOX\\\\media"}')
+        plan = rb.build_plan(
+            self.fx.inputs(), IDENTITY, ROOT, now=NOW,
+            doctor=lambda _r: doctor_text, gpu=lambda: ["GPU"], memory=lambda: None,
+        )
+        doctor_out = next(e for e in plan.entries if e.arcname == "nk_doctor.txt").data.decode("utf-8")
+        for needle in ("syntheticTitle", "nasbox", "games"):
+            self.assertNotIn(needle.lower(), doctor_out.lower())
+        self.assertIn('"detail": "<path>"', doctor_out)
+        self.assertIn('"share": "<path>"', doctor_out)
+        self.assertIn('"name": "toolchain"', doctor_out)
+
+    def test_doctor_zip_redacts_a_path_after_public_documents(self) -> None:
+        public = f"C:\\{USERS}\\Public\\Documents"
+        for private in (r"D:\SyntheticDrive\game.iso", "\\\\SYNTHETIC-NAS\\media\\game.iso"):
+            with self.subTest(private=private):
+                plan = rb.build_plan(
+                    self.fx.inputs(), IDENTITY, ROOT, now=NOW,
+                    doctor=lambda _r, private=private: f"Checked {public} then {private}",
+                    gpu=lambda: [], memory=lambda: None,
+                )
+                with self.written(plan) as archive:
+                    doctor_out = archive.read("nk_doctor.txt").decode("utf-8")
+                self.assertEqual(doctor_out, f"Checked {public} then <path>\n")
+
+    def test_doctor_zip_redacts_share_after_json_escaped_newline(self) -> None:
+        for separator in ("\n", "\r", "\t"):
+            with self.subTest(separator=repr(separator)):
+                detail = "Toolchain found" + separator + BS * 2 + "SYNTHETIC-NAS" + BS + "media" + BS + "game.iso"
+                doctor_text = json.dumps({"checks": [{"name": "toolchain", "detail": detail}]})
+                plan = rb.build_plan(
+                    self.fx.inputs(), IDENTITY, ROOT, now=NOW,
+                    doctor=lambda _r, text=doctor_text: text, gpu=lambda: [], memory=lambda: None,
+                )
+                with self.written(plan) as archive:
+                    doctor_out = archive.read("nk_doctor.txt").decode("utf-8")
+                self.assertEqual(json.loads(doctor_out)["checks"][0],
+                                 {"name": "toolchain", "detail": "Toolchain found" + separator + "<path>"})
+                for marker in ("SYNTHETIC-NAS", "media", "game.iso"):
+                    self.assertNotIn(marker, doctor_out)
+
+    def test_doctor_zip_redacts_the_last_wsl_drive_letter(self) -> None:
+        plan = rb.build_plan(
+            self.fx.inputs(), IDENTITY, ROOT, now=NOW,
+            doctor=lambda _r: "Checked /mnt/z/SyntheticMount/game.iso",
+            gpu=lambda: [], memory=lambda: None,
+        )
+        with self.written(plan) as archive:
+            doctor_out = archive.read("nk_doctor.txt").decode("utf-8")
+        self.assertEqual(doctor_out, "Checked <path>\n")
+
+    def test_write_bundle_clamps_pre_1980_timestamp_and_compresses_entries(self) -> None:
+        """write_bundle must clamp pre-1980 clocks to 1980 and store entries with ZIP_DEFLATED."""
+        plan = build(self.fx.inputs())
+        early = dt.datetime(1970, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc)
+        out_path = rb.write_bundle(plan, self.base / "reports-early", now=early)
+        with zipfile.ZipFile(out_path) as archive:
+            infos = archive.infolist()
+            self.assertTrue(infos)
+            for info in infos:
+                self.assertEqual(info.date_time[0], 1980)
+                self.assertEqual(info.compress_type, zipfile.ZIP_DEFLATED)
+
+
+class InstalledCopyGapTests(unittest.TestCase):
+    """#4316: a report from an installed copy (no .git, no --region) and nk_doctor under embeddable Python."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.fx = Fixture(self.base)
+        # The staged layout: a folder with tools/ and no .git, as tools/stage_install.py exports it.
+        self.staged = self.base / "staged"
+        (self.staged / "tools").mkdir(parents=True)
+        (self.staged / "tools" / "nk_cli.py").write_text("# staged\n", encoding="utf-8")
+
+    def about_for(self, **kwargs: object) -> str:
+        plan = rb.build_plan(self.fx.inputs(**kwargs), IDENTITY, self.staged, now=NOW, doctor=no_doctor,
+                             gpu=no_gpu, memory=lambda: 16 * 1024 ** 3)
+        data: bytes = next(e for e in plan.entries if e.arcname == "about.txt").data
+        return data.decode("utf-8")
+
+    def test_about_requires_one_plain_player_version_literal(self) -> None:
+        header = self.staged / "src" / "player" / "ui" / "player_ui_nk.h"
+        header.parent.mkdir(parents=True)
+        for value, expected in (
+            ('"0.1.0" "-dev"', "unknown"),
+            ('"0.1.0" /* suffix */ "-dev"', "unknown"),
+            ('"0.1.0" NK_SUFFIX', "unknown"),
+            ('"0.1.0"\n#define NK_PLAYER_VERSION "0.2.0"', "unknown"),
+            ('"0.1.0-beta.1"', "unknown"),
+            ('"0.1.0"', "0.1.0"),
+            ('"0.1.0-dev" /* next */', "0.1.0-dev"),
+            ('"0.1.0-rc.2" // candidate', "0.1.0-rc.2"),
+        ):
+            with self.subTest(value=value):
+                header.write_text(f"#define NK_PLAYER_VERSION {value}\n", encoding="utf-8")
+                about = self.about_for(build_commit="0123abc")
+                self.assertIn(f"Nakagawa version: {expected}\n", about)
+                self.assertIn("Source commit: 0123abc\n", about)
+
+    def test_about_names_the_build_commit_and_the_region_of_the_disc_id(self) -> None:
+        """about.txt takes the commit the player was built from, and the region the disc id states."""
+        about = self.about_for(title_id="ULUS10041", region="", build_commit="0123abc")
+        self.assertIn("Source commit: 0123abc\n", about)
+        self.assertIn("Region: NA\n", about)
+
+    def test_a_region_given_by_the_caller_wins_over_the_disc_id(self) -> None:
+        self.assertIn("Region: EU\n", self.about_for(title_id="ULUS10041", region="EU"))
+
+    def test_an_unlisted_disc_id_region_stays_unknown(self) -> None:
+        self.assertIn("Region: unknown\n", self.about_for(title_id="TEST00001", region=""))
+
+    def test_a_missing_build_commit_without_git_stays_unknown(self) -> None:
+        self.assertIn("Source commit: unknown\n", self.about_for(build_commit=""))
+
+    def test_the_player_hands_the_report_the_commit_its_about_page_shows(self) -> None:
+        """Source-shape check (the repo's pattern for main.c, which has no unit seam): the player's report
+        thread passes NK_PLAYER_BUILD_COMMIT, the macro the About page shows, as --build-commit."""
+        main = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        start = main.index("static int SDLCALL player_report_thread_main(")
+        body = main[start:main.index("\n}\n", start)]
+        self.assertIn('argv[argc++] = "--build-commit";\n'
+                      "        argv[argc++] = NK_PLAYER_BUILD_COMMIT;\n", body)
+
+    def test_run_doctor_starts_when_the_script_folder_is_not_on_the_path(self) -> None:
+        """The player's embeddable Python does not put the script's folder on sys.path (PYTHONSAFEPATH
+        models that): nk_doctor must still import its own modules beside it."""
+        root = self.base / "doctor-root"
+        (root / "tools").mkdir(parents=True)
+        (root / "tools" / "doctor_helper_4316.py").write_text("ANSWER = '{\"ok\": true}'\n", encoding="utf-8")
+        (root / "tools" / "nk_doctor.py").write_text(
+            "import doctor_helper_4316\nprint(doctor_helper_4316.ANSWER)\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"PYTHONSAFEPATH": "1"}):
+            self.assertEqual(rb.run_doctor(root), '{"ok": true}')
+
+    def test_run_doctor_says_why_it_printed_nothing(self) -> None:
+        root = self.base / "crash-doctor-root"
+        (root / "tools").mkdir(parents=True)
+        (root / "tools" / "nk_doctor.py").write_text(
+            "import sys\nsys.exit('the check could not start')\n", encoding="utf-8")
+        self.assertEqual(rb.run_doctor(root, include_failure_detail=True),
+                         "nk_doctor printed nothing (exit 1): the check could not start.")
+
+    def test_doctor_failure_does_not_export_stderr(self) -> None:
+        private_path = r"Q:\SyntheticLibrary\example.iso"
+        diagnostic = f"Cannot open {private_path}"
+        (self.staged / "tools" / "nk_doctor.py").write_text(
+            f"import sys\nsys.exit({diagnostic!r})\n", encoding="utf-8")
+        plan = rb.build_plan(self.fx.inputs(), IDENTITY, self.staged, now=NOW,
+                             gpu=no_gpu, memory=lambda: None)
+        written = rb.write_bundle(plan, self.base / "reports", now=NOW)
+        with zipfile.ZipFile(written) as archive:
+            doctor = archive.read("nk_doctor.txt").decode("utf-8")
+        self.assertNotIn(private_path, doctor)
+        self.assertEqual(doctor, "nk_doctor printed nothing (exit 1).\n")
+
+    def bundled_doctor_failure(self, error: Exception) -> str:
+        (self.staged / "tools" / "nk_doctor.py").touch()
+        with mock.patch.object(rb.subprocess, "run", side_effect=error) as launch:
+            plan = rb.build_plan(self.fx.inputs(build_commit="0123abc"), IDENTITY, self.staged, now=NOW,
+                                 gpu=no_gpu, memory=lambda: None)
+        launch.assert_called_once()
+        written = rb.write_bundle(plan, self.base / "reports", now=NOW)
+        with zipfile.ZipFile(written) as archive:
+            return archive.read("nk_doctor.txt").decode("utf-8")
+
+    def test_doctor_launch_failure_does_not_export_exception(self) -> None:
+        error = OSError("synthetic doctor launch diagnostic")
+        self.assertEqual(self.bundled_doctor_failure(error), "nk_doctor could not run.\n")
+
+    def test_doctor_timeout_does_not_export_command(self) -> None:
+        command = [r"Q:\SyntheticInstall\python.exe", r"Q:\SyntheticInstall\tools\nk_doctor.py", "--json"]
+        error = subprocess.TimeoutExpired(command, timeout=90)
+        self.assertEqual(self.bundled_doctor_failure(error), "nk_doctor timed out.\n")
 
 
 class NoNetworkTests(unittest.TestCase):

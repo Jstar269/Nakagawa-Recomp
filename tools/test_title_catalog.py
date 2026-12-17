@@ -85,17 +85,20 @@ class SyntheticDiscIdTests(unittest.TestCase):
                          "two synthetic titles share a disc id")
 
     def test_every_public_synthetic_manifest_is_assigned(self) -> None:
-        import json
         from nk_core import synthetic_disc_ids
 
         # Tracked set, not the directory: an ignored private lookalike must
         # not enter the synthetic-disc-id sweep (#335).
+        synthetic_titles = []
         for manifest in test_public_title_isolation.tracked_titles():
             data = json.loads(manifest.read_text(encoding="utf-8"))
-            if data.get("kind") != "synthetic":
-                continue
-            # Fails closed rather than returning a sentinel.
-            synthetic_disc_ids.synthetic_disc_id(data["id"])
+            if data.get("kind") == "synthetic":
+                synthetic_titles.append(data["id"])
+        self.assertTrue(synthetic_titles, "no tracked synthetic title manifests were checked")
+        for title_id in synthetic_titles:
+            with self.subTest(title=title_id):
+                actual = synthetic_disc_ids.synthetic_disc_id(title_id)
+                self.assertEqual(actual, synthetic_disc_ids.SYNTHETIC_DISC_IDS[title_id])
 
 
 class TitleCatalogTests(unittest.TestCase):

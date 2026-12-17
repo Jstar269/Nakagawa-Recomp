@@ -336,16 +336,20 @@ replacement by an LLE path that makes the component unnecessary ·
   byte-identical under the 2026-10-24 public-domain rule; keep `mp3_bridge` and the sceMp3
   handlers as separate records. Validate decoding with the synthetic tone fixture; claim
   hardware-equivalent sceMp3 timing only after a PSP result.
-- **G19 texture replacement → evidence, not rewrite.** The hash and lookup must match PPSSPP's bit
-  for bit, because pack file names depend on them, so the derived code stays labelled `derived-translated`
-  with its upstream notice. Validate with the selftest's PPSSPP hash vectors and synthetic packs.
+- **G19 texture replacement → evidence, not rewrite.** Pack file names depend on exact texture hashes.
+  Keep the `derived-translated` label and upstream notice for the code based on PPSSPP `3bc60270`.
+  The reader also follows PPSSPP 2.0's source-size limit for `[hashranges]`, fallback to a range at
+  address zero under `ignoreAddress` and limits on skipping DXT1 blocks. Nakagawa accepts `|`
+  between mip levels in a `[hashes]` value, which PPSSPP 2.0 rejects. Whether to keep accepting
+  it remains open in #4137. Validate with the selftest's PPSSPP hash vectors and synthetic packs.
 - **G20 FSR 3 host and passes → evidence, not rewrite.** The C host is a translation of AMD's MIT
   C++, kept labelled `derived-translated` with AMD's notice; the passes themselves stay byte-identical
   imports (three recorded LOCAL DELTAs). Validate against the records of AMD's unmodified host code
   and the pass selftest's cells.
 - **G21 Media Engine boundary → evidence, not rewrite.** The handlers sit beneath a title's own
-  `mpeg.prx` in place of the Media Engine, whose image is firmware the project never runs, so the
-  boundary stays HLE. It stays labelled `derived-translated` with the JPCSP and uOFW notices; its
+  `mpeg.prx` in place of the Media Engine, whose image is firmware the project does not run, so the
+  boundary stays HLE. Running the user's own Media Engine image is allowed by `AGENTS.md` section 5
+  but is not planned for the first firmware slice (#4143). It stays labelled `derived-translated` with the JPCSP and uOFW notices; its
   synthetic context words are replaced by PSP measurements (W-LLE-1), and the synthetic fixtures in
   `videocodec-selftest` validate the decode and conversion paths.
 - **G22 OpenXR API headers → evidence, not rewrite.** Khronos's public API declarations,

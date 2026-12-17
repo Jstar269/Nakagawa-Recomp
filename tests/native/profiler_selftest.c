@@ -2,6 +2,7 @@
 // Copyright (C) 2026 the Nakagawa Recomp authors
 
 #define _POSIX_C_SOURCE 200809L
+#define SR_PERF_HUD_CLIENT 1
 
 #include "recomp.h"
 #include "debug.h"
@@ -24,26 +25,28 @@ void sr_ge_vram_write_commit(uint32_t addr, uint32_t width) { (void)addr; (void)
 uint32_t sr_get_ge_status(void) { return 0u; }
 uint32_t g_sr_debug = 0;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count = 0;
+int g_sr_mem_watch_count_storage = 0;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_metadata_watch = 0;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
 unsigned g_sr_mem_watch_context_count = 0;
 int g_sr_mem_watch_context_fpr = -1;
 uint32_t g_sr_mem_watch_context_fpr_value = 0;
-uint32_t g_sr_store_context_pc = 0;
+uint32_t g_sr_store_context_pc_storage = 0;
 unsigned g_sr_store_context_count = 0;
 unsigned g_sr_store_context_limit = 0;
 int g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset = 0;
 unsigned g_sr_store_context_mem_words = 0;
-int g_sr_last_writer_enabled = 0;
+int g_sr_last_writer_enabled_storage = 0;
 void sr_note_mem_write(uint32_t addr, uint32_t width, uint32_t val, uint32_t pc) {
     (void)addr; (void)width; (void)val; (void)pc;
 }
 CpuState *s_cpu = NULL;
 int sr_sched_on = 0;
 atomic_int_least32_t sr_timeslice;
+atomic_int_least32_t sr_preempt_due;
 uint32_t sched_current_uid(void) { return 0u; }
 void sr_yield(CpuState *s) { (void)s; }
 uint32_t sr_hle_resolve_late_import(uint32_t nid) { (void)nid; return 0u; }
@@ -787,10 +790,38 @@ static void test_files_only_counters(void) {
     CHECK(csv_rows() == rows + 1, "files-only counters wrote a CSV row (%d -> %d)", rows, csv_rows());
 
     set_env("SR_PERF", "0");
+    s_fake_wall_ns = 10000000000ull;
+    sr_perf_test_set_clocks(fake_wall, NULL);
     sr_perf_test_reinit();
     CHECK(!sr_perf_enabled, "SR_PERF=0 keeps the counters off with SR_PERF_CSV set");
+    char updates[64];
+    CHECK(!sr_perf_hud_updates_text(updates, sizeof updates), "no timing package at run start");
+    s_fake_wall_ns += 2000000000ull;
+    sr_perf_hud_publish_updates(1, 1234u);
+    s_fake_wall_ns += 3456000000ull;
     sr_perf_enable_counters();                   /* the HUD toggled on still collects */
     CHECK(sr_perf_enabled, "the HUD toggle turns the counters on under SR_PERF=0");
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 1234  5.456 s"), "elapsed starts before registration and F3");
+    s_fake_wall_ns += 2500000000ull;
+    sr_perf_enable_counters();                   /* F3 on again, no updates in between */
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 1234  7.956 s"), "host time advances without an update");
+    sr_perf_hud_publish_updates(1, UINT32_MAX);
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 4294967295  7.956 s"), "all counter bits, same host time");
+    sr_perf_hud_publish_updates(1, 0u);
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 0  7.956 s"), "real wrap does not restart host time");
+    sr_perf_hud_publish_updates(1, (uint64_t)UINT32_MAX + 1u);   /* the guest's wider count */
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 4294967296  7.956 s"), "a count past 32 bits keeps every bit");
+    s_fake_wall_ns = 9999999999ull;
+    CHECK(!sr_perf_hud_updates_text(updates, sizeof updates), "clock before run start cannot underflow");
+    s_fake_wall_ns = 19000000000ull;
+    sr_perf_hud_publish_updates(0, 0u);
+    CHECK(!sr_perf_hud_updates_text(updates, sizeof updates), "unregistration hides the last count");
+    sr_perf_test_set_clocks(NULL, NULL);
 
     /* The attribution lines' text is what tools/vblank_ledger.py parses: a late latch inside a
      * syscall carries its sampled thread, PC and NID, and a collapse drops owed episodes. */

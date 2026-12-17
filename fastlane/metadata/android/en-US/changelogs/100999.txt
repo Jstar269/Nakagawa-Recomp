@@ -1,0 +1,1 @@
+First Android release, Experimental: the launcher for 64-bit ARM devices with Android 10 or later. Import a game package built on a PC and play it with a gamepad. The app is offline and asks for no permissions.

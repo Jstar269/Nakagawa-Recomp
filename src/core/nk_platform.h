@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
+/* A unit that defines NK_PLATFORM_IDENTITY_ONLY before including this header gets the application's
+ * identity block at its end (#3395) and nothing else. src/rt/recomp.h does, so the runtime and the
+ * generated code read NK_APP_NAME without this header's declarations and inline functions; a unit
+ * that uses those includes this header itself, so they stay where its own include puts them. */
+#ifndef NK_PLATFORM_IDENTITY_ONLY
 #ifndef NK_PLATFORM_H
 #define NK_PLATFORM_H
 
@@ -128,6 +133,30 @@ bool nk_platform_sync_dir(const char *dir);
  * opened or read here; on Win32, a drive with no medium does not raise a system dialog while fn
  * runs. */
 void nk_platform_list_drive_roots(NkDirFileFn fn, void *ctx);
+/* What kind of storage a folder is on (nk_platform_volume_info). */
+typedef enum {
+    /* A disk inside this computer: Win32 DRIVE_FIXED or DRIVE_RAMDISK. */
+    NK_VOLUME_FIXED = 0,
+    /* Win32 DRIVE_REMOVABLE: a USB stick, or a card (SD, Memory Stick) in a reader. */
+    NK_VOLUME_REMOVABLE,
+    /* Win32 DRIVE_REMOTE: a network share or a mapped network drive. */
+    NK_VOLUME_REMOTE,
+    /* A CD or DVD drive, or a drive whose type Windows could not tell. */
+    NK_VOLUME_OTHER,
+    /* This host does not tell removable or network storage apart (POSIX). */
+    NK_VOLUME_NOT_CHECKED
+} NkVolumeKind;
+/* For the existing file or folder at `path`: where it really is (nk_platform_real_path, so a
+ * symlink, junction or subst drive is followed to its target) in `resolved`, the kind of volume
+ * that is on, and whether it is the top folder of that volume. Win32: the volume is the one
+ * GetVolumePathNameW names for the resolved path (a drive root, a share root, or a folder
+ * another volume is mounted on), its kind comes from GetDriveTypeW, the same query the drive
+ * scan makes, and an empty card reader raises no system dialog. POSIX: the kind is
+ * NK_VOLUME_NOT_CHECKED, and a folder is a volume's top folder when it is "/" or a mount point
+ * (its device differs from its parent's). False, with nothing set, when the path does not
+ * exist or cannot be resolved. */
+bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volume_root,
+                             char *resolved, size_t resolved_size);
 /* The bytes of every regular file under path (path itself when it is a file),
  * without following a symlink, junction or other reparse point: one counts as
  * nothing. A top-level child of path named skip_child (NULL for none) is left
@@ -150,7 +179,10 @@ bool nk_platform_available_disk_bytes(const char *path, uint64_t *available);
 bool nk_platform_mkdir_p(const char *dir_path);
 /* Create a directory tree and private files for user-owned source material.
  * POSIX uses owner-only permissions and refuses a final symlink; Win32 uses
- * the user's application-data ACLs through the wide-character backend. */
+ * the user's application-data ACLs through the wide-character backend. A mode
+ * with 'x' ("wbx") creates the file only when nothing is at `path` yet, under
+ * any name the host gives it (on Win32 an 8.3 short name or a case-folded
+ * spelling among them): NULL with errno EEXIST otherwise, never a truncation. */
 bool nk_platform_mkdir_p_private(const char *dir_path);
 FILE *nk_platform_fopen_private(const char *path, const char *mode);
 
@@ -446,10 +478,17 @@ static inline bool nk_guest_memory_notification_set_loaded(const char *text,
    with LockFileEx, which excludes Python's msvcrt.locking on it; POSIX uses
    flock, which excludes Python's fcntl.flock. The file is created when missing
    and left in place. The OS releases the lock when its holder exits. */
+typedef enum {
+    NK_FILE_LOCK_OK = 0,  /* held, or never tried */
+    NK_FILE_LOCK_HELD,    /* another holder kept it for the whole wait */
+    NK_FILE_LOCK_IO       /* the file could not be opened or locked at all */
+} NkFileLockFailure;
+
 typedef struct {
     void *native_handle;  /* Win32 */
     int fd;               /* POSIX */
     bool held;
+    NkFileLockFailure failure; /* why the last acquire returned false */
 } NkFileLock;
 
 /* One running program per name (#2006): the player takes one per data folder, so a second
@@ -479,11 +518,16 @@ NkInstanceResult nk_platform_single_instance_acquire(NkSingleInstance *instance,
 void nk_platform_single_instance_release(NkSingleInstance *instance);
 
 /* Take the lock on path, trying again every 50 ms for up to timeout_ms (0 tries
-   once). False when another holder keeps it that long or the file cannot be
-   opened. */
+   once). False when another holder keeps it that long, or keeps removing or replacing the
+   file each time this one locks it (lock->failure HELD), or the file cannot be opened or
+   locked (IO). */
 bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned timeout_ms);
 /* Release a lock; one not held is left alone. */
 void nk_platform_file_lock_release(NkFileLock *lock);
+/* Close this reference without unlocking: on POSIX a child that inherited the locked
+   descriptor (nk_platform_spawn_locked_process) keeps the lock until it exits. Win32 has no
+   inherited reference, so this is nk_platform_file_lock_release there. */
+void nk_platform_file_lock_drop(NkFileLock *lock);
 
 /* Structured path routing */
 bool nk_platform_get_path(NkPathType type, char *out_path, size_t max_len);
@@ -503,7 +547,9 @@ bool nk_platform_local_time_zone(int *standard_minutes, bool *daylight_now);
 /* The operating system's own display preferences, read on every call so a change takes effect
  * without a restart. On Windows, reduced motion is "Animation effects" turned off
  * (SPI_GETCLIENTAREAANIMATION) and high contrast is a contrast theme in use (SPI_GETHIGHCONTRAST).
- * Elsewhere the player reads no such setting and both are false. */
+ * On Android, reduced motion is "Remove animations" turned on (ValueAnimator.areAnimatorsEnabled
+ * false, read through JNI on the calling thread) and high contrast is false. Elsewhere the player
+ * reads no such setting and both are false. */
 bool nk_platform_prefers_reduced_motion(void);
 bool nk_platform_high_contrast(void);
 /* Resolve the canonical per-user data directory without creating it. */
@@ -549,6 +595,9 @@ typedef enum {
  * folder. */
 bool nk_platform_get_personal_dir(NkPersonalDir which, char *out_path, size_t max_len);
 #if defined(_WIN32) || defined(_WIN64)
+/* The NkVolumeKind of a GetDriveTypeW result (DRIVE_FIXED and so on), as
+ * nk_platform_volume_info reports it. Unit-testable without the drive itself. */
+NkVolumeKind nk_platform_volume_kind_from_drive_type(unsigned int drive_type);
 /* Unit-testable Windows base selection: LOCALAPPDATA, Known Folder, APPDATA.
  * USERPROFILE is deliberately not a candidate. */
 bool nk_platform_resolve_windows_data_base(
@@ -636,8 +685,9 @@ void nk_platform_file_change_identity(const char *path, uint64_t *changed, uint6
 /* Whether `path` is longer than the file APIs this process uses accept, so a
  * create or open of it fails for its length alone. On Win32 that is MAX_PATH
  * (260 with the terminator; 248 for a new directory) unless the process has
- * long paths enabled; on POSIX, PATH_MAX. A caller asks only after the create
- * or open failed, to tell a too-long path apart from a damaged input. */
+ * long paths enabled; on POSIX, PATH_MAX. A caller may ask after a create or
+ * open failed, to tell a too-long path apart from a damaged input, or before it
+ * creates anything, as Bring In does for every path it would write (#3854). */
 bool nk_platform_path_exceeds_limit(const char *path, bool is_directory);
 
 /* Process handle abstraction */
@@ -701,6 +751,26 @@ bool nk_platform_spawn_process(
     const char *output_log_path,
     NkProcessHandle *out_process
 );
+
+/* Start a game while its launcher holds the shared Memory Stick's lock (#2744). POSIX desktop
+ * gives the child a duplicate of the locked descriptor across exec, so the stick stays held
+ * while the runtime lives even if the launcher ends first. Win32 and Android start the child
+ * as nk_platform_spawn_process does: the launcher's handle holds the lock, and on Win32 the
+ * child runs in the launcher's kill-on-close job. The caller keeps its own reference until it
+ * sees the child exit. False, starting nothing, when the lock is not held. */
+bool nk_platform_spawn_locked_process(const char *executable_path,
+                                      const char *const *argv, const char *const *envp,
+                                      const char *working_directory, const char *output_log_path,
+                                      const NkFileLock *lock, NkProcessHandle *out_process);
+
+/* Whether a game started by nk_platform_spawn_locked_process keeps the shared Memory Stick
+ * held for as long as it runs, even when its launcher ends first (#2744): true on POSIX
+ * desktop (the child inherits the locked descriptor) and Win32 (the child dies with the
+ * launcher's job). False on Android, where the game is an app process of its own and the lock
+ * stays in the launcher's, which Android may end while the game plays: there a package launch
+ * keeps the game's own save folder (SHARED_STICK_DEFERRED). The player's Saves page does not
+ * ask: with no first move there is no layout record, so it shows the per-game folders too. */
+bool nk_platform_title_holds_launch_lock(void);
 
 /* The scheduling priority a spawned process starts at. Its children inherit it, so a
  * low-priority package build keeps every compiler it starts low too. */
@@ -766,6 +836,16 @@ bool nk_platform_spawn_tool_at_priority(
  * was loaded from, which is the APK's native library folder. False on hosts that bundle no
  * tools there (the desktop finds its tools on PATH or in the prerequisites folder). */
 bool nk_platform_get_tool_dir(char *out_path, size_t max_len);
+
+/* The folder an app unpacks its bundled files to when that is a folder of its own: on Android
+ * NK_ANDROID_APP_DIR, the app's files folder, where the APK's "app" asset tree lands (the UI
+ * fonts, the project fonts under font/, the bundled titles). False on the desktop, whose bundled
+ * files are installed beside the program. */
+bool nk_platform_get_bundled_files_dir(char *out_path, size_t max_len);
+
+/* App-specific external package inbox on arm64 Android, or NULL when unavailable.
+ * The launcher activity sets this environment value before starting the player. */
+const char *nk_platform_android_package_inbox(void);
 
 /* True when path resolves, symbolic links followed, to a regular file directly inside dir (not
  * in a folder below it): the rule nk_platform_spawn_tool applies on Android. Windows has no
@@ -833,11 +913,13 @@ bool nk_platform_path_is_absolute(const char *path);
    device-namespace path (\\.\ in any slash mix), for the object-manager prefix \??\, for an
    extended-length path (\\?\ in any slash mix) other than its drive form (a drive letter,
    ':' and a separator after the prefix) and its share form (\\?\UNC\server\...), and when
-   the last component is a reserved device name (CON,
+   any component (the last or one before it, a UNC server or share name included) is a
+   reserved device name (CON,
    PRN, AUX, NUL, CONIN$, CONOUT$, COM1-COM9, LPT1-LPT9, COM or LPT with a superscript 1-3;
    ASCII case-insensitive, with or without an extension, a colon, trailing dots or spaces).
    Ordinary drive, drive-root and UNC share paths are not devices. POSIX: always false. The
-   text alone: nothing is resolved or looked up. False for NULL. */
+   text alone: nothing is resolved or looked up. False for NULL. The code is
+   nk_shared_path_is_device (nk_shared_helpers.c), which the disc reader also calls. */
 bool nk_platform_path_is_device(const char *path);
 
 /* The raw environment values naming the user: the profile folder (USERPROFILE on Win32,
@@ -939,6 +1021,11 @@ bool nk_platform_rotate_log_files(const char *path, unsigned keep);
    applied. Everywhere else it does nothing and returns true. */
 bool nk_platform_android_import_environment(void *jni_env);
 
+/* The SR_GPU_GE value a title gets when its launch names none: what in-app Play sets
+   (nk_launch_start), and what a title started straight through Android's TitleActivity gets as its
+   default (nk_android_title.c), so the two launch paths pick the same GE. */
+#define NK_PLAY_GPU_GE "1"
+
 /* Process start, for hosts whose application model needs it. Android: copy stdout and stderr to
    the system log under log_tag (and to NK_ANDROID_LOG_FILE when set), and make the folder the app
    unpacked its bundled files to (NK_ANDROID_APP_DIR) the working directory, which is where
@@ -958,3 +1045,55 @@ void nk_platform_host_shutdown(void);
 #endif
 
 #endif /* NK_PLATFORM_H */
+#endif /* !NK_PLATFORM_IDENTITY_ONLY */
+
+#ifndef NK_APP_IDENTITY_BLOCK
+#define NK_APP_IDENTITY_BLOCK
+
+/* The application's identity (#3395): the one place that says what this build is called and
+ * which application the desktop, the installer and the per-user folders take it for.
+ *
+ * A build with neither setting is Nakagawa Recomp, and these defaults are its values.
+ * tools/build_profile.py reads this block (the lines from APP-IDENTITY-DEFAULTS-BEGIN to -END)
+ * for the Python tools, so the install staging, version-resource and installer tools (and the
+ * installer's verifier) name no identity of their own.
+ *
+ * A renamed build sets APP_NAME and APP_ID (Makefile, CMakeLists.txt; docs/FORKING.md,
+ * "Give your build its own name"). The build system validates the two and passes every macro
+ * below except NK_APP_INSTALLER_GUID, which only the installer tools use, so a renamed build
+ * never shares an ID, a shortcut, a folder or a stored login with a Nakagawa Recomp install:
+ *   NK_APP_NAME           the display name: window captions, the shortcut, the installer.
+ *   NK_APP_USER_MODEL_ID  APP_ID itself: the Windows AppUserModelID (taskbar group, shortcuts).
+ *   NK_APP_DESKTOP_ID     APP_ID in lower case with '-' for '.': SDL's app identifier (the
+ *                         Wayland app ID and X11 class), the .desktop entry's name, the Linux
+ *                         cache and state folders, and the Linux folders from before #324.
+ *   NK_APP_COMPACT_ID     APP_ID without its dots: the macOS folders from before #324 and the
+ *                         name the stored RetroAchievements login is kept under.
+ *   NK_APP_DATA_FOLDER    the per-user data folder's name (APP_ID in a renamed build).
+ *   NK_APP_VULKAN_NAME    VkApplicationInfo.pApplicationName (APP_NAME in a renamed build).
+ * NK_UPSTREAM_NAME never changes: the engine a renamed build is built on, for the OpenXR engine
+ * name and wherever the upstream is credited. */
+#if defined(NK_APP_NAME) || defined(NK_APP_USER_MODEL_ID) || defined(NK_APP_DESKTOP_ID) || \
+    defined(NK_APP_COMPACT_ID) || defined(NK_APP_DATA_FOLDER) || defined(NK_APP_VULKAN_NAME)
+#if !defined(NK_APP_NAME) || !defined(NK_APP_USER_MODEL_ID) || !defined(NK_APP_DESKTOP_ID) || \
+    !defined(NK_APP_COMPACT_ID) || !defined(NK_APP_DATA_FOLDER) || !defined(NK_APP_VULKAN_NAME)
+#error "APP_IDENTITY_INCOMPLETE: set APP_NAME and APP_ID in the build (Makefile or CMake) instead of defining NK_APP_* macros one at a time"
+#endif
+#define NK_APP_IDENTITY_RENAMED 1
+/* The space of a display name, so the Makefile's define holds no space a shell would split
+ * on: APP_NAME="My Port" arrives as "My"NK_APP_SP"Port". */
+#define NK_APP_SP " "
+#else
+/* APP-IDENTITY-DEFAULTS-BEGIN */
+#define NK_APP_NAME "Nakagawa Recomp"
+#define NK_APP_USER_MODEL_ID "Nakagawa.Recomp"
+#define NK_APP_DESKTOP_ID "nakagawa-recomp"
+#define NK_APP_COMPACT_ID "NakagawaRecomp"
+#define NK_APP_DATA_FOLDER "Nakagawa"
+#define NK_APP_VULKAN_NAME "psp_recomp"
+#define NK_APP_INSTALLER_GUID "A37F65B8-FB5B-41BB-AC7B-3700FE43CB02"
+/* APP-IDENTITY-DEFAULTS-END */
+#endif
+#define NK_UPSTREAM_NAME "Nakagawa Recomp"
+
+#endif /* NK_APP_IDENTITY_BLOCK */

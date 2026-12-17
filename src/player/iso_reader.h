@@ -45,7 +45,10 @@ typedef enum {
     NK_ICON_ERR_OVERSIZED,
     NK_ICON_ERR_CORRUPT,
     NK_ICON_ERR_INVALID_PARAM,
-    NK_ICON_ERR_CANCELLED
+    NK_ICON_ERR_CANCELLED,
+    /* The disc image path names a Windows device (nk_platform_path_is_device), so it was
+       not opened (#3337). */
+    NK_ICON_ERR_DEVICE_PATH
 } NkIconStatus;
 
 #define NK_ICON_MAX_BYTES (1024 * 1024) /* 1 MiB bound */
@@ -81,7 +84,9 @@ NkIconStatus nk_iso_read_image_entry(const char *iso_path, const char *rel_path,
  * reader that checks its own format (the launcher's PSP_GAME/SND0.AT3 clip).
  * NK_ICON_ERR_MISSING: no image, or no such file (or it is a directory);
  * NK_ICON_ERR_OVERSIZED: larger than max_bytes; NK_ICON_ERR_CORRUPT: empty or
- * unreadable. The optional cancel callback is checked before payload I/O,
+ * unreadable; NK_ICON_ERR_DEVICE_PATH: iso_path names a Windows device, so it
+ * was not opened (the image readers above and below refuse it the same way).
+ * The optional cancel callback is checked before payload I/O,
  * between chunks, and before handing off a complete result. Cancellation
  * returns NK_ICON_ERR_CANCELLED. *out_data is malloc'd (caller frees) only
  * on NK_ICON_OK. */

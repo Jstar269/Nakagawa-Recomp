@@ -189,7 +189,15 @@ static int s_ssaa = 1;
 #define MAX_BATCH  4096
 #define PIPE_CACHE_INITIAL 192   /* growable: the state key space is not bounded by a constant */
 #define MAX_TEX    1024
-#define MAX_TGT    8
+/* Colour targets held at once. A title that draws to more distinct buffers in a frame than this
+ * evicts one per switch, round robin, and each eviction writes the target back, drains the GPU
+ * and makes and seeds a new image: LittleBigPlanet's levels draw a chain of eight 128x128 tiles
+ * (four at 0x158000-0x158600, four at 0x198000-0x198600) besides its two display buffers, ten
+ * in all, which a cache of eight turned into four evictions a frame. Slots are made only when a
+ * title uses them, so the cost is only the memory of the targets a title really draws to. */
+#define MAX_TGT    16
+/* Ace smooth motion keeps its HUD boxes per target slot (ace_hud_note, ace_hud_forget). */
+_Static_assert(MAX_TGT <= ACE_HUD_SLOTS, "every target slot has its Ace HUD list");
 #define MAX_DEP    4
 #define READBACK_FRAMES 3
 #define SUBMIT_FRAMES 8
@@ -465,8 +473,12 @@ typedef struct Target {
     /* The box [draw_x0, draw_x1) x [draw_y0, draw_y1) the GPU drew since guest VRAM last
      * matched. The GE has no buffer height: FB_H is the image's, and what a title keeps below its
      * target, vertices for one, is not the target's. Nor are the columns beside the box: a title
-     * may keep palettes in the stride padding of the rows it draws. Every pixel of the image
-     * outside the box equals guest VRAM. */
+     * may keep palettes in the stride padding of the rows it draws, and targets less than a row
+     * apart share their rows (LittleBigPlanet's 128-pixel tiles of one 512-pixel stride, #3758). A
+     * write-back writes the box alone (write_guest_fb), so no pixel outside it reaches guest VRAM
+     * from this image. Each one equals guest VRAM once the held CPU writes are applied: another
+     * target's write-back over these bytes reaches this image as one
+     * (target_write_back_reaches_others, #3972). */
     int draw_x0, draw_y0, draw_x1, draw_y1;
     /* The host twin (s_twin only): a host-only image at the twin's scale that every write to
      * `img` also reaches, drawn with the Enhanced picture options; the presenter shows it.
@@ -604,7 +616,7 @@ typedef struct {
     VkImage image;
     uint64_t gen;
     uint32_t fba, stride, fmt;
-    int y0, y1;                            /* the rows the commit writes */
+    int x0, y0, x1, y1;                    /* the box the commit writes */
     int pending;
     int commit;
 } ReadbackSlot;
@@ -934,15 +946,43 @@ static uint32_t s_ssaa_test_dim = 0;
 /* gegpu_selftest_init_fail: gegpu_init fails at its last step that can fail. */
 static int s_selftest_init_fail = 0;
 static int s_selftest_pipeline_create_fail = 0;   /* fail the next pipeline creation */
-/* tex-make-fail: the next image memory allocation fails, as vkAllocateMemory out of memory. */
+/* tex-make-fail, target-image-fail: this many of the next image memory allocations fail, as
+ * vkAllocateMemory out of memory. */
 static int s_selftest_alloc_fail = 0;
+static int s_selftest_twin_refusal = 0;   /* 1: missing blit, 2: twin startup failure */
 #endif
 static int s_twin_unavailable = 0;         /* asked for and allowed, but this GPU refused it at init */
 static int s_twin_from_key = 0;            /* the launch line asks for the twin (twin=on): its report names the outcome */
+static NkTwinRefusal s_twin_refusal = NK_TWIN_REFUSAL_NONE;
+static int s_twin_refusal_reported = 0;
 #ifdef SR_GPU_COHERENCE_SELFTEST
 static int s_twin_inject_fail = 0;         /* the selftest: fail the Nth twin allocation from now */
 static int s_twin_inject_drain_fail = 0;   /* the selftest: twin_off_for_run's drain reports a failure */
 #endif
+
+static void gegpu_boot_event(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, sr_perf_now_ns(), format, args);
+    va_end(args);
+}
+
+static void twin_refusal_emit(void) {
+    const char *event = nk_twin_refusal_event(s_twin_refusal);
+    if (!s_twin_from_key || s_twin_refusal_reported || !event) return;
+    gegpu_boot_event("%s", event);
+    s_twin_refusal_reported = 1;
+}
+
+/* Reported at once, whether or not this renderer then starts: every refusal site has already
+ * marked the twin unavailable for the run (ace_feature_unavailable), so a software GE that
+ * stands in after a failed start reads twin=off too and keeps native colour (#2150). Neither
+ * the setting nor the requested launch line is rewritten. */
+static void twin_refusal_record(NkTwinRefusal reason) {
+    if (!s_twin_from_key || s_twin_refusal != NK_TWIN_REFUSAL_NONE) return;
+    s_twin_refusal = reason;
+    twin_refusal_emit();
+}
 
 /* SR_GPU_TWIN_COLOR: unset, empty, "0" or "off" is 0 (off); "1" is 1 (full colour); "native" is 2
  * (the twin with native colour). Any other value is -1: refused, and the twin stays off. */
@@ -1046,11 +1086,27 @@ static unsigned long s_cnt_readback = 0, s_cnt_upload = 0, s_cnt_dirty = 0;
 static unsigned long s_cnt_snap = 0, s_cnt_texup = 0, s_cnt_xferblit = 0;
 static unsigned long s_cnt_depth_commit = 0;   /* depth_readback_to_guest copies (rtt-1x-reads) */
 static unsigned long s_cnt_target_made = 0;    /* target images made (target_color_acquire) */
+/* Of s_cnt_upload, the byte-span patches (target_patch_vram_dirty): a CPU write's, or another
+ * target's write-back that a target takes (target_write_back_reaches_others). The rest are seeds. */
+static unsigned long s_cnt_patch = 0;
 static unsigned long s_cnt_target_rekeyed = 0; /* targets that took another stride or format in place */
 static unsigned long s_cnt_tex_evict_failed = 0;   /* lookups a full cache could not evict for */
 static unsigned long s_cnt_target_kept = 0;        /* targets kept: their GPU pixels could not be written back */
 static unsigned long s_cnt_fallback_refused = 0;   /* software fallbacks the GPU's pixels could not be handed to */
 static unsigned long s_cnt_target_failed = 0;      /* primitives handed to ge.c because begin_target failed */
+/* Images that could not be made (make_image_quiet): every try, counted for the exit line (#3783).
+ * Each primitive at a render target or depth surface without an image tries again, so each of
+ * those is said once, by its VRAM offset (target_image_failed), and any other image's failure
+ * once. */
+static unsigned long s_cnt_image_failed = 0;
+#define IMAGE_FAILED_SAID 32
+static uint32_t s_image_failed_said[IMAGE_FAILED_SAID];   /* surfaces said: depth << 24 | VRAM offset */
+static int s_image_failed_said_n = 0;
+static int s_image_failed_said_other = 0;                 /* an image of another kind was said */
+/* Primitives handed to ge.c because their scissor reaches past the rows a target near the end of
+ * VRAM holds (target_rows_cover_scissor): a choice, not a failure, so counted apart. */
+static unsigned long s_cnt_past_vram_end = 0;
+static int s_begin_past_vram_end;                  /* the last begin_target refused for that reason */
 /* Movie pictures (#2111): texture uploads that were one, and presents handed to the movie
  * upscaler because a drawn (tex) or decoded-into (target) picture covered the frame. */
 static unsigned long s_cnt_movie_tex, s_cnt_movie_present_tex, s_cnt_movie_present_target;
@@ -1224,31 +1280,43 @@ static int make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer *bu
     return 1;
 }
 
-static int make_image_levels(uint32_t w, uint32_t h, uint32_t levels, VkFormat fmt,
-                             VkImageUsageFlags usage, VkImage *img, VkDeviceMemory *mem) {
+/* Why make_image_quiet failed: the call that failed and its result. */
+typedef struct { const char *call; VkResult vr; } ImageFail;
+
+/* An image with memory of its own, bound. A failure frees what was made, leaves no handle behind
+ * (a failed vkAllocateMemory's output is undefined, so it is never freed) and says nothing: its
+ * caller says it from `fail` (make_image_levels, target_image_failed) and counts it. */
+static int make_image_quiet(uint32_t w, uint32_t h, uint32_t levels, VkFormat fmt, VkImageUsageFlags usage,
+                            VkImage *img, VkDeviceMemory *mem, ImageFail *fail) {
     VkImageCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     ici.imageType = VK_IMAGE_TYPE_2D; ici.format = fmt;
     ici.extent.width = w; ici.extent.height = h; ici.extent.depth = 1;
     ici.mipLevels = levels; ici.arrayLayers = 1;
     ici.samples = VK_SAMPLE_COUNT_1_BIT; ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = usage; ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    VKC(vkCreateImage(s_dev, &ici, NULL, img));
+    const VkResult vr_create = vkCreateImage(s_dev, &ici, NULL, img);
+    if (vr_create != VK_SUCCESS) {
+        *img = VK_NULL_HANDLE;
+        *mem = VK_NULL_HANDLE;
+        fail->call = "vkCreateImage";
+        fail->vr = vr_create;
+        return 0;
+    }
     VkMemoryRequirements mr; vkGetImageMemoryRequirements(s_dev, *img, &mr);
     VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     mai.allocationSize = mr.size;
     mai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 #ifdef SR_GPU_COHERENCE_SELFTEST
-    const VkResult vr_alloc = s_selftest_alloc_fail ? (s_selftest_alloc_fail = 0, VK_ERROR_OUT_OF_DEVICE_MEMORY)
-                                                    : vkAllocateMemory(s_dev, &mai, NULL, mem);
+    const VkResult vr_alloc = s_selftest_alloc_fail > 0 ? (s_selftest_alloc_fail--, VK_ERROR_OUT_OF_DEVICE_MEMORY)
+                                                        : vkAllocateMemory(s_dev, &mai, NULL, mem);
 #else
     const VkResult vr_alloc = vkAllocateMemory(s_dev, &mai, NULL, mem);
 #endif
-    /* A failure after the image is made frees what was made, and leaves no handle behind (a
-     * failed vkAllocateMemory's output is undefined, so it is never freed). */
     VkResult vr = vr_alloc;
     if (vr == VK_SUCCESS) vr = vkBindImageMemory(s_dev, *img, *mem, 0);
     if (vr != VK_SUCCESS) {
-        fprintf(stderr, "gegpu: an image's memory could not be allocated or bound: %d\n", (int)vr);
+        fail->call = vr_alloc != VK_SUCCESS ? "vkAllocateMemory" : "vkBindImageMemory";
+        fail->vr = vr;
         if (vr_alloc == VK_SUCCESS) vkFreeMemory(s_dev, *mem, NULL);
         vkDestroyImage(s_dev, *img, NULL);
         *img = VK_NULL_HANDLE;
@@ -1256,6 +1324,38 @@ static int make_image_levels(uint32_t w, uint32_t h, uint32_t levels, VkFormat f
         return 0;
     }
     return 1;
+}
+
+/* Any image but a render target's or a depth surface's (target_image_failed): its first failure
+ * is said, and every one is counted for the exit line (failures_line). */
+static int make_image_levels(uint32_t w, uint32_t h, uint32_t levels, VkFormat fmt,
+                             VkImageUsageFlags usage, VkImage *img, VkDeviceMemory *mem) {
+    ImageFail fail;
+    if (make_image_quiet(w, h, levels, fmt, usage, img, mem, &fail)) return 1;
+    s_cnt_image_failed++;
+    if (!s_image_failed_said_other) {
+        s_image_failed_said_other = 1;
+        fprintf(stderr, "gegpu: an image could not be made (%ux%u): %s failed: %d (later failures are "
+                "counted)\n", w, h, fail.call, (int)fail.vr);
+    }
+    return 0;
+}
+
+/* The image of the render target (`depth` 0) or depth surface (`depth` 1) at VRAM offset `off`
+ * could not be made. Every primitive drawn at it tries again, up to twice (state_get, then its
+ * hook), each time it is handed to ge.c (target_failed_fallback): so each surface is said once,
+ * and every try is counted for the exit line. Past IMAGE_FAILED_SAID surfaces, new ones are
+ * counted only. */
+static void target_image_failed(int depth, uint32_t off, const ImageFail *fail) {
+    s_cnt_image_failed++;
+    const uint32_t key = (depth ? 1u << 24 : 0u) | off;
+    for (int i = 0; i < s_image_failed_said_n; i++)
+        if (s_image_failed_said[i] == key) return;
+    if (s_image_failed_said_n == IMAGE_FAILED_SAID) return;
+    s_image_failed_said[s_image_failed_said_n++] = key;
+    fprintf(stderr, "gegpu: the %s at VRAM offset 0x%06x has no %ux%u image: %s failed: %d (later tries for it "
+            "are counted)\n", depth ? "depth surface" : "render target", off, SCL_W, SCL_H, fail->call,
+            (int)fail->vr);
 }
 
 static int make_image(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage,
@@ -1933,14 +2033,67 @@ int gegpu_validate_guest_fb_descriptor(const GeGpuFbDescriptor *desc,
     return 1;
 }
 
+/* The guest rows of a colour target: FB_H, or, for a base too near the end of VRAM for FB_H rows
+ * of `stride`, the whole rows that lie inside VRAM (0 when not one does). The GE has no buffer
+ * height, and a title may draw a small surface there: LittleBigPlanet draws its tile atlas at
+ * VRAM offsets 0x198000-0x198600 with a 512-pixel 8888 stride, 208 rows from the end. The target
+ * holds those rows only; a draw whose scissor reaches a row past them stays on ge.c
+ * (target_rows_cover_scissor), so the GPU never draws a pixel that has no place in guest VRAM, and
+ * where ge.c puts such a pixel is unchanged. */
+static uint32_t target_rows(uint32_t fba, uint32_t stride, uint32_t fmt) {
+    const uint64_t row = (uint64_t)(stride ? stride : 512u) * ((fmt & 3u) == 3u ? 4u : 2u);
+    if (fba >= GEGPU_VRAM_BYTES || !row) return 0u;
+    const uint64_t fit = (GEGPU_VRAM_BYTES - fba) / row;
+    return fit < FB_H ? (uint32_t)fit : FB_H;
+}
+
+static uint32_t tgt_rows(const Target *t) { return target_rows(t->fba, t->stride, t->fmt); }
+
+/* Bytes of guest VRAM a target holds from its base: its rows times its stride. */
+static uint64_t tgt_span_bytes(const Target *t) {
+    return (uint64_t)t->stride * tgt_rows(t) * (t->fmt == 3u ? 4u : 2u);
+}
+
 static GeGpuFbDescriptor target_descriptor(uint32_t fba, uint32_t stride, uint32_t fmt) {
     GeGpuFbDescriptor d;
     d.addr = 0x04000000u | fba;
     d.format = fmt;
     d.stride = stride;
     d.width = stride < FB_W ? stride : FB_W;
-    d.height = FB_H;
+    d.height = target_rows(fba, stride, fmt);
     return d;
+}
+
+/* Whether the GE's current scissor keeps every pixel the next primitive may draw inside the rows
+ * of the colour target at `fba` (ge.c clips each pixel to the scissor and to row 271). */
+static int target_rows_cover_scissor(uint32_t fba, uint32_t stride, uint32_t fmt) {
+    const uint32_t rows = target_rows(fba, stride, fmt);
+    if (rows >= FB_H) return 1;
+    const int last = s_ge->scis_y2 < (int)FB_H - 1 ? s_ge->scis_y2 : (int)FB_H - 1;
+    return last < (int)rows;
+}
+
+static Target *target_containing(uint32_t a);
+static int target_readback(Target *t);
+static int target_claim_batches(Target *t, const Batch *arr, uint32_t n);
+static int target_write_back_reaches_others(const Target *t);
+
+/* Whether the GE's current texture, when it starts in a target near the end of VRAM, keeps its
+ * rows inside the rows that target holds. A direct bind of the target's image would sample its
+ * zero rows below them, where ge.c reads the texels from guest memory (through the VRAM mirror,
+ * past the end of VRAM), and the VRAM decoder refuses a span into the mirror: ge.c draws such a
+ * primitive. Only a base past VRAM's last 272 rows of 512 8888 pixels can lie in such a target. */
+static int texture_rows_held(void) {
+    /* A read through a reordering view of VRAM (address bit 21) never binds a target directly. */
+    if (!s_ge->tex_enable || s_ge->clear || !s_ge->tex_addr || !is_vram(s_ge->tex_addr) ||
+        (s_ge->tex_addr & 0x00200000u))
+        return 1;
+    const uint32_t off = vram_off(s_ge->tex_addr);
+    if (off < GEGPU_VRAM_BYTES - FB_H * FB_W * 4u) return 1;
+    const Target *src = target_containing(off);
+    if (!src || !src->gpu_valid || tgt_rows(src) >= FB_H) return 1;
+    const uint32_t bpp = src->fmt == 3u ? 4u : 2u;
+    return (off - src->fba) / bpp / src->stride + (uint32_t)s_ge->tex_h <= tgt_rows(src);
 }
 
 /* Guest memory keeps the top-left device pixel of each scale x scale cell, so a readback takes
@@ -1972,10 +2125,11 @@ static void cmd_copy_readback(VkCommandBuffer cmd, VkImage img, VkImageAspectFla
     vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, regions, c);
 }
 
-/* `src` is a readback (cmd_copy_readback); each guest pixel of rows [y0, y1) is written from the
- * top-left device subpixel of its scale x scale cell (identity at scale 1). */
+/* `src` is a readback (cmd_copy_readback); each guest pixel of the box [x0, x1) x [y0, y1) is written
+ * from the top-left device subpixel of its scale x scale cell (identity at scale 1). Only the box:
+ * the rest of its rows may be another target's newer pixels (Target.draw_x0, #3758). */
 static int write_guest_fb(const uint32_t *src, uint32_t fba, uint32_t stride, uint32_t fmt,
-                          int y0, int y1) {
+                          int x0, int y0, int x1, int y1) {
     uint32_t srow = SCL_W;
     GeGpuFbDescriptor desc = target_descriptor(fba, stride, fmt);
     GeGpuFbSpan span;
@@ -1987,15 +2141,21 @@ static int write_guest_fb(const uint32_t *src, uint32_t fba, uint32_t stride, ui
     }
     uint32_t wb = desc.width;
     uint32_t rba = span.base;
+    if (y1 > (int)desc.height) y1 = (int)desc.height;   /* the target's rows inside VRAM */
+    if (y1 < y0) y1 = y0;
+    if (x0 < 0) x0 = 0;
+    if (x1 > (int)wb) x1 = (int)wb;                       /* a row's pixels inside its stride */
+    if (x1 < x0) x1 = x0;
+    const uint32_t xa = (uint32_t)x0, xb = (uint32_t)x1;
     for (uint32_t y = (uint32_t)y0; y < (uint32_t)y1; y++) {
         const uint32_t *sl = src + y * readback_row_step() * srow;
         if ((fmt & 3) == 3) {
             uint32_t *dst = (uint32_t *)SR_HOST(rba + y * stride * 4);
-            if (s_scale == 1) memcpy(dst, sl, wb * 4);
-            else for (uint32_t x = 0; x < wb; x++) dst[x] = sl[x * s_scale];
+            if (s_scale == 1) memcpy(dst + xa, sl + xa, (size_t)(xb - xa) * 4u);
+            else for (uint32_t x = xa; x < xb; x++) dst[x] = sl[x * s_scale];
         } else {
             uint16_t *dst = (uint16_t *)SR_HOST(rba + y * stride * 2);
-            for (uint32_t x = 0; x < wb; x++)
+            for (uint32_t x = xa; x < xb; x++)
                 dst[x] = (uint16_t)fb_pack(sl[x * s_scale], fmt);
         }
     }
@@ -2026,11 +2186,13 @@ static int readback_finish(ReadbackSlot *r, int wait, int allow_commit) {
     int commit_failed = 0;
     if (allow_commit && r->commit && t && t->used && t->img == r->image &&
         t->gpu_valid && t->render_gen == r->gen) {
-        if (write_guest_fb(r->map, r->fba, r->stride, r->fmt, r->y0, r->y1)) {
+        if (write_guest_fb(r->map, r->fba, r->stride, r->fmt, r->x0, r->y0, r->x1, r->y1)) {
             /* As target_readback: ge.c's cached depth surface over these rows is now stale. */
             const uint32_t row = r->stride * (r->fmt == 3u ? 4u : 2u);
             ge_zbuf_invalidate_guest_span(0x04000000u + r->fba + (uint32_t)r->y0 * row,
                                           (uint32_t)(r->y1 - r->y0) * row);
+            /* The image is the one copied (render_gen), so its drawn box is the box the commit wrote. */
+            if (!target_write_back_reaches_others(t)) commit_failed = 1;
             target_note_clean(t);
             if (sr_perf_enabled) sr_perf_vulkan_readback((uint32_t)readback_bytes(4u));
             s_cnt_readback++;
@@ -2651,11 +2813,42 @@ static int snap_rect_overlap(const SnapRect *a, const SnapRect *b) {
     return a->x0 < b->x1 && b->x0 < a->x1 && a->y0 < b->y1 && b->y0 < a->y1;
 }
 
-/* Guest-pixel box holding every fragment of a batch: its vertices' extent widened by a pixel
- * on each side, clipped to the batch scissor and the framebuffer. Vertices are guest pixels
- * (psp.vert maps x/256 - 1, y/136 - 1), and a device fragment at render scale s lies in guest
- * pixel floor(device / s), which the widened box contains. */
-static SnapRect verts_rect(const Batch *b, uint32_t first, uint32_t count) {
+/* The guest pixels [*g0, *g1) of one axis that can hold a fragment of a primitive whose vertices
+ * span [lo, hi] guest pixels, within [lim0, lim1). Vertices are guest pixels (psp.vert maps
+ * x/256 - 1, y/136 - 1, onto a viewport of the image's device pixels), every primitive is a
+ * triangle, and Vulkan covers a device pixel d only when its centre d + 0.5 lies inside the
+ * triangle, so inside [lo x s, hi x s] at render scale s. Device pixel d lies in guest pixel
+ * floor(d / s). The bound takes both edges as covered and widens them by 1/16 of a device pixel
+ * for the rasteriser's vertex snapping (4 sub-pixel bits at the least) and float rounding,
+ * which never reaches a further pixel centre. No wider: a target's drawn box is built from it
+ * (batch_drawn_rect), a write-back writes that box, and a pixel of margin past the draw would
+ * carry this image's copy of another target's pixels (#3969). */
+static void verts_span(float lo, float hi, int lim0, int lim1, int *g0, int *g1) {
+    const double s = (double)s_scale, eps = 1.0 / 16.0;
+    /* Clamp in double before converting: a guard-band vertex may lie far outside int range. */
+    const double m0 = (double)lim0 - 1.0, m1 = (double)lim1 + 1.0;
+    double a = (double)lo, z = (double)hi;
+    if (!(a >= m0)) a = m0;                /* NaN too */
+    if (a > m1) a = m1;
+    if (!(z <= m1)) z = m1;
+    if (z < m0) z = m0;
+    const double d0 = ceil(a * s - 0.5 - eps), d1 = floor(z * s - 0.5 + eps);
+    int x0 = (int)floor(d0 / s), x1 = (int)floor(d1 / s) + 1;
+    if (d1 < d0) x1 = x0;                  /* no pixel centre inside: nothing drawn */
+    if (x0 < lim0) x0 = lim0;
+    if (x0 > lim1) x0 = lim1;
+    if (x1 > lim1) x1 = lim1;
+    if (x1 < x0) x1 = x0;
+    *g0 = x0;
+    *g1 = x1;
+}
+
+/* Guest-pixel box holding every fragment of a batch, clipped to the batch scissor and the
+ * framebuffer. `exact`: the pixels the vertices' extent can cover (verts_span), the drawn box a
+ * write-back writes. Otherwise the extent widened by a pixel on each side, which the overlap tests
+ * between batches use: a batch that samples its own target meets the batch before it through
+ * that margin when their boxes only abut (dst-read-feedback). */
+static SnapRect verts_rect_box(const Batch *b, uint32_t first, uint32_t count, int exact) {
     SnapRect r = k_snap_rect_empty;
     if (!count) return r;
     const GpuVert *v = &s_vcpu[first];
@@ -2671,6 +2864,13 @@ static SnapRect verts_rect(const Batch *b, uint32_t first, uint32_t count) {
     if (sy0 < 0) sy0 = 0;
     if (sx1 > FB_W) sx1 = FB_W;
     if (sy1 > FB_H) sy1 = FB_H;
+    if (exact) {
+        if (sx1 < sx0) sx1 = sx0;
+        if (sy1 < sy0) sy1 = sy0;
+        verts_span(x0, x1, sx0, sx1, &r.x0, &r.x1);
+        verts_span(y0, y1, sy0, sy1, &r.y0, &r.y1);
+        return r;
+    }
     /* Clamp in float before converting: a guard-band vertex may lie far outside int range. */
     float fx0 = floorf(x0) - 1.0f, fy0 = floorf(y0) - 1.0f;
     float fx1 = ceilf(x1) + 2.0f, fy1 = ceilf(y1) + 2.0f;
@@ -2679,6 +2879,10 @@ static SnapRect verts_rect(const Batch *b, uint32_t first, uint32_t count) {
     r.x1 = fx1 >= (float)sx1 ? sx1 : (fx1 <= (float)sx0 ? sx0 : (int)fx1);
     r.y1 = fy1 >= (float)sy1 ? sy1 : (fy1 <= (float)sy0 ? sy0 : (int)fy1);
     return r;
+}
+
+static SnapRect verts_rect(const Batch *b, uint32_t first, uint32_t count) {
+    return verts_rect_box(b, first, count, 0);
 }
 
 /* A T&L batch's box: the union of its PRIMs' screen boxes (ge.c's clip-space bound, which
@@ -2718,6 +2922,19 @@ static SnapRect tnl_rect(const Batch *b, uint32_t first, uint32_t count) {
 
 static SnapRect batch_rect(const Batch *b) {
     return b->key.tnl ? tnl_rect(b, b->first, b->count) : verts_rect(b, b->first, b->count);
+}
+
+/* The drawn box the batches arr[i, j) add to their target (target_note_drawn): a through-mode
+ * batch's exact box (verts_rect_box); a T&L batch's tnl_rect, from ge.c's corner bound, which is
+ * wider than the draw (#3969). */
+static SnapRect batches_drawn_rect(const Batch *arr, uint32_t i, uint32_t j) {
+    SnapRect r = k_snap_rect_empty;
+    for (uint32_t k = i; k < j; k++) {
+        const Batch *b = &arr[k];
+        SnapRect box = b->key.tnl ? tnl_rect(b, b->first, b->count) : verts_rect_box(b, b->first, b->count, 1);
+        snap_rect_union(&r, &box);
+    }
+    return r;
 }
 
 /* The box the queued batches draw. A title reading its VRAM between draws asks once per vertex,
@@ -3147,6 +3364,10 @@ typedef struct {
     unsigned dst_set_binds, dst_read_draws;
 } GegpuSelftestRecordCommands;
 static GegpuSelftestRecordCommands s_selftest_record_commands;
+/* Sampled render targets (Batch.tsrc), counted over the whole run: the transitions
+ * batch_source_readable recorded, and the draws recorded while the image they sample was tracked in
+ * another layout than the one their set names (the coherence selftest wants none, in every case). */
+static unsigned long long s_selftest_src_transitions, s_selftest_src_unreadable_draws;
 #endif
 
 static BatchCommandEmit batch_command_state_update(BatchCommandState *state, VkDescriptorSet descriptor,
@@ -3168,6 +3389,36 @@ static BatchCommandEmit batch_command_state_update(BatchCommandState *state, VkD
     return emit;
 }
 
+/* The image batch `b` samples when its texture is another render target's (Batch.tsrc): that
+ * target's image, or in the twin's pass its twin where it has one (twin_dset); NULL for any other
+ * batch. `layout` gets the image's tracked layout. `t` is the target the pass draws: a batch never
+ * samples it directly (build_state gives a feedback read the snapshot). */
+static VkImage batch_source_image(const Target *t, const Batch *b, int twin, VkImageLayout **layout) {
+    Target *s = b->tsrc;
+    if (!s || !s->used || s == t) return VK_NULL_HANDLE;
+    if (twin && s->tset[b->tvar]) { *layout = &s->tlayout; return s->timg; }
+    *layout = &s->layout;
+    return s->img;
+}
+
+/* A batch that samples another render target binds a set that names the image SHADER_READ_ONLY.
+ * build_state leaves the image so when it queues the batch, but the batch is recorded later, and
+ * until then the image may move: a readback of that target (a texture read through another view of
+ * VRAM, a depth read, a CPU read) or its present leaves it TRANSFER_SRC, and neither submits the
+ * batches queued for another target, because the pixels they sample do not change (#3479). The
+ * layout is this pass's requirement, so the transition back is recorded here, ahead of the pass and
+ * in the command buffer that holds it: from the tracked layout, which keeps the pixels, and nothing
+ * at all while the image is still readable. */
+static void batch_source_readable(const Target *t, const Batch *b, int twin) {
+    VkImageLayout *layout = NULL;
+    const VkImage img = batch_source_image(t, b, twin, &layout);
+    if (!img || *layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return;
+    to_layout(s_cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    s_selftest_src_transitions++;
+#endif
+}
+
 static void record_range(Target *t, const RangeRec *r, int twin) {
 #if SR_GPU_DSTREAD_MUTANT == 9
     if (!twin)
@@ -3186,6 +3437,7 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
         to_layout(s_cmd, t->dep->img, VK_IMAGE_ASPECT_DEPTH_BIT, &t->dep->layout,
                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     }
+    for (uint32_t i = r->b0; i < r->b1; i++) batch_source_readable(t, &r->arr[i], twin);
 
     /* each chain draws at its own scale */
     const int scale = twin ? s_tscale : s_scale;
@@ -3297,6 +3549,11 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
             vkCmdDraw(s_cmd, b->count, 1, b->first - v0, 0);
 #ifdef SR_GPU_COHERENCE_SELFTEST
         if (batch_reads_dst(b)) s_selftest_record_commands.dst_read_draws++;
+        {
+            VkImageLayout *src_layout = NULL;
+            if (batch_source_image(t, b, twin, &src_layout) && *src_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                s_selftest_src_unreadable_draws++;
+        }
 #endif
     }
     vkCmdEndRenderPass(s_cmd);
@@ -3468,6 +3725,7 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1, i
  * built held; every other shader-blend batch reads the snapshot unchanged, because nothing drawn
  * since its copy touches the pixels it reads. Leaves the color image SHADER_READ_ONLY. */
 static int submit_list_ops(Target *t, const Batch *arr, uint32_t n) {
+    if (!target_claim_batches(t, arr, n)) return 0;
     if (n && op_rmw(t, arr, n)) {
         /* An interlock op (#2109): the whole list in one recording, no snapshot copy. */
         SnapRect drawn = batch_rect(&arr[0]);
@@ -3477,7 +3735,8 @@ static int submit_list_ops(Target *t, const Batch *arr, uint32_t n) {
         }
         const int tracked = s_snap_src == t && s_snap_tracked && s_snap_dirty_gen == t->render_gen;
         int ok = submit_range(t, arr, 0, n, 1);
-        target_note_drawn(t, drawn.x0, drawn.y0, drawn.x1, drawn.y1);
+        const SnapRect noted = batches_drawn_rect(arr, 0, n);
+        target_note_drawn(t, noted.x0, noted.y0, noted.x1, noted.y1);
         if (ok && tracked) {
             snap_rect_union(&s_snap_dirty, &drawn);
             s_snap_dirty_gen = t->render_gen;
@@ -3512,7 +3771,8 @@ static int submit_list_ops(Target *t, const Batch *arr, uint32_t n) {
         }
         const int tracked = s_snap_src == t && s_snap_tracked && s_snap_dirty_gen == t->render_gen;
         ok = submit_range(t, arr, i, j, 0);
-        target_note_drawn(t, drawn.x0, drawn.y0, drawn.x1, drawn.y1);
+        const SnapRect noted = batches_drawn_rect(arr, i, j);
+        target_note_drawn(t, noted.x0, noted.y0, noted.x1, noted.y1);
         if (ok && tracked) {
             /* Outside what this op drew, the snapshot still holds the target. */
             snap_rect_union(&s_snap_dirty, &drawn);
@@ -3608,15 +3868,17 @@ static void stats_emit(int final) {
 static void stats_tick(void) { stats_emit(0); }
 
 /* The exit line of the failures each said once and then counted (tex_get's full cache,
- * target_kept_unsynced, software_fallback_refused, target_failed_fallback), written to `buf`.
- * Returns 0, `buf` empty, when none happened. gegpu_shutdown prints it; gegpu_release clears
- * the counts, so a later gegpu_init says each first one again. */
+ * target_kept_unsynced, software_fallback_refused, target_failed_fallback, an image that could not
+ * be made), written to `buf`. Returns 0, `buf` empty, when none happened. gegpu_shutdown prints
+ * it; gegpu_release clears the counts, so a later gegpu_init says each first one again. */
 static int failures_line(char *buf, size_t cap) {
     buf[0] = '\0';
-    if (!s_cnt_tex_evict_failed && !s_cnt_target_kept && !s_cnt_fallback_refused && !s_cnt_target_failed)
+    if (!s_cnt_tex_evict_failed && !s_cnt_target_kept && !s_cnt_fallback_refused && !s_cnt_target_failed &&
+        !s_cnt_past_vram_end && !s_cnt_image_failed)
         return 0;
-    snprintf(buf, cap, "gegpu: failures: tex-evict=%lu target-kept=%lu fallback-refused=%lu target-failed=%lu\n",
-             s_cnt_tex_evict_failed, s_cnt_target_kept, s_cnt_fallback_refused, s_cnt_target_failed);
+    snprintf(buf, cap, "gegpu: failures: tex-evict=%lu target-kept=%lu fallback-refused=%lu target-failed=%lu "
+             "past-vram-end=%lu image-failed=%lu\n", s_cnt_tex_evict_failed, s_cnt_target_kept,
+             s_cnt_fallback_refused, s_cnt_target_failed, s_cnt_past_vram_end, s_cnt_image_failed);
     return 1;
 }
 
@@ -3656,14 +3918,16 @@ static int target_readback(Target *t) {
     cmd_copy_readback(s_cmd, t->img, VK_IMAGE_ASPECT_COLOR_BIT, s_xfer, 4u);
     if (!cmd_submit_wait(SR_PERF_GE_TARGET_READBACK_TRANSITION)) return 0;
     const int y0 = t->draw_y0, y1 = t->draw_y1;
-    if (!write_guest_fb((const uint32_t *)s_xfer_map, t->fba, t->stride, t->fmt, y0, y1)) return 0;
+    if (!write_guest_fb((const uint32_t *)s_xfer_map, t->fba, t->stride, t->fmt, t->draw_x0, y0, t->draw_x1, y1))
+        return 0;
     uint32_t row = t->stride * (t->fmt == 3u ? 4u : 2u);
     ge_zbuf_invalidate_guest_span(0x04000000u + t->fba + (uint32_t)y0 * row,
                                   (uint32_t)(y1 - y0) * row);
+    const int reached = target_write_back_reaches_others(t);
     target_note_clean(t);
     if (sr_perf_enabled) sr_perf_vulkan_readback((uint32_t)readback_bytes(4u));
     s_cnt_readback++;
-    return 1;
+    return reached;
 }
 
 /* Write back what `t` holds of the VRAM-offset span [off, off + bytes), which is nothing unless
@@ -3762,7 +4026,7 @@ static int target_prepare_present(Target *t) {
     r->image = t->img;
     r->gen = t->render_gen;
     r->fba = t->fba; r->stride = t->stride; r->fmt = t->fmt;
-    r->y0 = t->draw_y0; r->y1 = t->draw_y1;
+    r->x0 = t->draw_x0; r->y0 = t->draw_y0; r->x1 = t->draw_x1; r->y1 = t->draw_y1;
     r->commit = copy;
     r->pending = 1;
     return 1;
@@ -3791,7 +4055,10 @@ static int target_upload(Target *t) {
     uint32_t *dst = (uint32_t *)upload.map;
     uint32_t drow = SCL_W;
     for (uint32_t y = 0; y < FB_H; y++) {
-        if (t->fmt == 3) {
+        if (y >= desc.height) {
+            /* below the rows inside VRAM (target_rows): no guest pixel, and nothing draws there */
+            memset(row, 0, FB_W * sizeof(*row));
+        } else if (t->fmt == 3) {
             memcpy(row, (const uint32_t *)SR_HOST(base + y * guest_span.row_pitch),
                    t->stride * 4);
         } else {
@@ -3884,7 +4151,7 @@ static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirt
     if (!gegpu_validate_guest_fb_descriptor(&desc, &guest_span, &why)) return 0;
     uint32_t bpp = t->fmt == 3 ? 4u : 2u;
     uint64_t target0 = t->fba;
-    uint64_t target1 = target0 + (uint64_t)t->stride * FB_H * bpp;
+    uint64_t target1 = target0 + tgt_span_bytes(t);
     uint64_t dirty0 = dirty_addr;
     uint64_t dirty1 = dirty0 + dirty_bytes;
     uint64_t overlap0 = dirty0 > target0 ? dirty0 : target0;
@@ -4019,6 +4286,7 @@ static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirt
     if (was_clean || (overlap0 == target0 && overlap1 == target1))
         target_note_clean(t);
     s_cnt_upload++;
+    s_cnt_patch++;
     return 1;
 }
 
@@ -4072,6 +4340,139 @@ static void target_note_cpu_write(Target *t, uint32_t lo, uint32_t hi) {
     t->cpu_n = i + 1 + keep;
 }
 
+/* ---- targets that share guest bytes (#3972) ------------------------------------------------
+ * The rule: for any guest byte that more than one target holds, guest memory must end with the
+ * bytes of the most recent draw that touched that byte. Each target's drawn box is a rectangle that
+ * may hold pixels it never drew, so no order of whole-target write-backs keeps the rule. Two
+ * invariants keep it instead, whatever order the write-backs come in:
+ *   1. No guest byte lies in the drawn boxes of two targets: before a target's drawn box grows over
+ *      a byte another target's drawn box holds, that target is written back (target_claim_box).
+ *   2. Every pixel of a target's image outside its drawn box equals guest VRAM: a write-back
+ *      reaches every other target that holds its bytes, as a CPU write does
+ *      (target_write_back_reaches_others).
+ * So each byte has at most one target that owes it to guest VRAM, and that target's copy is the
+ * newest: any other target's later draw over it would have written this one back first. */
+
+/* Make `o` take the guest bytes [lo, hi) that a write-back of another target has just changed.
+ * `now`: `o` is the current target with batches queued, which were drawn after that target's pixels
+ * (invariant 1), so the bytes go into its image before they are recorded; a held CPU write would go
+ * after them (target_sync_cpu_writes). Otherwise the bytes are held as a CPU write is. */
+static int target_take_guest_span(Target *o, uint64_t lo, uint64_t hi, int now) {
+    const uint64_t o0 = o->fba, o1 = o0 + tgt_span_bytes(o);
+    if (lo < o0) lo = o0;
+    if (hi > o1) hi = o1;
+    if (lo >= hi) return 1;
+    if (!now) {
+        /* A readback of `o` in flight holds its image from before these bytes changed. */
+        readback_discard_target(o);
+        target_note_cpu_write(o, (uint32_t)lo, (uint32_t)hi);
+        return o->gpu_valid;
+    }
+    if (target_patch_vram_dirty(o, (uint32_t)lo, (uint32_t)(hi - lo))) return 1;
+    fprintf(stderr, "gegpu: target 0x%06x could not take another target's write-back of 0x%06llx..0x%06llx: "
+            "it is dropped and seeded again from guest VRAM\n", o->fba, (unsigned long long)lo,
+            (unsigned long long)hi);
+    o->gpu_valid = 0;
+    return 0;
+}
+
+/* Invariant 2 after `t` wrote its drawn box back to guest VRAM (call before target_note_clean). Only
+ * the box's bytes changed: outside it, the rows a write-back writes equal guest VRAM already. Each
+ * other target takes the box's rows as spans, joined where the bytes between two rows hold none of
+ * its own drawn pixels, which are newer than guest VRAM. Invariant 1 keeps those out of the box
+ * itself; a row of the box that does hold one is left to that target, whose own write-back has the
+ * pixels (as before #3972, when no write-back reached another target). Returns 0 when a target could
+ * not take them (it is dropped, said by name). */
+static int target_write_back_reaches_others(const Target *t) {
+    if (!target_in_slots(t)) return 1;
+    const uint64_t bpp = t->fmt == 3u ? 4u : 2u, row = (uint64_t)t->stride * bpp;
+    const int width = t->stride < FB_W ? (int)t->stride : FB_W, rows = (int)tgt_rows(t);
+    const int x0 = t->draw_x0 > 0 ? t->draw_x0 : 0, x1 = t->draw_x1 < width ? t->draw_x1 : width;
+    const int y0 = t->draw_y0 > 0 ? t->draw_y0 : 0, y1 = t->draw_y1 < rows ? t->draw_y1 : rows;
+    if (x0 >= x1 || y0 >= y1) return 1;
+    const uint64_t first = t->fba + (uint64_t)y0 * row + (uint64_t)x0 * bpp;
+    const uint64_t last = t->fba + (uint64_t)(y1 - 1) * row + (uint64_t)x1 * bpp;
+    int ok = 1;
+    for (int i = 0; i < MAX_TGT; i++) {
+        Target *o = &s_tgts[i];
+        if (o == t || !o->used || !o->gpu_valid) continue;
+        if (last <= o->fba || first >= o->fba + tgt_span_bytes(o)) continue;
+        const int now = o == s_cur && s_nbatch;
+        uint64_t lo = 0, hi = 0;
+        int open = 0;
+        for (int y = y0; y < y1 && o->gpu_valid; y++) {
+            const uint64_t a = t->fba + (uint64_t)y * row + (uint64_t)x0 * bpp, b = a + (uint64_t)(x1 - x0) * bpp;
+            const int left = target_drawn_hit(o, a, b);
+            if (open && !left && !target_drawn_hit(o, hi, a)) { hi = b; continue; }
+            if (open && !target_take_guest_span(o, lo, hi, now)) ok = 0;
+            open = !left;
+            lo = a; hi = b;
+        }
+        if (open && o->gpu_valid && !target_take_guest_span(o, lo, hi, now)) ok = 0;
+    }
+    return ok;
+}
+
+/* Invariant 1 before `t`'s drawn box grows by the box (x0, y0)-(x1, y1): every other target whose
+ * drawn box holds a byte of the grown box is written back, and invariant 2 then puts its pixels in
+ * `t`'s image ahead of the draw. The grown box, not the draw's, because the drawn box is a
+ * rectangle: it then holds every byte between t's old pixels and the new ones. Returns 0, said by
+ * name, when a write-back failed: the draw is not recorded. */
+static int target_claim_box(Target *t, int x0, int y0, int x1, int y1) {
+    if (!target_in_slots(t) || x0 >= x1 || y0 >= y1) return 1;
+    if (t->draw_x0 < t->draw_x1 && t->draw_y0 < t->draw_y1) {
+        if (t->draw_x0 < x0) x0 = t->draw_x0;
+        if (t->draw_y0 < y0) y0 = t->draw_y0;
+        if (t->draw_x1 > x1) x1 = t->draw_x1;
+        if (t->draw_y1 > y1) y1 = t->draw_y1;
+    }
+    const uint64_t bpp = t->fmt == 3u ? 4u : 2u, row = (uint64_t)t->stride * bpp;
+    const int width = t->stride < FB_W ? (int)t->stride : FB_W, rows = (int)tgt_rows(t);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > width) x1 = width;
+    if (y1 > rows) y1 = rows;
+    if (x0 >= x1 || y0 >= y1) return 1;
+    const uint64_t first = t->fba + (uint64_t)y0 * row + (uint64_t)x0 * bpp;
+    const uint64_t last = t->fba + (uint64_t)(y1 - 1) * row + (uint64_t)x1 * bpp;
+    for (int i = 0; i < MAX_TGT; i++) {
+        Target *o = &s_tgts[i];
+        if (o == t || !o->used || !o->gpu_valid || o->clean_gen == o->render_gen) continue;
+        if (!target_drawn_hit(o, first, last)) continue;
+        int meets = 0;
+        for (int y = y0; y < y1 && !meets; y++) {
+            const uint64_t a = t->fba + (uint64_t)y * row + (uint64_t)x0 * bpp;
+            meets = target_drawn_hit(o, a, a + (uint64_t)(x1 - x0) * bpp);
+        }
+        if (meets && !target_readback(o)) {
+            fprintf(stderr, "gegpu: target 0x%06x could not be written back before target 0x%06x drew over its "
+                    "bytes: the draw is not recorded\n", o->fba, t->fba);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* target_claim_box for the box the batches arr[0, n) can draw into `t` (batch_rect). The box is
+ * built only when another target with a drawn box shares bytes with `t`. */
+static int target_claim_batches(Target *t, const Batch *arr, uint32_t n) {
+    if (!n || !target_in_slots(t)) return 1;
+    const uint64_t t0 = t->fba, t1 = t0 + tgt_span_bytes(t);
+    int shared = 0;
+    for (int i = 0; i < MAX_TGT && !shared; i++) {
+        const Target *o = &s_tgts[i];
+        shared = o != t && o->used && o->gpu_valid && o->clean_gen != o->render_gen &&
+                 target_drawn_hit(o, t0, t1);
+    }
+    if (!shared) return 1;
+    SnapRect r = batch_rect(&arr[0]);
+    for (uint32_t j = 1; j < n; j++) {
+        const SnapRect box = batch_rect(&arr[j]);
+        snap_rect_union(&r, &box);
+    }
+    return target_claim_box(t, r.x0, r.y0, r.x1, r.y1);
+}
+
 /* ---- the host twin (see s_twin) ---------------------------------------------------------- */
 
 static void twin_target_free(Target *t) {
@@ -4122,6 +4523,7 @@ static void twin_off_for_run(const char *what) {
         char why[96];
         snprintf(why, sizeof(why), "%s could not be allocated", what);
         ace_feature_unavailable(ACE_FEATURE_TWIN, why);
+        twin_refusal_record(NK_TWIN_REFUSAL_ALLOCATION);
     }
     int drained = cmd_drain(GEGPU_BOUNDARY_LIFETIME);
 #ifdef SR_GPU_COHERENCE_SELFTEST
@@ -4182,11 +4584,13 @@ static int twin_target_make(Target *t) {
 static int twin_depth_make(DepthEnt *d) {
     d->wgen = 1; d->tgen = 0;
     if (TWIN_INJECTED_FAIL()) return 0;
-    /* TRANSFER_SRC on the interlock path only: a shader-depth run copies the twin's depth out
-     * (zrun_copy). */
+    /* TRANSFER_SRC on every path, as the depth image itself has it (depth_acquire): a shader-depth
+     * run copies the twin's depth out on the interlock path (zrun_copy), and on both paths the
+     * coherence selftest reads it to compare the twin with its image (twin_identity_check). A copy
+     * out of an image made without the usage is not valid, whatever a driver does with it (#3479). */
     if (!make_image(TSCL_W, TSCL_H, s_depth_fmt,
                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                    (s_dst_interlock ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u),
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                     &d->timg, &d->tmem)) return 0;
     if (!make_view(d->timg, s_depth_fmt, VK_IMAGE_ASPECT_DEPTH_BIT, &d->tview)) return 0;
     d->tlayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -4449,8 +4853,12 @@ static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt,
         s_target_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                          (s_dst_interlock || SR_GPU_DSTREAD_MUTANT == 4 ? VK_IMAGE_USAGE_STORAGE_BIT : 0u);
-        if (!make_image(SCL_W, SCL_H, VK_FORMAT_R8G8B8A8_UNORM, s_target_usage,
-                        &t->img, &t->mem)) { target_destroy(t); return NULL; }
+        ImageFail fail;
+        if (!make_image_quiet(SCL_W, SCL_H, 1u, VK_FORMAT_R8G8B8A8_UNORM, s_target_usage, &t->img, &t->mem, &fail)) {
+            target_image_failed(0, fba, &fail);
+            target_destroy(t);
+            return NULL;
+        }
         if (!make_view(t->img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, &t->view)) {
             target_destroy(t); return NULL;
         }
@@ -4676,10 +5084,14 @@ static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
      * frees what was made, and no later lookup finds an unseeded image. The stride is set first,
      * as depth_from_cpu reads it. */
     d->zstride = zstride;
-    if (!make_image(SCL_W, SCL_H, s_depth_fmt,
-                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                    &d->img, &d->mem)) goto fail;
+    ImageFail made;
+    if (!make_image_quiet(SCL_W, SCL_H, 1u, s_depth_fmt,
+                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                          &d->img, &d->mem, &made)) {
+        target_image_failed(1, zba, &made);
+        goto fail;
+    }
     if (!make_view(d->img, s_depth_fmt, VK_IMAGE_ASPECT_DEPTH_BIT, &d->view)) goto fail;
     d->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (s_twin && !twin_depth_make(d)) { twin_depth_free(d); twin_off_for_run("a depth buffer's twin"); }
@@ -4771,9 +5183,17 @@ static Target *target_acquire(void) {
 /* Ensure s_cur points at the GE's current target, submitting pending work on a switch. */
 static int begin_target(void) {
     if (s_cpu_profile) s_cpu_profile_stats.target_calls++;
+    s_begin_past_vram_end = 0;
     if (!is_vram(s_ge->fbp)) return 0;       /* render-to-RAM: software path owns it */
     uint32_t fba = vram_off(s_ge->fbp);
     uint32_t stride = s_ge->fbw ? s_ge->fbw : 512;
+    /* A target near the end of VRAM holds only its rows inside VRAM: a draw whose scissor reaches
+     * past them, or whose texture's rows do in a target there (texture_rows_held), stays on ge.c,
+     * which places and reads those pixels as it always has. */
+    if (!target_rows_cover_scissor(fba, stride, s_ge->fbfmt & 3u) || !texture_rows_held()) {
+        s_begin_past_vram_end = 1;
+        return 0;
+    }
     /* The depth surface is part of the key: a title may move zbp (or zbw) and keep the colour
      * target, and its next draws then test and write the other depth buffer. */
     uint32_t zba = vram_off(s_ge->zbp);
@@ -7012,7 +7432,7 @@ static int tex_vram_meets_target(uint32_t addr, uint32_t bytes) {
     for (int t = 0; t < MAX_TGT; t++) {
         const Target *tg = &s_tgts[t];
         if (!tg->used) continue;
-        const uint64_t t0 = tg->fba, t1 = t0 + (uint64_t)tg->stride * FB_H * (tg->fmt == 3u ? 4u : 2u);
+        const uint64_t t0 = tg->fba, t1 = t0 + tgt_span_bytes(tg);
         if (a0 < t1 && t0 < a1) return 1;
     }
     return 0;
@@ -7977,16 +8397,15 @@ _Static_assert(VK_COMPARE_OP_NEVER + VK_COMPARE_OP_ALWAYS == 7 && VK_COMPARE_OP_
 static uint8_t zfunc_inverse(uint8_t op) { return (uint8_t)(7u - (op & 7u)); }
 
 /* Find the target that holds VRAM offset `a` (gpu_valid not required). The GE has no buffer height
- * register, so a target's span below is its widest case, 272 rows: a title that stacks short
- * targets puts the next target's base inside that span. The nearest base at or below `a` owns the
- * address. */
+ * register, so a target's span below is its widest case, 272 rows (or the rows inside VRAM,
+ * target_rows): a title that stacks short targets puts the next target's base inside that span.
+ * The nearest base at or below `a` owns the address. */
 static Target *target_containing(uint32_t a) {
     Target *best = NULL;
     for (int i = 0; i < MAX_TGT; i++) {
         Target *t = &s_tgts[i];
         if (!t->used) continue;
-        uint32_t bpp_t = t->fmt == 3 ? 4 : 2;
-        if (a < t->fba || a >= t->fba + t->stride * FB_H * bpp_t) continue;
+        if (a < t->fba || a >= t->fba + tgt_span_bytes(t)) continue;
         if (!best || t->fba > best->fba || (t->fba == best->fba && t->gpu_valid && !best->gpu_valid))
             best = t;
     }
@@ -9116,9 +9535,15 @@ static int software_fallback_begin_counted(int forced, int cause, int counted) {
 /* A primitive the GPU would draw but has no target for: begin_target failed (a colour target or
  * depth surface could not be made, or a depth stride above 512). It is handed to ge.c through
  * the software fallback's handover, so ge.c draws it over current guest VRAM; said once, then
- * counted. The hook's result, as fallback_hook_result gives it (0, or 1 when refused). */
+ * counted. A draw past the rows of a target near the end of VRAM takes the same path, counted
+ * apart (s_cnt_past_vram_end). The hook's result, as fallback_hook_result gives it (0, or 1 when
+ * refused). */
 static int target_failed_fallback(void) {
-    if (!s_cnt_target_failed++)
+    if (s_begin_past_vram_end) {
+        if (!s_cnt_past_vram_end++)
+            fprintf(stderr, "gegpu: a primitive's scissor reaches past the end of VRAM; ge.c draws it "
+                    "(later ones are counted)\n");
+    } else if (!s_cnt_target_failed++)
         fprintf(stderr, "gegpu: a primitive has no GPU target (its colour target or depth surface could "
                 "not be made); ge.c draws it (later ones are counted)\n");
     return software_fallback_handover(-1, -1) > 0 ? 0 : 1;
@@ -9568,7 +9993,34 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     }
     float xa = floorf(fminf(p0->x, p1->x)), xb = floorf(fmaxf(p0->x, p1->x));
     float ya = floorf(fminf(p0->y, p1->y)), yb = floorf(fmaxf(p0->y, p1->y));
-    if (xb <= xa || yb <= ya) return cpu_profile_hook_leave(1);
+    /* A through-mode sprite covers the pixel centres inside its 28.4 corners, with the coordinates
+     * at those pixels' edges (ge_sprite_axis, shared with ge.c, #1300). With a corner off the pixel
+     * grid (frac) the quad goes on the snapped corners themselves with their own coordinates, so at
+     * 1x Vulkan's pixel-centre, top-left coverage gives the same pixels and, above 1x, each device
+     * pixel is covered and sampled where it lies, as a strip's are. */
+    float thru_u[2] = { 0.0f, 0.0f }, thru_v[2] = { 0.0f, 0.0f };
+    int frac = 0;
+    float qx[2] = { 0.0f, 0.0f }, qy[2] = { 0.0f, 0.0f }, qu[2] = { 0.0f, 0.0f }, qv[2] = { 0.0f, 0.0f };
+    if (!persp) {
+        int ixa, ixb, iya, iyb;
+        ge_sprite_axis(p0->x, p1->x, p0->u, p1->u, &ixa, &ixb, &thru_u[0], &thru_u[1]);
+        ge_sprite_axis(p0->y, p1->y, p0->v, p1->v, &iya, &iyb, &thru_v[0], &thru_v[1]);
+        xa = (float)ixa; xb = (float)ixb; ya = (float)iya; yb = (float)iyb;
+        const int xl = p0->x <= p1->x ? 0 : 1, yt = p0->y <= p1->y ? 0 : 1;
+        const GeVtx *pv[2] = { p0, p1 };
+        qx[0] = ge_sprite_snap(pv[xl]->x); qx[1] = ge_sprite_snap(pv[1 - xl]->x);
+        qy[0] = ge_sprite_snap(pv[yt]->y); qy[1] = ge_sprite_snap(pv[1 - yt]->y);
+        qu[0] = pv[xl]->u; qu[1] = pv[1 - xl]->u;
+        qv[0] = pv[yt]->v; qv[1] = pv[1 - yt]->v;
+        frac = qx[0] != xa || qx[1] != xb || qy[0] != ya || qy[1] != yb;
+    }
+    /* The draw can cover device samples even when an axis spans no guest pixel centre.
+     * Cull on the quad's extent, including when the twin renders above the guest target's scale. */
+    const float sx0 = frac ? qx[0] : xa, sx1 = frac ? qx[1] : xb;
+    const float sy0 = frac ? qy[0] : ya, sy1 = frac ? qy[1] : yb;
+    if (sx1 <= sx0 || sy1 <= sy0) return cpu_profile_hook_leave(1);
+    const int guest_span = xb > xa && yb > ya;
+    if (!guest_span && s_tscale == 1) return cpu_profile_hook_leave(1);
 
     float u0 = p0->u, v0 = p0->v, u1 = p1->u, v1 = p1->v;
     if (persp) {
@@ -9588,8 +10040,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
      * pixel (sprite_nearest_axis), so its readback stays exact whatever its origin. */
     float ul = (p0->x <= p1->x) ? u0 : u1, ur = (p0->x <= p1->x) ? u1 : u0;
     float vt = (p0->y <= p1->y) ? v0 : v1, vbm = (p0->y <= p1->y) ? v1 : v0;
+    if (!persp) { ul = thru_u[0]; ur = thru_u[1]; vt = thru_v[0]; vbm = thru_v[1]; }
     const int movie = movie_draw_samples(&b);   /* before smart 2D, a 1:1 draw or a glyph rebinds the set */
-    if (hm_level0_candidate(&b) &&
+    if (guest_span && hm_level0_candidate(&b) &&
         (nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm) ||
          (fabsf(ur - ul) <= fabsf(xb - xa) && fabsf(vbm - vt) <= fabsf(yb - ya))))
         hm_level0_apply(&b);
@@ -9609,7 +10062,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm))
         glyph_bound = glyph_apply(&b, s_tex_cur, ul, ur, vt, vbm);
     float ua = ul, ub = ur, va = vt, vb = vbm;
-    if (s_scale > 1 && s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {   /* nearest mag */
+    if (!frac && s_scale > 1 && s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {   /* nearest mag */
         sprite_nearest_axis(&ua, &ub, xb - xa);
         sprite_nearest_axis(&va, &vb, yb - ya);
     }
@@ -9626,16 +10079,17 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         uv_edge_axis(xa, xb, ua, ub, &s_uv_box[0], &s_uv_box[2]);
         uv_edge_axis(ya, yb, va, vb, &s_uv_box[1], &s_uv_box[3]);
     }
-    put_vert(xa, ya, z, 1.0f, ua, va, fog, r, g, bb_, a);
-    put_vert(xb, ya, z, 1.0f, ub, va, fog, r, g, bb_, a);
-    put_vert(xa, yb, z, 1.0f, ua, vb, fog, r, g, bb_, a);
-    put_vert(xb, ya, z, 1.0f, ub, va, fog, r, g, bb_, a);
-    put_vert(xb, yb, z, 1.0f, ub, vb, fog, r, g, bb_, a);
-    put_vert(xa, yb, z, 1.0f, ua, vb, fog, r, g, bb_, a);
+    if (frac) { ua = qu[0]; ub = qu[1]; va = qv[0]; vb = qv[1]; }
+    put_vert(sx0, sy0, z, 1.0f, ua, va, fog, r, g, bb_, a);
+    put_vert(sx1, sy0, z, 1.0f, ub, va, fog, r, g, bb_, a);
+    put_vert(sx0, sy1, z, 1.0f, ua, vb, fog, r, g, bb_, a);
+    put_vert(sx1, sy0, z, 1.0f, ub, va, fog, r, g, bb_, a);
+    put_vert(sx1, sy1, z, 1.0f, ub, vb, fog, r, g, bb_, a);
+    put_vert(sx0, sy1, z, 1.0f, ua, vb, fog, r, g, bb_, a);
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     if (s_tvcpu) {   /* the twin's vertices draw above 1x: the alignment and range above, for them */
         float tua = ul, tub = ur, tva = vt, tvb = vbm, box[4];
-        if (s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {
+        if (!frac && s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {
             sprite_nearest_axis(&tua, &tub, xb - xa);
             sprite_nearest_axis(&tva, &tvb, yb - ya);
         }
@@ -9644,6 +10098,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
             uv_edge_axis(xa, xb, tua, tub, &box[0], &box[2]);
             uv_edge_axis(ya, yb, tva, tvb, &box[1], &box[3]);
         }
+        if (frac) { tua = qu[0]; tub = qu[1]; tva = qv[0]; tvb = qv[1]; }
         const float tu[6] = { tua, tub, tua, tub, tub, tua }, tv[6] = { tva, tva, tvb, tva, tvb, tvb };
         for (uint32_t i = 0; i < 6u; i++) {
             GpuVert *o = &s_tvcpu[first + i];
@@ -9655,9 +10110,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     cpu_profile_vertex_done(vertex_started, 6);
     append(&b, first, 6);
     if (!s_wing_dst) {
-        movie_note_write(s_cur, movie, 1, xa, ya, xb, yb);
+        movie_note_write(s_cur, movie, 1, sx0, sy0, sx1, sy1);
         s_cnt_spr++;
-        if (g_ace_hud_on) ace_hud_draw(&b, xa, ya, xb, yb);
+        if (g_ace_hud_on) ace_hud_draw(&b, sx0, sy0, sx1, sy1);
     }
     return cpu_profile_hook_leave(1);
 }
@@ -9665,9 +10120,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
 /* Lines draw ge.c draw_line_vtx's pixels exactly: its DDA runs here, and each pixel becomes a
  * one-pixel quad carrying the values ge.c gives that pixel, constant across it (a run of pixels
  * on one row or column with equal values shares one quad). The PSP steps the major axis one
- * pixel at a time from the first endpoint's pixel, leaves the last endpoint's pixel out, and
- * takes the minor coordinate at the centre of each major-axis pixel, truncated
- * (PSP-GE-RASTER-001 e-line0..2); colour, depth and fog are interpolated at that centre with the
+ * pixel at a time over the pixels whose diamond the segment leaves (ge_line_span, fitted to the
+ * measurements on #3340), and takes the minor coordinate at the centre of each major-axis pixel,
+ * truncated (PSP-GE-RASTER-001 e-line0..3); colour, depth and fog are interpolated at that centre with the
  * parameter clamped to the segment and truncated; a pixel outside the depth range is dropped.
  * psp.frag then runs the same fragment stage as for any primitive.
  *
@@ -9723,23 +10178,23 @@ static int line_same(const LinePx *a, const LinePx *b) {
 }
 
 /* ge.c draw_line_vtx's DDA for one line: the major axis, its first pixel and direction, and the
- * pixel count. */
+ * pixel count, which ge_line_span (ge_shared.h) takes from the PSP's diamond-exit rule (#3340): the
+ * first and the last major-axis pixel can be left out, and a segment can draw no pixel. */
 typedef struct LineDda { float len, a_major, d_major, a_minor, d_minor; int steps, xmajor, p0, dir; } LineDda;
 
 static void line_dda(const GeVtx *A, const GeVtx *B, LineDda *d) {
     const float dx = B->x - A->x, dy = B->y - A->y;
     d->len = fmaxf(fabsf(dx), fabsf(dy));
-    d->steps = (int)d->len;
-    if (d->steps < 1) d->steps = 1;
-    if (d->steps > 2048) d->steps = 2048;
 #if SR_GPU_LINE_MUTANT == 4
-    d->xmajor = s_ge->tex_enable ? fabsf(dx) > fabsf(dy) * 1.5f : fabsf(dx) >= fabsf(dy);
+    d->xmajor = s_ge->tex_enable ? fabsf(dx) > fabsf(dy) * 1.5f : ge_line_xmajor(A->x, A->y, B->x, B->y);
 #else
-    d->xmajor = fabsf(dx) >= fabsf(dy);
+    d->xmajor = ge_line_xmajor(A->x, A->y, B->x, B->y);
 #endif
     d->a_major = d->xmajor ? A->x : A->y; d->d_major = d->xmajor ? dx : dy;
     d->a_minor = d->xmajor ? A->y : A->x; d->d_minor = d->xmajor ? dy : dx;
-    d->p0 = (int)floorf(d->a_major); d->dir = d->d_major < 0.0f ? -1 : 1;
+    d->dir = d->d_major < 0.0f ? -1 : 1;
+    ge_line_span(A->x, A->y, B->x, B->y, d->xmajor, &d->p0, &d->steps);
+    if (d->steps > 2048) d->steps = 2048;
 }
 
 /* The unclamped parameter of the centre of major-axis pixel `p`. */
@@ -10153,8 +10608,7 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
     for (int i = 0; i < MAX_TGT; i++) {
         Target *t = &s_tgts[i];
         if (!t->used || !t->gpu_valid) continue;
-        uint32_t bpp_t = t->fmt == 3 ? 4 : 2;
-        uint32_t flen = t->stride * FB_H * bpp_t;
+        uint32_t flen = (uint32_t)tgt_span_bytes(t);
         if (a0 < t->fba + flen && t->fba < a0 + bytes) {
             /* Held until the GE next uses the target (target_sync_cpu_writes). A readback
              * already in flight holds the image from before this write: it must not copy
@@ -10272,7 +10726,7 @@ static int hook_xfer(uint32_t startdata) {
     /* A row past either stride wraps into the next guest row (ge.c's copy, as the GE allows a
      * width above the stride), which the images do not hold beside it: the CPU path copies it. */
     if (sx + w > src->stride || dx + w > dst->stride || sx + w > FB_W || dx + w > FB_W ||
-        sy + h > FB_H || dy + h > FB_H) return 0;
+        sy + h > tgt_rows(src) || dy + h > tgt_rows(dst)) return 0;
     /* The transfer is the GE's next use of both targets: the CPU writes held for them come first,
      * so the copy reads the source's newer bytes and no held span is later patched from guest VRAM
      * over what it wrote. A failure leaves the target invalid: the CPU path copies guest VRAM. */
@@ -10280,6 +10734,14 @@ static int hook_xfer(uint32_t startdata) {
     if (!target_sync_cpu_writes(dst)) return 0;
     if (!dst->gpu_valid && !target_upload(dst)) return 0;   /* seed rows we don't overwrite */
     if (s_nbatch && (s_cur == src || s_cur == dst)) submit_pending();
+    /* The copy grows dst's drawn box, as a draw does (target_claim_box). Batches queued for a target
+     * sharing dst's bytes were drawn before the copy: they claim their box first. The write-backs
+     * the claim makes reach the two images as held CPU writes, which they take before the copy. */
+    if (s_nbatch && s_cur && s_cur->fba < dst->fba + tgt_span_bytes(dst) &&
+        dst->fba < s_cur->fba + tgt_span_bytes(s_cur) && !submit_pending()) return 0;
+    if (!target_claim_box(dst, (int)dx, (int)dy, (int)(dx + w), (int)(dy + h))) return 0;
+    if (!target_sync_cpu_writes(src) || !src->gpu_valid) return 0;
+    if (!target_sync_cpu_writes(dst) || !dst->gpu_valid) return 0;
     if (!cmd_begin()) return 0;
     to_layout(s_cmd, src->img, VK_IMAGE_ASPECT_COLOR_BIT, &src->layout,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -10638,6 +11100,15 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
      * GPU-resident; folding them into the VRAM window could alias a real target. */
     if (!is_vram(fbaddr)) { s_cnt_present_cpu++; return GEGPU_PRESENT_NOT_RESIDENT; }
     uint32_t fba = vram_off(fbaddr);
+    /* A display buffer too near the end of VRAM for 272 rows shows rows the target does not hold
+     * (target_rows): the CPU presents it from guest VRAM, as before targets there were made, once
+     * what the GPU drew there is written back. */
+    if (target_rows(fba, stride ? stride : 512u, (uint32_t)fmt) < FB_H) {
+        Target *near_end = target_find_by_fba(fba);
+        if (near_end && near_end->gpu_valid && !target_readback(near_end)) return GEGPU_PRESENT_TARGET_FAILED;
+        s_cnt_present_cpu++;
+        return GEGPU_PRESENT_NOT_RESIDENT;
+    }
     Target *t = target_color_acquire(fba, stride ? stride : 512u, (uint32_t)fmt, 1);
     if (!t || !t->gpu_valid || (int)t->fmt != (fmt & 3)) {
         { static int n = 0; if (n < 3 || getenv("SR_GPU_PRESENT_DBG"))
@@ -10885,6 +11356,9 @@ void gegpu_ace_stats(GeGpuAceStats *out) {
 /* Make the run's twin resources (s_twin). Called by gegpu_init before any target exists; a
  * failure leaves the twin off. `color`: the twin's pass skips dither and the 16-bit colour snap. */
 static int twin_init(int color) {
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (s_selftest_twin_refusal == 2) return 0;
+#endif
     VkDescriptorPoolSize dpst = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                   TEX_FILTER_VARIANTS * (MAX_TGT + 1u) + 1u };
     VkDescriptorPoolCreateInfo dpc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
@@ -11104,12 +11578,16 @@ static int gegpu_init_parts(void) {
         VkFormatProperties cf, df;
         vkGetPhysicalDeviceFormatProperties(s_pdev, VK_FORMAT_R8G8B8A8_UNORM, &cf);
         vkGetPhysicalDeviceFormatProperties(s_pdev, s_depth_fmt, &df);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+        if (s_selftest_twin_refusal == 1) df.optimalTilingFeatures &= ~blit;
+#endif
         if ((cf.optimalTilingFeatures & blit) != blit || (df.optimalTilingFeatures & blit) != blit) {
             fprintf(stderr, "TWIN: unavailable (no nearest blit of RGBA8 and %s on this GPU): native "
                     "colour at render scale %dx\n", s_depth32 ? "D32" : "D16", s_scale);
             if (s_twin_from_key)
                 ace_feature_unavailable(ACE_FEATURE_TWIN, s_depth32 ? "no nearest blit of RGBA8 and D32 on this GPU"
                                                                     : "no nearest blit of RGBA8 and D16 on this GPU");
+            twin_refusal_record(NK_TWIN_REFUSAL_FORMAT_BLIT);
             twin_req = 0;
             s_twin_unavailable = 1;
             if (s_ssaa > 1) ace_set_ssaa_effective(1, "the host twin, which renders its samples, is unavailable");
@@ -11161,6 +11639,16 @@ static int gegpu_init_parts(void) {
     VkRenderPassCreateInfo rpc = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
     rpc.attachmentCount = 2; rpc.pAttachments = at;
     rpc.subpassCount = 1; rpc.pSubpasses = &sub;
+    /* The final colour layout transition must be visible to a later pass sampling
+     * this target, even when it already has the descriptor's read-only layout. */
+    VkSubpassDependency sampled = {
+        .srcSubpass = 0, .dstSubpass = VK_SUBPASS_EXTERNAL,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+    };
+    rpc.dependencyCount = 1; rpc.pDependencies = &sampled;
     VKC(vkCreateRenderPass(s_dev, &rpc, NULL, &s_rp));
     /* The interlock path (#2109, sdl3vk.h): the depth-only pass of the RMW runs, the same depth
      * attachment and no colour. The snapshot path creates nothing here. */
@@ -11171,6 +11659,7 @@ static int gegpu_init_parts(void) {
         zsub.colorAttachmentCount = 0; zsub.pColorAttachments = NULL;
         zsub.pDepthStencilAttachment = &zref0;
         VkRenderPassCreateInfo zrpc = rpc;
+        zrpc.dependencyCount = 0; zrpc.pDependencies = NULL;
         zrpc.attachmentCount = 1; zrpc.pAttachments = &at[1]; zrpc.pSubpasses = &zsub;
         VKC(vkCreateRenderPass(s_dev, &zrpc, NULL, &s_rp_rmw));
     }
@@ -11383,6 +11872,7 @@ static int gegpu_init_parts(void) {
         fprintf(stderr, "TWIN: unavailable (the GPU could not make it): native colour at render "
                 "scale %dx\n", s_scale);
         if (s_twin_from_key) ace_feature_unavailable(ACE_FEATURE_TWIN, "the GPU could not make it");
+        twin_refusal_record(NK_TWIN_REFUSAL_STARTUP);
         twin_release();
         s_twin_unavailable = 1;
         if (s_ssaa > 1) ace_set_ssaa_effective(1, "the host twin, which renders its samples, could not be made");
@@ -11396,6 +11886,7 @@ static int gegpu_init_parts(void) {
             fprintf(stderr, "TWIN: unavailable (no memory for its vertices): native colour at render scale "
                     "%dx\n", s_scale);
             if (s_twin_from_key) ace_feature_unavailable(ACE_FEATURE_TWIN, "no memory for its vertices");
+            twin_refusal_record(NK_TWIN_REFUSAL_ALLOCATION);
             twin_release();
             s_twin_unavailable = 1;
             ace_set_ssaa_effective(1, "no memory for the host twin's vertices");
@@ -11479,6 +11970,8 @@ static int gegpu_init_parts(void) {
 
 int gegpu_init(void) {
     s_dev = VK_NULL_HANDLE;   /* set by the first step, once sdl3vk lends its device */
+    s_twin_refusal = NK_TWIN_REFUSAL_NONE;
+    s_twin_refusal_reported = 0;
     if (gegpu_init_parts()) return 1;
     /* A failed init leaves nothing behind (the host falls back to the software renderer and
      * sdl3vk later destroys the device): what its steps made goes once the device is idle. */
@@ -11541,6 +12034,8 @@ static void gegpu_release(void) {
     s_cnt_wide_present = s_cnt_wide_black = 0;
     /* gegpu_shutdown printed their exit line: a later gegpu_init says each first failure again. */
     s_cnt_tex_evict_failed = s_cnt_target_kept = s_cnt_fallback_refused = s_cnt_target_failed = 0;
+    s_cnt_past_vram_end = s_cnt_image_failed = 0;
+    s_image_failed_said_n = s_image_failed_said_other = 0;
     wide_image_free(0);
     for (int i = 0; i < MAX_TGT; i++) target_destroy(&s_tgts[i]);
     depth_slots_release();

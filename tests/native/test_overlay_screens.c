@@ -8,6 +8,13 @@
    Run with --write-goldens after an intended change and say in the pull request why
    the golden moved. */
 
+/* ace.c is included below and calls setenv (ace_lite_setenv): glibc hides it under strict C99 unless a
+ * POSIX feature level is selected before the first system header, and the guard inside ace.c is too late
+ * once this file has already pulled the headers in. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "nk_overlay.h"
 #include "../../src/rt/ace.h" /* every part on, for the pause caption; ace.c is included at the end */
 #include "nk_ui_draw.h"
@@ -1398,6 +1405,16 @@ static void test_vram_page(void) {
                   abs((words[0] + words[2]) - (box[0] + box[2])) <= 2 &&
                   abs((words[1] + words[3]) - (box[1] + box[3])) <= 2,
               "vram: an empty picture centres its words in the box");
+        nk_ui_begin(ui, 0.0);
+        (void)nk_overlay_frame(ui, &state, &model);
+        const NkUiDrawList *draw = nk_ui_end(ui);
+        bool muted = false;
+        for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+            const NkUiDrawCmd *cmd = &draw->cmd[i];
+            if (cmd->element_id == NK_OVERLAY_ID(0x006006u) && cmd->kind == NK_UI_DRAW_TEXT)
+                muted = cmd->rgba_pm == nk_ui_theme(ui)->muted;
+        }
+        CHECK(muted, "vram: the empty picture uses muted text");
         model.vram = &vram;
         CHECK(frame_bounds(ui, &state, &model, NK_OVERLAY_ID(0x006101u), NK_UI_DRAW_TEXT, label) &&
                   frame_bounds(ui, &state, &model, NK_OVERLAY_ID(0x006008u), NK_UI_DRAW_TEXT,

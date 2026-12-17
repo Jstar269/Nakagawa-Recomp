@@ -147,8 +147,9 @@ class FormatTests(unittest.TestCase):
                 nksnap.parse(nksnap.pack_raw(cpu, 0, [(first + length - 4, 4, bytes(4))]))
 
     def test_adjacent_blocks_are_not_an_overlap(self):
-        nksnap.parse(nksnap.pack(_valid([nksnap.Block(DATA, bytes(4)),
-                                         nksnap.Block(DATA + 4, bytes(4))])))
+        blocks = [nksnap.Block(DATA, b"ABCD"), nksnap.Block(DATA + 4, b"EFGH")]
+        parsed = nksnap.parse(nksnap.pack(_valid(blocks)))
+        self.assertCountEqual(parsed.blocks, blocks)
 
     def test_writer_refuses_what_the_loader_refuses(self):
         with self.assertRaises(nksnap.SnapshotError) as caught:

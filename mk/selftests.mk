@@ -8,6 +8,69 @@
 # Split out of the root Makefile (#1531), text unchanged: the native runtime self-tests and the native-core-tests aggregate.
 # The root Makefile includes it where the text used to be, so evaluation order is unchanged.
 
+# The libraries a core-only selftest links: those of the host platform, and neither SDL3 nor
+# Vulkan, which $(LIBS) names (#3603). heap-selftest, profiler-selftest, vfpu-tables-selftest,
+# vfpu-interp-selftest, watchpoints-file-selftest and dispatch-isolation-selftest call neither,
+# so they build and run on a host that has neither installed.
+NK_CORE_SELFTEST_LIBS = $(WIN_ONLY_LIBS) $(POSIX_RUNTIME_LIBS)
+
+# NK_HEADLESS_SDL3=1 -- run the selftests below on a POSIX host that has no SDL3 installed (a
+# container or a cloud agent, where their results were otherwise NOT_RUN). They open no window
+# and touch no GPU or audio device; they use only SDL3's mutexes, conditions, semaphores,
+# threads, atomics and clock. tests/native/sdl3_headless.{h,c} declare and implement that part
+# on pthreads; the switch puts the header behind the <SDL3/...> names those sources include and
+# links the shim in place of -lSDL3 (its functions are weak, so a selftest's own SDL_GetTicksNS
+# still wins, as it does over the shared library), and drops -lvulkan, which none of them uses.
+# tests/native/sdl3_headless_selftest.c checks the shim's SDL3 contracts before any of them runs.
+# It is opt-in and changes nothing unless set: no other target, and no build with a real SDL3,
+# ever sees the shim. Make refuses the switch where SDL3 was found, under NK_REQUIRE_SDL3=1, and
+# off POSIX, and beside a clean goal, which skips build discovery (Makefile), so the check below
+# could not see an installed SDL3. Without the switch only the two stand-in targets exist, and
+# each stops with an error naming the switch, so neither reports success having built nothing
+# (the public target catalog lists both); no other target, variable or flag changes. A Python
+# test covers the refusals and runs the stand-in's own selftest.
+# A target that needs a window, a GPU or audio (native-core-tests as a whole, psmf-media-selftest,
+# which links the presenter) is not in the list and still needs SDL3. The core-only selftests
+# (NK_CORE_SELFTEST_LIBS above) need no stand-in: they link no SDL3 with or without the switch.
+ifeq ($(NK_HEADLESS_SDL3),1)
+NK_HEADLESS_SDL3_TARGETS := sched-selftest-one hle-thread-selftest-build
+ifneq ($(NK_TARGET_OS),posix)
+$(error NK_HEADLESS_SDL3=1 is for a POSIX host without SDL3 (this build targets $(NK_TARGET_OS)); build with the real SDL3 instead)
+endif
+ifeq ($(NK_REQUIRE_SDL3),1)
+$(error NK_HEADLESS_SDL3=1 and NK_REQUIRE_SDL3=1 contradict each other: the first stands in for SDL3, the second requires it)
+endif
+ifneq ($(and $(filter clean distclean clean-preview,$(MAKECMDGOALS)),$(filter-out clean distclean clean-preview,$(MAKECMDGOALS))),)
+$(error NK_HEADLESS_SDL3=1 is refused beside a clean goal, which skips the build discovery that checks for SDL3; run the clean goal on its own first)
+endif
+ifneq ($(and $(filter-out none,$(SDL3_PROVIDER)),$(if $(strip $(SDL3_ERROR)),,yes)),)
+$(error NK_HEADLESS_SDL3=1 is refused: build discovery found SDL3 ($(SDL3_PROVIDER) $(SDL3_VERSION)), and a build with SDL3 uses it; drop NK_HEADLESS_SDL3)
+endif
+NK_HEADLESS_SDL3_DIR := $(BUILD_ROOT)/sdl3-headless
+NK_HEADLESS_SDL3_HEADERS := SDL.h SDL_atomic.h SDL_error.h SDL_mutex.h SDL_stdinc.h SDL_thread.h SDL_timer.h SDL_video.h
+$(NK_HEADLESS_SDL3_TARGETS): override CFLAGS += -I$(NK_HEADLESS_SDL3_DIR)/include
+$(NK_HEADLESS_SDL3_TARGETS): LIBS = $(NK_HEADLESS_SDL3_DIR)/libsdl3_headless.a -lpthread $(POSIX_RUNTIME_LIBS)
+$(NK_HEADLESS_SDL3_TARGETS): sdl3-headless-selftest
+.PHONY: sdl3-headless-shim sdl3-headless-selftest
+# Each forwarding header names the shim by its absolute path, so it resolves from any BUILD_ROOT.
+sdl3-headless-shim: tests/native/sdl3_headless.h tests/native/sdl3_headless.c
+	$(NK_REQUIRE_POSIX_SHELL)
+	@$(call nk_mkdir,$(NK_HEADLESS_SDL3_DIR)/include/SDL3)
+	@for h in $(NK_HEADLESS_SDL3_HEADERS); do \
+		printf '#include "%s"\n' "$(abspath tests/native/sdl3_headless.h)" > "$(NK_HEADLESS_SDL3_DIR)/include/SDL3/$$h" || exit 1; \
+	done
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -c tests/native/sdl3_headless.c -o $(NK_HEADLESS_SDL3_DIR)/sdl3_headless.o
+	$(AR) rcs $(NK_HEADLESS_SDL3_DIR)/libsdl3_headless.a $(NK_HEADLESS_SDL3_DIR)/sdl3_headless.o
+# The stand-in's own contract check; each headless selftest above runs it first.
+sdl3-headless-selftest: sdl3-headless-shim tests/native/sdl3_headless_selftest.c
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(NK_HEADLESS_SDL3_DIR)/include -o $(NK_HEADLESS_SDL3_DIR)/sdl3_headless_selftest.exe \
+		tests/native/sdl3_headless_selftest.c $(NK_HEADLESS_SDL3_DIR)/libsdl3_headless.a -lpthread
+	$(NK_HEADLESS_SDL3_DIR)/sdl3_headless_selftest.exe
+else
+sdl3-headless-shim sdl3-headless-selftest:
+	$(error $@ needs NK_HEADLESS_SDL3=1, on a POSIX host without SDL3; a build with SDL3 needs no stand-in)
+endif
+
 # One configuration of the matrix. SCHED_SELFTEST_CONFIG names the flavour; the title
 # configuration is generated fresh into build/<game>/title-config/<flavour>/.
 SCHED_SELFTEST_CONFIG ?= generic
@@ -68,7 +131,7 @@ selftest-repeat:
 # standalone binary fails to link after the table-loader integration.
 heap-selftest: $(GENERIC_TITLE_CONFIG_HEADER)
 	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(LDFLAGS) -o $(BUILD_DIR)/heap_selftest.exe \
-		tests/native/heap_selftest.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c $(LIBS) -lm
+		tests/native/heap_selftest.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c $(NK_CORE_SELFTEST_LIBS) -lm
 	$(BUILD_DIR)/heap_selftest.exe
 
 native-core-tests: heap-selftest
@@ -80,7 +143,7 @@ profiler-selftest: $(GENERIC_TITLE_CONFIG_HEADER)
 		-ffunction-sections -fdata-sections \
 		-fno-asynchronous-unwind-tables -fno-unwind-tables $(LDFLAGS) \
 		$(LD_GC_SECTIONS) -o $(BUILD_DIR)/profiler_selftest.exe \
-		tests/native/profiler_selftest.c src/rt/recomp.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c $(LIBS) -lm
+		tests/native/profiler_selftest.c src/rt/recomp.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c $(NK_CORE_SELFTEST_LIBS) -lm
 	$(BUILD_DIR)/profiler_selftest.exe
 
 # Also covers the SR_PERF line formats, PERF_AUDIO included (#1296).
@@ -100,7 +163,7 @@ gui-present-selftest:
 # path validates against the committed assets/vfpu/ tables.
 vfpu-tables-selftest:
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $(BUILD_DIR)/vfpu_tables_selftest.exe -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
-		tests/native/vfpu_tables_selftest.c src/rt/vfpu_tables.c $(LIBS)
+		tests/native/vfpu_tables_selftest.c src/rt/vfpu_tables.c $(NK_CORE_SELFTEST_LIBS)
 	$(BUILD_DIR)/vfpu_tables_selftest.exe
 
 # strbuf-selftest — unit and adversarial tests for sr_buf_append / strbuf.h.
@@ -132,7 +195,7 @@ native-core-tests: xr-selftest
 # bare-array form. No game inputs required.
 watchpoints-file-selftest:
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $(BUILD_DIR)/watchpoints_file_selftest.exe \
-		tests/native/watchpoints_file_selftest.c src/rt/watchpoints_file.c $(LIBS)
+		tests/native/watchpoints_file_selftest.c src/rt/watchpoints_file.c $(NK_CORE_SELFTEST_LIBS)
 	$(BUILD_DIR)/watchpoints_file_selftest.exe
 
 # ge-texture-ref-selftest — project-authored GE texture sampling reference model
@@ -391,7 +454,7 @@ msgdialog-overlay-selftest:
 # with no window, no SDL and no game data.
 native-core-tests: dialog-ui-selftest
 dialog-ui-selftest:
-	$(CC) -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt \
+	$(CC) -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -DSR_DIALOG_UI_SELFTEST -Isrc/rt \
 		-o $(BUILD_DIR)/dialog_ui_selftest$(EXE_EXT) \
 		tests/native/dialog_ui_selftest.c src/rt/dialog_ui.c src/rt/msgdialog_overlay.c
 	$(BUILD_DIR)/dialog_ui_selftest$(EXE_EXT)
@@ -453,7 +516,7 @@ atrac3p-title-accept:
 # scheduler/driver plumbing is stubbed. No game inputs or private data required.
 vfpu-interp-selftest: $(GENERIC_TITLE_CONFIG_HEADER) $(BUILD_DIR)/vfpu_overlap_diff_cases.h
 	$(CC) $(CFLAGS) -DSR_FLIGHT_RECORDER_STANDALONE -I$(GENERIC_TITLE_CONFIG_DIR) -I$(BUILD_DIR) $(LDFLAGS) -o $(BUILD_DIR)/vfpu_interp_selftest.exe \
-		tests/native/vfpu_interp_selftest.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/title_config.c src/rt/perf.c $(LIBS) -lm
+		tests/native/vfpu_interp_selftest.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/title_config.c src/rt/perf.c $(NK_CORE_SELFTEST_LIBS) -lm
 	$(BUILD_DIR)/vfpu_interp_selftest.exe
 
 $(BUILD_DIR)/vfpu_overlap_diff_cases.h: tools/vfpu_overlap_diff_gen.py tools/codegen.py
@@ -591,13 +654,14 @@ native-core-tests: ge-aa-line-mutants
 # bilinear filtering, 6 samples at the pixel's centre, 7 drops the size / 512 scale, 8 moves the
 # texel point along the line, 9 applies the coverage after the texture function, 10 measures the
 # distance to the line in float32 instead of on the 1/16 grid, 11 scales u by the texture's height,
-# 12 flips the side of a line drawn in reverse and 13 applies the coverage before flat shading
-# picks the alpha. Each builds its own ge.c object and binary in its own subdirectory and must fail
-# with its own message.
+# 12 flips the side of a line drawn in reverse, 13 applies the coverage before flat shading picks
+# the alpha, 14 counts a segment that ends on a pixel's diamond as leaving it before its end and 15
+# steps (int) len pixels from the first vertex's instead of the diamond-exit rule (#3340). Each
+# builds its own ge.c object and binary in its own subdirectory and must fail with its own message.
 ge-aa-line-mutants: $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-aa-line-mutants').mkdir(parents=True, exist_ok=True)"
-	@for m in 1 2 3 4 5 6 7 8 9 10 11 12 13; do \
+	@for m in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do \
 		case $$m in \
 			1|2) kill="FAIL aa_line\[alpha-through\]: a coverage alpha is not the measured one";; \
 			3|5|8) kill="FAIL aa_line\[texel-nearest-through\]: a texel is not the measured one";; \
@@ -607,6 +671,8 @@ ge-aa-line-mutants: $(RT_GE_O)
 			11) kill="FAIL aa_line\[texel-256\]: a texel is not the measured one";; \
 			12) kill="FAIL aa_line\[texel-reverse\]: a texel is not the measured one";; \
 			13) kill="FAIL aa_line\[alpha-flat-shading\]: a coverage alpha is not the rule's";; \
+			14) kill="FAIL line_pixels\[py13-through-plain\]: a pixel the segment never leaves the diamond of was drawn";; \
+			15) kill="FAIL line_pixels\[st-through-plain\]: a pixel the segment leaves the diamond of was not drawn";; \
 			*) kill="FAIL aa_line\[replace-rgba\]: a pixel's alpha after the texture function is not the measured one";; \
 		esac; \
 		obj=$(BUILD_DIR)/ge-aa-line-mutants/ge_aa_line_mutant$$m.o; \
@@ -618,6 +684,46 @@ ge-aa-line-mutants: $(RT_GE_O)
 		if test $$result -eq 0; then cat $$bin.log; echo "antialiased-line mutant $$m unexpectedly passed" >&2; exit 1; fi; \
 		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "antialiased-line mutant $$m failed for another reason" >&2; exit 1; fi; \
 		echo "ge-aa-line-mutants: mutant $$m killed ($$kill)"; \
+	done
+
+native-core-tests: ge-specular-skip-mutants
+
+# ge-specular-skip-mutants — the selftest's black-specular cases (#1296) must kill each
+# SR_GE_SPECULAR_SKIP_MUTANT in ge.c: 1 also skips a power above 1, so a black term whose power
+# is infinite no longer turns the vertex non-finite; 2, 4 and 5 leave the green, blue or red
+# channel untested, so a material specular of that channel alone is dropped; 3 tests the
+# specular colour register where MATERIALUPDATE takes the vertex colour; 6 never skips, which
+# only the skip count shows; 7 counts a skip where the coefficient is nonpositive, so no power
+# was ever due. Each builds its own ge.c object and binary and must fail the expected checks.
+ge-specular-skip-mutants: $(RT_GE_O)
+	$(NK_REQUIRE_POSIX_SHELL)
+	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-specular-skip-mutants').mkdir(parents=True, exist_ok=True)"
+	@for m in 1 2 3 4 5 6 7; do \
+		case $$m in \
+			1) kill="FAIL specular_skip\[infinite-power\]: a vertex whose specular power is infinite was drawn";; \
+			2) kill="FAIL specular_skip\[green-material\]: a lit colour is not the specular term's";; \
+			3) kill="FAIL specular_skip\[vertex-colour\]: a lit colour is not the specular term's";; \
+			4) kill="FAIL specular_skip\[blue-material\]: a lit colour is not the specular term's";; \
+			5) kill="FAIL specular_skip\[red-material\]: a lit colour is not the specular term's";; \
+			6) kill="FAIL specular_skip\[mixed-lights\]: a black specular term's power was computed";; \
+			*) kill="FAIL specular_skip\[black-material-coef0\]: a power call no path makes was counted as avoided";; \
+		esac; \
+		obj=$(BUILD_DIR)/ge-specular-skip-mutants/ge_specular_skip_mutant$$m.o; \
+		bin=$(BUILD_DIR)/ge-specular-skip-mutants/ge_specular_skip_mutant$$m$(EXE_EXT); \
+		$(CC) $(GE_CFLAGS) -DSR_GE_SPECULAR_SKIP_MUTANT=$$m -c src/rt/ge.c -o $$obj || exit 1; \
+		$(CC) $(CFLAGS) -Werror $(LDFLAGS) -o $$bin tests/native/ge_cpu_profile_validate_selftest.c \
+			$$obj src/rt/ge_capture.c src/rt/flight_recorder.c src/rt/perf.c src/rt/motion_tap.c src/rt/motion_match.c src/rt/ace.c -lm || exit 1; \
+		$$bin > $$bin.log 2>&1; result=$$?; \
+		if test $$result -eq 0; then cat $$bin.log; echo "specular skip mutant $$m unexpectedly passed" >&2; exit 1; fi; \
+		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "specular skip mutant $$m failed for another reason" >&2; exit 1; fi; \
+		expected=1; \
+		if test $$m -eq 7; then \
+			negative="FAIL specular_skip\[black-material-coef-negative\]: a power call no path makes was counted as avoided"; \
+			if ! grep -Eq "$$negative" $$bin.log; then cat $$bin.log; echo "specular skip mutant $$m missed the negative coefficient case" >&2; exit 1; fi; \
+			expected=2; \
+		fi; \
+		if test $$(grep -c "^FAIL " $$bin.log) -ne $$expected; then cat $$bin.log; echo "specular skip mutant $$m failed an unexpected number of checks" >&2; exit 1; fi; \
+		echo "ge-specular-skip-mutants: mutant $$m killed ($$kill)"; \
 	done
 
 # ge-tnl-census-selftest -- why ge.c keeps its own T&L for a PRIM it could offer to the GPU T&L
@@ -662,7 +768,9 @@ native-core-tests: ge-patch-tess-selftest
 # through-mode sprite) through ge_run_list() with a GPU backend stand-in. The record's vertices,
 # projected by ge.c's own T&L, must equal every triangle the backend received, bit for bit; the
 # same lists with no consumer must submit the same bytes; and the SR_GESCENE dump written to
-# $(GE_SCENE_SELFTEST_DIR) must hold every record of the frame. No game input.
+# $(GE_SCENE_SELFTEST_DIR) must hold every record of the frame. It also holds the fixed-function
+# plan of the fragment colour stage (src/rt/gpu_fixed/ff_plan.c, #3494) to ge.c's arithmetic over
+# every input of each row of its feature map. No game input.
 GE_SCENE_SELFTEST := $(BUILD_DIR)/ge_scene_selftest$(EXE_EXT)
 GE_SCENE_SELFTEST_DIR := $(BUILD_DIR)/ge-scene-selftest
 
@@ -670,7 +778,7 @@ ge-scene-selftest: $(RT_GE_O)
 	"$(PYTHON)" -c "import pathlib, sys; d = pathlib.Path(sys.argv[1]); d.mkdir(parents=True, exist_ok=True); [p.unlink() for p in d.glob('gescene_f*.bin')]" "$(GE_SCENE_SELFTEST_DIR)"
 	$(CC) $(CFLAGS) -Werror $(LDFLAGS) -o $(GE_SCENE_SELFTEST) \
 		tests/native/ge_scene_selftest.c $(RT_GE_O) src/rt/ge_capture.c \
-		src/rt/flight_recorder.c src/rt/perf.c src/rt/ace.c -lm
+		src/rt/flight_recorder.c src/rt/perf.c src/rt/ace.c src/rt/gpu_fixed/ff_plan.c -lm
 	$(GE_SCENE_SELFTEST) "$(GE_SCENE_SELFTEST_DIR)"
 
 native-core-tests: ge-scene-selftest
@@ -865,8 +973,17 @@ psmf-media-focused-selftest: native-core-objects-core $(PSMF_MEDIA_FOCUSED_RT_OB
 	$(BUILD_DIR)/psmf_media_focused_selftest.exe --videorec-audio $(BUILD_DIR)/videorec_audio_output2 output2
 	$(BUILD_DIR)/psmf_media_focused_selftest.exe --videorec-audio $(BUILD_DIR)/videorec_audio_src src
 
-# The hosted gate for the focused link (#307): native-core-tests runs on every pull request.
+# The focused link (#307) builds the runtime scheduler and SDL3 audio backend. Only the
+# Linux aggregate can omit it, and only after discovery. A clean goal bypasses discovery.
+# An explicit media goal must never be announced as skipped, even in a mixed invocation.
+NATIVE_CORE_NO_SDL3 := $(filter posix-Linux-none,$(NK_TARGET_OS)-$(HOST_KIND)-$(SDL3_PROVIDER))
+ifneq ($(strip $(SDL3_EXPLICIT_REQUEST) $(filter 1,$(NK_REQUIRE_SDL3)) \
+    $(filter clean distclean clean-preview psmf-media-focused-selftest,$(MAKECMDGOALS))),)
+NATIVE_CORE_NO_SDL3 :=
+endif
+ifeq ($(NATIVE_CORE_NO_SDL3),)
 native-core-tests: psmf-media-focused-selftest
+endif
 
 audio-selftest:
 	$(CC) $(CFLAGS) -Isrc/rt -DSR_AUDIO_SELFTEST \
@@ -883,29 +1000,161 @@ audio-resampler-bench:
 	$(BUILD_DIR)/audio_resampler_bench$(EXE_EXT)
 
 # -Wno-unused-function: unused static helpers, mostly src/rt/hle.c; 75 warnings without it (#735 item 9).
-hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
-	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) \
-		$(HLE_INCLUDES) \
-		-ffunction-sections -fdata-sections \
-		-fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function \
-		$(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(BUILD_DIR)/hle_thread_selftest.exe \
-		$(HLE_THREAD_SELFTEST_SOURCE) $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
-		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
-		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
-		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c $(LIBS)
+HLE_THREAD_SELFTEST_BIN = $(BUILD_DIR)/hle_thread_selftest.exe
+
+# Exercise real SDL events, the GUI's dialog pass and present completion, and guest
+# savedata Updates in one process. Only this variant links the window and Ace UI.
+HLE_DIALOG_RENDER_SOURCES = $(filter-out src/rt/fbcap_policy.c src/rt/videorec.c src/rt/sr_coro.c src/rt/ace.c src/core/nk_shared_helpers.c src/core/nk_json.c $(PLAYER_PLATFORM_SRC),$(SDL3VK_SRCS)) \
+	src/rt/gpu_sdl3vk/ace_ui.c $(NK_UI_CORE_SRCS) src/ui/backend/nk_ui_vk.c \
+	src/rt/overlay/overlay_host.c
+
+$(BUILD_DIR)/gui_dialog_render_selftest.o: src/rt/gui.c src/rt/gpu_sdl3vk/ace_ui.h src/rt/gpu_sdl3vk/sdl3vk.h src/rt/dialog_ui.h
+	$(CC) $(CFLAGS) -Isrc/ui -DSR_GUI_PRESENT_SELFTEST -DSR_GUI_DIALOG_RENDER_SELFTEST \
+		-ffunction-sections -fdata-sections -Wno-unused-function -Wno-unused-variable -c $< -o $@
+
+.PHONY: hle-dialog-render-selftest hle-dialog-render-selftest-build
+hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_BIN = $(BUILD_DIR)/hle_dialog_render_selftest.exe
+hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_EXTRA = $(BUILD_DIR)/gui_dialog_render_selftest.o $(HLE_DIALOG_RENDER_SOURCES)
+hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_FLAGS = -DSR_GUI_DIALOG_RENDER_SELFTEST -DNK_UI_WITH_VULKAN -Isrc/ui -Isrc/rt/overlay -Ithird_party/clay
+hle-dialog-render-selftest: hle-dialog-render-selftest-build
+	$(NK_REQUIRE_POSIX_SHELL)
+	@for case in scrim-only no-glyphs partial-glyphs recover success terminal-present terminal-submit; do \
+		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
+	done
+	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-truncated msg-success; do \
+		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || status=$$?; \
+	done; exit $$status
+
+# The dialog variant links with hle-thread-selftest-build's own rule, run as a sub-make with
+# this variant's binary, flags and extra sources once gui_dialog_render_selftest.o exists.
+# A target-specific variable cannot add a prerequisite to that shared rule, and naming the
+# object beside it left the order to make: on a clean Windows tree the link ran first (#3753).
+hle-dialog-render-selftest-build: $(BUILD_DIR)/gui_dialog_render_selftest.o
+	$(MAKE) --no-print-directory hle-thread-selftest-build \
+		"HLE_THREAD_SELFTEST_BIN=$(HLE_THREAD_SELFTEST_BIN)" \
+		"HLE_THREAD_SELFTEST_EXTRA=$(HLE_THREAD_SELFTEST_EXTRA)" \
+		"HLE_THREAD_SELFTEST_FLAGS=$(HLE_THREAD_SELFTEST_FLAGS)"
+
+# The production-HLE selftest executables (hle-thread-selftest-build with its variants, and
+# hle-title-selftest-one) compile each source to an object of its own, then link the objects, so
+# make -j spreads the compiles and a compiler cache can keep them (#4169). They used to compile
+# and link every source in one compiler run, which neither could split. Each source gets the
+# flags that run gave it, and the link names the objects in the order it named the sources.
+#
+# One variant's objects share a folder beneath $(BUILD_DIR)/selftest-obj. An object compiles
+# again when its source, a header it read (its .d file) or the folder's compile record changes.
+# The record (compile.cmd) holds the compiler command, the runtime profile (which names the
+# compiler's identity) and the input list: a run whose record differs deletes the folder's objects
+# first, so an object compiled without a define, a flag, a harness copy or a compiler the run
+# names is never linked. The executable's command record and the object prerequisites
+# decide whether its link can be reused.
+
+# The shared inputs, in link order: every runtime source, then the objects other rules build.
+HLE_SELFTEST_LINK_INPUTS := $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
+	src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
+	src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
+	src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c
+HLE_SELFTEST_CODE_FLAGS := -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function
+
+# nk_selftest_obj(folder, source): the source's object, at the source's own path beneath folder;
+# a source outside the checkout (a mutant's copy in a scratch folder) goes to abs/<its name>.
+nk_selftest_obj = $(1)/$(if $(filter /%,$(2))$(findstring :,$(2)),abs/$(notdir $(basename $(2))),$(subst ../,up/,$(basename $(2)))).o
+# nk_selftest_objs(folder, inputs): each .c input's object and each object input, in input order.
+nk_selftest_objs = $(foreach input,$(2),$(if $(filter %.c,$(input)),$(call nk_selftest_obj,$(1),$(input)),$(input)))
+# The compile record's writer: it creates the object folders, and when NK_SELFTEST_COMMAND plus
+# the text of the NK_SELFTEST_FOLD files differs from the record it deletes the objects and
+# dependency (and coverage) files beneath the record, then writes it. It also writes the link's
+# response file (link.rsp, the NK_SELFTEST_OBJS list) beside it: under a long scratch BUILD_ROOT
+# the link line is longer than the 8191 bytes cmd.exe runs (see psmf-media-selftest).
+NK_SELFTEST_RECORD_PY := import os, sys, pathlib; record = pathlib.Path(sys.argv[1]); [pathlib.Path(f).mkdir(parents=True, exist_ok=True) for f in sys.argv[2:]]; text = os.environ['NK_SELFTEST_COMMAND'] + ''.join(pathlib.Path(f).read_text(encoding='utf-8') for f in os.environ['NK_SELFTEST_FOLD'].split()); stale = not (record.is_file() and record.read_text(encoding='utf-8') == text); [p.unlink() for p in (sorted(record.parent.rglob('*')) if stale else []) if p.suffix in ('.o', '.d', '.gcno', '.gcda')]; stale and record.write_text(text, encoding='utf-8'); (record.parent / 'link.rsp').write_text(os.environ['NK_SELFTEST_OBJS'], encoding='utf-8')
+
+# nk_selftest_rules(folder, flags variable, inputs, what every compile waits for, configure
+# variable, configured header): the compile record, one compile rule per .c input and the
+# dependency files the compiles wrote. A missing dependency file forces just its object to
+# rebuild so absent header prerequisites cannot make stale inputs look current.
+# Two inputs that would share one object stop the build by name. The configure variable,
+# if named, is a command the record runs first: it writes the
+# configured header, whose text the record holds, so every object is compiled after it and a
+# changed configuration recompiles them all. (A rule of its own for that header would clash with
+# the runtime's $(TITLE_CONFIG_HEADER) rule when a caller names the same file.)
+define nk_selftest_rules
+$(1)/compile.cmd: export NK_SELFTEST_COMMAND = $$(CC) $$($(2)) $$(RUNTIME_PROFILE_HASH) $(3)
+$(1)/compile.cmd: export NK_SELFTEST_FOLD = $(6)
+$(1)/compile.cmd: export NK_SELFTEST_OBJS = $(call nk_selftest_objs,$(1),$(3))
+$(1)/compile.cmd: FORCE
+	$(if $(5),$$($(5)))
+	$(if $(filter-out $(words $(call nk_selftest_objs,$(1),$(3))),$(words $(sort $(call nk_selftest_objs,$(1),$(3))))),$$(error two selftest inputs compile to one object in $(1)))"$$(PYTHON)" -c "$$(NK_SELFTEST_RECORD_PY)" "$$@" $(sort $(dir $(filter $(1)/%,$(call nk_selftest_objs,$(1),$(3)))))
+$(foreach source,$(filter %.c,$(3)),
+$(call nk_selftest_obj,$(1),$(source)): $(source) $(1)/compile.cmd \
+	$(if $(wildcard $(basename $(call nk_selftest_obj,$(1),$(source))).d),,FORCE) | $(4)
+	$$(CC) $$($(2)) $$(DEPFLAGS) -c $(source) -o $$@
+)
+-include $(patsubst %.o,%.d,$(filter $(1)/%,$(call nk_selftest_objs,$(1),$(3))))
+endef
+
+# The thread selftest and its variants (the dialog renderer's, the AOT boundary's) each keep their
+# own objects, so switching between them relinks without recompiling.
+HLE_THREAD_SELFTEST_CFLAGS = $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
+	$(HLE_INCLUDES) $(HLE_SELFTEST_CODE_FLAGS)
+HLE_THREAD_SELFTEST_OBJ_DIR := $(BUILD_DIR)/selftest-obj/$(basename $(notdir $(HLE_THREAD_SELFTEST_BIN)))$(if $(HLE_AOT_BOUNDARY_DEFINE),-aot-boundary)
+HLE_THREAD_SELFTEST_INPUTS := $(HLE_THREAD_SELFTEST_SOURCE) $(HLE_THREAD_SELFTEST_EXTRA) $(HLE_SELFTEST_LINK_INPUTS)
+HLE_THREAD_SELFTEST_OBJS := $(call nk_selftest_objs,$(HLE_THREAD_SELFTEST_OBJ_DIR),$(HLE_THREAD_SELFTEST_INPUTS))
+$(eval $(call nk_selftest_rules,$(HLE_THREAD_SELFTEST_OBJ_DIR),HLE_THREAD_SELFTEST_CFLAGS,$(HLE_THREAD_SELFTEST_INPUTS),$(GENERIC_TITLE_CONFIG_HEADER)))
+
+# The objects' compile record writes link.rsp, and the executable depends on every
+# object the response file names. The recorded signature also names the ordered inputs
+# and compiler profile, so falling back to an older variant's objects still relinks.
+HLE_THREAD_SELFTEST_LINK = $(CC) $(HLE_THREAD_SELFTEST_CFLAGS) $(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_THREAD_SELFTEST_BIN) @$(HLE_THREAD_SELFTEST_OBJ_DIR)/link.rsp $(LIBS)
+HLE_THREAD_SELFTEST_SIGNATURE = $(HLE_THREAD_SELFTEST_LINK) $(RUNTIME_PROFILE_HASH) $(HLE_THREAD_SELFTEST_INPUTS)
+# A dialog sub-make printed by make -n has not built the parent's extra object yet.
+HLE_THREAD_SELFTEST_EXTRA_FILES := $(filter-out %.c,$(HLE_THREAD_SELFTEST_EXTRA))
+HLE_THREAD_SELFTEST_DRY_RUN := $(findstring n,$(firstword -$(MAKEFLAGS)))
+HLE_THREAD_SELFTEST_MISSING = $(filter-out $(wildcard $(HLE_THREAD_SELFTEST_EXTRA_FILES)),$(HLE_THREAD_SELFTEST_EXTRA_FILES))
+HLE_THREAD_SELFTEST_LINK_OBJS := $(if $(HLE_THREAD_SELFTEST_DRY_RUN),$(filter-out $(HLE_THREAD_SELFTEST_MISSING),$(HLE_THREAD_SELFTEST_OBJS)),$(HLE_THREAD_SELFTEST_OBJS))
+-include $(HLE_THREAD_SELFTEST_BIN).link-record
+ifneq ($(or $(call nk_command_stale,$(HLE_THREAD_SELFTEST_RECORDED),$(HLE_THREAD_SELFTEST_SIGNATURE),$(HLE_THREAD_SELFTEST_BIN).link-record),$(HLE_THREAD_SELFTEST_MISSING)),)
+$(HLE_THREAD_SELFTEST_BIN) $(HLE_THREAD_SELFTEST_BIN).recorded: FORCE
+endif
+
+hle-thread-selftest-build: $(HLE_THREAD_SELFTEST_BIN).recorded
+
+$(HLE_THREAD_SELFTEST_BIN): $(HLE_THREAD_SELFTEST_LINK_OBJS)
+	$(if $(HLE_THREAD_SELFTEST_DRY_RUN),,$(if $(HLE_THREAD_SELFTEST_MISSING),$(error missing selftest link input(s): $(HLE_THREAD_SELFTEST_MISSING))))
+	$(HLE_THREAD_SELFTEST_LINK)
+
+# The record is written only after the prerequisite link succeeds.
+$(HLE_THREAD_SELFTEST_BIN).recorded: $(HLE_THREAD_SELFTEST_BIN)
+	$(call nk_record_command,$(HLE_THREAD_SELFTEST_BIN).link-record,HLE_THREAD_SELFTEST_RECORDED,$(HLE_THREAD_SELFTEST_SIGNATURE))
+	$(call nk_record_command,$(HLE_THREAD_SELFTEST_BIN).recorded,HLE_THREAD_SELFTEST_LINKED,$(HLE_THREAD_SELFTEST_SIGNATURE))
 
 hle-thread-selftest: hle-thread-selftest-build
-	$(BUILD_DIR)/hle_thread_selftest.exe
+	$(call nk_run,$(BUILD_DIR)/hle_thread_selftest.exe)
+
+# hle-thread-compact-selftest -- the same fixture in Lite's compact 32 MiB layout (#3492). It
+# builds under a build root of its own, because LITE_COMPACT_MEMORY changes every runtime object,
+# runs the whole fixture, then the two modes only that layout compiles: where the user partition
+# starts and ends (--compact-partition-bounds) and the exit dumps of the scratchpad and swizzled
+# VRAM windows (--compact-exit-dump). hle-title-selftest runs it, so hosted Linux does too.
+HLE_COMPACT_BUILD_ROOT = $(BUILD_ROOT)/lite-compact
+HLE_COMPACT_BUILD_DIR = $(HLE_COMPACT_BUILD_ROOT)/$(GAME_NAME)
+hle-thread-compact-selftest:
+	$(MAKE) --no-print-directory LITE_COMPACT_MEMORY=1 BUILD_ROOT=$(HLE_COMPACT_BUILD_ROOT) \
+		BUILD_DIR=$(HLE_COMPACT_BUILD_DIR) hle-thread-selftest-build
+	$(call nk_run,$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe)
+	$(call nk_run,$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe) --compact-partition-bounds
+	$(call nk_run,$(HLE_COMPACT_BUILD_DIR)/hle_thread_selftest.exe) --compact-exit-dump
 
 aot-return-boundary-thread-selftest:
 	$(MAKE) --no-print-directory hle-thread-selftest-build HLE_AOT_BOUNDARY_SELFTEST=1
-	$(BUILD_DIR)/hle_thread_selftest.exe --aot-return-boundary
-	$(BUILD_DIR)/hle_thread_selftest.exe --resume-describe
+	$(call nk_run,$(BUILD_DIR)/hle_thread_selftest.exe) --aot-return-boundary
+	$(call nk_run,$(BUILD_DIR)/hle_thread_selftest.exe) --resume-describe
 
 # hle-title-selftest — run the same production-HLE executable against the generic
-# profile and both public fixture profiles. The optional configured profile is
-# invoked by tools/test_hle_title_config_behavior.py with a temporary synthetic
-# manifest; no title-specific fixture is committed merely to make this gate pass.
+# profile and both public fixture profiles, then the fixture in Lite's compact layout,
+# its other build-time configuration (hle-thread-compact-selftest). The optional
+# configured profile is invoked by tools/test_hle_title_config_behavior.py with a
+# temporary synthetic manifest; no title-specific fixture is committed merely to make
+# this gate pass.
 HLE_TITLE_SELFTEST_CONFIGS := generic fixture-a fixture-b
 HLE_TITLE_SELFTEST_MANIFEST_generic :=
 HLE_TITLE_SELFTEST_MANIFEST_fixture-a := assets/titles/pspdev-phase5.json
@@ -921,19 +1170,43 @@ hle-title-selftest:
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=generic HLE_TITLE_MANIFEST=
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=fixture-a HLE_TITLE_MANIFEST=assets/titles/pspdev-phase5.json
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=fixture-b HLE_TITLE_MANIFEST=assets/titles/synthetic.json
+	$(MAKE) --no-print-directory hle-thread-compact-selftest
 
 # -Wno-unused-function: unused static helpers, mostly src/rt/hle.c; 225 warnings without it across the three hle-title-selftest configs (#735 item 9).
-hle-title-selftest-one: $(RT_GE_O) $(H264_SUB_OBJS) $(TITLE_CONFIG_TOOL) tools/title_manifest.py tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC)
-	"$(PYTHON)" $(TITLE_CONFIG_TOOL) $(HLE_TITLE_SELFTEST_CONFIG_ARG) --output $(HLE_TITLE_SELFTEST_HEADER)
-	$(CC) $(CFLAGS) -I$(HLE_TITLE_SELFTEST_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_INCLUDES) \
-		-ffunction-sections -fdata-sections \
-		-fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function \
-		$(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_TITLE_SELFTEST_EXE) \
-		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
-		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
-		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
-		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c $(LIBS)
-	$(HLE_TITLE_SELFTEST_EXE) --title-config
+# Each configuration compiles its objects beside the others' (see hle-thread-selftest-build); its
+# compile record runs the configuration tool first and holds the header it writes.
+HLE_TITLE_SELFTEST_CFLAGS = $(CFLAGS) -I$(HLE_TITLE_SELFTEST_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_INCLUDES) $(HLE_SELFTEST_CODE_FLAGS)
+HLE_TITLE_SELFTEST_OBJ_DIR := $(BUILD_DIR)/selftest-obj/hle-title-$(HLE_TITLE_CONFIG)
+HLE_TITLE_SELFTEST_INPUTS := tests/native/hle_thread_selftest.c $(HLE_SELFTEST_LINK_INPUTS)
+HLE_TITLE_SELFTEST_OBJS := $(call nk_selftest_objs,$(HLE_TITLE_SELFTEST_OBJ_DIR),$(HLE_TITLE_SELFTEST_INPUTS))
+HLE_TITLE_SELFTEST_CONFIGURE = "$(PYTHON)" $(TITLE_CONFIG_TOOL) $(HLE_TITLE_SELFTEST_CONFIG_ARG) --output $(HLE_TITLE_SELFTEST_HEADER)
+$(eval $(call nk_selftest_rules,$(HLE_TITLE_SELFTEST_OBJ_DIR),HLE_TITLE_SELFTEST_CFLAGS,$(HLE_TITLE_SELFTEST_INPUTS),,HLE_TITLE_SELFTEST_CONFIGURE,$(HLE_TITLE_SELFTEST_HEADER)))
+
+# With a stock thread harness and no title manifest or title output override, the
+# generic configuration runs the same executable. The separate title object rules
+# remain addressable, and a configured title build always uses its own objects.
+HLE_TITLE_SELFTEST_REUSES_THREAD_BIN := $(and $(filter generic,$(HLE_TITLE_CONFIG)),$(if $(strip $(HLE_TITLE_MANIFEST)),,yes),$(if $(filter-out file,$(origin HLE_TITLE_SELFTEST_DIR) $(origin HLE_TITLE_SELFTEST_HEADER) $(origin HLE_TITLE_SELFTEST_EXE) $(origin HLE_TITLE_SELFTEST_CFLAGS) $(origin HLE_TITLE_SELFTEST_INPUTS) $(origin HLE_SELFTEST_DEFINES) $(origin HLE_THREAD_SELFTEST_CFLAGS) $(origin HLE_THREAD_SELFTEST_INPUTS) $(origin GENERIC_TITLE_CONFIG_DIR) $(origin GENERIC_TITLE_CONFIG_HEADER)),,yes),$(filter tests/native/hle_thread_selftest.c,$(HLE_THREAD_SELFTEST_SOURCE)),$(if $(strip $(HLE_AOT_BOUNDARY_DEFINE)$(HLE_THREAD_SELFTEST_FLAGS)$(HLE_THREAD_SELFTEST_EXTRA)),,yes))
+ifneq ($(HLE_TITLE_SELFTEST_REUSES_THREAD_BIN),)
+hle-title-selftest-one: hle-thread-selftest-build
+	$(call nk_run,$(HLE_THREAD_SELFTEST_BIN)) --title-config
+else
+hle-title-selftest-one: $(HLE_TITLE_SELFTEST_EXE).recorded
+	$(call nk_run,$(HLE_TITLE_SELFTEST_EXE)) --title-config
+endif
+
+HLE_TITLE_SELFTEST_LINK = $(CC) $(HLE_TITLE_SELFTEST_CFLAGS) $(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_TITLE_SELFTEST_EXE) @$(HLE_TITLE_SELFTEST_OBJ_DIR)/link.rsp $(LIBS)
+HLE_TITLE_SELFTEST_SIGNATURE = $(HLE_TITLE_SELFTEST_LINK) $(RUNTIME_PROFILE_HASH) $(HLE_TITLE_SELFTEST_INPUTS)
+-include $(HLE_TITLE_SELFTEST_EXE).link-record
+ifneq ($(call nk_command_stale,$(HLE_TITLE_SELFTEST_RECORDED),$(HLE_TITLE_SELFTEST_SIGNATURE),$(HLE_TITLE_SELFTEST_EXE).link-record),)
+$(HLE_TITLE_SELFTEST_EXE) $(HLE_TITLE_SELFTEST_EXE).recorded: FORCE
+endif
+
+$(HLE_TITLE_SELFTEST_EXE): $(HLE_TITLE_SELFTEST_OBJS)
+	$(HLE_TITLE_SELFTEST_LINK)
+
+$(HLE_TITLE_SELFTEST_EXE).recorded: $(HLE_TITLE_SELFTEST_EXE)
+	$(call nk_record_command,$(HLE_TITLE_SELFTEST_EXE).link-record,HLE_TITLE_SELFTEST_RECORDED,$(HLE_TITLE_SELFTEST_SIGNATURE))
+	$(call nk_record_command,$(HLE_TITLE_SELFTEST_EXE).recorded,HLE_TITLE_SELFTEST_LINKED,$(HLE_TITLE_SELFTEST_SIGNATURE))
 
 # Emit one scalar production-HLE comparison stream. Keep this target separate from the normal
 # selftest so a deliberate FAIL remains visible in the record without turning the build recipe
@@ -962,14 +1235,14 @@ $(PSP_ORACLE_SMOKE_HEADER) $(PSP_ORACLE_SMOKE_CHUNK) $(PSP_ORACLE_SMOKE_ADAPTER)
 #   -Wno-missing-field-initializers: intr_conformance.h IcProbe rows omit the trailing skip field on purpose.
 #   -Wno-infinite-recursion: a generated guest loop in smoke_recomp_0.c ends in a dead tail call after an unconditional branch.
 #   -Wno-sign-compare -Wno-unused-parameter -Wno-parentheses -Wno-pointer-sign: FFmpeg n4.4 ATRAC3/ATRAC3+ subset sources in src/rt/atrac3p; import deltas are documented there.
-$(PSP_ORACLE_SMOKE_EXE): $(PSP_ORACLE_SMOKE_STAMP) $(H264_SUB_OBJS) $(PSP_ORACLE_SMOKE_HEADER) $(PSP_ORACLE_SMOKE_CHUNK) $(PSP_ORACLE_SMOKE_ADAPTER) tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c $(PGD_BACKEND_SRC) $(RT_GE_O) $(GENERIC_TITLE_CONFIG_HEADER)
+$(PSP_ORACLE_SMOKE_EXE): $(PSP_ORACLE_SMOKE_STAMP) $(H264_SUB_OBJS) $(PSP_ORACLE_SMOKE_HEADER) $(PSP_ORACLE_SMOKE_CHUNK) $(PSP_ORACLE_SMOKE_ADAPTER) tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/core/nk_memstick_layout.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c $(PGD_BACKEND_SRC) $(RT_GE_O) $(GENERIC_TITLE_CONFIG_HEADER)
 	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_INCLUDES) -DSR_PSP_ORACLE_SMOKE \
 		-ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables \
 		-Wno-unused-function -Wno-format-truncation -Wno-missing-field-initializers \
 		-Wno-infinite-recursion -Wno-sign-compare -Wno-unused-parameter -Wno-parentheses -Wno-pointer-sign \
 		-I"$(PSP_ORACLE_SMOKE_DIR)" $(LDFLAGS) \
 		$(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o "$(PSP_ORACLE_SMOKE_EXE)" \
-		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
+		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c \
@@ -1100,7 +1373,7 @@ dispatch-isolation-selftest-one: $(TITLE_CONFIG_TOOL) tools/title_manifest.py
 	$(CC) $(CFLAGS) -I$(DISPATCH_ISO_DIR) $(LDFLAGS) \
 		-o $(BUILD_DIR)/dispatch_isolation_selftest_$(DISPATCH_ISO_CONFIG).exe \
 		tests/native/dispatch_isolation_selftest.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/title_config.c src/rt/vfpu_tables.c src/rt/perf.c \
-		$(LIBS) -lm
+		$(NK_CORE_SELFTEST_LIBS) -lm
 	$(BUILD_DIR)/dispatch_isolation_selftest_$(DISPATCH_ISO_CONFIG).exe
 
 # memory-watch-selftest — exercise the opt-in shared AOT/interpreter store hook
@@ -1251,11 +1524,28 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # gpu-coherence-twin-mutants (below) proves the twin cells kill the twin's mutants. The pipeline
 # cache (#2149) runs last, as three processes over one empty data root: a cold run saves the
 # cache, a warm run must start from it and draw the same frames, and a reject run re-opens it
-# over damaged, foreign and other-driver files and with the switch off or refused. Two cells then
+# over damaged, foreign and other-driver files and with the switch off or refused. target-image-fail
+# (#3783) then runs once more under the validation layer (`--validation`): the case finds a Vulkan
+# object left in a slot, but only the layer's count of objects left at device destroy finds an
+# image a failed allocation did not free. Two cells then
 # run alone, each in its own process: tex-evict-fail fills the texture cache and injects a failed
 # eviction drain, and submit-fail injects a failed queue submit, after which the backend records
 # nothing more. Last, init-fail runs gegpu_init with depth=32 and a failure injected after every
 # part is set up: the Ace report must find no part confirmed by the failed init.
+# Selected legs run under the Khronos validation layer with synchronization validation on
+# (`--validation`, #3479), where an error the layer reports fails the leg: rtt-vram-view (a target
+# read back while draws that bind its image are queued), and the dst-read and logic-op cells on
+# the snapshot path with the native twin (the selftest reads the twin's depth there), sampling a
+# finished target in rtt-depth-alias (scales 1 and 4) and snapshot rtt-palette (the colour pass's
+# final layout transition), the 4x snapshot points leg, whose destination snapshot copies the
+# layer tracks (#3552), and submit-batch at scale 1 and with the native twin at 4x (#3559): the
+# case that batches snapshot copies and counts their barriers, where the layer also judges the
+# passes that sample a finished target and the twin's depth readback.
+# Those legs also turn on the layer's shader-access heuristic, without which
+# newer layers do not check a draw's reads through its descriptors (the sampled targets here);
+# layer 1.3.275 (Ubuntu 24.04's, which hosted CI installs) checks them by default. A machine
+# without the layer prints a SKIP line for each. The whole target runs under the layer, and fails
+# the same way, when SR_VULKAN_VALIDATION=1 is set for it (docs/DEBUGGING.md).
 GPU_COHERENCE_BIN := $(BUILD_DIR)/gpu_coherence_selftest.exe
 # One leg of gpu-coherence-selftest: the binary's output as it printed it, and every SKIP line it printed (a device
 # that refuses the interlock, supersampling or the twin returns exit 0 with that line) added to GPU_COHERENCE_SKIPS
@@ -1270,9 +1560,19 @@ GPU_COHERENCE_RUN = @$(GPU_COHERENCE_LEG)
 
 # GPU_COHERENCE_BIN's compile flags, its link flags, and its inputs in link order; the mutant families
 # below build from the same three, so their binaries cannot drift from it.
+# The twin-refusal software-allocation leg refuses the software renderer's twin allocation by
+# wrapping calloc, as GE_PATCH_TESS_WRAP_MALLOC wraps malloc (Makefile); Apple's ld64 has no
+# --wrap, so there that leg prints a named SKIP.
+ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
+GPU_COHERENCE_WRAP_CALLOC_CFLAGS :=
+GPU_COHERENCE_WRAP_CALLOC_LDFLAGS :=
+else
+GPU_COHERENCE_WRAP_CALLOC_CFLAGS := -DNK_TEST_WRAP_CALLOC
+GPU_COHERENCE_WRAP_CALLOC_LDFLAGS := -Wl,--wrap=calloc
+endif
 GPU_COHERENCE_CFLAGS = $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -ffunction-sections -fdata-sections \
-	-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\"
-GPU_COHERENCE_LDFLAGS = $(LDFLAGS) $(LD_GC_SECTIONS)
+	-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(GPU_COHERENCE_WRAP_CALLOC_CFLAGS)
+GPU_COHERENCE_LDFLAGS = $(LDFLAGS) $(LD_GC_SECTIONS) $(GPU_COHERENCE_WRAP_CALLOC_LDFLAGS)
 GPU_COHERENCE_LINK_INPUTS = tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c \
 	$(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c $(SDL3VK_SRCS) $(GEGPU_SRCS)
 
@@ -1374,11 +1674,18 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-1x-reads
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-vram-view
+	$(GPU_COHERENCE_RUN) --validation --case rtt-vram-view
+	$(GPU_COHERENCE_RUN) --validation --case rtt-depth-alias
+	$(GPU_COHERENCE_RUN) --validation --scale 4 --case rtt-depth-alias
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --case rtt-palette
 	$(GPU_COHERENCE_RUN) --scale 2 --case points
 	$(GPU_COHERENCE_RUN) --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --twin native --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case points
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case points
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --scale 4 --case points
+	$(GPU_COHERENCE_RUN) --validation --case submit-batch
+	$(GPU_COHERENCE_RUN) --validation --twin native --scale 4 --case submit-batch
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case points
 	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --scale 4 --case lines
@@ -1489,8 +1796,10 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case logic-op
 	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case logic-op
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --case logic-op
+	$(GPU_COHERENCE_RUN) --validation --twin native --dst-read snapshot --case logic-op
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case logic-op
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --case dst-read
+	$(GPU_COHERENCE_RUN) --validation --twin native --dst-read snapshot --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --scale 4 --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --scale 4 --case dst-read
@@ -1510,9 +1819,19 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/prewarm --case pipeline-clear-prewarm-cold
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/prewarm --case pipeline-clear-prewarm-warm
 	$(GPU_COHERENCE_RUN) --case pipeline-clear-prewarm-retry
+	$(GPU_COHERENCE_RUN) --validation --case target-image-fail
 	$(GPU_COHERENCE_RUN) --case tex-evict-fail
 	$(GPU_COHERENCE_RUN) --case submit-fail
 	$(GPU_COHERENCE_RUN) --depth 32 --init-fail
+	$(GPU_COHERENCE_RUN) --twin-refusal format $(BUILD_DIR)/preset-twin-format.events
+	$(GPU_COHERENCE_RUN) --twin-refusal startup $(BUILD_DIR)/preset-twin-startup.events
+	$(GPU_COHERENCE_RUN) --twin-refusal allocation $(BUILD_DIR)/preset-twin-allocation.events
+	$(GPU_COHERENCE_RUN) --twin-refusal supported $(BUILD_DIR)/preset-twin-supported.events
+	$(GPU_COHERENCE_RUN) --twin-refusal authentic $(BUILD_DIR)/preset-twin-authentic.events
+	$(GPU_COHERENCE_RUN) --twin-refusal off $(BUILD_DIR)/preset-twin-off.events
+	$(GPU_COHERENCE_RUN) --twin-refusal renderer-failed $(BUILD_DIR)/preset-twin-renderer-failed.events
+	$(GPU_COHERENCE_RUN) --twin-refusal software-allocation $(BUILD_DIR)/preset-twin-software-allocation.events
+	$(GPU_COHERENCE_RUN) --twin-refusal software-fallback $(BUILD_DIR)/preset-twin-software-fallback.events
 	@$(MAKE) --no-print-directory gpu-coherence-selftest-snapbar-mutants
 	@$(MAKE) --no-print-directory gpu-coherence-pcache-mutant
 	@$(MAKE) --no-print-directory gpu-dst-read-mutants
@@ -1766,7 +2085,7 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 	done
 
 # gpu-line-mutants — the lines case must kill each SR_GPU_LINE_MUTANT in ge_gpu.c (#3284), each of which
-# breaks the textured line path one way: 1 draws the last endpoint's pixel, 2 samples each pixel at its
+# breaks the textured line path one way: 1 draws one pixel past ge_line_span's last, 2 samples each pixel at its
 # leading edge instead of its centre, 3 moves each pixel's depth half a pixel along the line, 4 picks the
 # major axis by a wrong rule, 5 ignores the line's footprint (magnification everywhere), 6 hands psp.frag
 # the raw texel coordinate instead of the centre of the texel ge.c picks, 7 drops the batch placement of
@@ -2338,6 +2657,12 @@ ge-replay: shader-verify $(RT_GE_O)
 # words), name the list as still stalled, log nothing from the stale words and write the frame
 # the live GE drew: twice in separate processes and once as the third pass of --repeat 3. The
 # same capture must then compare as NO_DIFFERENCE with its 4 draws.
+# Four edited copies of the stall and synthetic captures pin each part of the run records
+# (#3563), also with no Vulkan device: a run the scheduler stopped short of a later stall address
+# stops where it stopped and is named run-stopped-at-capture-end; a run that reached its END
+# stays off the stalled list; a run with nothing recorded that does not reach END fails as did
+# not terminate; and a run resumed inside a CALLed list returns through the call stack the
+# earlier run left, so a replay that started it afresh would stop at an empty-stack RET.
 # Exit 77 (no Vulkan device) is a SKIP, as for gpu-coherence-selftest (GE_FBD_SKIP_STATUS).
 GE_FBD_DIR = $(BUILD_DIR)/ge_first_bad_draw
 # The exit status of a skip: 77 run alone, which fails the target. gpu-coherence-selftest passes
@@ -2379,6 +2704,55 @@ ge-first-bad-draw-selftest: ge-replay
 	   ! grep -Eq '^GE_REPLAY_RUN list=0 .* end=0x00000000 commands=[1-9][0-9]*$$' $$log; then \
 		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the version 2 capture must replay to END" >&2; exit 1; fi; \
 	echo "ge-first-bad-draw-selftest: the version 2 capture replays to END"
+	@# Run records (#3563): the header gives the GE state size and the list count; the 16-byte
+	@# records (stall, end, commands, flags) follow the list addresses.
+	@"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:]); data = bytearray(source.read_bytes()); h, state = struct.unpack_from('<II', data, 12); lists, = struct.unpack_from('<I', data, 28); struct.pack_into('<I', data, h + 2 * state + 4 * lists + 16, 0x08800048); output.write_bytes(data)" $(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-end.ngef
+	@log=$(GE_FBD_DIR)/stall-end.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall-end.ngef --runs --output $(GE_FBD_DIR)/stall-end.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 0 || test "$$(grep -c '^GE_REPLAY_RUN ' $$log)" -ne 2 || \
+	   ! grep -Fq "GE_REPLAY_RUN list=1 addr=0x08800038 resume=1 stall=0x08800048 end=0x08800040 commands=2" $$log || \
+	   test "$$(grep -c '^GE_REPLAY_STALLED ' $$log)" -ne 1 || \
+	   ! grep -Fq "GE_REPLAY_STALLED list=1 start=0x08800038 addr=0x08800040 stall=0x08800048 reason=run-stopped-at-capture-end" $$log || \
+	   grep -Eq "unhandled command|out-of-range|did not terminate" $$log || \
+	   ! "$(PYTHON)" -c "import filecmp, sys; sys.exit(not filecmp.cmp(sys.argv[1], sys.argv[2], shallow=False))" \
+		$(GE_FBD_DIR)/stall.ngef.live.ppm $(GE_FBD_DIR)/stall-end.ppm; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: a run stopped short of its later stall address must stop where the capture stopped and be named run-stopped-at-capture-end" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: a run stopped short of its stall address stops there and is named run-stopped-at-capture-end"
+	@log=$(GE_FBD_DIR)/synthetic-runs.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/synthetic.ngef --runs --output $(GE_FBD_DIR)/synthetic-runs.ppm > $$log 2>&1 || result=$$?; \
+	commands=$$(sed -n 's/^GE_REPLAY_RUN list=0 addr=0x08800000 resume=0 stall=0x00000000 end=0x00000000 commands=\([1-9][0-9]*\)$$/\1/p' $$log); \
+	if test $$result -ne 0 || test -z "$$commands"; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the synthetic capture must replay to END" >&2; exit 1; fi; \
+	"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:3]); data = bytearray(source.read_bytes()); h, state = struct.unpack_from('<II', data, 12); lists, = struct.unpack_from('<I', data, 28); struct.pack_into('<IIII', data, h + 2 * state + 4 * lists, 0, 0, int(sys.argv[3]), 2); output.write_bytes(data)" \
+		$(GE_FBD_DIR)/synthetic.ngef $(GE_FBD_DIR)/synthetic-ended.ngef $$commands || exit 1; \
+	log=$(GE_FBD_DIR)/synthetic-ended.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/synthetic-ended.ngef --runs --output $(GE_FBD_DIR)/synthetic-ended.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 0 || \
+	   ! grep -Fq "GE_REPLAY_RUN list=0 addr=0x08800000 resume=0 stall=0x00000000 end=0x00000000 commands=$$commands" $$log || \
+	   grep -q '^GE_REPLAY_STALLED' $$log; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: a run recorded as reaching its END must replay to END and stay off the stalled list" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: a run recorded as reaching its END ($$commands commands) is not named as stalled"
+	@"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:]); data = bytearray(source.read_bytes()); h, state = struct.unpack_from('<II', data, 12); lists, = struct.unpack_from('<I', data, 28); struct.pack_into('<III', data, h + 2 * state + 4 * lists + 20, 0, 0, 1); output.write_bytes(data)" $(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-unrecorded.ngef
+	@log=$(GE_FBD_DIR)/stall-unrecorded.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall-unrecorded.ngef --runs --output $(GE_FBD_DIR)/stall-unrecorded.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 3 || ! grep -Fq "ge_replay: list 1 did not terminate" $$log; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: a run with nothing recorded that stops short of END must exit 3 as did not terminate" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: a run with nothing recorded that stops short of END exits 3"
+	@# The stall capture with sprite 1 moved into a CALLed list at 0x08800100 (sprites 1-3, then
+	@# RET): run 0 stops after sprite 1 there, and run 1 resumes inside the CALLed list and returns
+	@# through the earlier run's stack to the second stall address, the word after the CALL.
+	@"$(PYTHON)" -c "from pathlib import Path; import struct, sys; source, output = map(Path, sys.argv[1:]); data = bytearray(source.read_bytes()); h, state, page = struct.unpack_from('<III', data, 12); lists, zbuf, _, vram, pages = struct.unpack_from('<IIIII', data, 28); runs = h + 2 * state + 4 * lists; struct.pack_into('<I', data, runs - 4, 0x08800104); struct.pack_into('<8I', data, runs, 0x08800104, 0x08800104, 15, 2, 0x08800038, 0x08800038, 3, 3); at = runs + 16 * lists + zbuf + vram; at = next(at + i * (4 + page) for i in range(pages) if struct.unpack_from('<I', data, at + i * (4 + page))[0] == 0x08800000) + 4; sprite, = struct.unpack_from('<I', data, at + 0x34); struct.pack_into('<I', data, at + 0x34, 0x0A800100); struct.pack_into('<4I', data, at + 0x100, sprite, sprite, sprite, 0x0B000000); output.write_bytes(data)" $(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-call.ngef
+	@log=$(GE_FBD_DIR)/stall-call.log; result=0; \
+	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall-call.ngef --runs --output $(GE_FBD_DIR)/stall-call.ppm > $$log 2>&1 || result=$$?; \
+	if test $$result -ne 0 || test "$$(grep -c '^GE_REPLAY_RUN ' $$log)" -ne 2 || \
+	   ! grep -Fq "GE_REPLAY_RUN list=0 addr=0x08800000 resume=0 stall=0x08800104 end=0x08800104 commands=15" $$log || \
+	   ! grep -Fq "GE_REPLAY_RUN list=1 addr=0x08800104 resume=1 stall=0x08800038 end=0x08800038 commands=3" $$log || \
+	   ! grep -Fq "GE_REPLAY_STALLED list=1 start=0x08800104 addr=0x08800038 stall=0x08800038 reason=stall-address-not-moved" $$log || \
+	   grep -Eq "unhandled command|out-of-range|did not terminate" $$log || \
+	   ! "$(PYTHON)" -c "import filecmp, sys; sys.exit(not filecmp.cmp(sys.argv[1], sys.argv[2], shallow=False))" \
+		$(GE_FBD_DIR)/stall.ngef.live.ppm $(GE_FBD_DIR)/stall-call.ppm; then \
+		cat $$log; echo "FAIL ge-first-bad-draw-selftest: a run resumed inside a CALLed list must return through the earlier run's call stack" >&2; exit 1; fi; \
+	echo "ge-first-bad-draw-selftest: a run resumed inside a CALLed list returns through the earlier run's call stack"
 	@for mode in linear bisect; do \
 		log=$(GE_FBD_DIR)/clean-$$mode.log; result=0; \
 		$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/synthetic.ngef --first-bad-draw --mode $$mode \

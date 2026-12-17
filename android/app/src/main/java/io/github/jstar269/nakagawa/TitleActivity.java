@@ -4,9 +4,11 @@
 package io.github.jstar269.nakagawa;
 
 import android.content.Context;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Process;
 import android.util.Log;
+import android.view.WindowManager;
 
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
@@ -99,6 +101,16 @@ public class TitleActivity extends SDLActivity {
             endProcess(EXIT_NOT_STARTED);
             return;
         }
+        // Edge to edge (#4001): the runtime makes the game window fullscreen, which SDL turns
+        // into immersive mode with both system bars hidden, and the window may also lie in a
+        // display cutout, so no strip of the display is kept back. SDL asks Android for the
+        // cutout from Android 11 on, as it applies the fullscreen style; Android 10 needs it here.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams attributes = getWindow().getAttributes();
+            attributes.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(attributes);
+        }
         // Back pauses the game (the runtime takes SDLK_AC_BACK as Esc); it never ends the run.
         NakagawaHost.sendBackToSdl(this);
     }
@@ -128,6 +140,21 @@ public class TitleActivity extends SDLActivity {
         }
         Process.killProcess(Process.myPid());
         System.exit(status);
+    }
+
+    /**
+     * The orientations SDL may turn a title's window to: both landscapes, never portrait. SDL
+     * asks the activity for a rotation each time it creates a resizable window (the runtime's
+     * game window is one), and with no list of orientations it asks for every rotation, which
+     * would override the manifest's sensorLandscape and let a phone turned upright show the
+     * title's 480x272 picture sideways.
+     */
+    static final String LANDSCAPE_ORIENTATIONS = "LandscapeLeft LandscapeRight";
+
+    /** SDL's request for the window's rotation, always with {@link #LANDSCAPE_ORIENTATIONS}. */
+    @Override
+    public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+        super.setOrientationBis(w, h, resizable, LANDSCAPE_ORIENTATIONS);
     }
 
     /** SDL3 always; a library the APK ships by name, while SDL dlopen()s a built one by path. */

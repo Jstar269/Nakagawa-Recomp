@@ -40,7 +40,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import codegen
 import scratch_dir
-from makefile_text import read_makefile  # noqa: E402
+from makefile_text import read_makefile, selftest_object_rules, with_selftest_link_inputs  # noqa: E402
 
 
 CPU_LLE_H = ROOT / "src" / "rt" / "cpu_lle.h"
@@ -54,6 +54,7 @@ _MAKE_ASSIGN = re.compile(
     r"^(?:override\s+|export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*(?::{1,3}|\?|\+|!)?=(.*)$")
 _MAKE_REF = re.compile(r"\$[({]([A-Za-z_][A-Za-z0-9_.-]*)[)}]")
 _MAKE_OUTPUT = re.compile(r"(?:^|\s)-o(?:\s|$)")
+_MAKE_OUTPUT_OPERAND = re.compile(r"(^|\s)-o\s+(\S+)")
 _C_SOURCE = re.compile(r"[\w./-]+\.c\b")
 _C_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]+"([^"]+\.c)"', re.MULTILINE)
 
@@ -107,8 +108,13 @@ def makefile_link_recipes(makefile, source):
     ``$(VAR)`` references expanded (all of a name's assignments, ``+=`` and conditional
     ones included), so a source listed through a variable such as RT_SRCS counts; a
     ``.c`` file a linked source ``#include``s (a white-box selftest) counts as linked.
+    The command keeps its own text except the ``-o`` operand, which is expanded the same
+    way, so an output named through a variable (HLE_THREAD_SELFTEST_BIN) is seen by name.
+    A link that reads a per-object selftest's ``@<folder>/link.rsp`` links that rule set's
+    inputs (tools/makefile_text.py, #4169), so they count as named on its line.
     """
     lines = _make_logical_lines(makefile)
+    selftest_rules = selftest_object_rules(makefile)
     values = {}
     for _number, line in lines:
         if line.startswith("\t"):
@@ -119,11 +125,24 @@ def makefile_link_recipes(makefile, source):
     variables = {name: " ".join(parts) for name, parts in values.items()}
     recipes = []
     for number, line in lines:
-        if not line.startswith("\t") or not _MAKE_OUTPUT.search(line):
+        if not line.startswith("\t"):
             continue
-        sources = set(_C_SOURCE.findall(_expand_make(line, variables)))
+        # File-target links can call a named command so the executable stamp and
+        # the recipe use exactly the same command. Resolve those response links.
+        command_ref = _MAKE_REF.fullmatch(line.strip())
+        if command_ref:
+            command_text = variables.get(command_ref.group(1), "")
+            if any(rule.response_file in command_text.split() for rule in selftest_rules):
+                line = command_text
+        if not _MAKE_OUTPUT.search(line):
+            continue
+        sources = set(_C_SOURCE.findall(_expand_make(with_selftest_link_inputs(line, selftest_rules),
+                                                     variables)))
         if source in sources:
-            recipes.append((number, " ".join(line.split()), _with_included_sources(sources)))
+            command = _MAKE_OUTPUT_OPERAND.sub(
+                lambda m: f"{m.group(1)}-o {_expand_make(m.group(2), variables)}",
+                " ".join(line.split()))
+            recipes.append((number, command, _with_included_sources(sources)))
     return recipes
 
 
@@ -131,6 +150,7 @@ def makefile_link_recipes(makefile, source):
 # never link guest_interp.c: they audit link surfaces or compile one unrelated TU.
 PYTHON_LINK_AUDIT_ONLY = frozenset({
     "test_dispatch_c.py",           # compiles tests/native/dispatch_selftest.c alone
+    "test_domain_mode.py",          # audits Makefile recipes; compiles a generated import stub alone
     "test_title_runtime_config.py", # audits Makefile recipes; compiles title_config.c alone
     "test_trace_window_probe.py",   # reads guest_interp.c as text; compiles flight_recorder.c alone
 })
@@ -291,6 +311,21 @@ LLSC_MEASURED_SEQUENCE = (
     JR_RA,                   # 0x1c
     NOP,                     # 0x20
 )
+
+
+def _emit_access_and_delay_fixture():
+    generated = []
+    cases = (
+        (0x08810D00, (0x8CA8FFF4, JR_RA, 0x00A63821)),  # lw t0,-12(a1); jr ra; addu a3,a1,a2
+        (0x08810D20, (0x11090002, SYSCALL, JR_RA, NOP)),
+        (0x08810D40, (0x11090002, BREAK, JR_RA, NOP)),
+    )
+    for entry, words in cases:
+        image = {entry + 4 * i: word for i, word in enumerate(words)}
+        generated.extend(codegen.emit_function(
+            FakeElf(image), entry, [(entry, entry + 4 * len(words))], {entry},
+            options=codegen.CodegenOptions(lle_cpu=True)))
+    return "\n".join(generated)
 
 
 def _emit_llsc_parity_fixture():
@@ -671,72 +706,6 @@ class GeneratedLleFatalFlowTests(unittest.TestCase):
         self.assertIn("$(CPU_LLE_AOT_FIXTURE_C)", recipe)
 
 
-# Test-only stand-in for the SDL3 timer entry points src/rt/sched.c calls.
-# It is used only when SDL3 development headers are absent, so the scheduler
-# proof still runs on a host that cannot build the player.
-SDL_TIMER_SHIM = """\
-#ifndef NK_TEST_SDL_TIMER_SHIM_H
-#define NK_TEST_SDL_TIMER_SHIM_H
-#include <stdint.h>
-#include <time.h>
-static inline uint64_t SDL_GetTicksNS(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-static inline void SDL_DelayPrecise(uint64_t ns) {
-    struct timespec ts;
-    ts.tv_sec = (time_t)(ns / 1000000000ull);
-    ts.tv_nsec = (long)(ns % 1000000000ull);
-    nanosleep(&ts, NULL);
-}
-static inline void SDL_DelayNS(uint64_t ns) { SDL_DelayPrecise(ns); }
-#endif
-"""
-
-# sched.c's preemption timer runs on an SDL thread. With no SDL there is no thread: creation
-# fails, and the scheduler reports the timer unavailable. These harnesses never start it.
-SDL_THREAD_SHIM = """\
-#ifndef NK_TEST_SDL_THREAD_SHIM_H
-#define NK_TEST_SDL_THREAD_SHIM_H
-#include <stdint.h>
-#define SDLCALL
-typedef struct SDL_Mutex SDL_Mutex;
-typedef struct SDL_Condition SDL_Condition;
-typedef struct SDL_Thread SDL_Thread;
-typedef int (SDLCALL *SDL_ThreadFunction)(void *data);
-typedef enum { SDL_THREAD_PRIORITY_LOW, SDL_THREAD_PRIORITY_NORMAL, SDL_THREAD_PRIORITY_HIGH,
-               SDL_THREAD_PRIORITY_TIME_CRITICAL } SDL_ThreadPriority;
-static inline int SDL_SetCurrentThreadPriority(SDL_ThreadPriority p) { (void)p; return 1; }
-static inline const char *SDL_GetError(void) { return ""; }
-static inline SDL_Mutex *SDL_CreateMutex(void) { return 0; }
-static inline SDL_Condition *SDL_CreateCondition(void) { return 0; }
-static inline void SDL_DestroyMutex(SDL_Mutex *mutex) { (void)mutex; }
-static inline void SDL_DestroyCondition(SDL_Condition *cond) { (void)cond; }
-static inline SDL_Thread *SDL_CreateThread(SDL_ThreadFunction fn, const char *name, void *data) {
-    (void)fn; (void)name; (void)data; return 0;
-}
-static inline void SDL_DetachThread(SDL_Thread *thread) { (void)thread; }
-static inline void SDL_LockMutex(SDL_Mutex *mutex) { (void)mutex; }
-static inline void SDL_UnlockMutex(SDL_Mutex *mutex) { (void)mutex; }
-static inline void SDL_SignalCondition(SDL_Condition *cond) { (void)cond; }
-static inline void SDL_WaitCondition(SDL_Condition *cond, SDL_Mutex *mutex) { (void)cond; (void)mutex; }
-static inline int SDL_WaitConditionTimeout(SDL_Condition *cond, SDL_Mutex *mutex, int32_t ms) {
-    (void)cond; (void)mutex; (void)ms; return 0;
-}
-#endif
-"""
-
-# sched.c asks SDL which video driver is active before offering the pause presenter;
-# with no SDL there is no driver, which the scheduler reads as "no presenter".
-SDL_VIDEO_SHIM = """\
-#ifndef NK_TEST_SDL_VIDEO_SHIM_H
-#define NK_TEST_SDL_VIDEO_SHIM_H
-static inline const char *SDL_GetCurrentVideoDriver(void) { return 0; }
-#endif
-"""
-
-
 # Host stubs for fixtures that link the production dispatcher, scheduler and LLE core.
 _INTEGRATION_STUBS = r'''#include "recomp.h"
 #include "cpu_lle.h"
@@ -759,20 +728,21 @@ int sr_pause_script_input_pending(uint32_t target_vcount) { (void)target_vcount;
 int sr_savedata_pause_busy(void) { return 0; }
 uint32_t g_sr_debug = 0;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count = 0;
+int g_sr_mem_watch_count_storage = 0;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_metadata_watch = 0;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
 unsigned g_sr_mem_watch_context_count = 0;
 int g_sr_mem_watch_context_fpr = -1;
 uint32_t g_sr_mem_watch_context_fpr_value = 0;
-uint32_t g_sr_store_context_pc = 0;
+uint32_t g_sr_store_context_pc_storage = 0;
 unsigned g_sr_store_context_count = 0;
 unsigned g_sr_store_context_limit = 0;
 int g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset = 0;
 unsigned g_sr_store_context_mem_words = 0;
-int g_sr_last_writer_enabled = 0;
+int g_sr_last_writer_enabled_storage = 0;
 volatile int g_sr_vram_read_pending = 0;
 void sr_ge_vram_read_prepare(uint32_t address, uint32_t bytes) {
     (void)address; (void)bytes;
@@ -855,12 +825,12 @@ class LleSchedulerIntegrationTests(unittest.TestCase):
         self._run_generated_tail_eret_case(direct_tail=False, mixed_chain=True)
 
     @unittest.skipUnless(os.name == "nt", "the MSYS2 UCRT64 layout probe runs on Windows only")
-    def test_windows_host_without_msys2_ucrt64_at_the_default_root_uses_the_sdl_shim(self):
+    def test_windows_host_without_msys2_ucrt64_at_the_default_root_builds_without_sdl3(self):
         """A Windows host whose MSYS2 is not at C:/msys64 has no SDL3 the fixture can find.
 
-        The fixture then builds with the default gcc and the test-only SDL shim, as on a
-        Linux host without SDL3. Assuming SDL3 on every Windows host linked sched.c's SDL
-        calls with no -lSDL3 and failed the build for a machine-layout reason.
+        The fixture then builds with the default gcc as the runtime's no-SDL3 configuration,
+        as on a Linux host without SDL3. Assuming SDL3 on every Windows host linked sched.c's
+        SDL calls with no -lSDL3 and failed the build for a machine-layout reason.
         """
         real_exists = Path.exists
 
@@ -924,9 +894,10 @@ class LleSchedulerIntegrationTests(unittest.TestCase):
         compiler = CC
         include_flags = []
         link_flags = []
-        # A host without SDL3 development headers (the hosted Python gate) gets a
-        # test-only timer shim below; sched.c reaches SDL for its monotonic clock
-        # and precise delay only, and the fixture runs with VBLANK pacing off. A
+        # A host without SDL3 development headers (the hosted Python gate) builds the
+        # production sources as the runtime's no-SDL3 configuration: no SR_SDL3VK, so
+        # sched.c reads the host's monotonic clock and sleeps on it without SDL3 and
+        # starts no helper thread (#3734). The fixture runs with VBLANK pacing off. A
         # Windows host counts as having SDL3 only when the MSYS2 UCRT64 gcc and
         # its SDL3 headers are both found at the default root.
         sdl_available = False
@@ -965,20 +936,11 @@ class LleSchedulerIntegrationTests(unittest.TestCase):
             exe_path = work / "fixture.exe"
             source_path.write_text(source, encoding="ascii", newline="\n")
             if not sdl_available:
-                shim_dir = work / "sdl_timer_shim"
-                (shim_dir / "SDL3").mkdir(parents=True)
-                (shim_dir / "SDL3" / "SDL_timer.h").write_text(
-                    SDL_TIMER_SHIM, encoding="ascii", newline="\n")
-                (shim_dir / "SDL3" / "SDL_video.h").write_text(
-                    SDL_VIDEO_SHIM, encoding="ascii", newline="\n")
-                for header in ("SDL_thread.h", "SDL_mutex.h"):
-                    (shim_dir / "SDL3" / header).write_text(
-                        SDL_THREAD_SHIM, encoding="ascii", newline="\n")
-                include_flags.extend((f"-I{shim_dir}", "-D_POSIX_C_SOURCE=200809L"))
+                include_flags.append("-D_POSIX_C_SOURCE=200809L")   # clock_gettime, nanosleep
             common = [
                 "-std=c11", "-O0", "-g", "-fno-strict-aliasing",
                 "-ffunction-sections", "-fdata-sections", "-Isrc/rt",
-                "-Isrc/core", *include_flags, "-DSR_SDL3VK",
+                "-Isrc/core", *include_flags, *(("-DSR_SDL3VK",) if sdl_available else ()),
                 "-D_CRT_SECURE_NO_WARNINGS", "-Wall", "-Wextra",
                 "-DSR_FLIGHT_RECORDER_LINKED", "-DPERF_AOT_INSTRUCTIONS=0",
                 "-DSR_PUBLIC_SAFE", '-DSR_BUILD_DIR="build/lle-integrated"',
@@ -1469,10 +1431,15 @@ class MakefileWiringTests(unittest.TestCase):
             "\t\tsrc/rt/guest_interp.c",
             "compile-only:",
             "\t$(CC) -c src/rt/guest_interp.c",
+            "NAMED_BIN = $(BUILD_DIR)/named_output.exe",
+            "named-output:",
+            "\t$(CC) -o $(NAMED_BIN) $(SRCS)",
         ))
         recipes = makefile_link_recipes(makefile, "src/rt/guest_interp.c")
-        self.assertEqual([number for number, _command, _linked in recipes], [5, 8, 10])
-        joined, variable, white_box = (linked for _number, _command, linked in recipes)
+        self.assertEqual([number for number, _command, _linked in recipes], [5, 8, 10, 16])
+        # An output named through a variable is reported by its expanded name.
+        self.assertEqual(recipes[3][1], "$(CC) -o $(BUILD_DIR)/named_output.exe $(SRCS)")
+        joined, variable, white_box = (linked for _number, _command, linked in recipes[:3])
         self.assertNotIn("src/rt/cpu_lle.c", joined)
         self.assertIn("src/rt/cpu_lle.c", variable)
         # tests/native/domain_mode_selftest.c #includes recomp.c, cpu_lle.c, domain_mode.c.
@@ -1685,6 +1652,8 @@ if __name__ == "__main__":
             generated_file.write(_emit_intc_cause_parity_fixture())
             generated_file.write("\n")
             generated_file.write(_emit_intc_delivery_parity_fixture())
+            generated_file.write("\n")
+            generated_file.write(_emit_access_and_delay_fixture())
             generated_file.write("\n")
     elif len(sys.argv) == 1:
         unittest.main()

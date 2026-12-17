@@ -11,6 +11,9 @@
  * from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
+#include "../platform/n3ds/lite_log.h"
+#endif
 #include "ge_scene.h"
 #include "cheats.h"            /* the cheats' end-of-run counts at sceKernelExitGame (#2639) */
 
@@ -1606,8 +1609,23 @@ static uint32_t h_LoadExecForUser_362A956B(CpuState *s) {
     return 0;
 }
 
+#ifdef SR_LITE_COMPACT_MEMORY
+/* Diagnostics may see an SP or PC at the end of a guest window. A missing
+ * word is printable even though executing a guest read there would stop. */
+static void exit_print_word(uint32_t base, uint32_t offset) {
+    uint32_t address, word;
+    if (sr_size_add_ok(base, offset, &address) && sr_guest_copy_in(&word, address, sizeof word))
+        fprintf(stderr, "%08x", word);
+    else
+        fputs("<unmapped>", stderr);
+}
+#endif
+
 /* sceKernelExitGame terminates the guest process in thread and interrupt contexts. */
 static uint32_t h_ExitGame(CpuState *s) {
+#if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
+    nk_lite_exit_reason("sceKernelExitGame", 0);
+#endif
     sched_auto_load_quit();
     /* sceKernelExitGame takes no argument (PSPSDK psploadexec.h declares
      * `void sceKernelExitGame(void)`; PPSSPP registers NID 0x05572a5f with the
@@ -1626,7 +1644,12 @@ static uint32_t h_ExitGame(CpuState *s) {
     fprintf(stderr, "  stack[%08x..%08x]:", s->r[29], s->r[29] + 0x3cu);
     for (uint32_t off = 0; off < 0x40; off += 4) {
         if ((off & 0x0f) == 0) fprintf(stderr, "\n    +%02x:", off);
+#ifdef SR_LITE_COMPACT_MEMORY
+        fputc(' ', stderr);
+        exit_print_word(s->r[29], off);
+#else
         fprintf(stderr, " %08x", MEM_R32(s->r[29] + off));
+#endif
     }
     fputc('\n', stderr);
     fflush(stderr);
@@ -1658,14 +1681,29 @@ static uint32_t h_ExitGame(CpuState *s) {
          * different CpuState ABI instead of misreading them:
          * "SRCD", format, ABI version, sizeof(CpuState), stack base, stack bytes. */
         uint32_t sp_base = s->r[29] & 0xFFFF0000u;
+#ifdef SR_LITE_COMPACT_MEMORY
+        uint32_t stack_len = sr_guest_span_prefix(sp_base, 0x10000u);
+#else
         uint32_t stack_len = sr_inrange(sp_base) ? 0x10000u : 0u;
+#endif
         uint32_t hdr[6] = { 0x44435253u, 1u, SR_CPUSTATE_ABI_VERSION,
                             (uint32_t)sizeof(CpuState), sp_base, stack_len };
         fwrite(hdr, 1, sizeof hdr, f_dump);
         fwrite(s, 1, sizeof(CpuState), f_dump);
+#ifdef SR_LITE_COMPACT_MEMORY
+        /* A swizzled view is contiguous in guest order only within each run. */
+        for (uint32_t pos = 0; pos < stack_len; ) {
+            uint32_t addr = sp_base + pos;
+            uint32_t run = sr_guest_host_run(addr, stack_len - pos);
+            sr_guest_vram_read_prepare_bytes(addr, run);
+            if (fwrite(SR_HOST(addr), 1, run, f_dump) != run) break;
+            pos += run;
+        }
+#else
         if (stack_len) {
             fwrite(SR_HOST(sp_base), 1, stack_len, f_dump);
         }
+#endif
         fclose(f_dump);
     }
     FILE *f_flag = sr_flag_path ? sr_fopen_utf8(sr_flag_path, L"w") : NULL;
@@ -1684,8 +1722,16 @@ static uint32_t h_ExitGame(CpuState *s) {
          * window disappears. */
         fprintf(stderr, "  pc=0x%08x ra=0x%08x sp=0x%08x gp=0x%08x v0=0x%08x a0=0x%08x a1=0x%08x\n",
                 s->pc, s->r[31], s->r[29], s->r[28], s->r[2], s->r[4], s->r[5]);
+#ifdef SR_LITE_COMPACT_MEMORY
+        fputs("  insn[vblank-cb-begin]=", stderr);
+        exit_print_word(s->pc, 0u);
+        fputs(" insn[vblank-cb-next]=", stderr);
+        exit_print_word(s->pc, 4u);
+        fputc('\n', stderr);
+#else
         fprintf(stderr, "  insn[vblank-cb-begin]=0x%08x insn[vblank-cb-next]=0x%08x\n",
                 s->pc ? MEM_R32(s->pc) : 0, s->pc ? MEM_R32(s->pc + 4) : 0);
+#endif
         fflush(stderr);
         exit(code);
     }
@@ -1870,7 +1916,7 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
     LoadedModule *mod = find_loaded_module(modid);
     /* libfont's translated module_start runs under the default gate (module_start_policy),
      * so its module_stop runs too. A trace-only stop here would leave the module STARTED,
-     * and sceKernelUnloadModule would refuse it with ALREADY_LOADED. */
+     * and sceKernelUnloadModule would refuse it with NOT_REMOVABLE. */
     if (!real_module_start_enabled() && mod &&
         !mod->runtime_placed && !module_path_is(mod->path, "libfont.prx") &&
         mod->state == MODULE_STATE_STARTED && mod->start_entry_ran && mod->module_stop != 0) {
@@ -1921,12 +1967,19 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
         return 0;
     }
     if (mod->module_stop == 0) {
-        /* A missing module_stop entry is not the module attribute that forbids stopping.
-         * Main returned success here; treating it as a no-op is an inference and remains
-         * unmeasured on physical PSP hardware. */
+        /* A missing module_stop entry is not the module attribute that forbids stopping: the
+         * stop returns 0 and writes no status. Measured for a module with no module_start
+         * either (PSP-HLE-MODULE-NOSTART-001 nostart-unload-started-stop and
+         * nostart-stop-unload, PSP-3000 6.61). A module that has a module_start and no
+         * module_stop gets the same answer by inference from those cells; that case is
+         * hardware-unmeasured. */
         fprintf(stderr, "PRX_MODULE_STOP_NO_ENTRY: sceKernelStopModule uid=0x%x "
-                        "has no declared module_stop entry; treating as success "
-                        "(inference, hardware-unmeasured)\n", modid);
+                        "has no declared module_stop entry; stopped with no entry run (%s)\n",
+                modid,
+                mod->module_start == 0
+                    ? "as PSP-HLE-MODULE-NOSTART-001 measured"
+                    : "inferred from PSP-HLE-MODULE-NOSTART-001; hardware-unmeasured with a "
+                      "module_start");
         mod->state = MODULE_STATE_STOPPED;
         return 0;
     }
@@ -1960,15 +2013,19 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
     if (!mod) {
         return SCE_ERROR_MODULE_BAD_ID; /* unmeasured */
     }
-    /* The public module manager contract unloads stopped modules. A loaded module
-     * that has never started has no running guest state, so it can be released too. */
+    /* A loaded module that never started, and a stopped one, unload. A started module is
+     * refused with NOT_REMOVABLE and stays loaded, with or without a module_stop, which the
+     * refusal does not run. Measured for modules with no module_start
+     * (PSP-HLE-MODULE-NOSTART-001 nostart-unload-started, nostart-lib-unload-started and
+     * stoponly-unload-started, PSP-3000 6.61). A started module that has a module_start gets
+     * the same answer by inference from those cells; that case is hardware-unmeasured. */
     switch (mod->state) {
     case MODULE_STATE_LOADED:
     case MODULE_STATE_STOPPED:
         break;
     case MODULE_STATE_STARTED:
         return reject_module_transition("sceKernelUnloadModule", modid, mod,
-                                        SCE_ERROR_MODULE_ALREADY_LOADED);
+                                        SCE_KERNEL_ERROR_NOT_REMOVABLE);
     case MODULE_STATE_STARTING:
         return reject_module_transition("sceKernelUnloadModule", modid, mod,
                                         SCE_KERNEL_ERROR_MODULE_MGR_BUSY);
@@ -2092,11 +2149,24 @@ int loadexec_manifest_file_safe(const char *file) {
     return 1;
 }
 
+/* The last component of a guest path (after the last '/', '\\' or device ':'). */
+static const char *loadexec_path_basename(const char *path) {
+    const char *base = path;
+    for (const char *p = path; *p; p++)
+        if (*p == '/' || *p == '\\' || *p == ':') base = p + 1;
+    return base;
+}
+
 static uint32_t h_LoadExec(CpuState *s) {
     char guest_path[sizeof(s_loadexec_request.guest_path)];
     if (!A0 || !guest_cstr(A0, guest_path, sizeof(guest_path)))
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
 
+    /* A program this package cannot run has no PSP result to give back: on a PSP a LoadExec that
+     * is accepted never returns, and the refused program here is one the PSP would have started.
+     * Returning an error let a title retry forever on a black screen (Mega Man: Maverick Hunter X,
+     * ULUS10068, choosing its bundled second program: 12,638 refusals), so both refusals stop the
+     * run by name, once, with the program's file name (AGENTS.md section 6). */
     const char *file = NULL;
     int required = 0;
     SrGuestModulePlacement placement = SR_GUEST_MODULE_FIXED;
@@ -2104,14 +2174,16 @@ static uint32_t h_LoadExec(CpuState *s) {
         !sr_title_config_guest_module(guest_path, &file, NULL, &required, &placement) ||
         !required || placement != SR_GUEST_MODULE_RUNTIME ||
         !loadexec_manifest_file_safe(file)) {
-        fprintf(stderr, "LOAD_EXEC_PACKAGE_PATH_REFUSED: sceKernelLoadExec path is not a "
-                        "required runtime program in this package's declared ms0 namespace\n");
-        return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
+        return hle_unmodelled_stop(hle_import_name(sr_last_nid),
+                                   "LOAD_EXEC_PACKAGE_PATH_REFUSED: program '%.64s' is not a required "
+                                   "runtime program in this package's declared ms0 namespace",
+                                   loadexec_path_basename(guest_path));
     }
     if (!loadexec_module_file_matches_translation(file)) {
-        fprintf(stderr, "LOAD_EXEC_PROGRAM_SOURCE_REFUSED: package module is missing, "
-                        "untranslated, or differs from the built module identity\n");
-        return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
+        return hle_unmodelled_stop(hle_import_name(sr_last_nid),
+                                   "LOAD_EXEC_PROGRAM_SOURCE_REFUSED: program '%.64s' is missing, "
+                                   "untranslated, or differs from the built module identity",
+                                   loadexec_path_basename(guest_path));
     }
     if (hle_loadexec_dialog_busy()) {
         fprintf(stderr, "LOAD_EXEC_DIALOG_ACTIVE_SYNTHETIC: refusing program replacement "
@@ -2344,6 +2416,13 @@ static int module_start_entry_allowed(const LoadedModule *mod, ModuleStartPolicy
            (policy == MODULE_START_LIBFONT_ONLY && guest_owned_start);
 }
 
+/* sceKernelStartModule answers a start with the started module's UID, not 0. Measured on a
+ * PSP-3000 (PSP-HLE-SELFSTOP-001, boot 165): in each of the three forms the call returned the
+ * UID sceKernelLoadModule had returned for that module. Titles test it: Persona 3 Portable
+ * (ULUS10512) loads a module, takes a start result of 0 or less as a failure, unloads the module
+ * and tries again. Every start this handler accepts therefore returns the UID; a refusal returns
+ * its error. A start whose module_start returned a nonzero status is unmeasured and keeps the
+ * same success answer. */
 static uint32_t h_StartModule(CpuState *s) {
     uint32_t uid = A0;
     uint32_t arglen = A1;
@@ -2368,6 +2447,14 @@ static uint32_t h_StartModule(CpuState *s) {
          * ran no guest code, and titles retry an unavailable startup: take the same
          * nonfatal host-skip path again rather than refusing it. */
         if (!mod->start_entry_ran) break;
+        /* A module that declares no start routine answers a second start with
+         * SCE_KERNEL_ERROR_ERROR and leaves its status word unwritten (PSP-HLE-MODULE-NOSTART-001
+         * nostart-start-twice, PSP-3000 6.61). A second start of a module that has a
+         * module_start stays the unmeasured ALREADY_STARTED below. */
+        if (mod->module_start == 0) {
+            return reject_module_transition("sceKernelStartModule", uid, mod,
+                                            SCE_KERNEL_ERROR_ERROR);
+        }
         /* One module_start per live module record: a repeated StartModule would re-run
          * the guest entry (and its one-shot init side effects) over an initialised module. */
         fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s') -> already started, "
@@ -2418,20 +2505,24 @@ static uint32_t h_StartModule(CpuState *s) {
             fprintf(stderr, "sceKernelStartModule(uid=0x%x) -> unknown module path, skipping entry\n", uid);
         }
         mod->state = MODULE_STATE_STARTED;
-        return 0;
+        return uid;
     }
 
     if (allow_entry && mod->module_start == 0 &&
         (mod->runtime_placed ? mod->code != NULL : mod->image_base != 0u)) {
         /* A module whose image is in place and that declares no start routine starts by
          * making its exports linkable; no guest code runs. Its stop entry, if any, runs at
-         * stop. */
+         * stop. The status word reads 0 (PSP-HLE-MODULE-NOSTART-001 nostart-start and
+         * nostart-lib-load-start, PSP-3000 6.61). */
         fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s') -> module declares no "
                         "start routine; exports linked\n", uid, mod->path);
+        if (status_ptr && sr_guest_span_writable(status_ptr, 4u)) {
+            MEM_W32(status_ptr, 0u);
+        }
         mark_module_started(mod->image_base);
         mod->start_entry_ran = 1;
         mod->state = MODULE_STATE_STARTED;
-        return 0;
+        return uid;
     }
 
     if (allow_entry && mod->runtime_placed && mod->code &&
@@ -2468,7 +2559,7 @@ static uint32_t h_StartModule(CpuState *s) {
         }
         mod->start_entry_ran = 1;
         mod->state = MODULE_STATE_STARTED;
-        return 0;
+        return uid;
     }
 
     /* Guest startup is unavailable: the entry is not translated, the image recorded none,
@@ -2496,7 +2587,7 @@ static uint32_t h_StartModule(CpuState *s) {
                 uid, mod->path, mod->module_start);
     }
     mod->state = MODULE_STATE_STARTED;
-    return 0;
+    return uid;
 }
 #ifdef SR_HLE_THREAD_SELFTEST
 

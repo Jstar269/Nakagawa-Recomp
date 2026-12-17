@@ -782,6 +782,12 @@ static uint32_t s_stalled_signal_op = 0;
 uint32_t g_ge_signal_stack_limit = 32u;
 uint32_t g_ge_signal_handler = 0u;
 static char s_ge_signal_fault[160];
+/* SIGNAL HANDLER_SUSPEND and HANDLER_CONTINUE whose list has a signal callback: the calls the
+ * run owes, in list order, for hle_ge.c to make once the run returns (ge_take_signal_dispatches).
+ * s_ge_signal_suspended: the run stopped after the END of a dispatch it queued. */
+static GeSignalDispatch s_ge_signal_dispatch[GE_SIGNAL_DISPATCH_MAX];
+static unsigned s_ge_signal_dispatch_count;
+static int s_ge_signal_suspended;
 /* Result of the last BOUNDINGBOX, read by BJUMP (ge_bounding_box_visible). A list starts
  * with "visible", so a BJUMP before any BOUNDINGBOX falls through; the PSP's value there is
  * unmeasured. */
@@ -1133,6 +1139,13 @@ void ge_test_set_raster_mutant(int mutant) { s_raster_mutant = mutant; }
 static uint16_t s_zbuf[272 * 512];
 static uint32_t s_zbuf_guest_base;
 static uint32_t s_zbuf_guest_stride;
+/* The installed surface's guest span, [first, end): ge_zbuf_guest_span_bounds of the base and
+ * stride above, stored by each path that sets s_zbuf_guest_valid and read only while it is set.
+ * Every colour pixel the rasteriser loads or stores and every CPU access to VRAM asks whether it
+ * overlaps this span. Looking it up in the thread-local span cache below was a call and a scan
+ * per ask; reading these instead cut the software GE's time per frame on a New 3DS by a fifth
+ * (#3492). */
+static uint32_t s_zbuf_guest_first, s_zbuf_guest_end;
 static int s_zbuf_guest_valid;
 static int s_zbuf_guest_dirty;
 static int s_zbuf_layout_accepted;   /* ge_zbuf_layout_valid() passed for the cached pair */
@@ -1224,7 +1237,9 @@ static void ge_zbuf_boundary(const char *code, const char *sentence) {
     fprintf(stderr, "SEMANTIC_BOUNDARY: %s; %s\n", code, sentence);
 }
 
-static int ge_zbuf_layout_valid(uint32_t base, uint32_t stride) {
+/* On success *first and *end hold the surface's span, for the caller that installs it. */
+static int ge_zbuf_layout_valid(uint32_t base, uint32_t stride,
+                                uint32_t *first, uint32_t *end) {
     if (stride == 0u || stride > 512u) {
         ge_zbuf_boundary("VRAM_DEPTH_STRIDE_UNSUPPORTED",
                          "depth strides above 512 pixels are not supported yet.");
@@ -1238,9 +1253,8 @@ static int ge_zbuf_layout_valid(uint32_t base, uint32_t stride) {
     /* The surface must lie in the 2 MiB of physical VRAM through the linear 0x040 view: its
      * accessors copy through SR_HOST_LINEAR, which does not translate the 0x042-0x046
      * mirrors, so a span past 0x04200000 or based in a mirror would miss VRAM. */
-    uint32_t first, end;
-    if (!ge_zbuf_guest_span_bounds(base, stride, &first, &end) ||
-        first < SR_VRAM_CPU_BASE || end > SR_VRAM_CPU_BASE + 0x00200000u) {
+    if (!ge_zbuf_guest_span_bounds(base, stride, first, end) ||
+        *first < SR_VRAM_CPU_BASE || *end > SR_VRAM_CPU_BASE + 0x00200000u) {
         ge_zbuf_boundary("VRAM_DEPTH_SPAN_UNSUPPORTED",
                          "depth buffers that cross the end of VRAM are not supported yet.");
         return 0;
@@ -1257,11 +1271,8 @@ static uint32_t ge_zbuf_guest_address(uint32_t x, uint32_t y,
 
 static int ge_zbuf_range_overlaps(uint32_t addr, uint32_t width) {
     if (!s_zbuf_guest_valid || width == 0u) return 0;
-    uint32_t surface_first, surface_end;
-    if (!ge_zbuf_guest_span_bounds(s_zbuf_guest_base, s_zbuf_guest_stride,
-                                   &surface_first, &surface_end)) return 0;
-    uint64_t access_end = (uint64_t)addr + width;
-    return (uint64_t)addr < surface_end && surface_first < access_end;
+    const uint64_t access_end = (uint64_t)addr + width;
+    return addr < s_zbuf_guest_end && s_zbuf_guest_first < access_end;
 }
 
 int ge_zbuf_materialize_current(void) {
@@ -1289,7 +1300,8 @@ int ge_zbuf_prepare_current(void) {
     if (s_zbuf_layout_accepted && s_zbuf_guest_valid && s_zbuf_guest_base == base &&
         s_zbuf_guest_stride == stride)
         return 1;
-    if (!ge_zbuf_layout_valid(base, stride)) return 0;
+    uint32_t first, end;
+    if (!ge_zbuf_layout_valid(base, stride, &first, &end)) return 0;
 
     if (!s_zbuf_guest_valid || s_zbuf_guest_base != base ||
         s_zbuf_guest_stride != stride) {
@@ -1311,9 +1323,11 @@ int ge_zbuf_prepare_current(void) {
         }
         s_zbuf_guest_base = base;
         s_zbuf_guest_stride = stride;
-        s_zbuf_guest_valid = 1;
         s_zbuf_guest_dirty = 0;
     }
+    s_zbuf_guest_first = first;
+    s_zbuf_guest_end = end;
+    s_zbuf_guest_valid = 1;
     s_zbuf_layout_accepted = 1;
     return 1;
 }
@@ -1328,9 +1342,12 @@ void ge_zbuf_note_external_write(void) {
     uint32_t base = ge.zbp ? SR_PHYS(ge.zbp) : SR_VRAM_CPU_BASE;
     if (base < 0x00200000u) base += SR_VRAM_CPU_BASE;
     uint32_t stride = zbuf_stride();
-    if (!ge_zbuf_layout_valid(base, stride)) return;
+    uint32_t first, end;
+    if (!ge_zbuf_layout_valid(base, stride, &first, &end)) return;
     s_zbuf_guest_base = base;
     s_zbuf_guest_stride = stride;
+    s_zbuf_guest_first = first;
+    s_zbuf_guest_end = end;
     s_zbuf_guest_valid = 1;
     s_zbuf_layout_accepted = 1;
     ge_zbuf_note_write();
@@ -1682,7 +1699,7 @@ static const uint8_t *ge_ram_span(uint32_t addr, uint32_t bytes) {
     return NULL;
 #else
     const uint32_t phys = SR_PHYS(addr);
-    if (g_ge_capture_active || phys < SR_RAM_BASE || phys >= 0x0c000000u || bytes > 0x0c000000u - phys)
+    if (g_ge_capture_active || phys < SR_RAM_BASE || phys >= SR_GUEST_RAM_END || bytes > SR_GUEST_RAM_END - phys)
         return NULL;
     return SR_HOST_LINEAR(addr);
 #endif
@@ -3319,16 +3336,30 @@ static float clampf01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
  * a CPU-side shim and was never meant to replace a pixel of a colour target at 0x04000000. */
 static unsigned long long s_fb_direct_accesses, s_fb_accessor_accesses;
 
+/* Whether the guest bytes [phys, phys + width) may be read and written in place, by the rule
+ * above. One pixel asks for its own bytes; the RGB-only clear asks once for its whole
+ * rectangle, row padding included, which holds for every pixel inside it when it holds for
+ * the span. The span is bounded before the subtraction, so no width can wrap it. */
+static inline int ge_fb_direct_span(uint32_t phys, uint32_t width) {
+#ifdef SR_GE_VRAM_DECODER_CLI
+    (void)phys; (void)width;
+    return 0;
+#else
+    const uint32_t vram_end = SR_VRAM_CPU_BASE + 0x00200000u;
+    return !s_gpu && !g_ge_capture_active && !g_sr_mem_watch_count && !g_sr_store_context_pc &&
+           !g_sr_last_writer_enabled && !g_sr_heap_watch && !SR_WATCH_ACTIVE() &&
+           phys >= SR_VRAM_CPU_BASE && phys <= vram_end && width <= vram_end - phys &&
+           !ge_zbuf_range_overlaps(phys, width);
+#endif
+}
+
 static uint8_t *ge_fb_host(uint32_t addr, uint32_t width) {
 #ifdef SR_GE_VRAM_DECODER_CLI
     (void)addr; (void)width;
     return NULL;
 #else
     uint32_t phys = SR_PHYS(addr);
-    if (s_gpu || g_ge_capture_active || g_sr_mem_watch_count || g_sr_store_context_pc ||
-        g_sr_last_writer_enabled || g_sr_heap_watch || SR_WATCH_ACTIVE() ||
-        phys < SR_VRAM_CPU_BASE || phys > 0x04200000u - width ||
-        ge_zbuf_range_overlaps(phys, width)) {
+    if (!ge_fb_direct_span(phys, width)) {
         s_fb_accessor_accesses++;
         return NULL;
     }
@@ -3603,6 +3634,12 @@ static int ge_twin_alloc(void) {
     return 1;
 }
 
+/* The host's report that this renderer could not make the twin the launch line asked for
+ * (#2150): the runtime writes the launcher's allocation refusal event; NULL reports nothing more. */
+static void (*s_twin_refused_report)(void) = NULL;
+
+void ge_set_twin_refusal_report(void (*report)(void)) { s_twin_refused_report = report; }
+
 /* The switch, read once (see above); the messages are the Vulkan twin's. */
 static int ge_twin_decide(void) {
     s_twin_mode = 0;
@@ -3637,7 +3674,10 @@ static int ge_twin_decide(void) {
     s_twin_show_authentic = cap && strcmp(cap, "authentic") == 0;
     if (!ge_twin_alloc()) {
         fprintf(stderr, "TWIN: unavailable (the software renderer could not allocate its twin): native colour\n");
-        if (key) ace_feature_unavailable(ACE_FEATURE_TWIN, "the software renderer could not allocate it");
+        if (key) {
+            ace_feature_unavailable(ACE_FEATURE_TWIN, "the software renderer could not allocate it");
+            if (s_twin_refused_report) s_twin_refused_report();
+        }
         return 0;
     }
     /* The selftest's failing-befores: a running twin is never confirmed (KEY_CONFIRM, the line asked
@@ -3933,21 +3973,7 @@ static int alpha_test(int a) {
     static int noatest = -1;
     if (noatest < 0) noatest = getenv("SR_NOATEST") ? 1 : 0;
     if (noatest) return 1;
-    int mask = (int)((ge.atest >> 16) & 0xFF);
-    int ref  = (int)((ge.atest >> 8) & 0xFF) & mask;
-    int av   = a & mask;
-    int pass;
-    switch (ge.atest & 7) {
-        case 0: pass = 0; break;
-        case 1: pass = 1; break;
-        case 2: pass = (av == ref); break;
-        case 3: pass = (av != ref); break;
-        case 4: pass = (av <  ref); break;
-        case 5: pass = (av <= ref); break;
-        case 6: pass = (av >  ref); break;
-        case 7: pass = (av >= ref); break;
-        default: pass = 1;
-    }
+    int pass = ge_alpha_test_compare(ge.atest, a);
     if (!pass) s_stat.afail++;
     return pass;
 }
@@ -3977,8 +4003,6 @@ static int shade(float u, float fv, float rho2, int auto16, float q, int fog,
     int dbg_ta = -1;
     if (ge.tex_enable && !ge.clear && ge.tex_addr) {
         int tr, tg, tb, ta;
-        int rgba = (ge.tex_func & 0x100) != 0;
-        int dbl  = (ge.tex_func & 0x10000) != 0;
         /* With mip levels off the footprint picks the minification or magnification filter,
          * as before they were modelled. With them on, the level of detail picks it, as in
          * GL and Vulkan (above 0: minified), so a bias or a constant level moves the choice
@@ -3993,29 +4017,10 @@ static int shade(float u, float fv, float rho2, int auto16, float q, int fog,
         }
         sample_tex_f(u, fv, minifying, level, frac, &tr, &tg, &tb, &ta);
         dbg_ta = ta;
-        switch (ge.tex_func & 7) {
-            case 1: /* decal */
-                if (rgba) {
-                    int inva=255-ta, div=dbl?128:256;
-                    r=((vr+1)*inva+(tr+1)*ta)/div; g=((vg+1)*inva+(tg+1)*ta)/div; b=((vb+1)*inva+(tb+1)*ta)/div;
-                } else { r=dbl?tr*2:tr; g=dbl?tg*2:tg; b=dbl?tb*2:tb; }
-                a=va; break;
-            case 2: { /* blend */
-                int er=ge.tex_env&0xFF, eg=(ge.tex_env>>8)&0xFF, eb=(ge.tex_env>>16)&0xFF, div=dbl?128:256;
-                r=((255-tr)*vr+tr*er+255)/div; g=((255-tg)*vg+tg*eg+255)/div; b=((255-tb)*vb+tb*eb+255)/div;
-                a=rgba?((va+1)*ta/256):va; break;
-            }
-            case 3: /* replace */
-                r=dbl?tr*2:tr; g=dbl?tg*2:tg; b=dbl?tb*2:tb; a=rgba?ta:va; break;
-            case 4: case 5: case 6: case 7: /* add */
-                r=vr+tr; g=vg+tg; b=vb+tb;
-                if (dbl){r*=2;g*=2;b*=2;}
-                a=rgba?((va+1)*ta/256):va; break;
-            case 0: default: /* modulate */
-                r=(vr+1)*(dbl?tr*2:tr)/256; g=(vg+1)*(dbl?tg*2:tg)/256; b=(vb+1)*(dbl?tb*2:tb)/256;
-                a=rgba?((va+1)*ta/256):va; break;
-        }
-        r=clamp8(r); g=clamp8(g); b=clamp8(b); a=clamp8(a);
+        const int vc[4] = { vr, vg, vb, va }, tc[4] = { tr, tg, tb, ta };
+        int fc[4];
+        ge_tex_func_apply(ge.tex_func, ge.tex_env, vc, tc, fc);
+        r = fc[0]; g = fc[1]; b = fc[2]; a = fc[3];
     } else { r=vr; g=vg; b=vb; a=va; }
     if (!ge.clear) {
         if (!alpha_test(a)) {
@@ -4071,9 +4076,9 @@ static int shade(float u, float fv, float rho2, int auto16, float q, int fog,
              * ((c + 1) F + (fog + 1)(255 - F)) / 256 truncated (PSP-GE-RASTER-001 fog-*). */
             int fr=(int)(ge.fog_color&0xFF), fg=(int)((ge.fog_color>>8)&0xFF), fb=(int)((ge.fog_color>>16)&0xFF);
             int f = fog > 255 ? 255 : fog;
-            r = ((r + 1) * f + (fr + 1) * (255 - f)) >> 8;
-            g = ((g + 1) * f + (fg + 1) * (255 - f)) >> 8;
-            b = ((b + 1) * f + (fb + 1) * (255 - f)) >> 8;
+            r = ge_fog_mix(r, fr, f);
+            g = ge_fog_mix(g, fg, f);
+            b = ge_fog_mix(b, fb, f);
         }
         /* Fog precedes the color test on the PSP fragment pipeline. */
         if (!color_test(r,g,b)) return 0;
@@ -4697,8 +4702,8 @@ static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int p
  * (line_aa_dist), so a centre exactly on the line is exactly on it: in float32 some centres of a
  * long exact diagonal land a hair to either side and would move their texel the wrong way.
  * The rounding of the alpha's last unit, other slopes, lengths, texture sizes and wrap modes than
- * those drawn, clear mode, flat shading, mip levels and the joins of a line strip are not measured
- * (each strip segment takes the single-segment rule). Rounding to the nearest unit is this file's
+ * those drawn, clear mode, flat shading and mip levels are not measured; which pixels a segment
+ * draws, and that a strip draws each segment on its own, are (ge_line_span, #3340). Rounding to the nearest unit is this file's
  * choice within the measured +-1, and so are leaving clear mode unantialiased (which shows nowhere
  * here yet: a clear-mode line writes no fragment alpha in this file, #3249) and replacing the
  * alpha flat shading picks. So is how a line's vertices reach the 1/16 grid: every vertex, through
@@ -4711,7 +4716,7 @@ static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int p
  *
  * SR_GE_AA_LINE_MUTANT (ge-aa-line-mutants in mk/selftests.mk) breaks the rule one way per value,
  * each of which ge-cpu-profile-validate-selftest's antialiased-line cases must catch; 0, the
- * default, is the real code. */
+ * default, is the real code. 14 sits in ge_line_before_end (ge_shared.h), 15 in draw_line_vtx. */
 #ifndef SR_GE_AA_LINE_MUTANT
 #define SR_GE_AA_LINE_MUTANT 0
 #endif
@@ -4791,21 +4796,27 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
     }
     float dx=B->x-A->x, dy=B->y-A->y;
     float len=fmaxf(fabsf(dx),fabsf(dy));
-    int steps=(int)len;
-    if (steps<1) steps=1;
-    if (steps>2048) steps=2048;
     int textured = ge.tex_enable && !ge.clear && ge.tex_addr;
     int use_z    = persp ? ge.ztest_enable : thru_ztest();
     int use_fog  = persp && ge.fog_enable && !ge.clear;
     const int aa = line_aa_on();
     s_in3d = persp;
-    /* The PSP steps the major axis one pixel at a time from the first endpoint's pixel and
-     * leaves the last endpoint's pixel out; the minor coordinate is the line's value at
-     * the centre of each major-axis pixel, truncated (PSP-GE-RASTER-001 e-line0..2). */
-    int xmajor = fabsf(dx) >= fabsf(dy);
+    /* The pixels the PSP draws (ge_line_span, ge_shared.h): one per major-axis pixel the segment
+     * crosses, each the pixel whose diamond it leaves before its end, so the first and the last
+     * can be left out and a segment that leaves no diamond draws nothing (#3340). The minor
+     * coordinate is the line's value at the centre of each major-axis pixel, truncated. */
+    const int xmajor = ge_line_xmajor(A->x, A->y, B->x, B->y);
     float a_major = xmajor ? A->x : A->y, d_major = xmajor ? dx : dy;
     float a_minor = xmajor ? A->y : A->x, d_minor = xmajor ? dy : dx;
-    int p0 = (int)floorf(a_major), dir = d_major < 0.0f ? -1 : 1;
+    const int dir = d_major < 0.0f ? -1 : 1;
+#if SR_GE_AA_LINE_MUTANT == 15
+    int p0 = (int)floorf(a_major), steps = (int)len;   /* (int)len pixels from the first vertex's */
+    if (steps < 1) steps = 1;
+#else
+    int p0, steps;
+    ge_line_span(A->x, A->y, B->x, B->y, xmajor, &p0, &steps);
+#endif
+    if (steps>2048) steps=2048;
     /* The antialiased line on the 1/16 grid (line_aa_dist). */
     const long long g_amaj = line_aa_grid(a_major), g_amin = line_aa_grid(a_minor);
     const long long g_dmaj = line_aa_grid(xmajor ? B->x : B->y) - g_amaj;
@@ -5253,6 +5264,60 @@ void ge_pow_selftest_mul(const uint32_t a[2], const uint32_t b[2], uint32_t out[
     out[0] = p.x; out[1] = p.y; out[2] = q.x; out[3] = q.y;
 }
 
+/* Whether light l's specular term adds exactly +0 to every channel for any finite power s.
+ * light_vertex adds att*scol*ms*s per channel, where att is in [0, 1] and the light's specular
+ * colour scol and the material's specular colour ms are in [0, 1]: when scol or ms is zero
+ * in each channel, the product before s is +0, so the sum is +0 for any finite s, also when the
+ * compiler fuses the add into a multiply-add. A finite s is the caller's to establish. Real
+ * titles light with a black material specular often (Hot Shots Tennis's court: every lit
+ * vertex has two specular lights, #1296), and each such light skips a power per vertex.
+ *
+ * SR_GE_SPECULAR_SKIP_MUTANT (ge-specular-skip-mutants only; never in a product build)
+ * breaks the skip: 1 also skips a power above 1, which can be infinite, 2, 4 and 5 leave the
+ * green, blue or red channel untested, 3 tests the specular colour register where
+ * MATERIALUPDATE takes the vertex colour, 6 never skips (the output stays right; only
+ * g_ge_specular_skips shows the work), and 7 counts a skipped term whose coefficient is not
+ * positive, where the stock path calls no power either. */
+#ifndef SR_GE_SPECULAR_SKIP_MUTANT
+#define SR_GE_SPECULAR_SKIP_MUTANT 0
+#endif
+unsigned long g_ge_specular_skips;
+static int light_specular_black(const LightConst *l, float msr, float msg, float msb) {
+#if SR_GE_SPECULAR_SKIP_MUTANT == 2
+    (void)msg;
+    return (l->scol[0] == 0.0f || msr == 0.0f) && (l->scol[2] == 0.0f || msb == 0.0f);
+#elif SR_GE_SPECULAR_SKIP_MUTANT == 4
+    (void)msb;
+    return (l->scol[0] == 0.0f || msr == 0.0f) && (l->scol[1] == 0.0f || msg == 0.0f);
+#elif SR_GE_SPECULAR_SKIP_MUTANT == 5
+    (void)msr;
+    return (l->scol[1] == 0.0f || msg == 0.0f) && (l->scol[2] == 0.0f || msb == 0.0f);
+#elif SR_GE_SPECULAR_SKIP_MUTANT == 6
+    (void)l; (void)msr; (void)msg; (void)msb;
+    return 0;
+#elif SR_GE_SPECULAR_SKIP_MUTANT == 3
+    (void)msr; (void)msg; (void)msb;
+    const LightConsts *lc = light_consts();
+    return (l->scol[0] == 0.0f || lc->mat_spe[0] == 0.0f) &&
+           (l->scol[1] == 0.0f || lc->mat_spe[1] == 0.0f) &&
+           (l->scol[2] == 0.0f || lc->mat_spe[2] == 0.0f);
+#else
+    return (l->scol[0] == 0.0f || msr == 0.0f) &&
+           (l->scol[1] == 0.0f || msg == 0.0f) &&
+           (l->scol[2] == 0.0f || msb == 0.0f);
+#endif
+}
+
+/* Whether a positive ndh is at most 1, the range in which every power of it is finite. */
+static int specular_power_bounded(float ndh) {
+#if SR_GE_SPECULAR_SKIP_MUTANT == 1
+    (void)ndh;
+    return 1;
+#else
+    return ndh <= 1.0f;
+#endif
+}
+
 /* Per-vertex lighting in world space: emissive + scene ambient, plus per-light
  * ambient/diffuse/specular for up to 4 directional/point lights (spot treated as point).
  * Material colours come from the registers or the vertex colour per MATERIALUPDATE bits. */
@@ -5307,11 +5372,23 @@ static int light_vertex(float wx, float wy, float wz, float nx, float ny, float 
             float hd = sqrtf(hx*hx + hy*hy + hz*hz);
             if (hd > 0.0f) {
                 float ndh = (nx*hx + ny*hy + nz*hz) / hd;
+                /* For ndh in (0, 1] both powers give a finite s in [0, 1], so a black
+                 * specular term adds +0 and is skipped with its power. A normal whose length
+                 * lost bits to underflow can give ndh > 1, where a large coefficient makes s
+                 * infinite and the term NaN, which fails the vertex closed (CVtx::nf). */
                 if (ndh > 0.0f) {
-                    float s = ge.spec_coef > 0.0f ? ge_light_pow(ndh, ge.spec_coef) : ndh;
-                    r += att*l->scol[0]*msr*s;
-                    g += att*l->scol[1]*msg*s;
-                    b += att*l->scol[2]*msb*s;
+                    if (specular_power_bounded(ndh) && light_specular_black(l, msr, msg, msb)) {
+#if SR_GE_SPECULAR_SKIP_MUTANT == 7
+                        g_ge_specular_skips++;
+#else
+                        if (ge.spec_coef > 0.0f) g_ge_specular_skips++;
+#endif
+                    } else {
+                        float s = ge.spec_coef > 0.0f ? ge_light_pow(ndh, ge.spec_coef) : ndh;
+                        r += att*l->scol[0]*msr*s;
+                        g += att*l->scol[1]*msg*s;
+                        b += att*l->scol[2]*msb*s;
+                    }
                 }
             }
         }
@@ -5341,7 +5418,15 @@ static int ge_env_nolight(void) {
 }
 
 /* Decode morph targets first, then apply all active bone weights.  Patch tessellation consumes
- * these model-space values; doing either operation after tessellation changes the surface. */
+ * these model-space values; doing either operation after tessellation changes the surface.
+ * Flattened: every field reader, the per-vertex span check and the skinning products are
+ * inlined here, so a vertex in plain RAM decodes without a call (a separate call per field and
+ * per bone, each reloading the vertex's span, was about a fifth of the GE front end on a court
+ * frame, #1296). The capture hooks, the profiling clock and the slow reads stay calls.
+ * Inlining moves no value across a rounding: each field is the same conversion and product, and
+ * no product of a reader feeds an addition, so a compiler that fuses a multiply into an add
+ * fuses the same operations either way. sr_*_slow stay calls (noinline). */
+__attribute__((flatten))
 static void decode_model_vtx(uint32_t addr, const VFmt *vf, ModelVtx *m) {
     vtx_linear_begin(addr, vf);
     read_pos(addr,vf,&m->x,&m->y,&m->z);
@@ -6086,15 +6171,85 @@ static void fill_rect_clear_fast(int xa, int ya, int xb, int yb, int r, int g, i
     g_ge_pixels += (unsigned long)(xb - xa) * (unsigned long)(yb - ya);
 }
 
+/* A clear-mode sprite that writes colour but not alpha, undithered and unmasked, on an 8888
+ * target: each pixel takes the sprite's RGB and keeps its own alpha (compose_px_rgba's clear
+ * branch), so its rows are written in place here instead of composing pixel by pixel. It
+ * writes the same bytes and adds the same counts as put_px_rgba over the rectangle, and runs
+ * only when nothing else would see the difference: no wing pass (whose pixels go to its
+ * canvas), SR_GESTAT statistics or host twin (which each pixel also updates), both corners
+ * inside the drawable area (pixel_in_bounds is a rectangle), and the whole span from the
+ * first pixel to the last, padding included, eligible for in-place access
+ * (ge_fb_direct_span), where each pixel's own load and store would be in place too. Otherwise
+ * it returns 0 and the caller composes each pixel. */
+static int fill_rect_clear_rgb8888(int xa, int ya, int xb, int yb, const Vtx *color) {
+#ifdef SR_GE_VRAM_DECODER_CLI
+    (void)xa; (void)ya; (void)xb; (void)yb; (void)color;
+    return 0;
+#else
+    const uint32_t stride = ge.fbw ? ge.fbw : 512u;
+    if (s_wing || s_stat_on > 0 || s_twin_mode != 0 || (ge.fbfmt & 3u) != 3u ||
+        xa >= xb || ya >= yb || !pixel_in_bounds(xa, ya) || !pixel_in_bounds(xb - 1, yb - 1))
+        return 0;
+
+    /* Pixel (x, y) is at SR_PHYS(fb + 4 * (y * stride + x)), the sum write_fb_raw forms. The
+     * 29-bit mask commutes with the addition, and the span is below 4 * (272 * 0xFFFF + 512)
+     * bytes, far below 2^29, so once ge_fb_direct_span has put [first, end) inside VRAM each
+     * pixel lies at first + 4 * ((y - ya) * stride + x - xa); a span that wrapped would have an
+     * end below its first and fail that check. pixel_in_bounds keeps x below the stride, so no
+     * two rows share a pixel. */
+    const uint32_t fb = ge_fb_addr();
+    const uint32_t first = SR_PHYS(fb + 4u * ((uint32_t)ya * stride + (uint32_t)xa));
+    const uint32_t end = SR_PHYS(fb + 4u * ((uint32_t)(yb - 1) * stride + (uint32_t)xb));
+    if (!ge_fb_direct_span(first, end - first)) return 0;
+
+    const uint32_t rgb = pack8888(clamp8(color->r), clamp8(color->g), clamp8(color->b), 0);
+    uint8_t *row = SR_HOST_LINEAR(first);
+    const unsigned columns = (unsigned)(xb - xa);
+    for (int y = ya; y < yb; ++y) {
+        for (unsigned x = 0; x < columns; ++x) {
+            uint8_t *pixel = row + 4u * x;
+            uint32_t old;
+            memcpy(&old, pixel, sizeof old);
+            const uint32_t value = rgb | (old & 0xFF000000u);
+            memcpy(pixel, &value, sizeof value);
+        }
+        if (y + 1 < yb) row += 4u * stride;
+    }
+
+    /* compose_px_rgba's counts: one load and one store per pixel, each through ge_fb_host. */
+    const unsigned long pixels = (unsigned long)columns * (unsigned long)(yb - ya);
+    extern unsigned long g_list_writes, g_list_nonblack, g_list_clearpx;
+    s_fb_direct_accesses += 2ull * pixels;
+    g_ge_pixels += pixels;
+    if (s_in3d) s_stat.px3d += pixels; else s_stat.px2d += pixels;
+    g_list_writes += pixels;
+    if (rgb) g_list_nonblack += pixels;
+    g_list_clearpx += pixels;
+    return 1;
+#endif
+}
+
 /* Rasterise a sprite (axis-aligned rect from two corner vertices). Used by both modes;
  * persp=1 recovers UV from the over-w storage and depth-tests with the second vertex's z.
  * During a wing pass (s_wing) it draws into that canvas, host-only, like raster_tri. */
+static int s_sprite_subpixel_noted;   /* fill_sprite's once-per-run note */
+
 static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     if (vtx_nonfinite(p0, p1, NULL)) return;
     const int wing = s_wing != NULL;
     if (s_ge_timing_model && !wing) ge_time_sprite(p0, p1);
     if (!wing && (ge.ztest_enable || (ge.clear && (ge.clear_mode & 0x400u))) &&
         !ge_zbuf_prepare_current()) return;
+    /* Once per run, the first through-mode sprite whose corners lie off the pixel grid names the
+     * rule both renderers apply to it (ge_sprite_axis). */
+    if (!persp && !wing && !s_sprite_subpixel_noted &&
+        (p0->x != floorf(p0->x) || p1->x != floorf(p1->x) ||
+         p0->y != floorf(p0->y) || p1->y != floorf(p1->y))) {
+        s_sprite_subpixel_noted = 1;
+        fprintf(stderr, "GE: through-mode sprite with sub-pixel corners: pixel centres inside its "
+                "28.4 corners are covered and sampled there (#1300; not PSP-measured, matches "
+                "PPSSPP's software renderer)\n");
+    }
     if (s_gpu && s_gpu->sprite && !wing) {
         uint64_t profile_started = ge_cpu_profile_begin();
         int handled = s_gpu->sprite(p0, p1, persp);
@@ -6105,6 +6260,13 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
 
     int xa=(int)fminf(p0->x,p1->x), xb=(int)fmaxf(p0->x,p1->x);
     int ya=(int)fminf(p0->y,p1->y), yb=(int)fmaxf(p0->y,p1->y);
+    /* A through-mode sprite covers the pixel centres inside its 28.4 corners and samples from
+     * them (ge_sprite_axis, #1300); a transform-mode sprite keeps the truncated corners. */
+    float thru_u[2] = { 0.0f, 0.0f }, thru_v[2] = { 0.0f, 0.0f };
+    if (!persp) {
+        ge_sprite_axis(p0->x, p1->x, p0->u, p1->u, &xa, &xb, &thru_u[0], &thru_u[1]);
+        ge_sprite_axis(p0->y, p1->y, p0->v, p1->v, &ya, &yb, &thru_v[0], &thru_v[1]);
+    }
 
     if (ge.clear) {
         /* Clear-mode: bit 10 clears depth (to the sprite's z), bits 8/9 colour/alpha. */
@@ -6125,6 +6287,9 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
             fill_rect_clear_fast(xa, ya, xb, yb, p1->r, p1->g, p1->b, p1->a);
             return;
         }
+        if (wc && !wa && !ge.dither_enable && fb_write_mask_native() == 0u &&
+            fill_rect_clear_rgb8888(xa, ya, xb, yb, p1))
+            return;
         for (int y=ya; y<yb; y++) for (int x=xa; x<xb; x++)
             put_px_rgba(x, y, p1->r, p1->g, p1->b, p1->a);
         return;
@@ -6146,11 +6311,15 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     /* The texture coordinate is linear across the rectangle and each pixel samples it at
      * its centre (PSP-GE-SAMPLE-001, the rule sample_level_f documents): u runs from the
      * u of the vertex on the left edge to the u of the vertex on the right edge, whichever
-     * endpoint each is, and likewise v. Use the same floored rectangle span as the GPU hook;
-     * carrying the discarded subpixel fraction into UV would make the software and Vulkan
-     * paths disagree for otherwise identical sprites. */
+     * endpoint each is, and likewise v. A through-mode sprite takes its rectangle and edge
+     * coordinates from ge_sprite_axis, as the GPU hook does, so both paths cover and sample
+     * the same pixels; a transform-mode one keeps the truncated corners. */
     float u_left = (p0->x <= p1->x) ? u0 : u1, u_right = (p0->x <= p1->x) ? u1 : u0;
     float v_top = (p0->y <= p1->y) ? v0 : v1, v_bottom = (p0->y <= p1->y) ? v1 : v0;
+    if (!persp) {   /* the coordinates at the covered pixels' edges (ge_sprite_axis) */
+        u_left = thru_u[0]; u_right = thru_u[1];
+        v_top = thru_v[0]; v_bottom = thru_v[1];
+    }
     float u_dir = (xb > xa) ? (u_right - u_left) / (float)(xb - xa) : 0.0f;
     float v_dir = (yb > ya) ? (v_bottom - v_top) / (float)(yb - ya) : 0.0f;
     float u_start = u_left + 0.5f * u_dir;
@@ -6902,7 +7071,7 @@ static void tnl_decline(int why) {
     s_tnl_window.why[why]++;
 }
 
-static int tnl_enabled(void) {
+int ge_tnl_enabled(void) {
     if (s_tnl_on < 0) {
         const char *on = getenv("SR_GPU_TNL");
         s_tnl_on = on && strcmp(on, "1") == 0;
@@ -7077,7 +7246,7 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase, 
                            int idxfmt) {
     /* Fill's wings (wide_tri) need ge.c's own screen-space triangles, and a motion tap needs
      * its clip positions. */
-    if (!s_gpu || !s_gpu->tnl_prim || !tnl_enabled() || count < 3 || s_wide_d || s_motion_tap) return 0;
+    if (!s_gpu || !s_gpu->tnl_prim || !ge_tnl_enabled() || count < 3 || s_wide_d || s_motion_tap) return 0;
     int why = tnl_state_why(type, vf);
     if (why >= 0) { tnl_decline(why); return 0; }
     uint32_t ntri = (uint32_t)ge_time_prim_count(type, count);
@@ -8463,9 +8632,18 @@ static void ge_snapshot_plain(const char *path) {
 }
 
 /* Snapshot the current GE target framebuffer to a PPM. */
-static void ge_snapshot(const char *path) {
+#ifdef SR_LITE_COMPACT_MEMORY
+typedef unsigned char GeSnapshotRow[480][3];
+static void ge_snapshot_write(const char *path, GeSnapshotRow *img)
+#else
+static void ge_snapshot(const char *path)
+#endif
+{
     uint32_t fb=ge_fb_addr(), stride=ge.fbw?ge.fbw:512;
-    unsigned char img[272][480][3]; long nb=0;
+#ifndef SR_LITE_COMPACT_MEMORY
+    unsigned char img[272][480][3];
+#endif
+    long nb=0;
     for (int y=0; y<272; y++) for (int x=0; x<480; x++) {
         int r,g,b,a;
         if ((ge.fbfmt&3)==3) unpack_color(MEM_R32(fb+(uint32_t)(y*(int)stride+x)*4),3,&r,&g,&b,&a);
@@ -8475,8 +8653,22 @@ static void ge_snapshot(const char *path) {
     }
     static long best=-1; if (nb<=best) return; best=nb;
     FILE *f=fopen(path,"wb"); if(!f) return;
-    fprintf(f,"P6\n480 272\n255\n"); fwrite(img,1,sizeof(img),f); fclose(f);
+    fprintf(f,"P6\n480 272\n255\n"); fwrite(img,1,272u*sizeof img[0],f); fclose(f);
 }
+
+#ifdef SR_LITE_COMPACT_MEMORY
+static void ge_snapshot(const char *path) {
+    /* This optional capture can run on a guest coroutine. Its RGB image is
+     * larger than the complete stack guard; keep it off the native stack. */
+    GeSnapshotRow *img = malloc(272u * sizeof *img);
+    if (!img) {
+        fprintf(stderr, "LITE_GE_SNAPSHOT_ALLOCATION_FAILED: %s\n", path);
+        return;
+    }
+    ge_snapshot_write(path, img);
+    free(img);
+}
+#endif
 
 static const char *ge_cmd_name(uint32_t cmd) {
     switch (cmd) {
@@ -8696,11 +8888,11 @@ static int ge_transfer_rect(uint32_t base, uint32_t x, uint32_t y, uint32_t stri
  * store to its guest address uses. That mapping is the CPU view PSP-VRAM-MIRROR-001 measured on a
  * PSP-3000, which the texture decode already applies to GE reads through these views (#1049).
  * PSP-MEMEDGE-001 (captured, not acceptance-eligible) saw a DMA source read past 0x04200000
- * complete, neither refused nor cut short; its counts of changed bytes cannot tell a read through
- * the mirror from a wrap to 0x04000000, and it measured no write past an edge. So a tail past
- * 0x04200000 landing at offset ^ 0x2040 rather than wrapping, and any write there, is the
- * project's model from the CPU mapping, unmeasured for the GE (#3578). A row is at most 1024
- * pixels of 4 bytes. */
+ * complete, neither refused nor cut short. PSP-GE-XFER-MIRROR-001 (#3578) measured the GE's own
+ * transfers on a PSP-3000: 32-bit rectangles through the 0x04200000 and 0x04600000 views, and ones
+ * crossing 0x04200000 or 0x04400000, read and wrote every word at the CPU place of its guest
+ * address, with nothing wrapped to 0x04000000, in both directions. A row is at most 1024 pixels
+ * of 4 bytes. */
 static int ge_transfer_row_any_view(uint32_t dofs, uint32_t so, uint32_t bytes) {
     uint8_t row[1024u * 4u];
     if (bytes > sizeof row || !sr_guest_copy_in(row, so, bytes)) return 0;
@@ -9199,6 +9391,16 @@ int ge_take_signal_fault(char *detail, size_t size) {
     return 1;
 }
 
+unsigned ge_take_signal_dispatches(GeSignalDispatch *out, unsigned max, int *suspended) {
+    unsigned n = s_ge_signal_dispatch_count;
+    if (n > max) n = max;
+    for (unsigned i = 0; i < n; i++) out[i] = s_ge_signal_dispatch[i];
+    if (suspended) *suspended = s_ge_signal_suspended;
+    s_ge_signal_dispatch_count = 0u;
+    s_ge_signal_suspended = 0;
+    return n;
+}
+
 static int ge_signal_fail(const char *name, uint32_t signal_pc, const char *why) {
     snprintf(s_ge_signal_fault, sizeof(s_ge_signal_fault),
              "GE SIGNAL %s at 0x%08" PRIx32 ": %s", name, signal_pc, why);
@@ -9211,14 +9413,21 @@ static int ge_signal_fail(const char *name, uint32_t signal_pc, const char *why)
  * list's stack full and a RET with it empty return -1 with the fault recorded: the GE
  * driver reports each, and stops the game on an SDK 2.00 or later title, so the list stops
  * at the SIGNAL. The handler behaviours HANDLER_SUSPEND and HANDLER_CONTINUE (0x01, 0x02)
- * call the list's signal callback (g_ge_signal_handler), which is not modelled, so with one
- * they return -1 with a named fault: running on would skip the callback a title may wait
- * on. With none they return 0 after a once-per-behaviour note and the list runs on after the
- * END, as PSP-GE-SIGNAL-001 b01-nocb and b02-nocb (CAPTURED, not accepted) showed both
- * completing without a sceGeContinue. Every other behaviour also returns -1 with a named
- * fault: HANDLER_PAUSE (0x03) parks the list until sceGeContinue, with or without a handler
- * (b03-nocb), which is not modelled, and the undefined 0x00 and 0x04 left the GE busy in
- * the same capture. */
+ * call the list's signal callback (g_ge_signal_handler). With one, the call is queued for the
+ * caller (ge_take_signal_dispatches) with the SIGNAL's 16-bit argument and the address after
+ * the END. HANDLER_SUSPEND returns 2: the run stops at the word after the END, so the list
+ * waits there while the handler runs and resumes after it returns (PSP-GE-SIGNAL-001 b01,
+ * CAPTURED, not accepted: only the marker before the SIGNAL had run when the handler ran).
+ * HANDLER_CONTINUE returns 0 and the list runs on; its handler runs when the run returns, before
+ * the list's finish callback (b02 and b02-block, CAPTURED: the marker after the SIGNAL had run
+ * at the handler's entry, and the finish callback came after the handler returned; PSP-GE-
+ * TIMING-001 c4, MEASURED: the list continues). A CONTINUE that fills the queue returns 2 as
+ * well, a bound of this runtime's. With no signal callback they return 0 after a
+ * once-per-behaviour note and the list runs on after the END, as PSP-GE-SIGNAL-001 b01-nocb
+ * and b02-nocb (CAPTURED, not accepted) showed both completing without a sceGeContinue. Every
+ * other behaviour returns -1 with a named fault: HANDLER_PAUSE (0x03) parks the list until
+ * sceGeContinue, with or without a handler (b03-nocb), which is not modelled, and the
+ * undefined 0x00 and 0x04 left the GE busy in the same capture. */
 static int ge_signal_end(uint32_t signal_op, uint32_t end_data, uint32_t addr, uint32_t *next) {
     static const char *const names[] = {"JUMP", "CALL", "RET", "RJUMP", "RCALL", "OJUMP", "OCALL"};
     static const char *const handlers[] = {"HANDLER_SUSPEND", "HANDLER_CONTINUE", "HANDLER_PAUSE"};
@@ -9226,6 +9435,19 @@ static int ge_signal_end(uint32_t signal_op, uint32_t end_data, uint32_t addr, u
     const uint32_t signal_pc = addr - 8u;
     if (behavior < 0x10u || behavior > 0x16u) {
         const int handler = behavior >= 0x01u && behavior <= 0x03u;
+        if (behavior != 0x03u && handler && g_ge_signal_handler != 0u) {
+            if (s_ge_signal_dispatch_count >= GE_SIGNAL_DISPATCH_MAX)   /* never: a full queue stops */
+                return ge_signal_fail(handlers[behavior - 1u], signal_pc, "signal dispatch queue full");
+            GeSignalDispatch *d = &s_ge_signal_dispatch[s_ge_signal_dispatch_count++];
+            d->id = signal_op & 0xFFFFu;
+            d->behaviour = behavior;
+            d->after_end = addr;
+            if (behavior == 0x01u || s_ge_signal_dispatch_count == GE_SIGNAL_DISPATCH_MAX) {
+                s_ge_signal_suspended = 1;
+                return 2;
+            }
+            return 0;
+        }
         if (behavior != 0x03u && handler && g_ge_signal_handler == 0u) {
             static unsigned char reported[3];
             if (!reported[behavior]) {
@@ -9239,8 +9461,7 @@ static int ge_signal_end(uint32_t signal_op, uint32_t end_data, uint32_t addr, u
         char other[24];
         snprintf(other, sizeof other, "behaviour 0x%02x", behavior);
         const char *why = !handler ? "this SIGNAL behaviour is not modelled"
-                          : behavior == 0x03u ? "the pause until sceGeContinue is not modelled"
-                                              : "signal handler dispatch is not modelled";
+                                   : "the pause until sceGeContinue is not modelled";
         return ge_signal_fail(handler ? handlers[behavior - 1u] : other, signal_pc, why);
     }
     const char *name = names[behavior - 0x10u];
@@ -9503,6 +9724,8 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
         s_hw_floor = 0;
         s_stalled_signal = 0;
         s_ge_signal_fault[0] = '\0';
+        s_ge_signal_dispatch_count = 0u;
+        s_ge_signal_suspended = 0;
         s_bbox_visible = 1;
         s_list_sig = 0;
         s_list_prims = 0;
@@ -9645,6 +9868,10 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
                     if (flow < 0) {                  /* stop at the SIGNAL: a named fault */
                         ge_run_close(sig, prims);
                         return addr - 8u;
+                    }
+                    if (flow == 2) {                 /* a handler call first: stop after the END */
+                        ge_run_close(sig, prims);
+                        return addr;
                     }
                     if (flow > 0) addr = signal_next;
                     break;

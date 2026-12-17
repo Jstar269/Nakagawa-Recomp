@@ -59,11 +59,12 @@ and launches nothing. Commit or set aside the changes first; untracked files do 
 count.
 
 Exit status 2 means different things per command. For `validate` it means at least
-one candidate failed validation, and the first problem in each failing candidate is
-printed. For `smoke` it means the candidate was refused before any launch, and no
-report is written. `validate` exits 0 when every candidate passes. `smoke` exits 0 for
-a launch that passes, and 1 for a launch that runs and fails or whose staged build is
-missing; in both cases the report names the stage. `--help` states the same codes.
+one candidate failed validation, and every problem of a failing candidate is printed:
+the first on its `FAIL` line, the rest indented below it. For `smoke` it means the
+candidate was refused before any launch, and no report is written. `validate` exits 0
+when every candidate passes. `smoke` exits 0 for a launch that passes, and 1 for a
+launch that runs and fails or whose staged build is missing; in both cases the report
+names the stage. `--help` states the same codes.
 
 ## Refusals
 
@@ -83,7 +84,7 @@ does not attempt either operation.
 `assets/input_profiles/standard-gamepad.json` is the public default mapping. It is
 the runtime's own built-in gamepad default written out in the schema-2 profile format,
 and the route stages it into the sandbox config folder for the run. The player now
-saves `<config>/input_profile.json` at schema 6. Schema 3 added `keyboard_bindings`
+saves `<config>/input_profile.json` at schema 7. Schema 3 added `keyboard_bindings`
 ([#1299](https://github.com/Jstar269/nakagawa-recomp/issues/1299)), and schema 4 adds
 the analog stick's four directions to that list (`stick_up`, `stick_down`,
 `stick_left`, `stick_right`, with the same `primary` and `secondary` keys). A schema 2
@@ -124,8 +125,12 @@ Stage mapping, from the bring-up report to the library sweep's furthest-stage na
 | Report state | Sweep stage |
 | --- | --- |
 | `inspect` FAIL (`ENTRY_NOT_COMPILED`) | `identify` |
-| `launch` FAIL or TIMED_OUT | `launch` |
-| `launch` PASS with `presentation.frame_submissions` above 0 | `first presented frame` |
+| `launch` FAIL or TIMED_OUT, with `presentation.frame_submissions` 0 | `launch` |
+| `presentation.frame_submissions` above 0, whatever the `launch` status | `first presented frame` |
+
+The sweep stage is the furthest stage a run reached, not a verdict. A launch that
+presented frames and then failed or timed out sweeps as `first presented frame`, and
+its `failure_class` names what stopped it.
 
 The report keeps these signals distinct:
 
@@ -293,13 +298,13 @@ References and diff images are game pixels: the tool refuses an output folder in
   the next with `cpu.runUntilTime`. Frame `n` is the display period that starts at vblank `n` (1001/60
   ms each, counted from boot). A capture is taken half a period after vblank `n`. A press for frame
   `n` is set half a period before vblank `n`, so the controller sample at vblank `n` is the first to
-  see it. PPSSPP's reported time can trail the deadline by a microsecond or so, because it
-  truncates whenever its clock rebases. So a stop up to 1000 µs early is accepted, and so is one up
-  to the next vblank's margin late. A stop outside that window is a `FAIL`, and each run prints
-  how far its stops strayed.
+  see it. On a PPSSPP development build, the reported time sometimes fell about a microsecond
+  short of the deadline. That drift is unmeasured on 2.0. The driver accepts a stop up to 1000 µs
+  early or up to the next vblank's margin late. A stop outside that window is a `FAIL`, and each
+  run prints how far its stops strayed.
 - **Input.** Only the legacy `<frame> <mask> <width> [<lx> <ly>]` table is accepted, with the same
-  rules for overlapping rows as the runtime. A route program waits on guest state that PPSSPP cannot
-  report, so it is refused. Nakagawa's scripted input waits for the guest to read each press
+  rules for overlapping rows as the runtime. The driver refuses route programs because it
+  cannot evaluate their conditions. Nakagawa's scripted input waits for the guest to read each press
   ([Scripted input is delivered in guest time](DEBUGGING.md#scripted-input-is-delivered-in-guest-time)),
   and PPSSPP does not. A route whose presses land only because of that wait therefore disagrees,
   and the disagreement is a `FAIL`.
@@ -313,13 +318,16 @@ References and diff images are game pixels: the tool refuses an output folder in
   summary. Any `FAIL` exits 1, and `NO_REFERENCE` or `NOT_RUN` exits 3: neither is a pass. Every scene
   that differs gets `<scene>.diff.png` in `<out>/diff`: the capture dimmed to a third, with every
   pixel over the threshold in magenta.
-- **What PPSSPP must have.** `capture` needs a PPSSPP whose debugger has `cpu.runUntilTime` and
-  reports its process id in `version`. Both arrived after v1.20.4. With an older build the result
-  is `NOT_RUN ppsspp-too-old` and nothing is stored. A missing PPSSPP or disc is
-  `NOT_RUN no-ppsspp` or `NOT_RUN no-disc`.
+- **What PPSSPP must have.** For `capture`, use PPSSPP 2.0 or later. The driver checks the debugger
+  for a process id (`pid`) in `version`, emulated time (`us`) in `cpu.status` and the `cpu.runUntilTime`
+  request. PPSSPP `v2.0` has all three. `v1.20.4` has none.
+  The [2.0 check](https://github.com/Jstar269/nakagawa-recomp/issues/4161) used no game.
+  A full 2.0 capture remains `NOT_RUN`. A missing feature gives `NOT_RUN ppsspp-too-old` and saves no
+  new reference. A missing PPSSPP or disc gives `NOT_RUN no-ppsspp` or `NOT_RUN no-disc`.
 - **Network.** The driver itself (not PPSSPP) connects only to `127.0.0.1`. PPSSPP's debugger web
   server reports this machine's local IP address and port to `report.ppsspp.org` while it runs, for
-  its remote-disc discovery. While a capture runs, PPSSPP's debugger also listens on every network
+  its remote-disc discovery. Use PPSSPP's main program for capture. PPSSPP 2.0's separate headless
+  program defaults to a loopback-only debugger. The main program's debugger listens on every network
   interface of this computer and allows reading and writing the game's memory, so other devices on
   the same network can reach it; run captures on a trusted network or with the host firewall
   blocking inbound connections to PPSSPP. `capture` will not start PPSSPP until
@@ -347,10 +355,11 @@ child exit or unavailable window presenter reports FAIL and exits 8; the default
 acceptance deadline is 900 seconds, and a timeout reports FAIL and exits 7. Set
 `--headless-timeout-ms=N` to use a different positive deadline.
 
-This mode rejects `SR_VIDEO=offscreen` and clears inherited SDL video-driver
-overrides for the child. It does not claim that the title screen or any game
-behavior is correct. Choose the frame count for the checkpoint being reviewed,
-then inspect the corresponding private snapshot or window evidence separately.
+This mode clears an inherited `SR_VIDEO` and the SDL video-driver overrides for the
+child, so the checkpoint counts only frames presented in a real window. It does not
+claim that the title screen or any game behavior is correct. Choose the frame count
+for the checkpoint being reviewed, then inspect the corresponding private snapshot or
+window evidence separately.
 Keep title inputs, captures, logs, and detailed measurements outside the public
 repository; report only a verdict, timings, and counts.
 

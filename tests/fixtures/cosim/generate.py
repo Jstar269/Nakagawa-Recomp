@@ -207,6 +207,10 @@ def _cell_alu() -> list[int]:
         _r(1, T0, S4, 5, 0x02),             # rotr  s4, t0, 5        -> 0xc091a2b3
         _r(1, T0, S5, 0, 0x02),             # rotr  s5, t0, 0        -> 0x12345678
         _r(1, T1, S6, 31, 0x02),            # rotr  s6, t1, 31       -> 0xfffffffb
+        _i(0x0D, ZERO, V1, 0xFFFF),         # nonzero destination sentinels
+        _i(0x0D, ZERO, A3, 0xFFFF),
+        _r(T1, T1, V1, 0, 0x2A),            # slt   v1, t1, t1       -> 0
+        _r(T1, T1, A3, 0, 0x2B),            # sltu  a3, t1, t1       -> 0
         _r(T2, ZERO, V0, 0, 0x21),          # addu  v0, t2, zero
         JR_RA,
         NOP,
@@ -264,6 +268,17 @@ def _cell_ldst() -> list[int]:
         _i(0x25, A0, T8, 8),                # lhu   t8, 8(a0)       -> 0x0000fffe
         _i(0x23, A0, V0, 8),                # lw    v0, 8(a0)       -> half lane in word
         _i(0x23, A0, V1, 4),                # lw    v1, 4(a0)       -> byte lane in word
+        _i(0x0F, ZERO, T0, 0x4433),
+        _i(0x0D, T0, T0, 0x2211),
+        _i(0x2B, A0, T0, 16),               # seed bytes on both sides of the halfword
+        _i(0x2B, A0, T0, 20),
+        _i(0x09, A0, A1, 22),
+        _i(0x29, A1, T6, -2),               # sh    t6, -2(a1)      -> 11 22 33 44 fe ff 33 44
+        _i(0x09, A0, A2, 24),
+        _i(0x20, A2, S0, -4),               # lb    s0, -4(a2)      -> 0xfffffffe
+        _i(0x24, A2, S1, -4),               # lbu   s1, -4(a2)      -> 0x000000fe
+        _i(0x21, A2, S2, -4),               # lh    s2, -4(a2)      -> 0xfffffffe
+        _i(0x25, A2, S3, -4),               # lhu   s3, -4(a2)      -> 0x0000fffe
         JR_RA,
         NOP,
     ]
@@ -503,6 +518,15 @@ def _cell_bitops() -> list[int]:
     words.append(_r(T0, T1, ZERO, 0, 0x0B))       # movn to $zero
     words.append(_i(0x09, ZERO, T1, 0))
     words.append(_r(T0, T1, ZERO, 0, 0x0A))       # movz to $zero
+
+    # A distinct destination makes both the write and the zero-guard hold visible.
+    words.extend((
+        _i(0x09, ZERO, T6, 0x6666),
+        _i(0x09, ZERO, T7, 0x7777),
+        _r(T0, T1, T6, 0, 0x0B),           # zero guard holds t6
+        _i(0x09, ZERO, T1, -1),
+        _r(T0, T1, T7, 0, 0x0B),           # nonzero guard copies 0x5555
+    ))
 
     # uint32_t -> float: convert the signed word, and add 2^32 in the
     # *taken likely branch slot* when the original unsigned sign bit was set.
@@ -1090,8 +1114,18 @@ def _cell_imm() -> list[int]:
         _i(0x0A, T0, T3, 0xFFFA),           # slti  t3, t0, -6       -> 0
         _i(0x0B, T0, T4, 0xFFFC),           # sltiu t4, t0, -4       -> 1
         _i(0x0B, T1, T5, 1),                # sltiu t5, t1, 1        -> 0
+        _i(0x09, ZERO, S3, 0x55),           # r19 is independent of the immediate 0x33
+        _i(0x0E, T0, S4, 0x0033),           # xori  s4, t0, 0x0033   -> 0xffffffc8
+        _i(0x09, ZERO, S3, 0xAA),
+        _i(0x0E, T0, S5, 0x0033),           # same immediate must give the same result
         _i(0x0C, T0, T6, 0xFF0F),           # andi  t6, t0, 0xff0f   -> 0x0000ff0b
         _i(0x0E, T0, T7, 0x00FF),           # xori  t7, t0, 0x00ff   -> 0xffffff04
+        _i(0x0F, ZERO, T8, 1),               # t8 = 0x00010000
+        _i(0x0B, T8, S0, -3),               # unsigned 0x00010000 < 0xfffffffd
+        _i(0x09, ZERO, T8, -3),
+        _i(0x0B, T8, S1, -3),               # equality is false
+        _i(0x09, ZERO, T8, -1),
+        _i(0x0B, T8, S2, -3),               # unsigned 0xffffffff > 0xfffffffd
         JR_RA,
         NOP,
     ]
@@ -1113,6 +1147,10 @@ def _cell_alu_more() -> list[int]:
         _r(T0, ZERO, T9, 0, 0x16),          # clz   t9, t0           -> 0
         _r(T1, ZERO, A1, 0, 0x16),          # clz   a1, t1           -> 26
         _r(T0, ZERO, A2, 0, 0x17),          # clo   a2, t0           -> 1
+        _i(0x09, ZERO, S0, -1),
+        _i(0x09, ZERO, S1, -2),
+        _r(S0, ZERO, S2, 0, 0x17),          # clo   s2, s0           -> 32
+        _r(S1, ZERO, S3, 0, 0x17),          # clo   s3, s1           -> 31
         _r(T0, T1, A3, 0, 0x2C),            # max   a3, t0, t1       -> 36
         _r(T0, T1, V1, 0, 0x2D),            # min   v1, t0, t1       -> t0
         JR_RA,
@@ -1141,6 +1179,15 @@ def _cell_muldiv() -> list[int]:
         _r(T8, T9, 0, 0, 0x1A),             # div   t8, t9 (overflow)
         _r(0, 0, A1, 0, 0x12),              # mflo  a1               -> 0x80000000
         _r(0, 0, V0, 0, 0x10),              # mfhi  v0               -> 0 (HI was 2)
+        _i(0x0F, ZERO, S4, 0xFFFF),          # s4 = 0xffff0000 (-65536 as signed)
+        _i(0x0F, ZERO, S5, 1),
+        _i(0x0D, S5, S5, 1),               # s5 = 65537
+        _r(S4, S5, 0, 0, 0x18),             # mult  -65536, 65537
+        _r(0, 0, S0, 0, 0x10),              # mfhi  s0               -> 0xfffffffe
+        _r(0, 0, S1, 0, 0x12),              # mflo  s1               -> 0xffff0000
+        _r(S4, S5, 0, 0, 0x19),             # multu 0xffff0000, 65537
+        _r(0, 0, S2, 0, 0x10),              # mfhi  s2               -> 0x0000ffff
+        _r(0, 0, S3, 0, 0x12),              # mflo  s3               -> 0xffff0000
         _r(T1, 0, 0, 0, 0x11),              # mthi  t1
         _r(T0, 0, 0, 0, 0x13),              # mtlo  t0
         _r(T0, T1, 0, 0, 0x1C),             # madd  t0, t1
@@ -1184,6 +1231,14 @@ def _cell_zbranch() -> list[int]:
         _i(0x07, T0, ZERO, 2),              # 0x2c bgtz  t0, +2 (not taken)
         _i(0x09, V0, V0, 8),                # 0x30 delay slot
         _i(0x09, V0, V0, 0x20),             # 0x34 runs                -> v0 = 0x3f
+        _i(0x09, ZERO, T0, 0),              # use a live register containing zero
+        _i(0x06, T0, ZERO, 2),              # blez  t0, +2 (taken)
+        _i(0x09, V0, V0, 1),                # slot always runs
+        _i(0x09, V0, V0, 0x400),            # skipped
+        _r(V0, ZERO, S0, 0, 0x21),          # marker after BLEZ at zero
+        _regimm(T0, 0x00, 2),               # bltz  t0, +2 (not taken)
+        _i(0x09, V0, V0, 2),                # slot always runs
+        _i(0x09, V0, V0, 0x40),             # runs                    -> v0 = 0x82
         JR_RA,
         NOP,
     ]
@@ -1636,7 +1691,7 @@ def _cell_fpu_moves() -> list[int]:
     """Raw words cross mtc1/mov.s/mfc1 and the lwc1/swc1 memory path."""
     moved_regs = (T1, T2, T3, T4, T5, T6, T7, T8)
     loaded_regs = (S0, S1, S2, S3, S4, S5, S6, S7)
-    words: list[int] = []
+    words = [_i(0x09, A0, A1, 32)]
     for index, bits in enumerate(FPU_MOVE_PATTERNS):
         words.extend((
             _i(0x0F, ZERO, T0, bits >> 16),
@@ -1644,11 +1699,18 @@ def _cell_fpu_moves() -> list[int]:
             _fp(0x04, T0, 0, 0, 0),                 # mtc1 t0,f0
             _fp(0x10, 0, 0, 1, 0x06),               # mov.s f1,f0
             _fp(0x00, moved_regs[index], 1, 0, 0),  # mfc1 moved value
-            _i(0x39, A0, 1, 4 * index),             # swc1 f1,off(a0)
-            _i(0x31, A0, 2, 4 * index),             # lwc1 f2,off(a0)
+            _i(0x39, A1, 1, 4 * index - 32),        # swc1 f1,negative offset(a1)
+            _i(0x31, A1, 2, 4 * index - 32),        # lwc1 f2,negative offset(a1)
             _fp(0x00, loaded_regs[index], 2, 0, 0), # mfc1 reloaded value
         ))
-    words.extend((JR_RA, NOP))
+    words.extend((
+        _fp(0x06, T0, 3, 0, 0),            # reserved CTC1 leaves FCR31 and FCC0 alone
+        _fp(0x02, T0, 0, 0, 0),            # FIR
+        _fp(0x02, A2, 3, 0, 0),            # reserved CFC1 returns zero
+        _cfc1(A3),                         # FCR31
+        JR_RA,
+        NOP,
+    ))
     return words
 
 

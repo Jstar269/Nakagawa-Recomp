@@ -474,10 +474,20 @@ class CompileProgressCounter:
 
 def _write_compile_progress(
     progress_file: Path, completed: int, total: int, load: dict[str, Any]
-) -> None:
+) -> OSError | None:
     row = {"completed": completed, "total": total, **load}
-    with progress_file.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(row) + "\n")
+    try:
+        with progress_file.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row) + "\n")
+    except OSError as exc:
+        return exc
+    return None
+
+
+def _compile_progress_warning(exc: OSError) -> str:
+    """Fixed ASCII warning with no path and no compiler/linker diagnostic tokens."""
+    kind = type(exc).__name__.encode("ascii", "replace").decode("ascii")
+    return f"COMPILE_PROGRESS: progress updates stopped ({kind})."
 
 
 def _run_make_with_progress(
@@ -496,7 +506,10 @@ def _run_make_with_progress(
 
     Each line also carries the job count and the logical CPUs, and, from ``plan``, the
     build speed, what bound the job count (``limit``) and the free memory then, so the
-    player can say how much of the PC the build is using and why.
+    player can say how much of the PC the build is using and why. After the first
+    progress write fails, progress updates stop for the rest of the run, Make is
+    always waited for, and one fixed path-free ASCII notice is written after Make
+    exits without letting stdout errors fail the build.
     """
     load: dict[str, Any] = {"jobs": jobs, "cpus": cpus}
     if plan is not None:
@@ -505,19 +518,47 @@ def _run_make_with_progress(
         if plan.available_bytes is not None:
             load["free_gb"] = round(plan.available_bytes / 1024**3, 1)
     last = 0
-    _write_compile_progress(progress_file, 0, counter.total, load)
-    process = subprocess.Popen(command, cwd=cwd, env=env)
-    while True:
+    progress_warning: str | None = None
+
+    def record_progress(completed: int) -> None:
+        nonlocal progress_warning
+        if progress_warning is not None:
+            return
+        exc = _write_compile_progress(progress_file, completed, counter.total, load)
+        if exc is not None:
+            progress_warning = _compile_progress_warning(exc)
+
+    def emit_progress_warning() -> None:
+        if progress_warning is None:
+            return
         try:
-            returncode = process.wait(timeout=poll_seconds)
-        except subprocess.TimeoutExpired:
-            returncode = None
-        completed = counter.completed()
-        if completed != last:
-            last = completed
-            _write_compile_progress(progress_file, completed, counter.total, load)
-        if returncode is not None:
-            return returncode
+            print(progress_warning, flush=True)
+        except (OSError, ValueError):
+            pass
+
+    record_progress(0)
+    process = subprocess.Popen(command, cwd=cwd, env=env)
+    returncode: int | None = None
+    try:
+        while True:
+            if progress_warning is not None:
+                returncode = process.wait()
+                break
+            try:
+                returncode = process.wait(timeout=poll_seconds)
+            except subprocess.TimeoutExpired:
+                returncode = None
+            completed = counter.completed()
+            if completed != last:
+                last = completed
+                record_progress(completed)
+            if returncode is not None:
+                break
+    finally:
+        if returncode is None:
+            process.wait()
+    emit_progress_warning()
+    return returncode
 
 
 def _object_path(text: str, cwd: Path) -> Path:
@@ -1911,6 +1952,9 @@ def _cache_codegen_options(
     options.update(enhancement)
     # Named only for the LLVM IR backend (#330), so C-backend keys are unchanged.
     options.update(package_cache.llvm_backend_options(os.environ, repository_root=ROOT))
+    # Named only when the build translates code captures (#4010): the package's cache metadata,
+    # build-report.json included, then says how many.
+    options.update(package_cache.code_capture_options(options["codegen_user_args"]))
     return options
 
 
@@ -2138,6 +2182,7 @@ def _cache_key_for_build(
     enhancement_package_path: Path | None = None,
     code_hook_package_path: Path | None = None,
     staged_symbol_map: Path | None = None,
+    target: str = "host",
 ) -> tuple[PackageCacheKey, dict[str, Any], dict[str, str]]:
     # Imported lazily: planning (--manager-plan) must not depend on the package cache.
     if TYPE_CHECKING:
@@ -2176,6 +2221,8 @@ def _cache_key_for_build(
             },
         ),
         link_flags=os.environ.get("LDFLAGS", ""),
+        # An Android title library links the APK's libSDL3.so; the key names it (#3967).
+        sdl3_library_sha256=package_cache.android_sdl3_library_sha256(target=target),
     )
     return key, options, tool_digests
 
@@ -2218,6 +2265,29 @@ def _build_report_text(report: dict[str, Any]) -> str:
 
 #: The systems a package can be built for (``build_package``'s ``target``).
 PACKAGE_TARGETS = ("host", "android")
+
+
+def _linux_host() -> bool:
+    """True when this build runs on Linux (a test seam)."""
+    return sys.platform.startswith("linux")
+
+
+def _refuse_missing_build_libraries(target: str, make_command: str | None = None) -> None:
+    """Stop a Linux package build for this PC that lacks SDL3 or Vulkan development files.
+
+    A game is compiled against both sets of headers and linked with both libraries, so
+    without them Make would generate code for minutes and then stop in the compiler. This
+    asks first, in the environment Make is about to run in and of the Make about to run
+    (`make_command`, as build_package takes it), and names what is missing (#4053). A
+    Windows build and an Android export find their own SDL3 and Vulkan and are not asked.
+    """
+    if target != "host" or not _linux_host():
+        return
+    import nk_doctor_checks
+
+    refusal = nk_doctor_checks.linux_build_library_gaps(os.environ, make_command=make_command)
+    if refusal:
+        raise PackageRouteError("BUILD_LIBRARIES_MISSING", refusal.partition(": ")[2])
 
 
 def default_package_target() -> str:
@@ -2266,6 +2336,7 @@ def build_package(
     enhancement_data_root: Path | None = None,
     target: str = "host",
     code_hook_package_path: Path | None = None,
+    check_build_libraries: bool = False,
 ) -> dict[str, Any]:
     """Run the canonical two-phase Make build and emit package/report JSON.
 
@@ -2328,6 +2399,10 @@ def build_package(
             "PACKAGE_REUSE_INVALID",
             "a generated-code stage and a reusable package are alternative AOT sources",
         )
+    if check_build_libraries:
+        # After the checks of the request itself, before anything is written, staged,
+        # analysed or handed to Make.
+        _refuse_missing_build_libraries(target, make_command)
     selected_name = _package_game_name(normalized, game_name)
     # The output directory is written by the Make recipes, so it must itself be
     # Make-safe. Inputs are staged into it when their own paths are not.
@@ -2564,6 +2639,12 @@ def build_package(
             raise PackageRouteError(
                 "PACKAGE_TOOLCHAIN_MISSING", f"CC={cc_name!r} is not available on PATH"
             )
+        if target == "android":
+            # The title library links the APK's libSDL3.so, which the cache key names.
+            try:
+                package_cache.android_sdl3_library_sha256(target=target)
+            except package_cache.PackageCacheError as exc:
+                raise PackageRouteError("PACKAGE_TOOLCHAIN_MISSING", str(exc)) from exc
         make_display_name, make_identity = _version_identity(make_executable, "Make")
         cc_display_name, cc_identity = _version_identity(cc_executable, "C compiler")
         try:
@@ -2577,6 +2658,7 @@ def build_package(
                 enhancement_package_path=enhancement_package_path,
                 code_hook_package_path=code_hook_package_path,
                 staged_symbol_map=staged_symbol_map,
+                target=target,
             )
         except package_cache.PackageCacheError as exc:
             raise PackageRouteError("PACKAGE_INVALID_ENHANCEMENT", str(exc)) from exc
@@ -2896,7 +2978,9 @@ def build_package(
         from package_notices import generate_package_notices
         # Notices live beside package.json (THIRD_PARTY_NOTICES/, RELINK.md); the local input
         # identity is package metadata and remains in the user's data root.
-        generate_package_notices(build_workspace, repo_root=ROOT)
+        # The linked title (an executable, or Android's lib<title>.so) is the build's own
+        # output, not a third-party library.
+        generate_package_notices(build_workspace, repo_root=ROOT, project_outputs=(executable_name,))
         report_path = build_workspace / "build-report.json"
         package_path = build_workspace / "package.json"
         report_path.write_text(_build_report_text(report), encoding="utf-8", newline="\n")
@@ -2953,6 +3037,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--native-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--aot-stage", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--reuse-aot-stage", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--check-build-libraries", action="store_true",
+        help="on Linux, for a host package: stop with BUILD_LIBRARIES_MISSING before anything "
+             "is generated or compiled when SDL3's or Vulkan's development files are missing",
+    )
     parser.add_argument(
         "--enhancement-package",
         type=Path,
@@ -3031,6 +3120,7 @@ def main(argv: list[str] | None = None) -> int:
                 enhancement_data_root=args.enhancement_data_root,
                 code_hook_package_path=args.code_hook_package,
                 target=args.target or default_package_target(),
+                check_build_libraries=args.check_build_libraries,
             )
             return 0
         if (args.output_dir is not None or args.make_command is not None or args.public_safe
@@ -3038,6 +3128,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--output-dir, --make-command, --target and --public-safe require --package")
         if args.aot_stage or args.reuse_aot_stage is not None:
             parser.error("--aot-stage and --reuse-aot-stage require --package")
+        if args.check_build_libraries:
+            parser.error("--check-build-libraries requires --package")
         if args.print_protected_digest:
             print(compute_protected_digest(manifest))
             return 0

@@ -11,6 +11,9 @@
  * Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
+#include "../platform/n3ds/lite_log.h"
+#endif
 #include "../core/nk_shared_helpers.h"
 #include "ge_scene.h"
 #include "nid_names.h"   /* sr_nid_name(): names unknown NIDs in the trap below */
@@ -244,6 +247,9 @@ void hle_exit_close_audio_dump(void) {
  * PSMF_AV_PRESENT_FINAL and MPEG_PICTURES lines. reason is the sentence the recording's
  * run_end="..." field quotes. */
 _Noreturn void sr_run_end(int status, const char *label, const char *reason) {
+#if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
+    nk_lite_exit_reason(label, status != 0);
+#endif
     sr_trace_close();
     hle_exit_audio_stats();
     hle_exit_close_audio_dump();
@@ -1100,7 +1106,19 @@ int sr_route_load(const char *path) {
     }
     if (trace_route) sr_perf_window_route_loaded(NULL, 0u);
     if (s_route_nlegacy > 0) {
+#ifdef SR_LITE_COMPACT_MEMORY
+        /* The parser accepts at most ROUTE_MAX_LEGACY rows. Keep this
+         * temporary conversion off the native coroutine stack. */
+        size_t n = (size_t)s_route_nlegacy;
+        uint32_t *rf = malloc(4u * n * sizeof *rf);
+        if (!rf) {
+            route_fail("LITE_ROUTE_ALLOCATION_FAILED: %d rows in '%s'", s_route_nlegacy, path);
+            return 0;
+        }
+        uint32_t *rm = rf + n, *rw = rm + n, *rs = rw + n;
+#else
         uint32_t rf[ROUTE_MAX_LEGACY], rm[ROUTE_MAX_LEGACY], rw[ROUTE_MAX_LEGACY], rs[ROUTE_MAX_LEGACY];
+#endif
         int stick_rows = 0;
         for (int i = 0; i < s_route_nlegacy; i++) {
             rf[i] = s_route_legacy[i].f;
@@ -1112,6 +1130,9 @@ int sr_route_load(const char *path) {
         s_route_legacy_nseg = sr_input_from_rows(
             rf, rm, rw, rs, s_route_nlegacy, s_input_budget, s_route_legacy_seg,
             (int)(sizeof s_route_legacy_seg / sizeof s_route_legacy_seg[0]));
+#ifdef SR_LITE_COMPACT_MEMORY
+        free(rf);
+#endif
         if (s_route_legacy_nseg < 0) {
             s_route_legacy_nseg = 0;
             route_fail("pad script '%s' does not fit the segment table", path);
@@ -1620,6 +1641,11 @@ void sr_ctrl_sample(void) {
      * sample at the request boundary; the first post-resume sample owns that
      * guest-time input transition. */
     if (sr_replay_pad_skip(sched_pause_pending())) return; /* SR_RECORD/SR_REPLAY: replay_checkpoint.h */
+#ifdef __3DS__
+    /* Host-time GUI pumps may bracket a virtual VBlank differently across
+     * builds. Latch one fresh pad poll at the virtual edge instead. */
+    if (sched_clock_deterministic()) nk_lite_poll_pad();
+#endif
     /* The left stick. In analog mode the live stick is the window's pad (a test build's stand-in
      * replaces it), and a route step that holds the stick replaces both for the samples it holds
      * it, then hands the stick back. A route takes the stick outright rather than mixing with it,
@@ -1995,6 +2021,16 @@ void hle_state_sample_close(void) {
  * no update at all (a load, a pause) is not a slowdown and clears the state. */
 enum { HLE_ENH_SLOW_BELOW = 57, HLE_ENH_SLOW_SECONDS = 3 };
 static const volatile uint32_t *s_enh_updates;
+#ifdef SR_SDL3VK
+/* Guest thread only. Data-only timing packages register a counter too, but never begin
+ * an update. Only the generated boundary proves that this counter measures updates. */
+static int s_enh_boundary_seen;
+/* The HUD's count is wider than the generated 32-bit counter, so it never falls back to zero
+ * when the counter wraps within one program. s_enh_hud_last is the counter at the last
+ * observation; the generator adds exactly one right before each boundary call. */
+static uint64_t s_enh_hud_total;
+static uint32_t s_enh_hud_last;
+#endif
 static uint32_t s_enh_updates_last;
 static uint32_t s_enh_vblank_mark;
 static uint32_t s_enh_slow_seconds;
@@ -2005,7 +2041,7 @@ static atomic_uint s_enh_slow_rate;   /* updates in the last second while slowed
  * on. Without a line that asks for pad=late (Authentic, or Enhanced or Ace without the key or
  * with pad=off) it returns at once and nothing is planned, held, refreshed or measured. With
  * pad=late the plan measures every update: from the end of the boundary to its thread's first
- * VBLANK wait (sr_enhancement_update_waits, from the scheduler), and it may hold
+ * VBLANK wait (sr_enhancement_update_waits, from the scheduler or display handler), and it may hold
  * the thread in an ordinary delay, so the title's other threads run as they would while it
  * waits for the VBLANK, and when the delay ends the window is pumped and the newest pad sample,
  * which no read has been handed yet, takes the host's input of that moment.
@@ -2034,10 +2070,14 @@ static int pad_refresh_possible(void) {
 static int pad_refresh_live(void) {
     if (!pad_refresh_possible()) return 0;
     const uint64_t polled_before = gui_input_poll_ns();
+    const uint64_t pauses_before = sched_pause_count();
     gui_pump();
     /* Only a pump that polled the host input has anything to refresh with: the GDI window reads
      * its keys when it presents, not here. */
     if (gui_input_poll_ns() == polled_before) return 0;
+    /* A pause inside this very pump (a window hold, #4335, counts as one): its input is from after
+     * the pause, so the sample keeps what the VBLANK latched, as for a pause during the hold. */
+    if (sched_pause_count() != pauses_before) return 0;
     /* The pump can take a pause request (gui.c): the sample is then left as the VBLANK latched
      * it, as sr_ctrl_sample commits none at a pause request. Then every gate again on the
      * buttons the pump read. */
@@ -2060,6 +2100,19 @@ static int pad_refresh_live(void) {
 }
 
 void sr_enhancement_update_begin(void) {
+#ifdef SR_SDL3VK
+    /* Generated code just incremented the registered counter, even without late pad sampling. */
+    if (g_timing_package_on && s_enh_updates) {
+        const uint32_t now = *s_enh_updates;
+        /* One step, UINT32_MAX -> 0 included, is one more update. Any other change was written
+         * outside the boundary, a genuine reset, and is shown as it is. */
+        if (s_enh_boundary_seen && now == s_enh_hud_last + 1u) s_enh_hud_total++;
+        else if (!s_enh_boundary_seen || now != s_enh_hud_last) s_enh_hud_total = now;
+        s_enh_hud_last = now;
+        s_enh_boundary_seen = 1;
+        sr_perf_hud_publish_updates(1, s_enh_hud_total);
+    }
+#endif
     if (!ace_pad_requested()) return;
     AcePadPlan *plan = ace_pad_plan();
     const int late = ace_effective()->pad != 0;
@@ -2108,11 +2161,41 @@ void sr_enhancement_update_waits(void) {
 }
 
 void sr_enhancement_register_updates(const volatile uint32_t *counter) {
+#ifdef SR_SDL3VK
+    /* Re-registering the same observed counter can legitimately expose a reset to zero. */
+    if (counter != s_enh_updates || !g_timing_package_on) s_enh_boundary_seen = 0;
+#endif
     s_enh_updates = counter;
     s_enh_updates_last = counter ? *counter : 0u;
+#ifdef SR_SDL3VK
+    /* Registration counts no update: an unchanged counter keeps the wider total (also after a
+     * wrap), and a changed one is a genuine reset. */
+    if (s_enh_boundary_seen && s_enh_updates_last != s_enh_hud_last) {
+        s_enh_hud_total = s_enh_updates_last;
+        s_enh_hud_last = s_enh_updates_last;
+    }
+    sr_perf_hud_publish_updates(s_enh_boundary_seen, s_enh_boundary_seen ? s_enh_hud_total : 0u);
+#endif
     s_enh_vblank_mark = s_vcount;
     s_enh_slow_seconds = 0u;
     atomic_store(&s_enh_slow_rate, 0u);
+}
+
+/* The run's boot events go through the shared writer, as driver.c's do, so the player's
+ * SR_BOOT_EVENT_FILE side channel sees them too. */
+static void hle_route_boot_event(const char *format, ...) {
+    uint64_t timestamp_ns = sr_perf_now_ns();
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, timestamp_ns, format, args);
+    va_end(args);
+}
+
+void sr_timing_package_activate(const char *package_id) {
+    const char *id = package_id && package_id[0] ? package_id : "unknown";
+    g_timing_package_on = 1;
+    sr_flight_set_timing_package(id);
+    hle_route_boot_event("BOOT_EVENT phase=timing_active package=%s", id);
 }
 
 int sr_enhancement_logic_slowed(unsigned *rate) {
@@ -2382,6 +2465,10 @@ static struct {
 static unsigned s_ge_finish_masked_head, s_ge_finish_masked_count;
 
 static int s_ge_finish_from_ge_interrupt;
+/* A GE signal handler is running (1 at most), on the thread s_ge_signal_owner: see
+ * ge_signal_callback_run below. */
+static int s_ge_signal_depth;
+static uint32_t s_ge_signal_owner;
 
 int ge_finish_masked_pending(void) { return s_ge_finish_masked_count != 0u; }
 
@@ -2427,6 +2514,14 @@ static void ge_finish_callback_now(CpuState *s, uint32_t cbid, uint32_t finish_i
 /* Run the completions that waited for an interrupt to be taken, in completion order, while the
  * CPU's interrupts stay enabled; a callback that suspends them leaves the rest waiting. */
 void ge_finish_deliver_masked(CpuState *s) {
+    /* A GE interrupt handler (a signal handler) is running: when the PSP takes the finish
+     * interrupt behind it is not measured, so the run stops by name instead of nesting it. */
+    if (s_ge_finish_masked_count && s_ge_signal_depth && s->flow_kind != SR_FLOW_FATAL) {
+        (void)hle_unmodelled_stop("GE finish callback",
+                                  "delivered while a GE signal handler runs has no measured result");
+        s->flow_kind = SR_FLOW_FATAL;
+        s->flow_target = 0u;
+    }
     while (s_ge_finish_masked_count && sched_interrupts_enabled() && s->flow_kind != SR_FLOW_FATAL) {
         unsigned head = s_ge_finish_masked_head;
         s_ge_finish_masked_head = (head + 1u) % GE_LIST_MAX;
@@ -2458,6 +2553,13 @@ void ge_finish_callback(CpuState *s, uint32_t cbid, uint32_t finish_id, uint32_t
     s_ge_finish_from_ge_interrupt = 0;
     if ((int32_t)cbid < 0) {
         ge_finish_callback_now(s, cbid, finish_id, user_arg);
+        return;
+    }
+    if (s_ge_signal_depth) {
+        /* Only the SR_GE_TIMING model's GE interrupt can complete a list while a signal handler
+         * runs (every list call of sceGe stops by name then): see ge_finish_deliver_masked. */
+        (void)hle_unmodelled_stop("GE finish callback",
+                                  "raised while a GE signal handler runs has no measured result");
         return;
     }
     const char *why = NULL;
@@ -2552,12 +2654,73 @@ static void ge_finish_callback_now(CpuState *s, uint32_t cbid, uint32_t finish_i
     run->active = 0;
 }
 
+/* GE signal handlers: a SIGNAL HANDLER_SUSPEND (0x01) or HANDLER_CONTINUE (0x02) on a list whose
+ * callback has a signal function (hle_ge.c ge_list_run makes the calls ge.c queued).
+ *
+ * The call is signal_func(id, signal_arg, a2):
+ *   - id: the SIGNAL's 16-bit argument. PSP-GE-TIMING-001 c4, MEASURED on a PSP-3000 (CONTINUE);
+ *     PSP-GE-SIGNAL-001 b01 and b02 (CAPTURED, not accepted) agree for both behaviours.
+ *   - signal_arg: the argument sceGeSetCallback registered (PSP-GE-SIGNAL-001 b01/b02, CAPTURED).
+ *   - a2: the address of the word after the END that follows the SIGNAL, under a compiled SDK
+ *     version above 0x02000010 or none set (PSP-GE-SIGNAL-001 b01/b02, CAPTURED, from a PSPSDK
+ *     probe that sets none and read 0x06060110; that it is this address is an inference, as no
+ *     record holds the list base). Under a version set to 0x02000010 or lower, 0: uofw f7b06231
+ *     src/kd/ge/ge.c _sceGeListInterrupt (MIT, reference only), UNMEASURED; the caller chooses
+ *     (hle_ge.c ge_list_run).
+ * The PSP runs the handler in the GE interrupt; here it runs on the thread that ran the list, as
+ * the finish callback does. So this runtime takes one only where an interrupt could be taken and
+ * no GE interrupt handler is running: with the CPU's interrupts enabled, outside an interrupt
+ * handler, outside a finish callback and its waiting completions, and outside another signal
+ * handler (one at a time, so a handler is never entered from inside one and the host never
+ * recurses). Anywhere else, and for a callback slot with no signal function, the run stops by
+ * name: when the PSP would take that interrupt is not measured. While a handler runs, the list
+ * calls of sceGe stop by name too (hle_ge.c ge_signal_reentry_stop), as does a finish
+ * completion that would be delivered then. */
+int ge_signal_handler_running(void) { return s_ge_signal_depth != 0; }
+
+int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint32_t id, uint32_t a2) {
+    const char *name = behaviour == 0x01u ? "GE SIGNAL HANDLER_SUSPEND" : "GE SIGNAL HANDLER_CONTINUE";
+    const size_t cb_max = sizeof(s_ge_cb) / sizeof(s_ge_cb[0]);
+    const uint32_t owner = sched_current_uid();
+    const char *why = NULL;
+    if ((int32_t)cbid < 0 || cbid >= (uint32_t)cb_max || !s_ge_cb[cbid].used || !s_ge_cb[cbid].signal_func)
+        why = "names a callback with no signal function";
+    else if (s_ge_signal_depth)
+        why = "while another GE signal handler runs";
+    else if (!sched_interrupts_enabled())
+        why = "while the CPU's interrupts are suspended";
+    else if (sched_servicing_interrupts())
+        why = "inside an interrupt handler";
+    else if (ge_finish_run_of(owner) || s_ge_finish_masked_count)
+        why = "inside a GE finish callback or with finish completions waiting";
+    if (why) {
+        (void)hle_unmodelled_stop(name, "handler dispatch %s has no measured result", why);
+        return 0;
+    }
+    const uint32_t fn = s_ge_cb[cbid].signal_func;
+    const uint32_t arg = s_ge_cb[cbid].signal_arg;
+    if (ge_log_on())
+        fprintf(stderr, "GE_SIGNAL_CB: cbid=%u behaviour=0x%02x id=0x%04x fn=0x%08x arg=0x%08x a2=0x%08x\n",
+                cbid, behaviour, id, fn, arg, a2);
+    s_ge_signal_depth = 1;
+    s_ge_signal_owner = owner;
+    ge_call_guest(s, fn, id, arg, a2);
+    s_ge_signal_depth = 0;
+    return s->flow_kind != SR_FLOW_FATAL;
+}
+
 /* The thread `owner` is ending (exit, termination, or an unwind out of a finish callback that
  * skipped the end of ge_finish_callback): give its run back. Completions still waiting in it
  * have no thread left to run their callbacks on. A PSP runs these callbacks in interrupt context,
  * which is not expected to end a thread (inferred, not measured), so this state has no PSP
- * counterpart and the run stops by name rather than dropping them. */
+ * counterpart and the run stops by name rather than dropping them. A thread that ends inside a
+ * GE signal handler stops the run by name for the same reason. */
 void ge_finish_release_owner(uint32_t owner) {
+    if (s_ge_signal_depth && s_ge_signal_owner == owner) {
+        s_ge_signal_depth = 0;
+        (void)hle_unmodelled_stop("GE SIGNAL handler",
+                                  "from a thread that ended inside it has no measured result");
+    }
     GeFinishRun *run = ge_finish_run_of(owner);
     if (!run) return;
     const unsigned waiting = run->count;

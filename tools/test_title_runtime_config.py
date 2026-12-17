@@ -17,6 +17,7 @@ generic, a fixture-A, and a fixture-B configuration.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 from pathlib import Path
@@ -72,6 +73,28 @@ RETIRED_DISPATCH_ADDRESSES = {
 #: present in the selftest that proves inertness.
 GENERIC_RUNTIME_SOURCES = ("src/rt/driver.c", "src/rt/sched.c", "src/rt/recomp.c",
                            "src/rt/title_config.c", "src/rt/title_config.h")
+
+
+def runtime_link_operands(python_source: str) -> set[str]:
+    """The src/rt files a Python harness passes to its compiler as ``str(RT / "<file>")`` or
+    ``os.path.join(rt, "<file>")`` in code. Comments, docstrings and other strings are not
+    operands, so naming a file in prose links nothing."""
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(python_source)):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        last = node.args[-1]
+        if (isinstance(node.func, ast.Name) and node.func.id == "str" and len(node.args) == 1
+                and isinstance(last, ast.BinOp) and isinstance(last.op, ast.Div)
+                and isinstance(last.left, ast.Name) and last.left.id == "RT"
+                and isinstance(last.right, ast.Constant) and isinstance(last.right.value, str)):
+            names.add(last.right.value)
+        elif (isinstance(node.func, ast.Attribute) and node.func.attr == "join"
+              and ast.unparse(node.func.value) == "os.path" and len(node.args) == 2
+              and isinstance(node.args[0], ast.Name) and node.args[0].id == "rt"
+              and isinstance(last, ast.Constant) and isinstance(last.value, str)):
+            names.add(last.value)
+    return names
 
 
 def base_manifest(**bindings: object) -> dict:
@@ -774,21 +797,32 @@ class DispatchAddressCensus(unittest.TestCase):
             "no CI compile command was examined -- the parser has gone stale and "
             "this assertion is vacuous")
 
+        harnesses = 0
         for py in sorted((ROOT / "tools").glob("*.py")):
-            text = py.read_text(encoding="utf-8", errors="replace")
-            links_recomp = (
-                'os.path.join(rt, "recomp.c")' in text
-                or 'str(RT / "recomp.c")' in text
-            )
-            if not links_recomp:
+            operands = runtime_link_operands(py.read_text(encoding="utf-8", errors="replace"))
+            if "recomp.c" not in operands:
                 continue
+            harnesses += 1
             with self.subTest(surface="python-harness", path=py.name):
                 self.assertIn(
-                    "guest_interp.c", text,
-                    f"{py.name} builds a link command around src/rt/recomp.c but "
-                    "never references src/rt/guest_interp.c; if this surface really "
-                    "links the runtime it will fail to resolve sr_exec_span_owns_fetch"
-                    "/sr_guest_interp_run, and if it does not, tighten this scan")
+                    "guest_interp.c", operands,
+                    f"{py.name} links src/rt/recomp.c but not src/rt/guest_interp.c, so "
+                    "sr_exec_span_owns_fetch/sr_guest_interp_run can stay unresolved; a "
+                    "comment or string naming the file is not a link operand")
+        self.assertGreater(harnesses, 0, "no Python harness links recomp.c -- the scan has gone stale")
+
+    def test_a_link_operand_is_code_not_prose(self) -> None:
+        """runtime_link_operands counts a file only where the harness passes it to the compiler."""
+        linked = 'cmd = [CC, str(RT / "recomp.c"), os.path.join(rt, "guest_interp.c")]\n'
+        self.assertEqual(runtime_link_operands(linked), {"recomp.c", "guest_interp.c"})
+        for prose in (
+            '# links str(RT / "guest_interp.c") too\ncmd = [CC, str(RT / "recomp.c")]\n',
+            'NOTE = \'str(RT / "guest_interp.c")\'\ncmd = [CC, str(RT / "recomp.c")]\n',
+            'cmd = [CC, str(RT / "recomp.c"), str(ROOT / "guest_interp.c")]\n',
+            'cmd = [CC, str(RT / "recomp.c"), (RT / "guest_interp.c").read_text()]\n',
+        ):
+            with self.subTest(source=prose):
+                self.assertEqual(runtime_link_operands(prose), {"recomp.c"})
 
     def test_ci_compiles_dispatch_the_same_way_the_makefile_does(self) -> None:
         """The Makefile is not the only place that compiles these translation units.
@@ -896,20 +930,13 @@ class GenericRuntimeCarriesNoTitleAddress(unittest.TestCase):
 
     def test_makefile_binds_the_configuration_into_the_runtime_profile(self) -> None:
         makefile = read_makefile(ROOT)
-        # Normal build parses write the exported entries once and hash all profiles
-        # in one helper process. Keep the individual profile_hash path for parses
-        # where the build directory is not ready yet.
+        # Build parses write the exported entries once and hash all profiles
+        # in one helper process.
         hash_lines = [
             line for line in makefile.splitlines()
             if line.startswith("RUNTIME_PROFILE_HASH :=")
         ]
-        self.assertIn(
-            "RUNTIME_PROFILE_HASH := $(word 2,$(_PROFILE_HASHES))", hash_lines
-        )
-        self.assertTrue(any(
-            "$(call profile_hash,NK_RUNTIME_PROFILE_ENTRIES," in line
-            for line in hash_lines
-        ))
+        self.assertEqual(hash_lines, ["RUNTIME_PROFILE_HASH := $(word 2,$(_PROFILE_HASHES))"])
         self.assertIn(
             "$(file >$(BUILD_DIR)/.runtime-profile-entries,$(NK_RUNTIME_PROFILE_ENTRIES))",
             makefile,
@@ -981,8 +1008,13 @@ class GenericRuntimeCarriesNoTitleAddress(unittest.TestCase):
         self.assertIn("TITLE_MANIFEST=<path>", rule)
         # The game-input-free selftests must not be dragged into that requirement.
         self.assertIn("GENERIC_TITLE_CONFIG_HEADER", makefile)
-        for target in ("hle-thread-selftest-build:", "$(PSP_ORACLE_SMOKE_EXE):"):
-            recipe = makefile.split(target, 1)[1].split("\n\n", 1)[0]
+        # The thread selftest compiles and links with HLE_THREAD_SELFTEST_CFLAGS (#4169).
+        thread_flags = makefile.split("\nHLE_THREAD_SELFTEST_CFLAGS =", 1)[1].split("\n\n", 1)[0]
+        thread_link = makefile.split("\nHLE_THREAD_SELFTEST_LINK =", 1)[1].split("\n", 1)[0]
+        self.assertIn("$(HLE_THREAD_SELFTEST_CFLAGS)", thread_link)
+        for target, recipe in (("hle-thread-selftest-build", thread_flags),
+                               ("$(PSP_ORACLE_SMOKE_EXE)",
+                                makefile.split("$(PSP_ORACLE_SMOKE_EXE):", 1)[1].split("\n\n", 1)[0])):
             self.assertIn("$(GENERIC_TITLE_CONFIG_DIR)", recipe,
                           f"{target} must build against a title-neutral configuration")
 

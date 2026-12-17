@@ -31,8 +31,10 @@ remedy, never a silent pass.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -42,12 +44,14 @@ import struct
 import subprocess
 import sys
 import sysconfig
+import tarfile
 import tempfile
 import time
 from types import SimpleNamespace
-from typing import ClassVar
+from typing import Callable, ClassVar, Generic, Iterator, Mapping, ParamSpec, TypeVar
 import unittest
 from unittest.mock import patch
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -61,6 +65,7 @@ import scratch_dir  # noqa: E402
 from test_build_truth import _class_scratch_build_root  # noqa: E402
 from test_nk_core import launcher_c_source, launcher_english_catalog  # noqa: E402
 from nk_core import package_cache  # noqa: E402
+from nk_core import prereq_fetcher  # noqa: E402
 from nk_core import report_bundle  # noqa: E402
 import prxload  # noqa: E402
 from import_fixtures import BASE_VADDR, _elf  # noqa: E402
@@ -118,6 +123,105 @@ HOMEBREW_FIXTURE = ROOT / "tests" / "fixtures" / "pspdev_phase5"
 # tests/fixtures/homebrew_view/Makefile: it opens its own files by relative path.
 HOMEBREW_VIEW_FIXTURE = ROOT / "tests" / "fixtures" / "homebrew_view"
 HOMEBREW_SOURCES = ("main.c", "Makefile")
+
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+_E = TypeVar("_E", bound=BaseException)
+
+# Every step a test in this file takes has one of three outcomes, so a skip can never stand
+# in for the result a test asserts (unittest reports a SkipTest that reaches it as a
+# skipped case, which exits 0):
+#   prerequisite  checked before the scenario starts; a host without it is a named SKIP;
+#   must proceed  assert_proceeds: a SkipTest from the step fails the case;
+#   must refuse   assert_refuses: only the named exception (and message) passes; a SkipTest,
+#                 another exception or no exception fails the case.
+
+
+def assert_proceeds(case: unittest.TestCase, call: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs) -> _T:
+    """call(*args, **kwargs), a step the test needs to go on: a SkipTest from it fails the case."""
+    try:
+        return call(*args, **kwargs)
+    except unittest.SkipTest as skipped:
+        case.fail(f"{getattr(call, '__name__', call)} was skipped where it must go on: {skipped}")
+
+
+class Refusal(Generic[_E]):
+    """The exception an assert_refuses block raised, once it has passed."""
+
+    _exception: _E | None = None
+
+    @property
+    def exception(self) -> _E:
+        assert self._exception is not None, "read only after the assert_refuses block"
+        return self._exception
+
+
+@contextlib.contextmanager
+def assert_refuses(case: unittest.TestCase, expected: type[_E], pattern: str | None = None,
+                   msg: str | None = None) -> Iterator[Refusal[_E]]:
+    """A step that must refuse with expected (whose text pattern matches, when given).
+
+    unittest's assertRaises lets a SkipTest through, which skips the case, and a skip turned
+    into an AssertionError elsewhere could match an expected AssertionError's text. Here a
+    SkipTest is a failure of its own unless expected is itself a SkipTest.
+    """
+    refusal: Refusal[_E] = Refusal()
+    note = f" ({msg})" if msg else ""
+    try:
+        yield refusal
+    except BaseException as raised:
+        if isinstance(raised, unittest.SkipTest) and not issubclass(expected, unittest.SkipTest):
+            case.fail(f"skipped where it must refuse with {expected.__name__}: {raised}{note}")
+        if not isinstance(raised, expected):
+            raise
+        if pattern is not None and not re.search(pattern, str(raised)):
+            case.fail(f'{expected.__name__} raised, but "{pattern}" does not match "{raised}"{note}')
+        refusal._exception = raised
+        return
+    case.fail(f"{expected.__name__} not raised{note}")
+
+
+#: The tools TestPlayerPackageRoute.skip_if_toolchain_unavailable needs on PATH before a route.
+ROUTE_TOOLS = ("mingw32-make", "gcc", "pwsh", "git")
+
+
+def route_tools() -> tuple[str, ...]:
+    """ROUTE_TOOLS and the interpreter Make's own discovery runs ($(PYTHON), python by default)."""
+    return (*ROUTE_TOOLS, os.environ.get("PYTHON") or "python")
+#: The MSYS2 UCRT64 SDL3 files discover_sdl3_provider reads (tools/nk_doctor_checks.py).
+SDL3_PROVIDER_FILES = ("include/SDL3/SDL.h", "include/SDL3/SDL_version.h",
+                       "lib/libSDL3.dll.a", "bin/SDL3.dll")
+
+
+def real_sdl3_provider_prerequisites() -> tuple[Path | None, list[str]]:
+    """The UCRT64 prefix and every missing prerequisite of the real-provider probe fixture.
+
+    What that scenario runs or copies: skip_if_toolchain_unavailable's route_tools(), which
+    include the $(PYTHON) Make's parse runs; Make's "$(CC) --version" (its uname and
+    pkg-config calls are optional and only read); the MSYS2 UCRT64 gcc PATH selects; and
+    the SDL3 files and gcc.exe it copies from that prefix.
+    """
+    missing = [name for name in route_tools() if not shutil.which(name)]
+    gcc = shutil.which("gcc")
+    installed = Path(gcc).resolve().parent.parent if gcc else None
+    if installed is None or installed.name.lower() != "ucrt64":
+        missing.append("an MSYS2 UCRT64 gcc first on PATH")
+        return None, missing
+    missing += [f"ucrt64/{relative}" for relative in (*SDL3_PROVIDER_FILES, "bin/gcc.exe")
+                if not (installed / relative).is_file()]
+    return installed, missing
+
+
+def real_sdl3_provider_skip_reason(missing: list[str]) -> str:
+    """The SKIP reason for a host without the real-provider fixture's prerequisites.
+
+    WINDOWS_ONLY, as for the route itself (skip_if_toolchain_unavailable): the fixture is an
+    MSYS2 UCRT64 provider, which only a Windows host has. Not TOOLCHAIN_MISSING, which says a
+    test found no C compiler: hosted python_tools (Linux, gcc on PATH) fails on any such skip
+    (tools/ci_test_shards.py SKIP_REASON_PREFIXES).
+    """
+    return "WINDOWS_ONLY: the real SDL3 provider probe needs " + ", ".join(missing)
 
 
 def prebuilt_homebrew_eboot(source_dir: Path, out_dir: Path) -> Path | None:
@@ -224,6 +328,97 @@ def build_homebrew_eboot(out_dir: Path, source_dir: Path = HOMEBREW_FIXTURE) -> 
     return eboot
 
 
+#: A release ZIP's prereqs/ folder, staged by the release's own command
+#: (``python -m tools.nk_core.prereq_fetcher --bundle-dest``, docs/PREVIEW_RELEASE.md), for the
+#: route that builds a title with nothing but that folder's tools (#3458). Hosted CI's Windows
+#: homebrew part stages one on full-matrix events. Unset, the route is NOT_RUN; with
+#: NK_RELEASE_PREREQS_REQUIRED=1 it fails instead.
+RELEASE_PREREQS = "NK_RELEASE_PREREQS_DIR"
+RELEASE_PREREQS_REQUIRED = "NK_RELEASE_PREREQS_REQUIRED"
+#: Programs a PATH entry outside the bundle must not hold: the build would run them in place
+#: of the bundle's own, and pwsh in place of the Windows PowerShell 5.1 a user has.
+OUTSIDE_TOOLCHAIN_PROGRAMS = ("gcc.exe", "mingw32-make.exe", "make.exe", "python.exe", "python3.exe",
+                              "pwsh.exe")
+#: What a user's Windows session gives the player besides PATH and the profile folders. Nothing
+#: else from the runner (CC, VULKAN_SDK, MSYS*, PYTHON*, MAKEFLAGS, BUILD_ROOT) reaches the route.
+WINDOWS_SESSION_VARIABLES = ("SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "OS",
+                             "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "TEMP", "TMP",
+                             "LOCALAPPDATA", "APPDATA", "USERPROFILE", nk_powershell.CACHE_PATH_ENV)
+
+
+def windows_system_path() -> list[str]:
+    """The folders every Windows session has on PATH, Windows PowerShell 5.1's included."""
+    root = os.environ.get("SystemRoot", "C:\\Windows")
+    system32 = os.path.join(root, "System32")
+    return [system32, root, os.path.join(system32, "Wbem"),
+            os.path.join(system32, "WindowsPowerShell", "v1.0")]
+
+
+def release_layout_problems(release: Path, manifest: Path, path_value: str) -> list[str]:
+    """Why ``release``, an extracted Windows ZIP's top folder, would not build with its own prereqs/.
+
+    The player finds the CLI at bin/../source/tools/nk_cli.py and its bundle at bin/../prereqs
+    (package_builder_find_cli, package_builder_bundled_prerequisites_root), refuses a bundle the
+    source's pinned manifest does not describe, and runs Python and the compiler from it. A
+    toolchain elsewhere on PATH could stand in for a missing bundle program and hide the kind
+    of gap #3450 shipped. Each problem names its rule; an empty list is the layout a ZIP gives.
+    """
+    problems = [f"RELEASE_LAYOUT_MISSING: {relative}"
+                for relative in ("bin", "source/tools/nk_cli.py", "prereqs/installed.json")
+                if not (release / relative).exists()]
+    if problems:
+        return problems
+    prereqs = release / "prereqs"
+    try:
+        prereq_fetcher.verify_bundle(manifest, prereqs)
+    except prereq_fetcher.PrerequisiteFetchError as error:
+        problems.append(str(error))
+    problems.extend(f"RELEASE_BUNDLE_PROGRAM_MISSING: prereqs/{program}"
+                    for program in prereq_fetcher.BUNDLE_REQUIRED_FILES
+                    if not (prereqs / program).is_file())
+    bundle = prereqs.resolve()
+    for entry in filter(None, path_value.split(os.pathsep)):
+        folder = Path(entry)
+        if folder.resolve().is_relative_to(bundle):
+            continue
+        problems.extend(f"RELEASE_PATH_LEAK: {entry} holds {program}"
+                        for program in OUTSIDE_TOOLCHAIN_PROGRAMS if (folder / program).is_file())
+    return problems
+
+
+#: The runtime DLLs every Windows package carries from the toolchain, so the byte match below
+#: can never pass by comparing nothing.
+BUNDLE_MATCHED_DLLS = ("SDL3.dll", "libiconv-2.dll")
+
+
+def bundle_dll_mismatches(package: Path, toolchain_bin: Path) -> list[str]:
+    """Why ``package``'s DLLs are not the bytes of the bundle's UCRT64 bin (#3458 review R2).
+
+    Every DLL in the package that the bundle also carries, by case-insensitive name, must be
+    the bundle's bytes: the build's notice records guard only some of them, and the SDL3_ttf
+    closure that ``nk_cli._stage_runtime_assets`` stages afterwards searches
+    ``stage_runtime_dlls.default_search_dirs``, which keeps a system MSYS2 as a fallback.
+    Each problem names its rule; an empty list means every such DLL, the ones in
+    ``BUNDLE_MATCHED_DLLS`` among them, came from the bundle.
+    """
+    carried = {path.name.casefold(): path for path in toolchain_bin.iterdir()
+               if path.is_file() and path.suffix.casefold() == ".dll"}
+    problems = []
+    matched = set()
+    for path in sorted(package.rglob("*")):
+        if not path.is_file() or path.suffix.casefold() != ".dll":
+            continue
+        source = carried.get(path.name.casefold())
+        if source is None:
+            continue
+        matched.add(path.name.casefold())
+        if path.read_bytes() != source.read_bytes():
+            problems.append(f"PACKAGE_DLL_NOT_BUNDLE_BYTES: {path.relative_to(package).as_posix()}")
+    problems.extend(f"PACKAGE_DLL_NOT_COMPARED: {name}" for name in BUNDLE_MATCHED_DLLS
+                    if name.casefold() not in matched)
+    return problems
+
+
 def synthetic_manifest() -> dict:
     """The hand-written title manifest this route binds the imported disc to.
 
@@ -296,6 +491,40 @@ def synthetic_required_module() -> bytes:
         BASE_VADDR,
         extra_sections=[(b".text", BASE_VADDR + 64, 8)],
     ))
+
+
+def write_failing_prepare_cli(
+    root: Path,
+    *,
+    stage: str = "compile",
+    exit_code: int = 7,
+    message: str = "Synthetic build failure for --prepare exit-4 test.",
+) -> Path:
+    """Create a synthetic NK_INSTALL_ROOT whose tools/nk_cli.py fails a build-package call.
+
+    Used by test_prepare_build_failure_stops_with_code_4 (#3299) so the test causes its own
+    build failure instead of depending on the TEST00007 fixture failing preflight.
+    """
+    cli = root / "tools" / "nk_cli.py"
+    cli.parent.mkdir(parents=True, exist_ok=True)
+    script = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "progress = None\n"
+        "for index, token in enumerate(args):\n"
+        "    if token == '--progress-json' and index + 1 < len(args):\n"
+        "        progress = Path(args[index + 1])\n"
+        "if progress is not None:\n"
+        "    progress.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    with progress.open('a', encoding='utf-8') as handle:\n"
+        f"        handle.write(json.dumps({{'stage': {stage!r}, 'status': 'START', 'message': 'Starting synthetic compile'}}) + '\\n')\n"
+        f"        handle.write(json.dumps({{'stage': {stage!r}, 'status': 'FAIL', 'message': {message!r}}}) + '\\n')\n"
+        f"sys.stderr.write({message!r} + '\\n')\n"
+        f"sys.exit({exit_code!r})\n"
+    )
+    cli.write_text(script, encoding="utf-8")
+    return root
 
 
 class TestPackageRuntimeDependencies(unittest.TestCase):
@@ -396,6 +625,45 @@ class TestPackageRuntimeDependencies(unittest.TestCase):
             self.assertEqual((package / "libiconv-2.dll").read_bytes(), iconv.read_bytes())
             self.assertEqual((package / "vulkan-1.dll").read_bytes(), vulkan.read_bytes())
 
+    def test_runtime_package_prefers_vulkan_loader_over_one_beside_explicit_sdl(self):
+        with tempfile.TemporaryDirectory(prefix="nk-loader-") as temporary:
+            root = Path(temporary)
+            sdl = root / "Separate SDL" / "bin"
+            sdk = root / "Downloaded Tools" / "ucrt64"
+            other = root / "Alternate SDK"
+            for directory in (sdl, sdk / "bin", other / "Bin"):
+                directory.mkdir(parents=True)
+                (directory / "libiconv-2.dll").write_bytes(b"other iconv")
+            (sdl / "SDL3.dll").write_bytes(b"chosen SDL")
+            (sdl / "libiconv-2.dll").write_bytes(b"SDL iconv")
+            (sdl / "vulkan-1.dll").write_bytes(b"SDL loader")
+            (sdk / "bin" / "vulkan-1.dll").write_bytes(b"SDK loader")
+            (other / "Bin" / "vulkan-1.dll").write_bytes(b"alternate loader")
+            for case, primary, alternate, expected in (
+                ("pinned", str(sdk), str(other), b"SDK loader"),
+                ("alternate", str(root / "missing"), str(other), b"alternate loader"),
+                ("fallback", "", "", b"SDL loader"),
+                ("existing", str(sdk), str(other), b"already packaged"),
+            ):
+                with self.subTest(case=case):
+                    package = root / case
+                    package.mkdir()
+                    if case == "existing":
+                        (package / "vulkan-1.dll").write_bytes(b"already packaged")
+                    with (
+                        patch.dict(os.environ, {
+                            "SDL3_DLL": str(sdl / "SDL3.dll"), "SDL3_DIR": "", "SDL3_PATH": "",
+                            "VULKAN_SDK": primary, "VK_SDK_PATH": alternate,
+                        }),
+                        patch("nk_cli._windows_host", return_value=True),
+                        patch("nk_cli._linux_host", return_value=False),
+                        patch("nk_cli._runtime_dll_stager"),
+                    ):
+                        nk_cli._stage_runtime_assets(package)
+                    self.assertEqual((package / "vulkan-1.dll").read_bytes(), expected)
+                    self.assertEqual((package / "SDL3.dll").read_bytes(), b"chosen SDL")
+                    self.assertEqual((package / "libiconv-2.dll").read_bytes(), b"SDL iconv")
+
     def test_runtime_package_fails_closed_without_vulkan_loader(self):
         with tempfile.TemporaryDirectory(prefix="nk-vulkan-package-") as temporary:
             root = Path(temporary)
@@ -409,11 +677,11 @@ class TestPackageRuntimeDependencies(unittest.TestCase):
             package = root / "package"
             package.mkdir()
             with patch.dict(os.environ, {
-                "SDL3_DIR": str(provider), "SDL3_DLL": "",
-                "VULKAN_SDK": str(root / "missing-sdk"),
+                "SDL3_DIR": str(provider), "SDL3_DLL": "", "SDL3_PATH": "",
+                "VULKAN_SDK": str(root / "missing-sdk"), "VK_SDK_PATH": "",
             }):
                 with patch("nk_cli._windows_host", return_value=True), patch("nk_cli.shutil.which", return_value=None):
-                    with self.assertRaisesRegex(nk_cli.PackageBuildError, "vulkan-1.dll"):
+                    with assert_refuses(self, nk_cli.PackageBuildError, "vulkan-1.dll"):
                         nk_cli._stage_runtime_assets(package)
 
     @unittest.skipUnless(os.name == "nt", "Windows UCRT path precedence")
@@ -460,6 +728,36 @@ class TestPackageRuntimeDependencies(unittest.TestCase):
                 with patch("nk_cli.sys.executable", str(interpreter)):
                     path = nk_cli._runtime_build_environment()["PATH"].split(os.pathsep)
             self.assertEqual(path[:2], [str(toolchain_bin), str(python_bin)])
+
+    def test_failing_prepare_cli_emits_compile_failure_and_nonzero_exit(self):
+        with tempfile.TemporaryDirectory(prefix="nk-failing-prepare-cli-") as temporary:
+            root = Path(temporary)
+            install_root = write_failing_prepare_cli(root / "install")
+            progress = root / "logs" / "build_TEST00007_progress.jsonl"
+            log_file = root / "logs" / "build_TEST00007.log"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(install_root / "tools" / "nk_cli.py"),
+                    "build-package",
+                    "TEST00007",
+                    "--progress-json",
+                    str(progress),
+                    "--log-file",
+                    str(log_file),
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(completed.returncode, 7)
+            events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(
+                [(event["stage"], event["status"]) for event in events],
+                [("compile", "START"), ("compile", "FAIL")],
+            )
+            self.assertIn("Synthetic build failure", events[-1]["message"])
 
 
 def tracked_status() -> str:
@@ -558,36 +856,36 @@ class TestHomebrewPrebuilt(unittest.TestCase):
             return build_homebrew_eboot(self.root / "out")
 
     def test_checked_program_is_used_without_pspdev(self) -> None:
-        eboot = self.build({HOMEBREW_PREBUILT: str(self.prebuilt), HOMEBREW_REQUIRED: "1"})
+        eboot = assert_proceeds(self, self.build, {HOMEBREW_PREBUILT: str(self.prebuilt), HOMEBREW_REQUIRED: "1"})
         self.assertEqual(eboot.read_bytes(), b"\x00PBP built from the fixture")
 
     def test_required_run_fails_on_a_missing_folder(self) -> None:
-        with self.assertRaisesRegex(AssertionError, "cannot be read"):
+        with assert_refuses(self, AssertionError, "cannot be read"):
             self.build({HOMEBREW_PREBUILT: str(self.root / "absent"), HOMEBREW_REQUIRED: "1"})
 
     def test_missing_folder_fails_even_when_not_required(self) -> None:
-        with self.assertRaisesRegex(AssertionError, "cannot be read"):
+        with assert_refuses(self, AssertionError, "cannot be read"):
             self.build({HOMEBREW_PREBUILT: str(self.root / "absent")})
 
     def test_changed_program_fails(self) -> None:
         (self.prebuilt / HOMEBREW_FIXTURE.name / "EBOOT.PBP").write_bytes(b"other bytes")
-        with self.assertRaisesRegex(AssertionError, "does not match SHA256SUMS"):
+        with assert_refuses(self, AssertionError, "does not match SHA256SUMS"):
             self.build({HOMEBREW_PREBUILT: str(self.prebuilt), HOMEBREW_REQUIRED: "1"})
 
     def test_program_built_from_other_source_fails(self) -> None:
         (self.prebuilt / HOMEBREW_FIXTURE.name / "main.c").write_text("int main(void){}\n")
         self.write_sums()
-        with self.assertRaisesRegex(AssertionError, "is not this checkout's"):
+        with assert_refuses(self, AssertionError, "is not this checkout's"):
             self.build({HOMEBREW_PREBUILT: str(self.prebuilt), HOMEBREW_REQUIRED: "1"})
 
     def test_required_run_without_prebuilt_or_pspdev_fails(self) -> None:
         with patch("test_profile_zero_e2e._pspdev_backend", return_value=None):
-            with self.assertRaisesRegex(AssertionError, "the build did not run"):
+            with assert_refuses(self, AssertionError, "the build did not run"):
                 self.build({HOMEBREW_REQUIRED: "1"})
 
     def test_local_run_without_prebuilt_or_pspdev_skips(self) -> None:
         with patch("test_profile_zero_e2e._pspdev_backend", return_value=None):
-            with self.assertRaises(unittest.SkipTest):
+            with assert_refuses(self, unittest.SkipTest):
                 self.build({})
 
     def _route_toolchain(self, environment: dict[str, str]) -> None:
@@ -599,11 +897,11 @@ class TestHomebrewPrebuilt(unittest.TestCase):
             route.require_homebrew_toolchain()
 
     def test_required_route_fails_when_its_toolchain_is_missing(self) -> None:
-        with self.assertRaisesRegex(AssertionError, "the route cannot run: WINDOWS_ONLY"):
+        with assert_refuses(self, AssertionError, "the route cannot run: WINDOWS_ONLY"):
             self._route_toolchain({HOMEBREW_REQUIRED: "1"})
 
     def test_local_route_skips_when_its_toolchain_is_missing(self) -> None:
-        with self.assertRaises(unittest.SkipTest):
+        with assert_refuses(self, unittest.SkipTest):
             self._route_toolchain({HOMEBREW_REQUIRED: "0"})
 
 
@@ -632,16 +930,305 @@ class TestRouteToolchainProbe(unittest.TestCase):
             route.skip_if_toolchain_unavailable()
 
     def test_player_build_failure_fails_the_route(self) -> None:
-        with self.assertRaisesRegex(AssertionError, r"^the player package route needs nakagawa_player; "
+        with assert_refuses(self, AssertionError, r"^the player package route needs nakagawa_player; "
                                                     r"build failed \(exit 2\):\nplayer\.c:1: error"):
-            try:
-                self._probe("player.c:1: error: expected ';'")
-            except unittest.SkipTest as skipped:
-                self.fail(f"a player that does not build was reported as SKIP: {skipped}")
+            self._probe("player.c:1: error: expected ';'")
 
     def test_missing_sdl3_still_skips(self) -> None:
-        with self.assertRaisesRegex(unittest.SkipTest, "SDL3 dependency is missing"):
+        with assert_refuses(self, unittest.SkipTest, "SDL3 dependency is missing"):
             self._probe("error: the SDL3 dependency is missing; install it")
+
+    def _built_route(self, binary_dir: Path) -> "TestPlayerPackageRoute":
+        """A bare route whose three binaries already exist in binary_dir, so only the probe runs."""
+        route = TestPlayerPackageRoute("test_homebrew_finds_its_own_files_in_its_memory_stick_folder")
+        route.player, route.harness, route.validator = (
+            binary_dir / "nakagawa_player", binary_dir / "test_package_builder",
+            binary_dir / "test_player_state")
+        for binary in (route.player, route.harness, route.validator):
+            binary.write_bytes(b"built")
+        return route
+
+    def test_the_sdl3_probe_is_asked_on_every_call(self) -> None:
+        """#4093 review: a probe's answer, pass or SKIP, is never reused by a later test."""
+        scratch = tempfile.TemporaryDirectory(prefix="nk-route-probe-")
+        self.addCleanup(scratch.cleanup)
+        binary_dir = Path(scratch.name)
+        route = self._built_route(binary_dir)
+        answers = iter([0, 0, 2, 0])
+        asked: list[int] = []
+
+        def make(command, **_kwargs):
+            self.assertIn("sdl3-check", command, "the binaries exist, so only the probe runs")
+            code = next(answers)
+            asked.append(code)
+            return subprocess.CompletedProcess(
+                command, code, "", "" if code == 0 else "the SDL3 dependency is missing")
+
+        with patch.object(TestPlayerPackageRoute, "binary_dir", binary_dir, create=True), \
+                patch("shutil.which", return_value="tool"), patch("subprocess.run", side_effect=make):
+            assert_proceeds(self, route.skip_if_toolchain_unavailable)
+            assert_proceeds(self, route.skip_if_toolchain_unavailable)
+            with assert_refuses(self, unittest.SkipTest, msg="a pass was reused after the host changed"):
+                route.skip_if_toolchain_unavailable()
+            assert_proceeds(self, route.skip_if_toolchain_unavailable)
+        self.assertEqual(asked, [0, 0, 2, 0])
+
+    def test_a_linux_host_with_gcc_skips_the_real_provider_as_windows_only(self) -> None:
+        """#4208: hosted python_tools (Linux, gcc on PATH) fails on a TOOLCHAIN_MISSING skip.
+
+        Runs the real-provider test itself, as unittest -v does in a hosted shard, on a host
+        whose PATH holds only gcc (as on a Linux runner), and gives that run's own output to
+        the gate's parser (tools/ci_test_shards.py skip_prefix_summary): the test must skip,
+        and its skip must count as WINDOWS_ONLY, not as a missing compiler, whichever
+        statement in it raises the skip.
+        """
+        import ci_test_shards
+
+        def which(name, *_args, **_kwargs):
+            return "/usr/bin/gcc" if name == "gcc" else None
+
+        fixture = TestRouteToolchainProbe("test_a_compiler_moved_aside_behind_the_same_path_is_noticed")
+        output = io.StringIO()
+        with patch("shutil.which", side_effect=which):
+            result = unittest.TextTestRunner(stream=output, verbosity=2).run(fixture)
+        self.assertEqual((result.testsRun, len(result.skipped), result.failures, result.errors),
+                         (1, 1, [], []), output.getvalue())
+        summary = ci_test_shards.skip_prefix_summary(output.getvalue())
+        self.assertTrue(summary.endswith(" TOOLCHAIN_MISSING=0"), summary)
+        self.assertIn("WINDOWS_ONLY=1", summary)
+
+    def test_a_compiler_moved_aside_behind_the_same_path_is_noticed(self) -> None:
+        """#4093 review: the real `make sdl3-check` on a copied MSYS2 UCRT64 SDL3 provider.
+
+        The provider's own bin/ holds a gcc.exe ahead of the installed toolchain on PATH. With
+        it there, the route goes on. Moved aside, the same PATH selects the installed GCC,
+        which is not the provider's toolchain, and the route skips with the Makefile's
+        remedy; restored, it goes on again. A probe answer kept by the route would miss both
+        changes, since the three binaries exist and no other Make run follows.
+        """
+        installed, missing = real_sdl3_provider_prerequisites()
+        if missing:
+            self.skipTest(real_sdl3_provider_skip_reason(missing))
+        assert installed is not None
+        scratch = tempfile.TemporaryDirectory(prefix="nk-route-probe-")
+        self.addCleanup(scratch.cleanup)
+        provider = Path(scratch.name) / "ucrt64"
+        for relative in (*SDL3_PROVIDER_FILES, "bin/gcc.exe"):
+            (provider / relative).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(installed / relative, provider / relative)
+        binary_dir = Path(scratch.name) / "build"
+        binary_dir.mkdir()
+        route = self._built_route(binary_dir)
+        environment = {"PATH": str(provider / "bin") + os.pathsep + os.environ.get("PATH", ""),
+                       "SDL3_DIR": provider.as_posix()}
+        moved = provider / "gcc.exe.aside"
+        with patch.object(TestPlayerPackageRoute, "binary_dir", binary_dir, create=True), \
+                patch.dict(os.environ, environment):
+            assert_proceeds(self, route.skip_if_toolchain_unavailable)
+            (provider / "bin" / "gcc.exe").replace(moved)
+            with assert_refuses(self, unittest.SkipTest,
+                                        "SDL3 dependency is missing from the compiler's toolchain"):
+                route.skip_if_toolchain_unavailable()
+            moved.replace(provider / "bin" / "gcc.exe")
+            assert_proceeds(self, route.skip_if_toolchain_unavailable)
+
+
+class TestReleaseLayoutRules(unittest.TestCase):
+    """Each rule release_layout_problems holds a release folder to, on a synthetic bundle (#3458).
+
+    The bundle is staged by the release's own prereq_fetcher.stage_bundle from archives already
+    in its download cache, so nothing is downloaded; its programs are stand-ins and never run.
+    Each case breaks one rule of a layout that passes and checks that the problem names it.
+    """
+
+    PROGRAMS = ("ucrt64/bin/gcc.exe", "ucrt64/bin/mingw32-make.exe")
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory(prefix="nk-release-layout-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.manifest = self.write_manifest("pinned", self.PROGRAMS)
+        self.release = self.lay_out("release", self.manifest)
+        self.prereqs = self.release / "prereqs"
+
+    def write_manifest(self, name: str, programs: tuple[str, ...]) -> Path:
+        """A pinned manifest of two artifacts, a toolchain and a Python, cached under name/cache."""
+        base = self.root / name
+        cache = base / "cache"
+        toolchain = io.BytesIO()
+        with tarfile.open(fileobj=toolchain, mode="w:gz") as archive:
+            for member in programs:
+                data = f"synthetic {member}\n".encode()
+                info = tarfile.TarInfo(member)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        python = io.BytesIO()
+        with zipfile.ZipFile(python, "w") as archive:
+            archive.writestr("python.exe", b"synthetic python\n")
+        artifacts, sources = [], []
+        for item_id, subdir, kind, body in (("toolchain", "msys64", "tar.gz", toolchain.getvalue()),
+                                            ("python", "python", "zip", python.getvalue())):
+            filename = f"{item_id}.{kind}"
+            (cache / item_id).mkdir(parents=True)
+            (cache / item_id / filename).write_bytes(body)
+            source = f"{item_id} source\n".encode()
+            artifacts.append({
+                "id": item_id, "name": item_id, "version": "1.0", "url": f"https://repo.invalid/{filename}",
+                "allowed_hosts": ["repo.invalid"], "filename": filename, "size_bytes": len(body),
+                "sha256": hashlib.sha256(body).hexdigest(), "license": "MIT", "archive_format": kind,
+                "install_subdir": subdir, "source": f"{item_id}-src", "status": "ready",
+            })
+            sources.append({
+                "id": f"{item_id}-src", "name": f"{item_id}-src", "version": "1.0",
+                "url": f"https://repo.invalid/{item_id}.src.tar.gz", "allowed_hosts": ["repo.invalid"],
+                "filename": f"{item_id}.src.tar.gz", "size_bytes": len(source),
+                "sha256": hashlib.sha256(source).hexdigest(),
+            })
+        manifest = base / "prereq_manifest.json"
+        manifest.write_text(json.dumps({"schema_version": 1, "artifacts": artifacts, "sources": sources}),
+                            encoding="utf-8")
+        return manifest
+
+    def lay_out(self, name: str, manifest: Path) -> Path:
+        """A release folder as the ZIP extracts it: bin/, source/ with the CLI, the staged prereqs/."""
+        release = self.root / name
+        (release / "bin").mkdir(parents=True)
+        cli = release / "source" / "tools" / "nk_cli.py"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("# synthetic\n", encoding="utf-8")
+        prereq_fetcher.stage_bundle(manifest, release / "prereqs", manifest.parent / "cache", required_files=())
+        return release
+
+    @staticmethod
+    def bundle_path(release: Path) -> str:
+        """The PATH the Windows route gives the build: the bundle's UCRT64 bin and its Python."""
+        return os.pathsep.join([str(release / "prereqs" / "msys64" / "ucrt64" / "bin"),
+                                str(release / "prereqs" / "python")])
+
+    def problems(self, release: Path | None = None, manifest: Path | None = None,
+                 path_value: str | None = None) -> list[str]:
+        release = release or self.release
+        return release_layout_problems(release, manifest or self.manifest,
+                                       self.bundle_path(release) if path_value is None else path_value)
+
+    def test_a_layout_as_the_zip_extracts_passes(self) -> None:
+        self.assertEqual(self.problems(), [])
+
+    def test_prereqs_away_from_bin_is_refused(self) -> None:
+        self.prereqs.rename(self.release / "bin" / "prereqs")
+        self.assertEqual(self.problems(), ["RELEASE_LAYOUT_MISSING: prereqs/installed.json"])
+
+    def test_source_away_from_bin_is_refused(self) -> None:
+        (self.release / "source").rename(self.release / "src")
+        self.assertEqual(self.problems(), ["RELEASE_LAYOUT_MISSING: source/tools/nk_cli.py"])
+
+    def test_a_partly_extracted_bundle_is_refused(self) -> None:
+        (self.prereqs / "msys64" / "ucrt64" / "bin" / "mingw32-make.exe").unlink()
+        self.assertIn("BUNDLE_INVALID: msys64/ucrt64/bin/mingw32-make.exe is missing.", self.problems())
+
+    def test_a_bundle_staged_from_another_manifest_is_refused(self) -> None:
+        other = self.write_manifest("other", ("ucrt64/bin/gcc.exe", "ucrt64/bin/mingw32-make.exe",
+                                              "ucrt64/bin/ld.exe"))
+        self.assertEqual(self.problems(manifest=other),
+                         ["BUNDLE_INVALID: the bundle was staged from a different manifest."])
+
+    def test_a_bundle_without_a_program_build_package_runs_is_refused(self) -> None:
+        manifest = self.write_manifest("no-make", ("ucrt64/bin/gcc.exe",))
+        release = self.lay_out("release-no-make", manifest)
+        self.assertEqual(self.problems(release, manifest),
+                         ["RELEASE_BUNDLE_PROGRAM_MISSING: prereqs/msys64/ucrt64/bin/mingw32-make.exe"])
+
+    def test_a_toolchain_outside_the_bundle_on_path_is_refused(self) -> None:
+        outside = self.root / "msys64" / "ucrt64" / "bin"
+        outside.mkdir(parents=True)
+        (outside / "gcc.exe").write_bytes(b"another gcc\n")
+        self.assertEqual(self.problems(path_value=os.pathsep.join([self.bundle_path(self.release), str(outside)])),
+                         [f"RELEASE_PATH_LEAK: {outside} holds gcc.exe"])
+
+    def test_a_toolchain_inside_the_release_but_beside_prereqs_is_refused(self) -> None:
+        # The exemption is prereqs/ itself, not the release folder that holds it (#3458 review L2).
+        beside = self.release / "bin"
+        (beside / "gcc.exe").write_bytes(b"another gcc\n")
+        self.assertEqual(self.problems(path_value=os.pathsep.join([self.bundle_path(self.release), str(beside)])),
+                         [f"RELEASE_PATH_LEAK: {beside} holds gcc.exe"])
+
+
+class TestBundleRuntimeDlls(unittest.TestCase):
+    """A package's runtime DLLs are the bundle's bytes, not a system MSYS2's (#3458 review R2).
+
+    The route test compares a package the Windows route built with the staged bundle. These
+    cases check the comparison itself, and run the package build's own runtime staging step
+    (``nk_cli._stage_runtime_assets``) against a synthetic bundle and a synthetic system MSYS2
+    whose DLLs share names but not bytes, as on a runner or a developer's machine. The DLLs are
+    stand-ins and never load; their imports are given, not parsed.
+    """
+
+    PLACED = ("SDL3.dll", "libiconv-2.dll")
+    CLOSURE = ("SDL3_ttf.dll", "libfreetype-6.dll", "libpng16-16.dll", "zlib1.dll")
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory(prefix="nk-bundle-dlls-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.bundle = self.toolchain(self.root / "release" / "prereqs" / "msys64" / "ucrt64", "bundle")
+        self.system = self.toolchain(self.root / "msys64" / "ucrt64", "system")
+        self.package = self.root / "package"
+        self.package.mkdir()
+        # tools/copy_build_assets.ps1 places these from the toolchain on PATH, the bundle's.
+        for name in self.PLACED:
+            shutil.copyfile(self.bundle / "bin" / name, self.package / name)
+
+    def toolchain(self, root: Path, label: str) -> Path:
+        """A UCRT64 root package_notices.resolve_toolchain_root accepts, its DLLs marked with label."""
+        (root / "bin").mkdir(parents=True)
+        (root / "share" / "licenses").mkdir(parents=True)
+        (root / "bin" / "gcc.exe").write_bytes(f"synthetic {label} gcc\n".encode())
+        for name in (*self.PLACED, "vulkan-1.dll", *self.CLOSURE):
+            (root / "bin" / name).write_bytes(f"synthetic {label} {name}\n".encode())
+        return root
+
+    def stage(self) -> None:
+        """Run the package build's runtime staging step with the bundle's gcc first on PATH."""
+        stager = nk_cli._runtime_dll_stager()
+        real = stager.stage_runtime_dlls
+        closure = list(self.CLOSURE[1:])
+
+        def stage_runtime_dlls(*args, **kwargs):
+            return real(*args, imports_of=lambda path: closure if path.name == "SDL3_ttf.dll" else [], **kwargs)
+
+        gcc = str(self.bundle / "bin" / "gcc.exe")
+        unset = {name: "" for name in ("SDL3_DLL", "SDL3_DIR", "SDL3_PATH", "VULKAN_SDK", "VK_SDK_PATH",
+                                       "MSYS_PATH", "MINGW_PREFIX")}
+        with patch.dict(os.environ, unset), patch("nk_cli._windows_host", return_value=True), \
+                patch.object(nk_cli.shutil, "which", side_effect=lambda name, *_args, **_kwargs:
+                             gcc if name == "gcc" else None), \
+                patch.object(stager, "DEFAULT_TOOLCHAIN_BIN", self.system / "bin"), \
+                patch.object(stager, "stage_runtime_dlls", stage_runtime_dlls):
+            nk_cli._stage_runtime_assets(self.package)
+
+    def test_the_font_closure_comes_from_the_bundle_ahead_of_a_system_msys2(self) -> None:
+        self.stage()
+        for name in ("vulkan-1.dll", *self.CLOSURE):
+            self.assertTrue((self.package / name).is_file(), name)
+        self.assertEqual(bundle_dll_mismatches(self.package, self.bundle / "bin"), [])
+
+    def test_a_closure_dll_from_a_system_msys2_is_named(self) -> None:
+        self.stage()
+        shutil.copyfile(self.system / "bin" / "libpng16-16.dll", self.package / "libpng16-16.dll")
+        self.assertEqual(bundle_dll_mismatches(self.package, self.bundle / "bin"),
+                         ["PACKAGE_DLL_NOT_BUNDLE_BYTES: libpng16-16.dll"])
+
+    def test_names_match_without_case(self) -> None:
+        (self.package / "libiconv-2.dll").rename(self.package / "LIBICONV-2.DLL")
+        self.assertEqual(bundle_dll_mismatches(self.package, self.bundle / "bin"), [])
+        (self.package / "LIBICONV-2.DLL").write_bytes(b"another libiconv\n")
+        self.assertEqual(bundle_dll_mismatches(self.package, self.bundle / "bin"),
+                         ["PACKAGE_DLL_NOT_BUNDLE_BYTES: LIBICONV-2.DLL"])
+
+    def test_a_package_without_the_toolchain_runtime_compares_nothing_and_fails(self) -> None:
+        (self.package / "SDL3.dll").unlink()
+        self.assertEqual(bundle_dll_mismatches(self.package, self.bundle / "bin"),
+                         ["PACKAGE_DLL_NOT_COMPARED: SDL3.dll"])
 
 
 class TestReleaseDocumentation(unittest.TestCase):
@@ -662,7 +1249,7 @@ class TestReleaseDocumentation(unittest.TestCase):
         # row for any other game says where those games stand today and cites #308 itself.
         other_games = [line for line in readme.splitlines() if line.startswith("| Any other PSP game |")]
         self.assertEqual(len(other_games), 1, "README.md needs exactly one 'Any other PSP game' row")
-        self.assertIn("names anything that isn't supported", other_games[0])
+        self.assertIn("usually names what stops it", other_games[0])
         self.assertIn("Most are untested or have had only a first launch with no input", other_games[0])
         self.assertIn("/issues/308)", other_games[0])
         self.assertNotIn("in the works", readme.lower())
@@ -739,7 +1326,7 @@ class TestSourceMediaIdentity(unittest.TestCase):
     def test_required_module_without_name_has_named_package_error(self):
         manifest = {"modules": [{"role": "guest-prx", "required": True}]}
         with patch.object(nk_cli, "_hash_iso_member", return_value="1" * 64):
-            with self.assertRaisesRegex(
+            with assert_refuses(self,
                 nk_cli.PackageBuildError,
                 "required guest-prx manifest record is missing its name",
             ):
@@ -753,7 +1340,7 @@ class TestSourceMediaIdentity(unittest.TestCase):
             "guest_path": "disc0:/PSP_GAME//USRDIR/fixture.prx",
         }]}
         with patch.object(nk_cli, "_hash_iso_member", return_value="1" * 64):
-            with self.assertRaisesRegex(
+            with assert_refuses(self,
                 nk_cli.PackageBuildError, "Guest module path contains an empty component"
             ):
                 nk_cli._source_media_identity(
@@ -778,7 +1365,7 @@ class TestPackageDiskSpace(unittest.TestCase):
                 nk_cli.shutil, "disk_usage", return_value=SimpleNamespace(free=7)
             ):
                 with patch.object(nk_cli, "_same_volume", return_value=False):
-                    with self.assertRaises(nk_cli.PackageBuildError) as raised:
+                    with assert_refuses(self, nk_cli.PackageBuildError) as raised:
                         nk_cli._require_package_staging_space(package, destination)
 
             self.assertEqual(
@@ -806,7 +1393,7 @@ class TestPackageDiskSpace(unittest.TestCase):
                     with patch.object(
                         nk_cli.shutil, "disk_usage", return_value=SimpleNamespace(free=3)
                     ):
-                        with self.assertRaises(nk_cli.PackageBuildError) as raised:
+                        with assert_refuses(self, nk_cli.PackageBuildError) as raised:
                             nk_cli._copy_package_tree_with_space_diagnostics(
                                 package, staging, destination, needed_bytes=5
                             )
@@ -864,8 +1451,162 @@ def build_failure_report(
     return "\n".join(parts)
 
 
+def route_make_jobs(environment: Mapping[str, str] | None = None) -> int:
+    """Make jobs for the class's player build: the package route's own job count (#4032).
+
+    The player, validator and harness objects are independent compiles, as the package
+    route's own `make compile` treats them; a serial Make spent four minutes of the
+    module's time there. The count is the planner's sizing (at most its balanced cap, within
+    the CPUs and the free memory), at ROUTE_MAKE_JOB_BYTES a job: these are the runtime's
+    and the player's own sources, not a title's generated units. A machine that runs
+    several builds at once names each one's share of the CPUs in NK_BUILD_JOBS; a positive
+    whole number there lowers the count to it, and any other value leaves the planner's.
+    """
+    import title_codegen_plan
+
+    env = os.environ if environment is None else environment
+    jobs, _reason = title_codegen_plan.package_build_jobs(
+        cpu_count=os.process_cpu_count(),
+        available_bytes=title_codegen_plan.available_physical_memory(),
+        job_bytes=ROUTE_MAKE_JOB_BYTES,
+    )
+    share = env.get(ROUTE_MAKE_JOBS_SHARE_ENV, "").strip()
+    if share.isdigit() and int(share) > 0:
+        return min(int(jobs), int(share))
+    return int(jobs)
+
+
+#: The CPU share a machine-wide build lock gives each build it runs (a job count).
+ROUTE_MAKE_JOBS_SHARE_ENV = "NK_BUILD_JOBS"
+
+
+#: Memory allowed one compile of the player build: a runtime or player source, not a title's
+#: generated unit (title_codegen_plan.compile_job_bytes budgets those).
+ROUTE_MAKE_JOB_BYTES = 512 * 1024**2
+
+
+def copy_cached_objects(source_root: Path, destination_root: Path) -> None:
+    """Copy each object of one object cache into another under the same key (#4032).
+
+    An object's key names its compiler, its exact compile command and its preprocessed
+    input (package_cache.object_cache_key), so a copied object is found only by a compile
+    of the same input with the same flags and compiler; a changed input compiles afresh.
+    """
+    for entry in package_cache.ObjectCache(source_root).entries():
+        copied = destination_root / entry.parent.name / entry.name
+        if not copied.exists():
+            copied.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(entry, copied)
+
+
+class TestObjectCacheSeed(unittest.TestCase):
+    """#4032: a seeded object cache never hands a build an object compiled from other inputs."""
+
+    COMMAND = "gcc -O0 -Isrc/rt -c src/rt/hle.c -o /b/x/hle.o"
+
+    def key(self, line: str = COMMAND, *, preprocessed: bytes = b"int x;\n",
+            compiler: str = "gcc.exe:1") -> str:
+        command = package_cache.parse_compile_command(line)
+        assert command is not None
+        return str(package_cache.object_cache_key(
+            command, compiler_identity_text=compiler, build_dir="/b", preprocessed=preprocessed,
+        ))
+
+    def test_a_seeded_object_is_reused_only_for_the_inputs_it_was_compiled_from(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch_root = Path(scratch)
+            compiled = scratch_root / "hle.o"
+            compiled.write_bytes(b"object compiled from int x at -O0")
+            first = package_cache.ObjectCache(package_cache.object_cache_root(scratch_root / "first"))
+            self.assertTrue(first.store(self.key(), compiled))
+
+            snapshot = scratch_root / "object-snapshot"
+            copy_cached_objects(first.root, snapshot)
+            seeded = package_cache.ObjectCache(package_cache.object_cache_root(scratch_root / "seeded"))
+            copy_cached_objects(snapshot, seeded.root)
+
+            fetched = scratch_root / "fetched.o"
+            self.assertTrue(seeded.fetch(self.key(), fetched), "the same compile reuses the seed")
+            self.assertEqual(fetched.read_bytes(), compiled.read_bytes())
+            changed = {
+                "source": self.key(preprocessed=b"int y;\n"),
+                "flags": self.key(self.COMMAND.replace("-O0", "-O2")),
+                "compiler": self.key(compiler="gcc.exe:2"),
+            }
+            for what, key in changed.items():
+                with self.subTest(changed=what):
+                    self.assertNotEqual(key, self.key())
+                    fetched.unlink(missing_ok=True)
+                    self.assertFalse(seeded.fetch(key, fetched),
+                                     f"a stale seed was reused after its {what} changed")
+                    self.assertFalse(fetched.exists())
+
+    def test_a_real_compile_s_key_follows_its_header_contents_and_flags(self):
+        """The key the planner gives an object (CompiledObjectReuse._key), with the host's GCC.
+
+        A header is read only by the compiler, so only the preprocessed input can carry it: an
+        edit to an included header, or to one found through CPATH, gives another key, and so
+        does a changed flag; the same inputs give the same key.
+        """
+        gcc = shutil.which("gcc")
+        if gcc is None:
+            self.skipTest("TOOLCHAIN_MISSING: needs a gcc on PATH to preprocess a real compile")
+        identity = package_cache.object_compiler_identity("gcc")
+        self.assertIsNotNone(identity)
+        assert identity is not None
+        with tempfile.TemporaryDirectory() as scratch:
+            work = Path(scratch)
+            (work / "include").mkdir()
+            (work / "cpath").mkdir()
+            (work / "unit.c").write_text(
+                '#include "shown.h"\n#include <found.h>\nint value(void) { return SHOWN + FOUND; }\n',
+                encoding="utf-8")
+            (work / "include" / "shown.h").write_text("#define SHOWN 1\n", encoding="utf-8")
+            (work / "cpath" / "found.h").write_text("#define FOUND 1\n", encoding="utf-8")
+            environment = {**os.environ, "CPATH": str(work / "cpath")}
+
+            def key(flags: str = "-O2") -> str:
+                command = package_cache.parse_compile_command(
+                    f"gcc {flags} -Iinclude -c unit.c -o out/unit.o")
+                assert command is not None
+                preprocessed = subprocess.run(
+                    package_cache.preprocess_command(command), cwd=work, env=environment,
+                    capture_output=True, check=True).stdout
+                return str(package_cache.object_cache_key(
+                    command, compiler_identity_text=identity, build_dir="", preprocessed=preprocessed))
+
+            same = key()
+            self.assertEqual(key(), same)
+            changed = {"flags": key("-O0")}
+            (work / "include" / "shown.h").write_text("#define SHOWN 2\n", encoding="utf-8")
+            changed["an included header"] = key()
+            (work / "include" / "shown.h").write_text("#define SHOWN 1\n", encoding="utf-8")
+            self.assertEqual(key(), same, "restoring the header restores the key")
+            (work / "cpath" / "found.h").write_text("#define FOUND 2\n", encoding="utf-8")
+            changed["a header found through CPATH"] = key()
+            for what, other in changed.items():
+                with self.subTest(changed=what):
+                    self.assertNotEqual(other, same, f"a seeded object would be reused after {what} changed")
+
+    def test_player_build_jobs_keep_to_the_machine_s_share(self):
+        planner = "title_codegen_plan.package_build_jobs"
+        with patch(planner, return_value=(8, "")):
+            self.assertEqual(route_make_jobs({}), 8)
+            self.assertEqual(route_make_jobs({ROUTE_MAKE_JOBS_SHARE_ENV: "3"}), 3)
+            self.assertEqual(route_make_jobs({ROUTE_MAKE_JOBS_SHARE_ENV: " 3 "}), 3)
+            self.assertEqual(route_make_jobs({ROUTE_MAKE_JOBS_SHARE_ENV: "12"}), 8,
+                             "a share above the planner's count does not raise it")
+            for ignored in ("", "0", "-2", "three", "2.5"):
+                with self.subTest(share=ignored):
+                    self.assertEqual(route_make_jobs({ROUTE_MAKE_JOBS_SHARE_ENV: ignored}), 8)
+        with patch(planner, return_value=(2, "")):
+            self.assertEqual(route_make_jobs({ROUTE_MAKE_JOBS_SHARE_ENV: "3"}), 2,
+                             "the planner's memory bound still holds under a larger share")
+
+
 class TestPlayerPackageRoute(unittest.TestCase):
     binary_dir: ClassVar[Path]  # One scratch build root is assigned for the class.
+    object_snapshot: ClassVar[Path]  # The class's compiled objects; see keep_object_cache.
     keep_scratch = False  # Set by build_failure_message for a build that had to pass; see _remove_scratch.
 
     @classmethod
@@ -874,6 +1615,11 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # the class (and the package planner's Make runs inherit it), never the checkout's
         # build/ where a developer's private builds live.
         cls.binary_dir = _class_scratch_build_root(cls, "player-route")
+        # The compiled objects the class's builds leave behind, removed with the scratch root
+        # (#4032). A test whose subject is not compilation starts its data folder's object
+        # cache from them (seed_object_cache), as a player that already built another title
+        # does; the tests that assert what compiles or count its progress start empty.
+        cls.object_snapshot = cls.binary_dir.parent / "object-snapshot"
 
     def setUp(self):
         self.temporary = scratch_dir.TemporaryDirectory(prefix="nk-player-route-")
@@ -1007,8 +1753,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
     # ---- prerequisites -------------------------------------------------------
 
     def skip_if_toolchain_unavailable(self) -> None:
-        required = ("mingw32-make", "gcc", "pwsh", "git")
-        missing = [name for name in required if not shutil.which(name)]
+        missing = [name for name in route_tools() if not shutil.which(name)]
         if missing:
             self.skipTest(
                 "WINDOWS_ONLY: the player package route requires " + ", ".join(missing) + " on PATH"
@@ -1016,6 +1761,10 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # The package route links SDL3; a host without the supported toolchain
         # is a SKIP carrying the Makefile's own remedy, not a failed route.
         make_name = "mingw32-make" if os.name == "nt" else "make"
+        # Asked afresh on every call, never kept (#4093 review): its answer depends on the
+        # compiler PATH selects, the SDL3 provider's files and the environment, any of
+        # which can change between two tests, and once the route's three binaries exist
+        # no other Make run in this check would notice.
         probe = subprocess.run(
             [make_name, "--no-print-directory", "sdl3-check",
              f"BUILD_ROOT={self.binary_dir.as_posix()}"],
@@ -1025,8 +1774,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
         for binary in (self.player, self.harness, self.validator):
             if not binary.is_file():
                 built = subprocess.run(
-                    [make_name, "--no-print-directory", "player", "player-state-test-bin",
-                     "package-builder-test-bin", f"BUILD_ROOT={self.binary_dir.as_posix()}"],
+                    [make_name, "--no-print-directory", f"-j{route_make_jobs()}", "player",
+                     "player-state-test-bin", "package-builder-test-bin",
+                     f"BUILD_ROOT={self.binary_dir.as_posix()}"],
                     cwd=ROOT, capture_output=True, text=True,
                 )
                 self.skip_if_toolchain_unusable(built)
@@ -1055,12 +1805,64 @@ class TestPlayerPackageRoute(unittest.TestCase):
                 ) from skipped
             raise
 
+    def homebrew_prerequisites(self, out_dir: Path, source_dir: Path = HOMEBREW_FIXTURE) -> Path:
+        """A homebrew route's prerequisites, before its scenario: the route's tools, then its program.
+
+        The program is built by PSPDEV or taken from NK_HOMEBREW_EBOOT_DIR (build_homebrew_eboot);
+        without either, or without the route's tools, the case is NOT_RUN, and a failure under
+        NK_HOMEBREW_E2E_REQUIRED=1.
+        """
+        self.require_homebrew_toolchain()
+        return build_homebrew_eboot(out_dir, source_dir)
+
+    def require_release_prereqs(self) -> Path:
+        """The staged prereqs/ that NK_RELEASE_PREREQS_DIR names, with the route's binaries built.
+
+        Its programs are Windows ones, so it runs on Windows. Without the folder, on another
+        host or without the route's tools the case is NOT_RUN, and a failure under
+        NK_RELEASE_PREREQS_REQUIRED=1. The checks live here rather than in the test's own top
+        level, so tools/ci_test_shards.py --windows-only leaves the case to the homebrew part's
+        step that stages the folder.
+        """
+        staged = os.environ.get(RELEASE_PREREQS, "")
+        required = os.environ.get(RELEASE_PREREQS_REQUIRED) == "1"
+        try:
+            if not staged:
+                raise unittest.SkipTest(f"NOT_RUN: {RELEASE_PREREQS} names no staged release prereqs/ folder")
+            if os.name != "nt":
+                raise unittest.SkipTest("NOT_RUN: a release prereqs/ folder holds Windows programs")
+            self.skip_if_toolchain_unavailable()
+        except unittest.SkipTest as skipped:
+            if required:
+                raise AssertionError(f"{RELEASE_PREREQS_REQUIRED}=1, but the route cannot run: {skipped}") from skipped
+            raise
+        return Path(staged)
+
     def skip_if_toolchain_unusable(self, run) -> None:
         output = run.stdout + run.stderr
         if run.returncode != 0 and "sdl3 dependency is missing" in output.lower():
             reason = next(line for line in output.splitlines()
                           if "sdl3 dependency is missing" in line.lower())
             self.skipTest(reason.strip())
+
+    # ---- the class's compiled objects ------------------------------------------
+
+    def keep_object_cache(self, user_root: Path) -> None:
+        """When the test ends, add the objects user_root's builds compiled to the snapshot."""
+        def keep() -> None:
+            copy_cached_objects(package_cache.object_cache_root(user_root), self.object_snapshot)
+        # Cleanups run last-in first-out, so this runs before setUp's scratch removal.
+        self.addCleanup(keep)
+
+    def seed_object_cache(self, user_root: Path) -> None:
+        """Start user_root's object cache from the snapshot, then keep what the test adds.
+
+        Only for a test that asserts nothing about what compiles: which objects the snapshot
+        holds depends on the tests that ran before (none, when the test runs alone), and a
+        build that finds an object there reuses it instead of compiling it.
+        """
+        copy_cached_objects(self.object_snapshot, package_cache.object_cache_root(user_root))
+        self.keep_object_cache(user_root)
 
     # ---- the two halves ------------------------------------------------------
 
@@ -1170,6 +1972,21 @@ class TestPlayerPackageRoute(unittest.TestCase):
         cache = self.local_appdata / "Nakagawa" / "cache"
         return set(cache.glob("player-boot-*.events"))
 
+    def player_run_evidence(self) -> tuple[set[Path], bytes | None]:
+        """A launch's traces: the cache files a run left, and the title's last log, which a
+        run that ended keeps (#4201). A launch stopped before the guest ran changes neither."""
+        last_log = self.local_appdata / "Nakagawa" / "logs" / f"game-{DISC_ID}-last.txt"
+        return (self.player_boot_event_files(),
+                last_log.read_bytes() if last_log.is_file() else None)
+
+    def kept_run_log(self, player_data: Path) -> str:
+        """The last run's output: kept as the title's last log, its cache file gone (#4201)."""
+        self.assertEqual(sorted((player_data / "cache").glob("player-boot-*.events")), [],
+                         "the player left the run's cache file behind")
+        last_log = player_data / "logs" / f"game-{DISC_ID}-last.txt"
+        self.assertTrue(last_log.is_file(), "the player did not keep the child's boot evidence")
+        return last_log.read_text(encoding="utf-8", errors="replace")
+
     def test_release_package_layout_finds_public_cli(self):
         self.skip_if_toolchain_unavailable()
         package = self.root / "release-package"
@@ -1250,6 +2067,72 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertNotIn("Nothing was changed", completed.stderr)
         self.assertIn("add the disc from the player's library", completed.stderr)
         self.assertTrue((self.user_root / "experimental" / DISC_ID / "profile.json").is_file())
+
+    def _write_damaged_code_capture(self) -> Path:
+        """A capture a player run left in the title's folder (#1933) whose bytes do not parse:
+        a synthetic header with no words, no game bytes."""
+        folder = Path(nk_cli.bringup_capture_dir(self.user_root, DISC_ID))
+        folder.mkdir(parents=True)
+        damaged = folder / "code_capture_08a20000_0123456789abcdef.nkcap"
+        damaged.write_bytes(b"NKCODE01" + bytes(28))
+        return damaged
+
+    def assert_damaged_capture_reason(self, text: str, damaged: Path) -> None:
+        """The refusal names the capture and its folder and says what to do, in sentences the
+        player's "Build not started" card shows after its code (player_plain_reason)."""
+        self.assertRegex(
+            text,
+            "PACKAGE_CODE_CAPTURE_INVALID: Recorded code capture " + re.escape(damaged.name) +
+            r" is damaged \([^)]*\)\. Remove it from " + re.escape(str(damaged.parent)) +
+            r", then build again\.",
+        )
+
+    def test_build_package_refuses_a_damaged_code_capture_in_its_preflight(self):
+        """BUILD PACKAGE's real stages on the synthetic disc (#4010): a damaged capture is a
+        preflight refusal naming the file, before any program file is prepared.
+
+        Failing before: the capture check ran after the extract stage, so the build stopped
+        as an "extract" FAIL, which the player shows as "Couldn't finish building" with a Try
+        again that stops the same way; the file and the remedy were only in the details.
+        """
+        damaged = self._write_damaged_code_capture()
+        progress = self.root / "logs" / f"build_{DISC_ID}_progress.jsonl"
+        log_file = self.root / "logs" / f"build_{DISC_ID}.log"
+        completed = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "build-package", DISC_ID,
+             "--user-data-root", str(self.user_root), "--progress-json", str(progress),
+             "--log-file", str(log_file)],
+            cwd=ROOT, capture_output=True, text=True, timeout=300,
+        )
+        self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
+        events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([(event["stage"], event["status"]) for event in events],
+                         [("preflight", "START"), ("preflight", "FAIL")])
+        self.assert_damaged_capture_reason(events[-1]["message"], damaged)
+        self.assert_damaged_capture_reason(completed.stderr, damaged)
+        # Refused, never skipped or removed: the file stays for the user, and nothing was built.
+        self.assertTrue(damaged.is_file())
+        self.assertFalse((self.user_root / "cache" / "packages" / DISC_ID).exists())
+        self.assertFalse((self.user_root / "packages" / DISC_ID).exists())
+
+    def test_the_players_build_session_stops_a_damaged_capture_at_preflight(self):
+        """The player's own BUILD PACKAGE session (package_builder.c) running the real CLI ends
+        at stage "preflight" with the refusal as its reason: player_app_set_build_error then
+        shows the "Build not started" card that leads with that reason, not the generic
+        "Couldn't finish building" card of a failed build (#4010)."""
+        self.skip_if_toolchain_unavailable()
+        damaged = self._write_damaged_code_capture()
+        environment = os.environ.copy()
+        environment["NK_BUILD_ROOT"] = str(self.root / "b")
+        refused = self.run_build_action(self.user_root, env=environment)
+        self.assertEqual(refused.returncode, 1, refused.stdout[-4000:])
+        self.assertIn("PACKAGE_BUILD_ROUTE stage=preflight complete=0 failed=1", refused.stdout)
+        boundary = re.search(r"^PACKAGE_BUILD_ROUTE boundary=(.*)$", refused.stdout, re.M)
+        self.assertIsNotNone(boundary, refused.stdout[-4000:])
+        assert boundary is not None
+        self.assert_damaged_capture_reason(boundary.group(1), damaged)
+        self.assertNotIn("[extract]", refused.stdout)
+        self.assertTrue(damaged.is_file())
 
     def run_prepare(self, *args: str) -> subprocess.CompletedProcess:
         """The player's --prepare (RecompLauncher's headless setup step) in self.user_root."""
@@ -1371,12 +2254,14 @@ class TestPlayerPackageRoute(unittest.TestCase):
             self.skipTest("WINDOWS_ONLY: the build tools download (and its consent card) is "
                           "Windows-only; elsewhere a missing tool stops the build from starting")
 
-    def run_prepare_build(self, iso_path: Path, path: str | None = None
+    def run_prepare_build(self, iso_path: Path, path: str | None = None,
+                          install_root: Path | None = None
                           ) -> subprocess.CompletedProcess:
-        """--prepare on iso_path with this checkout's tools/ (NK_INSTALL_ROOT: the scratch
-        build root has none beside the player), and PATH replaced when path is given."""
+        """--prepare on iso_path with this checkout's tools/ (or install_root when given,
+        via NK_INSTALL_ROOT: the scratch build root has none beside the player), and PATH
+        replaced when path is given."""
         environment = self._isolated_profile_env()
-        environment["NK_INSTALL_ROOT"] = str(ROOT)
+        environment["NK_INSTALL_ROOT"] = str(install_root or ROOT)
         if path is not None:
             environment["PATH"] = path
         return subprocess.run(
@@ -1409,9 +2294,19 @@ class TestPlayerPackageRoute(unittest.TestCase):
 
     def test_prepare_build_failure_stops_with_code_4(self):
         """A build --prepare starts and that fails stops with code 4, naming the stage it
-        stopped at and its log, with no package and no PASS line (#3183 review)."""
+        stopped at and its log, with no package and no PASS line (#3183 review, #3299)."""
         self.skip_if_toolchain_unavailable()
-        completed = self.run_prepare_build(self.showcase_disc("showcase-build.iso"))
+        failure_message = "Synthetic build failure for --prepare exit-4 test."
+        failing_root = write_failing_prepare_cli(
+            self.root / "failing-prepare-install",
+            stage="compile",
+            exit_code=7,
+            message=failure_message,
+        )
+        completed = self.run_prepare_build(
+            self.showcase_disc("showcase-build.iso"),
+            install_root=failing_root,
+        )
         output = completed.stdout + completed.stderr
         self.assertEqual(completed.returncode, 4, output)
         self.assertIn("STAGING_RESULT status=PASS", completed.stdout)
@@ -1420,12 +2315,91 @@ class TestPlayerPackageRoute(unittest.TestCase):
                            r"stage=(\S+) exit=(-?\d+)$", completed.stdout, re.M)
         self.assertIsNotNone(failed, output)
         assert failed is not None
-        self.assertNotIn(failed.group(1), ("tools", "start"), output)
+        self.assertEqual(failed.group(1), "compile", output)
+        self.assertEqual(failed.group(2), "7", output)
         self.assertIn("[PLAYER] The build stopped", completed.stderr)
+        self.assertIn(failure_message, completed.stderr)
         self.assertIn("Its log: ", completed.stderr)
         self.assertNotIn("PREPARE_RESULT status=PASS", completed.stdout)
         self.assert_prepare_progress(completed.stdout)
         self.assertFalse((self.user_root / "packages" / "TEST00007" / "package.json").exists())
+
+    def test_release_zip_builds_a_title_with_only_its_own_prereqs(self):
+        """A release ZIP's layout builds a title with the tools its prereqs/ carries (#3458).
+
+        bin/, source/ and the prereqs/ folder the release stages sit side by side as the ZIP
+        extracts, and the player's BUILD PACKAGE route builds with only the bundle's UCRT64
+        bin and Python and the Windows system folders on PATH, as on a fresh user's machine.
+        The other hosted Windows routes build with setup-msys2's full MSYS2 and its pacman
+        database, which is how #3450's notices step reached a release candidate green. The
+        package's runtime DLLs must be the bundle's bytes and libiconv's notice must carry the
+        bundle record's version, so a build that reached any other toolchain fails.
+        """
+        import stage_install
+
+        staged = self.require_release_prereqs()
+        release = self.root / "release"
+        (release / "bin").mkdir(parents=True)
+        shutil.copy2(self.player, release / "bin" / self.player.name)
+        stage_install.export_source(ROOT, release / "source")
+        prereqs = release / "prereqs"
+        shutil.copytree(staged, prereqs)
+        toolchain_bin = prereqs / "msys64" / "ucrt64" / "bin"
+        path_value = os.pathsep.join([str(toolchain_bin), str(prereqs / "python"), *windows_system_path()])
+        manifest = release / "source" / "assets" / "prereq_manifest.json"
+        self.assertEqual(release_layout_problems(release, manifest, path_value), [])
+
+        # An installed Vulkan SDK the way the LunarG installer leaves one, named by VULKAN_SDK
+        # and VK_SDK_PATH (#4199). Its header stops any compile that includes it, so a build
+        # that reached it instead of the bundle's ucrt64 headers fails by name.
+        installed_sdk = self.root / "InstalledVulkanSDK" / "1.4.999.0"
+        (installed_sdk / "Include" / "vulkan").mkdir(parents=True)
+        (installed_sdk / "Include" / "vulkan" / "vulkan.h").write_text(
+            '#error "the build used an installed Vulkan SDK, not the bundle (#4199)"\n', encoding="ascii")
+        (installed_sdk / "Lib").mkdir()
+        (installed_sdk / "Lib" / "vulkan-1.lib").write_bytes(b"not an import library\n")
+
+        session = {name.casefold() for name in WINDOWS_SESSION_VARIABLES}
+        environment = {key: value for key, value in self._isolated_profile_env().items()
+                       if key.casefold() in session}
+        environment.update(PATH=path_value, NK_BUILD_ROOT=str(self.root / "b"),
+                           SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy",
+                           VULKAN_SDK=str(installed_sdk), VK_SDK_PATH=str(installed_sdk))
+        built = subprocess.run(
+            [str(self.harness), "--build-package", str(release / "bin"), str(self.user_root), DISC_ID,
+             str(self.user_root / "logs")],
+            cwd=release, env=environment, capture_output=True, text=True, timeout=1800,
+        )
+        self.assertEqual(built.returncode, 0, self.build_failure_message(built))
+        self.assertIn("PACKAGE_BUILD_ROUTE status=PASS", built.stdout)
+        route = dict(re.findall(r"^PACKAGE_BUILD_ROUTE (bundle|python|cli)=(.+)$", built.stdout, re.M))
+        self.assertEqual(Path(route.get("bundle", "")).resolve(), prereqs.resolve(), built.stdout)
+        self.assertEqual(Path(route["python"]).resolve(), (prereqs / "python" / "python.exe").resolve())
+        self.assertEqual(Path(route["cli"]).resolve(), (release / "source" / "tools" / "nk_cli.py").resolve())
+        # Every quoted search path on the build's compile and link lines is the release's or
+        # the test's own, and the Vulkan ones are the bundle's.
+        build_log = (self.user_root / "logs" / f"build_{DISC_ID}.log").read_text(
+            encoding="utf-8", errors="replace")
+        search_paths = re.findall(r'-[IL]"([^"]+)"', build_log)
+        bundle_prefix = (prereqs / "msys64" / "ucrt64").resolve()
+        self.assertIn(bundle_prefix, {Path(path).resolve().parent for path in search_paths})
+        for path in search_paths:
+            resolved = Path(path).resolve()
+            self.assertTrue(resolved.is_relative_to(release.resolve())
+                            or resolved.is_relative_to(self.root.resolve()), path)
+            self.assertFalse(resolved.is_relative_to(installed_sdk.resolve()), path)
+        validated = self.run_validator()
+        self.assertEqual(validated.returncode, 0, validated.stdout + validated.stderr)
+
+        package_dir = self.user_root / "packages" / DISC_ID
+        self.assertEqual(bundle_dll_mismatches(package_dir, toolchain_bin), [])
+        record = json.loads((prereqs / "installed.json").read_text(encoding="utf-8"))
+        versions = {relative: entry["package"]["version"]
+                    for entry in record["installed"].values() if entry.get("package")
+                    for relative in entry["package"]["dlls"]}
+        index = json.loads((package_dir / "THIRD_PARTY_NOTICES" / "index.json").read_text(encoding="utf-8"))
+        notice = next(item for item in index["components"] if item.get("binary") == "libiconv-2.dll")
+        self.assertEqual(notice["msys2_package_version"], versions["ucrt64/bin/libiconv-2.dll"])
 
     def homebrew_folder(self, eboot: Path, folder: str, files: dict[str, bytes]) -> Path:
         """Put the built package in its own folder, as on a PSP's Memory Stick, beside files."""
@@ -1499,8 +2473,11 @@ class TestPlayerPackageRoute(unittest.TestCase):
         by current PSPDEV, imports snprintf from SysclibForKernel through pspDebugScreen,
         a kernel library no handler serves, so its run stops there by name.
         """
-        self.require_homebrew_toolchain()
-        eboot = self.homebrew_folder(build_homebrew_eboot(self.root / "homebrew"), "NKPHASE5", {})
+        built = self.homebrew_prerequisites(self.root / "homebrew")
+        # Its subject is the import and the build route, not what compiles: the class's
+        # objects seed it, and the imported program's own translated code still compiles.
+        self.seed_object_cache(self.user_root)
+        eboot = self.homebrew_folder(built, "NKPHASE5", {})
         _key, title = self.import_and_build_homebrew(eboot)
         self.assertEqual(title, "Nakagawa PSP Recompilation Oracle")
 
@@ -1515,9 +2492,10 @@ class TestPlayerPackageRoute(unittest.TestCase):
         and what the program writes lands on its Memory Stick, never in the user's folder or
         the import's copy.
         """
-        self.require_homebrew_toolchain()
+        built = self.homebrew_prerequisites(self.root / "probe-build", HOMEBREW_VIEW_FIXTURE)
+        self.seed_object_cache(self.user_root)
         eboot = self.homebrew_folder(
-            build_homebrew_eboot(self.root / "probe-build", HOMEBREW_VIEW_FIXTURE), "NKHBVIEW",
+            built, "NKHBVIEW",
             {"DATA.TXT": b"shipped beside the program"},
         )
         key, title = self.import_and_build_homebrew(eboot)
@@ -1528,7 +2506,8 @@ class TestPlayerPackageRoute(unittest.TestCase):
         launched = self.run_launch(self.sandbox / "probe-perf.csv", user_data_root=self.user_root)
         output = launched.stdout + launched.stderr
         self.assertEqual(launched.returncode, 0, output[-4000:])
-        stick = self.user_root / "saves" / key
+        # A package launch uses the shared Memory Stick (#2744).
+        stick = self.user_root / "saves" / "Memory Stick"
         seen = (stick / "NAKAGAWA_TEST" / "HOMEBREW_VIEW.TXT").read_text(encoding="utf-8")
         self.assertIn("ARGV0=ms0:/PSP/GAME/NKHBVIEW/EBOOT.PBP\n", seen)
         self.assertIn("DATA=shipped beside the program\n", seen)
@@ -1551,8 +2530,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         whenever it lay outside the profile folder. The card may show it; the log line names
         the title and what clears the stop.
         """
-        self.require_homebrew_toolchain()
-        built = build_homebrew_eboot(self.root / "homebrew")
+        built = self.homebrew_prerequisites(self.root / "homebrew")
         first = self.homebrew_folder(built, "NKFIRSTFOLDER", {})
         second_dir = self.root / "elsewhere" / "PSP" / "GAME" / "NKSECONDFOLDER"
         second_dir.mkdir(parents=True)
@@ -1607,6 +2585,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
             title="Synthetic Experimental Disc",
         )
         user_root = self.root / "generic-user-data"
+        self.seed_object_cache(user_root)
         # This is the profile shape emitted by the native player's current
         # experimental import path; it predates the shared Python writer's
         # generic ELF layout and codegen_profile declaration.
@@ -1616,6 +2595,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         profile_path = user_root / "experimental" / DISC_ID / "profile.json"
         profile = json.loads(profile_path.read_text(encoding="utf-8"))
         self.assertNotIn("codegen_profile", profile["manifest"])
+        imported_profile_bytes = profile_path.read_bytes()
 
         expected_root = self.root / "expected-generic-profile"
         expected_profile_path = nk_cli.write_experimental_profile(iso_path, expected_root)
@@ -1679,6 +2659,23 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertIn("[PLAYER] Launch index 0: PLAY NOW available", launched.stdout, output[-4000:])
         self.assertEqual(launched.returncode, 0, output[-4000:])
         self.assertIn("HEADLESS_ACCEPTANCE status=PASS", launched.stdout)
+        # Android Import and play keeps this same native import profile. The
+        # shared launcher must take the build's actual layout from the checked
+        # package even when no PC build has upgraded the local profile (#4068).
+        profile_path.write_bytes(imported_profile_bytes)
+        imported_launch = self.run_launch(
+            self.sandbox / "imported-generic-perf.csv", user_data_root=user_root,
+            accept_presented_frames=FRAMES,
+        )
+        imported_output = imported_launch.stdout + imported_launch.stderr
+        self.assertEqual(imported_launch.returncode, 0, imported_output[-4000:])
+        self.assertIn("HEADLESS_ACCEPTANCE status=PASS", imported_launch.stdout)
+        self.assertNotIn("needs its data folder", imported_output)
+        self.assertEqual(profile_path.read_bytes(), imported_profile_bytes)
+        packaged_manifest = package_dir / "title-manifest.json"
+        self.assertEqual(hashlib.sha256(packaged_manifest.read_bytes()).hexdigest(),
+                         package["inputs"]["manifest"]["sha256"])
+        self.assertEqual(json.loads(packaged_manifest.read_text(encoding="utf-8")), manifest)
         self.assertEqual(tracked_status(), before)
 
     def test_sealed_disc_goes_from_iso_to_play_through_the_player(self):
@@ -1749,6 +2746,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
 
         user_root = self.root / "sealed-user-data"
         user_root.mkdir()
+        self.seed_object_cache(user_root)
         decrypted_dir = decrypted_module_dir(user_root, DISC_ID)
         assert decrypted_dir is not None
         decrypted_eboot = decrypted_dir / "EBOOT.elf"
@@ -1892,11 +2890,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
                 self.fail(str(exc))
         self.assertGreater(len(frames_seen), 1, f"the guest's frames never advanced: {frames_seen}")
         self.assertIn(FRAMES - 1, frames_seen, f"the guest's last frame was not presented: {frames_seen}")
-        # With --user-data-root, the player's cache folder is that root's cache
+        # With --user-data-root, the player's cache and logs folders are that root's
         # (nk_platform_win32.c resolve_override_path).
-        boot_logs = list((user_root / "cache").glob("player-boot-*.events"))
-        self.assertEqual(len(boot_logs), 1, "the player did not retain the child's boot evidence")
-        events = boot_logs[0].read_text(encoding="utf-8", errors="replace")
+        events = self.kept_run_log(user_root)
         self.assertIn(
             f"BOOT_EVENT phase=guest_start mode=scheduler entry=0x{LOW_FIXED_ADDRESS_BASE:08x}",
             events)
@@ -2191,6 +3187,8 @@ class TestPlayerPackageRoute(unittest.TestCase):
 
     def test_build_validates_and_launches_through_the_player(self):
         self.skip_if_toolchain_unavailable()
+        # Builds with an empty object cache: the progress checks below count compiled parts.
+        self.keep_object_cache(self.user_root)
         self._bind_fixed_address_main(LOW_FIXED_ADDRESS_BASE)
         before = tracked_status()
 
@@ -2269,10 +3267,10 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertIn("main executable changed", same_disc_stale.stdout)
         self.assertIn("rebuild the package from the current inputs", same_disc_stale.stdout)
         self.assertNotIn("#315", same_disc_stale.stdout)
-        second_boot_events = self.player_boot_event_files()
+        second_boot_events = self.player_run_evidence()
         second_launch = self.run_launch(self.sandbox / "second-input-perf.csv")
         self.assertNotEqual(second_launch.returncode, 0)
-        self.assertEqual(self.player_boot_event_files(), second_boot_events,
+        self.assertEqual(self.player_run_evidence(), second_boot_events,
                          "a same-DISC_ID executable mismatch must stop before guest execution")
         package_cache.write_local_title_input_identity(self.user_root, original_identity)
 
@@ -2288,12 +3286,12 @@ class TestPlayerPackageRoute(unittest.TestCase):
             usrdir_modules={"fixture.prx": self.module_bytes},
             disc_id=DISC_ID,
         )
-        boot_events_before_changed_iso = self.player_boot_event_files()
+        boot_events_before_changed_iso = self.player_run_evidence()
         changed_iso_launch = self.run_launch(self.sandbox / "changed-iso-perf.csv")
         self.assertNotEqual(changed_iso_launch.returncode, 0,
                             changed_iso_launch.stdout + changed_iso_launch.stderr)
         self.assertEqual(
-            self.player_boot_event_files(), boot_events_before_changed_iso,
+            self.player_run_evidence(), boot_events_before_changed_iso,
             "a same-ID, same-version source ISO with changed executable bytes must stop before guest execution",
         )
         create_test_iso_with_modules(
@@ -2313,14 +3311,14 @@ class TestPlayerPackageRoute(unittest.TestCase):
             usrdir_modules={"fixture.prx": bytes(changed_iso_module)},
             disc_id=DISC_ID,
         )
-        boot_events_before_changed_module = self.player_boot_event_files()
+        boot_events_before_changed_module = self.player_run_evidence()
         changed_iso_module_launch = self.run_launch(
             self.sandbox / "changed-iso-module-perf.csv"
         )
         self.assertNotEqual(changed_iso_module_launch.returncode, 0,
                             changed_iso_module_launch.stdout + changed_iso_module_launch.stderr)
         self.assertEqual(
-            self.player_boot_event_files(), boot_events_before_changed_module,
+            self.player_run_evidence(), boot_events_before_changed_module,
             "a same-ID, same-version source ISO with changed required module bytes must stop before guest execution",
         )
         create_test_iso_with_modules(
@@ -2348,11 +3346,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertIn("child_exit=42", launched.stdout)
         self.assertIn("[PLAYER] Launch argv contains --gui: yes", launched.stdout)
 
-        # 4. Guest-visible startup state, from the player-owned child event file.
-        boot_logs = self.player_boot_event_files()
-        self.assertEqual(len(boot_logs), 1,
-                         "the player did not retain the child's boot evidence")
-        events = next(iter(boot_logs)).read_text(encoding="utf-8", errors="replace")
+        # 4. Guest-visible startup state, from the player-owned child event file the
+        #    player keeps as the title's last log.
+        events = self.kept_run_log(self.local_appdata / "Nakagawa")
         for milestone in (
             "BOOT_EVENT phase=init public_safe=1",
             "BOOT_EVENT phase=image_loaded",
@@ -2381,18 +3377,30 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # 6. Nothing this route did reached a repository-tracked file.
         self.assertEqual(tracked_status(), before)
 
-        # The same finite source-owned fixture exits after FRAMES presents.
-        # Asking for one more must fail as an early guest exit, never become a
-        # success merely because the child happened to return code zero.
+        # The first flip activates scanout. Each later frame writes PIXELS words
+        # and flips once. Even a static-scanout present after every pixel store
+        # cannot reach one more than all those stores and all FRAMES flips.
+        requested_frames = (FRAMES - 1) * display_smoke_generator.PIXELS + FRAMES + 1
         short = self.run_launch(
             self.sandbox / "short-acceptance-perf.csv",
-            accept_presented_frames=FRAMES + 1,
+            accept_presented_frames=requested_frames,
         )
         short_output = short.stdout + short.stderr
         self.assertEqual(short.returncode, 8,
                          short_output[-4000:])
-        self.assertIn("HEADLESS_ACCEPTANCE status=FAIL", short_output)
-        self.assertIn("reason=checkpoint_not_reached", short_output)
+        # The line names the count the caller asked for as requested, never as
+        # frames the child presented (#3357). Exit 44 is the runtime's
+        # NK_LAUNCH_EXIT_ACCEPTANCE_NOT_REACHED (src/core/nk_launch.h).
+        self.assertIn(
+            "[PLAYER] HEADLESS_ACCEPTANCE status=FAIL reason=checkpoint_not_reached "
+            f"child_exit=44 requested_presented_frames={requested_frames}\n",
+            short.stderr)
+        events = self.kept_run_log(self.local_appdata / "Nakagawa")
+        actual = re.search(r"^BOOT_EVENT phase=headless_acceptance status=FAIL "
+                           r"reason=checkpoint_not_reached presented_frames=(\d+)\b", events, re.MULTILINE)
+        self.assertIsNotNone(actual, "expected the short run's actual present count")
+        assert actual is not None
+        self.assertLess(int(actual[1]), requested_frames)
         self.assertNotIn("HEADLESS_ACCEPTANCE status=PASS", short_output)
         self.assertEqual(tracked_status(), before)
 
@@ -2419,17 +3427,19 @@ class TestPlayerPackageRoute(unittest.TestCase):
         stale = self.run_validator()
         self.assertEqual(stale.returncode, 0, stale.stdout + stale.stderr)
         self.assertIn("PACKAGE_STATUS=STALE", stale.stdout)
-        boot_logs_before_refusal = self.player_boot_event_files()
+        boot_logs_before_refusal = self.player_run_evidence()
         refused = self.run_launch(self.sandbox / "refused-perf.csv")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("PLAY NOW is unavailable", refused.stdout + refused.stderr)
-        self.assertEqual(self.player_boot_event_files(), boot_logs_before_refusal,
+        self.assertEqual(self.player_run_evidence(), boot_logs_before_refusal,
                          "a stale package must not create guest boot evidence")
         self.assertEqual(tracked_status(), before)
 
     def test_builds_share_compiled_objects_through_the_data_folder(self):
         """#1306: a rebuild compiles nothing, and another title compiles no runtime file."""
         self.skip_if_toolchain_unavailable()
+        # Builds with an empty object cache: the first build must reuse nothing.
+        self.keep_object_cache(self.user_root)
         log_path = self.user_root / "logs" / f"build_{DISC_ID}.log"
         timings = []
 
@@ -2485,6 +3495,11 @@ class TestPlayerPackageRoute(unittest.TestCase):
     def test_synthetic_package_reliability_ten_builds_rebuild_and_reuse(self):
         """#1286/#278: ten BUILD sessions, one stale-package rebuild, then reuse."""
         self.skip_if_toolchain_unavailable()
+        # Its subject is the BUILD sessions' package reuse and stale-package rebuild, not
+        # what compiles: the first session builds the package (no PACKAGE_REUSED) from the
+        # class's objects, as a player that built another title does. The cold build and its
+        # object counts are test_builds_share_compiled_objects_through_the_data_folder's.
+        self.seed_object_cache(self.user_root)
         before = tracked_status()
         package_dir = self.user_root / "packages" / DISC_ID
         executable = package_dir / "display_smoke.exe"
@@ -2837,7 +3852,7 @@ class TestRuntimeDllStaging(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             shutil.copytree(ROOT / "assets" / "fonts" / "ui", repo / "assets" / "fonts" / "ui")
-            with self.assertRaises(stage_runtime_dlls.StageError) as ctx:
+            with assert_refuses(self, stage_runtime_dlls.StageError) as ctx:
                 stage_runtime_dlls.stage_launcher_music(Path(tmp) / "player", repo_root=repo)
             self.assertIn("LAUNCHER_MUSIC_MISSING", str(ctx.exception))
 
@@ -2867,7 +3882,7 @@ class TestRuntimeDllStaging(unittest.TestCase):
             empty_bin = Path(tmp) / "toolchain-bin"
             empty_bin.mkdir()
             imports_of, is_system = self.fake_resolver()
-            with self.assertRaises(stage_runtime_dlls.StageError) as ctx:
+            with assert_refuses(self, stage_runtime_dlls.StageError) as ctx:
                 stage_runtime_dlls.stage_runtime_dlls(
                     package_dir,
                     roots=["SDL3_ttf.dll"],
@@ -2894,7 +3909,7 @@ class TestRuntimeDllStaging(unittest.TestCase):
             def broken_imports(path: Path) -> list[str]:
                 return list(broken.get(path.name.lower(), []))
 
-            with self.assertRaises(stage_runtime_dlls.StageError) as ctx:
+            with assert_refuses(self, stage_runtime_dlls.StageError) as ctx:
                 stage_runtime_dlls.stage_runtime_dlls(
                     package_dir,
                     roots=["SDL3_ttf.dll"],
@@ -2974,7 +3989,7 @@ class TestRuntimeDllStaging(unittest.TestCase):
             (bin_dir / "SDL3.dll").write_bytes(b"MZ\x00\x00synthetic-sdl3.dll")
             imports_of, is_system = self.fake_resolver()
 
-            with self.assertRaises(stage_runtime_dlls.StagingCollisionError) as ctx:
+            with assert_refuses(self, stage_runtime_dlls.StagingCollisionError) as ctx:
                 stage_runtime_dlls.stage_runtime_dlls(
                     package_dir,
                     roots=["SDL3.dll"],
@@ -2998,7 +4013,7 @@ class TestRuntimeDllStaging(unittest.TestCase):
             self.write_fake_dlls(bin_dir)
             imports_of, is_system = self.fake_resolver()
 
-            with self.assertRaises(stage_runtime_dlls.StagingCollisionError) as ctx:
+            with assert_refuses(self, stage_runtime_dlls.StagingCollisionError) as ctx:
                 stage_runtime_dlls.stage_runtime_dlls(
                     package_dir,
                     roots=["SDL3_ttf.dll"],
@@ -3074,7 +4089,7 @@ class TestRuntimeDllStaging(unittest.TestCase):
 
             with patch.object(
                 stage_runtime_dlls.shutil, "copyfile", side_effect=PermissionError("locked by running player")
-            ), self.assertRaises(stage_runtime_dlls.StageError) as ctx:
+            ), assert_refuses(self, stage_runtime_dlls.StageError) as ctx:
                 stage_runtime_dlls.stage_runtime_dlls(
                     package_dir,
                     roots=["SDL3.dll"],
@@ -3104,7 +4119,7 @@ class TestRuntimeDllStaging(unittest.TestCase):
             }), patch("nk_cli._windows_host", return_value=True), patch.object(
                 nk_cli._runtime_dlls, "default_search_dirs", return_value=[provider / "bin"],
             ):
-                with self.assertRaisesRegex(nk_cli.PackageBuildError, "SDL3_ttf.dll staging collision"):
+                with assert_refuses(self, nk_cli.PackageBuildError, "SDL3_ttf.dll staging collision"):
                     nk_cli._stage_runtime_assets(package)
 
 
@@ -3153,7 +4168,7 @@ class TestRuntimeManifest(unittest.TestCase):
         }
 
     def assert_refused(self, code: str, **overrides) -> None:
-        with self.assertRaisesRegex(self.stager.RuntimeManifestError, code):
+        with assert_refuses(self, self.stager.RuntimeManifestError, code):
             self.stager.verify_runtime_manifest(self.bin, **{**self.resolver(), **overrides})
 
     def test_written_manifest_names_every_binary_with_its_identity(self) -> None:
@@ -3181,14 +4196,14 @@ class TestRuntimeManifest(unittest.TestCase):
 
     def test_incomplete_closure_is_refused_when_writing(self) -> None:
         (self.bin / "zlib1.dll").unlink()
-        with self.assertRaisesRegex(self.stager.RuntimeManifestError,
+        with assert_refuses(self, self.stager.RuntimeManifestError,
                                     r"RUNTIME_CLOSURE_INCOMPLETE: zlib1\.dll \(imported by SDL3_ttf\.dll\)"):
             self.stager.write_runtime_manifest(self.bin, **self.resolver())
         self.assertFalse((self.bin / "runtime-manifest.json").exists())
 
     def test_folder_without_an_executable_is_refused(self) -> None:
         (self.bin / "nakagawa_player.exe").unlink()
-        with self.assertRaisesRegex(self.stager.RuntimeManifestError, "RUNTIME_MANIFEST_NO_EXECUTABLE"):
+        with assert_refuses(self, self.stager.RuntimeManifestError, "RUNTIME_MANIFEST_NO_EXECUTABLE"):
             self.stager.write_runtime_manifest(self.bin, **self.resolver())
 
     def test_verification_names_each_kind_of_drift(self) -> None:
@@ -3259,10 +4274,138 @@ class TestRuntimeManifest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("RUNTIME_MANIFEST_MISSING", stderr.getvalue())
 
+    def test_a_staged_file_must_have_the_bytes_of_its_required_source(self) -> None:
+        # The release job's proof that bin/SDL3.dll is the locked install's (#4120).
+        source = Path(self._temp.name) / "locked" / "SDL3.dll"
+        source.parent.mkdir()
+        staged = self.bin / "SDL3.dll"
+        contents = staged.read_bytes()
+        source.write_bytes(contents)
+        self.assertEqual(self.stager.verify_staged_identical(self.bin, "SDL3.dll", source),
+                         hashlib.sha256(contents).hexdigest())
+        flipped = contents[:-1] + bytes([contents[-1] ^ 1])
+        for label, other in (("same size", flipped), ("longer", contents + b"\0"), ("shorter", contents[:-1]),
+                             ("empty", b"")):
+            for changed, kept in ((source, staged), (staged, source)):
+                with self.subTest(difference=label, changed=changed.parent.name):
+                    changed.write_bytes(other)
+                    kept.write_bytes(contents)
+                    with self.assertRaises(self.stager.StageError) as raised:
+                        self.stager.verify_staged_identical(self.bin, "SDL3.dll", source)
+                    message = str(raised.exception)
+                    self.assertTrue(message.startswith("STAGED_FILE_MISMATCH: "), message)
+                    self.assertIn(f"{len(other)} bytes, SHA-256 {hashlib.sha256(other).hexdigest()}", message)
+                    self.assertIn(f"{len(contents)} bytes, SHA-256 {hashlib.sha256(contents).hexdigest()}", message)
+
+    def test_a_file_that_cannot_be_read_is_neither_a_match_nor_a_difference(self) -> None:
+        locked = Path(self._temp.name) / "locked"
+        locked.mkdir()
+        source = locked / "SDL3.dll"
+        source.write_bytes((self.bin / "SDL3.dll").read_bytes())
+        (locked / "folder.dll").mkdir()
+        cases = (
+            ("the staged file is absent", "absent.dll", source, "the staged file"),
+            ("the source is absent", "SDL3.dll", locked / "absent.dll", "its required source"),
+            ("the source is a folder", "SDL3.dll", locked / "folder.dll", "its required source"),
+            # Neither exists: two files that cannot be read are not two equal files.
+            ("both are absent", "absent.dll", locked / "absent.dll", "the staged file"),
+        )
+        for label, name, required, role in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(self.stager.StageError) as raised:
+                    self.stager.verify_staged_identical(self.bin, name, required)
+                message = str(raised.exception)
+                self.assertTrue(message.startswith(f"STAGED_FILE_UNREADABLE: {role} "), message)
+                self.assertNotIn("STAGED_FILE_MISMATCH", message)
+
+    def test_an_identity_requirement_names_one_file_of_the_folder_and_its_source(self) -> None:
+        parse = self.stager.parse_identical_requirement
+        self.assertEqual(parse("SDL3.dll=C:/msys64/ucrt64/bin/SDL3.dll"),
+                         ("SDL3.dll", Path("C:/msys64/ucrt64/bin/SDL3.dll")))
+        # Only the first "=" separates: a source path may hold one.
+        self.assertEqual(parse("SDL3.dll=/opt/a=b/SDL3.dll"), ("SDL3.dll", Path("/opt/a=b/SDL3.dll")))
+        for text in ("SDL3.dll", "SDL3.dll=", "SDL3.dll= ", "=source.dll", "", "../SDL3.dll=source.dll",
+                     "sub/SDL3.dll=source.dll", "..=source.dll", ".=source.dll"):
+            with self.subTest(text=text), self.assertRaises(self.stager.StageError) as raised:
+                parse(text)
+            self.assertTrue(str(raised.exception).startswith("STAGED_FILE_REQUIREMENT_INVALID: "))
+
+    def _verify_cli(self, *requirements: str, manifest_error: Exception | None = None) -> tuple[int, str, str]:
+        import contextlib
+        import io
+
+        arguments = ["--target", str(self.bin), "--verify-runtime-manifest"]
+        for requirement in requirements:
+            arguments += ["--require-identical", requirement]
+
+        def verified(target: Path) -> dict:
+            if manifest_error is not None:
+                raise manifest_error
+            return {"files": []}
+
+        with patch.object(self.stager, "verify_runtime_manifest", verified), \
+                contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            status = self.stager.main(arguments)
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_cli_identity_requirements_fail_closed(self) -> None:
+        locked = Path(self._temp.name) / "locked"
+        locked.mkdir()
+        for name in ("SDL3.dll", "zlib1.dll"):
+            (locked / name).write_bytes((self.bin / name).read_bytes())
+        sdl = f"SDL3.dll={locked / 'SDL3.dll'}"
+        zlib = f"zlib1.dll={locked / 'zlib1.dll'}"
+        status, stdout, stderr = self._verify_cli(sdl, zlib)
+        self.assertEqual((status, stderr), (0, ""))
+        digest = hashlib.sha256((self.bin / "SDL3.dll").read_bytes()).hexdigest()
+        self.assertIn(f"SDL3.dll in {self.bin} has the bytes of {locked / 'SDL3.dll'} (SHA-256 {digest})", stdout)
+        self.assertIn(f"zlib1.dll in {self.bin} has the bytes of ", stdout)
+
+        # A manifest that does not verify stops the run before any requirement is read.
+        status, stdout, stderr = self._verify_cli(
+            sdl, manifest_error=self.stager.RuntimeManifestError("RUNTIME_FILE_CHANGED: fixture"))
+        self.assertEqual(status, 1)
+        self.assertIn("RUNTIME_FILE_CHANGED", stderr)
+        self.assertNotIn("has the bytes of", stdout)
+
+        # Every requirement is checked: a later one that fails fails the run.
+        (locked / "zlib1.dll").write_bytes(b"MZ\0\0another build")
+        for requirements in ((sdl, zlib), (zlib, sdl), (zlib,)):
+            with self.subTest(requirements=requirements):
+                status, _stdout, stderr = self._verify_cli(*requirements)
+                self.assertEqual(status, 1)
+                self.assertIn("stage_runtime_dlls: FAIL: STAGED_FILE_MISMATCH: ", stderr)
+        status, _stdout, stderr = self._verify_cli(f"SDL3.dll={locked / 'absent.dll'}")
+        self.assertEqual(status, 1)
+        self.assertIn("stage_runtime_dlls: FAIL: STAGED_FILE_UNREADABLE: its required source ", stderr)
+        status, _stdout, stderr = self._verify_cli("SDL3.dll=")
+        self.assertEqual(status, 1)
+        self.assertIn("stage_runtime_dlls: FAIL: STAGED_FILE_REQUIREMENT_INVALID: ", stderr)
+
+    def test_cli_identity_requirement_belongs_to_manifest_verification(self) -> None:
+        import contextlib
+        import io
+
+        # Any other mode would stage or write first; the requirement must not be dropped silently.
+        for mode in ([], ["--runtime-manifest"], ["--write-runtime-manifest-only"], ["--verify-desktop-backends"]):
+            with self.subTest(mode=mode), contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                    self.assertRaises(SystemExit) as raised:
+                self.stager.main(["--target", str(self.bin), *mode,
+                                  "--require-identical", f"SDL3.dll={self.bin / 'SDL3.dll'}"])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("--require-identical is a check of --verify-runtime-manifest", stderr.getvalue())
+
     def test_release_binaries_are_staged_with_the_manifest(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "provenance-attestation.yml").read_text(encoding="utf-8")
         self.assertIn("tools/stage_runtime_dlls.py --target dist/bin --include-ui-fonts --runtime-manifest",
                       workflow)
+        # The staged SDL3.dll is compared with the locked install's by the stager, not by a cmp
+        # the job's MSYS2 packages do not provide (#4120).
+        self.assertIn(
+            '"$PYTHON" tools/stage_runtime_dlls.py --target dist/bin --verify-runtime-manifest \\\n'
+            '            --require-identical "SDL3.dll=$(cygpath -m "$MINGW_PREFIX/bin/SDL3.dll")"\n',
+            workflow)
         preview = (ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
         self.assertIn("tools/stage_install.py --portable-zip", preview)
         self.assertNotIn("CreateFromDirectory", preview)

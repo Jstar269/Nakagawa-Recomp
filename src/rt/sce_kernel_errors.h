@@ -37,11 +37,13 @@
 
 /* ---- modules. Defined in the public PSPSDK pspkerror.h; the lifecycle mapping that uses the
  * state errors is source-backed and remains unmeasured on hardware. ---- */
+#define SCE_KERNEL_ERROR_ERROR                      0x80020001u
 #define SCE_KERNEL_ERROR_UNKNOWN_MODULE             0x8002012eu
 #define SCE_KERNEL_ERROR_ALREADY_STARTED            0x80020133u
 #define SCE_KERNEL_ERROR_NOT_STARTED                0x80020134u
 #define SCE_KERNEL_ERROR_ALREADY_STOPPED            0x80020135u
 #define SCE_KERNEL_ERROR_CAN_NOT_STOP               0x80020136u
+#define SCE_KERNEL_ERROR_NOT_REMOVABLE              0x80020138u
 #define SCE_KERNEL_ERROR_ALREADY_STOPPING           0x8002013fu
 #define SCE_KERNEL_ERROR_MODULE_MGR_BUSY            0x80020143u
 #define SCE_KERNEL_ERROR_PROHIBIT_LOADMODULE_DEVICE 0x80020146u
@@ -58,6 +60,9 @@
 #define SCE_KERNEL_ERROR_SUSPEND                    0x800201a3u
 #define SCE_KERNEL_ERROR_NOT_DORMANT                0x800201a4u
 #define SCE_KERNEL_ERROR_NOT_SUSPEND                0x800201a5u
+/* ReleaseWaitThread of a thread that is not waiting: PSPAutotests
+ * tests/threads/threads/release.expected (e614d1e0), recorded on a PSP. */
+#define SCE_KERNEL_ERROR_NOT_WAIT                   0x800201a6u
 #define SCE_KERNEL_ERROR_THREAD_TERMINATED          0x800201acu
 
 /* ---- unknown kernel-object ids ---- */

@@ -44,7 +44,7 @@
 
 uint8_t *g_mem = NULL;
 int sr_hit_hle = 0;
-int g_sr_heap_watch = 0;
+int g_sr_heap_watch_storage = 0;
 extern CpuState *s_cpu;
 
 /* An arena the shipped runtime handed over before the first sr_mem_init (sr_mem_adopt_arena). */
@@ -213,6 +213,11 @@ static void dump_dispatch_trace(void) {
  * found (a masked divergence). Reads are counted only. */
 unsigned long g_oor_reads = 0, g_oor_writes = 0;
 void sr_oor(uint32_t a, uint32_t v, int store) {
+#ifdef SR_LITE_COMPACT_MEMORY
+    fprintf(stderr, "LITE_GUEST_ADDRESS_OUT_OF_RANGE %s addr=0x%08" PRIx32 "\n",
+            store ? "store" : "load", a);
+    exit(EXIT_FAILURE);
+#endif
     static int logging = -1;
     if (logging < 0) logging = getenv("SR_OORLOG") ? 1 : 0;
     if (store) {
@@ -277,10 +282,18 @@ void sr_mem_init(void) {
                                          : (uint8_t *)calloc(SR_GUEST_ARENA_SIZE, 1);
         if (!arena) {
             fprintf(stderr, "sr_mem_init: out of memory\n");
+#ifdef SR_LITE_COMPACT_MEMORY
+            exit(EXIT_FAILURE);
+#else
             abort();
+#endif
         }
+#ifdef SR_LITE_COMPACT_MEMORY
+        g_mem = arena;
+#else
         g_mem = arena + SR_RAM_BASE;
-        g_sr_heap_watch = getenv("SR_HEAP_WATCH") ? 1 : 0;
+#endif
+        sr_set_heap_watch(getenv("SR_HEAP_WATCH") ? 1 : 0);
         if (g_sr_heap_watch) {
             fprintf(stderr,
                 "HEAP_WATCH: tracking first writes to dynamically freed allocator headers\n");
@@ -289,9 +302,16 @@ void sr_mem_init(void) {
 }
 
 bool sr_mem_adopt_arena(uint8_t *arena, size_t size) {
+#ifdef SR_LITE_COMPACT_MEMORY
+    /* Shared launcher arenas use the flat physical layout. */
+    (void)arena;
+    (void)size;
+    return false;
+#else
     if (g_mem || !arena || size != SR_GUEST_ARENA_SIZE) return false;
     s_adopted_arena = arena;
     return true;
+#endif
 }
 
 static uint32_t g_loaded_end = 0;   /* highest guest address written by the loader */
@@ -315,7 +335,11 @@ static void sr_heap_reset(void);
 void sr_mem_reset(void) {
     sr_mem_init();
     /* g_mem points at guest RAM 0x08000000 inside the full physical arena. */
+#ifdef SR_LITE_COMPACT_MEMORY
+    memset(g_mem, 0, SR_GUEST_ARENA_SIZE);
+#else
     memset(g_mem - SR_RAM_BASE, 0, SR_GUEST_ARENA_SIZE);
+#endif
     /* The memset zeroed the newlib heap arena too, so its allocator metadata (bump
      * pointer, free list, header bits) now describes bytes that no longer exist. */
     sr_heap_reset();
@@ -334,6 +358,13 @@ void sr_load_segment(uint32_t vaddr, const void *data, uint32_t len) {
      * 0x0C000000. Reject anything that would write outside that space. */
     uint32_t end_vaddr = vaddr + len;
     if (len == 0u) return;
+#ifdef SR_LITE_COMPACT_MEMORY
+    if (end_vaddr < vaddr || !sr_guest_span_writable(vaddr, len)) {
+        fprintf(stderr, "LITE_LOAD_SEGMENT_OUT_OF_RANGE addr=0x%08" PRIx32 " size=%" PRIu32 "\n",
+                vaddr, len);
+        exit(EXIT_FAILURE);
+    }
+#else
     /* u32 arithmetic overflow guard: vaddr + len must be >= vaddr for a well-formed seg */
     if (end_vaddr < vaddr) {
         fprintf(stderr, "sr_load_segment: vaddr=0x%08" PRIx32 " len=0x%08" PRIx32 " wraps the u32 range — refusing\n",
@@ -349,6 +380,7 @@ void sr_load_segment(uint32_t vaddr, const void *data, uint32_t len) {
                 vaddr, len, end_vaddr);
         abort();
     }
+#endif
     fprintf(stderr, "sr_load_segment: vaddr=0x%08" PRIx32 " len=0x%08" PRIx32 " SR_HOST=0x%p\n", vaddr, len, SR_HOST(vaddr));
     memcpy(SR_HOST(vaddr), data, len);
     if (vaddr + len > g_loaded_end) g_loaded_end = vaddr + len;
@@ -936,6 +968,12 @@ static void sr_heap_link_free_block(uint32_t hdr, uint32_t size, int clear_paylo
 }
 
 uint32_t sr_newlib_malloc(uint32_t size, uint32_t guest_ra) {
+#ifdef SR_LITE_COMPACT_MEMORY
+    /* The retired host allocator's entire guest extent is above 32 MiB. */
+    fprintf(stderr, "LITE_HOST_HEAP_UNAVAILABLE size=%" PRIu32 " ra=0x%08" PRIx32 "\n",
+            size, guest_ra);
+    exit(EXIT_FAILURE);
+#endif
     static int trace_on = -1;
     if (trace_on < 0) trace_on = getenv("SR_ALLOC_TRACE") ? 1 : 0;
     if (size == 0u) size = 1u;
@@ -1666,20 +1704,82 @@ void sr_register(uint32_t addr, RecompFn fn) {
         exit(1);
     }
     s_register_count++;
+    sr_code_tables_changed();
 }
 
 uint32_t sr_register_count(void) { return s_register_count; }
 
+/* sr_lookup's found bodies (#3986), direct-mapped by address. An entry holds an address, the
+ * sr_code_generation its body was read under, and the body, so one probe answers a repeated
+ * target and any change to the tables retires every entry at once. Only found bodies are
+ * kept: an unknown or unowned target always reads the tables and reaches its named stop.
+ *
+ * The cache keeps the dispatch table's concurrency contract (dispatch_table.h): lookups may
+ * run at once on host worker threads, and a reader never pairs one address with another's
+ * body. So each entry is a sequence lock that any thread may read or fill. The sequence only
+ * ever increases: odd while a writer changes the entry, even otherwise. A writer claims the
+ * entry by moving an even sequence to the next odd one (one writer at a time; a writer that
+ * finds it odd, or loses the race, leaves it), stores the fields, and publishes the next even
+ * sequence. A reader takes the body only when the sequence was even and unchanged across its
+ * reads of the fields. A key checked before and after was not enough: two writers can bring
+ * it back to its old value while the body belongs to another address (the ABA case
+ * dispatch_isolation_selftest replays). The sequence cannot come back, short of 2^31 writes
+ * to one entry while a reader sits between two of its loads. */
+#define SR_LOOKUP_CACHE_SIZE 1024u
+typedef struct {
+    atomic_uint_least32_t seq;
+    atomic_uint_least32_t addr;
+    atomic_uint_least32_t generation;  /* 0 in an empty entry: sr_code_generation starts at 1 */
+    atomic_uintptr_t fn;
+} SrLookupCacheEntry;
+static SrLookupCacheEntry s_lookup_cache[SR_LOOKUP_CACHE_SIZE];
+
+/* A white-box harness may run code between a cache reader's loads (dispatch_isolation_selftest
+ * replays the ABA interleaving there); empty otherwise. */
+#ifndef SR_LOOKUP_CACHE_READ_STEP
+#define SR_LOOKUP_CACHE_READ_STEP(step, addr) ((void)0)
+#endif
+
 RecompFn sr_lookup(uint32_t addr) {
-    /* A bound runtime-placed module is the only authority for its image range
-     * (src/rt/guest_interp.c): a static registration at the same address belongs
-     * to some other image and must never run there. */
+    /* Relaxed: a hit is checked against the entry's own sequence. A miss reads the tables
+     * after the acquire fence below, so it sees every change the generation it read covers. */
+    const uint32_t generation =
+        (uint32_t)atomic_load_explicit(&sr_code_generation, memory_order_relaxed);
+    SrLookupCacheEntry *entry = &s_lookup_cache[(addr >> 2) & (SR_LOOKUP_CACHE_SIZE - 1u)];
+    const uint32_t seq = (uint32_t)atomic_load_explicit(&entry->seq, memory_order_acquire);
+    if ((seq & 1u) == 0u &&
+        (uint32_t)atomic_load_explicit(&entry->addr, memory_order_relaxed) == addr &&
+        (uint32_t)atomic_load_explicit(&entry->generation, memory_order_relaxed) == generation) {
+        SR_LOOKUP_CACHE_READ_STEP(1, addr);
+        const uintptr_t fn = atomic_load_explicit(&entry->fn, memory_order_relaxed);
+        SR_LOOKUP_CACHE_READ_STEP(2, addr);
+        atomic_thread_fence(memory_order_acquire);
+        if ((uint32_t)atomic_load_explicit(&entry->seq, memory_order_relaxed) == seq)
+            return (RecompFn)fn;
+    }
+    atomic_thread_fence(memory_order_acquire);
+    /* The tables, in their order of authority. A bound runtime-placed module is the only
+     * authority for its image range (src/rt/guest_interp.c): a static registration at the
+     * same address belongs to some other image and must never run there. Outside every
+     * bound image, only the static spans can own the fetch. */
     int in_bound_module = 0;
-    RecompFn module_fn = sr_module_code_lookup(addr, &in_bound_module);
-    if (in_bound_module) return module_fn;
-    RecompFn fn = (RecompFn)sr_dtab_lookup(&g_dtab, addr);
-    /* Outside every bound image, so only the static spans can own the fetch. */
-    return fn && sr_exec_span_owns_static_fetch(addr) ? fn : NULL;
+    RecompFn fn = sr_module_code_lookup(addr, &in_bound_module);
+    if (!in_bound_module) {
+        fn = (RecompFn)sr_dtab_lookup(&g_dtab, addr);
+        if (fn && !sr_exec_span_owns_static_fetch(addr)) fn = NULL;
+    }
+    uint_least32_t held = atomic_load_explicit(&entry->seq, memory_order_relaxed);
+    if (fn && (held & 1u) == 0u &&
+        atomic_compare_exchange_strong_explicit(&entry->seq, &held, held + 1u,
+                                                memory_order_relaxed, memory_order_relaxed)) {
+        /* The odd sequence is ordered before the fields, the fields before the even one. */
+        atomic_thread_fence(memory_order_release);
+        atomic_store_explicit(&entry->addr, addr, memory_order_relaxed);
+        atomic_store_explicit(&entry->generation, generation, memory_order_relaxed);
+        atomic_store_explicit(&entry->fn, (uintptr_t)fn, memory_order_relaxed);
+        atomic_store_explicit(&entry->seq, held + 2u, memory_order_release);
+    }
+    return fn;
 }
 
 /* Registered once from sr_register_all() before any guest thread runs; read-only after. */
@@ -2627,6 +2727,39 @@ int sr_aot_return_boundary_capture_return(CpuState *s, uint32_t target, const ui
     return 1;
 }
 
+/* A computed TAIL transfer onto the resume PC of a live linked call, with $sp back at that
+ * call's entry $sp, is that call's return, as a `jr $ra` there is: a swapcontext-style switch
+ * loads the other context's stack and ends in `jr $a1` to the word after the call that switched
+ * away from it. Dispatching the target as a TAIL step instead would run the enclosing caller's
+ * continuation a second time, nested inside the frames the guest left, and every later switch
+ * would nest again until a return met a dispatch-owned frame and stopped
+ * (AOT_RETURN_TARGET_MISMATCH). The return is captured on the innermost call, whose end check
+ * unwinds to the call it names (sr_aot_return_boundary_unwind_to), so the call checked here is
+ * the one that unwind resumes: the innermost live call with that resume PC, reached before any
+ * dispatch-owned call and inside the callback or interrupt floor. Its $sp must be exactly the
+ * call's entry $sp, which the unwind restores: a jump there with a callee's frame still below
+ * (a jump table that reaches the word after a recursive call) or from another stack is ordinary
+ * control flow and stays a TAIL step. Returns 1 when the transfer is captured. */
+int sr_aot_return_boundary_capture_tail_return(CpuState *s, uint32_t target) {
+    SrAotReturnBoundary *top = sr_aot_return_boundary_top;
+    if (sr_aot_return_boundary_depth <= sr_aot_return_boundary_floor || top == NULL ||
+        top->state != s || !top->has_resume_pc || top->unwinding != 0u) {
+        return 0;
+    }
+    for (size_t index = sr_aot_return_boundary_depth; index > sr_aot_return_boundary_floor;
+         index--) {
+        const SrAotReturnBoundary *enclosing = &sr_aot_return_boundaries[index - 1u];
+        if (enclosing->state != s) return 0;
+        if (enclosing->resume_pc == target && enclosing->has_resume_pc) {
+            if (enclosing->call_sp != s->r[29]) return 0;
+            top->observed_target = UINT64_C(0x100000000) | target;
+            return 1;
+        }
+        if (enclosing->dispatch_owned) return 0;
+    }
+    return 0;
+}
+
 /* A guest `jr $ra` that returns past its own caller (#1034). Hand-written routines do
  * this: a branch-and-link into a block that restores the enclosing frame's $ra and $sp
  * and returns straight to that frame's caller, so the linked call never resumes. When
@@ -2762,14 +2895,18 @@ int sr_aot_return_boundary_end(CpuState *s) {
         /* The live frame a longjmp returned into (sr_aot_return_boundary_resume_live_frame).
          * Its native body was abandoned mid-way, so the rest of the frame runs as this call's
          * continuation, from the target with the $sp the guest restored, until it returns to
-         * this call's resume PC. The interpreter floor runs it: a callable native body at the
-         * target would restore an entry $sp the frame never had; the native calls it makes
-         * run natively as usual. */
+         * this call's resume PC. The interpreter floor runs it; the native calls it makes
+         * run natively as usual. A callable native body at the target (a landing pad that
+         * discovery registered, #3576) is handed the frame at once and restores the $sp it
+         * was entered at, the frame's, over the one the frame's epilogue released, so the
+         * continuation owes this call's $sp, as the callee's structural return would. */
         /* `boundary` was popped: the continuation's own calls reuse (and may move) its slot,
          * so everything it needs is read now. */
         const uint32_t target = (uint32_t)boundary->observed_target;
         const uint32_t resume_pc = boundary->resume_pc;
-        const SrGuestInterpCallBoundary call = { .resume_pc = resume_pc };
+        const SrGuestInterpCallBoundary call = { .resume_pc = resume_pc,
+                                                 .entry_sp = boundary->call_sp,
+                                                 .owes_entry_sp = 1u };
         /* A host wrapper of an abandoned body (the stack census) may have restored its own
          * entry $sp on the way out; the frame runs on the $sp the guest restored. */
         s->r[29] = boundary->resume_sp;
@@ -3172,6 +3309,9 @@ static int dispatch_try(CpuState *s, uint32_t target) {
 }
 
 void dispatch_tail_step(CpuState *s, uint32_t target) {
+    /* A computed transfer onto a live call's resume PC is that call's return: the drain ends
+     * and the call site's end check unwinds to it. */
+    if (sr_aot_return_boundary_capture_tail_return(s, target)) return;
     if (dispatch_try_with_boundary(s, target, NULL, SR_DRAIN_SEGMENT) < 0) {
         /* The COSIM guest lane refused an import under the step: the step returns to its
          * drain with the fatal flow pending. The refused body recorded no transfer, so the
@@ -3242,7 +3382,32 @@ int sr_guest_lane_refuse_import(CpuState *s, uint32_t nid) {
  * that a COSIM guest-lane refusal under the call returns 1, and the interpreter then returns
  * with the fatal flow pending instead of running on at resume_pc (#2196). 0 when the call
  * returned; any other failure ends the run, as dispatch_call does. */
-int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc) {
+int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc, int checked) {
+    if (checked) {
+        /* The interpreter's invoker honours an unwind, so the call is checked as a generated
+         * site's is (dispatch_call_checked): a callee that returns past the interpreter's run,
+         * as a coroutine switch back to the context that resumed it does, unwinds to that
+         * return instead of stopping at this call, and the interpreter returns at once. */
+#ifdef SR_VERIFY
+        sr_verify_suppress_direct = 1;   /* sampled with its target where the callee is native */
+#endif
+        const int refused = sr_aot_return_boundary_begin(s, resume_pc, resume_pc - 8u, 1u);
+#ifdef SR_VERIFY
+        sr_verify_suppress_direct = 0;
+#endif
+        if (refused) return 1;
+        if (dispatch_call_try_at(s, target, resume_pc, 1u) < 0) {
+            if (sr_dispatch_unwind_requested && s->flow_kind == SR_FLOW_FATAL) {
+                (void)sr_aot_return_boundary_end(s);
+                return 1;
+            }
+            sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, target, resume_pc, 0u);
+            fflush(stderr);
+            exit(1);
+        }
+        if (!sr_aot_return_boundary_end(s)) return 0;
+        return s->flow_kind == SR_FLOW_FATAL ? 1 : 2;
+    }
     if (dispatch_call_try(s, target, resume_pc) < 0) {
         if (sr_dispatch_unwind_requested && s->flow_kind == SR_FLOW_FATAL) return 1;
         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, target, resume_pc, 0u);
@@ -3721,8 +3886,8 @@ void sr_begin_impl(CpuState *s, uint32_t pc, uint32_t op) {
 
 void sr_end_impl(CpuState *s, uint32_t mem_addr, int mem_size) {
     if (!s_fp) return;
-    /* Not cleared here: an import stub's sr_end follows no sr_begin of its own and
-     * records the handler's register writes against the instruction begun last. */
+    /* Every emitted step -- import stubs included -- pairs sr_begin with sr_end,
+     * and sr_begin_impl resets s_trace_admitted on entry. */
     if (sr_trace_window_armed() && !s_trace_admitted) return;
     char line[4096];
     size_t n = 0;
@@ -3805,11 +3970,18 @@ void sr_end_impl(CpuState *s, uint32_t mem_addr, int mem_size) {
  * and vmmul.q (identity prefixes, finite and special operands, 521 cells), and so did the
  * carry-out cells of probe case vfpu-round-sep (also unrecorded, 2026-11-09: vdot.q
  * (1 + 3 ulp) + 1 gives 2 + 2 ulp, rounded to nearest even, where truncation gives 2 + 1 ulp).
- * The other widths of those forms and every non-identity prefix are not measured. */
+ * The other widths of those forms and every non-identity prefix are not measured.
+ *
+ * The model runs in 32-bit integers (issue #3997): a product with its guard bits,
+ * ((am << GUARD) * (bm << GUARD)) >> (23 + GUARD), is (am * bm) >> (23 - GUARD), below 2^27,
+ * so four of them sum to less than 2^29 in magnitude. The 64-bit version this replaced gives the
+ * same word for every operand; tests/native/vfpu_interp_selftest.c keeps it verbatim and compares
+ * the two. On a 32-bit host it was the slower one: each 64-bit shift, add and negate there takes
+ * two or more instructions. */
 uint32_t sr_vfpu_dot_bits(const uint32_t *a, const uint32_t *b, int n) {
     enum { GUARD = 2 };
     int32_t ex[4];
-    uint64_t mt[4];
+    uint32_t mt[4];
     int sg[4], inf_sign = -1, emax = 0;
     for (int i = 0; i < n; i++) {
         const uint32_t ae = (a[i] >> 23) & 0xffu, be = (b[i] >> 23) & 0xffu;
@@ -3825,18 +3997,18 @@ uint32_t sr_vfpu_dot_bits(const uint32_t *a, const uint32_t *b, int n) {
             continue;
         }
         if (ae == 0u || be == 0u) continue;
-        const uint64_t am = (uint64_t)((a[i] & 0x7fffffu) | 0x800000u) << GUARD;
-        const uint64_t bm = (uint64_t)((b[i] & 0x7fffffu) | 0x800000u) << GUARD;
-        mt[i] = (am * bm) >> (23 + GUARD);
+        const uint32_t am = (a[i] & 0x7fffffu) | 0x800000u;
+        const uint32_t bm = (b[i] & 0x7fffffu) | 0x800000u;
+        mt[i] = (uint32_t)(((uint64_t)am * bm) >> (23 - GUARD));
         ex[i] = (int32_t)ae + (int32_t)be - 127;
     }
     if (inf_sign >= 0) return 0x7f800000u | ((uint32_t)inf_sign << 31);
     for (int i = 0; i < n; i++)
         if (mt[i] && ex[i] > emax) emax = ex[i];
-    int64_t total = 0;
+    int32_t total = 0;
     for (int i = 0; i < n; i++) {
         const int d = emax - ex[i];
-        const int64_t m = d >= 32 ? 0 : (int64_t)(mt[i] >> d);
+        const int32_t m = d >= 32 ? 0 : (int32_t)(mt[i] >> d);
         total += sg[i] ? -m : m;
     }
     uint32_t sign = 0u;
@@ -3844,14 +4016,14 @@ uint32_t sr_vfpu_dot_bits(const uint32_t *a, const uint32_t *b, int n) {
         sign = 0x80000000u;
         total = -total;
     }
-    uint64_t mag = (uint64_t)total >> GUARD;
+    uint32_t mag = (uint32_t)total >> GUARD;
     if (mag == 0u || emax <= 0) return 0u;
-    int width = 64 - __builtin_clzll(mag);
+    int width = 32 - __builtin_clz(mag);
     if (width > 24) {
         const int sh = width - 24;
-        const uint64_t half = 1ull << (sh - 1), low = mag & ((1ull << sh) - 1u);
+        const uint32_t half = 1u << (sh - 1), low = mag & ((1u << sh) - 1u);
         if (low > half || (low == half && ((mag >> sh) & 1u))) mag += half;
-        width = 64 - __builtin_clzll(mag);
+        width = 32 - __builtin_clz(mag);
         mag >>= width - 24;
         emax += width - 24;
     } else {
@@ -3860,5 +4032,5 @@ uint32_t sr_vfpu_dot_bits(const uint32_t *a, const uint32_t *b, int n) {
     }
     if (emax >= 255) return sign | 0x7f800000u;
     if (emax <= 0) return 0u;
-    return sign | ((uint32_t)emax << 23) | ((uint32_t)mag & 0x7fffffu);
+    return sign | ((uint32_t)emax << 23) | (mag & 0x7fffffu);
 }

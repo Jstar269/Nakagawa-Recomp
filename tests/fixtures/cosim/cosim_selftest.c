@@ -57,23 +57,25 @@ void sr_ge_vram_write_commit(uint32_t addr, uint32_t width) { (void)addr; (void)
 
 uint32_t g_sr_debug = 0;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count = 0;
+int g_sr_mem_watch_count_storage = 0;
+atomic_uint_least32_t g_sr_store_armed;
 int g_sr_metadata_watch = 0;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
 unsigned g_sr_mem_watch_context_count = 0;
 int g_sr_mem_watch_context_fpr = -1;
 uint32_t g_sr_mem_watch_context_fpr_value = 0;
-uint32_t g_sr_store_context_pc = 0;
+uint32_t g_sr_store_context_pc_storage = 0;
 unsigned g_sr_store_context_count = 0;
 unsigned g_sr_store_context_limit = 0;
 int g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset = 0;
 unsigned g_sr_store_context_mem_words = 0;
-int g_sr_last_writer_enabled = 0;
+int g_sr_last_writer_enabled_storage = 0;
 CpuState *s_cpu = NULL;
 int sr_sched_on = 0;
 atomic_int_least32_t sr_timeslice;
+atomic_int_least32_t sr_preempt_due;
 
 uint32_t sched_current_uid(void) { return 0u; }
 void sched_exit_current(int32_t status) { (void)status; }
@@ -357,6 +359,8 @@ static void snapshot_registrations(void) {
 
 static void install_lane_mixed(uint32_t omit_address) {
     memset(&g_dtab, 0, sizeof g_dtab);
+    /* The table changed under sr_lookup's cache (recomp.h): retire its entries. */
+    sr_code_tables_changed();
     s_register_count = 0;
     sr_register_all();
     snapshot_registrations();
@@ -377,6 +381,7 @@ static void install_lane_mixed(uint32_t omit_address) {
     }
 
     memset(&g_dtab, 0, sizeof g_dtab);
+    sr_code_tables_changed();
     s_register_count = 0;
     for (unsigned i = 0; i < g_registration_count; i++) {
         if (g_registrations[i].addr == omit_address) {
@@ -389,10 +394,12 @@ static void install_lane_mixed(uint32_t omit_address) {
 
 static void install_lane(int with_native_bodies) {
     memset(&g_dtab, 0, sizeof g_dtab);
+    sr_code_tables_changed();
     s_register_count = 0;
     sr_register_all();
     if (!with_native_bodies) {
         memset(&g_dtab, 0, sizeof g_dtab);
+        sr_code_tables_changed();
         s_register_count = 0;
     }
     sr_register(COSIM_RETURN, cosim_return_trampoline);
@@ -497,14 +504,14 @@ static void run_lane(CosimLane *lane, const CosimCase *test, int mode,
         exit(2);
     }
     g_active_write_log = &lane->writes;
-    g_sr_last_writer_enabled = 1;
+    sr_set_last_writer_enabled(1);
 
     lane->dispatch_result = dispatcher_boundary
         ? dispatch_call_try(&lane->state, COSIM_RA_REWRITE_CALLEE,
                             COSIM_RA_REWRITE_RESUME)
         : dispatch_try(&lane->state, test->address);
 
-    g_sr_last_writer_enabled = 0;
+    sr_set_last_writer_enabled(0);
     g_active_write_log = NULL;
     sr_trace_close();
     s_cpu = NULL;
@@ -1237,6 +1244,8 @@ static int run_case(const CosimCase *test, const char *trace_dir) {
             {12u, 0x00000001u, "div -7 / 0 lo"}, {13u, 0xfffffff9u, "div -7 / 0 hi"},
             {14u, 0x7ffffffcu, "divu 0xfffffff9 / 2 lo"}, {15u, 0x0000ffffu, "divu 2 / 0 lo"},
             {5u, 0x80000000u, "div INT_MIN / -1 lo"}, {2u, 0x00000000u, "div INT_MIN / -1 hi"},
+            {16u, 0xfffffffeu, "MULT HI"}, {17u, 0xffff0000u, "MULT LO"},
+            {18u, 0x0000ffffu, "MULTU HI"}, {19u, 0xffff0000u, "MULTU LO"},
         };
         const CosimLane *lanes[2] = {&aot, &interp};
         for (unsigned li = 0u; li < 2u; li++) {
@@ -1256,6 +1265,8 @@ static int run_case(const CosimCase *test, const char *trace_dir) {
             {2u, 0x00001111u, "movn rd==rs"}, {3u, 0x00002222u, "movz rd==rs"},
             {26u, 0x00003333u, "movn rd==rt"}, {27u, 0x00004444u, "movz rd==rt"},
             {0u, 0u, "movn/movz rd==$zero"},
+            {14u, 0x6666u, "movn zero guard holds rd"},
+            {15u, 0x5555u, "movn nonzero guard copies to distinct rd"},
         };
         const CosimLane *lanes[2] = {&aot, &interp};
         for (unsigned li = 0u; li < 2u; li++) {
@@ -1275,6 +1286,28 @@ static int run_case(const CosimCase *test, const char *trace_dir) {
             expect_lane_word(test, lane, "unsigned 0xffffffff to float",
                              lane_window_word(lane, COSIM_SCRATCH + 0x38u), 0x4f800000u, &failed);
         }
+    } else if (strcmp(test->name, "zbranch") == 0) {
+        const CosimLane *lanes[] = {&aot, &interp};
+        for (unsigned li = 0; li < sizeof lanes / sizeof lanes[0]; li++) {
+            const CosimLane *lane = lanes[li];
+            expect_lane_word(test, lane, "BLEZ zero slot and taken edge", lane->state.r[16], 0x40u, &failed);
+            expect_lane_word(test, lane, "BLTZ zero slot and fallthrough", lane->state.r[2], 0x82u, &failed);
+        }
+    } else if (strcmp(test->name, "imm") == 0) {
+        const CosimLane *lanes[] = {&aot, &interp};
+        for (unsigned li = 0; li < sizeof lanes / sizeof lanes[0]; li++) {
+            const CosimLane *lane = lanes[li];
+            expect_lane_word(test, lane, "xori with r19=0x55", lane->state.r[20],
+                             0xffffffc8u, &failed);
+            expect_lane_word(test, lane, "xori with r19=0xaa", lane->state.r[21],
+                             0xffffffc8u, &failed);
+        }
+    } else if (strcmp(test->name, "alu") == 0) {
+        expect_lane_word(test, &aot, "SLT equality clears destination", aot.state.r[3], 0u, &failed);
+        expect_lane_word(test, &aot, "SLTU equality clears destination", aot.state.r[7], 0u, &failed);
+    } else if (strcmp(test->name, "alu_more") == 0) {
+        expect_lane_word(test, &aot, "CLO all ones", aot.state.r[18], 32u, &failed);
+        expect_lane_word(test, &aot, "CLO all but low bit", aot.state.r[19], 31u, &failed);
     } else if (strcmp(test->name, "fpu_moves") == 0) {
         static const uint32_t expected_bits[] = {
             0x7f800001u, 0xff812345u, 0x7fc12345u, 0xffc54321u,
@@ -1287,6 +1320,12 @@ static int run_case(const CosimCase *test, const char *trace_dir) {
             const CosimLane *lane = lanes[li];
             expect_lane_word(test, lane, "guest FCR31 FS", lane->state.fcr31,
                              0x01000000u, &failed);
+            expect_lane_word(test, lane, "CFC1 FIR", lane->state.r[8], 0x3351u, &failed);
+            expect_lane_word(test, lane, "CFC1 reserved", lane->state.r[6], 0u, &failed);
+            expect_lane_word(test, lane, "CFC1 FCR31 after reserved CTC1", lane->state.r[7],
+                             0x01000000u, &failed);
+            expect_lane_word(test, lane, "FCC0 after reserved CTC1", lane->state.fpcond, 0u,
+                             &failed);
             for (unsigned i = 0u; i < sizeof expected_bits / sizeof expected_bits[0]; i++) {
                 char field[48];
                 snprintf(field, sizeof field, "mfc1 after mov.s r%u", moved_regs[i]);
@@ -1358,6 +1397,31 @@ static int run_case(const CosimCase *test, const char *trace_dir) {
                              entry + 0x14u, &failed);
             expect_lane_word(test, lane, "return address with bits 1:0 set", lane->state.r[10],
                              (test->address + 0x1cu) | 3u, &failed);
+        }
+    } else if (strcmp(test->name, "ldst") == 0) {
+        const CosimLane *lanes[] = {&aot, &interp};
+        for (unsigned i = 0; i < 2; i++) {
+            const CosimLane *lane = lanes[i];
+            expect_lane_word(test, lane, "lb at -4", lane->state.r[16], 0xfffffffeu, &failed);
+            expect_lane_word(test, lane, "lbu at -4", lane->state.r[17], 0xfeu, &failed);
+            expect_lane_word(test, lane, "lh at -4", lane->state.r[18], 0xfffffffeu, &failed);
+            expect_lane_word(test, lane, "lhu at -4", lane->state.r[19], 0xfffeu, &failed);
+            expect_lane_word(test, lane, "SH left neighbors",
+                             lane_window_word(lane, COSIM_SCRATCH + 16u), 0x44332211u, &failed);
+            expect_lane_word(test, lane, "SH data and right neighbors",
+                             lane_window_word(lane, COSIM_SCRATCH + 20u), 0x4433fffeu, &failed);
+            expect_lane_word(test, lane, "store count", lane->writes.count, 6u, &failed);
+            const CosimWrite *sh = &lane->writes.records[5];
+            expect_lane_word(test, lane, "SH write address", sh->address, COSIM_SCRATCH + 20u, &failed);
+            expect_lane_word(test, lane, "SH write width", sh->width, 2u, &failed);
+        }
+    } else if (strcmp(test->name, "imm") == 0) {
+        const CosimLane *lanes[] = {&aot, &interp};
+        for (unsigned i = 0; i < 2; i++) {
+            const CosimLane *lane = lanes[i];
+            expect_lane_word(test, lane, "sltiu 0x10000, -3", lane->state.r[16], 1u, &failed);
+            expect_lane_word(test, lane, "sltiu 0xfffffffd, -3", lane->state.r[17], 0u, &failed);
+            expect_lane_word(test, lane, "sltiu 0xffffffff, -3", lane->state.r[18], 0u, &failed);
         }
     } else if (strcmp(test->name, "xcall") == 0) {
         expect_lane_word(test, &aot, "float result from f12 in f0", aot.state.r[16],
@@ -2492,11 +2556,11 @@ static void resume_lane_begin(CosimLane *lane, const char *trace_path, uint32_t 
         exit(2);
     }
     g_active_write_log = &lane->writes;
-    g_sr_last_writer_enabled = 1;
+    sr_set_last_writer_enabled(1);
 }
 
 static int32_t resume_lane_end(CosimLane *lane, const char *trace_path) {
-    g_sr_last_writer_enabled = 0;
+    sr_set_last_writer_enabled(0);
     g_active_write_log = NULL;
     sr_trace_close();
     g_cosim_yield_hook = NULL;

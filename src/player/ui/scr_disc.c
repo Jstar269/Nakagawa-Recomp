@@ -207,6 +207,11 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
            gives the room to its reason there. */
         disc_rows(ui, model, inner, height >= 680.0f ? 2 : 1);
     }
+    if (model->fonts_hint &&
+        (model->kind == PLAYER_UI_DISC_SUPPORTED || model->kind == PLAYER_UI_DISC_UNTESTED)) {
+        /* #4031: the way to the PSP's own fonts, from the card that adds the game. */
+        disc_text(ui, 6u, NK_UI_STR(DISC_FONTS_HINT), NK_UI_TYPE_CAPTION, theme->muted);
+    }
     {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         row.padding_top = NK_UI_SPACE_1;

@@ -192,6 +192,7 @@ jobs:
       run_native: ${{ steps.paths.outputs.run_native }}
       run_windows: ${{ steps.paths.outputs.run_windows }}
       run_installer: ${{ steps.paths.outputs.run_installer }}
+      run_release_prereqs: ${{ steps.paths.outputs.run_release_prereqs }}
       run_main_smoke: ${{ steps.paths.outputs.run_main_smoke }}
       save_compiler_cache: ${{ steps.paths.outputs.save_compiler_cache }}
       allow_substantive: ${{ steps.paths.outputs.allow_substantive }}
@@ -745,26 +746,29 @@ jobs:
     # downloads), not hygiene or the public-export audit: they run beside it and ci_required
     # still requires their results (docs/CI.md, "Hygiene beside the substantive gates").
     needs: [classify, guest_fixtures]
-    # The suite is ~58 minutes serially on a hosted runner under coverage (the
-    # median of five landing-batch runs, 2026-11-10). Four runners split the test files with
-    # tools/ci_test_shards.py: a deterministic longest-first bin packing over the
-    # measured per-module durations in tools/ci_test_weights.json (#693). Every
-    # file runs exactly once across the shards, shards never share a working
+    # The suite is 4331 s (72.2 minutes) serially on a hosted runner under coverage (the
+    # sum of per-unit medians over seven pull-request runs of 2026-11-30). Six
+    # runners split it with tools/ci_test_shards.py: a deterministic longest-first bin
+    # packing over the measured durations in tools/ci_test_weights.json (#693), whose
+    # units are test modules and, for a module listed under split there, its test
+    # classes (MODULE.CLASS). Every test file (every class of a split module) runs
+    # exactly once across the shards, shards never share a working
     # tree, and modules that mutate tracked state never share a shard.
     # needs.python_tools.result is the aggregate of all shards, so ci_required is
-    # unchanged. The shard list comes from the classifier: four shards over every
+    # unchanged. The shard list comes from the classifier: six shards over every
     # module, or -- when a recipe-only Makefile edit is the only reason to run
-    # Python (#702) -- four shards over the modules that can observe that edit.
-    # test_production_smoke alone takes about 16 minutes and has a shard to itself;
-    # the other three plan to about 14 minutes each, and a fifth shard would not
-    # shorten the job. Four keep a full run inside the free plan's 20 concurrent
-    # jobs (docs/CI.md, "Jobs per run").
+    # Python (#702) -- five shards over the modules that can observe that edit.
+    # test_production_smoke.TestSanitizedBringup (824.16 s, its median over those runs)
+    # has a shard to itself; the other five plan to 701.34 s each, five shards would
+    # plan to 866.17-866.18 s each, and a seventh would not shorten the job. These are
+    # expected times; no hosted run has measured six shards yet. Six add two jobs to a
+    # full run (docs/CI.md, "Jobs per run").
     strategy:
       fail-fast: false
       matrix:
         # The fallback only keeps the expression parseable when classify produced no
         # outputs; the job's own condition skips it in that case.
-        shard: ${{ fromJSON(needs.classify.outputs.python_shards || '[0, 1, 2, 3]') }}
+        shard: ${{ fromJSON(needs.classify.outputs.python_shards || '[0, 1, 2, 3, 4, 5]') }}
     if: >-
       ${{ always() && needs.classify.result == 'success' &&
           needs.guest_fixtures.result == 'success' &&
@@ -928,8 +932,8 @@ jobs:
     #   translation: HLE, scheduler, dispatch, cosimulation and its mutation
     #                corpus, interpreter and codec
     #                selftests, codegen gates
-    #   gpu:         GPU selftests on lavapipe, the pinned DXC and glslc shader
-    #                reproductions
+    #   gpu:         GPU selftests on lavapipe, OpenGL presentation on llvmpipe,
+    #                the pinned DXC and glslc shader reproductions
     #   player:      present pacing, player UI, CMake player, showcase and the
     #                player smokes that use its ISO
     #   routes:      the pinned gu-cube player smoke and the profile-zero route,
@@ -944,7 +948,7 @@ jobs:
       fail-fast: false
       matrix:
         part: [core, translation, gpu, player, routes]
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -983,6 +987,7 @@ jobs:
           # own limit ends a hung one, and a retry first finishes an interrupted dpkg run.
           bash -c "$NK_APT_INSTALL" nk-apt-install build-essential clang cmake curl gcc-mipsel-linux-gnu \
             git libc6-dev-i386 libvulkan-dev \
+            libegl-dev libegl-mesa0 libgl-dev libgl1-mesa-dri libgles-dev libgles2 \
             libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxinerama-dev \
             libxkbcommon-dev libx11-dev libxrandr-dev libxss-dev libxtst-dev \
             mesa-vulkan-drivers ninja-build pkg-config vulkan-tools \
@@ -998,9 +1003,10 @@ jobs:
       # install and pkg-config checks below run on both paths.
       - name: Key the pinned SDL3 install
         id: sdl3-key
+        shell: bash
         run: |
-          SDL3_VERSION=3.4.20
-          SDL3_COMMIT=f00dc919ca35b9756316e86c4777392de442f9b2
+          SDL3_VERSION=3.4.22
+          SDL3_COMMIT=4efb4a0d95e8187a77f2574d197e6843e483c5bf
           {
             echo "SDL3_VERSION=$SDL3_VERSION"
             echo "SDL3_COMMIT=$SDL3_COMMIT"
@@ -1031,7 +1037,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
             -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
             -DSDL_INSTALL_TESTS=OFF -DSDL_UNIX_CONSOLE_BUILD=ON \
-            -DSDL_VULKAN=ON -DSDL_X11=ON
+            -DSDL_VULKAN=ON -DSDL_X11=ON \
+            -DSDL_OFFSCREEN=ON -DSDL_OPENGL=ON -DSDL_OPENGLES=ON
           cmake --build "$RUNNER_TEMP/SDL/build" --parallel 2
           rm -rf "$RUNNER_TEMP/sdl3-stage"
           DESTDIR="$RUNNER_TEMP/sdl3-stage" cmake --install "$RUNNER_TEMP/SDL/build"
@@ -1374,6 +1381,30 @@ jobs:
           xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11 \
             make CC=gcc gpu-capture-selftest
 
+      - name: Run the OpenGL presenter test on Mesa llvmpipe
+        if: matrix.part == 'gpu'
+        env:
+          SR_WINDOW_HIDDEN: "1"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+          NK_GL_PRESENT_LOG: "1"
+        run: |
+          set -euo pipefail
+          export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          log="$RUNNER_TEMP/gl-present.log"
+          python3 -m unittest discover -s tools -p 'test_gl_*.py' -v 2>&1 | tee "$log"
+          # Bare OK rules out skipped tests. A host with only one usable API can still report OK.
+          if ! tail -n 1 "$log" | grep -qx 'OK'; then
+            echo "OpenGL presenter tests must all run without skips" >&2
+            exit 1
+          fi
+          for api in desktop-gl-3.3-core gles-3.0; do
+            if ! grep -Eq "^API ${api//./\\.} version=\\[[^]]+\\] renderer=\\[llvmpipe([[:space:]]|\\])" "$log"; then
+              echo "OpenGL presenter test did not report llvmpipe for $api" >&2
+              exit 1
+            fi
+          done
+
       # The Vulkan backend's coherence selftest (src/rt/gpu_sdl3vk/ge_gpu.c): render-target
       # coherence, the texture cache, the per-draw state template, filtering and blend parity
       # against the software GE. It ran on no hosted job, so a regression from #1481 went
@@ -1426,6 +1457,17 @@ jobs:
             echo "a GPU Ace, mip chain or mutant gate skipped on lavapipe" >&2
             exit 1
           fi
+
+      # The utility dialogs through the real SDL3/Vulkan presenter (#3507): keys queued on the SDL
+      # event queue, the Ace UI pass and its draw evidence, present failures and the savedata
+      # Update on a synthetic save, one case per run. The recipe stops at the first case that does
+      # not pass, an exit 77 skip (no window or device) included, so a skip fails the step.
+      - name: Run the utility dialog renderer selftest on lavapipe
+        if: matrix.part == 'gpu'
+        run: |
+          set -euo pipefail
+          export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"
+          xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11             make CC=gcc -j4 hle-dialog-render-selftest
 
       # The host twin's fourteen mutants (gpu-coherence-twin-mutants) each build their own
       # coherence selftest, so they run nightly; an exit 77 skip fails the step.
@@ -1853,7 +1895,7 @@ jobs:
       ${{ always() && needs.classify.result == 'success' &&
           needs.classify.outputs.allow_substantive == 'true' &&
           needs.classify.outputs.run_native == 'true' }}
-    timeout-minutes: 20
+    timeout-minutes: 35
     # The display smoke's flight step needs the commit as its build identity
     # (mk/runtime_sources.mk). The job runs as root in the container and the checkout belongs to
     # the runner's user, so until the safe.directory step below git refuses the repository
@@ -1894,6 +1936,76 @@ jobs:
       - name: Run the headless display smoke with GCC 16.2
         run: make -j2 CC=gcc display-smoke-run
 
+  linux_arm64:
+    name: Linux arm64 canary
+    # #3444 stage 2: the AArch64 host paths (the FPCR rounding and flush path of
+    # src/rt/fp_convert.h, the asm coroutine switch of src/rt/sr_coro.c) had run only in an
+    # Android emulator under ARM translation and on one Android device, never in hosted CI. This
+    # job runs the native core suite, the FPU conversion selftest and the headless display smoke
+    # on a hosted arm64 runner, in linux_gcc16's image and packages: the digest below is a
+    # multi-architecture index, so this runner takes its linux/arm64 image, and Fedora 45's GA
+    # repository carries every pinned version for aarch64. It is not required: ci_required does
+    # not need it, so a failure shows red on this job and on the run without blocking a merge
+    # (docs/CI.md, "Linux arm64 canary"). A hosted runner: a container job needs Docker.
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c # fedora:45, 2026-11-02
+      # As linux_gcc16: --init reaps orphans, which test_posix_process's process-tree subtest needs.
+      options: --init
+    permissions:
+      contents: read
+    needs: [classify]
+    if: >-
+      ${{ always() && needs.classify.result == 'success' &&
+          needs.classify.outputs.allow_substantive == 'true' &&
+          needs.classify.outputs.run_native == 'true' }}
+    timeout-minutes: 35
+    # As linux_gcc16: the display smoke's build identity, which git cannot give as root here.
+    env:
+      SR_SOURCE_COMMIT: ${{ github.sha }}
+    steps:
+      # The runs-on label is what selects a native arm64 machine. The machine check comes first
+      # and fails the job if the container does not see aarch64 (an x86-64 image or machine); an
+      # AArch64 emulator reports aarch64 too, so it does not prove the run is native.
+      - name: Install GCC 16.2 and the native test dependencies for arm64 from Fedora 45's GA repository
+        timeout-minutes: 8
+        run: |
+          test "$(uname -m)" = aarch64
+          dnf -y --repo=fedora --setopt=install_weak_deps=False install \
+            gcc-16.2.1-2.fc45.1 libasan-16.2.1-2.fc45.1 libubsan-16.2.1-2.fc45.1 \
+            make-4.4.1-13.fc45 git-core-2.55.0-2.fc45 python3-3.15.0-1.fc45 \
+            pkgconf-pkg-config-2.5.1-2.fc45 SDL3-devel-3.4.18-1.fc45 SDL3_ttf-devel-3.2.2-5.fc45 \
+            vulkan-loader-devel-1.4.350.0-2.fc45 vulkan-headers-1.4.350.0-4.fc45 glslang-16.3.0-2.fc45 \
+            mesa-vulkan-drivers-26.2.3-1.fc45 tar-1.35-10.fc45 findutils-4.11.0-2.fc45 which-2.25-2.fc45
+          ln -sf /usr/bin/python3 /usr/local/bin/python
+          gcc -dumpmachine
+          gcc --version | head -n 1
+          python --version
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # As linux_gcc16: test_player_state's #511 git-clean check reads the system configuration.
+      - name: Let git read the runner-owned checkout
+        run: git config --system --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Run native core test suite on arm64
+        run: make -j2 CC=gcc native-core-tests
+
+      - name: Run the FPU conversion selftest on arm64
+        run: make CC=gcc fp-convert-selftest
+
+      # #3444 gap 7: the vendored FFmpeg H.264 subset is plain C on every host (ARCH_AARCH64 0,
+      # HAVE_NEON 0), the build the Android app carries; its conformance selftest on AArch64, in
+      # its own build root as native_tools runs it.
+      - name: Build and run the vendored FFmpeg H.264 media selftest on arm64
+        run: make CC=gcc H264_FFMPEG=1 BUILD_ROOT="$RUNNER_TEMP/ffmpeg-h264-build" psmf-media-selftest
+
+      - name: Run the headless display smoke on arm64
+        run: make -j2 CC=gcc display-smoke-run
+
   c_coverage:
     name: C coverage (informational)
     # C statement coverage of the native self-tests (#2394). The job builds and runs, a second
@@ -1918,7 +2030,7 @@ jobs:
           needs.classify.outputs.allow_substantive == 'true' &&
           needs.classify.outputs.run_native == 'true' &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-    timeout-minutes: 60
+    timeout-minutes: 105
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1957,6 +2069,7 @@ jobs:
           # own limit ends a hung one, and a retry first finishes an interrupted dpkg run.
           bash -c "$NK_APT_INSTALL" nk-apt-install build-essential clang cmake curl gcc-mipsel-linux-gnu \
             git libc6-dev-i386 libvulkan-dev \
+            libegl-dev libegl-mesa0 libgl-dev libgl1-mesa-dri libgles-dev libgles2 \
             libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxinerama-dev \
             libxkbcommon-dev libx11-dev libxrandr-dev libxss-dev libxtst-dev \
             mesa-vulkan-drivers ninja-build pkg-config vulkan-tools \
@@ -1972,9 +2085,10 @@ jobs:
       # install and pkg-config checks below run on both paths.
       - name: Key the pinned SDL3 install
         id: sdl3-key
+        shell: bash
         run: |
-          SDL3_VERSION=3.4.20
-          SDL3_COMMIT=f00dc919ca35b9756316e86c4777392de442f9b2
+          SDL3_VERSION=3.4.22
+          SDL3_COMMIT=4efb4a0d95e8187a77f2574d197e6843e483c5bf
           {
             echo "SDL3_VERSION=$SDL3_VERSION"
             echo "SDL3_COMMIT=$SDL3_COMMIT"
@@ -2005,7 +2119,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
             -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
             -DSDL_INSTALL_TESTS=OFF -DSDL_UNIX_CONSOLE_BUILD=ON \
-            -DSDL_VULKAN=ON -DSDL_X11=ON
+            -DSDL_VULKAN=ON -DSDL_X11=ON \
+            -DSDL_OFFSCREEN=ON -DSDL_OPENGL=ON -DSDL_OPENGLES=ON
           cmake --build "$RUNNER_TEMP/SDL/build" --parallel 2
           rm -rf "$RUNNER_TEMP/sdl3-stage"
           DESTDIR="$RUNNER_TEMP/sdl3-stage" cmake --install "$RUNNER_TEMP/SDL/build"
@@ -2505,8 +2620,11 @@ jobs:
     # toolchain the Gradle files pin: the SDK platform, build-tools, NDK and CMake versions in
     # android/app/build.gradle.kts and Gradle from the wrapper properties, checked against its
     # distributionSha256Sum. tools/test_public_ci_wiring.py keeps the two in step. It then checks
-    # that the APK carries the launcher's native libraries for that ABI. No title is bundled:
-    # the showcase demos need PSPDEV, and running anything needs a device or an emulator.
+    # that the APK carries the launcher's native libraries for that ABI. No title is bundled in
+    # the APK, and nothing runs: running needs a device or an emulator. #3444 stage 1: the job
+    # then compiles the two source-owned showcase packages' generated C and the runtime for
+    # aarch64-linux-android with the NDK Clang, against the SDL3 this APK carries, and
+    # tools/test_android_build.py checks each lib<game>.so as a device would load it.
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -2549,7 +2667,33 @@ jobs:
           test -x "$gradle_bin/gradle"
           echo "$gradle_bin" >> "$GITHUB_PATH"
 
+      # #3545: Gradle's dependency store (the plugins and libraries the build downloads, never a
+      # build output) is kept between runs, so a run that restores it asks the public Maven
+      # repositories only for what it lacks. Before, every attempt downloaded the whole set, and
+      # Maven Central refused some runs with HTTP 429. The build runs with
+      # --dependency-verification strict: Gradle checks every dependency it uses, from this store
+      # or from a repository, against the SHA-256 sums committed in
+      # android/gradle/verification-metadata.xml, so a restored file is trusted no more than a
+      # downloaded one. The key names that file and the files that decide what Gradle resolves.
+      # Only a trusted run on main saves (save_compiler_cache, as for the Windows compiler cache),
+      # and such a run restores only its exact key, so what it saves is what its own build used.
+      # Every other run may fall back to an older entry and download only what that lacks.
+      - name: Restore the Gradle dependency store
+        id: gradle-deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gradle-home/caches/modules-2
+          key: >-
+            android-gradle-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{
+            hashFiles('android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties',
+            'android/gradle.properties', 'android/settings.gradle.kts', 'android/build.gradle.kts',
+            'android/app/build.gradle.kts') }}
+          restore-keys: >-
+            ${{ needs.classify.outputs.save_compiler_cache != 'true' &&
+            format('android-gradle-deps-v1-{0}-{1}-', runner.os, runner.arch) || '' }}
+
       - name: Build the Android launcher APK for arm64-v8a
+        id: android-build
         env:
           # On 2026-11-20 one blip of the public Maven repositories failed this build with
           # "Could not find <group>:<artifact>:<version>" and "Could not parse POM" for ordinary
@@ -2558,7 +2702,10 @@ jobs:
           # runs it again: three attempts in all, 30 s and then 60 s apart, each retry with an
           # empty Gradle user home, since Gradle's cache records a module's absence from a
           # repository and could replay the miss. Any other failure (Java, CMake, the APK checks
-          # below) ends the step at once. tools/test_public_ci_wiring.py runs it against a stub.
+          # below) ends the step at once. On success it records how many attempts the build took
+          # as the step output `attempts`: the restored dependency store is saved only when the
+          # first attempt built, since a retry leaves that store with the failed attempt's state.
+          # tools/test_public_ci_wiring.py runs it against a stub.
           NK_GRADLE_RETRY: |
             set -euo pipefail
             if [ "$#" -eq 0 ]; then
@@ -2580,6 +2727,9 @@ jobs:
               status="${PIPESTATUS[0]}"
               set -e
               if [ "$status" -eq 0 ]; then
+                if [ -n "${GITHUB_OUTPUT:-}" ]; then
+                  echo "attempts=$attempt" >> "$GITHUB_OUTPUT"
+                fi
                 exit 0
               fi
               if ! grep -Eq "$transient" "$output"; then
@@ -2596,9 +2746,13 @@ jobs:
         run: |
           set -euo pipefail
           export JAVA_HOME="$JAVA_HOME_21_X64"
+          # Without its verification metadata Gradle checks nothing, whatever the mode says.
+          grep -Fq '<verify-metadata>true</verify-metadata>' android/gradle/verification-metadata.xml
+          # The first attempt runs in the Gradle user home the store was restored into.
+          export GRADLE_USER_HOME="$RUNNER_TEMP/gradle-home"
           bash -c "$NK_GRADLE_RETRY" nk-gradle-retry \
             gradle --no-daemon -p android assembleDebug -Pnk.abis=arm64-v8a \
-            "-Pnk.depsDir=$RUNNER_TEMP/android-deps"
+            --dependency-verification strict "-Pnk.depsDir=$RUNNER_TEMP/android-deps"
           apk=android/app/build/outputs/apk/debug/app-debug.apk
           listing=$(unzip -l "$apk")
           for library in libmain.so libSDL3.so libSDL3_ttf.so; do
@@ -2612,6 +2766,32 @@ jobs:
             exit 1
           fi
 
+      # A trusted run on main saves the dependency store under the exact key computed above,
+      # unless that key was the one restored, and only when the first attempt built: a retry
+      # runs in an empty Gradle user home, and the restored one then holds the failed attempt's
+      # state. Gradle's lock files and its cleanup marker are left out, as Gradle's
+      # documentation asks of a copied dependency cache.
+      - name: Keep only the Gradle dependency store for the main save
+        if: >-
+          ${{ needs.classify.outputs.save_compiler_cache == 'true' &&
+              steps.gradle-deps.outputs.cache-hit != 'true' &&
+              steps.android-build.outputs.attempts == '1' }}
+        run: |
+          set -euo pipefail
+          store="$RUNNER_TEMP/gradle-home/caches/modules-2"
+          find "$store" -type f \( -name '*.lock' -o -name gc.properties \) -delete
+          du -sh "$store"
+
+      - name: Save the Gradle dependency store from a main run
+        if: >-
+          ${{ needs.classify.outputs.save_compiler_cache == 'true' &&
+              steps.gradle-deps.outputs.cache-hit != 'true' &&
+              steps.android-build.outputs.attempts == '1' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gradle-home/caches/modules-2
+          key: ${{ steps.gradle-deps.outputs.cache-primary-key }}
+
       - name: Keep the debug APK for installing on a phone
         # docs/ANDROID_DEVELOPMENT.md, "Test on a phone": the APK is installed on a physical
         # arm64 device from this artifact. It is the launcher only, with the open UI fonts and no
@@ -2623,6 +2803,89 @@ jobs:
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+      # #3444 stage 1: before this, no hosted job compiled a real generated-C title for
+      # aarch64-linux-android (tools/test_android_build.py ran only `make -n` over stub files),
+      # so an x86-only or glibc-only reference in the runtime or the generated C stayed unseen
+      # until a device build. The showcase PRXs are built here from source with PSPDEV, by the
+      # same step and lock as native_tools; the packages are not kept, and nothing runs them.
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.2"
+
+      - name: Install PSPDEV from the checked-in lock
+        run: |
+          read -r PSPDEV_URL PSPDEV_SHA256 < <(python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          lock = json.loads(Path("assets/upstream/pspdev.lock.json").read_text())
+          evidence = json.loads(Path("assets/upstream/pspdev.evidence.json").read_text())
+          distribution = lock["distribution"]
+          archive = evidence["archive"]
+          if distribution["release"] != evidence["release"]:
+              raise SystemExit("PSPDEV release disagrees with its evidence")
+          expected = distribution["archive_sha256"]
+          if archive["local_sha256"] != expected or archive["github_asset_digest"] != "sha256:" + expected:
+              raise SystemExit("PSPDEV archive digest disagrees with the checked-in lock")
+          print(archive["download_url"], expected)
+          PY
+          )
+          echo "PSPDEV_URL=$PSPDEV_URL" >> "$GITHUB_ENV"
+          echo "PSPDEV_SHA256=$PSPDEV_SHA256" >> "$GITHUB_ENV"
+          archive="$RUNNER_TEMP/pspdev.tar.gz"
+          curl --fail --location --retry 3 "$PSPDEV_URL" --output "$archive"
+          printf '%s  %s\n' "$PSPDEV_SHA256" "$archive" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/pspdev-unpacked"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/pspdev-unpacked"
+          psp_gcc=$(find "$RUNNER_TEMP/pspdev-unpacked" -path '*/bin/psp-gcc' -print -quit)
+          if [[ -z "$psp_gcc" ]]; then
+            echo "locked PSPDEV archive did not contain bin/psp-gcc" >&2
+            exit 1
+          fi
+          psp_root=${psp_gcc%/bin/psp-gcc}
+          test -x "$psp_root/bin/psp-prxgen"
+          sudo mkdir -p /usr/local/pspdev
+          sudo cp -a "$psp_root"/. /usr/local/pspdev/
+          test -x /usr/local/pspdev/bin/psp-gcc
+          test -x /usr/local/pspdev/bin/psp-prxgen
+          echo "/usr/local/pspdev/bin" >> "$GITHUB_PATH"
+          echo "PSPDEV=/usr/local/pspdev" >> "$GITHUB_ENV"
+
+      - name: Build the showcase packages for arm64 Android
+        # docs/ANDROID_DEVELOPMENT.md, "Build", steps 1 and 2: the SDL3 the packages link
+        # against is the APK's own, and its headers are the checkout Gradle fetched. The Clang is
+        # the pinned NDK's, at the app's minSdk.
+        run: |
+          set -euo pipefail
+          ndk_version=30.0.16248370
+          export NK_SHOWCASE_BUILD_ROOT="$RUNNER_TEMP/android-showcase-build"
+          export NK_SHOWCASE_DEMO_ROOT="$RUNNER_TEMP/android-showcase-demo"
+          python3 tests/fixtures/showcase/showcase.py build-prx --out-dir "$RUNNER_TEMP/showcase-prx"
+          unzip -q -o android/app/build/outputs/apk/debug/app-debug.apk lib/arm64-v8a/libSDL3.so \
+            -d "$RUNNER_TEMP/apk-sdl3"
+          CC="$ANDROID_HOME/ndk/$ndk_version/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" \
+          ANDROID_SDL3_INCLUDE="$RUNNER_TEMP/android-deps/SDL/include" \
+          ANDROID_SDL3_LIBDIR="$RUNNER_TEMP/apk-sdl3/lib/arm64-v8a" \
+            python3 tests/fixtures/showcase/showcase.py build --target android --prebuilt-prx-dir \
+            "$RUNNER_TEMP/showcase-prx"
+
+      - name: Check the showcase title libraries
+        # Each lib<game>.so is an AArch64 shared object exporting nk_android_title_main, needs
+        # only SDL3 and NDK system libraries, finds every strong undefined symbol in one of them,
+        # and is listed with its image in its package's completion manifest. The variable turns
+        # a missing build into a failure instead of a skip.
+        env:
+          NK_ANDROID_SHOWCASE_REQUIRED: "1"
+        run: |
+          set -euo pipefail
+          ndk_version=30.0.16248370
+          sysroot="$ANDROID_HOME/ndk/$ndk_version/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          NK_ANDROID_SHOWCASE_DEMO_ROOT="$RUNNER_TEMP/android-showcase-demo" \
+          ANDROID_SDL3_LIBDIR="$RUNNER_TEMP/apk-sdl3/lib/arm64-v8a" \
+          NK_ANDROID_NDK_STUB_DIR="$sysroot/usr/lib/aarch64-linux-android/29" \
+            python3 -m unittest -v tools.test_android_build.AndroidShowcaseBuildTests
 
   windows_runtime:
     name: Windows runtime compile gate (${{ matrix.group }})
@@ -2691,11 +2954,16 @@ jobs:
     # needs.windows_runtime.result aggregates all groups, and a failing step fails
     # its group's job.
     # A group's timeout is 25 minutes for each of its parts, plus the own limit of any
-    # step in them: homebrew has the homebrew import routes' 15 minutes (#2143), so 40,
-    # as the smoke group had while they ran there (in smoke, measured at 8.1 minutes,
-    # rather than routes, at 13.9, so that no group became the run's longest job);
+    # step in them: homebrew has the homebrew import routes' 15 minutes (#2143), as the
+    # smoke group had while they ran there (in smoke, measured at 8.1 minutes, rather
+    # than routes, at 13.9, so that no group became the run's longest job), and the
+    # release prerequisites route's 35 (#3458), so 75;
     # selftests has the Windows-only Python tests' 20 minutes, so 45; smoke-ladder-fuzz
-    # has three parts, so 75.
+    # has three parts, so 75. Three groups hold more than that sum (#4694), because
+    # a slow hosted runner cancelled routes at its limit (the native core suite takes
+    # 13 to 22 minutes there) and the slowest passes of player and cosim (13.6 and 16.0)
+    # were closer to their limits than to half of them: each limit is now about
+    # twice its group's slowest successful run, routes 50, cosim 35, player 30.
     strategy:
       fail-fast: false
       matrix:
@@ -2705,16 +2973,16 @@ jobs:
             timeout: 75
           - group: player
             parts: [player]
-            timeout: 25
+            timeout: 30
           - group: homebrew
             parts: [homebrew]
-            timeout: 40
+            timeout: 75
           - group: routes
             parts: [routes]
-            timeout: 25
+            timeout: 50
           - group: cosim
             parts: [cosim]
-            timeout: 25
+            timeout: 35
           - group: selftests
             parts: [selftests]
             timeout: 45
@@ -2743,7 +3011,7 @@ jobs:
           architecture: x64
 
       - name: Set up MSYS2 UCRT64
-        uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
         with:
           msystem: UCRT64
           # Keep the toolchain dependency install explicit.  Build trees are
@@ -3096,6 +3364,7 @@ jobs:
       # than skip, and a skipped test is not a pass either: the summary must be a bare OK.
       # The tests build the player themselves, so VULKAN_SDK names the UCRT64 Vulkan headers
       # as every other Windows step does, and MAKEFLAGS lets that build use the runner's cores.
+      # The --prepare cases share the player built here with VULKAN_SDK set (#3299).
       - name: Run the homebrew import routes on the fixtures built from source
         if: contains(matrix.parts, 'homebrew')
         shell: msys2 {0}
@@ -3124,6 +3393,49 @@ jobs:
             test_player_package_route.TestPlayerPackageRoute.test_homebrew_eboot_imports_and_builds_as_experimental \
             test_player_package_route.TestPlayerPackageRoute.test_homebrew_finds_its_own_files_in_its_memory_stick_folder \
             test_player_package_route.TestPlayerPackageRoute.test_homebrew_second_folder_stop_keeps_folders_out_of_the_report \
+            test_player_package_route.TestPlayerPackageRoute.test_prepare_refuses_another_disc_before_writing_anything \
+            test_player_package_route.TestPlayerPackageRoute.test_prepare_refuses_another_disc_in_any_accepted_form_leaving_nothing \
+            test_player_package_route.TestPlayerPackageRoute.test_prepare_on_an_uncatalogued_disc_stops_at_the_title_list \
+            test_player_package_route.TestPlayerPackageRoute.test_prepare_without_build_tools_stops_with_code_3 \
+            test_player_package_route.TestPlayerPackageRoute.test_prepare_build_failure_stops_with_code_4 \
+            2>&1 | tee "$log"
+          tail -n 1 "$log" | tr -d '\r' | grep -qx 'OK'
+
+      # #3458: every other Windows route builds with setup-msys2's full MSYS2 and its pacman
+      # database, never with the build tools the release ZIP carries in prereqs/, which is how
+      # #3450 reached a release candidate green. On the nightly schedule and a manual run only
+      # (the archives are about 290 MB on a cache miss), these two steps stage prereqs/ with
+      # the release's own command and build a title with nothing but its tools on PATH
+      # (tools/test_player_package_route.py). The cache holds only the downloaded archives,
+      # keyed by the manifest; staging checks each one's pinned size and SHA-256 before use.
+      - name: Restore the pinned prerequisite archives
+        if: contains(matrix.parts, 'homebrew') && needs.classify.outputs.run_release_prereqs == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\prereq-archives
+          key: prereq-archives-v1-${{ hashFiles('assets/prereq_manifest.json') }}
+
+      - name: Build a title with only the release ZIP's prerequisites
+        if: contains(matrix.parts, 'homebrew') && needs.classify.outputs.run_release_prereqs == 'true'
+        shell: msys2 {0}
+        timeout-minutes: 35
+        env:
+          MSYS2_PATH_TYPE: inherit
+          VULKAN_SDK: /ucrt64
+          MAKEFLAGS: -j4
+          NK_RELEASE_PREREQS_REQUIRED: "1"
+        run: |
+          set -euo pipefail
+          command -v git >/dev/null || export PATH="$PATH:/c/Program Files/Git/cmd"
+          command -v pwsh
+          command -v git
+          py="$(cygpath -u "$PYTHON")"
+          temp="$(cygpath -m "$RUNNER_TEMP")"
+          "$py" -m tools.nk_core.prereq_fetcher --manifest assets/prereq_manifest.json \
+            --bundle-dest "$temp/release-prereqs/prereqs" --download-cache "$temp/prereq-archives"
+          log="$(cygpath -u "$RUNNER_TEMP")/release-prereqs-route.log"
+          NK_RELEASE_PREREQS_DIR="$temp/release-prereqs/prereqs" PYTHONPATH=tools "$py" -m unittest -v \
+            test_player_package_route.TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs \
             2>&1 | tee "$log"
           tail -n 1 "$log" | tr -d '\r' | grep -qx 'OK'
 
@@ -3548,10 +3860,12 @@ jobs:
       ANDROID_RESULT: ${{ needs.android_build.result }}
       WINDOWS_RESULT: ${{ needs.windows_runtime.result }}
       INSTALLER_RESULT: ${{ needs.windows_installer.result }}
-      # The folded Markdown and main-smoke steps report through HYGIENE_RESULT; their
-      # run flags are still checked to be explicit booleans (tools/ci_required.py).
+      # The folded Markdown and main-smoke steps report through HYGIENE_RESULT, and the
+      # release prerequisites route (#3458) through WINDOWS_RESULT; their run flags are
+      # still checked to be explicit booleans (tools/ci_required.py).
       RUN_MARKDOWN: ${{ needs.classify.outputs.run_markdown }}
       RUN_MAIN_SMOKE: ${{ needs.classify.outputs.run_main_smoke }}
+      RUN_RELEASE_PREREQS: ${{ needs.classify.outputs.run_release_prereqs }}
       RUN_PYTHON: ${{ needs.classify.outputs.run_python }}
       RUN_NATIVE: ${{ needs.classify.outputs.run_native }}
       RUN_WINDOWS: ${{ needs.classify.outputs.run_windows }}

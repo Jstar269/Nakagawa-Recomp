@@ -11,23 +11,36 @@ it shares with the desktop build are checked here, without an SDK:
   import and bridge, the FFmpeg H.264 subset), so a source added to one is not missing from the
   other;
 - SDL3 and SDL3_ttf are pinned to the commits hosted CI builds;
-- the app asks for no permission at all (the product is offline, AGENTS.md section 5);
+- only opt-in Online play needs a permission (INTERNET, AGENTS.md section 5);
 - the names the native and Java halves use to find each other agree;
 - machine-local Android state stays out of the repository.
+
+`AndroidShowcaseBuildTests` checks real libraries instead: the showcase packages that hosted
+android_build compiles for aarch64-linux-android with the NDK Clang (#3444), or a local build
+named by its environment variables.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+import contextlib
+import hashlib
+import io
+import json
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
+import types
+from typing import IO, Any, NoReturn
 import unittest
 from unittest import mock
 import sys
+import xml.etree.ElementTree as ET
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_test_runner as runner  # noqa: E402
@@ -178,6 +191,59 @@ class AndroidRuntimeInventoryTests(unittest.TestCase):
         self.assertNotIn("-w", options("h264_api"))
         self.assertIn("-Wall", options("h264_api"))
 
+    def _options(self, name: str) -> list[str]:
+        match = re.search(r"target_compile_options\(\$\{target\}_" + name + r" PRIVATE(.*?)\)",
+                          self.cmake, re.S)
+        self.assertIsNotNone(match, f"no compile options for ${{target}}_{name}")
+        assert match is not None
+        return match.group(1).split()
+
+    def test_generated_c_compiles_as_a_package_build_compiles_it(self) -> None:
+        """#3968: the bundled title compiled its generated C at -O0 -w, without
+        -fno-strict-aliasing, while a package compiles it at PACKAGE_RECOMP_OPT with RECOMP_FLAGS.
+        The level comes from package_cache.py (nk_package_optimization) and the flags are the
+        Makefile's RECOMP_FLAGS after $(RECOMP_OPT)."""
+        self.assertEqual(self._options("gen"), ["${recomp_opt}", "${recomp_flags}", "${elf_visibility}"])
+        self.assertIn('nk_package_optimization("${root}" runtime_opt recomp_opt)', self.cmake)
+        recomp = re.search(r"^\s*set\(recomp_flags ([^)]*)\)", self.cmake, re.M)
+        gcc_only = re.search(r"list\(APPEND recomp_flags ([^)]*)\)", self.cmake)
+        self.assertIsNotNone(recomp)
+        self.assertIsNotNone(gcc_only)
+        assert recomp is not None and gcc_only is not None
+        smoke = (ROOT / "mk" / "smoke_gates.mk").read_text(encoding="utf-8")
+        make_flags = re.search(r"^RECOMP_FLAGS \?= \$\(RECOMP_OPT\) (.*)$", smoke, re.M)
+        make_gcc_only = re.search(r"^RECOMP_GCC_ONLY_FLAGS := \$\(if \$\(RECOMP_CC_IS_CLANG\),,(.*)\)$",
+                                  smoke, re.M)
+        self.assertIsNotNone(make_flags)
+        self.assertIsNotNone(make_gcc_only)
+        assert make_flags is not None and make_gcc_only is not None
+        self.assertEqual(recomp.group(1).split(),
+                         [word for word in make_flags.group(1).split() if not word.startswith("$(")])
+        self.assertIn("-fno-strict-aliasing", recomp.group(1).split())
+        self.assertEqual(gcc_only.group(1).split(), make_gcc_only.group(1).split())
+        # A unit codegen gave a lower level takes it after the target's options, so it wins.
+        self.assertIn("nk_title_unit_fallbacks(\"${package_dir}\" \"${title_id}\" unit_fallbacks ${generated})",
+                      self.cmake)
+        self.assertRegex(self.cmake, r"set_property\(SOURCE \"\$\{CMAKE_MATCH_1\}\" APPEND PROPERTY "
+                                     r"COMPILE_OPTIONS \"\$\{CMAKE_MATCH_2\}\"\)")
+
+    def test_the_runtime_compiles_at_the_package_runtime_level(self) -> None:
+        # The Makefile compiles these with CFLAGS, which start with RUNTIME_OPT; ge.c keeps
+        # GE_CFLAGS' own -O2.
+        for name in ("rt", "atrac", "h264", "h264_api"):
+            with self.subTest(name=name):
+                self.assertEqual(self._options(name)[0], "${runtime_opt}")
+                self.assertIn("-fno-strict-aliasing", self._options(name))
+        self.assertEqual(self._options("ge")[0], "-O2")
+
+    def test_every_title_object_hides_its_symbols_and_the_link_binds_them(self) -> None:
+        for name in ("rt", "ge", "atrac", "h264", "h264_api", "gen"):
+            with self.subTest(name=name):
+                self.assertIn("${elf_visibility}", self._options(name))
+        self.assertIn("set(elf_visibility -fvisibility=hidden)", self.cmake)
+        self.assertIn("target_compile_options(${target} PRIVATE ${elf_visibility})", self.cmake)
+        self.assertIn("target_link_options(${target} PRIVATE -Wl,-Bsymbolic)", self.cmake)
+
     def test_ge_compile_definitions_match_the_makefile(self) -> None:
         """The `${target}_ge` object is the Makefile's RT_GE_O (GE_CFLAGS). A macro the
         Makefile always passes to ge.c must reach the Android title build too, or ge.c
@@ -198,7 +264,265 @@ class AndroidRuntimeInventoryTests(unittest.TestCase):
         )
 
 
+_SAVE_TREE_PROBE = r"""
+    static final class Document {
+        static final int COLUMN_DOCUMENT_ID = 0, COLUMN_DISPLAY_NAME = 1, COLUMN_MIME_TYPE = 2,
+                         COLUMN_SIZE = 3, COLUMN_FLAGS = 4, FLAG_PARTIAL = 8192;
+        static final String MIME_TYPE_DIR = "folder";
+    }
+
+    static final class Cursor {
+        int flags;
+        long size;
+        int getColumnIndexOrThrow(int index) { return index; }
+        int getColumnIndex(int index) { return index; }
+        String getString(int index) { return new String[]{"opaque", "file.bin", "data"}[index]; }
+        boolean isNull(int index) { return index == Document.COLUMN_SIZE && size == -1; }
+        int getInt(int index) { assert index == Document.COLUMN_FLAGS; return flags; }
+        long getLong(int index) { assert index == Document.COLUMN_SIZE; return size; }
+    }
+
+    static final class Provider implements SaveTree.Source {
+        final String mode;
+        final SaveTree owner;
+        final java.util.concurrent.CountDownLatch reading = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
+        Provider(String mode, SaveTree owner) { this.mode = mode; this.owner = owner; }
+        public SaveTree.Entry root() {
+            return new SaveTree.Entry("opaque:root/42", mode.equals("root") ? "wrong name" : "TEST00005_SAVE",
+                                      true, -1);
+        }
+        public void children(String id, SaveTree.Visitor visitor) throws IOException {
+            if (id.equals("opaque:root/42")) {
+                if (!mode.equals("missing")) visitor.visit(new SaveTree.Entry("a", "PARAM.SFO", false, 2));
+                visitor.visit(new SaveTree.Entry("b", "empty.bin", false, 0));
+                visitor.visit(new SaveTree.Entry("c", "nested", true, -1));
+                if (mode.equals("listing")) throw new IOException("incomplete listing");
+                if (mode.equals("duplicate")) visitor.visit(new SaveTree.Entry("e", "empty.bin", false, 0));
+                if (mode.equals("invalid")) visitor.visit(new SaveTree.Entry("f", "../other", false, 0));
+                if (mode.equals("cycle")) visitor.visit(new SaveTree.Entry(id, "again", true, -1));
+            } else {
+                assert id.equals("c");
+                long size = mode.equals("short") || mode.equals("conflict") ? 4
+                        : mode.equals("long") ? 2 : mode.equals("changed") ? 3 : -1;
+                visitor.visit(new SaveTree.Entry("opaque:123/456", "file.bin", false, size));
+            }
+        }
+        public SaveTree.OpenFile open(String id) throws IOException {
+            if (id.equals("a")) return new SaveTree.OpenFile(new java.io.ByteArrayInputStream(new byte[]{1, 2}), 2);
+            if (id.equals("b")) return new SaveTree.OpenFile(new java.io.ByteArrayInputStream(new byte[0]), 0);
+            if (mode.equals("denied")) throw new SecurityException("unavailable");
+            assert id.equals("opaque:123/456");
+            byte[] contents = mode.equals("changed") ? new byte[]{3, 4, 5, 6} : new byte[]{3, 4, 5};
+            InputStream input = new java.io.ByteArrayInputStream(contents) {
+                public int read(byte[] b, int off, int n) {
+                    if (mode.equals("cancel")) owner.cancel();
+                    if (mode.equals("block")) {
+                        reading.countDown();
+                        try {
+                            if (!closed.await(15, TimeUnit.SECONDS)) throw new AssertionError("still blocked");
+                        } catch (InterruptedException e) {
+                            throw new AssertionError(e);
+                        }
+                    }
+                    return super.read(b, off, n);
+                }
+                public void close() throws IOException {
+                    closed.countDown();
+                    if (mode.equals("close")) throw new IOException("close failed");
+                    if (mode.equals("late")) owner.cancel();
+                }
+            };
+            long length = mode.equals("descriptor") || mode.equals("changed") ? 4 : mode.equals("conflict") ? 3 : -1;
+            return new SaveTree.OpenFile(input, length);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Cursor cursor = new Cursor();
+        for (long size : new long[]{3, -1}) {
+            cursor.flags = 0;
+            cursor.size = size;
+            assert entry(cursor).size == size;
+            cursor.flags = Document.FLAG_PARTIAL;
+            try {
+                entry(cursor);
+                throw new AssertionError("Provider marked a partial document");
+            } catch (IOException expected) {}
+        }
+        File inbox = new File(args[0], "owned");
+        for (String mode : new String[]{"root", "missing", "listing", "duplicate", "invalid", "cycle",
+                                       "short", "long", "denied", "close", "depth", "count", "bytes",
+                                       "descriptor", "conflict", "changed", "cancel", "late", "ok"}) {
+            SaveTree tree = new SaveTree(mode.equals("depth") ? 1 : 2, mode.equals("count") ? 3 : 4,
+                                         mode.equals("bytes") ? 4 : mode.equals("ok") ? 5 : 6);
+            assert tree.poll() == null;
+            tree.prepare(new Provider(mode, tree), inbox);
+            if (mode.equals("ok")) {
+                File save = new File(tree.poll());
+                assert save.getName().equals("TEST00005_SAVE");
+                assert new File(save, "empty.bin").isFile() && new File(save, "empty.bin").length() == 0;
+                assert java.util.Arrays.equals(Files.readAllBytes(new File(save, "PARAM.SFO").toPath()),
+                                               new byte[]{1, 2});
+                assert java.util.Arrays.equals(Files.readAllBytes(new File(save, "nested/file.bin").toPath()),
+                                               new byte[]{3, 4, 5});
+                assert tree.poll().equals(save.getAbsolutePath());
+                File work = tree.cancel();
+                assert work.equals(save.getParentFile()) && work.getParentFile().equals(inbox);
+                SaveTree.remove(work);
+            } else if (mode.equals("cancel") || mode.equals("late")) {
+                assert tree.poll() == null : mode;
+            } else {
+                assert "unreadable".equals(tree.poll()) : mode;
+            }
+            assert tree.cancel() == null : mode;
+            assert !inbox.exists() || inbox.list().length == 0 : mode;
+        }
+        // A provider can block after opening its stream. Back must retire the old result
+        // even if its final read returns successfully after the same title's retry.
+        ExecutorService copies = saveWorkers();
+        SaveTree old = new SaveTree(2, 4, 5);
+        Provider blocked = new Provider("block", old);
+        try {
+            java.util.concurrent.Future<?> reading = copies.submit(() -> old.prepare(blocked, inbox));
+            assert blocked.reading.await(5, TimeUnit.SECONDS);
+            assert old.cancel() == null;
+            SaveTree retry = new SaveTree(2, 4, 5);
+            copies.submit(() -> retry.prepare(new Provider("ok", retry), inbox)).get(5, TimeUnit.SECONDS);
+            File save = new File(retry.poll());
+            assert save.isDirectory();
+            old.closeInput();
+            reading.get(5, TimeUnit.SECONDS);
+            assert old.poll() == null && save.isDirectory() && inbox.list().length == 1;
+            SaveTree.remove(retry.cancel());
+            assert inbox.list().length == 0;
+        } finally {
+            blocked.closed.countDown();
+            copies.shutdownNow();
+        }
+    }
+}
+"""
+
+
 class AndroidAppContractTests(unittest.TestCase):
+    # SDL calls that enter Java on Android (SDL3's src/core/android/SDL_android.c): event pumping
+    # polls the input and haptic devices, a gamepad's open and close reach the HIDAPI device
+    # manager, the text input shows the system keyboard, and window
+    # and subsystem teardown and the pointer grab call the activity. SDL_SetWindowFullscreen
+    # would too, but the presenter refuses a fullscreen change on Android before SDL
+    # (sdl3vk_fullscreen), and the window is made full screen by the activity.
+    JAVA_REACHING_SDL_CALLS = (
+        "SDL_PollEvent", "SDL_PumpEvents", "SDL_WaitEvent", "SDL_WaitEventTimeout",
+        "SDL_StartTextInput", "SDL_StopTextInput", "SDL_SetWindowRelativeMouseMode",
+        "SDL_DestroyWindow", "SDL_QuitSubSystem", "SDL_Quit", "SDL_Init", "SDL_InitSubSystem",
+        "SDL_CreateWindow", "SDL_CreateWindowWithProperties", "SDL_RumbleGamepad",
+        "SDL_OpenGamepad", "SDL_CloseGamepad",
+        "SDL_SetWindowTitle", "SDL_ShowCursor", "SDL_HideCursor", "SDL_SetCursor",
+        "SDL_MinimizeWindow", "SDL_ShowSimpleMessageBox", "SDL_ShowMessageBox", "SDL_OpenURL",
+        "SDL_GetClipboardText", "SDL_SetClipboardText", "SDL_GetPrefPath",
+        "SDL_EnableScreenSaver", "SDL_DisableScreenSaver",
+    )
+
+    def test_presenter_calls_that_reach_java_run_on_the_thread_stack(self) -> None:
+        """The JVM takes a JNI call made from a guest coroutine's stack, which lies outside the
+        stack it registered for the thread, for a stack overflow. SDL leaves that
+        StackOverflowError pending, and the thread's next JNI call aborts the process under
+        CheckJNI: a phone died at every system keyboard and save notice, and at the end of a run.
+        So each such call in the presenter sits in a function that only
+        sr_coro_call_on_thread_stack runs, or in sdl3vk_init's window setup, which runs before the
+        scheduler starts a guest thread."""
+        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        source = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), source, flags=re.S)
+        source = re.sub(r"//[^\n]*", "", source)
+        lines = source.splitlines()
+        on_thread_stack = set(re.findall(r"sr_coro_call_on_thread_stack\(\s*(\w+)\s*,", source))
+        before_the_guest = {"sdl3vk_init", "sdl3vk_create_window"}
+        definition = re.compile(r"^[A-Za-z_][\w \*]*?\b(\w+)\([^;{}]*\)\s*\{\s*$")
+        calls = re.compile(r"\b(" + "|".join(self.JAVA_REACHING_SDL_CALLS) + r")\s*\(")
+        found = 0
+        for number, line in enumerate(lines):
+            for call in calls.findall(line):
+                found += 1
+                owner = next((m.group(1) for m in (definition.match(text) for text in
+                              reversed(lines[:number])) if m), None)
+                with self.subTest(call=call, line=number + 1, function=owner):
+                    self.assertIn(owner, on_thread_stack | before_the_guest)
+        self.assertGreaterEqual(found, 6)
+        self.assertTrue({"poll_input_on_this_stack", "set_text_input_on_this_stack",
+                         "wait_events_on_this_stack", "shutdown_on_this_stack"} <= on_thread_stack)
+
+    def test_runtime_vfpu_tables_are_staged_at_the_app_working_directory(self) -> None:
+        """The default APK (no -Pnk.demos) must carry assets/vfpu: the launcher sets
+        PSP_VFPU_TABLES=assets/vfpu and TitleActivity runs from the files folder. A Gradle Sync
+        skips a missing source, so the folder, the live staging line and the require guard
+        are each pinned, and a commented or nested line does not count."""
+        gradle = (ANDROID / "app/build.gradle.kts").read_text(encoding="utf-8")
+
+        def code_lines(text: str) -> list[str]:
+            text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+            return [re.sub(r"//.*", "", line).strip() for line in text.splitlines()]
+
+        def top_level(lines: list[str], depth_at_top: int) -> list[str]:
+            """The lines that start at brace depth depth_at_top of the given lines."""
+            found, depth = [], 0
+            for line in lines:
+                if depth == depth_at_top:
+                    found.append(line)
+                depth += line.count("{") - line.count("}")
+            return found
+
+        script = code_lines(gradle)
+        self.assertIn('val vfpuTables = File(repoRoot, "assets/vfpu")', top_level(script, 0))
+        self.assertTrue(
+            any(line.startswith('require(File(vfpuTables, "PROVENANCE.json").isFile)')
+                for line in top_level(script, 0)),
+            "build.gradle.kts must fail the configuration when assets/vfpu is missing",
+        )
+        opener = 'val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {'
+        self.assertIn(opener, script)
+        body: list[str] = []
+        depth = 1
+        for line in script[script.index(opener) + 1:]:
+            if depth <= 0:
+                break
+            body.append(line)
+            depth += line.count("{") - line.count("}")
+        self.assertIn('from(vfpuTables) { into("app/assets/vfpu") }', top_level(body, 0),
+                      "the VFPU tables must be staged at the task's top level, for every build")
+
+        vfpu = ROOT / "assets" / "vfpu"
+        self.assertTrue(vfpu.is_dir(), "assets/vfpu is missing from the repository")
+        provenance = json.loads((vfpu / "PROVENANCE.json").read_text(encoding="utf-8"))
+        listed = sorted(entry["path"] for entry in provenance["files"])
+        self.assertTrue(listed, "assets/vfpu/PROVENANCE.json lists no table")
+        for name in listed:
+            self.assertTrue((vfpu / name).is_file(), f"assets/vfpu lacks {name}")
+
+        launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
+        self.assertIn('"PSP_VFPU_TABLES=assets%cvfpu"', launch)
+
+    def test_package_import_is_requested_from_the_title_card_and_checked_before_launch(self) -> None:
+        java = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+        self.assertIn('getExternalFilesDir("package-import")', java.read_text(encoding="utf-8"))
+        ui = (ROOT / "src/player/ui/player_ui_nk.c").read_text(encoding="utf-8")
+        self.assertIn("ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY", ui)
+        # The library opens its title card through the UI router while the player
+        # state stays on the library view. Only the actual title page may probe.
+        title_fill = ui.split("static PlayerUiPrimaryAction player_ui_fill_title(", 1)[1]
+        android_gate = title_fill.split("bool android_import_ready =", 1)[1].split(";", 1)[0]
+        self.assertIn("on_title_page &&", android_gate)
+        self.assertNotIn("app->active_view", android_gate)
+        self.assertIn("player_ui_fill_title(player, app, index, true,", ui)
+        self.assertIn("player_ui_fill_title(player, app, (int)i, false,", ui)
+        state = (ROOT / "src/player/player_state.c").read_text(encoding="utf-8")
+        availability = state.split("bool player_app_android_package_available(", 1)[1]
+        availability = availability.split("void player_launch_work_run(", 1)[0]
+        self.assertIn("player_app_data_root(app, root, sizeof(root))", availability)
+        launch = state.split("void player_launch_work_run(", 1)[1]
+        self.assertLess(launch.index("nk_launch_import_android_package("),
+                        launch.index("nk_launch_validate_runtime_package_for_launch("))
+
     def test_sdl_pins_match_hosted_ci(self) -> None:
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         deps = (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8")
@@ -211,13 +535,137 @@ class AndroidAppContractTests(unittest.TestCase):
             assert ci_pin is not None and android_pin is not None
             self.assertEqual(android_pin.group(1), ci_pin.group(1), cmake_name)
 
-    def test_manifest_requests_no_permissions(self) -> None:
+    def test_apk_ships_the_notices_of_the_sdl3_ttf_it_bundles(self) -> None:
+        """libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL), HarfBuzz (MIT), and plutosvg and
+        plutovg (MIT, SDLTTF_PLUTOSVG is on by default with the vendored libraries); the APK carries
+        their licence texts from the same pinned checkout it builds them from, beside the project UI
+        fonts and their own OFL texts."""
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        stage = re.search(r'tasks\.register<Sync>\("stageBundledAssets"\) \{(.*?)\n\}\n', gradle, re.S)
+        self.assertIsNotNone(stage)
+        assert stage is not None
+        body = stage.group(1)
+        # The checkout must exist before Gradle reads the licence files out of it.
+        self.assertIn("dependsOn(fetchNativeDeps)", body)
+        self.assertIn('from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }', body)
+        for source, name in (("SDL_ttf/LICENSE.txt", "SDL_ttf-LICENSE.txt"),
+                             ("SDL_ttf/external/freetype/LICENSE.TXT", "FreeType-LICENSE.TXT"),
+                             ("SDL_ttf/external/freetype/docs/FTL.TXT", "FreeType-FTL.TXT"),
+                             ("SDL_ttf/external/harfbuzz/COPYING", "HarfBuzz-COPYING"),
+                             ("SDL_ttf/external/plutosvg/LICENSE", "plutosvg-LICENSE"),
+                             ("SDL_ttf/external/plutovg/LICENSE", "plutovg-LICENSE")):
+            self.assertIn(f'from(File(depsDir, "{source}"))', body)
+            self.assertIn(f'rename {{ "{name}" }}', body)
+        self.assertEqual(len(re.findall(r'into\("app/assets/licenses"\)', body)), 6)
+        # Every submodule deps.cmake pins is one the APK names the licence of.
+        deps = (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8")
+        for path in re.findall(r'"(external/[a-z]+)=[0-9a-f]{40}"', deps):
+            self.assertIn(f'from(File(depsDir, "SDL_ttf/{path}/', body, path)
+
+    @staticmethod
+    def _sdl_orientation_request(hint: str, resizable: bool) -> str:
+        """What SDL 3.4.20's SDLActivity.setOrientationBis asks the activity for, for the part that
+        decides landscape against portrait (the hint's orientations; with none named, a resizable
+        window may turn every way and a fixed one follows its own shape)."""
+        landscape = "LandscapeLeft" in hint or "LandscapeRight" in hint
+        portrait = "Portrait " in hint or hint.endswith("Portrait") or "PortraitUpsideDown" in hint
+        if landscape and portrait:
+            return "landscape-and-portrait"
+        if landscape:
+            return "landscape"
+        if portrait:
+            return "portrait"
+        return "full-user" if resizable else "by-window-shape"
+
+    def test_the_title_keeps_landscape_when_sdl_requests_a_rotation(self) -> None:
+        """The runtime's game window is resizable, and SDL then asks the activity for a rotation
+        of its own, which replaces the manifest's: with no list of orientations it asks for every
+        one, so a phone turned upright rotated the title to portrait. TitleActivity names the
+        orientations in that request."""
+        source = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+                  / "TitleActivity.java").read_text(encoding="utf-8")
+        override = re.search(r"@Override\s+public void setOrientationBis\(int w, int h, boolean resizable, "
+                             r"String hint\)\s*\{(.*?)\n    \}", source, re.S)
+        self.assertIsNotNone(override, "the title does not decide the orientations SDL may turn it to")
+        assert override is not None
+        self.assertEqual(re.sub(r"\s+", " ", override.group(1)).strip(),
+                         "super.setOrientationBis(w, h, resizable, LANDSCAPE_ORIENTATIONS);")
+        orientations = re.search(r'static final String LANDSCAPE_ORIENTATIONS = "([^"]*)";', source)
+        self.assertIsNotNone(orientations)
+        assert orientations is not None
+        # What SDL does with that value, against what it does with none (the failure).
+        self.assertEqual(self._sdl_orientation_request(orientations.group(1), True), "landscape")
+        self.assertIn("LandscapeLeft", orientations.group(1))
+        self.assertIn("LandscapeRight", orientations.group(1))
+        self.assertEqual(self._sdl_orientation_request("", True), "full-user")
+
+    def test_the_manifest_asks_the_title_for_sensor_landscape_and_handles_its_own_rotation(self) -> None:
+        manifest = (ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
+        title = re.search(r'<activity\s+android:name="\.TitleActivity"(.*?)/>', manifest, re.S)
+        self.assertIsNotNone(title)
+        assert title is not None
+        self.assertIn('android:screenOrientation="sensorLandscape"', title.group(1))
+        # SDL, not an activity restart, sees the rotation, so the surface is the same one.
+        self.assertRegex(title.group(1), r'android:configChanges="[^"]*orientation[^"]*screenSize')
+
+    def test_the_presenter_follows_a_rotated_surface(self) -> None:
+        """Rotating a title showed its picture on its side and stretched: the swapchain was made
+        with the surface's own rotated transform, which the presenter never pre-rotates for, and
+        was not rebuilt when SDL reported the window's new size."""
+        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        self.assertIn("sci.preTransform     = (VkSurfaceTransformFlagBitsKHR)pre_xform;", source)
+        self.assertNotIn("sci.preTransform     = caps.currentTransform;", source)
+        self.assertIn("sdl3vk_swap_extent((int)caps.supportedTransforms", source)
+        events = re.search(r"#if defined\(__ANDROID__\)\n\s*case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:"
+                           r".*?case SDL_EVENT_DISPLAY_ORIENTATION:.*?#endif", source, re.S)
+        self.assertIsNotNone(events, "the presenter does not follow SDL's window size events on Android")
+        # The call each present makes, in present_common itself (the overlay query has its own,
+        # which must not stand in for it). The decisions are the pure functions the host selftest
+        # drives (tests/native/gpu_capture_selftest.c and the lifecycle legs in sdl3vk_selftest.inc).
+        match = re.search(r"^static int present_common\(.*?\) \{\n(.*?)^\}$", source, re.S | re.M)
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertIn("apply_pending_resize()", match.group(1))
+        self.assertIn("sdl3vk_resize_rebuild_due(", source.split("static int apply_pending_resize", 1)[1]
+                      .split("\n}\n", 1)[0])
+        self.assertIn("sdl3vk_suboptimal_needs_rebuild(", source.split("static int swap_suboptimal_needs_rebuild", 1)[1]
+                      .split("\n}\n", 1)[0])
+
+    def test_the_swapchain_line_is_not_added_to_desktop_output(self) -> None:
+        """Every desktop swapchain replacement printed a new line: it is now Android's, and a
+        desktop surface's only when its transform is not the identity."""
+        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        line = re.search(r"#if defined\(__ANDROID__\)\n(?:[^\n]*\n){0,3}?\s*fprintf\(stderr, \"sdl3vk: swapchain %ux%u"
+                         r".*?#else\n\s*if \(cur_xform != 1 \|\| pre_xform != cur_xform\)\n\s*fprintf\(stderr, "
+                         r"\"sdl3vk: swapchain %ux%u.*?#endif", source, re.S)
+        self.assertIsNotNone(line, "the swapchain line is printed on every desktop replacement")
+
+    def test_manifest_requests_only_internet_for_online_play(self) -> None:
         manifests = sorted(ANDROID.glob("app/src/*/AndroidManifest.xml"))
-        # An empty glob (a moved source set) would otherwise pass without reading one manifest.
-        self.assertIn(ANDROID / "app" / "src" / "main" / "AndroidManifest.xml", manifests)
+        main = ANDROID / "app" / "src" / "main" / "AndroidManifest.xml"
+        self.assertIn(main, manifests)
         for manifest in manifests:
+            root = ET.parse(manifest).getroot()
+            # Include SDK-specific declarations and reject a version cap on INTERNET.
+            permissions = [(node.tag, node.attrib) for node in root if node.tag.startswith("uses-permission")]
+            internet = ("uses-permission", {ANDROID_NS + "name": "android.permission.INTERNET"})
+            self.assertEqual(permissions, [internet] if manifest == main else [], manifest)
+            app = root.find("application")
+            if manifest == main:
+                self.assertIsNotNone(app)
+            if app is not None:
+                self.assertEqual(app.get(ANDROID_NS + "usesCleartextTraffic"),
+                                 "false" if manifest == main else None, manifest)
+                self.assertNotIn(ANDROID_NS + "networkSecurityConfig", app.attrib, manifest)
+
+    def test_a_tv_launcher_entry_comes_with_its_banner(self) -> None:
+        """#3843 item 11: Android TV's home screen shows an app by its 320x180 dp banner, and a
+        Leanback launcher entry without one is an error. The entry was dropped until TV support
+        (#3897) adds the banner with it."""
+        for manifest in sorted(ANDROID.glob("app/src/*/AndroidManifest.xml")):
             text = manifest.read_text(encoding="utf-8")
-            self.assertNotIn("uses-permission", text, f"{manifest} asks for a permission")
+            if "android.intent.category.LEANBACK_LAUNCHER" in text:
+                self.assertTrue("android:banner=" in text, f"{manifest} has a TV launcher entry without a banner")
 
     def test_the_activities_have_no_title_bar(self) -> None:
         """The activities show only SDL's surface: the default theme's ActionBar put a separate
@@ -252,6 +700,32 @@ class AndroidAppContractTests(unittest.TestCase):
         body = surface.group(1)
         self.assertLess(body.index("if (sensor == null) return;"),
                         body.index("super.enableSensor(sensortype, enabled);"))
+
+    def test_the_surface_takes_the_keys_back_with_the_window_focus(self) -> None:
+        """#4030: a touch on a handheld's second screen moves the system focus there, and once it
+        came back the game's buttons stayed dead until the pause menu was opened. Keys reach SDL
+        only through the focused view's key listener, and SDL requests the focus for its surface
+        when it creates it, on a resume and when it hides its text field, never on a window focus
+        change, and from Android 7 on a focus loss without a stop brings no resume. Both
+        activities use NakagawaHost's surface (test_no_accelerometer_request_on_a_device_without_one),
+        which takes the focus when its window gets the window focus back and no view holds it, and
+        leaves it with a view that does (SDL's text field while the on-screen keyboard is open)."""
+        java = ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+        host = (java / "NakagawaHost.java").read_text(encoding="utf-8")
+        surface = host[host.index("    static final class Surface extends SDLSurface {"):]
+        surface = surface[:surface.index("\n    }\n")]
+        method = re.search(r"@Override\s+public void onWindowFocusChanged\(boolean hasWindowFocus\) \{(.*?)\n        \}",
+                           surface, re.S)
+        self.assertIsNotNone(method, "NakagawaHost.Surface does not take the focus back with the window's")
+        assert method is not None
+        body = re.sub(r"//[^\n]*", "", method.group(1))
+        self.assertIn("super.onWindowFocusChanged(hasWindowFocus);", body)
+        take = re.search(r"if \(hasWindowFocus && getRootView\(\)\.findFocus\(\) == null\) \{(.*?)\}", body, re.S)
+        self.assertIsNotNone(take, "the surface must take the focus only on a regain with no view holding it")
+        assert take is not None
+        self.assertIn("requestFocus();", take.group(1))
+        self.assertEqual(body.count("requestFocus()"), 1, "the focus is requested only inside that test")
+        self.assertLess(body.index("super.onWindowFocusChanged(hasWindowFocus);"), body.index("requestFocus();"))
 
     def test_back_reaches_sdl_on_android_16_and_newer(self) -> None:
         """On Android 16 and newer an app that targets API 36+ gets no KEYCODE_BACK and no
@@ -296,6 +770,87 @@ class AndroidAppContractTests(unittest.TestCase):
                         init.index("SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)"))
         poll = sdl3vk[sdl3vk.index("static void poll_input_on_this_stack(void *arg) {"):]
         self.assertLess(poll.index("back_key_as_escape(&ev);"), poll.index("if (s_claim_sink) {"))
+
+    def test_content_uri_copy_runs_on_the_launcher_worker(self) -> None:
+        source = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
+        disc_route = source.split("static void player_take_picked_file(", 1)[1].split("\n}", 1)[0]
+        font_route = source.split("static void player_take_font_pick(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("content_import_start(app, selected_path, NULL);", disc_route)
+        # A font pick hands the worker every picked document (#4031).
+        self.assertIn("content_import_start(app, NULL, pick);", font_route)
+        starter = source.split("static void content_import_start(", 1)[1].split("\n}", 1)[0]
+        worker = source.split("static int SDLCALL content_import_worker(", 1)[1].split("\n}", 1)[0]
+        self.assertIn('SDL_CreateThread(content_import_worker, "content-import", job)', starter)
+        document = source.split("static bool content_import_font_document(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("player_host_import_content_uri(", worker)
+        self.assertIn("player_font_import_documents(job->fonts, content_import_font_document,", worker)
+        self.assertIn("player_host_import_content_uri(", document)
+        self.assertEqual(source.count("player_host_import_content_uri("), 2)
+
+    def test_saves_use_a_transient_directory_grant(self) -> None:
+        java = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+                ).read_text(encoding="utf-8")
+        for call in ("Intent.ACTION_OPEN_DOCUMENT_TREE", "DocumentsContract.getTreeDocumentId(",
+                     "DocumentsContract.buildChildDocumentsUriUsingTree(", "DocumentsContract.EXTRA_LOADING",
+                     "long length = file.getLength();", "new SaveTree.OpenFile(file.createInputStream(), length)",
+                     "super.onActivityResult("):
+            self.assertIn(call, java)
+        self.assertNotIn("takePersistableUriPermission", java)
+        host = (ROOT / "src/player/player_host.c").read_text(encoding="utf-8")
+        self.assertIn('"saveFolder"', host)
+        self.assertIn("NK_ZIP_MAX_TOTAL_BYTES", host)
+
+    def test_save_tree_staging_and_cancellation(self) -> None:
+        """Run the launcher's actual copy worker with an offline, opaque-ID document provider."""
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        if not javac:
+            self.skipTest("a JDK (javac) is required")
+        java = shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java")
+        assert java
+        launcher = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+                    ).read_text(encoding="utf-8")
+        imports = re.findall(r"^import java\..*?;", launcher, re.MULTILINE)
+        start = launcher.index("    static final class SaveTree {")
+        worker = launcher[start:launcher.index("\n    }", start) + 6]
+        entry_start = launcher.index("        private static SaveTree.Entry entry(")
+        entry = launcher[entry_start:launcher.index("\n        }", entry_start) + 10]
+        pool_start = launcher.index("    private static ExecutorService saveWorkers()")
+        pool = launcher[pool_start:launcher.index("\n    }", pool_start) + 6]
+        probe = "\n".join(imports) + "\nclass SaveProbe {\n" + worker + entry + pool + _SAVE_TREE_PROBE
+        with tempfile.TemporaryDirectory(prefix="save-tree-") as directory:
+            source = Path(directory) / "SaveProbe.java"
+            source.write_text(probe, encoding="utf-8")
+            subprocess.run([javac, "-encoding", "UTF-8", str(source)], check=True, timeout=90)
+            subprocess.run([java, "-ea", "-cp", directory, "SaveProbe", directory],
+                           check=True, timeout=60)
+
+    def test_document_import_uses_the_provider_size_and_bounded_shutdown(self) -> None:
+        java = (ROOT / "android/app/src/main/java/io/github/jstar269/nakagawa/"
+                "LauncherActivity.java").read_text(encoding="utf-8")
+        self.assertIn("OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE", java)
+        self.assertIn("getContentResolver().query(Uri.parse(uri), columns", java)
+        host = (ROOT / "src/player/player_host.c").read_text(encoding="utf-8")
+        self.assertIn("player_stage_prepare_document(uri, name, size, font, &options,", host)
+        self.assertIn("if (options.expected_bytes < 0) options.expected_bytes = SDL_GetIOSize(io);", host)
+        main = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
+        shutdown = main.split("static void content_import_shutdown(void) {", 1)[1].split("\n}", 1)[0]
+        self.assertLess(shutdown.index("SDL_DetachThread(thread);"), shutdown.index("SDL_WaitThread("))
+        self.assertIn("Closing without waiting for the document", shutdown)
+        self.assertIn("player_queue_picked_path(&s_disc_pick, filelist[0]);", main)
+        # The font picker's whole list is queued, not its first path alone (#4031).
+        self.assertIn("PlayerFontPick *pick = player_font_pick_from_list(filelist);", main)
+        self.assertNotIn("player_queue_picked_path(&s_font_pick, filelist[0]);", main)
+        # A document imported after its check is held to what the check found: the second
+        # copy may carry other bytes or another name.
+        consume = main.split("static bool content_import_font(", 1)[1].split("\n}", 1)[0]
+        self.assertIn(
+            "    if (job->font_checked) {\n"
+            "        return nk_font_import_checked_file(job->data_root, job->dir, name, job->font_checked,",
+            consume,
+        )
+        document = main.split("static bool content_import_font_document(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("    job->font_checked = checked;\n", document)
 
     def test_the_launcher_keeps_its_own_rotated_log(self) -> None:
         """On Android the player's output reached only the system log, which some devices'
@@ -347,6 +902,33 @@ class AndroidAppContractTests(unittest.TestCase):
         assert block is not None
         self.assertIn('android:launchMode="singleTask"', block.group(1))
 
+    # The HTML elements a Javadoc comment may use; any other <word> is read as an unknown tag
+    # (Android Studio's inspection and javadoc -Xdoclint both report it).
+    JAVADOC_HTML_TAGS = frozenset((
+        "a", "b", "big", "blockquote", "br", "caption", "cite", "code", "dd", "div", "dl", "dt",
+        "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "img", "kbd", "li", "ol", "p", "pre",
+        "s", "samp", "small", "span", "strong", "sub", "sup", "table", "tbody", "td", "tfoot", "th",
+        "thead", "tr", "tt", "u", "ul", "var",
+    ))
+
+    def test_javadoc_writes_angle_bracket_text_as_code(self) -> None:
+        """#3843 items 12-14: a placeholder such as <length> in a Javadoc comment is an unknown
+        HTML tag, and the rendered text loses it; it belongs in {@code ...}."""
+        java = ANDROID / "app" / "src" / "main" / "java"
+        sources = sorted(java.rglob("*.java"))
+        self.assertTrue(sources, "the app has Java sources")
+        found = []
+        for source in sources:
+            text = source.read_text(encoding="utf-8")
+            for comment in re.finditer(r"/\*\*.*?\*/", text, re.DOTALL):
+                body = re.sub(r"\{@(?:code|literal)\s[^{}]*\}", "", comment.group(0))
+                body = re.sub(r"@param\s+<\w+>", "", body)   # a type parameter's own tag
+                for tag in re.finditer(r"</?([A-Za-z][A-Za-z0-9]*)\b[^<>]*>", body):
+                    if tag.group(1).lower() not in self.JAVADOC_HTML_TAGS:
+                        line = text.count("\n", 0, comment.start()) + body.count("\n", 0, tag.start()) + 1
+                        found.append(f"{source.relative_to(ROOT).as_posix()}:{line}: {tag.group(0)}")
+        self.assertEqual(found, [], "Javadoc text read as HTML tags; write it as {@code ...}")
+
     def test_native_and_java_names_agree(self) -> None:
         java = ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
         launcher = (java / "LauncherActivity.java").read_text(encoding="utf-8")
@@ -366,6 +948,80 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_nativeImportEnvironment(\n"
                       "    JNIEnv *env, jclass cls) {\n    (void)cls;\n    (void)android_import_environment(env);",
                       posix)
+
+    def test_the_cutout_insets_reach_the_presenter_by_name_and_order(self) -> None:
+        """#4038: the title window covers the display cutout, so the presenter keeps the picture
+        clear of it from the insets NakagawaHost.Surface records. Nothing but these strings joins
+        the two halves: a renamed field or a changed bit order puts the picture back under the
+        cutout with no error but a line in the log."""
+        java = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+                / "NakagawaHost.java").read_text(encoding="utf-8")
+        sdl3vk = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        self.assertIn("static final class Surface extends SDLSurface {", java)
+        self.assertIn("static volatile long sCutoutInsets;", java)
+        self.assertIn("return field(left) | field(top) << 16 | field(right) << 32 | field(bottom) << 48;",
+                      java)
+        self.assertIn("cutout.getSafeInsetLeft(),\n                    cutout.getSafeInsetTop(), "
+                      "cutout.getSafeInsetRight(), cutout.getSafeInsetBottom())", java)
+        reader = sdl3vk[sdl3vk.index("static Sdl3VkInsets sdl3vk_android_cutout(void) {"):]
+        reader = reader[:reader.index("\n}\n")]
+        self.assertIn('"io.github.jstar269.nakagawa.NakagawaHost$Surface"', reader)
+        self.assertIn('GetStaticFieldID(env, found, "sCutoutInsets", "J")', reader)
+        self.assertIn("{ (int)(packed & 0xFFFFu), (int)((packed >> 16) & 0xFFFFu),\n"
+                      "                              (int)((packed >> 32) & 0xFFFFu), "
+                      "(int)((packed >> 48) & 0xFFFFu) }", reader)
+        # Sdl3VkInsets lists left, top, right, bottom, the order the reader fills it in.
+        header = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.h").read_text(encoding="utf-8")
+        self.assertIn("typedef struct {\n    int left, top, right, bottom;\n} Sdl3VkInsets;", header)
+        # The pictures it reaches: the reader runs on every input poll, and the window present
+        # and the pause menu's frame place the picture with the insets. The capture selftest
+        # checks the first two on the production present; gui.c is not in that binary.
+        poll = sdl3vk[sdl3vk.index("static void poll_input_on_this_stack(void *arg) {"):]
+        poll = poll[:poll.index("\n}\n")]
+        self.assertIn("sdl3vk_refresh_cutout();", poll)
+        present = sdl3vk[sdl3vk.index("static int present_common(VkImage src, int srcw, int srch, "
+                                      "const uint32_t *upload) {"):]
+        present = present[:present.index("\n}\n")]
+        self.assertIn("Sdl3VkPresentPlan plan = sdl3vk_window_plan(showw, showh, dw, dh);", present)
+        self.assertNotIn("sdl3vk_present_plan(", present)
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        # The pause base places the picture for the swapchain's w x h, also when it is composed
+        # on the smaller canvas the presenter scales up (#4621).
+        pause = gui[gui.index("static int gui_pause_compose_base(int cw, int ch, SDL_PixelFormat format, "
+                              "int w, int h) {"):]
+        pause = pause[:pause.index("\n}\n")]
+        self.assertIn("sdl3vk_present_plan_inset(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h,\n"
+                      "                                                               "
+                      "sdl3vk_present_inset(w, h), INT32_MAX)", pause)
+
+    def test_reduce_motion_follows_remove_animations(self) -> None:
+        """#4027: on Android, Reduce motion "Automatic" follows the system's Remove animations.
+        The setting puts the animator duration scale at 0, which ValueAnimator.areAnimatorsEnabled
+        (API 26) reports for this process as it changes. Failing-before: the Android build used
+        the POSIX answer, always false, so the waves played whatever the system asked."""
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        onload = posix[posix.index("JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {"):]
+        onload = onload[:onload.index("\n}\n")]
+        self.assertIn('FindClass(env, "android/animation/ValueAnimator")', onload)
+        self.assertIn('GetStaticMethodID(env, animator, "areAnimatorsEnabled", "()Z")', onload)
+        # Cached before the launcher's own lookups, which return early in a title's library.
+        self.assertLess(onload.index("areAnimatorsEnabled"),
+                        onload.index('FindClass(env, "io/github/jstar269/nakagawa/LauncherActivity")'))
+        android = posix[posix.index("#if defined(__ANDROID__)\n/* \"Remove animations\""):]
+        android, other = android.split("\n#else\n", 1)
+        other = other[:other.index("\n#endif\n")]
+        self.assertIn("bool nk_platform_prefers_reduced_motion(void) {", android)
+        self.assertIn("CallStaticBooleanMethod(env, s_android_animator_class,\n"
+                      "                                                       "
+                      "s_android_animators_enabled);", android)
+        self.assertIn("(*env)->ExceptionClear(env);\n        return false;", android)
+        self.assertIn("return !enabled;", android)
+        self.assertIn("bool nk_platform_prefers_reduced_motion(void) {\n    return false;\n}", other)
+        min_sdk = re.search(r"minSdk = (\d+)", gradle)
+        self.assertIsNotNone(min_sdk, "minSdk")
+        assert min_sdk is not None
+        self.assertGreaterEqual(int(min_sdk.group(1)), 26, "ValueAnimator.areAnimatorsEnabled")
 
     def test_the_player_starts_after_the_toolchain_variables_reach_native_code(self) -> None:
         """Under an ARM translation layer the player library has its own libc, which took the
@@ -405,16 +1061,19 @@ class AndroidAppContractTests(unittest.TestCase):
         only the runtime's handlers run (one registered with the C library itself does not), last
         registered first and once, a handler's own exit() goes on with the rest,
         a second thread's exit() waits for the first, and the exit file is written after the log
-        is drained, with the status the process ends with."""
+        is drained, with the status the process ends with. The handlers run inside one
+        thread-stack call ("[" to "]"): a guest coroutine's exit() closes the window and the
+        audio device, which reach Java, and the JVM refuses a call from a coroutine's stack. A
+        handler's own exit() is already on the thread stack and opens no second call."""
         with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
             work = Path(tmp)
             program = self._build_title_shim(work)
             cases = {
-                "order": (3, "b a shutdown(no-exit-file) "),
-                "nested": (5, "b nested a shutdown(no-exit-file) "),
+                "order": (3, "[b a ] shutdown(no-exit-file) "),
+                "nested": (5, "[b nested a shutdown(no-exit-file) "),
                 "_exit": (4, "shutdown(no-exit-file) "),
-                "race": (2, "slow racer slow-done a shutdown(no-exit-file) "),
-                "foreign": (6, "a shutdown(no-exit-file) "),
+                "race": (2, "[slow racer slow-done a ] shutdown(no-exit-file) "),
+                "foreign": (6, "[a ] shutdown(no-exit-file) "),
             }
             for mode, (status, trace) in cases.items():
                 with self.subTest(mode=mode):
@@ -463,9 +1122,155 @@ class AndroidAppContractTests(unittest.TestCase):
             process = subprocess.Popen([str(program), "import"], env=env)
             self.assertEqual(process.wait(timeout=60), 7)
             self.assertEqual((work / "trace").read_text(encoding="utf-8"),
-                             f"import startup-app={app} shutdown(no-exit-file) ")
+                             f"import startup-app={app} [] shutdown(no-exit-file) ")
             self.assertEqual(pid_file.read_text(encoding="utf-8"), f"{process.pid}\n")
             self.assertEqual(exit_file.read_text(encoding="utf-8"), "7\n")
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_direct_launch_gets_the_gpu_ge_unless_it_names_one(self) -> None:
+        """In-app Play sets SR_GPU_GE to NK_PLAY_GPU_GE, 1 (nk_launch_start); a title started
+        straight through TitleActivity had none, so the runtime took its software default. The
+        title's process start now supplies 1 when the launch named no GE, and keeps a value it
+        named, whether the process had it or the import brought it: 0 and the empty value, which
+        the runtime reads as the software GE (src/rt/gui.c), included."""
+        with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
+            work = Path(tmp)
+            program = self._build_title_shim(work)
+            # The thread-stack stub adds a pair of markers around the empty exit-handler list.
+            handler_trace = "[] " if "void sr_coro_call_on_thread_stack(" in _TITLE_SHIM_HARNESS else ""
+            cases = {
+                "unset": ({}, None, "ge=1 "),
+                "process-zero": ({"SR_GPU_GE": "0"}, None, "ge=0 "),
+                "imported-zero": ({}, "SR_GPU_GE=0\n", "ge=0 "),
+                "imported-one": ({}, "SR_GPU_GE=1\n", "ge=1 "),
+                "process-empty": ({"SR_GPU_GE": ""}, None, "ge= "),
+                "imported-empty": ({}, "SR_GPU_GE=\n", "ge= "),
+            }
+            for name, (extra, imported, trace) in cases.items():
+                with self.subTest(case=name):
+                    env = {key: value for key, value in os.environ.items()
+                           if key not in ("SR_GPU_GE", "NK_TEST_IMPORTED_ENV", "NK_ANDROID_PID_FILE",
+                                          "NK_ANDROID_EXIT_FILE")}
+                    env.update(extra)
+                    env["NK_TEST_TRACE"] = str(work / f"trace-{name}")
+                    if imported is not None:
+                        env["NK_TEST_IMPORTED_ENV"] = imported
+                    ran = subprocess.run([str(program), "gpu-ge"], env=env, check=False, timeout=60)
+                    self.assertEqual(ran.returncode, 8)
+                    traced = (work / f"trace-{name}").read_text(encoding="utf-8")
+                    import_trace = "import " if imported is not None else ""
+                    self.assertEqual(traced, f"{import_trace}{trace}{handler_trace}shutdown(no-exit-file) ")
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_direct_launch_gets_the_bundled_project_fonts(self) -> None:
+        """#4012: a title started straight through TitleActivity had no SR_FONTDIR, and its
+        runtime looked for the project fonts beside its library, where there are none, so text
+        drawn in a PSP system font was blank. The title's process start now names the folder the
+        APK unpacks them to, <app files>/font, as in-app Play does; a value the launch or the
+        process named is kept, and a folder that is not there is never named."""
+        with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
+            work = Path(tmp)
+            program = self._build_title_shim(work)
+            handler_trace = "[] " if "void sr_coro_call_on_thread_stack(" in _TITLE_SHIM_HARNESS else ""
+            with_fonts, without_fonts = work / "files", work / "empty-files"
+            (with_fonts / "font").mkdir(parents=True)
+            without_fonts.mkdir()
+            cases = {
+                "unpacked": ({}, f"NK_ANDROID_APP_DIR={with_fonts}\n", f"fontdir={with_fonts}/font "),
+                "not-unpacked": ({}, f"NK_ANDROID_APP_DIR={without_fonts}\n", "fontdir=(unset) "),
+                "no-app-dir": ({}, None, "fontdir=(unset) "),
+                "launch-named": ({}, f"NK_ANDROID_APP_DIR={with_fonts}\nSR_FONTDIR=/launch/font\n",
+                                 "fontdir=/launch/font "),
+                "process-named": ({"SR_FONTDIR": "/process/font"}, f"NK_ANDROID_APP_DIR={with_fonts}\n",
+                                  "fontdir=/process/font "),
+            }
+            for name, (extra, imported, trace) in cases.items():
+                with self.subTest(case=name):
+                    env = {key: value for key, value in os.environ.items()
+                           if key not in ("SR_FONTDIR", "NK_ANDROID_APP_DIR", "NK_TEST_IMPORTED_ENV",
+                                          "NK_ANDROID_PID_FILE", "NK_ANDROID_EXIT_FILE")}
+                    env.update(extra)
+                    env["NK_TEST_TRACE"] = str(work / f"trace-{name}")
+                    if imported is not None:
+                        env["NK_TEST_IMPORTED_ENV"] = imported
+                    ran = subprocess.run([str(program), "font-dir"], env=env, check=False, timeout=60)
+                    self.assertEqual(ran.returncode, 10)
+                    traced = (work / f"trace-{name}").read_text(encoding="utf-8")
+                    import_trace = "import " if imported is not None else ""
+                    self.assertEqual(traced, f"{import_trace}{trace}{handler_trace}shutdown(no-exit-file) ")
+
+    def test_the_apk_ships_the_project_fonts_where_the_launch_reads_them(self) -> None:
+        """#4012: on Android no project font reached a game, so text drawn in a PSP system font
+        was blank while the title page claimed stand-in fonts. The APK now carries the 18 PGFs
+        `make project-fonts` generates, each with its licence text and manifest, in its "app"
+        tree under font/, which NakagawaHost unpacks to <app files>/font; the launch names that
+        folder as SR_FONTDIR when the asset root has none (nk_launch_project_font_root, with the
+        platform's bundled-files folder, NK_ANDROID_APP_DIR), and the player's font status reads
+        the same folder. A Gradle Sync skips a missing source, so the generation step checks
+        every file."""
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        script = re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", gradle, flags=re.S))
+
+        # The Gradle list is exactly the set the Makefile generates.
+        listed = re.search(r"val projectFonts: List<String> = listOf\((.*?)\)", script, flags=re.S)
+        self.assertIsNotNone(listed, "build.gradle.kts must name the project fonts it ships")
+        assert listed is not None
+        gradle_fonts = set(re.findall(r'"(nk[a-z0-9]+)"', listed.group(1)))
+        makefile = (ROOT / "mk" / "housekeeping.mk").read_text(encoding="utf-8")
+        make_fonts = set(re.findall(r"\$\(PROJECT_FONT_GENERATED_DIR\)/(nk[a-z0-9]+)\.pgf:", makefile))
+        make_fonts |= set(re.findall(r"\$\(eval \$\(call PROJECT_(?:LATIN_FACE|FONT)_RULE,[^,]*,[^,]*,(nk[a-z0-9]+)\.pgf",
+                                     makefile))
+        make_fonts |= set(re.findall(r"\$\(eval \$\(call PROJECT_FONT_RULE,[^,]*,(nk[a-z0-9]+)\.pgf", makefile))
+        self.assertEqual(len(make_fonts), 18, sorted(make_fonts))
+        self.assertEqual(gradle_fonts, make_fonts)
+
+        # Generated by the Makefile's own target, checked, then staged under app/font.
+        self.assertRegex(script, r'tasks\.register<Exec>\("generateProjectFonts"\)')
+        self.assertIn('makeProgram, "--no-print-directory", "project-fonts",', script)
+        self.assertIn('"BUILD_ROOT=${projectFontBuildRoot.invariantSeparatorsPath}", "PYTHON=$pythonProgram",',
+                      script)
+        # The Makefile refuses a BUILD_ROOT inside the checkout but outside its build/ tree.
+        self.assertIn('val projectFontBuildRoot: File = File(repoRoot, "build/android-project-fonts")', script)
+        self.assertIn("inside the checkout but outside its build tree",(ROOT / "Makefile").read_text(encoding="utf-8"))
+        self.assertIn('val projectFontDir = File(projectFontBuildRoot, "project-font")', script)
+        self.assertIn("PROJECT_FONT_GENERATED_DIR := $(BUILD_ROOT)/project-font", makefile)
+        self.assertIn('for (file in listOf("$name.pgf", "$name.json", "$name-OFL.txt"))', script)
+        self.assertIn("throw GradleException(", script)
+        stage = script[script.index('tasks.register<Sync>("stageBundledAssets")'):]
+        stage = stage[:stage.index("\n}\n")]
+        self.assertIn("dependsOn(generateProjectFonts)", stage)
+        self.assertRegex(stage, r'from\(projectFontDir\) \{\s*include\(projectFonts\.flatMap \{ '
+                                r'listOf\("\$it\.pgf", "\$it\.json", "\$it-OFL\.txt"\) \}\)\s*into\("app/font"\)\s*\}')
+
+        # The "app" tree is unpacked to the files folder, child by child.
+        host = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+                / "NakagawaHost.java").read_text(encoding="utf-8")
+        self.assertIn('copyAssetTree(context.getAssets(), "app/" + child, new File(app, child));', host)
+        self.assertIn('setenv("NK_ANDROID_APP_DIR", app.getAbsolutePath());', host)
+        self.assertIn('#define NK_FONT_PROJECT_SUBDIR "font"',
+                      (ROOT / "src" / "core" / "nk_font_slots.h").read_text(encoding="utf-8"))
+
+        # The platform names that folder on Android only.
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+        bundled = posix[posix.index("bool nk_platform_get_bundled_files_dir("):]
+        bundled = bundled[:bundled.index("\n}\n")]
+        self.assertIn("#if defined(__ANDROID__)", bundled)
+        self.assertIn('getenv("NK_ANDROID_APP_DIR")', bundled)
+
+        # The launch and both font-status readers resolve the folder through the same call.
+        launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
+        step5 = launch[launch.index("/* 5. Resolve the project font directory"):launch.index("/* 5b.")]
+        self.assertIn("nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root))", step5)
+        self.assertIn("nk_launch_project_font_root(asset_root, bundled_root, font_root, sizeof(font_root))",
+                      step5)
+        player = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        helper = player[player.index("static void player_project_font_root("):]
+        helper = helper[:helper.index("\n}\n")]
+        self.assertIn("nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root))", helper)
+        self.assertIn("nk_launch_project_font_root(data_root, bundled_root, out, out_size)", helper)
+        self.assertEqual(player.count("player_project_font_root(data_root, project_root, sizeof(project_root));"), 1)
+        self.assertEqual(player.count("player_project_font_root(runtime_root, project_root, sizeof(project_root));"), 1)
+        self.assertNotRegex(player, r"nk_font_slot_states\([^,]+, (runtime_root|data_root),")
 
     def test_the_title_applies_the_launchers_variables_first(self) -> None:
         shim = (ANDROID / "app" / "src" / "main" / "cpp" / "nk_android_title.c").read_text(encoding="utf-8")
@@ -474,6 +1279,18 @@ class AndroidAppContractTests(unittest.TestCase):
         statements = [line.strip() for line in body.splitlines()[1:] if line.strip()]
         self.assertEqual(statements[0], "(void)nk_platform_android_import_environment(SDL_GetAndroidJNIEnv());")
         self.assertEqual(statements[1], 'write_number_file("NK_ANDROID_PID_FILE", (long)getpid());')
+        # A direct launch (start-title.py, adb am start) gets the GE in-app Play asks for: one
+        # constant for both paths, filled in only when the process and the import set none.
+        self.assertEqual(statements[2], 'set_env_default("SR_GPU_GE", NK_PLAY_GPU_GE);')
+        self.assertIn("(void)setenv(name, value, 0);", shim)
+        launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
+        self.assertIn('snprintf(env_ge, sizeof(env_ge), "SR_GPU_GE=%s", NK_PLAY_GPU_GE);', launch)
+        self.assertNotRegex(launch, r'"SR_GPU_GE=[0-9]')
+        self.assertIn('#define NK_PLAY_GPU_GE "1"',
+                      (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8"))
+        # The project fonts the APK unpacks to <files>/font, for a direct launch (#4012).
+        self.assertEqual(statements[3], "set_project_font_default();")
+        self.assertEqual(statements[4], '(void)nk_platform_host_startup("nakagawa-title");')
         self.assertIn("#include <SDL3/SDL_system.h>", shim)
         header = (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8")
         self.assertIn("bool nk_platform_android_import_environment(void *jni_env);", header)
@@ -494,6 +1311,331 @@ class AndroidAppContractTests(unittest.TestCase):
         for entry in ("/android/local.properties", "/android/.gradle/", "/android/app/.cxx/",
                       "/android/.idea/", "/android/app/build/"):
             self.assertIn(entry, ignore.splitlines())
+
+
+ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+
+
+class AndroidDeviceMetadataTests(unittest.TestCase):
+    """What a device, its launcher, Settings and the package installer read from the APK (the
+    device-metadata audit): the version, the game category and the application's description.
+
+    A device run showed versionName change from 0.1.0-dev to 0.0.4 with versionCode 1 both times:
+    both were typed into the Gradle file at each release freeze, apart from the player's version."""
+
+    GRADLE = ANDROID / "app" / "build.gradle.kts"
+    MANIFEST = ANDROID / "app" / "src" / "main" / "AndroidManifest.xml"
+    STRINGS = ANDROID / "app" / "src" / "main" / "res" / "values" / "strings.xml"
+
+    def _application(self) -> Any:
+        application = ET.parse(self.MANIFEST).getroot().find("application")
+        self.assertIsNotNone(application)
+        return application
+
+    def _strings(self) -> dict[str, str]:
+        return {node.attrib["name"]: node.text or "" for node in ET.parse(self.STRINGS).getroot().iter("string")}
+
+    def _gradle(self) -> str:
+        return self.GRADLE.read_text(encoding="utf-8")
+
+    def _kotlin_function(self, name: str) -> str:
+        match = re.search(rf"(?ms)^fun {name}\(.*?^\}}$", self._gradle())
+        self.assertIsNotNone(match, name)
+        assert match is not None
+        return match.group(0)
+
+    @staticmethod
+    def _kotlin_strings(text: str) -> list[str]:
+        """The Kotlin string literals in text, their escapes read."""
+        escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "$": "$"}
+        return [re.sub(r"\\(.)", lambda m: escapes[m.group(1)], literal)
+                for literal in re.findall(r'"((?:[^"\\]|\\.)*)"', text)]
+
+    def _gradle_version_reader(self, header: str) -> str:
+        """Gradle's playerVersionFrom, run with the two patterns the Gradle file itself holds (Kotlin
+        raw strings, the same syntax in Python's re), so a change to either pattern is what is tested
+        here, not a copy of it."""
+        function = self._kotlin_function("playerVersionFrom")
+        self.assertIn("require(definitions.size == 1)", function)
+        self.assertIn(".matchEntire(definitions[0])", function)
+        definitions_pattern, definition_pattern = re.findall(r'Regex\("""(.*?)"""\)', function)
+        definitions = [m.group(0) for m in re.finditer(definitions_pattern, header.replace("\r\n", "\n"))]
+        if len(definitions) != 1:
+            raise ValueError(f"{len(definitions)} definitions")
+        match = re.fullmatch(definition_pattern, definitions[0])
+        if match is None:
+            raise ValueError(f"{definitions[0]!r} is not one literal")
+        return match.group(1)
+
+    def test_the_app_version_is_the_players(self) -> None:
+        gradle = self._gradle()
+        self.assertIn('val playerVersionHeader = File(repoRoot, "src/player/ui/player_ui_nk.h")', gradle)
+        self.assertRegex(gradle, r"(?m)^val playerVersion: String = playerVersionFrom\(playerVersionHeader\.readText\(\), ")
+        self.assertRegex(gradle, r"(?m)^\s*versionName = playerVersion$")
+        self.assertRegex(gradle, r"(?m)^\s*versionCode = androidVersionCode\(playerVersion\)$")
+        # No other assignment anywhere, a build type's or a flavour's, puts a typed number back.
+        self.assertEqual(len(re.findall(r"\bversionName\s*=", gradle)), 1)
+        self.assertEqual(len(re.findall(r"\bversionCode\s*=", gradle)), 1)
+        # The header as it stands reads, and its version is of a form the scheme has a code for.
+        header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
+        version = self._gradle_version_reader(header)
+        self.assertIn(f'\n#define NK_PLAYER_VERSION "{version}"\n', header)
+        scheme = re.findall(r'Regex\("""(.*?)"""\)', self._kotlin_function("androidVersionCode"))
+        self.assertEqual(len(scheme), 1)
+        self.assertIsNotNone(re.fullmatch(scheme[0], version), version)
+
+    def test_the_version_reader_refuses_what_it_does_not_understand(self) -> None:
+        """C joins adjacent string literals, so `"0.1.0" "-dev"` is the player's 0.1.0-dev. A reader
+        that took the first literal gave that dev build the release's versionCode (review of #4019).
+        The expectations are written here by hand; the patterns are the Gradle file's."""
+        taken = {
+            '#define NK_PLAYER_VERSION "0.1.0"\n': "0.1.0",
+            '#define NK_PLAYER_VERSION "0.1.0-dev" /* the next release */\r\n': "0.1.0-dev",
+            '/* a */\n#define NK_PLAYER_VERSION\t"0.1.0-rc.2"  // a candidate\n': "0.1.0-rc.2",
+        }
+        for header, version in taken.items():
+            with self.subTest(header=header):
+                self.assertEqual(self._gradle_version_reader(header), version)
+        refused = [
+            '#define NK_PLAYER_VERSION "0.1.0" "-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0""-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0" NK_SUFFIX\n',
+            '#define NK_PLAYER_VERSION "0.1.0" /* a */ "-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0" /* a */ "-dev" /* b */\n',
+            '#define NK_PLAYER_VERSION "0.1.0" \\\n    "-dev"\n',
+            '#define NK_PLAYER_VERSION "0.1.0" /* to be\n   continued */\n',
+            '#define NK_PLAYER_VERSION "0.1\\x2e0"\n',
+            '#define NK_PLAYER_VERSION ("0.1.0")\n',
+            '#define NK_PLAYER_VERSION "0.1.0"\n#define NK_PLAYER_VERSION "0.2.0"\n',
+            '#  define NK_PLAYER_VERSION "0.1.0"\n#define NK_PLAYER_VERSION "0.2.0"\n',
+            '#define NK_PLAYER_VERSION_MAJOR 0\n',
+            "",
+        ]
+        for header in refused:
+            with self.subTest(header=header), self.assertRaises(ValueError):
+                self._gradle_version_reader(header)
+        # Gradle checks the same on every build: the two-literal form is among its refusals.
+        gradle = self._gradle()
+        check = re.search(r"(?s)\nlistOf\((.*?)\)\.forEach \{ header ->", gradle)
+        self.assertIsNotNone(check)
+        assert check is not None
+        gradle_refused = self._kotlin_strings(check.group(1))
+        self.assertIn('#define NK_PLAYER_VERSION "0.1.0" "-dev"\n', gradle_refused)
+        for header in gradle_refused:
+            with self.subTest(gradle_refuses=header), self.assertRaises(ValueError):
+                self._gradle_version_reader(header)
+
+    def test_version_codes_increase_in_release_order(self) -> None:
+        """Android refuses an update with a lower versionCode, so the code must follow the order
+        the update check gives the project's versions (tests/native/test_update_check.c). Gradle
+        checks its own formula on every build against the lists read here; the codes and the
+        order below are written by hand, not computed by a copy of the formula."""
+        gradle = self._gradle()
+        order = re.search(r"(?s)\nlistOf\(([^)]*)\)\s*\.map \{ androidVersionCode\(it\) \}\.zipWithNext\(\)", gradle)
+        self.assertIsNotNone(order)
+        assert order is not None
+        # The edges a broken stage survives elsewhere: the release stage 999 made 998, or rc.N made
+        # N + 1, gives rc.998 the release's code; rc.10 sorts after rc.2 only by number.
+        self.assertEqual(self._kotlin_strings(order.group(1)),
+                         ["0.0.3", "0.0.4", "0.1.0-dev", "0.1.0-rc.1", "0.1.0-rc.2", "0.1.0-rc.10", "0.1.0-rc.998",
+                          "0.1.0", "0.1.1-dev", "0.2.0-dev", "1.0.0", "209.99.99"])
+        codes = re.search(r"(?s)\nmapOf\(([^)]*)\)\.forEach \{ \(version, code\) ->", gradle)
+        self.assertIsNotNone(codes)
+        assert codes is not None
+        expected = {"0.0.4": 4999, "0.1.0-dev": 100000, "0.1.0-rc.1": 100001, "0.1.0-rc.998": 100998,
+                    "0.1.0": 100999, "209.99.99": 2_099_999_999}
+        self.assertEqual({v: int(c) for v, c in re.findall(r'"([^"]+)" to (\d+)', codes.group(1))}, expected)
+        self.assertLess(max(expected.values()), 2_100_000_000)  # the highest versionCode Google Play takes
+        refused = re.search(r"(?s)\nlistOf\(([^)]*)\)\s*\.forEach \{ version ->", gradle)
+        self.assertIsNotNone(refused)
+        assert refused is not None
+        self.assertLessEqual({"0.1.0-rc.0", "0.1.0-rc.999", "0.100.0", "210.0.0", "0.1.0-beta.1"},
+                             set(self._kotlin_strings(refused.group(1))))
+        # The examples the Gradle comment and the Android page give are those codes.
+        documentation = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
+        for text in (gradle, documentation):
+            examples = re.findall(r"`?(\d+\.\d+\.\d+(?:-[a-z0-9.]+)?)`?\s+(?:is\s+)?(\d{4,})\b", text)
+            self.assertGreaterEqual(len(examples), 3, examples)
+            for version, code in examples:
+                self.assertEqual(expected[version], int(code), version)
+
+    def test_the_app_is_declared_a_game(self) -> None:
+        """appCategory="game" is the flag the system reads (isGame is the older one): it groups the
+        app with games, and it keeps TitleActivity's landscape on a large screen, where Android 16
+        and later ignore the orientation of an app that targets API 36 or later."""
+        application = self._application()
+        self.assertEqual(application.get(f"{ANDROID_NS}appCategory"), "game")
+        self.assertEqual(application.get(f"{ANDROID_NS}isGame"), "true")
+        gradle = self.GRADLE.read_text(encoding="utf-8")
+        target = re.search(r"(?m)^\s*targetSdk = (\d+)$", gradle)
+        assert target is not None
+        self.assertGreaterEqual(int(target.group(1)), 36)  # the reason the flag is needed
+
+    def test_the_application_says_what_it_is(self) -> None:
+        application = self._application()
+        self.assertEqual(application.get(f"{ANDROID_NS}label"), "@string/app_name")
+        self.assertEqual(application.get(f"{ANDROID_NS}description"), "@string/app_description")
+        strings = self._strings()
+        description = strings.get("app_description", "")
+        self.assertRegex(description, r"^[^.!?]+\.$", "Use one sentence for the app description")
+        for fact in ("PSP games you own", "no game data", "Experimental on Android"):
+            self.assertIn(fact, description)
+        for name, text in strings.items():
+            self.assertNotRegex(text, r"(?i)\b(sony|playstation)\b", name)
+
+    def test_settings_name_the_app_in_full_and_the_launcher_shortly(self) -> None:
+        """Owner decision 2026-12-08: Settings > Apps and the package installer, which read the
+        application's label, say "Nakagawa Recomp"; the launcher, which reads the launcher
+        activity's label, keeps "Nakagawa" under the icon."""
+        strings = self._strings()
+
+        def label(element: Any) -> str:
+            reference = element.get(f"{ANDROID_NS}label")
+            self.assertIsNotNone(reference)
+            match = re.fullmatch(r"@string/([a-z0-9_]+)", reference)
+            self.assertIsNotNone(match, reference)
+            assert match is not None
+            return strings[match.group(1)]
+
+        application = self._application()
+        self.assertEqual(label(application), "Nakagawa Recomp")
+        launchers = [activity for activity in application.findall("activity")
+                     if any(category.get(f"{ANDROID_NS}name") == "android.intent.category.LAUNCHER"
+                            for category in activity.iter("category"))]
+        self.assertEqual(len(launchers), 1)
+        self.assertEqual(label(launchers[0]), "Nakagawa")
+
+    def test_uninstall_offers_to_keep_the_users_data_and_nothing_is_backed_up(self) -> None:
+        application = self._application()
+        self.assertEqual(application.get(f"{ANDROID_NS}hasFragileUserData"), "true")
+        self.assertEqual(application.get(f"{ANDROID_NS}allowBackup"), "false")
+
+
+class AndroidReleaseSigningTests(unittest.TestCase):
+    """The release APK (#4004): unsigned unless the builder names a keystore from outside the
+    repository, with the passwords only in the environment, and never with a local-only bundle.
+
+    Gradle runs the decision's own cases (the run { } block after releaseSigningFrom) on every build,
+    hosted CI's Android build included; these checks keep that function, its wiring and the guides in
+    step, and keep every signing setting out of the repository and CI."""
+
+    GRADLE = ANDROID / "app" / "build.gradle.kts"
+    SETTINGS = {"nk.signing.storeFile", "nk.signing.keyAlias", "NK_ANDROID_SIGNING_STORE_FILE",
+                "NK_ANDROID_SIGNING_KEY_ALIAS", "NK_ANDROID_SIGNING_STORE_PASSWORD", "NK_ANDROID_SIGNING_KEY_PASSWORD"}
+
+    def _gradle(self) -> str:
+        return self.GRADLE.read_text(encoding="utf-8")
+
+    def _function(self) -> str:
+        match = re.search(r"(?ms)^fun releaseSigningFrom\(.*?^\}$", self._gradle())
+        self.assertIsNotNone(match, "build.gradle.kts has no releaseSigningFrom")
+        assert match is not None
+        return match.group(0)
+
+    def test_the_release_apk_is_signed_only_by_the_settings(self) -> None:
+        gradle = self._gradle()
+        # One signing configuration, made only when the settings name one, and the release build
+        # type's only signing comes from it: no settings, no signingConfig, an unsigned APK.
+        self.assertEqual(re.findall(r"\bsigningConfig\s*=.*", gradle),
+                         ['signingConfig = releaseSigning?.let { signingConfigs.getByName("nkRelease") }'])
+        self.assertEqual(gradle.count("create(\"nkRelease\")"), 1)
+        self.assertRegex(gradle, r"(?s)signingConfigs \{\s*releaseSigning\?\.let \{ signing ->\s*create\(\"nkRelease\"\) \{")
+        for field in ("storeFile", "storePassword", "keyAlias", "keyPassword"):
+            self.assertEqual(re.findall(rf"(?m)^\s*{field} = (.*)$", gradle), [f"signing.{field}"], field)
+        # No build type but release is touched: debug keeps the throwaway debug key.
+        self.assertNotRegex(gradle, r'getByName\("debug"\)')
+        self.assertRegex(gradle, r"(?m)^val releaseSigning: ReleaseSigning\? = releaseSigningFrom\(\n"
+                                 r"\s*\{ name -> findProperty\(name\) as String\? \},\n"
+                                 r"\s*\{ name -> System\.getenv\(name\) \},\n\s*repoRoot,")
+
+    def test_passwords_are_read_only_from_the_environment(self) -> None:
+        function = self._function()
+        self.assertIn('setting(null, "NK_ANDROID_SIGNING_STORE_PASSWORD")', function)
+        self.assertIn('setting(null, "NK_ANDROID_SIGNING_KEY_PASSWORD")', function)
+        self.assertIn('setting("nk.signing.storeFile", "NK_ANDROID_SIGNING_STORE_FILE")', function)
+        self.assertIn('setting("nk.signing.keyAlias", "NK_ANDROID_SIGNING_KEY_ALIAS")', function)
+        # The four values are taken in the order the map names them: a destructuring in another
+        # order hands the alias to the store password (Gradle's own check caught that once).
+        order = [function.index(f'"{name}" to setting(') for name in (
+            "nk.signing.storeFile or NK_ANDROID_SIGNING_STORE_FILE", "nk.signing.keyAlias or NK_ANDROID_SIGNING_KEY_ALIAS",
+            "NK_ANDROID_SIGNING_STORE_PASSWORD", "NK_ANDROID_SIGNING_KEY_PASSWORD")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("val (store, alias, storePassword, keyPassword) = named.values.map { it!! }", function)
+        # A password given as a property is refused, not ignored, so it is never silently on a
+        # command line or in a properties file.
+        self.assertRegex(function, r'for \(name in listOf\("nk\.signing\.storePassword", "nk\.signing\.keyPassword"\)\) \{\s*'
+                                   r"require\(propertyOf\(name\) == null\)")
+        # The record never prints a password or the alias.
+        record = re.search(r"(?s)data class ReleaseSigning\(.*?\n\}", self._gradle())
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertIn('override fun toString(): String = "ReleaseSigning(storeFile=$storeFile, keyAlias=<set>, passwords=<set>)"',
+                      record.group(0))
+
+    def test_the_keystore_stays_outside_the_checkout_and_local_bundles_are_never_signed(self) -> None:
+        function = self._function()
+        self.assertIn("require(storeFile.isAbsolute)", function)
+        self.assertIn("require(!storeFile.canonicalFile.toPath().startsWith(checkout.canonicalFile.toPath()))", function)
+        self.assertIn("require(isFile(storeFile))", function)
+        # No refusal prints a value it was given, the keystore's path included (review of #4213):
+        # every message names settings only, so none interpolates a setting's value.
+        messages = re.findall(r"(?s)require\(.*?\) \{(.*?)\n?\s*\}\n", function)
+        self.assertEqual(len(messages), 6, messages)
+        for message in messages:
+            for value in ("store", "storeFile", "alias", "storePassword", "keyPassword", "checkout", "named", "it"):
+                self.assertNotRegex(message, r"\$\{?" + value + r"\b", message)
+        self.assertIn("require(localBundles.isEmpty())", function)
+        self.assertIn("require(missing.isEmpty())", function)
+        call = re.search(r"(?s)\nval releaseSigning: ReleaseSigning\? = releaseSigningFrom\((.*?)\n\) \{ it\.isFile \}", self._gradle())
+        self.assertIsNotNone(call)
+        assert call is not None
+        self.assertIn('"nk.demos".takeIf { findProperty("nk.demos") != null }', call.group(1))
+        self.assertIn('"nk.titles".takeIf { !(findProperty("nk.titles") as String?).isNullOrBlank() }', call.group(1))
+
+    def test_gradle_checks_every_refusal_on_every_build(self) -> None:
+        gradle = self._gradle()
+        block = re.search(r"(?s)\n// Checked on every build, as the version scheme is\..*?\nrun \{\n(.*?)\n\}\n", gradle)
+        self.assertIsNotNone(block, "the release signing self-check is gone")
+        assert block is not None
+        checks = block.group(1)
+        # Off by default, on with all four, from the environment alone.
+        self.assertIn("check(signing(emptyMap()).getOrThrow() == null)", checks)
+        self.assertIn("check(signing(all).getOrThrow() == ReleaseSigning(", checks)
+        self.assertIn("check(signing(environmentOnly).getOrNull()?.keyAlias == \"check-alias\")", checks)
+        # Each refusal: one setting missing in turn, a password as a property, a keystore inside the
+        # checkout, a relative path, a missing file and a local bundle; none repeats a secret.
+        for case in ("all.keys.map { name -> all - name }",
+                     'all + ("nk.signing.storePassword" to "check-store-secret")',
+                     'all + ("nk.signing.keyPassword" to "check-key-secret")',
+                     'all + ("nk.signing.storeFile" to File(repoRoot, "android/nk-release-check.keystore").path)',
+                     'all + ("nk.signing.storeFile" to "nk-release-check.keystore")',
+                     "signing(all, isFile = false)",
+                     'signing(all, bundles = listOf("nk.demos"))',
+                     "check((settings.values + repoRoot.path).none { message.contains(it) })"):
+            self.assertIn(case, checks)
+
+    def test_the_guides_name_the_settings_gradle_reads(self) -> None:
+        gradle_names = set(re.findall(r"\b(nk\.signing\.[A-Za-z]+|NK_ANDROID_SIGNING_[A-Z_]+)\b", self._gradle()))
+        refused = {"nk.signing.storePassword", "nk.signing.keyPassword"}
+        self.assertEqual(gradle_names - refused, self.SETTINGS)
+        for page in ("ANDROID_DEVELOPMENT.md", "RELEASE_SIGNING.md"):
+            text = (ROOT / "docs" / page).read_text(encoding="utf-8")
+            named = set(re.findall(r"\b(nk\.signing\.[A-Za-z]+|NK_ANDROID_SIGNING_[A-Z_]+)\b", text))
+            with self.subTest(page=page):
+                self.assertLessEqual(named, gradle_names, "the guide names a setting Gradle does not read")
+            self.assertIn("app-release-unsigned.apk", text, page)
+        guide = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
+        self.assertEqual(set(re.findall(r"\b(nk\.signing\.[A-Za-z]+|NK_ANDROID_SIGNING_[A-Z_]+)\b", guide)) - refused,
+                         self.SETTINGS)
+        self.assertIn("gradle -p android assembleRelease -Pnk.abis=arm64-v8a", guide)
+
+    def test_no_workflow_holds_a_signing_setting(self) -> None:
+        """The APK signing key is the owner's and stays off CI (#4004): no workflow names a signing
+        setting, a keystore or apksigner's sign command."""
+        for workflow in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+            text = workflow.read_text(encoding="utf-8")
+            with self.subTest(workflow=workflow.name):
+                self.assertNotRegex(text, r"nk\.signing\.|NK_ANDROID_SIGNING_|(?i:keystore)|apksigner\s+sign")
 
 
 # The device scratch folder, kept out of literals: the publication audit reads a literal
@@ -616,6 +1758,7 @@ class AndroidMakeTargetTests(unittest.TestCase):
     make: str | None
     root: Path
     sdl: Path
+    ttf_include: Path
     build_dir: Path
     android_out: str
 
@@ -634,6 +1777,11 @@ class AndroidMakeTargetTests(unittest.TestCase):
             "#define SDL_MICRO_VERSION   18\n", encoding="ascii")
         (cls.sdl / "lib").mkdir()
         (cls.sdl / "lib" / "libSDL3.so").write_bytes(b"")
+        # The pinned checkouts sit side by side (<deps>/SDL/include, <deps>/SDL_ttf/include).
+        cls.ttf_include = cls.root / "SDL_ttf" / "include"
+        (cls.ttf_include / "SDL3_ttf").mkdir(parents=True)
+        for header in ("SDL_ttf.h", "SDL_textengine.h"):
+            (cls.ttf_include / "SDL3_ttf" / header).write_bytes(b"")
         cls.build_dir = cls.root / "build" / "demo"
         cls.build_dir.mkdir(parents=True)
         for name in ("demo_recomp.c", "demo_recomp_0.c", "demo_recomp_funcs.h"):
@@ -675,12 +1823,73 @@ class AndroidMakeTargetTests(unittest.TestCase):
         # would register with the C library, and the shim's _exit() would drop every one.
         for flag in ("-shared", "-Wl,--wrap=exit", "-Wl,--wrap=_exit", "-Wl,--wrap=_Exit", "-Wl,--wrap=atexit"):
             self.assertIn(flag, link_words)
+        # The library binds its own references (#3968), as nk_add_title_runtime links it.
+        self.assertIn("-Wl,-Bsymbolic", link_words)
         rsp = (out.split(f"-o {library}", 1)[1]).split("\n", 3)[:3]
         self.assertIn("-lSDL3 -lvulkan", " ".join(rsp))
         self.assertIn("-lm -llog -landroid", " ".join(rsp))
         self.assertIn(f'-L"{(self.sdl / "lib").as_posix()}"', link_words)
         # The entry point TitleActivity calls is compiled and linked.
         self.assertRegex(out, r"-c android/app/src/main/cpp/nk_android_title\.c -o \S+/nk_android_title\.o")
+
+    def test_the_in_game_ui_text_is_built_in_with_the_pinned_sdl3_ttf_headers(self) -> None:
+        """A title built without the SDL3_ttf headers logged "this runtime was built without the
+        SDL3_ttf headers" and its pause menu and message dialogs had no text. The Android build
+        finds the headers of the pinned SDL_ttf checkout beside SDL's (the APK carries
+        libSDL3_ttf.so, which the title loads by name), or where ANDROID_SDL3_TTF_INCLUDE says."""
+        commands = self._android_dry_run().replace("\\\n", " ").splitlines()
+        overlay = next((c for c in commands if " -c src/rt/overlay/overlay_host.c " in c), None)
+        self.assertIsNotNone(overlay, "the overlay host is not compiled")
+        assert overlay is not None
+        self.assertIn("-DNK_UI_WITH_SDL_TTF", overlay.split())
+        self.assertIn(f'-I"{self.ttf_include.as_posix()}"', overlay)
+        self.assertTrue(any(" -c src/ui/nk_ui_ttf.c " in c and "-DNK_UI_WITH_SDL_TTF" in c
+                            for c in commands), "the text engine is built without SDL3_ttf")
+        # Without the headers the text engine stays out, and the run says why at run time.
+        proc = self._dry_run("compile", *self._android_overrides(),
+                             f"ANDROID_SDL3_TTF_INCLUDE={(self.root / 'missing').as_posix()}")
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+        bare = next((c for c in proc.stdout.replace("\\\n", " ").splitlines()
+                     if " -c src/rt/overlay/overlay_host.c " in c), None)
+        self.assertIsNotNone(bare)
+        assert bare is not None
+        self.assertNotIn("-DNK_UI_WITH_SDL_TTF", bare.split())
+
+    def test_the_text_engine_needs_both_sdl3_ttf_headers(self) -> None:
+        """The runtime includes SDL_ttf.h and SDL_textengine.h: a checkout with only one of them
+        is no checkout the text engine can be built against."""
+        for present in ("SDL_ttf.h", "SDL_textengine.h"):
+            include = self.root / ("one-header-" + present.replace(".", "-")) / "include"
+            (include / "SDL3_ttf").mkdir(parents=True)
+            (include / "SDL3_ttf" / present).write_bytes(b"")
+            proc = self._dry_run("compile", *self._android_overrides(),
+                                 f"ANDROID_SDL3_TTF_INCLUDE={include.as_posix()}")
+            self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+            overlay = next((c for c in proc.stdout.replace("\\\n", " ").splitlines()
+                            if " -c src/rt/overlay/overlay_host.c " in c), None)
+            self.assertIsNotNone(overlay, f"the overlay host is not compiled with only {present}")
+            assert overlay is not None
+            self.assertNotIn("-DNK_UI_WITH_SDL_TTF", overlay.split(), f"built with only {present}")
+
+    def test_the_title_loads_the_apks_unversioned_sdl3_ttf(self) -> None:
+        host = (ROOT / "src" / "rt" / "overlay" / "overlay_host.c").read_text(encoding="utf-8")
+        self.assertRegex(host, r'#elif defined\(__ANDROID__\)\n(?:/\*[^\n]*\*/\n)?'
+                               r'#define OVERLAY_TTF_LIBRARY "libSDL3_ttf\.so"\n')
+
+    def test_the_title_and_the_text_engine_search_the_same_folders_for_sdl3_ttf(self) -> None:
+        """nk_ui_ttf.c skips Android's relative base path ("./") in its default search, and the
+        overlay host's own candidate list must too: a relative ./libSDL3_ttf.so named a library
+        that is never there."""
+        host = (ROOT / "src" / "rt" / "overlay" / "overlay_host.c").read_text(encoding="utf-8")
+        usable = re.search(r"static bool library_root_usable\(const char \*root\) \{\n"
+                           r"#if defined\(__ANDROID__\)\n\s*return root != NULL && root\[0\] == '/';\n"
+                           r"#else\n\s*return root != NULL;\n#endif\n\}", host)
+        self.assertIsNotNone(usable, "an Android relative folder may hold SDL3_ttf")
+        opening = host.split("static NkUiTtf *open_fonts", 1)[1]
+        self.assertRegex(opening, r"if \(library_root_usable\(roots\[r\]\) &&\s+join\(roots\[r\], "
+                                  r"OVERLAY_TTF_LIBRARY")
+        engine = (ROOT / "src" / "ui" / "nk_ui_ttf.c").read_text(encoding="utf-8")
+        self.assertRegex(engine, r"if \(base != NULL && base\[0\] == '/'\) \{")
 
     def test_every_object_is_position_independent_and_posix(self) -> None:
         out = self._android_dry_run()
@@ -689,6 +1898,11 @@ class AndroidMakeTargetTests(unittest.TestCase):
         compiles = [c for c in commands if re.search(r" -c \S+\.c -o \S+\.o\b", c)]
         self.assertGreater(len(compiles), 150)
         self.assertEqual([c for c in compiles if "-fPIC" not in c.split()], [])
+        # #3968: and hidden, so the title library exports only its declared entry points.
+        self.assertEqual([c for c in compiles if "-fvisibility=hidden" not in c.split()], [])
+        generated = [c for c in compiles if re.search(r" -c \S+/demo_recomp_0\.c ", c)]
+        self.assertEqual(len(generated), 1)
+        self.assertIn("-fno-strict-aliasing", generated[0].split())
         sources = {m.group(1) for c in compiles for m in [re.search(r" -c (\S+\.c) ", c)] if m}
         self.assertIn("src/core/nk_platform_posix.c", sources)
         self.assertNotIn("src/core/nk_platform_win32.c", sources)
@@ -765,8 +1979,764 @@ class AndroidPackageTargetTests(unittest.TestCase):
         source = (ROOT / "tools" / "nk_cli.py").read_text(encoding="utf-8")
         self.assertIn('planner.extend(("--target", package_target))', source)
 
+    def test_the_command_line_parses_the_target_and_its_default(self) -> None:
+        """The argument layer accepts exactly host and android, and leaves the target unset
+        without the flag, so the planner's default (android on Android) still applies."""
+        import nk_cli  # noqa: PLC0415
 
-_TITLE_LIBRARY_PROBE = """package io.github.jstar269.nakagawa;
+        seen: list[Any] = []
+
+        def record(args: Any) -> int:
+            seen.append(args)
+            return 0
+
+        with mock.patch.object(nk_cli, "cmd_build_package", side_effect=record):
+            for argument, expected in (([], None), (["--target", "android"], "android"),
+                                       (["--target", "host"], "host")):
+                with self.subTest(target=expected), \
+                        mock.patch.object(sys, "argv",
+                                          ["nk_cli.py", "build-package", "ULUS99998", *argument]):
+                    self.assertEqual(nk_cli.main(), 0)
+                self.assertEqual(seen[-1].target, expected)
+            stderr = io.StringIO()
+            with mock.patch.object(sys, "argv", ["nk_cli.py", "build-package", "ULUS99998",
+                                                  "--target", "ios"]), \
+                    contextlib.redirect_stderr(stderr), \
+                    self.assertRaises(SystemExit) as caught:
+                nk_cli.main()
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("--target", stderr.getvalue())
+
+    def test_the_apk_sdl3_member_is_the_apps_arm64_abi(self) -> None:
+        """The package links the APK's libSDL3.so, so the member names the ABI the app
+        Gradle build ships (android/app/build.gradle.kts, `nk.abis`: arm64-v8a first)."""
+        import nk_cli  # noqa: PLC0415
+
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        line = next(text for text in gradle.splitlines()
+                    if "nk.abis" in text and "?:" in text)
+        abis = re.findall(r'"([^"]+)"', line)[-1].split(",")
+        self.assertEqual(abis[0], "arm64-v8a")
+        self.assertEqual(nk_cli.ANDROID_APK_SDL3_MEMBER, f"lib/{abis[0]}/libSDL3.so")
+
+
+def _elf_header(machine: int, elf_type: int = 3, elf_class: int = 2) -> bytes:
+    """A bare 64-byte ELF header, for the cases the header alone refuses."""
+    header = bytearray(64)
+    header[:4] = b"\x7fELF"
+    header[4] = elf_class
+    header[5] = 1
+    struct.pack_into("<HH", header, 16, elf_type, machine)
+    return bytes(header)
+
+
+def _arm64_library(**options: Any) -> bytes:
+    """A whole synthetic AArch64 shared library (`_synthetic_elf` below), as bytes."""
+    with tempfile.TemporaryDirectory(prefix="nk-android-elf-") as scratch:
+        return _synthetic_elf(Path(scratch) / "libSDL3.so", **options).read_bytes()
+
+
+def _patched(data: bytes, offset: int, fmt: str, value: int) -> bytes:
+    patched = bytearray(data)
+    struct.pack_into(fmt, patched, offset, value)
+    return bytes(patched)
+
+
+def _fake_apk(path: Path, members: Mapping[str, bytes]) -> Path:
+    import zipfile  # noqa: PLC0415
+
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    return path
+
+
+def _fake_ndk(root: Path) -> Path:
+    """Install the host's NDK drivers and return the one Make should run."""
+    import nk_cli  # noqa: PLC0415
+
+    bin_dir: Path = root / "toolchains" / "llvm" / "prebuilt" / nk_cli._android_ndk_host_tag() / "bin"
+    bin_dir.mkdir(parents=True)
+    driver = bin_dir / f"aarch64-linux-android{nk_cli.ANDROID_TITLE_API}-clang"
+    driver.write_text("#!/usr/bin/env bash\n", encoding="ascii")
+    if sys.platform == "win32":
+        driver = driver.with_suffix(".cmd")
+        driver.touch()
+    return driver
+
+
+class AndroidPackageExportTests(unittest.TestCase):
+    """`nk_cli build-package --target android` on a PC (#3956, Experimental): the package is an
+    export laid out as the app's package inbox, beside the PC's own package and never over it,
+    built with the NDK the user installed and the SDL3 of the APK the user installs."""
+
+    def setUp(self) -> None:
+        import nk_cli  # noqa: PLC0415
+
+        self.nk_cli = nk_cli
+        temporary = tempfile.TemporaryDirectory(prefix="nk-android-export-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.user = self.root / "user"
+        self.user.mkdir()
+
+    def test_the_export_is_laid_out_as_the_app_inbox(self) -> None:
+        export = self.nk_cli.android_export_root(self.user, "ULUS99998")
+        package = export / "packages" / "ULUS99998"
+        self.assertEqual(export, self.user / "exports" / "android" / "ULUS99998")
+        self.assertTrue(self.nk_cli._is_android_export_package(package))
+        self.assertFalse(self.nk_cli._is_android_export_package(self.user / "packages" / "ULUS99998"))
+        # The app's import reads exactly these two folders from its inbox.
+        source = (ROOT / "src" / "core" / "nk_title_manifest.c").read_text(encoding="utf-8")
+        self.assertIn('"packages/%s", disc', source)
+        self.assertIn('"title-input-identities/%s", disc', source)
+
+    def test_the_pinned_ndk_is_the_gradle_builds(self) -> None:
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        self.assertIn(f'ndkVersion = "{self.nk_cli.ANDROID_NDK_VERSION}"', gradle)
+        self.assertIn(f"minSdk = {self.nk_cli.ANDROID_TITLE_API}", gradle)
+
+    def test_the_player_knows_every_refusal_and_names_the_pinned_ndk(self) -> None:
+        # The player's Build for Android dialog reads the code a refusal starts with: its
+        # table is exactly the ANDROID_* codes nk_cli.py refuses an export with, and its NDK
+        # screen names the version discovery accepts.
+        cli = (ROOT / "tools" / "nk_cli.py").read_text(encoding="utf-8")
+        refusals = set(re.findall(r'f?"(ANDROID_[A-Z0-9_]+): ', cli))
+        refusals.discard("ANDROID_EXPORT")  # the success line, not a refusal
+        refusals.discard("ANDROID_EXPORT_ENV")
+        state = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        table = re.search(r"k_android_export_codes\[\] = \{(.*?)\};", state, re.S)
+        self.assertIsNotNone(table)
+        assert table is not None
+        self.assertEqual(set(re.findall(r'"(ANDROID_[A-Z0-9_]+)"', table.group(1))), refusals)
+        text = (ROOT / "src" / "ui" / "nk_ui_text.h").read_text(encoding="utf-8")
+        for name in ("NK_UI_EN_REMOVE_ANDROID_NDK_NOTE", "NK_UI_EN_REMOVE_ANDROID_NDK_STEPS"):
+            line = re.search(rf"#define {name} (.*)", text)
+            self.assertIsNotNone(line, name)
+            assert line is not None
+            self.assertIn(self.nk_cli.ANDROID_NDK_VERSION, line.group(1), name)
+        # The result card sends the export to the folder the app's launcher imports from.
+        launcher = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
+                    "nakagawa" / "LauncherActivity.java").read_text(encoding="utf-8")
+        self.assertIn('getExternalFilesDir("package-import")', launcher)
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        self.assertIn('applicationId = "io.github.jstar269.nakagawa"', gradle)
+        steps = re.search(r"#define NK_UI_EN_REMOVE_ANDROID_STEPS (.*)", text)
+        assert steps is not None
+        self.assertIn("Android/data/io.github.jstar269.nakagawa/files/package-import/", steps.group(1))
+
+    def test_an_export_builds_only_the_stock_package(self) -> None:
+        stock = mock.Mock(enhancement_package=None, experimental_60hz=False,
+                          code_hook_package=None, ace_cull=False)
+        self.nk_cli._refuse_android_export_variants(stock)
+        for name, value in (("enhancement_package", Path("p.json")), ("experimental_60hz", True),
+                            ("code_hook_package", Path("h.json")), ("ace_cull", True)):
+            args = mock.Mock(enhancement_package=None, experimental_60hz=False,
+                             code_hook_package=None, ace_cull=False)
+            setattr(args, name, value)
+            with self.subTest(option=name), self.assertRaises(self.nk_cli.PackageBuildError) as caught:
+                self.nk_cli._refuse_android_export_variants(args)
+            self.assertIn("ANDROID_EXPORT_STOCK_ONLY", str(caught.exception))
+
+    def test_only_an_android_target_on_another_host_is_an_export(self) -> None:
+        import title_codegen_plan as plan  # noqa: PLC0415
+
+        cases = (("linux", "android", True), ("linux", None, False), ("linux", "host", False),
+                 ("android", "android", False), ("android", None, False))
+        for platform, target, export in cases:
+            with self.subTest(platform=platform, target=target), \
+                    mock.patch.object(plan.sys, "platform", platform):
+                self.assertEqual(self.nk_cli._android_export_build(mock.Mock(target=target)), export)
+
+    def test_an_export_backup_is_never_restored_as_the_pc_package(self) -> None:
+        cache = self.user / "cache" / "packages" / "ULUS99998"
+        cache.mkdir(parents=True)
+        host = self.user / "packages" / "ULUS99998"
+        export = self.nk_cli.android_export_root(self.user, "ULUS99998") / "packages" / "ULUS99998"
+        # An export swap that stopped between its two renames left its old package aside.
+        export.mkdir(parents=True)
+        (export / "marker").write_text("android", encoding="ascii")
+        backup = self.nk_cli._swap_in_package_folder(self._staging("android-new"), export, cache)
+        self.assertIsNotNone(backup)
+        self.assertNotEqual(self.nk_cli._swap_backup_prefix(host),
+                            self.nk_cli._swap_backup_prefix(export))
+        self.assertIsNone(self.nk_cli._restore_interrupted_swap(host, cache))
+        self.assertFalse(host.exists())
+        # The PC's own interrupted swap is restored, and only into the PC's folder.
+        host.mkdir(parents=True)
+        (host / "marker").write_text("pc", encoding="ascii")
+        self.nk_cli._swap_in_package_folder(self._staging("pc-new"), host, cache)
+        shutil.rmtree(host)
+        shutil.rmtree(export)
+        restored = self.nk_cli._restore_interrupted_swap(host, cache)
+        self.assertIsNotNone(restored)
+        self.assertEqual((host / "marker").read_text(encoding="ascii"), "pc")
+        self.assertIsNotNone(self.nk_cli._restore_interrupted_swap(export, cache))
+        self.assertEqual((export / "marker").read_text(encoding="ascii"), "android")
+
+    def _staging(self, name: str) -> Path:
+        staging = self.root / name
+        staging.mkdir()
+        return staging
+
+    def test_an_android_package_carries_no_windows_runtime(self) -> None:
+        package = self.root / "package"
+        package.mkdir()
+        with mock.patch.object(self.nk_cli, "_windows_host", return_value=True), \
+                mock.patch.object(self.nk_cli, "_find_sdl3_runtime_dll", return_value=None):
+            self.nk_cli._stage_runtime_assets(package, target="android")
+            self.assertFalse(any(path.suffix == ".dll" for path in package.rglob("*")))
+            # The same host still needs them for its own package.
+            with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "SDL3.dll"):
+                self.nk_cli._stage_runtime_assets(package, target="host")
+
+    def test_the_export_carries_its_identity_record(self) -> None:
+        identity = {"disc": {"id": "ULUS99998"}}
+        export = self.nk_cli.android_export_root(self.user, "ULUS99998") / "packages" / "ULUS99998"
+        reporter = mock.Mock(is_json_stdout=True)
+        written: list[Path] = []
+        with mock.patch.object(self.nk_cli.package_cache, "write_local_title_input_identity",
+                               side_effect=lambda root, _identity: written.append(Path(root))):
+            self.nk_cli._record_title_input_identity(self.user, identity,
+                                                     self.user / "packages" / "ULUS99998", reporter)
+            self.assertEqual(written, [self.user])
+            written.clear()
+            self.nk_cli._record_title_input_identity(self.user, identity, export, reporter)
+        self.assertEqual(written, [self.user, self.nk_cli.android_export_root(self.user, "ULUS99998")])
+        self.assertIn("ANDROID_EXPORT:", reporter.log.call_args.args[0])
+
+    def test_a_pc_build_keeps_the_exports_cache_entry(self) -> None:
+        import nk_core.package_cache as package_cache  # noqa: PLC0415
+
+        cache = self.user / "cache" / "packages" / "ULUS99998"
+        cache.mkdir(parents=True)
+        export = self.nk_cli.android_export_root(self.user, "ULUS99998") / "packages" / "ULUS99998"
+        export.mkdir(parents=True)
+        (export / "package.json").write_text('{"schema_version": 3}', encoding="utf-8")
+        key = {"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}}
+        entry = package_cache.cache_entry_root(cache, key)
+        entry.mkdir(parents=True)
+        with mock.patch.object(package_cache, "package_cache_key", return_value=key), \
+                mock.patch.object(package_cache, "aot_stage_cache_key", return_value="stage"):
+            references = self.nk_cli._installed_package_cache_references(cache)
+        self.assertIsNotNone(references)
+        entries, stages = references
+        self.assertIn(entry.resolve(), {path.resolve() for path in entries})
+        self.assertEqual(stages, {"stage"})
+
+    def test_the_ndk_is_found_where_the_sdk_manager_installs_it(self) -> None:
+        sdk = self.root / "sdk"
+        driver = _fake_ndk(sdk / "ndk" / self.nk_cli.ANDROID_NDK_VERSION)
+        clang = self.nk_cli._resolve_android_ndk_clang(None, {"ANDROID_HOME": str(sdk)})
+        self.assertEqual(clang, driver)
+        # ANDROID_NDK_HOME comes first; an explicit folder is used as it is, any version.
+        other = self.root / "ndk-other"
+        other_driver = _fake_ndk(other)
+        self.assertEqual(self.nk_cli._resolve_android_ndk_clang(
+            None, {"ANDROID_HOME": str(sdk), "ANDROID_NDK_HOME": str(other)}), other_driver)
+        self.assertEqual(self.nk_cli._resolve_android_ndk_clang(other, {}), other_driver)
+
+    def test_windows_requires_only_the_cmd_driver(self) -> None:
+        with mock.patch.object(sys, "platform", "win32"):
+            ndk = self.root / "ndk"
+            wrapper = _fake_ndk(ndk)
+            wrapper.unlink()
+            with self.assertRaisesRegex(self.nk_cli.PackageBuildError, r"ANDROID_NDK_UNUSABLE: .*clang\.cmd"):
+                self.nk_cli._resolve_android_ndk_clang(ndk, {})
+            wrapper.with_suffix("").unlink()
+            wrapper.touch()
+            self.assertEqual(self.nk_cli._resolve_android_ndk_clang(ndk, {}), wrapper)
+
+    def test_a_missing_or_unusable_ndk_stops_by_name(self) -> None:
+        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_NDK_MISSING"):
+            self.nk_cli._resolve_android_ndk_clang(None, {"ANDROID_HOME": str(self.root / "none")})
+        # Another NDK version in the SDK is not taken on its own.
+        _fake_ndk(self.root / "sdk" / "ndk" / "27.0.1")
+        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_NDK_MISSING"):
+            self.nk_cli._resolve_android_ndk_clang(None, {"ANDROID_HOME": str(self.root / "sdk")})
+        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_NDK_UNUSABLE"):
+            self.nk_cli._resolve_android_ndk_clang(self.root, {})
+
+    def test_the_apk_sdl3_is_taken_only_when_it_is_an_arm64_library(self) -> None:
+        library = _arm64_library(exports=("SDL_Init",))
+        apk = _fake_apk(self.root / "app.apk", {self.nk_cli.ANDROID_APK_SDL3_MEMBER: library})
+        folder = self.nk_cli._android_sdl3_from_apk(apk, self.user)
+        self.assertEqual((folder / "libSDL3.so").read_bytes(), library)
+        self.assertTrue(folder.is_relative_to(self.user / "cache" / "android-sdl3"))
+        self.assertEqual(self.nk_cli._android_sdl3_from_apk(apk, self.user), folder)
+        # A cached copy is used only while its bytes still have the name's digest.
+        (folder / "libSDL3.so").write_bytes(b"changed in the cache")
+        self.assertEqual(self.nk_cli._android_sdl3_from_apk(apk, self.user), folder)
+        self.assertEqual((folder / "libSDL3.so").read_bytes(), library)
+        refusals = {
+            "x86_64": {self.nk_cli.ANDROID_APK_SDL3_MEMBER: _elf_header(62)},
+            "32-bit": {self.nk_cli.ANDROID_APK_SDL3_MEMBER: _elf_header(183, elf_class=1)},
+            "executable": {self.nk_cli.ANDROID_APK_SDL3_MEMBER: _elf_header(183, elf_type=2)},
+            "not elf": {self.nk_cli.ANDROID_APK_SDL3_MEMBER: b"\0" * 64},
+            "no member": {"lib/x86_64/libSDL3.so": library},
+        }
+        for name, members in refusals.items():
+            bad = _fake_apk(self.root / f"{name}.apk", members)
+            with self.subTest(apk=name), \
+                    self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_APK_UNUSABLE"):
+                self.nk_cli._android_sdl3_from_apk(bad, self.user)
+        not_zip = self.root / "not.apk"
+        not_zip.write_bytes(b"not a zip")
+        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_APK_UNREADABLE"):
+            self.nk_cli._android_sdl3_from_apk(not_zip, self.user)
+
+    def test_a_cut_short_or_malformed_apk_sdl3_is_refused_before_the_build(self) -> None:
+        """A libSDL3.so stored whole in the APK (its CRC holds) but short or malformed stops by
+        name here, before the build, instead of inside ld.lld (#3963 review)."""
+        library = _arm64_library(exports=("SDL_Init",), needed=("libc.so",))
+        self.assertIsNone(self.nk_cli._android_elf_refusal(library))
+        e_phoff, e_shoff = struct.unpack_from("<QQ", library, 32)
+        e_phnum, _shentsize, e_shnum = struct.unpack_from("<HHH", library, 56)
+        size = len(library)
+        load = e_phoff  # the PT_LOAD over the whole file is the first program header
+        name_table = e_shoff + 64  # section 1, the string table
+        # A SHT_NOBITS section (.bss) has no file bytes, so its size may run past the end.
+        bss = e_shoff + 3 * 64
+        self.assertIsNone(self.nk_cli._android_elf_refusal(
+            _patched(_patched(library, bss + 4, "<I", 8), bss + 32, "<Q", size * 2)))
+        cases = {
+            "cut short": (library[:-1], "past the end"),
+            "cut inside the program header table": (library[:e_phoff + 56 * e_phnum - 1], "past the end"),
+            "program header table past the end": (
+                _patched(library, 32, "<Q", size - 56 * e_phnum + 1), "program header table"),
+            "section header table past the end": (
+                _patched(library, 40, "<Q", size - 64 * e_shnum + 1), "section header table"),
+            "segment past the end": (
+                _patched(_patched(library, load + 32, "<Q", size + 1), load + 40, "<Q", size + 1),
+                "segment 0"),
+            "segment file bytes over its memory bytes": (
+                _patched(library, load + 40, "<Q", size - 1), "more file bytes than memory bytes"),
+            "section bytes past the end": (_patched(library, name_table + 32, "<Q", size), "section 1"),
+            "offset that wraps": (_patched(library, name_table + 24, "<Q", 2**64 - 1), "section 1"),
+            "no program header table": (_patched(library, 56, "<H", 0), "no program header table"),
+            "no section header table": (_patched(library, 60, "<H", 0), "no section header table"),
+            "name table index": (_patched(library, 62, "<H", e_shnum), "section name table index"),
+            "header size": (_patched(library, 52, "<H", 52), "header size"),
+            "no loadable segment": (_arm64_library(load_segment=False), "no loadable segment"),
+            "no dynamic segment": (_arm64_library(dynamic_segments=0), "0 dynamic segments"),
+        }
+        for index, (name, (data, reason)) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                self.assertIn(reason, self.nk_cli._android_elf_refusal(data) or "accepted")
+                user = self.root / f"user-{index}"
+                apk = _fake_apk(self.root / "short.apk", {self.nk_cli.ANDROID_APK_SDL3_MEMBER: data})
+                with self.assertRaisesRegex(self.nk_cli.PackageBuildError,
+                                            f"ANDROID_APK_UNUSABLE: .*{re.escape(reason)}"):
+                    self.nk_cli._android_sdl3_from_apk(apk, user)
+                self.assertFalse((user / "cache").exists(), "a refused library is never cached")
+
+    def test_an_android_package_is_staged_without_the_windows_runtime(self) -> None:
+        """The validate stage stages an export's runtime assets for Android, so no Windows DLL
+        reaches it (a stubbed build: the stage stops at the package metadata it never wrote)."""
+        build = self.root / "build"
+        build.mkdir()
+        state = types.SimpleNamespace(
+            actual_hash="0" * 64, build_dir=build, cache_key={}, entry={}, manifest={},
+            module_dir=None, reporter=mock.Mock(), stage_observer=None, title_input_identity={},
+            args=types.SimpleNamespace(target="android"))
+        with mock.patch.object(self.nk_cli, "_windows_host", return_value=True), \
+                mock.patch.object(self.nk_cli, "_find_sdl3_runtime_dll", return_value=None), \
+                self.assertRaisesRegex(self.nk_cli.PackageBuildError, "metadata is unreadable"):
+            self.nk_cli._package_validate(state)
+        self.assertEqual([path.name for path in build.rglob("*.dll")], [])
+
+    def test_an_export_is_staged_and_promoted_beside_the_pc_package(self) -> None:
+        """The promote stage stages an export inside the export's own packages/ folder and never
+        touches the PC's (a stubbed build: the copy into staging stops the stage)."""
+        build = self.root / "build"
+        build.mkdir()
+        (build / "package.json").write_text("{}", encoding="utf-8")
+        target = self.nk_cli.android_export_root(self.user, "ULUS99998") / "packages" / "ULUS99998"
+        state = types.SimpleNamespace(
+            args=types.SimpleNamespace(target="android"), build_dir=build,
+            cache_dir=self.user / "cache" / "packages" / "ULUS99998", cache_key={},
+            disc_id="ULUS99998", entry_root=None, native_only=False, package_started=0.0,
+            reporter=mock.Mock(is_json_stdout=True), stage_observer=None, target_dir=target,
+            title_input_identity={}, user_root=self.user)
+        staged: list[Path] = []
+
+        def stop(_build: Path, staging: Path, *_rest: object) -> None:
+            staged.append(staging)
+            raise self.nk_cli.PackageBuildError("stopped after staging")
+
+        with mock.patch.object(self.nk_cli, "_copy_package_tree_with_space_diagnostics",
+                               side_effect=stop), \
+                self.assertRaisesRegex(self.nk_cli.PackageBuildError, "stopped after staging"):
+            self.nk_cli._package_promote(state)
+        self.assertEqual(len(staged), 1)
+        self.assertEqual(staged[0].parent, target.parent)
+        self.assertFalse((self.user / "packages").exists())
+
+    def _host_include(self) -> Path:
+        include = self.root / "ucrt64" / "include"
+        (include / "SDL3").mkdir(parents=True)
+        (include / "SDL3" / "SDL_version.h").write_text("#define SDL_MAJOR_VERSION 3\n", encoding="ascii")
+        (include / "SDL3_ttf").mkdir()
+        (include / "SDL3_ttf" / "SDL_ttf.h").write_text("/* ttf */\n", encoding="ascii")
+        (include / "SDL3" / "SDL3Config.cmake").write_text("# not a header\n", encoding="ascii")
+        (include / "stdio.h").write_text("#error the host C library\n", encoding="ascii")
+        return include
+
+    def test_the_export_sets_cc_to_the_host_ndk_driver(self) -> None:
+        (self.root / "libSDL3.so").touch()
+        environ = {"ANDROID_SDL3_INCLUDE": str(self._host_include()), "ANDROID_SDL3_LIBDIR": str(self.root)}
+        for platform in ("win32", "linux", "darwin"):
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform):
+                ndk = self.root / "ndk"
+                driver = _fake_ndk(ndk)
+                args = mock.Mock(android_ndk=ndk, android_apk=None)
+                overrides = self.nk_cli._android_export_environment(args, self.user, environ)
+                self.assertEqual(overrides["CC"], driver.as_posix())
+
+    def test_the_environment_names_the_ndk_the_apk_sdl3_and_only_sdl_headers(self) -> None:
+        sdk = self.root / "sdk"
+        driver = _fake_ndk(sdk / "ndk" / self.nk_cli.ANDROID_NDK_VERSION)
+        include = self._host_include()
+        apk = _fake_apk(self.root / "app.apk", {self.nk_cli.ANDROID_APK_SDL3_MEMBER: _arm64_library()})
+        environ = {"ANDROID_HOME": str(sdk), "SDL3_DIR": str(include.parent), "PATH": ""}
+        args = mock.Mock(android_ndk=None, android_apk=apk)
+        overrides = self.nk_cli._android_export_environment(args, self.user, environ)
+        self.assertEqual(overrides["CC"], driver.as_posix())
+        self.assertTrue((Path(overrides["ANDROID_SDL3_LIBDIR"]) / "libSDL3.so").is_file())
+        headers = Path(overrides["ANDROID_SDL3_INCLUDE"])
+        self.assertEqual(overrides["ANDROID_SDL3_TTF_INCLUDE"], overrides["ANDROID_SDL3_INCLUDE"])
+        # The copy holds SDL's headers alone: the host's C library must not shadow the NDK's.
+        self.assertTrue((headers / "SDL3" / "SDL_version.h").is_file())
+        self.assertTrue((headers / "SDL3_ttf" / "SDL_ttf.h").is_file())
+        self.assertFalse((headers / "stdio.h").exists())
+        self.assertEqual(sorted(path.relative_to(headers).as_posix() for path in headers.rglob("*")
+                                if path.is_file() and path.name != ".complete"),
+                         ["SDL3/SDL_version.h", "SDL3_ttf/SDL_ttf.h"])
+        self.assertNotEqual(headers.resolve(), include.resolve())
+        # Without the APK, nothing names the SDL3 the title must link.
+        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_APK_REQUIRED"):
+            self.nk_cli._android_export_environment(mock.Mock(android_ndk=None, android_apk=None),
+                                                    self.user, environ)
+        # Without SDL3 headers it stops by name.
+        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_SDL3_HEADERS_MISSING"), \
+                mock.patch.object(self.nk_cli, "_SYSTEM_INCLUDE_DIRS", ()):
+            self.nk_cli._android_export_environment(args, self.user, {"ANDROID_HOME": str(sdk), "PATH": ""})
+
+    def test_both_package_routes_key_the_apk_sdl3_alike(self) -> None:
+        """#3967: nk_cli and the planner derive one cache key for an Android build, and it
+        names the libSDL3.so ANDROID_SDL3_LIBDIR holds; a host build's key names none."""
+        import title_codegen_plan as plan  # noqa: PLC0415
+
+        package_cache = self.nk_cli.package_cache
+        manifest = json.loads((ROOT / "assets" / "titles" / "synthetic.json").read_text(encoding="utf-8"))
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text(plan.canonical_json(manifest), encoding="utf-8")
+        elf_path = self.root / "synthetic.elf"
+        elf_path.write_bytes(b"synthetic elf")
+        executable_hash = package_cache.sha256_file(elf_path)
+        built_plan = plan.build_plan(manifest, game_name="synthetic", game_elf=elf_path,
+                                     build_dir=self.root / "build", codegen_profile="none")
+        input_hashes = plan._hash_package_inputs(manifest_path, elf_path, [], {}, None)
+        identity = package_cache.build_title_input_identity(
+            manifest=manifest, executable_name="synthetic.elf",
+            executable_sha256=executable_hash, modules=[])
+        sdl3 = self.root / "sdl3"
+        sdl3.mkdir()
+        (sdl3 / "libSDL3.so").write_bytes(b"\x7fELF synthetic APK SDL3")
+        keys: dict[str, Any] = {}
+        with mock.patch.dict(os.environ, {"ANDROID_SDL3_LIBDIR": str(sdl3)}), \
+                mock.patch.object(package_cache, "compiler_identity", return_value="clang:fixture"), \
+                mock.patch.object(package_cache, "compiler_target",
+                                  return_value="aarch64-unknown-linux-android29"):
+            environment = dict(os.environ)
+            for target in ("android", "host"):
+                with mock.patch.object(self.nk_cli, "_runtime_build_environment",
+                                       return_value=dict(environment)):
+                    cli_key = self.nk_cli._current_package_cache_key(
+                        manifest, manifest_path, executable_hash, None, None, identity,
+                        target=target)
+                planner_key, _options, _digests = plan._cache_key_for_build(
+                    input_hashes=input_hashes, title_input_identity=identity, plan=built_plan,
+                    selected_optional=set(), funcs_per_chunk=2000, compiler_name="clang",
+                    target=target)
+                with self.subTest(target=target):
+                    self.assertEqual(cli_key, planner_key)
+                keys[target] = cli_key
+        self.assertEqual(keys["android"]["native"]["components"]["sdl3_library_sha256"],
+                         package_cache.sha256_file(sdl3 / "libSDL3.so"))
+        self.assertNotIn("sdl3_library_sha256", keys["host"]["native"]["components"])
+        self.assertEqual(keys["android"]["aot"], keys["host"]["aot"])
+
+    def test_the_overrides_last_only_for_the_build(self) -> None:
+        name = "NK_ANDROID_EXPORT_TEST_VALUE"
+        with mock.patch.dict(os.environ, {name: "before"}):
+            with self.nk_cli._environment_overrides({name: "during", name + "_NEW": "x"}):
+                self.assertEqual(os.environ[name], "during")
+            self.assertEqual(os.environ[name], "before")
+            self.assertNotIn(name + "_NEW", os.environ)
+
+    def _command_args(self, **overrides: Any) -> mock.Mock:
+        """A build-package command line, as argparse hands it to cmd_build_package."""
+        args = mock.Mock(
+            disc_id="ULUS99998", user_data_root=self.user, target="android",
+            enhancement_package=None, experimental_60hz=False, code_hook_package=None,
+            ace_cull=False, build_speed=None, progress_json=None, log_file=None,
+            register_local_compatibility_record=False, android_ndk=None, android_apk=None,
+            aot_stage_dir=None)
+        for name, value in overrides.items():
+            setattr(args, name, value)
+        return args
+
+    def test_an_export_refuses_the_variants_through_the_command(self) -> None:
+        """The command itself refuses an enhanced or Ace export with ANDROID_EXPORT_STOCK_ONLY,
+        and only a build for Android on another host is held to that rule."""
+        import title_codegen_plan as plan  # noqa: PLC0415
+
+        with mock.patch.object(plan.sys, "platform", "linux"):
+            for name, value in (("enhancement_package", Path("package.json")),
+                                ("experimental_60hz", True),
+                                ("code_hook_package", Path("hook.json")),
+                                ("ace_cull", True)):
+                with self.subTest(option=name):
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        status = self.nk_cli.cmd_build_package(self._command_args(**{name: value}))
+                    self.assertNotEqual(status, 0)
+                    self.assertIn("ANDROID_EXPORT_STOCK_ONLY", stderr.getvalue())
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                status = self.nk_cli.cmd_build_package(
+                    self._command_args(target="host", ace_cull=True))
+        # The PC's own route keeps its variants: no Android refusal or requirement reaches it.
+        self.assertNotEqual(status, 0)
+        self.assertNotIn("ANDROID_EXPORT_STOCK_ONLY", stderr.getvalue())
+        self.assertNotIn("ANDROID_APK_REQUIRED", stderr.getvalue())
+
+    def test_an_export_package_is_recognized_only_in_the_app_inbox_layout(self) -> None:
+        """Only exports/android/<disc>/packages/<disc> is an export package: that check names
+        where the title-input-identities/ copy and the swap backups go."""
+        export = self.nk_cli.android_export_root(self.user, "ULUS99998")
+        self.assertTrue(self.nk_cli._is_android_export_package(export / "packages" / "ULUS99998"))
+        for other in (export / "packages" / "ULUS99997",
+                      self.user / "data" / "android" / "ULUS99998" / "packages" / "ULUS99998",
+                      self.user / "exports" / "ULUS99998" / "packages" / "ULUS99998",
+                      self.user / "exports" / "ios" / "ULUS99998" / "packages" / "ULUS99998",
+                      self.user / "packages" / "ULUS99998",
+                      export / "packages"):
+            with self.subTest(path=other.relative_to(self.user).as_posix()):
+                self.assertFalse(self.nk_cli._is_android_export_package(other))
+
+    def test_a_configured_ndk_driver_uses_its_cmd_sibling_only_on_windows(self) -> None:
+        driver = self.root / "aarch64-linux-android29-clang"
+        driver.touch()
+        wrapper = driver.with_suffix(".cmd")
+        wrapper.touch()
+        (self.root / "libSDL3.so").touch()
+        environ = {"CC": str(driver), "CC_TARGET": "aarch64-unknown-linux-android29",
+                   "ANDROID_SDL3_INCLUDE": str(self._host_include()), "ANDROID_SDL3_LIBDIR": str(self.root)}
+        args = mock.Mock(android_ndk=None, android_apk=None)
+        for platform in ("win32", "linux", "darwin"):
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform):
+                overrides = self.nk_cli._android_export_environment(args, self.user, environ)
+                self.assertEqual(overrides.get("CC"), wrapper.as_posix() if platform == "win32" else None)
+        with mock.patch.object(self.nk_cli, "sys", mock.Mock(platform="win32")):
+            environ.update(CC=driver.name, PATH=str(driver.parent))
+            self.assertEqual(self.nk_cli._android_export_environment(args, self.user, environ).get("CC"),
+                             wrapper.as_posix())
+            environ["CC"] = str(wrapper)
+            self.assertNotIn("CC", self.nk_cli._android_export_environment(args, self.user, environ))
+
+    def test_windows_refuses_a_configured_ndk_driver_without_its_cmd_sibling(self) -> None:
+        with mock.patch.object(sys, "platform", "win32"):
+            wrapper = _fake_ndk(self.root / "configured")
+            wrapper.unlink()
+            other_ndk = self.root / "other"
+            other = _fake_ndk(other_ndk)
+        (self.root / "libSDL3.so").touch()
+        environ = {"ANDROID_NDK_HOME": str(other_ndk), "PATH": f"{wrapper.parent}{os.pathsep}{other.parent}",
+                   "ANDROID_SDL3_INCLUDE": str(self._host_include()), "ANDROID_SDL3_LIBDIR": str(self.root)}
+        args = mock.Mock(android_ndk=None, android_apk=None)
+        driver = wrapper.with_suffix("")
+        for cc in (str(driver), driver.name):
+            environ["CC"] = cc
+            with self.subTest(cc=cc), mock.patch.object(self.nk_cli, "sys", mock.Mock(platform="win32")), \
+                    mock.patch.object(self.nk_cli.package_cache, "compiler_target", return_value="unavailable"):
+                with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_NDK_UNUSABLE") as error:
+                    self.nk_cli._android_export_environment(args, self.user, environ)
+                self.assertIn(str(wrapper), str(error.exception))
+
+    def test_a_custom_android_compiler_and_sdl3_are_used_as_given(self) -> None:
+        headers = self.root / "android-headers"
+        (headers / "SDL3").mkdir(parents=True)
+        (headers / "SDL3" / "SDL_version.h").write_text("#define SDL_MAJOR_VERSION 3\n",
+                                                         encoding="ascii")
+        libdir = self.root / "apk-libs"
+        libdir.mkdir()
+        (libdir / "libSDL3.so").write_bytes(b"\x7fELF synthetic")
+        environ = {"CC": str(self.root / "custom-android-clang"),
+                   "ANDROID_SDL3_INCLUDE": str(headers),
+                   "ANDROID_SDL3_LIBDIR": str(libdir)}
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(self.nk_cli.package_cache, "compiler_target",
+                                  return_value="aarch64-unknown-linux-android29"):
+            overrides = self.nk_cli._android_export_environment(
+                mock.Mock(android_ndk=None, android_apk=None), self.user, environ)
+        self.assertEqual(overrides, {})
+        # A folder named for SDL3 that holds no libSDL3.so is not the SDL3 the title links.
+        environ["ANDROID_SDL3_LIBDIR"] = str(self.root / "no-library")
+        (self.root / "no-library").mkdir()
+        with mock.patch.object(self.nk_cli.package_cache, "compiler_target",
+                               return_value="aarch64-unknown-linux-android29"), \
+                self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_APK_REQUIRED"):
+            self.nk_cli._android_export_environment(
+                mock.Mock(android_ndk=None, android_apk=None), self.user, environ)
+
+    def test_the_export_destination_is_its_own_inbox_folder(self) -> None:
+        """The cache check chooses the export's package folder, not the PC's, before any
+        build (a stubbed check: it stops once the destination and the cache key are set)."""
+        import title_codegen_plan as plan  # noqa: PLC0415
+
+        manifest = json.loads((ROOT / "assets" / "titles" / "synthetic.json").read_text(
+            encoding="utf-8"))
+        state = types.SimpleNamespace(
+            actual_hash="a" * 64,
+            args=mock.Mock(target="android", enhancement_package=None, experimental_60hz=False,
+                           code_hook_package=None, ace_cull=False, instruction_trace=False,
+                           aot_stage_dir=None),
+            cache_dir=self.user / "cache" / "packages" / "ULUS99998",
+            cached_header=None, disc_id="ULUS99998",
+            entry={"title_id": "synthetic-allegrex-v1"}, manifest=manifest,
+            manifest_cache_path=self.root / "manifest.json", module_dir=None,
+            reporter=mock.Mock(is_json_stdout=True), stage_observer=None,
+            title_input_identity={"disc": {"id": "ULUS99998", "disc_version": None}},
+            user_root=self.user,
+        )
+        key = {"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}}
+        with mock.patch.object(plan.sys, "platform", "linux"), \
+                mock.patch.object(self.nk_cli, "_select_enhancement_package",
+                                  return_value=(None, self.user / "packages" / "ULUS99998")), \
+                mock.patch.object(self.nk_cli, "_current_package_cache_key", return_value=key), \
+                mock.patch.object(self.nk_cli.package_cache, "package_cache_key",
+                                  return_value=None), \
+                mock.patch.object(self.nk_cli.package_cache, "compare_cache_keys",
+                                  return_value=mock.Mock(action="rebuild", reasons=[])), \
+                mock.patch.object(self.nk_cli.package_cache, "validate_package_cache",
+                                  return_value=(False, "package is missing")), \
+                mock.patch.object(self.nk_cli.package_cache, "aot_stage_root",
+                                  return_value=self.user / "cache" / "aot-stages" / "stage"), \
+                mock.patch.object(self.nk_cli.package_cache, "evaluate_aot_stage",
+                                  return_value=mock.Mock(accepted=False)):
+            self.nk_cli._package_cache_check(state)
+        self.assertEqual(state.target_dir, self.nk_cli.android_export_root(
+            self.user, "ULUS99998") / "packages" / "ULUS99998")
+
+    def test_an_export_never_lands_in_the_checkout(self) -> None:
+        """The export is written under the per-user data root; one inside the checkout is
+        refused before anything is read or built (AGENTS.md section 5)."""
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            status = self.nk_cli.cmd_build_package(
+                self._command_args(user_data_root=ROOT / "exports"))
+        self.assertNotEqual(status, 0)
+        self.assertIn("must stay in per-user data", stderr.getvalue())
+        # The same command with a per-user root gets past that refusal to its own checks.
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            status = self.nk_cli.cmd_build_package(self._command_args())
+        self.assertNotEqual(status, 0)
+        self.assertNotIn("must stay in per-user data", stderr.getvalue())
+
+
+# A local run of the whole export route: the arm64 Nakagawa APK whose libSDL3.so the package
+# links, and the NDK (found as the build finds it). Without them the route reports NOT_RUN.
+ANDROID_EXPORT_APK = "NK_ANDROID_EXPORT_APK"
+
+
+class AndroidPackageExportRouteTests(unittest.TestCase):
+    """The export route end to end (#3956): a source-owned title built for Android on this PC."""
+
+    def test_a_pc_build_for_android_writes_the_inbox_and_keeps_the_pc_package(self) -> None:
+        import nk_cli  # noqa: PLC0415
+
+        apk = os.environ.get(ANDROID_EXPORT_APK)
+        if not apk:
+            self.skipTest(f"NOT_RUN: {ANDROID_EXPORT_APK} names no arm64 Nakagawa APK")
+        try:
+            clang = nk_cli._resolve_android_ndk_clang(None, os.environ)
+        except nk_cli.PackageBuildError as exc:
+            self.skipTest(f"NOT_RUN: {exc}")
+        import test_player_package_route as route  # noqa: PLC0415
+
+        temporary = tempfile.TemporaryDirectory(prefix="nk-android-export-route-")
+        self.addCleanup(temporary.cleanup)
+        work = Path(temporary.name)
+        fixture = mock.Mock(root=work, fixture_dir=work / "fixture", user_root=work / "user",
+                            assertEqual=self.assertEqual)
+        fixture.user_root.mkdir()
+        fixture.stage_library = lambda *a: route.TestPlayerPackageRoute.stage_library(fixture, *a)
+        route.TestPlayerPackageRoute.generate_fixture(fixture)
+        host_package = fixture.user_root / "packages" / route.DISC_ID
+        host_package.mkdir(parents=True)
+        (host_package / "pc-package").write_text("kept", encoding="ascii")
+        environment = dict(os.environ, NK_BUILD_ROOT=str(work / "make"), BUILD_ROOT=str(work / "make"))
+        environment.pop("CC", None)
+
+        def export_with(apk_path: str | Path, log_name: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "build-package", route.DISC_ID,
+                 "--user-data-root", str(fixture.user_root), "--target", "android",
+                 "--android-apk", str(apk_path), "--log-file", str(work / log_name)],
+                cwd=ROOT, env=environment, capture_output=True, text=True, timeout=3600)
+
+        built = export_with(apk, "build.log")
+        self.assertEqual(built.returncode, 0, (built.stdout + built.stderr)[-4000:])
+        self.assertEqual((host_package / "pc-package").read_text(encoding="ascii"), "kept")
+        export = nk_cli.android_export_root(fixture.user_root, route.DISC_ID)
+        package = export / "packages" / route.DISC_ID
+        self.assertTrue((export / "title-input-identities" / route.DISC_ID /
+                         "title-input-identity.json").is_file())
+        self.assertEqual(android_package_manifest_problems(package), [])
+        self.assertEqual([path.name for path in package.rglob("*.dll")], [])
+        document = json.loads((package / "package.json").read_text(encoding="utf-8"))
+        library = package / document["executable"]["path"]
+        with zipfile.ZipFile(apk) as archive:
+            first_sdl3 = archive.read(nk_cli.ANDROID_APK_SDL3_MEMBER)
+        sdl3_cache = fixture.user_root / "cache" / "android-sdl3"
+        sdl3 = sdl3_cache / hashlib.sha256(first_sdl3).hexdigest()[:32]
+        self.assertEqual((sdl3 / "libSDL3.so").read_bytes(), first_sdl3)
+        stubs = (clang.parents[1] / "sysroot" / "usr" / "lib" / "aarch64-linux-android" /
+                 str(nk_cli.ANDROID_TITLE_API))
+        self.assertEqual(android_title_library_problems(library, sdl3, stubs), [])
+        native = document["cache"]["key"]["native"]["components"]
+        self.assertEqual(native["sdl3_library_sha256"], hashlib.sha256(first_sdl3).hexdigest())
+
+        # #3967: the same disc exported for another APK, whose libSDL3.so differs, is relinked
+        # against that library, never reused. The second library is the first with bytes after
+        # its last section: the same ELF to the linker, another file to the cache key.
+        second_apk = work / "second.apk"
+        second_sdl3 = first_sdl3 + b"\0" * 64
+        with zipfile.ZipFile(apk) as source, zipfile.ZipFile(second_apk, "w") as target:
+            for info in source.infolist():
+                data = source.read(info)
+                target.writestr(info, second_sdl3 if info.filename ==
+                                nk_cli.ANDROID_APK_SDL3_MEMBER else data)
+        rebuilt = export_with(second_apk, "rebuild.log")
+        output = rebuilt.stdout + rebuilt.stderr
+        self.assertEqual(rebuilt.returncode, 0, output[-4000:])
+        self.assertNotIn("PACKAGE_REUSED", output)
+        self.assertNotIn("PACKAGE_REUSED", (work / "rebuild.log").read_text(encoding="utf-8"))
+        self.assertIn("native:sdl3_library_sha256", output)
+        document = json.loads((package / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(document["cache"]["key"]["native"]["components"]["sdl3_library_sha256"],
+                         hashlib.sha256(second_sdl3).hexdigest())
+        self.assertEqual(android_package_manifest_problems(package), [])
+        second_folder = sdl3_cache / hashlib.sha256(second_sdl3).hexdigest()[:32]
+        self.assertEqual((second_folder / "libSDL3.so").read_bytes(), second_sdl3)
+        self.assertEqual(android_title_library_problems(
+            package / document["executable"]["path"], second_folder, stubs), [])
+
+
+_TITLE_LIBRARY_PROBE ="""package io.github.jstar269.nakagawa;
 
 public final class TitleLibraryProbe {
     public static void main(String[] args) {
@@ -1007,6 +2977,16 @@ class AndroidBundledDemoTests(unittest.TestCase):
     cmake = (ANDROID / "app" / "CMakeLists.txt").read_text(encoding="utf-8")
     docs = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
 
+    def test_native_build_maps_host_paths_before_creating_targets(self) -> None:
+        """ELF stripping leaves source locations in diagnostic strings."""
+        before_dependencies = self.cmake.split('add_subdirectory("${NK_SDL3_DIR}"', 1)[0]
+        for root in ("NK_REPO_ROOT", "NK_ANDROID_DEPS_DIR", "CMAKE_CURRENT_BINARY_DIR", "CMAKE_ANDROID_NDK"):
+            with self.subTest(root=root):
+                self.assertIn(f"-ffile-prefix-map=${{{root}}}=", before_dependencies)
+        title_setup = self.cmake.split('foreach(pair IN LISTS NK_ANDROID_TITLES)', 1)[1]
+        before_runtime = title_setup.split("nk_add_title_runtime(", 1)[0]
+        self.assertIn("-ffile-prefix-map=${package_dir}=", before_runtime)
+
     def _demo_discs(self) -> dict[str, str]:
         """Each showcase demo's catalogue id and its disc id, from showcase.py's DEMOS."""
         sys.path.insert(0, str(ROOT / "tests" / "fixtures" / "showcase"))
@@ -1048,6 +3028,33 @@ class AndroidBundledDemoTests(unittest.TestCase):
         for library, title, image_title in starts:
             self.assertEqual((library, title, image_title), (library, library, library))
             self.assertIn(library, demos)
+
+    def test_the_native_build_gets_one_list_entry_per_bundled_title(self) -> None:
+        """#3843 item 1: NK_ANDROID_TITLES is the nk.titles list as a CMake list, one
+        <title-id>=<code-name>=<package-dir> entry per title and empty without nk.titles. The
+        entries are joined at the top level of the script, where the receiver can only be the
+        titles list, not inside the cmake { } block, whose receiver is CmakeFlags."""
+        joined = re.search(r'^val nativeTitleEntries: String = titles\.joinToString\(";"\) \{\n'
+                           r'\s+"([^"\n]+)"\n\}$', self.gradle, re.MULTILINE)
+        self.assertIsNotNone(joined, "build.gradle.kts joins the nk.titles entries at the top level")
+        assert joined is not None
+        entry = joined.group(1)
+        self.assertEqual(entry, "${it.id}=${it.codeName}=${it.dir.invariantSeparatorsPath}")
+        dsl = self.gradle[self.gradle.index("        externalNativeBuild {\n            cmake {"):]
+        dsl = dsl[:dsl.index("targets += nativeTargets")]
+        self.assertIn('"-DNK_ANDROID_TITLES=$nativeTitleEntries",', dsl)
+        self.assertNotIn("joinToString", dsl, "the cmake { } block passes the joined value, not a call")
+        # The entry a title gives is the one the CMake loop takes apart.
+        pattern = re.search(r'if\(NOT pair MATCHES "([^"]+)"\)', self.cmake)
+        self.assertIsNotNone(pattern)
+        assert pattern is not None
+        sample = (entry.replace("${it.id}", "showcase-scene-v1").replace("${it.codeName}", "showcase-scene")
+                  .replace("${it.dir.invariantSeparatorsPath}", "C:/demos/packages/NPUG-00000"))
+        parts = re.fullmatch(pattern.group(1), sample)
+        self.assertIsNotNone(parts, sample)
+        assert parts is not None
+        self.assertEqual(parts.groups(), ("showcase-scene-v1", "showcase-scene", "C:/demos/packages/NPUG-00000"))
+        self.assertIn("foreach(pair IN LISTS NK_ANDROID_TITLES)", self.cmake)
 
     def test_nk_demos_bundles_the_listed_files_in_the_desktop_layout(self) -> None:
         self.assertIn('findProperty("nk.demos")', self.gradle)
@@ -1133,6 +3140,12 @@ elif command == "checkout":
 elif command == "submodule":
     if os.environ.get("NK_TEST_SUBMODULE_FAIL"):
         sys.exit(1)
+    # Each <path>=<commit> the superproject records, checked out as its own .git/HEAD.
+    for entry in filter(None, os.environ.get("NK_TEST_SUBMODULE_HEADS", "").split(";")):
+        path, commit = entry.split("=")
+        os.makedirs(os.path.join(folder, path, ".git"), exist_ok=True)
+        with open(os.path.join(folder, path, ".git", "HEAD"), "w", encoding="utf-8") as out:
+            out.write(commit)
 elif command == "rev-parse":
     try:
         with open(os.path.join(folder, ".git", "HEAD"), encoding="utf-8") as src:
@@ -1140,6 +3153,124 @@ elif command == "rev-parse":
     except OSError:
         sys.exit(128)
 """
+
+
+def _cmake_function(text: str, name: str) -> str:
+    """The text of `function(<name> ...)` through its `endfunction()` in CMakeLists.txt."""
+    match = re.search(r"^function\(" + re.escape(name) + r" .*?^endfunction\(\)$", text, re.S | re.M)
+    if match is None:
+        raise AssertionError(f"CMakeLists.txt has no function({name} ...)")
+    return match.group(0)
+
+
+class AndroidTitleOptimizationTests(unittest.TestCase):
+    """nk_package_optimization and nk_title_unit_fallbacks (CMakeLists.txt, #3968), run by CMake in
+    script mode from their own text: the bundled title takes the package build's levels from
+    tools/nk_core/package_cache.py and each unit's lower level from <title-id>_recomp_opt.mk."""
+
+    def setUp(self) -> None:
+        self.cmake = shutil.which("cmake")
+        if not self.cmake:
+            self.skipTest("CMake is required")
+        scratch = tempfile.TemporaryDirectory(prefix="nk-android-opt-")
+        self.addCleanup(scratch.cleanup)
+        self.work = Path(scratch.name)
+        text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.functions = "\n".join(_cmake_function(text, name) for name in
+                                   ("nk_package_optimization", "nk_title_unit_fallbacks"))
+        self.package = self.work / "package"
+        self.package.mkdir()
+        self.sources = [self.package / name for name in ("demo_recomp.c", "demo_recomp_0.c",
+                                                         "demo_recomp_1.c", "nk_lib_ab12.c")]
+        for source in self.sources:
+            source.write_text("/* generated */\n", encoding="utf-8")
+
+    def _run(self, root: Path) -> subprocess.CompletedProcess[str]:
+        script = self.work / "probe.cmake"
+        # The project's own policy version, as the functions run under it in CMakeLists.txt.
+        minimum = re.search(r"^cmake_minimum_required\(VERSION [0-9.]+\)$",
+                            (ROOT / "CMakeLists.txt").read_text(encoding="utf-8"), re.M)
+        if minimum is None:
+            raise AssertionError("CMakeLists.txt has no cmake_minimum_required(VERSION ...)")
+        script.write_text(minimum.group(0) + "\n" + self.functions + "\n" + "\n".join((
+            'nk_package_optimization("${ROOT}" runtime recomp)',
+            'message(STATUS "LEVELS ${runtime} ${recomp}")',
+            'nk_title_unit_fallbacks("${PACKAGE}" demo pairs ${SOURCES})',
+            'message(STATUS "PAIRS ${pairs}")')) + "\n", encoding="utf-8")
+        sources = ";".join(source.as_posix() for source in self.sources)
+        return subprocess.run([cast_str(self.cmake), f"-DROOT={root.as_posix()}",
+                               f"-DPACKAGE={self.package.as_posix()}", f"-DSOURCES={sources}",
+                               "-P", str(script)],
+                              capture_output=True, text=True, timeout=120, check=False)
+
+    def _opt_mk(self, *rows: str) -> None:
+        (self.package / "demo_recomp_opt.mk").write_text(
+            "# Generated by tools/codegen.py. Do not edit by hand.\n" + "".join(f"{row}\n" for row in rows),
+            encoding="ascii")
+
+    @staticmethod
+    def _error(ran: subprocess.CompletedProcess[str]) -> str:
+        """CMake's message text with its line wrapping undone."""
+        return " ".join(ran.stderr.split())
+
+    @staticmethod
+    def _line(output: str, tag: str) -> str:
+        return next((line.split(tag, 1)[1].strip() for line in output.splitlines() if tag in line), "")
+
+    def test_the_levels_are_the_package_builds(self) -> None:
+        sys.path.insert(0, str(ROOT / "tools"))
+        try:
+            from nk_core import package_cache  # noqa: PLC0415
+        finally:
+            sys.path.remove(str(ROOT / "tools"))
+        self._opt_mk()
+        ran = self._run(ROOT)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(self._line(ran.stdout, "LEVELS"),
+                         f"{package_cache.PACKAGE_RUNTIME_OPT} {package_cache.PACKAGE_RECOMP_OPT}")
+        self.assertEqual(self._line(ran.stdout, "PAIRS"), "")
+
+    def test_the_levels_follow_package_cache(self) -> None:
+        # Read, not copied: another value in package_cache.py is the value CMake uses.
+        root = self.work / "root"
+        (root / "tools" / "nk_core").mkdir(parents=True)
+        (root / "tools" / "nk_core" / "package_cache.py").write_text(
+            'PACKAGE_RUNTIME_OPT = "-O3"\nPACKAGE_RECOMP_OPT = "-O2"\n', encoding="utf-8")
+        self._opt_mk()
+        ran = self._run(root)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(self._line(ran.stdout, "LEVELS"), "-O3 -O2")
+        (root / "tools" / "nk_core" / "package_cache.py").write_text(
+            'PACKAGE_RUNTIME_OPT = "-O3"\nPACKAGE_RECOMP_OPT = os.environ["X"]\n', encoding="utf-8")
+        ran = self._run(root)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("cannot read 'PACKAGE_RECOMP_OPT = os.environ", self._error(ran))
+
+    def test_a_unit_codegen_gave_a_lower_level_keeps_it(self) -> None:
+        self._opt_mk("# unit demo_recomp_1 body f_08804000 bytes 4000001",
+                     "RECOMP_UNIT_OPT_demo_recomp_1 := -O0",
+                     "# unit nk_lib_ab12 body f_08900000 bytes 4100000",
+                     "RECOMP_UNIT_OPT_nk_lib_ab12 := -O0")
+        ran = self._run(ROOT)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        package = self.package.as_posix()
+        self.assertEqual(self._line(ran.stdout, "PAIRS"),
+                         f"{package}/demo_recomp_1.c=-O0;{package}/nk_lib_ab12.c=-O0")
+
+    def test_a_package_without_its_unit_levels_stops_the_configure(self) -> None:
+        ran = self._run(ROOT)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("has no demo_recomp_opt.mk", self._error(ran))
+
+    def test_a_row_naming_no_generated_source_stops_the_configure(self) -> None:
+        self._opt_mk("RECOMP_UNIT_OPT_demo_recomp_7 := -O0")
+        ran = self._run(ROOT)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("names demo_recomp_7, which is not a generated source", self._error(ran))
+        self._opt_mk("RECOMP_UNIT_OPT_demo_recomp_1 = -O0")
+        ran = self._run(ROOT)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("cannot read 'RECOMP_UNIT_OPT_demo_recomp_1 = -O0'", self._error(ran))
 
 
 class AndroidPinnedDependencyTests(unittest.TestCase):
@@ -1165,18 +3296,163 @@ class AndroidPinnedDependencyTests(unittest.TestCase):
         self.log = self.work / "git.log"
         self.deps = self.work / "deps"
 
-    def _configure(self, *, submodules_fail: bool) -> tuple[int, list[str]]:
+    def _pins(self) -> tuple[str, str, dict[str, str]]:
+        deps = (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8")
+        sdl = re.search(r"set\(NK_SDL3_COMMIT ([0-9a-f]{40})\)", deps)
+        ttf = re.search(r"set\(NK_SDL3_TTF_COMMIT ([0-9a-f]{40})\)", deps)
+        assert sdl is not None and ttf is not None
+        submodules = dict(re.findall(r'"(external/[a-z]+)=([0-9a-f]{40})"', deps))
+        self.assertEqual(sorted(submodules), ["external/freetype", "external/harfbuzz", "external/plutosvg",
+                                              "external/plutovg"])
+        return sdl.group(1), ttf.group(1), submodules
+
+    def _run(self, *, fetch: bool | None = None, submodules_fail: bool = False,
+             submodule_heads: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         self.log.write_text("", encoding="utf-8")
         env = dict(os.environ, NK_TEST_GIT_LOG=str(self.log))
         env.pop("NK_TEST_SUBMODULE_FAIL", None)
         if submodules_fail:
             env["NK_TEST_SUBMODULE_FAIL"] = "1"
-        ran = subprocess.run([cast_str(self.cmake), f"-DNK_ANDROID_DEPS_DIR={self.deps.as_posix()}",
-                              f"-DGIT_EXECUTABLE={self.git.as_posix()}", "-P",
-                              str(ANDROID / "app" / "deps.cmake")],
-                             env=env, capture_output=True, text=True, timeout=300, check=False)
+        heads = self._pins()[2] if submodule_heads is None else submodule_heads
+        env["NK_TEST_SUBMODULE_HEADS"] = ";".join(f"{path}={commit}" for path, commit in heads.items())
+        command = [cast_str(self.cmake), f"-DNK_ANDROID_DEPS_DIR={self.deps.as_posix()}",
+                   f"-DGIT_EXECUTABLE={self.git.as_posix()}"]
+        if fetch is not None:
+            command.append(f"-DNK_ANDROID_DEPS_FETCH={'ON' if fetch else 'OFF'}")
+        return subprocess.run(command + ["-P", str(ANDROID / "app" / "deps.cmake")],
+                              env=env, capture_output=True, text=True, timeout=300, check=False)
+
+    def _git_commands(self) -> list[str]:
+        """Each git command the run gave, without its -c options and its -C folder."""
+        commands = []
+        for line in self.log.read_text(encoding="utf-8").splitlines():
+            words = line.split()
+            while words[:1] in (["-c"], ["-C"]):
+                words = words[2:]
+            commands.append(words[0] if words else "")
+        return commands
+
+    def _configure(self, *, submodules_fail: bool) -> tuple[int, list[str]]:
+        ran = self._run(submodules_fail=submodules_fail)
         fetches = [line for line in self.log.read_text(encoding="utf-8").splitlines() if " fetch " in line]
         return ran.returncode, fetches
+
+    @staticmethod
+    def _checkout(folder: Path, commit: str) -> None:
+        """A checkout as the fake git reads one: <folder>/.git/HEAD, and a source file beside it."""
+        (folder / ".git").mkdir(parents=True, exist_ok=True)
+        (folder / ".git" / "HEAD").write_text(commit, encoding="utf-8")
+        (folder / "CMakeLists.txt").write_text("# declared source\n", encoding="utf-8")
+
+    def _declare(self) -> None:
+        sdl, ttf, submodules = self._pins()
+        self._checkout(self.deps / "SDL", sdl)
+        self._checkout(self.deps / "SDL_ttf", ttf)
+        for path, commit in submodules.items():
+            self._checkout(self.deps / "SDL_ttf" / path, commit)
+
+    def _tree(self) -> dict[str, str]:
+        return {path.relative_to(self.deps).as_posix(): path.read_text(encoding="utf-8")
+                for path in sorted(self.deps.rglob("*")) if path.is_file()}
+
+    def test_declared_sources_are_used_offline_and_left_as_they_are(self) -> None:
+        """nk.depsFetch=false (#4005): a builder's own checkouts at the pins, with no stamp of a
+        fetch beside them, are used as they are: git only reads (rev-parse), and nothing in the
+        folder is written, not even the fetch's lock or stamp."""
+        self._declare()
+        before = self._tree()
+        ran = self._run(fetch=False)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        commands = self._git_commands()
+        self.assertTrue(commands)
+        self.assertEqual(set(commands) - {"--version"}, {"rev-parse"}, commands)
+        self.assertEqual(self._tree(), before)
+        self.assertEqual(sorted(p.name for p in self.deps.iterdir()), ["SDL", "SDL_ttf"])
+
+    def test_a_declared_source_off_its_pin_stops_the_build_and_is_kept(self) -> None:
+        """Each problem is named, nothing is fetched, and the builder's folders keep every file
+        (a folder put aside is moved out of the dependency folder, never deleted)."""
+        sdl, _, submodules = self._pins()
+        other = "0" * 40
+        aside = self.work / "aside"
+        aside.mkdir()
+
+        def missing_sdl(deps: Path) -> None:
+            (deps / "SDL").rename(aside / f"{deps.name}-SDL")
+
+        def sdl_not_a_checkout(deps: Path) -> None:
+            (deps / "SDL" / ".git").rename(aside / f"{deps.name}-SDL.git")
+
+        def sdl_elsewhere(deps: Path) -> None:
+            (deps / "SDL" / ".git" / "HEAD").write_text(other, encoding="utf-8")
+
+        def submodule_not_checked_out(deps: Path) -> None:
+            (deps / "SDL_ttf" / "external" / "harfbuzz" / ".git").rename(aside / f"{deps.name}-harfbuzz.git")
+
+        def submodule_elsewhere(deps: Path) -> None:
+            (deps / "SDL_ttf" / "external" / "plutovg" / ".git" / "HEAD").write_text(other, encoding="utf-8")
+
+        cases = [
+            (missing_sdl, "/SDL is not a Git checkout"),
+            (sdl_not_a_checkout, "/SDL is not a Git checkout"),
+            (sdl_elsewhere, f"/SDL is at {other}, not the pinned {sdl}"),
+            (submodule_not_checked_out, "/SDL_ttf/external/harfbuzz is not checked out"),
+            (submodule_elsewhere, f"/SDL_ttf/external/plutovg is at {other}, not the pinned "
+                                  f"{submodules['external/plutovg']}"),
+        ]
+        for number, (spoil, expected) in enumerate(cases):
+            with self.subTest(expected=expected):
+                self.deps = self.work / f"deps-{number}"
+                self._declare()
+                spoil(self.deps)
+                before = self._tree()
+                ran = self._run(fetch=False)
+                message = " ".join((ran.stdout + ran.stderr).split())
+                self.assertNotEqual(ran.returncode, 0)
+                self.assertIn(expected, message)
+                self.assertIn("NK_ANDROID_DEPS_FETCH is OFF", message)
+                self.assertEqual(set(self._git_commands()) - {"--version", "rev-parse"}, set())
+                self.assertEqual(self._tree(), before)
+
+    def test_a_fetch_checks_the_submodules_sdl_ttf_records_against_the_pins(self) -> None:
+        """A fetched SDL_ttf whose submodules are not at the commits deps.cmake lists (the list
+        drifted from the pinned SDL_ttf) stops before the stamp, so it is never reused."""
+        submodules = dict(self._pins()[2])
+        submodules["external/harfbuzz"] = "1" * 40
+        ran = self._run(fetch=True, submodule_heads=submodules)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("external/harfbuzz is at " + "1" * 40, " ".join((ran.stdout + ran.stderr).split()))
+        self.assertTrue((self.deps / "SDL.ok").is_file())
+        self.assertFalse((self.deps / "SDL_ttf.ok").exists())
+        ran = self._run()
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertTrue((self.deps / "SDL_ttf.ok").is_file())
+
+    def test_gradle_passes_the_fetch_choice_to_both_cmake_runs(self) -> None:
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        self.assertIn('val depsFetchFlag: String = "-DNK_ANDROID_DEPS_FETCH=${if (depsFetch) "ON" else "OFF"}"', gradle)
+        self.assertIn('commandLine("cmake", "-DNK_ANDROID_DEPS_DIR=$depsDir", depsFetchFlag, "-P"', gradle)
+        self.assertRegex(gradle, r'"-DNK_ANDROID_DEPS_DIR=\$depsDir",\n\s*depsFetchFlag,')
+        choice = re.search(r'(?s)val depsFetch: Boolean = when \(val value = \(findProperty\("nk\.depsFetch"\) '
+                           r'as String\?\) \?: "true"\) \{(.*?)\n\}', gradle)
+        self.assertIsNotNone(choice)
+        assert choice is not None
+        self.assertEqual(re.findall(r'"(\w+)" -> (\w+)', choice.group(1)), [("true", "true"), ("false", "false")])
+        self.assertIn("else -> throw IllegalArgumentException(", choice.group(1))
+
+    def test_the_guide_lists_each_pinned_revision_and_its_licence(self) -> None:
+        sdl, ttf, submodules = self._pins()
+        guide = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
+        section = guide.split("### Dependency sources", 1)
+        self.assertEqual(len(section), 2, "docs/ANDROID_DEVELOPMENT.md has no Dependency sources section")
+        text = section[1].split("\n### ", 1)[0]
+        for commit in (sdl, ttf, *submodules.values()):
+            self.assertIn(f"`{commit}`", text)
+        for path in submodules:
+            self.assertIn(f"`SDL_ttf/{path}`", text)
+        for licence in ("zlib", "FreeType License", "MIT"):
+            self.assertIn(licence, text)
+        self.assertIn("-Pnk.depsFetch=false", text)
 
     def test_a_checkout_left_by_a_failed_submodule_fetch_is_fetched_again(self) -> None:
         status, _ = self._configure(submodules_fail=True)
@@ -1199,8 +3475,10 @@ _TITLE_SHIM_HARNESS = r"""
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 int nk_android_title_main(int argc, char **argv);
@@ -1235,6 +3513,21 @@ bool nk_platform_android_import_environment(void *jni_env) {
     return true;
 }
 
+/* The platform's bundled-files folder and folder probe, as on Android (nk_platform_posix.c):
+   NK_ANDROID_APP_DIR, the folder the APK's "app" tree is unpacked to. */
+bool nk_platform_get_bundled_files_dir(char *out_path, size_t max_len) {
+    const char *app_dir = getenv("NK_ANDROID_APP_DIR");
+    if (!out_path || max_len == 0) return false;
+    out_path[0] = '\0';
+    if (!app_dir || !app_dir[0]) return false;
+    int written = snprintf(out_path, max_len, "%s", app_dir);
+    return written > 0 && (size_t)written < max_len;
+}
+bool nk_platform_dir_exists(const char *path) {
+    struct stat st;
+    return path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
 static const char *s_startup_app_dir;
 bool nk_platform_host_startup(const char *log_tag) {
     (void)log_tag;
@@ -1243,6 +3536,18 @@ bool nk_platform_host_startup(const char *log_tag) {
 }
 void nk_platform_host_shutdown(void) {
     say(access(getenv("NK_ANDROID_EXIT_FILE"), F_OK) == 0 ? "shutdown(exit-file) " : "shutdown(no-exit-file) ");
+}
+
+/* The coroutine primitive (src/rt/sr_coro.c), as on Android: "[" and "]" mark a call moved to
+   the thread stack; a call made from inside one is already there and runs in place. */
+static int s_on_thread_stack;
+void sr_coro_call_on_thread_stack(void (*fn)(void *arg), void *arg) {
+    if (s_on_thread_stack) { fn(arg); return; }
+    s_on_thread_stack = 1;
+    say("[");
+    fn(arg);
+    say("] ");
+    s_on_thread_stack = 0;
 }
 
 static void handler_a(void) { say("a "); }
@@ -1274,6 +3579,20 @@ int nk_shim_runtime_main(int argc, char **argv) {
     if (strcmp(mode, "_exit") == 0) { atexit(handler_a); _exit(4); }
     if (strcmp(mode, "race") == 0) { atexit(handler_a); atexit(handler_slow); exit(2); }
     if (strcmp(mode, "foreign") == 0) { __real_atexit(handler_foreign); atexit(handler_a); exit(6); }
+    if (strcmp(mode, "gpu-ge") == 0) {
+        const char *ge = getenv("SR_GPU_GE");
+        say("ge=");
+        say(ge ? ge : "(unset)");
+        say(" ");
+        return 8;
+    }
+    if (strcmp(mode, "font-dir") == 0) {
+        const char *font = getenv("SR_FONTDIR");
+        say("fontdir=");
+        say(font ? font : "(unset)");
+        say(" ");
+        return 10;
+    }
     if (strcmp(mode, "import") == 0) {
         say(s_startup_app_dir ? "startup-app=" : "startup-app=(unset)");
         if (s_startup_app_dir) say(s_startup_app_dir);
@@ -1285,6 +3604,974 @@ int nk_shim_runtime_main(int argc, char **argv) {
 
 int main(int argc, char **argv) { return nk_android_title_main(argc, argv); }
 """
+
+
+# #3444 stage 1: what a title library built by `showcase.py build --target android` must be.
+# The libraries it may need are the ones the Makefile links (-lSDL3 -lvulkan -lm -llog
+# -landroid) and the two the NDK Clang adds itself.
+ANDROID_TITLE_NEEDED = frozenset({"libSDL3.so", "libvulkan.so", "libm.so", "liblog.so", "libandroid.so",
+                                  "libc.so", "libdl.so"})
+ANDROID_TITLE_ENTRY = "nk_android_title_main"
+# What a title library may export (#3968): the entry TitleActivity calls, and the JNI entry
+# points nk_platform_posix.c declares JNIEXPORT. Everything else is compiled hidden and the link
+# takes -Bsymbolic, so no call or global read of the library's own goes through the PLT or GOT.
+ANDROID_TITLE_EXPORTS = frozenset({ANDROID_TITLE_ENTRY, "JNI_OnLoad"})
+ANDROID_TITLE_EXPORT_PREFIXES = ("Java_",)
+# The weak undefined symbols a title library may leave unresolved at its minSdk, the rule the
+# maintainer accepted on #3444: only memfd_create. It is a probe
+# that only tests its own address: compiler-rt's AArch64 FMV resolver
+# (cpu_model/aarch64/fmv/android.inc) declares memfd_create weak and reads a null address as
+# "API below 30". Any other weak symbol the API 29 stubs do not provide would be a null call.
+ANDROID_TITLE_WEAK_UNRESOLVED_ALLOWED = frozenset({"memfd_create"})
+# Set by the hosted android_build job after it builds the showcase packages: there a missing
+# build or library folder fails instead of reporting NOT_RUN.
+ANDROID_SHOWCASE_REQUIRED = "NK_ANDROID_SHOWCASE_REQUIRED"
+# The `showcase.py build --target android` demos folder, the folder holding the libSDL3.so the
+# packages linked against (the Makefile's ANDROID_SDL3_LIBDIR), and the NDK's stub libraries for
+# the API level the packages target (<sysroot>/usr/lib/aarch64-linux-android/<api>).
+ANDROID_SHOWCASE_DEMO_ROOT = "NK_ANDROID_SHOWCASE_DEMO_ROOT"
+ANDROID_SDL3_LIBDIR = "ANDROID_SDL3_LIBDIR"
+ANDROID_NDK_STUB_DIR = "NK_ANDROID_NDK_STUB_DIR"
+
+_EM_AARCH64 = 183
+_ET_DYN = 3
+_SHT_DYNSYM, _SHT_DYNAMIC, _SHT_RELA = 11, 6, 4
+_R_AARCH64_JUMP_SLOT = 1026
+_PT_LOAD, _PT_DYNAMIC = 1, 2
+_DT_NEEDED = 1
+_STB_GLOBAL, _STB_WEAK, _STB_GNU_UNIQUE = 1, 2, 10
+_STV_HIDDEN, _STV_INTERNAL = 2, 1
+
+
+class ElfDynamicInfo:
+    """The dynamic linking facts of one little-endian ELF64 shared object: its sections, and the
+    program headers the loader maps it by."""
+
+    def __init__(self, path: Path) -> None:
+        data = path.read_bytes()
+        if len(data) < 64 or data[:4] != b"\x7fELF":
+            raise ValueError(f"{path.name}: not an ELF file")
+        if data[4] != 2 or data[5] != 1:
+            raise ValueError(f"{path.name}: not a little-endian ELF64 object")
+        self.elf_type, self.machine = struct.unpack_from("<HH", data, 16)
+        phoff, shoff = struct.unpack_from("<QQ", data, 0x20)
+        phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
+        segments = [struct.unpack_from("<IIQ", data, phoff + index * phentsize) for index in range(phnum)]
+        self.load_segments = sum(1 for kind, _flags, _offset in segments if kind == _PT_LOAD)
+        self.dynamic_segments = [offset for kind, _flags, offset in segments if kind == _PT_DYNAMIC]
+        shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
+        sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + index * shentsize) for index in range(shnum)]
+
+        def string(table: int, offset: int) -> str:
+            start = sections[table][4] + offset
+            return data[start:data.index(b"\0", start)].decode("utf-8", errors="replace")
+
+        self.needed: list[str] = []
+        self.exports: set[str] = set()
+        self.undefined_strong: set[str] = set()
+        self.undefined_weak: set[str] = set()
+        # Defined symbols a dynamic relocation names: the loader may bind each to another
+        # library's definition, so the code reaches it through a PLT or GOT entry.
+        self.self_bound: set[str] = set()
+        self.dynamic_sections = [s[4] for s in sections if s[1] == _SHT_DYNAMIC]
+        dynsym = [s for s in sections if s[1] == _SHT_DYNSYM]
+        if len(dynsym) != 1:
+            raise ValueError(f"{path.name}: expected one .dynsym section, found {len(dynsym)}")
+        dynsym_index = next(index for index, s in enumerate(sections) if s[1] == _SHT_DYNSYM)
+        defined_by_index: dict[int, str] = {}
+        for kind, offset, size, link, entsize in ((s[1], s[4], s[5], s[6], s[9]) for s in sections):
+            if kind == _SHT_DYNAMIC:
+                for position in range(offset, offset + size, entsize or 16):
+                    tag, value = struct.unpack_from("<qQ", data, position)
+                    if tag == 0:
+                        break
+                    if tag == _DT_NEEDED:
+                        self.needed.append(string(link, value))
+            elif kind == _SHT_DYNSYM:
+                for position in range(offset + (entsize or 24), offset + size, entsize or 24):
+                    name_offset, info, other, shndx = struct.unpack_from("<IBBH", data, position)
+                    binding, name = info >> 4, string(link, name_offset)
+                    if binding not in (_STB_GLOBAL, _STB_WEAK, _STB_GNU_UNIQUE) or not name:
+                        continue
+                    if shndx != 0:
+                        defined_by_index[(position - offset) // (entsize or 24)] = name
+                    if shndx == 0:
+                        (self.undefined_weak if binding == _STB_WEAK else self.undefined_strong).add(name)
+                    elif other & 3 not in (_STV_HIDDEN, _STV_INTERNAL):
+                        self.exports.add(name)
+        for kind, offset, size, link, entsize in ((s[1], s[4], s[5], s[6], s[9]) for s in sections):
+            if kind == _SHT_RELA and link == dynsym_index:
+                for position in range(offset, offset + size, entsize or 24):
+                    _offset, info, _addend = struct.unpack_from("<QQq", data, position)
+                    if (info >> 32) in defined_by_index:
+                        self.self_bound.add(defined_by_index[info >> 32])
+
+
+def android_title_library_problems(library: Path, sdl3_dir: Path, stub_dir: Path) -> list[str]:
+    """What keeps `library` from loading as an arm64 title library on a device, one line each.
+
+    It must be an AArch64 shared object with a loadable segment and one PT_DYNAMIC segment at
+    its .dynamic section, export nk_android_title_main, need only the
+    libraries in ANDROID_TITLE_NEEDED, and find each strong undefined dynamic symbol in a
+    library it needs: libSDL3.so from `sdl3_dir`, every other one from the NDK stubs in
+    `stub_dir`. Only a weak undefined symbol in ANDROID_TITLE_WEAK_UNRESOLVED_ALLOWED may stay
+    unresolved: the loader binds it to zero instead of refusing the library, and the NDK's own
+    runtime (libclang_rt.builtins) tests memfd_create's address that way, which API 29's libc
+    does not have. Any other would be a call through null on an API 29 device.
+    """
+    try:
+        info = ElfDynamicInfo(library)
+    except ValueError as exc:
+        return [str(exc)]
+    problems = []
+    if info.machine != _EM_AARCH64 or info.elf_type != _ET_DYN:
+        problems.append(f"{library.name}: ELF machine {info.machine}, type {info.elf_type}; "
+                        f"an arm64 title library is machine {_EM_AARCH64}, type {_ET_DYN}")
+    if not info.load_segments:
+        problems.append(f"{library.name}: has no PT_LOAD segment, so the loader maps nothing")
+    if len(info.dynamic_segments) != 1 or info.dynamic_segments != info.dynamic_sections:
+        problems.append(f"{library.name}: needs one PT_DYNAMIC segment at its .dynamic section "
+                        f"(segments at {info.dynamic_segments}, sections at {info.dynamic_sections})")
+    if ANDROID_TITLE_ENTRY not in info.exports:
+        problems.append(f"{library.name}: does not export {ANDROID_TITLE_ENTRY}")
+    extra_exports = sorted(name for name in info.exports - ANDROID_TITLE_EXPORTS
+                           if not name.startswith(ANDROID_TITLE_EXPORT_PREFIXES))
+    if extra_exports:
+        shown = ", ".join(extra_exports[:10]) + (f" and {len(extra_exports) - 10} more"
+                                                 if len(extra_exports) > 10 else "")
+        problems.append(f"{library.name}: exports {shown}; only {sorted(ANDROID_TITLE_EXPORTS)} and "
+                        f"{'/'.join(ANDROID_TITLE_EXPORT_PREFIXES)}* are visible (-fvisibility=hidden)")
+    if info.self_bound:
+        bound = sorted(info.self_bound)
+        shown = ", ".join(bound[:10]) + (f" and {len(bound) - 10} more" if len(bound) > 10 else "")
+        problems.append(f"{library.name}: reaches its own {shown} through a dynamic relocation "
+                        "(PLT or GOT); link with -Wl,-Bsymbolic")
+    extra = sorted(set(info.needed) - ANDROID_TITLE_NEEDED)
+    if extra:
+        problems.append(f"{library.name}: needs {', '.join(extra)}, outside {sorted(ANDROID_TITLE_NEEDED)}")
+    provided: set[str] = set()
+    for name in sorted(set(info.needed) & ANDROID_TITLE_NEEDED):
+        provider = (sdl3_dir if name == "libSDL3.so" else stub_dir) / name
+        try:
+            provided |= ElfDynamicInfo(provider).exports
+        except (OSError, ValueError) as exc:
+            problems.append(f"{library.name}: cannot read {name} at {provider}: {exc}")
+    missing = sorted(info.undefined_strong - provided)
+    if missing and not any("cannot read" in problem for problem in problems):
+        shown = ", ".join(missing[:20]) + (f" and {len(missing) - 20} more" if len(missing) > 20 else "")
+        problems.append(f"{library.name}: no library it needs provides {shown}")
+    weak_null = sorted(info.undefined_weak - provided - ANDROID_TITLE_WEAK_UNRESOLVED_ALLOWED)
+    if weak_null and not any("cannot read" in problem for problem in problems):
+        problems.append(f"{library.name}: weak {', '.join(weak_null)} would bind to null at API 29; "
+                        f"only {sorted(ANDROID_TITLE_WEAK_UNRESOLVED_ALLOWED)} may stay unresolved")
+    return problems
+
+
+def android_package_manifest_problems(package_dir: Path) -> list[str]:
+    """What the package's completion manifest fails to record about its library and its image.
+
+    The library is the executable package.json names; the image is `<library stem>_image.bin`
+    (title_codegen_plan.py, nk_title_manifest.c). Each must be listed with its file's SHA-256.
+    """
+    try:
+        package = json.loads((package_dir / "package.json").read_text(encoding="utf-8"))
+        completion = json.loads((package_dir / "completion-manifest.json").read_text(encoding="utf-8"))
+        library = str(package["executable"]["path"])
+        listed = {str(item["path"]): str(item["sha256"]) for item in completion["artifacts"]}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return [f"{package_dir.name}: unreadable package metadata: {exc}"]
+    problems = []
+    for name in (library, f"{Path(library).stem}_image.bin"):
+        path = package_dir / name
+        if name not in listed:
+            problems.append(f"{package_dir.name}: completion-manifest.json does not list {name}")
+        elif not path.is_file():
+            problems.append(f"{package_dir.name}: {name} is listed but missing")
+        elif hashlib.sha256(path.read_bytes()).hexdigest() != listed[name]:
+            problems.append(f"{package_dir.name}: {name} does not match its listed SHA-256")
+    return problems
+
+
+def _synthetic_elf(path: Path, *, machine: int = _EM_AARCH64, elf_type: int = _ET_DYN,
+                   needed: tuple[str, ...] = (), exports: tuple[str, ...] = (),
+                   undefined: tuple[str, ...] = (), weak_undefined: tuple[str, ...] = (),
+                   load_segment: bool = True, dynamic_segments: int = 1,
+                   dynamic_segment_at_strtab: bool = False, self_bound: tuple[str, ...] = ()) -> Path:
+    """An ELF64 shared object with the given dynamic records, for the checker's cases: one PT_LOAD
+    over the whole file and one PT_DYNAMIC at .dynamic, unless a case leaves out the PT_LOAD, gives
+    another number of PT_DYNAMIC segments, or points the PT_DYNAMIC at .dynstr instead. Each name
+    in `self_bound` is one of `exports` that a JUMP_SLOT relocation in .rela.plt names."""
+    strtab = bytearray(b"\0")
+
+    def intern(text: str) -> int:
+        strtab.extend(text.encode() + b"\0")
+        return len(strtab) - len(text) - 1
+
+    symbols = bytearray(24)
+    order: list[str] = []
+    for names, binding, shndx in ((exports, _STB_GLOBAL, 1), (undefined, _STB_GLOBAL, 0),
+                                  (weak_undefined, _STB_WEAK, 0)):
+        for name in names:
+            symbols += struct.pack("<IBBHQQ", intern(name), (binding << 4) | 2, 0, shndx, 0, 0)
+            order.append(name)
+    relocations = b"".join(struct.pack("<QQq", 0, ((order.index(name) + 1) << 32) | _R_AARCH64_JUMP_SLOT, 0)
+                           for name in self_bound)
+    dynamic = b"".join(struct.pack("<qQ", _DT_NEEDED, intern(name)) for name in needed) + bytes(16)
+    phnum = int(load_segment) + dynamic_segments
+    strtab_off = 64 + 56 * phnum
+    dynsym_off = strtab_off + len(strtab)
+    dynamic_off = dynsym_off + len(symbols)
+    rela_off = dynamic_off + len(dynamic)
+    shoff = rela_off + len(relocations)
+    shnum = 5 if relocations else 4
+    header = bytearray(64)
+    header[:8] = b"\x7fELF\x02\x01\x01\x00"
+    struct.pack_into("<HHIQQQIHHHHHH", header, 16, elf_type, machine, 1, 0, 64 if phnum else 0, shoff, 0, 64,
+                     56, phnum, 64, shnum, 0)
+    file_size = shoff + shnum * 64
+    program = b""
+    if load_segment:
+        program += struct.pack("<IIQQQQQQ", _PT_LOAD, 4, 0, 0, 0, file_size, file_size, 0x1000)
+    segment_off = strtab_off if dynamic_segment_at_strtab else dynamic_off
+    for _ in range(dynamic_segments):
+        program += struct.pack("<IIQQQQQQ", _PT_DYNAMIC, 6, segment_off, segment_off, segment_off,
+                               len(dynamic), len(dynamic), 8)
+    sections = bytes(64)
+    sections += struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0)
+    sections += struct.pack("<IIQQQQIIQQ", 0, _SHT_DYNSYM, 0, 0, dynsym_off, len(symbols), 1, 1, 8, 24)
+    sections += struct.pack("<IIQQQQIIQQ", 0, _SHT_DYNAMIC, 0, 0, dynamic_off, len(dynamic), 1, 0, 8, 16)
+    if relocations:
+        sections += struct.pack("<IIQQQQIIQQ", 0, _SHT_RELA, 0, 0, rela_off, len(relocations), 2, 0, 8, 24)
+    path.write_bytes(bytes(header) + program + bytes(strtab) + bytes(symbols) + dynamic + relocations
+                     + sections)
+    return path
+
+
+class AndroidTitleLibraryCheckTests(unittest.TestCase):
+    """The checks android_build applies to each showcase library, on synthetic ELF objects: each
+    case the check must refuse is refused, and what it must accept is accepted."""
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory(prefix="nk-android-elf-")
+        self.addCleanup(scratch.cleanup)
+        self.work = Path(scratch.name)
+        self.sdl3 = self.work / "sdl3"
+        self.stubs = self.work / "stubs"
+        self.sdl3.mkdir()
+        self.stubs.mkdir()
+        _synthetic_elf(self.sdl3 / "libSDL3.so", exports=("SDL_Init",))
+        _synthetic_elf(self.stubs / "libc.so", exports=("malloc", "free"))
+        _synthetic_elf(self.stubs / "libm.so", exports=("sinf",))
+
+    def _problems(self, **records: object) -> list[str]:
+        fields = {"needed": ("libSDL3.so", "libc.so", "libm.so"), "exports": (ANDROID_TITLE_ENTRY,),
+                  "undefined": ("SDL_Init", "malloc", "sinf")}
+        fields.update(records)  # type: ignore[arg-type]
+        library = _synthetic_elf(self.work / "libgame.so", **fields)  # type: ignore[arg-type]
+        return android_title_library_problems(library, self.sdl3, self.stubs)
+
+    def test_a_library_that_loads_is_accepted(self) -> None:
+        self.assertEqual(self._problems(), [])
+
+    def test_another_machine_or_a_program_is_refused(self) -> None:
+        self.assertIn("ELF machine 62", self._problems(machine=62)[0])  # x86_64
+        self.assertIn("type 2", self._problems(elf_type=2)[0])  # ET_EXEC
+
+    def test_a_library_the_loader_cannot_map_is_refused(self) -> None:
+        # Section headers alone are no evidence of loadability: the loader reads the program
+        # headers, so a library needs a PT_LOAD and its PT_DYNAMIC.
+        self.assertEqual(self._problems(load_segment=False),
+                         ["libgame.so: has no PT_LOAD segment, so the loader maps nothing"])
+        problems = self._problems(dynamic_segments=0)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("needs one PT_DYNAMIC segment at its .dynamic section", problems[0])
+
+    def test_a_second_pt_dynamic_segment_is_refused(self) -> None:
+        problems = self._problems(dynamic_segments=2)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("needs one PT_DYNAMIC segment at its .dynamic section", problems[0])
+
+    def test_a_pt_dynamic_segment_away_from_the_dynamic_section_is_refused(self) -> None:
+        # The loader reads the dynamic records where PT_DYNAMIC points, not where .dynamic is.
+        problems = self._problems(dynamic_segment_at_strtab=True)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("needs one PT_DYNAMIC segment at its .dynamic section", problems[0])
+
+    def test_a_library_without_the_title_entry_is_refused(self) -> None:
+        self.assertEqual(self._problems(exports=("JNI_OnLoad",)),
+                         [f"libgame.so: does not export {ANDROID_TITLE_ENTRY}"])
+
+    def test_only_the_launchers_entry_points_may_be_exported(self) -> None:
+        # #3968: the JNI entry points stay visible; a runtime or generated symbol is hidden.
+        self.assertEqual(self._problems(exports=(ANDROID_TITLE_ENTRY, "JNI_OnLoad",
+                                                 "Java_io_github_jstar269_nakagawa_X_y")), [])
+        problems = self._problems(exports=(ANDROID_TITLE_ENTRY, "main", "f_08804000", "g_mem"))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("libgame.so: exports f_08804000, g_mem, main; only", problems[0])
+
+    def test_a_library_that_binds_its_own_symbol_dynamically_is_refused(self) -> None:
+        # Without -Bsymbolic a default-visibility definition is preemptible: its callers in the
+        # library go through a PLT slot (a JUMP_SLOT relocation naming the defined symbol).
+        problems = self._problems(self_bound=(ANDROID_TITLE_ENTRY,))
+        self.assertEqual(problems, [f"libgame.so: reaches its own {ANDROID_TITLE_ENTRY} through a "
+                                    "dynamic relocation (PLT or GOT); link with -Wl,-Bsymbolic"])
+
+    def test_a_library_outside_the_set_is_refused(self) -> None:
+        problems = self._problems(needed=("libSDL3.so", "libc.so", "libm.so", "libc++_shared.so"))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("needs libc++_shared.so", problems[0])
+
+    def test_a_symbol_no_needed_library_provides_is_refused(self) -> None:
+        # memfd_create is in API 30's libc and not in API 29's: a strong reference fails to load.
+        problems = self._problems(undefined=("SDL_Init", "malloc", "memfd_create"))
+        self.assertEqual(problems, ["libgame.so: no library it needs provides memfd_create"])
+        # A symbol is provided only by a library the title needs, not by any stub in the folder.
+        problems = self._problems(needed=("libSDL3.so", "libc.so"))
+        self.assertEqual(problems, ["libgame.so: no library it needs provides sinf"])
+
+    def test_the_builtins_weak_memfd_create_may_stay_unresolved(self) -> None:
+        # The maintainer's rule (#3444): the one weak undefined symbol the NDK's
+        # libclang_rt.builtins leaves, memfd_create, may stay unresolved at API 29.
+        self.assertEqual(self._problems(weak_undefined=("memfd_create",)), [])
+
+    def test_any_other_unresolved_weak_symbol_is_refused(self) -> None:
+        # A weak reference the loader leaves null is safe only where the code tests the address;
+        # a project-owned weak declaration that is called would crash on an API 29 device.
+        self.assertEqual(self._problems(weak_undefined=("memfd_create", "pthread_getname_np_x")),
+                         ["libgame.so: weak pthread_getname_np_x would bind to null at API 29; "
+                          "only ['memfd_create'] may stay unresolved"])
+
+    def test_an_unreadable_provider_is_named(self) -> None:
+        (self.stubs / "libm.so").unlink()
+        problems = self._problems()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("cannot read libm.so", problems[0])
+
+    def test_the_manifest_must_list_the_library_and_its_image(self) -> None:
+        package = self.work / "TEST00099"
+        package.mkdir()
+        (package / "libgame.so").write_bytes(b"library")
+        (package / "libgame_image.bin").write_bytes(b"image")
+        (package / "package.json").write_text(json.dumps({"executable": {"path": "libgame.so"}}),
+                                              encoding="utf-8")
+
+        def write_manifest(*names: str, digest: str | None = None) -> list[str]:
+            artifacts = [{"path": name, "sha256": digest or hashlib.sha256((package / name).read_bytes()).hexdigest()}
+                         for name in names]
+            (package / "completion-manifest.json").write_text(json.dumps({"artifacts": artifacts}),
+                                                              encoding="utf-8")
+            return android_package_manifest_problems(package)
+
+        self.assertEqual(write_manifest("libgame.so", "libgame_image.bin"), [])
+        self.assertEqual(write_manifest("libgame.so"),
+                         ["TEST00099: completion-manifest.json does not list libgame_image.bin"])
+        self.assertEqual(write_manifest("libgame_image.bin"),
+                         ["TEST00099: completion-manifest.json does not list libgame.so"])
+        self.assertIn("does not match its listed SHA-256",
+                      write_manifest("libgame.so", "libgame_image.bin", digest="0" * 64)[0])
+
+
+class AndroidShowcaseBuildTests(unittest.TestCase):
+    """#3444 stage 1: the showcase packages `showcase.py build --target android` built with the NDK
+    Clang, checked as a device would load them. Hosted android_build builds them and sets the
+    variables below; locally, build them as docs/ANDROID_DEVELOPMENT.md says and set the same."""
+
+    demo_root: Path
+    sdl3_dir: Path
+    stub_dir: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        values = {name: os.environ.get(name, "") for name in
+                  (ANDROID_SHOWCASE_DEMO_ROOT, ANDROID_SDL3_LIBDIR, ANDROID_NDK_STUB_DIR)}
+        missing = [f"{name} is not set" if not value else f"{name} ({value}) is not a folder"
+                   for name, value in values.items() if not value or not Path(value).is_dir()]
+        if missing:
+            reason = "NOT_RUN: no Android showcase build to check: " + "; ".join(missing)
+            if os.environ.get(ANDROID_SHOWCASE_REQUIRED) == "1":
+                raise AssertionError(f"{ANDROID_SHOWCASE_REQUIRED}=1: {reason}")
+            raise unittest.SkipTest(reason)
+        cls.demo_root = Path(values[ANDROID_SHOWCASE_DEMO_ROOT])
+        cls.sdl3_dir = Path(values[ANDROID_SDL3_LIBDIR])
+        cls.stub_dir = Path(values[ANDROID_NDK_STUB_DIR])
+
+    def _packages(self) -> list[Path]:
+        sys.path.insert(0, str(ROOT / "tests" / "fixtures" / "showcase"))
+        try:
+            import showcase  # noqa: PLC0415
+        finally:
+            sys.path.remove(str(ROOT / "tests" / "fixtures" / "showcase"))
+        packages = [self.demo_root / "packages" / str(demo["disc_id"]) for demo in showcase.DEMOS]
+        for package in packages:
+            self.assertTrue((package / "package.json").is_file(), f"{package} holds no package")
+        return packages
+
+    def test_each_library_loads_as_an_arm64_title(self) -> None:
+        for package in self._packages():
+            library = package / json.loads((package / "package.json").read_text(encoding="utf-8"))["executable"]["path"]
+            with self.subTest(package=package.name):
+                self.assertRegex(library.name, r"^lib[^/]+\.so$")
+                self.assertEqual(android_title_library_problems(library, self.sdl3_dir, self.stub_dir), [])
+
+    def test_each_manifest_lists_the_library_and_its_image(self) -> None:
+        for package in self._packages():
+            with self.subTest(package=package.name):
+                self.assertEqual(android_package_manifest_problems(package), [])
+
+
+# Devices with 16 KB memory pages map a library's LOAD segments only at multiples of 16 KB, so a
+# library linked for 4 KB pages may fail to load there, which can keep the app from starting.
+# Android's 16 KB compatibility mode lets some such apps run, so the failure is not certain; the
+# check still holds every library to 16 KB (#4544).
+ANDROID_PAGE_ALIGN = 0x4000
+ANDROID_APK_LIBRARY_PREFIX = "lib/arm64-v8a/"
+# The APK whose arm64 libraries and zip layout AndroidApkPageAlignmentTests check (the release APK,
+# android/app/build/outputs/apk/release/app-release-unsigned.apk), and a staged arm64 jniLibs
+# folder AndroidJniLibsPageAlignmentTests checks (the toolchain's <nk.toolchain>/jniLibs/arm64-v8a).
+# Without ..._REQUIRED=1 a missing input or tool is a NOT_RUN skip; with it, a failure.
+ANDROID_ALIGNMENT_APK = "NK_ANDROID_APK"
+ANDROID_ALIGNMENT_JNILIBS = "NK_ANDROID_JNILIBS"
+ANDROID_ALIGNMENT_REQUIRED = "NK_ANDROID_ALIGNMENT_REQUIRED"
+_PT_PHDR_SIZE = 56
+# The extra-field ID zipalign pads a local header with, used by _stored_library_apk.
+_ZIP_ALIGNMENT_EXTRA = 0xD935
+
+
+def _alignment_not_run(case: unittest.TestCase, reason: str) -> NoReturn:
+    """Report a 16 KB alignment check that cannot run: a skip that says NOT_RUN and why, or with
+    NK_ANDROID_ALIGNMENT_REQUIRED=1 a failure, so a required check never passes by checking nothing."""
+    if os.environ.get(ANDROID_ALIGNMENT_REQUIRED) == "1":
+        case.fail(f"{ANDROID_ALIGNMENT_REQUIRED}=1: {reason}")
+    case.skipTest(f"NOT_RUN: {reason}")
+
+
+def _elf_head(handle: IO[bytes]) -> bytes:
+    """The ELF header and program headers of the file open in `handle`, read from its start, so a
+    100 MB toolchain library is not read whole. A file that is not ELF64 yields its first 64 bytes."""
+    head = handle.read(64)
+    if len(head) < 64 or head[:4] != b"\x7fELF" or head[4] != 2:
+        return head
+    phoff = struct.unpack_from("<Q", head, 0x20)[0]
+    phentsize, phnum = struct.unpack_from("<HH", head, 0x36)
+    end = phoff + phentsize * phnum
+    return head + handle.read(end - 64) if 64 < end <= 1 << 20 else head
+
+
+def android_page_alignment_problems(name: str, head: bytes) -> list[str]:
+    """What can keep one arm64 library from loading on a device with 16 KB pages, one line each.
+
+    `head` holds the file from its start through its program headers (_elf_head). It must be a
+    little-endian ELF64 AArch64 object with a LOAD segment, and each LOAD segment's alignment (the
+    Align column of `llvm-readelf -lW`) must be a multiple of ANDROID_PAGE_ALIGN.
+    """
+    return _android_page_alignment(name, head)[0]
+
+
+def _android_page_alignment(name: str, head: bytes) -> tuple[list[str], int]:
+    """android_page_alignment_problems, and how many LOAD segments it checked."""
+    if len(head) < 64 or head[:4] != b"\x7fELF":
+        return [f"{name}: not an ELF file"], 0
+    if head[4] != 2 or head[5] != 1:
+        return [f"{name}: not a little-endian ELF64 object"], 0
+    machine = struct.unpack_from("<H", head, 18)[0]
+    if machine != _EM_AARCH64:
+        return [f"{name}: ELF machine {machine}, not AArch64 ({_EM_AARCH64})"], 0
+    phoff = struct.unpack_from("<Q", head, 0x20)[0]
+    phentsize, phnum = struct.unpack_from("<HH", head, 0x36)
+    if phnum and (phentsize < _PT_PHDR_SIZE or phoff + phentsize * phnum > len(head)):
+        return [f"{name}: its {phnum} program headers at {phoff:#x} are not readable"], 0
+    problems = []
+    loads = 0
+    for index in range(phnum):
+        kind, _flags, offset, _vaddr, _paddr, _filesz, _memsz, align = struct.unpack_from(
+            "<IIQQQQQQ", head, phoff + index * phentsize)
+        if kind != _PT_LOAD:
+            continue
+        loads += 1
+        if align < ANDROID_PAGE_ALIGN or align % ANDROID_PAGE_ALIGN:
+            problems.append(f"{name}: LOAD segment at offset {offset:#x} is aligned to {align:#x}, not a "
+                            f"multiple of {ANDROID_PAGE_ALIGN:#x}, so a device with 16 KB pages may not load "
+                            "it (link with -Wl,-z,max-page-size=16384)")
+    if not loads:
+        problems.append(f"{name}: has no LOAD segment")
+    return problems, loads
+
+
+def android_apk_alignment_problems(apk: Path) -> list[str]:
+    """android_page_alignment_problems for every lib/arm64-v8a/*.so the APK holds; an APK that
+    holds none is refused, so a wrong file or ABI never passes by checking nothing."""
+    return android_apk_alignment_report(apk)[0]
+
+
+def android_apk_alignment_report(apk: Path) -> tuple[list[str], int, int]:
+    """android_apk_alignment_problems, the number of libraries it read and of LOAD segments it checked."""
+    problems: list[str] = []
+    segments = 0
+    with zipfile.ZipFile(apk) as archive:
+        members = [info for info in archive.infolist()
+                   if info.filename.startswith(ANDROID_APK_LIBRARY_PREFIX) and info.filename.endswith(".so")]
+        for info in members:
+            with archive.open(info) as handle:
+                found, loads = _android_page_alignment(info.filename, _elf_head(handle))
+            problems += found
+            segments += loads
+    if not members:
+        problems.append(f"{apk.name}: holds no {ANDROID_APK_LIBRARY_PREFIX}*.so")
+    return problems, len(members), segments
+
+
+def android_jnilibs_alignment_problems(folder: Path) -> list[str]:
+    """android_page_alignment_problems for every *.so in a staged arm64 jniLibs folder; an empty
+    folder is refused."""
+    return android_jnilibs_alignment_report(folder)[0]
+
+
+def android_jnilibs_alignment_report(folder: Path) -> tuple[list[str], int, int]:
+    """android_jnilibs_alignment_problems, the number of libraries it read and of LOAD segments it
+    checked."""
+    libraries = sorted(folder.glob("*.so"))
+    problems: list[str] = []
+    segments = 0
+    for library in libraries:
+        with library.open("rb") as handle:
+            found, loads = _android_page_alignment(library.name, _elf_head(handle))
+        problems += found
+        segments += loads
+    if not libraries:
+        problems.append(f"{folder}: holds no *.so")
+    return problems, len(libraries), segments
+
+
+def android_zipalign_command(apk: Path) -> list[str] | None:
+    """`zipalign -c -P 16 -v 4 <apk>` from the build-tools the app builds with (buildToolsVersion
+    in android/app/build.gradle.kts) under ANDROID_HOME or ANDROID_SDK_ROOT, else from PATH.
+    -P 16 checks that each uncompressed .so starts on a 16 KB boundary, so the APK guards a later
+    switch from useLegacyPackaging (compressed libraries) to libraries mapped from the APK."""
+    gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+    version = re.search(r'buildToolsVersion = "([^"]+)"', gradle)
+    tool = None
+    for sdk in filter(None, (os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT"))):
+        for name in ("zipalign", "zipalign.exe"):
+            candidate = Path(sdk) / "build-tools" / (version.group(1) if version else "") / name
+            if version and candidate.is_file():
+                tool = str(candidate)
+                break
+        if tool:
+            break
+    tool = tool or shutil.which("zipalign")
+    return [tool, "-c", "-P", "16", "-v", "4", str(apk)] if tool else None
+
+
+def _elf_with_loads(*aligns: int, machine: int = _EM_AARCH64) -> bytes:
+    """An ELF64 header and one LOAD program header per alignment in `aligns`."""
+    header = bytearray(_elf_header(machine))
+    struct.pack_into("<Q", header, 0x20, 64)
+    struct.pack_into("<HH", header, 0x36, _PT_PHDR_SIZE, len(aligns))
+    program = b"".join(struct.pack("<IIQQQQQQ", _PT_LOAD, 5, index * 0x10000, index * 0x10000,
+                                   index * 0x10000, 0x100, 0x100, align)
+                       for index, align in enumerate(aligns))
+    return bytes(header) + program
+
+
+def _android_llvm_tool(name: str) -> str | None:
+    """An LLVM tool from NK_ANDROID_LLVM_BIN, the NDK the app builds with (ndkVersion) under
+    ANDROID_HOME or ANDROID_SDK_ROOT, else PATH."""
+    folders = [os.environ.get("NK_ANDROID_LLVM_BIN", "")]
+    gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+    ndk = re.search(r'ndkVersion = "([^"]+)"', gradle)
+    for sdk in filter(None, (os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT"))):
+        prebuilt = Path(sdk) / "ndk" / (ndk.group(1) if ndk else "") / "toolchains" / "llvm" / "prebuilt"
+        folders += [str(host / "bin") for host in sorted(prebuilt.glob("*"))] if ndk else []
+    for folder in filter(None, folders):
+        for candidate in (name, name + ".exe"):
+            if (Path(folder) / candidate).is_file():
+                return str(Path(folder) / candidate)
+    return shutil.which(name)
+
+
+class AndroidPageAlignmentCheckTests(unittest.TestCase):
+    """The 16 KB page check AndroidApkPageAlignmentTests and AndroidJniLibsPageAlignmentTests apply,
+    on synthetic and linked libraries: each case it must refuse is refused, what it must accept is
+    accepted, and a missing input or tool is NOT_RUN, or a failure when required (#4544)."""
+
+    def test_load_segments_aligned_to_16_kb_or_more_pass(self) -> None:
+        self.assertEqual(android_page_alignment_problems("libok.so", _elf_with_loads(0x4000, 0x4000)), [])
+        self.assertEqual(android_page_alignment_problems("libok.so", _elf_with_loads(0x10000)), [])
+
+    def test_a_load_segment_aligned_below_16_kb_is_refused_by_name(self) -> None:
+        problems = android_page_alignment_problems("libfour.so", _elf_with_loads(0x4000, 0x1000))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("libfour.so: LOAD segment at offset 0x10000 is aligned to 0x1000", problems[0])
+        self.assertEqual(len(android_page_alignment_problems("libx.so", _elf_with_loads(0x2000, 0x1000))), 2)
+
+    def test_an_alignment_that_is_not_a_multiple_of_16_kb_is_refused(self) -> None:
+        self.assertEqual(len(android_page_alignment_problems("libodd.so", _elf_with_loads(0x6000))), 1)
+
+    def test_other_program_headers_are_not_load_segments(self) -> None:
+        head = bytearray(_elf_with_loads(0x4000, 0x1000))
+        struct.pack_into("<I", head, 64 + _PT_PHDR_SIZE, _PT_DYNAMIC)
+        self.assertEqual(android_page_alignment_problems("libdyn.so", bytes(head)), [])
+
+    def test_what_is_not_an_arm64_library_is_refused(self) -> None:
+        self.assertEqual(android_page_alignment_problems("libx.so", b"not an elf"), ["libx.so: not an ELF file"])
+        self.assertIn("not a little-endian ELF64", android_page_alignment_problems(
+            "libx.so", _elf_header(_EM_AARCH64, elf_class=1))[0])
+        self.assertIn("not AArch64", android_page_alignment_problems(
+            "libx.so", _elf_with_loads(0x4000, machine=62))[0])
+        self.assertEqual(android_page_alignment_problems("libx.so", _elf_with_loads()),
+                         ["libx.so: has no LOAD segment"])
+        self.assertIn("not readable", android_page_alignment_problems(
+            "libx.so", _elf_with_loads(0x4000)[:100])[0])
+
+    def test_the_apk_check_reads_every_arm64_library_and_only_those(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            apk = _fake_apk(Path(scratch) / "app.apk", {
+                "lib/arm64-v8a/libmain.so": _elf_with_loads(0x4000),
+                "lib/arm64-v8a/libnk_clang.so": _elf_with_loads(0x1000),
+                "lib/x86_64/libmain.so": b"another ABI",
+                "assets/toolchain/sysroot.tar": b"not a library"})
+            problems = android_apk_alignment_problems(apk)
+            self.assertEqual(len(problems), 1)
+            self.assertTrue(problems[0].startswith("lib/arm64-v8a/libnk_clang.so: LOAD segment"), problems)
+            empty = _fake_apk(Path(scratch) / "empty.apk", {"lib/x86_64/libmain.so": _elf_with_loads(0x4000)})
+            self.assertEqual(android_apk_alignment_problems(empty),
+                             ["empty.apk: holds no lib/arm64-v8a/*.so"])
+
+    def test_the_jnilibs_check_reads_every_library_in_the_folder(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            folder = Path(scratch)
+            self.assertEqual(android_jnilibs_alignment_problems(folder), [f"{folder}: holds no *.so"])
+            (folder / "libnk_lld.so").write_bytes(_elf_with_loads(0x4000) + bytes(0x200))
+            self.assertEqual(android_jnilibs_alignment_problems(folder), [])
+            (folder / "libpython3.15.so").write_bytes(_elf_with_loads(0x1000))
+            problems = android_jnilibs_alignment_problems(folder)
+            self.assertEqual(len(problems), 1)
+            self.assertTrue(problems[0].startswith("libpython3.15.so: LOAD segment"), problems)
+
+    def test_a_library_linked_for_4_kb_pages_is_refused_and_one_for_16_kb_passes(self) -> None:
+        """Real lld links: the check agrees with the Align column of `llvm-readelf -lW`. clang links
+        with the ld.lld found beside it (--ld-path), so a partial LLVM without lld is NOT_RUN by name."""
+        tools = {name: _android_llvm_tool(name) for name in ("clang", "ld.lld", "llvm-readelf")}
+        missing = [name for name, path in tools.items() if path is None]
+        if missing:
+            _alignment_not_run(self, f"no {' or '.join(missing)} (set NK_ANDROID_LLVM_BIN or ANDROID_HOME)")
+        clang, lld, readelf = (str(tools[name]) for name in ("clang", "ld.lld", "llvm-readelf"))
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            root = Path(scratch)
+            (root / "x.c").write_text("int nk_align_probe(int v) { return v + 1; }\n", encoding="ascii")
+            for page, refused in ((4096, True), (16384, False)):
+                library = root / f"libpage{page}.so"
+                link = subprocess.run(
+                    [clang, "--target=aarch64-linux-android29", "-shared", "-nostdlib", "-fuse-ld=lld",
+                     f"--ld-path={lld}", f"-Wl,-z,max-page-size={page}", "-o", str(library),
+                     str(root / "x.c")],
+                    capture_output=True, text=True, check=False, timeout=120)
+                if link.returncode != 0 and "unable to find" in link.stderr + link.stdout:
+                    _alignment_not_run(self, "this clang cannot link for Android: " + link.stderr.strip()[:200])
+                self.assertEqual(link.returncode, 0, link.stderr)
+                listing = subprocess.run([readelf, "-lW", str(library)], capture_output=True, text=True,
+                                         check=True, timeout=120).stdout
+                aligns = [int(line.split()[-1], 16) for line in listing.splitlines()
+                          if line.split()[:1] == ["LOAD"]]
+                with self.subTest(page=page):
+                    self.assertTrue(aligns)
+                    self.assertEqual(all(align < ANDROID_PAGE_ALIGN for align in aligns), refused, listing)
+                    with library.open("rb") as handle:
+                        problems = android_page_alignment_problems(library.name, _elf_head(handle))
+                    self.assertEqual(len(problems), len(aligns) if refused else 0, problems)
+
+    def test_zipalign_holds_a_stored_library_to_a_16_kb_boundary(self) -> None:
+        """The zip half of the check, at the threshold: a stored .so that starts on a 4 KB or 8 KB
+        boundary passes the 4 KB rule (`-P 4`) but is refused by `zipalign -c -P 16`, and one on a
+        16 KB boundary passes. The manifest is compressed, so only the library's offset decides."""
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            command = android_zipalign_command(Path(scratch) / "probe.apk")
+            if command is None:
+                _alignment_not_run(self, "no zipalign (set ANDROID_HOME to an SDK with the build-tools)")
+            for offset, accepted in ((4096, False), (8192, False), (16384, True)):
+                apk = _stored_library_apk(Path(scratch) / f"at{offset}.apk", offset)
+                with self.subTest(offset=offset):
+                    four_kb = subprocess.run([command[0], "-c", "-P", "4", "-v", "4", str(apk)],
+                                             capture_output=True, text=True, timeout=120)
+                    self.assertEqual(four_kb.returncode, 0, four_kb.stdout + four_kb.stderr)
+                    result = subprocess.run(android_zipalign_command(apk) or [], capture_output=True,
+                                            text=True, timeout=120)
+                    self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+                    verdict = "(OK)" if accepted else f"(BAD - {offset})"
+                    self.assertIn(f"{offset} lib/arm64-v8a/libmain.so {verdict}", result.stdout)
+
+    def test_a_missing_linker_is_not_run_by_name_and_fails_when_required(self) -> None:
+        """A partial LLVM (clang and llvm-readelf, no ld.lld) does not fail the ordinary suite: the
+        link test is a NOT_RUN skip naming ld.lld, and a failure under NK_ANDROID_ALIGNMENT_REQUIRED=1."""
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            partial, empty = Path(scratch) / "llvm", Path(scratch) / "empty"
+            partial.mkdir()
+            empty.mkdir()
+            for name in ("clang.exe", "llvm-readelf.exe"):
+                (partial / name).write_bytes(b"")
+            case = (AndroidPageAlignmentCheckTests,
+                    "test_a_library_linked_for_4_kb_pages_is_refused_and_one_for_16_kb_passes")
+            env = {"NK_ANDROID_LLVM_BIN": str(partial), "PATH": str(empty), "ANDROID_HOME": "",
+                   "ANDROID_SDK_ROOT": "", ANDROID_ALIGNMENT_REQUIRED: ""}
+            result, _ = _run_alignment_case(*case, env)
+            self.assertEqual((result.failures, result.errors), ([], []))
+            self.assertEqual(len(result.skipped), 1)
+            self.assertRegex(result.skipped[0][1], r"^NOT_RUN: no ld\.lld ")
+            result, _ = _run_alignment_case(*case, {**env, ANDROID_ALIGNMENT_REQUIRED: "1"})
+            self.assertEqual(len(result.failures), 1, result.errors)
+            self.assertIn(f"{ANDROID_ALIGNMENT_REQUIRED}=1: no ld.lld", result.failures[0][1])
+
+    def test_the_apk_check_names_what_it_checked_and_never_passes_on_nothing_when_required(self) -> None:
+        apk_tests = [(AndroidApkPageAlignmentTests, name) for name in (
+            "test_every_arm64_library_in_the_apk_is_aligned_for_16_kb_pages",
+            "test_the_apk_passes_zipalign_with_16_kb_pages")]
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            apk = _fake_apk(Path(scratch) / "app.apk", {
+                "lib/arm64-v8a/libmain.so": _elf_with_loads(0x4000),
+                "lib/arm64-v8a/libSDL3.so": _elf_with_loads(0x4000, 0x10000)})
+            result, output = _run_alignment_case(*apk_tests[0], {ANDROID_ALIGNMENT_APK: str(apk)})
+            self.assertTrue(result.wasSuccessful() and not result.skipped, result.failures)
+            self.assertIn(f"{ANDROID_ALIGNMENT_APK}: checked 3 LOAD segments in 2 arm64 libraries of {apk}",
+                          output)
+            nothing = _fake_apk(Path(scratch) / "nothing.apk", {"lib/x86_64/libmain.so": _elf_with_loads(0x4000)})
+            result, output = _run_alignment_case(*apk_tests[0], {ANDROID_ALIGNMENT_APK: str(nothing)})
+            self.assertEqual(len(result.failures), 1)
+            self.assertIn("checked 0 LOAD segments in 0 arm64 libraries", output)
+            missing = str(Path(scratch) / "missing-release.apk")
+            for required, outcome in (("", "skipped"), ("1", "failures")):
+                for case in apk_tests:
+                    with self.subTest(required=required, test=case[1]):
+                        result, _ = _run_alignment_case(*case, {ANDROID_ALIGNMENT_APK: missing,
+                                                                ANDROID_ALIGNMENT_REQUIRED: required})
+                        self.assertEqual(len(getattr(result, outcome)), 1)
+                        self.assertIn(f"{ANDROID_ALIGNMENT_APK} names no file ({missing})",
+                                      getattr(result, outcome)[0][1])
+            empty = Path(scratch) / "empty"
+            empty.mkdir()
+            result, _ = _run_alignment_case(*apk_tests[1], {
+                ANDROID_ALIGNMENT_APK: str(apk), "PATH": str(empty), "ANDROID_HOME": "", "ANDROID_SDK_ROOT": "",
+                ANDROID_ALIGNMENT_REQUIRED: "1"})
+            self.assertEqual(len(result.failures), 1, result.errors)
+            self.assertIn(f"{ANDROID_ALIGNMENT_REQUIRED}=1: no zipalign", result.failures[0][1])
+
+    def test_the_release_guide_requires_the_apk_check(self) -> None:
+        """The guide's release command runs the APK class in required mode, so a missing APK or tool,
+        or an APK with no arm64 library, fails it instead of passing with skips."""
+        guide = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
+        command = re.search(r"```bash\n(NK_ANDROID_APK=[^`]*?AndroidApkPageAlignmentTests)\n```", guide)
+        self.assertIsNotNone(command, "no release alignment command in docs/ANDROID_DEVELOPMENT.md")
+        self.assertIn(f"{ANDROID_ALIGNMENT_REQUIRED}=1", command.group(1) if command else "")
+
+
+def _stored_library_apk(path: Path, offset: int) -> Path:
+    """An APK holding a stored lib/arm64-v8a/libmain.so whose data starts at byte `offset`, padded by
+    a zipalign extra field in its local header, then a compressed manifest. The offset is read back
+    from the written local header, so the fixture is what its name says."""
+    name = "lib/arm64-v8a/libmain.so"
+    info = zipfile.ZipInfo(name)
+    info.compress_type = zipfile.ZIP_STORED
+    pad = offset - 30 - len(name)
+    info.extra = struct.pack("<HHH", _ZIP_ALIGNMENT_EXTRA, pad - 4, 4) + bytes(pad - 6)
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(info, _elf_with_loads(0x4000))
+        archive.writestr("AndroidManifest.xml", b"x" * 1000, compress_type=zipfile.ZIP_DEFLATED)
+    with zipfile.ZipFile(path) as archive:
+        header = archive.getinfo(name).header_offset
+    name_size, extra_size = struct.unpack_from("<HH", path.read_bytes(), header + 26)
+    if header + 30 + name_size + extra_size != offset:
+        raise AssertionError(f"{path.name}: library data at {header + 30 + name_size + extra_size}, not {offset}")
+    return path
+
+
+def _run_alignment_case(case_class: type[unittest.TestCase], name: str,
+                        env: Mapping[str, str]) -> tuple[unittest.TestResult, str]:
+    """Run one 16 KB alignment test under `env` (an empty value unsets the variable) and return its
+    result and what it wrote to stderr."""
+    result = unittest.TestResult()
+    output = io.StringIO()
+    with mock.patch.dict(os.environ, {}), contextlib.redirect_stderr(output):
+        for variable, value in env.items():
+            if value:
+                os.environ[variable] = value
+            else:
+                os.environ.pop(variable, None)
+        case_class(name).run(result)
+    return result, output.getvalue()
+
+
+def _alignment_input(case: unittest.TestCase, variable: str, want_dir: bool) -> Path:
+    """The APK or folder `variable` names; NOT_RUN (a failure when required) when it names none."""
+    value = os.environ.get(variable, "")
+    path = Path(value)
+    if value and (path.is_dir() if want_dir else path.is_file()):
+        return path
+    _alignment_not_run(case, f"{variable} names no {'folder' if want_dir else 'file'}"
+                       + (f" ({value})" if value else ""))
+
+
+def _check_alignment_report(case: unittest.TestCase, variable: str, where: Path,
+                            report: tuple[list[str], int, int]) -> None:
+    """Say how many libraries and LOAD segments were checked, then require no problem."""
+    problems, libraries, segments = report
+    print(f"{variable}: checked {segments} LOAD segments in {libraries} arm64 libraries of {where}",
+          file=sys.stderr)
+    case.assertEqual(problems, [])
+
+
+class AndroidApkPageAlignmentTests(unittest.TestCase):
+    """Every arm64 library a built APK ships is aligned for 16 KB pages, and the APK passes
+    `zipalign -c -P 16 -v 4` (#4544). Hosted CI builds no release APK, so this runs where the
+    release APK is built (docs/ANDROID_DEVELOPMENT.md, "The release APK"). Without NK_ANDROID_APK
+    or zipalign it reports NOT_RUN as a skip, and NK_ANDROID_ALIGNMENT_REQUIRED=1 makes each a
+    failure. An APK that is supplied but holds no arm64 library fails either way."""
+
+    def test_every_arm64_library_in_the_apk_is_aligned_for_16_kb_pages(self) -> None:
+        apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
+        _check_alignment_report(self, ANDROID_ALIGNMENT_APK, apk, android_apk_alignment_report(apk))
+
+    def test_the_apk_passes_zipalign_with_16_kb_pages(self) -> None:
+        apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
+        command = android_zipalign_command(apk)
+        if command is None:
+            _alignment_not_run(self, "no zipalign (set ANDROID_HOME to an SDK with the build-tools)")
+        result = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        print(f"zipalign {' '.join(command[1:-1])} {apk.name}: "
+              + (result.stdout.strip().splitlines() or ["no output"])[-1], file=sys.stderr)
+        self.assertEqual(result.returncode, 0, (result.stdout + result.stderr)[-4000:])
+
+
+class AndroidJniLibsPageAlignmentTests(unittest.TestCase):
+    """Every library of a staged arm64 jniLibs folder (NK_ANDROID_JNILIBS, such as the toolchain's
+    under nk.toolchain) is aligned for 16 KB pages, checked before a build (#4544); NOT_RUN as for
+    the APK."""
+
+    def test_every_staged_jnilibs_library_is_aligned_for_16_kb_pages(self) -> None:
+        folder = _alignment_input(self, ANDROID_ALIGNMENT_JNILIBS, True)
+        _check_alignment_report(self, ANDROID_ALIGNMENT_JNILIBS, folder, android_jnilibs_alignment_report(folder))
+
+
+class AndroidDeviceFacingResourceTests(unittest.TestCase):
+    """What a device reads from the app besides its code (#4017): the launcher icon, the
+    backup and transfer rules, Game Mode, the Vulkan requirement, and the store texts."""
+
+    NS = "{http://schemas.android.com/apk/res/android}"
+    RES = ANDROID / "app" / "src" / "main" / "res"
+    STORE = ROOT / "fastlane" / "metadata" / "android" / "en-US"
+
+    def _manifest(self) -> Any:
+        import xml.etree.ElementTree as ET
+        return ET.parse(ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").getroot()
+
+    def _resource(self, reference: str | None, folder: str) -> Any:
+        """The root element of the XML resource a manifest reference such as @xml/name names."""
+        import xml.etree.ElementTree as ET
+        self.assertIsNotNone(reference, f"the manifest names no {folder} resource")
+        assert reference is not None
+        match = re.fullmatch(r"@([a-z]+)/([a-z0-9_]+)", reference)
+        self.assertIsNotNone(match, reference)
+        assert match is not None
+        self.assertEqual(match.group(1), folder.split("-")[0], reference)
+        path = self.RES / folder / f"{match.group(2)}.xml"
+        self.assertTrue(path.is_file(), f"{reference} names no file at {path}")
+        return ET.parse(path).getroot()
+
+    def test_the_launcher_icon_is_the_project_mark_on_every_mask(self) -> None:
+        application = self._manifest().find("application")
+        icon = self._resource(application.get(f"{self.NS}icon"), "mipmap-anydpi")
+        self.assertEqual(icon.tag, "adaptive-icon")
+        layers = {child.tag: child for child in icon}
+        self.assertEqual(set(layers), {"background", "foreground", "monochrome"})
+        # The monochrome layer is what Android 13's themed icons draw: the same mark.
+        self.assertEqual(layers["monochrome"].get(f"{self.NS}drawable"),
+                         layers["foreground"].get(f"{self.NS}drawable"))
+        foreground = self._resource(layers["foreground"].get(f"{self.NS}drawable"), "drawable")
+        self.assertEqual(foreground.tag, "vector")
+        self.assertEqual((foreground.get(f"{self.NS}viewportWidth"),
+                          foreground.get(f"{self.NS}viewportHeight")), ("108", "108"))
+        paths = foreground.findall("path")
+        self.assertTrue(paths)
+        # Every point of the mark inside the 66 dp safe zone in the middle of the 108 dp layer,
+        # the part every launcher mask keeps.
+        for path in paths:
+            numbers = [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", path.get(f"{self.NS}pathData"))]
+            self.assertTrue(numbers)
+            for value in numbers:
+                self.assertGreaterEqual(value, 21.0)
+                self.assertLessEqual(value, 87.0)
+
+    def test_backup_and_device_transfer_copy_none_of_the_users_data(self) -> None:
+        application = self._manifest().find("application")
+        self.assertEqual(application.get(f"{self.NS}allowBackup"), "false")
+        rules = self._resource(application.get(f"{self.NS}dataExtractionRules"), "xml")
+        self.assertEqual(rules.tag, "data-extraction-rules")
+        # Android 12+ distinguishes the storage domains in each transfer section.
+        domains = (
+            "root", "file", "database", "sharedpref", "external",
+            "device_root", "device_file", "device_database", "device_sharedpref",
+        )
+        for section in ("cloud-backup", "device-transfer"):
+            sections = rules.findall(section)
+            self.assertEqual(len(sections), 1, section)
+            entries = [(rule.tag, rule.get("domain"), rule.get("path")) for rule in sections[0]]
+            self.assertCountEqual(entries, [("exclude", domain, ".") for domain in domains], section)
+        # The store text promises exactly this.
+        self.assertIn("Android's backup and device transfer copy none of your games, packages or saves",
+                      (self.STORE / "full_description.txt").read_text(encoding="utf-8"))
+
+    def test_game_mode_allows_no_system_intervention(self) -> None:
+        application = self._manifest().find("application")
+        config = [meta for meta in application.findall("meta-data")
+                  if meta.get(f"{self.NS}name") == "android.game_mode_config"]
+        self.assertEqual(len(config), 1)
+        game_mode = self._resource(config[0].get(f"{self.NS}resource"), "xml")
+        self.assertEqual(game_mode.tag, "game-mode-config")
+        self.assertEqual({key.removeprefix(self.NS): value for key, value in game_mode.attrib.items()},
+                         {"supportsBatteryGameMode": "false", "supportsPerformanceGameMode": "false",
+                          "allowGameDownscaling": "false", "allowGameFpsOverride": "false"})
+
+    def test_games_need_vulkan_1_1_and_the_manifest_says_so(self) -> None:
+        # What the game presenter asks for: a Vulkan 1.1 instance and SPIR-V 1.3 shaders, and
+        # outside Windows gui_init has no other presenter to fall back to.
+        sdl3vk = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        self.assertIn("ai.apiVersion = VK_API_VERSION_1_1;", sdl3vk)
+        shader_embed = (ROOT / "tools" / "shader_embed.py").read_text(encoding="utf-8")
+        self.assertIn('TARGET_ENV = "vulkan1.1"', shader_embed)
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        self.assertIn("no Win32/GDI presenter exists on", gui)
+        features = {feature.get(f"{self.NS}name"): feature
+                    for feature in self._manifest().findall("uses-feature")}
+        vulkan = features["android.hardware.vulkan.version"]
+        # VkPhysicalDeviceProperties::apiVersion's encoding: major << 22 | minor << 12 | patch.
+        self.assertEqual(int(vulkan.get(f"{self.NS}version"), 16), (1 << 22) | (1 << 12))
+        self.assertEqual(vulkan.get(f"{self.NS}required"), "true")
+        self.assertNotIn("android.hardware.vulkan.level", features)
+        self.assertIn("Vulkan 1.1", (self.STORE / "full_description.txt").read_text(encoding="utf-8"))
+
+    def test_the_store_texts_fit_the_store_and_name_no_trademark(self) -> None:
+        limits = {"title.txt": 50, "short_description.txt": 80, "full_description.txt": 4000}
+        for name, limit in limits.items():
+            with self.subTest(name=name):
+                text = (self.STORE / name).read_text(encoding="utf-8")
+                self.assertTrue(text.strip())
+                self.assertLessEqual(len(text.strip()), limit)
+        self.assertEqual((self.STORE / "title.txt").read_text(encoding="utf-8").strip(), "Nakagawa Recomp")
+        changelogs = sorted((self.STORE / "changelogs").iterdir())
+        self.assertTrue(changelogs)
+        for changelog in changelogs:
+            with self.subTest(changelog=changelog.name):
+                self.assertRegex(changelog.name, r"^[1-9][0-9]*\.txt$")
+                self.assertLessEqual(len(changelog.read_text(encoding="utf-8").strip()), 500)
+        for text_file in [*(self.STORE / name for name in limits), *changelogs]:
+            with self.subTest(text=text_file.name):
+                self.assertNotRegex(text_file.read_text(encoding="utf-8").lower(), r"sony|playstation")
+
+    def test_the_store_images_have_the_stores_sizes(self) -> None:
+        for name, size in {"icon.png": (512, 512), "featureGraphic.png": (1024, 500)}.items():
+            with self.subTest(name=name):
+                data = (self.STORE / "images" / name).read_bytes()
+                self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(data[12:16], b"IHDR")
+                self.assertEqual(struct.unpack(">II", data[16:24]), size)
 
 
 if __name__ == "__main__":

@@ -340,9 +340,24 @@ class ExtractXbPathUtilityTests(unittest.TestCase):
 def _remove_tree(path: Path) -> None:
     """Remove a fixture tree, including a path longer than MAX_PATH on Windows."""
     target = os.path.abspath(path)
-    if os.name == "nt":
-        target = "\\\\?\\" + target
-    shutil.rmtree(target)
+    if os.name != "nt":
+        shutil.rmtree(target)
+        return
+    _remove_windows_tree("\\\\?\\" + target.replace("/", "\\"))
+
+
+def _remove_windows_tree(folder: str) -> None:
+    """Remove under an extended-length ``\\\\?\\`` folder, joining with backslashes only (#3979).
+
+    The prefix is read only with backslashes, and shutil.rmtree joins with os.sep, which a
+    Python whose separator is "/" (MSYS2's) makes "/"."""
+    for entry in os.scandir(folder):
+        child = folder + "\\" + entry.name
+        if entry.is_dir(follow_symlinks=False):
+            _remove_windows_tree(child)
+        else:
+            os.unlink(child)
+    os.rmdir(folder)
 
 
 class CleanWorkspacePathTests(unittest.TestCase):

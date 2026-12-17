@@ -135,6 +135,47 @@ NkCheatDbStatus nk_cheat_db_import_file(const char *source_path, const char *des
                                         bool overwrite, NkCheatDbCounts *counts,
                                         char *error, size_t error_size);
 
+/* ---- The Cheats panel (#2639) ----------------------------------------------------------------
+ *
+ * The game's page lists the cheats of the file a launch would read for the game
+ * (nk_launch_title_cheats_file: cheats/<DISC>.ini, else the disc's section of cheats/cheat.db)
+ * and turns each on or off. The user's cheat file is never rewritten: what is on is saved
+ * beside it as cheats/<DISC>.choices (src/core/nk_cheats.h, "Saved choices"), which a launch
+ * with cheats on hands to the runtime. Until the panel saves a choice, the file's own _C lines
+ * decide, as they did before the panel existed. Nothing here reads the network.
+ *
+ * The list is checked for a PSP's memory layout, which is where the package route places a
+ * game. A write into code the recompiler translated, and a game whose image is not where a PSP
+ * has it, are known only to the run: the game's window and its log name those refusals. */
+struct NkCheatSet;
+
+typedef struct {
+    struct NkCheatSet *set;  /* this disc's cheats as a launch would read them; NULL without a file */
+    uint8_t *on;             /* one per cheat of set: nonzero when a launch has it on */
+    size_t count;
+    char file[NK_MAX_PATH];     /* the cheat file a launch reads; "" when the path cannot be made */
+    char choices[NK_MAX_PATH];  /* where the choices are saved */
+    char disc_id[32];           /* the game's disc ID, which the reader matches _S lines by */
+    bool has_file;           /* file exists */
+    bool database;           /* file is the cheat database, not the game's own file */
+    bool chosen;             /* saved choices decide what is on */
+    /* Why the list or the saved choices cannot be used, in words for the panel; "" when all
+     * is well. With a choices file that cannot be read the list is shown as the cheat file
+     * has it, and a launch applies no cheat until the panel saves new choices. */
+    char problem[384];
+} NkCheatPanel;
+
+/* Reads the list for one game. False only without a data folder or a PSP disc ID; a game with
+ * no cheat file gives an empty list (has_file false). Close what was opened. */
+bool nk_cheat_panel_open(NkCheatPanel *panel, const char *data_root, const char *disc_id);
+void nk_cheat_panel_close(NkCheatPanel *panel);
+/* Turns cheat `index` on or off, saves the choices (through a temporary file, renamed into
+ * place) and reads the list again. A cheat that cannot run is never turned on: false, with the
+ * reason in error, and nothing is written. Turning one off is always allowed. */
+bool nk_cheat_panel_set(NkCheatPanel *panel, size_t index, bool on, char *error, size_t error_size);
+/* How many cheats a launch would apply, and how many are on but cannot run. */
+void nk_cheat_panel_counts(const NkCheatPanel *panel, uint32_t *on, uint32_t *refused);
+
 #ifdef __cplusplus
 }
 #endif

@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import csv
+import io
 import json
 import os
 import shutil
@@ -308,6 +310,437 @@ class PerfSummaryDiffTests(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 2)
         self.assertIn("expected 'nakagawa-perf-v1'", result.stderr)
+
+    def _assert_invalid(self, value: Any, fragment: str) -> None:
+        with self.assertRaises(perf_summary_diff.PerfSummaryError) as caught:
+            perf_summary_diff.validate_summary(value)
+        self.assertIn(fragment, str(caught.exception))
+
+    def _paths(self, before: dict, after: dict, tolerance: float = 0.0) -> list[str]:
+        result = perf_summary_diff.diff_summaries(before, after, tolerance)
+        return [change["path"] for change in result["changes"]]
+
+    def _write_summaries(self, root: str, *values: Any) -> list[str]:
+        paths = []
+        for index, value in enumerate(values):
+            path = Path(root) / f"summary{index}.json"
+            path.write_text(json.dumps(value), encoding="utf-8")
+            paths.append(str(path))
+        return paths
+
+    def _run_main(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = perf_summary_diff.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_validation_rejects_a_wrong_schema_and_a_non_object_root(self):
+        """A file that is not an SR_PERF v1 summary must be refused, not diffed as if it were one."""
+        self._assert_invalid([], "$: expected an object")
+        wrong = summary()
+        wrong["schema"] = "nakagawa-perf-v2"
+        self._assert_invalid(wrong, "$.schema")
+        del wrong["schema"]
+        self._assert_invalid(wrong, "$.schema")
+
+    def test_validation_requires_every_top_level_property(self):
+        """A truncated summary must name the missing section instead of comparing as 'unchanged'."""
+        for key in ("schema", "build", "wall_ns", "interval_count", "vblanks", "guest", "transitions",
+                    "scheduler", "vfpu", "ge", "vulkan", "textures", "storage", "media", "audio",
+                    "boundaries"):
+            with self.subTest(key=key):
+                value = summary()
+                del value[key]
+                self._assert_invalid(value, f"$.{key}")
+
+    def test_validation_requires_object_sections_and_an_array_of_boundaries(self):
+        """Each metric section must be an object, so a scalar or list cannot stand in for it."""
+        for key in ("build", "vblanks", "guest", "transitions", "scheduler", "vfpu", "ge", "vulkan",
+                    "textures", "storage", "media", "audio"):
+            with self.subTest(key=key):
+                value = summary()
+                value[key] = []
+                self._assert_invalid(value, f"$.{key}: expected an object")
+        value = summary()
+        value["boundaries"] = {}
+        self._assert_invalid(value, "$.boundaries: expected an array")
+
+    def test_validation_wall_and_interval_must_be_non_negative_integers(self):
+        """Run totals are counts: a bool, a float or a negative number is a corrupt summary."""
+        for key in ("wall_ns", "interval_count"):
+            for bad in (True, -1, 1.5, "7", None):
+                with self.subTest(key=key, bad=bad):
+                    value = summary()
+                    value[key] = bad
+                    self._assert_invalid(value, f"$.{key}: expected a non-negative integer")
+
+    def test_validation_guest_requires_its_counters_and_checks_the_instruction_census(self):
+        """The guest counters feed the ranking; a missing one, or a bad census count, must be refused."""
+        for key in ("ns", "aot_ns", "aot_calls", "aot_instruction_count", "interpreter_ns",
+                    "interpreter_calls", "interpreter_instructions"):
+            with self.subTest(missing=key):
+                value = summary()
+                del value["guest"][key]
+                self._assert_invalid(value, f"$.guest.{key}")
+        for bad in (-1, True, 1.5, "7"):
+            with self.subTest(census=bad):
+                value = summary()
+                value["guest"]["aot_instruction_count"] = bad
+                self._assert_invalid(value, "$.guest.aot_instruction_count")
+        value = summary()
+        value["guest"]["aot_instruction_count"] = 12
+        perf_summary_diff.validate_summary(value)
+
+    REQUIRED_RANKING = (
+        "guest.aot_ns", "guest.interpreter_ns", "vfpu.ns", "scheduler.runnable_ns",
+        "scheduler.blocked_ns", "scheduler.idle_ns", "ge.cpu_ns", "vulkan.submit_ns",
+        "vulkan.wait_ns", "vulkan.readback_ns", "vulkan.pipeline_creation_ns", "textures.decode_ns",
+        "storage.iso_read_ns", "storage.vfs_read_ns", "media.h264_decode_ns",
+        "media.atrac_decode_ns", "audio.mix_ns", "audio.output_ns",
+    )
+    OPTIONAL_RANKING = tuple(
+        f"ge.frontend_profile.stages.{stage}.estimated_ns"
+        for stage in ("command_dispatch", "draw_setup", "vertex_fetch_decode", "transform",
+                      "lighting", "clipping_acceptance", "assembly"))
+
+    @staticmethod
+    def _set_path(value: dict, path: str, new: Any) -> None:
+        parts = path.split(".")
+        node = value
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        node[parts[-1]] = new
+
+    def test_validation_requires_each_required_ranking_metric_to_be_a_valid_number(self):
+        """A summary missing a ranked time, or holding a bool, a negative or a string there, is refused."""
+        for path in self.REQUIRED_RANKING:
+            group, field = path.split(".")
+            with self.subTest(path=path, case="missing"):
+                value = summary()
+                del value[group][field]
+                self._assert_invalid(value, f"$.{path}")
+            for bad in (True, -1, "7", None):
+                with self.subTest(path=path, bad=bad):
+                    value = summary()
+                    value[group][field] = bad
+                    self._assert_invalid(value, f"$.{path}: expected a finite non-negative number")
+
+    def test_validation_optional_frontend_estimates_may_be_absent_but_not_invalid(self):
+        """Old summaries lack the frontend estimates; a present one must still be a sane number."""
+        for path in self.OPTIONAL_RANKING:
+            perf_summary_diff.validate_summary(summary())
+            for bad in (-1, True, "7"):
+                with self.subTest(path=path, bad=bad):
+                    value = summary()
+                    self._set_path(value, path, bad)
+                    self._assert_invalid(value, f"$.{path}")
+
+    def test_validation_transition_sections_are_required(self):
+        """The transition counters and both top-PC lists must exist for the diff to compare them."""
+        for key in ("aot_to_interpreter_count", "interpreter_to_aot_count", "top_pcs"):
+            with self.subTest(missing=key):
+                value = summary()
+                del value["transitions"][key]
+                self._assert_invalid(value, f"$.transitions.{key}")
+        value = summary()
+        value["transitions"]["top_pcs"] = []
+        self._assert_invalid(value, "$.transitions.top_pcs: expected an object")
+        for direction in ("aot_to_interpreter", "interpreter_to_aot"):
+            with self.subTest(missing=direction):
+                value = summary()
+                del value["transitions"]["top_pcs"][direction]
+                self._assert_invalid(value, f"$.transitions.top_pcs.{direction}")
+
+    def test_validation_top_pc_lists_hold_at_most_sixteen_entries(self):
+        """The runtime keeps 16 top PCs; 17 means a corrupt summary, and 16 must still be accepted."""
+        for direction in ("aot_to_interpreter", "interpreter_to_aot"):
+            with self.subTest(direction=direction):
+                value = summary()
+                entries = [{"pc": f"0x{0x1000 + index:x}", "reason": "r", "count": 1}
+                           for index in range(16)]
+                value["transitions"]["top_pcs"][direction] = entries
+                perf_summary_diff.validate_summary(value)
+                entries.append({"pc": "0x9000", "reason": "r", "count": 1})
+                self._assert_invalid(value, f"$.transitions.top_pcs.{direction}")
+                value["transitions"]["top_pcs"][direction] = {}
+                self._assert_invalid(value, f"$.transitions.top_pcs.{direction}")
+
+    def test_validation_top_pc_entries_need_a_hex_pc_a_reason_and_a_count(self):
+        """A malformed entry would be keyed wrongly in the diff, so each field is checked."""
+        def with_entry(entry: Any) -> dict:
+            value = summary()
+            value["transitions"]["top_pcs"]["aot_to_interpreter"] = [entry]
+            return value
+
+        good = {"pc": "0xABCDef09", "reason": "dispatch-miss", "count": 3}
+        perf_summary_diff.validate_summary(with_entry(good))
+        self._assert_invalid(with_entry(5), "[0]: expected an object")
+        for key in ("pc", "reason", "count"):
+            entry = dict(good)
+            del entry[key]
+            with self.subTest(missing=key):
+                self._assert_invalid(with_entry(entry), f"[0].{key}")
+        for bad in (5, None, "0x", "1000", "0xZZ", "0x10G", "0x 10"):
+            with self.subTest(pc=bad):
+                self._assert_invalid(with_entry({**good, "pc": bad}), "[0].pc: expected a hexadecimal string")
+        for bad in (5, None, ""):
+            with self.subTest(reason=bad):
+                self._assert_invalid(with_entry({**good, "reason": bad}), "[0].reason: expected a non-empty string")
+        for bad in (-1, 1.5, True, "3", None):
+            with self.subTest(count=bad):
+                self._assert_invalid(with_entry({**good, "count": bad}), "[0].count")
+
+    def test_validation_refuses_duplicate_pc_reason_pairs_but_allows_distinct_reasons(self):
+        """The diff keys entries by (pc, reason); a duplicate would silently drop one count."""
+        value = summary()
+        first = {"pc": "0x1000", "reason": "dispatch-miss", "count": 1}
+        value["transitions"]["top_pcs"]["aot_to_interpreter"] = [first, dict(first, count=9)]
+        self._assert_invalid(value, "[1]: duplicate PC/reason")
+        value["transitions"]["top_pcs"]["aot_to_interpreter"] = [first, dict(first, reason="stale-block")]
+        perf_summary_diff.validate_summary(value)
+        value["transitions"]["top_pcs"]["aot_to_interpreter"] = [first]
+        value["transitions"]["top_pcs"]["interpreter_to_aot"] = [first]
+        perf_summary_diff.validate_summary(value)
+
+    def test_load_summary_reports_unreadable_and_malformed_json_as_summary_errors(self):
+        """Callers catch PerfSummaryError only; an OS or JSON error must be translated, not leaked."""
+        with tempfile.TemporaryDirectory() as temp:
+            missing = Path(temp) / "absent.json"
+            with self.assertRaisesRegex(perf_summary_diff.PerfSummaryError, "cannot read JSON"):
+                perf_summary_diff.load_summary(missing)
+            broken = Path(temp) / "broken.json"
+            broken.write_text("{not json", encoding="utf-8")
+            with self.assertRaisesRegex(perf_summary_diff.PerfSummaryError, "cannot read JSON"):
+                perf_summary_diff.load_summary(broken)
+            good = Path(temp) / "good.json"
+            good.write_text(json.dumps(summary()), encoding="utf-8")
+            self.assertEqual(perf_summary_diff.load_summary(good), summary())
+
+    def test_identical_summaries_report_no_change_and_the_diff_envelope(self):
+        """Exit status and CI gates read 'changed'; equal values (null included) must not count as changes."""
+        before = summary()
+        result = perf_summary_diff.diff_summaries(before, copy.deepcopy(before), tolerance=0.25)
+        self.assertEqual(result["schema"], "nakagawa-perf-diff-v1")
+        self.assertIs(result["changed"], False)
+        self.assertEqual(result["changes"], [])
+        self.assertEqual(result["tolerance"], 0.25)
+        self.assertEqual(perf_summary_diff.diff_summaries(before, before)["tolerance"], 0.0)
+
+    def test_change_records_carry_before_after_and_a_signed_delta_for_numbers_only(self):
+        """A reader needs the direction of a regression (after - before) and no delta for non-numbers."""
+        before = summary()
+        after = copy.deepcopy(before)
+        after["guest"]["aot_ns"] = 4
+        after["guest"]["aot_instruction_count"] = 0
+        after["build"]["aot_instruction_hook"] = True
+        result = perf_summary_diff.diff_summaries(before, after)
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["changes"], [
+            {"path": "$.build.aot_instruction_hook", "before": False, "after": True},
+            {"path": "$.guest.aot_instruction_count", "before": None, "after": 0},
+            {"path": "$.guest.aot_ns", "before": 6, "after": 4, "delta": -2},
+        ])
+
+    def test_changes_are_reported_in_sorted_path_order(self):
+        """The report is diffed by humans and tools, so its order must not depend on hash order."""
+        before = summary()
+        after = copy.deepcopy(before)
+        after["vulkan"]["wait_ns"] = 1
+        after["audio"]["mix_ns"] = 1
+        after["storage"]["vfs_reads"] = 1
+        after["guest"]["ns"] = 11
+        after["guest"]["aot_ns"] = 7
+        after["media"]["h264_decodes"] = 1
+        after["textures"]["cache_hits"] = 1
+        after["scheduler"]["running_ns"] = 9
+        self.assertEqual(self._paths(before, after), [
+            "$.audio.mix_ns", "$.guest.aot_ns", "$.guest.ns", "$.media.h264_decodes",
+            "$.scheduler.running_ns", "$.storage.vfs_reads", "$.textures.cache_hits",
+            "$.vulkan.wait_ns"])
+
+    def test_added_and_removed_properties_are_changes(self):
+        """A metric appearing or disappearing between runs is a schema drift the diff must show."""
+        before = summary()
+        after = copy.deepcopy(before)
+        after["guest"]["new_counter"] = 5
+        del after["guest"]["idle_ns"]
+        result = perf_summary_diff.diff_summaries(before, after)
+        self.assertEqual(result["changes"], [
+            {"path": "$.guest.idle_ns", "before": 0, "after": None},
+            {"path": "$.guest.new_counter", "before": None, "after": 5},
+        ])
+
+    def test_list_length_and_element_changes_are_reported(self):
+        """Boundary notes are a list: a different count or a changed element must show up."""
+        before = summary()
+        before["boundaries"] = [{"metric": "aot_vfpu_time", "status": "partial"}]
+        after = copy.deepcopy(before)
+        after["boundaries"][0]["status"] = "sampled"
+        self.assertEqual(self._paths(before, after), ["$.boundaries[0].status"])
+        after["boundaries"].append({"metric": "extra", "status": "partial"})
+        result = perf_summary_diff.diff_summaries(before, after)
+        self.assertIn({"path": "$.boundaries.length", "before": 1, "after": 2, "delta": 1},
+                      result["changes"])
+        self.assertIn("$.boundaries[0].status", {change["path"] for change in result["changes"]})
+
+    def test_tolerance_is_relative_to_the_baseline_with_a_floor_of_one(self):
+        """Near-zero baselines would otherwise make any change infinite; and a drop is as big as a rise."""
+        for after_value, expect_change in ((1, False), (2, True)):
+            with self.subTest(after=after_value):
+                before = summary()
+                after = copy.deepcopy(before)
+                before["guest"]["aot_ns"] = 0
+                after["guest"]["aot_ns"] = after_value
+                self.assertEqual("$.guest.aot_ns" in self._paths(before, after, 1.0), expect_change)
+        before = summary()
+        after = copy.deepcopy(before)
+        before["guest"]["aot_ns"] = 10
+        after["guest"]["aot_ns"] = 1
+        self.assertIn("$.guest.aot_ns", self._paths(before, after, 0.3))
+
+    def test_tolerance_must_be_a_finite_non_negative_number(self):
+        """A negative or boolean tolerance is a caller mistake and must not silently loosen the diff."""
+        before = summary()
+        for tolerance in (-0.5, -1e-9, True):
+            with self.subTest(tolerance=tolerance):
+                with self.assertRaisesRegex(perf_summary_diff.PerfSummaryError, "non-negative"):
+                    perf_summary_diff.diff_summaries(before, before, tolerance)
+
+    def test_diff_validates_both_summaries(self):
+        """A diff against a corrupt baseline or candidate must fail, not report a misleading result."""
+        good = summary()
+        bad = summary()
+        bad["schema"] = "other"
+        with self.assertRaisesRegex(perf_summary_diff.PerfSummaryError, "schema"):
+            perf_summary_diff.diff_summaries(bad, good)
+        with self.assertRaisesRegex(perf_summary_diff.PerfSummaryError, "schema"):
+            perf_summary_diff.diff_summaries(good, bad)
+
+    def _transition_summary(self, forward: list, backward: list) -> dict:
+        value = summary()
+        value["transitions"]["top_pcs"]["aot_to_interpreter"] = forward
+        value["transitions"]["top_pcs"]["interpreter_to_aot"] = backward
+        return value
+
+    def test_transition_changes_are_keyed_by_pc_and_reason_in_both_directions(self):
+        """Top-PC counts are compared per (pc, reason); a moved, new or vanished PC is a change."""
+        before = self._transition_summary(
+            [{"pc": "0x1000", "reason": "dispatch-miss", "count": 10},
+             {"pc": "0x1000", "reason": "stale-block", "count": 4}],
+            [{"pc": "0x2000", "reason": "aot-handoff", "count": 10},
+             {"pc": "0x2400", "reason": "aot-handoff", "count": 6}])
+        after = self._transition_summary(
+            [{"pc": "0x1000", "reason": "dispatch-miss", "count": 20},
+             {"pc": "0x3000", "reason": "new-reason", "count": 2}],
+            [{"pc": "0x2000", "reason": "aot-handoff", "count": 13},
+             {"pc": "0x2400", "reason": "aot-handoff", "count": 60}])
+        result = perf_summary_diff.diff_summaries(before, after, tolerance=0.3)
+        self.assertEqual(result["changes"], [
+            {"path": "$.transitions.top_pcs.aot_to_interpreter[0x1000:dispatch-miss]",
+             "before": 10, "after": 20, "delta": 10},
+            {"path": "$.transitions.top_pcs.aot_to_interpreter[0x1000:stale-block]",
+             "before": 4, "after": None},
+            {"path": "$.transitions.top_pcs.aot_to_interpreter[0x3000:new-reason]",
+             "before": None, "after": 2},
+            {"path": "$.transitions.top_pcs.interpreter_to_aot[0x2400:aot-handoff]",
+             "before": 6, "after": 60, "delta": 54},
+        ])
+
+    def test_transition_changes_are_sorted_and_order_is_irrelevant_in_both_directions(self):
+        """Reordering either top-PC list is no change, and reported changes follow sorted key order."""
+        pcs = ["0x5000", "0x1000", "0x4000", "0x2000", "0x3000"]
+        entries = [{"pc": pc, "reason": "r", "count": 1} for pc in pcs]
+        before = self._transition_summary([], [])
+        after = self._transition_summary(list(entries), list(entries))
+        expected = [f"$.transitions.top_pcs.{direction}[{pc}:r]"
+                    for direction in ("aot_to_interpreter", "interpreter_to_aot")
+                    for pc in sorted(pcs)]
+        self.assertEqual(self._paths(before, after), expected)
+        shuffled = self._transition_summary(list(reversed(entries)), list(reversed(entries)))
+        self.assertEqual(self._paths(after, shuffled), [])
+
+    def test_ranking_orders_by_time_then_metric_name_and_uses_the_candidate(self):
+        """The ranking names where time goes now: largest first, ties alphabetical, candidate values."""
+        before = summary()
+        after = copy.deepcopy(before)
+        for path in ("guest.aot_ns", "guest.interpreter_ns", "scheduler.runnable_ns",
+                     "scheduler.idle_ns"):
+            group, field = path.split(".")
+            after[group][field] = 0
+        after["vulkan"]["wait_ns"] = 5
+        after["audio"]["mix_ns"] = 5
+        after["storage"]["iso_read_ns"] = 5
+        after["textures"]["decode_ns"] = 9
+        before["textures"]["decode_ns"] = 100
+        ranking = perf_summary_diff.diff_summaries(before, after)["ranking"]
+        self.assertEqual(ranking, [
+            {"metric": "textures.decode_ns", "ns": 9},
+            {"metric": "audio.mix_ns", "ns": 5},
+            {"metric": "storage.iso_read_ns", "ns": 5},
+            {"metric": "vulkan.wait_ns", "ns": 5},
+        ])
+
+    def test_ranking_covers_every_time_metric(self):
+        """Each ranked time metric must appear when non-zero, or a hot spot would go unreported."""
+        value = summary()
+        paths = self.REQUIRED_RANKING + self.OPTIONAL_RANKING
+        for index, path in enumerate(paths):
+            self._set_path(value, path, 1000 + index)
+        ranking = perf_summary_diff.diff_summaries(value, value)["ranking"]
+        self.assertEqual({item["metric"] for item in ranking}, set(paths))
+        self.assertEqual(len(ranking), len(paths))
+        self.assertEqual([item["ns"] for item in ranking], sorted((item["ns"] for item in ranking), reverse=True))
+
+    def test_main_prints_json_and_exits_zero_when_nothing_changed(self):
+        """CI scripts rely on exit 0 plus a parseable report for an unchanged run."""
+        with tempfile.TemporaryDirectory() as temp:
+            baseline, candidate = self._write_summaries(temp, summary(), summary())
+            code, out, err = self._run_main([baseline, candidate])
+        self.assertEqual((code, err), (0, ""))
+        report = json.loads(out)
+        self.assertIs(report["changed"], False)
+        self.assertEqual(report["schema"], "nakagawa-perf-diff-v1")
+
+    def test_main_exits_one_for_a_change_with_baseline_first_and_sorted_output(self):
+        """Exit 1 flags a regression; the first file is the baseline, and the text output is stable."""
+        candidate_value = summary()
+        candidate_value["guest"]["aot_ns"] = 7
+        with tempfile.TemporaryDirectory() as temp:
+            baseline, candidate = self._write_summaries(temp, summary(), candidate_value)
+            code, out, err = self._run_main([baseline, candidate])
+        self.assertEqual((code, err), (1, ""))
+        report = json.loads(out)
+        self.assertEqual(report["changes"], [
+            {"path": "$.guest.aot_ns", "before": 6, "after": 7, "delta": 1}])
+        self.assertEqual(report["tolerance"], 0.0)
+        self.assertEqual(out, json.dumps(report, indent=2, sort_keys=True) + "\n")
+
+    def test_main_tolerance_option_hides_small_changes(self):
+        """--tolerance must reach the diff, and it defaults to exact comparison."""
+        candidate_value = summary()
+        candidate_value["guest"]["aot_ns"] = 7
+        with tempfile.TemporaryDirectory() as temp:
+            baseline, candidate = self._write_summaries(temp, summary(), candidate_value)
+            self.assertEqual(self._run_main([baseline, candidate])[0], 1)
+            code, out, _ = self._run_main([baseline, candidate, "--tolerance", "0.5"])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["tolerance"], 0.5)
+            self.assertEqual(self._run_main([baseline, candidate, "--tolerance", "0.1"])[0], 1)
+
+    def test_main_reports_unusable_input_on_stderr_with_exit_two(self):
+        """Bad input is exit 2 with 'error:' on stderr and nothing on stdout, apart from a changed diff (1)."""
+        bad_value = summary()
+        bad_value["schema"] = "other"
+        with tempfile.TemporaryDirectory() as temp:
+            good, bad = self._write_summaries(temp, summary(), bad_value)
+            absent = str(Path(temp) / "absent.json")
+            for argv in ([good, bad], [bad, good], [good, absent], [good, good, "--tolerance", "-1"],
+                         [good, good, "--tolerance", "nan"]):
+                with self.subTest(argv=argv[2:] or [Path(argv[1]).name]):
+                    code, out, err = self._run_main(argv)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertTrue(err.startswith("error: "), err)
 
     def _run_aot_vfpu_harness(self, census: bool) -> dict:
         compiler = shutil.which("gcc")

@@ -15,6 +15,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import pspdev_lock
 import pspsdk_compare
 import pspsdk_source
 import pspsdk_sync
@@ -617,6 +618,331 @@ class BoundaryTests(unittest.TestCase):
             path.write_bytes(b"x" * 9)
             with self.assertRaises(pspsdk_source.SyncError):
                 pspsdk_source._read_bounded(path, max_bytes=8)
+
+
+class SyncCliTests(unittest.TestCase):
+    def test_default_output_paths_live_under_repo_build_audit(self) -> None:
+        """Default manifest, comparison, and report paths must stay under repo build/audit."""
+        audit_dir = ROOT / "build" / "audit"
+        self.assertEqual(pspsdk_sync.ROOT, ROOT)
+        self.assertEqual(
+            pspsdk_sync.DEFAULT_MANIFEST,
+            audit_dir / "pspsdk-platform-manifest.json",
+        )
+        self.assertEqual(
+            pspsdk_sync.DEFAULT_COMPARISON,
+            audit_dir / "pspsdk-nakagawa-comparison.json",
+        )
+        self.assertEqual(
+            pspsdk_sync.DEFAULT_REPORT,
+            audit_dir / "pspsdk-nakagawa-comparison.md",
+        )
+
+    def test_dump_json_creates_nested_parents_and_writes_canonical_ascii_lf(
+        self,
+    ) -> None:
+        """Audit JSON must create missing parent dirs and use sorted, indented, ASCII, LF output."""
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "nested" / "dir" / "artifact.json"
+            pspsdk_sync.dump_json({"z": "caf\u00e9", "a": 1}, out)
+            raw = out.read_bytes()
+            self.assertNotIn(b"\r", raw)
+            self.assertEqual(
+                raw.decode("ascii"),
+                '{\n  "a": 1,\n  "z": "caf\\u00e9"\n}\n',
+            )
+
+    def test_cli_requires_pspsdk_root_argument(self) -> None:
+        """Invoking the CLI without --pspsdk-root must fail argument parsing with exit code 2."""
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                pspsdk_sync.main([])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--pspsdk-root", stderr.getvalue())
+
+    def test_cli_manifest_summary_reports_distinct_import_and_prototype_counts(
+        self,
+    ) -> None:
+        """Operators rely on stdout to verify import vs. prototype counts and output path."""
+        with tempfile.TemporaryDirectory() as td:
+            temp = Path(td)
+            source = temp / "pspsdk"
+            make_tree(source)
+            (source / "src" / "user" / "Extra.S").write_text(
+                'IMPORT_START "ThreadManForUser",0x40010000\n'
+                'IMPORT_FUNC "ThreadManForUser",0x11223344,sceKernelNoProto\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            output = temp / "manifest.json"
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = pspsdk_sync.main(
+                    [
+                        "--pspsdk-root",
+                        str(source),
+                        "--source-commit",
+                        PIN,
+                        "--allow-unverified-source",
+                        "--manifest-out",
+                        str(output),
+                        "--no-compare",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                stdout.getvalue().strip(),
+                f"pspsdk_sync: 2 imports, 1 symbols with prototypes -> {output}",
+            )
+
+    def test_cli_default_compare_mode_writes_comparison_json_and_lf_markdown_report(
+        self,
+    ) -> None:
+        """Without --no-compare, the CLI must write comparison JSON, LF markdown, and a summary."""
+        synthetic_nakagawa = {
+            "schema": 1,
+            "registrations": [
+                {
+                    "nid": "0xe81caf8f",
+                    "name": "sceKernelCreateCallback",
+                    "handler": "hle_create_cb",
+                    "classification": "dedicated",
+                    "status": "implemented",
+                }
+            ],
+        }
+        fake_hle_manifest = mock.Mock()
+        fake_hle_manifest.build_manifest.return_value = synthetic_nakagawa
+        with tempfile.TemporaryDirectory() as td:
+            temp = Path(td)
+            source = temp / "pspsdk"
+            make_tree(source)
+            manifest_out = temp / "manifest_dir" / "nested" / "manifest.json"
+            comparison_out = temp / "comparison_dir" / "nested" / "comparison.json"
+            report_out = temp / "report_dir" / "nested" / "report.md"
+            stdout = io.StringIO()
+            with mock.patch.dict(sys.modules, {"hle_manifest": fake_hle_manifest}):
+                with contextlib.redirect_stdout(stdout):
+                    rc = pspsdk_sync.main(
+                        [
+                            "--pspsdk-root",
+                            str(source),
+                            "--source-commit",
+                            PIN,
+                            "--allow-unverified-source",
+                            "--manifest-out",
+                            str(manifest_out),
+                            "--comparison-out",
+                            str(comparison_out),
+                            "--report",
+                            str(report_out),
+                        ]
+                    )
+            self.assertEqual(rc, 0)
+            self.assertTrue(comparison_out.is_file())
+            comparison = json.loads(comparison_out.read_text(encoding="ascii"))
+            self.assertEqual(comparison["counts"], {"exact_pair": 1})
+            report_bytes = report_out.read_bytes()
+            self.assertNotIn(b"\r", report_bytes)
+            report_text = report_bytes.decode("utf-8")
+            self.assertIn("# PSPSDK / Nakagawa declaration comparison", report_text)
+            lines = stdout.getvalue().splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(
+                lines[1],
+                f"pspsdk_sync: 1 comparison rows -> {comparison_out}, {report_out}",
+            )
+
+    def test_cli_respects_custom_lock_file(self) -> None:
+        """Passing --lock must validate against the supplied lock file's PSPSDK commit."""
+        custom_commit = "1" * 40
+        with tempfile.TemporaryDirectory() as td:
+            temp = Path(td)
+            source = temp / "pspsdk"
+            make_tree(source)
+            lock_data = json.loads(
+                pspdev_lock.DEFAULT_LOCK.read_text(encoding="utf-8")
+            )
+            lock_data["components"]["pspsdk"]["commit"] = custom_commit
+            custom_lock = temp / "custom.lock.json"
+            custom_lock.write_text(
+                json.dumps(lock_data, indent=2) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            output = temp / "manifest.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = pspsdk_sync.main(
+                    [
+                        "--pspsdk-root",
+                        str(source),
+                        "--lock",
+                        str(custom_lock),
+                        "--source-commit",
+                        custom_commit,
+                        "--allow-unverified-source",
+                        "--manifest-out",
+                        str(output),
+                        "--no-compare",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            manifest = json.loads(output.read_text(encoding="ascii"))
+            self.assertEqual(manifest["upstream"]["commit"], custom_commit)
+
+    def test_cli_rejects_unverified_source_unless_flag_is_passed(self) -> None:
+        """Non-Git sources must be rejected on stderr with exit code 1 unless explicitly allowed."""
+        with tempfile.TemporaryDirectory() as td:
+            temp = Path(td)
+            source = temp / "pspsdk"
+            make_tree(source)
+            output = temp / "manifest.json"
+            not_git = mock.Mock(returncode=128, stdout=b"", stderr=b"not a git repo")
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch.object(
+                pspsdk_source.subprocess, "run", return_value=not_git
+            ):
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
+                    stderr
+                ):
+                    rc = pspsdk_sync.main(
+                        [
+                            "--pspsdk-root",
+                            str(source),
+                            "--source-commit",
+                            PIN,
+                            "--manifest-out",
+                            str(output),
+                            "--no-compare",
+                        ]
+                    )
+            self.assertEqual(rc, 1)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("pspsdk_sync:", stderr.getvalue())
+            self.assertIn("not a readable Git checkout", stderr.getvalue())
+            self.assertFalse(output.exists())
+
+    def test_cli_rejects_dirty_checkout_by_default_and_allows_it_with_flag(
+        self,
+    ) -> None:
+        """Dirty Git checkouts must fail by default and succeed only when --allow-dirty is given."""
+        with tempfile.TemporaryDirectory() as td:
+            temp = Path(td)
+            source = temp / "pspsdk"
+            make_tree(source)
+            output = temp / "manifest.json"
+
+            def fake_dirty_git(
+                *_args: object, **_kwargs: object
+            ) -> mock.Mock:
+                cmd = _args[0]
+                if isinstance(cmd, list) and "rev-parse" in cmd:
+                    return mock.Mock(
+                        returncode=0, stdout=(PIN + "\n").encode(), stderr=b""
+                    )
+                return mock.Mock(
+                    returncode=0,
+                    stdout=b" M src/user/ThreadManForUser.S\n",
+                    stderr=b"",
+                )
+
+            stderr = io.StringIO()
+            with mock.patch.object(
+                pspsdk_source.subprocess, "run", side_effect=fake_dirty_git
+            ):
+                with contextlib.redirect_stderr(stderr):
+                    rc_default = pspsdk_sync.main(
+                        [
+                            "--pspsdk-root",
+                            str(source),
+                            "--manifest-out",
+                            str(output),
+                            "--no-compare",
+                        ]
+                    )
+                self.assertEqual(rc_default, 1)
+                self.assertIn("modification", stderr.getvalue())
+                self.assertFalse(output.exists())
+
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc_allowed = pspsdk_sync.main(
+                        [
+                            "--pspsdk-root",
+                            str(source),
+                            "--allow-dirty",
+                            "--manifest-out",
+                            str(output),
+                            "--no-compare",
+                        ]
+                    )
+                self.assertEqual(rc_allowed, 0)
+                manifest = json.loads(output.read_text(encoding="ascii"))
+                self.assertTrue(manifest["upstream"]["identity"]["tracked_dirty"])
+
+    def test_cli_missing_pspsdk_root_fails_before_identity_check_with_stderr_and_exit_1(
+        self,
+    ) -> None:
+        """A nonexistent --pspsdk-root must fail at path resolution before identity checks run."""
+        with tempfile.TemporaryDirectory() as td:
+            temp = Path(td)
+            missing = temp / "does-not-exist"
+            output = temp / "manifest.json"
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch.object(
+                pspsdk_sync,
+                "verify_source_identity",
+                side_effect=AssertionError("identity check should not run"),
+            ) as mock_verify:
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
+                    stderr
+                ):
+                    rc = pspsdk_sync.main(
+                        [
+                            "--pspsdk-root",
+                            str(missing),
+                            "--source-commit",
+                            PIN,
+                            "--allow-unverified-source",
+                            "--manifest-out",
+                            str(output),
+                            "--no-compare",
+                        ]
+                    )
+            self.assertEqual(rc, 1)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertTrue(stderr.getvalue().startswith("pspsdk_sync: "))
+            mock_verify.assert_not_called()
+
+    def test_cli_invalid_lock_file_reports_error_to_stderr_and_returns_1(
+        self,
+    ) -> None:
+        """A malformed lock file must be reported on stderr with exit code 1, not an unhandled crash."""
+        with tempfile.TemporaryDirectory() as td:
+            temp = Path(td)
+            source = temp / "pspsdk"
+            make_tree(source)
+            bad_lock = temp / "bad.lock.json"
+            bad_lock.write_text('{"schema": 999}\n', encoding="utf-8", newline="\n")
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
+                stderr
+            ):
+                rc = pspsdk_sync.main(
+                    [
+                        "--pspsdk-root",
+                        str(source),
+                        "--lock",
+                        str(bad_lock),
+                        "--no-compare",
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertTrue(stderr.getvalue().startswith("pspsdk_sync: "))
 
 
 if __name__ == "__main__":

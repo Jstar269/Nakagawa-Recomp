@@ -553,6 +553,36 @@ class TestGeFirstBadDrawWiring(unittest.TestCase):
         self.assertIn("$(GE_FBD_DIR)/stall.ngef --first-bad-draw", compared)
         self.assertIn('"result=NO_DIFFERENCE draws=4 "', compared)
 
+    def test_each_part_of_a_run_record_is_pinned(self):
+        # #3563: four edited copies of the stall and synthetic captures, each pinning one part
+        # of the run records that the stall leg alone leaves free. Like the stall leg they need
+        # no Vulkan device, so they run before the first leg that can skip.
+        legs = self.rule.split('echo "ge-first-bad-draw-selftest: the version 2 capture replays to END"',
+                               1)[1]
+        legs = legs.split("@for mode in linear bisect; do", 1)[0]
+        self.assertNotIn("GE_FBD_SKIP_STATUS", legs)
+        # A run the scheduler stopped short of a later stall address stops where it stopped
+        # (end_addr, not stall_addr) and is named for it.
+        self.assertIn("$(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-end.ngef", legs)
+        self.assertIn('"GE_REPLAY_RUN list=1 addr=0x08800038 resume=1 stall=0x08800048 '
+                      'end=0x08800040 commands=2"', legs)
+        self.assertIn('"GE_REPLAY_STALLED list=1 start=0x08800038 addr=0x08800040 '
+                      'stall=0x08800048 reason=run-stopped-at-capture-end"', legs)
+        self.assertIn("$(GE_FBD_DIR)/stall.ngef.live.ppm $(GE_FBD_DIR)/stall-end.ppm", legs)
+        # A run recorded as reaching its END stays off the stalled list.
+        self.assertIn("$(GE_FBD_DIR)/synthetic.ngef $(GE_FBD_DIR)/synthetic-ended.ngef $$commands", legs)
+        self.assertIn("grep -q '^GE_REPLAY_STALLED' $$log", legs)
+        # A run with nothing recorded must reach END: stopping short exits 3 by name.
+        self.assertIn("$(GE_FBD_DIR)/stall.ngef $(GE_FBD_DIR)/stall-unrecorded.ngef", legs)
+        self.assertIn('test $$result -ne 3 || ! grep -Fq "ge_replay: list 1 did not terminate" $$log',
+                      legs)
+        # A resumed run carries the earlier run's call stack (GE_CAPTURE_RUN_RESUME reaches
+        # ge_run_list as resume).
+        self.assertIn("0x0A800100", legs)
+        self.assertIn('"GE_REPLAY_RUN list=1 addr=0x08800104 resume=1 stall=0x08800038 '
+                      'end=0x08800038 commands=3"', legs)
+        self.assertIn("$(GE_FBD_DIR)/stall.ngef.live.ppm $(GE_FBD_DIR)/stall-call.ppm", legs)
+
     def test_replay_stops_before_a_draw_and_restores_no_observer(self):
         ge = (RT / "ge.c").read_text(encoding="utf-8")
         self.assertIn("if (s_draw_observer && ge_draw_observed(op, addr, list_addr)) return addr;", ge)

@@ -34,7 +34,7 @@ import build_profile
 import codegen
 import hle_sources
 import title_codegen_plan
-from makefile_text import read_makefile  # noqa: E402
+from makefile_text import read_makefile, selftest_object_rules  # noqa: E402
 
 
 _MTIME_MARGIN_NS = 2_000_000_000
@@ -555,7 +555,7 @@ def _logical_lines(makefile: str) -> list[tuple[int, str]]:
 
 #: A link that names a response file (`@$(BUILD_DIR)/x.rsp`) and the `$(file >...)` statement
 #: that writes it.
-_RESPONSE_FILE_REF = re.compile(r"@\$\(BUILD_DIR\)/([\w.-]+\.rsp)\b")
+_RESPONSE_FILE_REF = re.compile(r"@\$\(BUILD_DIR\)/([\w.-]+\.rsp)")
 _RESPONSE_FILE_WRITE = re.compile(r"^\$\(file >\$\(BUILD_DIR\)/([\w.-]+\.rsp),(.*)\)\s*$")
 
 
@@ -566,15 +566,27 @@ def _with_response_file_inputs(logical: list[tuple[int, str]]) -> list[tuple[int
     earlier `$(file >$(BUILD_DIR)/x.rsp,<words>)` statement: a long BUILD_ROOT would push the
     list past the shell's line limit. The link's inputs are those words, so these scans read
     them as part of the link statement. The checks themselves are unchanged.
+
+    A per-object selftest's link reads `@<folder>/link.rsp`, which its rule set's compile record
+    writes from the objects of the set's inputs (tools/makefile_text.py, #4169). Its words are
+    those inputs, with the variables that name them expanded as `_expanded` does: the inputs are
+    a variable (`$(HLE_THREAD_SELFTEST_INPUTS)`), and the words it stands for are what the link
+    links, `$(HLE_SRCS)` among them.
     """
     written: dict[str, str] = {}
     for _, text in logical:
         match = _RESPONSE_FILE_WRITE.match(text.strip())
         if match:
             written[match.group(1)] = match.group(2)
+    joined = "\n".join(text for _, text in logical)
+    selftest_rules = selftest_object_rules(joined)
+    variables = _make_variables(joined) if selftest_rules else {}
     result: list[tuple[int, str]] = []
     for number, text in logical:
-        words = [written[name] for name in _RESPONSE_FILE_REF.findall(text) if name in written]
+        operands = text.split()
+        references = (_RESPONSE_FILE_REF.fullmatch(operand) for operand in operands)
+        words = [written[match[1]] for match in references if match is not None and match[1] in written]
+        words += [_expanded(rule.inputs, variables) for rule in selftest_rules if rule.response_file in operands]
         result.append((number, " ".join([text, *words])))
     return result
 
@@ -907,7 +919,7 @@ class FlightRecorderLinkDependencyTests(unittest.TestCase):
         self.assertIn('#include "recomp.h"', mpeg)
         self.assertIn('#include "flight_recorder.h"', recomp)
         self.assertIn("override CFLAGS += -DSR_FLIGHT_RECORDER_LINKED", makefile)
-        self.assertRegex(recorder, r"(?m)^int g_sr_watch_enabled;")
+        self.assertRegex(recorder, r"(?m)^int g_sr_watch_enabled_(storage);")
         self.assertRegex(recorder, r"(?m)^void sr_watch_store\s*\(")
 
         media_links = [
@@ -1006,16 +1018,21 @@ def _hle_link_supplies_h264_backends(link: str, makefile: str) -> bool:
     return True
 
 
-def _hle_link_h264_offenders(makefile: str) -> list[str]:
-    """Find Makefile link commands that compile HLE without its PSMF backends."""
+def _hle_links(makefile: str) -> list[tuple[int, str]]:
+    """(line, statement) for each Makefile link command that links a runtime HLE source."""
     logical = _with_response_file_inputs(_logical_lines(makefile))
     variables = _make_variables(makefile)
-    hle_links = [
+    return [
         (number, text)
         for number, text in logical
         if _is_link_statement(text)
         and any(source in _expanded(text, variables) for source in hle_sources.RUNTIME_HLE_SOURCES)
     ]
+
+
+def _hle_link_h264_offenders(makefile: str) -> list[str]:
+    """Find Makefile link commands that compile HLE without its PSMF backends."""
+    hle_links = _hle_links(makefile)
     if not hle_links:
         return ["Makefile has no link command containing a runtime HLE source"]
     return [
@@ -1030,6 +1047,22 @@ class HlePsmfPlayerBackendLinkDependencyTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.makefile = read_makefile(ROOT)
+
+    def test_response_file_inputs_require_the_complete_operand(self) -> None:
+        response = "@$(HLE_TITLE_SELFTEST_OBJ_DIR)/link.rsp"
+        logical = _logical_lines(self.makefile)
+        [(number, link)] = [
+            (number, text) for number, text in logical
+            if _is_link_statement(text) and "$(HLE_TITLE_SELFTEST_EXE)" in text
+        ]
+        self.assertIn(response, link.split())
+        edited = link.replace(response, response + ".bak")
+        statements = [(n, edited if n == number else text) for n, text in logical]
+        self.assertEqual(dict(_with_response_file_inputs(statements))[number], edited)
+
+        writer = "$(file >$(BUILD_DIR)/objects.rsp,src/rt/audio_resample.o)"
+        other_link = "$(CC) -o output @$(BUILD_DIR)/objects.rsp.bak"
+        self.assertEqual(_with_response_file_inputs([(1, writer), (2, other_link)])[1], (2, other_link))
 
     def test_runtime_sources_keep_both_h264_backends(self) -> None:
         sources = _rt_runtime_sources(self.makefile)
@@ -1056,10 +1089,14 @@ class HlePsmfPlayerBackendLinkDependencyTests(unittest.TestCase):
     def test_guard_rejects_direct_and_filtered_out_backend_regressions(self) -> None:
         """The source guard catches both selftest link shapes that #616 repaired."""
         direct_pattern = "src/rt/h264_mf.c src/rt/h264_null.c"
-        self.assertEqual(self.makefile.count(direct_pattern), 3)
+        # The two production-HLE selftests spell the pair once, in the input list they share, and
+        # link it through their response files (#4169), so count the links that name it.
+        direct_links = [number for number, text in _hle_links(self.makefile) if direct_pattern in text]
+        self.assertEqual(len(direct_links), 3)
         direct_regression = self.makefile.replace(direct_pattern, "")
         direct_offenders = _hle_link_h264_offenders(direct_regression)
-        self.assertEqual(len(direct_offenders), 3, "all three direct HLE links must be guarded")
+        self.assertEqual([int(offender.split(":")[1]) for offender in direct_offenders], direct_links,
+                         "all three direct HLE links must be guarded")
 
         filter_pattern = "$(BUILD_DIR)/psmf_producer.o,$(RT_OBJS)"
         self.assertEqual(self.makefile.count(filter_pattern), 1)
@@ -1137,9 +1174,11 @@ class PortableCoreSourceSetTests(unittest.TestCase):
     rides on the same set.  This test pins the set exactly: dropping (or
     silently reordering) an entry fails here, so no file can lose its Linux
     compile coverage without a deliberate, reviewed edit to this expectation.
-    It also keeps the documented exclusions honest: sched.c, the gpu_sdl3vk
-    backend and the *_selftest mains are deliberately NOT in the set (SDL3 or
-    Vulkan host dependencies; selftest mains, not library objects).
+    It also keeps the documented exclusions honest: the gpu_sdl3vk backend and
+    the *_selftest mains are deliberately NOT in the set (SDL3 or Vulkan host
+    dependencies; selftest mains, not library objects). sched.c is in it: the set
+    is the runtime's no-SDL3 configuration, and the scheduler builds there without
+    SDL3 (#3734; PortableCoreSdl3AuditTests).
     """
 
     EXPECTED_PORTABLE_SRCS = (
@@ -1166,6 +1205,7 @@ class PortableCoreSourceSetTests(unittest.TestCase):
         "src/rt/ge.c",
         "src/rt/h264_null.c",
         "src/rt/sr_coro.c",
+        "src/rt/sched.c",
     )
 
     def test_portable_core_srcs_is_pinned(self):
@@ -1176,6 +1216,106 @@ class PortableCoreSourceSetTests(unittest.TestCase):
         self.assertIsNotNone(match, "PORTABLE_CORE_SRCS missing from the Makefile")
         entries = tuple(match.group(1).replace("\\\n", " ").split())
         self.assertEqual(entries, self.EXPECTED_PORTABLE_SRCS)
+
+
+class PortableCoreSdl3AuditTests(unittest.TestCase):
+    """The no-SDL3 objects reach no SDL3 header, whether or not this host has SDL3 (#3734).
+
+    The portable-core objects are the runtime's no-SDL3 configuration. Compiling them on a host
+    with SDL3 installed passed while sched.c included SDL3 unconditionally, because the compiler
+    found SDL3 in its default include path; every build on a host without SDL3 then stopped at
+    sched.c. portable-core-objects now first runs portable-core-sdl3-audit, which has the
+    preprocessor list every header each source reaches, found or not (-M -MG). These cases run
+    the real Makefile, so they say the same on the hosted Python shards (no SDL3) and on a
+    developer machine that has it."""
+
+    def setUp(self) -> None:
+        self.make = shutil.which("mingw32-make") or shutil.which("make")
+        if not shutil.which("gcc"):
+            self.skipTest("TOOLCHAIN_MISSING: gcc is required")
+        if not self.make:
+            self.skipTest("GNU Make is required")
+        if os.name == "nt" and not shutil.which("sh"):
+            self.skipTest("the audit recipe needs a POSIX sh on PATH (docs/SETUP.md, PATH order)")
+        self.build_root = _scratch_build_root(self, "portable-core-sdl3")
+
+    def _audit(self, *assignments: str) -> subprocess.CompletedProcess:
+        return _run_scratch_make(
+            cast(str, self.make), "CC=gcc", "GAME_NAME=probe", *assignments,
+            "portable-core-sdl3-audit",
+            build_root=self.build_root, log_dir=self.build_root.parent / "logs",
+        )
+
+    def test_the_no_sdl3_sources_reach_no_sdl3_header(self) -> None:
+        self.assertRegex(read_makefile(ROOT),
+                         r"(?m)^portable-core-objects: portable-core-sdl3-audit \$\(PORTABLE_CORE_OBJS\)$")
+        proc = self._audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        count = len(PortableCoreSourceSetTests.EXPECTED_PORTABLE_SRCS)
+        self.assertIn(f"portable-core-sdl3-audit: PASS: {count} no-SDL3 sources reach no SDL3 header",
+                      proc.stdout)
+
+    def test_an_sdl3_include_fails_by_name_and_a_guarded_one_does_not(self) -> None:
+        sources = self.build_root.parent / "sources"
+        sources.mkdir(parents=True)
+        reaches = sources / "reaches_sdl3.c"
+        reaches.write_text("#include <SDL3/SDL_timer.h>\nint reaches_sdl3;\n", encoding="ascii")
+        guarded = sources / "guarded_sdl3.c"
+        guarded.write_text("#ifdef SR_SDL3VK\n#include <SDL3/SDL_timer.h>\n#endif\n"
+                           "int guarded_sdl3;\n", encoding="ascii")
+        proc = self._audit(f"PORTABLE_CORE_SDL3_AUDIT_SRCS={guarded.as_posix()} {reaches.as_posix()}")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("portable-core-sdl3-audit: FAIL: these no-SDL3 sources reach an SDL3 header: "
+                      f"{reaches.as_posix()}\n", proc.stderr)
+        self.assertNotIn(guarded.as_posix(), proc.stderr)
+        self.assertNotIn("fatal error", proc.stderr, "the audit must not depend on SDL3 being absent")
+
+        proc = self._audit(f"PORTABLE_CORE_SDL3_AUDIT_SRCS={guarded.as_posix()}")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_a_test_for_installed_sdl3_fails_by_name_on_every_host(self) -> None:
+        # Second reading of #3769: a source that includes SDL3 only where
+        # `__has_include(<SDL3/...>)` finds it reaches no SDL3 header on a host without SDL3
+        # and one on a host with it, so -M -MG alone answers differently on the two. The audit
+        # names it on both, here in the source and in a header the source includes.
+        sources = self.build_root.parent / "sources"
+        sources.mkdir(parents=True)
+        probe = ("#if defined(__has_include)\n#if __has_include(<SDL3/SDL_timer.h>)\n"
+                 "#include <SDL3/SDL_timer.h>\n#endif\n#endif\n")
+        direct = sources / "probes_sdl3.c"
+        direct.write_text(probe + "int probes_sdl3;\n", encoding="ascii")
+        (sources / "probes_sdl3.h").write_text(probe, encoding="ascii")
+        indirect = sources / "includes_a_probe.c"
+        indirect.write_text('#include "probes_sdl3.h"\nint includes_a_probe;\n', encoding="ascii")
+        # Review of b4dc24520: on a host with SDL3 the two probes above take their #include, so
+        # -M -MG names them even without the `__has_include` rule. A source that only tests for
+        # SDL3 and never includes it reaches no SDL3 header on any host: only that rule names it.
+        tests_only = sources / "tests_for_sdl3.c"
+        tests_only.write_text("#if defined(__has_include)\n#if __has_include(<SDL3/SDL.h>)\n"
+                              "#define TESTS_FOR_SDL3_FOUND 1\n#endif\n#endif\n"
+                              "int tests_for_sdl3;\n", encoding="ascii")
+        proc = self._audit("PORTABLE_CORE_SDL3_AUDIT_SRCS="
+                           f"{direct.as_posix()} {indirect.as_posix()} {tests_only.as_posix()}")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("portable-core-sdl3-audit: FAIL: these no-SDL3 sources reach an SDL3 header: "
+                      f"{direct.as_posix()} {indirect.as_posix()} {tests_only.as_posix()}\n",
+                      proc.stderr)
+
+    def test_the_3ds_build_takes_its_clock_and_threads_from_sdl3(self) -> None:
+        # Review of b4dc24520 (M4): the 3DS Lite build compiles SDL3 for the 3DS, so sched.c's
+        # SCHED_HOST_SDL3 must hold for __3DS__ as for SR_SDL3VK. No hosted leg builds lite-3ds,
+        # so the preprocessor answers here: the headers sched.c reaches under each definition.
+        def sdl3_headers(*defines: str) -> set[str]:
+            proc = subprocess.run(
+                ["gcc", "-std=c11", "-Isrc/rt", "-Isrc/core", *defines, "-M", "-MG", "src/rt/sched.c"],
+                cwd=ROOT, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return {word.split("SDL3/", 1)[1] for word in proc.stdout.split() if "SDL3/" in word}
+
+        wanted = {"SDL_mutex.h", "SDL_thread.h", "SDL_timer.h", "SDL_video.h"}
+        self.assertLessEqual(wanted, sdl3_headers("-D__3DS__"), "the 3DS build lost SCHED_HOST_SDL3")
+        self.assertLessEqual(wanted, sdl3_headers("-DSR_SDL3VK"))
+        self.assertEqual(sdl3_headers(), set(), "the no-SDL3 configuration reaches SDL3")
 
 
 class PortableCoreProfileTests(unittest.TestCase):
@@ -1263,6 +1403,28 @@ class BuildIdentityTests(unittest.TestCase):
                          if re.match(rf"^\S*/{exe}(\.exe)?:(?!=)", line)]
                 self.assertTrue(any("/.player-identity-0123456-1700000000" in line for line in rules),
                                 f"{exe} does not relink when the commit or date it embeds changes")
+
+    def test_a_commit_only_change_relinks_the_player_once(self) -> None:
+        # Stand in for the two files left by a link. Ask for the real player goal:
+        # requesting the missing stamp directly hides Make's .SECONDARY behavior.
+        self.build_root.mkdir(parents=True, exist_ok=True)
+        player = self.build_root / "nakagawa_player"
+        stamp = self.build_root / ".player-identity-aaaaaaa-1700000000"
+        stamp.touch()
+        player.touch()
+
+        def link_planned(commit: str) -> bool:
+            proc = _run_scratch_make(
+                cast(str, self.make), "-n", "-o", "player-vulkan-check", "-o", "sdl3-check",
+                "GAME_NAME=probe", f"PLAYER_EXE={player.as_posix()}", "SOURCE_DATE_EPOCH=1700000000",
+                f"SR_SOURCE_COMMIT={commit}", "player",
+                build_root=self.build_root, log_dir=self.build_root.parent / "logs",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return f"@{self.build_root.as_posix()}/player-link.rsp" in proc.stdout
+
+        self.assertFalse(link_planned("aaaaaaa1"), "the unchanged player would relink")
+        self.assertTrue(link_planned("bbbbbbb2"), "the player would still report aaaaaaa")
 
     def test_the_identity_stamp_replaces_the_previous_one(self) -> None:
         for commit in ("aaaaaaa1", "bbbbbbb2"):
@@ -1971,14 +2133,18 @@ class GuestInputTransportTests(unittest.TestCase):
         VER_OUTPUT,                          # cmd.exe ran `ver`
         "is not recognized as an internal",  # cmd.exe tried to resolve a fragment
     )
-    # POSIX shells (dash, bash, sh) report an attempted `ver` execution on a line
-    # ending in `ver: not found` or `ver: command not found`. Under `&`, two
-    # background shells share stderr, so `/bin/sh: 1: ` can interleave onto an
-    # earlier line and leave `ver: not found` at column 0. Requiring line start,
-    # `:`, or horizontal whitespace before `ver:` rejects lookalikes such as
-    # `server: not found` and echoed path fragments such as `split&ver: not found`.
+    # POSIX shells (dash, bash, sh) report an attempted `ver` execution as
+    # `ver: not found` or `ver: command not found`. Under `&`, the background `ver`
+    # shell and the foreground `tail.elf` one share stderr, and dash writes an
+    # error's `/bin/sh: 1: ` prefix, its message and its newline separately, so the
+    # two errors interleave at those writes: `ver: not found` can land at column 0,
+    # right after the other shell's `not found` with no newline between, or before
+    # the other shell's prefix on its own line. Requiring line start, `:`,
+    # horizontal whitespace or another error's `not found` before `ver:` rejects
+    # lookalikes such as `server: not found` and echoed path fragments such as
+    # `split&ver: not found`; what follows it may be the other shell's output.
     POSIX_VER_NOT_FOUND_RE = re.compile(
-        r"(?:^|[: \t])(ver: (?:command )?not found)[ \t\r]*$",
+        r"(?:^|[: \t]|not found)(ver: (?:command )?not found)",
         re.MULTILINE,
     )
 
@@ -1997,6 +2163,13 @@ class GuestInputTransportTests(unittest.TestCase):
         positives = (
             ("interleaved_dash", "/bin/sh: 1: /bin/sh: 1: tail.elf: not found\nver: not found\n"),
             ("interleaved_bash", "bash: line 1: bash: line 1: tail.elf: command not found\nver: command not found\n"),
+            # The other shell's newline written after `ver`'s message, as a loaded
+            # host produced on 2026-12-02 (dash 0.5.12).
+            ("glued_after_dash", "/bin/sh: 1: /bin/sh: 1: tail.elf: not foundver: not found\n"),
+            ("glued_after_bash",
+             "bash: line 1: bash: line 1: tail.elf: command not foundver: command not found\n"),
+            ("glued_before_dash", "/bin/sh: 1: /bin/sh: 1: ver: not foundtail.elf: not found\n\n"),
+            ("prefix_after_dash", "/bin/sh: 1: ver: not found/bin/sh: 1: \ntail.elf: not found\n"),
             ("normal_dash", "/bin/sh: 1: ver: not found\n"),
             ("bash_command_not_found", "bash: line 1: ver: command not found\n"),
             ("windows_ver_output", "Microsoft Windows [Version 10.0.26100.1]\n"),
@@ -2020,6 +2193,8 @@ class GuestInputTransportTests(unittest.TestCase):
             ("word_ending_in_ver_bash", "bash: line 1: server: command not found\n"),
             ("amp_attached_ver_not_found", "split&ver: not found\n"),
             ("path_attached_ver_not_found", "build/dir/ver: not found\n"),
+            ("word_ending_in_ver_after_not_found", "/bin/sh: 1: tail.elf: not foundserver: not found\n"),
+            ("amp_attached_after_not_found", "/bin/sh: 1: tail.elf: not foundsplit&ver: not found\n"),
         )
         for label, sample in negatives:
             with self.subTest(kind="negative", case=label):
@@ -4527,8 +4702,22 @@ def _bound_names(target: ast.AST) -> list[str]:
     return []
 
 
-def _assignments(scope: ast.AST) -> list[tuple[list[str], ast.AST]]:
-    """(bound names, value) for every assignment and for-loop binding in ``scope``."""
+#: The bindings of one AST node, kept for the length of one scan (#4167). The checkout scan
+#: asks for the same scope's bindings several times (each class's fixed point, then each
+#: function, then the scan itself); a tree is never changed while it is scanned.
+_Bindings = dict[ast.AST, list[tuple[list[str], ast.AST]]]
+
+
+def _assignments(scope: ast.AST, memo: _Bindings | None = None) -> list[tuple[list[str], ast.AST]]:
+    """(bound names, value) for every assignment and for-loop binding in ``scope``.
+
+    ``memo``, when given, holds the result for each scope already read in the same tree.
+    """
+    if memo is not None:
+        known = memo.get(scope)
+        if known is None:
+            known = memo[scope] = _assignments(scope)
+        return known
     bindings: list[tuple[list[str], ast.AST]] = []
     for node in ast.walk(scope):
         if isinstance(node, ast.Assign):
@@ -4718,7 +4907,8 @@ def _argv_extensions(scope: ast.AST, name: str) -> list[ast.expr]:
     return added
 
 
-def _checkout_scopes(tree: ast.Module) -> list[tuple[ast.AST, set[str]]]:
+def _checkout_scopes(tree: ast.Module, memo: _Bindings | None = None
+                     ) -> list[tuple[ast.AST, set[str]]]:
     """Each function and module-level statement, with the names anchored to the checkout there.
 
     A path is *checkout-anchored* when it is computed from `__file__` (the usual
@@ -4726,11 +4916,13 @@ def _checkout_scopes(tree: ast.Module) -> list[tuple[ast.AST, set[str]]]:
     from it (`ROOT`, `TOOLS`, `ROOT / "build"` ...), or from a local or `self`/`cls`
     attribute bound to such a value.
     """
+    if memo is None:
+        memo = {}
     module_level = [node for node in tree.body if not isinstance(
         node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
     module_bindings: list[tuple[list[str], ast.AST]] = []
     for node in module_level:
-        module_bindings.extend(_assignments(node))
+        module_bindings.extend(_assignments(node, memo))
     anchored_module = _propagate(module_bindings, {"__file__"})
 
     # Attributes a class binds from anchored values in any of its methods. Each
@@ -4742,7 +4934,7 @@ def _checkout_scopes(tree: ast.Module) -> list[tuple[ast.AST, set[str]]]:
         while True:
             found = set(attrs)
             for method in methods:
-                found |= {name for name in _propagate(_assignments(method), anchored_module | attrs)
+                found |= {name for name in _propagate(_assignments(method, memo), anchored_module | attrs)
                           if name.startswith("@")}
             if found == attrs:
                 break
@@ -4765,7 +4957,7 @@ def _checkout_scopes(tree: ast.Module) -> list[tuple[ast.AST, set[str]]]:
         owner_class = owner.get(fn)
         if owner_class is not None:
             anchored |= class_attrs[owner_class]
-        scopes.append((fn, _propagate(_assignments(fn), anchored)))
+        scopes.append((fn, _propagate(_assignments(fn, memo), anchored)))
     scopes.extend((node, anchored_module) for node in module_level)
     return scopes
 
@@ -4862,10 +5054,12 @@ def _scan_for_checkout_damage(source: str, label: str) -> list[str]:
         elif all(is_anchored(e) for e in relocations):
             report(node, f"runs Make for {goals} with BUILD_ROOT inside the repository checkout")
 
+    memo: _Bindings = {}
     module_bindings = [binding for node in tree.body if not isinstance(
-        node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) for binding in _assignments(node)]
-    for scope, anchored in _checkout_scopes(tree):
-        subtrees = _subtree_names(module_bindings + _assignments(scope), anchored)
+        node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        for binding in _assignments(node, memo)]
+    for scope, anchored in _checkout_scopes(tree, memo):
+        subtrees = _subtree_names(module_bindings + _assignments(scope, memo), anchored)
         def is_anchored(expr: ast.AST, anchored: set[str] = anchored) -> bool:
             return _is_anchored(expr, anchored)
 
@@ -5116,6 +5310,31 @@ class CheckoutDeletionGuardTests(unittest.TestCase):
             [7, 8, 9, 10, 15],
             "\n".join(findings),
         )
+
+    def test_each_scan_reads_its_own_source_bindings(self) -> None:
+        """The bindings kept during one scan (#4167) never answer for another source.
+
+        The two sources differ only in what `self.target` is bound to, on the same line, so
+        bindings carried over from the first scan would hide the second's deletion.
+        """
+        template = (
+            "import shutil\nimport tempfile\nfrom pathlib import Path\n"
+            "ROOT = Path(__file__).resolve().parent\n\n\n"
+            "class Case:\n"
+            "    def setUp(self):\n"
+            "        self.target = {value}\n\n"
+            "    def test_cleanup(self):\n"
+            "        target = self.target\n"
+            "        shutil.rmtree(target)\n"
+        )
+        scratch = template.format(value="Path(tempfile.mkdtemp())")
+        checkout = template.format(value="ROOT / 'build'")
+        for _round in range(2):
+            self.assertEqual(_scan_for_checkout_damage(scratch, "scratch.py"), [])
+            findings = _scan_for_checkout_damage(checkout, "checkout.py")
+            self.assertEqual(len(findings), 1, findings)
+            self.assertIn("checkout.py:13: deletes a path inside the repository checkout: target",
+                          findings[0])
 
     def test_scan_reports_each_destructive_shape(self) -> None:
         source = textwrap.dedent('''

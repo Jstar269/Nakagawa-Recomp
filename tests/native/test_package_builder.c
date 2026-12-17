@@ -432,18 +432,31 @@ static void route_pause_ms(int ms) {
  * interpreter and the CLI through the player's own lookups, start the build
  * through the player's own session, and report the state the UI would show.
  * Nothing here is stubbed -- nk_cli.py build-package runs the production
- * analysis, codegen and compile. */
+ * analysis, codegen and compile. A release zip's prereqs/ beside install_root
+ * outranks PATH and is refused by name when damaged, as in
+ * player_app_start_package_build (#3458). */
 static int run_build_package_route(const char *install_root,
                                    const char *user_data_root,
                                    const char *disc_id,
                                    const char *log_dir) {
+    char cli_path[NK_MAX_PATH];
+    bool have_cli = package_builder_find_cli(install_root, cli_path, sizeof(cli_path));
+    PackageBundledTools bundled;
+    PackageBundleStatus bundle = have_cli ?
+        package_builder_resolve_bundled_tools(install_root, cli_path, &bundled) : PACKAGE_BUNDLE_ABSENT;
+    if (bundle == PACKAGE_BUNDLE_INVALID) {
+        printf("PACKAGE_BUILD_ROUTE status=FAIL reason=bundle-invalid\n");
+        printf("PACKAGE_BUILD_ROUTE boundary=%s\n", bundled.error);
+        return 2;
+    }
     char python_path[NK_MAX_PATH];
-    if (!package_builder_find_python(python_path, sizeof(python_path))) {
+    if (bundle == PACKAGE_BUNDLE_VALID) {
+        snprintf(python_path, sizeof(python_path), "%s", bundled.python_path);
+    } else if (!package_builder_find_python(python_path, sizeof(python_path))) {
         printf("PACKAGE_BUILD_ROUTE status=FAIL reason=python-not-found\n");
         return 2;
     }
-    char cli_path[NK_MAX_PATH];
-    if (!package_builder_find_cli(install_root, cli_path, sizeof(cli_path))) {
+    if (!have_cli) {
         printf("PACKAGE_BUILD_ROUTE status=FAIL reason=cli-not-found\n");
         return 2;
     }
@@ -452,6 +465,10 @@ static int run_build_package_route(const char *install_root,
 
     PackageBuildSession session;
     package_builder_init_session(&session, disc_id, "Player Package Route");
+    if (bundle == PACKAGE_BUNDLE_VALID) {
+        snprintf(session.prerequisites_root, sizeof(session.prerequisites_root), "%s", bundled.root);
+        printf("PACKAGE_BUILD_ROUTE bundle=%s\n", bundled.root);
+    }
     if (package_builder_start(&session, python_path, cli_path, user_data_root, log_dir) != NK_OK) {
         printf("PACKAGE_BUILD_ROUTE status=FAIL reason=spawn-failed\n");
         printf("PACKAGE_BUILD_ROUTE boundary=%s\n", session.failure_boundary);
@@ -749,6 +766,15 @@ static int run_python_probe_stub(int argc, char *argv[]) {
         "import sys, sysconfig; sys.exit(sys.implementation.name != 'cpython' or "
         "sysconfig.get_platform().startswith('mingw') or "
         "not ((3, 14) <= sys.version_info[:2] <= (3, 15)))";
+    /* Every start is written down when asked, so a case can prove that an interpreter
+     * outside the release's own folders was never started, not even for the probe. */
+    const char *record = getenv("NAKAGAWA_TEST_PYTHON_STUB_RECORD");
+    if (record && record[0]) {
+        FILE *log = nk_fopen_utf8(record, "ab");
+        if (!log) return 96;
+        fprintf(log, "%s\n", argv[0]);
+        fclose(log);
+    }
     if (argc != 3 || strcmp(argv[1], "-c") != 0) return 97;
     bool is_315_probe = strcmp(argv[2], probe_315) == 0;
     if (!is_315_probe && strcmp(argv[2], probe_314_or_315) != 0) return 97;
@@ -1026,11 +1052,17 @@ static void toolchain_path_touch(const char *dir, const char *name) {
 }
 
 /* Spawn the build exactly as BUILD PACKAGE does, with this executable standing in
- * for python, and return the PATH the child saw (the child mode is in main). */
-static void toolchain_path_child_path(const char *data_root, const char *log_dir,
-                                      char *out, size_t out_size) {
+ * for python, and return the child's log (the child mode is in main). A non-empty
+ * prerequisites_root is the verified release bundle the player found. */
+static const char *toolchain_child_log(const char *prerequisites_root, const char *data_root,
+                                       const char *log_dir) {
     PackageBuildSession session;
     package_builder_init_session(&session, "TEST80010", "Synthetic Toolchain Path Fixture");
+    if (prerequisites_root) {
+        int n = snprintf(session.prerequisites_root, sizeof(session.prerequisites_root), "%s",
+                         prerequisites_root);
+        assert(n >= 0 && (size_t)n < sizeof(session.prerequisites_root));
+    }
     assert(package_builder_start(&session, s_self_executable, "--print-child-path", data_root,
                                  log_dir) == NK_OK);
     uint64_t deadline = route_now_ms() + 30000u;
@@ -1045,13 +1077,53 @@ static void toolchain_path_child_path(const char *data_root, const char *log_dir
     size_t got = fread(text, 1, sizeof(text) - 1, log);
     fclose(log);
     text[got] = '\0';
-    const char *mark = strstr(text, "CHILD_PATH=");
+    return text;
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+/* The [build] NOTE line the player shows: the build view reads the session's output
+ * lines through package_builder_get_output_line (player_ui_nk.c). Empty when there is
+ * no note; otherwise the last note line, copied out before the session goes away. */
+static const char *toolchain_child_note(const char *data_root, const char *log_dir) {
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80010", "Synthetic Toolchain Path Fixture");
+    assert(package_builder_start(&session, s_self_executable, "--print-child-path", data_root,
+                                 log_dir) == NK_OK);
+    uint64_t deadline = route_now_ms() + 30000u;
+    while (session.is_building && route_now_ms() < deadline) {
+        package_builder_poll(&session, route_now_ms());
+        if (session.is_building) route_pause_ms(10);
+    }
+    assert(!session.is_building);
+    static char note[PACKAGE_BUILD_LINE_LEN];
+    note[0] = '\0';
+    for (int i = 0; i < session.output_line_count; i++) {
+        const char *line = package_builder_get_output_line(&session, i);
+        if (strstr(line, "[build] NOTE:") != NULL) {
+            snprintf(note, sizeof(note), "%s", line);
+        }
+    }
+    return note;
+}
+#endif
+
+/* The value after `marker` on its line of a child log. */
+static void toolchain_child_value(const char *text, const char *marker, char *out,
+                                  size_t out_size) {
+    const char *mark = strstr(text, marker);
     assert(mark != NULL);
-    mark += strlen("CHILD_PATH=");
+    mark += strlen(marker);
     size_t len = strcspn(mark, "\r\n");
     assert(len < out_size);
     memcpy(out, mark, len);
     out[len] = '\0';
+}
+
+/* The PATH the build child saw. */
+static void toolchain_path_child_path(const char *data_root, const char *log_dir,
+                                      char *out, size_t out_size) {
+    toolchain_child_value(toolchain_child_log(NULL, data_root, log_dir), "CHILD_PATH=", out,
+                          out_size);
 }
 
 static void test_build_path_leads_with_ucrt64(void) {
@@ -1188,6 +1260,119 @@ static void test_build_path_leads_with_ucrt64(void) {
 
     nk_tb_set_env("PATH", saved_path);
     free(saved_path);
+}
+
+/* Check both the compiler selection and SDK in the same spawned child. A NULL
+ * pin means the developer's environment must pass through unchanged. */
+static void check_build_vulkan(const char *bundle, const char *data_root, const char *log_dir,
+                               const char *bin, const char *pin, const char *sdk) {
+    const char *inherited = sdk ? sdk : "(unset)";
+    nk_tb_set_env("VULKAN_SDK", sdk);
+    nk_tb_set_env("VK_SDK_PATH", sdk);
+    const char *log = toolchain_child_log(bundle, data_root, log_dir);
+    char value[NK_MAX_PATH * 4];
+    toolchain_child_value(log, "CHILD_PATH=", value, sizeof(value));
+    assert(strncmp(value, bin, strlen(bin)) == 0);
+    assert(value[strlen(bin)] == nk_platform_path_list_separator());
+    toolchain_child_value(log, "CHILD_VULKAN_SDK=", value, sizeof(value));
+    printf("[PACKAGE_BUILDER_VULKAN] child VULKAN_SDK=%s\n", value);
+    assert(strcmp(value, pin ? pin : inherited) == 0);
+    toolchain_child_value(log, "CHILD_VK_SDK_PATH=", value, sizeof(value));
+    assert(strcmp(value, pin ? "(unset)" : inherited) == 0);
+    assert(sdk ? getenv("VULKAN_SDK") && strcmp(getenv("VULKAN_SDK"), sdk) == 0
+               : getenv("VULKAN_SDK") == NULL);
+    assert(sdk ? getenv("VK_SDK_PATH") && strcmp(getenv("VK_SDK_PATH"), sdk) == 0
+               : getenv("VK_SDK_PATH") == NULL);
+}
+
+static void test_build_vulkan_selection(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest 7c: Vulkan follows the selected build tools "
+           "(#4199, #4205)\n");
+    const char sep = nk_platform_path_separator();
+    char root[200];
+    int root_len = snprintf(root, sizeof(root), "%s%cvulkan-pin", native_test_get_root(), sep);
+    assert(root_len > 0 && (size_t)root_len < sizeof(root));
+
+    /* The release bundle (prereqs/ beside bin/) with its UCRT64 toolchain, and an
+       installed Vulkan SDK the way the LunarG installer leaves one: a versioned folder
+       named by VULKAN_SDK and VK_SDK_PATH. */
+    char bundle[NK_MAX_PATH / 2], bundle_prefix[NK_MAX_PATH], bundle_bin[NK_MAX_PATH + 8];
+    char sdk[NK_MAX_PATH / 2], sdk_include[NK_MAX_PATH], sdk_lib[NK_MAX_PATH];
+    char data_root[NK_MAX_PATH / 2], log_dir[NK_MAX_PATH];
+    snprintf(bundle, sizeof(bundle), "%s%cprereqs", root, sep);
+    snprintf(bundle_prefix, sizeof(bundle_prefix), "%s%cmsys64%cucrt64", bundle, sep, sep);
+    snprintf(bundle_bin, sizeof(bundle_bin), "%s%cbin", bundle_prefix, sep);
+    snprintf(sdk, sizeof(sdk), "%s%cVulkanSDK%c1.4.999.0", root, sep, sep);
+    snprintf(sdk_include, sizeof(sdk_include), "%s%cInclude%cvulkan", sdk, sep, sep);
+    snprintf(sdk_lib, sizeof(sdk_lib), "%s%cLib", sdk, sep);
+    snprintf(data_root, sizeof(data_root), "%s%cdata", root, sep);
+    snprintf(log_dir, sizeof(log_dir), "%s%clogs", root, sep);
+    toolchain_path_touch(bundle_bin, "gcc.exe");
+    toolchain_path_touch(sdk_include, "vulkan.h");
+    toolchain_path_touch(sdk_lib, "vulkan-1.lib");
+    assert(nk_platform_mkdir_p(data_root));
+
+    char *saved_vulkan = copy_env_value("VULKAN_SDK");
+    char *saved_vk_path = copy_env_value("VK_SDK_PATH");
+    char *saved_path = copy_env_value("PATH");
+    char dev_bin[NK_MAX_PATH], dev_headers[NK_MAX_PATH];
+    snprintf(dev_bin, sizeof(dev_bin), "%s%cdev%cucrt64%cbin", root, sep, sep, sep);
+    snprintf(dev_headers, sizeof(dev_headers), "%s%cdev%cucrt64%cinclude%cSDL3",
+             root, sep, sep, sep, sep);
+    toolchain_path_touch(dev_bin, "gcc.exe");
+    toolchain_path_touch(dev_headers, "SDL.h");
+    nk_tb_set_env("PATH", dev_bin);
+
+    /* With no download, or one missing gcc, a checkout still uses the developer's SDK. */
+    char prefix[NK_MAX_PATH], bin[NK_MAX_PATH + 8];
+    snprintf(prefix, sizeof(prefix), "%s%cprerequisites%cmsys64%cucrt64", data_root, sep, sep, sep);
+    snprintf(bin, sizeof(bin), "%s%cbin", prefix, sep);
+    check_build_vulkan(NULL, data_root, log_dir, dev_bin, NULL, sdk);
+    toolchain_path_touch(bin, "mingw32-make.exe");
+    check_build_vulkan(NULL, data_root, log_dir, dev_bin, NULL, sdk);
+    check_build_vulkan(NULL, data_root, log_dir, dev_bin, NULL, NULL);
+
+    /* The bundle still wins over the download. Only Windows pins the download. */
+    toolchain_path_touch(bin, "gcc.exe");
+    check_build_vulkan(bundle, data_root, log_dir, bundle_bin, bundle_prefix, sdk);
+    check_build_vulkan(bundle, data_root, log_dir, bundle_bin, bundle_prefix, NULL);
+#if defined(_WIN32) || defined(_WIN64)
+    const char *pin = prefix;
+#else
+    const char *pin = NULL;
+#endif
+    check_build_vulkan(NULL, data_root, log_dir, bin, pin, sdk);
+    check_build_vulkan(NULL, data_root, log_dir, bin, pin, NULL);
+#if defined(_WIN32) || defined(_WIN64)
+    /* #4205: a download path with the PATH separator cannot be one PATH entry.
+       It is not selected; the developer's gcc and both inherited SDK variables stay. */
+    char semi_data_root[NK_MAX_PATH / 2], semi_prefix[NK_MAX_PATH], semi_bin[NK_MAX_PATH + 8];
+    snprintf(semi_data_root, sizeof(semi_data_root), "%s%csemi;colon%cdata", root, sep, sep);
+    snprintf(semi_prefix, sizeof(semi_prefix), "%s%cprerequisites%cmsys64%cucrt64",
+             semi_data_root, sep, sep, sep);
+    snprintf(semi_bin, sizeof(semi_bin), "%s%cbin", semi_prefix, sep);
+    toolchain_path_touch(semi_bin, "gcc.exe");
+    assert(nk_platform_mkdir_p(semi_data_root));
+    check_build_vulkan(NULL, semi_data_root, log_dir, dev_bin, NULL, sdk);
+    check_build_vulkan(NULL, semi_data_root, log_dir, dev_bin, NULL, NULL);
+    /* #4205: the fallback note the build view shows (the session's output lines, read
+       through package_builder_get_output_line as player_ui_nk.c does). It names the
+       cause and says how to make the downloaded tools usable again. */
+    const char *note = toolchain_child_note(semi_data_root, log_dir);
+    assert(strstr(note, "[build] NOTE: the data folder's path contains ';'") != NULL);
+    assert(strstr(note, "using the developer's tools") != NULL);
+    assert(strstr(note, "To use the download again, move the data folder to a path "
+                        "without ';' (or use portable mode), then build again.") != NULL);
+#endif
+    assert(strcmp(getenv("PATH"), dev_bin) == 0);
+    restore_env_value("PATH", saved_path);
+    free(saved_path);
+
+    restore_env_value("VULKAN_SDK", saved_vulkan);
+    restore_env_value("VK_SDK_PATH", saved_vk_path);
+    free(saved_vulkan);
+    free(saved_vk_path);
+    assert(native_test_remove_tree(root));
 }
 
 static void test_pinned_prerequisite_manifest(void) {
@@ -1456,7 +1641,14 @@ static const char *const kBundleFiles[] = {
     "msys64/ucrt64/bin/gcc" BUNDLE_TEST_EXE,
     "msys64/ucrt64/bin/mingw32-make" BUNDLE_TEST_EXE,
     "notices/mingw-w64-ucrt-x86_64-gcc/COPYING",
+    /* The Vulkan headers and loader import library a title compiles and links
+       against (#4199): the last two entries, which bundle_fixture_create_without
+       can leave out of the tree and its inventory. */
+    "msys64/ucrt64/include/vulkan/vulkan.h",
+    "msys64/ucrt64/lib/libvulkan-1.dll.a",
 };
+#define BUNDLE_TEST_VULKAN_HEADER 4
+#define BUNDLE_TEST_VULKAN_IMPORT_LIB 5
 
 typedef struct {
     char root[NATIVE_TEST_PATH_MAX];
@@ -1535,8 +1727,10 @@ static void bundle_write_record(const BundleFixture *fx, const BundleRecordOptio
 }
 
 /* <root>/<tag>/{bin, source/tools/nk_cli.py, source/assets/prereq_manifest.json,
-   prereqs/...}: the release layout with a two-artifact pinned set. */
-static void bundle_fixture_create(BundleFixture *fx, const char *tag) {
+   prereqs/...}: the release layout with a two-artifact pinned set. `omitted` names
+   one kBundleFiles entry (or -1 for none) that is neither written nor listed in the
+   inventory: a consistent bundle that simply lacks the file. */
+static void bundle_fixture_create_without(BundleFixture *fx, const char *tag, int omitted) {
     memset(fx, 0, sizeof(*fx));
     char sep = nk_platform_path_separator();
     int n = snprintf(fx->root, sizeof(fx->root), "%s%c%s", native_test_get_root(), sep, tag);
@@ -1567,8 +1761,17 @@ static void bundle_fixture_create(BundleFixture *fx, const char *tag) {
     bundle_test_write(fx->prereqs, kBundleFiles[1], "synthetic gcc\n");
     bundle_test_write(fx->prereqs, kBundleFiles[2], "synthetic make\n");
     bundle_test_write(fx->prereqs, kBundleFiles[3], "synthetic licence text\n");
+    if (omitted != BUNDLE_TEST_VULKAN_HEADER) {
+        bundle_test_write(fx->prereqs, kBundleFiles[BUNDLE_TEST_VULKAN_HEADER],
+                          "/* synthetic vulkan.h */\n");
+    }
+    if (omitted != BUNDLE_TEST_VULKAN_IMPORT_LIB) {
+        bundle_test_write(fx->prereqs, kBundleFiles[BUNDLE_TEST_VULKAN_IMPORT_LIB],
+                          "synthetic import library\n");
+    }
     FILE *inventory = bundle_test_open(fx->prereqs, "bundle-inventory.txt", "wb");
     for (size_t i = 0; i < sizeof(kBundleFiles) / sizeof(kBundleFiles[0]); i++) {
+        if ((int)i == omitted) continue;
         char path[NATIVE_TEST_PATH_MAX];
         bundle_test_path(path, sizeof(path), fx->prereqs, kBundleFiles[i]);
         int64_t size = nk_platform_get_file_size(path);
@@ -1580,6 +1783,10 @@ static void bundle_fixture_create(BundleFixture *fx, const char *tag) {
     assert(fclose(inventory) == 0);
     BundleRecordOptions defaults = { 0 };
     bundle_write_record(fx, &defaults);
+}
+
+static void bundle_fixture_create(BundleFixture *fx, const char *tag) {
+    bundle_fixture_create_without(fx, tag, -1);
 }
 
 static void assert_bundle_refused(const BundleFixture *fx, const char *case_name,
@@ -1724,12 +1931,23 @@ static void test_bundled_prerequisites(void) {
     FILE *inventory = bundle_test_open(fx.prereqs, "bundle-inventory.txt", "ab");
     fprintf(inventory, "%s 15 msys64/../../outside.txt\n", kBundleOtherSha);
     assert(fclose(inventory) == 0);
-    assert_bundle_refused(&fx, "inventory-escape", "malformed: line 5");
+    assert_bundle_refused(&fx, "inventory-escape", "malformed: line 7");
 
     bundle_fixture_create(&fx, "bundle-release");
     native_test_set_env("NAKAGAWA_TEST_PYTHON_STUB_MODE", "wrong-version");
     assert_bundle_refused(&fx, "python-probe", "CPython 3.15 is missing or did not run");
     native_test_set_env("NAKAGAWA_TEST_PYTHON_STUB_MODE", "cpython-315");
+
+    /* A bundle whose record and inventory agree but that carries no Vulkan headers or
+       loader import library is refused by name (#4199): the title build compiles and
+       links only against the bundle's, so the build never starts without them. */
+    bundle_fixture_create_without(&fx, "bundle-release", BUNDLE_TEST_VULKAN_HEADER);
+    assert_bundle_refused(&fx, "vulkan-header",
+                          "the bundled Vulkan headers are missing: msys64/ucrt64/include/vulkan/vulkan.h");
+    bundle_fixture_create_without(&fx, "bundle-release", BUNDLE_TEST_VULKAN_IMPORT_LIB);
+    assert_bundle_refused(&fx, "vulkan-import-library",
+                          "the bundled Vulkan loader import library is missing: "
+                          "msys64/ucrt64/lib/libvulkan-1.dll.a");
 
 #if defined(__ANDROID__)
 restore:
@@ -1744,6 +1962,151 @@ restore:
     free(saved_isolation);
     free(saved_mode);
 }
+
+#if !defined(__ANDROID__)
+#if defined(_WIN32) || defined(_WIN64)
+#define OWN_PYTHON_PLANTED_NAME "python.exe"
+#define OWN_PYTHON_TOOL_NAME "python"
+#define own_python_chdir _chdir
+#define own_python_getcwd(buffer, size) _getcwd(buffer, (int)(size))
+#else
+#define OWN_PYTHON_PLANTED_NAME "python3"
+#define OWN_PYTHON_TOOL_NAME "python3"
+#define own_python_chdir chdir
+#define own_python_getcwd getcwd
+#endif
+
+/* How many starts the probe stub wrote to record whose program path contains needle
+   (every start for NULL); 0 when nothing was started. */
+static int own_python_starts(const char *record, const char *needle) {
+    FILE *file = nk_fopen_utf8(record, "rb");
+    if (!file) return 0;
+    char line[NATIVE_TEST_PATH_MAX + 16];
+    int count = 0;
+    while (fgets(line, sizeof(line), file)) {
+        if (!needle || strstr(line, needle)) count++;
+    }
+    fclose(file);
+    return count;
+}
+
+static void own_python_case(const char *case_name, const char *install_root,
+                            const char *data_root, const char *record,
+                            const char *expected_relative) {
+    char found[NK_MAX_PATH];
+    char expected[NK_MAX_PATH];
+    (void)nk_remove_utf8(record);
+    bool ok = package_builder_find_python_in_root(install_root, data_root, found, sizeof(found));
+    printf("[PACKAGE_BUILDER_OWN_PYTHON] case=%s found=%s path=%s outside_starts=%d\n", case_name,
+           ok ? "true" : "false", ok ? found : "", own_python_starts(record, "outside"));
+    fflush(stdout);
+    if (expected_relative) {
+        assert(ok);
+        assert(nk_platform_absolute_path(expected_relative, expected, sizeof(expected)));
+        assert(strcmp(found, expected) == 0);
+    } else {
+        assert(!ok);
+        assert(found[0] == '\0');
+    }
+}
+
+/* #3749: a Windows release install starts only the Python it came with (prereqs/) or the
+   one it downloaded into its own data folder. A runnable 3.15 planted outside them, named
+   by PYTHON and on PATH, is never started, not even for the version probe, and with no
+   Python of its own the lookup says none. A source checkout keeps the developer search,
+   and no host follows a relative PATH entry into the working directory. */
+static void test_release_install_runs_only_its_own_python(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a release install starts only its own Python (#3749)\n");
+    char *saved_path = copy_env_value("PATH");
+    char *saved_python = copy_env_value("PYTHON");
+    char *saved_isolation = copy_env_value("NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON");
+    char *saved_mode = copy_env_value("NAKAGAWA_TEST_PYTHON_STUB_MODE");
+    char *saved_record = copy_env_value("NAKAGAWA_TEST_PYTHON_STUB_RECORD");
+
+    BundleFixture fx;
+    bundle_fixture_create(&fx, "release-own-python");
+    char outside[NATIVE_TEST_PATH_MAX];
+    char planted[NATIVE_TEST_PATH_MAX];
+    char record[NATIVE_TEST_PATH_MAX];
+    char data_root[NATIVE_TEST_PATH_MAX];
+    char checkout[NATIVE_TEST_PATH_MAX];
+    char found[NK_MAX_PATH];
+    bundle_test_path(outside, sizeof(outside), fx.root, "outside");
+    assert(nk_platform_mkdir_p(outside));
+    bundle_test_path(planted, sizeof(planted), outside, OWN_PYTHON_PLANTED_NAME);
+    copy_self_executable(planted);
+    bundle_test_path(record, sizeof(record), fx.root, "python-starts.txt");
+    bundle_test_path(data_root, sizeof(data_root), fx.root, "user");
+    assert(nk_platform_mkdir_p(data_root));
+    /* A checkout's player runs from <checkout>/build, with no source/ beside it. */
+    bundle_test_path(checkout, sizeof(checkout), fx.root, "checkout/build");
+    assert(nk_platform_mkdir_p(checkout));
+
+    native_test_set_env("PATH", outside);
+    native_test_set_env("PYTHON", planted);
+    native_test_set_env("NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON", NULL);
+    native_test_set_env("NAKAGAWA_TEST_PYTHON_STUB_MODE", "cpython-315");
+    native_test_set_env("NAKAGAWA_TEST_PYTHON_STUB_RECORD", record);
+
+    /* The planted interpreter is a usable one: a checkout's search finds and probes it. */
+    assert(!package_builder_release_install(checkout));
+    own_python_case("checkout-keeps-the-search", checkout, data_root, record, planted);
+    assert(own_python_starts(record, "outside") >= 1);
+
+#if defined(_WIN32) || defined(_WIN64)
+    char own[NATIVE_TEST_PATH_MAX];
+    assert(package_builder_release_install(fx.install_root));
+    /* 1. The release's own prereqs/python, the one Report a problem never tried before. */
+    bundle_test_path(own, sizeof(own), fx.prereqs, kBundleFiles[0]);
+    own_python_case("release-own-prereqs", fx.install_root, data_root, record, own);
+    assert(own_python_starts(record, "outside") == 0);
+    /* 2. Without it, the pinned Python downloaded into the player's own data folder. */
+    assert(nk_remove_utf8(own) == 0);
+    bundle_test_path(own, sizeof(own), data_root, "prerequisites/python/python.exe");
+    fclose(bundle_test_open(data_root, "prerequisites/python/python.exe", "wb"));
+    copy_self_executable(own);
+    own_python_case("release-own-download", fx.install_root, data_root, record, own);
+    assert(own_python_starts(record, "outside") == 0);
+    /* 3. Neither: no Python, and nothing outside was started. */
+    assert(nk_remove_utf8(own) == 0);
+    own_python_case("release-no-own-python", fx.install_root, data_root, record, NULL);
+    assert(own_python_starts(record, NULL) == 0);
+#else
+    /* No build-tools download exists off Windows: the build uses the system's Python by
+       design, so a release layout keeps the search. */
+    assert(!package_builder_release_install(fx.install_root));
+#endif
+
+    /* A relative PATH entry names a folder under the working directory: never followed,
+       for Python or for a tool, while the same folder written absolutely is. */
+    char saved_cwd[NATIVE_TEST_PATH_MAX];
+    assert(own_python_getcwd(saved_cwd, sizeof(saved_cwd)) != NULL);
+    assert(own_python_chdir(fx.root) == 0);
+    native_test_set_env("PATH", "outside");
+    native_test_set_env("PYTHON", NULL);
+    native_test_set_env("NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON", "1");
+    own_python_case("relative-path-entry", checkout, data_root, record, NULL);
+    assert(own_python_starts(record, NULL) == 0);
+    assert(!package_builder_find_tool(OWN_PYTHON_TOOL_NAME, found, sizeof(found)));
+    native_test_set_env("PATH", outside);
+    own_python_case("absolute-path-entry", checkout, data_root, record, planted);
+    assert(package_builder_find_tool(OWN_PYTHON_TOOL_NAME, found, sizeof(found)));
+    assert(own_python_chdir(saved_cwd) == 0);
+
+    native_test_set_env("NAKAGAWA_TEST_PYTHON_STUB_RECORD", NULL);
+    assert(native_test_remove_tree(fx.root));
+    restore_env_value("PATH", saved_path);
+    restore_env_value("PYTHON", saved_python);
+    restore_env_value("NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON", saved_isolation);
+    restore_env_value("NAKAGAWA_TEST_PYTHON_STUB_MODE", saved_mode);
+    restore_env_value("NAKAGAWA_TEST_PYTHON_STUB_RECORD", saved_record);
+    free(saved_path);
+    free(saved_python);
+    free(saved_isolation);
+    free(saved_mode);
+    free(saved_record);
+}
+#endif
 
 /* #3480: a per-user install made before #3457 wrote installed.json without the
  * "package" object on MSYS2 (.pkg.tar.*) artifacts. Those artifacts must count
@@ -1846,7 +2209,8 @@ static void test_prereq_package_record_required(void) {
 
 /* The build child for test_build_speed_reaches_the_child: this binary, started by
  * package_builder_start in place of Python with argv[1] "--build-speed-probe" in place of
- * nk_cli.py. It writes the --build-speed it was given to <progress file>.speed and
+ * nk_cli.py. It writes the arguments nk_cli.py would get, one a line, to
+ * <progress file>.args, and the --build-speed it was given to <progress file>.speed, and
  * stays, that file still open, until <progress file>.release appears, so the parent can
  * read the priority it runs at. The file is complete only once the child exits, so the
  * parent reads it after that, never while the child runs. */
@@ -1858,9 +2222,19 @@ static int run_build_speed_probe(int argc, char *argv[]) {
         if (strcmp(argv[i], "--progress-json") == 0) progress = argv[i + 1];
     }
     if (!speed || !progress) return 2;
-    char path[NK_MAX_PATH];
-    snprintf(path, sizeof(path), "%s.speed", progress);
+    char path[NK_MAX_PATH + 16];
+    snprintf(path, sizeof(path), "%s.args", progress);
     FILE *f = fopen(path, "wb");
+    if (!f) return 3;
+    for (int i = 2; i < argc; ++i) {
+        if (fputs(argv[i], f) == EOF || fputc('\n', f) == EOF) {
+            fclose(f);
+            return 4;
+        }
+    }
+    if (fclose(f) != 0) return 4;
+    snprintf(path, sizeof(path), "%s.speed", progress);
+    f = fopen(path, "wb");
     if (!f) return 3;
     if (fputs(speed, f) == EOF) {
         fclose(f);
@@ -2160,7 +2534,95 @@ static void test_build_speed_reaches_the_child(void) {
         nk_remove_utf8(path);
         snprintf(path, sizeof(path), "%s.release", session.progress_file_path);
         nk_remove_utf8(path);
+        snprintf(path, sizeof(path), "%s.args", session.progress_file_path);
+        nk_remove_utf8(path);
     }
+}
+
+/* Runs one build of `session` with the probe child and puts the arguments nk_cli.py got,
+   one a line, in args. */
+static void run_probe_build(PackageBuildSession *session, const char *self,
+                            const char *user_data_root, const char *log_dir,
+                            char *args, size_t args_size) {
+    char path[NK_MAX_PATH + 16];
+    assert(package_builder_start(session, self, "--build-speed-probe", user_data_root,
+                                 log_dir) == NK_OK);
+    snprintf(path, sizeof(path), "%s.release", session->progress_file_path);
+    {
+        FILE *f = fopen(path, "wb");
+        assert(f != NULL);
+        fclose(f);
+    }
+    uint64_t deadline = route_now_ms() + 30000u;
+    while (session->is_building && route_now_ms() < deadline) {
+        package_builder_poll(session, route_now_ms());
+        if (session->is_building) route_pause_ms(10);
+    }
+    assert(!session->is_building);
+    assert(session->exit_code == 0);
+    snprintf(path, sizeof(path), "%s.args", session->progress_file_path);
+    {
+        FILE *f = fopen(path, "rb");
+        assert(f != NULL);
+        size_t n = fread(args, 1, args_size - 1u, f);
+        args[n] = '\0';
+        fclose(f);
+    }
+    static const char *const suffixes[] = {"", ".speed", ".release", ".args"};
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); ++i) {
+        snprintf(path, sizeof(path), "%s%s", session->progress_file_path, suffixes[i]);
+        nk_remove_utf8(path);
+    }
+}
+
+/* Build for Android (#3956): a session that names the Nakagawa APK runs nk_cli.py with
+ * --target android --android-apk <apk>, asks for no enhancement package even when the entry
+ * has one, and logs to its own build_<disc>_android.log. A PC build's command line is the one
+ * it was before, argument for argument. Failing before: the session had no APK to name, and
+ * the command line carried --experimental-60hz and no target. */
+static void test_android_export_reaches_the_child(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a build for Android names its target and APK\n");
+    char self[NK_MAX_PATH];
+    char log_dir[NK_MAX_PATH];
+    char user_data_root[NK_MAX_PATH];
+    char apk[NK_MAX_PATH];
+    char args[4096];
+    char expected[4096];
+    const char *root = native_test_get_root();
+    const char sep = nk_platform_path_separator();
+    assert(s_self_executable && s_self_executable[0]);
+    assert(nk_platform_absolute_path(s_self_executable, self, sizeof(self)));
+    assert(root && root[0]);
+    snprintf(log_dir, sizeof(log_dir), "%s%candroid-export-logs", root, sep);
+    snprintf(user_data_root, sizeof(user_data_root), "%s%candroid-export-data", root, sep);
+    snprintf(apk, sizeof(apk), "%s%cSynthetic Nakagawa%cnakagawa-android-arm64.apk", root,
+             sep, sep);
+
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80008", "Android Export Probe");
+    session.build_speed = PACKAGE_BUILD_SPEED_BALANCED;
+    run_probe_build(&session, self, user_data_root, log_dir, args, sizeof(args));
+    snprintf(expected, sizeof(expected),
+             "build-package\nTEST80008\n--build-speed\nbalanced\n--progress-json\n"
+             "%s%cbuild_TEST80008_progress.jsonl\n--log-file\n%s%cbuild_TEST80008.log\n"
+             "--user-data-root\n%s\n",
+             log_dir, sep, log_dir, sep, user_data_root);
+    assert(strcmp(args, expected) == 0);
+
+    package_builder_init_session(&session, "TEST80008", "Android Export Probe");
+    session.build_speed = PACKAGE_BUILD_SPEED_BALANCED;
+    snprintf(session.enhancement_package_id, sizeof(session.enhancement_package_id), "%s",
+             "test80008-60hz");
+    snprintf(session.android_apk_path, sizeof(session.android_apk_path), "%s", apk);
+    run_probe_build(&session, self, user_data_root, log_dir, args, sizeof(args));
+    snprintf(expected, sizeof(expected),
+             "build-package\nTEST80008\n--build-speed\nbalanced\n--progress-json\n"
+             "%s%cbuild_TEST80008_android_progress.jsonl\n--log-file\n"
+             "%s%cbuild_TEST80008_android.log\n--user-data-root\n%s\n"
+             "--target\nandroid\n--android-apk\n%s\n",
+             log_dir, sep, log_dir, sep, user_data_root, apk);
+    assert(strcmp(args, expected) == 0);
+    assert(strstr(args, "--experimental-60hz") == NULL && strstr(args, "--ace-cull") == NULL);
 }
 
 static bool session_output_has(const PackageBuildSession *session, const char *needle) {
@@ -2436,7 +2898,12 @@ int main(int argc, char *argv[]) {
     if (argc >= 3 && strcmp(argv[1], "--print-child-path") == 0 &&
         strcmp(argv[2], "build-package") == 0) {
         const char *child_path = getenv("PATH");
+        const char *child_vulkan = getenv("VULKAN_SDK");
+        const char *child_vk_path = getenv("VK_SDK_PATH");
         printf("CHILD_PATH=%s\n", child_path ? child_path : "");
+        /* test_build_vulkan_selection (#4199, #4205). */
+        printf("CHILD_VULKAN_SDK=%s\n", child_vulkan ? child_vulkan : "(unset)");
+        printf("CHILD_VK_SDK_PATH=%s\n", child_vk_path ? child_vk_path : "(unset)");
         fflush(stdout);
         return 0;
     }
@@ -2476,6 +2943,7 @@ int main(int argc, char *argv[]) {
     test_bootstrap_start_refuses_a_running_worker();
 #endif
     test_build_speed_reaches_the_child();
+    test_android_export_reaches_the_child();
     test_output_line_circular_buffer();
     test_python_candidate_validation();
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
@@ -2490,10 +2958,17 @@ int main(int argc, char *argv[]) {
     test_cli_search_order_and_guidance();
     test_toolchain_preflight();
     test_build_path_leads_with_ucrt64();
+    test_build_vulkan_selection();
     test_pinned_prerequisite_manifest();
     test_remove_downloaded_tools_preserves_other_app_data();
     test_clear_shared_library_cache_keeps_other_caches();
     test_bundled_prerequisites();
+#if !defined(__ANDROID__)
+    test_release_install_runs_only_its_own_python();
+#else
+    puts("[PACKAGE_BUILDER_TEST] SKIP release-install Python search (#3749): Android runs only "
+         "the app's own libnk_python.so, which the Python probe cases above cover");
+#endif
     test_prereq_package_record_required();
 #if defined(_WIN32) || defined(_WIN64)
     test_native_download_verification();

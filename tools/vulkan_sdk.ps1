@@ -9,8 +9,8 @@
 .DESCRIPTION
     A usable SDK is identified by the files required by the native build, not
     by a directory name alone. Discovery is deliberately ordered: an explicit
-    manager argument, VULKAN_SDK, then the newest numerically named usable
-    installation below C:\VulkanSDK.
+    manager argument, VULKAN_SDK, the newest numerically named usable
+    installation below C:\VulkanSDK, then the MSYS2 UCRT64 packages.
 #>
 
 function Test-UsableVulkanSdk {
@@ -50,6 +50,39 @@ function Test-UsableVulkanSdk {
     return [bool]($header -and $library)
 }
 
+function Get-DefaultUcrt64Prefix {
+    # The same prefixes, in the same order, as default_ucrt64_prefixes in
+    # tools/vulkan_sdk.py: a bin folder of a prefix named ucrt64 already on PATH,
+    # then MSYS_PATH (the prefix or its bin), then the default MSYS2 install.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param()
+
+    $prefixes = [System.Collections.Generic.List[string]]::new()
+    if (-not $IsWindows) {
+        return , $prefixes.ToArray()
+    }
+    foreach ($entry in @("$env:Path".Split([IO.Path]::PathSeparator))) {
+        $folder = $entry.Trim().Trim('"').TrimEnd('\', '/')
+        if ([string]::IsNullOrWhiteSpace($folder)) { continue }
+        $parent = [IO.Path]::GetDirectoryName($folder)
+        if ([IO.Path]::GetFileName($folder) -ieq "bin" -and $parent -and
+                [IO.Path]::GetFileName($parent) -ieq "ucrt64") {
+            $prefixes.Add($parent)
+        }
+    }
+    $msysPath = "$env:MSYS_PATH".Trim().TrimEnd('\', '/')
+    if (-not [string]::IsNullOrWhiteSpace($msysPath)) {
+        if ([IO.Path]::GetFileName($msysPath) -ieq "bin") {
+            $prefixes.Add([IO.Path]::GetDirectoryName($msysPath))
+        } else {
+            $prefixes.Add($msysPath)
+        }
+    }
+    $prefixes.Add("C:\msys64\ucrt64")
+    return , $prefixes.ToArray()
+}
+
 function Resolve-VulkanSdk {
     [CmdletBinding()]
     param(
@@ -59,7 +92,11 @@ function Resolve-VulkanSdk {
         [AllowEmptyString()]
         [string]$EnvironmentPath = "",
 
-        [string]$InstallRoot = "C:\VulkanSDK"
+        [string]$InstallRoot = "C:\VulkanSDK",
+
+        # The MSYS2 UCRT64 prefixes tried last; Get-DefaultUcrt64Prefix when not given.
+        [AllowEmptyCollection()]
+        [string[]]$Ucrt64Prefix
     )
 
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
@@ -112,5 +149,16 @@ function Resolve-VulkanSdk {
         }
     }
 
-    throw "No usable Vulkan SDK found. Pass -VulkanSdk <path> or set VULKAN_SDK to a current SDK containing Include\vulkan\vulkan.h and Lib\vulkan-1.lib."
+    # The project's own Windows setup installs the loader and its headers as MSYS2
+    # UCRT64 packages, which are a usable SDK without a separate Vulkan SDK install.
+    if (-not $PSBoundParameters.ContainsKey('Ucrt64Prefix')) {
+        $Ucrt64Prefix = Get-DefaultUcrt64Prefix
+    }
+    foreach ($prefix in @($Ucrt64Prefix)) {
+        if (Test-UsableVulkanSdk -Path $prefix) {
+            return (Resolve-Path -LiteralPath $prefix -ErrorAction Stop).Path
+        }
+    }
+
+    throw "No usable Vulkan SDK found. Pass -VulkanSdk <path>, set VULKAN_SDK to a current SDK containing Include\vulkan\vulkan.h and Lib\vulkan-1.lib, or install the MSYS2 UCRT64 vulkan-headers and vulkan-loader packages."
 }

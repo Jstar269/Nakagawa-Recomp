@@ -140,7 +140,8 @@ class TestThirdPartyComponentInventory(unittest.TestCase):
     def test_old_mit_grant_is_recorded_as_mit_modern_variant(self) -> None:
         """The 'without written agreement' grant (HarfBuzz's COPYING) is SPDX MIT-Modern-Variant, not MIT.
 
-        HarfBuzz's record also ships src/ms-use/COPYING, an MIT grant, so its expression names both.
+        HarfBuzz's record also ships src/ms-use/COPYING, an MIT grant, so its expression names both. A
+        library with HarfBuzz built in (libSDL3_ttf.so.0, #306) names it among its other components.
         """
         for key, record in self.records.items():
             for entry in record.get("license_texts", []):
@@ -148,7 +149,10 @@ class TestThirdPartyComponentInventory(unittest.TestCase):
                 if "without written agreement and without license or royalty fees" not in text:
                     continue
                 with self.subTest(component=key, text=entry["file"]):
-                    self.assertEqual(record["spdx_id"], "MIT-Modern-Variant AND MIT")
+                    if key == "native.dlls.libharfbuzz-0.dll":
+                        self.assertEqual(record["spdx_id"], "MIT-Modern-Variant AND MIT")
+                    else:
+                        self.assertIn("MIT-Modern-Variant", re.findall(r"[A-Za-z0-9.+-]+", record["spdx_id"]))
 
     def test_harfbuzz_records_the_subdirectory_licence_of_its_compiled_tables(self) -> None:
         """HarfBuzz's COPYING defers to subdirectory COPYING files; the one whose inputs are compiled in ships.
@@ -355,6 +359,25 @@ class TestThirdPartyComponentInventory(unittest.TestCase):
             if host_dll in copied:
                 self.fail(f"{host_dll} is declared both host-resolved and copied into a package")
 
+    def test_linux_library_records_name_the_commits_the_linux_build_pins(self) -> None:
+        """#306: a Linux shared library has no pacman version, so its record names the commit the hosted
+        Linux build compiles; moving that pin without the record (and its licence review) fails here."""
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        for key, variable in (("libsdl3.so.0", "SDL3_COMMIT"), ("libsdl3_ttf.so.0", "SDL3_TTF_COMMIT")):
+            with self.subTest(library=key):
+                record = self.data["native"]["dlls"][key]
+                pins = set(re.findall(rf"\b{variable}=([0-9a-f]{{40}})\b", workflow))
+                self.assertEqual(pins, {record["upstream_revision"]})
+                self.assertIn(record["upstream_revision"], record["note"])
+                self.assertNotIn("pacman_package", record)
+
+    def test_linux_install_route_copies_only_recorded_libraries_and_never_a_host_one(self) -> None:
+        route = next(r for r in self.data["native"]["copy_routes"] if r["id"] == "linux-install-runtime")
+        self.assertEqual(route["copies"], ["libSDL3.so.0", "libSDL3_ttf.so.0"])
+        for name in route["copies"]:
+            with self.subTest(library=name):
+                self.assertFalse(package_notices.is_host_library(name))
+
     def test_system_dll_patterns_cover_the_measured_player_imports(self) -> None:
         """Every DLL the measured player imports is either a system library or recorded."""
         recorded = package_notices.known_runtime_dlls()
@@ -435,6 +458,7 @@ class TestRuntimeLinkedComponents(unittest.TestCase):
         self.assertIn("src/rt/minimp3", names)
 
     def test_every_vendored_runtime_directory_has_a_linked_component(self) -> None:
+        self.assertTrue(self.reached, "no vendored runtime directories were discovered")
         for directory, sources in sorted(self.reached.items()):
             with self.subTest(directory=directory.relative_to(ROOT).as_posix(), reached_from=sources[0]):
                 self.assertTrue(self._records_for(directory), f"no linked component names {directory}")
@@ -591,7 +615,9 @@ class TestEveryUpstreamComponentHasARecord(unittest.TestCase):
 
     def test_every_vendored_directory_has_a_record(self) -> None:
         """Each PROVENANCE.md manifest naming an upstream has a record: a licence text in it, or source_paths into it."""
-        for directory in _vendored_directories():
+        directories = _vendored_directories()
+        self.assertTrue(directories, "no vendored provenance manifests were discovered")
+        for directory in directories:
             relative = directory.relative_to(ROOT).as_posix()
             with self.subTest(directory=relative):
                 self.assertTrue(
@@ -602,8 +628,10 @@ class TestEveryUpstreamComponentHasARecord(unittest.TestCase):
 
     def test_every_source_has_a_record_for_its_licence_and_its_upstream(self) -> None:
         """No file carries a licence other than the project's, or a derivation, that no record names."""
+        sources = _tracked_source_files()
+        self.assertTrue(sources, "no tracked source files were discovered")
         findings: list[str] = []
-        for path in _tracked_source_files():
+        for path in sources:
             relative = path.relative_to(ROOT).as_posix()
             lines = _header(path)
             findings += self.spdx_findings(self.records, relative, lines)

@@ -54,7 +54,9 @@ cited section has the rest of the rule.
 - Everything the two limits above name stays in a private workspace, where an authorized task's own agent may collect
   and examine it. Sending it anywhere else, an AI service included, is disclosure (Section 3). Curated presentation
   media are the one exception (Section 5).
-- **No firmware** and no firmware decryption; decrypting the user's own game locally is allowed (Section 5).
+- **No firmware in the project** (Section 5). Nothing ships, commits, packages, uploads or downloads PSP firmware or
+  anything decrypted or generated from it. Decrypting the user's own game locally is allowed, and so is decrypting and
+  running the user's own firmware locally, as PPSSPP 2.0 does.
 - **No hidden failures or deliberate crashes** (Section 6): no loop caps, sleeps, forced returns, fake success, latch
   hacks, arbitrary state writes, invented assets or VFS aliases that hide missing behavior. No host crash to signal a
   gap either. A modeled PSP error returned to the guest and reported visibly is not one.
@@ -122,8 +124,9 @@ swaps, cables) are the person's, never simulated or assumed. The device writes a
   changes and nothing more. A refresh after merging `main` is its own commit.
 - Never hand-edit `PUBLIC_EXPORT.json`, `assets/public_provenance_ledger.json` or `assets/public_source_profile.json`.
   Preserve SPDX, copyright, upstream and third-party notices.
-- Every AI-assisted commit, an agent's included, ends with one `Assisted-by: <tool> (<model>)` line per tool, never
-  `Co-Authored-By:` ([form](docs/AI_USAGE.md#disclosing-ai-help-in-commits)).
+- Every AI-assisted commit, an agent's included, ends with one `Assisted-by:` line per tool, never
+  `Co-Authored-By:`: `Assisted-by: <tool> (<model>)` when the tool reports its model, the tool name alone otherwise
+  ([form](docs/AI_USAGE.md#disclosing-ai-help-in-commits)).
 - Write implementation from specifications, public references and project-owned measurements. Never copy or
   line-by-line translate upstream source, except a GPL-3.0-or-later compatible import. Before vendoring or adapting
   one, read [Importing compatible source](CONTRIBUTING.md#importing-compatible-source). Incompatible licences stay out.
@@ -151,16 +154,33 @@ a path, or changing a byte-identical import, read
   Nakagawa, up to about 60 seconds with the game's sound. Each is checked for personal data and notes that the game
   belongs to its publisher, no game data is in the repository, and users need their own copy. Raw captures stay
   private.
-- **Decryption and firmware**, as in PPSSPP. A user's own game is decrypted locally into the private per-title folder
-  and stays there. Key literals live only in `src/core/nk_psp_builtin_keys.c`. Console-bound values (fuse ID,
+- **Decryption and firmware**, as PPSSPP 2.0 does. A user's own game is decrypted locally into the private per-title
+  folder and stays there. Key literals live only in `src/core/nk_psp_builtin_keys.c`. Console-bound values (fuse ID,
   secure-install ID, licence files) come only from the user and are never committed.
-- The project ships no firmware or firmware-only key and never decrypts firmware, even privately. The boundary refuses
-  system software before any decryption step. It carries no key for the kernel, VSH, updater, Media Engine or
-  system-menu tags it refuses. A library module that the boundary reads from the game disc image's `PSP_GAME/USRDIR` is
-  the game's.
-- A user's plain `flash0` files (such as fonts) stay local, never committed, packaged or uploaded.
-- Before changing the decryption boundary, its refusal list, its keys or how it establishes where a file came from, read
-  [Encrypted executables](docs/SETUP.md#encrypted-executables).
+- **The user's own firmware.** The line is PPSSPP 2.0's own line, and no further. For firmware the user obtains, from
+  the user's own updater file or the update folder of a game disc the user added, the project may: decrypt it locally
+  into a private per-user firmware folder, where it stays, as PPSSPP 2.0 keeps an installed firmware in a folder of its
+  own; run its modules as guest code, the firmware's own idStorage driver among them when the user's XMB starts, with
+  the code generated from them kept in the user's private build folder like a game's; carry in public source the key
+  tables of the classes PPSSPP 2.0 carries (the firmware's, and the DRM BB and DNAS keys of a game's own patches), and
+  no key PPSSPP 2.0 does not carry; read a dump that needs the user's own Fuse ID, which only the user supplies; run
+  custom-firmware modules the user supplies; and run the user's own XMB, PS1 games through the firmware's emulator, and
+  UMD video and music. An install never decrypts or runs the updater's boot-loader (IPL) entries. An install, a
+  fonts-only extraction from a disc's updater included, starts from an explicit user action (**Add firmware**).
+  Installing or extracting from a game disc automatically is a separate opt-in, documented on its own, that the
+  maintainer enables.
+- Still never: the project ships, commits, packages, uploads or sends anywhere any firmware or anything decrypted or
+  generated from it, and neither the player nor any tool downloads firmware. The boot loader (IPL) is never decrypted
+  or run. Nothing writes a real device's NAND or idStorage; the device writes of Section 3 stay forbidden. No
+  console-unique value, an idStorage leaf such as the MAC address included, comes from anyone but the user.
+- The game route's boundary refuses system software before any decryption step and uses no key for the kernel, VSH,
+  updater, Media Engine or system-menu tags it refuses; a firmware route has its own boundary in
+  [Your own firmware](docs/SETUP.md#your-own-firmware). A library module that the boundary reads from the game disc
+  image's `PSP_GAME/USRDIR` is the game's.
+- A user's `flash0` files, plain or decrypted, stay local, never committed, packaged or uploaded.
+- Before changing the decryption boundary, its refusal list, its keys or how it establishes where a file came from, or
+  adding a firmware route, read [Encrypted executables](docs/SETUP.md#encrypted-executables) and
+  [Your own firmware](docs/SETUP.md#your-own-firmware).
 - **Offline by default.** The player and runtime connect only through a documented opt-in feature. The reserved
   `network_mode` setting accepts only `"offline"`. Before adding a host, a first-run question or an opt-in feature, read
   and meet [the opt-in checklist](docs/SETUP.md#adding-an-opt-in-host-or-feature).
@@ -172,9 +192,10 @@ a path, or changing a byte-identical import, read
 
 - Prefer a small source-level root-cause fix with a failing-before production-path regression. The hard limits list
   what never to add instead.
-- **LLE first.** When a function's guest code exists (a module the game ships) and needs no firmware, run it instead of
-  writing a new HLE handler. HLE stays for the OS: kernel and hardware boundary, firmware modules, syscalls, device
-  access.
+- **LLE first.** When a function's guest code exists in a module the game ships, run it instead of writing a new HLE
+  handler. A module of the user's own firmware (Section 5) may run as guest code too, with the HLE kept as the fallback
+  when the user has not installed it. HLE stays for the OS: kernel and hardware boundary, syscalls, device access, and
+  firmware modules the user has not installed or the project cannot run yet.
 - Unknown NIDs and unowned dispatches stop visibly by name; no switch makes a miss permissive.
 - A modeled PSP error may return to the guest for a known operation and is reported visibly (a named note or log). That
   is not fake success and does not by itself stop the whole run. An operation that cannot safely return a known result

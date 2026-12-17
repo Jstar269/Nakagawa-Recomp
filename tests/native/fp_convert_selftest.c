@@ -4,6 +4,7 @@
 // Fixed-vector regression for the canonical scalar-FPU/VFPU conversion layer.
 // Expected words are source-owned constants, not results from another helper.
 
+#define SR_FPU_TEST_WORD_ARITHMETIC 1
 #include "fp_convert.h"
 
 #include <fenv.h>
@@ -261,6 +262,56 @@ static uint32_t apply_scalar_op(unsigned op, float a, float b, uint32_t fcr31) {
 }
 
 
+#if defined(HOST_X86)
+/* Compare the compact backend against the scoped SSE2 implementation. The
+ * Cartesian product covers both operand orders, signs, zero/infinity/NaN,
+ * subnormals and adjacent values across precision and exponent boundaries. */
+static void check_word_arithmetic(void) {
+    static const uint32_t edges[] = {
+        0, 1, 2, 0x007fffffu, 0x00800000u, 0x00800001u, 0x01000001u,
+        0x33800000u, 0x3f000000u, 0x3f7fffffu, 0x3f800000u, 0x3f800001u,
+        0x7f7fffffu, 0x7f800000u, 0x7f800001u, 0x7fc12345u,
+    };
+    const unsigned n = sizeof edges / sizeof edges[0];
+    const unsigned grid = 4 * n * n;
+    uint32_t random = 0x136705a9u;
+    unsigned checks = 0;
+    for (unsigned i = 0; i < grid + 8192; i++) {
+        uint32_t a, b;
+        if (i < grid) {
+            a = edges[i % n] | ((i / (n * n) & 1u) << 31);
+            b = edges[i / n % n] | ((i / (2 * n * n)) << 31);
+        } else {
+            random = random * 1664525u + 1013904223u;
+            a = random;
+            random = random * 1664525u + 1013904223u;
+            b = random;
+        }
+        for (unsigned setting = 0; setting < 8; setting++) {
+            uint32_t fcr = (setting & 3u) | (setting >= 4 ? SR_FCR31_FS : 0u);
+            uint32_t got[] = {
+                sr_fpu_sum_words(a, b, 0, fcr), sr_fpu_sum_words(a, b, 1, fcr),
+                sr_fpu_product_words(a, b, 0, fcr), sr_fpu_product_words(a, b, 1, fcr),
+                sr_fpu_sqrt_word(a, fcr), sr_fpu_from_s32_word(sr_u32_as_s32(a), fcr),
+            };
+            for (unsigned op = 0; op < sizeof got / sizeof got[0]; op++) {
+                uint32_t expected = op <= SR_FP_OP_SQRT
+                    ? apply_scalar_op(op, float_from_bits(a), float_from_bits(b), fcr)
+                    : sr_float_bits(sr_fpu_cvt_s_w(sr_u32_as_s32(a), fcr));
+                checks++;
+                if (got[op] != expected) {
+                    fprintf(stderr, "FAIL: compact FP op=%u fcr=%08x a=%08x b=%08x "
+                            "got=%08x expected=%08x\n", op, fcr, a, b, got[op], expected);
+                    g_failures++;
+                    return;
+                }
+            }
+        }
+    }
+    printf("fp_convert_selftest: %u compact integer results match SSE2\n", checks);
+}
+#endif
+
 int main(void) {
     static const struct {
         const char *name;
@@ -272,6 +323,9 @@ int main(void) {
         {"FE_TOWARDZERO", FE_TOWARDZERO},
     };
     const int saved_mode = fegetround();
+#if defined(HOST_X86)
+    check_word_arithmetic();
+#endif
 
     /* Host environment baseline for the native-result checks below. This is
      * deliberately NOT used as a restoration reference: unrelated non-helper

@@ -6,6 +6,32 @@
 // Pure C with no SDL or Vulkan dependency, so it builds in every runtime configuration and its
 // selftest needs no GPU. The only host service beyond files is starting FFmpeg with a pipe on
 // its standard input: CreateProcessW on Windows, posix_spawn on POSIX, never a shell.
+#ifdef __3DS__
+#include "videorec.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+/* A request receives a visible refusal. No encoder, output path or child
+ * process exists on this backend. */
+int sr_videorec_active(void) {
+    static int checked;
+    if (!checked) {
+        checked = 1;
+        const char *dir = getenv("SR_VIDEOREC_DIR");
+        if (dir && *dir)
+            fputs("LITE_VIDEOREC_UNAVAILABLE: host recording is unavailable on Nintendo 3DS\n", stderr);
+    }
+    return 0;
+}
+void sr_videorec_set_clock(int (*deterministic)(void)) {
+    (void)deterministic;
+    (void)sr_videorec_active();
+}
+int sr_videorec_finish_status(const char *run_end, int exit_status) {
+    (void)run_end; (void)exit_status;
+    return sr_videorec_active();
+}
+#else
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -1584,3 +1610,5 @@ void sr_videorec_test_reset(void) {
     s_audio_clipped = s_max_lead = 0;
 }
 #endif
+
+#endif /* __3DS__ */

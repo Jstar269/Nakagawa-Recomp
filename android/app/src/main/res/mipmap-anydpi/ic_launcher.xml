@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (C) 2026 the Nakagawa Recomp authors -->
+<!-- The app icon (android:icon). minSdk 29: every device that installs the app draws an
+     adaptive icon, so no density PNGs are needed. The background is the Windows icon's ink
+     tile colour; the monochrome layer (Android 13 themed icons) is the foreground's shape. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background>
+        <shape android:shape="rectangle">
+            <solid android:color="#FF10151C" />
+        </shape>
+    </background>
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+    <monochrome android:drawable="@drawable/ic_launcher_foreground" />
+</adaptive-icon>

@@ -141,7 +141,7 @@ final class ToolchainArchive {
         return prefix.isEmpty() ? name : prefix + "/" + name;
     }
 
-    /** The value of {@code key} in PAX records ("<length> <key>=<value>\n"), or null. */
+    /** The value of {@code key} in PAX records ({@code "<length> <key>=<value>\n"}), or null. */
     private static String paxValue(byte[] records, String key) throws IOException {
         String value = null;
         int at = 0;

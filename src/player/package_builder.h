@@ -158,6 +158,13 @@ typedef struct {
        fan translation of it), and nk_cli.py then builds only the one named.
        Empty builds the disc ID's only image. */
     char iso_path[NK_MAX_PATH];
+    /* Set by the caller before package_builder_start: the Nakagawa Android app (its APK)
+       a build for Android links (#3956, Experimental). Non-empty builds the stock package
+       for that app (--target android --android-apk), which nk_cli.py writes to
+       <user data>/exports/android/<disc_id>/ and never over the PC's own package; such a
+       build takes no enhancement package and logs to build_<disc_id>_android.log. Empty
+       builds the package for this PC. */
+    char android_apk_path[NK_MAX_PATH];
     /* Set by the caller before package_builder_start: the verified release bundle
        (#1285) whose msys64/ucrt64/bin leads the build child's PATH. Empty selects
        <user data root>/prerequisites, the per-user download. */
@@ -235,8 +242,17 @@ const char *package_builder_get_output_line(
  * PATH. Candidates must pass a bounded version probe before their paths are returned.
  * On Android the only candidate is the APK's libnk_python.so in its native library folder. */
 bool package_builder_find_python(char *out_path, size_t out_size);
-/* Prefer the installed pinned prerequisite under data_root, then use host search. */
-bool package_builder_find_python_in_root(const char *data_root,
+/* Whether the player in install_root is a Windows release install (#3749): the release
+ * layout, bin/ with source/tools/nk_cli.py beside it, as the ZIP and the installer place
+ * it. False on hosts with no build-tools download (Linux and Android use the system's or
+ * the app's own tools by design) and for a source checkout. */
+bool package_builder_release_install(const char *install_root);
+/* The Python a package build or report runs, each candidate version-probed: the release's
+ * own prereqs/python beside install_root (not on Android), then the pinned download under
+ * data_root, then, unless install_root is a release install, package_builder_find_python's
+ * developer search. A release install never starts an interpreter from PYTHON, the system
+ * MSYS2 folder or PATH, not even for the probe; false means its own Python is missing. */
+bool package_builder_find_python_in_root(const char *install_root, const char *data_root,
                                         char *out_path, size_t out_size);
 
 /* Maximum ordered tools/nk_cli.py candidates from
@@ -273,6 +289,10 @@ bool package_builder_find_tool(const char *name, char *out_path, size_t out_size
  * lookup is PATH only. */
 bool package_builder_find_tool_in_root(const char *name, const char *data_root,
                                        char *out_path, size_t out_size);
+/* Whether the per-user download has a gcc under data_root but its bin folder contains
+ * the PATH list separator (';'), so the resolver rejects it as not one PATH entry and
+ * the child cannot run it (#4205). Windows only; false elsewhere. */
+bool package_builder_downloaded_tools_in_separator_path(const char *data_root);
 
 /* Read the pinned prerequisites from assets/prereq_manifest.json adjacent to
  * the source tree containing cli_path. Only ready artifacts with an HTTPS URL,
@@ -326,8 +346,10 @@ PackageBundleStatus package_builder_check_bundled_prerequisites(
     char *error, size_t error_size);
 
 /* Check the bundle beside install_root against the manifest next to cli_path,
- * then resolve its gcc, mingw32-make and CPython 3.15 (the bounded version
- * probe). INVALID carries a PREREQUISITE_BUNDLE_INVALID message in out->error. */
+ * then resolve its gcc, mingw32-make, Vulkan header and loader import library
+ * (msys64/ucrt64/include/vulkan/vulkan.h, msys64/ucrt64/lib/libvulkan-1.dll.a) and
+ * CPython 3.15 (the bounded version probe). INVALID carries a
+ * PREREQUISITE_BUNDLE_INVALID message naming the missing file in out->error. */
 PackageBundleStatus package_builder_resolve_bundled_tools(const char *install_root,
                                                           const char *cli_path,
                                                           PackageBundledTools *out);
@@ -481,7 +503,8 @@ void package_builder_request_prerequisite_cancel(
     PackageBuildSession *session, const char *cancel_file_path);
 /* Deletes the per-user download folder, <data_root>/prerequisites. Returns false, with
  * error_code and error_message set, when data_root is missing, the path is too long, or
- * some files could not be removed. */
+ * some files could not be removed. On success error_message is empty unless only
+ * a link was removed, in which case it tells the player where the tools remain. */
 bool package_builder_remove_downloaded_tools(const char *data_root,
                                             char *error_code, size_t error_code_size,
                                             char *error_message, size_t error_message_size);
@@ -541,7 +564,10 @@ bool package_builder_compose_build_path(const char *toolchain_bin, const char *p
                                         char *out, size_t out_size);
 
 /* Start the package build as a child process with nk_platform_spawn_tool (on
- * Android only a tool in the app's native library folder can start). */
+ * Android only a tool in the app's native library folder can start). A verified
+ * release bundle (#4199) or a per-user download selected to lead PATH on Windows
+ * (#4205) sets the child's VULKAN_SDK to its own msys64/ucrt64 prefix and removes
+ * VK_SDK_PATH. Other builds inherit both unchanged. */
 NkResult package_builder_start(
     PackageBuildSession *session,
     const char *python_path,
