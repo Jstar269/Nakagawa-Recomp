@@ -211,6 +211,27 @@ static bool s_ui_test_pick_pending;
 static SDL_AtomicInt s_ui_test_cheat_db_background;
 static SDL_ThreadID s_ui_test_main_thread;
 
+/* CLIPBOARD_HEX=<bytes in hex>: what the launcher's paste reads (#4542) in place of the
+   system clipboard, so a run never reads or changes the clipboard of the person running
+   it. The bytes are any at all (a ';', a line break, a cut-off UTF-8 character), and are
+   never printed. Empty until a script sets it: then a paste finds no text. */
+static char s_ui_test_clipboard[512];
+static bool s_ui_test_clipboard_set;
+
+/* player_ui_nk.c's clipboard in a UI regression run: an SDL_malloc'd copy the caller wipes
+   and frees, as it does SDL_GetClipboardText's, or NULL while the script has set none. */
+char *player_ui_test_clipboard_text(void);
+char *player_ui_test_clipboard_text(void) {
+    return s_ui_test_clipboard_set ? SDL_strdup(s_ui_test_clipboard) : NULL;
+}
+
+static int player_ui_test_hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
 int player_ui_test_next_event(const char *script, size_t *cursor,
                                     SDL_Event *event) {
     if (!script || !cursor || !event) return -1;
@@ -302,6 +323,11 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
     if (strcmp(token, "MODAL_EXPOSE") == 0) {
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_MODAL_EXPOSE;
+        return 1;
+    }
+    if (strcmp(token, "MODAL_EXPOSE_AFTER_RIGHT") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT;
         return 1;
     }
     if (strcmp(token, "MODAL_EXPOSE_AFTER_RETURN") == 0) {
@@ -498,13 +524,35 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->type = token[5] == 'B' ? SDL_EVENT_DROP_BEGIN : SDL_EVENT_DROP_COMPLETE;
         return 1;
     }
-    if (strncmp(token, "PICK_FILE=", 10) == 0) {
+    if (strncmp(token, "PICK_FILE=", 10) == 0 || strncmp(token, "PICK_WITH_INPUT=", 16) == 0) {
         /* The file the next host picker returns (player_ui_test_answer_picker). */
-        if (!token[10] || strlen(token + 10) >= sizeof(s_ui_test_pick)) return -1;
-        snprintf(s_ui_test_pick, sizeof(s_ui_test_pick), "%s", token + 10);
+        bool with_input = token[5] == 'W';
+        const char *path = token + (with_input ? 16 : 10);
+        if (!*path || strlen(path) >= sizeof(s_ui_test_pick)) return -1;
+        snprintf(s_ui_test_pick, sizeof(s_ui_test_pick), "%s", path);
         s_ui_test_pick_count = 1;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
+        event->user.windowID = with_input ? 1u : 0u;
+        return 1;
+    }
+    if (strncmp(token, "CLIPBOARD_HEX=", 14) == 0) {
+        /* The harness's clipboard (player_ui_test_clipboard_text). A NUL byte, an odd
+           count or more than the buffer holds is a script error. */
+        const char *hex = token + 14;
+        size_t bytes = strlen(hex) / 2u;
+        if (strlen(hex) % 2u != 0u || bytes >= sizeof(s_ui_test_clipboard)) return -1;
+        for (size_t i = 0u; i < bytes; ++i) {
+            int high = player_ui_test_hex_digit(hex[2u * i]);
+            int low = player_ui_test_hex_digit(hex[2u * i + 1u]);
+            if (high < 0 || low < 0 || (high == 0 && low == 0)) return -1;
+            s_ui_test_clipboard[i] = (char)((high << 4) | low);
+        }
+        s_ui_test_clipboard[bytes] = '\0';
+        s_ui_test_clipboard_set = true;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_CLIPBOARD;
+        event->user.windowID = (Uint32)bytes;
         return 1;
     }
     if (strncmp(token, "PICK_FILES=", 11) == 0) {
@@ -593,6 +641,15 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         (void)snprintf(text, sizeof(text), "%s", token + 5);
         event->type = SDL_EVENT_TEXT_INPUT;
         event->text.text = text;
+        return 1;
+    }
+    if (strcmp(token, "KEY_CTRL_V") == 0) {
+        /* V with the left Ctrl held: paste (#4542). */
+        event->type = SDL_EVENT_KEY_DOWN;
+        event->key.key = SDLK_V;
+        event->key.scancode = SDL_SCANCODE_V;
+        event->key.mod = SDL_KMOD_LCTRL;
+        event->key.down = true;
         return 1;
     }
     if (strncmp(token, "KEY_", 4) == 0) {
@@ -1006,6 +1063,13 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
             }
             printf("\n");
         }
+        /* What the open box says of the last paste (#4542), each time it changes. */
+        static const char *last_paste;
+        const char *paste = player_ui_nk_test_paste(g_ui_test_next_ui);
+        if (paste != NULL && (last_paste == NULL || strcmp(paste, last_paste) != 0)) {
+            printf("[PLAYER_UI_TEST] paste frame=%d note=%s\n", frame_number, paste);
+        }
+        last_paste = paste;
         /* The library grid at its root, each time it changes: how many games it holds
            (the find box's matches while it is open), of how many, and the disc IDs of
            the titles the frame drew, in order (player_ui_nk_shown_titles). */
@@ -1783,15 +1847,34 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
     if (next_event > 0) {
         t->script_step++;
         if (scripted_event.type == SDL_EVENT_USER &&
-            scripted_event.user.code == PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN) {
+            (scripted_event.user.code == PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN ||
+             scripted_event.user.code == PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT)) {
             size_t cursor = 0;
-            (void)player_ui_test_next_event("KEY_RETURN", &cursor, &scripted_event);
+            const char *key = scripted_event.user.code == PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT
+                ? "KEY_RIGHT" : "KEY_RETURN";
+            (void)player_ui_test_next_event(key, &cursor, &scripted_event);
             t->modal_expose_before_render = true;
+        }
+        if (scripted_event.type == SDL_EVENT_USER &&
+            scripted_event.user.code == PLAYER_UI_TEST_ACTION_PICK_FILE && scripted_event.user.windowID) {
+            /* A worker delivers the folder in the same frame as the following physical input. */
+            s_ui_test_pick_pending = true;
+            if (player_ui_test_next_event(t->events, &t->event_cursor, &scripted_event) != 1 ||
+                scripted_event.type == SDL_EVENT_USER) {
+                fprintf(stderr, "[PLAYER_UI_TEST] PICK_WITH_INPUT needs an input event.\n");
+                t->failed = true;
+                *running = false;
+                return;
+            }
         }
         if (scripted_event.type == SDL_EVENT_USER &&
             scripted_event.user.code == PLAYER_UI_TEST_ACTION_PICK_FILE) {
             s_ui_test_pick_pending = true;
             printf("[PLAYER_UI_TEST] pick_file queued\n");
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_CLIPBOARD) {
+            /* Its length only: what it holds may stand for a password. */
+            printf("[PLAYER_UI_TEST] clipboard bytes=%u\n", scripted_event.user.windowID);
         } else if (scripted_event.type == SDL_EVENT_USER &&
             scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_PACKAGE_FAILURE) {
             g_ui_test_waiting_for_package_failure = true;
@@ -2021,20 +2104,88 @@ void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event) {
     }
 }
 
-void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window) {
+void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app) {
     if (t->modal_expose_before_render) {
-        /* The event pump delivered Return, but the regular draw has yet to consume it. */
+        /* The event pump delivered the key, but the regular draw has yet to consume it. */
         t->modal_expose_before_render = false;
         player_ui_test_push_modal_expose(window);
+        /* Navigation between the expose and the ordinary frame (#4478). */
+        const char *next = getenv("NK_UI_TEST_AFTER_EXPOSE");
+        if (next && app->active_view == VIEW_ACE_SETTINGS) {
+            if (strcmp(next, "close") == 0) {
+                player_app_close_enhanced_page(app);
+            } else {
+                for (int i = 0; i < app->game_count; i++) {
+                    if (strcmp(app->games[i].disc_id, next) != 0) continue;
+                    if (strcmp(app->enhanced_page_disc, next) == 0)
+                        player_app_close_enhanced_page(app);
+                    player_app_open_title_enhanced(app, i);
+                    break;
+                }
+            }
+        }
     }
     t->frame_started_ns = t->mode ? SDL_GetTicksNS() : 0;
     t->frame_validation_count = t->mode
         ? player_app_ui_test_validation_calls() : 0;
 }
 
+/* #4583: once an update is downloaded or installed, the text the frame drew, each line
+   of text a run joined by one space, printed when it changes: a run asserts what the
+   Updates page told the player about the data, through the real adapter. */
+static void player_ui_test_report_update_text(const PlayerApp *app) {
+    static char dump[256u * 1024u];
+    static char text[64u * 1024u];
+    static PlayerUpdatePhase last_phase = PLAYER_UPDATE_IDLE;
+    static uint64_t last_hash = 0u;
+    uint64_t hash = UINT64_C(1469598103934665603);
+    size_t used = 0u;
+    const char *line;
+    if (g_ui_test_next_ui == NULL ||
+        (app->update.phase != PLAYER_UPDATE_DOWNLOADED &&
+         app->update.phase != PLAYER_UPDATE_INSTALLED)) {
+        return;
+    }
+    (void)player_ui_nk_test_dump(g_ui_test_next_ui, dump, sizeof(dump));
+    /* nk_ui_dump: `<id> <KIND> <x> <y> <w> <h> <rgba> "<escaped text>"` per command. */
+    for (line = dump; *line != '\0';) {
+        const char *end = strchr(line, '\n');
+        const char *open;
+        const char *close;
+        if (end == NULL) end = line + strlen(line);
+        open = memchr(line, '"', (size_t)(end - line));
+        close = end;
+        while (close > line && close[-1] != '"') --close;
+        if (end - line > 14 && strncmp(line + 9, "TEXT ", 5) == 0 && open != NULL &&
+            close - 1 > open) {
+            if (used > 0u && used + 1u < sizeof(text)) text[used++] = ' ';
+            for (const char *c = open + 1; c < close - 1 && used + 1u < sizeof(text); ++c) {
+                char value = *c;
+                if (value == '\\' && c + 1 < close - 1) {
+                    ++c;
+                    value = *c == 'n' || *c == 'r' || *c == 't' ? ' ' : *c;
+                }
+                text[used++] = value;
+            }
+        }
+        line = *end == '\n' ? end + 1 : end;
+    }
+    text[used] = '\0';
+    for (size_t i = 0u; i < used; ++i) {
+        hash = (hash ^ (unsigned char)text[i]) * UINT64_C(1099511628211);
+    }
+    if (app->update.phase == last_phase && hash == last_hash) return;
+    last_phase = app->update.phase;
+    last_hash = hash;
+    printf("[PLAYER_UI_TEST] update_text phase=%s text=%s\n",
+           player_update_phase_name(app->update.phase), text);
+    fflush(stdout);
+}
+
 void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Renderer *renderer,
                               bool running, const char *invalid_disc_message) {
     if (t->mode) {
+        player_ui_test_report_update_text(app);
         t->frame++;
         uint64_t validations = player_app_ui_test_validation_calls();
         validations = validations >= t->frame_validation_count

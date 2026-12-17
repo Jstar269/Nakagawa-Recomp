@@ -611,6 +611,7 @@ shared-helpers-selftest:
 
 native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native-core-objects-core native-core-objects-player $(LIBCHDR_LIB) clay-layout-selftest nk-ui-core-selftest nk-ui-player-screens-selftest nk-ui-overlay-screens-selftest nk-ui-overlay-host-selftest nk-ui-sdlr-selftest nk-ui-vk-selftest nk-ui-focus-selftest shared-helpers-selftest
 	$(NK_REQUIRE_POSIX_SHELL)
+	@$(if $(NATIVE_CORE_NO_SDL3),echo "native-core-tests (Linux no-SDL3 subset): SKIP psmf-media-focused-selftest (SDL3 not found by build discovery)")
 	$(CC) -std=c99 -Wall -Wextra -Isrc/rt -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" -DPGF_COUNT_RANGE_STEPS \
 		src/rt/pgf_public.c tests/native/test_pgf_public.c -o $(BUILD_ROOT)/test_pgf_public$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_pgf_public$(EXE_EXT)
@@ -623,7 +624,8 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 	$(CC) $(NC_CFLAGS_CORE) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) \
 		tests/native/test_manifest_parser.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_manifest_parser$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_manifest_parser$(EXE_EXT) --check
-	$(CC) $(NC_CFLAGS_CORE) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) \
+	$(CC) $(NC_CFLAGS_CORE) -DNK_LAUNCH_TEST_SEAMS -c src/core/nk_launch.c -o $(BUILD_ROOT)/nk_launch_test_seams.o
+	$(CC) $(NC_CFLAGS_CORE) -DNK_LAUNCH_TEST_SEAMS -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(filter-out $(NC_OBJ_DIR)/core/nk_launch.o,$(NC_OBJS_CORE)) $(BUILD_ROOT)/nk_launch_test_seams.o \
 		tests/native/native_test_isolation.c tests/native/test_launch_resolution.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_launch_resolution$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_launch_resolution$(EXE_EXT); rc=$$?; \
 	if [ $$rc -eq 77 ]; then echo "SKIP test_launch_resolution (exit 77: a leg NOT_RUN on this host; each is named above)"; \

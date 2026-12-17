@@ -11,6 +11,9 @@
 #include "generated/nk_title_catalog.h"
 #include <stdbool.h>
 
+/* One newline-separated selection, from the refusal card through the retry. */
+#define NK_LAUNCH_STICK_FOLDERS_CAPACITY 1024u
+
 #define NK_LAUNCH_LOOSE_ROOTS_ENV_CAPACITY \
     (NK_TITLE_MAX_LOOSE_CONTENT_ROOTS * \
      (NK_MAX_PATH * 2 + 512 + NK_TITLE_MAX_LOOSE_CONTENT_EXCLUDES * 241) + 1)
@@ -215,11 +218,12 @@ typedef struct {
     /* "Start without these saves": old folders of <saves> the user chose to leave out, one
        name per line, recorded as left-by-choice before the move is planned again. Only these
        are left out; another folder that cannot move is still named and refused. */
-    char stick_leave_out[1024];
+    char stick_leave_out[NK_LAUNCH_STICK_FOLDERS_CAPACITY];
+    bool stick_leave_out_unreadable;
     /* After a SAVES_NOT_MOVED refusal of folders that are unreadable or changing: their names,
        one per line, for the card that offers to start without them; "" otherwise. Names only,
        never a path. */
-    char stick_move_folders[1024];
+    char stick_move_folders[NK_LAUNCH_STICK_FOLDERS_CAPACITY];
     /* This start set an unfinished first move aside and planned it again
        (MIGRATION_RESTARTED): the old folders no longer matched its frozen plan, or the user
        chose to start without folders that changed during its copy. At most once a start. */
@@ -498,8 +502,17 @@ void nk_launch_stop(NkLaunchSession *session);
  * A run longer than max_bytes keeps its tail from the first whole line, after
  * one line saying how many bytes were cut. The disc ID must be 1-32 letters,
  * digits, '-' or '_'. Returns true and writes the kept path to out_path; on
- * failure out_path is empty and no partial copy is left. The events file
- * itself is never changed. */
+ * failure out_path is empty and both earlier logs keep their names. One keep of
+ * a disc's logs runs at a time, across processes (the lock file -last.txt.lock,
+ * tried once, never waited for): a keep that finds it taken fails at once
+ * (RUN_LOG_BUSY on stderr). The copy is staged as -last.txt.next; publishing
+ * is refused if the two identity reads detect a different file, or either
+ * read cannot supply a file number. A partial copy the system will not let
+ * it remove is named on stderr (RUN_LOG_PART_LEFT) and the next keep of that
+ * disc replaces it. The events file itself is never changed.
+ * Limit: a player from before #4450 does not take the lock. When it and a newer
+ * player end a run of the same game at the same moment in the same logs folder,
+ * one of the two runs' logs can be lost although both report it kept. */
 #define NK_LAUNCH_RUN_LOG_MAX_BYTES (16u * 1024u * 1024u)
 bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
                                const char *disc_id, uint64_t max_bytes,
@@ -508,6 +521,23 @@ bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
  * log), capped at NK_LAUNCH_RUN_LOG_MAX_BYTES. */
 bool nk_launch_keep_run_log(const char *events_path, const char *disc_id,
                             char *out_path, size_t out_size);
+
+#if defined(NK_LAUNCH_TEST_SEAMS)
+/* Test seam (launch test build only; production builds carry no seam): fn is called with
+ * the staging file's path at two points of nk_launch_keep_run_log_in. NAMED: every name the
+ * keep uses fits, before anything on disk is touched. PUBLISHING: the game's log lock is
+ * held, the earlier logs are moved aside and the staging file is about to become -last,
+ * where a test fails the publish or starts an overlapping keep. NULL turns it off. */
+typedef enum {
+    NK_LAUNCH_RUN_LOG_NAMED,
+    NK_LAUNCH_RUN_LOG_PUBLISHING
+} NkLaunchRunLogPoint;
+typedef void (*NkLaunchRunLogCheckpointFn)(NkLaunchRunLogPoint point, const char *staged_path,
+                                           void *ctx);
+void nk_launch_test_set_run_log_checkpoint(NkLaunchRunLogCheckpointFn fn, void *ctx);
+/* While true, every look-up of the staging file's volume and file number fails (reads 0). */
+void nk_launch_test_set_run_log_identity_unreadable(bool unreadable);
+#endif
 
 /* The card for a program the OS refused to start because a security product or
  * policy blocked it, built from the OS error the spawn reported

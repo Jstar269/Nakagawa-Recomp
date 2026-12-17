@@ -27,8 +27,8 @@ uncompressed ISO from the path you choose, so the file has to stay there. An `EB
 compressed `.cso`, `.zso` or `.chd` image, is also accepted; this guide uses the `.iso` of the tested disc. A
 compressed image needs room for its expanded `.iso` as well.
 
-You can try the included demos without a game. The PSP's own fonts are optional: Nakagawa uses stand-in fonts, and
-**Settings > PSP fonts** is where you import your own later.
+You can try the included demos without a game. The PSP's own fonts are optional; Nakagawa uses stand-in fonts.
+To import your own later, open **Settings**, then **PSP fonts**.
 
 ## 2. Download and check the ZIP
 
@@ -58,16 +58,20 @@ attestation check for `nakagawa_player.exe`. That check needs the GitHub CLI; pl
 
 ## 3. Extract and start
 
-Right-click the checked ZIP, choose **Extract All** and pick a new folder you can find again. The ZIP includes
-thousands of small files, so this can take a few minutes. Wait for Windows to finish extracting them.
+1. Right-click the checked ZIP and choose **Extract All**.
+2. Pick a new folder. The ZIP includes thousands of small files, so extraction can take a few minutes.
+   Wait for Windows to finish.
+3. Open that folder, then `bin`. Start `nakagawa_player.exe` and leave the other files where they are
+   ([Install, update and uninstall](SETUP.md#install-update-and-uninstall-windows)).
+4. If **Choose a nickname** opens, choose **Skip** to keep **Player**. To use a different nickname, type it and
+   choose **Done**. This is the name games see for your PSP, not an account sign-in.
 
-Open the new folder, then its `bin` folder, and start `nakagawa_player.exe`. Leave the other extracted files where
-they are ([Install, update and uninstall](SETUP.md#install-update-and-uninstall-windows)).
-
-The player is not code-signed, so Windows SmartScreen may show a warning the first time. That warning is about the
-missing publisher signature. Do the checks in section 2 first, and do not turn SmartScreen off. If your antivirus
-program reports or quarantines a file, stop and follow the [README's guidance](../README.md#download) on a
-detection; it is not the same thing as the SmartScreen warning.
+The player is not code-signed, so Windows SmartScreen may say "Windows protected your PC" the first time.
+SmartScreen warns about programs it does not recognize, which includes a new program with no publisher signature,
+and also about programs reported as unsafe. The warning cannot tell you whether your copy is the one the project
+published; only the checks in section 2 tell you that. Do those checks first, and do not turn SmartScreen off.
+If your antivirus program reports or quarantines a file, stop and follow the [README's guidance](../README.md#download)
+on a detection; it is not the same thing as the SmartScreen warning.
 
 **Normal or portable.** By default the library, settings and saves live in your Windows profile (section 7). To keep
 them beside this copy of the program instead, close the player and create an empty file named `portable.txt` in
@@ -79,16 +83,19 @@ one. **About** shows the data folder in use and says when it is the portable one
 
 ## 4. Try a demo before you add a disc
 
-The player starts on its library. The player shows its buttons and headings in capital letters; this guide writes
-them as the player's text has them, so **Test this PC** appears as TEST THIS PC. In the library's **Test this PC**
-row, open a **Showcase demo** and choose **PLAY**. The demos come with the Windows release ZIP and need no game
-([`SHOWCASE.md`](SHOWCASE.md)). If you opened the setup wizard, **Skip to library** on its first page returns to the
-library.
+This guide writes player labels in mixed case. Buttons and some headings appear in capitals, so **Test this PC**
+appears as **TEST THIS PC**.
+For example, **Choose an .iso file** appears as CHOOSE AN .ISO FILE on the populated library.
+The library opens after the nickname prompt, if it appeared. In **Test this PC**, open **Nakagawa 3D Showcase**
+or **Nakagawa Breakout Showcase**. Choose **Play** on the demo's page. The Windows release ZIP includes both demos
+and they need no game ([`SHOWCASE.md`](SHOWCASE.md)). If you opened the wizard instead, choose **Skip to library**
+on its first page.
 
-- **3D cube:** **I/J/K/L** or the controller's left stick turn the cube, **X** or the controller's bottom face button
-  plays a tone, and **Enter** or the controller's Start button ends the demo.
-- **Breakout:** the left and right arrow keys, **J/L** or the controller move the paddle. **X** plays a tone, and
-  restarts after you lose. **Enter** saves the high score and exits.
+- **Nakagawa 3D Showcase:** **I/J/K/L** or the controller's left stick turn the cube. **X** or the controller's bottom
+  face button plays a tone. **Enter** or the controller's Start button ends the demo.
+- **Nakagawa Breakout Showcase:** use the left and right arrow keys, **J/L**, or the controller's D-pad or left
+  stick to move the paddle. **X** plays a tone during play if audio is available, or restarts the game after you
+  lose. **Enter** requests a high-score save and exits.
 
 You should see the picture, hear the tone and be able to steer. If a demo does not start, shows no usable picture or
 ignores your input, stop and note what happened. A working demo checks the basics on your PC. It does not show that
@@ -99,21 +106,20 @@ a retail game works.
 On an empty library, use the setup wizard:
 
 1. Choose **Start setup wizard**.
-2. The wizard has four steps: **Welcome**, **Options**, **Game** and **Verify**. On Welcome choose **Get started**. On
-   Options, leave **Developer mode** off (it starts off) and choose **Continue**.
-3. On Game, choose **Choose a disc image** and pick your retained `.iso`, or drop the `.iso` onto the window. The
-   wizard reads the disc and moves on to Verify by itself.
-4. On Verify, check that the disc ID tag reads **UCUS98701**, the title is Hot Shots Tennis: Get a Grip and the
-   badge reads **Known game**. If the ID differs, or the badge reads **Not tested yet** or **Not recognised**, this is
-   not the tested disc.
-5. Choose **Copy files and continue** and wait while the badge reads **Copying files**. When the copy is done, the
-   player shows the library with the game's card; there is nothing more to choose.
+2. On **Set up your first game**, choose **Get started**.
+3. On **Online and developer options**, leave the options off and choose **Continue**.
+4. On **Choose your disc image**, choose **Choose a disc image** and pick your `.iso`. You can also drop the `.iso`
+   onto this page. Nakagawa reads the disc and opens **Check the disc**.
+5. Check the title and disc ID. Use **Hot Shots Tennis: Get a Grip**, **UCUS98701**. A **Known game** or **On the list**
+   badge means the player recognizes the disc; it does not identify the tested revision. If you see **Not tested yet**,
+   **Not recognised**, or a different ID, do not assume this walkthrough applies.
+6. Choose **Copy files and continue**. Wait while **Copying the game's files** is open. When copying succeeds, the
+   library opens with the game's card.
 
-**If the library already lists games**, choose the **Add a disc image you own** card and pick your `.iso`, or drop
-the `.iso` onto the library. The empty library's **Choose a disc image** button does the same. This way skips the
-wizard: the player opens the disc's own page. Check that it reads **Game found**, with the disc ID **UCUS98701** and
-Hot Shots Tennis: Get a Grip, then choose **Add to library**. The player then copies the game's files on the
-wizard's Verify page (**Copying files**) and shows the library with the game's card, as in step 5.
+**If the library already lists games**, open **Add a disc image you own** and choose **Choose an .iso file**.
+On an empty library you can use **Choose a disc image** instead. You can also drop the `.iso` onto either library
+view. On **Game found**, check the title and **UCUS98701**, then choose **Add to library**. On a fresh copy of this
+supported disc the player opens **Copying the game's files**, then returns to the library.
 
 The player finds the game from the disc's `PARAM.SFO` and decrypts the game's encrypted program files from your own
 disc, on your PC. You do not need to extract the ISO or supply an `EBOOT.elf` for this disc. If it names a file it
@@ -123,10 +129,19 @@ ZIP checksum in section 2.
 
 ## 6. Build, play and use the controls
 
-Open the game's card, choose **BUILD PACKAGE**, and when the page offers **PLAY**, choose it. The first build takes a
-while, and the page shows each stage. The release ZIP carries the tools the build needs. If a build-tools prompt
-appears, check that you extracted the whole ZIP. If preparation or the build stops, keep the stage name and the error
-text; do not treat the game as ready.
+1. Open the game's card. If the button reads **Checking package**, wait for the check to finish.
+2. Choose **Build package** or **Rebuild package**, whichever the game's page offers. If it already offers **Play**,
+   skip the build.
+3. If you started a build, wait for it to finish. Choose **Play** when available.
+
+The v0.0.4 Windows ZIP includes the build tools. If **Download the build tools this game needs?** appears on a
+copy without bundled tools, review the download and choose **Download** to proceed, or **Cancel** to stop.
+The build starts after **Installing build tools** finishes. If you expected bundled tools, check that you extracted
+the whole ZIP first. If preparation or the build stops, keep the stage name and the error text.
+
+**On `main`,** after the tools install, **Rebuild all** continues in the background. A standalone build can still
+open its build card. If a queued build would open a start-error card while the setup wizard is open, the queue
+pauses, setup stays on screen, and the error appears when you return to the library.
 
 The default controls the game receives follow the PSP's buttons:
 
@@ -141,71 +156,111 @@ The default controls the game receives follow the PSP's buttons:
 | L / R | **Q** / **W** | Left / right shoulder, or the matching trigger |
 | Start / Select | **Enter** / either **Shift** | Start / Back |
 
-The arrow keys are the D-pad; **I/K/J/L** are the analog stick. **Settings > Controls** shows and changes the
-mappings, including a set for one game, and an existing custom mapping can differ from this table. The pause menu's
-**Controls** page lists what the running game uses. The on-screen prompts in the game follow the PSP's button names,
+The arrow keys are the D-pad; **I/K/J/L** are the analog stick. Open **Settings**, then choose
+**Controller and keyboard** to check or change the library mappings. A game can also have its own mappings. The
+pause menu's **Controls** page lists what the running game uses. The game's prompts follow the PSP's button names,
 so use the table to find the key.
 
-**Esc**, **F1** or the controller's **Guide** button asks for the pause menu, and **Resume** continues. Save with the
-game's own save feature before **Quit to library**: anything the game has not saved is lost. If a game stays on a
-black screen, go back to its library page and choose **Stop game**.
+During normal play, press **Esc**, **F1** or a controller's **Guide** button to pause. If the in-game keyboard
+has the input, finish or close it first. The controller's **Back** button is PSP Select by default, not the
+pause button. Choose **Resume** to continue. Use the game's own save feature before choosing **Quit to library**.
+If a confirmation opens, choose **Quit to library** again.
+If the game stays on a black screen, return to the player window and open the running game's page. Choose
+**Stop game** only if you are ready to lose progress since the last save. The black-screen notice's **Stop game**
+button stops the game immediately. If the player opens a confirmation instead, choose **Stop game** again to
+confirm.
 
 ### Turn on Ace mode
 
-We recommend Hot Shots Tennis because its Ace package targets one game update per guest VBLANK instead of one
-every two. At normal speed that means about 59.94 updates a second instead of 29.97. The button rounds the target
-to 60. Your PC may run the game more slowly. Ace also includes the Enhanced picture options.
-The player starts in **Authentic** by default. Play one match that way first to check the game works on your PC,
-then follow these steps to turn on Ace.
+Hot Shots Tennis has an Ace package that targets one game update per guest VBLANK instead of one every two. At
+normal speed that means about 59.94 updates a second instead of 29.97. The button rounds the target to 60.
+This is a game-logic target, not a measured frame rate on your PC. Play one match in **Authentic** first.
 
-1. Quit to the library and open the game's page. Scroll down to the **Enhancements** card; it sits below
-   **What to expect**, under the **PLAY** button.
-2. Choose **PLAY MODE: AUTHENTIC (LIBRARY DEFAULT)**. Each press moves to the next mode: Authentic, then Enhanced,
-   then Ace. Stop when it reads **PLAY MODE: ACE**. A **60 FPS GAME LOGIC: ON** button appears beside it.
-3. The badge at the top changes to **NEEDS SETUP**, and the package card says the enhanced runtime package is
-   missing. That is expected: Ace is a second build of the game. Choose **BUILD PACKAGE**. It compiles only the parts
-   that differ and reuses the rest; in our run on 2026-12-10 it compiled 43 of 184 parts and took about nine minutes
-   on a busy 24-thread PC. Then choose **PLAY**.
+1. Return to the library and open the game's page. Find **Enhancements**.
+2. Press the button that starts **Play mode:** until it reads **Play mode: Ace**. If the library default is
+   Authentic, the button starts at **Play mode: Authentic (library default)**. Pressing it once selects
+   **Play mode: Authentic**, then **Play mode: Enhanced**, then **Play mode: Ace**.
+3. If you want the faster game logic, check that **60 FPS game logic: On** is shown. Wait for the package check.
+4. If **Build package** appears for the Ace build, choose it. If it needs **Rebuild package**, use that instead.
+5. Choose **Play** when it is available.
 
-The **READY** badge means the Ace package is ready to play. To switch back, press **PLAY MODE** until it reads
-**AUTHENTIC (LIBRARY DEFAULT)**. The player keeps the first package, so you can play again without a rebuild.
+To switch back, press the play-mode button until it reads **Play mode: Authentic**, or use
+**Play mode: Authentic (library default)** if you keep Authentic as the library default. A valid Authentic
+package does not need rebuilding just because you used Ace.
 
 ## 7. Find and protect your saves
 
-After you close the game, open its card, choose **Saves**, then **Open save folder**.
+Close the game, open its card, and choose **Saves**. On Windows, **Open save folder** shows the folder
+Nakagawa manages. If it cannot open the folder, read the message and leave the saves in place.
 
-On a normal Windows profile, settings, saves and logs are under `%LOCALAPPDATA%\Nakagawa`, and the library and built
-games are in its `data` folder. You can paste `%LOCALAPPDATA%\Nakagawa` into File Explorer's address bar.
+Close all Nakagawa windows and games before copying files. Keep the backup outside both program folders:
 
-- **v0.0.4:** the game's Memory Stick is `%LOCALAPPDATA%\Nakagawa\saves\UCUS98701`, with its saves in
-  `PSP\SAVEDATA` below it.
-- **On `main`:** Windows games share one Memory Stick, and the saves are in
-  `%LOCALAPPDATA%\Nakagawa\saves\Memory Stick\PSP\SAVEDATA`, which also holds other games' saves. **Open save
-  folder** opens that folder ([the shared Memory Stick](SETUP.md#your-saves-the-shared-memory-stick)).
+- **Default Windows:** Paste `%LOCALAPPDATA%\Nakagawa` into File Explorer's address bar. Copy the whole
+  `Nakagawa` folder, including `saves` beside `data`.
+- **Portable:** Copy the whole `bin\data` folder beside the player.
+- **Custom data folder:** If you use `--user-data-root`, copy the folder you gave that option.
 
-In portable mode, replace `%LOCALAPPDATA%\Nakagawa` with the copy's `bin\data`. For example, v0.0.4 saves are in
-`bin\data\saves\UCUS98701\PSP\SAVEDATA`.
-
-To back up, close the player first, then copy the whole `%LOCALAPPDATA%\Nakagawa` folder (or the whole `bin\data`
-folder in portable mode), so the copy holds the library, settings and saves. Keep it outside both program folders.
+A version that uses per-game saves normally keeps this game's saves under `saves\UCUS98701\PSP\SAVEDATA`
+inside that backup. On `main`, a ready shared stick uses `saves\Memory Stick\PSP\SAVEDATA`, which can also
+hold saves from other games. If you use `SR_MEMSTICK`, look under `PSP\SAVEDATA` in the folder you chose.
+**Open save folder** does not follow that setting. Back up a custom stick outside the profile separately.
 
 ## 8. Update without leaving your data behind
 
-Close the game and every Nakagawa window, back up your data (section 7), check the new ZIP (section 2) and extract
-it into a **new program folder**. Keep the old folder and the backup until the new copy has built or started the game
-and loaded the save you expect. A normal profile uses the same data folders as before
-([updating](SETUP.md#install-update-and-uninstall-windows)).
+With both players and games closed, make the backup above, check the ZIP (section 2), and extract it into
+a new program folder. Before opening it:
 
-**On `main`,** the first start of a built game moves the saves of older per-game folders, v0.0.4's included, onto the
-shared Memory Stick. If it shows **Your saves could not be moved** (`SAVES_NOT_MOVED`), stop and keep your backup and
-the message. Do not choose **Start without these saves** if you want to carry on from the old save. A v0.0.4 player
-does not read the shared Memory Stick, so going back to v0.0.4 does not bring back progress made on `main`
-([before you go back](SETUP.md#your-saves-the-shared-memory-stick)).
+- **Default Windows:** Both versions normally use `%LOCALAPPDATA%\Nakagawa` for the same Windows user.
+  A new program folder does not separate the saves.
+- **Portable, without a data-folder option:** Copy `portable.txt` and the whole `data` folder from the old
+  `bin` to the new `bin`. Check that you have `bin\data`, not `bin\data\data`.
+- **Custom data folder:** For an in-place update, use the same full path with `--user-data-root`. To test
+  on a copy, put the backup's contents in an empty folder and point the option at it. If the backup has
+  `saves`, it belongs directly inside that folder.
 
-**Portable mode.** Before you start the new copy, copy both `portable.txt` and the whole `data` folder from the old
-`bin` folder to the new `bin` folder. Open **About** in the new player and check that it names the new copy's data
-folder. A copied library can still point at disc images or prepared files in the old folder, so seeing the game's
-card is not enough to delete the old copy. Keep your original `.iso` outside both folders.
+If you use `SR_MEMSTICK`, copying the profile does not isolate the stick. To test on a writable copy of
+that stick, open PowerShell from the new player's `bin` folder and start the player in that same window:
+
+```powershell
+$env:SR_MEMSTICK = 'C:\path\to\test-stick'
+.\nakagawa_player.exe
+```
+
+Replace the example path with the full path of the copied stick folder, not its `PSP\SAVEDATA` subfolder.
+If you also use `--user-data-root`, include that option with the full path of the intended profile. If
+you cannot point the player at the stick copy, skip the isolated test rather than starting the game
+against the original. Keep the backups.
+
+Whenever these steps tell you to reopen or relaunch the new player, use the same launch command and
+options. If you are testing on a copied stick, set `SR_MEMSTICK` to that copy in PowerShell before each
+launch. Do not reopen from a shortcut or by double-clicking the player for that test.
+
+In the new player, check **About** before starting a game. It should show the intended data folder, such
+as the new `bin\data` in portable mode. **About** does not check `SR_MEMSTICK`.
+
+On `main`, Nakagawa tries to set up the shared stick if needed before starting a built game that uses it.
+It leaves the original folders in place. If a save problem stops the game, choose **Copy details** while
+the card is open. Paste the copied text into Notepad and look up the reason in [Failure codes](FAILURE_CODES.md#run).
+Then choose **Back to library**. Keep the save folders and your backup. If **Start without these saves**
+appears, leave it alone if you need those saves now.
+
+Look for a checkpoint you remember on the game's own load screen. If it is missing, close the game
+without choosing to save. Keep the save folders and backups. A file on the **Saves** page does not tell
+you what the game loaded. If the first copy skipped a save, close the game and open its **Saves** page in
+the new player. If **Bring in** appears, check the name and the proposed result, then choose **Bring in**
+again only if it is the save you want. It looks in this player's own save folders, not an external backup.
+If it is missing, do not overwrite the active save to make it appear.
+
+If **Kept copies from the move to the shared Memory Stick** appears, it lists this game's surviving
+first-copy entries. They are not the active saves. Leave `saves\Kept copies` in place until you have
+checked your separate backup. It can also hold later **Bring in** copies that the heading does not list.
+
+**Going back?** Progress made on the shared stick stays there. Follow [the rollback steps](SETUP.md#your-saves-the-shared-memory-stick)
+before trying an older player. See also [Windows updating](SETUP.md#install-update-and-uninstall-windows).
+
+**Portable disc paths:** Keep the old program and your backup until the new copy loads the checkpoint
+you expect. Its library can still point into the old folder even if its card appears. Keep the original
+`.iso` outside both program folders and check the paths before retiring the old copy.
 
 If a copied game still points into the old folder, close the player, open PowerShell in the **new `bin` folder** and
 prepare the disc into the new data root. Replace the example path with the full path of your retained `.iso`:
@@ -234,9 +289,18 @@ in `stage-output.txt` and `stage-errors.txt` in the new `bin` folder. Require al
 **`STAGING_RESULT status=PASS`** and a **`STAGED_ROOT`** path inside the new `bin\data`; then reopen the new player
 and build the game there. If any of them is missing, keep the old folder.
 
-Before you delete an old portable copy, rename its folder, start the new player, launch the game and load the save
-you expect. If anything is missing or will not build or play, give the old folder its name back and keep it while you
-sort it out. Keep your separate backup even after that check.
+Before retiring an old portable copy, check the new library's image, source-image and prepared paths. With both
+players closed and your separate backup intact, temporarily rename only the old program folder if it is
+separate from the new one. Relaunch the new player, check **About**, and load the save you expect. If anything
+is missing, close the player, restore the old folder's name and keep both copies.
+
+## Other platforms
+
+These steps use the published Windows ZIP. On Linux, start with the [Linux development guide](LINUX_DEVELOPMENT.md);
+the ZIP, Windows build-tools download and Windows paths above do not apply there. For the Android Experimental
+route, see the [v0.1.0 draft notes](RELEASE_NOTES_v0.1.0.md#android-arm64-experimental). The launcher APK does not
+include the demos or a compiler. The draft route builds on a PC first. It is not a verified retail play guide for a
+physical Android device.
 
 ## If you need help
 

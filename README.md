@@ -113,13 +113,15 @@ Like PPSSPP, Nakagawa is free software. Nakagawa is GPL-3.0-or-later; PPSSPP's R
 under the GPL 2.0 (and later), and its files carry their own notices. It works offline by default, with no telemetry
 ([network use](docs/SETUP.md#network-use)).
 
-**When PPSSPP is the better choice:** to play most of the PSP library today, on PCs, phones and handhelds, with save
-states. Nakagawa is an experimental pre-release with one playable retail game.
+For general PSP play on a PC, phone or handheld, especially if you want save states, **use PPSSPP.**
+Nakagawa is an experimental pre-release with one playable retail game.
 
 ## Start here
 
+This page writes player labels in mixed case; on screen, buttons and some headings appear in capitals.
+
 **Try it without a game:** start with [Your first game on Windows](docs/FIRST_GAME.md). It checks the
-[download](#download) and walks you through the two demos in the library's **TEST THIS PC** row, a rotating 3D cube
+[download](#download) and walks you through the two demos in the library's **Test this PC** row, a rotating 3D cube
 and a small Breakout game that the project wrote and that need no game files.
 
 **To play a game you own:** follow the same guide. It uses the tested disc, *Hot Shots Tennis: Get a Grip*
@@ -184,7 +186,7 @@ game from your own disc: Nakagawa includes no games, game data, firmware or syst
 | :--- | :--- | :--- | :--- |
 | **Nakagawa Recomp** | Its code is translated into C on your PC, ahead of time, and compiled into a native program. | The same steps for every disc: import, build, play. Most games are untested or stop early, usually naming what is missing. One retail game is playable so far. | **Authentic** play as released, **Enhanced** options for any game (supersampling, texture packs, Widescreen and more), and **Ace** packages for one game at a time. |
 | Recompiled port of one game | Also translated ahead of time, in a project made for that one game. | One game per project. | Whatever its authors build, including deep changes to the game. |
-| Emulator such as PPSSPP | The game's code is translated or interpreted while it runs (as of PPSSPP 2.0, every JIT is IR-based). | Most of the PSP library, on PCs, phones and handhelds. | Save states, online and ad hoc play, upscaling, texture packs and more. As of PPSSPP 2.0, it can also run a firmware its user installs: the XMB, PS1 games through the firmware's emulator, and UMD Video and UMD Music discs. |
+| Emulator such as PPSSPP | The game's code is translated or interpreted while it runs (as of PPSSPP 2.0, every JIT is IR-based). | Compatibility varies by game. Check [PPSSPP's compatibility reports](https://report.ppsspp.org/games). | Save states, online and ad hoc play, upscaling, texture packs and more. As of PPSSPP 2.0, it can also run a firmware its user installs: the XMB, PS1 games through the firmware's emulator, and UMD Video and UMD Music discs. |
 
 [Why Nakagawa, when PPSSPP exists?](#why-nakagawa-when-ppsspp-exists) says when each one is the better choice.
 
@@ -210,9 +212,15 @@ Windows 11, 64-bit. It includes the build tools, so there is nothing else to ins
 and trying a demo to adding your disc and finding your saves.
 
 1. Extract the ZIP and start `bin\nakagawa_player.exe`.
-2. Drag your game's disc image or `EBOOT.PBP` into the player window, or choose **START SETUP WIZARD**. Nakagawa decrypts your own disc
-   on your PC, the way PPSSPP does, and for now refuses firmware ([how](docs/SETUP.md#encrypted-executables)).
-3. Press **BUILD PACKAGE**, then **PLAY**. A first build takes several minutes.
+2. If **Choose a nickname** opens, choose **Skip** to keep the default, or enter a name and choose **Done**.
+3. Drag your disc image or supported `EBOOT.PBP` into the library. Check the disc's page and choose
+   **Add to library** if offered; if the page asks for files, follow its instructions. On an empty library, you
+   can choose **Start setup wizard** instead and follow the first-game guide.
+4. Open the game's card. If it says **CHECKING PACKAGE**, wait. Choose **BUILD PACKAGE** or **REBUILD PACKAGE** if
+   offered, then choose **PLAY** when available.
+
+Nakagawa decrypts your game on your PC. This release does not import
+[PSP system firmware](docs/SETUP.md#encrypted-executables).
 
 The ZIP isn't code-signed, so Windows may warn you the first time. The
 [release notes](docs/RELEASE_NOTES_v0.0.4.md) say what works, what doesn't, and
@@ -223,12 +231,14 @@ the published checksum and verify the build attestation for `nakagawa_player.exe
 the detection as a possible false positive to your antivirus vendor.
 
 **Updating from v0.0.3 or older:** close the old player, then extract v0.0.4 into a new folder. It finds your
-library, saves and settings in your per-user data folder, and **Rebuild all** in the library rebuilds the games an
-older version built. A portable copy (one with `portable.txt` beside `nakagawa_player.exe`) keeps them in its own
-`data` folder instead, and a new folder does not find them: follow
-[portable mode](docs/SETUP.md#portable-mode-portabletxt) before you start the new version. Either way, keep the old
-folder until the new version shows your games and saves. **CHECK FOR UPDATES** (Settings > Updates) asks GitHub for
-a newer version when you select it and links to its release page.
+library, saves and settings in your per-user data folder, and **Rebuild all** queues games built by an older
+version. A portable copy (one with `portable.txt` beside `nakagawa_player.exe`) keeps them in its own `bin\data`
+folder instead. A new folder does not find them: follow [portable mode](docs/SETUP.md#portable-mode-portabletxt)
+before you start the new version. Keep the old folder and a separate backup until the new player can start your
+games without the old folder and load the saves you expect. To look for a newer release, open **Settings**. On the
+**Updates** row, choose **Check for updates** to open the Updates card and ask GitHub whether a newer release is
+available. Wait for the result. If the card says you have the newest version or the check failed, choose
+**Check again** to retry.
 
 You need:
 
@@ -247,8 +257,8 @@ You need:
 | *Hot Shots Tennis: Get a Grip* | Playable | Full matches and Story Mode play. Its title file, which describes the game to Nakagawa, ships with Nakagawa. A 2026-10-27 measurement of two development builds from before v0.0.1, on a Ryzen 9 5900X shared with other work ([#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)), found 27.9 to 29.8 of the game's own 30 frames per second in matches and 29.2 to 29.6 in menus. Sound effects and text clicks can drop out while the game loads. The opening movie shows black in v0.0.1 and plays from v0.0.2. |
 | *PAC-MAN Championship Edition* | In-game | Reaches its menu, plays a stage and resumes from its own save, through general fixes with no game-specific code ([#552](https://github.com/Jstar269/nakagawa-recomp/pull/552), [#556](https://github.com/Jstar269/nakagawa-recomp/pull/556), [#1126](https://github.com/Jstar269/nakagawa-recomp/issues/1126)). In the development version (`main`) it plays a game in each of its six modes until the last life is lost, and records each score; a game played to its time limit hasn't been tried ([#3465](https://github.com/Jstar269/nakagawa-recomp/issues/3465)). |
 | *Super Stardust Portable* | In-game | In the development version (`main`) it goes through its menus and reaches gameplay on its first planet, with no game-specific code. It used to stop at a vector maths (VFPU) instruction after difficulty select. Nothing past the first planet has been checked. In a frame-rate test of a development build it ran at 30 frames per second in play, falling to 20 ([#3288](https://github.com/Jstar269/nakagawa-recomp/issues/3288)). |
-| Fifteen more games, *LittleBigPlanet* among them | No tier | Seen to start or run, in the project's testing or in user reports, but not checked by the maintainer. Several reach menus or gameplay, most well below full speed. [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) says how far each one gets. |
-| Any other PSP game | No tier | The player tries to import it and build a package, and usually names what stops it; some games end without naming a cause. A package that builds says nothing about how the game plays. Most are untested or have had only a first launch with no input ([whole library](docs/COMPATIBILITY.md#whole-library); [#308](https://github.com/Jstar269/Nakagawa-Recomp/issues/308)). |
+| Other games with test results, including *LittleBigPlanet* and *Star Wars Battlefront: Elite Squadron* | No rating shown | Earlier tests reached the first tutorial in *LittleBigPlanet* and played through the Bespin ground battle in *Elite Squadron*. [The compatibility table](docs/COMPATIBILITY.md) describes the tests and their limits. |
+| Any other PSP game | No rating shown | The player tries to import it and build a package, and usually names what stops it; some games end without naming a cause. A package that builds says nothing about how the game plays. Most are untested or have had only a first launch with no input ([whole library](docs/COMPATIBILITY.md#whole-library); [#308](https://github.com/Jstar269/Nakagawa-Recomp/issues/308)). |
 | Two showcase demos | Playable | Small PSP programs the project wrote as tests. They ship with the release and need no game files. |
 
 Ratings are the words the player shows. Hot Shots Tennis and the two showcase demos are rated from the player's own record;

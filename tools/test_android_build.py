@@ -11,7 +11,7 @@ it shares with the desktop build are checked here, without an SDK:
   import and bridge, the FFmpeg H.264 subset), so a source added to one is not missing from the
   other;
 - SDL3 and SDL3_ttf are pinned to the commits hosted CI builds;
-- the app asks for no permission at all (the product is offline, AGENTS.md section 5);
+- only opt-in Online play needs a permission (INTERNET, AGENTS.md section 5);
 - the names the native and Java halves use to find each other agree;
 - machine-local Android state stays out of the repository.
 
@@ -35,7 +35,7 @@ import struct
 import subprocess
 import tempfile
 import types
-from typing import Any
+from typing import IO, Any, NoReturn
 import unittest
 from unittest import mock
 import sys
@@ -262,6 +262,147 @@ class AndroidRuntimeInventoryTests(unittest.TestCase):
             missing, [],
             "GE_CFLAGS macros the Android ${target}_ge object does not define:\n  " + "\n  ".join(missing),
         )
+
+
+_SAVE_TREE_PROBE = r"""
+    static final class Document {
+        static final int COLUMN_DOCUMENT_ID = 0, COLUMN_DISPLAY_NAME = 1, COLUMN_MIME_TYPE = 2,
+                         COLUMN_SIZE = 3, COLUMN_FLAGS = 4, FLAG_PARTIAL = 8192;
+        static final String MIME_TYPE_DIR = "folder";
+    }
+
+    static final class Cursor {
+        int flags;
+        long size;
+        int getColumnIndexOrThrow(int index) { return index; }
+        int getColumnIndex(int index) { return index; }
+        String getString(int index) { return new String[]{"opaque", "file.bin", "data"}[index]; }
+        boolean isNull(int index) { return index == Document.COLUMN_SIZE && size == -1; }
+        int getInt(int index) { assert index == Document.COLUMN_FLAGS; return flags; }
+        long getLong(int index) { assert index == Document.COLUMN_SIZE; return size; }
+    }
+
+    static final class Provider implements SaveTree.Source {
+        final String mode;
+        final SaveTree owner;
+        final java.util.concurrent.CountDownLatch reading = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
+        Provider(String mode, SaveTree owner) { this.mode = mode; this.owner = owner; }
+        public SaveTree.Entry root() {
+            return new SaveTree.Entry("opaque:root/42", mode.equals("root") ? "wrong name" : "TEST00005_SAVE",
+                                      true, -1);
+        }
+        public void children(String id, SaveTree.Visitor visitor) throws IOException {
+            if (id.equals("opaque:root/42")) {
+                if (!mode.equals("missing")) visitor.visit(new SaveTree.Entry("a", "PARAM.SFO", false, 2));
+                visitor.visit(new SaveTree.Entry("b", "empty.bin", false, 0));
+                visitor.visit(new SaveTree.Entry("c", "nested", true, -1));
+                if (mode.equals("listing")) throw new IOException("incomplete listing");
+                if (mode.equals("duplicate")) visitor.visit(new SaveTree.Entry("e", "empty.bin", false, 0));
+                if (mode.equals("invalid")) visitor.visit(new SaveTree.Entry("f", "../other", false, 0));
+                if (mode.equals("cycle")) visitor.visit(new SaveTree.Entry(id, "again", true, -1));
+            } else {
+                assert id.equals("c");
+                long size = mode.equals("short") || mode.equals("conflict") ? 4
+                        : mode.equals("long") ? 2 : mode.equals("changed") ? 3 : -1;
+                visitor.visit(new SaveTree.Entry("opaque:123/456", "file.bin", false, size));
+            }
+        }
+        public SaveTree.OpenFile open(String id) throws IOException {
+            if (id.equals("a")) return new SaveTree.OpenFile(new java.io.ByteArrayInputStream(new byte[]{1, 2}), 2);
+            if (id.equals("b")) return new SaveTree.OpenFile(new java.io.ByteArrayInputStream(new byte[0]), 0);
+            if (mode.equals("denied")) throw new SecurityException("unavailable");
+            assert id.equals("opaque:123/456");
+            byte[] contents = mode.equals("changed") ? new byte[]{3, 4, 5, 6} : new byte[]{3, 4, 5};
+            InputStream input = new java.io.ByteArrayInputStream(contents) {
+                public int read(byte[] b, int off, int n) {
+                    if (mode.equals("cancel")) owner.cancel();
+                    if (mode.equals("block")) {
+                        reading.countDown();
+                        try {
+                            if (!closed.await(15, TimeUnit.SECONDS)) throw new AssertionError("still blocked");
+                        } catch (InterruptedException e) {
+                            throw new AssertionError(e);
+                        }
+                    }
+                    return super.read(b, off, n);
+                }
+                public void close() throws IOException {
+                    closed.countDown();
+                    if (mode.equals("close")) throw new IOException("close failed");
+                    if (mode.equals("late")) owner.cancel();
+                }
+            };
+            long length = mode.equals("descriptor") || mode.equals("changed") ? 4 : mode.equals("conflict") ? 3 : -1;
+            return new SaveTree.OpenFile(input, length);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Cursor cursor = new Cursor();
+        for (long size : new long[]{3, -1}) {
+            cursor.flags = 0;
+            cursor.size = size;
+            assert entry(cursor).size == size;
+            cursor.flags = Document.FLAG_PARTIAL;
+            try {
+                entry(cursor);
+                throw new AssertionError("Provider marked a partial document");
+            } catch (IOException expected) {}
+        }
+        File inbox = new File(args[0], "owned");
+        for (String mode : new String[]{"root", "missing", "listing", "duplicate", "invalid", "cycle",
+                                       "short", "long", "denied", "close", "depth", "count", "bytes",
+                                       "descriptor", "conflict", "changed", "cancel", "late", "ok"}) {
+            SaveTree tree = new SaveTree(mode.equals("depth") ? 1 : 2, mode.equals("count") ? 3 : 4,
+                                         mode.equals("bytes") ? 4 : mode.equals("ok") ? 5 : 6);
+            assert tree.poll() == null;
+            tree.prepare(new Provider(mode, tree), inbox);
+            if (mode.equals("ok")) {
+                File save = new File(tree.poll());
+                assert save.getName().equals("TEST00005_SAVE");
+                assert new File(save, "empty.bin").isFile() && new File(save, "empty.bin").length() == 0;
+                assert java.util.Arrays.equals(Files.readAllBytes(new File(save, "PARAM.SFO").toPath()),
+                                               new byte[]{1, 2});
+                assert java.util.Arrays.equals(Files.readAllBytes(new File(save, "nested/file.bin").toPath()),
+                                               new byte[]{3, 4, 5});
+                assert tree.poll().equals(save.getAbsolutePath());
+                File work = tree.cancel();
+                assert work.equals(save.getParentFile()) && work.getParentFile().equals(inbox);
+                SaveTree.remove(work);
+            } else if (mode.equals("cancel") || mode.equals("late")) {
+                assert tree.poll() == null : mode;
+            } else {
+                assert "unreadable".equals(tree.poll()) : mode;
+            }
+            assert tree.cancel() == null : mode;
+            assert !inbox.exists() || inbox.list().length == 0 : mode;
+        }
+        // A provider can block after opening its stream. Back must retire the old result
+        // even if its final read returns successfully after the same title's retry.
+        ExecutorService copies = saveWorkers();
+        SaveTree old = new SaveTree(2, 4, 5);
+        Provider blocked = new Provider("block", old);
+        try {
+            java.util.concurrent.Future<?> reading = copies.submit(() -> old.prepare(blocked, inbox));
+            assert blocked.reading.await(5, TimeUnit.SECONDS);
+            assert old.cancel() == null;
+            SaveTree retry = new SaveTree(2, 4, 5);
+            copies.submit(() -> retry.prepare(new Provider("ok", retry), inbox)).get(5, TimeUnit.SECONDS);
+            File save = new File(retry.poll());
+            assert save.isDirectory();
+            old.closeInput();
+            reading.get(5, TimeUnit.SECONDS);
+            assert old.poll() == null && save.isDirectory() && inbox.list().length == 1;
+            SaveTree.remove(retry.cancel());
+            assert inbox.list().length == 0;
+        } finally {
+            blocked.closed.countDown();
+            copies.shutdownNow();
+        }
+    }
+}
+"""
 
 
 class AndroidAppContractTests(unittest.TestCase):
@@ -499,13 +640,23 @@ class AndroidAppContractTests(unittest.TestCase):
                          r"\"sdl3vk: swapchain %ux%u.*?#endif", source, re.S)
         self.assertIsNotNone(line, "the swapchain line is printed on every desktop replacement")
 
-    def test_manifest_requests_no_permissions(self) -> None:
+    def test_manifest_requests_only_internet_for_online_play(self) -> None:
         manifests = sorted(ANDROID.glob("app/src/*/AndroidManifest.xml"))
-        # An empty glob (a moved source set) would otherwise pass without reading one manifest.
-        self.assertIn(ANDROID / "app" / "src" / "main" / "AndroidManifest.xml", manifests)
+        main = ANDROID / "app" / "src" / "main" / "AndroidManifest.xml"
+        self.assertIn(main, manifests)
         for manifest in manifests:
-            text = manifest.read_text(encoding="utf-8")
-            self.assertNotIn("uses-permission", text, f"{manifest} asks for a permission")
+            root = ET.parse(manifest).getroot()
+            # Include SDK-specific declarations and reject a version cap on INTERNET.
+            permissions = [(node.tag, node.attrib) for node in root if node.tag.startswith("uses-permission")]
+            internet = ("uses-permission", {ANDROID_NS + "name": "android.permission.INTERNET"})
+            self.assertEqual(permissions, [internet] if manifest == main else [], manifest)
+            app = root.find("application")
+            if manifest == main:
+                self.assertIsNotNone(app)
+            if app is not None:
+                self.assertEqual(app.get(ANDROID_NS + "usesCleartextTraffic"),
+                                 "false" if manifest == main else None, manifest)
+                self.assertNotIn(ANDROID_NS + "networkSecurityConfig", app.attrib, manifest)
 
     def test_a_tv_launcher_entry_comes_with_its_banner(self) -> None:
         """#3843 item 11: Android TV's home screen shows an app by its 320x180 dp banner, and a
@@ -636,6 +787,44 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("player_host_import_content_uri(", document)
         self.assertEqual(source.count("player_host_import_content_uri("), 2)
 
+    def test_saves_use_a_transient_directory_grant(self) -> None:
+        java = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+                ).read_text(encoding="utf-8")
+        for call in ("Intent.ACTION_OPEN_DOCUMENT_TREE", "DocumentsContract.getTreeDocumentId(",
+                     "DocumentsContract.buildChildDocumentsUriUsingTree(", "DocumentsContract.EXTRA_LOADING",
+                     "long length = file.getLength();", "new SaveTree.OpenFile(file.createInputStream(), length)",
+                     "super.onActivityResult("):
+            self.assertIn(call, java)
+        self.assertNotIn("takePersistableUriPermission", java)
+        host = (ROOT / "src/player/player_host.c").read_text(encoding="utf-8")
+        self.assertIn('"saveFolder"', host)
+        self.assertIn("NK_ZIP_MAX_TOTAL_BYTES", host)
+
+    def test_save_tree_staging_and_cancellation(self) -> None:
+        """Run the launcher's actual copy worker with an offline, opaque-ID document provider."""
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        if not javac:
+            self.skipTest("a JDK (javac) is required")
+        java = shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java")
+        assert java
+        launcher = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+                    ).read_text(encoding="utf-8")
+        imports = re.findall(r"^import java\..*?;", launcher, re.MULTILINE)
+        start = launcher.index("    static final class SaveTree {")
+        worker = launcher[start:launcher.index("\n    }", start) + 6]
+        entry_start = launcher.index("        private static SaveTree.Entry entry(")
+        entry = launcher[entry_start:launcher.index("\n        }", entry_start) + 10]
+        pool_start = launcher.index("    private static ExecutorService saveWorkers()")
+        pool = launcher[pool_start:launcher.index("\n    }", pool_start) + 6]
+        probe = "\n".join(imports) + "\nclass SaveProbe {\n" + worker + entry + pool + _SAVE_TREE_PROBE
+        with tempfile.TemporaryDirectory(prefix="save-tree-") as directory:
+            source = Path(directory) / "SaveProbe.java"
+            source.write_text(probe, encoding="utf-8")
+            subprocess.run([javac, "-encoding", "UTF-8", str(source)], check=True, timeout=90)
+            subprocess.run([java, "-ea", "-cp", directory, "SaveProbe", directory],
+                           check=True, timeout=60)
+
     def test_document_import_uses_the_provider_size_and_bounded_shutdown(self) -> None:
         java = (ROOT / "android/app/src/main/java/io/github/jstar269/nakagawa/"
                 "LauncherActivity.java").read_text(encoding="utf-8")
@@ -759,6 +948,51 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_nativeImportEnvironment(\n"
                       "    JNIEnv *env, jclass cls) {\n    (void)cls;\n    (void)android_import_environment(env);",
                       posix)
+
+    def test_the_cutout_insets_reach_the_presenter_by_name_and_order(self) -> None:
+        """#4038: the title window covers the display cutout, so the presenter keeps the picture
+        clear of it from the insets NakagawaHost.Surface records. Nothing but these strings joins
+        the two halves: a renamed field or a changed bit order puts the picture back under the
+        cutout with no error but a line in the log."""
+        java = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+                / "NakagawaHost.java").read_text(encoding="utf-8")
+        sdl3vk = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        self.assertIn("static final class Surface extends SDLSurface {", java)
+        self.assertIn("static volatile long sCutoutInsets;", java)
+        self.assertIn("return field(left) | field(top) << 16 | field(right) << 32 | field(bottom) << 48;",
+                      java)
+        self.assertIn("cutout.getSafeInsetLeft(),\n                    cutout.getSafeInsetTop(), "
+                      "cutout.getSafeInsetRight(), cutout.getSafeInsetBottom())", java)
+        reader = sdl3vk[sdl3vk.index("static Sdl3VkInsets sdl3vk_android_cutout(void) {"):]
+        reader = reader[:reader.index("\n}\n")]
+        self.assertIn('"io.github.jstar269.nakagawa.NakagawaHost$Surface"', reader)
+        self.assertIn('GetStaticFieldID(env, found, "sCutoutInsets", "J")', reader)
+        self.assertIn("{ (int)(packed & 0xFFFFu), (int)((packed >> 16) & 0xFFFFu),\n"
+                      "                              (int)((packed >> 32) & 0xFFFFu), "
+                      "(int)((packed >> 48) & 0xFFFFu) }", reader)
+        # Sdl3VkInsets lists left, top, right, bottom, the order the reader fills it in.
+        header = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.h").read_text(encoding="utf-8")
+        self.assertIn("typedef struct {\n    int left, top, right, bottom;\n} Sdl3VkInsets;", header)
+        # The pictures it reaches: the reader runs on every input poll, and the window present
+        # and the pause menu's frame place the picture with the insets. The capture selftest
+        # checks the first two on the production present; gui.c is not in that binary.
+        poll = sdl3vk[sdl3vk.index("static void poll_input_on_this_stack(void *arg) {"):]
+        poll = poll[:poll.index("\n}\n")]
+        self.assertIn("sdl3vk_refresh_cutout();", poll)
+        present = sdl3vk[sdl3vk.index("static int present_common(VkImage src, int srcw, int srch, "
+                                      "const uint32_t *upload) {"):]
+        present = present[:present.index("\n}\n")]
+        self.assertIn("Sdl3VkPresentPlan plan = sdl3vk_window_plan(showw, showh, dw, dh);", present)
+        self.assertNotIn("sdl3vk_present_plan(", present)
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        # The pause base places the picture for the swapchain's w x h, also when it is composed
+        # on the smaller canvas the presenter scales up (#4621).
+        pause = gui[gui.index("static int gui_pause_compose_base(int cw, int ch, SDL_PixelFormat format, "
+                              "int w, int h) {"):]
+        pause = pause[:pause.index("\n}\n")]
+        self.assertIn("sdl3vk_present_plan_inset(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h,\n"
+                      "                                                               "
+                      "sdl3vk_present_inset(w, h), INT32_MAX)", pause)
 
     def test_reduce_motion_follows_remove_animations(self) -> None:
         """#4027: on Android, Reduce motion "Automatic" follows the system's Remove animations.
@@ -1818,12 +2052,17 @@ def _fake_apk(path: Path, members: Mapping[str, bytes]) -> Path:
 
 
 def _fake_ndk(root: Path) -> Path:
+    """Install the host's NDK drivers and return the one Make should run."""
     import nk_cli  # noqa: PLC0415
 
-    bin_dir = root / "toolchains" / "llvm" / "prebuilt" / nk_cli._android_ndk_host_tag() / "bin"
+    bin_dir: Path = root / "toolchains" / "llvm" / "prebuilt" / nk_cli._android_ndk_host_tag() / "bin"
     bin_dir.mkdir(parents=True)
-    (bin_dir / f"aarch64-linux-android{nk_cli.ANDROID_TITLE_API}-clang").write_text("", encoding="ascii")
-    return root
+    driver = bin_dir / f"aarch64-linux-android{nk_cli.ANDROID_TITLE_API}-clang"
+    driver.write_text("#!/usr/bin/env bash\n", encoding="ascii")
+    if sys.platform == "win32":
+        driver = driver.with_suffix(".cmd")
+        driver.touch()
+    return driver
 
 
 class AndroidPackageExportTests(unittest.TestCase):
@@ -1987,15 +2226,26 @@ class AndroidPackageExportTests(unittest.TestCase):
 
     def test_the_ndk_is_found_where_the_sdk_manager_installs_it(self) -> None:
         sdk = self.root / "sdk"
-        _fake_ndk(sdk / "ndk" / self.nk_cli.ANDROID_NDK_VERSION)
+        driver = _fake_ndk(sdk / "ndk" / self.nk_cli.ANDROID_NDK_VERSION)
         clang = self.nk_cli._resolve_android_ndk_clang(None, {"ANDROID_HOME": str(sdk)})
-        self.assertEqual(clang.name, f"aarch64-linux-android{self.nk_cli.ANDROID_TITLE_API}-clang")
-        self.assertTrue(clang.is_relative_to(sdk / "ndk" / self.nk_cli.ANDROID_NDK_VERSION))
+        self.assertEqual(clang, driver)
         # ANDROID_NDK_HOME comes first; an explicit folder is used as it is, any version.
-        other = _fake_ndk(self.root / "ndk-other")
-        self.assertTrue(self.nk_cli._resolve_android_ndk_clang(
-            None, {"ANDROID_HOME": str(sdk), "ANDROID_NDK_HOME": str(other)}).is_relative_to(other))
-        self.assertTrue(self.nk_cli._resolve_android_ndk_clang(other, {}).is_relative_to(other))
+        other = self.root / "ndk-other"
+        other_driver = _fake_ndk(other)
+        self.assertEqual(self.nk_cli._resolve_android_ndk_clang(
+            None, {"ANDROID_HOME": str(sdk), "ANDROID_NDK_HOME": str(other)}), other_driver)
+        self.assertEqual(self.nk_cli._resolve_android_ndk_clang(other, {}), other_driver)
+
+    def test_windows_requires_only_the_cmd_driver(self) -> None:
+        with mock.patch.object(sys, "platform", "win32"):
+            ndk = self.root / "ndk"
+            wrapper = _fake_ndk(ndk)
+            wrapper.unlink()
+            with self.assertRaisesRegex(self.nk_cli.PackageBuildError, r"ANDROID_NDK_UNUSABLE: .*clang\.cmd"):
+                self.nk_cli._resolve_android_ndk_clang(ndk, {})
+            wrapper.with_suffix("").unlink()
+            wrapper.touch()
+            self.assertEqual(self.nk_cli._resolve_android_ndk_clang(ndk, {}), wrapper)
 
     def test_a_missing_or_unusable_ndk_stops_by_name(self) -> None:
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_NDK_MISSING"):
@@ -2132,15 +2382,26 @@ class AndroidPackageExportTests(unittest.TestCase):
         (include / "stdio.h").write_text("#error the host C library\n", encoding="ascii")
         return include
 
+    def test_the_export_sets_cc_to_the_host_ndk_driver(self) -> None:
+        (self.root / "libSDL3.so").touch()
+        environ = {"ANDROID_SDL3_INCLUDE": str(self._host_include()), "ANDROID_SDL3_LIBDIR": str(self.root)}
+        for platform in ("win32", "linux", "darwin"):
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform):
+                ndk = self.root / "ndk"
+                driver = _fake_ndk(ndk)
+                args = mock.Mock(android_ndk=ndk, android_apk=None)
+                overrides = self.nk_cli._android_export_environment(args, self.user, environ)
+                self.assertEqual(overrides["CC"], driver.as_posix())
+
     def test_the_environment_names_the_ndk_the_apk_sdl3_and_only_sdl_headers(self) -> None:
         sdk = self.root / "sdk"
-        _fake_ndk(sdk / "ndk" / self.nk_cli.ANDROID_NDK_VERSION)
+        driver = _fake_ndk(sdk / "ndk" / self.nk_cli.ANDROID_NDK_VERSION)
         include = self._host_include()
         apk = _fake_apk(self.root / "app.apk", {self.nk_cli.ANDROID_APK_SDL3_MEMBER: _arm64_library()})
         environ = {"ANDROID_HOME": str(sdk), "SDL3_DIR": str(include.parent), "PATH": ""}
         args = mock.Mock(android_ndk=None, android_apk=apk)
         overrides = self.nk_cli._android_export_environment(args, self.user, environ)
-        self.assertTrue(overrides["CC"].endswith(f"aarch64-linux-android{self.nk_cli.ANDROID_TITLE_API}-clang"))
+        self.assertEqual(overrides["CC"], driver.as_posix())
         self.assertTrue((Path(overrides["ANDROID_SDL3_LIBDIR"]) / "libSDL3.so").is_file())
         headers = Path(overrides["ANDROID_SDL3_INCLUDE"])
         self.assertEqual(overrides["ANDROID_SDL3_TTF_INCLUDE"], overrides["ANDROID_SDL3_INCLUDE"])
@@ -2265,9 +2526,46 @@ class AndroidPackageExportTests(unittest.TestCase):
             with self.subTest(path=other.relative_to(self.user).as_posix()):
                 self.assertFalse(self.nk_cli._is_android_export_package(other))
 
-    def test_a_configured_toolchain_and_sdl3_are_used_as_given(self) -> None:
-        """The developer route: CC, ANDROID_SDL3_INCLUDE and ANDROID_SDL3_LIBDIR set in the
-        environment are used, and nothing is copied over them."""
+    def test_a_configured_ndk_driver_uses_its_cmd_sibling_only_on_windows(self) -> None:
+        driver = self.root / "aarch64-linux-android29-clang"
+        driver.touch()
+        wrapper = driver.with_suffix(".cmd")
+        wrapper.touch()
+        (self.root / "libSDL3.so").touch()
+        environ = {"CC": str(driver), "CC_TARGET": "aarch64-unknown-linux-android29",
+                   "ANDROID_SDL3_INCLUDE": str(self._host_include()), "ANDROID_SDL3_LIBDIR": str(self.root)}
+        args = mock.Mock(android_ndk=None, android_apk=None)
+        for platform in ("win32", "linux", "darwin"):
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform):
+                overrides = self.nk_cli._android_export_environment(args, self.user, environ)
+                self.assertEqual(overrides.get("CC"), wrapper.as_posix() if platform == "win32" else None)
+        with mock.patch.object(self.nk_cli, "sys", mock.Mock(platform="win32")):
+            environ.update(CC=driver.name, PATH=str(driver.parent))
+            self.assertEqual(self.nk_cli._android_export_environment(args, self.user, environ).get("CC"),
+                             wrapper.as_posix())
+            environ["CC"] = str(wrapper)
+            self.assertNotIn("CC", self.nk_cli._android_export_environment(args, self.user, environ))
+
+    def test_windows_refuses_a_configured_ndk_driver_without_its_cmd_sibling(self) -> None:
+        with mock.patch.object(sys, "platform", "win32"):
+            wrapper = _fake_ndk(self.root / "configured")
+            wrapper.unlink()
+            other_ndk = self.root / "other"
+            other = _fake_ndk(other_ndk)
+        (self.root / "libSDL3.so").touch()
+        environ = {"ANDROID_NDK_HOME": str(other_ndk), "PATH": f"{wrapper.parent}{os.pathsep}{other.parent}",
+                   "ANDROID_SDL3_INCLUDE": str(self._host_include()), "ANDROID_SDL3_LIBDIR": str(self.root)}
+        args = mock.Mock(android_ndk=None, android_apk=None)
+        driver = wrapper.with_suffix("")
+        for cc in (str(driver), driver.name):
+            environ["CC"] = cc
+            with self.subTest(cc=cc), mock.patch.object(self.nk_cli, "sys", mock.Mock(platform="win32")), \
+                    mock.patch.object(self.nk_cli.package_cache, "compiler_target", return_value="unavailable"):
+                with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_NDK_UNUSABLE") as error:
+                    self.nk_cli._android_export_environment(args, self.user, environ)
+                self.assertIn(str(wrapper), str(error.exception))
+
+    def test_a_custom_android_compiler_and_sdl3_are_used_as_given(self) -> None:
         headers = self.root / "android-headers"
         (headers / "SDL3").mkdir(parents=True)
         (headers / "SDL3" / "SDL_version.h").write_text("#define SDL_MAJOR_VERSION 3\n",
@@ -2275,11 +2573,12 @@ class AndroidPackageExportTests(unittest.TestCase):
         libdir = self.root / "apk-libs"
         libdir.mkdir()
         (libdir / "libSDL3.so").write_bytes(b"\x7fELF synthetic")
-        environ = {"CC": str(self.root / "aarch64-linux-android29-clang"),
+        environ = {"CC": str(self.root / "custom-android-clang"),
                    "ANDROID_SDL3_INCLUDE": str(headers),
                    "ANDROID_SDL3_LIBDIR": str(libdir)}
-        with mock.patch.object(self.nk_cli.package_cache, "compiler_target",
-                               return_value="aarch64-unknown-linux-android29"):
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(self.nk_cli.package_cache, "compiler_target",
+                                  return_value="aarch64-unknown-linux-android29"):
             overrides = self.nk_cli._android_export_environment(
                 mock.Mock(android_ndk=None, android_apk=None), self.user, environ)
         self.assertEqual(overrides, {})
@@ -3720,6 +4019,437 @@ class AndroidShowcaseBuildTests(unittest.TestCase):
                 self.assertEqual(android_package_manifest_problems(package), [])
 
 
+# Devices with 16 KB memory pages map a library's LOAD segments only at multiples of 16 KB, so a
+# library linked for 4 KB pages may fail to load there, which can keep the app from starting.
+# Android's 16 KB compatibility mode lets some such apps run, so the failure is not certain; the
+# check still holds every library to 16 KB (#4544).
+ANDROID_PAGE_ALIGN = 0x4000
+ANDROID_APK_LIBRARY_PREFIX = "lib/arm64-v8a/"
+# The APK whose arm64 libraries and zip layout AndroidApkPageAlignmentTests check (the release APK,
+# android/app/build/outputs/apk/release/app-release-unsigned.apk), and a staged arm64 jniLibs
+# folder AndroidJniLibsPageAlignmentTests checks (the toolchain's <nk.toolchain>/jniLibs/arm64-v8a).
+# Without ..._REQUIRED=1 a missing input or tool is a NOT_RUN skip; with it, a failure.
+ANDROID_ALIGNMENT_APK = "NK_ANDROID_APK"
+ANDROID_ALIGNMENT_JNILIBS = "NK_ANDROID_JNILIBS"
+ANDROID_ALIGNMENT_REQUIRED = "NK_ANDROID_ALIGNMENT_REQUIRED"
+_PT_PHDR_SIZE = 56
+# The extra-field ID zipalign pads a local header with, used by _stored_library_apk.
+_ZIP_ALIGNMENT_EXTRA = 0xD935
+
+
+def _alignment_not_run(case: unittest.TestCase, reason: str) -> NoReturn:
+    """Report a 16 KB alignment check that cannot run: a skip that says NOT_RUN and why, or with
+    NK_ANDROID_ALIGNMENT_REQUIRED=1 a failure, so a required check never passes by checking nothing."""
+    if os.environ.get(ANDROID_ALIGNMENT_REQUIRED) == "1":
+        case.fail(f"{ANDROID_ALIGNMENT_REQUIRED}=1: {reason}")
+    case.skipTest(f"NOT_RUN: {reason}")
+
+
+def _elf_head(handle: IO[bytes]) -> bytes:
+    """The ELF header and program headers of the file open in `handle`, read from its start, so a
+    100 MB toolchain library is not read whole. A file that is not ELF64 yields its first 64 bytes."""
+    head = handle.read(64)
+    if len(head) < 64 or head[:4] != b"\x7fELF" or head[4] != 2:
+        return head
+    phoff = struct.unpack_from("<Q", head, 0x20)[0]
+    phentsize, phnum = struct.unpack_from("<HH", head, 0x36)
+    end = phoff + phentsize * phnum
+    return head + handle.read(end - 64) if 64 < end <= 1 << 20 else head
+
+
+def android_page_alignment_problems(name: str, head: bytes) -> list[str]:
+    """What can keep one arm64 library from loading on a device with 16 KB pages, one line each.
+
+    `head` holds the file from its start through its program headers (_elf_head). It must be a
+    little-endian ELF64 AArch64 object with a LOAD segment, and each LOAD segment's alignment (the
+    Align column of `llvm-readelf -lW`) must be a multiple of ANDROID_PAGE_ALIGN.
+    """
+    return _android_page_alignment(name, head)[0]
+
+
+def _android_page_alignment(name: str, head: bytes) -> tuple[list[str], int]:
+    """android_page_alignment_problems, and how many LOAD segments it checked."""
+    if len(head) < 64 or head[:4] != b"\x7fELF":
+        return [f"{name}: not an ELF file"], 0
+    if head[4] != 2 or head[5] != 1:
+        return [f"{name}: not a little-endian ELF64 object"], 0
+    machine = struct.unpack_from("<H", head, 18)[0]
+    if machine != _EM_AARCH64:
+        return [f"{name}: ELF machine {machine}, not AArch64 ({_EM_AARCH64})"], 0
+    phoff = struct.unpack_from("<Q", head, 0x20)[0]
+    phentsize, phnum = struct.unpack_from("<HH", head, 0x36)
+    if phnum and (phentsize < _PT_PHDR_SIZE or phoff + phentsize * phnum > len(head)):
+        return [f"{name}: its {phnum} program headers at {phoff:#x} are not readable"], 0
+    problems = []
+    loads = 0
+    for index in range(phnum):
+        kind, _flags, offset, _vaddr, _paddr, _filesz, _memsz, align = struct.unpack_from(
+            "<IIQQQQQQ", head, phoff + index * phentsize)
+        if kind != _PT_LOAD:
+            continue
+        loads += 1
+        if align < ANDROID_PAGE_ALIGN or align % ANDROID_PAGE_ALIGN:
+            problems.append(f"{name}: LOAD segment at offset {offset:#x} is aligned to {align:#x}, not a "
+                            f"multiple of {ANDROID_PAGE_ALIGN:#x}, so a device with 16 KB pages may not load "
+                            "it (link with -Wl,-z,max-page-size=16384)")
+    if not loads:
+        problems.append(f"{name}: has no LOAD segment")
+    return problems, loads
+
+
+def android_apk_alignment_problems(apk: Path) -> list[str]:
+    """android_page_alignment_problems for every lib/arm64-v8a/*.so the APK holds; an APK that
+    holds none is refused, so a wrong file or ABI never passes by checking nothing."""
+    return android_apk_alignment_report(apk)[0]
+
+
+def android_apk_alignment_report(apk: Path) -> tuple[list[str], int, int]:
+    """android_apk_alignment_problems, the number of libraries it read and of LOAD segments it checked."""
+    problems: list[str] = []
+    segments = 0
+    with zipfile.ZipFile(apk) as archive:
+        members = [info for info in archive.infolist()
+                   if info.filename.startswith(ANDROID_APK_LIBRARY_PREFIX) and info.filename.endswith(".so")]
+        for info in members:
+            with archive.open(info) as handle:
+                found, loads = _android_page_alignment(info.filename, _elf_head(handle))
+            problems += found
+            segments += loads
+    if not members:
+        problems.append(f"{apk.name}: holds no {ANDROID_APK_LIBRARY_PREFIX}*.so")
+    return problems, len(members), segments
+
+
+def android_jnilibs_alignment_problems(folder: Path) -> list[str]:
+    """android_page_alignment_problems for every *.so in a staged arm64 jniLibs folder; an empty
+    folder is refused."""
+    return android_jnilibs_alignment_report(folder)[0]
+
+
+def android_jnilibs_alignment_report(folder: Path) -> tuple[list[str], int, int]:
+    """android_jnilibs_alignment_problems, the number of libraries it read and of LOAD segments it
+    checked."""
+    libraries = sorted(folder.glob("*.so"))
+    problems: list[str] = []
+    segments = 0
+    for library in libraries:
+        with library.open("rb") as handle:
+            found, loads = _android_page_alignment(library.name, _elf_head(handle))
+        problems += found
+        segments += loads
+    if not libraries:
+        problems.append(f"{folder}: holds no *.so")
+    return problems, len(libraries), segments
+
+
+def android_zipalign_command(apk: Path) -> list[str] | None:
+    """`zipalign -c -P 16 -v 4 <apk>` from the build-tools the app builds with (buildToolsVersion
+    in android/app/build.gradle.kts) under ANDROID_HOME or ANDROID_SDK_ROOT, else from PATH.
+    -P 16 checks that each uncompressed .so starts on a 16 KB boundary, so the APK guards a later
+    switch from useLegacyPackaging (compressed libraries) to libraries mapped from the APK."""
+    gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+    version = re.search(r'buildToolsVersion = "([^"]+)"', gradle)
+    tool = None
+    for sdk in filter(None, (os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT"))):
+        for name in ("zipalign", "zipalign.exe"):
+            candidate = Path(sdk) / "build-tools" / (version.group(1) if version else "") / name
+            if version and candidate.is_file():
+                tool = str(candidate)
+                break
+        if tool:
+            break
+    tool = tool or shutil.which("zipalign")
+    return [tool, "-c", "-P", "16", "-v", "4", str(apk)] if tool else None
+
+
+def _elf_with_loads(*aligns: int, machine: int = _EM_AARCH64) -> bytes:
+    """An ELF64 header and one LOAD program header per alignment in `aligns`."""
+    header = bytearray(_elf_header(machine))
+    struct.pack_into("<Q", header, 0x20, 64)
+    struct.pack_into("<HH", header, 0x36, _PT_PHDR_SIZE, len(aligns))
+    program = b"".join(struct.pack("<IIQQQQQQ", _PT_LOAD, 5, index * 0x10000, index * 0x10000,
+                                   index * 0x10000, 0x100, 0x100, align)
+                       for index, align in enumerate(aligns))
+    return bytes(header) + program
+
+
+def _android_llvm_tool(name: str) -> str | None:
+    """An LLVM tool from NK_ANDROID_LLVM_BIN, the NDK the app builds with (ndkVersion) under
+    ANDROID_HOME or ANDROID_SDK_ROOT, else PATH."""
+    folders = [os.environ.get("NK_ANDROID_LLVM_BIN", "")]
+    gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+    ndk = re.search(r'ndkVersion = "([^"]+)"', gradle)
+    for sdk in filter(None, (os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT"))):
+        prebuilt = Path(sdk) / "ndk" / (ndk.group(1) if ndk else "") / "toolchains" / "llvm" / "prebuilt"
+        folders += [str(host / "bin") for host in sorted(prebuilt.glob("*"))] if ndk else []
+    for folder in filter(None, folders):
+        for candidate in (name, name + ".exe"):
+            if (Path(folder) / candidate).is_file():
+                return str(Path(folder) / candidate)
+    return shutil.which(name)
+
+
+class AndroidPageAlignmentCheckTests(unittest.TestCase):
+    """The 16 KB page check AndroidApkPageAlignmentTests and AndroidJniLibsPageAlignmentTests apply,
+    on synthetic and linked libraries: each case it must refuse is refused, what it must accept is
+    accepted, and a missing input or tool is NOT_RUN, or a failure when required (#4544)."""
+
+    def test_load_segments_aligned_to_16_kb_or_more_pass(self) -> None:
+        self.assertEqual(android_page_alignment_problems("libok.so", _elf_with_loads(0x4000, 0x4000)), [])
+        self.assertEqual(android_page_alignment_problems("libok.so", _elf_with_loads(0x10000)), [])
+
+    def test_a_load_segment_aligned_below_16_kb_is_refused_by_name(self) -> None:
+        problems = android_page_alignment_problems("libfour.so", _elf_with_loads(0x4000, 0x1000))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("libfour.so: LOAD segment at offset 0x10000 is aligned to 0x1000", problems[0])
+        self.assertEqual(len(android_page_alignment_problems("libx.so", _elf_with_loads(0x2000, 0x1000))), 2)
+
+    def test_an_alignment_that_is_not_a_multiple_of_16_kb_is_refused(self) -> None:
+        self.assertEqual(len(android_page_alignment_problems("libodd.so", _elf_with_loads(0x6000))), 1)
+
+    def test_other_program_headers_are_not_load_segments(self) -> None:
+        head = bytearray(_elf_with_loads(0x4000, 0x1000))
+        struct.pack_into("<I", head, 64 + _PT_PHDR_SIZE, _PT_DYNAMIC)
+        self.assertEqual(android_page_alignment_problems("libdyn.so", bytes(head)), [])
+
+    def test_what_is_not_an_arm64_library_is_refused(self) -> None:
+        self.assertEqual(android_page_alignment_problems("libx.so", b"not an elf"), ["libx.so: not an ELF file"])
+        self.assertIn("not a little-endian ELF64", android_page_alignment_problems(
+            "libx.so", _elf_header(_EM_AARCH64, elf_class=1))[0])
+        self.assertIn("not AArch64", android_page_alignment_problems(
+            "libx.so", _elf_with_loads(0x4000, machine=62))[0])
+        self.assertEqual(android_page_alignment_problems("libx.so", _elf_with_loads()),
+                         ["libx.so: has no LOAD segment"])
+        self.assertIn("not readable", android_page_alignment_problems(
+            "libx.so", _elf_with_loads(0x4000)[:100])[0])
+
+    def test_the_apk_check_reads_every_arm64_library_and_only_those(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            apk = _fake_apk(Path(scratch) / "app.apk", {
+                "lib/arm64-v8a/libmain.so": _elf_with_loads(0x4000),
+                "lib/arm64-v8a/libnk_clang.so": _elf_with_loads(0x1000),
+                "lib/x86_64/libmain.so": b"another ABI",
+                "assets/toolchain/sysroot.tar": b"not a library"})
+            problems = android_apk_alignment_problems(apk)
+            self.assertEqual(len(problems), 1)
+            self.assertTrue(problems[0].startswith("lib/arm64-v8a/libnk_clang.so: LOAD segment"), problems)
+            empty = _fake_apk(Path(scratch) / "empty.apk", {"lib/x86_64/libmain.so": _elf_with_loads(0x4000)})
+            self.assertEqual(android_apk_alignment_problems(empty),
+                             ["empty.apk: holds no lib/arm64-v8a/*.so"])
+
+    def test_the_jnilibs_check_reads_every_library_in_the_folder(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            folder = Path(scratch)
+            self.assertEqual(android_jnilibs_alignment_problems(folder), [f"{folder}: holds no *.so"])
+            (folder / "libnk_lld.so").write_bytes(_elf_with_loads(0x4000) + bytes(0x200))
+            self.assertEqual(android_jnilibs_alignment_problems(folder), [])
+            (folder / "libpython3.15.so").write_bytes(_elf_with_loads(0x1000))
+            problems = android_jnilibs_alignment_problems(folder)
+            self.assertEqual(len(problems), 1)
+            self.assertTrue(problems[0].startswith("libpython3.15.so: LOAD segment"), problems)
+
+    def test_a_library_linked_for_4_kb_pages_is_refused_and_one_for_16_kb_passes(self) -> None:
+        """Real lld links: the check agrees with the Align column of `llvm-readelf -lW`. clang links
+        with the ld.lld found beside it (--ld-path), so a partial LLVM without lld is NOT_RUN by name."""
+        tools = {name: _android_llvm_tool(name) for name in ("clang", "ld.lld", "llvm-readelf")}
+        missing = [name for name, path in tools.items() if path is None]
+        if missing:
+            _alignment_not_run(self, f"no {' or '.join(missing)} (set NK_ANDROID_LLVM_BIN or ANDROID_HOME)")
+        clang, lld, readelf = (str(tools[name]) for name in ("clang", "ld.lld", "llvm-readelf"))
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            root = Path(scratch)
+            (root / "x.c").write_text("int nk_align_probe(int v) { return v + 1; }\n", encoding="ascii")
+            for page, refused in ((4096, True), (16384, False)):
+                library = root / f"libpage{page}.so"
+                link = subprocess.run(
+                    [clang, "--target=aarch64-linux-android29", "-shared", "-nostdlib", "-fuse-ld=lld",
+                     f"--ld-path={lld}", f"-Wl,-z,max-page-size={page}", "-o", str(library),
+                     str(root / "x.c")],
+                    capture_output=True, text=True, check=False, timeout=120)
+                if link.returncode != 0 and "unable to find" in link.stderr + link.stdout:
+                    _alignment_not_run(self, "this clang cannot link for Android: " + link.stderr.strip()[:200])
+                self.assertEqual(link.returncode, 0, link.stderr)
+                listing = subprocess.run([readelf, "-lW", str(library)], capture_output=True, text=True,
+                                         check=True, timeout=120).stdout
+                aligns = [int(line.split()[-1], 16) for line in listing.splitlines()
+                          if line.split()[:1] == ["LOAD"]]
+                with self.subTest(page=page):
+                    self.assertTrue(aligns)
+                    self.assertEqual(all(align < ANDROID_PAGE_ALIGN for align in aligns), refused, listing)
+                    with library.open("rb") as handle:
+                        problems = android_page_alignment_problems(library.name, _elf_head(handle))
+                    self.assertEqual(len(problems), len(aligns) if refused else 0, problems)
+
+    def test_zipalign_holds_a_stored_library_to_a_16_kb_boundary(self) -> None:
+        """The zip half of the check, at the threshold: a stored .so that starts on a 4 KB or 8 KB
+        boundary passes the 4 KB rule (`-P 4`) but is refused by `zipalign -c -P 16`, and one on a
+        16 KB boundary passes. The manifest is compressed, so only the library's offset decides."""
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            command = android_zipalign_command(Path(scratch) / "probe.apk")
+            if command is None:
+                _alignment_not_run(self, "no zipalign (set ANDROID_HOME to an SDK with the build-tools)")
+            for offset, accepted in ((4096, False), (8192, False), (16384, True)):
+                apk = _stored_library_apk(Path(scratch) / f"at{offset}.apk", offset)
+                with self.subTest(offset=offset):
+                    four_kb = subprocess.run([command[0], "-c", "-P", "4", "-v", "4", str(apk)],
+                                             capture_output=True, text=True, timeout=120)
+                    self.assertEqual(four_kb.returncode, 0, four_kb.stdout + four_kb.stderr)
+                    result = subprocess.run(android_zipalign_command(apk) or [], capture_output=True,
+                                            text=True, timeout=120)
+                    self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+                    verdict = "(OK)" if accepted else f"(BAD - {offset})"
+                    self.assertIn(f"{offset} lib/arm64-v8a/libmain.so {verdict}", result.stdout)
+
+    def test_a_missing_linker_is_not_run_by_name_and_fails_when_required(self) -> None:
+        """A partial LLVM (clang and llvm-readelf, no ld.lld) does not fail the ordinary suite: the
+        link test is a NOT_RUN skip naming ld.lld, and a failure under NK_ANDROID_ALIGNMENT_REQUIRED=1."""
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            partial, empty = Path(scratch) / "llvm", Path(scratch) / "empty"
+            partial.mkdir()
+            empty.mkdir()
+            for name in ("clang.exe", "llvm-readelf.exe"):
+                (partial / name).write_bytes(b"")
+            case = (AndroidPageAlignmentCheckTests,
+                    "test_a_library_linked_for_4_kb_pages_is_refused_and_one_for_16_kb_passes")
+            env = {"NK_ANDROID_LLVM_BIN": str(partial), "PATH": str(empty), "ANDROID_HOME": "",
+                   "ANDROID_SDK_ROOT": "", ANDROID_ALIGNMENT_REQUIRED: ""}
+            result, _ = _run_alignment_case(*case, env)
+            self.assertEqual((result.failures, result.errors), ([], []))
+            self.assertEqual(len(result.skipped), 1)
+            self.assertRegex(result.skipped[0][1], r"^NOT_RUN: no ld\.lld ")
+            result, _ = _run_alignment_case(*case, {**env, ANDROID_ALIGNMENT_REQUIRED: "1"})
+            self.assertEqual(len(result.failures), 1, result.errors)
+            self.assertIn(f"{ANDROID_ALIGNMENT_REQUIRED}=1: no ld.lld", result.failures[0][1])
+
+    def test_the_apk_check_names_what_it_checked_and_never_passes_on_nothing_when_required(self) -> None:
+        apk_tests = [(AndroidApkPageAlignmentTests, name) for name in (
+            "test_every_arm64_library_in_the_apk_is_aligned_for_16_kb_pages",
+            "test_the_apk_passes_zipalign_with_16_kb_pages")]
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            apk = _fake_apk(Path(scratch) / "app.apk", {
+                "lib/arm64-v8a/libmain.so": _elf_with_loads(0x4000),
+                "lib/arm64-v8a/libSDL3.so": _elf_with_loads(0x4000, 0x10000)})
+            result, output = _run_alignment_case(*apk_tests[0], {ANDROID_ALIGNMENT_APK: str(apk)})
+            self.assertTrue(result.wasSuccessful() and not result.skipped, result.failures)
+            self.assertIn(f"{ANDROID_ALIGNMENT_APK}: checked 3 LOAD segments in 2 arm64 libraries of {apk}",
+                          output)
+            nothing = _fake_apk(Path(scratch) / "nothing.apk", {"lib/x86_64/libmain.so": _elf_with_loads(0x4000)})
+            result, output = _run_alignment_case(*apk_tests[0], {ANDROID_ALIGNMENT_APK: str(nothing)})
+            self.assertEqual(len(result.failures), 1)
+            self.assertIn("checked 0 LOAD segments in 0 arm64 libraries", output)
+            missing = str(Path(scratch) / "missing-release.apk")
+            for required, outcome in (("", "skipped"), ("1", "failures")):
+                for case in apk_tests:
+                    with self.subTest(required=required, test=case[1]):
+                        result, _ = _run_alignment_case(*case, {ANDROID_ALIGNMENT_APK: missing,
+                                                                ANDROID_ALIGNMENT_REQUIRED: required})
+                        self.assertEqual(len(getattr(result, outcome)), 1)
+                        self.assertIn(f"{ANDROID_ALIGNMENT_APK} names no file ({missing})",
+                                      getattr(result, outcome)[0][1])
+            empty = Path(scratch) / "empty"
+            empty.mkdir()
+            result, _ = _run_alignment_case(*apk_tests[1], {
+                ANDROID_ALIGNMENT_APK: str(apk), "PATH": str(empty), "ANDROID_HOME": "", "ANDROID_SDK_ROOT": "",
+                ANDROID_ALIGNMENT_REQUIRED: "1"})
+            self.assertEqual(len(result.failures), 1, result.errors)
+            self.assertIn(f"{ANDROID_ALIGNMENT_REQUIRED}=1: no zipalign", result.failures[0][1])
+
+    def test_the_release_guide_requires_the_apk_check(self) -> None:
+        """The guide's release command runs the APK class in required mode, so a missing APK or tool,
+        or an APK with no arm64 library, fails it instead of passing with skips."""
+        guide = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
+        command = re.search(r"```bash\n(NK_ANDROID_APK=[^`]*?AndroidApkPageAlignmentTests)\n```", guide)
+        self.assertIsNotNone(command, "no release alignment command in docs/ANDROID_DEVELOPMENT.md")
+        self.assertIn(f"{ANDROID_ALIGNMENT_REQUIRED}=1", command.group(1) if command else "")
+
+
+def _stored_library_apk(path: Path, offset: int) -> Path:
+    """An APK holding a stored lib/arm64-v8a/libmain.so whose data starts at byte `offset`, padded by
+    a zipalign extra field in its local header, then a compressed manifest. The offset is read back
+    from the written local header, so the fixture is what its name says."""
+    name = "lib/arm64-v8a/libmain.so"
+    info = zipfile.ZipInfo(name)
+    info.compress_type = zipfile.ZIP_STORED
+    pad = offset - 30 - len(name)
+    info.extra = struct.pack("<HHH", _ZIP_ALIGNMENT_EXTRA, pad - 4, 4) + bytes(pad - 6)
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(info, _elf_with_loads(0x4000))
+        archive.writestr("AndroidManifest.xml", b"x" * 1000, compress_type=zipfile.ZIP_DEFLATED)
+    with zipfile.ZipFile(path) as archive:
+        header = archive.getinfo(name).header_offset
+    name_size, extra_size = struct.unpack_from("<HH", path.read_bytes(), header + 26)
+    if header + 30 + name_size + extra_size != offset:
+        raise AssertionError(f"{path.name}: library data at {header + 30 + name_size + extra_size}, not {offset}")
+    return path
+
+
+def _run_alignment_case(case_class: type[unittest.TestCase], name: str,
+                        env: Mapping[str, str]) -> tuple[unittest.TestResult, str]:
+    """Run one 16 KB alignment test under `env` (an empty value unsets the variable) and return its
+    result and what it wrote to stderr."""
+    result = unittest.TestResult()
+    output = io.StringIO()
+    with mock.patch.dict(os.environ, {}), contextlib.redirect_stderr(output):
+        for variable, value in env.items():
+            if value:
+                os.environ[variable] = value
+            else:
+                os.environ.pop(variable, None)
+        case_class(name).run(result)
+    return result, output.getvalue()
+
+
+def _alignment_input(case: unittest.TestCase, variable: str, want_dir: bool) -> Path:
+    """The APK or folder `variable` names; NOT_RUN (a failure when required) when it names none."""
+    value = os.environ.get(variable, "")
+    path = Path(value)
+    if value and (path.is_dir() if want_dir else path.is_file()):
+        return path
+    _alignment_not_run(case, f"{variable} names no {'folder' if want_dir else 'file'}"
+                       + (f" ({value})" if value else ""))
+
+
+def _check_alignment_report(case: unittest.TestCase, variable: str, where: Path,
+                            report: tuple[list[str], int, int]) -> None:
+    """Say how many libraries and LOAD segments were checked, then require no problem."""
+    problems, libraries, segments = report
+    print(f"{variable}: checked {segments} LOAD segments in {libraries} arm64 libraries of {where}",
+          file=sys.stderr)
+    case.assertEqual(problems, [])
+
+
+class AndroidApkPageAlignmentTests(unittest.TestCase):
+    """Every arm64 library a built APK ships is aligned for 16 KB pages, and the APK passes
+    `zipalign -c -P 16 -v 4` (#4544). Hosted CI builds no release APK, so this runs where the
+    release APK is built (docs/ANDROID_DEVELOPMENT.md, "The release APK"). Without NK_ANDROID_APK
+    or zipalign it reports NOT_RUN as a skip, and NK_ANDROID_ALIGNMENT_REQUIRED=1 makes each a
+    failure. An APK that is supplied but holds no arm64 library fails either way."""
+
+    def test_every_arm64_library_in_the_apk_is_aligned_for_16_kb_pages(self) -> None:
+        apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
+        _check_alignment_report(self, ANDROID_ALIGNMENT_APK, apk, android_apk_alignment_report(apk))
+
+    def test_the_apk_passes_zipalign_with_16_kb_pages(self) -> None:
+        apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
+        command = android_zipalign_command(apk)
+        if command is None:
+            _alignment_not_run(self, "no zipalign (set ANDROID_HOME to an SDK with the build-tools)")
+        result = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        print(f"zipalign {' '.join(command[1:-1])} {apk.name}: "
+              + (result.stdout.strip().splitlines() or ["no output"])[-1], file=sys.stderr)
+        self.assertEqual(result.returncode, 0, (result.stdout + result.stderr)[-4000:])
+
+
+class AndroidJniLibsPageAlignmentTests(unittest.TestCase):
+    """Every library of a staged arm64 jniLibs folder (NK_ANDROID_JNILIBS, such as the toolchain's
+    under nk.toolchain) is aligned for 16 KB pages, checked before a build (#4544); NOT_RUN as for
+    the APK."""
+
+    def test_every_staged_jnilibs_library_is_aligned_for_16_kb_pages(self) -> None:
+        folder = _alignment_input(self, ANDROID_ALIGNMENT_JNILIBS, True)
+        _check_alignment_report(self, ANDROID_ALIGNMENT_JNILIBS, folder, android_jnilibs_alignment_report(folder))
+
+
 class AndroidDeviceFacingResourceTests(unittest.TestCase):
     """What a device reads from the app besides its code (#4017): the launcher icon, the
     backup and transfer rules, Game Mode, the Vulkan requirement, and the store texts."""
@@ -3774,13 +4504,16 @@ class AndroidDeviceFacingResourceTests(unittest.TestCase):
         self.assertEqual(application.get(f"{self.NS}allowBackup"), "false")
         rules = self._resource(application.get(f"{self.NS}dataExtractionRules"), "xml")
         self.assertEqual(rules.tag, "data-extraction-rules")
+        # Android 12+ distinguishes the storage domains in each transfer section.
+        domains = (
+            "root", "file", "database", "sharedpref", "external",
+            "device_root", "device_file", "device_database", "device_sharedpref",
+        )
         for section in ("cloud-backup", "device-transfer"):
-            element = rules.find(section)
-            self.assertIsNotNone(element, section)
-            assert element is not None
-            self.assertEqual(element.findall("include"), [], section)
-            excluded = {(rule.get("domain"), rule.get("path")) for rule in element.findall("exclude")}
-            self.assertEqual(excluded, {("root", "."), ("device_root", "."), ("external", ".")}, section)
+            sections = rules.findall(section)
+            self.assertEqual(len(sections), 1, section)
+            entries = [(rule.tag, rule.get("domain"), rule.get("path")) for rule in sections[0]]
+            self.assertCountEqual(entries, [("exclude", domain, ".") for domain in domains], section)
         # The store text promises exactly this.
         self.assertIn("Android's backup and device transfer copy none of your games, packages or saves",
                       (self.STORE / "full_description.txt").read_text(encoding="utf-8"))

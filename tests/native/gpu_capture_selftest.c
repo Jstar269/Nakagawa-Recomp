@@ -345,6 +345,38 @@ int main(void) {
         assert(PLAN_IS(p, 14, 0, 3811, 1080, 4, 0));
         p = sdl3vk_present_plan(INTEGER, 960, 272, 3840, 1080, 4096);
         assert(PLAN_IS(p, 480, 132, 2880, 816, 1, 1));
+        /* A display cutout (#4038): the picture is fitted beside the strip and kept off it.
+         * 1920x1080 with an 80-pixel strip at one short edge: Sharp fits 1840x1042 against it
+         * (prescale 4x), at either edge; Integer's 1440x816 already clears it and stays centred. */
+        const Sdl3VkInsets none = { 0, 0, 0, 0 }, left80 = { 80, 0, 0, 0 }, right80 = { 0, 0, 80, 0 };
+        p = sdl3vk_present_plan_inset(SHARP, 480, 272, 1920, 1080, left80, 4096);
+        assert(PLAN_IS(p, 80, 19, 1840, 1042, 4, 0));
+        p = sdl3vk_present_plan_inset(SHARP, 480, 272, 1920, 1080, right80, 4096);
+        assert(PLAN_IS(p, 0, 19, 1840, 1042, 4, 0));
+        p = sdl3vk_present_plan_inset(INTEGER, 480, 272, 1920, 1080, left80, 4096);
+        assert(PLAN_IS(p, 240, 132, 1440, 816, 1, 1));
+        /* 21:9 (2520x1080) with a 90-pixel strip: the 632-column Fill picture, 2509 wide without
+         * it, is 2430x1045 beside it. */
+        p = sdl3vk_present_plan_inset(BILINEAR, 632, 272, 2520, 1080,
+                                      (Sdl3VkInsets){ 90, 0, 0, 0 }, 4096);
+        assert(PLAN_IS(p, 90, 17, 2430, 1045, 1, 0));
+        /* A strip along a long edge: the picture shrinks to the height left and clears it. */
+        p = sdl3vk_present_plan_inset(SHARP, 480, 272, 1920, 1080, (Sdl3VkInsets){ 0, 60, 0, 0 }, 4096);
+        assert(p.y >= 60 && p.y + p.h <= 1080 && p.h == 1020 && p.w == 1800);
+        /* No strip, and negative strips, place it as before; so do strips that leave no area. */
+        const Sdl3VkInsets kept[] = { none, { -5, -5, -5, -5 } };
+        for (size_t i = 0; i < sizeof kept / sizeof kept[0]; i++)
+            for (int m = 0; m < 3; m++)
+                for (int dw = 1; dw <= 4000; dw += 97)
+                    for (int dh = 1; dh <= 2400; dh += 89) {
+                        const Sdl3VkPresentPlan a = sdl3vk_present_plan(modes[m], 632, 272, dw, dh, 4096);
+                        p = sdl3vk_present_plan_inset(modes[m], 632, 272, dw, dh, kept[i], 4096);
+                        assert(PLAN_IS(p, a.x, a.y, a.w, a.h, a.prescale, a.nearest));
+                    }
+        p = sdl3vk_present_plan_inset(SHARP, 480, 272, 1920, 1080, (Sdl3VkInsets){ 960, 0, 960, 0 }, 4096);
+        assert(PLAN_IS(p, 7, 0, 1905, 1080, 4, 0));
+        p = sdl3vk_present_plan_inset(SHARP, 480, 272, 1920, 1080, (Sdl3VkInsets){ 0, 700, 0, 400 }, 4096);
+        assert(PLAN_IS(p, 7, 0, 1905, 1080, 4, 0));
         /* The rows a system screen keyboard must leave in view (#4003), as a window rectangle:
          * frame rows 224 to 272 of a 2400x1080 landscape picture (1905x1080 at x 247) are
          * window rows 889 to 1080 across the picture; at two pixels per point, half of that,

@@ -1745,8 +1745,11 @@ void sr_timing_package_activate(const char *package_id);
  * next VBLANK deadline and then refresh the newest pad sample the guest has not read
  * (docs/ENHANCEMENT_CONTRACT.md section 11.3.9). */
 void sr_enhancement_update_begin(void);
-/* From the scheduler when a thread blocks on a VBLANK wait: the update's work is done if it is
- * the thread that passed the boundary. */
+/* From each display wait a thread reaches, before it blocks (sched_vblank_block), where it returns
+ * at once (sched_wait_vblank in the VBLANK interval, sched_wait_vblank_cb met by a callback) and
+ * where the runtime skips it (sr_enhancement_wait_skip, nk_ace_load_skip_wait) or rejects the
+ * flip wait (h_DisplayWaitVblankStart returning CAN_NOT_WAIT): the update's work
+ * is done if it is the thread that passed the boundary. Only the first call per update counts. */
 void sr_enhancement_update_waits(void);
 int sr_enhancement_logic_slowed(unsigned *rate);
 /* A clip_x_widen site (section 10.8), from generated code right after the call at the site
@@ -2707,6 +2710,14 @@ typedef struct SrPauseHost {
     void (*enter)(void);
     SrPauseFrame (*frame)(void);
     void (*leave)(void);
+    /* A host pump the window system holds (#4335, sched_host_pump_held): audio_hold stops the
+     * output device where it is, from inside the held pump, and audio_release restarts it once
+     * the pump returns. Each returns 1 when the device did stop (is running again), 0 when it did
+     * not; release is called only after a hold that stopped it, and a failed restart is tried once
+     * more. Neither touches the queued audio or any guest state. Both or neither: a host that
+     * supplies only one gets neither called. */
+    int (*audio_hold)(void);
+    int (*audio_release)(void);
 } SrPauseHost;
 extern const SrPauseHost *sr_sched_pause_host;
 /* The window's pause presenter (src/rt/gui.c, C9b). gui_pause_presenter is 1 when the
@@ -2733,7 +2744,14 @@ int      sched_pause_active(void);
 SrPauseSource sched_pause_source(void);
 int      sched_pause_pending(void);
 uint64_t sched_pause_total_ns(void);
-uint64_t sched_pause_count(void);                  /* pauses that have ended */
+uint64_t sched_pause_count(void);                  /* pauses that have ended, window holds included */
+/* Host event pumps (#4335): every call that pumps the window's events is bracketed by enter and
+ * leave. held is called from inside a pump when the window system reports it holds the thread.
+ * Guest pause accounting then runs from the outermost pump's entry to its return; audio can only
+ * stop when the report arrives (SrPauseHost.audio_hold). A pump with no report is guest time. */
+void     sched_host_pump_enter(void);
+void     sched_host_pump_held(void);
+void     sched_host_pump_leave(void);
 uint32_t sr_display_vcount(void);
 
 typedef uint32_t (*HleFn)(CpuState *s);
@@ -3325,7 +3343,7 @@ int      sched_current_thread_stack_range(uint32_t *base_out, uint32_t *size_out
 /* High user-partition blocks, carved from the top of the thread-stack arena (sched.c). At most
  * SR_SCHED_ARENA_HIGH_BLOCK_MAX are live at once (hle_internal.h HLE_MAX_PARTITION_BLOCKS); the
  * arena's free-range table is sized from it. */
-#define SR_SCHED_ARENA_HIGH_BLOCK_MAX 256
+#define SR_SCHED_ARENA_HIGH_BLOCK_MAX 4096
 int      sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_out);
 /* The same, the block's low address rounded down to `align` (a power of two; 1 for none). */
 int      sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t ceiling,

@@ -211,6 +211,9 @@ bool input_settings_set_scope(InputSettingsState *state, const char *disc_id);
  */
 bool input_settings_toggle_scope(InputSettingsState *state, const char *disc_id);
 
+/* Toggle the on-screen pad in the mapping being edited. */
+void input_settings_toggle_touch_pad(InputSettingsState *state);
+
 /**
  * @brief True when the state is editing a per-disc mapping rather than the
  * global one.
@@ -262,6 +265,10 @@ NkResult input_settings_write_disc_profile(
  * @brief Reset profile and calibration to defaults.
  */
 void input_settings_reset_to_defaults(InputSettingsState *state);
+
+/* Returns the supplied name or a static label. Zero means an unavailable ID.
+   An empty result lets the UI choose its localized fallback. */
+const char *input_settings_controller_name(const char *name, uint16_t vendor, uint16_t product);
 
 /**
  * @brief Get human-readable display name for a control index (InputControlIndex).

@@ -319,6 +319,9 @@ extern void sr_hle_test_data_mark_guest_start(void);
 extern unsigned long sr_hle_test_data_walk_calls(void);
 extern unsigned long long sr_hle_test_data_scan_names(void);
 extern unsigned long long sr_hle_test_data_scan_probes(void);
+extern int sr_hle_test_data_loose_refusal(void);
+extern void sr_hle_test_data_fail_final_path(int fail);
+extern int sr_hle_test_data_final_path_inside(const wchar_t *root, const wchar_t *final);
 extern unsigned long long nk_xb_test_lazy_path_calls(void);
 extern void nk_xb_test_reset_lazy_path_calls(void);
 extern unsigned long long nk_xb_test_lazy_whole_archive_buffers(void);
@@ -812,7 +815,13 @@ static uint64_t s_test_gui_poll_ns;
 /* Whether the pump polls the host input and stamps it, as the SDL3 window's does (gui.c
  * sync_sdl_input); 0 is a pump that reads nothing, as the GDI window's. */
 static int s_test_gui_pump_polls;
+/* 1: the next pump is a window hold (#4335): the scheduler counts it as a pause inside the pump. */
+static int s_test_gui_pump_holds;
 void gui_pump(void) {
+    if (s_test_gui_pump_holds) {
+        s_test_gui_pump_holds = 0;
+        s_pause_count++;
+    }
     if (s_test_gui_pump_polls) s_test_gui_poll_ns = sched_host_now_ns();
 }
 int gui_headless_acceptance_complete(void) { return 0; }
@@ -964,6 +973,15 @@ uint32_t mpeg_delete(uint32_t mpegAddr) {
     return 0;
 }
 int sr_perf_enabled;
+#ifdef SR_SDL3VK
+/* Observe what the guest thread publishes to the presenter, with profiling off. */
+static int hud_updates_active;
+static uint64_t hud_updates_begun;
+void sr_perf_hud_publish_updates(int active, uint64_t count) {
+    hud_updates_active = active;
+    hud_updates_begun = count;
+}
+#endif
 int sr_perf_windows_enabled;
 static unsigned s_perf_route_edges, s_perf_route_done;
 static uint32_t s_perf_route_observable;
@@ -1053,6 +1071,7 @@ void sr_perf_vulkan_readback(uint32_t bytes) { (void)bytes; }
 void sr_perf_texture_cache(int hit) { (void)hit; }
 #ifdef SR_GUI_DIALOG_RENDER_SELFTEST
 /* The renderer fixture exercises dialog draws with the optional performance HUD off. */
+int sr_perf_hud_updates_text(char *out, size_t cap) { (void)out; (void)cap; return 0; }
 void sr_perf_enable_counters(void) {}
 int sr_perf_gpu_timestamps_requested(void) { return 0; }
 void sr_perf_gpu_present_time(uint64_t ns) { (void)ns; }
@@ -1527,6 +1546,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t op) {
 
 static int s_checks;
 static int s_failures;
+static int s_skipped_cases;
 static void expect(int condition, const char *description) {
     s_checks++;
     if (!condition) {
@@ -1534,6 +1554,130 @@ static void expect(int condition, const char *description) {
         fprintf(stderr, "FAIL: %s\n", description);
     }
 }
+
+#ifndef _WIN32
+/* Both helpers below set and restore a mode through a handle opened before the mode
+ * changes, never by a name an earlier call has checked (CodeQL cpp/toctou-race-condition).
+ * The permission result is judged after that handle is closed, as the production checks see the
+ * fixture: on a WSL drvfs mount a mode set through a handle lasts only while it is open. */
+
+/* Confirm a readable fixture on a fresh sibling of the same kind. A failed setup or
+ * cleanup is a test error, never a cached permission result for another location. */
+static int sdt_confirm_readable(const char *path, int directory) {
+    char folder[1100], file[1120];
+    int n = snprintf(folder, sizeof(folder), "%s.nk-modeprobe.XXXXXX", path);
+    if (n < 0 || (size_t)n >= sizeof(folder) || !mkdtemp(folder)) return -1;
+    int result = -1;
+    int created = 0;
+    const char *target = folder;
+    int handle, locked;
+    if (directory) {
+        handle = open(folder, O_RDONLY | O_DIRECTORY);
+    } else {
+        snprintf(file, sizeof(file), "%s/f", folder);
+        handle = open(file, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        created = handle >= 0;
+        target = file;
+    }
+    if (handle < 0) goto cleanup;
+    locked = fchmod(handle, 0) == 0;
+    if (close(handle) != 0) goto cleanup;
+    if (locked) {
+        /* After the handle closes, as the production checks see it. */
+        int fd = open(target, O_RDONLY);
+        if (fd >= 0) {
+            /* Readable: put back a mode the removal below does not depend on. */
+            const int restored = fchmod(fd, directory ? 0700 : 0600) == 0;
+            result = close(fd) == 0 && restored ? 1 : -1;
+        } else if (errno == EACCES || errno == EPERM) {
+            result = 0;
+        }
+    }
+cleanup:
+    if (created && unlink(file) != 0) result = -1;
+    if (rmdir(folder) != 0) result = -1;
+    return result;
+}
+
+/* Leave only a genuinely inaccessible fixture locked for its production checks.
+ * A readable fixture is restored before the independent confirmation and named skip. */
+static int sdt_lock_fixture(const char *path, int directory) {
+    const mode_t restored_mode = directory ? 0755 : 0644;
+    const int handle = open(path, directory ? O_RDONLY | O_DIRECTORY : O_RDONLY);
+    if (handle < 0) {
+        expect(0, "the permission fixture opens before its mode changes");
+        return 0;
+    }
+    if (fchmod(handle, 0) != 0) {
+        expect(0, "chmod 0 on the permission fixture succeeds");
+        (void)close(handle);
+        return 0;
+    }
+    int readable = 0;
+    int open_errno = 0;
+    /* With the handle open the fixture may be inaccessible, and closing it may undo that. */
+    {
+        DIR *dir = directory ? opendir(path) : NULL;
+        FILE *file = directory ? NULL : fopen(path, "rb");
+        open_errno = errno;
+        readable = dir != NULL || file != NULL;
+        if (dir) closedir(dir);
+        if (file) fclose(file);
+    }
+    if (!readable && (open_errno == EACCES || open_errno == EPERM)) {
+        if (close(handle) != 0) {
+            expect(0, "the permission fixture's mode is restored");
+            return 0;
+        }
+        /* Judge it again as the production checks will see it: with no handle open. */
+        DIR *dir = directory ? opendir(path) : NULL;
+        FILE *file = directory ? NULL : fopen(path, "rb");
+        const int after_errno = errno;
+        if (!dir && !file) {
+            if (after_errno == EACCES || after_errno == EPERM) return 1;
+            expect(0, directory ? "opening the unreadable save directory fails with EACCES or EPERM"
+                                : "opening the unreadable overlay fails with EACCES or EPERM");
+            return 0;
+        }
+        /* The mode did not outlast its handle: restore it through the handle just opened. */
+        const int fd = dir ? dirfd(dir) : fileno(file);
+        const int ok = fchmod(fd, restored_mode) == 0;
+        if (dir) closedir(dir);
+        if (file) fclose(file);
+        if (!ok) {
+            expect(0, "the permission fixture's mode is restored");
+            return 0;
+        }
+    } else {
+        const int ok = fchmod(handle, restored_mode) == 0;
+        if (close(handle) != 0 || !ok) {
+            expect(0, "the permission fixture's mode is restored");
+            return 0;
+        }
+        if (!readable) {
+            expect(0, directory ? "opening the unreadable save directory fails with EACCES or EPERM"
+                                : "opening the unreadable overlay fails with EACCES or EPERM");
+            return 0;
+        }
+    }
+    const int confirmed = sdt_confirm_readable(path, directory);
+    if (confirmed < 0) {
+        expect(0, "the independent mode probe could not be set up, read or removed");
+        return 0;
+    }
+    expect(confirmed, directory
+           ? "the unreadable-directory skip applies only where chmod 0 leaves a directory readable"
+           : "the unreadable-overlay skip applies only where chmod 0 leaves a file readable");
+    if (!confirmed) return 0;
+    ++s_skipped_cases;
+    fprintf(stderr, "%s\n", directory
+            ? "SKIP: unreadable-directory save fixture: chmod(dir, 0) left the directory readable "
+              "(root, or a filesystem that ignores mode bits); the DELETE, ERASE and FILES checks did not run (#3619)"
+            : "SKIP: the unreadable-overlay case: chmod 0 left the overlay readable "
+              "(root, or a filesystem that ignores mode bits); the case did not run (#3619)");
+    return 0;
+}
+#endif
 
 static void title_hle_write_cstr(uint32_t addr, const char *text) {
     size_t i = 0;
@@ -3667,8 +3811,33 @@ static void test_runtime_placed_modules(void) {
             extern void sr_hle_test_loadexec_program_reset(void);
             extern uint32_t s_loadexec_boot_uid;
             uint32_t exec_entry = 0u, exec_gp = 0u;
+#ifdef SR_SDL3VK
+            extern void sr_hle_test_enhancement_speed_vblank(uint32_t vcount);
+            volatile uint32_t updates = 16u;
+            sr_timing_package_activate("synth.loadexec.timing");
+            sr_enhancement_register_updates(&updates);
+            updates++;
+            sr_enhancement_update_begin();
+            sr_hle_test_enhancement_speed_vblank(sr_display_vcount() + 60u);
+            sr_hle_test_enhancement_speed_vblank(sr_display_vcount() + 120u);
+            expect(hud_updates_active && hud_updates_begun == 17u,
+                   "F3: a quiet interval in the same program retains its update count");
+#endif
+            sr_hle_loadexec_reset_guest_state();
             int booted = sr_hle_loadexec_boot_module(alpha_guest, &exec_entry, &exec_gp);
             uint32_t exec_uid = s_loadexec_boot_uid;
+#ifdef SR_SDL3VK
+            RecompFn entry = booted ? sr_lookup(exec_entry) : NULL;
+            CpuState root = {0};
+            root.r[28] = exec_gp;
+            if (entry) entry(&root);
+            expect(entry == rt_alpha_start && MEM_R32(s_rt_alpha_base + RT_BSS_MARK) == RT_START_MARK &&
+                       !hud_updates_active && updates == 17u && g_timing_package_on,
+                   "F3: LoadExec replacement has no sample from the retired program");
+            sr_enhancement_register_updates(NULL);
+            sr_flight_set_timing_package(NULL);
+            g_timing_package_on = 0;
+#endif
             uid = rt_load(undeclared_guest, 0u);
             expect(booted && exec_entry != 0u && uid != 0u && (uid & 0x80000000u) == 0u &&
                        rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
@@ -4656,9 +4825,64 @@ static void test_timing_package_activation(void) {
     remove(output);
     sr_flight_test_disable();
 
+#ifdef SR_SDL3VK
+    volatile uint32_t updates = 0u;
+    sr_enhancement_register_updates(&updates);
+    sr_enhancement_update_begin();
+    expect(!hud_updates_active, "F3: registration without a timing package stays hidden");
+    sr_enhancement_register_updates(NULL);
+#endif
     hle_test_setenv("SR_BOOT_EVENT_FILE", events_path);
     sr_timing_package_activate("synth.timing.60hz");
     hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
+#ifdef SR_SDL3VK
+    expect(!hud_updates_active, "F3: timing without a registered counter stays hidden");
+    /* Data-only timing packages activate and register a zero but never begin an update. */
+    sr_enhancement_register_updates(&updates);
+    expect(!hud_updates_active, "F3: data-only timing has no updates to display");
+    updates = 41u;
+    sr_enhancement_register_updates(&updates);
+    expect(!hud_updates_active, "F3: registration alone is not an observed update");
+    updates++;
+    sr_enhancement_update_begin();
+    expect(hud_updates_active && hud_updates_begun == 42u, "F3: publish at update start without a wait");
+    sr_enhancement_register_updates(&updates);
+    expect(hud_updates_active && hud_updates_begun == 42u, "F3: re-registration does not invent a reset");
+    updates = 0u;
+    sr_enhancement_register_updates(&updates);
+    expect(hud_updates_active && hud_updates_begun == 0u, "F3: actual zero is visible");
+    sr_enhancement_register_updates(NULL);
+    expect(!hud_updates_active, "F3: unregister removes the sample");
+    sr_enhancement_register_updates(&updates);
+    expect(!hud_updates_active, "F3: a fresh registration cannot inherit an observed boundary");
+    /* The displayed count never decreases within one program: one update across the generated
+     * counter's UINT32_MAX -> 0 adds one, and re-registration keeps the wider count. */
+    updates = UINT32_MAX - 1u;
+    sr_enhancement_register_updates(&updates);
+    updates++;
+    sr_enhancement_update_begin();
+    expect(hud_updates_active && hud_updates_begun == UINT32_MAX, "F3: the count reaches the counter's top");
+    updates++;
+    sr_enhancement_update_begin();
+    expect(hud_updates_active && hud_updates_begun == (uint64_t)UINT32_MAX + 1u,
+           "F3: the count keeps rising across the counter's wrap");
+    updates++;
+    sr_enhancement_update_begin();
+    sr_enhancement_register_updates(&updates);
+    expect(hud_updates_active && hud_updates_begun == (uint64_t)UINT32_MAX + 2u,
+           "F3: re-registration after the wrap keeps the wider count");
+    sr_enhancement_update_begin();   /* a boundary call without an increment begins no update */
+    expect(hud_updates_active && hud_updates_begun == (uint64_t)UINT32_MAX + 2u,
+           "F3: an unchanged counter adds nothing after the wrap");
+    updates = 0u;
+    sr_enhancement_register_updates(&updates);
+    expect(hud_updates_active && hud_updates_begun == 0u, "F3: a genuine reset after the wrap is shown");
+    updates = 7u;                    /* written outside the boundary, then one update */
+    updates++;
+    sr_enhancement_update_begin();
+    expect(hud_updates_active && hud_updates_begun == 8u, "F3: a write outside the boundary is a reset");
+    sr_enhancement_register_updates(NULL);
+#endif
     expect(g_timing_package_on == 1, "timing package: activation sets the run's timing switch");
     expect(timing_selftest_read(events_path, text, sizeof(text)) &&
                strstr(text, "BOOT_EVENT phase=timing_active package=synth.timing.60hz") == text,
@@ -8936,6 +9160,460 @@ static void test_ms0_unified_namespace(void) {
     free(save_ms);
     free(save_fs);
 }
+
+#ifdef _WIN32
+/* #3743: the Windows sceIoRename renames through the source's own handle, opened without
+ * following a link at the name, relative to a handle on the destination's folder, after each
+ * handle's final path is checked to be inside the Memory Stick. Ordinary renames keep their
+ * guest results; a folder link leading outside, whether present before the call or swapped in
+ * after the by-name checks (the test-only seam), is refused with 0x80010016 and moves nothing.
+ * A host that cannot make a junction reports the link cases as a named SKIP. */
+extern void sr_hle_test_set_rename_after_check(void (*hook)(void *), void *ctx);
+extern int sr_hle_test_rename_leaf_ok(const wchar_t *leaf);
+
+typedef struct {
+    char real[512], moved[512], outside[512];
+    int made;
+} Ms0RenameSwap;
+
+static void ms0rn_backslashes(char *p) {
+    for (; *p; p++) if (*p == '/') *p = '\\';
+}
+
+static int ms0rn_junction(const char *link, const char *target) {
+    char l[512], t[512], cmd[1200];
+    snprintf(l, sizeof l, "%s", link);
+    snprintf(t, sizeof t, "%s", target);
+    ms0rn_backslashes(l);
+    ms0rn_backslashes(t);
+    snprintf(cmd, sizeof cmd, "cmd /c mklink /J \"%s\" \"%s\" >nul 2>&1", l, t);
+    if (system(cmd) != 0) return 0;
+    DWORD attrs = GetFileAttributesA(l);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+static void ms0rn_rmtree(const char *dir) {
+    char d[512], cmd[1200];
+    snprintf(d, sizeof d, "%s", dir);
+    ms0rn_backslashes(d);
+    snprintf(cmd, sizeof cmd, "cmd /c if exist \"%s\" rmdir /s /q \"%s\" >nul 2>&1", d, d);
+    (void)system(cmd);
+}
+
+/* Runs inside sceIoRename between its checks and the rename: the folder becomes a link to
+ * the outside folder. */
+static void ms0rn_swap_hook(void *ctx) {
+    Ms0RenameSwap *sw = (Ms0RenameSwap *)ctx;
+    sw->made = MoveFileA(sw->real, sw->moved) && ms0rn_junction(sw->real, sw->outside);
+}
+
+static uint32_t ms0rn_rename(const char *from, const char *to) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    fd_guest_copy(0x09031000u, from, strlen(from) + 1u);
+    fd_guest_copy(0x09031200u, to, strlen(to) + 1u);
+    cpu.r[4] = 0x09031000u;
+    cpu.r[5] = 0x09031200u;
+    return sr_hle_test_io_rename(&cpu);
+}
+
+static void ms0rn_put(const char *host, const char *bytes) {
+    FILE *f = fopen(host, "wb");
+    if (f) {
+        fwrite(bytes, 1, strlen(bytes), f);
+        fclose(f);
+    }
+}
+
+static void ms0rn_put_guest(const char *guest, const char *bytes) {
+    char host[512];
+    fd_host_path(host, sizeof host, guest);
+    ms0rn_put(host, bytes);
+}
+
+static int ms0rn_has(const char *host, const char *bytes) {
+    return fd_host_bytes_equal(host, (const uint8_t *)bytes, strlen(bytes));
+}
+
+static int ms0rn_has_guest(const char *guest, const char *bytes) {
+    char host[512];
+    fd_host_path(host, sizeof host, guest);
+    return ms0rn_has(host, bytes);
+}
+
+static int ms0rn_gone_guest(const char *guest) {
+    char host[512];
+    fd_host_path(host, sizeof host, guest);
+    return nk_platform_path_missing(host);
+}
+
+/* A narrow test path as a wide one with backslashes; the caller frees it. */
+static wchar_t *ms0rn_wide(const char *utf8) {
+    int need = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+    wchar_t *w = need > 0 ? (wchar_t *)malloc((size_t)need * sizeof(wchar_t)) : NULL;
+    if (!w) return NULL;
+    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w, need);
+    for (wchar_t *p = w; *p; p++) if (*p == L'/') *p = L'\\';
+    return w;
+}
+
+/* 1 when the folder holds an entry spelled exactly `name` (a case-sensitive compare of what the
+ * directory stores, not a lookup that folds case). */
+static int ms0rn_stored(const char *dir_utf8, const wchar_t *name) {
+    wchar_t *dir = ms0rn_wide(dir_utf8);
+    if (!dir) return 0;
+    size_t n = wcslen(dir);
+    wchar_t *pattern = (wchar_t *)malloc((n + 3u) * sizeof(wchar_t));
+    int found = 0;
+    if (pattern) {
+        memcpy(pattern, dir, n * sizeof(wchar_t));
+        wcscpy(pattern + n, L"\\*");
+        WIN32_FIND_DATAW fd;
+        HANDLE f = FindFirstFileW(pattern, &fd);
+        if (f != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(fd.cFileName, name) == 0) found = 1;
+            } while (!found && FindNextFileW(f, &fd));
+            FindClose(f);
+        }
+        free(pattern);
+    }
+    free(dir);
+    return found;
+}
+
+static void ms0rn_wput(const wchar_t *path, const char *bytes) {
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD wrote = 0;
+    WriteFile(f, bytes, (DWORD)strlen(bytes), &wrote, NULL);
+    CloseHandle(f);
+}
+
+static int ms0rn_whas(const wchar_t *path, const char *bytes) {
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    char got[64];
+    DWORD n = 0;
+    BOOL ok = ReadFile(f, got, sizeof got, &n, NULL);
+    CloseHandle(f);
+    return ok && n == strlen(bytes) && memcmp(got, bytes, n) == 0;
+}
+
+static void ms0rn_mkdir_guest(const char *guest) {
+    char host[512];
+    fd_host_path(host, sizeof host, guest);
+    nk_platform_mkdir_p(host);
+}
+
+static void test_ms0_rename_open_handle(void) {
+    static const char ms_root[] = HLE_BUILD_ROOT "/hle_ms0_rename_handle";
+    static const char outside[] = HLE_BUILD_ROOT "/hle_ms0_rename_outside";
+    const char *old_ms = getenv("SR_MEMSTICK");
+    char *save_ms = old_ms ? (char *)malloc(strlen(old_ms) + 1u) : NULL;
+    if (save_ms) memcpy(save_ms, old_ms, strlen(old_ms) + 1u);
+    char host[512];
+
+    nk_platform_mkdir_p(HLE_BUILD_ROOT);
+    ms0rn_rmtree(ms_root);
+    ms0rn_rmtree(outside);
+    nk_platform_mkdir_p(ms_root);
+    nk_platform_mkdir_p(outside);
+    hle_test_setenv("SR_MEMSTICK", ms_root);
+    sr_hle_init();
+
+    /* Ordinary renames keep their results. */
+    expect(ms0rn_rename("ms0:/NOPE.BIN", "ms0:/X.BIN") == 0x80010002u && ms0rn_gone_guest("ms0:/X.BIN"),
+           "#3743 sceIoRename of a missing source returns 0x80010002");
+    ms0rn_put_guest("ms0:/A.BIN", "new");
+    ms0rn_put_guest("ms0:/B.BIN", "old");
+    expect(ms0rn_rename("ms0:/A.BIN", "ms0:/B.BIN") == 0u && ms0rn_gone_guest("ms0:/A.BIN") &&
+               ms0rn_has_guest("ms0:/B.BIN", "new"),
+           "#3743 sceIoRename onto an existing file replaces it");
+    ms0rn_mkdir_guest("ms0:/DDIR");
+    expect(ms0rn_rename("ms0:/B.BIN", "ms0:/DDIR") == 0x80010015u && ms0rn_has_guest("ms0:/B.BIN", "new"),
+           "#3743 sceIoRename onto an existing folder returns 0x80010015 and keeps the source");
+    ms0rn_mkdir_guest("ms0:/F1");
+    ms0rn_mkdir_guest("ms0:/F2");
+    ms0rn_put_guest("ms0:/F1/M.BIN", "across");
+    expect(ms0rn_rename("ms0:/F1/M.BIN", "ms0:/F2/N.BIN") == 0u && ms0rn_gone_guest("ms0:/F1/M.BIN") &&
+               ms0rn_has_guest("ms0:/F2/N.BIN", "across"),
+           "#3743 sceIoRename across folders moves the file");
+    ms0rn_put_guest("ms0:/F1/K.BIN", "inside");
+    expect(ms0rn_rename("ms0:/F1", "ms0:/F3") == 0u && ms0rn_gone_guest("ms0:/F1") &&
+               ms0rn_has_guest("ms0:/F3/K.BIN", "inside"),
+           "#3743 sceIoRename of a folder moves the folder and its contents");
+    ms0rn_mkdir_guest("ms0:/PSP/SAVEDATA/NKRN00000");
+    ms0rn_put_guest("ms0:/PSP/SAVEDATA/NKRN00000/DATA.BIN", "save");
+    expect(ms0rn_rename("ms0:/PSP/SAVEDATA/NKRN00000", "ms0:/PSP/SAVEDATA/NKRN00001") == 0u &&
+               ms0rn_gone_guest("ms0:/PSP/SAVEDATA/NKRN00000") &&
+               ms0rn_has_guest("ms0:/PSP/SAVEDATA/NKRN00001/DATA.BIN", "save"),
+           "#3743 sceIoRename of a save folder moves it with its data");
+    {
+        CpuState cpu;
+        ms0rn_put_guest("ms0:/OPEN.BIN", "open");
+        fd_set_path(&cpu, 0x09031400u, "ms0:/OPEN.BIN");
+        cpu.r[5] = 1u; /* PSP_O_RDONLY */
+        uint32_t fd = sr_hle_test_io_open(&cpu);
+        expect(fd >= 3u && fd < 64u, "#3743 the open-file fixture opens");
+        uint32_t rc = ms0rn_rename("ms0:/OPEN.BIN", "ms0:/OPEN2.BIN");
+        fprintf(stderr, "  #3743 rename of an open file answered 0x%08x\n", (unsigned)rc);
+        expect(rc == 0u && ms0rn_gone_guest("ms0:/OPEN.BIN") && ms0rn_has_guest("ms0:/OPEN2.BIN", "open"),
+               "#3743 sceIoRename of a file the guest holds open renames it");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        if (fd < 64u) (void)sr_hle_test_io_close(&cpu);
+    }
+    /* A read-only destination is refused with 0x80010005 (MoveFileExW answered
+     * ERROR_ACCESS_DENIED here too) and both files keep their bytes. */
+    {
+        char ro_host[512];
+        ms0rn_put_guest("ms0:/RS.BIN", "rs");
+        ms0rn_put_guest("ms0:/RO.BIN", "ro");
+        fd_host_path(ro_host, sizeof ro_host, "ms0:/RO.BIN");
+        expect(SetFileAttributesA(ro_host, FILE_ATTRIBUTE_READONLY) != 0, "#3743 read-only fixture");
+        uint32_t rc = ms0rn_rename("ms0:/RS.BIN", "ms0:/RO.BIN");
+        expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/RS.BIN", "rs") && ms0rn_has(ro_host, "ro"),
+               "#3743 sceIoRename onto a read-only file returns 0x80010005 and changes nothing");
+        SetFileAttributesA(ro_host, FILE_ATTRIBUTE_NORMAL);
+    }
+    /* A source another handle holds without delete sharing cannot be opened for the rename:
+     * 0x80010005 (a sharing violation), nothing changes. */
+    {
+        char rs_host[512];
+        fd_host_path(rs_host, sizeof rs_host, "ms0:/RS.BIN");
+        HANDLE hold = CreateFileA(rs_host, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                  OPEN_EXISTING, 0, NULL);
+        expect(hold != INVALID_HANDLE_VALUE, "#3743 deny-delete holder opens the source");
+        uint32_t rc = ms0rn_rename("ms0:/RS.BIN", "ms0:/RS2.BIN");
+        if (hold != INVALID_HANDLE_VALUE) CloseHandle(hold);
+        fprintf(stderr, "  #3743 rename of a deny-delete-held source answered 0x%08x\n", (unsigned)rc);
+        expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/RS.BIN", "rs") && ms0rn_gone_guest("ms0:/RS2.BIN"),
+               "#3743 sceIoRename of a source held without delete sharing returns 0x80010005 and "
+               "changes nothing");
+    }
+    /* Replacing a destination the guest still holds open is refused with 0x80010005 (the
+     * MoveFileExW route answered ERROR_ACCESS_DENIED too) and both files keep their bytes. */
+    {
+        CpuState cpu;
+        ms0rn_put_guest("ms0:/OPENDST.BIN", "dst");
+        ms0rn_put_guest("ms0:/OPENSRC.BIN", "src");
+        fd_set_path(&cpu, 0x09031400u, "ms0:/OPENDST.BIN");
+        cpu.r[5] = 1u; /* PSP_O_RDONLY */
+        uint32_t fd = sr_hle_test_io_open(&cpu);
+        expect(fd >= 3u && fd < 64u, "#3743 the open-destination fixture opens");
+        uint32_t rc = ms0rn_rename("ms0:/OPENSRC.BIN", "ms0:/OPENDST.BIN");
+        expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/OPENSRC.BIN", "src") &&
+                   ms0rn_has_guest("ms0:/OPENDST.BIN", "dst"),
+               "#3743 sceIoRename onto a file the guest holds open returns 0x80010005 and keeps both");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        if (fd < 64u) (void)sr_hle_test_io_close(&cpu);
+    }
+    /* Interior spaces and non-ASCII names (a BMP letter, a CJK character and a surrogate pair)
+     * rename to exactly the stored spelling, and back as a source. */
+    {
+        ms0rn_put_guest("ms0:/SPACES.BIN", "sp");
+        expect(ms0rn_rename("ms0:/SPACES.BIN", "ms0:/A B  C.BIN") == 0u &&
+                   ms0rn_stored(ms_root, L"A B  C.BIN") && ms0rn_has_guest("ms0:/A B  C.BIN", "sp") &&
+                   ms0rn_gone_guest("ms0:/SPACES.BIN"),
+               "#3743 sceIoRename to a name with interior spaces stores that name");
+        ms0rn_put_guest("ms0:/UNI.BIN", "uni");
+        static const char uni_guest[] = "ms0:/caf\xC3\xA9 \xE6\x97\xA5\xF0\x9F\x98\x80.BIN";
+        static const wchar_t uni_name[] = L"caf\x00E9 \x65E5\xD83D\xDE00.BIN";
+        char uni_host_utf8[600];
+        snprintf(uni_host_utf8, sizeof uni_host_utf8, "%s/%s", ms_root, uni_guest + 5);
+        wchar_t *uni_host = ms0rn_wide(uni_host_utf8);
+        expect(ms0rn_rename("ms0:/UNI.BIN", uni_guest) == 0u && ms0rn_stored(ms_root, uni_name) &&
+                   uni_host && ms0rn_whas(uni_host, "uni") && ms0rn_gone_guest("ms0:/UNI.BIN"),
+               "#3743 sceIoRename to a non-ASCII name stores that name with the bytes");
+        expect(ms0rn_rename(uni_guest, "ms0:/UNI2.BIN") == 0u && ms0rn_has_guest("ms0:/UNI2.BIN", "uni") &&
+                   !ms0rn_stored(ms_root, uni_name),
+               "#3743 sceIoRename of a non-ASCII source moves it");
+        free(uni_host);
+    }
+    /* A case-only rename changes the spelling the directory stores (checked by enumeration,
+     * which a case-insensitive lookup could not tell apart). */
+    {
+        ms0rn_put_guest("ms0:/CASEONE.BIN", "case");
+        expect(ms0rn_rename("ms0:/CASEONE.BIN", "ms0:/caseone.bin") == 0u &&
+                   ms0rn_stored(ms_root, L"caseone.bin") && !ms0rn_stored(ms_root, L"CASEONE.BIN") &&
+                   ms0rn_has_guest("ms0:/caseone.bin", "case"),
+               "#3743 a case-only sceIoRename stores the new spelling and keeps the bytes");
+    }
+    /* Destination names the guest-path policy refuses never reach the rename: 0x80010016, the
+     * source stays. */
+    {
+        static const char *const bad_dsts[] = {"ms0:/A:B.BIN", "ms0:/CON", "ms0:/NUL.TXT",
+                                               "ms0:/X\x01Y.BIN", "ms0:/..", "ms0:/X*.BIN"};
+        for (size_t i = 0; i < sizeof bad_dsts / sizeof bad_dsts[0]; i++) {
+            uint32_t rc = ms0rn_rename("ms0:/RS.BIN", bad_dsts[i]);
+            if (rc != 0x80010016u)
+                fprintf(stderr, "  #3743 rename to bad name %u answered 0x%08x\n", (unsigned)i, (unsigned)rc);
+            expect(rc == 0x80010016u && ms0rn_has_guest("ms0:/RS.BIN", "rs"),
+                   "#3743 sceIoRename to a name the path policy refuses returns 0x80010016");
+        }
+    }
+    /* The leaf the native rename receives passes the same component policy, rule by rule. */
+    {
+        static const struct { const wchar_t *leaf; int ok; } leaves[] = {
+            {L"SAVE.BIN", 1}, {L"DATA", 1}, {L"", 0},       {L".", 0},       {L"..", 0},
+            {L"A\\B", 0},     {L"A/B", 0},  {L"A:B", 0},    {L"A.", 0},      {L"A ", 0},
+            {L"A\x01" L"B", 0}, {L"CON", 0}, {L"nul.txt", 0}, {L"COM1", 0},  {L"A*B", 0},
+        };
+        for (size_t i = 0; i < sizeof leaves / sizeof leaves[0]; i++) {
+            int got = sr_hle_test_rename_leaf_ok(leaves[i].leaf);
+            if (got != leaves[i].ok)
+                fprintf(stderr, "  #3743 leaf %u judged %d, wanted %d\n", (unsigned)i, got, leaves[i].ok);
+            expect(got == leaves[i].ok, "#3743 the rename leaf check applies the component policy");
+        }
+    }
+
+    /* Folder links leading outside the Memory Stick. */
+    char probe[512];
+    snprintf(probe, sizeof probe, "%s/JPROBE", ms_root);
+    if (!ms0rn_junction(probe, outside)) {
+        fprintf(stderr, "SKIP: #3743 sceIoRename folder-link cases need mklink /J (NTFS); 4 case(s) not run\n");
+    } else {
+        RemoveDirectoryA(probe);
+        char out_secret[600], out_in[600];
+        snprintf(out_secret, sizeof out_secret, "%s/SECRET.BIN", outside);
+        snprintf(out_in, sizeof out_in, "%s/IN.BIN", outside);
+        ms0rn_put(out_secret, "secret");
+        fd_host_path(host, sizeof host, "ms0:/JSRC");
+        expect(ms0rn_junction(host, outside), "#3743 a folder link planted inside the Memory Stick");
+        expect(ms0rn_rename("ms0:/JSRC/SECRET.BIN", "ms0:/STOLEN.BIN") == 0x80010016u &&
+                   ms0rn_has(out_secret, "secret") && ms0rn_gone_guest("ms0:/STOLEN.BIN"),
+               "#3743 sceIoRename out of a folder link leading outside returns 0x80010016");
+        ms0rn_put_guest("ms0:/IN.BIN", "in");
+        expect(ms0rn_rename("ms0:/IN.BIN", "ms0:/JSRC/IN.BIN") == 0x80010016u &&
+                   ms0rn_has_guest("ms0:/IN.BIN", "in") && nk_platform_path_missing(out_in),
+               "#3743 sceIoRename into a folder link leading outside returns 0x80010016");
+        RemoveDirectoryA(host);
+
+        /* The source's folder becomes a link after the checks. */
+        Ms0RenameSwap sw;
+        memset(&sw, 0, sizeof sw);
+        fd_host_path(sw.real, sizeof sw.real, "ms0:/RACE");
+        fd_host_path(sw.moved, sizeof sw.moved, "ms0:/RACE_OLD");
+        snprintf(sw.outside, sizeof sw.outside, "%s", outside);
+        ms0rn_mkdir_guest("ms0:/RACE");
+        ms0rn_put_guest("ms0:/RACE/SECRET.BIN", "inside");
+        sr_hle_test_set_rename_after_check(ms0rn_swap_hook, &sw);
+        uint32_t rc = ms0rn_rename("ms0:/RACE/SECRET.BIN", "ms0:/STOLEN.BIN");
+        sr_hle_test_set_rename_after_check(NULL, NULL);
+        if (!sw.made) {
+            fprintf(stderr, "SKIP: #3743 swapped source-folder link case: the swap could not be made\n");
+        } else {
+            fprintf(stderr, "  #3743 rename through a swapped source folder answered 0x%08x\n", (unsigned)rc);
+            expect(rc == 0x80010016u && ms0rn_has(out_secret, "secret") &&
+                       ms0rn_gone_guest("ms0:/STOLEN.BIN"),
+                   "#3743 a source folder swapped for an outside link after the checks is refused "
+                   "with 0x80010016 and nothing outside moves");
+        }
+        RemoveDirectoryA(sw.real);
+
+        /* The destination's folder becomes a link after the checks. */
+        memset(&sw, 0, sizeof sw);
+        fd_host_path(sw.real, sizeof sw.real, "ms0:/RACE2");
+        fd_host_path(sw.moved, sizeof sw.moved, "ms0:/RACE2_OLD");
+        snprintf(sw.outside, sizeof sw.outside, "%s", outside);
+        ms0rn_mkdir_guest("ms0:/RACE2");
+        sr_hle_test_set_rename_after_check(ms0rn_swap_hook, &sw);
+        rc = ms0rn_rename("ms0:/IN.BIN", "ms0:/RACE2/IN.BIN");
+        sr_hle_test_set_rename_after_check(NULL, NULL);
+        if (!sw.made) {
+            fprintf(stderr, "SKIP: #3743 swapped destination-folder link case: the swap could not be made\n");
+        } else {
+            fprintf(stderr, "  #3743 rename into a swapped destination folder answered 0x%08x\n", (unsigned)rc);
+            expect(rc == 0x80010016u && ms0rn_has_guest("ms0:/IN.BIN", "in") &&
+                       nk_platform_path_missing(out_in),
+                   "#3743 a destination folder swapped for an outside link after the checks is "
+                   "refused with 0x80010016 and nothing leaves the Memory Stick");
+        }
+        RemoveDirectoryA(sw.real);
+    }
+
+    ms0rn_rmtree(ms_root);
+    ms0rn_rmtree(outside);
+    hle_test_setenv("SR_MEMSTICK", save_ms);
+    free(save_ms);
+}
+
+/* #3743 review: a legal long name must rename as a SOURCE too. With an extended-length Memory
+ * Stick root of over 300 characters and a 250-byte guest leaf, the source's resolved name is
+ * longer than 520 UTF-16 units; a fixed 520-unit final-path buffer refused that rename with
+ * 0x80010005, where MoveFileExW moved the file. */
+static void test_ms0_rename_long_source(void) {
+    const char *old_ms = getenv("SR_MEMSTICK");
+    char *save_ms = old_ms ? (char *)malloc(strlen(old_ms) + 1u) : NULL;
+    if (save_ms) memcpy(save_ms, old_ms, strlen(old_ms) + 1u);
+
+    wchar_t *build = ms0rn_wide(HLE_BUILD_ROOT);
+    wchar_t full[700], root[700];
+    DWORD n = build ? GetFullPathNameW(build, 700, full, NULL) : 0;
+    free(build);
+    if (n == 0 || n >= 300) {
+        fprintf(stderr, "SKIP: #3743 long-source rename: the build folder path is unusable here\n");
+        free(save_ms);
+        return;
+    }
+    nk_platform_mkdir_p(HLE_BUILD_ROOT);
+    wcscpy(root, wcsncmp(full, L"\\\\?\\", 4) == 0 ? L"" : L"\\\\?\\");
+    wcscat(root, full);
+    wcscat(root, L"\\hle_ms0_rename_long");
+    const size_t base_len = wcslen(root);
+    CreateDirectoryW(root, NULL);
+    while (wcslen(root) < 320u) {
+        wcscat(root, L"\\LONGROOT_COMPONENT_0123456789_ABCDEFGHIJ");
+        CreateDirectoryW(root, NULL);
+    }
+    char root_utf8[1400];
+    WideCharToMultiByte(CP_UTF8, 0, root, -1, root_utf8, (int)sizeof root_utf8, NULL, NULL);
+    hle_test_setenv("SR_MEMSTICK", root_utf8);
+    sr_hle_init();
+
+    char leaf[251];
+    memset(leaf, 'L', 246);
+    memcpy(leaf + 246, ".BIN", 5);
+    char long_guest[260];
+    snprintf(long_guest, sizeof long_guest, "ms0:/%s", leaf);
+    wchar_t short_host[800], long_host[1100];
+    wcscpy(short_host, root);
+    wcscat(short_host, L"\\SHORT.BIN");
+    wcscpy(long_host, root);
+    wcscat(long_host, L"\\");
+    {
+        size_t at = wcslen(long_host);
+        for (size_t i = 0; leaf[i]; i++) long_host[at++] = (wchar_t)(unsigned char)leaf[i];
+        long_host[at] = L'\0';
+    }
+    ms0rn_wput(short_host, "long");
+
+    uint32_t rc = ms0rn_rename("ms0:/SHORT.BIN", long_guest);
+    expect(rc == 0u && ms0rn_whas(long_host, "long") &&
+               GetFileAttributesW(short_host) == INVALID_FILE_ATTRIBUTES,
+           "#3743 sceIoRename to a 250-byte leaf under a long root succeeds");
+    rc = ms0rn_rename(long_guest, "ms0:/SHORT.BIN");
+    fprintf(stderr, "  #3743 rename of a %u-unit resolved source answered 0x%08x\n",
+            (unsigned)(wcslen(long_host)), (unsigned)rc);
+    expect(rc == 0u && ms0rn_whas(short_host, "long") &&
+               GetFileAttributesW(long_host) == INVALID_FILE_ATTRIBUTES,
+           "#3743 sceIoRename of a source whose resolved name passes 520 units succeeds");
+
+    DeleteFileW(short_host);
+    DeleteFileW(long_host);
+    while (wcslen(root) > base_len) {
+        RemoveDirectoryW(root);
+        wchar_t *sep = wcsrchr(root, L'\\');
+        if (!sep) break;
+        *sep = L'\0';
+    }
+    RemoveDirectoryW(root);
+    hle_test_setenv("SR_MEMSTICK", save_ms);
+    free(save_ms);
+}
+#endif
 
 /* The watchdog's thread dump names the kernel object an object wait is on: its class, name and
  * the count or pattern that decides whether the wait can end. A uid no object holds is 0, so
@@ -13596,6 +14274,8 @@ static void adh_p2_tcp_main_fn(CpuState *cpu) {
     s_adh_p2_tcp_done = 1;
 }
 
+extern unsigned nk_relay_client_socket_attempts_for_test(void);
+
 static void test_adhoc_online_real_tcp_loopback_e2e(void) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -13633,7 +14313,10 @@ static void test_adhoc_online_real_tcp_loopback_e2e(void) {
     hle_test_setenv("SR_ADHOC_ENABLED", "1");
     hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
     hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+    const unsigned before = nk_relay_client_socket_attempts_for_test();
     adh_run(ADH_P2_MAIN, adh_p2_tcp_main_fn);
+    expect(nk_relay_client_socket_attempts_for_test() > before,
+           "adhoc tcp loopback: Online play on reaches the relay socket");
     expect(s_adh_p2_tcp_done == 1 && srv.got_pdp_ping == 1,
            "adhoc tcp loopback: real relay client + HLE end-to-end TCP round-trip passed");
     hle_net_reset();
@@ -17729,14 +18412,21 @@ static void ncf_offline_main_fn(CpuState *cpu) {
 
 static void test_netconf_adhoc_dialog(void) {
     extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t);
-    /* Online play off. */
+    /* Online play off, even with a stale server. A numeric address would open the lobby
+     * socket during AdhocctlInit without waiting for a DNS worker. */
     uint32_t loaded_end = adh_fixture_begin();
-    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+    hle_test_setenv("SR_ADHOC_ENABLED", "0");
+    hle_test_setenv("SR_ADHOC_SERVER", "127.0.0.1:27312");
     hle_net_reset();
     sr_hle_test_osk_slot_reset();
     s_ncf_done = 0;
+    const unsigned before = nk_relay_client_socket_attempts_for_test();
     adh_run(NCF_MAIN, ncf_offline_main_fn);
     expect(s_ncf_done, "netconf ad hoc offline: the fixture ran to its end");
+    expect(nk_relay_client_socket_attempts_for_test() == before,
+           "netconf ad hoc offline: Online play off never attempts a relay socket");
+    hle_test_setenv("SR_ADHOC_SERVER", NULL);
+    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
     sr_hle_test_osk_slot_reset();
     adh_fixture_end(loaded_end);
 
@@ -21164,23 +21854,23 @@ static void test_savedata_empty_stick_and_broken_saves(void) {
         }
 
 #ifndef _WIN32
-        /* An encrypted save whose directory cannot be read. Root reads it anyway: skipped. */
-        if (geteuid() != 0) {
+        /* An encrypted save whose directory cannot be read (#2356, #3619). */
+        {
             snprintf(dir, sizeof(dir), "%s/PSP/SAVEDATA/NKLOCKEDSLOT", root);
             snprintf(path, sizeof(path), "%s/DATA.BIN", dir);
-            expect(sdt_plant_sfo(root, "NKLOCKEDSLOT", 0x41u) &&
-                       sdt_plant(root, "NKLOCKEDSLOT", "DATA.BIN", "CIPHER") && chmod(dir, 0) == 0,
-                   "an unreadable encrypted save is planted");
-            const uint32_t del = sdt_run(10u /* DELETE */, "NKLOCKED", "SLOT");
-            const uint32_t era = sdt_run(20u /* ERASE */, "NKLOCKED", "SLOT");
-            const uint32_t fil = sdt_files("NKLOCKED", "SLOT");
-            chmod(dir, 0755);
-            expect(del == 0x80110345u && era == 0x80110321u && fil == 0x80110305u &&
-                       sdt_read(path, text, sizeof(text)) && !strcmp(text, "CIPHER"),
-                   "an unreadable save directory is an access error for DELETE, ERASE and FILES, "
-                   "and its data is kept");
-        } else {
-            fprintf(stderr, "SKIP: unreadable-directory save fixture does not apply to root\n");
+            const int planted = sdt_plant_sfo(root, "NKLOCKEDSLOT", 0x41u) &&
+                                sdt_plant(root, "NKLOCKEDSLOT", "DATA.BIN", "CIPHER");
+            expect(planted, "an unreadable encrypted save is planted");
+            if (planted && sdt_lock_fixture(dir, 1)) {
+                const uint32_t del = sdt_run(10u /* DELETE */, "NKLOCKED", "SLOT");
+                const uint32_t era = sdt_run(20u /* ERASE */, "NKLOCKED", "SLOT");
+                const uint32_t fil = sdt_files("NKLOCKED", "SLOT");
+                chmod(dir, 0755);
+                expect(del == 0x80110345u && era == 0x80110321u && fil == 0x80110305u &&
+                           sdt_read(path, text, sizeof(text)) && !strcmp(text, "CIPHER"),
+                       "an unreadable save directory is an access error for DELETE, ERASE and "
+                       "FILES, and its data is kept");
+            }
         }
 #endif
     }
@@ -26977,14 +27667,14 @@ static void test_first_run_time_zone_comes_from_the_host(void) {
      * contents are unknown, so the host's zone is not seeded, the file is not moved aside, and no
      * flush writes over it; once it can be read it loads as saved (audit 2026-11-17, F-e01db03a
      * review). Windows holds it open without sharing; POSIX takes away its read permission, which
-     * root ignores, so root skips the case. */
+     * root, and a filesystem that ignores mode bits, do not honour: the case says so and skips. */
     {
         static const char saved[] =
             "{\"schema\": \"nakagawa.psp-system-registry-overlay\", \"schema_version\": 1, \"categories\": [],"
             " \"keys\": [{\"category\": \"/CONFIG/DATE\", \"name\": \"time_zone_offset\", \"type\": \"int\","
             " \"value_hex\": \"1c020000\"}, {\"category\": \"/CONFIG/DATE\", \"name\": \"summer_time\","
             " \"type\": \"int\", \"value_hex\": \"00000000\"}]}";
-        int locked = 0, skipped = 0;
+        int locked;
         sysreg_scratch_clean();
         sysreg_write_file(SYSREG_SCRATCH_FILE, saved, strlen(saved));
         hle_test_setenv("SR_HOST_TIME_ZONE", "60,1");
@@ -26994,13 +27684,9 @@ static void test_first_run_time_zone_comes_from_the_host(void) {
         HANDLE held = CreateFileA(SYSREG_SCRATCH_FILE, GENERIC_READ, 0u, NULL, OPEN_EXISTING,
                                   FILE_ATTRIBUTE_NORMAL, NULL);
         locked = held != INVALID_HANDLE_VALUE;
+        if (!locked) expect(0, "the unreadable-overlay case can make the overlay unreadable");
 #else
-        if (geteuid() != 0) {
-            locked = chmod(SYSREG_SCRATCH_FILE, 0) == 0;
-        } else {
-            skipped = 1;
-            fprintf(stderr, "SKIP: the unreadable-overlay case does not apply to root\n");
-        }
+        locked = sdt_lock_fixture(SYSREG_SCRATCH_FILE, 0);
 #endif
         if (locked) {
             uint32_t r = 0u;
@@ -27026,8 +27712,6 @@ static void test_first_run_time_zone_comes_from_the_host(void) {
             free(kept);
             sysreg_restart();
             rtc_expect_profile(540, 0u, 540, "the overlay that could not be read loads once it can");
-        } else if (!skipped) {
-            expect(0, "the unreadable-overlay case can make the overlay unreadable");
         }
         hle_test_setenv("SR_HOST_TIME_ZONE", NULL);
     }
@@ -28053,6 +28737,188 @@ static void test_direct_xb_read_precedence_and_listing(void) {
     hle_test_setenv("SR_DATAROOT", NULL);
     sr_hle_test_data_reset(0);
     hle_archive_fixture_remove(root);
+}
+
+/* #3744: a loose read on Windows judges the opened handle's final path, not only the last part of
+ * the name. A junction planted in a middle folder of the loose data root after the index is built
+ * leads to a file outside the root; the read is refused on the loose-override error path
+ * (0x80010005) and the outside bytes never reach the guest, while an ordinary nested loose file
+ * still reads. The outside folder is a sibling whose name starts with the root's name (<root>2), so
+ * only the separator after the root's last part tells them apart. A data root given in another
+ * case, and one reached through a junction, keep working. A final path that cannot be read is
+ * refused as unverified, not as outside. The POSIX leg is unchanged by this fix, so the case is
+ * Windows-only and reports a named skip elsewhere. */
+#define SR_DATA_TEST_LOOSE_REFUSED_UNVERIFIED 2
+#define SR_DATA_TEST_LOOSE_REFUSED_OUTSIDE    3
+#ifdef _WIN32
+static int hle_loose_fits(int written, size_t capacity) {
+    return written >= 0 && (size_t)written < capacity;
+}
+
+/* 1 made, 0 when mklink /J fails (a host capability), -1 when the command does not fit. */
+static int hle_loose_junction(const char *link, const char *target) {
+    char l[MAX_PATH], t[MAX_PATH], cmd[3 * MAX_PATH];
+    if (!hle_loose_fits(snprintf(l, sizeof(l), "%s", link), sizeof(l)) ||
+        !hle_loose_fits(snprintf(t, sizeof(t), "%s", target), sizeof(t))) return -1;
+    for (char *p = l; *p; p++) if (*p == '/') *p = '\\';
+    for (char *p = t; *p; p++) if (*p == '/') *p = '\\';
+    if (!hle_loose_fits(snprintf(cmd, sizeof(cmd), "cmd /c mklink /J \"%s\" \"%s\" >nul 2>&1", l, t),
+                        sizeof(cmd))) return -1;
+    return system(cmd) == 0 && !nk_platform_path_missing(link);
+}
+
+static int hle_loose_write(const char *path, const char *text) {
+    FILE *file = fopen(path, "wb");
+    if (!file) return 0;
+    int ok = fputs(text, file) >= 0;
+    return fclose(file) == 0 && ok;
+}
+
+static uint32_t hle_loose_read(CpuState *cpu, const char *guest, char *out, size_t capacity) {
+    static const uint32_t data_addr = 0x09106000u;
+    out[0] = '\0';
+    uint32_t fd = disc_route_open(cpu, guest);
+    if (fd < 3u || fd >= 64u) return fd;
+    memset(cpu, 0, sizeof(*cpu)); cpu->r[4] = fd; cpu->r[5] = data_addr; cpu->r[6] = 64u;
+    uint32_t got = sr_hle_test_io_read(cpu);
+    size_t n = got < 64u && got < capacity ? got : 0u;
+    memcpy(out, SR_HOST_LINEAR(data_addr), n);
+    out[n] = '\0';
+    memset(cpu, 0, sizeof(*cpu)); cpu->r[4] = fd;
+    sr_hle_test_io_close(cpu);
+    return fd;
+}
+#endif
+
+static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
+#ifdef _WIN32
+    static const char *const nested_guest = "disc0:/PSP_GAME/USRDIR/data/sound/theme.bin";
+    static const char *const planted_guest = "disc0:/PSP_GAME/USRDIR/data/menu/nested/child.bin";
+    CpuState cpu;
+    char root[MAX_PATH] = "", scratch[MAX_PATH] = "", sibling[MAX_PATH] = "", alias[MAX_PATH] = "";
+    char other_case[MAX_PATH] = "", link[MAX_PATH] = "", sound[MAX_PATH] = "";
+    char sibling_file[MAX_PATH] = "", got[80];
+    char *last = NULL;
+    const unsigned long pid = (unsigned long)getpid();
+    reset_fixture();
+    sr_hle_init();
+    const int made_root = hle_archive_fixture_make(root, sizeof(root));
+    /* Setup that fails stops the case as a failure, never as a capability skip. */
+    if (!made_root || !hle_scratch_root(scratch, sizeof(scratch)) ||
+        !hle_loose_fits(snprintf(sibling, sizeof(sibling), "%s2", root), sizeof(sibling)) ||
+        !hle_loose_fits(snprintf(alias, sizeof(alias), "%s/archive_vfs_alias_%lu", scratch, pid),
+                        sizeof(alias)) ||
+        !hle_loose_fits(snprintf(other_case, sizeof(other_case), "%s", root), sizeof(other_case)) ||
+        !hle_loose_fits(snprintf(link, sizeof(link), "%s/data/menu/nested", root), sizeof(link)) ||
+        !hle_loose_fits(snprintf(sound, sizeof(sound), "%s/data/sound/theme.bin", root),
+                        sizeof(sound)) ||
+        !hle_loose_fits(snprintf(sibling_file, sizeof(sibling_file), "%s/child.bin", sibling),
+                        sizeof(sibling_file)) ||
+        !hle_make_directory(sibling) || !hle_loose_write(sibling_file, "outside-bytes") ||
+        !hle_loose_write(sound, "loose-sound")) {
+        expect(0, "the mid-root junction fixture paths fit and were created");
+        goto cleanup;
+    }
+    /* The same root folder spelt in another case: upper-case its last part. */
+    last = strrchr(other_case, '/');
+    for (char *p = last ? last + 1 : other_case; *p; p++)
+        if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 'a' + 'A');
+    if (strcmp(other_case, root) == 0) {
+        expect(0, "the other-case root spelling differs from the root");
+        goto cleanup;
+    }
+    static const char *const roots_used[3] = {
+        "a nested loose file reads under the data root",
+        "a nested loose file reads under the data root given in another case",
+        "a nested loose file reads under a data root reached through a junction"
+    };
+    for (int pass = 0; pass < 3; pass++) {
+        const char *data_root = pass == 0 ? root : pass == 1 ? other_case : alias;
+        if (pass == 2 && hle_loose_junction(alias, root) != 1) {
+            expect(0, "the root junction was made (the host made the mid-root one)");
+            break;
+        }
+        hle_test_setenv("SR_DATAROOT", data_root);
+        sr_hle_test_data_reset(0);
+        expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY,
+               "the archive route with a loose root reaches READY");
+        uint32_t fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));
+        expect(fd >= 3u && fd < 64u && strcmp(got, "loose-sound") == 0, roots_used[pass]);
+        expect(sr_hle_test_data_loose_refusal() == 0, "a checked loose read records no refusal");
+        /* Planted after READY: the walk refuses a reparse point, the read must as well. */
+        int planted = hle_loose_junction(link, sibling);
+        if (planted < 0) {
+            expect(0, "the mid-root junction command fits");
+            break;
+        }
+        if (planted == 0) {
+            if (pass == 0) {
+                fprintf(stderr, "SKIP: LOOSE_DATA_MID_JUNCTION: this host cannot make a junction (mklink /J)\n");
+            } else {
+                expect(0, "the mid-root junction was made again");
+            }
+            break;
+        }
+        fd = hle_loose_read(&cpu, planted_guest, got, sizeof(got));
+        expect(fd == 0x80010005u, "a loose read through a mid-root junction to <root>2 is refused");
+        expect(got[0] == '\0', "no byte of the <root>2 file reaches the guest");
+        expect(sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_OUTSIDE,
+               "the <root>2 file is refused as outside the root");
+        rmdir(link);
+        /* A final path that cannot be read is a refusal of its own, with the same guest result. */
+        sr_hle_test_data_fail_final_path(1);
+        fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));
+        sr_hle_test_data_fail_final_path(0);
+        expect(fd == 0x80010005u && got[0] == '\0',
+               "a loose read whose final path cannot be read is refused");
+        expect(sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_UNVERIFIED,
+               "a final path that cannot be read is refused as unverified, not as outside");
+        expect(!nk_platform_path_missing(sibling_file), "the <root>2 file is left in place");
+        fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));
+        expect(fd >= 3u && fd < 64u && strcmp(got, "loose-sound") == 0,
+               "the nested loose file still reads after the refusals");
+        hle_test_setenv("SR_DATAROOT", NULL);
+        sr_hle_test_data_reset(0);
+    }
+cleanup:
+    hle_test_setenv("SR_DATAROOT", NULL);
+    sr_hle_test_data_reset(0);
+    if (link[0]) rmdir(link);
+    if (alias[0]) rmdir(alias);
+    if (sibling_file[0]) nk_remove_utf8(sibling_file);
+    if (sibling[0]) rmdir(sibling);
+    if (sound[0]) nk_remove_utf8(sound);
+    if (made_root) hle_archive_fixture_remove(root);
+#else
+    fprintf(stderr, "SKIP: LOOSE_DATA_MID_JUNCTION: Windows final-path check (#3744); POSIX leg unchanged\n");
+#endif
+}
+
+/* #3744: the containment rule on two final paths, as GetFinalPathNameByHandleW gives them (both
+ * normalized to the names on disk, so one folder has one spelling in both). On a folder with
+ * per-directory case sensitivity, Data and data are two folders: a case-insensitive prefix would
+ * put a file of the one inside the other. Making such a folder needs elevation or WSL on this
+ * host, so the rule is checked here on the paths themselves. */
+static void test_loose_final_path_containment_rule(void) {
+#ifdef _WIN32
+    static const struct { const wchar_t *root, *final; int inside; const char *what; } cases[] = {
+        { L"\\\\?\\X:\\games\\Data", L"\\\\?\\X:\\games\\Data\\menu\\a.bin", 1, "a file below the root is inside" },
+        { L"\\\\?\\X:\\games\\Data", L"\\\\?\\X:\\games\\data\\menu\\a.bin", 0,
+          "a file of a folder spelt in another case (case-sensitive Data and data) is not inside" },
+        { L"\\\\?\\X:\\games\\Data", L"\\\\?\\X:\\games\\Data2\\a.bin", 0, "a file of <root>2 is not inside" },
+        { L"\\\\?\\X:\\games\\Data", L"\\\\?\\X:\\games\\Data", 0, "the root itself is not a file inside it" },
+        { L"\\\\?\\X:\\games\\Data", L"\\\\?\\X:\\games\\Data\\", 0, "the root with a separator is not inside" },
+        { L"\\\\?\\X:\\games\\Data", L"\\\\?\\X:\\games\\Dat\\a.bin", 0, "a shorter sibling is not inside" },
+        { L"\\\\?\\C:", L"\\\\?\\C:\\a.bin", 1, "a file of a drive root is inside it" },
+        { L"\\\\?\\UNC\\host\\share\\d", L"\\\\?\\UNC\\host\\share\\d\\a.bin", 1, "a UNC root holds its file" },
+        { L"", L"\\\\?\\C:\\a.bin", 0, "an empty root holds nothing" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        expect(sr_hle_test_data_final_path_inside(cases[i].root, cases[i].final) == cases[i].inside,
+               cases[i].what);
+#else
+    fprintf(stderr, "SKIP: LOOSE_DATA_CONTAINMENT_RULE: Windows final-path check (#3744); POSIX leg unchanged\n");
+#endif
 }
 
 static void test_direct_xb_malformed_archive_fails_closed(void) {
@@ -51836,6 +52702,8 @@ static void test_impose_language_mode_pair(void) {
 #define NID_SAS_SET_SIMPLE     0xcbcd4f79u
 #define NID_SAS_SET_NOISE      0xb7660a23u
 #define NID_SAS_REV_TYPE       0x33d4ab37u
+#define NID_SAS_REV_EVOL       0xd5a229c9u
+#define NID_SAS_REV_VON        0xf983b186u
 #define SAS_ERROR_ADDRESS      0x80420005u
 #define SAS_ERROR_VOICE_INDEX  0x80420010u
 #define SAS_ERROR_ADSR_MODE    0x80420013u
@@ -53101,6 +53969,73 @@ static void sas_with_mix_note_voice(CpuState *cpu, uint32_t core, uint32_t vag) 
 static uint32_t sas_with_mix_note_call(CpuState *cpu, uint32_t core, uint32_t out, int32_t left, int32_t right) {
     cpu->r[4] = core; cpu->r[5] = out; cpu->r[6] = (uint32_t)left; cpu->r[7] = (uint32_t)right;
     return sr_syscall(cpu, NID_SAS_CORE_WITH_MIX);
+}
+
+/* Capture each setter separately so a late note cannot pass for the first active request. A
+ * note names the missing reverb and what the output mode carries instead (`text`). */
+static void sas_check_reverb_text(CpuState *cpu, uint32_t core, uint32_t nid, uint32_t a1, uint32_t a2,
+                                  uint32_t result, int notes, const char *text, const char *description) {
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    char log[2048];
+    cpu->r[4] = core; cpu->r[5] = a1; cpu->r[6] = a2;
+    if (!hle_data_stderr_capture_begin(&capture, &saved_fd)) {
+        expect(0, "SAS reverb: capture stderr for the setter");
+        return;
+    }
+    uint32_t rc = sr_syscall(cpu, nid);
+    (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(rc == result && count_occurrences(log, "SAS_REVERB_UNMODELED") == notes &&
+           (!notes || (strstr(log, "SAS reverb is not played yet") && strstr(log, text))), description);
+}
+
+static void sas_check_reverb_call(CpuState *cpu, uint32_t core, uint32_t nid, uint32_t a1, uint32_t a2,
+                                  uint32_t result, int notes, const char *description) {
+    sas_check_reverb_text(cpu, core, nid, a1, a2, result, notes, "You hear the original sound.",
+                          description);
+}
+
+static void test_sas_reverb_first_active_request(void) {
+    CpuState cpu;
+    const uint32_t core = 0x08030000u;
+    reset_fixture(); sr_hle_init();
+
+    sas_test_init(&cpu, core, 0);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 0, 1, 0, 0, "SAS reverb: type off stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 9, 0, 0x80420020u, 0, "SAS reverb: invalid type rejected");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 0, 0, 0, 1, "SAS reverb: RevType activates right only");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 0, 0, 0, 0, "SAS reverb: repeated type stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 0, 0, 0, "SAS reverb: disable wet output");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 1, 0, 0, "SAS reverb: reactivation stays quiet");
+
+    /* LoadExec resets the guest's audio state within the same run. Do not use
+     * sas_test_init here: its test-only reset starts a new set of notes. */
+    sr_hle_loadexec_reset_guest_state();
+    cpu.r[7] = 0; cpu.r[8] = 44100;
+    sas_check_reverb_call(&cpu, core, NID_SAS_INIT, SAS_TEST_GRAIN, 32, 0, 0, "SAS reverb: init after LoadExec");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 1, 0, 0, 0, "SAS reverb: same run after LoadExec stays quiet");
+
+    sas_test_init(&cpu, core, 0);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 0, 0, 0, "SAS reverb: request dry only");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 8, 0, 0, 0, "SAS reverb: wet disabled stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 0, 1, 0, 1, "SAS reverb: RevVON activates wet only");
+
+    sas_test_init(&cpu, core, 0);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 0, 0, 0, 0, "SAS reverb: mute both sides");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 1, 0, 0, 0, "SAS reverb: zero wet volumes stay quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 1, 0x1001, 0x80420023u, 0,
+                          "SAS reverb: invalid wet volume rejected without a note");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 1, 0, 0, 1, "SAS reverb: RevEVOL activates left only");
+
+    /* Four-channel output asks for the effect too (#4575): the note says the sends come
+     * without reverb, and changing the output mode afterwards does not repeat it. */
+    sas_test_init(&cpu, core, 1);
+    sas_check_reverb_text(&cpu, core, NID_SAS_REV_TYPE, 2, 0, 0, 1,
+                          "Four-channel output gives the game its effect sends without reverb.",
+                          "SAS reverb: four-channel output reports the missing reverb");
+    sas_check_reverb_call(&cpu, core, NID_SAS_SET_OUTPUTMODE, 0, 0, 0, 0, "SAS reverb: switching to stereo stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 3, 0, 0, 0, "SAS reverb: stereo after the note stays quiet");
+    sr_hle_test_sas_reset();
 }
 
 static void test_sas_core_with_mix_reports_each_refusal_once(void) {
@@ -58014,6 +58949,134 @@ static void test_kernel_import_sweep_memory_blocks_and_sdk_alias(void) {
            "sceKernelSetCompiledSdkVersion370 updates shared SDK-version state");
 }
 
+/* #4614: Gran Turismo holds more than 256 memory blocks at once, most of them small High blocks,
+ * and kept retrying the next one, which the runtime refused with 0x800200D9 once its 256 block
+ * records were live, behind a dark screen. A PSP keeps its block records in kernel memory; the
+ * runtime's host table has to hold far more blocks than a game does. 600 live blocks, High as the game takes them and every eighth Low, allocate at
+ * addresses that do not overlap, and freeing them gives the partition back. A request past the
+ * table stops the run by name (counted here) and never answers with a PSP error code, because how
+ * many blocks a PSP allows and what it returns past that are not measured.
+ *
+ * MUTANT: HLE_MAX_PARTITION_BLOCKS back to 256 -- the 257th block stops the run by name (before
+ *   #4614 the memory-block table refused it with 0x80020190 here, the partition table in the game).
+ * MUTANT: memory_block_records_full_stop returns HLE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED -- no stop
+ *   is counted past the table. */
+static void test_memory_blocks_past_256_live(void) {
+    extern void sr_hle_test_partition_reset(void);
+    extern uint32_t sr_hle_test_partition_bump_top(void);
+    enum { NLIVE = 600, BLOCK = 0x500 };
+    static uint32_t uids[NLIVE], addrs[NLIVE];
+    const uint32_t addr_out = FIXTURE_LOW_RAM(0x00280004u);
+    const uint32_t name = FIXTURE_LOW_RAM(0x00280010u);
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;   /* a main image in user RAM, as a game's is */
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    title_hle_write_cstr(name, "test");
+    const uint32_t top_before = sr_hle_test_partition_bump_top();
+    const uint32_t NID_TOTAL_FREE = 0xf919f628u;
+    CpuState free_cpu;
+    memset(&free_cpu, 0, sizeof(free_cpu));
+    const uint32_t total_before = sr_syscall(&free_cpu, NID_TOTAL_FREE);
+
+    int all_allocated = 1;
+    for (int i = 0; i < NLIVE; i++) {
+        const uint32_t type = (i % 8 == 7) ? 0u : 1u;
+        uids[i] = memblock_alloc(name, type, BLOCK, 0u);
+        addrs[i] = uids[i] < 0x80000000u ? memblock_addr(uids[i], addr_out) : 0u;
+        if (addrs[i] == 0u) {
+            if (all_allocated)
+                fprintf(stderr, "  block %d of type %u: 0x%08x\n", i + 1, (unsigned)type, uids[i]);
+            all_allocated = 0;
+            uids[i] = 0u;
+        }
+    }
+    expect(all_allocated, "600 memory blocks are live at once (before #4614 the 257th was refused)");
+    int disjoint = 1;
+    for (int i = 0; i < NLIVE && disjoint; i++)
+        for (int j = i + 1; j < NLIVE; j++)
+            if (addrs[i] && addrs[j] && addrs[i] < addrs[j] + BLOCK && addrs[j] < addrs[i] + BLOCK) {
+                disjoint = 0;
+                break;
+            }
+    expect(disjoint, "no two of the 600 live blocks overlap");
+    int freed = 1;
+    for (int i = 0; i < NLIVE; i++)
+        if (uids[i] && memblock_free(uids[i]) != 0u) freed = 0;
+    expect(freed && sr_hle_test_partition_bump_top() == top_before,
+           "freeing the 600 blocks gives the partition back");
+    /* The accounting tail follows the table's high-water mark, as it always did, but is never
+     * more than the 64 KiB it could reach while the table held 256 blocks. */
+    expect(sr_syscall(&free_cpu, NID_TOTAL_FREE) >= total_before - 0x10000u,
+           "freeing the 600 blocks leaves sceKernelTotalFreeMemSize within 64 KiB of its start");
+
+    /* Fill the host table with 0x100-byte High blocks, then ask for one more. */
+    static uint32_t fill[8192];
+    int nfill = 0;
+    uint32_t refused = 0u;
+    const uint32_t stops_before = sr_hle_test_unmodelled_stops();
+    while (nfill < (int)(sizeof(fill) / sizeof(fill[0]))) {
+        const uint32_t uid = memblock_alloc(name, 1u, 0x100u, 0u);
+        if (uid >= 0x80000000u) { refused = uid; break; }
+        fill[nfill++] = uid;
+    }
+    expect(nfill == 4096 && refused == 0x80020002u &&
+               sr_hle_test_unmodelled_stops() == stops_before + 1u,
+           "past the runtime's 4096-block table sceKernelAllocMemoryBlock stops by name, not with a PSP code");
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 2u; cpu.r[5] = name; cpu.r[6] = 1u; cpu.r[7] = 0x100u; cpu.r[8] = 0u;
+    expect(sr_syscall(&cpu, 0x237dbd4fu) == 0x80020002u &&
+               sr_hle_test_unmodelled_stops() == stops_before + 2u,
+           "past the table sceKernelAllocPartitionMemory stops by name too");
+    /* The other allocators over the same table (a pool, a vpl) stop by name too, rather than
+     * answering with a PSP out-of-memory code (the shared allocation path). */
+    const uint32_t stops_full = sr_hle_test_unmodelled_stops();
+    const uint32_t fpl_full = fpl_make_pool();
+    expect(fpl_full >= 0x80000000u && sr_hle_test_unmodelled_stops() == stops_full + 1u,
+           "past the table sceKernelCreateFpl stops by name, not with a PSP out-of-memory code");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = name; cpu.r[5] = 2u; cpu.r[6] = 0u; cpu.r[7] = 0x100u;
+    expect(sr_syscall(&cpu, NID_VPL_CREATE) >= 0x80000000u &&
+               sr_hle_test_unmodelled_stops() == stops_full + 2u,
+           "past the table sceKernelCreateVpl stops by name, not with a PSP out-of-memory code");
+    freed = 1;
+    for (int i = 0; i < nfill; i++)
+        if (memblock_free(fill[i]) != 0u) freed = 0;
+    expect(freed && sr_hle_test_partition_bump_top() == top_before,
+           "freeing the full table gives the partition back");
+    expect(sr_syscall(&free_cpu, NID_TOTAL_FREE) >= total_before - 0x10000u,
+           "freeing the 4096 blocks leaves sceKernelTotalFreeMemSize within 64 KiB of its start");
+
+    /* The partition table filling first, through sceKernelAllocPartitionMemory, stops the next
+     * memory block by name as well: the two tables fill separately. */
+    nfill = 0;
+    refused = 0u;
+    const uint32_t stops_mixed = sr_hle_test_unmodelled_stops();
+    while (nfill < (int)(sizeof(fill) / sizeof(fill[0]))) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = 2u; cpu.r[5] = name; cpu.r[6] = 1u; cpu.r[7] = 0x100u; cpu.r[8] = 0u;
+        const uint32_t uid = sr_syscall(&cpu, 0x237dbd4fu);
+        if (uid >= 0x80000000u) { refused = uid; break; }
+        fill[nfill++] = uid;
+    }
+    expect(nfill == 4096 && refused == 0x80020002u &&
+               sr_hle_test_unmodelled_stops() == stops_mixed + 1u,
+           "4096 sceKernelAllocPartitionMemory blocks fill the partition table, the next stops by name");
+    expect(memblock_alloc(name, 1u, 0x100u, 0u) == 0x80020002u &&
+               sr_hle_test_unmodelled_stops() == stops_mixed + 2u,
+           "with the partition table full, sceKernelAllocMemoryBlock stops by name");
+    for (int i = 0; i < nfill; i++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = fill[i];
+        if (sr_syscall(&cpu, 0xb6d61d02u) != 0u) freed = 0;
+    }
+    expect(freed && sr_hle_test_partition_bump_top() == top_before,
+           "freeing the partition blocks gives the partition back");
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
+    sr_hle_test_partition_reset();
+}
+
 /* sceKernelAllocMemoryBlock type 1 (High) in a partition based below the runtime stacks, the layout
  * of this fixture's default image, where the call stopped the run by name (#2640). pspautotests
  * tests/sysmem/memblock.expected at 774dfddc467ae0cbb7d3d8b22fc271f74135cd38, a third-party
@@ -61744,14 +62807,15 @@ static void test_partition_place_inferred_rules(void) {
 /* Audit 2026-11-17 (F-6f7cbaae, F-9331313c): with every partition block record live, a Low
  * request used to take its memory and return a UID it never recorded, whose head address read 0
  * (an FPL or VPL built on it sat at guest address 0). It is now refused before any memory is
- * taken, and every UID handed out names a real block. */
+ * taken, and every UID handed out names a real block. Since #4614 the refusal is a named stop, not
+ * MEMBLOCK_ALLOC_FAILED: the table is the runtime's, and a PSP's own limit is not measured. */
 static void test_partition_low_refused_when_block_records_full(void) {
     extern void sr_hle_test_partition_reset(void);
     extern int sr_hle_test_partition_free_block_count(void);
     extern uint32_t sr_hle_test_partition_heap_ptr(void);
     const uint32_t NID_ALLOC_PART = 0x237dbd4fu, NID_GET_HEAD = 0x9d9a5ba1u,
                    NID_FREE_PART = 0xb6d61d02u;
-    static uint32_t uids[600];
+    static uint32_t uids[8192];
     int n = 0, headless = 0;
     uint32_t refused = 0u, heap_before = 0u;
     int free_before = 0;
@@ -61759,7 +62823,8 @@ static void test_partition_low_refused_when_block_records_full(void) {
     reset_fixture();
     sr_hle_test_partition_reset();
     sr_hle_init();
-    for (int i = 0; i < 600; i++) {
+    const uint32_t stops_before = sr_hle_test_unmodelled_stops();
+    for (int i = 0; i < (int)(sizeof uids / sizeof uids[0]); i++) {
         heap_before = sr_hle_test_partition_heap_ptr();
         free_before = sr_hle_test_partition_free_block_count();
         memset(&cpu, 0, sizeof cpu);
@@ -61772,8 +62837,8 @@ static void test_partition_low_refused_when_block_records_full(void) {
         if (sr_syscall(&cpu, NID_GET_HEAD) == 0u) headless++;
     }
     expect(headless == 0, "every partition block UID handed out has a real head address");
-    expect(refused == 0x800200d9u,
-           "a Low block past the last free block record is MEMBLOCK_ALLOC_FAILED, not a UID");
+    expect(refused == 0x80020002u && sr_hle_test_unmodelled_stops() == stops_before + 1u,
+           "a Low block past the last block record stops the run by name, not a UID");
     expect(sr_hle_test_partition_heap_ptr() == heap_before &&
                sr_hle_test_partition_free_block_count() == free_before,
            "the refused request takes no partition memory");
@@ -70813,6 +71878,23 @@ static void test_pad_late_through_the_boundary(void) {
         pad_update_resume(u, t + 12u * PAD_MS);
         expect(ace_pad_plan()->refreshed == 0u && pad_read_newest() == 0u,
                "pad: a pause that opened during the hold blocks the refresh");
+    }
+    pad_late_teardown();
+
+    /* S2c (#4335): the window is held inside the refresh's own pump. The pause count was checked
+     * before that pump; the hold inside it counts as a pause too, and the sample keeps what the
+     * VBLANK latched rather than taking input from after the hold. */
+    pad_late_fixture();
+    {
+        const uint64_t t = s_pad_vblank_ns;
+        TCB *u = pad_update_start();
+        expect(pad_update_held(u), "pad: held before the window hold");
+        s_test_gui_buttons = NK_PSP_BTN_CROSS_BIT;
+        s_test_gui_pump_holds = 1;
+        pad_update_resume(u, t + 12u * PAD_MS);
+        s_test_gui_pump_holds = 0;
+        expect(ace_pad_plan()->refreshed == 0u && pad_read_newest() == 0u,
+               "pad: a window hold inside the refresh's own pump blocks the refresh");
     }
     pad_late_teardown();
 
@@ -80869,6 +81951,10 @@ static int hle_selftest_main(int argc, char **argv) {
     test_main_function_exports_link_from_boot();
     test_umd_io_console_model();
     test_ms0_unified_namespace();
+#ifdef _WIN32
+    test_ms0_rename_open_handle();
+    test_ms0_rename_long_source();
+#endif
 #ifndef _WIN32
     test_posix_host_path_components();
 #endif
@@ -81185,6 +82271,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_archive_discovery_walks_past_a_vanished_directory();
     test_primary_extracted_archive_duplicates_match_main();
     test_direct_xb_read_precedence_and_listing();
+    test_direct_xb_loose_read_refuses_mid_root_junction();
+    test_loose_final_path_containment_rule();
     test_direct_xb_malformed_archive_fails_closed();
     test_direct_xb_many_members_skip_loose_walk();
     test_host_data_scan_scaling();
@@ -81305,6 +82393,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_noise_restarts_on_guest_reset();
     test_sas_core_with_mix_scales_caller_pcm();
     test_sas_core_with_mix_reports_each_refusal_once();
+    test_sas_reverb_first_active_request();
     test_sas_band_limited_resampling();
     test_sas_end_flags_refresh_per_cycle();
     test_sas_reinit_is_a_fresh_init();
@@ -81344,6 +82433,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_msgpipe_cancel_skips_paused_callback_wait();
     test_td23_guest_pointer_validation();
     test_kernel_import_sweep_memory_blocks_and_sdk_alias();
+    test_memory_blocks_past_256_live();
     test_memory_block_high_in_low_based_partition();
     test_td28_partition_free_reuse();
     test_alloc_block_at_fixed_address();
@@ -81494,8 +82584,9 @@ static int hle_selftest_main(int argc, char **argv) {
 
     check_coroutine_lifecycle();
 
-    fprintf(stderr, "hle_thread_selftest: %d checks, %d failures\n",
-            s_checks, s_failures);
+    fprintf(stderr, "hle_thread_selftest: %d checks, %d failures", s_checks, s_failures);
+    if (s_skipped_cases) fprintf(stderr, ", %d skipped (#3619)", s_skipped_cases);
+    fputc(10, stderr);
     free(g_mem_base);
     return s_failures ? 1 : 0;
 }
