@@ -10,6 +10,73 @@ sound without reverb, even if the game asked for reverb alone; a game that mixes
 effect sends without reverb. The first time a game turns reverb on, Nakagawa logs `SAS_REVERB_UNMODELED` once
 for that run ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
+## What works today
+
+v0.0.4 is an experimental pre-release. *Hot Shots Tennis: Get a Grip* is playable, with full matches and Story Mode.
+It runs in **Authentic** mode, as released, or in **Enhanced** mode, which adds options such as texture filtering,
+Smooth motion and Widescreen. **Ace** mode adds a package with a game logic target of one update per guest VBLANK to
+Enhanced (nominally 60 updates per second, about 59.94, against about 29.97 stock). It ships for Hot Shots
+Tennis and as an Experimental package for *LittleBigPlanet* (disc version 2.00 only). Ace is off until you choose it. On tested development builds, *PAC-MAN Championship Edition* played a game in
+each of its six modes and *Super Stardust Portable* reached gameplay on its first planet.
+[Title compatibility](#title-compatibility) lists other titles and their test results. In an automated test
+of development builds in November 2026, 68 games besides Hot Shots Tennis and LittleBigPlanet reached gameplay
+([how they were counted](#a-scripted-input-test-november-2026); the
+[showcase video](https://youtu.be/mddOVOH1U6g) shows 16). Other games are untested, or have had only a first
+launch with no input: in the maintainer's whole-library build of 2026-10-31, before v0.0.2 and v0.0.3, 326 of
+the 692 verified retail disc images drew at least one frame that way. Of all 755 images in that build, 261 ended at
+a named missing piece, 389 were still running when their time ran out, and for 105 the report names no missing
+piece ([how they were counted](#whole-library)). When a game needs something Nakagawa doesn't
+support, it usually stops and names the missing piece, but not always: some games end without naming a cause, and
+some keep running on a black screen.
+
+### Ace mode: what was measured
+
+**Ace mode for *Hot Shots Tennis: Get a Grip*.** This opt-in mode runs the game's own logic up to 60 times a second
+instead of 30, with selected timing values rescaled to match: more real game updates, not repeated or in-between
+frames. "60" is the nominal label: the target is one update per guest VBLANK, 60000/1001 Hz, so about 59.94 updates
+a second against about 29.97 for the stock game. It isn't a steady 60 yet: in a measured match of package
+14.0.0-pre1, on a PC busy with other work, it ran at about 57 updates a second with short dips
+([what was measured, and the known limits](ENHANCEMENT_CONTRACT.md#9101-hot-shots-tennis-ucus98701-hsttimingnative_60hz)).
+LittleBigPlanet has an Experimental Ace package.
+
+**LittleBigPlanet** is Experimental, with no tier: on disc version 2.00, a private route reaches the first tutorial
+level, and nothing past the start of that level has been checked. Its Ace package is off by default, and the version
+that ships hasn't been measured at 60 updates a second ([what is known](#title-compatibility)).
+
+**Linux and Steam Deck** aren't supported: the only player release is for Windows. On Linux, hosted CI builds the
+runtime and the player and smoke-tests them without a display, but interactive play isn't supported
+([#306](https://github.com/Jstar269/Nakagawa-Recomp/issues/306)). Wine and Proton aren't supported platforms either
+([details](SETUP.md#wine-and-proton)).
+
+**Next:** `main` is the development line toward v0.1.0, and the
+[v0.1.0 milestone](https://github.com/Jstar269/Nakagawa-Recomp/milestone/3) lists the work planned for it.
+
+### Videos
+
+**[Watch the showcase video](https://youtu.be/mddOVOH1U6g)** (2:53, YouTube): the launcher, Enhanced and Ace modes, and
+games still in development. It was recorded frame by frame with the player's own recorder
+([how](DEBUGGING.md#recording-a-video-of-a-run)), so it shows how the games look, not how fast they run on a
+given PC. There is also a [28-second Hot Shots Tennis rally with sound](https://jstar269.github.io/Nakagawa-Recomp/media/hst-rally.mp4)
+(MP4, 4.5 MB), recorded with v0.0.1. The
+[v0.0.2 release page](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.2) has screenshots of Enhanced
+mode.
+
+### At a glance
+
+| Game | Rating | Notes |
+| --- | --- | --- |
+| *Hot Shots Tennis: Get a Grip* | Playable | Full matches and Story Mode play. Its title file, which describes the game to Nakagawa, ships with Nakagawa. A 2026-10-27 measurement of two development builds from before v0.0.1, on a Ryzen 9 5900X shared with other work ([#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)), found 27.9 to 29.8 of the game's own 30 frames per second in matches and 29.2 to 29.6 in menus. Sound effects and text clicks can drop out while the game loads. The opening movie shows black in v0.0.1 and plays from v0.0.2. |
+| *PAC-MAN Championship Edition* | In-game | Reaches its menu, plays a stage and resumes from its own save, through general fixes with no game-specific code ([#552](https://github.com/Jstar269/nakagawa-recomp/pull/552), [#556](https://github.com/Jstar269/nakagawa-recomp/pull/556), [#1126](https://github.com/Jstar269/nakagawa-recomp/issues/1126)). In the development version (`main`) it plays a game in each of its six modes until the last life is lost, and records each score; a game played to its time limit hasn't been tried ([#3465](https://github.com/Jstar269/nakagawa-recomp/issues/3465)). |
+| *Super Stardust Portable* | In-game | In the development version (`main`) it goes through its menus and reaches gameplay on its first planet, with no game-specific code. It used to stop at a vector maths (VFPU) instruction after difficulty select. Nothing past the first planet has been checked. In a frame-rate test of a development build it ran at 30 frames per second in play, falling to 20 ([#3288](https://github.com/Jstar269/nakagawa-recomp/issues/3288)). |
+| Other games with test results, including *LittleBigPlanet* and *Star Wars Battlefront: Elite Squadron* | No rating shown | Earlier tests reached the first tutorial in *LittleBigPlanet* and played through the Bespin ground battle in *Elite Squadron*. [Title compatibility](#title-compatibility) describes the tests and their limits. |
+| Any other PSP game | No rating shown | The player tries to import it and build a package, and usually names what stops it; some games end without naming a cause. A package that builds says nothing about how the game plays. Most are untested or have had only a first launch with no input ([whole library](#whole-library); [#308](https://github.com/Jstar269/Nakagawa-Recomp/issues/308)). |
+| Two showcase demos | Playable | Small PSP programs the project wrote as tests. They ship with the release and need no game files. |
+
+Ratings are the words the player shows. Hot Shots Tennis and the two showcase demos are rated from the player's own record;
+every other rating comes from the game's status in [Status words](#status-words); the rest of this page has
+the full detail for every game and every part of the PSP. To report how a game runs, use the
+[game report form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=game_report.yml).
+
 ## Status words
 
 Every row below uses one of these words, except Hot Shots Tennis, which shows the rating the player gives it; it
