@@ -30743,7 +30743,7 @@ int main(int argc, char **argv) {
             clear_refused = geteuid() != 0;
 #endif
             if (clear_refused) {
-                assert(strstr(s_app2->settings_notice, "Couldn't delete every file") != NULL);
+                assert(strstr(s_app2->settings_result, "Couldn't delete every file") != NULL);
                 assert(s_app2->measure_cover_storage);
                 assert(s_app2->cover_art_cache_size_label[0] == '\0');
                 assert(s_app2->cover_art_generation == 1u);
