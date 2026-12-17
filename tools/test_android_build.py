@@ -231,12 +231,61 @@ def project_root_documents() -> tuple[str, ...]:
     return tuple(sorted(names))
 
 
+def _blank_block_comments(text: str) -> str:
+    """text with each '/* */' block comment (nested ones as Kotlin reads them) replaced by spaces,
+    its line breaks kept so line numbers stay. A scanner, not a pattern: a '//' comment runs to the
+    end of its line and a string or character literal to its closing quote, and a '/*' or '//' inside
+    either (or '//' inside a block comment) starts nothing, so code that follows is never eaten."""
+    out: list[str] = []
+    i, size, depth = 0, len(text), 0
+    while i < size:
+        two = text[i:i + 2]
+        char = text[i]
+        if depth:
+            if two == "/*":
+                depth, step = depth + 1, 2
+            elif two == "*/":
+                depth, step = depth - 1, 2
+            else:
+                step = 1
+            out.append("".join(c if c == "\n" else " " for c in text[i:i + step]))
+            i += step
+        elif two == "/*":
+            depth = 1
+            out.append("  ")
+            i += 2
+        elif two == "//":
+            end = text.find("\n", i)
+            end = size if end < 0 else end
+            out.append(text[i:end])
+            i = end
+        elif text.startswith('"""', i):
+            end = text.find('"""', i + 3)
+            end = size if end < 0 else end + 3
+            out.append(text[i:end])
+            i = end
+        elif char == '"':
+            j = i + 1
+            while j < size and text[j] not in '"\n':
+                j += 2 if text[j] == "\\" else 1
+            if j < size and text[j] == '"':
+                j += 1
+            out.append(text[i:j])
+            i = j
+        elif char == "'" and (m := re.match(r"'(?:\\.[^'\n]*|[^'\\\n])'", text[i:i + 12])):
+            out.append(m.group())
+            i += m.end()
+        else:
+            out.append(char)
+            i += 1
+    return "".join(out)
+
+
 def _gradle_code_lines(text: str) -> list[tuple[int, str]]:
     """(line number, line) of each line of Kotlin or properties text that is not blank and not a
     '//' comment line, with the text of each '/* */' block comment taken out (a statement inside
     one does not run)."""
-    text = re.sub(r"/\*.*?\*/", lambda comment: re.sub(r"[^\n]", " ", comment.group()), text,
-                  flags=re.S)
+    text = _blank_block_comments(text)
     return [(number, line) for number, line in enumerate(text.splitlines(), 1)
             if line.strip() and not line.lstrip().startswith("//")]
 
@@ -945,6 +994,57 @@ class AndroidAppContractTests(unittest.TestCase):
                 with self.subTest(wiring=wiring.strip(), form=label):
                     self.assertEqual(apk_gradle_problems(gradle.replace(line, commented), others),
                                      missing)
+
+    def test_the_gradle_check_reads_comments_and_strings_in_order(self) -> None:
+        """A '/*' inside a '//' comment or a string starts no block comment, and a '//' inside a
+        string or a block comment starts no line comment (#4541 round 5 review: the code after
+        '// ... /* ...' was taken as comment text). Code that follows is still checked, a real
+        comment still hides what is in it, and line numbers hold."""
+        gradle = (ROOT / APK_GRADLE).read_text(encoding="utf-8")
+        others = android_other_gradle_files()
+        self.assertEqual(apk_gradle_problems(gradle, others), [])
+        exclusion = 'tasks.named<Sync>("stageBundledAssets") { exclude("**/LICENSE") }'
+        number = len(gradle.rstrip("\n").splitlines()) + 1
+        for label, before, offset in (
+                ("a line comment holding a block comment start",
+                 "// Exclude the project licence from app/assets/licenses/*\n", 1),
+                ("a line comment with a start and no end", "// the files in /* here\n", 1),
+                ("a string holding a block comment start", 'val glob = "/*"\n', 1),
+                ("a string holding a line comment start", 'val url = "http://example.test"\n', 1),
+                ("a raw string holding both", 'val text = """\n// /*\n"""\n', 3),
+                ("a character literal", "val slash = '/'\n", 1),
+                ("a block comment holding a line comment start", "/* see // here */ ", 0),
+                ("a block comment ended before the code", "/* a */ ", 0),
+                ("a nested block comment", "/* a /* b */ c */ ", 0)):
+            with self.subTest(label):
+                problems = apk_gradle_problems(gradle.rstrip("\n") + "\n" + before + exclusion + "\n", others)
+                self.assertTrue(any(problem.startswith(f"{APK_GRADLE}:{number + offset}:")
+                                    for problem in problems), (number + offset, problems))
+        # What a real comment holds does not run, in either style; a string holds no comment.
+        for label, addition in (
+                ("a line comment", "// " + exclusion + "\n"),
+                ("a block comment", "/* " + exclusion + " */\n"),
+                ("a block comment over lines", "/*\n" + exclusion + "\n*/\n"),
+                ("a block comment after a string", 'val a = "//" /* ' + exclusion + " */\n"),
+                ("a block comment after a line comment on an earlier line",
+                 "// a /* b\n/* " + exclusion + " */\n")):
+            with self.subTest(label):
+                self.assertEqual(apk_gradle_problems(gradle.rstrip("\n") + "\n" + addition, others), [])
+        # The wiring commented out in either style is named missing; the same line is accepted
+        # next to a comment or string that holds comment starts.
+        for wiring in APK_STAGING_WIRING[1:]:
+            line = wiring + "\n"
+            missing = [f"{APK_GRADLE}: missing {wiring.strip()!r}"]
+            for label, replacement in (
+                    ("a line comment", "    // " + wiring.strip() + "\n"),
+                    ("a block comment", "    /* " + wiring.strip() + " */\n")):
+                with self.subTest(wiring=wiring.strip(), form=label):
+                    self.assertEqual(apk_gradle_problems(gradle.replace(line, replacement), others), missing)
+            for label, around in (("a line comment", "// a /* b\n"), ("a string", 'val a = "/*"\n')):
+                with self.subTest(wiring=wiring.strip(), beside=label):
+                    self.assertEqual(apk_gradle_problems(gradle.replace(line, around + line), others), [])
+        lines = _gradle_code_lines('a // x /* y\n/* z\n// w */ b\nc "/*" d\n')
+        self.assertEqual(lines, [(1, "a // x /* y"), (3, " " * 8 + "b"), (4, 'c "/*" d')])
 
     def test_the_asset_pattern_keeps_every_licence_text(self) -> None:
         """androidResources.ignoreAssetsPattern decides which staged files the asset merge keeps;
