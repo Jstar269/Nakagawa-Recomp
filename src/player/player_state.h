@@ -3232,6 +3232,9 @@ bool player_app_take_build_check(PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
    reported, can still report (its library entry is there) and its session is still the
    current one. The build queue starts no build while this holds (#4558). */
 bool player_app_build_check_outstanding(const PlayerApp *app);
+/* The library entry whose outstanding check must still reach a worker, or -1. A launcher that
+   rebuilds its check requests asks for this entry again, off screen or not. */
+int player_app_build_check_card(const PlayerApp *app);
 /* The package check of the finished build session has reported, whatever it found. */
 void player_app_build_check_reported(PlayerApp *app);
 /* Per-build consent and progress state. Consent is never persisted. */

@@ -6730,6 +6730,11 @@ static void test_build_queue_waits_for_own_build_check(PlayerApp *app, const cha
         assert(player_app_take_build_check(app, disc_id, &generation, &index));
         assert(index == 0 && generation == own_generation);
         assert(player_app_build_check_outstanding(app));
+        /* A library change invalidates the package cache and main.c rebuilds its check
+           requests: it asks for this card's check again, shown or not. */
+        assert(player_app_build_check_card(app) == 0);
+        player_app_runtime_package_cache_invalidate(app);
+        assert(player_app_build_check_card(app) == 0);
         for (int frame = 0; frame < 3; frame++) {
             player_app_rebuild_queue_step(app);
             assert(!app->build_session.is_building);
@@ -6743,10 +6748,11 @@ static void test_build_queue_waits_for_own_build_check(PlayerApp *app, const cha
         if (round == 0) {
             /* The check reports: the queue goes on by itself. */
             player_app_build_check_reported(app);
+            assert(player_app_build_check_card(app) < 0);
         } else {
             /* Its library entry is gone, so it cannot report: the queue does not wait for it. */
             app->games[0].disc_id[0] = '\0';
-            assert(!player_app_build_check_outstanding(app));
+            assert(!player_app_build_check_outstanding(app) && player_app_build_check_card(app) < 0);
         }
         player_app_rebuild_queue_step(app);
         app->games[0].disc_id[0] = own_disc_id[0];

@@ -9505,14 +9505,18 @@ bool player_app_take_build_check(PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
     return true;
 }
 
-bool player_app_build_check_outstanding(const PlayerApp *app) {
+int player_app_build_check_card(const PlayerApp *app) {
     if (!app || app->build_check_outstanding_generation == 0 ||
         app->build_check_outstanding_generation != app->build_session.session_generation ||
-        !player_app_build_ready_for_check(app)) return false;
+        !player_app_build_ready_for_check(app)) return -1;
     /* A check whose library entry has gone cannot report; waiting for it would hold the
        queue for good. */
     return player_app_find_built_game(app, app->build_session.disc_id,
-                                      app->build_session.iso_path) >= 0;
+                                      app->build_session.iso_path);
+}
+
+bool player_app_build_check_outstanding(const PlayerApp *app) {
+    return player_app_build_check_card(app) >= 0;
 }
 
 void player_app_build_check_reported(PlayerApp *app) {
