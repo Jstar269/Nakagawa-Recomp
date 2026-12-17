@@ -1207,7 +1207,7 @@ int sdl3vk_pause_input_selftest(void) {
     PAUSE_CHECK(sdl3vk_window_minimized() == 0,
                 "returning to foreground left window minimized");
     PAUSE_CHECK(!sdl3vk_app_backgrounded(), "foreground left the background hold set");
-    PAUSE_CHECK(sdl3vk_take_away_ns() == 0,
+    PAUSE_CHECK(sdl3vk_take_away_ns(NULL) == 0,
                 "a background seen in its own poll was also reported as missed time");
 
     /* #4515: both edges in one poll, as Android delivers a Home trip once SDL's blocking pump
@@ -1226,11 +1226,15 @@ int sdl3vk_pause_input_selftest(void) {
     bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
     SDL_PushEvent(&bg);
     (void)pause_test_sample();
-    const uint64_t away_ns = sdl3vk_take_away_ns();
+    uint64_t away_before_ns = ~0ull;
+    const uint64_t away_ns = sdl3vk_take_away_ns(&away_before_ns);
     PAUSE_CHECK(!sdl3vk_app_backgrounded() && away_ns > 1900000000ull && away_ns <= 2000000000ull,
                 "both edges in one poll reported %llu ns away (want about 2 s)",
                 (unsigned long long)away_ns);
-    PAUSE_CHECK(sdl3vk_take_away_ns() == 0, "the time away was reported twice");
+    PAUSE_CHECK(away_before_ns <= away_ns,
+                "the part of the time away before the poll (%llu ns) exceeds the total",
+                (unsigned long long)away_before_ns);
+    PAUSE_CHECK(sdl3vk_take_away_ns(NULL) == 0, "the time away was reported twice");
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
                 "a finished away period left a pause request");
     bg.common.timestamp = 0;
@@ -1253,10 +1257,15 @@ int sdl3vk_pause_input_selftest(void) {
         /* Real time passes before the game polls again, as it does while the app is away. */
         SDL_Delay(60);
         (void)pause_test_sample();
-        const uint64_t late_away_ns = sdl3vk_take_away_ns();
+        uint64_t late_before_ns = 0;
+        const uint64_t late_away_ns = sdl3vk_take_away_ns(&late_before_ns);
         PAUSE_CHECK(!sdl3vk_app_backgrounded() && late_away_ns > 15000000ull &&
                     late_away_ns <= 20000000ull,
                     "both edges queued before the poll reported %llu ns away (want about 20 ms)",
+                    (unsigned long long)late_away_ns);
+        PAUSE_CHECK(late_before_ns == late_away_ns,
+                    "an away period queued wholly before the poll reported %llu of %llu ns "
+                    "before it (want all)", (unsigned long long)late_before_ns,
                     (unsigned long long)late_away_ns);
         PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
                     "a finished away period queued before the poll left a pause request");

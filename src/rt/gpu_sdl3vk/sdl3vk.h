@@ -503,8 +503,10 @@ int sdl3vk_app_backgrounded(void);
 /* Nanoseconds the app spent away when the background and foreground events came in one poll
  * (Android delivers both once SDL's blocking pump returns), so sdl3vk_app_backgrounded() never
  * showed it. Measured from the later of the background event and the poll's start to the
- * foreground event. Returns the total once, then 0. */
-uint64_t sdl3vk_take_away_ns(void);
+ * foreground event. Returns the total once, then 0. *before_poll_ns (may be NULL) gets the part
+ * of it that came before the start of the poll that read the foreground event, so a caller that
+ * already excludes that poll's own interval (a held pump) is owed only that part. */
+uint64_t sdl3vk_take_away_ns(uint64_t *before_poll_ns);
 
 /* Input claim. While a sink is set every input and window event goes to it (sdl_event is a
  * const SDL_Event *), and the game reads every button released with the stick centred.

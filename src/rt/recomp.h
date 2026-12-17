@@ -2713,8 +2713,11 @@ typedef struct SrPauseHost {
     void (*drain)(void);
     /* Returns once, then 0, the host nanoseconds of away periods whose
      * background and foreground edges came in one poll, so backgrounded()
-     * never reported them. The scheduler holds for that long (#4515). */
-    uint64_t (*take_away_ns)(void);
+     * never reported them. The scheduler holds for that long (#4515). *before_poll_ns is
+     * the part of that time that came before the poll began, which a held pump (#4335)
+     * does not already cover: a pump's hold is its whole interval, and the poll that read
+     * the edges runs inside it. Never more than the returned total. */
+    uint64_t (*take_away_ns)(uint64_t *before_poll_ns);
     /* A host pump the window system holds (#4335, sched_host_pump_held): audio_hold stops the
      * output device where it is, from inside the held pump, and audio_release restarts it once
      * the pump returns. Each returns 1 when the device did stop (is running again), 0 when it did
