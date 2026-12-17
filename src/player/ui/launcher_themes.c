@@ -6,6 +6,8 @@
 
 #include "launcher_themes.h"
 
+#include "nk_ui_waves.h"
+
 #include <math.h>
 #include <string.h>
 
@@ -159,6 +161,22 @@ static uint32_t rgba_with_contrast(uint32_t fg, uint32_t bg, double ratio) {
     return toward;
 }
 
+/* As rgba_with_contrast, and also `ratio` against the brightest wave the launcher draws behind
+   text. That wave is a luminance (NK_UI_WAVES_LUMINANCE_MAX), not a colour, so it is compared as
+   one: the waves sit over the ground, and muted text is drawn over them. */
+static uint32_t rgba_with_contrast_over_waves(uint32_t fg, uint32_t bg, double ratio) {
+    uint32_t toward = rgba_luminance(bg) < 0.18 ? RGBA_WHITE : RGBA_BLACK;
+    for (unsigned step = 0u; step <= 64u; ++step) {
+        uint32_t candidate = rgba_mix(fg, toward, (double)step / 64.0);
+        double over_waves =
+            (rgba_luminance(candidate) + 0.05) / (NK_UI_WAVES_LUMINANCE_MAX + 0.05);
+        if (launcher_theme_contrast(candidate, bg) >= ratio && over_waves >= ratio) {
+            return candidate;
+        }
+    }
+    return toward;
+}
+
 static uint32_t rgba_with_alpha(uint32_t rgba, uint32_t alpha) {
     return (rgba & 0xFFFFFF00u) | (alpha & 0xFFu);
 }
@@ -182,7 +200,8 @@ void launcher_theme_derive(uint32_t accent_rgba, uint32_t ground_rgba, NkUiTheme
     /* Text is checked on the lightest surface it is drawn on, a focused row. */
     paper = rgba_with_contrast(rgba_mix(0xF5F7FAFFu, accent, 0.04), out->surface_high, 7.0);
     out->paper = paper;
-    out->muted = rgba_with_contrast(rgba_mix(ground, paper, 0.60), out->surface_high, 4.5);
+    out->muted = rgba_with_contrast_over_waves(rgba_mix(ground, paper, 0.60), out->surface_high,
+                                               4.5);
     out->dim = rgba_with_contrast(rgba_mix(ground, paper, 0.38), out->surface_high, 3.0);
     out->art_label = rgba_with_contrast(rgba_mix(paper, accent, 0.12), ground, 7.0);
     out->selected_neutral_edge =

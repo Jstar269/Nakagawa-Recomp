@@ -55,10 +55,11 @@ is on. Its rows are **Developer mode**, **Discord status** in a build that can s
 ([RetroAchievements](#retroachievements), with the account row while it is on) and **Cheat database**. A user whose
 stored `online_mode` is On still gets the Online mode switch (with a sentence that it does nothing yet), so it can
 be turned off. The `online_mode`, `online_news` and `online_reports` settings are still stored, so a build that
-adds the features keeps what the user chose. Nothing goes online by default: `online_mode` starts off, and its two
-parts, `online_news` and `online_reports`, default to on as parts of online mode. Nothing reads them yet, so they
-do nothing until news and reports are built, and then only with online mode on
-(`src/player/player_state.c`). With online mode on, Settings will show the two parts again, each switchable alone.
+adds the features keeps what the user chose. Nothing goes online by default: `online_mode`, `online_news` and
+`online_reports` all start off in a new settings file (`src/player/player_state.c`), and an existing file keeps what
+it stores. Nothing reads the two parts yet, so they do nothing until news and reports are built. A stored `true` is
+not consent: each feature asks when it ships, as the opt-in checklist requires. With online mode on, Settings will
+show the two parts again, each switchable alone.
 The step is skippable; skipping keeps developer mode off.
 
 ## Update check
@@ -354,6 +355,12 @@ default. The page also shows the random console ID with **New console ID** (refu
 game keeps the ID it started with), and the advanced **Port offset** (`online_play_port_offset`, 0 to 65535,
 default 10000).
 
+- **Android (Experimental).** Choose a server from the list included with the app or enter its address.
+  Android builds cannot download the live list. Check the server on the card before you choose **TURN ON**.
+  The next time you start a game, it can connect to that server when it uses ad hoc play. The connection is
+  unencrypted. With Online play off, neither the picker nor the game opens a socket for Online play.
+  The app cannot host a server. On Android 17 and later it also lacks permission to reach a relay on your
+  local network. Online play on an Android device remains unverified.
 - **Ad hoc multiplayer through a relay.** Nakagawa uses the
   [aemu_postoffice](https://github.com/Kethen/aemu_postoffice) protocol at `02abf18f`, the revision pinned by
   PPSSPP at `3bc60270`. PPSSPP 2.0 pins `5605688f` and offers an optional UDP relay mode via ENet.

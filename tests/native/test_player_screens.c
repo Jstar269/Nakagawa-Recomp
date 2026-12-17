@@ -409,6 +409,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_TITLE_ANDROID, FLOW_PAGE_ANDROID, FLOW_PAGE_ANDROID_BUILDING,
                FLOW_PAGE_ANDROID_READY, FLOW_PAGE_ANDROID_FAILED, FLOW_PAGE_ANDROID_NDK,
                FLOW_PAGE_QUEUE, FLOW_PAGE_QUEUE_PAUSED, FLOW_PAGE_QUEUE_HELD,
+               FLOW_PAGE_QUEUE_TOOLS_CANCELLED,
                FLOW_PAGE_CHEATS, FLOW_PAGE_CHEATS_OFF, FLOW_PAGE_CHEATS_NONE,
                FLOW_PAGE_TITLE_LONGEST_AUTHENTIC, FLOW_PAGE_TITLE_LONGEST_ENHANCED,
                FLOW_PAGE_TITLE_LONGEST_ACE,
@@ -441,6 +442,8 @@ static float g_flow_width = 1280.0f;
 static float g_flow_height = 800.0f;
 /* The text size flow_case_layout lays a case out at (NkUiViewport.text_size_pct). */
 static int g_flow_text_size_pct = 100;
+/* Settings > Build tools and cache while its three sizes are being measured. */
+static bool g_storage_measuring;
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
 /* Count formatting events from the second frame, after layout and focus settle. */
 static bool g_pseudo_report_frame;
@@ -759,7 +762,9 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.discord_presence = which == FLOW_SETTINGS_ONLINE_DISCORD_ON;
     settings.download_cover_art = false;
     settings.cheats = false;
-    settings.cover_art_cache_size = "1.4 MB";
+    settings.shared_cache_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "42.5 MB";
+    settings.tools_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "12.3 GB";
+    settings.cover_art_cache_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "1.4 MB";
     settings.developer_mode = true;
     settings.online_play = which == FLOW_SETTINGS_ONLINE_PLAY_SERVERS && !g_online_play_picker_off;
     settings.online_play_row_value = "Off";
@@ -1047,6 +1052,9 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     return player_ui_screen_controller(ui, &pad);
 }
 
+/* How many lines the FLOW_DEVLOG case holds (the log's own cap by default). */
+static size_t g_devlog_line_count = PLAYER_UI_DEVELOPER_LOG_LINES;
+
 static PlayerUiAction draw_developer_log_case(NkUi *ui, FlowCase which) {
     static char lines[PLAYER_UI_DEVELOPER_LOG_LINES][160];
     PlayerUiDeveloperLogModel log;
@@ -1060,7 +1068,7 @@ static PlayerUiAction draw_developer_log_case(NkUi *ui, FlowCase which) {
                            i, i);
             log.lines[i] = lines[i];
         }
-        log.line_count = PLAYER_UI_DEVELOPER_LOG_LINES;
+        log.line_count = g_devlog_line_count;
         log.notice = "Copied 256 lines.";
     }
     log.logical_width = g_flow_width;
@@ -1702,7 +1710,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         return player_ui_screen_android(ui, &android);
     }
     if (which == FLOW_PAGE_QUEUE || which == FLOW_PAGE_QUEUE_PAUSED ||
-        which == FLOW_PAGE_QUEUE_HELD) {
+        which == FLOW_PAGE_QUEUE_HELD || which == FLOW_PAGE_QUEUE_TOOLS_CANCELLED) {
         /* The build queue: the one building, a full page of games that wait,
            the page line and its buttons, and Pause, or Resume when paused (a
            build that could not start, or the person's Pause while one builds). */
@@ -1726,6 +1734,15 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         queue.paused = which == FLOW_PAGE_QUEUE_PAUSED;
         queue.held = which == FLOW_PAGE_QUEUE_HELD;
         queue.building = true;
+        if (which == FLOW_PAGE_QUEUE_TOOLS_CANCELLED) {
+            /* The first game still waits, with no build running. */
+            queue.rows = page + 1;
+            queue.row_count = queue.total = 2u;
+            page[2].can_move_down = false;
+            queue.building = false;
+            queue.paused = true;
+            queue.tools_cancelled = true;
+        }
         queue.logical_width = g_flow_width;
         queue.logical_height = g_flow_height;
         return player_ui_screen_queue(ui, &queue);
@@ -3613,6 +3630,10 @@ static int pseudo_layout_report(bool pseudo) {
             g_enhanced_mode_count = 3;
             pseudo_check_flow(FLOW_SETTINGS_ACE_TITLE, report_case);
             pseudo_check_flow(FLOW_PAGE_TITLE_INBOX, report_case + 1);
+            /* Build tools and cache with its sizes still being measured (#4313). */
+            g_storage_measuring = true;
+            pseudo_check_flow(FLOW_SETTINGS_BUILD_CACHE, report_case + 2);
+            g_storage_measuring = false;
             g_enhanced_focus_id = 0u;
             g_enhanced_mode_index = -1;
             g_enhanced_mode_count = 0;
@@ -3847,6 +3868,74 @@ static bool devlog_pages(void) {
     (void)draw_flow_case(ui, FLOW_DEVLOG);
     draw = end_frame(ui);
     ok = ok && draw_shows(draw, "[255] [runtime]");
+    nk_ui_destroy(ui);
+    return ok;
+}
+
+/* #4663: the log keeps following new lines after the window is resized or the text
+   size changes, which move the box's height and the line height under an offset the
+   player never touched. A log scrolled up by the player stays where it was put. */
+static void devlog_set_window(NkUi *ui, int width, int height, int text_size_pct) {
+    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    NkUiScale scale;
+    viewport.text_size_pct = text_size_pct;
+    scale = nk_ui_scale_for_viewport(&viewport);
+    nk_ui_set_viewport(ui, &viewport);
+    g_flow_width = scale.logical_w;
+    g_flow_height = scale.logical_h;
+}
+
+static const NkUiDrawList *devlog_frames(NkUi *ui, int frames) {
+    const NkUiDrawList *draw = NULL;
+    for (int frame = 0; frame < frames; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)draw_flow_case(ui, FLOW_DEVLOG);
+        draw = end_frame(ui);
+    }
+    return draw;
+}
+
+static bool devlog_follows_resize_and_text_size(void) {
+    static const struct { int width, height, pct; } steps[] = {
+        {1280, 540, 100}, {1280, 800, 100}, {1280, 800, 150}, {960, 540, 125}, {1280, 800, 100}
+    };
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw;
+    size_t count = 120u;
+    bool ok = true;
+    g_devlog_line_count = count;
+    draw = flow_case_layout(FLOW_DEVLOG, 1280, 800, &ui);
+    ok = draw_shows(draw, "[119] [runtime]");
+    for (size_t i = 0u; ok && i < sizeof(steps) / sizeof(steps[0]); ++i) {
+        char newest[32];
+        devlog_set_window(ui, steps[i].width, steps[i].height, steps[i].pct);
+        draw = devlog_frames(ui, 3);
+        (void)snprintf(newest, sizeof(newest), "[%03zu] [runtime]", count - 1u);
+        ok = draw_shows(draw, newest);
+        count += 5u;
+        g_devlog_line_count = count;
+        draw = devlog_frames(ui, 3);
+        (void)snprintf(newest, sizeof(newest), "[%03zu] [runtime]", count - 1u);
+        ok = ok && draw_shows(draw, newest);
+    }
+    /* Scrolled up by the player, a resize and new lines leave the log where it was. */
+    if (ok) {
+        NkUiEvent page;
+        memset(&page, 0, sizeof(page));
+        page.type = NK_UI_EV_PAGE;
+        page.down = true;
+        page.dir = NK_UI_DIR_LEFT;
+        nk_ui_push_event(ui, &page);
+        draw = devlog_frames(ui, 2);
+        devlog_set_window(ui, 1280, 540, 100);
+        count += 5u;
+        g_devlog_line_count = count;
+        draw = devlog_frames(ui, 3);
+        ok = !draw_shows(draw, "[149] [runtime]");
+    }
+    g_devlog_line_count = PLAYER_UI_DEVELOPER_LOG_LINES;
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
     nk_ui_destroy(ui);
     return ok;
 }
@@ -4199,6 +4288,8 @@ static bool flow_case_text_whole(FlowCase which, int width, int height, NkUiId s
                                  const char *const *ends, size_t end_count) {
     return flow_case_text_whole_by_id(which, width, height, scroller, ends, end_count, NULL);
 }
+static bool flow_case_lines_drawn_whole(FlowCase which, int width, int height, NkUiId scroller,
+                                        const char *const *lines, size_t count);
 static bool online_play_card_reads(int width, int height, int text_pct, bool must_scroll);
 
 /* The tabs of Settings > Enhanced as a person reads them: each tab's name on the strip and its
@@ -4730,7 +4821,7 @@ static void test_settings_pages(void) {
           "the SETTINGS tab on Settings closes it, as Start and Done do");
     CHECK(flow_case_fits(FLOW_SETTINGS_REFRESH, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "Your display runs at 144 Hz") != NULL &&
-              strstr(dump, "set it to 60, 120 or 180 Hz") != NULL &&
+              strstr(dump, "set it to a multiple of 60, such as 120 or 240 Hz") != NULL &&
               strstr(dump, "\"DONE\"") != NULL,
           "Settings on a 144 Hz display shows the refresh-rate advisory and still fits");
     CHECK(dump_flow_case(FLOW_SETTINGS, dump, sizeof(dump)) &&
@@ -5490,24 +5581,74 @@ static void test_settings_pages(void) {
               strstr(dump, "also allows later versions;") != NULL,
           "the notices list the downloaded tools and the program's licence: GNU GPL version 3, "
           "with later versions allowed only for its own code");
-    /* The About page's licence card (maintainer decision 2026-11-19): the program is GNU GPL
-       version 3, since two included parts are version 3 only; Nakagawa's own code also
-       allows later versions. The page fits the 1280 x 720 design size without scrolling. */
+    /* The About page's licence card: the program is GNU GPL version 3. The maintainer decided on
+       2026-12-16 (#4754) that the detail (two included parts are version 3 only, Nakagawa's own
+       code also allows later versions) lives in the linked notices and NOTICE.md, not on the
+       card. The page fits the 1280 x 720 design size without scrolling. */
     {
         NkUi *ui = NULL;
         NkUiScrollState body;
         CHECK(flow_case_fits(FLOW_PAGE_ABOUT, 1280, 720, dump, sizeof(dump)) &&
                   strstr(dump, "\"GNU GPL version 3\"") != NULL &&
-                  strstr(dump, "version 3 only.") != NULL &&
+                  strstr(dump, "Free and open source.") != NULL &&
+                  strstr(dump, "licences.") != NULL &&
                   strstr(dump, "GPL-3.0-or-later") == NULL,
-              "the About licence card says GNU GPL version 3 and that two included parts are "
-              "version 3 only");
+              "the About licence card says GNU GPL version 3, free and open source, and that "
+              "third-party parts keep their own licences");
         (void)flow_case_layout(FLOW_PAGE_ABOUT, 1280, 720, &ui);
         CHECK(ui != NULL && nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000020u),
                                                &body) &&
                   body.max_offset <= 0.0f,
               "the About page fits a 1280 x 720 window at 100% text without scrolling");
         if (ui != NULL) nk_ui_destroy(ui);
+    }
+    /* #4754: the licence and credits cards are as tall as their own words. Neither leaves
+       more than its bottom padding (18 px, with a pixel of rounding) under its last line, so the
+       credits card is never half empty beside the licence card, at the window sizes the
+       launcher is laid out at and at every text size. */
+    {
+        static const struct { int w; int h; } sizes[] = {
+            {1280, 720}, {960, 540}, {1366, 705}, {853, 480}
+        };
+        static const struct { NkUiId card; NkUiId last; const char *name; } cards[] = {
+            {NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000029u), PLAYER_UI_ID_ABOUT_NOTICES, "licence"},
+            {NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x00002Au), 0x500003F0u, "credits"}
+        };
+        int saved = g_flow_text_size_pct;
+        for (int pct = 90; pct <= 150; pct += (pct == 90 ? 10 : 25)) {
+            g_flow_text_size_pct = pct;
+            for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+                NkUiViewport viewport = launcher_viewport(sizes[z].w, sizes[z].h, 1.0f);
+                float density = nk_ui_scale_for_viewport(&viewport).density;
+                NkUi *ui = NULL;
+                const NkUiDrawList *draw = flow_case_layout(FLOW_PAGE_ABOUT, sizes[z].w,
+                                                            sizes[z].h, &ui);
+                for (size_t c = 0u; c < sizeof(cards) / sizeof(cards[0]); ++c) {
+                    int card_bottom = -1;
+                    int last_bottom = -1;
+                    for (uint32_t k = 0u; draw != NULL && k < draw->ncmd; ++k) {
+                        const NkUiDrawCmd *cmd = &draw->cmd[k];
+                        if (cmd->element_id == cards[c].card && cmd->bounds[3] > card_bottom) {
+                            card_bottom = cmd->bounds[3];
+                        }
+                        if (cmd->element_id == cards[c].last && cmd->bounds[3] > last_bottom) {
+                            last_bottom = cmd->bounds[3];
+                        }
+                    }
+                    CHECK(card_bottom > 0 && last_bottom > 0 &&
+                              (float)(card_bottom - last_bottom) <= 19.0f * density,
+                          "each About card ends where its own words end");
+                    if (card_bottom <= 0 || last_bottom <= 0 ||
+                        (float)(card_bottom - last_bottom) > 19.0f * density) {
+                        fprintf(stderr, "About %s card %dx%d at %d%%: card bottom %d, last line %d\n",
+                                cards[c].name, sizes[z].w, sizes[z].h, pct, card_bottom,
+                                last_bottom);
+                    }
+                }
+                if (ui != NULL) nk_ui_destroy(ui);
+            }
+        }
+        g_flow_text_size_pct = saved;
     }
     for (size_t i = 0u; i < sizeof(pages) / sizeof(pages[0]); ++i) {
         CHECK(flow_case_fits(pages[i], 960, 540, dump, sizeof(dump)),
@@ -5527,6 +5668,37 @@ static void test_settings_pages(void) {
     CHECK(flow_case_fits(FLOW_SETTINGS_BUILD_CACHE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"BUILD SPEED: BACKGROUND\"") != NULL,
           "build tools and cache shows the build speed at 960 x 540");
+    {
+        int saved = g_flow_text_size_pct;
+        g_flow_text_size_pct = 150;
+        static const char *const sizes[] = {
+            "Shared library cache: 42.5 MB", "Downloaded tools: 12.3 GB", "Cover art cache: 1.4 MB"
+        };
+        CHECK(flow_case_fits(FLOW_SETTINGS_BUILD_CACHE, 960, 540, NULL, 0u) &&
+                  flow_case_text_whole(FLOW_SETTINGS_BUILD_CACHE, 960, 540, FLOW_ID_CARD,
+                                       sizes, sizeof(sizes) / sizeof(sizes[0])),
+              "all three storage sizes fit at 960 x 540 with 150% text");
+        g_flow_text_size_pct = saved;
+    }
+    {
+        /* #4313: the word shown while the sizes are measured, at the smallest window. */
+        int saved = g_flow_text_size_pct;
+        char lines[3][96];
+        const char *const formats[3] = {NK_UI_STR(SETTINGS_SHARED_CACHE_SIZE_FORMAT),
+                                        NK_UI_STR(SETTINGS_TOOLS_SIZE_FORMAT),
+                                        NK_UI_STR(SETTINGS_COVER_ART_CACHE_SIZE_FORMAT)};
+        const char *const measuring[3] = {lines[0], lines[1], lines[2]};
+        for (size_t i = 0u; i < 3u; ++i)
+            (void)snprintf(lines[i], sizeof(lines[i]), formats[i], NK_UI_STR(SETTINGS_MEASURING));
+        g_flow_text_size_pct = 150;
+        g_storage_measuring = true;
+        CHECK(flow_case_fits(FLOW_SETTINGS_BUILD_CACHE, 640, 480, NULL, 0u) &&
+                  flow_case_lines_drawn_whole(FLOW_SETTINGS_BUILD_CACHE, 640, 480, FLOW_ID_CARD,
+                                              measuring, 3u),
+              "all three sizes read Measuring whole at 640 x 480 with 150% text");
+        g_storage_measuring = false;
+        g_flow_text_size_pct = saved;
+    }
     CHECK(flow_row_sentence_is_beside_button(FLOW_SETTINGS_BUILD_CACHE,
                                              PLAYER_UI_ID_SETTINGS_BUILD_SPEED,
                                              "Up to two parts at a time"),
@@ -5737,6 +5909,8 @@ static void test_controller_and_developer_log_pages(void) {
               !flow_case_shows(FLOW_DEVLOG, 1280, 800, "[000] [runtime]"),
           "the log opens on its newest lines, the oldest scrolled out of view");
     CHECK(devlog_pages(), "Page Up and Page Down scroll the log a box at a time");
+    CHECK(devlog_follows_resize_and_text_size(),
+          "the developer log keeps following new lines after a resize or a text-size change (#4663)");
     CHECK(dump_flow_case(FLOW_DEVLOG_EMPTY, dump, sizeof(dump)) &&
               strstr(dump, "\"Nothing logged yet.\"") != NULL,
           "an empty log says so");
@@ -8149,6 +8323,56 @@ static bool flow_case_text_whole_by_id(FlowCase which, int width, int height, Nk
     return whole;
 }
 
+/* flow_case_text_whole for lines that end in their own "…", such as "Measuring…": each line
+   is drawn in full in one run somewhere from the top of `scroller` to its end. A line cut
+   short is clamped before its end, so no run holds all of it. */
+static bool flow_case_lines_drawn_whole(FlowCase which, int width, int height, NkUiId scroller,
+                                        const char *const *lines, size_t count) {
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw = flow_case_layout(which, width, height, &ui);
+    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    NkUiScale scale;
+    NkUiScrollState state;
+    bool found[8] = {false};
+    bool whole = draw != NULL && ui != NULL && count <= sizeof(found) / sizeof(found[0]);
+    float offset = 0.0f;
+    viewport.text_size_pct = g_flow_text_size_pct;
+    scale = nk_ui_scale_for_viewport(&viewport);
+    while (whole && draw != NULL) {
+        for (uint32_t i = 0u; i < draw->ncmd; ++i) {
+            const NkUiTextRun *run = draw->cmd[i].kind == NK_UI_DRAW_TEXT
+                                         ? (const NkUiTextRun *)draw->cmd[i].custom : NULL;
+            if (run == NULL || run->text == NULL || !command_shows(&draw->cmd[i])) continue;
+            for (size_t e = 0u; e < count; ++e) {
+                size_t n = strlen(lines[e]);
+                for (size_t at = 0u; !found[e] && at + n <= run->length; ++at)
+                    found[e] = memcmp(run->text + at, lines[e], n) == 0;
+            }
+        }
+        if (!nk_ui_scroll_state(ui, scroller, &state) || offset >= state.max_offset) break;
+        offset += 120.0f;
+        nk_ui_scroll_to(ui, scroller, offset);
+        g_flow_width = scale.logical_w;
+        g_flow_height = scale.logical_h;
+        for (int frame = 0; frame < 4; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)draw_flow_case(ui, which);
+            draw = end_frame(ui);
+        }
+        g_flow_width = 1280.0f;
+        g_flow_height = 800.0f;
+    }
+    for (size_t e = 0u; whole && e < count; ++e) {
+        if (!found[e]) {
+            fprintf(stderr, "  not drawn whole at %d x %d, %d%% text: \"%s\"\n", width, height,
+                    g_flow_text_size_pct, lines[e]);
+            whole = false;
+        }
+    }
+    if (ui != NULL) nk_ui_destroy(ui);
+    return whole;
+}
+
 /* Never an ellipsis on what the player cannot read another way: the game page's
    ENHANCEMENTS card, with every part on and a last session, wraps both sentences whole in
    Authentic, Enhanced and Ace, as does Settings > Enhanced, at the 960 x 540 minimum window
@@ -9790,14 +10014,14 @@ static void test_ssaa_warning_rows(void) {
 }
 
 static void test_refresh_advice_classifier(void) {
-    static const double silent[] = {60.0, 120.0, 180.0, 240.0, 59.94, 119.88, 179.82,
+    static const double silent[] = {60.0, 120.0, 180.0, 240.0, 360.0, 59.94, 119.88, 179.82,
                                     60000.0 / 1001.0, 59.9401, 0.0, -1.0};
     static const double advised[] = {75.0, 144.0, 165.0, 90.0, 100.0, 30.0, 200.0, 59.0, 61.0,
                                      143.98};
     char text[192];
     for (size_t i = 0u; i < sizeof(silent) / sizeof(silent[0]); ++i) {
         CHECK(player_ui_refresh_advice(silent[i]) == PLAYER_UI_REFRESH_SILENT,
-              "60, 120, 180, 59.94 Hz and an unknown rate give no advisory");
+              "60, 120, 180, 240, 360, 59.94 Hz and an unknown rate give no advisory");
     }
     CHECK(player_ui_refresh_advice(0.0 / 0.0) == PLAYER_UI_REFRESH_SILENT &&
               player_ui_refresh_advice(1.0 / 0.0) == PLAYER_UI_REFRESH_SILENT,
@@ -13316,6 +13540,13 @@ static void test_build_queue_screens(void) {
     CHECK(activate_queue_button(PLAYER_UI_ID_QUEUE_BACK, &queue).kind == PLAYER_UI_ACTION_BACK,
           "Back leaves the queue");
 
+    CHECK(flow_case_fits(FLOW_PAGE_QUEUE_TOOLS_CANCELLED, 960, 540, dump, sizeof(dump)),
+          "the cancelled tools question fits on the queue screen");
+    CHECK(dump_says(dump, "You cancelled the build tools request. Resume asks again for the same game."),
+          "the queue explains the cancelled tools request and retry for the same game");
+    CHECK(!dump_says(dump, "Resume starts the next game."),
+          "the cancelled tools hint does not promise the next game");
+
     /* Paused, on the second of three pages. */
     queue.paused = true;
     queue.first_row = 4u;
@@ -14561,9 +14792,10 @@ static size_t test_display_home(const char *in, char *out, size_t out_size) {
 }
 
 /* One Settings > Updates frame at `step`, with the folder or error message given,
-   drawn by a context that applies test_display_home. */
-static bool dump_update_page(PlayerUiUpdateStep step, const char *folder, const char *message,
-                             char *dump, size_t cap) {
+   drawn by a context that applies test_display_home. data_folder and portable say
+   where this copy keeps its data when a new version would not find it (#4583). */
+static bool dump_update_page_data(PlayerUiUpdateStep step, const char *folder, const char *message,
+                                  const char *data_folder, bool portable, char *dump, size_t cap) {
     NkUiConfig config;
     NkUiTextBackend text = screen_test_text_backend();
     PlayerUiSettingsModel settings;
@@ -14582,6 +14814,8 @@ static bool dump_update_page(PlayerUiUpdateStep step, const char *folder, const 
     settings.update_step = step;
     settings.update_version = "0.0.6";
     settings.update_folder = folder;
+    settings.update_data_folder = data_folder;
+    settings.update_data_portable = portable;
     settings.update_failed_step = PLAYER_UI_UPDATE_INSTALLING;
     settings.update_error_title = "Couldn't install the update";
     settings.update_error_message = message;
@@ -14595,6 +14829,142 @@ static bool dump_update_page(PlayerUiUpdateStep step, const char *folder, const 
     used = nk_ui_dump(ui, dump, cap);
     nk_ui_destroy(ui);
     return used > 0u;
+}
+
+static bool dump_update_page(PlayerUiUpdateStep step, const char *folder, const char *message,
+                             char *dump, size_t cap) {
+    return dump_update_page_data(step, folder, message, NULL, false, dump, cap);
+}
+
+/* #4583: a portable copy keeps its data in bin\data beside it, and a copy started with
+   --user-data-root in that folder; the new version's own folder has neither. Before and
+   after Install the page names the data folder and the step to take, and never says the
+   data carries over. The per-user copy's text is unchanged. The checks look for single
+   words: the text wraps, and each line is a run of its own. */
+static void test_update_page_names_the_data_that_stays(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char folder[] = "E:/Games/nakagawa_recomp-0.0.6-windows-x64";
+    static const char data[] = "E:/Games/nakagawa_recomp-0.0.5-windows-x64/bin/data";
+    static const char root[] = "F:/NakagawaData";
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL, NULL, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "portable.txt") == NULL && strstr(dump, "--user-data-root") == NULL,
+          "per-user data: before Install the page names no data folder to copy");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, NULL, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "carry") != NULL && strstr(dump, "portable.txt") == NULL,
+          "per-user data: after Install the library, saves and settings carry over");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL, data, true, dump,
+                                sizeof(dump)) &&
+              strstr(dump, data) != NULL && strstr(dump, "portable.txt") != NULL &&
+              strstr(dump, "carry") == NULL,
+          "portable: before Install the page names the data folder and the copy step");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, data, true, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "nakagawa_recomp-0.0.6-windows-x64.") != NULL && strstr(dump, data) != NULL &&
+              strstr(dump, "portable.txt") != NULL && strstr(dump, "carry") == NULL,
+          "portable: after Install the page names both folders and the copy step, not carry over");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL, root, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, root) != NULL && strstr(dump, "--user-data-root") != NULL &&
+              strstr(dump, "portable.txt") == NULL && strstr(dump, "carry") == NULL,
+          "--user-data-root: before Install the page names the folder and the option");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, root, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, root) != NULL && strstr(dump, "--user-data-root") != NULL &&
+              strstr(dump, "portable.txt") == NULL && strstr(dump, "carry") == NULL,
+          "--user-data-root: after Install the page names the folder and the option, not carry over");
+    /* The option names the whole folder, quoted, so a relative --user-data-root reused from
+       another folder can't open an empty profile; and both pages tell the player to keep
+       the old copy until the saves are checked and nothing the library uses is inside it. */
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL, root, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "--user-data-root=\\\"F:/NakagawaData\\\"") != NULL &&
+              strstr(dump, "whole") != NULL,
+          "--user-data-root: before Install the option names the whole folder");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, root, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "--user-data-root=\\\"F:/NakagawaData\\\"") != NULL &&
+              strstr(dump, "relative") != NULL && strstr(dump, "saves") != NULL &&
+              strstr(dump, "prepared") != NULL,
+          "--user-data-root: after Install the option names the whole folder; keep the old copy");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, data, true, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "checked") != NULL && strstr(dump, "prepared") != NULL &&
+              strstr(dump, "shows your games") == NULL,
+          "portable: keep the old copy until the saves are checked and nothing it uses is in it");
+    /* A --user-data-root folder may itself be inside the old copy: the page keeps the copy
+       while it is, and says how to move the folder out first. Failing-before: the only
+       conditions were the saves and the games, so deleting the copy deleted the data. */
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, root, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "neither") != NULL && strstr(dump, "elsewhere") != NULL,
+          "--user-data-root: keep the old copy while the data folder is inside it");
+    /* Both portable notes name the data folder itself as what to copy (an executable needn't
+       be in a bin folder) and offer an empty portable.txt for a marker no longer there. */
+    for (int installed = 0; installed < 2; ++installed) {
+        CHECK(dump_update_page_data(installed ? PLAYER_UI_UPDATE_INSTALLED : PLAYER_UI_UPDATE_DOWNLOADED,
+                                    folder, NULL, data, true, dump, sizeof(dump)) &&
+                  strstr(dump, data) != NULL && strstr(dump, "empty") != NULL,
+              "portable: the data folder to copy, and an empty portable.txt if this copy has none");
+    }
+    /* The option's folder never ends in a separator: Windows reads a backslash before the
+       closing quote as a quote, so the player got a folder ending in one. A drive root keeps
+       its backslash, doubled. */
+    for (int installed = 0; installed < 2; ++installed) {
+        PlayerUiUpdateStep step = installed ? PLAYER_UI_UPDATE_INSTALLED : PLAYER_UI_UPDATE_DOWNLOADED;
+        CHECK(dump_update_page_data(step, folder, NULL, "F:\\NakagawaData\\", false, dump,
+                                    sizeof(dump)) &&
+                  strstr(dump, "--user-data-root=\\\"F:\\\\NakagawaData\\\"") != NULL,
+              "--user-data-root ending in a backslash: none before the closing quote");
+        CHECK(dump_update_page_data(step, folder, NULL, "F:\\", false, dump, sizeof(dump)) &&
+                  strstr(dump, "--user-data-root=\\\"F:\\\\\\\\\\\"") != NULL,
+              "--user-data-root at a drive root: its backslash doubled before the quote");
+    }
+    /* A root under the user's own folder is shown from "~", which a command line doesn't
+       read: the note says what to type in its place; a root elsewhere has no such note. */
+    for (int installed = 0; installed < 2; ++installed) {
+        PlayerUiUpdateStep step = installed ? PLAYER_UI_UPDATE_INSTALLED : PLAYER_UI_UPDATE_DOWNLOADED;
+        CHECK(dump_update_page_data(step, folder, NULL, "~/NakagawaData", false, dump, sizeof(dump)) &&
+                  strstr(dump, "stands") != NULL,
+              "--user-data-root under the user's folder: the page says what ~ stands for");
+        CHECK(dump_update_page_data(step, folder, NULL, root, false, dump, sizeof(dump)) &&
+                  strstr(dump, "stands") == NULL,
+              "--user-data-root elsewhere: no note about ~");
+        CHECK(dump_update_page_data(step, folder, NULL, "~/Nakagawa/bin/data", true, dump, sizeof(dump)) &&
+                  strstr(dump, "stands") == NULL,
+              "portable: the copy steps name no folder to type, so no note about ~");
+    }
+}
+
+/* #4583: a data folder longer than a line is drawn whole on both pages, broken across
+   lines, never cut with an ellipsis: the player copies it or types it after
+   --user-data-root. Failing-before: the page shortened any word over 72 characters to
+   its first 12 and last 57, so the middle folders were missing. */
+static void test_update_page_shows_a_long_data_folder_whole(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char folder[] = "E:/Games/nakagawa_recomp-0.0.6-windows-x64";
+    static const char long_root[] =
+        "F:/Profiles/SharedFamilyComputer/NakagawaRecompData/SecondProfileForTheLivingRoomTV/"
+        "SavesAndLibrary/KeepThisFolderSafe";
+    static const char *const parts[] = {
+        "Profiles", "SharedFamilyComputer", "NakagawaRecompData",
+        "SecondProfileForTheLivingRoomTV", "SavesAndLibrary", "KeepThisFolderSafe"
+    };
+    static const PlayerUiUpdateStep steps[] = {PLAYER_UI_UPDATE_DOWNLOADED,
+                                                PLAYER_UI_UPDATE_INSTALLED};
+    for (size_t s = 0u; s < sizeof(steps) / sizeof(steps[0]); ++s) {
+        for (int portable = 0; portable < 2; ++portable) {
+            bool whole = dump_update_page_data(steps[s], folder, NULL, long_root, portable != 0,
+                                               dump, sizeof(dump));
+            for (size_t p = 0u; whole && p < sizeof(parts) / sizeof(parts[0]); ++p) {
+                whole = strstr(dump, parts[p]) != NULL;
+            }
+            CHECK(whole, steps[s] == PLAYER_UI_UPDATE_DOWNLOADED
+                             ? "a long data folder is whole before Install"
+                             : "a long data folder is whole after Install");
+        }
+    }
 }
 
 /* Audit 2026-11-17: the Updates page names the update's folder whole, shows
@@ -14990,6 +15360,8 @@ int main(int argc, char **argv) {
     test_cheats_lead_bounds_the_file_name();
     test_saves_back_answers_the_question();
     test_update_page_folder_and_error_text();
+    test_update_page_names_the_data_that_stays();
+    test_update_page_shows_a_long_data_folder_whole();
     test_wizard_refused_pick_is_not_chosen();
     test_add_to_steam_dialog();
     test_build_for_android_dialog();

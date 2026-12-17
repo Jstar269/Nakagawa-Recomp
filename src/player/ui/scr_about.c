@@ -100,11 +100,13 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
                             NK_UI_TYPE_BODY_L, theme->muted);
             row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_4);
             if (nk_ui_begin_container(ui, ABOUT_ID_CARDS, &row, NULL)) {
-                /* 300 px, or wide enough for its button at a larger text size. */
+                /* Each card is as tall as its own words, so neither is left half empty beside the
+                   other at any text size. 300 px wide, or wide enough for its button at a
+                   larger text size. */
                 float licence = nk_ui_button_width(ui, NK_UI_STR(ABOUT_NOTICES), 0u) +
                                 2.0f * NK_UI_SPACE_5;
                 if (licence < 300.0f) licence = 300.0f;
-                if (nk_ui_card_begin(ui, ABOUT_ID_LICENSE, sizing_fixed(licence), sizing_grow(),
+                if (nk_ui_card_begin(ui, ABOUT_ID_LICENSE, sizing_fixed(licence), sizing_fit(),
                                      NK_UI_SPACE_3)) {
                     nk_ui_eyebrow(ui, 0x50000200u, NK_UI_STR(ABOUT_LICENCE_HEADING));
                     nk_ui_text_role(ui, 0x50000201u, NK_UI_STR(ABOUT_LICENCE_VERSION),
@@ -122,7 +124,7 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
                     }
                     nk_ui_end_container(ui);
                 }
-                if (nk_ui_card_begin(ui, ABOUT_ID_CREDITS, sizing_grow(), sizing_grow(),
+                if (nk_ui_card_begin(ui, ABOUT_ID_CREDITS, sizing_grow(), sizing_fit(),
                                      NK_UI_SPACE_2)) {
                     nk_ui_eyebrow(ui, 0x50000300u, NK_UI_STR(ABOUT_CREDITS_HEADING));
                     about_lines(ui, 0x50000310u, credits,

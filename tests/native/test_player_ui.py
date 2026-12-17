@@ -357,13 +357,9 @@ def write_large_library(scratch: Path, data: Path, count: int,
 
 
 def synthetic_pbp_package(path: Path, *, disc_id: str = "TEST00424",
-                          title: str = "Store Package") -> None:
-    """Write a synthetic PlayStation Store package named like a disc image.
-
-    The package carries "\0PBP" at offset 0 and a PARAM.SFO in its first
-    section. Nothing in it is executed or extracted; it exists only so the
-    player has a file whose extension lies about its format.
-    """
+                          title: str = "Store Package", program: bytes = b"",
+                          archive: bytes = b"") -> None:
+    """Write a synthetic PBP with PARAM.SFO and optional DATA.PSP and DATA.PSAR."""
     entries = sorted([
         ("DISC_ID", disc_id.encode("utf-8") + b"\0"),
         ("TITLE", title.encode("utf-8") + b"\0"),
@@ -395,9 +391,10 @@ def synthetic_pbp_package(path: Path, *, disc_id: str = "TEST00424",
     header[:4] = b"\x00PBP"
     struct.pack_into("<I", header, 4, 0x00010000)
     offsets = [40] + [40 + len(sfo)] * 7
+    offsets[7] += len(program)
     for index, value in enumerate(offsets):
         struct.pack_into("<I", header, 8 + index * 4, value)
-    path.write_bytes(bytes(header) + sfo)
+    path.write_bytes(bytes(header) + sfo + program + archive)
 
 
 def synthetic_stale_package(runtime_root: Path) -> None:
@@ -1236,11 +1233,13 @@ class PlayerUiIdSourceTests(unittest.TestCase):
 class ErrorCodeSourceTests(unittest.TestCase):
     """#2007: every code the player raises as a card has a badge, so none falls through to a
     bare "Problem". The codes are read from the source, so a new one fails here until
-    player_error_badge (player_state.c) knows it."""
+    player_error_badge (player_state.c) knows it. The UI's own sources (src/player/ui) and a
+    code chosen into err_code first count too."""
 
     RAISERS = re.compile(
-        r"player_app_(?:set_error|set_error_with_details|prereq_fail)\(\s*&?\w+\s*,"
+        r"player_app_(?:set_error|set_pick_again_error|set_error_with_details|prereq_fail)\(\s*&?\w+\s*,"
         r"\s*\"([A-Z][A-Z0-9_]+)\"")
+    CHOSEN = re.compile(r"\berr_code\s*=\s*\"([A-Z][A-Z0-9_]+)\"")
 
     def test_every_literal_error_code_has_a_badge(self) -> None:
         state = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
@@ -1250,8 +1249,9 @@ class ErrorCodeSourceTests(unittest.TestCase):
         prefixes = re.findall(r'\{"([A-Z][A-Z0-9_]*_)",\s*"', families_part)
         self.assertGreater(len(exact), 30)
         codes: dict[str, str] = {}
-        for path in sorted((ROOT / "src" / "player").glob("*.c")):
-            for code in self.RAISERS.findall(path.read_text(encoding="utf-8")):
+        for path in sorted((ROOT / "src" / "player").rglob("*.c")):
+            text = path.read_text(encoding="utf-8")
+            for code in self.RAISERS.findall(text) + self.CHOSEN.findall(text):
                 codes.setdefault(code, path.name)
         self.assertGreater(len(codes), 20, codes)
         missing = sorted(f"{code} ({path})" for code, path in codes.items()
@@ -2157,12 +2157,17 @@ def update_report(stdout: str) -> tuple[list[dict[str, str]], list[str]]:
     """The update steps the player settled on, and the URLs it asked for. A step
     in progress (checking, downloading, installing) and the quiet return to idle
     after a failed check at start are seen only when a frame falls inside them,
-    so they are left out."""
+    so they are left out. zip= and install= are paths, which may hold spaces: each
+    runs to the next field, the last one to the end of the line (#4583)."""
     steps = []
     requests = []
     for line in stdout.splitlines():
         if line.startswith("[PLAYER_UI_TEST] update="):
-            step = dict(re.findall(r"([a-z_]+)=(\S+)", line))
+            head, _, install = line.rpartition(" install=")
+            head, _, zip_path = head.partition(" zip=")
+            step = dict(re.findall(r"([a-z_]+)=(\S+)", head))
+            step["zip"] = zip_path
+            step["install"] = install
             if step["update"] not in ("checking", "downloading", "installing", "idle"):
                 steps.append(step)
         elif line.startswith("[PLAYER_UI_TEST] update_request="):
@@ -2185,6 +2190,22 @@ def hold_test_stick_lock(path: Path) -> Iterator[None]:
         yield
 
 
+class UpdateReportTests(unittest.TestCase):
+    def test_path_fields_keep_their_spaces(self) -> None:
+        """#4583 review: in a checkout whose path holds a space, update_report kept only the
+        part of zip= and install= before it, and the update tests compared that part.
+        Failing-before: both fields ended at the first space."""
+        line = ("[PLAYER_UI_TEST] update=installed error=none notice=0 newest=v9.9.9 "
+                r"zip=C:\r2 spaces\dl\nakagawa-recomp.zip "
+                r"install=C:\r2 spaces\nakagawa-recomp-9.9.9-windows-x64")
+        steps, requests = update_report(line + "\n[PLAYER_UI_TEST] update_request=x\n")
+        self.assertEqual(requests, ["x"])
+        self.assertEqual(steps, [{"update": "installed", "error": "none", "notice": "0",
+                                  "newest": "v9.9.9",
+                                  "zip": r"C:\r2 spaces\dl\nakagawa-recomp.zip",
+                                  "install": r"C:\r2 spaces\nakagawa-recomp-9.9.9-windows-x64"}])
+
+
 class NativePlayerUiTests(unittest.TestCase):
     # The executable runs from a sandbox folder under build/, where none of the folders
     # beside it holds tools/nk_cli.py, and the working folder is never searched
@@ -2200,6 +2221,7 @@ class NativePlayerUiTests(unittest.TestCase):
         error_code: str | None = None,
         runtime_ready: bool = False,
         invalid_profile: bool = False,
+        invalid_font_cache: bool = False,
         drop_invalid_iso: bool = False,
         drop_pbp_iso: bool = False,
         drop_bytes: tuple[str, bytes] | None = None,
@@ -2212,6 +2234,9 @@ class NativePlayerUiTests(unittest.TestCase):
         experimental_build_ready: bool = False,
         post_build_ready: bool = False,
         downloaded_tool_payload: bool = False,
+        shared_cache: dict[str, bytes] | None = None,
+        shared_cache_hard_links: dict[str, str] | None = None,
+        shared_cache_outside_link: str | None = None,
         data_root_present: bool = True,
         profile_refusal: bool = False,
         build_preflight: str | None = None,
@@ -2241,9 +2266,36 @@ class NativePlayerUiTests(unittest.TestCase):
         config_files: dict[str, str] | None = None,
         cheat_db_seed: bytes | None = None,
         extra_args: tuple[str, ...] = (),
+        portable_layout: str | None = None,
+        move_portable_marker: bool = False,
+        data_root_in_scratch: str | None = None,
     ) -> dict[str, object]:
         with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
             scratch = Path(tmp)
+            # A portable copy (#1850): this player and its DLLs in <scratch>/Nakagawa/bin with
+            # portable.txt beside it, and START HERE.txt in Nakagawa for the release layout
+            # ("release") or not ("bare"); or all of them in <scratch>/Nakagawa itself, with
+            # no bin folder ("flat"). Its data is then the data folder beside the player.
+            # "copy" is the release layout without portable.txt, a copy whose data root
+            # data_root_in_scratch may name.
+            player_exe = PLAYER_EXE
+            portable_bin = scratch / "Nakagawa" / "bin"
+            if portable_layout is not None:
+                if portable_layout not in ("release", "bare", "flat", "copy"):
+                    raise ValueError(f"unknown portable layout {portable_layout!r}")
+                if portable_layout == "flat":
+                    portable_bin = portable_bin.parent
+                portable_bin.mkdir(parents=True)
+                player_exe = portable_bin / PLAYER_EXE.name
+                shutil.copy2(PLAYER_EXE, player_exe)
+                for runtime_dll in PLAYER_EXE.parent.glob("*.dll"):
+                    shutil.copy2(runtime_dll, portable_bin / runtime_dll.name)
+                if portable_layout != "copy":
+                    (portable_bin / "portable.txt").write_bytes(b"")
+                if portable_layout in ("release", "copy"):
+                    (scratch / "Nakagawa" / "START HERE.txt").write_text("synthetic\n", encoding="utf-8")
+            elif move_portable_marker:
+                raise ValueError("Moving the portable marker needs a portable copy")
             appdata = scratch / "appdata"
             localappdata = scratch / "localappdata"
             userprofile = scratch / "profile"
@@ -2257,6 +2309,10 @@ class NativePlayerUiTests(unittest.TestCase):
             data_folder = (localappdata / "Nakagawa" / "data" if os.name == "nt"
                            else userprofile / "data" / "Nakagawa" / "data")
             cheat_db = data_folder / "cheats" / "cheat.db"
+            if invalid_font_cache:
+                manifest = data_folder / "fonts" / "v2" / "manifest.json"
+                manifest.parent.mkdir(parents=True)
+                manifest.write_text("not a font manifest", encoding="utf-8")
             if cheat_db_seed is not None:
                 cheat_db.parent.mkdir(parents=True)
                 cheat_db.write_bytes(cheat_db_seed)
@@ -2300,6 +2356,30 @@ class NativePlayerUiTests(unittest.TestCase):
                 enhancements.mkdir(exist_ok=True)
                 (enhancements / f"{disc.lower()}-cull.json").write_text(
                     json.dumps(package), encoding="utf-8")
+            for name, contents in (shared_cache or {}).items():
+                item = runtime_root / "cache" / "shared-libraries" / name
+                item.parent.mkdir(parents=True, exist_ok=True)
+                item.write_bytes(contents)
+            shared_root = runtime_root / "cache" / "shared-libraries"
+            for name, existing in (shared_cache_hard_links or {}).items():
+                # A second name for a file already in the cache, as the tools download makes.
+                (shared_root / name).parent.mkdir(parents=True, exist_ok=True)
+                os.link(shared_root / existing, shared_root / name)
+            if shared_cache_outside_link is not None:
+                # A folder link to 8 KB outside the data folder: a junction on Windows,
+                # which needs no privilege, else a symlink.
+                outside = scratch / "outside-the-data-folder"
+                outside.mkdir()
+                (outside / "outside.bin").write_bytes(bytes(8192))
+                link = shared_root / shared_cache_outside_link
+                link.parent.mkdir(parents=True, exist_ok=True)
+                if os.name == "nt":
+                    # mklink takes backslashes only; an MSYS2 Python spells paths with "/".
+                    subprocess.run(["cmd", "/c", "mklink", "/J", str(link).replace("/", "\\"),
+                                    str(outside).replace("/", "\\")],
+                                   check=True, capture_output=True)
+                else:
+                    link.symlink_to(outside, target_is_directory=True)
             tool_marker: Path | None = None
             if downloaded_tool_payload:
                 tool_marker = runtime_root / "prerequisites" / "synthetic-tool" / "marker.txt"
@@ -2508,7 +2588,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 view = "build-ready"
             elif experimental_build_ready:
                 view = "build-ready-experimental"
-            args = [str(PLAYER_EXE), f"--view={view}"]
+            args = [str(player_exe), f"--view={view}"]
             event_script = list(events)
             if drop_invalid_iso:
                 invalid_iso = scratch / "source-owned-invalid.iso"
@@ -2559,6 +2639,9 @@ class NativePlayerUiTests(unittest.TestCase):
             dedicated = scratch / "dedicated-data-root"
             if dedicated_data_root:
                 args.append(f"--user-data-root={dedicated}")
+            if data_root_in_scratch is not None:
+                # Joined as text, so a trailing separator reaches the player (Path drops it).
+                args.append(f"--user-data-root={scratch}{os.sep}{data_root_in_scratch}")
             saves = dedicated / "saves"
             if save_fixture is not None:
                 if not dedicated_data_root:
@@ -2573,9 +2656,33 @@ class NativePlayerUiTests(unittest.TestCase):
             effective_timeout = compute_effective_timeout(event_script, timeout)
 
             started = time.perf_counter()
-            with hold_test_stick_lock(saves / ".nakagawa-stick.lock") if hold_stick_lock else nullcontext():
-                completed = run_scripted_player(args, cwd=ROOT, env=env,
-                                                stall_timeout=effective_timeout)
+            # The player keeps the data root it started with: once the update's download has
+            # begun (its downloads folder exists), portable.txt is moved aside, as a player
+            # might while the launcher is open (#4583).
+            marker_moved = threading.Event()
+            marker_stop = threading.Event()
+
+            def move_marker_once_downloading() -> None:
+                downloads = portable_bin / "data" / "downloads"
+                while not marker_stop.is_set():
+                    if downloads.is_dir():
+                        (portable_bin / "portable.txt").rename(portable_bin / "portable.txt.moved")
+                        marker_moved.set()
+                        return
+                    marker_stop.wait(0.01)
+
+            mover = threading.Thread(target=move_marker_once_downloading, daemon=True) \
+                if move_portable_marker else None
+            if mover is not None:
+                mover.start()
+            try:
+                with hold_test_stick_lock(saves / ".nakagawa-stick.lock") if hold_stick_lock else nullcontext():
+                    completed = run_scripted_player(args, cwd=ROOT, env=env,
+                                                    stall_timeout=effective_timeout)
+            finally:
+                marker_stop.set()
+                if mover is not None:
+                    mover.join(5.0)
             wall_seconds = time.perf_counter() - started
             if os.environ.get(PLAYER_UI_ECHO_ENV) == "1":
                 sys.stderr.write(completed.stdout)
@@ -2638,6 +2745,8 @@ class NativePlayerUiTests(unittest.TestCase):
             return {
                 "frames": frames,
                 "bmp": bmp,
+                "scratch": str(scratch),
+                "portable_marker_moved": marker_moved.is_set(),
                 "profile_exists": profile.is_file(),
                 "profile_text": profile.read_text(encoding="utf-8") if profile.is_file() else "",
                 "stdout": completed.stdout,
@@ -4216,10 +4325,13 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assert_plain_rows(rows, supported["stdout"])
         self.assertNotIn("error", [row["tone"] for row in rows],
                          "nothing beside Add to library reads as an error")
-        fonts = [row for row in rows if row["label"] == "Fonts"]
-        self.assertEqual(len(fonts), 1, rows)
-        self.assertEqual((fonts[0]["status"], fonts[0]["tone"]), ("Some missing", "warning"),
-                         "missing PSP fonts are a warning the game can still be added with")
+        checks = {row["label"]: row for row in rows}
+        self.assertEqual(checks["Fonts"]["message"], self.FONT_SUMMARY, "short Fonts summary")
+        for label, status in (("Game build", "Not built yet"), ("Game data", "Checked later"),
+                              ("Fonts", "Some missing")):
+            self.assertEqual((checks[label]["status"], checks[label]["tone"]), (status, "neutral"),
+                             f"{label} is expected during setup")
+        self.assertEqual(checks["Sound"]["tone"], "ready")
         self.assertEqual(self.screens(supported)[-1][0], "library")
 
         untested = self.next_ui_run("experimental", ("WAIT_MS=100", "KEY_RETURN"))
@@ -4257,6 +4369,48 @@ class NativePlayerUiTests(unittest.TestCase):
         card, _ = self.disc_card(unsupported)
         self.assertEqual((card.get("kind"), card.get("add")), ("4", "0"), unsupported["stdout"])
         self.assertEqual(self.screens(unsupported)[-1][0], "library")
+
+    FONT_SUMMARY = "Text uses stand-in fonts. For the original look, get the fonts from your PSP."
+
+    def test_next_ui_unreadable_fonts_still_warn(self) -> None:
+        run = self.next_ui_run("supported", ("WAIT_MS=100",), invalid_font_cache=True)
+        _, rows = self.disc_card(run)
+        fonts = next(row for row in rows if row["label"] == "Fonts")
+        self.assertEqual((fonts["status"], fonts["tone"]), ("Can't read", "warning"))
+        self.assertIn("import them again", fonts["message"])
+
+    def test_next_ui_project_fonts_are_neutral(self) -> None:
+        from test_font_provisioning import japanese_pgf, korean_pgf, latin_pgf
+
+        with tempfile.TemporaryDirectory(prefix=".project-fonts-", dir=ROOT) as tmp:
+            fonts = Path(tmp) / "font"
+            fonts.mkdir()
+            (fonts / "nkjpn.pgf").write_bytes(japanese_pgf())
+            (fonts / "nkltn.pgf").write_bytes(latin_pgf())
+            (fonts / "nkkr.pgf").write_bytes(korean_pgf())
+            run = self.next_ui_run("supported", ("WAIT_MS=100",), runtime_root_arg=tmp)
+        _, rows = self.disc_card(run)
+        row = next(row for row in rows if row["label"] == "Fonts")
+        self.assertEqual((row["status"], row["tone"]), ("Synthetic", "neutral"))
+        self.assertEqual(row["message"], self.FONT_SUMMARY)
+
+    def test_next_ui_verify_and_direct_add_show_whole_rows(self) -> None:
+        """#4267: read the text runs after wrapping and clipping at the design size."""
+        with tempfile.TemporaryDirectory(prefix=".verify-", dir=ROOT) as tmp:
+            disc = Path(tmp) / "test.iso"
+            create_test_iso_with_executables(disc, build_plain_mips_elf(), disc_id="TEST00001",
+                                             title="Synthetic Verify Disc")
+            image = disc.read_bytes()
+        for view, route in (("wizard2", "verify"), ("library", "disc")):
+            with self.subTest(view=view):
+                run = self.next_ui_run(view, ("WAIT_MS=300",), width=1280, height=720,
+                                       drop_bytes=("test.iso", image),
+                                       env_extra={"NK_UI_TEST_CHECK_ROWS": "1"})
+                lines = re.findall(rf"next_ui_check_text {route} (.*)", str(run["stdout"]))
+                drawn = " ".join(" ".join(lines).split())
+                self.assertIn(self.FONT_SUMMARY, drawn)
+                self.assertIn("Sound plays through your default audio device. With no device, "
+                              "the game runs silently.", drawn)
 
     def test_next_ui_checks_an_added_disc_once_on_a_worker(self) -> None:
         """#1731: a disc added from the game-found card is hashed once after the add, on the
@@ -6550,6 +6704,57 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIs(settings.get("share_system_libraries"), False,
                       "the switch turns library sharing off and saves it")
 
+    def test_build_cache_sizes_follow_their_folders_and_actions(self) -> None:
+        """#4313: settings measures nested files at the same roots the actions use."""
+        run = self.next_ui_run(
+            "build-cache", ("WAIT_MS=400", "KEY_TAB", "KEY_TAB", "KEY_RETURN", "WAIT_MS=400",
+                            "KEY_TAB", "KEY_RETURN", "WAIT_VIEW=confirm_remove_tools,5000",
+                            "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=settings,5000",
+                            "KEY_RETURN", "WAIT_VIEW=build_cache,5000", "WAIT_MS=400"),
+            shared_cache={"one/a": bytes(1024), "two/b": bytes(1025)},
+            downloaded_tool_payload=True, cover_cache={"cover.png": bytes(4096)})
+        sizes = re.findall(r"next_ui_build_cache shared=([^|]+)\|tools=([^|]+)\|covers=([^\n]+)",
+                           str(run["stdout"]))
+        self.assertIn(("3 KB", "1 KB", "4 KB"), sizes)
+        self.assertIn(("0 KB", "1 KB", "4 KB"), sizes)
+        self.assertFalse(run["downloaded_tool_marker_exists"])
+        self.assertEqual(sizes[-1], ("0 KB", "0 KB", "4 KB"))
+
+    def test_build_cache_deep_tree_has_no_misleading_total(self) -> None:
+        run = self.next_ui_run(
+            "build-cache", ("WAIT_MS=400",), downloaded_tool_payload=True,
+            shared_cache={"shallow": bytes(1024), "d/" * 40 + "end": bytes(1024)})
+        self.assertIn("next_ui_build_cache shared=unknown|tools=1 KB|covers=0 KB",
+                      str(run["stdout"]))
+
+    def test_build_cache_counts_a_hard_linked_file_once(self) -> None:
+        """#4313: two names of one file use its bytes on the disk once."""
+        run = self.next_ui_run(
+            "build-cache", ("WAIT_MS=400",), shared_cache={"one/a": bytes(2048)},
+            shared_cache_hard_links={"two/b": "one/a"})
+        self.assertIn("next_ui_build_cache shared=2 KB|tools=0 KB|covers=0 KB",
+                      str(run["stdout"]))
+
+    def test_build_cache_counts_a_link_as_itself(self) -> None:
+        """#4313: a folder link is never followed, and one link does not make the size
+        unknown. The 8 KB it leads to, outside the data folder, are not counted."""
+        run = self.next_ui_run(
+            "build-cache", ("WAIT_MS=400",), shared_cache={"one/a": bytes(2048)},
+            shared_cache_outside_link="elsewhere")
+        sizes = re.findall(r"next_ui_build_cache shared=([^|]+)\|", str(run["stdout"]))
+        # A junction's own size is 0 on Windows; a symlink's is the length of its target.
+        self.assertIn(sizes[-1], ("2 KB", "3 KB"), sizes)
+
+    def test_build_cache_says_measuring_until_the_sizes_land(self) -> None:
+        """#4313: a size on its way reads "Measuring…", never "unknown"."""
+        run = self.next_ui_run("build-cache", ("WAIT_MS=400",), downloaded_tool_payload=True)
+        stdout = str(run["stdout"])
+        # The ellipsis is matched loosely: the pipe is decoded with the locale's code page.
+        self.assertRegex(stdout, r"next_ui_build_cache shared=Measuring[^|]*\|"
+                                 r"tools=Measuring[^|]*\|covers=Measuring[^\n]*\n")
+        self.assertNotIn("=unknown", stdout)
+        self.assertIn("next_ui_build_cache shared=0 KB|tools=1 KB|covers=0 KB", stdout)
+
     def test_next_ui_cover_art_opt_in_and_refresh(self) -> None:
         """#2632: cover art download is off by default, opt-in via Settings > Online and
         developer (naming thumbnails.libretro.com), matched by exact Redump name with
@@ -6691,6 +6896,22 @@ class NativePlayerUiTests(unittest.TestCase):
             )
             self.assertFalse(any(p.startswith("cache/cover-art/")
                                  for p in clear_run["data_folder_files"]))
+
+            # Stay on Build tools and cache while the verified cover downloads again.
+            refill = self.next_ui_run(
+                "library", (*add_events, "KEY_S",
+                            "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
+                            *self.TO_SETTINGS_BUTTONS, "KEY_RIGHT", "KEY_RETURN",
+                            "WAIT_VIEW=build_cache,5000", "WAIT_MS=400",
+                            "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+                            "WAIT_MS=1000"),
+                drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
+                settings={"download_cover_art": True}, cover_cache={f"{sha1}.png": cover_png},
+                env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)})
+            sizes = re.findall(r"next_ui_cover_cache size=([^|]+)", str(refill["stdout"]))
+            self.assertIn("0 KB", sizes, self.screens(refill))
+            self.assertIn("1 KB", sizes[sizes.index("0 KB") + 1:])
+            self.assertEqual(self.screens(refill)[-1][0], "build_cache")
 
             # 5. Unmatched / unverified disc keeps ICON0 even with Download cover art on.
             other_iso = iso[:-1] + bytes([iso[-1] ^ 1])
@@ -7532,6 +7753,132 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["view"], "updates")
+
+    @staticmethod
+    def update_texts(stdout: str) -> dict[str, str]:
+        """The last text the Updates page drew in each update phase (its update_text lines)."""
+        texts: dict[str, str] = {}
+        prefix = "[PLAYER_UI_TEST] update_text phase="
+        for line in stdout.splitlines():
+            if line.startswith(prefix):
+                phase, _, text = line[len(prefix):].partition(" text=")
+                texts[phase] = text
+        return texts
+
+    def test_update_page_names_the_data_of_each_kind_of_copy(self) -> None:
+        """#4583: through the real adapter, after a download and after Install, the Updates
+        page tells a portable copy and a copy started with --user-data-root where their
+        library, saves and settings are and what to do, and never that they carry over; a
+        per-user copy keeps its carry-over text. A portable copy's new version goes beside
+        it, with or without START HERE.txt, never inside the data folder it is told to copy,
+        and moving portable.txt while the player runs changes neither. Failing-before: a
+        portable copy without START HERE.txt unpacked into bin/data/downloads, and with the
+        marker moved the page said the data carried over.
+
+        Round 3: a portable copy whose player is not in a bin folder is told to copy the data
+        folder the page names, not "this copy's bin folder", and every portable copy is
+        offered an empty portable.txt for a marker no longer there; a --user-data-root folder
+        inside the old copy keeps the copy until that folder is moved out; a folder ending in
+        a backslash is written without it before the option's closing quote, and the option
+        as shown reads back, through the parser the player starts with (CommandLineToArgvW),
+        as that folder. Failing-before: each of the three said otherwise."""
+        if sys.platform != "win32":
+            self.skipTest("Download and Install run on Windows only; elsewhere the page "
+                          "offers the release page (test_update_check_finds_downloads_and_"
+                          "installs_a_newer_release checks that)")
+        events = self.UPDATE_TO_DOWNLOAD + (
+            f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=300", "KEY_RETURN",
+            f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=300")
+        stem = f"nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64"
+
+        def shown(path: str, text: str) -> bool:
+            # The page breaks a long path across lines (the report joins them with one space)
+            # and may write either separator; a space in the path itself is still needed.
+            parts = (r"[\\/]" if c in "\\/" else r"\s+" if c == " " else re.escape(c) for c in path)
+            return re.search(r"\s*".join(parts), text) is not None
+
+        def command_line_argument(command_line: str) -> str:
+            # The player reads its own command line with CommandLineToArgvW
+            # (nk_platform_init_utf8_main): its second argument, as the player gets it.
+            import ctypes
+            from ctypes import wintypes
+            shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            shell32.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+            shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+            kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+            count = ctypes.c_int(0)
+            argv = shell32.CommandLineToArgvW(command_line, ctypes.byref(count))
+            self.assertTrue(argv, "CommandLineToArgvW refused the command line")
+            try:
+                self.assertEqual(count.value, 2, command_line)
+                return str(argv[1])
+            finally:
+                kernel32.LocalFree(ctypes.cast(argv, wintypes.HLOCAL))
+
+        cases: dict[str, dict[str, object]] = {
+            "per-user": {},
+            "data root": {"dedicated_data_root": True},
+            "data root inside this copy": {"portable_layout": "copy",
+                                           "data_root_in_scratch": os.path.join("Nakagawa", "bin",
+                                                                                "my-saves")},
+            "data root ending in a backslash": {"data_root_in_scratch": "dedicated-data-root\\"},
+            "portable, release layout": {"portable_layout": "release"},
+            "portable, no START HERE.txt": {"portable_layout": "bare"},
+            "portable, player not in a bin folder": {"portable_layout": "flat"},
+            "portable, marker moved while running": {"portable_layout": "bare",
+                                                     "move_portable_marker": True},
+        }
+        for name, options in cases.items():
+            with self.subTest(case=name):
+                run, steps, _ = self.update_run("updates", events, {}, **options)
+                stdout = run["stdout"]
+                assert isinstance(stdout, str)
+                self.assertEqual([step["update"] for step in steps],
+                                 ["available", "downloaded", "installed"], stdout)
+                texts = self.update_texts(stdout)
+                self.assertEqual(set(texts), {"downloaded", "installed"}, stdout)
+                scratch = Path(str(run["scratch"]))
+                install = Path(steps[-1]["install"])
+                before, after = texts["downloaded"], texts["installed"]
+                if name == "per-user":
+                    for text in (before, after):
+                        self.assertNotIn("portable.txt", text)
+                        self.assertNotIn("--user-data-root", text)
+                    self.assertIn("carry", after)
+                    continue
+                self.assertNotIn("carry", before + after)
+                if "data root" in name:
+                    root = scratch / "dedicated-data-root"
+                    if "inside" in name:
+                        root = scratch / "Nakagawa" / "bin" / "my-saves"
+                    option = f'--user-data-root="{root}"'
+                    self.assertTrue(shown(option, before), before)
+                    self.assertTrue(shown(option, after), after)
+                    self.assertNotIn("portable.txt", before + after)
+                    # Kept while the data folder is inside it, with the way to move it out.
+                    self.assertTrue(shown("neither that data folder nor any game", after), after)
+                    self.assertTrue(shown("copy the whole folder elsewhere", after), after)
+                    if "backslash" in name:
+                        self.assertNotIn('\\"', before + after, "a backslash before the quote")
+                        self.assertEqual(command_line_argument(f"nakagawa_player.exe {option}"),
+                                         f"--user-data-root={root}")
+                    continue
+                # The data folder beside the player, where portable mode keeps it.
+                data = scratch / "Nakagawa" / "data"
+                if options["portable_layout"] != "flat":
+                    data = scratch / "Nakagawa" / "bin" / "data"
+                self.assertTrue(shown(str(data), before), before)
+                self.assertTrue(shown(str(data), after), after)
+                for text in (before, after):
+                    self.assertIn("portable.txt", text)
+                    self.assertTrue(shown("an empty file", text), text)
+                    self.assertFalse(shown("this copy's bin folder", text), text)
+                self.assertEqual(install, scratch / stem, "a portable copy's new version goes beside it")
+                self.assertNotIn(data, (install, *install.parents), "never inside the data to copy")
+                if options.get("move_portable_marker"):
+                    self.assertTrue(run["portable_marker_moved"],
+                                    "portable.txt was moved while the player ran")
 
     @staticmethod
     def problem_report_steps(stdout: str) -> tuple[list[dict[str, str]], list[str]]:
@@ -8817,6 +9164,8 @@ class NativePlayerUiTests(unittest.TestCase):
         recovery_codes = (
             "EXPERIMENTAL_PROFILE_FAILED",
             "SOURCE_NOT_FOUND",
+            "PBP_PACKAGE_UNSUPPORTED",
+            "MALFORMED_INPUT",
             "PROCESS_SPAWN_FAILED",
             "STAGED_EXECUTABLE_INVALID",
             "MANIFEST_MISMATCH",
@@ -8847,9 +9196,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(frames[-1]["view"], "library")
                 self.assertNotEqual(frames[0]["pixels"], frames[-1]["pixels"],
                                     "the library replaces the error card on screen")
-                # Only a missing or corrupt source reopens the file picker.
-                expected_picker = "1" if code in ("ISO_CORRUPT", "SOURCE_NOT_FOUND") else "0"
-                self.assertEqual(frames[1]["picker"], expected_picker)
+                # These cards offer Back to library, even for a code shared with a pick.
+                self.assertEqual(frames[1]["picker"], "0")
 
     def test_pbp_package_error_card_names_the_package_boundary(self) -> None:
         """A store package dropped as an ISO is named as a package, not a broken disc.
@@ -8865,6 +9213,56 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[1]["view"], "error")
         self.assertEqual(frames[1]["error"], "PBP_PACKAGE_UNSUPPORTED")
         self.assertEqual(frames[2]["picker"], "1")
+
+    def test_refused_package_reopens_picker(self) -> None:
+        from test_iso_parity import build_module_start_elf
+
+        # A kernel module has the high bit set on the module information offset.
+        kernel = bytearray(build_module_start_elf())
+        kernel[52 + 12 + 3] |= 0x80
+        cases = (
+            ("PSONE_CLASSIC_UNSUPPORTED", b"", b"PSISOIMG"),
+            ("FIRMWARE_OUT_OF_SCOPE", b"", b"PSAR"),
+            ("HOMEBREW_KERNEL_MODE_UNSUPPORTED", bytes(kernel), b""),
+            # Enough to identify a PSN image, too short to convert on the worker.
+            ("MALFORMED_INPUT", b"", b"NPUMDIMG"),
+        )
+        with tempfile.TemporaryDirectory(prefix=".refused-package-", dir=ROOT) as tmp:
+            picked = Path(tmp) / "EBOOT.PBP"
+            for code, program, magic in cases:
+                with self.subTest(code=code):
+                    synthetic_pbp_package(picked, program=program, archive=magic.ljust(16, b"\0"))
+                    run = self.run_player("library", (
+                        "KEY_O", f"PICK_FILE={picked}", "WAIT_VIEW=error,15000",
+                        "WAIT_LAID_OUT=5000", "KEY_RETURN",
+                    ))
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    card = next(frame for frame in frames if frame["view"] == "error")
+                    self.assertEqual(card["error"], code, run["stdout"])
+                    self.assertEqual(card["picker"], "0")
+                    self.assertEqual(frames[-1]["view"], "library")
+                    self.assertEqual(frames[-1]["picker"], "1", code)
+
+    def test_homebrew_from_another_folder_reopens_picker(self) -> None:
+        from test_iso_parity import build_module_start_elf
+
+        with tempfile.TemporaryDirectory(prefix=".second-folder-", dir=ROOT) as tmp:
+            first, second = (Path(tmp) / name / "EBOOT.PBP" for name in ("FIRST", "SECOND"))
+            for path in (first, second):
+                path.parent.mkdir()
+                synthetic_pbp_package(path, program=build_module_start_elf())
+            run = self.run_player("library", (
+                f"DROP_FILE={first}", "WAIT_VIEW=experimental,15000",
+                f"DROP_FILE={second}", "WAIT_VIEW=error,5000", "WAIT_LAID_OUT=5000", "KEY_RETURN",
+            ))
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            card = next(frame for frame in frames if frame["view"] == "error")
+            self.assertEqual(card["error"], "HOMEBREW_ALREADY_ADDED", run["stdout"])
+            self.assertEqual(card["error_retry"], "Delete_kept_copy")
+            self.assertEqual(frames[-1]["view"], "library")
+            self.assertEqual(frames[-1]["picker"], "1", "HOMEBREW_ALREADY_ADDED")
 
     def test_homebrew_eboot_drop_shows_experimental_card_and_adds_to_library(self) -> None:
         """#2143: a real PSPSDK EBOOT.PBP picked in the launcher is imported, not refused.
@@ -11471,7 +11869,7 @@ int main(int argc, char **argv) {
 
             # 5. The log cannot be written (its temporary name is taken by a folder): nothing
             #    rotates, the cache file stays as the run's only output, the status is the child's.
-            (logs / "game-TEST00006-last.txt.part").mkdir()
+            (logs / "game-TEST00006-last.txt.next").mkdir()
             fifth = run("RUN-FIVE", 3, 0, ["--launch-title=TEST00006"])
             output = fifth.stdout + fifth.stderr
             self.assertEqual(fifth.returncode, 3, output)
@@ -11532,8 +11930,9 @@ int main(int argc, char **argv) {
                     user_root, layout = self.command_line_fixture(scratch)
                     roots[name] = user_root
                     if name == "blocked":
-                        # The log's temporary name is taken by a folder, so it cannot be kept.
-                        (user_root / "logs" / "game-TEST00006-last.txt.part").mkdir()
+                        # The log's staging name (-last.txt.next, #4450) is taken by a folder,
+                        # so it cannot be kept.
+                        (user_root / "logs" / "game-TEST00006-last.txt.next").mkdir()
                     # The child outlives the bound; the player ends it.
                     args, env = self.command_line_args(scratch, user_root, layout,
                                                        f"RUN-{name.upper()}", 0, 180000,

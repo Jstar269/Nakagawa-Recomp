@@ -44,6 +44,25 @@ static PlayerUiAction settings_op(PlayerUiSettingsOp op) {
     return result;
 }
 
+/* Keep each size next to the action that changes it. An unfinished or
+   incomplete measurement must never look like an empty folder. */
+static bool settings_storage_row(NkUi *ui, NkUiId row_id, NkUiId id, const char *format,
+                                 const char *size, const char *button) {
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
+    bool activated = false;
+    row.align_y = NK_UI_ALIGN_CENTER;
+    if (nk_ui_begin_container(ui, row_id, &row, NULL)) {
+        char line[128];
+        (void)snprintf(line, sizeof(line), format, safe_text(size, NK_UI_STR(SETTINGS_UNKNOWN)));
+        nk_ui_text_role(ui, row_id + 1u, nk_ui_frame_text(ui, line),
+                        NK_UI_TYPE_BODY_S, nk_ui_theme(ui)->muted);
+        nk_ui_spacer(ui, row_id + 2u, sizing_grow(), sizing_fixed(1.0f));
+        activated = nk_ui_button(ui, id, button, NK_UI_BUTTON_SMALL);
+        nk_ui_end_container(ui);
+    }
+    return activated;
+}
+
 static const char *settings_on_off(bool on) {
     return on ? NK_UI_STR(SETTINGS_ON) : NK_UI_STR(SETTINGS_OFF);
 }
@@ -531,6 +550,37 @@ static void settings_update_text(NkUi *ui, NkUiId id, const char *content, NkUiT
     }
 }
 
+/* A portable copy, or one started with --user-data-root, keeps its library, saves and
+   settings where a new version started from its own folder doesn't look (#4583). */
+static bool settings_update_data_stays(const PlayerUiSettingsModel *model) {
+    return model->update_data_folder != NULL && model->update_data_folder[0] != '\0';
+}
+
+/* A --user-data-root folder under the user's own folder is shown from "~" (the display
+   rule keeps the user name off the page), which no command line reads: the note then
+   says what to type in its place, so the whole folder can be given again (#4583). */
+static void settings_update_tilde_note(const PlayerUiSettingsModel *model, char *text, size_t cap) {
+    size_t used = strlen(text);
+    if (!model->update_data_portable && model->update_data_folder[0] == '~' && used < cap) {
+        (void)snprintf(text + used, cap - used, "%s", NK_UI_STR(SETTINGS_UPDATE_TILDE_IS_HOME));
+    }
+}
+
+/* The folder as the notes write it inside --user-data-root="..." (#4583): with no separator
+   before the closing quote, which Windows reads as an escaped quote, so the player would get
+   a folder ending in a quote. A drive root keeps its separator, a backslash doubled ("C:\\"),
+   as a bare "C:" is the current folder on that drive: the Steam launch options' rule
+   (player_state.c). */
+static void settings_update_root_option(const char *folder, char *out, size_t cap) {
+    size_t length;
+    (void)snprintf(out, cap, "%s", folder);
+    length = strlen(out);
+    while (length > 1u && (out[length - 1u] == '\\' || out[length - 1u] == '/')) out[--length] = '\0';
+    if (length == 2u && out[1] == ':' && (folder[2] == '\\' || folder[2] == '/')) {
+        (void)snprintf(out + 2, cap - 2u, "%s", folder[2] == '\\' ? "\\\\" : "/");
+    }
+}
+
 /* Settings > Updates: one card that says where the check is, with the next step
    first. Nothing here reaches the network on its own: every button is a click. */
 static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float inner,
@@ -663,17 +713,62 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                                NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_FORMAT), folder);
                 nk_ui_text(ui, SET_ID_TEXT + 0xD2u,
                            nk_ui_text_clamp(ui, summary, &text, inner - 32.0f, 4), &text);
+                if (settings_update_data_stays(model)) {
+                    /* Before Install: where the data is and what to do after it, whole. The
+                       folder is never shortened: a path wider than the card breaks across
+                       lines (nk_ui_text_break), as the player needs all of it to find the
+                       data or to type it after --user-data-root (#4583). */
+                    const char *data = model->update_data_folder;
+                    char option[NK_MAX_PATH + 2u];
+                    char note[2u * NK_MAX_PATH + sizeof(NK_UI_STR(SETTINGS_UPDATE_PORTABLE_DATA_FORMAT)) +
+                              sizeof(NK_UI_STR(SETTINGS_UPDATE_DATA_ROOT_FORMAT)) +
+                              sizeof(NK_UI_STR(SETTINGS_UPDATE_TILDE_IS_HOME))];
+                    NkUiTextStyle step = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+                    if (model->update_data_portable) {
+                        (void)snprintf(note, sizeof(note), NK_UI_STR(SETTINGS_UPDATE_PORTABLE_DATA_FORMAT),
+                                       data);
+                    } else {
+                        settings_update_root_option(data, option, sizeof(option));
+                        (void)snprintf(note, sizeof(note), NK_UI_STR(SETTINGS_UPDATE_DATA_ROOT_FORMAT), data,
+                                       option);
+                        settings_update_tilde_note(model, note, sizeof(note));
+                    }
+                    nk_ui_text(ui, SET_ID_TEXT + 0xD6u, nk_ui_text_break(ui, note, &step, inner - 32.0f),
+                               &step);
+                }
                 break;
             }
             case PLAYER_UI_UPDATE_INSTALLED: {
-                char folder[600];
-                char summary[sizeof(folder) + sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT))];
-                settings_shorten_words(ui, safe_text(model->update_folder, NK_UI_STR(SETTINGS_A_NEW_FOLDER)), folder,
-                                       sizeof(folder), 72u);
-                (void)snprintf(summary, sizeof(summary),
-                               NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT), folder);
-                nk_ui_text(ui, SET_ID_TEXT + 0xD2u,
-                           nk_ui_text_clamp(ui, summary, &text, inner - 32.0f, 5), &text);
+                if (settings_update_data_stays(model)) {
+                    /* After Install: the step that brings the data along, in place of the
+                       per-user copy's "carry over". Both folders whole, never shortened:
+                       a path wider than the card breaks across lines (#4583). */
+                    const char *folder = safe_text(model->update_folder, NK_UI_STR(SETTINGS_A_NEW_FOLDER));
+                    char steps[2u * NK_MAX_PATH +
+                               sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_PORTABLE_FORMAT)) +
+                               sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT)) +
+                               sizeof(NK_UI_STR(SETTINGS_UPDATE_TILDE_IS_HOME))];
+                    NkUiTextStyle step = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+                    char option[NK_MAX_PATH + 2u];
+                    settings_update_root_option(model->update_data_folder, option, sizeof(option));
+                    (void)snprintf(steps, sizeof(steps),
+                                   model->update_data_portable
+                                       ? NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_PORTABLE_FORMAT)
+                                       : NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT),
+                                   folder, model->update_data_portable ? model->update_data_folder : option);
+                    settings_update_tilde_note(model, steps, sizeof(steps));
+                    nk_ui_text(ui, SET_ID_TEXT + 0xD2u, nk_ui_text_break(ui, steps, &step, inner - 32.0f),
+                               &step);
+                } else {
+                    char folder[600];
+                    char summary[sizeof(folder) + sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT))];
+                    settings_shorten_words(ui, safe_text(model->update_folder, NK_UI_STR(SETTINGS_A_NEW_FOLDER)),
+                                           folder, sizeof(folder), 72u);
+                    (void)snprintf(summary, sizeof(summary),
+                                   NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT), folder);
+                    nk_ui_text(ui, SET_ID_TEXT + 0xD2u,
+                               nk_ui_text_clamp(ui, summary, &text, inner - 32.0f, 5), &text);
+                }
                 break;
             }
             case PLAYER_UI_UPDATE_FAILED:
@@ -2491,6 +2586,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     const NkUiTheme *theme = nk_ui_theme(ui);
     float inner = scr_flow_begin(ui, width, height,
                                  model->page == PLAYER_UI_SETTINGS_PAGE_ACE ? 1120.0f
+                                 /* Keep the cache sizes beside their actions at Larger text. */
+                                 : model->page == PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE ? 960.0f
                                  /* The picker: its hint on one line under the intro. */
                                  : model->page == PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_SERVERS
                                      ? 840.0f
@@ -3469,8 +3566,6 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                         NK_UI_STR(SETTINGS_BUILD_CACHE_LEAD),
                         NK_UI_TYPE_BODY_S, theme->muted);
         if (scr_wizard_box_begin(ui, 0u)) {
-            NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                         NK_UI_SPACE_3);
             const WizardRow rows[] = {
                 {NK_UI_STR(SETTINGS_SHARE_LIBRARIES), settings_on_off(model->share_system_libraries),
                  NK_UI_STR(SETTINGS_BUILD_CACHE_SHARE_LIBRARIES_EXPLANATION)},
@@ -3491,35 +3586,20 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                  inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED);
             }
-            if (nk_ui_begin_container(ui, SET_ID_TEXT + 0xC8u, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
-                                 NK_UI_STR(SETTINGS_CLEAR_SHARED_LIBRARY_CACHE), NK_UI_BUTTON_SMALL)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES);
-                }
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS, NK_UI_STR(SETTINGS_REMOVE_BUILD_TOOLS),
-                                 NK_UI_BUTTON_SMALL)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS);
-                }
-                nk_ui_end_container(ui);
+            if (settings_storage_row(ui, SET_ID_TEXT + 0xC8u, PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
+                                     NK_UI_STR(SETTINGS_SHARED_CACHE_SIZE_FORMAT),
+                                     model->shared_cache_size, NK_UI_STR(SETTINGS_CLEAR_SHARED_LIBRARY_CACHE))) {
+                *result = settings_op(PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES);
             }
-            {
-                char cache_line[96];
-                NkUiLayout cache_row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
-                                                   NK_UI_SPACE_3);
-                cache_row.align_y = NK_UI_ALIGN_CENTER;
-                (void)snprintf(cache_line, sizeof(cache_line), NK_UI_STR(SETTINGS_COVER_ART_CACHE_SIZE_FORMAT),
-                               safe_text(model->cover_art_cache_size, NK_UI_STR(SETTINGS_EMPTY_CACHE_SIZE)));
-                if (nk_ui_begin_container(ui, SET_ID_TEXT + 0xCDu, &cache_row, NULL)) {
-                    NkUiTextStyle label_style = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
-                    nk_ui_text(ui, SET_ID_TEXT + 0xCEu, nk_ui_frame_text(ui, cache_line),
-                               &label_style);
-                    nk_ui_spacer(ui, SET_ID_TEXT + 0xCFu, sizing_grow(), sizing_fixed(1.0f));
-                    if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
-                                     NK_UI_STR(SETTINGS_REFRESH_COVER_ART), NK_UI_BUTTON_SMALL)) {
-                        *result = settings_op(PLAYER_UI_SETTINGS_REFRESH_COVER_ART);
-                    }
-                    nk_ui_end_container(ui);
-                }
+            if (settings_storage_row(ui, SET_ID_TEXT + 0xCDu, PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
+                                     NK_UI_STR(SETTINGS_TOOLS_SIZE_FORMAT),
+                                     model->tools_size, NK_UI_STR(SETTINGS_REMOVE_BUILD_TOOLS))) {
+                *result = settings_op(PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS);
+            }
+            if (settings_storage_row(ui, SET_ID_TEXT + 0xD0u, PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
+                                     NK_UI_STR(SETTINGS_COVER_ART_CACHE_SIZE_FORMAT),
+                                     model->cover_art_cache_size, NK_UI_STR(SETTINGS_REFRESH_COVER_ART))) {
+                *result = settings_op(PLAYER_UI_SETTINGS_REFRESH_COVER_ART);
             }
             if (model->notice != NULL && model->notice[0] != '\0') {
                 /* Shown whole, never cut: after Remove build tools on a moved tools folder the

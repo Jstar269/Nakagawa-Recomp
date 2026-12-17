@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- Copyright (C) 2026 the Nakagawa Recomp authors -->
-<!-- No permissions: the app is offline (AGENTS.md section 5) and reads only its own files and
-     the documents the user picks. tools/test_android_build.py keeps it that way. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Online play is off by default. The :title process connects to the selected relay. -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <uses-feature android:glEsVersion="0x00020000" />
     <!-- Vulkan 1.1 is required: the game presenter creates a Vulkan 1.1 instance and its shaders are
@@ -34,6 +35,7 @@
         android:description="@string/app_description"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:allowBackup="false"
+        android:usesCleartextTraffic="false"
         android:hasFragileUserData="true"
         android:hardwareAccelerated="true"
         android:appCategory="game"

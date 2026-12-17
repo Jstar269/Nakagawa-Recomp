@@ -1092,6 +1092,12 @@
         "player"
       ]
     },
+    "MEMSTICK_ROOT_REFUSED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "MIGRATION_COPY_INCOMPLETE": {
       "stage": "run",
       "in": [
@@ -2308,6 +2314,9 @@
     "names": {
       "aot-return-target-mismatch": {
         "issue": 1034
+      },
+      "display-unsupported": {
+        "issue": 4545
       },
       "graphics-device-lost": {
         "issue": 3741

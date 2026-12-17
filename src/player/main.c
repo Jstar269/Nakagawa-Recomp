@@ -157,12 +157,9 @@ static bool player_populate_inspected_game(PlayerApp *app, const char *iso_path,
 static void player_show_picked_refusal(PlayerApp *app, const char *code, const char *title,
                                        const char *message) {
     if (app->active_view == VIEW_SETUP_WIZARD) {
-        player_app_wizard_reset_extraction(app);
-        app->wizard.iso_selected = false;
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                 "%.48s: %.200s", code, message);
+        player_app_wizard_refuse(app, code, message);
     } else {
-        player_app_set_error(app, code, title, message, "Choose another disc", VIEW_LIBRARY);
+        player_app_set_pick_again_error(app, code, title, message, VIEW_LIBRARY);
     }
 }
 
@@ -228,8 +225,8 @@ static void player_take_picked_disc_from(PlayerApp *app, const char *selected_pa
             player_show_picked_refusal(app, res.boundary_code,
                                        player_disc_refusal_title(res.boundary_code), message);
         } else {
-            player_app_set_error(app, "ISO_CORRUPT", "Not a PSP disc image",
-                                 k_invalid_disc_message, "Choose another disc", VIEW_LIBRARY);
+            player_app_set_pick_again_error(app, "ISO_CORRUPT", "Not a PSP disc image",
+                                            k_invalid_disc_message, VIEW_LIBRARY);
         }
     }
 }
@@ -625,6 +622,7 @@ static void player_finish_drop(PlayerApp *app) {
         player_app_drop_discard(app, "a game is being set up");
         return;
     }
+    player_app_drop_show_refusal(app);
     player_open_next_dropped_disc(app);
 }
 
@@ -1760,7 +1758,19 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                  nk_platform_path_separator()) >= (int)sizeof(job->log_path)) {
         job->log_path[0] = '\0';   /* the unpacker's output then goes nowhere */
     }
-    if (kind == PLAYER_UPDATE_JOB_INSTALL &&
+    /* A portable copy's downloads folder is inside the data the player copies into the
+       new version, so that version goes beside this copy instead (#4583). */
+    if (kind == PLAYER_UPDATE_JOB_INSTALL && player_app_uses_portable_data(app) &&
+        !nk_update_portable_install_folder(app->install_root, job->release.zip_name,
+                                           job->install_dir, sizeof(job->install_dir))) {
+        free(job);
+        player_update_fail(app, step, "UPDATE_INSTALL_PATH", "Couldn't install",
+                           "Nakagawa couldn't choose a folder beside this portable copy for the "
+                           "new version. Unpack the ZIP yourself, outside this copy's data "
+                           "folder.");
+        return;
+    }
+    if (kind == PLAYER_UPDATE_JOB_INSTALL && !player_app_uses_portable_data(app) &&
         !nk_update_install_folder(app->install_root, job->downloads_dir,
                                   job->release.zip_name, job->install_dir,
                                   sizeof(job->install_dir))) {
@@ -3124,11 +3134,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
             player_app_prereq_retry(app);
         } else {
             player_app_set_view(app, app->last_error.return_view);
-            if (strcmp(app->last_error.error_code, "ISO_CORRUPT") == 0 ||
-                strcmp(app->last_error.error_code, "SOURCE_NOT_FOUND") == 0 ||
-                strncmp(app->last_error.error_code, "PBP_", 4) == 0 ||
-                strncmp(app->last_error.error_code, "DISC_IMAGE_", 11) == 0 ||
-                strcmp(app->last_error.error_code, "DISC_NOT_PSP") == 0) {
+            if (app->last_error.pick_again) {
                 app->request_file_picker = true;
             }
         }
@@ -3647,6 +3653,8 @@ static void player_package_status_finish(PlayerApp *app,
     if (handles_build) {
         *build_check_pending = false;
         *build_check_cache_generation = 0;
+        /* The build queue goes on only now (#4558). */
+        player_app_build_check_reported(app);
         handles_build = player_app_build_ready_for_check(app);
     }
     if (handles_build) {
@@ -4292,6 +4300,204 @@ static void destroy_disc_check_job(PlayerDiscCheckJob **job_slot) {
     *job_slot = NULL;
 }
 
+/* Size labels are snapshots, never work for a draw or an expose. Each tree
+   gets its own budget so a large tools folder cannot hide the other sizes. */
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancel;
+    char runtime_root[NK_MAX_PATH];
+    bool build, covers;
+    char shared_size[32], tools_size[32], cover_size[32];
+} PlayerStorageJob;
+
+typedef struct {
+    uint64_t volume, high, low;
+} PlayerStorageFileId;
+
+typedef struct {
+    char path[NK_MAX_PATH];
+    uint64_t bytes, deadline;
+    unsigned depth, remaining;
+    bool incomplete;
+    SDL_AtomicInt *cancel;
+    /* Every file seen so far, by identity, so a file with several hard links
+       counts once. Open addressing: an all-zero slot is empty. */
+    PlayerStorageFileId *seen;
+    size_t seen_count, seen_slots;
+} PlayerStorageWalk;
+
+static bool player_storage_skipped(const char *name, void *context) {
+    PlayerStorageWalk *walk = context;
+    (void)name;
+    walk->incomplete = true;
+    return false;
+}
+
+static bool player_storage_id_empty(const PlayerStorageFileId *id) {
+    return !(id->volume | id->high | id->low);
+}
+
+static size_t player_storage_id_slot(const PlayerStorageFileId *id, size_t slots) {
+    uint64_t hash = id->low ^ (id->high * 0x9E3779B97F4A7C15ull) ^ (id->volume * 0xC2B2AE3D27D4EB4Full);
+    hash ^= hash >> 31;
+    hash *= 0xBF58476D1CE4E5B9ull;
+    hash ^= hash >> 29;
+    return (size_t)hash & (slots - 1u);
+}
+
+/* True for the first name of a file. A file system that gives no identity has
+   no hard links to tell apart, so such a file always counts. */
+static bool player_storage_first_name(PlayerStorageWalk *walk, const NkDirSizedEntry *entry) {
+    PlayerStorageFileId id = {entry->volume, entry->id_high, entry->id_low};
+    if (player_storage_id_empty(&id)) return true;
+    if ((walk->seen_count + 1u) * 2u > walk->seen_slots) {
+        size_t slots = walk->seen_slots ? walk->seen_slots * 2u : 1024u;
+        PlayerStorageFileId *grown = calloc(slots, sizeof(*grown));
+        if (!grown) {
+            walk->incomplete = true;
+            return false;
+        }
+        for (size_t i = 0; i < walk->seen_slots; ++i) {
+            if (player_storage_id_empty(&walk->seen[i])) continue;
+            size_t slot = player_storage_id_slot(&walk->seen[i], slots);
+            while (!player_storage_id_empty(&grown[slot])) slot = (slot + 1u) & (slots - 1u);
+            grown[slot] = walk->seen[i];
+        }
+        free(walk->seen);
+        walk->seen = grown;
+        walk->seen_slots = slots;
+    }
+    for (size_t slot = player_storage_id_slot(&id, walk->seen_slots);;
+         slot = (slot + 1u) & (walk->seen_slots - 1u)) {
+        PlayerStorageFileId *seen = &walk->seen[slot];
+        if (player_storage_id_empty(seen)) {
+            *seen = id;
+            walk->seen_count++;
+            return true;
+        }
+        if (seen->volume == id.volume && seen->high == id.high && seen->low == id.low) return false;
+    }
+}
+
+/* Sizes come from the listing itself: no call per file. */
+static bool player_storage_entry(const NkDirSizedEntry *entry, void *context) {
+    PlayerStorageWalk *walk = context;
+    if (!walk->remaining || SDL_GetAtomicInt(walk->cancel) || SDL_GetTicks() >= walk->deadline) {
+        walk->incomplete = true;
+        return false;
+    }
+    walk->remaining--;
+    if (entry->kind == NK_DIR_ENTRY_DIR) {
+        size_t len = strlen(walk->path);
+        int n = snprintf(walk->path + len, sizeof(walk->path) - len, "%c%s",
+                         nk_platform_path_separator(), entry->name);
+        if (n < 0 || (size_t)n >= sizeof(walk->path) - len) {
+            walk->incomplete = true;
+        } else {
+            walk->depth++;
+            if (walk->depth > 32 ||
+                !nk_platform_list_dir_sized(walk->path, player_storage_entry,
+                                            player_storage_skipped, walk))
+                walk->incomplete = true;
+            walk->depth--;
+        }
+        walk->path[len] = '\0';
+    } else if (entry->kind == NK_DIR_ENTRY_LINK || player_storage_first_name(walk, entry)) {
+        /* A link counts as itself and is never followed, so nothing it leads to
+           is counted through it, inside the folder or outside it. */
+        if (entry->bytes > UINT64_MAX - walk->bytes) walk->incomplete = true;
+        else walk->bytes += entry->bytes;
+    }
+    return !walk->incomplete;
+}
+
+/* An absent cache is empty. A redirected root or an incomplete listing has
+   no reliable total. */
+static void player_storage_measure(PlayerStorageJob *job, const char *root, const char *folder,
+                                   char label[32]) {
+    PlayerStorageWalk walk = {0};
+    char resolved[NK_MAX_PATH];
+    bool complete;
+    if (!root[0] || SDL_GetAtomicInt(&job->cancel)) return;
+    int n = snprintf(walk.path, sizeof(walk.path), "%s%c%s", root,
+                     nk_platform_path_separator(), folder);
+    if (n < 0 || (size_t)n >= sizeof(walk.path)) return;
+    if (!nk_platform_path_missing(walk.path)) {
+        if (!nk_platform_dir_exists(walk.path) ||
+            !nk_platform_real_path(walk.path, resolved, sizeof(resolved)) ||
+            strlen(resolved) != (size_t)n) return;
+        for (int i = 0; i < n; ++i)
+            if (!nk_platform_path_chars_equal(walk.path[i], resolved[i])) return;
+        /* Stop on the first exhausted budget and discard the subtotal. The
+           deadline is checked at each entry, not inside a filesystem call. */
+        walk.remaining = 100000;
+        walk.deadline = SDL_GetTicks() + 5000;
+        walk.cancel = &job->cancel;
+        complete = nk_platform_list_dir_sized(walk.path, player_storage_entry,
+                                              player_storage_skipped, &walk) &&
+                   !walk.incomplete;
+        free(walk.seen);
+        if (!complete) return;
+    }
+    nk_cover_art_format_size(walk.bytes, label, 32);
+}
+
+static int SDLCALL player_storage_worker(void *context) {
+    PlayerStorageJob *job = context;
+    char data[NK_MAX_PATH], root[NK_MAX_PATH];
+    bool have_data = nk_platform_resolve_app_data_dir(data, sizeof(data)) &&
+                     nk_platform_real_path(data, root, sizeof(root));
+    if (job->covers && have_data)
+        player_storage_measure(job, root, "cache/cover-art", job->cover_size);
+    /* Clear and remove honour the runtime root. Covers always use the data folder. */
+    if (job->build && job->runtime_root[0])
+        have_data = nk_platform_real_path(job->runtime_root, root, sizeof(root));
+    if (job->build && have_data) {
+        player_storage_measure(job, root, "cache/shared-libraries", job->shared_size);
+        player_storage_measure(job, root, "prerequisites", job->tools_size);
+    }
+    SDL_SetAtomicInt(&job->done, 1);
+    return 0;
+}
+
+/* One worker, with requests coalesced separately for cover downloads and
+   builds. A new request invalidates that part of an in-flight measurement. */
+static void player_storage_tick(PlayerApp *app, PlayerStorageJob *job) {
+    if (job->thread) {
+        if (!SDL_GetAtomicInt(&job->done)) return;
+        SDL_WaitThread(job->thread, NULL);
+        job->thread = NULL;
+        if (job->build && !app->measure_build_storage) {
+            memcpy(app->shared_cache_size_label, job->shared_size, sizeof(job->shared_size));
+            memcpy(app->tools_size_label, job->tools_size, sizeof(job->tools_size));
+            app->build_storage_measuring = false;
+        }
+        if (job->covers && !app->measure_cover_storage) {
+            memcpy(app->cover_art_cache_size_label, job->cover_size, sizeof(job->cover_size));
+            app->cover_storage_measuring = false;
+        }
+    }
+    if (app->active_view != VIEW_BUILD_CACHE ||
+        (!app->measure_build_storage && !app->measure_cover_storage)) return;
+    memset(job, 0, sizeof(*job));
+    job->build = app->measure_build_storage;
+    job->covers = app->measure_cover_storage;
+    app->measure_build_storage = app->measure_cover_storage = false;
+    memcpy(job->runtime_root, app->runtime_root, sizeof(job->runtime_root));
+    job->thread = SDL_CreateThread(player_storage_worker, "nakagawa-storage", job);
+    if (!job->thread) {
+        if (job->build) {
+            app->shared_cache_size_label[0] = app->tools_size_label[0] = '\0';
+            app->build_storage_measuring = false;
+        }
+        if (job->covers) {
+            app->cover_art_cache_size_label[0] = '\0';
+            app->cover_storage_measuring = false;
+        }
+    }
+}
+
 /* ---- Opt-in cover art worker (cover_art.h, #2632) --------------------------
    Fetches missing Redump-matched box art off the UI thread so network latency
    or failures never stall the launcher or disc ICON0/PIC1 reads. */
@@ -4491,10 +4697,7 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
                     }
                 }
             }
-            if (downloaded_any &&
-                (app->active_view == VIEW_BUILD_CACHE || app->cover_art_cache_size_known)) {
-                player_app_refresh_cover_art_cache_size(app);
-            }
+            if (downloaded_any) player_app_request_storage_sizes(app, false, true);
         }
         free(job);
         cover_art->job = NULL;
@@ -5658,11 +5861,7 @@ static void player_start_prerequisite_operation(PlayerApp *app) {
         &app->build_session, python_path, cli_path, data_root, log_dir,
         app->prerequisite_bootstrap_ready);
     if (result != NK_OK) {
-        player_app_prereq_fail(app,
-            app->build_session.failure_code[0] ? app->build_session.failure_code : "PREREQUISITE_FETCH_START_FAILED",
-            app->build_session.failure_boundary[0] ? app->build_session.failure_boundary :
-                "The build tool download could not start. Check that Nakagawa's data folder can be "
-                "written to, then try again.");
+        player_app_prereq_start_failed(app, &app->build_session);
         return;
     }
     app->prerequisite_fetcher_started = true;
@@ -5728,7 +5927,7 @@ static void player_update_prerequisite_operation(PlayerApp *app) {
                 app->build_session.cancel_file_path);
             app->prerequisite_cancel_sent = true;
         }
-        package_builder_poll(&app->build_session, SDL_GetTicks());
+        player_app_poll_package_build(app, SDL_GetTicks());
         player_app_prereq_update_progress(app,
             player_prerequisite_display_name(app, app->build_session.current_item_id),
             app->build_session.item_received_bytes, app->build_session.item_total_bytes,
@@ -5907,6 +6106,7 @@ struct PlayerRun {
     PlayerPsnJob *psn_job;
     PlayerDiscCheckJob *disc_check_job;
     PlayerCoverArt cover_art;
+    PlayerStorageJob storage;
     PlayerPackageStatusJob *package_status_job;
     PlayerOutdatedScanJob *outdated_scan_job;
     bool package_status_requested[MAX_LIBRARY_GAMES];
@@ -7593,8 +7793,8 @@ static int player_load_library(PlayerRun *run) {
             fprintf(stderr, "[PLAYER] %s: %s\n", code, message);
             if (run->stage_only || app->launch_headless) return 1;
             run->populate_sample = false;
-            player_app_set_error(app, code, "Package not supported", message,
-                                 "Choose another disc", VIEW_LIBRARY);
+            player_app_set_pick_again_error(app, code, "Package not supported", message,
+                                            VIEW_LIBRARY);
             run->initial_iso_path = NULL;
         } else {
             snprintf(run->converted_iso_path, sizeof(run->converted_iso_path), "%s", package.iso_path);
@@ -7636,8 +7836,8 @@ static int player_load_library(PlayerRun *run) {
             fprintf(stderr, "[PLAYER] %s: %s\n", code, message);
             if (run->stage_only || app->launch_headless) return 1;
             run->populate_sample = false;
-            player_app_set_error(app, code, player_disc_refusal_title(code), message,
-                                 "Choose another disc", VIEW_LIBRARY);
+            player_app_set_pick_again_error(app, code, player_disc_refusal_title(code),
+                                            message, VIEW_LIBRARY);
             run->initial_iso_path = NULL;
         } else {
             snprintf(run->expanded_iso_path, sizeof(run->expanded_iso_path), "%s", package.iso_path);
@@ -7793,13 +7993,12 @@ static int player_load_library(PlayerRun *run) {
             const char *message = res.error_message[0]
                 ? res.error_message
                 : "The selected file is not a valid ISO9660 disc image.";
-            player_app_set_error(
+            player_app_set_pick_again_error(
                 app,
                 named_boundary ? res.boundary_code : "ISO_CORRUPT",
                 named_boundary ? player_disc_refusal_title(res.boundary_code)
                                : "Not a PSP disc image",
-                named_boundary ? message : k_invalid_disc_message,
-                "Choose another disc", VIEW_LIBRARY);
+                named_boundary ? message : k_invalid_disc_message, VIEW_LIBRARY);
         }
     }
 
@@ -7983,6 +8182,7 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
             player_app_set_error(app, "SOURCE_NOT_FOUND", "Game file not found",
                                  "Nakagawa could not locate the source ISO file on disk.",
                                  "Locate game ISO", VIEW_LIBRARY);
+            app->last_error.pick_again = true;
         } else if (strcmp(test_view, "wizard") == 0 || strcmp(test_view, "wizard1") == 0) {
             player_app_start_setup_wizard(app);
         } else if (strcmp(test_view, "wizard2") == 0) {
@@ -8991,6 +9191,17 @@ static void player_frame_requests(PlayerRun *run) {
             player_package_status_queue_all(
                 app, run->package_status_requested,
                 run->package_status_force_requested);
+        /* The rebuilt requests lost the post-build check's forced priority, and an
+           off-screen card is not checked without it: the queue waits for this check
+           (#4558). A worker already running for the build still reports it. */
+        int build_check_card = player_app_build_check_card(app);
+        if (build_check_card >= 0 &&
+            !(run->package_status_job && run->package_status_job->build_session_generation ==
+                                             app->build_check_outstanding_generation)) {
+            player_package_status_queue_game(
+                app, build_check_card, true, run->package_status_requested,
+                run->package_status_force_requested);
+        }
         run->last_package_cache_generation =
             app->runtime_package_cache_generation;
     }
@@ -9033,6 +9244,7 @@ static void player_frame_requests(PlayerRun *run) {
        visible. Completion is keyed to the build session's disc, not the
        current library selection. */
     player_app_poll_package_build(app, SDL_GetTicks());
+    player_storage_tick(app, &run->storage);
     int build_game_index;
     /* nk_cli.py reports the package PASS before it has finished writing, so the
        build counts as done only once its child has exited cleanly. A finished
@@ -9339,6 +9551,10 @@ static int player_shutdown(PlayerRun *run) {
     player_release_save_folder();
     player_app_finish_content_import(app, false);
     destroy_disc_check_job(&run->disc_check_job);
+    if (run->storage.thread) {
+        SDL_SetAtomicInt(&run->storage.cancel, 1);
+        SDL_WaitThread(run->storage.thread, NULL);
+    }
     player_cover_art_shutdown(&run->cover_art);
     if (run->package_status_job) {
         if (run->package_status_job->thread) {
