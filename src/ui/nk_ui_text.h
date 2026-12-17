@@ -489,6 +489,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_PREREQ_PROGRESS_TOTAL_FORMAT "%s of %s"
 #define NK_UI_EN_PREREQ_PROGRESS_ITEM_FORMAT "This item: %s of %s"
 #define NK_UI_EN_PREREQ_INSTALLING_FOOTER "The build starts by itself once the tools are installed."
+#define NK_UI_EN_PREREQ_FETCH_START_FAILED "The build tools download couldn't start. A security program may be blocking Nakagawa: allow it, then choose Retry download."
 #define NK_UI_EN_REBUILD_MOVE "Move"
 #define NK_UI_EN_REBUILD_SELECT "Select"
 #define NK_UI_EN_REBUILD_LATER "Later"

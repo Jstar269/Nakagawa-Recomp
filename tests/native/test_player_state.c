@@ -33428,6 +33428,41 @@ int main(int argc, char **argv) {
         assert(player_app_prereq_take_resume(capp));
         assert(!player_app_prereq_take_resume(capp));
 
+        /* #4734: the fetcher's own process cannot start (a Python that is not there). The
+           real fetch fails with SPAWN_FAILED; the card must say the build tools download did
+           not start, in plain words with a next step, under an install badge. The same code
+           from a build keeps "Build not started". */
+        {
+            char cli[NK_MAX_PATH];
+            char data_root[NK_MAX_PATH];
+            char missing_python[NK_MAX_PATH];
+            assert(package_builder_find_cli(capp->install_root, cli, sizeof(cli)));
+            snprintf(data_root, sizeof(data_root), "%s%cprereq-spawn-failure-4734",
+                     native_test_get_root(), nk_platform_path_separator());
+            snprintf(missing_python, sizeof(missing_python), "%s%cno-such-python-4734.exe",
+                     native_test_get_root(), nk_platform_path_separator());
+            assert(package_builder_start_prerequisite_fetch(&capp->build_session, missing_python,
+                                                            cli, data_root, "", true) ==
+                   NK_ERROR_PROCESS_SPAWN);
+            assert(strcmp(capp->build_session.failure_code, "SPAWN_FAILED") == 0);
+            player_app_prereq_start_failed(capp, &capp->build_session);
+            assert(capp->active_view == VIEW_ERROR);
+            assert(capp->prerequisites.phase == PLAYER_PREREQ_FAILED);
+            assert(capp->last_error.return_view == VIEW_PREREQ_CONSENT);
+            assert(strcmp(player_error_badge(&capp->last_error), "Install failed") == 0);
+            assert(player_error_leads_with_message(&capp->last_error));
+            assert(strcmp(capp->last_error.message, NK_UI_STR(PREREQ_FETCH_START_FAILED)) == 0);
+            assert(strstr(capp->last_error.message, "The build tools download couldn't start.") != NULL);
+            assert(strstr(capp->last_error.message, "Retry download") != NULL);
+            assert(strcmp(capp->last_error.recovery_action_label, "Retry download") == 0);
+            /* A build that did not start keeps its own badge. */
+            player_app_set_error(capp, "SPAWN_FAILED", "Couldn't build", "A build did not start.",
+                                 "Back", VIEW_LIBRARY);
+            assert(strcmp(player_error_badge(&capp->last_error), "Build not started") == 0);
+            assert(native_test_remove_tree(data_root));
+            printf("[PLAYER_STATE_TEST] a build tools download that cannot start names the install PASS\n");
+        }
+
         /* Restore the process environment before any later probe. */
         if (prior_path[0]) nk_ps_set_env("PATH", prior_path);
         else nk_ps_set_env("PATH", "");
