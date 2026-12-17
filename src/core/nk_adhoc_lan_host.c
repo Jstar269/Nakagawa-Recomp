@@ -5,8 +5,8 @@
  * Local play's LAN host (#4085): the ad hoc lobby and data relay served from one player's device
  * on its own network (nk_adhoc_lan_host.h says what it does and what it refuses).
  *
- * The lobby (host_login, host_logout_player, host_join, host_leave, host_scan and the opcode rules
- * of lobby_process) is translated from PPSSPP's ad hoc server (https://github.com/hrydgard/ppsspp)
+ * The lobby (host_login, a player's logout in sweep, host_join, host_leave, host_scan and the opcode
+ * rules of lobby_process) is translated from PPSSPP's ad hoc server (https://github.com/hrydgard/ppsspp)
  * Core/HLE/proAdhocServer.cpp at revision 3bc60270eae3069f13dfbfdb7292a7e1375de6f6
  * (GPL-2.0-or-later; that file is PPSSPP's port of Coldbird's aemu server): login_user_stream,
  * login_user_data, logout_user, connect_user, disconnect_user, send_scan_results,
@@ -234,6 +234,7 @@ typedef struct Link {
     uint64_t win_bytes;
     int eof;
     int closing;   /* 0, or 1 + a WHY_ reason */
+    int drain;     /* 0, or 1 + a WHY_ reason: closes once what is queued to it is sent */
 } Link;
 
 enum { LOBBY_FREE = 0, LOBBY_WAIT_LOGIN, LOBBY_PLAYER };
@@ -453,6 +454,13 @@ static void link_free(Link *l, bool rx_owned) {
 
 static void link_mark(Link *l, int why) {
     if (!l->closing) l->closing = 1 + why;
+}
+
+/* A stream end whose other end has gone: it still receives the blocks that other end completed,
+ * then closes. Nothing new is queued to it, and the slow-reader timer (check_times) ends it if its
+ * reader stops reading. */
+static void link_drain(Link *l, int why) {
+    if (!l->closing && !l->drain) l->drain = 1 + why;
 }
 
 /* Queues bytes to the peer. False, with nothing queued, when they would pass its limit. */
@@ -1047,7 +1055,9 @@ static void data_stream(NkLanHost *h, int di, uint64_t now) {
     Link *l = &d->link;
     DataConn *peer = data_ref(h, d->partner, d->partner_serial);
     if (!peer) {
-        link_mark(l, WHY_FOLLOWS);
+        /* What this end sends now has nowhere to go; it is read and dropped while it drains. */
+        link_drain(l, WHY_FOLLOWS);
+        l->rx_len = 0u;
         return;
     }
     while (!l->closing && l->rx_len >= NK_RELAY_PTP_DATA_HEADER_SIZE) {
@@ -1228,8 +1238,8 @@ static void check_times(NkLanHost *h, uint64_t now) {
 }
 
 /* Closes what is marked, and what follows from it: a player's leaving tells its group and ends its
- * data connections; a stream's end ends the other end; a listener's end refuses the connects that
- * wait on it. Repeats until nothing more is marked. */
+ * data connections; a stream's end drains the other end, which then closes; a listener's end
+ * refuses the connects that wait on it. Repeats until nothing more is marked. */
 static void sweep(NkLanHost *h, uint64_t now) {
     bool again = true;
     while (again) {
@@ -1259,7 +1269,7 @@ static void sweep(NkLanHost *h, uint64_t now) {
             note_why(h, why, "data connection", d->link.addr, d->link.port);
             if (d->state == DATA_STREAM) {
                 DataConn *peer = data_ref(h, d->partner, d->partner_serial);
-                if (peer) link_mark(&peer->link, WHY_FOLLOWS);
+                if (peer) link_drain(&peer->link, WHY_FOLLOWS);
             } else if (d->state == DATA_LISTEN) {
                 for (unsigned k = 0u; k < NK_LAN_HOST_MAX_DATA; k++) {
                     DataConn *c = &h->data[k];
@@ -1441,8 +1451,12 @@ void nk_lan_host_pump(NkLanHost *h) {
     sweep(h, now);
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY; i++)
         if (h->players[i].state != LOBBY_FREE) link_flush(&h->players[i].link, now);
-    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++)
-        if (h->data[i].state != DATA_FREE) link_flush(&h->data[i].link, now);
+    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++) {
+        Link *l = &h->data[i].link;
+        if (h->data[i].state == DATA_FREE) continue;
+        link_flush(l, now);
+        if (l->drain && l->tx_len == 0u) link_mark(l, l->drain - 1);
+    }
     sweep(h, now);
 }
 

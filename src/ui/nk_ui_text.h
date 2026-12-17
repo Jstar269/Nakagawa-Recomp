@@ -759,7 +759,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_LOCAL_CONSENT_DATA_FORMAT "The others in the room receive your Nickname (%s, or " "the one a game saved instead), the game's ID, your console ID, and the game's multiplayer " "messages."
 #define NK_UI_EN_SETTINGS_LOCAL_CONSENT_NETWORK "Nothing goes to the internet. The messages are not " "encrypted: devices on your network can read them, and any program that speaks this " "room's protocol can join it."
 #define NK_UI_EN_SETTINGS_LOCAL_CONSENT_PAUSE "A player whose game stays paused for more than 15 " "seconds leaves the room. While the hosting device's game is paused, the room waits."
-#define NK_UI_EN_SETTINGS_LOCAL_CONSENT_OPT_IN "Local play is off until you choose Turn on, and Online " "play turns off when it does. You can turn it off on the Online play page at any time."
+#define NK_UI_EN_SETTINGS_LOCAL_CONSENT_OPT_IN "Local play is off until you choose Turn on, and Online " "play turns off when it does. You can turn it off on the Online and developer page at any time."
 #define NK_UI_EN_SETTINGS_HOST_HERE "Host here"
 #define NK_UI_EN_SETTINGS_JOIN_ANOTHER_DEVICE "Join another device"
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_PEER_IP_VISIBILITY "- Other players in your game may also see your IP address. This " "depends on the server."

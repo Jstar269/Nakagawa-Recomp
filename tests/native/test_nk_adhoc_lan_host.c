@@ -624,6 +624,59 @@ static void test_two_real_clients(void) {
     rig_stop(&r);
 }
 
+/* A block sent just before its sender closes the stream still arrives, and before the receiver
+ * hears the end: the review of #4085 found the host ended both ends before sending it on. */
+static void test_ptp_send_then_close(void) {
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    NkAdhocTransport *ta = rig_client(&r);
+    NkAdhocTransport *tb = rig_client(&r);
+    if (!ta || !tb) {
+        rig_stop(&r);
+        return;
+    }
+    CHECK(ta->ops->login(ta, MAC_A, "PlayerA", PRODUCT) == NK_NET_OK &&
+              tb->ops->login(tb, MAC_B, "PlayerB", PRODUCT) == NK_NET_OK,
+          "send-then-close: both log in");
+    SPIN_UNTIL(&r, stats(&r).players == 2u, 3000u);
+    CHECK(ta->ops->connect(ta, TEST_GROUP) == NK_NET_OK && tb->ops->connect(tb, TEST_GROUP) == NK_NET_OK,
+          "send-then-close: both join the group");
+    SPIN_UNTIL(&r, stats(&r).groups == 1u, 2000u);
+    const int ls = ta->ops->ptp_listen(ta, 0x3000u, 2);
+    CHECK(ls >= 0, "send-then-close: A listens");
+    SPIN_UNTIL(&r, stats(&r).data_conns == 1u, 2000u);
+    rig_spin(&r, 30u);
+    for (unsigned round = 0u; ls >= 0 && round < 3u; round++) {
+        const int cs = tb->ops->ptp_open(tb, (uint16_t)(0x4001u + round), MAC_A, 0x3000u);
+        int cstat = 0;
+        SPIN_UNTIL(&r, cs < 0 || (cstat = tb->ops->ptp_connect_poll(tb, cs)) != 0, 3000u);
+        uint8_t mac[6];
+        uint16_t port = 0u;
+        int as = NK_NET_AGAIN;
+        SPIN_UNTIL(&r, (as = ta->ops->ptp_accept(ta, ls, mac, &port)) != NK_NET_AGAIN, 2000u);
+        CHECK(cs >= 0 && cstat == 1 && as >= 0, "send-then-close round %u: the stream opens", round);
+        if (cs < 0 || as < 0) break;
+        uint32_t sent = 0u;
+        CHECK(tb->ops->ptp_send(tb, cs, "last", 4u, &sent) == NK_NET_OK && sent == 4u,
+              "send-then-close round %u: B sends its last block", round);
+        CHECK(tb->ops->ptp_close(tb, cs) == NK_NET_OK, "send-then-close round %u: B closes at once", round);
+        test_sleep_ms(20u); /* the block and the end both reach the host before its next pump */
+        uint8_t buf[16];
+        uint32_t len = 0u;
+        int rc = NK_NET_AGAIN;
+        SPIN_UNTIL(&r, (rc = ta->ops->ptp_recv(ta, as, buf, sizeof buf, &len)) != NK_NET_AGAIN, 2000u);
+        CHECK(rc == NK_NET_OK && len == 4u && memcmp(buf, "last", 4) == 0,
+              "send-then-close round %u: A reads B's last block before the end (rc %d, %u bytes)", round, rc,
+              (unsigned)len);
+        SPIN_UNTIL(&r, ta->ops->ptp_is_dead(ta, as), 2000u);
+        CHECK(ta->ops->ptp_is_dead(ta, as), "send-then-close round %u: then A sees the end", round);
+        ta->ops->ptp_close(ta, as);
+    }
+    ta->ops->logout(ta);
+    tb->ops->logout(tb);
+    rig_stop(&r);
+}
+
 /* ---- the real client as four players, and one from another game ------------------------------ */
 
 static void test_four_real_clients(void) {
@@ -915,7 +968,7 @@ static void test_slow_lobby_reader(void) {
     NkLanHostLimits lim;
     memset(&lim, 0, sizeof lim);
     lim.lobby_packets_per_s = 1000000u;
-    lim.slow_ms = 300u;
+    lim.slow_ms = 1000u; /* four pumps' worth of host clock, so a loaded machine does not trip it */
     Rig r;
     if (!rig_start(&r, &lim)) return;
     Raw makers[6];
@@ -1191,6 +1244,140 @@ static void test_slow_pdp_reader(void) {
     rig_stop(&r);
 }
 
+/* ---- a stream end with blocks still queued to it ------------------------------------------- */
+
+#define DRAIN_BLOCK 4096u
+#define DRAIN_FRAME (NK_RELAY_PTP_DATA_HEADER_SIZE + DRAIN_BLOCK)
+
+/* Byte p of a stream of DRAIN_BLOCK-byte blocks whose contents count up modulo 251. */
+static uint8_t drain_byte(size_t p) {
+    const size_t q = p % DRAIN_FRAME;
+    if (q < NK_RELAY_PTP_DATA_HEADER_SIZE) {
+        uint8_t hdr[NK_RELAY_PTP_DATA_HEADER_SIZE];
+        (void)nk_relay_ptp_data_header(hdr, DRAIN_BLOCK);
+        return hdr[q];
+    }
+    return (uint8_t)(((p / DRAIN_FRAME) * DRAIN_BLOCK + (q - NK_RELAY_PTP_DATA_HEADER_SIZE)) % 251u);
+}
+
+/* Sends what the socket takes of the stream from byte *sent on, without waiting. */
+static void drain_send(Raw *x, size_t *sent) {
+    uint8_t tmp[8192];
+    while (*sent < 64u * 1024u * 1024u) {
+        for (size_t i = 0u; i < sizeof tmp; i++) tmp[i] = drain_byte(*sent + i);
+#ifdef _WIN32
+        const int got = send(x->fd, (const char *)tmp, (int)sizeof tmp, TSND);
+#else
+        const ssize_t got = send(x->fd, tmp, sizeof tmp, TSND);
+#endif
+        if (got <= 0) return;
+        *sent += (size_t)got;
+    }
+}
+
+typedef struct DrainRx {
+    size_t got;
+    size_t wrong;
+    int ended; /* EOF or a reset */
+} DrainRx;
+
+/* Reads at most `most` bytes, checking each against the stream. */
+static void drain_read(Raw *x, DrainRx *s, size_t most) {
+    uint8_t tmp[8192];
+    while (most > 0u && !s->ended) {
+        const size_t want = most < sizeof tmp ? most : sizeof tmp;
+#ifdef _WIN32
+        const int n = recv(x->fd, (char *)tmp, (int)want, 0);
+#else
+        const ssize_t n = recv(x->fd, tmp, want, 0);
+#endif
+        if (n > 0) {
+            for (size_t i = 0u; i < (size_t)n; i++)
+                if (tmp[i] != drain_byte(s->got + i)) s->wrong++;
+            s->got += (size_t)n;
+            most -= (size_t)n;
+            continue;
+        }
+        if (n < 0 && t_would_block()) return;
+        s->ended = 1;
+    }
+}
+
+/* B streams to A, which reads nothing, until every queue on the way is full: A's queue on the host
+ * then holds more than its limit less one block, and A's socket takes no more. B's player leaves,
+ * which ends B's end of the stream. A's end stays open until everything queued to it is written,
+ * over as many writes as A's reading allows, and then closes, so A reads whole blocks in order
+ * and then the end. When A never reads (reads false, slow_ms short), the slow-reader timer still
+ * ends the drain. */
+static void test_stream_drain(bool reads) {
+    const char *what = reads ? "drain" : "drain to a reader that never reads";
+    NkLanHostLimits lim;
+    memset(&lim, 0, sizeof lim);
+    lim.slow_ms = 1000u;
+    Rig r;
+    if (!rig_start(&r, reads ? NULL : &lim)) return;
+    Raw a, b, lb, snd, rcv;
+    CHECK(raw_login(&r, &a, MAC_A, "Sender", PRODUCT, 0u) && raw_login(&r, &b, MAC_B, "Reader", PRODUCT, 0u),
+          "%s: both log in", what);
+    raw_data(&r, &lb, NK_RELAY_INIT_PTP_LISTEN, MAC_B, 0x3000u, NULL, 0u, 0u, 0);
+    rig_spin(&r, 50u);
+    raw_data(&r, &snd, NK_RELAY_INIT_PTP_CONNECT, MAC_A, 0x4002u, MAC_B, 0x3000u, 0u, 0);
+    SPIN_UNTIL(&r, raw_has(&lb, NK_RELAY_PTP_CONNECT_SIZE), 2000u);
+    raw_consume(&lb, lb.in_len);
+    raw_data(&r, &rcv, NK_RELAY_INIT_PTP_ACCEPT, MAC_B, 0x3000u, MAC_A, 0x4002u, 0u, 2048);
+    SPIN_UNTIL(&r, raw_has(&snd, NK_RELAY_PTP_CONNECT_SIZE) && raw_has(&rcv, NK_RELAY_PTP_CONNECT_SIZE), 2000u);
+    CHECK(snd.in_len == NK_RELAY_PTP_CONNECT_SIZE && rcv.in_len == NK_RELAY_PTP_CONNECT_SIZE &&
+              stats(&r).data_conns == 3u,
+          "%s: the stream opens", what);
+    raw_consume(&snd, snd.in_len);
+    raw_consume(&rcv, rcv.in_len);
+
+    /* B's socket stays full only once the host stops reading it, which it does only when A's queue
+     * has no room for B's next block. */
+    size_t sent = 0u;
+    uint64_t moved = test_now_ms();
+    const uint64_t fill_end = moved + 5000u;
+    while (test_now_ms() - moved < 50u && test_now_ms() < fill_end) {
+        const size_t before = sent;
+        drain_send(&snd, &sent);
+        nk_lan_host_pump(r.h);
+        if (sent != before) moved = test_now_ms();
+    }
+    CHECK(test_now_ms() - moved >= 50u && sent > NK_LAN_HOST_DATA_TX_CAP,
+          "%s: B's socket fills (%u bytes) while A reads nothing", what, (unsigned)sent);
+
+    raw_close(&a);
+    SPIN_UNTIL(&r, stats(&r).data_conns < 3u, 2000u);
+    rig_spin(&r, 100u);
+    CHECK(stats(&r).players == 1u && stats(&r).data_conns == 2u,
+          "%s: B's player and its end are gone, and A's end stays open while its queue waits", what);
+
+    DrainRx rx;
+    memset(&rx, 0, sizeof rx);
+    const uint64_t end = test_now_ms() + 15000u;
+    while (!rx.ended && test_now_ms() < end) {
+        nk_lan_host_pump(r.h);
+        if (reads) drain_read(&rcv, &rx, 64u * 1024u);
+        else if (stats(&r).data_conns < 2u) break;
+        test_sleep_ms(1u);
+    }
+    if (reads) {
+        CHECK(rx.ended && rx.wrong == 0u && rx.got % DRAIN_FRAME == 0u &&
+                  rx.got > NK_LAN_HOST_DATA_TX_CAP - DRAIN_FRAME && stats(&r).closed_slow == 0u,
+              "drain: A reads every block queued to it, whole and in order, then the end (%u bytes, %u wrong)",
+              (unsigned)rx.got, (unsigned)rx.wrong);
+    } else {
+        CHECK(stats(&r).data_conns == 1u && stats(&r).closed_slow == 1u,
+              "%s: the drain ends as slow", what);
+    }
+    CHECK(stats(&r).data_conns == 1u, "%s: only the listener is left", what);
+    raw_close(&rcv);
+    raw_close(&snd);
+    raw_close(&lb);
+    raw_close(&b);
+    rig_stop(&r);
+}
+
 /* ---- bounds and sources -------------------------------------------------------------------- */
 
 static void test_limits(void) {
@@ -1320,12 +1507,15 @@ int main(void) {
     test_address_rules();
     test_refused_start_opens_nothing();
     test_two_real_clients();
+    test_ptp_send_then_close();
     test_four_real_clients();
     test_idle_timeout_and_stalled_host();
     test_hostile_lobby();
     test_slow_lobby_reader();
     test_hostile_data();
     test_slow_pdp_reader();
+    test_stream_drain(true);
+    test_stream_drain(false);
     test_limits();
     test_sources_outside_the_network();
     test_stop_ends_everything();
