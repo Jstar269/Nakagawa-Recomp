@@ -1054,6 +1054,13 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
             }
             printf(" count=%s\n", count);
         }
+        static int last_nickname_refused = -1;
+        int nickname_refused = player_ui_nk_test_nickname_refused(g_ui_test_next_ui) ? 1 : 0;
+        if (nickname_refused != last_nickname_refused) {
+            printf("[PLAYER_UI_TEST] nickname_refused frame=%d refused=%d\n", frame_number,
+                   nickname_refused);
+            last_nickname_refused = nickname_refused;
+        }
         /* The library's find box (#2206) while it is open, in hex the same way. */
         const char *find = player_ui_nk_test_find(g_ui_test_next_ui);
         if (find != NULL) {

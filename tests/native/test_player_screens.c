@@ -14496,6 +14496,19 @@ static void test_nickname_keyboard(void) {
               flow_case_shows(FLOW_NICKNAME_REFUSED, 853, 480, "DONE") &&
               flow_case_shows(FLOW_NICKNAME_FIRST, 960, 540, "SKIP"),
           "at the design text size the whole keyboard fits the smallest window");
+    {
+        static char dump[CASE_DUMP_CAP];
+        CHECK(strcmp(NK_UI_STR(FORM_NICKNAME_REFUSED),
+                     "Use 1 to 32 letters. Accented and Japanese letters count more.") == 0 &&
+                  dump_flow_case(FLOW_NICKNAME_REFUSED, dump, sizeof(dump)) &&
+                  strstr(dump, "Use 1 to 32 letters.") != NULL &&
+                  strstr(dump, "count more.") != NULL &&
+                  strstr(dump, "A nickname is 1 to 32 bytes") == NULL,
+              "a refused nickname shows the short refusal sentence");
+        CHECK(dump_flow_case(FLOW_NICKNAME_FIRST, dump, sizeof(dump)) &&
+                  strstr(dump, "Use 1 to 32 letters") == NULL,
+              "the first-launch nickname prompt shows no refusal before one happens");
+    }
 }
 
 /* #4542: pasted text goes through the field's own rules, as typed text does. ui_keyboard_paste

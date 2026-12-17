@@ -2068,6 +2068,8 @@ unsigned player_ui_nk_test_focus(const PlayerUiNk *player);
 /* Test only: what the nickname editor holds and its count ("12 / 32 bytes") in
    count, or NULL (and "") while it is closed. */
 const char *player_ui_nk_test_nickname(const PlayerUiNk *player, char *count, size_t cap);
+/* Test only: true while the nickname editor is open and showing its refusal note. */
+bool player_ui_nk_test_nickname_refused(const PlayerUiNk *player);
 /* What the library's find box holds while it is open, else NULL. */
 const char *player_ui_nk_test_find(const PlayerUiNk *player);
 /* What the open editor's or find box's note says of the last paste (#4542): "part",
