@@ -1537,7 +1537,9 @@ static void expect(int condition, const char *description) {
 
 #ifndef _WIN32
 /* Both helpers below set and restore a mode through a handle opened before the mode
- * changes, never by a name an earlier call has checked (CodeQL cpp/toctou-race-condition). */
+ * changes, never by a name an earlier call has checked (CodeQL cpp/toctou-race-condition).
+ * The permission result is judged after that handle is closed, as the production checks see the
+ * fixture: on a WSL drvfs mount a mode set through a handle lasts only while it is open. */
 
 /* Confirm a readable fixture on a fresh sibling of the same kind. A failed setup or
  * cleanup is a test error, never a cached permission result for another location. */
@@ -1548,7 +1550,7 @@ static int sdt_confirm_readable(const char *path, int directory) {
     int result = -1;
     int created = 0;
     const char *target = folder;
-    int handle;
+    int handle, locked;
     if (directory) {
         handle = open(folder, O_RDONLY | O_DIRECTORY);
     } else {
@@ -1558,13 +1560,18 @@ static int sdt_confirm_readable(const char *path, int directory) {
         target = file;
     }
     if (handle < 0) goto cleanup;
-    if (fchmod(handle, 0) == 0) {
+    locked = fchmod(handle, 0) == 0;
+    if (close(handle) != 0) goto cleanup;
+    if (locked) {
+        /* After the handle closes, as the production checks see it. */
         int fd = open(target, O_RDONLY);
-        if (fd >= 0) result = close(fd) == 0 ? 1 : -1;
-        else if (errno == EACCES || errno == EPERM) result = 0;
-        if (fchmod(handle, directory ? 0700 : 0600) != 0) result = -1;
+        if (fd >= 0) {
+            /* Readable: put back a mode the removal below does not depend on. */
+            result = fchmod(fd, directory ? 0700 : 0600) == 0 && close(fd) == 0 ? 1 : -1;
+        } else if (errno == EACCES || errno == EPERM) {
+            result = 0;
+        }
     }
-    if (close(handle) != 0) result = -1;
 cleanup:
     if (created && unlink(file) != 0) result = -1;
     if (rmdir(folder) != 0) result = -1;
@@ -1574,6 +1581,7 @@ cleanup:
 /* Leave only a genuinely inaccessible fixture locked for its production checks.
  * A readable fixture is restored before the independent confirmation and named skip. */
 static int sdt_lock_fixture(const char *path, int directory) {
+    const mode_t restored_mode = directory ? 0755 : 0644;
     const int handle = open(path, directory ? O_RDONLY | O_DIRECTORY : O_RDONLY);
     if (handle < 0) {
         expect(0, "the permission fixture opens before its mode changes");
@@ -1584,25 +1592,52 @@ static int sdt_lock_fixture(const char *path, int directory) {
         (void)close(handle);
         return 0;
     }
-    DIR *dir = directory ? opendir(path) : NULL;
-    FILE *file = directory ? NULL : fopen(path, "rb");
-    const int open_errno = errno;
-    const int readable = dir != NULL || file != NULL;
+    int readable = 0;
+    int open_errno = 0;
+    /* With the handle open the fixture may be inaccessible, and closing it may undo that. */
+    {
+        DIR *dir = directory ? opendir(path) : NULL;
+        FILE *file = directory ? NULL : fopen(path, "rb");
+        open_errno = errno;
+        readable = dir != NULL || file != NULL;
+        if (dir) closedir(dir);
+        if (file) fclose(file);
+    }
     if (!readable && (open_errno == EACCES || open_errno == EPERM)) {
-        (void)close(handle);
-        return 1;
-    }
-    if (dir) closedir(dir);
-    if (file) fclose(file);
-    const int restored = fchmod(handle, directory ? 0755 : 0644) == 0;
-    if (close(handle) != 0 || !restored) {
-        expect(0, "the permission fixture's mode is restored");
-        return 0;
-    }
-    if (!readable) {
-        expect(0, directory ? "opening the unreadable save directory fails with EACCES or EPERM"
-                            : "opening the unreadable overlay fails with EACCES or EPERM");
-        return 0;
+        if (close(handle) != 0) {
+            expect(0, "the permission fixture's mode is restored");
+            return 0;
+        }
+        /* Judge it again as the production checks will see it: with no handle open. */
+        DIR *dir = directory ? opendir(path) : NULL;
+        FILE *file = directory ? NULL : fopen(path, "rb");
+        const int after_errno = errno;
+        if (!dir && !file) {
+            if (after_errno == EACCES || after_errno == EPERM) return 1;
+            expect(0, directory ? "opening the unreadable save directory fails with EACCES or EPERM"
+                                : "opening the unreadable overlay fails with EACCES or EPERM");
+            return 0;
+        }
+        /* The mode did not outlast its handle: restore it through the handle just opened. */
+        const int fd = dir ? dirfd(dir) : fileno(file);
+        const int ok = fchmod(fd, restored_mode) == 0;
+        if (dir) closedir(dir);
+        if (file) fclose(file);
+        if (!ok) {
+            expect(0, "the permission fixture's mode is restored");
+            return 0;
+        }
+    } else {
+        const int ok = fchmod(handle, restored_mode) == 0;
+        if (close(handle) != 0 || !ok) {
+            expect(0, "the permission fixture's mode is restored");
+            return 0;
+        }
+        if (!readable) {
+            expect(0, directory ? "opening the unreadable save directory fails with EACCES or EPERM"
+                                : "opening the unreadable overlay fails with EACCES or EPERM");
+            return 0;
+        }
     }
     const int confirmed = sdt_confirm_readable(path, directory);
     if (confirmed < 0) {

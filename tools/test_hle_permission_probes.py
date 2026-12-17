@@ -28,9 +28,31 @@ SHIMS = r"""
 #include <unistd.h>
 
 static const char *scenario;
+/* "drvfs" models a WSL Windows-drive mount: a mode set through a handle denies access only
+ * while that handle is open, and closing it brings the old mode back. */
+static int locked_fd = -1;
+static mode_t locked_mode;
 /* The probes change modes through a handle (fchmod), never by name. */
 static int test_fchmod(int fd, mode_t mode) {
+    if (!strcmp(scenario, "drvfs")) {
+        if (!mode) {
+            struct stat st;
+            if (fstat(fd, &st) != 0) return -1;
+            locked_mode = st.st_mode & 07777;
+            locked_fd = fd;
+        } else if (fd == locked_fd) {
+            locked_fd = -1;
+        }
+        return fchmod(fd, mode);
+    }
     return mode ? fchmod(fd, mode) : 0;
+}
+static int test_close(int fd) {
+    if (fd == locked_fd) {
+        locked_fd = -1;
+        (void)fchmod(fd, locked_mode);
+    }
+    return close(fd);
 }
 static FILE *test_fopen(const char *path, const char *mode) {
     if (!strcmp(scenario, "io") && !strcmp(path, "overlay")) {
@@ -47,6 +69,7 @@ static char *test_mkdtemp(char *name) {
     return mkdtemp(name);
 }
 #define fchmod test_fchmod
+#define close test_close
 #define fopen test_fopen
 #define mkdtemp test_mkdtemp
 """
@@ -90,10 +113,13 @@ class PermissionProbes(unittest.TestCase):
             entries = set(root.rglob("*"))
             for scenario, failure in (
                 ("readable", None),
+                ("drvfs", None),
                 ("setup", "the independent mode probe could not be set up"),
                 ("io", "opening the unreadable overlay fails with EACCES or EPERM"),
             ):
                 with self.subTest(scenario=scenario):
+                    if scenario == "drvfs" and os.geteuid() == 0:
+                        continue   # root reads a mode 0 entry, so the model cannot deny access
                     run = subprocess.run([str(program), scenario], cwd=root, capture_output=True, text=True, timeout=10)
                     self.assertEqual(run.returncode, int(failure is not None), run.stderr)
                     lines = run.stderr.splitlines()
