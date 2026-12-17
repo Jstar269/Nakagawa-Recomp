@@ -145,7 +145,8 @@ env:
         sudo sed -i -E "s#https?://((azure\.)?archive|security)\.ubuntu\.com/ubuntu/?#mirror+file:$list#g" "$sources"
       fi
     done
-    # apt reads only the Ubuntu sources, through a configuration of this helper's own (APT_CONFIG),
+    # apt reads only the source files that name the Ubuntu mirror list, through a configuration of
+    # this helper's own (APT_CONFIG),
     # which leaves the system's files as they are. Every package these steps install comes from
     # Ubuntu, and `apt-get update` fails when any source fails: on 2026-12-12 a source the hosted
     # image adds (packages.microsoft.com) answered 403 to all three attempts and failed the step,
@@ -971,7 +972,7 @@ jobs:
       # The full tier's two CMake configurations, each in a tree of its own, with every target
       # built. The test executables under tests/native are CMake targets, so their C is compiled
       # here; ctest and the player smoke stay in the full tier.
-      - name: Build every CMake target in the Debug and Release configurations
+      - name: Build every CMake target in the default and Release configurations
         run: |
           set -euo pipefail
           player_build="$RUNNER_TEMP/nakagawa-cmake-player"
@@ -990,9 +991,9 @@ jobs:
     # test modules tools/contrib_check.py selects for the changed paths, the selection a
     # contributor's contrib-check runs, plus the tree readers contrib-check leaves to hosted CI,
     # each module whole, in four lanes of their own checkouts (tools/ci_test_shards.py --quick).
-    # A unit measured over the quick budget is left to the full tier and named in the summary.
+    # A unit measured over the quick budget is left to the full tier and named in the step's log.
     # 23 of those 60 batches had a Python failure; the selection would have chosen the failing
-    # module in most (docs/CI.md, "Early gates"). The full tier's six shards still run
+    # module in most (docs/CI.md, "Early gates"). The full tier's shards still run
     # every module, with the fixtures this job does not build.
     name: Quick Python tests (selected)
     runs-on: ubuntu-24.04

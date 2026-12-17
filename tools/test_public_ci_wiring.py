@@ -6819,11 +6819,11 @@ class QuickTierJobTests(CiRunHarness):
         full = configure(_ci_step(native, "Configure, build, and test CMake Linux player")) + configure(
             _ci_step(native, "Build the CMake Linux Release configuration"))
         quick = configure(_ci_step(self.blocks["quick_c_compile"],
-                                   "Build every CMake target in the Debug and Release configurations"))
+                                   "Build every CMake target in the default and Release configurations"))
         self.assertEqual(len(full), 2)
         self.assertEqual(quick, full)
         build = _folded_run(_ci_step(self.blocks["quick_c_compile"],
-                                     "Build every CMake target in the Debug and Release configurations") or [])
+                                     "Build every CMake target in the default and Release configurations") or [])
         self.assertIn('cmake --build "$player_build" --parallel 4', build)
         self.assertIn('cmake --build "$release_build" --parallel 4', build)
         self.assertIn("set -euo pipefail", build)

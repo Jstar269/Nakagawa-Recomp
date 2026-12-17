@@ -418,7 +418,7 @@ runs every gate it ran before.
 
 | Job | Runs on a quick run when | What it runs | Typical time |
 | --- | --- | --- | --- |
-| `Quick Linux C compile` (`quick_c_compile`) | `run_quick_c`: a changed `.c`, `.h`, `.inc`, `.cpp` or `.hpp` file anywhere, a `CMakeLists.txt` or a `*.cmake` file | `native_tools`' own setup steps, byte for byte, then every CMake target, test executables included, in the Debug and the Release configuration that `native_tools` builds (`-std=c99`, extensions off, `-Wall -Wextra -Werror`; Release adds `-O3`), four jobs at a time | about 4 minutes, half of it building the pinned SDL3 and SDL3_ttf |
+| `Quick Linux C compile` (`quick_c_compile`) | `run_quick_c`: a changed `.c`, `.h`, `.inc`, `.cpp` or `.hpp` file anywhere, a `CMakeLists.txt` or a `*.cmake` file | `native_tools`' own setup steps, byte for byte, then every CMake target, test executables included, in the two configurations `native_tools` builds, the default one (no build type) and Release (`-std=c99`, extensions off, `-Wall -Wextra -Werror`; Release adds `-O3`), four jobs at a time | about 4 minutes, half of it building the pinned SDL3 and SDL3_ttf |
 | `Quick Python tests (selected)` (`quick_python`) | `run_python`, the flag that routes the Python tooling job | the test modules `tools/contrib_check.py` selects for the changed paths (`python_test_modules` and the tree readers it names), planned into four parallel lanes from the measured weights by `python tools/ci_test_shards.py --quick` | 4 to 7 minutes |
 | `Quick player UI tests` (`quick_player_ui`) | `run_quick_player_ui`: a change under `src/player/` or `src/ui/`, a test file the `player-ui-regressions` and `player-ui-tests` targets build or run, or a document a native test reads | `native_tools`' setup, then its two player UI steps: `make CC=gcc player-ui-regressions` and the headless `make CC=gcc player-ui-tests` (`tests/native/test_player_ui.py`) | about 8 minutes |
 
@@ -432,7 +432,7 @@ The quick Python lanes leave out what a quick budget cannot hold: any test unit 
 and then the heaviest units until every lane fits in 180 planned seconds. The weights are measured one
 process to a runner, and four lanes on one four-core runner take 1.5 to 2.8 times their planned seconds,
 so a full lane runs about six minutes. The step names what it left out. Those
-units, and every module the selection does not name, run in the six Python shards at batch time as before.
+units, and every module the selection does not name, run in the Python shards at batch time as before (six, or five for a recipe-only `Makefile` edit).
 The selection is a speed-up, not a gate of its own: if it misses a module, the batch still runs it.
 
 What the early gates do not cover, deliberately:
@@ -730,10 +730,12 @@ for the index update and 8 for downloading the packages (`apt-get install --down
 The install that then unpacks and configures them from the local archive has no per-attempt
 bound, because a kill while dpkg works leaves it interrupted and every later attempt would fail
 on that whichever mirror it used: the step's or job's own limit ends a hung install, and attempts
-2 and 3 first run `dpkg --configure -a` (audit 2026-11-17 F-e5b6b12f). The helper reads only the Ubuntu sources: it gives apt a private configuration
+2 and 3 first run `dpkg --configure -a` (audit 2026-11-17 F-e5b6b12f). apt reads only the Ubuntu source files: the helper gives apt a private configuration
 (`APT_CONFIG`) whose source list and source folder hold copies of the image's source files that
 name the mirror list, and leaves the others, such as the image's `packages.microsoft.com` source,
-unread, saying so on standard error. On 2026-12-12 that host answered 403 to every attempt's index
+unread, saying so on standard error. The choice is by file: a file holding both an Ubuntu entry and
+another source's entry is copied whole, so that source is still read (the hosted image keeps them in
+separate files). On 2026-12-12 that host answered 403 to every attempt's index
 update and failed the native job though every Ubuntu mirror answered; no package this project
 installs comes from it. The system's own apt files are not changed for that. When no source names
 the mirror list the step fails. The list starts with the Azure mirror and `archive.ubuntu.com` and goes on to
