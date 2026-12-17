@@ -1891,22 +1891,36 @@ def _helper_source_tests(targets: set[str], root: Path) -> set[str]:
     changed ``src/`` or ``tests/native/`` file in *targets*, read as ``_module_source_paths``
     reads a test module.  A helper can serve any class, so such a module runs whole."""
 
-    selected: set[str] = set()
-    for module_name, helpers in _imported_helpers(root).items():
-        if module_name in SOURCE_TEST_EXCLUSIONS:
-            continue
-        for helper in sorted(helpers):
-            text = _helper_text(helper)
-            if not any(PurePosixPath(target).name in text for target in targets):
-                continue
-            try:
-                found = _module_source_paths(root, Path(helper), text)
-            except (SyntaxError, ValueError):
-                found = frozenset()
-            if found & targets:
-                selected.add(module_name)
-                break
-    return selected
+    helpers_by_module = _imported_helpers(root)
+    names = {PurePosixPath(target).name for target in targets}
+    # Each helper is read once per call, not once per module that imports it, and parsed only
+    # when it names a changed file's name.
+    matching = {
+        helper for helper in _all_helpers(root)
+        if any(name in _helper_text(helper) for name in names) and _helper_source_paths(root, helper) & targets
+    }
+    return {
+        module_name for module_name, helpers in helpers_by_module.items()
+        if module_name not in SOURCE_TEST_EXCLUSIONS and helpers & matching
+    }
+
+
+@lru_cache(maxsize=4)
+def _all_helpers(root: Path) -> tuple[str, ...]:
+    """Every ``tools/`` file some test module imports (``_imported_helpers``), in a stable order."""
+
+    return tuple(sorted(set().union(*_imported_helpers(root).values())))
+
+
+@lru_cache(maxsize=4096)
+def _helper_source_paths(root: Path, helper: str) -> frozenset[str]:
+    """The ``src/`` and ``tests/native/`` files *helper* references, read as
+    ``_module_source_paths`` reads a test module."""
+
+    try:
+        return _module_source_paths(root, Path(helper), _helper_text(helper))
+    except (SyntaxError, ValueError):
+        return frozenset()
 
 
 #: The C sources and headers under ``tools/`` (``tools/gate_stub.c``) that tools compile.

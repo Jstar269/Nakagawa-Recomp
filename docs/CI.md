@@ -418,9 +418,9 @@ runs every gate it ran before.
 
 | Job | Runs on a quick run when | What it runs | Typical time |
 | --- | --- | --- | --- |
-| `Quick Linux C compile` (`quick_c_compile`) | `run_quick_c`: a changed `.c`, `.h`, `.inc`, `.cpp` or `.hpp` file anywhere, a `CMakeLists.txt` or a `*.cmake` file | `native_tools`' own setup steps, byte for byte, then every CMake target, test executables included, in the Debug and the Release configuration that `native_tools` builds (`-std=c99`, extensions off, `-Wall -Wextra -Werror`; Release adds `-O3`), four jobs at a time | about 7 minutes |
-| `Quick Python tests (selected)` (`quick_python`) | `run_python`, the flag that routes the Python tooling job | the test modules `tools/contrib_check.py` selects for the changed paths (`python_test_modules` and the tree readers it names), planned into four parallel lanes from the measured weights by `python tools/ci_test_shards.py --quick` | about 5 minutes |
-| `Quick player UI tests` (`quick_player_ui`) | `run_quick_player_ui`: a change under `src/player/` or `src/ui/`, a test file the `player-ui-regressions` and `player-ui-tests` targets build or run, or a document a native test reads | `native_tools`' setup, then its two player UI steps: `make CC=gcc player-ui-regressions` and the headless `make CC=gcc player-ui-tests` (`tests/native/test_player_ui.py`) | about 9 minutes |
+| `Quick Linux C compile` (`quick_c_compile`) | `run_quick_c`: a changed `.c`, `.h`, `.inc`, `.cpp` or `.hpp` file anywhere, a `CMakeLists.txt` or a `*.cmake` file | `native_tools`' own setup steps, byte for byte, then every CMake target, test executables included, in the Debug and the Release configuration that `native_tools` builds (`-std=c99`, extensions off, `-Wall -Wextra -Werror`; Release adds `-O3`), four jobs at a time | about 4 minutes, half of it building the pinned SDL3 and SDL3_ttf |
+| `Quick Python tests (selected)` (`quick_python`) | `run_python`, the flag that routes the Python tooling job | the test modules `tools/contrib_check.py` selects for the changed paths (`python_test_modules` and the tree readers it names), planned into four parallel lanes from the measured weights by `python tools/ci_test_shards.py --quick` | 4 to 7 minutes |
+| `Quick player UI tests` (`quick_player_ui`) | `run_quick_player_ui`: a change under `src/player/` or `src/ui/`, a test file the `player-ui-regressions` and `player-ui-tests` targets build or run, or a document a native test reads | `native_tools`' setup, then its two player UI steps: `make CC=gcc player-ui-regressions` and the headless `make CC=gcc player-ui-tests` (`tests/native/test_player_ui.py`) | about 8 minutes |
 
 Each early gate is part of the quick verdict: `CI quick checks` waits for all three and fails unless each
 routed one succeeded and each unrouted one was skipped (`tools/ci_required.py --quick`; a flag that is not
@@ -428,8 +428,10 @@ an explicit `true` or `false` is red). So `LIGHT_CI_GREEN` comes no sooner than 
 routes none of them, and later, by the slowest routed gate, for one that does. A full run starts none of
 them: its own jobs run the same commands.
 
-The quick Python lanes leave out what a quick budget cannot hold: any test unit measured over 240 seconds,
-and then the heaviest units until every lane fits in 360 seconds. The step names what it left out. Those
+The quick Python lanes leave out what a quick budget cannot hold: any test unit measured over 120 seconds,
+and then the heaviest units until every lane fits in 180 planned seconds. The weights are measured one
+process to a runner, and four lanes on one four-core runner take 1.5 to 2.8 times their planned seconds,
+so a full lane runs about six minutes. The step names what it left out. Those
 units, and every module the selection does not name, run in the six Python shards at batch time as before.
 The selection is a speed-up, not a gate of its own: if it misses a module, the batch still runs it.
 
@@ -446,11 +448,13 @@ What the early gates do not cover, deliberately:
 for the selection. A change that weakens the selection can only make the quick run test less; it cannot
 skip a gate, because the full tier does not use it.
 
-Cost per push of a quick run, on top of the existing quick checks: a C change under `src/player/` adds about
-21 runner-minutes (all three gates), another C change about 12 (C compile and Python), a Python change about
-5 (Python only, about 20 lane-minutes on one runner), and a documentation-only change that no `tools/`
-module names adds nothing. The three gates start together after `Classify change`, so each adds at most
-three jobs to the account's 20 concurrent runners.
+Cost per push of a quick run, on top of the existing quick checks, measured on #4865's own runs: a C change
+under `src/player/` added about 20 runner-minutes (all three gates: 4, 7 and 8 minutes) and `CI quick checks`
+finished 5 minutes after hygiene did; a Python change added about 4 runner-minutes (the Python gate alone,
+its four lanes on one runner) and 2.5 minutes of wait. Another C change routes the C and Python gates, about
+8 to 11 runner-minutes. A documentation-only change that no `tools/` module names routes none of them and
+adds nothing. The gates start together after `Classify change`, so a quick run holds at most three more of
+the account's 20 concurrent runners.
 
 A quick run is never green for landing. `CI required` does not run on it, and `tools/ci_required.py`
 fails any pull-request run whose substantive gates were suppressed, so the
