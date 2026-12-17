@@ -13943,25 +13943,34 @@ static void check_phone_setup_text(const char *dump) {
 /* #4869: exercise the same package decision the adapter makes, then draw it.
    A cached status detail normally takes precedence over the card's sentence. */
 static void test_package_actions_by_host(NkUi *ui) {
-    static const NkHostKind hosts[] = {NK_HOST_ANDROID, NK_HOST_WINDOWS, NK_HOST_LINUX};
+    static const struct {
+        NkHostKind host;
+        bool can_build;
+    } cases[] = {
+        {NK_HOST_ANDROID, false}, {NK_HOST_WINDOWS, true}, {NK_HOST_LINUX, true},
+        {NK_HOST_ANDROID, true} /* same device wording with local tools */
+    };
     static const char advice[] =
         "Use Build for Android in Nakagawa on a desktop or laptop, then copy the package to this phone.";
     static char dump[CASE_DUMP_CAP];
-    for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); ++i) {
-        const bool phone = hosts[i] == NK_HOST_ANDROID;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const bool phone = cases[i].host == NK_HOST_ANDROID;
+        const bool can_build = cases[i].can_build;
         PlayerUiTitle game = k_titles[1];
         PlayerUiTitleModel title = {0};
         PlayerUiWizardModel wizard = {0};
         PlayerUiDiscModel disc = {0};
         PlayerUiSettingsModel settings = {0};
-        title.host = wizard.host = disc.host = settings.host = hosts[i];
+        title.host = wizard.host = settings.host = cases[i].host;
+        title.build_unavailable = wizard.build_unavailable = disc.build_unavailable =
+            settings.build_unavailable = !can_build;
         title.logical_width = wizard.logical_width = disc.logical_width = settings.logical_width = 1280;
         title.logical_height = wizard.logical_height = disc.logical_height = settings.logical_height = 800;
         title.title = &game;
         game.library_status_detail = "Status: Not prepared";
-        player_ui_package_action(&game, title.host, NK_RUNTIME_PACKAGE_MISSING, false, false);
+        player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_MISSING, false, false);
         (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
-        if (phone) {
+        if (!can_build) {
             CHECK(game.primary_action == PLAYER_UI_PRIMARY_NONE && !game.primary_action_enabled &&
                       strcmp(game.primary_action_label, "BUILD PACKAGE") != 0,
                   "a missing Android package has no build action or label");
@@ -13971,12 +13980,20 @@ static void test_package_actions_by_host(NkUi *ui) {
             PlayerUiAction act = android_fonts_frame(ui, &title, NULL, PLAYER_UI_ID_TITLE_PRIMARY,
                                                       dump, sizeof(dump));
             CHECK(act.kind != PLAYER_UI_ACTION_PRIMARY, "Confirm cannot start a phone build");
+            player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_MISSING, true, false);
+            (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+            CHECK(dump_says(dump, "IMPORT AND PLAY") && !dump_says(dump, advice),
+                  "an import arriving on the open card clears the transfer note");
             game = k_titles[1];
-            player_ui_package_action(&game, title.host, NK_RUNTIME_PACKAGE_MISSING, false, false);
+            player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_MISSING, false, false);
             (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
             CHECK(dump_says(dump, advice), "a card without a diagnostic explains the transfer");
+            player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_MISSING, true, false);
+            (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+            CHECK(dump_says(dump, "IMPORT AND PLAY") && !dump_says(dump, advice),
+                  "an available import also replaces the default transfer sentence");
             game.library_status_detail = "Status: Not prepared";
-            player_ui_package_action(&game, title.host, NK_RUNTIME_PACKAGE_MISSING, true, false);
+            player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_MISSING, true, false);
             (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
             CHECK(game.primary_action == PLAYER_UI_PRIMARY_PLAY && game.primary_action_enabled &&
                       dump_says(dump, "IMPORT AND PLAY") && !dump_says(dump, advice),
@@ -13984,38 +14001,44 @@ static void test_package_actions_by_host(NkUi *ui) {
         } else {
             CHECK(game.primary_action == PLAYER_UI_PRIMARY_BUILD && game.primary_action_enabled &&
                       dump_says(dump, "BUILD PACKAGE") && dump_says(dump, "Status: Not prepared"),
-                  "desktop keeps Build and its status detail");
+                  "an available builder keeps Build and its status detail");
             game.library_status_detail = "";
             (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
             CHECK(dump_says(dump, "The package for this game is not ready yet."),
-                  "desktop keeps the missing package sentence");
+                  "an available builder keeps the missing package sentence");
         }
-        player_ui_package_action(&game, title.host, NK_RUNTIME_PACKAGE_STALE, false, false);
-        CHECK(game.primary_action == (phone ? PLAYER_UI_PRIMARY_NONE : PLAYER_UI_PRIMARY_BUILD) &&
-                  !strcmp(game.primary_action_label, phone ? "" : "REBUILD PACKAGE"),
-              "only a desktop can rebuild a stale package");
-        player_ui_package_action(&game, title.host, NK_RUNTIME_PACKAGE_INCOMPATIBLE, false, false);
-        CHECK(game.primary_action == (phone ? PLAYER_UI_PRIMARY_NONE : PLAYER_UI_PRIMARY_REBUILD) &&
-                  !strcmp(game.primary_action_label, phone ? "" : "REBUILD PACKAGE"),
-              "only a desktop can replace an incompatible package");
+        player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_STALE, false, false);
+        CHECK(game.primary_action == (can_build ? PLAYER_UI_PRIMARY_BUILD : PLAYER_UI_PRIMARY_NONE) &&
+                  !strcmp(game.primary_action_label, can_build ? "REBUILD PACKAGE" : ""),
+              "a stale package needs a builder to rebuild");
+        player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_INCOMPATIBLE, false, false);
+        CHECK(game.primary_action == (can_build ? PLAYER_UI_PRIMARY_REBUILD : PLAYER_UI_PRIMARY_NONE) &&
+                  !strcmp(game.primary_action_label, can_build ? "REBUILD PACKAGE" : ""),
+              "an incompatible package needs a builder to replace it");
 
         disc.kind = PLAYER_UI_DISC_SUPPORTED;
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_disc(ui, &disc);
         (void)end_frame(ui);
         (void)dump_frame(ui, dump, sizeof(dump));
-        CHECK(dump_says(dump, phone ? "On Nakagawa's list. Add it to your library."
+        CHECK(dump_says(dump, !can_build ? "On Nakagawa's list. Add it to your library."
               : "On Nakagawa's list. Add it to your library, then build it there to play."),
               "the disc card describes what this host can do");
-        if (phone) check_phone_setup_text(dump);
+        if (!can_build) check_phone_setup_text(dump);
 
+        if (phone && can_build) {
+            (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+            CHECK(dump_says(dump, "this device, and gets it ready to build and play.") &&
+                      !dump_says(dump, "this PC"),
+                  "a phone with tools can build and keeps the device wording");
+        }
         wizard.step = 3;
         wizard.recorded = wizard.supported = true;
         (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
-        CHECK(dump_says(dump, phone ? "On Nakagawa's list. Add it to your library."
+        CHECK(dump_says(dump, !can_build ? "On Nakagawa's list. Add it to your library."
               : "On Nakagawa's compatibility list. Add it to your library, then build it there to play."),
               "Verify gives the right advice for a recorded disc");
-        if (phone) check_phone_setup_text(dump);
+        if (!can_build) check_phone_setup_text(dump);
         wizard.extracting = wizard.converting_package = true;
         (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
         CHECK(dump_says(dump, phone
@@ -14026,18 +14049,18 @@ static void test_package_actions_by_host(NkUi *ui) {
         wizard.extracting = wizard.converting_package = false;
         wizard.step = 5;
         (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
-        CHECK(dump_says(dump, phone ? "\"Files copied\"" : "Files copied: build the package next") &&
-                  dump_says(dump, phone ? advice : "The game is saved to your library. Open it there "
-                                                  "and choose BUILD PACKAGE to make it playable."),
+        CHECK(dump_says(dump, !can_build ? "\"Files copied\"" : "Files copied: build the package next") &&
+                  dump_says(dump, !can_build ? advice : "The game is saved to your library. Open it there "
+                                                       "and choose BUILD PACKAGE to make it playable."),
               "the last setup step gives a usable next step");
-        if (phone) check_phone_setup_text(dump);
+        if (!can_build) check_phone_setup_text(dump);
 
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_settings(ui, &settings);
         (void)end_frame(ui);
         (void)dump_frame(ui, dump, sizeof(dump));
-        CHECK((strstr(dump, "BUILD TOOLS AND CACHE") != NULL) == !phone,
-              "only desktop Settings offers build tools");
+        CHECK((strstr(dump, "BUILD TOOLS AND CACHE") != NULL) == can_build,
+              "Settings offers build tools only with a builder");
     }
 }
 
@@ -14091,6 +14114,7 @@ static void test_host_words_on_android(void) {
         wizard.logical_width = 1280.0f;
         wizard.logical_height = 800.0f;
         wizard.host = NK_HOST_ANDROID;
+        wizard.build_unavailable = true;
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_wizard(ui, &wizard);
         (void)end_frame(ui);
@@ -14110,6 +14134,7 @@ static void test_host_words_on_android(void) {
                   "on Android the choose step only says to choose");
         }
         wizard.host = NK_HOST_WINDOWS;
+        wizard.build_unavailable = false;
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_wizard(ui, &wizard);
         (void)end_frame(ui);

@@ -16,6 +16,7 @@
 
 
 #include "player_state.h"
+#include "ui/player_ui_nk.h" /* title_page_can_build_here */
 #include "setup_staging.h"
 #include "../ui/nk_ui_text.h"
 #include "../rt/recomp.h"
@@ -9342,7 +9343,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                 const char *android_apk) {
     if (!app) return false;
     /* Also cover non-screen requests, including a queued build or a retry. */
-    if (nk_platform_host_kind() == NK_HOST_ANDROID) {
+    if (!title_page_can_build_here(nk_platform_host_kind())) {
         player_app_set_error(app, "PACKAGE_BUILD_REFUSED", NK_UI_STR(TITLE_PACKAGE_NOT_READY),
                              NK_UI_STR(SHARED_PACKAGE_TO_PHONE), NK_UI_STR(ERROR_BACK_TO_LIBRARY),
                              VIEW_LIBRARY);
@@ -13396,8 +13397,8 @@ const char *player_preflight_status_word_for_host(const PlayerPreflightCheck *ch
             case PREFLIGHT_MISSING: return "Not built yet";
             case PREFLIGHT_STALE:
             case PREFLIGHT_INCOMPATIBLE:
-                return host == NK_HOST_ANDROID ? NK_UI_STR(WIZARD_PACKAGE_OUTDATED_DEVICE)
-                                               : "Build again";
+                return title_page_can_build_here(host) ? "Build again"
+                                                       : NK_UI_STR(WIZARD_PACKAGE_OUTDATED_DEVICE);
             default: return "Not yet";
         }
     }
@@ -13458,18 +13459,18 @@ const char *player_preflight_plain_message_for_host(const PlayerPreflightCheck *
         switch (check->status) {
             case PREFLIGHT_OK: return "Built and ready to play.";
             case PREFLIGHT_MISSING:
-                return host == NK_HOST_ANDROID ? NK_UI_STR(SHARED_PACKAGE_TO_PHONE)
+                return !title_page_can_build_here(host) ? NK_UI_STR(SHARED_PACKAGE_TO_PHONE)
                     : "Not built yet. After you add the game, build it from the Library.";
             case PREFLIGHT_STALE:
             case PREFLIGHT_INCOMPATIBLE:
-                return host == NK_HOST_ANDROID ? NK_UI_STR(SHARED_PACKAGE_TO_PHONE)
+                return !title_page_can_build_here(host) ? NK_UI_STR(SHARED_PACKAGE_TO_PHONE)
                     : "Built by an older version of Nakagawa. Build it again from the Library.";
             default:
                 return "Nakagawa can't build this game yet.";
         }
     } else if (strcmp(check->code, "DATA_ROOT") == 0) {
         if (ok) return "The game's files are ready.";
-        return host == NK_HOST_ANDROID ? NK_UI_STR(WIZARD_DATA_CHECK_DEVICE)
+        return !title_page_can_build_here(host) ? NK_UI_STR(WIZARD_DATA_CHECK_DEVICE)
             : "Nakagawa checks the game's files again after you build it.";
     } else if (strcmp(check->code, "SYSTEM_FONTS") == 0) {
         if (ok) return "PSP system fonts found.";
@@ -16944,7 +16945,7 @@ bool player_app_outdated_scan_begin(PlayerApp *app, PlayerOutdatedScan *scan) {
     if (!app || !scan) return false;
     memset(scan, 0, sizeof(*scan));
     app->outdated.scan_requested = false;
-    if (nk_platform_host_kind() == NK_HOST_ANDROID) return false;
+    if (!title_page_can_build_here(nk_platform_host_kind())) return false;
     if (!player_outdated_package_root(app, scan->user_data_root, sizeof(scan->user_data_root))) {
         return false;
     }
@@ -16995,7 +16996,7 @@ void player_outdated_scan_run(PlayerOutdatedScan *scan) {
 
 bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game) {
     char root[NK_MAX_PATH];
-    if (!app || !game || nk_platform_host_kind() == NK_HOST_ANDROID ||
+    if (!app || !game || !title_page_can_build_here(nk_platform_host_kind()) ||
         !player_outdated_scan_game(game) ||
         !player_outdated_package_root(app, root, sizeof(root))) return false;
     if (!app->outdated.identity_known) {
@@ -17435,7 +17436,7 @@ bool player_app_rebuild_queue_save(const PlayerApp *app) {
 bool player_app_rebuild_queue_load(PlayerApp *app) {
     char path[MAX_PATH_LEN];
     char marker[MAX_PATH_LEN];
-    if (!app || nk_platform_host_kind() == NK_HOST_ANDROID ||
+    if (!app || !title_page_can_build_here(nk_platform_host_kind()) ||
         !player_app_rebuild_queue_path(app, path, sizeof(path))) return false;
     bool marked = player_app_rebuild_queue_paused_path(app, marker, sizeof(marker)) &&
                   nk_platform_file_exists(marker);

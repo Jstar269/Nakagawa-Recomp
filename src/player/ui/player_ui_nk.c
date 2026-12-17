@@ -1020,6 +1020,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
     char size[48];
     memset(&model, 0, sizeof(model));
     model.host = nk_platform_host_kind();
+    model.build_unavailable = !title_page_can_build_here(model.host);
     model.step = (int)app->wizard.step;
     model.logical_width = scale.logical_w;
     model.logical_height = scale.logical_h;
@@ -1122,7 +1123,8 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
     const PlayerPreflightCheck *blocking = player_preflight_blocking_check(preflight);
     PlayerUiDiscModel model;
     memset(&model, 0, sizeof(model));
-    model.host = nk_platform_host_kind();
+    const NkHostKind host = nk_platform_host_kind();
+    model.build_unavailable = !title_page_can_build_here(host);
     switch (app->active_view) {
         case VIEW_INSPECTING: model.kind = PLAYER_UI_DISC_CHECKING; break;
         case VIEW_SUPPORTED_TITLE: model.kind = PLAYER_UI_DISC_SUPPORTED; break;
@@ -1154,7 +1156,7 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
                                                   sizeof(player->disc_profile))) {
         model.profile_details = player->disc_profile;
         if (model.kind == PLAYER_UI_DISC_SUPPORTED) {
-            model.profile_note = player_ui_host_is_pc(model.host)
+            model.profile_note = player_ui_host_is_pc(host)
                 ? NK_UI_STR(ADAPTER_DISC_PROFILE_FALLBACK)
                 : NK_UI_STR(ADAPTER_DISC_PROFILE_FALLBACK_DEVICE);
         }
@@ -1534,6 +1536,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     PlayerUiSettingsModel model;
     memset(&model, 0, sizeof(model));
     model.host = nk_platform_host_kind();
+    model.build_unavailable = !title_page_can_build_here(model.host);
     switch (app->active_view) {
         case VIEW_ONLINE_SETTINGS: model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE; break;
         case VIEW_CHEAT_DB:
@@ -4394,7 +4397,7 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
 static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
                                                    const PlayerApp *app,
                                                    int index, bool on_title_page,
-                                                   PlayerUiTitle *out) {
+                                                   bool can_build, PlayerUiTitle *out) {
     const GameRecord *game;
     NkRuntimePackageStatus package_status;
     const char *reason;
@@ -4472,13 +4475,11 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     } else {
         out->package_state = PLAYER_UI_PACKAGE_MISSING;
     }
-    NkHostKind host = nk_platform_host_kind();
-    bool pc = player_ui_host_is_pc(host);
     bool android_import_ready = package_status == NK_RUNTIME_PACKAGE_MISSING &&
         !checking && !check_failed && !starting && !running &&
         on_title_page &&
         index == app->selected_game_index && player_app_android_package_available(app, game);
-    build_blocker = (!pc || package_ready || checking || check_failed || starting || running ||
+    build_blocker = (!can_build || package_ready || checking || check_failed || starting || running ||
                      android_import_ready)
         ? NULL : player_app_package_build_preflight_blocker(app, index);
     out->build_preflight_message = build_blocker
@@ -4493,7 +4494,8 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
        disc (#295). The title screen shows this only while the package still
        needs it. */
     out->input_note =
-        pc && !android_import_ready && game->executable_eboot_kind == NK_ISO_EXEC_PSP_ENCRYPTED &&
+        can_build && player_ui_host_is_pc(nk_platform_host_kind()) && !android_import_ready &&
+        game->executable_eboot_kind == NK_ISO_EXEC_PSP_ENCRYPTED &&
         game->executable_selection == NK_ISO_EXEC_SELECTION_NONE
             ? NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY)
             : "";
@@ -4518,7 +4520,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
        plays, and the cards say what a rebuild would do, that it is queued or
        running, or that its disc is missing. */
     PlayerRebuildCard rebuild;
-    bool older = pc && !starting && !running && player_app_rebuild_card(app, game, &rebuild);
+    bool older = can_build && !starting && !running && player_app_rebuild_card(app, game, &rebuild);
     out->rebuild_offered = false;
     if (older) {
         bool queued = !rebuild.rebuilding && rebuild.queue_place > 0;
@@ -4655,7 +4657,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     } else if (package_status == NK_RUNTIME_PACKAGE_STALE ||
                package_status == NK_RUNTIME_PACKAGE_MISSING ||
                package_status == NK_RUNTIME_PACKAGE_INCOMPATIBLE) {
-        player_ui_package_action(out, host, package_status, android_import_ready, build_blocker != NULL);
+        player_ui_package_action(out, can_build, package_status, android_import_ready, build_blocker != NULL);
         primary = out->primary_action;
         if (package_status == NK_RUNTIME_PACKAGE_INCOMPATIBLE) {
             (void)player_incompatible_reason_line(reason, player->status_text[index],
@@ -4683,8 +4685,9 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
 
 static void player_ui_fill_titles(PlayerUiNk *player, const PlayerApp *app,
                                   size_t count) {
+    const bool can_build = title_page_can_build_here(nk_platform_host_kind());
     for (size_t i = 0u; i < count; ++i) {
-        (void)player_ui_fill_title(player, app, (int)i, false, &player->titles[i]);
+        (void)player_ui_fill_title(player, app, (int)i, false, can_build, &player->titles[i]);
     }
 }
 
@@ -5667,16 +5670,20 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         } else {
             PlayerUiTitleModel model;
             const GameRecord *game = &app->games[index];
+            memset(&model, 0, sizeof(model));
+            model.host = nk_platform_host_kind();
+            const bool can_build = title_page_can_build_here(model.host);
+            model.build_unavailable = !can_build;
             /* The page plays this game's own startup clip (player_ui_snd0.h). */
             player->snd0_index = (size_t)index;
-            if (!app->launch_pending && !app->is_game_running &&
+            if (can_build && !app->launch_pending && !app->is_game_running &&
                 !player_app_cached_game_has_runtime(app, game) &&
                 !player_app_runtime_package_check_pending(app, game) &&
                 !player_app_runtime_package_check_failed(app, game)) {
                 (void)player_app_build_package_preflight(app, index, false);
             }
             /* The page shows this title alone, so only it is filled. */
-            (void)player_ui_fill_title(player, app, index, true, &player->titles[index]);
+            (void)player_ui_fill_title(player, app, index, true, can_build, &player->titles[index]);
             {
                 /* Only where a shortcut can be written (#4002): the host's answer is the one
                    the dialog would give (nk_steam_find_root). */
@@ -5688,8 +5695,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->titles[index].can_build_for_android =
                 player_app_can_build_for_android(app, index);
             player_ui_title_art(player, app, (size_t)index, true);
-            memset(&model, 0, sizeof(model));
-            model.host = nk_platform_host_kind();
             model.title = &player->titles[index];
             PlayerAndroidInboxNotice inbox_notice;
             if (player->inbox_check.checked_this_visit &&

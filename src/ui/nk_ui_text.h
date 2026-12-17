@@ -189,6 +189,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_WIZARD_WELCOME_TITLE "Set up your first game"
 #define NK_UI_EN_WIZARD_WELCOME_INTRO "This wizard checks a disc image of a PSP game you own, copies its files to " "this PC, and gets it ready to build and play."
 #define NK_UI_EN_WIZARD_WELCOME_INTRO_DEVICE "This wizard checks a disc image of a PSP game you own and copies its files to " "this device."
+#define NK_UI_EN_WIZARD_WELCOME_INTRO_DEVICE_BUILD "This wizard checks a disc image of a PSP game you own, copies its files to " "this device, and gets it ready to build and play."
 #define NK_UI_EN_WIZARD_REQUIREMENTS_HEADING "What you need"
 #define NK_UI_EN_WIZARD_DISC_REQUIREMENT "A disc image (.iso) of a PSP game you own"
 #define NK_UI_EN_WIZARD_GRAPHICS_REQUIREMENT "A PC with a recent graphics driver"
