@@ -93,11 +93,16 @@ These figures describe those runs only.
 **Playable.** Earlier tests covered full matches and Story Mode. Sound effects can drop out while the game
 loads. Ace targets 60 game updates a second and remains Experimental pending the timing checks.
 
-**Pending measurement (fill before the freeze lands):** Report frames per second on the named PC from first serve through three points in the v0.1.0 Authentic run (#1296).
+**Frame rate.** 30 FPS in a match on a quiet PC (Ryzen 9 5900X, RTX 3080, Windows 11), Authentic, from the first
+serve through three points: 99.5 % of frames on time. The few longer pauses come from the game itself, at the
+start of a match and at scene changes ([#1296](https://github.com/Jstar269/Nakagawa-Recomp/issues/1296)).
 
-**Pending measurement (fill before the freeze lands):** Report pass or fail for sound gaps during loading in the v0.1.0 audio run (#1296).
+**Sound during loading.** Not yet gap-free: one 32 ms gap in the load from a match back to the menus on that PC,
+none during boot, menu loads or match loads ([#1296](https://github.com/Jstar269/Nakagawa-Recomp/issues/1296)).
 
-**Pending measurement (fill before the freeze lands):** Give the v0.1.0 idle-PC Ace update rates for menus, title and matches, event timing and Experimental verdict (#1732).
+**Ace.** 60 FPS in a match on a quiet PC: the title, menus and matches run at 60 game updates a second, with
+99.3 % of match frames on time. Ace stays Experimental until the timing of game events at 60 is checked
+([#1732](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732)).
 
 **Pending measurement (fill before the freeze lands):** Give the v0.1.0 font comparison with the PPSSPP software renderer, labelled "PPSSPP-derived, not PSP-measured" (#1300).
 
