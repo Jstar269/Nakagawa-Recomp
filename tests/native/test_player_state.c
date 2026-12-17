@@ -32498,7 +32498,7 @@ int main(int argc, char **argv) {
             assert(strcmp(player_error_badge(&capp->last_error), "Install failed") == 0);
             assert(player_error_leads_with_message(&capp->last_error));
             assert(strcmp(capp->last_error.message, NK_UI_STR(PREREQ_FETCH_START_FAILED)) == 0);
-            assert(strstr(capp->last_error.message, "couldn't start the build tools download") != NULL);
+            assert(strstr(capp->last_error.message, "The build tools download couldn't start.") != NULL);
             assert(strstr(capp->last_error.message, "Retry download") != NULL);
             assert(strcmp(capp->last_error.recovery_action_label, "Retry download") == 0);
             /* A build that did not start keeps its own badge. */
