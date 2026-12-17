@@ -4873,12 +4873,14 @@ void player_app_discord_shutdown(PlayerApp *app) {
 void player_app_toggle_share_system_libraries(PlayerApp *app) {
     if (!app) return;
     app->settings.share_system_libraries = !app->settings.share_system_libraries;
+    app->settings_result[0] = '\0';
     maybe_persist_settings(app);
 }
 
 void player_app_cycle_build_speed(PlayerApp *app) {
     if (!app) return;
     app->settings.build_speed = package_build_speed_next(app->settings.build_speed);
+    app->settings_result[0] = '\0';
     player_dev_log_add(app, "settings", "build speed %s",
                        package_build_speed_key(app->settings.build_speed));
     maybe_persist_settings(app);
@@ -5858,6 +5860,12 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (view != VIEW_ACE_SETTINGS) app->enhanced_page_disc[0] = '\0';
     if (view != VIEW_PSP_FONTS) app->fonts_page_from_title = false;
     if (view == VIEW_BUILD_CACHE) player_app_request_storage_sizes(app, true, true);
+    /* What an action on Build tools and cache reported is for that page and shown once: it goes
+       when the player leaves. The removal card hands its result to the page it returns to. */
+    if (view != VIEW_BUILD_CACHE ||
+        (app->active_view != VIEW_BUILD_CACHE && app->active_view != VIEW_CONFIRM_REMOVE_TOOLS)) {
+        app->settings_result[0] = '\0';
+    }
     app->active_view = view;
 }
 
@@ -10116,7 +10124,7 @@ void player_app_remove_prerequisites(PlayerApp *app) {
     }
     char data_root[NK_MAX_PATH];
     char code[48];
-    char message[sizeof(app->settings_notice)];
+    char message[sizeof(app->settings_result)];
     if (!player_app_data_root(app, data_root, sizeof(data_root))) {
         snprintf(code, sizeof(code), "DATA_DIR_UNAVAILABLE");
         snprintf(message, sizeof(message), "%s. No files were removed.",
@@ -10126,16 +10134,13 @@ void player_app_remove_prerequisites(PlayerApp *app) {
         for (size_t i = 0; i < app->prerequisites.items.count; i++)
             app->prerequisites.items.items[i].installed = false;
         app->prerequisites.item_count = 0;
-        if (message[0]) {
-            snprintf(app->settings_notice, sizeof(app->settings_notice), "%s", message);
-            app->prerequisites.phase = PLAYER_PREREQ_IDLE;
-            player_app_set_view(app, VIEW_BUILD_CACHE);
-            return;
-        }
         app->prerequisites.phase = PLAYER_PREREQ_IDLE;
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
-                 "The downloaded build tools were removed.");
-        player_app_set_view(app, VIEW_SETTINGS);
+        /* Either way the page the player lands on says what happened: Build tools and cache,
+           where they asked (#4762). */
+        snprintf(app->settings_result, sizeof(app->settings_result), "%s",
+                 message[0] ? message
+                            : "Build tools removed. The next build asks before downloading them again.");
+        player_app_set_view(app, VIEW_BUILD_CACHE);
         return;
     }
     player_app_set_error(app, code[0] ? code : "TOOLS_REMOVE_FAILED",
@@ -12764,20 +12769,21 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
 
 void player_app_clear_shared_library_cache(PlayerApp *app) {
     if (!app) return;
+    app->settings_result[0] = '\0';
     if (app->build_session.is_building) {
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
+        snprintf(app->settings_result, sizeof(app->settings_result),
                  "A package is building. Clear the shared library cache when it finishes.");
         return;
     }
     char data_root[NK_MAX_PATH];
     char code[48];
     if (!player_app_data_root(app, data_root, sizeof(data_root))) {
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
+        snprintf(app->settings_result, sizeof(app->settings_result),
                  "The app-data folder is unavailable. Nothing was removed.");
     } else if (package_builder_clear_shared_library_cache(data_root, code, sizeof(code),
-                                                          app->settings_notice,
-                                                          sizeof(app->settings_notice))) {
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
+                                                          app->settings_result,
+                                                          sizeof(app->settings_result))) {
+        snprintf(app->settings_result, sizeof(app->settings_result),
                  "Shared library cache cleared. The next build compiles its libraries again.");
     }
     /* A failed removal may have cleared part of the folder. */
@@ -12818,15 +12824,16 @@ void player_app_refresh_cover_art_cache(PlayerApp *app) {
     char data_root[NK_MAX_PATH];
     char code[48];
     if (!app) return;
+    app->settings_result[0] = '\0';
     if (!nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root))) {
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
+        snprintf(app->settings_result, sizeof(app->settings_result),
                  "The app-data folder is unavailable. No cover art was removed.");
         return;
     }
     /* A failed removal may have cleared part of the folder. */
     player_app_request_storage_sizes(app, false, true);
     if (!nk_cover_art_clear_cache(data_root, code, sizeof(code),
-                                  app->settings_notice, sizeof(app->settings_notice))) {
+                                  app->settings_result, sizeof(app->settings_result))) {
         return;
     }
     memset(app->cover_art_state, 0, sizeof(app->cover_art_state));
@@ -12834,7 +12841,7 @@ void player_app_refresh_cover_art_cache(PlayerApp *app) {
     app->cover_art_generation++;
     nk_cover_art_format_size(0u, app->cover_art_cache_size_label,
                              sizeof(app->cover_art_cache_size_label));
-    snprintf(app->settings_notice, sizeof(app->settings_notice), "%s",
+    snprintf(app->settings_result, sizeof(app->settings_result), "%s",
              app->settings.download_cover_art
                  ? "Cover art cache cleared. Covers for every verified disc download again now."
                  : "Cover art cache cleared.");
