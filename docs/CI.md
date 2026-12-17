@@ -230,8 +230,15 @@ before that reached it only through the gates that needed it. Each merged job's 
 covers its parts: hygiene 35 (15 + 10 + 10), public export 30 (15 + 15) while it held the
 fixture steps, 15 each for it and `guest_fixtures` now, each Windows group 25 per part plus the own
 limit of each step in it (smoke-ladder-fuzz 75, player 25, homebrew 75 with the homebrew import
-routes' 15 and the release prerequisites route's 35, routes 35 with 10 more minutes for the native core suite (#4694), cosim 25, selftests 45 with the Windows-only Python tests' 20), and each Python shard 60, twice the former 30 because it
+routes' 15 and the release prerequisites route's 35, routes 25, cosim 25, selftests 45 with the Windows-only Python tests' 20), and each Python shard 60, twice the former 30 because it
 does about twice the work.
+
+Since #4694 six limits hold more than that, each about twice the slowest successful run among the 60
+newest `CI` runs on 2026-12-16, because a slow hosted runner cancelled the Windows `routes` group at its
+limit in 7 of 17 runs (its native core suite took 13 to 22 minutes): Windows `routes` 50 (slowest
+successful run 22.9 minutes), `cosim` 35 (16.0) and `player` 30 (13.6), `native_tools` 60 (29.1), `linux_gcc16` 35
+(15.2), `linux_arm64` 35 (15.4) and `c_coverage` 105 (51.7, one run). A limit still ends a hung job;
+`tools/test_public_ci_wiring.py` pins the Windows groups' numbers.
 
 The trade-offs: a step that fails stops the later steps of its own job, so a pull request that
 fails, for example, the Windows smoke part does not learn about its ladder part in the same run
@@ -2776,7 +2783,7 @@ developer runs locally, without private inputs:
   validates the guest ProgramImage, generates a public AOT package, launches it
   through the headless production runtime, and checks all seven named
   guest-service cases for each manifest. It runs in the `routes` part, in the
-  `routes` group (35 minutes) of the `windows_runtime` job, and took about 123 seconds locally for both package
+  `routes` group (50 minutes) of the `windows_runtime` job, and took about 123 seconds locally for both package
   builds and runtime launches. The guest bytes are built from the fixture's own
   `main.c` and `Makefile` by the profile-zero steps of the `guest_fixtures` job (pinned PSPDEV, checked
   against the committed `tests/fixtures/profile_zero/prebuilt/SHA256SUMS`) and downloaded

@@ -1346,18 +1346,19 @@ _WINDOWS_GROUPS = {
 
 #: Each group's time limit (docs/CI.md, "Jobs per run"): 25 minutes per part, plus the own
 #: limit of every step in its parts: the homebrew import routes' 15 (#2143), the release
-#: prerequisites route's 35 (#3458) and the Windows-only Python tests' 20. The `routes` group
-#: has 10 more minutes (#4694) for the native core suite, which no single step limit covers.
+#: prerequisites route's 35 (#3458) and the Windows-only Python tests' 20. The `player`,
+#: `routes` and `cosim` groups hold more (#4694, `_WINDOWS_GROUP_EXTRA_LIMIT`).
 _WINDOWS_GROUP_TIMEOUTS = {
     "smoke-ladder-fuzz": 75,
-    "player": 25,
+    "player": 30,
     "homebrew": 75,
-    "routes": 35,
-    "cosim": 25,
+    "routes": 50,
+    "cosim": 35,
     "selftests": 45,
 }
-#: Minutes a group's limit holds beyond its parts' 25 and their steps' own limits (#4694).
-_WINDOWS_GROUP_EXTRA_LIMIT = {"routes": 10}
+#: Minutes a group's limit holds beyond its parts' 25 and their steps' own limits (#4694): about
+#: twice the group's slowest successful hosted run, so a slow runner does not cancel it.
+_WINDOWS_GROUP_EXTRA_LIMIT = {"player": 5, "routes": 25, "cosim": 10}
 
 #: Every step each Windows part runs, in the workflow's order (#3166). A step outside
 #: _WINDOWS_EVERY_PART and _WINDOWS_MAIN_SAVE runs in exactly the one part listed here.
@@ -1486,7 +1487,7 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         self.assertNotIn("matrix.part}", text)
         # A group's limit is the sum of its parts' former 25-minute limits, plus the own
         # limit of each step added to one of its parts since (#2143), plus the pinned extra
-        # of a group whose long step has no limit of its own (`routes`, #4694).
+        # of a group a slow hosted runner cancelled or came close to (#4694).
         self.assertIn("    timeout-minutes: ${{ matrix.timeout }}", text)
         step_limits: dict[str, int] = {}
         for name, step in self.steps.items():

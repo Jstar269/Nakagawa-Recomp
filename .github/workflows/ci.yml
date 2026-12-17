@@ -662,7 +662,7 @@ jobs:
     if: >-
       ${{ always() && needs.classify.result == 'success' &&
           needs.classify.outputs.tier == 'light' }}
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -948,7 +948,7 @@ jobs:
       fail-fast: false
       matrix:
         part: [core, translation, gpu, player, routes]
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1959,7 +1959,7 @@ jobs:
       ${{ always() && needs.classify.result == 'success' &&
           needs.classify.outputs.allow_substantive == 'true' &&
           needs.classify.outputs.run_native == 'true' }}
-    timeout-minutes: 25
+    timeout-minutes: 35
     # As linux_gcc16: the display smoke's build identity, which git cannot give as root here.
     env:
       SR_SOURCE_COMMIT: ${{ github.sha }}
@@ -2030,7 +2030,7 @@ jobs:
           needs.classify.outputs.allow_substantive == 'true' &&
           needs.classify.outputs.run_native == 'true' &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-    timeout-minutes: 60
+    timeout-minutes: 105
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2959,9 +2959,11 @@ jobs:
     # than routes, at 13.9, so that no group became the run's longest job), and the
     # release prerequisites route's 35 (#3458), so 75;
     # selftests has the Windows-only Python tests' 20 minutes, so 45; smoke-ladder-fuzz
-    # has three parts, so 75; routes has 10 more minutes for the native core suite,
-    # which grew to 13-22 minutes and left the group's other steps about 5.3, so 35
-    # (#4694).
+    # has three parts, so 75. Three groups hold more than that sum (#4694), because
+    # a slow hosted runner cancelled routes at its limit (the native core suite takes
+    # 13 to 22 minutes there) and the slowest passes of player and cosim (13.6 and 16.0)
+    # were closer to their limits than to half of them: each limit is now about
+    # twice its group's slowest successful run, routes 50, cosim 35, player 30.
     strategy:
       fail-fast: false
       matrix:
@@ -2971,16 +2973,16 @@ jobs:
             timeout: 75
           - group: player
             parts: [player]
-            timeout: 25
+            timeout: 30
           - group: homebrew
             parts: [homebrew]
             timeout: 75
           - group: routes
             parts: [routes]
-            timeout: 35
+            timeout: 50
           - group: cosim
             parts: [cosim]
-            timeout: 25
+            timeout: 35
           - group: selftests
             parts: [selftests]
             timeout: 45
