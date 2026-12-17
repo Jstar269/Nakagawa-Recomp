@@ -6993,7 +6993,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertFalse(removal["downloaded_tool_marker_exists"])
         self.assertRegex(str(removal["stdout"]),
                          r"\[PLAYER_UI_TEST\] next_ui_cover_cache size=[^|\n]*\|notice=The "
-                         r"downloaded build tools were removed\.\r?\n")
+                         r"downloaded build tools were removed\.\|shared=")
 
         kept = self.next_ui_run(
             "settings",
@@ -7028,8 +7028,8 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.next_ui_run(
             "build-cache", ("WAIT_MS=400", "KEY_TAB", "KEY_TAB", "KEY_RETURN", "WAIT_MS=400",
                             "KEY_TAB", "KEY_RETURN", "WAIT_VIEW=confirm_remove_tools,5000",
-                            "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=settings,5000",
-                            "KEY_RETURN", "WAIT_VIEW=build_cache,5000", "WAIT_MS=400"),
+                            "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
+                            "WAIT_MS=400"),
             shared_cache={"one/a": bytes(1024), "two/b": bytes(1025)},
             downloaded_tool_payload=True, cover_cache={"cover.png": bytes(4096)})
         sizes = re.findall(r"next_ui_build_cache shared=([^|]+)\|tools=([^|]+)\|covers=([^\n]+)",
