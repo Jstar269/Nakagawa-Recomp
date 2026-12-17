@@ -2786,6 +2786,47 @@ static int sdl3vk_touch_controls_selftest(void) {
     sdl3vk_set_text_claim(1);
     seen = mbtn_test_sample(&lx, &ly);
     TOUCH_CHECK((seen & cross) == 0, "the on-screen keyboard opening left Cross held (0x%x)", seen);
+    /* Synthetic accepted frames. In the wide upload the 480 columns start at
+     * column 80. The blit starts at (100, 48), at twice the upload size. */
+    {
+        Sdl3VkKeyEvent keys[4];
+        s_keyboard.hits = (OskHitMap){ .field = 42, .cell = { [10] = {22, 84, 62, 108},
+                                                 [64] = {374, 224, 458, 248} } };
+        s_keyboard.width = 1480;
+        s_keyboard.height = 640;
+        s_keyboard.generation = s_swapchain_gen;
+        s_keyboard.upload_width = 640;
+        s_keyboard.plan = (Sdl3VkPresentPlan){ .x = 100, .y = 48, .w = 1280, .h = 544 };
+        /* The background event above lost the surface. The simulated new
+         * picture becomes tappable only after its replacement is available. */
+        TOUCH_CHECK(keyboard_cell_at(305.f / 1480, 217.f / 640) == -1,
+                    "a lost surface took a tap");
+        s_surface_lost = 0;
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 21, 305.f / 1480, 217.f / 640);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 21, 1020.f / 1480, 500.f / 640);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 21, 1020.f / 1480, 500.f / 640);
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 22, 1175.f / 1480, 543.f / 640);
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 23, 303.f / 1480, 217.f / 640);
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, SDL_MOUSE_TOUCHID, 24, 305.f / 1480, 217.f / 640);
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, SDL_PEN_TOUCHID, 25, 305.f / 1480, 217.f / 640);
+        (void)mbtn_test_sample(&lx, &ly);
+        s_keyboard.hits.field = 43; /* a new frame before GUI delivery */
+        TOUCH_CHECK(sdl3vk_take_key_events(keys, 4) == 2 && keys[0].field == 42 && keys[1].field == 42 &&
+                    keys[0].key == SDL3VK_KEY_CELL && keys[0].codepoint == 10 &&
+                    keys[1].key == SDL3VK_KEY_CELL && keys[1].codepoint == 64,
+                    "wide keyboard: expected just A and OK");
+        s_keyboard.upload_width = 0;
+        s_keyboard.width = 960;
+        s_keyboard.height = 544;
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 26, 42.f / 960, 96.f / 544);
+        (void)mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(sdl3vk_take_key_events(keys, 4) == 1 && keys[0].codepoint == 10,
+                    "window-resolution cap was scaled a second time");
+        s_keyboard.generation++;
+        TOUCH_CHECK(keyboard_cell_at(42.f / 960, 96.f / 544) == -1, "stale swapchain took a tap");
+        sdl3vk_set_text_area_rows(0, 0);
+        TOUCH_CHECK(!s_keyboard.width, "the dialog retained the last keyboard");
+    }
     touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 11, circle_x, circle_y);
     seen = mbtn_test_sample(&lx, &ly);
     seen |= mbtn_test_sample(&lx, &ly);
@@ -4673,9 +4714,22 @@ static VkResult pace_test_acquire(VkDevice dev, VkSwapchainKHR swap, uint64_t ti
     return vkAcquireNextImageKHR(dev, swap, timeout, sem, fence, idx);
 }
 
+/* Substitute a picture without keys for an upload and a wide software
+ * keyboard on its held VBLANK. Only the latter has a live key map. */
+static VkImage s_keyboard_test_picture;
+static void *keyboard_test_show(void *cmd, void *src, int *w, int *h, const OskHitMap **keyboard) {
+    static const OskHitMap held = { .field = 42, .cell = { [10] = {22, 84, 62, 108} } };
+    (void)cmd;
+    *keyboard = src ? NULL : &held;
+    *w = 640;
+    *h = PSP_H;
+    return (void *)s_keyboard_test_picture;
+}
+
 /* A show pass that only counts its calls. */
 static int s_pace_test_pass_calls;
-static void *pace_test_show_pass(void *cmd, void *src, int *w, int *h) {
+static void *pace_test_show_pass(void *cmd, void *src, int *w, int *h, const struct OskHitMap **keyboard) {
+    (void)keyboard;
     (void)cmd; (void)src; (void)w; (void)h;
     s_pace_test_pass_calls++;
     return NULL;
@@ -5500,6 +5554,22 @@ static int sdl3vk_capture_selftest_body(void) {
         ok = 0;
     }
     remove("selftest_cpu.ppm");
+
+    /* Publish the CPU caps through a real present, then replace the keyboard
+     * with an ordinary picture while the text claim is still held. */
+    {
+        OskHitMap hits = { .cell = { [10] = {22, 84, 62, 108} } };
+        sdl3vk_set_text_area_rows(224, PSP_H);
+        sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+        if (sdl3vk_present_keyboard(px, PSP_W, &hits) != 1 || !s_keyboard.width ||
+            s_keyboard.upload_width != PSP_W || s_keyboard.hits.cell[10][0] != 22 ||
+            sdl3vk_present_rgba(px) != 1 || s_keyboard.hits.cell[10][0] != 0) {
+            fprintf(stderr, "cpu: keyboard bounds did not follow the presented picture\n");
+            ok = 0;
+        }
+        sdl3vk_set_text_area_rows(0, 0);
+        sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+    }
 
     /* ---- the F3 HUD composes over the picture (#314, LIVE_FRAME_OVERLAY) ---------------
      * The performance HUD, and in developer mode the profile HUD, are copied into a rectangle
@@ -6524,6 +6594,27 @@ static int sdl3vk_capture_selftest_body(void) {
             fprintf(stderr, "scaled: PPM bytes wrong (pitch or truncation)\n"); ok = 0;
         }
         remove("selftest_scaled.ppm");
+        /* The returned picture determines both the caps and the width
+         * used to undo the wings, even on a present without an upload. */
+        {
+            const OskHitMap upload = { .field = 41, .cell = { [10] = {12, 84, 52, 108} } };
+            const Sdl3VkShowPass saved = s_show_pass;
+            s_keyboard_test_picture = big.img;
+            sdl3vk_set_show_pass(keyboard_test_show);
+            sdl3vk_set_text_area_rows(224, PSP_H);
+            sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+            if (sdl3vk_present_keyboard(px, PSP_W, &upload) != 1 || s_keyboard.hits.field ||
+                s_keyboard.upload_width || sdl3vk_present_held() != 1 || !s_keyboard.width ||
+                s_keyboard.upload_width != 640 || s_keyboard.hits.field != 42 ||
+                osk_hit_cell(&s_keyboard.hits, 22, 84) != 10) {
+                fprintf(stderr, "scaled: keys did not follow the replacement image\n");
+                ok = 0;
+            }
+            sdl3vk_set_text_area_rows(0, 0);
+            sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+            sdl3vk_set_show_pass(saved);
+            s_keyboard_test_picture = VK_NULL_HANDLE;
+        }
         /* A region no image can have is refused before anything is recorded: an armed capture
          * fails, nothing reaches the validation layer, and the next present is shown. */
         {
@@ -6822,10 +6913,18 @@ static int sdl3vk_capture_selftest_body(void) {
     {
         /* Test 1: VK_SUBOPTIMAL_KHR (enqueued rebuild) */
         uint64_t sc0 = sdl3vk_swapchain_generation();
+        OskHitMap caps = { .cell = { [10] = {22, 84, 62, 108} } };
+        sdl3vk_set_text_area_rows(224, PSP_H);
+        sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
         sdl3vk_present_fault_inject(VK_SUBOPTIMAL_KHR);
-        if (sdl3vk_present_rgba(px) != 1) {
+        if (sdl3vk_present_keyboard(px, PSP_W, &caps) != 1) {
             fprintf(stderr, "present fault SUBOPTIMAL: expected present success (1)\n"); ok = 0;
         }
+        if (s_keyboard.width) {
+            fprintf(stderr, "present fault SUBOPTIMAL: old keyboard survived rebuild\n"); ok = 0;
+        }
+        sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+        sdl3vk_set_text_area_rows(0, 0);
         if (sdl3vk_swapchain_generation() <= sc0) {
             fprintf(stderr, "present fault SUBOPTIMAL: expected swapchain rebuild\n"); ok = 0;
         }

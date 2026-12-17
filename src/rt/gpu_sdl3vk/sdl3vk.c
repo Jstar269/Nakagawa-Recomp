@@ -24,6 +24,7 @@
 #define SR_PERF_HUD_CLIENT 1   /* request the timing HUD declarations even in a standalone compile */
 #include "../ace.h"   /* Ace Mode: texture filtering asks for samplerAnisotropy */
 #include "sdl3vk.h"
+#include "../osk_overlay.h"
 #include "nk_platform.h"
 #include "../../core/nk_display_size.h"
 #include "../../core/nk_shared_helpers.h"
@@ -2444,6 +2445,30 @@ static uint32_t s_button_pulse;
  * from s_button_pulse, which the guest's sample consumes, so both see every press. */
 static uint32_t s_pad_pulse;
 static int      s_text_claim;
+
+/* Input is polled before the next present. Only publish caps from a frame the
+ * presentation engine accepted. Ace paints in window pixels, the software
+ * keyboard in the centre of the uploaded picture, before scaling or wings. */
+static struct {
+    OskHitMap hits;
+    Sdl3VkPresentPlan plan;
+    int width, height, upload_width;
+    uint64_t generation;
+} s_keyboard;
+
+static int keyboard_cell_at(float x, float y) {
+    if (!s_keyboard.width || s_keyboard.generation != s_swapchain_gen ||
+        s_surface_lost || s_swapchain_resize_pending || !(x >= 0 && x < 1 && y >= 0 && y < 1)) return -1;
+    double px = (double)x * s_keyboard.width;
+    double py = (double)y * s_keyboard.height;
+    if (s_keyboard.upload_width) {
+        const Sdl3VkPresentPlan *p = &s_keyboard.plan;
+        if (p->w <= 0 || p->h <= 0) return -1;
+        px = (px - p->x) * s_keyboard.upload_width / p->w - (s_keyboard.upload_width - PSP_W) / 2;
+        py = (py - p->y) * PSP_H / p->h;
+    }
+    return osk_hit_cell(&s_keyboard.hits, px, py);
+}
 static bool     s_text_composing;
 /* Keyboard keys the on-screen keyboard has (sdl3vk.h, text entry): every key held while it
  * is open, and once it closes each key still held, until that key is let go or pressed anew.
@@ -2482,6 +2507,7 @@ static void key_queue_push(int key, uint32_t codepoint) {
     int tail = (s_key_head + s_key_count) % KEY_QUEUE_CAP;
     s_key_queue[tail].key = key;
     s_key_queue[tail].codepoint = codepoint;
+    s_key_queue[tail].field = key == SDL3VK_KEY_CELL ? s_keyboard.hits.field : 0;
     s_key_count++;
 }
 
@@ -3061,6 +3087,7 @@ static void poll_input_on_this_stack(void *arg) {
          * once the app returns to the foreground. */
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
         case SDL_EVENT_DID_ENTER_BACKGROUND:
+            s_keyboard.width = 0;
             nk_touch_controls_init(&s_touch);
             if (!s_app_background) pause_request_latch(SDL3VK_PAUSE_REQUEST_BACKGROUND);
             s_app_background = 1;
@@ -3098,6 +3125,7 @@ static void poll_input_on_this_stack(void *arg) {
             }
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
+            s_keyboard.width = 0;
             aim_reset();
             nk_touch_controls_init(&s_touch);
             s_mouse_held = 0;
@@ -3211,7 +3239,13 @@ static void poll_input_on_this_stack(void *arg) {
         case SDL_EVENT_FINGER_MOTION:
         case SDL_EVENT_FINGER_UP:
         case SDL_EVENT_FINGER_CANCELED:
-            if (sdl3vk_touch_routed()) touch_route(&ev.tfinger);
+            if (ev.type == SDL_EVENT_FINGER_DOWN && s_text_claim) {
+                if (ev.tfinger.touchID != SDL_MOUSE_TOUCHID && ev.tfinger.touchID != SDL_PEN_TOUCHID &&
+                    !padscript_active()) {
+                    int cell = keyboard_cell_at(ev.tfinger.x, ev.tfinger.y);
+                    if (cell >= 0) key_queue_push(SDL3VK_KEY_CELL, (uint32_t)cell);
+                }
+            } else if (sdl3vk_touch_routed()) touch_route(&ev.tfinger);
             break;
         default: break;
         }
@@ -3499,6 +3533,7 @@ int sdl3vk_text_area_rect(const Sdl3VkPresentPlan *plan, float pixels_per_point,
 }
 
 void sdl3vk_set_text_area_rows(int y0, int y1) {
+    if (y1 <= y0) s_keyboard.width = 0;
     s_text_area_y0 = y0;
     s_text_area_y1 = y1;
 }
@@ -3559,6 +3594,7 @@ void sdl3vk_set_text_claim(int mode) {
     if (mode == s_text_claim) return;
     const int was_on = s_text_claim != SDL3VK_TEXT_NONE;
     int on = mode != SDL3VK_TEXT_NONE;
+    s_keyboard.width = 0;
     s_text_claim = mode;
     osk_key_reset();
     if (on == was_on) return;     /* a dialog handing over to the keyboard keeps the claim */
@@ -4400,7 +4436,9 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
     return 1;
 }
 
-static int present_common(VkImage src, int srcw, int srch, const uint32_t *upload) {
+static int present_common(VkImage src, int srcw, int srch, const uint32_t *upload,
+                          const OskHitMap *cpu_keyboard) {
+    static OskHitMap ace_keyboard;
     const int movie = s_present_movie;   /* for this present only, whatever happens to it */
     s_present_movie = 0;
     if (s_renderer_terminal) {
@@ -4553,7 +4591,8 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         int showw = srcw, showh = srch;
         if (s_show_pass) {
             pass_ran = 1;
-            VkImage alt = (VkImage)s_show_pass((void *)cmd, (void *)src, &showw, &showh);
+            VkImage alt = (VkImage)s_show_pass((void *)cmd, (void *)src, &showw, &showh,
+                                               &cpu_keyboard);
             if (alt) show = alt;
             else { showw = srcw; showh = srch; }
         }
@@ -4649,6 +4688,9 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         if (hud_on && f->hud_staging_map) {
             hud_drawn = draw_hud_overlay(cmd, f, s_swap_img[idx], dw, dh, 1, slowed, slow_rate);
         }
+        const uint64_t drawn_generation = s_swapchain_gen;
+        OskHitMap *ace_hits = s_text_claim && !cpu_keyboard ? &ace_keyboard : NULL;
+        if (ace_hits) memset(ace_hits, 0, sizeof *ace_hits);
         if (s_ui_pass) {
             Sdl3VkUiPass ui;
             ui.cmd = (void *)cmd;
@@ -4663,6 +4705,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             ui.swapchain_gen = s_swapchain_gen;
             ui.logic_slowed = slowed && !hud_drawn;
             ui.logic_rate = slow_rate;
+            ui.keyboard_hits = ace_hits;
             ui_ran = 1;
             slowed_shown = s_ui_pass(&ui) && ui.logic_slowed;
         }
@@ -4835,6 +4878,17 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         }
 
         if (!presented) { why = disp_why; goto fail; }
+        if (s_text_claim && s_text_area_y1 > s_text_area_y0 &&
+            drawn_generation == s_swapchain_gen && s_swap && !s_surface_lost) {
+            s_keyboard.hits = cpu_keyboard ? *cpu_keyboard : ace_keyboard;
+            s_keyboard.plan = plan;
+            s_keyboard.width = dw;
+            s_keyboard.height = dh;
+            s_keyboard.upload_width = cpu_keyboard ? showw : 0;
+            s_keyboard.generation = drawn_generation;
+        } else {
+            s_keyboard.width = 0;
+        }
 
         s_frame_cursor = (s_frame_cursor + 1) % PRESENT_FRAMES;
         break;
@@ -4907,20 +4961,28 @@ fail_quit:
 
 int sdl3vk_present_rgba(const uint32_t *px) {
     uint64_t started = sr_perf_now_ns();
-    int result = present_common(VK_NULL_HANDLE, PSP_W, PSP_H, px);
+    int result = present_common(VK_NULL_HANDLE, PSP_W, PSP_H, px, NULL);
     if (started) sr_perf_present_done(started, result);
     return result;
 }
 
-int sdl3vk_present_rgba_ex(const uint32_t *px, int w, int h) {
+static int present_upload(const uint32_t *px, int w, int h, const OskHitMap *keyboard) {
     if (!px || w < PSP_W || w > SDL3VK_UPLOAD_MAX_W || h != PSP_H) {
         sr_capture_fail("present_rgba_ex: unsupported picture size");
         return -1;
     }
     uint64_t started = sr_perf_now_ns();
-    int result = present_common(VK_NULL_HANDLE, w, h, px);
+    int result = present_common(VK_NULL_HANDLE, w, h, px, keyboard);
     if (started) sr_perf_present_done(started, result);
     return result;
+}
+
+int sdl3vk_present_rgba_ex(const uint32_t *px, int w, int h) {
+    return present_upload(px, w, h, NULL);
+}
+
+int sdl3vk_present_keyboard(const uint32_t *px, int w, const OskHitMap *hits) {
+    return present_upload(px, w, PSP_H, hits);
 }
 
 int sdl3vk_window_pixel_size(int *w, int *h) {
@@ -4939,7 +5001,7 @@ int sdl3vk_window_pixel_size(int *w, int *h) {
 int sdl3vk_present_image(void *vk_image) {
     /* 512x272 GE target: only the visible 480x272 region is shown */
     uint64_t started = sr_perf_now_ns();
-    int result = present_common((VkImage)vk_image, PSP_W, PSP_H, NULL);
+    int result = present_common((VkImage)vk_image, PSP_W, PSP_H, NULL, NULL);
     if (started) sr_perf_present_done(started, result);
     return result;
 }
@@ -4954,7 +5016,7 @@ int sdl3vk_present_image_ex(void *vk_image, int srcw, int srch) {
         return -1;
     }
     uint64_t started = sr_perf_now_ns();
-    int result = present_common((VkImage)vk_image, srcw, srch, NULL);
+    int result = present_common((VkImage)vk_image, srcw, srch, NULL, NULL);
     if (started) sr_perf_present_done(started, result);
     return result;
 }
@@ -4962,7 +5024,7 @@ int sdl3vk_present_image_ex(void *vk_image, int srcw, int srch) {
 int sdl3vk_present_held(void) {
     if (!s_show_pass) return 0;
     uint64_t started = sr_perf_now_ns();
-    int result = present_common(VK_NULL_HANDLE, PSP_W, PSP_H, NULL);
+    int result = present_common(VK_NULL_HANDLE, PSP_W, PSP_H, NULL, NULL);
     if (started) sr_perf_present_done(started, result);
     return result;
 }
