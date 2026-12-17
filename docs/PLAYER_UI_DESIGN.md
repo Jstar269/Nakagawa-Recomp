@@ -34,9 +34,8 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
   (`docs/COMPATIBILITY.md`), never from layout code.
 - **Bring your own game.** No game data, art, music or fonts ship with the player; placeholders say where the
   user's own disc art will appear.
-- **Say it once, where the user decides.** The privacy promise ("Your games stay on this PC. Nakagawa only
-  goes online when you say yes, and it tells you first what it will send or download.")
-  appears on the setup wizard's Welcome step and on About, and nowhere else: not in prompt-bar corners, not on the
+- **Say it once, where the user decides.** The privacy promise ("Your games stay on this PC. Offline by default.")
+  appears on the setup wizard's Welcome step and nowhere else: not in prompt-bar corners, not on the
   Add card, not in page footers. A screen that asks for consent (the build-tool download) says exactly what it
   fetches, from where, and how big it is.
 - **No console trade dress.** No PSP system icons, sounds or names, no XMB-style horizontal category bar. The
@@ -733,8 +732,8 @@ Reached from the top bar's ABOUT tab (L / R or Q / E switch tabs; Back returns t
 
 - the N1 mark at 72 px beside `NAKAGAWA RECOMP` in `DISPLAY_XL`, with the version line under it in `LABEL_L`
   accent: `v`, then `NK_PLAYER_VERSION`, then the build date as `(MM-DD-YYYY)`, for example `v0.0.2 (11-07-2026)`;
-- a `BODY_L` `muted` line saying what it is (a PSP static recompiler: your own game, recompiled to run natively),
-  followed by the privacy promise;
+- a `BODY_L` `muted` line saying what it is, one short sentence ("A new, recompiled life for your PSP games.");
+  the privacy promise is on the Welcome step, not here;
 - a LICENCE card (GNU GPL version 3, and a THIRD-PARTY NOTICES button that opens the existing licences screen) beside
   a CREDITS card (the upstream lineage in three lines, pointing at `CREDITS.md` and `NOTICE.md`);
 - the non-affiliation notice ending "No game data is included.", the project link in `DATA`, and the short source
@@ -1164,7 +1163,7 @@ wording, do not exist yet.
 
 ## Accessibility
 
-- Aim for 4.5:1 for small text. Over the brightest wave, `muted` reaches 4.6:1 in Standard and 4.2:1 in the
+- Aim for 4.5:1 for small text. Over the brightest wave, `muted` reaches 4.6:1 in Standard and 4.5:1 in the
   Wave theme. Love All uses `paper` for its credits note to meet the target in both. See [Contrast](#contrast)
   for the Standard theme's measured pairs and known shortfalls.
 - Focus ring 7.2:1 on the ground, at least 6.1:1 on any surface, 4.4:1 over the brightest wave point and 3.7:1 on

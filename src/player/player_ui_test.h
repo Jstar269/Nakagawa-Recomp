@@ -228,6 +228,9 @@ const char *player_ui_test_slow_start_text(void);
 void player_ui_test_slow_start(const PlayerUiTestLaunch *launch);
 /* The launch worker starts: whether the launcher held no music stream then. */
 void player_ui_test_report_launch_worker(bool launcher_audio_closed);
+/* The frame loop dropped a UI action the expose redraw held, because its game or page was
+   gone (#4555): the disc ID it named, empty when none. */
+void player_ui_test_report_held_action_dropped(const char *disc_id);
 
 /* Hooks where the UI-test build reports or answers instead of acting. */
 void player_ui_test_report_quit_dialog(const SDL_MessageBoxData *dialog);
@@ -354,6 +357,9 @@ static inline void player_ui_test_slow_start(const PlayerUiTestLaunch *launch) {
 }
 static inline void player_ui_test_report_launch_worker(bool launcher_audio_closed) {
     (void)launcher_audio_closed;
+}
+static inline void player_ui_test_report_held_action_dropped(const char *disc_id) {
+    (void)disc_id;
 }
 static inline void player_ui_test_report_quit_dialog(const SDL_MessageBoxData *dialog) {
     (void)dialog;

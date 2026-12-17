@@ -44,6 +44,25 @@ static PlayerUiAction settings_op(PlayerUiSettingsOp op) {
     return result;
 }
 
+/* Keep each size next to the action that changes it. An unfinished or
+   incomplete measurement must never look like an empty folder. */
+static bool settings_storage_row(NkUi *ui, NkUiId row_id, NkUiId id, const char *format,
+                                 const char *size, const char *button) {
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
+    bool activated = false;
+    row.align_y = NK_UI_ALIGN_CENTER;
+    if (nk_ui_begin_container(ui, row_id, &row, NULL)) {
+        char line[128];
+        (void)snprintf(line, sizeof(line), format, safe_text(size, NK_UI_STR(SETTINGS_UNKNOWN)));
+        nk_ui_text_role(ui, row_id + 1u, nk_ui_frame_text(ui, line),
+                        NK_UI_TYPE_BODY_S, nk_ui_theme(ui)->muted);
+        nk_ui_spacer(ui, row_id + 2u, sizing_grow(), sizing_fixed(1.0f));
+        activated = nk_ui_button(ui, id, button, NK_UI_BUTTON_SMALL);
+        nk_ui_end_container(ui);
+    }
+    return activated;
+}
+
 static const char *settings_on_off(bool on) {
     return on ? NK_UI_STR(SETTINGS_ON) : NK_UI_STR(SETTINGS_OFF);
 }
@@ -2098,7 +2117,6 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
 #define SET_ID_ONLINE_PLAY_OWN_DIVIDER (SET_ID_TEXT + 0x7F7u)
 #define SET_ID_ONLINE_PLAY_OWN_LINE (SET_ID_TEXT + 0x7E8u)
 #define SET_ID_ONLINE_PLAY_OFF_LINE (SET_ID_TEXT + 0x7E9u)
-
 /* How a run of rows lays out: the host beside the name where every row of the run has room
    for both and its chips, else under the name; and where the chips would leave the words less
    than half the row, the chips under the words. */
@@ -2465,11 +2483,12 @@ static void settings_online_play_keep_focus_in_view(NkUi *ui, const char *const 
     memcpy(s_online_play_page.lines, now, sizeof(now));
 }
 
-/* The consent card is taller than the window at the smallest window or a larger text size, and
-   its focus starts on its buttons at the foot. Page Up and Page Down (the pad's triggers) scroll
-   it a view less one line, so its first lines and the server's name can be read by keyboard or
-   controller before choosing; the wheel, a drag and touch scroll it as any card does. Returns
-   whether the card scrolls, so it can say how. */
+/* A consent card's text is taller than the room at the smallest window or a larger text size, so
+   it scrolls in its own box (`scroller`) between the card's first lines and its buttons: the
+   buttons hold the focus, and focus on a control outside the box never moves it (#4756). Page Up
+   and Page Down (the pad's triggers) scroll it a view less one line, so all of it can be read by
+   keyboard or controller before choosing; the wheel, a drag and touch scroll it as any card does.
+   Returns whether it scrolls, so the card can say how. */
 static bool settings_card_scroll(NkUi *ui, NkUiId scroller) {
     NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
     float line = nk_ui_line_height(ui, &body);
@@ -2486,10 +2505,6 @@ static bool settings_card_scroll(NkUi *ui, NkUiId scroller) {
     if (offset < 0.0f) offset = 0.0f;
     if (fabsf(offset - start) >= 0.5f) nk_ui_scroll_to(ui, scroller, offset);
     return known && state.max_offset > 0.5f;
-}
-
-static bool settings_online_play_card_scroll(NkUi *ui) {
-    return settings_card_scroll(ui, FLOW_ID_CARD);
 }
 
 /* The most a consent card's scrolling text may take: what the card, at most the room between
@@ -2511,6 +2526,52 @@ static float settings_consent_text_max(NkUi *ui, NkUiId text, float height) {
     return room > least ? floorf(room) : least;
 }
 
+/* The Online play card leads with the server and who can see you above its list. When even that
+   does not fit the window (the smallest window or Larger text), the card would scroll as one
+   piece and focus on its buttons would scroll it to the foot, so those two lines go in the
+   list's box instead, where they are its first lines. Decided from a layout that overflowed and
+   kept while the card stays open at that window and text size, so it never flips between
+   frames. A card not drawn last frame (its text box has no state) starts again with them
+   above, and no other page's layout counts. */
+static bool settings_online_play_card_compact(NkUi *ui, NkUiId text, float width, float height,
+                                              float inner) {
+    static struct {
+        const NkUi *ui;
+        float width;
+        float height;
+        float inner;
+        float line;
+        bool compact;
+    } seen;
+    const NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
+    const float line = nk_ui_line_height(ui, &body);
+    NkUiScrollState card;
+    NkUiScrollState box;
+    if (!nk_ui_scroll_state(ui, text, &box) || seen.ui != ui || seen.width != width ||
+        seen.height != height || seen.inner != inner || seen.line != line) {
+        seen.ui = ui;
+        seen.width = width;
+        seen.height = height;
+        seen.inner = inner;
+        seen.line = line;
+        seen.compact = false;
+    } else if (!seen.compact && nk_ui_scroll_state(ui, FLOW_ID_CARD, &card) &&
+               card.max_offset > 0.5f) {
+        seen.compact = true;
+    }
+    return seen.compact;
+}
+
+/* The server the card connects to and who can see you, as the card's second and third lines. */
+static void settings_online_play_card_sees(NkUi *ui, const char *server_line,
+                                           const NkUiTextStyle *style, float width,
+                                           uint32_t color) {
+    nk_ui_text_role(ui, SET_ID_TEXT + 0x780u, nk_ui_text_break(ui, server_line, style, width),
+                    NK_UI_TYPE_BODY_S, color);
+    nk_ui_text_role(ui, SET_ID_TEXT + 0x790u, NK_UI_STR(SETTINGS_ONLINE_CONSENT_SEEN_SUMMARY),
+                    NK_UI_TYPE_BODY_S, color);
+}
+
 static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float width,
                             float height, PlayerUiAction *result) {
     static const NkUiPromptItem prompts[] = {
@@ -2525,6 +2586,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     const NkUiTheme *theme = nk_ui_theme(ui);
     float inner = scr_flow_begin(ui, width, height,
                                  model->page == PLAYER_UI_SETTINGS_PAGE_ACE ? 1120.0f
+                                 /* Keep the cache sizes beside their actions at Larger text. */
+                                 : model->page == PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE ? 960.0f
                                  /* The picker: its hint on one line under the intro. */
                                  : model->page == PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_SERVERS
                                      ? 840.0f
@@ -2925,9 +2988,16 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                          sizeof(NK_UI_STR(SETTINGS_ONLINE_CONSENT_EXACT_HOST_AND_PORTS_FORMAT)) + 10u];
         char nickname_line[160];
         const char *server = safe_text(model->online_play_card_server, NK_ADHOC_DEFAULT_SERVER);
-        const bool scrolls = settings_online_play_card_scroll(ui);
+        const NkUiId consent_text = PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT;
+        const bool scrolls = settings_card_scroll(ui, consent_text);
+        const bool compact = settings_online_play_card_compact(ui, consent_text, width, height,
+                                                               inner);
         const NkUiTextStyle eyebrow_style = nk_ui_type(NK_UI_TYPE_EYEBROW, 0u);
         const NkUiTextStyle line_style = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
+        NkUiLayout text_box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                          NK_UI_DIALOG_GAP);
+        text_box.height.max = settings_consent_text_max(ui, consent_text, height);
+        text_box.scroll = true;
         {
             /* Exactly what the runtime contacts: the host and both ports, as the model read
                them with the runtime's own parser (player_ui_nk.c), the defaults written out. */
@@ -2957,13 +3027,28 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                              ? server : NK_UI_STR(SETTINGS_ONLINE_PLAY),
                          theme->info);
         nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_ONLINE_PLAY), NK_UI_TYPE_TITLE, theme->paper);
+        /* The first lines say what TURN ON does, which server and who can see you; the full list
+           follows in its own scrolling box (#4756), so these lines and the buttons show without
+           scrolling and the focus on a button never moves the text. */
         nk_ui_text_role(ui, FLOW_ID_LEAD,
                         NK_UI_STR(SETTINGS_ONLINE_CONSENT_LEAD),
                         NK_UI_TYPE_BODY_S, theme->paper);
+        if (!compact) {
+            settings_online_play_card_sees(ui, server_line, &line_style, inner, theme->paper);
+        }
+        if (!nk_ui_begin_container(ui, consent_text, &text_box, NULL)) break;
+        /* In the box, as on RetroAchievements' card, so it adds nothing to the card's height
+           once the box is as small as it may be. */
+        if (scrolls) {
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x78Du,
+                            NK_UI_STR(SETTINGS_CONSENT_SCROLL_HINT),
+                            NK_UI_TYPE_CAPTION, theme->muted);
+        }
         if (scr_wizard_box_begin(ui, 0u)) {
-            nk_ui_text_role(ui, SET_ID_TEXT + 0x780u,
-                            nk_ui_text_break(ui, server_line, &line_style, inner - 32.0f),
-                            NK_UI_TYPE_BODY_S, theme->paper);
+            if (compact) {
+                settings_online_play_card_sees(ui, server_line, &line_style, inner - 32.0f,
+                                               theme->paper);
+            }
             nk_ui_text_role(ui, SET_ID_TEXT + 0x781u, NK_UI_STR(SETTINGS_ONLINE_CONSENT_DATA_HEADING),
                             NK_UI_TYPE_BODY, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x782u, nickname_line, NK_UI_TYPE_BODY_S,
@@ -3005,11 +3090,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                             NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_end_container(ui);
         }
-        if (scrolls) {
-            nk_ui_text_role(ui, SET_ID_TEXT + 0x78Du,
-                            NK_UI_STR(SETTINGS_CONSENT_SCROLL_HINT),
-                            NK_UI_TYPE_CAPTION, theme->muted);
-        }
+        nk_ui_end_container(ui); /* consent_text */
         {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                          NK_UI_SPACE_3);
@@ -3485,8 +3566,6 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                         NK_UI_STR(SETTINGS_BUILD_CACHE_LEAD),
                         NK_UI_TYPE_BODY_S, theme->muted);
         if (scr_wizard_box_begin(ui, 0u)) {
-            NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                         NK_UI_SPACE_3);
             const WizardRow rows[] = {
                 {NK_UI_STR(SETTINGS_SHARE_LIBRARIES), settings_on_off(model->share_system_libraries),
                  NK_UI_STR(SETTINGS_BUILD_CACHE_SHARE_LIBRARIES_EXPLANATION)},
@@ -3507,35 +3586,20 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                  inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED);
             }
-            if (nk_ui_begin_container(ui, SET_ID_TEXT + 0xC8u, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
-                                 NK_UI_STR(SETTINGS_CLEAR_SHARED_LIBRARY_CACHE), NK_UI_BUTTON_SMALL)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES);
-                }
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS, NK_UI_STR(SETTINGS_REMOVE_BUILD_TOOLS),
-                                 NK_UI_BUTTON_SMALL)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS);
-                }
-                nk_ui_end_container(ui);
+            if (settings_storage_row(ui, SET_ID_TEXT + 0xC8u, PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
+                                     NK_UI_STR(SETTINGS_SHARED_CACHE_SIZE_FORMAT),
+                                     model->shared_cache_size, NK_UI_STR(SETTINGS_CLEAR_SHARED_LIBRARY_CACHE))) {
+                *result = settings_op(PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES);
             }
-            {
-                char cache_line[96];
-                NkUiLayout cache_row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
-                                                   NK_UI_SPACE_3);
-                cache_row.align_y = NK_UI_ALIGN_CENTER;
-                (void)snprintf(cache_line, sizeof(cache_line), NK_UI_STR(SETTINGS_COVER_ART_CACHE_SIZE_FORMAT),
-                               safe_text(model->cover_art_cache_size, NK_UI_STR(SETTINGS_EMPTY_CACHE_SIZE)));
-                if (nk_ui_begin_container(ui, SET_ID_TEXT + 0xCDu, &cache_row, NULL)) {
-                    NkUiTextStyle label_style = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
-                    nk_ui_text(ui, SET_ID_TEXT + 0xCEu, nk_ui_frame_text(ui, cache_line),
-                               &label_style);
-                    nk_ui_spacer(ui, SET_ID_TEXT + 0xCFu, sizing_grow(), sizing_fixed(1.0f));
-                    if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
-                                     NK_UI_STR(SETTINGS_REFRESH_COVER_ART), NK_UI_BUTTON_SMALL)) {
-                        *result = settings_op(PLAYER_UI_SETTINGS_REFRESH_COVER_ART);
-                    }
-                    nk_ui_end_container(ui);
-                }
+            if (settings_storage_row(ui, SET_ID_TEXT + 0xCDu, PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
+                                     NK_UI_STR(SETTINGS_TOOLS_SIZE_FORMAT),
+                                     model->tools_size, NK_UI_STR(SETTINGS_REMOVE_BUILD_TOOLS))) {
+                *result = settings_op(PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS);
+            }
+            if (settings_storage_row(ui, SET_ID_TEXT + 0xD0u, PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
+                                     NK_UI_STR(SETTINGS_COVER_ART_CACHE_SIZE_FORMAT),
+                                     model->cover_art_cache_size, NK_UI_STR(SETTINGS_REFRESH_COVER_ART))) {
+                *result = settings_op(PLAYER_UI_SETTINGS_REFRESH_COVER_ART);
             }
             if (model->notice != NULL && model->notice[0] != '\0') {
                 /* Shown whole, never cut: after Remove build tools on a moved tools folder the
