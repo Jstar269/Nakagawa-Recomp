@@ -2035,7 +2035,7 @@ static atomic_uint s_enh_slow_rate;   /* updates in the last second while slowed
  * on. Without a line that asks for pad=late (Authentic, or Enhanced or Ace without the key or
  * with pad=off) it returns at once and nothing is planned, held, refreshed or measured. With
  * pad=late the plan measures every update: from the end of the boundary to its thread's first
- * VBLANK wait (sr_enhancement_update_waits, from the scheduler), and it may hold
+ * VBLANK wait (sr_enhancement_update_waits, from the scheduler or display handler), and it may hold
  * the thread in an ordinary delay, so the title's other threads run as they would while it
  * waits for the VBLANK, and when the delay ends the window is pumped and the newest pad sample,
  * which no read has been handed yet, takes the host's input of that moment.

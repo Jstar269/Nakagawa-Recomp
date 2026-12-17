@@ -430,6 +430,34 @@ go on decides the transition:
   lifecycle selftest runs them through the game-frame and pause-overlay presents. The swapchain
   line on stderr (surface extent, transform, the transform it was created with) is printed on
   Android; elsewhere only for a surface whose transform is not the identity.
+- The swapchain takes only a format every part of the presenter draws into: the frame blit, the
+  HUD's and the pause overlay's 8-bit texel copies and the UI pass (`sdl3vk_swap_format_order`).
+  Those are `B8G8R8A8_UNORM`, else `R8G8B8A8_UNORM`, else `B8G8R8A8_SRGB`, else `R8G8B8A8_SRGB`,
+  each in the `SRGB_NONLINEAR` colour space and with the blit, copy and colour-attachment features
+  for optimal tiling (`sdl3vk_pick_surface_pair`, #4545). Every pair the surface offers is read:
+  a read that comes back `VK_INCOMPLETE` (the list grew between the count and the read) is made
+  again, up to 8 times, and only a whole list decides an sRGB pick or that no pair is usable. A
+  list still incomplete after the last read gives only a `B8G8R8A8_UNORM` or `R8G8B8A8_UNORM`
+  pick from the part read, or no swapchain (terminal, with a line saying the list kept growing).
+  The surface must also allow the `TRANSFER_DST` and `COLOR_ATTACHMENT` image usages the
+  swapchain is made with (`SDL3VK_SWAP_IMAGE_USAGE`); Vulkan guarantees only the second.
+- An sRGB pick encodes the already sRGB-encoded frame a second time, and so does the in-game UI
+  drawn over it as a render pass (dialogs, notices), so both look too light; the pause menu and
+  the HUD are copied and look as drawn. Such a swapchain prints a line at every creation and
+  recreation (`sdl3vk_surface_format_line`) naming the pair taken and every pair offered, with
+  why each one that cannot be taken was passed over; a pair the presenter could use, ranked below
+  the one taken, is listed without a reason.
+- A display the presenter cannot use (no usable pair in the whole list, such as a surface that
+  offers only 10-bit, float or HDR pairs, or no `TRANSFER_DST` usage) gets no swapchain, and a
+  line names why. The game never runs without its pause menu. When the window opens
+  (`sdl3vk_init` fails and `sdl3vk_display_unsupported` stays set after the unwind), `gui_init`
+  takes no other window, neither the GDI one nor none; it prints `DISPLAY_UNSUPPORTED`, and the
+  driver ends the run with status 2 before the game starts. A list that kept growing on every
+  read, with no `B8G8R8A8_UNORM` or `R8G8B8A8_UNORM` pair in the part read, is not known to be
+  unusable (`sdl3vk_display_unsettled`, not `sdl3vk_display_unsupported`), but it ends the same
+  way: no window, a named stop, status 2. While the game runs, the renderer turns terminal, and
+  the run stops the same way. Every such stop is named `display-unsupported`, and the launcher's
+  card says the game can't be shown on this display and to try HDR off or another display.
 - An armed capture's readback buffer is made before the acquire, so a failure to make it fails
   the capture and nothing else.
 - The present that turns the renderer terminal prints one line naming why

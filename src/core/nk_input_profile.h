@@ -808,7 +808,8 @@ typedef struct {
 } NkTouchControls;
 
 void nk_touch_controls_init(NkTouchControls *tc);
-void nk_touch_controls_finger_down(NkTouchControls *tc, int64_t finger_id, float x, float y,
+/* True only for a fresh press on Pause. The host consumes that finger for the menu. */
+bool nk_touch_controls_finger_down(NkTouchControls *tc, int64_t finger_id, float x, float y,
                                    float aspect);
 void nk_touch_controls_finger_motion(NkTouchControls *tc, int64_t finger_id, float x, float y,
                                      float aspect);
@@ -844,6 +845,7 @@ typedef enum {
     NK_TOUCH_ZONE_CIRCLE,
     NK_TOUCH_ZONE_DPAD,
     NK_TOUCH_ZONE_STICK,
+    NK_TOUCH_ZONE_PAUSE,
     NK_TOUCH_ZONE_COUNT
 } NkTouchZoneId;
 
@@ -853,7 +855,7 @@ typedef struct {
 
 typedef struct {
     bool round;         /* a disc round (cx, cy) of radius r; else the rectangle x, y, w, h */
-    uint32_t buttons;   /* what it presses: the D-pad all four directions, the stick none */
+    uint32_t buttons;   /* what it presses: the D-pad all four directions, the stick and Pause none */
     float x, y, w, h;   /* its bounds; a disc's are its square */
     float cx, cy, r;    /* a disc's middle and radius */
     float dead_r;       /* the D-pad: the disc of this radius in its middle presses nothing */
@@ -919,6 +921,8 @@ static inline void nk_touch_zones(const NkTouchArea *area, NkTouchZone out[NK_TO
                                                shoulder_h * u);
     out[NK_TOUCH_ZONE_R] = nk_touch_zone_rect_(NK_PSP_BTN_RTRIGGER_BIT, right - shoulder_w * u,
                                                top, shoulder_w * u, shoulder_h * u);
+    /* Pause sits between the shoulders, clear of both thumbs and the top edge. */
+    out[NK_TOUCH_ZONE_PAUSE] = nk_touch_zone_disc_(0u, middle, top + 0.5f * shoulder_h * u, 0.065f, u);
     out[NK_TOUCH_ZONE_SELECT] = nk_touch_zone_rect_(NK_PSP_BTN_SELECT_BIT, middle - menu_far * u,
                                                     top + menu_top * u, (menu_far - menu_near) * u,
                                                     (1.0f - menu_top) * u);

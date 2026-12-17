@@ -10,8 +10,13 @@
 
 /* *
  * The PRX import table maps each .sceStub.text stub to a (library, NID); tools/imports.py
- * resolves it and the codegen emits sr_syscall(s, NID) in each stub. A handler reads its
- * arguments from $a0-$a3 (and the stack for further args) and returns the $v0 value.
+ * resolves it and the codegen emits sr_syscall(s, NID) in each stub. Arguments follow the MIPS
+ * EABI the PSP uses. The 32-bit integer and pointer slots are $a0-$a3, then $t0-$t3
+ * (stack_arg in hle_internal.h), then the stack from $sp+0. A 64-bit argument takes an aligned
+ * register pair, low word first, skipping a slot only when alignment needs it: sceIoLseek reads
+ * fd from $a0, the offset from $a2/$a3 and whence from $t0. Float arguments arrive in $f12
+ * onward and take no integer slot (sceFontSetResolution). A handler returns the $v0 value; it
+ * writes the high word of a 64-bit result to $v1, and a float result to $f0, itself.
  *
  * The kernel object identifiers (thread/block UIDs) and allocation addresses PPSSPP returns
  * come from its own boot-time allocators, so they are not reproducible here without simulating
@@ -562,6 +567,25 @@ static void partition_arena_released(uint32_t base, uint32_t size) {
     }
 }
 
+/* 1 when the partition can record one more block: a released record, or room for a new one. */
+int partition_block_record_free(void) {
+    if (s_nblocks < HLE_MAX_PARTITION_BLOCKS) return 1;
+    for (int i = 0; i < s_nblocks; i++)
+        if (s_blocks[i].uid == 0u) return 1;
+    return 0;
+}
+
+/* Every allocation path that finds the partition block table full stops the run by name here, so
+ * no caller (a pool, a thread-local pool, the network library, the module loader) reports the
+ * runtime's own limit to the guest as PSP out-of-memory (#4614). The caller still gets the failure
+ * sentinel where the stop returns (the host selftest); a run never continues past it. */
+static uint32_t partition_block_records_exhausted(void) {
+    (void)hle_unmodelled_stop(hle_import_name(sr_last_nid),
+                              "with %d partition blocks live, the most this runtime records",
+                              HLE_MAX_PARTITION_BLOCKS);
+    return 0xFFFFFFFFu;
+}
+
 /* SR_ALLOC_GUARD and SR_ALLOC_MAX, read once. SR_ALLOC_GUARD=0 only silences the refusal lines:
  * a request the partition cannot hold is refused either way. */
 static int s_alloc_guard = -1;
@@ -615,12 +639,7 @@ uint32_t alloc_block(uint32_t size) {
         }
     }
     if (slot < 0) {
-        if (s_nblocks >= HLE_MAX_PARTITION_BLOCKS) {
-            fprintf(stderr, "ALLOC_BLOCK_REJECT: size=%u (0x%x): all %d partition block records are "
-                    "live\n", size, size, HLE_MAX_PARTITION_BLOCKS);
-            fflush(stderr);
-            return 0xFFFFFFFFu;
-        }
+        if (s_nblocks >= HLE_MAX_PARTITION_BLOCKS) return partition_block_records_exhausted();
         slot = s_nblocks;
     }
 
@@ -831,7 +850,7 @@ uint32_t alloc_block_high_aligned(uint32_t size, uint32_t align) {
     for (int i = 0; i < s_nblocks; i++)
         if (s_blocks[i].uid == 0u) { slot = i; break; }
     if (slot < 0) {
-        if (s_nblocks >= HLE_MAX_PARTITION_BLOCKS) return 0xFFFFFFFFu;
+        if (s_nblocks >= HLE_MAX_PARTITION_BLOCKS) return partition_block_records_exhausted();
         slot = s_nblocks;
     }
     uint32_t addr = 0u;
@@ -995,7 +1014,7 @@ uint32_t sr_alloc_block_at(uint32_t addr, uint32_t size, const char *name) {
     int have_gap = (addr > old_heap && gap_start < addr) ? 1 : 0;
     if (have_gap && gap_start < old_heap) return 0xFFFFFFFFu;   /* bump rounding wrapped */
     /* The skipped gap goes back as the pieces no one else owns (skipped_gap_pieces). */
-    uint32_t gap_pieces[HLE_MAX_FREE_BLOCKS][2];
+    static uint32_t gap_pieces[HLE_MAX_FREE_BLOCKS][2];   /* off the guest coroutine's stack */
     int ngap = have_gap ? skipped_gap_pieces(gap_start, addr, gap_pieces, HLE_MAX_FREE_BLOCKS) : 0;
     need_slots += ngap;
     if (s_nfree_blocks + need_slots > HLE_MAX_FREE_BLOCKS) return 0xFFFFFFFFu;
@@ -1005,7 +1024,7 @@ uint32_t sr_alloc_block_at(uint32_t addr, uint32_t size, const char *name) {
         if (s_blocks[i].uid == 0u) { slot = i; break; }
     }
     if (slot < 0) {
-        if (s_nblocks >= HLE_MAX_PARTITION_BLOCKS) return 0xFFFFFFFFu;
+        if (s_nblocks >= HLE_MAX_PARTITION_BLOCKS) return partition_block_records_exhausted();
         slot = s_nblocks++;
     }
 
@@ -4860,7 +4879,8 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
         {
             const char *nm = sr_nid_name(nid);
             fprintf(stderr, "HLE: unimplemented nid 0x%08x (%s) (thread uid 0x%x)\n"
-                            "     -> add a handler in src/rt/hle.c: sr_hle_register(0x%08xu, \"%s\", h_...);\n",
+                            "     -> add a handler in its subsystem's src/rt/hle_<subsystem>.c: "
+                            "sr_hle_register(0x%08xu, \"%s\", h_...);\n",
                     nid, nm ? nm : "unknown", sched_current_uid(), nid, nm ? nm : "sceUnknown");
             hle_record_unsupported_import_stop(nid, nm);
         }

@@ -441,14 +441,15 @@ yourself: its pictures come from your copy of the game.
 
 ## When something is not supported yet
 
-Nakagawa is built not to fake what it can't do: it doesn't pretend that
-something unsupported, missing or not built yet worked. One known exception is
-the PSP's sound reverb (SAS effect): a game that turns it on gets success, but
-no reverb is played and nothing is logged
-([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)). When a game needs something
-Nakagawa doesn't support, it usually stops and names the missing piece, but
-not always: some games end without naming a cause, and some keep running on
-a black screen.
+When a game needs something Nakagawa doesn't support, it usually stops and
+names the missing piece. Some games end without naming a cause, and some
+keep running on a black screen.
+
+If you see `SAS_REVERB_UNMODELED`, the game asked for the PSP's sound
+reverb, which Nakagawa doesn't play yet. You hear the sound without the
+echo, even if the game asked for the echo alone. The game keeps running.
+The warning appears once per run
+([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 - **Game not in the built-in list:** a valid PSP disc with no profile yet is
   imported, and its card reads **UNTESTED** (see [Status of retail games](#status-of-retail-games)).
@@ -540,7 +541,9 @@ any command with `--help` for its exact options. The runtime's environment switc
   Open the player there with `nakagawa_player.exe --user-data-root=<dir>`. Its library, packages, settings,
   logs and saves then stay in that folder (settings in `config`, saves in `saves`).
 - **Machine-readable output.** Commands that accept `--json` can print their results as JSON. `build-package`
-  can send progress events as JSON, to stdout or to a file, with `--progress-json [FILE]`.
+  can send progress events as JSON, to stdout or to a file, with `--progress-json [FILE]`. A failure event
+  for a package that did not fit on the drive carries `"code": "PACKAGE_DISK_FULL"`. The player says the disk is
+  full only from that field, never from the words of a message.
 - **Exit status.** Command-line argument parsing errors return `2`.
   - `inspect` returns `0` for a supported disc, `1` on an inspection error, and `2` if inspection completes
     but the disc is unsupported. An unsupported result shows `supported: false` with `--json`.

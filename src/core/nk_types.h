@@ -54,7 +54,9 @@ typedef enum {
     /* A disc ID alone names more than one library record (a retail disc and a
        modified copy of it share the ID): the caller names the image's content
        hash instead (nk_library.h). Nothing was changed. */
-    NK_ERROR_AMBIGUOUS = -15
+    NK_ERROR_AMBIGUOUS = -15,
+    /* The launcher refused the Memory Stick location before probing for write access. */
+    NK_ERROR_MEMSTICK_ROOT_REFUSED = -16
 } NkResult;
 
 typedef enum {

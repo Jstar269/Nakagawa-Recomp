@@ -311,6 +311,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `LAUNCH_TIMEOUT_PRESENTING` | report | The launch's time limit stopped the game while it was still presenting new frames: one arrived in the last 10 seconds of the launch (or the last half of a shorter limit). Nothing had stopped the game. |
 | `LOOSE_CONTENT_ROOTS_UNAVAILABLE` | report | The manifest's loose-content folders could not be resolved against the title's data folder for the launch. |
 | `MANIFEST_MISMATCH` | player | Launch preparation failed with an error about the title's manifest, profile or catalogue entry. |
+| `MEMSTICK_ROOT_REFUSED` | player | The game could not start because Nakagawa refused the Memory Stick folder. Use a separate folder on an internal drive, such as a folder inside Documents. If you set `SR_MEMSTICK`, change it to that folder or remove the setting to use the default. |
 | `MIGRATION_COPY_INCOMPLETE` | player | Named with `SAVES_NOT_MOVED`: the first save move could not complete a copy or verification step, and no more specific code was reported. The old save folders are unchanged. The next launch on the same shared stick can resume from a verified checkpoint or replan if the old saves changed. |
 | `MIGRATION_COPY_MISMATCH` | player | Named with `SAVES_NOT_MOVED`: while the first move was promoting its copies, the staging folder could not be set up, or the staged store did not match the saved plan's fingerprints (a save missing, extra or different). The staged store was not put in place as the stick and stays in the staging folder, and the old save folders are unchanged. |
 | `MIGRATION_DESTINATION_CONFLICT` | player | On its own or with `SAVES_NOT_MOVED`, the move stopped because Nakagawa could not verify the destination. A file already copied may be missing or different, or a folder may be there without a record that the move created it. Leave the original save folders and any files already copied in place. |
@@ -403,7 +404,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `DATA_DIR_UNAVAILABLE` | route, player | Nakagawa's data folder is not available. |
 | `DESTINATION_WRITE_FAILED` | player | A verified download could not be moved into place, or its downloads folder could not be prepared. |
 | `DISC_IMPORT_FAILED` | player | The launcher could not copy the picked Android document into its library. The message names the cause. |
-| `DISC_PATH_TOO_LONG` | player | The disc image picked in the file picker is in a folder too deep to read, so it was not added. |
+| `DISC_PATH_TOO_LONG` | player | The disc image picked in the file picker, or dropped alone on the window, is in a folder too deep to read, so it was not added. |
 | `DISK_FULL` | player | The disk is full. |
 | `DISK_WRITE_FAILED` | player | The Python runtime's staging folder could not be prepared, or its files could not be moved into app data. |
 | `ERROR_UNKNOWN` | player | The player raised an error without a code. This is a defect in the player. |
@@ -505,6 +506,7 @@ name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<nam
 | Boundary | Issue | Meaning |
 | --- | --- | --- |
 | `aot-return-target-mismatch` | 1034 | A translated function returned to an address that is neither its caller's resume point nor the resume point of an enclosing call. |
+| `display-unsupported` | 4545 | The game window cannot use the display: it offers no picture mode the window can show the game, its pause menu and its HUD in (a display set to HDR only, for example), its picture modes lack a use the window draws with, or their list kept changing while it was read. At the start no window opens and the game does not start; while the game runs, the display changed or the window moved to such a display. The runtime prints `DISPLAY_UNSUPPORTED`; the launcher's card says the game can't be shown on this display and to try HDR off or another display. |
 | `graphics-device-lost` | 3741 | The graphics device was lost (the driver may have reset) or presenting could not recover, so no more frames can be shown. The runtime prints `RENDERER_LOST` and stops as a closed window does; the launcher's card says the graphics device was lost. |
 | `guest-deadlock` | 3382 | A game thread waits on a kernel object, another thread's end, the pad or the VBLANK, and nothing the runtime runs can wake one. The runtime prints `GUEST_DEADLOCK` with each thread's wait and ends with status 12; a bring-up report names it `RUNTIME_SEMANTIC_BOUNDARY` with the runtime boundary `GUEST_DEADLOCK`. |
 | `host-fiber-stack-bounds-unavailable` | 118 | The dispatcher could not measure the host fiber stack before a nested guest call. |

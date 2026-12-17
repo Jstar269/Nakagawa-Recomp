@@ -2107,6 +2107,10 @@ static void gui_report_render_path(bool vulkan_asked, bool vulkan_started, bool 
 
 #if defined(SR_SDL3VK) && !defined(SR_GUI_PRESENT_SELFTEST)
 static void gui_texdump_at_start(void);   /* the texture dump, started with the run */
+/* Set when gui_init found the display unable to show the game window (#4545); read by the
+ * driver through gui_display_refused, which then ends the run before the game starts. */
+static int s_display_refused;
+static void gui_display_unsupported_line(int at_start, int unsettled);
 #endif
 
 void gui_init(const char *title) {
@@ -2256,6 +2260,16 @@ void gui_init(const char *title) {
                 sr_gui_boot_event("BOOT_EVENT phase=window_ready backend=vulkan");
                 return;
             }
+            if (sdl3vk_display_unsupported() || sdl3vk_display_unsettled()) {
+                /* The display offers no swapchain the presenter can draw the game, its pause
+                 * menu and its HUD into, or its format list grew on every read so that none
+                 * could be decided (#4545). The GDI window, or no window at all, would run the
+                 * game without the pause menu, so neither is taken: the refusal is named and
+                 * the driver ends the run before the game starts (gui_display_refused). */
+                gui_display_unsupported_line(1, sdl3vk_display_unsettled());
+                s_display_refused = 1;
+                return;
+            }
 #ifdef _WIN32
             fprintf(stderr, "gui_init: SDL3/Vulkan init failed; falling back to GDI\n");
 #else
@@ -2374,6 +2388,13 @@ void gui_init(const char *title) {
 }
 
 int gui_on(void) { return s_on; }
+int gui_display_refused(void) {
+#ifdef SR_SDL3VK
+    return s_display_refused;
+#else
+    return 0;   /* only the SDL3/Vulkan window refuses a display */
+#endif
+}
 /* 1 only while a person is looking at a real host window: a presenter is up and it is not the
  * offscreen sink, a headless/dummy-video-driver host, or a headless acceptance launch. Those
  * unattended presenters also report gui_on(), but nobody there can press START, so the
@@ -2952,12 +2973,15 @@ static int gui_pause_freeze(void) {
     return 1;
 }
 
-/* Composes the base at the swapchain's size: the frozen frame placed where a game frame
- * would be (with the scaling in force), then the scrim over all of it. */
-static int gui_pause_compose_base(int w, int h, SDL_PixelFormat format) {
-    if (!s_pause_base || s_pause_base->w != w || s_pause_base->h != h || s_pause_base->format != format) {
+/* Composes the base at the overlay image's size (cw x ch, the swapchain's w x h or the smaller
+ * canvas the GPU scales up to it, #4621): the frozen frame placed where a game frame would be
+ * on the swapchain (with the scaling in force), then the scrim over all of it. In a smaller
+ * canvas the frame is placed in proportion and filtered linearly, since it is scaled again. */
+static int gui_pause_compose_base(int cw, int ch, SDL_PixelFormat format, int w, int h) {
+    if (!s_pause_base || s_pause_base->w != cw || s_pause_base->h != ch ||
+        s_pause_base->format != format) {
         if (s_pause_base) SDL_DestroySurface(s_pause_base);
-        s_pause_base = SDL_CreateSurface(w, h, format);
+        s_pause_base = SDL_CreateSurface(cw, ch, format);
         if (!s_pause_base) return 0;
     }
     SDL_Renderer *ren = SDL_CreateSoftwareRenderer(s_pause_base);
@@ -2975,8 +2999,13 @@ static int gui_pause_compose_base(int w, int h, SDL_PixelFormat format) {
             Sdl3VkPresentPlan plan = sdl3vk_present_plan_inset(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h,
                                                                sdl3vk_present_inset(w, h), INT32_MAX);
             if (plan.w > 0 && plan.h > 0) {
-                SDL_FRect dst = { (float)plan.x, (float)plan.y, (float)plan.w, (float)plan.h };
-                SDL_SetTextureScaleMode(tex, plan.nearest ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);
+                const int same = cw == w && ch == h;
+                const float sx = same ? 1.0f : (float)cw / (float)w;
+                const float sy = same ? 1.0f : (float)ch / (float)h;
+                SDL_FRect dst = { (float)plan.x * sx, (float)plan.y * sy, (float)plan.w * sx,
+                                  (float)plan.h * sy };
+                SDL_SetTextureScaleMode(tex, plan.nearest && same ? SDL_SCALEMODE_NEAREST
+                                                                  : SDL_SCALEMODE_LINEAR);
                 SDL_RenderTexture(ren, tex, NULL, &dst);
             }
         }
@@ -3244,13 +3273,19 @@ static void gui_pause_act(NkOverlayAction action) {
     }
 }
 
-/* Draws the overlay image at the swapchain's size: the base, then the pages over it. */
+/* Draws the overlay image for a w x h swapchain: the base, then the pages over it. The pages
+ * are composed on the canvas nk_overlay_canvas_for picks, which the presenter scales up to the
+ * swapchain (#4621); the notice shown without them is composed at the swapchain's size. */
 static int gui_pause_compose(int w, int h, int rgba) {
     SDL_PixelFormat format = rgba ? SDL_PIXELFORMAT_RGBA32 : SDL_PIXELFORMAT_BGRA32;
-    if (!s_pause_surface || s_pause_surface->w != w || s_pause_surface->h != h ||
+    float display_scale = 1.0f, pixels_per_point = 1.0f;
+    (void)sdl3vk_window_scales(&display_scale, &pixels_per_point);
+    NkOverlayCanvas canvas = { w, h, display_scale, 1.0f, 0.0f, 0.0f };
+    if (s_pause_host) canvas = nk_overlay_canvas_for(w, h, display_scale);
+    if (!s_pause_surface || s_pause_surface->w != canvas.w || s_pause_surface->h != canvas.h ||
         s_pause_surface->format != format) {
         gui_pause_free_canvas();
-        s_pause_surface = SDL_CreateSurface(w, h, format);
+        s_pause_surface = SDL_CreateSurface(canvas.w, canvas.h, format);
         s_pause_ren = s_pause_surface ? SDL_CreateSoftwareRenderer(s_pause_surface) : NULL;
         if (!s_pause_ren) {
             gui_pause_free_canvas();
@@ -3259,7 +3294,7 @@ static int gui_pause_compose(int w, int h, int rgba) {
         s_pause_base_dirty = 1;
     }
     if (s_pause_base_dirty) {
-        if (!gui_pause_compose_base(w, h, format)) return 0;
+        if (!gui_pause_compose_base(canvas.w, canvas.h, format, w, h)) return 0;
         s_pause_base_dirty = 0;
     }
     SDL_SetSurfaceBlendMode(s_pause_base, SDL_BLENDMODE_NONE);
@@ -3268,8 +3303,6 @@ static int gui_pause_compose(int w, int h, int rgba) {
         NkOverlayModel model;
         NkOverlayAction action;
         char game_title[SR_WINDOW_TITLE_GAME_MAX + 1];
-        float display_scale = 1.0f, pixels_per_point = 1.0f;
-        (void)sdl3vk_window_scales(&display_scale, &pixels_per_point);
         gui_pause_describe_controls();
         memset(&model, 0, sizeof(model));
         /* The launcher's SR_GAME_TITLE, cleaned as the window caption cleans it. */
@@ -3315,16 +3348,15 @@ static int gui_pause_compose(int w, int h, int rgba) {
         /* The host consumed this frame's events to make its choice, whether or not the frame
          * could then be drawn (overlay_host.h), so the choice is carried out either way: a
          * Resume or Quit chosen on a failed frame is never lost. */
-        bool drawn = nk_overlay_host_draw(s_pause_host, s_pause_ren, display_scale,
-                                          pixels_per_point, &model, &action);
+        bool drawn = nk_overlay_host_draw(s_pause_host, s_pause_ren, canvas.display_scale,
+                                          pixels_per_point * canvas.share, &canvas, &model,
+                                          &action);
         if (drawn) SDL_RenderPresent(s_pause_ren);
         gui_pause_act(action);
         if (!drawn) return 0;
     } else {
         /* No pages: the notice says why and how to resume (#3403). */
         PauseNotice notice;
-        float display_scale = 1.0f, pixels_per_point = 1.0f;
-        (void)sdl3vk_window_scales(&display_scale, &pixels_per_point);
         if (!pause_notice_layout(&notice, w, h, display_scale, s_pause_host_error)) {
             if (!s_pause_notice_unfit_reported) {
                 s_pause_notice_unfit_reported = 1;
@@ -3460,7 +3492,7 @@ SrPauseFrame gui_pause_frame(void) {
     if (extent < 0) return SR_PAUSE_FRAME_RESUME;
     if (extent == 0) return SR_PAUSE_FRAME_CONTINUE;
     const void *px = NULL;
-    int pitch = 0;
+    int pitch = 0, pw = 0, ph = 0;
     if (s_pause_dirty) {
         s_pause_dirty = 0;
         if (!gui_pause_compose(w, h, rgba)) {
@@ -3476,8 +3508,10 @@ SrPauseFrame gui_pause_frame(void) {
         if (s_pause_resume) return SR_PAUSE_FRAME_RESUME;
         px = s_pause_surface->pixels;
         pitch = s_pause_surface->pitch;
+        pw = s_pause_surface->w;
+        ph = s_pause_surface->h;
     }
-    int presented = sdl3vk_present_overlay(px, pitch);
+    int presented = sdl3vk_present_overlay_scaled(px, pitch, pw, ph);
     if (presented == 0) return gui_pause_quit();
     if (presented == 2) {
         s_pause_dirty = 1;
@@ -3594,6 +3628,11 @@ static int gui_dialog_automation(void) {
  * its own: every message box opens through the player's host seam (player_host.c, #3533), and
  * the lost device leaves the window nothing to draw one with. */
 #define GUI_RENDERER_LOST_BOUNDARY "graphics-device-lost"
+/* The same stop when the cause is the display (#4545): the window's surface offers no swapchain
+ * the presenter can draw the game, its pause menu and its HUD into (sdl3vk_display_unsupported),
+ * at the start (gui_init) or after the window moved to such a display or the display changed.
+ * The launcher shows it as its "Display not supported" card. */
+#define GUI_DISPLAY_UNSUPPORTED_BOUNDARY "display-unsupported"
 static int s_renderer_lost_stopped;
 
 static void gui_stop_event(const char *format, ...) {
@@ -3603,14 +3642,40 @@ static void gui_stop_event(const char *format, ...) {
     va_end(args);
 }
 
+/* The player-facing line for a display the presenter cannot draw into (sdl3vk printed the
+ * technical one, naming every pair the surface offers and the usages it allows), then the stop
+ * event. `at_start`: no window opened and the game is not started; otherwise the running game
+ * stops. `unsettled`: the display's list of picture modes grew on every read, so none could be
+ * chosen (sdl3vk_display_unsettled), rather than none being usable. */
+static void gui_display_unsupported_line(int at_start, int unsettled) {
+    fprintf(stderr, "DISPLAY_UNSUPPORTED: %s: %s; if HDR is on, turn it off for this display or "
+                    "move the game window to another display, then start the game again; %s\n",
+            GUI_DISPLAY_UNSUPPORTED_BOUNDARY,
+            unsettled ? "the display's list of picture modes kept changing while it was read, so "
+                        "no picture mode the game window can show the game, its pause menu and "
+                        "its HUD in could be chosen"
+                      : at_start ? "the display offers no picture mode the game window can show "
+                                   "the game, its pause menu and its HUD in"
+                                 : "the display now offers no picture mode the game window can "
+                                   "show the game, its pause menu and its HUD in",
+            at_start ? "the game is not started" : "the run stops");
+    fflush(stderr);
+    gui_stop_event("BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s",
+                   GUI_DISPLAY_UNSUPPORTED_BOUNDARY);
+}
+
 static void gui_renderer_lost_check(void) {
     if (s_renderer_lost_stopped || !s_sdl3 || !sdl3vk_renderer_terminal()) return;
     s_renderer_lost_stopped = 1;
-    fprintf(stderr, "RENDERER_LOST: %s: the renderer is terminal and can show no more frames; "
-                    "the run stops\n", GUI_RENDERER_LOST_BOUNDARY);
-    fflush(stderr);
-    gui_stop_event("BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s",
-                   GUI_RENDERER_LOST_BOUNDARY);
+    if (sdl3vk_display_unsupported() || sdl3vk_display_unsettled()) {
+        gui_display_unsupported_line(0, sdl3vk_display_unsettled());
+    } else {
+        fprintf(stderr, "RENDERER_LOST: %s: the renderer is terminal and can show no more "
+                        "frames; the run stops\n", GUI_RENDERER_LOST_BOUNDARY);
+        fflush(stderr);
+        gui_stop_event("BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s",
+                       GUI_RENDERER_LOST_BOUNDARY);
+    }
     gui_quit_request();
 }
 #endif
@@ -4395,6 +4460,12 @@ void ace_smooth_discard(AceBetween *s) {
 /* A failed present is an out-of-date swapchain, unless a run makes the renderer terminal. */
 static int s_stub_terminal;
 int sdl3vk_renderer_terminal(void) { return s_stub_terminal; }
+/* A terminal renderer whose cause is the display (#4545), when a run sets it. */
+static int s_stub_display_unsupported;
+int sdl3vk_display_unsupported(void) { return s_stub_display_unsupported; }
+/* A terminal renderer whose display's format list would not hold still (#4545). */
+static int s_stub_display_unsettled;
+int sdl3vk_display_unsettled(void) { return s_stub_display_unsettled; }
 
 void ace_smooth_size(const AceBetween *s, int *w, int *h) {
     (void)s;
@@ -6060,6 +6131,69 @@ static void selftest_renderer_lost_is_a_named_stop(const char *self) {
     s_stub_held_result = -2;
     g_ace_on = 0;
 }
+
+/* #4545: a renderer that turned terminal because the display offers no swapchain the presenter
+ * can draw the game, its pause menu and its HUD into is the same named stop, under the
+ * display-unsupported boundary the player's "Display not supported" card is named by, never as a
+ * lost graphics device; once, with the quit request a closed window makes. The line gui_init
+ * writes when it refuses such a display at the start is that stop event too. */
+static void selftest_display_unsupported_is_a_named_stop(const char *self) {
+    static const char stop[] =
+        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=display-unsupported\n";
+    static const char lost[] =
+        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=graphics-device-lost\n";
+    char path[1024];
+    (void)snprintf(path, sizeof(path), "%s.display.events", self);
+    (void)remove(path);
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", path);
+
+    s_renderer_lost_stopped = 0;
+    s_quit_requested = 0;
+    s_stub_stop_due_calls = 0;
+    s_stub_terminal = 1;
+    s_stub_display_unsupported = 1;
+    gui_present_end(0, 0);
+    assert(gui_quit_requested());
+    assert(s_stub_stop_due_calls == 1u);
+    assert(selftest_count_lines(path, stop) == 1);
+    assert(selftest_count_lines(path, lost) == 0);
+    /* Once: a later present says nothing more. */
+    gui_present_end(0, 0);
+    gui_renderer_lost_check();
+    assert(selftest_count_lines(path, stop) == 1);
+
+    /* At the start (gui_init): the same stop event, before any present. */
+    (void)remove(path);
+    gui_display_unsupported_line(1, 0);
+    assert(selftest_count_lines(path, stop) == 1);
+    assert(selftest_count_lines(path, lost) == 0);
+
+    /* A display whose format list grew on every read while the game ran (no pair could be
+     * decided, sdl3vk_display_unsettled) is the same display stop, never a lost device; at the
+     * start too. */
+    (void)remove(path);
+    s_renderer_lost_stopped = 0;
+    s_quit_requested = 0;
+    s_stub_stop_due_calls = 0;
+    s_stub_display_unsupported = 0;
+    s_stub_display_unsettled = 1;
+    gui_present_end(0, 0);
+    assert(gui_quit_requested());
+    assert(s_stub_stop_due_calls == 1u);
+    assert(selftest_count_lines(path, stop) == 1);
+    assert(selftest_count_lines(path, lost) == 0);
+    (void)remove(path);
+    gui_display_unsupported_line(1, 1);
+    assert(selftest_count_lines(path, stop) == 1);
+    assert(selftest_count_lines(path, lost) == 0);
+
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", NULL);
+    (void)remove(path);
+    s_stub_terminal = 0;
+    s_stub_display_unsupported = 0;
+    s_stub_display_unsettled = 0;
+    s_quit_requested = 0;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -6113,6 +6247,7 @@ int main(int argc, char **argv) {
     selftest_held_present_passes_a_tap_to_the_game();
     selftest_held_present_window_closed_requests_quit();
     selftest_renderer_lost_is_a_named_stop(argv[0]);
+    selftest_display_unsupported_is_a_named_stop(argv[0]);
     selftest_stick_dead_zone_from_profile();
     selftest_busy_display_keeps_real_frames();
     selftest_consecutive_flips_are_not_held();

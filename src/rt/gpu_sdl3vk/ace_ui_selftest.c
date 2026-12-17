@@ -1238,6 +1238,17 @@ static void cell_touch_pad(void) {
               art[3] >= (int)(ext[3] + 0.5f) - 1 && art[3] <= (int)(ext[3] + 0.5f) + 1,
               "%s: the pad's art covers %d,%d-%d,%d, its zones %.1f,%.1f-%.1f,%.1f", c->name, art[0],
               art[1], art[2], art[3], (double)ext[0], (double)ext[1], (double)ext[2], (double)ext[3]);
+        /* Two upright bars between the shoulders identify Pause, even on the smallest pad. */
+        const float middle = c->area.x + 0.5f * c->area.w;
+        int bars = 0;
+        for (size_t i = NK_TOUCH_ZONE_COUNT; i < n; i++) {
+            const NkUiShape *s = &shapes[i];
+            if (s->kind != NK_UI_SHAPE_RECT || s->v[3] <= s->v[2]) continue;
+            if (s->v[1] < z[NK_TOUCH_ZONE_L].cy && s->v[1] + s->v[3] > z[NK_TOUCH_ZONE_L].cy &&
+                fabsf(s->v[0] - middle) < 0.065f * c->area.h)
+                bars |= s->v[0] + s->v[2] < middle ? 1 : s->v[0] > middle ? 2 : 0;
+        }
+        CHECK(bars == 3, "%s: Pause is missing its two bars", c->name);
         touch_pad_symbols(c, z, shapes, n);
         touch_pad_label_fit(&k_blocks, c, c->name, 0);
         static const int named[] = {NK_TOUCH_ZONE_L, NK_TOUCH_ZONE_R, NK_TOUCH_ZONE_SELECT,
