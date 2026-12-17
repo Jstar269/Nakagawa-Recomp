@@ -72569,6 +72569,35 @@ static void test_pad_late_through_the_boundary(void) {
     }
     pad_late_teardown();
 
+    /* A cycle sample due by the next VBLANK already carries the refreshed tap. With no due
+     * sample, the VBLANK still needs to carry the tap into the upcoming cycle sample. */
+    for (int due = 0; due <= 1; due++) {
+        pad_late_fixture();
+        const uint64_t t = s_pad_vblank_ns;
+        TCB *u = pad_update_start();
+        expect(pad_update_held(u), "pad: held before the tap and the sampling-cycle change");
+        s_test_gui_pulse = NK_PSP_BTN_CROSS_BIT;
+        pad_update_resume(u, t + 12u * PAD_MS);
+        expect(ace_pad_plan()->refreshed == 1u && s_test_gui_pulse == 0u,
+               "pad: the refresh consumed the tap before the sampling-cycle change");
+        expect(ctrlc_call(NID_SCE_CTRL_SET_SAMPLING_CYCLE, 5555u, 0u) == 0u,
+               "pad: enable a sampling cycle after a refresh");
+        s_vtime_us += due ? 5555u : 5554u;
+        sr_ctrl_sample();
+        s_vtime_us += due ? 5555u : 1u;
+        if (due) {
+            expect(ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 2u) == 2u &&
+                       MEM_R32(CTRL_OK_BUF + 4u) == NK_PSP_BTN_CROSS_BIT &&
+                       MEM_R32(CTRL_OK_BUF + 16u + 4u) == 0u,
+                   "pad: the cycle sample before VBLANK takes the tap, the next cycle sample releases it");
+        } else {
+            expect(ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 1u) == 1u &&
+                       MEM_R32(CTRL_OK_BUF + 4u) == NK_PSP_BTN_CROSS_BIT,
+                   "pad: the VBLANK carries the tap if no cycle sample was due");
+        }
+        pad_late_teardown();
+    }
+
     /* Round 5 B2: the refreshed sample is what a VBLANK latch of the same host input holds. In
      * analog mode with stick=<counts> (contract 11.3.11) the latch remaps the window's stick, so
      * the refresh must too; without the key both keep the window's bytes. Fails if the refresh

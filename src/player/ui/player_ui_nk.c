@@ -1821,6 +1821,25 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
 #endif
     model.cheats = app->settings.cheats;
     model.cheat_db_status = app->cheat_db.status;
+    model.cheat_db_detail = app->cheat_db.detail;
+    model.cheat_db_installed = app->cheat_db.installed;
+    model.cheat_db_status_ok = app->cheat_db.status_ok;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    {
+        /* What the Cheat database page says, each time it changes: the installed day, the
+           result line and its detail (test_next_ui_cheat_database_says_what_happened). */
+        static char reported[sizeof(app->cheat_db.status) + sizeof(app->cheat_db.detail) +
+                               sizeof(app->cheat_db.installed) + 48];
+        char line[sizeof(reported)];
+        snprintf(line, sizeof(line), "ok=%d installed=%s status=%s detail=%s",
+                 app->cheat_db.status_ok ? 1 : 0, app->cheat_db.installed,
+                 app->cheat_db.status, app->cheat_db.detail);
+        if (strcmp(reported, line) != 0) {
+            memcpy(reported, line, sizeof(reported));
+            printf("[PLAYER_UI_TEST] next_ui_cheat_db %s\n", line);
+        }
+    }
+#endif
     model.cheat_db_source = app->cheat_db.source.name;
     model.cheat_db_maintainer = app->cheat_db.source.maintainer;
     model.cheat_db_licence = app->cheat_db.source.licence;
