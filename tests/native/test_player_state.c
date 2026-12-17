@@ -8095,6 +8095,35 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     app->request_launch = false;
     assert(player_app_request_play(app, 1) && app->request_launch_index == 1);
     app->request_launch = false;
+    /* A build of that game starts while its reminder is open (#4658): the
+       reminder closes, since the game's page says it rebuilds, and it does not
+       come back when the build ends. Play anyway never does nothing silently. */
+    app->outdated.played_anyway_count = 0;
+    assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
+    package_builder_init_session(&app->build_session, "ULUS99998", "Reminder fixture");
+    app->build_session.is_building = true;
+    player_app_rebuild_queue_step(app);
+    assert(!player_app_rebuild_reminder_visible(app) && !app->outdated.reminder_visible);
+    app->build_session.is_building = false;
+    player_app_rebuild_queue_step(app);
+    assert(!player_app_rebuild_reminder_visible(app) && !app->request_launch);
+    /* Pressed in the frame the build started, before the step ran. */
+    assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
+    app->build_session.is_building = true;
+    player_app_rebuild_reminder_play_anyway(app);
+    assert(!player_app_rebuild_reminder_visible(app) && !app->request_launch &&
+           app->outdated.played_anyway_count == 0);
+    app->build_session.is_building = false;
+    player_app_rebuild_queue_step(app);
+    assert(!player_app_rebuild_reminder_visible(app));
+    /* Another game's build leaves the reminder open. */
+    assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
+    package_builder_init_session(&app->build_session, "ULUS99997", "Other fixture");
+    app->build_session.is_building = true;
+    player_app_rebuild_queue_step(app);
+    assert(player_app_rebuild_reminder_visible(app));
+    app->build_session.is_building = false;
+    app->outdated.reminder_visible = false;
     /* Rebuild now enqueues. */
     app->outdated.played_anyway_count = 0;
     assert(!player_app_request_play(app, 0));
