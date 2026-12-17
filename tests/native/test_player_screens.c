@@ -5502,6 +5502,43 @@ static void test_settings_pages(void) {
               "the About page fits a 1280 x 720 window at 100% text without scrolling");
         if (ui != NULL) nk_ui_destroy(ui);
     }
+    /* #4754: the licence and credits cards are as tall as their own words. Neither leaves
+       more than its bottom padding (18 px, with a pixel of rounding) under its last line, so the
+       credits card is never half empty beside the licence card, at the window sizes the
+       launcher is laid out at and at every text size. */
+    {
+        static const struct { int w; int h; } sizes[] = {
+            {1280, 720}, {960, 540}, {1366, 705}, {853, 480}
+        };
+        static const struct { NkUiId card; NkUiId last; const char *name; } cards[] = {
+            {NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000029u), PLAYER_UI_ID_ABOUT_NOTICES,
+             "licence"},
+            {NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x00002Au), 0x500003F0u, "credits"}
+        };
+        int saved = g_flow_text_size_pct;
+        for (int pct = 90; pct <= 150; pct += (pct == 90 ? 10 : 25)) {
+            g_flow_text_size_pct = pct;
+            for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+                NkUi *ui = NULL;
+                (void)flow_case_layout(FLOW_PAGE_ABOUT, sizes[z].w, sizes[z].h, &ui);
+                for (size_t c = 0u; c < sizeof(cards) / sizeof(cards[0]); ++c) {
+                    NkUiRect card;
+                    NkUiRect last;
+                    bool found = ui != NULL && nk_ui_element_rect(ui, cards[c].card, &card) &&
+                                 nk_ui_element_rect(ui, cards[c].last, &last);
+                    CHECK(found && card.y + card.h - (last.y + last.h) <= 19.0f,
+                          "each About card ends where its own words end");
+                    if (!found || card.y + card.h - (last.y + last.h) > 19.0f) {
+                        fprintf(stderr, "About %s card %dx%d at %d%%: %.1f px below its last line\n",
+                                cards[c].name, sizes[z].w, sizes[z].h, pct,
+                                found ? card.y + card.h - (last.y + last.h) : -1.0f);
+                    }
+                }
+                if (ui != NULL) nk_ui_destroy(ui);
+            }
+        }
+        g_flow_text_size_pct = saved;
+    }
     for (size_t i = 0u; i < sizeof(pages) / sizeof(pages[0]); ++i) {
         CHECK(flow_case_fits(pages[i], 960, 540, dump, sizeof(dump)),
               "each Settings page fits the 960 x 540 minimum window");
