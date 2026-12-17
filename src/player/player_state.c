@@ -9439,7 +9439,9 @@ bool player_app_apply_android_export_outcome(PlayerApp *app) {
                            export_state->folder[0] ? export_state->folder : "the exports folder");
         return true;
     }
-    if (session->is_cancelled) {
+    /* A failure the helper reported stays when Cancel comes after it, as a PC build's does
+       (player_app_apply_build_outcome); only a stop with no failure builds nothing. */
+    if (session->is_cancelled && !session->is_failed) {
         export_state->state = PLAYER_ANDROID_EXPORT_IDLE;
         return true;
     }
