@@ -6943,9 +6943,9 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
     assert(!player_app_rebuild_card(app, &app->games[3], &card));
     printf("[PLAYER_STATE_TEST] Remove from queue takes one game out PASS\n");
 
-    /* The file keeps the order and each title's kind, as schema 2, and a
+    /* The file keeps the order and each title's kind, as schema 3, and a
        restart resumes the queue from it. */
-    assert(queue_file_has(queue_path, "\"schema_version\": 2"));
+    assert(queue_file_has(queue_path, "\"schema_version\": 3"));
     assert(player_app_rebuild_queue_paused_path(app, paused_path, sizeof(paused_path)));
     assert(!nk_platform_file_exists(paused_path));
     assert(queue_file_has(queue_path,
@@ -6973,10 +6973,9 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
     assert(player_app_build_queue_pause(app));
     assert(!player_app_build_queue_pause(app));                    /* already paused */
     assert(player_app_build_queue_held(app) && queue->active && !queue->paused);
-    /* The pause is a marker beside the queue file, which keeps the schema 2
-       shape every released player reads. */
+    /* The pause is still a marker beside the queue file. */
     assert(nk_platform_file_exists(paused_path));
-    assert(queue_file_has(queue_path, "\"schema_version\": 2"));
+    assert(queue_file_has(queue_path, "\"schema_version\": 3"));
     assert(!queue_file_has(queue_path, "paused"));
     player_app_rebuild_queue_step(app);
     assert(!app->build_session.is_building);
@@ -7096,7 +7095,7 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
     printf("[PLAYER_STATE_TEST] a queued first build that passes leaves its package PASS\n");
 
     /* A schema 1 queue (rebuilds only, no kind) is read as rebuilds and
-       rewritten as schema 2 at once. */
+       rewritten as schema 3 at once. */
     write_text_file(queue_path,
         "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":1,"
         "\"titles\":[{\"disc_id\":\"ULUS99997\",\"state\":\"pending\"},"
@@ -7108,7 +7107,7 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
            queue->entries[0].state == PLAYER_REBUILD_PENDING);
     assert(queue->entries[1].kind == PLAYER_QUEUE_REBUILD &&
            queue->entries[1].state == PLAYER_REBUILD_FAILED);
-    assert(queue_file_has(queue_path, "\"schema_version\": 2"));
+    assert(queue_file_has(queue_path, "\"schema_version\": 3"));
     assert(queue_file_has(queue_path,
         "{\"disc_id\": \"ULUS99997\", \"kind\": \"rebuild\", \"state\": \"pending\"}"));
     /* The pause marker: a queue file beside it loads paused; with no queue
@@ -7119,6 +7118,11 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
     assert(nk_remove_utf8(queue_path) == 0);
     memset(queue, 0, sizeof(*queue));
     assert(!player_app_rebuild_queue_load(app) && !nk_platform_file_exists(paused_path));
+    write_text_file(queue_path,
+        "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":2,"
+        "\"titles\":[{\"disc_id\":\"ULUS99997\",\"kind\":\"rebuild\",\"state\":\"pending\"}]}");
+    assert(player_app_rebuild_queue_load(app) && !queue->entries[0].pinned);
+    assert(queue_file_has(queue_path, "\"schema_version\": 3"));
     /* A schema 2 title must say its kind; a repeated title is refused too. */
     write_text_file(queue_path,
         "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":2,"
@@ -7131,15 +7135,16 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
         "{\"disc_id\":\"ULUS99997\",\"kind\":\"build\",\"state\":\"pending\"}]}\n");
     assert(!player_app_rebuild_queue_load(app) && !queue->active);
     assert(nk_remove_utf8(queue_path) == 0);
-    printf("[PLAYER_STATE_TEST] a schema 1 rebuild queue migrates to schema 2 PASS\n");
+    printf("[PLAYER_STATE_TEST] a schema 1 rebuild queue migrates to schema 3 PASS\n");
     printf("[PLAYER_STATE_TEST] the pause marker loads with its queue and goes without one PASS\n");
 
     /* A newer Nakagawa's queue is not resumed, and stays as it is while this
        player's own queue comes and goes. */
     static const char newer[] =
-        "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":3,"
+        "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":4,"
         "\"titles\":[{\"disc_id\":\"ULUS99997\",\"kind\":\"rebuild\",\"state\":\"pending\","
         "\"note\":\"from a newer player\"}]}\n";
+    write_text_file(paused_path, "paused\n");
     write_text_file(queue_path, newer);
     memset(queue, 0, sizeof(*queue));
     assert(!player_app_rebuild_queue_load(app));
@@ -7154,6 +7159,7 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
     }
     assert(nk_remove_utf8(queue_path) == 0);
     memset(queue, 0, sizeof(*queue));
+    assert(nk_platform_file_exists(paused_path) && nk_remove_utf8(paused_path) == 0);
     printf("[PLAYER_STATE_TEST] a newer build queue file stays untouched PASS\n");
 }
 
@@ -7290,6 +7296,16 @@ static void start_without_build_tools(PlayerApp *app, const char *user_root, boo
 }
 
 #if defined(_WIN32) || defined(_WIN64)
+static void write_queue_tool_manifest(const PlayerApp *app) {
+    write_tree_file(app->install_root, "assets/prereq_manifest.json",
+        "{\"schema_version\": 1, \"total_download_bytes\": 100, \"artifacts\": [\n"
+        " {\"id\": \"cpython-embed-amd64\", \"name\": \"Synthetic CPython\", \"version\": \"3.15.1\",\n"
+        "  \"url\": \"https://www.python.org/ftp/synthetic.zip\", \"allowed_hosts\": [\"www.python.org\"],\n"
+        "  \"filename\": \"synthetic.zip\", \"size_bytes\": 100,\n"
+        "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
+        "  \"license\": \"PSF-2.0\", \"status\": \"ready\"}]}\n");
+}
+
 /* DOWNLOAD on the consent card, then what main.c's player_update_prerequisite_operation
    does with it, to the fetcher's exit. The queue steps once while the fetcher runs, as it
    does every frame. The fetcher is this binary (player_state_prerequisite_fetcher_child). */
@@ -7576,13 +7592,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
 #if defined(_WIN32) || defined(_WIN64)
     /* Only Windows has the download. Its consent card opens for the first game, and the
        queue waits behind it. */
-    write_tree_file(app->install_root, "assets/prereq_manifest.json",
-        "{\"schema_version\": 1, \"total_download_bytes\": 100, \"artifacts\": [\n"
-        " {\"id\": \"cpython-embed-amd64\", \"name\": \"Synthetic CPython\", \"version\": \"3.15.1\",\n"
-        "  \"url\": \"https://www.python.org/ftp/synthetic.zip\", \"allowed_hosts\": [\"www.python.org\"],\n"
-        "  \"filename\": \"synthetic.zip\", \"size_bytes\": 100,\n"
-        "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
-        "  \"license\": \"PSF-2.0\", \"status\": \"ready\"}]}\n");
+    write_queue_tool_manifest(app);
     start_without_build_tools(app, user_root, false);
     assert(app->prerequisites.phase == PLAYER_PREREQ_CONSENT);
     assert(app->active_view == VIEW_PREREQ_CONSENT);
@@ -7696,6 +7706,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
     queue->build_generation = 0;
     linux_tools_just_installed(app);
+    app->prerequisites.from_queue = true;
     assert(player_app_prereq_take_resume(app));
     assert(player_app_prereq_resume_build(app));
     assert(app->active_view == VIEW_LIBRARY);
@@ -7714,6 +7725,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
     queue->build_generation = 0;
     linux_tools_just_installed(app);
+    app->prerequisites.from_queue = true;
     assert(player_app_prereq_take_resume(app));
     assert(player_app_prereq_resume_build(app));
     assert(app->active_view == VIEW_LIBRARY);
@@ -7738,6 +7750,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
     queue->build_generation = 0;
     linux_tools_just_installed(app);
+    app->prerequisites.from_queue = true;
     assert(player_app_prereq_take_resume(app));
     assert(player_app_prereq_resume_build(app));
     printf("[PLAYER_STATE_TEST] LINUX HARNESS: a queued build after the tools stays in the background\n");
@@ -7881,6 +7894,190 @@ static void test_play_during_package_selection_change(PlayerApp *app, const char
     snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace);
     player_app_runtime_package_cache_invalidate(app);
     free(scan);
+}
+
+/* A persisted confirmation must survive a restart with both targets. This
+   case uses only the pre-existing queue API so it runs on the old reader too. */
+static void test_two_package_queue_file(PlayerApp *app) {
+    char path[MAX_PATH_LEN];
+    assert(player_app_rebuild_queue_path(app, path, sizeof(path)));
+    write_text_file(path,
+        "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":3,\"titles\":["
+        "{\"disc_id\":\"ULUS99998\",\"kind\":\"rebuild\",\"state\":\"pending\",\"variant\":\"\"},"
+        "{\"disc_id\":\"ULUS99998\",\"kind\":\"rebuild\",\"state\":\"pending\",\"variant\":\"fixture-60hz\"}]}");
+    assert(player_app_rebuild_queue_load(app) && app->rebuild_queue.count == 2 &&
+           "one confirmation must resume both packages");
+    assert(player_app_build_queue_remove(app, "ULUS99998"));
+    assert(app->rebuild_queue.count == 1 && queue_file_has(path, "fixture-60hz"));
+    assert(nk_remove_utf8(path) == 0);
+    memset(&app->rebuild_queue, 0, sizeof(app->rebuild_queue));
+}
+
+static void test_rebuild_package_choice(PlayerApp *app, const char *user_root, const char *media,
+                                        const NkPackageBuildIdentity *current,
+                                        const NkPackageBuildIdentity *older, const char *ace) {
+    GameRecord *game = &app->games[0];
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    static const char hook[] = "fixture-cull";
+    static const char exe[] = "experimental-ulus99998.exe";
+    char reason[2048], path[MAX_PATH_LEN];
+    NkPackageBuildIdentity recorded;
+    write_ace_declaration_fixture(user_root, game->disc_id, game->title_id, hook, true, 4, false);
+    g_fixture_build_identity = current;
+    write_runtime_package_fixture_for_ace(user_root, game->disc_id, game->title_id, exe,
+                                          media, hook, true);
+    g_fixture_build_identity = older;
+    write_runtime_package_fixture_with_source_media(user_root, game->disc_id, game->title_id,
+        SR_CPUSTATE_ABI_VERSION, exe, FIXTURE_SHA256, NULL, media);
+    write_runtime_package_fixture_for_ace(user_root, game->disc_id, game->title_id, exe,
+                                          media, ace, false);
+    g_fixture_build_identity = NULL;
+    player_app_refresh_title_enhancements(app);
+    assert(app->title_enhancements[0].available && app->title_enhancements[0].cull_available);
+    assert(!game->enhancement_package_id[0]);
+    test_two_package_queue_file(app);
+    scan_outdated(app, "9.9.9-test");
+    assert(player_app_outdated_count(app) == 2); /* two games, not three packages */
+    assert(player_app_rebuild_has_others(app, game->disc_id) && player_app_rebuild_has_others(app, NULL));
+
+    /* Rebuild now alone still follows PLAY. */
+    app->outdated.played_anyway_count = 0;
+    assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
+    player_app_rebuild_reminder_rebuild_now(app);
+    assert(queue->count == 1 && !queue->entries[0].pinned);
+    assert(player_app_build_queue_remove(app, game->disc_id));
+
+    /* With one slot left, the pair must not be half-added. */
+    memset(queue, 0, sizeof(*queue));
+    queue->active = true;
+    queue->count = MAX_LIBRARY_GAMES - 1;
+    assert(!player_app_rebuild_packages(app, game->disc_id));
+    assert(queue->count == MAX_LIBRARY_GAMES - 1 && !queue_file_exists(app));
+    assert(app->active_view == VIEW_ERROR && strstr(app->last_error.message, "queue is full"));
+    memset(queue, 0, sizeof(*queue));
+    app->active_view = VIEW_LIBRARY;
+    app->last_error.error_code[0] = '\0';
+
+    /* The bulk choice expands only the two games in the count. */
+    assert(player_app_rebuild_packages(app, NULL));
+    assert(queue->count == 3 && "bulk choice adds just the other old package");
+    assert(!player_app_rebuild_packages(app, NULL) && queue->count == 3);
+    for (int i = 0; i < 3; ++i) assert(player_app_build_queue_edit(app, 0, 0));
+
+    assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
+    assert(player_app_rebuild_packages(app, app->outdated.reminder_disc_id));
+    assert(!player_app_rebuild_reminder_visible(app));
+    assert(queue->count == 2 && "one choice queues both old packages");
+    assert(queue->entries[0].pinned && !queue->entries[0].variant[0]);
+    assert(queue->entries[1].pinned && strcmp(queue->entries[1].variant, ace) == 0);
+    assert(player_app_build_queue_pause(app));
+    memset(queue, 0, sizeof(*queue));
+    assert(player_app_rebuild_queue_load(app) && queue->held && queue->count == 2);
+    assert(player_app_build_queue_edit(app, 1, -1));
+    assert(strcmp(queue->entries[0].variant, ace) == 0);
+    assert(player_app_build_queue_place(app, game->disc_id, NULL) == 2);
+    assert(player_app_build_queue_resume(app));
+
+    /* Build Ace first, while PLAY still selects Authentic. Then switch to Ace
+       before Authentic starts. Neither check may adopt the other package. */
+    uint64_t previous = 0;
+    for (int i = 0; i < 2; ++i) {
+        GameRecord check;
+        const char *expected = i == 0 ? ace : "";
+        const char *selected = i == 0 ? "" : ace;
+        snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", selected);
+#if defined(_WIN32) || defined(_WIN64)
+        if (i == 0) {
+            write_queue_tool_manifest(app);
+            start_without_build_tools(app, user_root, false);
+            assert(app->prerequisites.from_queue && app->prerequisites.pinned);
+            assert(strcmp(app->prerequisites.variant, ace) == 0);
+            queue_run_tool_download(app, user_root, false);
+            assert(player_app_prereq_take_resume(app));
+            assert(player_app_prereq_resume_build(app));
+            char manifest[NK_MAX_PATH + 64];
+            snprintf(manifest, sizeof(manifest), "%s/assets/prereq_manifest.json", app->install_root);
+            assert(nk_remove_utf8(manifest) == 0);
+        } else
+#endif
+        {
+            player_app_rebuild_queue_step(app);
+        }
+        assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+        assert(queue->build_generation != previous);
+        previous = queue->build_generation;
+        assert(strcmp(app->build_session.enhancement_package_id, expected) == 0 &&
+               "queued package must not follow a later PLAY selection");
+        {
+            /* One package rebuilds while PLAY selects the other, ready one. The game must
+               not launch, and the title page must not offer a PLAY that does nothing:
+               the same predicate turns PLAY off and refuses the launch, and the card
+               of PLAY's package says why. */
+            PlayerRebuildCard card;
+            assert(player_app_game_build_running(app, game) &&
+                   "a build of another package must keep the game from launching");
+            assert(player_app_rebuild_card(app, game, &card) && card.other_building &&
+                   !card.rebuilding && !card.can_rebuild);
+            if (i == 0) {
+                assert(card.queue_place == 2 && card.queue_total == 2 &&
+                       "Authentic must keep its place while Ace rebuilds");
+                assert(strcmp(card.word, "Queued") == 0 && card.fraction < 0.0f &&
+                       "Ace's progress must not look like Authentic's");
+                assert(strcmp(card.detail, "You can play when all rebuilds for this game finish.") == 0);
+            } else {
+                assert(card.queue_place == 0 && strcmp(card.word, "Rebuilding") == 0 &&
+                       strstr(card.detail, "Another version of this game is rebuilding") &&
+                       "the finished Ace package no longer waits in the queue");
+            }
+            app->request_launch = false;
+            assert(!player_app_request_play(app, 0) && !app->request_launch);
+        }
+        poll_player_package_build_to_terminal(app);
+        assert(app->build_session.is_complete && !app->build_session.is_failed);
+        assert(!player_app_game_build_running(app, game));
+        /* An export of this same game cannot settle the PC build. */
+        snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+                 "fixture.apk");
+        assert(!player_app_rebuild_queue_owns_build(app));
+        player_app_rebuild_queue_build_checked(app, true);
+        assert(queue->entries[i].state == PLAYER_REBUILD_ACTIVE);
+        app->build_session.android_apk_path[0] = '\0';
+        assert(player_app_rebuild_check_target(app, 0, &check));
+        assert(strcmp(check.enhancement_package_id, expected) == 0);
+        assert(strcmp(game->enhancement_package_id, selected) == 0);
+        assert(player_app_validate_runtime_package(app, &check, NULL, reason, sizeof(reason)) ==
+               NK_RUNTIME_PACKAGE_OK);
+        player_app_rebuild_queue_build_checked(app, true);
+        assert(queue->entries[i].state == PLAYER_REBUILD_DONE);
+        if (i == 0) assert(player_app_game_is_outdated(app, game) &&
+                           "finishing Ace must keep the old Authentic card");
+        assert(nk_title_manifest_aot_package_build_identity(user_root, game->disc_id, expected,
+                                                            &recorded));
+        assert(nk_package_build_identity_equal(&recorded, current));
+    }
+    assert(!queue->active && !queue_file_exists(app));
+    assert(nk_title_manifest_aot_package_build_identity(user_root, game->disc_id, hook, &recorded));
+    assert(nk_package_build_identity_equal(&recorded, current));
+    scan_outdated(app, "9.9.9-test");
+    assert(!player_app_game_is_outdated(app, game) && !player_app_rebuild_has_others(app, NULL));
+    assert(player_app_rebuild_queue_path(app, path, sizeof(path)));
+    const char *bad[] = {"../bad", "one++two", "bad id", "+hook"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        char json[512];
+        snprintf(json, sizeof(json),
+            "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":3,\"titles\":["
+            "{\"disc_id\":\"ULUS99998\",\"kind\":\"rebuild\",\"state\":\"pending\",\"variant\":\"%s\"}]}",
+            bad[i]);
+        write_text_file(path, json);
+        assert(!player_app_rebuild_queue_load(app) && !queue->active);
+    }
+    write_text_file(path,
+        "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":3,\"titles\":["
+        "{\"disc_id\":\"ULUS99998\",\"kind\":\"rebuild\",\"state\":\"pending\",\"variant\":\"\"},"
+        "{\"disc_id\":\"ULUS99998\",\"kind\":\"rebuild\",\"state\":\"pending\",\"variant\":\"\"}]}");
+    assert(!player_app_rebuild_queue_load(app) && !queue->active);
+    assert(nk_remove_utf8(path) == 0);
+    printf("[PLAYER_STATE_TEST] one confirmation rebuilds Authentic and Ace PASS\n");
 }
 
 static void test_outdated_judges_the_selected_package(PlayerApp *app, const char *user_root,
@@ -8032,6 +8229,7 @@ static void test_outdated_judges_the_selected_package(PlayerApp *app, const char
     printf("[PLAYER_STATE_TEST] a change of the package a game plays asks for a new age scan "
            "PASS\n");
 
+    test_rebuild_package_choice(app, user_root, source_media_json, current, older, ace);
     *game = saved_game;
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ENHANCEMENT_ID",
                   had_enhancement_env ? saved_enhancement_env : NULL);
@@ -8495,7 +8693,7 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     char queue_path[MAX_PATH_LEN];
     assert(player_app_rebuild_queue_path(app, queue_path, sizeof(queue_path)));
     write_text_file(queue_path,
-        "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":3,"
+        "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":4,"
         "\"titles\":[{\"disc_id\":\"ULUS99997\",\"state\":\"pending\"}]}\n");
     assert(!player_app_rebuild_queue_load(app));
     assert(!app->rebuild_queue.active && nk_platform_file_exists(queue_path));
