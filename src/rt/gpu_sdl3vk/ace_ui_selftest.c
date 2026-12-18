@@ -155,7 +155,7 @@ static void keyboard_open(void) {
 /* The render notice as gui.c words it (render_notice_words, #2151): the longer of its two texts. */
 static const char k_host_head[] = "Drawn in software";
 static const char k_host_words[] =
-    "The GPU renderer did not start on this PC, so the game is drawn in software and may run "
+    "The GPU renderer did not start, so the game is drawn in software and may run "
     "slower. Updating the graphics driver may help.";
 static const char k_host_hint[] = "Esc or Guide opens the menu and hides this";
 

@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h> /* memcpy, memset: the SHA-256 below */
 
 /* Shared file-open primitive also declared by nk_platform.h for platform callers. */
@@ -90,6 +91,48 @@ bool nk_shared_text_copy(char *out, size_t out_capacity, const char *text,
                          NkSharedTextCopyMode mode);
 
 void nk_shared_format_size(char *out, size_t out_capacity, uint64_t bytes);
+
+/* A complete diagnostic with a host-owned prefix and possibly guest-supplied
+ * fields. Only the first line can start with the diagnostic's own prefix. */
+#if defined(__MINGW_PRINTF_FORMAT)
+__attribute__((format(__MINGW_PRINTF_FORMAT, 1, 2)))
+#elif defined(__GNUC__)
+__attribute__((format(printf, 1, 2)))
+#endif
+static inline void nk_guest_log(const char *format, ...) {
+    char local[1024];
+    char *text = local;
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(local, sizeof(local), format, args);
+    va_end(args);
+    if (n < 0) return;
+    if ((size_t)n >= sizeof(local)) {
+        text = (char *)malloc((size_t)n + 1u);
+        if (text) {
+            va_start(args, format);
+            vsnprintf(text, (size_t)n + 1u, format, args);
+            va_end(args);
+        } else {
+            text = local;  /* Still report the part that fit. */
+        }
+    }
+
+    const char *p = text;
+    do {
+        const char *prefix = p == text ? "" : "GAMELOG: ";
+        size_t length = strcspn(p, "\r\n");
+        /* Leave room for the prefix and LF in the Android log pump's
+         * 1023-byte payload. It would otherwise start a new line of its own. */
+        size_t available = 1023u - strlen(prefix) - 1u;
+        if (length > available) length = available;
+        fprintf(stderr, "%s%.*s\n", prefix, (int)length, p);
+        p += length;
+        if (*p == '\r') ++p;
+        if (*p == '\n') ++p;
+    } while (*p);
+    if (text != local) free(text);
+}
 
 /* Writes the same formatted line to stderr_stream and, when path is nonempty, to an
  * append-binary event file. The caller supplies one timestamp for both records. */

@@ -23,7 +23,6 @@ class TestPublicCandidate(unittest.TestCase):
         for path in (
             "src/rt/pgf.c",
             "src/rt/pgf.h",
-            "src/rt/pgd.c",
             "src/rt/pgd.h",
             "tools/pgd_decrypt.py",
             "font/jpn0.pgf",
@@ -32,6 +31,8 @@ class TestPublicCandidate(unittest.TestCase):
             self.assertTrue(public_candidate.is_excluded(path, self.profile), path)
         self.assertFalse(public_candidate.is_excluded("src/rt/pgf_unavailable.c", self.profile))
         self.assertFalse(public_candidate.is_excluded("src/rt/pgd_unavailable.c", self.profile))
+        # The public disc PGD reader; tools/test_public_ci_wiring.py holds the path to that file.
+        self.assertFalse(public_candidate.is_excluded("src/rt/pgd.c", self.profile))
         self.assertFalse(public_candidate.is_excluded("font/README.md", self.profile))
 
     def test_filesystem_candidate_audit_uses_candidate_contents(self):

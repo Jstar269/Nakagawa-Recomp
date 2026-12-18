@@ -689,7 +689,7 @@ static int render_notice_words(NkRenderFallback fallback, const char **head, con
         return 1;
     case NK_RENDER_FALLBACK_SOFTWARE_GE:
         *head = "Drawn in software";
-        *text = "The GPU renderer did not start on this PC, so the game is drawn in software and "
+        *text = "The GPU renderer did not start, so the game is drawn in software and "
                 "may run slower. Updating the graphics driver may help.";
         *hint = "Esc or Guide opens the menu and hides this";
         return 1;
@@ -2628,6 +2628,13 @@ void gui_pump(void) {
     if (s_offscreen) return;
 #ifdef SR_SDL3VK
     if (s_sdl3) {
+        /* The scheduler also pumps while away and once after Resume, with
+         * the overlay still claiming input. Don't feed the game or its OSK. */
+        if (sdl3vk_app_backgrounded() || sdl3vk_input_claimed()) {
+            if (sdl3vk_app_backgrounded()) sdl3vk_wait_events(100u);
+            if (!sdl3vk_poll()) gui_quit_request();
+            return;
+        }
         if (!sdl3vk_poll()) gui_quit_request();
         sync_sdl_input();
         return;
@@ -3574,9 +3581,7 @@ SrPauseFrame gui_pause_frame(void) {
 void gui_pause_leave(void) {
 #ifdef SR_SDL3VK
     if (!s_sdl3 || !s_pause_open) return;
-    /* Events queued since the last frame are still the overlay's; the held state they leave
-     * is what the release mask hides. A window close among them is still a quit request. */
-    if (!sdl3vk_poll()) gui_quit_request();
+    /* The scheduler drained the last events before releasing either hold. */
     sdl3vk_set_input_claim(NULL, NULL);
     sdl3vk_overlay_release();
     nk_overlay_host_close(s_pause_host);
@@ -5552,7 +5557,9 @@ static void selftest_render_notice(void) {
         if (f == NK_RENDER_FALLBACK_VULKAN_CPU) {
             assert(strstr(text, "Vulkan is running on the CPU") && strstr(text, "graphics card"));
         } else {
-            assert(strstr(text, "did not start on this PC") && strstr(text, "drawn in software") &&
+            const char *cause = f == NK_RENDER_FALLBACK_GDI_PRESENTER
+                ? "Vulkan did not start on this PC," : "The GPU renderer did not start,";
+            assert(strstr(text, cause) && strstr(text, "drawn in software") &&
                    strstr(text, "graphics driver"));
         }
         assert(strstr(text, "may run slower") != NULL);

@@ -5,7 +5,7 @@
 #define PLAYER_UI_NK_H
 
 #include "../../ui/nk_ui.h"
-#include "../../core/nk_title_manifest.h" /* NkRuntimePackageStatus */
+#include "../../core/nk_title_manifest.h" /* NkRuntimePackageStatus, NkInboxCopy */
 #include "../../ui/nk_ui_input.h"  /* NkUiPromptAction: the Controls page's binding glyphs */
 #include "../../core/nk_nickname.h" /* the nickname editor's default and cap (#2197) */
 #include "../../core/nk_platform.h" /* NkHostKind: the words a screen uses for the host */
@@ -112,7 +112,9 @@ typedef enum {
     PLAYER_UI_ACTION_OPEN_SAVE_FOLDER,
     PLAYER_UI_ACTION_START_WIZARD,
     PLAYER_UI_ACTION_OPEN_SETTINGS,
-    PLAYER_UI_ACTION_CANCEL_BUILD,     /* stop the running build, back to the library */
+    PLAYER_UI_ACTION_CANCEL_BUILD,     /* ask before stopping a running build */
+    PLAYER_UI_ACTION_KEEP_JOB,
+    PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB,
     PLAYER_UI_ACTION_LEAVE_BUILD,      /* the package is written: back to the library */
     PLAYER_UI_ACTION_PREREQ_ACCEPT,    /* download the listed build tools */
     PLAYER_UI_ACTION_PREREQ_CANCEL,
@@ -244,6 +246,7 @@ typedef struct {
     bool port_mode;         /* Online play's port offset (#1139): digits, 0 to 65535 */
     bool ra_username_mode;  /* RetroAchievements' sign-in form: the username (#1316) */
     bool ra_password_mode;  /* its password: shown as one '*' per character, no count */
+    bool local_play_mode;   /* with server_mode: Local play's host address (#4085) */
     UiKeyboard *keyboard;   /* what is typed, its cap and filter, and the letter case */
     const char *current;    /* the nickname or server in use, shown while nothing is typed */
     bool refused;           /* the last Done was refused */
@@ -446,6 +449,8 @@ static inline bool title_page_can_build_here(NkHostKind host) {
     return host != NK_HOST_ANDROID;
 }
 
+void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy);
+
 /* A checked package that is missing, stale or incompatible. */
 void player_ui_package_action(PlayerUiTitle *title, bool can_build, NkRuntimePackageStatus status,
                               bool import_ready, bool blocked);
@@ -644,6 +649,8 @@ typedef struct {
     const char *disc_id;
     const char *badge;              /* the disc's tag; NULL is "Your disc" */
     const char *iso_path;           /* checking: the file being read */
+    bool copied;
+    char copy_size[48];             /* empty when only the expanded ISO's size is known */
     const char *reason;             /* blocked: why, and what to do next */
     const char *profile_note;       /* a refused local title profile, in words */
     const char *profile_details;    /* its refusal, shown as details */
@@ -803,7 +810,10 @@ typedef enum {
     PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_USERNAME, /* the sign-in form's Username: the editor */
     PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_PASSWORD, /* its Password: the editor, masked */
     PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT,      /* its SIGN IN: the password is sent once */
-    PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL /* its CANCEL (and Back): the form is wiped */
+    PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL, /* its CANCEL (and Back): the form is wiped */
+    PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY,        /* Local play (#4085): Off opens its card */
+    PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE,     /* its card's HOST HERE: the next own address */
+    PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN           /* its card's JOIN ANOTHER DEVICE: the editor */
 } PlayerUiSettingsOp;
 
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
@@ -855,6 +865,7 @@ typedef struct {
     const char *value;          /* "16x", "Off", "Library (On)" on a title's page */
     const char *sentence;
     bool on;                    /* the value that runs is other than Off: its box takes the accent */
+    bool stored_on;             /* the library switch, even when another option overrides it */
     bool inherited;             /* this title follows the library value */
     bool disabled;              /* shown, dimmed and inert: it cannot apply as the page stands */
     const char *disabled_reason;
@@ -1068,6 +1079,13 @@ typedef struct {
     const char *online_play_list_status;
     bool online_play_list_busy;           /* a download is running: Refresh waits */
     bool online_play_list_live;           /* the list was downloaded, not the shipped copy */
+    /* Local play (#4085, Experimental): its switch on the Online and developer page, and its card,
+       which the card page shows instead of Online play's while local_play_card is set. */
+    bool local_play;
+    const char *local_play_sentence;      /* the switch's sentence: off, hosting or joining */
+    bool local_play_card;
+    const char *local_play_card_line;     /* what TURN ON turns on: the role and the address */
+    bool local_play_card_ready;           /* the card names an address: TURN ON is enabled */
     /* Third-party notices: "name version · licence" per downloaded tool */
     const char *tools[PLAYER_UI_SETTINGS_TOOLS];
     size_t tool_count;
@@ -1236,11 +1254,33 @@ typedef struct {
     float logical_height;
 } PlayerUiDeveloperLogModel;
 
+/* The build card's scrolling from one frame to the next (player_ui_screen_build): the card
+   keeps the newest output line in view until the player scrolls it away. The host keeps one
+   for each build and zeroes it when a new build starts. */
+typedef struct {
+    float offset;                  /* where the last frame left the card */
+    bool known;                    /* offset is the last frame's */
+    /* The player moved the card away from the newest line, so it stays where it was put.
+       Only the player's input sets or clears it: Page Up or Down, the wheel, a drag. */
+    bool held;
+} PlayerUiBuildScroll;
+
+/* What the builder knew of an output line (package_builder_get_output_mark): a step of a
+   known stage that starts, passes or fails, shown as its sentence after a mark. RAW, the
+   zero, shows the line as it is. */
+typedef enum {
+    PLAYER_UI_BUILD_LINE_RAW = 0,
+    PLAYER_UI_BUILD_LINE_STARTED,
+    PLAYER_UI_BUILD_LINE_PASSED,
+    PLAYER_UI_BUILD_LINE_FAILED
+} PlayerUiBuildLineMark;
+
 /* Package build progress (VIEW_BUILDING_PACKAGE). stage is 0-3 for Preflight,
    Extract, Compile and Package, 4 when every stage is done. */
 typedef struct {
     const char *title_line;        /* "Game name (DISC-ID)" */
     int stage;
+    bool asking_cancel;
     bool built;                    /* written; being checked before PLAY */
     float fraction;                /* compiled share of the parts, -1 when unknown */
     const char *notice;            /* compile-stage "other apps may feel slower" note */
@@ -1249,9 +1289,14 @@ typedef struct {
     const char *message;
     unsigned elapsed_ms;
     const char *lines[4];          /* the last output lines, oldest first */
+    /* Each line's mark and, for a marked one, its sentence (a part of lines[i]): the card
+       shows the mark and the sentence. The screen never reads a mark from a line's text. */
+    PlayerUiBuildLineMark marks[4];
+    const char *sentences[4];
     size_t line_count;
     double now_s;                  /* drives the running bar (0 holds it still) */
     const char *queue_line;        /* "2 more games wait in the build queue.", or NULL */
+    PlayerUiBuildScroll *scroll;   /* the host's, kept between frames; NULL follows always */
     float logical_width;
     float logical_height;
 } PlayerUiBuildModel;
@@ -1268,6 +1313,7 @@ typedef struct {
    (VIEW_PREREQ_PROGRESS). */
 typedef struct {
     bool in_progress;
+    bool asking_cancel;
     /* Installed tools were found incomplete: the card offers to download them again. */
     bool repair;
     const PlayerUiPrereqItem *items;
@@ -1315,6 +1361,7 @@ typedef struct {
 
 typedef struct {
     const PlayerUiTitle *title;
+    const char *inbox_folder; /* The destination for a missing package. */
     /* The Android inbox notice (#4498), in drawing order; NULL lines are not drawn. */
     const char *android_inbox_state;
     const char *android_inbox_plays;
@@ -1336,12 +1383,16 @@ typedef struct {
     /* With more in the set than the page lists: how many it shows and where to see the rest. */
     char achievements_more[160];
     bool stalled_game_notice_visible;
+    const char *startup_stop;
     /* The notice is for frames that show nothing, not for frames that stopped. */
     bool stalled_game_dark_picture;
     /* The render notice (#2151): the slower path this game's latest launch draws with, in
        a heading and a sentence (player_render_notice_text), with Hide; NULL hides it. */
     const char *render_notice_heading;
     const char *render_notice_text;
+    /* Local play (#4085): while this title's running game hosts the room, the sentence that
+       says so and names the address the others join; NULL otherwise. */
+    const char *local_play_line;
     /* The font note (player_app_font_note): in Authentic, the sentence that the game's text uses
        stand-in fonts, with Get fonts from my PSP and Hide; NULL hides it. */
     const char *font_note_text;
@@ -1381,6 +1432,8 @@ enum {
     PLAYER_UI_ID_LIBRARY_FIND_CANCEL = 0x1009u,   /* and its Cancel */
     PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE = 0x1080u, /* + the key's place: UI_KEYBOARD_KEY_COUNT */
     PLAYER_UI_ID_BUILD_ACTION = 0x4001u,
+    PLAYER_UI_ID_JOB_KEEP = 0x4002u,
+    PLAYER_UI_ID_JOB_CANCEL = 0x4003u,
     PLAYER_UI_ID_PREREQ_ACCEPT = 0x4101u,
     PLAYER_UI_ID_PREREQ_CANCEL = 0x4102u,
     PLAYER_UI_ID_ERROR_RECOVER = 0x4201u,
@@ -1611,6 +1664,9 @@ enum {
     PLAYER_UI_ID_DEVELOPER_LOG_SAVE = 0x4702u,
     PLAYER_UI_ID_DEVELOPER_LOG_CLOSE = 0x4703u,
     PLAYER_UI_ID_DEVELOPER_LOG_INSPECT = 0x4704u,
+    PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE = 0x4710u, /* Online play page: Local play switch */
+    PLAYER_UI_ID_LOCAL_PLAY_HOST_HERE = 0x4711u,       /* the Local play card's HOST HERE */
+    PLAYER_UI_ID_LOCAL_PLAY_JOIN = 0x4712u,            /* its JOIN ANOTHER DEVICE */
     PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE = 0x4B00u    /* + the picker's row */
 };
 
@@ -1697,6 +1753,10 @@ size_t player_ui_library_grid_position(const PlayerUiLibraryModel *model, size_t
 /* The right edge of the library page, its body and the empty library's card by the last
    layout (nk_ui_element_rect), whichever reaches furthest; false before one was laid out. */
 bool player_ui_library_right_edge(const NkUi *ui, float *right);
+
+/* Base status before launch, package check and rebuild notices take precedence. */
+void player_ui_library_status(PlayerUiTitle *title, const NkUiTheme *theme, bool package_ready,
+                              bool unrecorded, bool seen_boot);
 
 PlayerUiAction player_ui_screen_library(NkUi *ui,
                                         const PlayerUiLibraryModel *model);
@@ -1882,7 +1942,7 @@ typedef struct {
     const char *name;           /* the cheat's name, as its file gives it */
     const char *state;          /* "On", "Off", "Cannot run" or "On, cannot run" */
     const char *reason;         /* why it cannot run, with the file's line; NULL when it can */
-    bool on;                    /* its button reads Turn off */
+    bool on;                    /* an enabled cheat can always be turned off */
     bool can_turn_on;           /* false: it cannot run, so Turn on is off */
 } PlayerUiCheatsRow;
 
@@ -2101,6 +2161,9 @@ int player_ui_nk_test_route(const PlayerUiNk *player);
 int player_ui_nk_test_build_built(const PlayerUiNk *player);
 /* Test only: the control the next UI focuses, or 0. */
 unsigned player_ui_nk_test_focus(const PlayerUiNk *player);
+/* Test only: where that control is by the last layout, in logical px; false when nothing
+   is focused or it was not laid out. A mouse walk clicks where a control is drawn. */
+bool player_ui_nk_test_focus_rect(const PlayerUiNk *player, NkUiRect *rect);
 /* The window point at the centre of control `id` by the last frame's layout, as a scripted
    mouse event takes it. False when the control's centre is outside the window. */
 bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, float *x, float *y);

@@ -9,7 +9,8 @@ is wrong, or (2) an LLE path makes it unnecessary (as planned for G9 and G12). W
 is needed, vendoring or adapting FFmpeg codec subsets, uofw (MIT), GPL-compatible emulator
 source (PPSSPP, JPCSP), or any other source under a GPL-3.0-or-later-compatible licence is
 preferred over a fresh rewrite, under the `AGENTS.md` section 4 import rules. Emulator-derived units stay labelled `derived-translated`, so this
-campaign's independence claims never cover them, and G14 (PGD/amctrl) stays excluded. The group analysis below is
+campaign's independence claims never cover them. G14 (PGD/amctrl) took that route on 2026-12-17: the disc PGD
+reader `src/rt/pgd.c` is adapted from PPSSPP, and the retired private backend stays excluded. The group analysis below is
 kept as the inventory and evidence plan; read its "(a) clean-room rewrite" verdicts as
 "replace only under (1) or (2)".
 
@@ -111,14 +112,17 @@ parentheses):
 
 Corrections to the mission list:
 
-1. `src/rt/iso.c`, `src/rt/audio.c`, `src/rt/pgf.c`, `src/rt/pgd.c`,
+1. `src/rt/iso.c`, `src/rt/audio.c`, `src/rt/pgf.c`, the private PGD backend
+   (formerly `src/rt/pgd.c`, with `src/rt/pgd.h`),
    `tools/pgd_decrypt.py`, `src/rt/evf.c`, `src/rt/fp_convert.c` are
    **absent from the public tree**. The public-source profile
    (`assets/public_source_profile.json`, `exclude_paths`) excludes them;
    the public build links project-authored seams instead
-   (`iso_public.c`, `audio_sdl3.c` (formerly `audio_unavailable.c`) and `pgd_unavailable.c`, all
+   (`iso_public.c` and `audio_sdl3.c` (formerly `audio_unavailable.c`), both
    `project_authored_attested`, and the project-authored PGF reader `pgf_public.c`,
-   #349). They remain
+   #349). Since 2026-12-17 the name `src/rt/pgd.c` belongs to the public disc PGD reader,
+   a `derived-translated` adaptation of PPSSPP that replaced the `pgd_unavailable.c` stub
+   in every build ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)). They remain
    campaign items — a platform without ISO/VFS, audio, fonts, and
    install-data handling is incomplete — but the work is clean-room
    admission of *new* files against the already-public seam headers
@@ -186,7 +190,7 @@ Sizes are `wc -l` at base `6a4f359`, as above, and are not refreshed.
 | G11 | Vulkan backend `src/rt/gpu_sdl3vk/*` (sources + shaders + embeds) and the presenter-neutral capture service moved out of it, `src/rt/fbcap.c` + `src/rt/fbcap.h` | sal063 record, tier R (original-expression-over-derived-behaviour; see §1) | ~6,300 | Window/input/presentation ownership, `gui.c` forwarding, `SR_GPU_GE=1` runs | `gpu-coherence-selftest`, `gpu-capture-selftest`, `test_native_host_backends.py`, `test_shader_embed.py` | Medium: IS the hardware-domain boundary (submit/present stay host-side under LLE); pixel rules inherit G10's disposition |
 | G12 | Media `src/rt/mpeg.c` (623, PPSSPP `sceMpeg.cpp` port) + `src/rt/h264_mf.c` (497, sal063 MF glue) + `src/rt/savedata.c` (1,093, PPSSPP SavedataParam lineage) | PPSSPP / sal063 | 2,213 | `hle.c` sceMpeg/sceUtility/sceVideocodec handlers; `h264_null.c` is the project-authored null path | `test_mpeg_h264_bounds.py`, `test_savedata_security.py`, `test_savedata_spans.py`, `atrac3p-selftest`s (decoder side) | High for mpeg (LLE runs guest PSMF, host decodes at the `sceMpeg`/`sceVideocodec` boundary per fidelity §3.4); low for savedata (host-filesystem mapping is inherently host code) |
 | G13 | Host shell `src/rt/driver.c` (558) + `funcdiff.c` (157) + `gui.c` (349) + `osk_win.c` (96); its project-authored in-window replacement `src/rt/osk_overlay.c`, `src/rt/osk_overlay.h`, `src/rt/osk_overlay_paint.c`, `src/rt/osk_overlay_paint.h`, and their selftests `tests/native/osk_overlay_selftest.c`, `tests/native/osk_overlay_paint_selftest.c` (added 2026-10-09; not inherited); VFPU fuzz harness `src/rt/vfpu_fuzz.c` (350) | sal063 | 1,510 | Final link of every title executable; verification flows (funcdiff, fuzz) | `test_native_driver_hardening.py`, `test_ref_run_elf_hardening.py`, production-smoke (real driver + registration table), fuzz harness runs | Low: host glue with no PSP semantics; ideal parallel clean-room filler |
-| G14 | PGD/amctrl (excluded `src/rt/pgd.c`/`.h`, `tools/pgd_decrypt.py` + pgd tests) | excluded pending qualified provenance/distribution review | UNKNOWN in public tree | `pgd_api.h` seam (`pgd_unavailable.c` linked) | Excluded tests only (`test_pgd_*`, harness — all excluded) | None today: stays excluded; see §4 disposition (c) |
+| G14 | PGD/amctrl (retired private backend: excluded `src/rt/pgd.h`, `tools/pgd_decrypt.py` + pgd tests; its `pgd.c` name now belongs to the public reader) | private backend excluded; public disc PGD reader `src/rt/pgd.c` since 2026-12-17 | reader: `derived-translated` from PPSSPP (`src/core/PROVENANCE.md`) | `pgd_api.h` seam (`pgd.c` linked) | Synthetic PGD files in `tests/native/hle_thread_selftest.c`; the old `test_pgd_*` tests stay excluded | None for the private backend; see §4 disposition (c) |
 | G15 | Behaviour-hardening (no rewrite): `evf.h` (64), `fp_convert.h` (360), `guest_interp.c`/`.h` (704) | project-authored expression, PPSSPP-consulted (tiers R/R/S) | 1,128 | `hle.c` event-flag + float paths; AOT-gap execution floor; cosim lane | `evf_selftest` + `test_evf_c.py`, `fp-convert-selftest` + `test_fp_scalar_mutations.py`, cosim suite + `test_cosim_fixture.py` | Medium: `fp_convert` is nearest to independent (PSPAutotests pin + MIPS32 rationale already in its header); `guest_interp` blocked on the maintainer attestation item (§1.3) |
 | G16 | Plain AT3 decoder subset `src/rt/atrac3p/libavcodec/atrac3.c` + `src/rt/atrac3p/libavcodec/atrac3data.h` + `src/rt/atrac3p/libavcodec/bytestream.h` | FFmpeg n4.4, LGPL-2.1-or-later (exact pin and file deltas in `src/rt/atrac3p/PROVENANCE.md`) | 1,360 | `hle.c` sceAtrac codecType `0x1001` bridge | `atrac3p-bridge-selftest`, `hle-thread-selftest` (synthetic RIFF/header and decode bookkeeping) | Low: host decoder at the explicit sceAtrac boundary; first-frame `fact` delay remains `NOT_MEASURED` pending a PSP measurement |
 | G17 | H.264 decoder subset `src/rt/h264_ffmpeg_sub/*` (209 byte-identical upstream files, authored configuration stand-ins and the `nk_h264_api` layer) | FFmpeg n4.4, LGPL-2.1-or-later (exact pin and blob manifest in `src/rt/h264_ffmpeg_sub/PROVENANCE.md`) | ~210 files | `src/rt/h264_ffmpeg.c` (`sr_h264` seam backend on Linux, later Android) | `psmf-media-selftest` (`H264_FFMPEG=1`, source-authored H.264 fixture) | Low: host decoder at the `sceMpeg`/`sceVideocodec` boundary; Media Foundation stays the Windows backend |
@@ -195,9 +199,10 @@ Sizes are `wc -l` at base `6a4f359`, as above, and are not refreshed.
 | G20 | FSR 3.1.6 host and passes `src/rt/fsr3_host.c` + `src/rt/fsr3_host.h` + `src/rt/fsr3_jitter.c` + `src/rt/fsr3_jitter.h` + `src/rt/gpu_sdl3vk/fsr3_pass.c` (upscaler) and `src/rt/fsr3_fg_host.c` + `src/rt/fsr3_fg_host.h` + `src/rt/gpu_sdl3vk/fsr3_fg_pass.c` (frame generation); added 2026-11-06, #2081 | AMD FidelityFX SDK v2.4.0 at 7539ae8b6, MIT, derived-translated from its C++ host and Vulkan backend (sources named in each file and in `third_party/fidelityfx_sdk/PROVENANCE.md`) | 3,857 | The imported FSR 3 HLSL passes (`third_party/fidelityfx_sdk/`) and their `fsr3*_comp.inc` embeddings | `fsr3-host-selftest` and `fsr3-fg-host-selftest` (records of AMD's unmodified code on synthetic inputs), `fsr3-mutants`, `fsr3-fg-mutants`, `fsr3-pass-selftest` | None: host-side presentation, staged and not linked into the player yet (selftests only, `src/rt/gpu_sdl3vk/README.md`); must stay equivalent to AMD's host so the passes get the inputs they were designed for |
 | G21 | Media Engine boundary `src/rt/hle_videocodec.c` (sceVideocodec, sceMpegbase, sceAudiocodec under a disc `mpeg.prx`; added 2026-11-07, #286) | JPCSP at 00ac4d6d (GPL-3.0-or-later; context words of `sceVideocodec.java`, `sceMpegbase.java`, `sceMeAudio.java`, `sceAudiocodec.java`) and uOFW at 28306bb5 (MIT; `audiocodec.c` wrapper checks), derived-translated (`src/rt/PROVENANCE.md`) | 1260 | A title's own `mpeg.prx` once started (guest-owned `sceMpeg`), the host H.264 seam and the ATRAC3plus decoder beneath it | `videocodec-selftest` (synthetic I_PCM H.264 and ATRAC3plus fixtures), the guest-owned `sceMpeg` cell in `hle-thread-selftest` | It is the HLE floor under LLE `mpeg.prx`: the Media Engine image is firmware and is never run, so this boundary stays; its synthetic words are replaced by PSP measurements (W-LLE-1), not rewritten |
 | G22 | OpenXR API headers `src/rt/xr/openxr/openxr.h` + `src/rt/xr/openxr/openxr_platform.h` + `src/rt/xr/openxr/openxr_platform_defines.h` (added 2026-11-08, #791) | Khronos OpenXR-SDK release-1.1.65 at 24a1f2b9, Apache-2.0 OR MIT, byte-identical imports (`src/rt/xr/openxr/PROVENANCE.md`) | 16,196 | The project-authored OpenXR module `src/rt/xr/nk_xr*.c`, which loads the runtime at run time | `xr-selftest` (fake runtime), byte identity against the pinned upstream blobs | None: opt-in VR presentation; public API declarations, kept identical to the pin |
-| G23 | Ad hoc transport `src/core/nk_adhoc_net.c` (the in-process medium's lobby) + `src/core/nk_adhoc_relay.c` (the relay codec's login checks and port offset) (added 2026-11-12, #1139) + `src/core/nk_adhoc_relay_client.c` (the opt-in TCP relay client's PTP listener backlog and connect states; added 2026-11-16, #1139) + `src/player/adhoc_servers.c` + `src/player/adhoc_servers.h` (the player's server list: the shipped copy restates the relay entries of PPSSPP's `assets/adhoc-servers.json`, and the relay-only reading of `data_mode` follows `Core/HLE/sceNetAdhoc`; added 2026-11-20, #1139) | PPSSPP (`Core/HLE/proAdhocServer.cpp`, `Core/HLE/sceNetAdhoc.cpp`, `Core/HLE/AdhocTransportRelay.cpp`, `assets/adhoc-servers.json`) at 3bc60270, derived-translated; the login checks (`lo_login`, `nk_relay_*_ok`, the product-code check included) all written again from `login_user_data` after review; nothing in them or in the relay client is from aemu_postoffice | 2,537 + 694 (the server list) | The opt-in online ad hoc tier of `src/rt/hle_network.c` (G9), which runs only when the user turns Online play on; `adhoc-net-selftest`, `relay-codec-selftest`, `relay-client-selftest`; the player's Online play server picker | `adhoc-net-selftest` (PPSSPP login checks, join, leave and scan order, the drop count and report), `relay-codec-selftest` (packets byte by byte, PPSSPP's nickname rule), `relay-client-selftest` (the client against a server on `127.0.0.1`), `hle_thread_selftest --adhocctl` (the online tier over the medium and over TCP on `127.0.0.1`), `adhoc-servers-selftest` (the list against a fake transport: consent gate, caps, refusals, the shipped copy) | None: host-side lobby model, wire codec and TCP client beneath the HLE `sceNetAdhocctl` layer; PPSSPP-derived, not PSP-measured |
+| G23 | Ad hoc transport `src/core/nk_adhoc_net.c` (the in-process medium's lobby) + `src/core/nk_adhoc_relay.c` (the relay codec's login checks and port offset) (added 2026-11-12, #1139) + `src/core/nk_adhoc_relay_client.c` (the opt-in TCP relay client's PTP listener backlog and connect states; added 2026-11-16, #1139) + `src/core/nk_adhoc_lan_host.c` (Local play's LAN host: its lobby; added 2026-12-16, #4085) + `src/player/adhoc_servers.c` + `src/player/adhoc_servers.h` (the player's server list: the shipped copy restates the relay entries of PPSSPP's `assets/adhoc-servers.json`, and the relay-only reading of `data_mode` follows `Core/HLE/sceNetAdhoc`; added 2026-11-20, #1139) | PPSSPP (`Core/HLE/proAdhocServer.cpp`, `Core/HLE/sceNetAdhoc.cpp`, `Core/HLE/AdhocTransportRelay.cpp`, `assets/adhoc-servers.json`) at 3bc60270, derived-translated; the login checks (`lo_login`, `nk_relay_*_ok`, the product-code check included) all written again from `login_user_data` after review; nothing in them or in the relay client is from aemu_postoffice | 2,537 + 694 (the server list) | The opt-in online ad hoc tier of `src/rt/hle_network.c` (G9), which runs only when the user turns Online play on; `adhoc-net-selftest`, `relay-codec-selftest`, `relay-client-selftest`; the player's Online play server picker | `adhoc-net-selftest` (PPSSPP login checks, join, leave and scan order, the drop count and report), `relay-codec-selftest` (packets byte by byte, PPSSPP's nickname rule), `relay-client-selftest` (the client against a server on `127.0.0.1`), `hle_thread_selftest --adhocctl` (the online tier over the medium and over TCP on `127.0.0.1`), `adhoc-servers-selftest` (the list against a fake transport: consent gate, caps, refusals, the shipped copy) | None: host-side lobby model, wire codec and TCP client beneath the HLE `sceNetAdhocctl` layer; PPSSPP-derived, not PSP-measured |
 | G24 | Cheat files `src/core/nk_cheats.c` + `src/core/nk_cheats.h` (the CWCheat reader, the decode of each code form and the applier; added 2026-11-16, #2639) | PPSSPP (`Core/CwCheat.cpp`, `Core/CwCheat.h`) at c437463b, derived-translated; the check made when a file is read, the refusal of writes into translated code and the whole-or-nothing apply are this project's own | 1,384 | `src/rt/cheats.c` (applies the cheats that are on at each VBLANK, behind `SR_CHEATS`) | `nk-cheats-selftest` (every code form and every refusal on synthetic guests), the cheats harness of `fuzz-parsers`, the cheats cells of `hle-thread-selftest` | None: opt-in host feature that writes a game's data memory; PPSSPP-derived, not PSP-measured |
 | G25 | In-window system dialogs `src/rt/msgdialog_overlay.c` + `src/rt/msgdialog_overlay.h` (the message dialog's state machine, imported byte-identical) + `src/rt/dialog_ui.c` + `src/rt/dialog_ui.h` (the savedata list chooser and the dialog session, adapted in part; added 2026-11-30, #3389) | pataport at 8c47d59a (GPL-3.0-or-later; `src/rt/msgdialog_overlay.c`, `src/rt/msgdialog_overlay.h`), upstream-derived (`src/rt/PROVENANCE.md`) | 636 | `src/rt/hle_utility.c` (the message dialog and the savedata list dialogs), `src/rt/savedata.c` (the list's rows and the choice it carries out), `src/rt/hle_route.c` (the pad), `src/rt/gui.c` (the keys, the pause refusal), `src/rt/gpu_sdl3vk/ace_ui.c` (the drawing) | `msgdialog-overlay-selftest`, `dialog-ui-selftest`, the dialog cells of `hle-thread-selftest` and `ace-ui-selftest` | None: host UI over the dialog HLE; the guest sees only the status and the answer |
+| G26 | Disc PGD reader `src/rt/pgd.c` (the header MAC checks and block decryption for PGD-protected files of the user's disc image; added 2026-12-17, #4908; not G14's retired private backend, which had this name) | PPSSPP (`ext/libkirk/amctrl.c`, `ext/libkirk/amctrl.h`) at 9e430c97, derived-translated (`src/core/PROVENANCE.md`); requiring the game's key, checking both header MACs before the descriptor is parsed, bounding the ciphertext to the ISO member and reading one block at a time are this project's own | 170 | `src/rt/hle_data.c` (the PGD setup ioctl and reads of a PGD file on the disc), through `src/rt/pgd_api.h` | The PGD cells of `hle-thread-selftest` (`--io-pgd`), on PGD files the test makes itself | None today: a game asks the PSP's system software for this through an ioctl; PPSSPP-derived, not PSP-measured |
 
 ## 3. Third-party dependencies — keep, with reasons
 
@@ -303,11 +308,12 @@ replacement by an LLE path that makes the component unnecessary ·
   documentation; `funcdiff.c`/`vfpu_fuzz.c` harnesses from the project's
   own trace-format and selftest contracts. Ideal filler while LLE-heavy
   items wait on hardware cells.
-- **G14 PGD/amctrl → (c) keep excluded.** No code work until the qualified
-  provenance/distribution review it is waiting on completes. A review
-  packet exists outside the public tree; the public seam stays
-  fail-closed. Any future item here needs maintainer + qualified review,
-  not just this plan.
+- **G14 PGD/amctrl → (c) keep the private backend excluded.** Its review
+  packet exists outside the public tree, and nothing of it enters the public
+  tree without maintainer + qualified review. The maintainer decided on
+  2026-12-17 to fill the public seam another way: the disc PGD reader
+  `src/rt/pgd.c`, adapted from PPSSPP under the re-scope above and labelled
+  `derived-translated` ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)).
 - **G15 behaviour-hardening → evidence, not rewrite.** `evf.h`: the
   maintainer decision (2026-10-01, #342) keeps the `Derived from PPSSPP`
   header attribution as the conservative claim; the remaining work is
@@ -362,7 +368,9 @@ replacement by an LLE path that makes the component unnecessary ·
   players to meet; its login checks are PPSSPP's server rules applied before a packet is sent, so a
   login PPSSPP's server would refuse is never sent. The relay client's listener backlog and connect
   states follow PPSSPP's relay transport for the same reason: both ends of a PTP connection must agree
-  on when it is open, refused or queued. The online tier of `src/rt/hle_network.c` (G9) that calls them
+  on when it is open, refused or queued. Local play's LAN host (`src/core/nk_adhoc_lan_host.c`, #4085)
+  serves that same lobby on a home network, so its lobby keeps PPSSPP's order and the same label;
+  validate it with `lan-host-selftest`. The online tier of `src/rt/hle_network.c` (G9) that calls them
   is PPSSPP-derived, not PSP-measured, and a PSP measurement of the same cell supersedes it (`AGENTS.md`
   section 7). Validate with `adhoc-net-selftest`'s order and login cells, `relay-codec-selftest`,
   `relay-client-selftest` and `hle_thread_selftest --adhocctl`.
@@ -379,6 +387,14 @@ replacement by an LLE path that makes the component unnecessary ·
   PSP behaviour is taken from it beyond which button a press chooses, which is a project choice, UNMEASURED.
   Validate with `msgdialog-overlay-selftest`, `dialog-ui-selftest` and the dialog cells of
   `hle-thread-selftest`; a PSP measurement of what Circle answers supersedes the choice.
+- **G26 disc PGD reader → evidence, not rewrite.** A game's PGD file opens only when the header MACs and
+  the block cipher come out as the PSP's system software computes them, so the reader keeps tpu's
+  `pgd_open`, `pgd_decrypt_block` and `pgd_close` as PPSSPP carries them; it stays labelled
+  `derived-translated`, and its behaviour is PPSSPP-derived, not PSP-measured. Requiring the game's key,
+  checking both header MACs before the descriptor is parsed, the bound to the ISO member and the
+  one-block reads are this project's own and stay. It is not G14's retired private backend, which stays
+  excluded. Validate with the PGD cells of `hle-thread-selftest`, whose files the test makes with the
+  project's own cipher code; a PSP measurement of the same ioctl and reads supersedes PPSSPP's reading.
 
 ## 5. Clean-room protocol for AI-agent work
 
@@ -489,7 +505,7 @@ AI-agent + maintainer-review loop, speculative by nature).
 | 9 | G12–G13 media glue, savedata, host shell, fuzz harness | Small, parallelisable, no hardware waits; filler between hardware-gated items | 1 each, parallel |
 | 10 | G10/G11 GE software + Vulkan | Needs the homebrew pixel-measurement corpus first; current oracle role must be replaced before the code, not with it | Corpus 2–4 (hardware-bound); rewrites 3–5 after |
 | — | G9 HLE core | Not sequenced as a rewrite: shrinks via LLE domain takeovers; residual (a) rewrite scoped once the domain map stabilises | Per-domain with LLE phases |
-| — | G14 PGD/amctrl | Excluded until qualified review; no engineering sequence to give | — |
+| — | G14 PGD/amctrl | Private backend excluded until qualified review; the public reader is adapted from PPSSPP ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)) | — |
 | — | G15 hardening | Fast wins alongside: fp_convert licence-use confirmation, evf ledger/projection correction (2026-10-01 decision), guest_interp maintainer attestation | Days, maintainer-paced |
 
 ## 7. Interaction with LLE Phase 1 PRs 4–9
@@ -619,8 +635,8 @@ that authority.
    versus running under GPL, whether RFN renaming is sufficient, the exposure from reproducing
    metrics, and redistributing camouflage-named outlines. Is counsel engaged, and does the G4
    converter start before those answers?
-6. PGD/amctrl (G14): is qualified review active, dormant, or out of scope
-   for this campaign? The plan assumes dormant-but-open.
+6. PGD/amctrl (G14): is qualified review of the retired private backend active, dormant, or out of scope
+   for this campaign? The plan assumes dormant-but-open. The public reader does not wait on it.
 7. Threshold calibration for the similarity check (§5.1.3): accept the
    calibrate-on-G1 proposal, or set fixed thresholds now?
 8. Are the session-count estimates in §6 the right unit, or should the
@@ -629,7 +645,7 @@ that authority.
 ## 11. Lineage unknowns (could not be determined from public sources)
 
 - Exact sizes of the excluded implementations (`iso.c`, `audio.c`,
-  `pgf.c`/`.h`, `pgd.c`/`.h`, `pgd_decrypt.py`, and the historical
+  `pgf.c`/`.h`, the private `pgd.c`/`.h`, `pgd_decrypt.py`, and the historical
   `evf.c`/`fp_convert.c` from which today's headers descend): not
   measurable from the public tree; record from the retired private copy
   (the private-backend build mode was retired on 2026-10-25) at

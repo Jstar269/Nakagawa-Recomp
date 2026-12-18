@@ -863,7 +863,7 @@ def verify(build_dir: Path, mode: str = "aot") -> int:
         "sched.o",
         "sr_coro.o",
         "iso_public.o",
-        "pgd_unavailable.o",
+        "pgd.o",
         "mpeg.o",
         "pgf_public.o",
         "gui.o",
