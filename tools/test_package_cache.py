@@ -1548,6 +1548,45 @@ class PackageCacheTests(unittest.TestCase):
             self.assertIsNone(package_cache.object_compiler_identity(environment["CC"], environment=environment))
         self.assertIn("|as:unavailable|", self._identity(environment, programs, root=self.root))
 
+    def test_object_key_of_the_device_launcher_tracks_the_compiler_it_starts(self) -> None:
+        """The per-object key on a device (#4900): CC is libnk_cc.so, which starts
+        libnk_clang.so; an APK update that replaces clang or lld and keeps the launcher must
+        not reuse an object the previous compiler built."""
+        _environment, programs = self._fake_toolchain(self.root)
+        launcher = self.root / "libnk_cc.so"
+        launcher.write_bytes(b"launcher bytes")
+        launched = {}
+        for name in ("libnk_clang.so", "libnk_ld.so", "libnk_lld.so"):
+            launched[name] = self.root / name
+            launched[name].write_bytes(f"{name} 21.1.8".encode("utf-8"))
+        environment = {"CC": launcher.name, "PATH": ""}
+        command = package_cache.parse_compile_command("libnk_cc.so -c a.c -o a.o")
+
+        def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "-v":
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="fixed version")
+            name = argv[1].removeprefix("-print-prog-name=")
+            return subprocess.CompletedProcess(argv, 0, stdout=str(programs[name]), stderr="")
+
+        def key() -> str:
+            identity = package_cache.object_compiler_identity(launcher.name, environment=environment)
+            assert identity is not None
+            return str(package_cache.object_cache_key(
+                command, compiler_identity_text=identity, build_dir="", preprocessed=b"int x;\n",
+            ))
+
+        with mock.patch.object(package_cache.shutil, "which", return_value=str(launcher)), \
+                mock.patch.object(package_cache.subprocess, "run", side_effect=run):
+            original = key()
+            for name, path in launched.items():
+                with self.subTest(program=name):
+                    before = path.read_bytes()
+                    path.write_bytes(before + b" updated")
+                    changed = key()
+                    path.write_bytes(before)
+                    self.assertNotEqual(changed, original)
+                    self.assertEqual(key(), original)
+
     def test_compiler_identity_changes_the_native_key_alone(self) -> None:
         old = self.key(compiler="gcc:" + "1" * 64)
         new = self.key(compiler="gcc:" + "1" * 64 + "|version=16.2.0|as:" + "2" * 64)
