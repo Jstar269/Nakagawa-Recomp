@@ -44,6 +44,11 @@ static PlayerUiAction settings_op(PlayerUiSettingsOp op) {
     return result;
 }
 
+static const char *settings_online_play_name(const PlayerUiSettingsModel *model) {
+    return player_ui_host_is_pc(model->host) ? NK_UI_STR(SETTINGS_ONLINE_PLAY)
+                                             : NK_UI_STR(SETTINGS_ONLINE_PLAY_DEVICE);
+}
+
 /* Keep each size next to the action that changes it. An unfinished or
    incomplete measurement must never look like an empty folder. */
 static bool settings_storage_row(NkUi *ui, NkUiId row_id, NkUiId id, const char *format,
@@ -2647,7 +2652,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         if (model->online_play && model->online_play_server && model->online_play_server[0]) {
             char label[320];
             (void)snprintf(label, sizeof label, NK_UI_STR(FORM_NAME_VALUE_FORMAT),
-                NK_UI_STR(SETTINGS_ONLINE_PLAY), online_play_value);
+                settings_online_play_name(model), online_play_value);
             if (nk_ui_button_width(ui, label, 0u) > (inner - 32.0f) * 0.5f) {
                 char sentence[512];
                 (void)snprintf(sentence, sizeof sentence, NK_UI_STR(SETTINGS_ONLINE_PLAY_ON_WITH_HOST_FORMAT),
@@ -2690,7 +2695,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                                 discord_sentence};
             }
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_NICKNAME), "", SCR_NICKNAME_SENTENCE};
-            rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_ONLINE_PLAY), online_play_value,
+            rows[row_count++] = (WizardRow){settings_online_play_name(model), online_play_value,
                                             online_play_sentence};
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART),
                                             settings_on_off(model->download_cover_art),
@@ -2757,7 +2762,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 }
             }
             if (scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY, SET_ID_TEXT + 0xA8u,
-                                 NK_UI_STR(SETTINGS_ONLINE_PLAY), online_play_value, online_play_sentence,
+                                 settings_online_play_name(model), online_play_value, online_play_sentence,
                                  model->online_play, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY);
             }

@@ -377,7 +377,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_WIZ_COPY_FAILED, FLOW_WIZ_GUIDED, FLOW_ERROR_STOP, FLOW_ERROR_CRASH,
                FLOW_DISC_CHECKING, FLOW_DISC_SUPPORTED,
                FLOW_DISC_UNTESTED, FLOW_DISC_FONTS, FLOW_DISC_IMPORTED, FLOW_DISC_BLOCKED, FLOW_DISC_UNSUPPORTED,
-               FLOW_DISC_GUIDED, FLOW_SETTINGS, FLOW_SETTINGS_ONLINE, FLOW_SETTINGS_ONLINE_ON,
+               FLOW_DISC_GUIDED, FLOW_SETTINGS, FLOW_SETTINGS_ONLINE, FLOW_SETTINGS_ONLINE_DEVICE,
+               FLOW_SETTINGS_ONLINE_ON,
                FLOW_SETTINGS_ONLINE_PLAY, FLOW_SETTINGS_ONLINE_PLAY_CARD,
                FLOW_SETTINGS_ONLINE_PLAY_SERVERS,
                /* RetroAchievements (#1316): its consent card and its sign-in form. */
@@ -612,7 +613,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         NK_UI_STR(ADAPTER_MODE_ENHANCED), NK_UI_STR(ADAPTER_MODE_ACE)
     };
     memset(&settings, 0, sizeof(settings));
-    settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_ON ||
+    settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_DEVICE ||
+                    which == FLOW_SETTINGS_ONLINE_ON ||
                     which == FLOW_SETTINGS_ONLINE_DISCORD_ON ||
                     which == FLOW_SETTINGS_ONLINE_NO_DISCORD
         ? PLAYER_UI_SETTINGS_PAGE_ONLINE
@@ -898,6 +900,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             "Nakagawa couldn't reach GitHub. Check your internet connection and try again "
             "later. Nothing was changed.";
     }
+    if (which == FLOW_SETTINGS_ONLINE_DEVICE) settings.host = NK_HOST_ANDROID;
     if (which == FLOW_SETTINGS_FONTS || which == FLOW_SETTINGS_FONTS_DEVICE) {
         if (which == FLOW_SETTINGS_FONTS_DEVICE) settings.host = NK_HOST_ANDROID;
         for (size_t i = 0u; i < sizeof(k_font_lines) / sizeof(k_font_lines[0]); ++i) {
@@ -5341,13 +5344,24 @@ static void test_settings_pages(void) {
               strstr(dump, "For Test Game alone.") != NULL &&
               strstr(dump, "Library (16x)") != NULL &&
               strstr(dump, "Library (Enhanced)") != NULL &&
-              strstr(dump, "Texture pack folder") != NULL &&
+              strstr(dump, "Texture pack folder (Experimental)") != NULL &&
               strstr(dump, "\xE2\x80\xA6\"") == NULL,
           "a title page makes inherited values visible as Library values");
     g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_ADVANCED;
     CHECK(dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1200, dump, sizeof(dump)) &&
-              strstr(dump, "ACE ONLY") != NULL,
+              strstr(dump, "ACE ONLY") != NULL &&
+              strstr(dump, "Loading speed") != NULL,
           "Ace-only options carry a small condition tag");
+    g_enhanced_focus_id = PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_LOAD);
+    {
+        bool ok = dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1200, dump, sizeof(dump));
+        const char *panel = ok ? strstr(dump, "FOCUSED OPTION") : NULL;
+        const char *exp = panel != NULL ? strstr(panel, "Experimental.") : NULL;
+        const char *first = panel != NULL ? strstr(panel, "Automatic speeds up") : NULL;
+        CHECK(exp != NULL && first != NULL && exp < first,
+              "Loading speed panel description marks it Experimental before the old first words");
+    }
+    g_enhanced_focus_id = 0u;
     g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
     /* #2007: Settings has one row, which opens the page; the default and what Enhanced is live
        on that page. */
@@ -5390,6 +5404,13 @@ static void test_settings_pages(void) {
               activate_flow_button(PLAYER_UI_ID_SETTINGS_ONLINE_MODE, FLOW_SETTINGS_ONLINE).kind ==
                   PLAYER_UI_ACTION_NONE,
           "Online and developer shows one plain line instead of an inert online switch");
+    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
+              strstr(dump, "\"ONLINE PLAY: OFF\"") != NULL &&
+              strstr(dump, "ONLINE PLAY (EXPERIMENTAL)") == NULL,
+          "Online play stays plain on PC");
+    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE_DEVICE, dump, sizeof(dump)) &&
+              strstr(dump, "\"ONLINE PLAY (EXPERIMENTAL): OFF\"") != NULL,
+          "Online play carries the Experimental label on Android");
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "not encrypted") != NULL && strstr(dump, "SOCOM.CC") != NULL &&
               strstr(dump, "a4:c1:b2:c3:d4:e5") != NULL &&
@@ -7661,7 +7682,7 @@ static void test_enhanced_walk_at_every_text_size(void) {
                 if (tab == PLAYER_UI_ENHANCED_GROUP_PICTURE &&
                     pages[g] == FLOW_SETTINGS_ACE_TITLE) {
                     stops[count] = PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE;
-                    names[count++] = "Texture pack folder";
+                    names[count++] = "Texture pack folder (Experimental)";
                 }
                 stops[count] = PLAYER_UI_ID_SETTINGS_BACK;
                 names[count++] = "Back";
