@@ -4917,7 +4917,7 @@ def write_android_file(export_root: Path, disc_id: str) -> Path:
             out.write(header)
             out.write(table)
             copied = 0
-            for name, digest in zip(ordered, digests):
+            for name, digest in zip(ordered, digests, strict=True):
                 hasher = hashlib.sha256()
                 with names[name].open("rb") as handle:
                     for chunk in iter(lambda: handle.read(1 << 20), b""):
