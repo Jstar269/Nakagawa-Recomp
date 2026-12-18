@@ -207,6 +207,10 @@ struct PlayerUiNk {
     /* The build screen's model on this frame: 1 the package is written, 0 it is
        building, -1 the frame drew no build screen. */
     int build_built;
+    /* The build card's scrolling, kept for the build whose session_generation is
+       build_scroll_session: a new build starts it again. */
+    PlayerUiBuildScroll build_scroll;
+    uint64_t build_scroll_session;
     PlayerUiPrereqItem prereq_items[PLAYER_UI_PREREQ_CAP];
     char version_line[64];
     char data_root_line[NK_MAX_PATH + 48]; /* About: which data folder is in use */
@@ -1384,6 +1388,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         row->tag = player_ui_enhanced_tag(p);
         row->value = player_enhanced_part_label(p, library);
         row->on = library != 0;
+        row->stored_on = row->on;
         if (title < 0 && preset && preset->part[p] >= 0) {
             snprintf(player->enhanced_values[p], sizeof(player->enhanced_values[p]),
                      NK_UI_STR(ADAPTER_PART_VALUE_WITH_PRESET),
@@ -2457,6 +2462,14 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         model.message = build->current_message;
         model.elapsed_ms = build->elapsed_ms;
         for (int i = first; i < count && model.line_count < 4u; ++i) {
+            const char *sentence = NULL;
+            PackageBuildLineMark mark = package_builder_get_output_mark(build, i, &sentence);
+            model.marks[model.line_count] =
+                mark == PACKAGE_BUILD_LINE_STARTED  ? PLAYER_UI_BUILD_LINE_STARTED
+                : mark == PACKAGE_BUILD_LINE_PASSED ? PLAYER_UI_BUILD_LINE_PASSED
+                : mark == PACKAGE_BUILD_LINE_FAILED ? PLAYER_UI_BUILD_LINE_FAILED
+                                                    : PLAYER_UI_BUILD_LINE_RAW;
+            model.sentences[model.line_count] = sentence;
             model.lines[model.line_count++] = package_builder_get_output_line(build, i);
         }
         model.now_s = player_app_reduce_motion(app) ? 0.0 : now_s;
@@ -2476,6 +2489,11 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
                 model.queue_line = player->build_queue_line;
             }
         }
+        if (player->build_scroll_session != build->session_generation) {
+            memset(&player->build_scroll, 0, sizeof(player->build_scroll));
+            player->build_scroll_session = build->session_generation;
+        }
+        model.scroll = &player->build_scroll;
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;
         return player_ui_screen_build(player->ui, &model);
@@ -2765,6 +2783,11 @@ int player_ui_nk_test_build_built(const PlayerUiNk *player) {
 
 unsigned player_ui_nk_test_focus(const PlayerUiNk *player) {
     return player != NULL && player->ui != NULL ? (unsigned)nk_ui_focused(player->ui) : 0u;
+}
+
+bool player_ui_nk_test_focus_rect(const PlayerUiNk *player, NkUiRect *rect) {
+    NkUiId focused = player != NULL && player->ui != NULL ? nk_ui_focused(player->ui) : 0u;
+    return focused != 0u && rect != NULL && nk_ui_element_rect(player->ui, focused, rect);
 }
 
 bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, float *x, float *y) {
@@ -4222,41 +4245,12 @@ static bool player_ui_unrecorded_experimental(const GameRecord *game) {
     return game != NULL && game->is_experimental && player_ui_compatibility_record(game) == NULL;
 }
 
-/* `unrecorded`: the title is an experimental entry nobody has recorded a result for
-   (player_ui_unrecorded_experimental), looked up once per title. */
-static const char *player_ui_library_status_word(const GameRecord *game,
-                                                 bool package_ready, bool unrecorded) {
-    if (package_ready) return NK_UI_STR(ADAPTER_LIBRARY_READY);
-    if (unrecorded) {
-        return player_ui_has_seen_boot(game)
-            ? NK_UI_STR(ADAPTER_COMPAT_EXPERIMENTAL) : NK_UI_STR(ADAPTER_COMPAT_UNTESTED);
-    }
-    return NK_UI_STR(ADAPTER_LIBRARY_NEEDS_SETUP);
-}
-
-/* Status colours follow the design system: Ready teal, experimental and
-   untested info blue (with their own shapes), needs setup warning gold. */
-static uint32_t player_ui_library_status_color(bool package_ready, bool unrecorded) {
-    if (package_ready) return PLAYER_UI_READY;
-    if (unrecorded) return PLAYER_UI_INFO;
-    return PLAYER_UI_WARNING;
-}
-
 /* The project's own showcase demos carry project-drawn pictures. */
 static unsigned player_ui_art_kind(const GameRecord *game) {
     if (game == NULL) return NK_UI_ART_NONE;
     if (strcmp(game->title_id, "showcase-scene-v1") == 0) return NK_UI_ART_SHOWCASE_SCENE;
     if (strcmp(game->title_id, "showcase-breakout-v1") == 0) return NK_UI_ART_SHOWCASE_BREAKOUT;
     return NK_UI_ART_NONE;
-}
-
-static const char *player_ui_library_status_marker(const GameRecord *game,
-                                                   bool package_ready, bool unrecorded) {
-    if (package_ready) return "●";
-    if (unrecorded) {
-        return player_ui_has_seen_boot(game) ? "◆" : "?";
-    }
-    return "▲";
 }
 
 /* The play mode on a title (#2055; src/rt/ace.h): the library card's badge, and for the open
@@ -4522,7 +4516,8 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     out->title = game->title_name;
     out->disc_id = game->disc_id;
     out->render_notice = player_app_render_card_notice(app, game->disc_id);
-    out->library_status = player_ui_library_status_word(game, package_ready, unrecorded);
+    player_ui_library_status(out, nk_ui_theme(player->ui), package_ready, unrecorded,
+                             player_ui_has_seen_boot(game));
     out->library_status_detail = package_ready || checking
         ? "" : player->status_text[index];
     /* The package card's text follows the package, not the primary action
@@ -4577,8 +4572,6 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         game->executable_selection == NK_ISO_EXEC_SELECTION_NONE
             ? NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY)
             : "";
-    out->status_rgba = player_ui_library_status_color(package_ready, unrecorded);
-    out->status_marker = player_ui_library_status_marker(game, package_ready, unrecorded);
     if (starting) {
         out->library_status = NK_UI_STR(ADAPTER_LIBRARY_STARTING);
         out->status_rgba = PLAYER_UI_INFO;

@@ -8,6 +8,7 @@
 
 #include "package_builder.h"
 #include "nk_achievements.h"
+#include "nk_json.h"
 #include "nk_platform.h"
 
 #ifdef NDEBUG
@@ -340,6 +341,343 @@ static void test_output_line_circular_buffer(void) {
     /* Out of bounds returns empty string */
     assert(strcmp(package_builder_get_output_line(&session, -1), "") == 0);
     assert(strcmp(package_builder_get_output_line(&session, 8), "") == 0);
+}
+
+/* The review of #4530's build lines: the ring cut an event's message at 180 bytes, so the
+ * Build screen lost the end of a long failure reason that Copy details kept, and could split a
+ * character at the cut. A reason as long as an event carries (511 bytes) reaches the ring
+ * whole, through the parser and package_builder_apply_event. The parser's stage names (the
+ * table the Build screen's marks now share) are unchanged. */
+static void test_output_line_keeps_whole_event(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest 3b: an output line keeps the whole event\n");
+    char message[512];
+    size_t used = 0;
+    while (used + 8u <= 179u) {
+        memcpy(message + used, "reason, ", 8u);
+        used += 8u;
+    }
+    while (used < 179u) message[used++] = 'r';
+    memcpy(message + used, "\xC3\xA9", 2u); /* an e-acute across the old 180-byte cut */
+    used += 2u;
+    while (used + 8u <= 507u) {
+        memcpy(message + used, " detail.", 8u);
+        used += 8u;
+    }
+    while (used < 507u) message[used++] = 'd';
+    memcpy(message + used, "TAIL", 5u);
+    assert(strlen(message) == sizeof(message) - 1u);
+
+    char json[1024];
+    int n = snprintf(json, sizeof(json),
+                     "{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"%s\"}", message);
+    assert(n > 0 && (size_t)n < sizeof(json));
+    PackageProgressEvent event;
+    assert(package_builder_parse_progress_line(json, (size_t)n, &event));
+    assert(strcmp(event.message, message) == 0);
+
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST00001", "Whole Line Test");
+    package_builder_apply_event(&session, &event);
+    char want[16u + sizeof(message)];
+    snprintf(want, sizeof(want), "[compile] FAIL: %s", message);
+    assert(session.output_line_count == 1);
+    assert(strcmp(package_builder_get_output_line(&session, 0), want) == 0);
+    assert(strcmp(session.failure_boundary, message) == 0);
+
+    static const struct { const char *name; PackageBuildStage stage; } names[] = {
+        {"preflight", PACKAGE_BUILD_STAGE_PREFLIGHT}, {"extract", PACKAGE_BUILD_STAGE_EXTRACT},
+        {"codegen", PACKAGE_BUILD_STAGE_COMPILE}, {"compile", PACKAGE_BUILD_STAGE_COMPILE},
+        {"package", PACKAGE_BUILD_STAGE_PACKAGE}, {"build_package", PACKAGE_BUILD_STAGE_PACKAGE},
+        {"future", PACKAGE_BUILD_STAGE_IDLE}, {"build", PACKAGE_BUILD_STAGE_IDLE},
+        {"Compile", PACKAGE_BUILD_STAGE_IDLE}, {"compiles", PACKAGE_BUILD_STAGE_IDLE},
+        {"", PACKAGE_BUILD_STAGE_IDLE},
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        n = snprintf(json, sizeof(json), "{\"stage\":\"%s\",\"status\":\"PASS\",\"message\":\"m\"}",
+                     names[i].name);
+        assert(package_builder_parse_progress_line(json, (size_t)n, &event));
+        assert(event.stage_enum == names[i].stage);
+    }
+}
+
+/* The review of #4530's build lines (round 3): the Build screen read a line's mark back from
+ * its text, so an event whose stage name held "] PASS: " showed a success mark for what the
+ * parser counted as no stage at all, and the player's own start line showed its raw wrapper.
+ * The builder now marks each line from the event it wrote it for: only a stage the parser
+ * names, starting, passing or failing with a message, gets a mark, and its sentence is the
+ * event's message. Every other line is RAW, its text unchanged. */
+static void test_output_marks_come_from_the_event(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest 3c: output marks come from the event, not its text\n");
+    static const struct {
+        const char *json;
+        const char *line;          /* the ring's text, unchanged by marking */
+        PackageBuildLineMark mark;
+        const char *sentence;      /* NULL for RAW */
+    } cases[] = {
+        {"{\"stage\":\"preflight\",\"status\":\"PASS\",\"message\":\"Files ready\"}",
+         "[preflight] PASS: Files ready", PACKAGE_BUILD_LINE_PASSED, "Files ready"},
+        {"{\"stage\":\"compile\",\"status\":\"START\",\"message\":\"Building caf\\u00e9\"}",
+         "[compile] START: Building caf\xC3\xA9", PACKAGE_BUILD_LINE_STARTED, "Building caf\xC3\xA9"},
+        {"{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"Missing part: end\"}",
+         "[compile] FAIL: Missing part: end", PACKAGE_BUILD_LINE_FAILED, "Missing part: end"},
+        {"{\"stage\":\"codegen\",\"status\":\"PASS\",\"message\":\"Code translated\"}",
+         "[codegen] PASS: Code translated", PACKAGE_BUILD_LINE_PASSED, "Code translated"},
+        {"{\"stage\":\"build_package\",\"status\":\"START\",\"message\":\"Packing the game\"}",
+         "[build_package] START: Packing the game", PACKAGE_BUILD_LINE_STARTED,
+         "Packing the game"},
+        /* The malformed stage of the review: the line reads like a compile step that passed. */
+        {"{\"stage\":\"compile] PASS: Ready\",\"status\":\"FAIL\",\"message\":\"Needs attention\"}",
+         "[compile] PASS: Ready] FAIL: Needs attention", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"future\",\"status\":\"PASS\",\"message\":\"Needs attention\"}",
+         "[future] PASS: Needs attention", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"future\",\"status\":\"FAIL\",\"message\":\"Unknown stage\"}",
+         "[future] FAIL: Unknown stage", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"Compile\",\"status\":\"PASS\",\"message\":\"Case counts\"}",
+         "[Compile] PASS: Case counts", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"caf\\u00e9\",\"status\":\"PASS\",\"message\":\"Raw\"}",
+         "[caf\xC3\xA9] PASS: Raw", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"compile\",\"status\":\"WARN\",\"message\":\"35% {path}\"}",
+         "[compile] WARN: 35% {path}", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"compile\",\"status\":\"CANCEL\",\"message\":\"Still raw\"}",
+         "[compile] CANCEL: Still raw", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"compile\",\"status\":\"PASS\",\"message\":\"  \"}",
+         "[compile] PASS:   ", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"compile\",\"status\":\"START\",\"message\":\"\"}",
+         "[compile] START: ", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"unreasonably_long_stage_name_over_31\",\"status\":\"PASS\",\"message\":\"Keep\"}",
+         "[unreasonably_long_stage_name_ov] PASS: Keep", PACKAGE_BUILD_LINE_RAW, NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        PackageProgressEvent event;
+        PackageBuildSession session;
+        const char *sentence = "unset";
+        package_builder_init_session(&session, "TEST00001", "Mark Test");
+        assert(package_builder_parse_progress_line(cases[i].json, strlen(cases[i].json), &event));
+        package_builder_apply_event(&session, &event);
+        assert(session.output_line_count == 1);
+        if (strcmp(package_builder_get_output_line(&session, 0), cases[i].line) != 0) {
+            fprintf(stderr, "case %zu line: %s\n", i, package_builder_get_output_line(&session, 0));
+        }
+        assert(strcmp(package_builder_get_output_line(&session, 0), cases[i].line) == 0);
+        assert(package_builder_get_output_mark(&session, 0, &sentence) == cases[i].mark);
+        if (cases[i].sentence == NULL) {
+            assert(sentence == NULL);
+        } else {
+            assert(sentence != NULL && strcmp(sentence, cases[i].sentence) == 0);
+        }
+    }
+    /* A line the builder did not write from an event is never marked, however it reads. */
+    {
+        PackageBuildSession session;
+        const char *sentence = "unset";
+        package_builder_init_session(&session, "TEST00001", "Mark Test");
+        package_builder_add_output_line(&session, "[compile] PASS: Looks like a step");
+        assert(package_builder_get_output_mark(&session, 0, &sentence) == PACKAGE_BUILD_LINE_RAW);
+        assert(sentence == NULL);
+        assert(package_builder_get_output_mark(&session, 1, &sentence) == PACKAGE_BUILD_LINE_RAW);
+        assert(package_builder_get_output_mark(NULL, 0, &sentence) == PACKAGE_BUILD_LINE_RAW);
+    }
+}
+
+/* Whether s[0..len) is whole UTF-8 (nk_json's own check). */
+static bool whole_utf8(const char *s) {
+    return nk_json_validate_utf8((const uint8_t *)s, strlen(s));
+}
+
+/* The review of #4530's build lines (round 3): a real compiler failure lost its reason. The
+ * player read an event's message into 511 bytes, so nk_cli.py's longest reason (a 300-character
+ * diagnostic, here in four-byte characters, and the log path) lost its end, the cut fell inside
+ * a character, and Copy details and the Build screen carried the broken text. The progress line
+ * below is the one _BuildProgressReporter writes for _package_build_failure_message's message
+ * (json.dumps with ensure_ascii=False; tools/test_iso_parity.py checks that message's longest
+ * form fits). Through package_builder_poll it reaches the session's reason and the newest output
+ * line whole. A message longer than any nk_cli.py writes is cut at a character and ends in an
+ * ellipsis, so the cut shows. */
+static void test_compiler_failure_reason_reaches_the_player_whole(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a compiler failure's whole reason reaches the player\n");
+    static char message[PACKAGE_BUILD_MESSAGE_LEN];
+    size_t used = (size_t)snprintf(message, sizeof(message),
+                                   "PACKAGE_BUILD_FAILED: x.c:1:1: error: ");
+    for (int i = 0; i < 280; ++i) {       /* U+1D11E, four bytes each */
+        memcpy(message + used, "\xF0\x9D\x84\x9E", 4u);
+        used += 4u;
+    }
+    used += (size_t)snprintf(message + used, sizeof(message) - used, "TAIL (exit code 2; full log: /");
+    while (used < (size_t)(1700 - 21)) {  /* a long log path, with an e-acute in it */
+        memcpy(message + used, "\xC3\xA9", 2u);
+        used += 2u;
+    }
+    used += (size_t)snprintf(message + used, sizeof(message) - used, "/build_TEST.log)");
+    assert(used > 1600u && used < sizeof(message) - 1u && whole_utf8(message));
+
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80011", "Compiler Failure Fixture");
+    int n = snprintf(session.progress_file_path, sizeof(session.progress_file_path),
+                     "%s%ccompiler-failure.progress", native_test_get_root(),
+                     nk_platform_path_separator());
+    assert(n > 0 && (size_t)n < sizeof(session.progress_file_path));
+    FILE *progress = nk_fopen_utf8(session.progress_file_path, "wb");
+    assert(progress != NULL);
+    fprintf(progress, "{\"stage\": \"compile\", \"status\": \"FAIL\", \"message\": \"%s\"}\n",
+            message);
+    assert(fclose(progress) == 0);
+    session.is_building = true;
+    package_builder_poll(&session, 1000u);
+    assert(session.is_failed);
+    assert(strcmp(session.failure_boundary, message) == 0);
+    {
+        static char want[PACKAGE_BUILD_LINE_LEN];
+        const char *sentence = NULL;
+        snprintf(want, sizeof(want), "[compile] FAIL: %s", message);
+        assert(strcmp(package_builder_get_output_line(&session, session.output_line_count - 1),
+                      want) == 0);
+        assert(package_builder_get_output_mark(&session, session.output_line_count - 1,
+                                               &sentence) == PACKAGE_BUILD_LINE_FAILED);
+        assert(sentence != NULL && strcmp(sentence, message) == 0);
+    }
+
+    /* Longer than any reason nk_cli.py gives: cut at a character, the cut shown. */
+    static char longer[PACKAGE_BUILD_MESSAGE_LEN + 64];
+    used = (size_t)snprintf(longer, sizeof(longer), "PACKAGE_BUILD_FAILED: x.c:1:1: error: a");
+    while (used + 2u < sizeof(longer)) {
+        memcpy(longer + used, "\xC3\xA9", 2u);
+        used += 2u;
+    }
+    longer[used] = '\0';
+    progress = nk_fopen_utf8(session.progress_file_path, "ab");
+    assert(progress != NULL);
+    fprintf(progress, "{\"stage\": \"compile\", \"status\": \"FAIL\", \"message\": \"%s\"}\n",
+            longer);
+    assert(fclose(progress) == 0);
+    session.failure_boundary[0] = '\0';
+    package_builder_poll(&session, 1100u);
+    {
+        size_t len = strlen(session.failure_boundary);
+        assert(len > 1000u && len < PACKAGE_BUILD_MESSAGE_LEN);
+        assert(whole_utf8(session.failure_boundary));
+        assert(len >= 3u && strcmp(session.failure_boundary + len - 3u, "\xE2\x80\xA6") == 0);
+        assert(strncmp(session.failure_boundary, longer, len - 3u) == 0);
+        assert(whole_utf8(package_builder_get_output_line(&session,
+                                                          session.output_line_count - 1)));
+    }
+    (void)nk_remove_utf8(session.progress_file_path);
+}
+
+/* The review of 93d9ed634 (#4530 round 3): nk_json ends a string value at a decoded NUL, so a
+ * stage written "compile\u0000future" was recognised as compile and its PASS line showed a
+ * success mark, and a status "PASS\u0000x" counted as PASS. A stage or status that held a NUL
+ * is now none the parser knows, so its line stays RAW; a NUL in the message alone, or an
+ * escaped backslash before "u0000", leaves the names as they are. A stage or status longer
+ * than its field was cut at a byte, so 30 letters and an e-acute left half a character in
+ * the field and the output line; the cut now falls between characters. */
+static void test_event_names_are_read_whole(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest 3d: a stage or status is recognised only whole\n");
+    static const struct {
+        const char *json;
+        PackageBuildStage stage;
+        PackageProgressStatus status;
+        PackageBuildLineMark mark;
+        const char *line;
+    } cases[] = {
+        {"{\"stage\":\"compile\\u0000future\",\"status\":\"PASS\",\"message\":\"Needs attention\"}",
+         PACKAGE_BUILD_STAGE_IDLE, PACKAGE_PROGRESS_STATUS_PASS, PACKAGE_BUILD_LINE_RAW,
+         "[compile] PASS: Needs attention"},
+        {"{\"stage\":\"package\\u0000\",\"status\":\"PASS\",\"message\":\"Not the package\"}",
+         PACKAGE_BUILD_STAGE_IDLE, PACKAGE_PROGRESS_STATUS_PASS, PACKAGE_BUILD_LINE_RAW,
+         "[package] PASS: Not the package"},
+        {"{\"stage\":\"compile\",\"status\":\"PASS\\u0000x\",\"message\":\"Needs attention\"}",
+         PACKAGE_BUILD_STAGE_COMPILE, PACKAGE_PROGRESS_STATUS_UNKNOWN, PACKAGE_BUILD_LINE_RAW,
+         "[compile] PASS: Needs attention"},
+        {"{\"stage\":\"compile\",\"status\":\"PASS\",\"message\":\"Kept\\u0000 cut\"}",
+         PACKAGE_BUILD_STAGE_COMPILE, PACKAGE_PROGRESS_STATUS_PASS, PACKAGE_BUILD_LINE_PASSED,
+         "[compile] PASS: Kept"},
+        {"{\"stage\":\"compile\",\"status\":\"PASS\",\"message\":\"\\\\u0000 is text\"}",
+         PACKAGE_BUILD_STAGE_COMPILE, PACKAGE_PROGRESS_STATUS_PASS, PACKAGE_BUILD_LINE_PASSED,
+         "[compile] PASS: \\u0000 is text"},
+        {"{\"stage\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u00e9\",\"status\":\"PASS\",\"message\":\"Raw\"}",
+         PACKAGE_BUILD_STAGE_IDLE, PACKAGE_PROGRESS_STATUS_PASS, PACKAGE_BUILD_LINE_RAW,
+         "[aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa] PASS: Raw"},
+        {"{\"stage\":\"compile\",\"status\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\u00e9\",\"message\":\"Raw\"}",
+         PACKAGE_BUILD_STAGE_COMPILE, PACKAGE_PROGRESS_STATUS_UNKNOWN, PACKAGE_BUILD_LINE_RAW,
+         "[compile] bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb: Raw"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        PackageProgressEvent event;
+        PackageBuildSession session;
+        const char *sentence = "unset";
+        package_builder_init_session(&session, "TEST00001", "Name Test");
+        assert(package_builder_parse_progress_line(cases[i].json, strlen(cases[i].json), &event));
+        if (event.stage_enum != cases[i].stage || event.status_enum != cases[i].status) {
+            fprintf(stderr, "case %zu: stage %d status %d\n", i, (int)event.stage_enum,
+                    (int)event.status_enum);
+        }
+        assert(event.stage_enum == cases[i].stage);
+        assert(event.status_enum == cases[i].status);
+        assert(whole_utf8(event.stage) && whole_utf8(event.status));
+        package_builder_apply_event(&session, &event);
+        assert(session.output_line_count == 1);
+        if (strcmp(package_builder_get_output_line(&session, 0), cases[i].line) != 0) {
+            fprintf(stderr, "case %zu line: %s\n", i, package_builder_get_output_line(&session, 0));
+        }
+        assert(strcmp(package_builder_get_output_line(&session, 0), cases[i].line) == 0);
+        assert(whole_utf8(package_builder_get_output_line(&session, 0)));
+        assert(package_builder_get_output_mark(&session, 0, &sentence) == cases[i].mark);
+    }
+    /* Nothing changed for the package's own PASS: it still completes the build, and one that
+       held a NUL does not. */
+    {
+        static const char pass[] =
+            "{\"stage\":\"package\",\"status\":\"PASS\",\"message\":\"Runtime package cached\"}";
+        static const char nul_pass[] =
+            "{\"stage\":\"package\",\"status\":\"PASS\\u0000\",\"message\":\"Runtime package cached\"}";
+        PackageProgressEvent event;
+        PackageBuildSession session;
+        package_builder_init_session(&session, "TEST00001", "Name Test");
+        assert(package_builder_parse_progress_line(nul_pass, sizeof(nul_pass) - 1u, &event));
+        package_builder_apply_event(&session, &event);
+        assert(session.current_stage != PACKAGE_BUILD_STAGE_COMPLETE);
+        assert(package_builder_parse_progress_line(pass, sizeof(pass) - 1u, &event));
+        package_builder_apply_event(&session, &event);
+        assert(session.current_stage == PACKAGE_BUILD_STAGE_COMPLETE);
+    }
+}
+
+/* The review of 93d9ed634 (#4530 round 3): any event that carried a part count was taken for a
+ * count update and left out of the output lines, so a warning or a failure with counters
+ * disappeared from the log the Build screen shows. Counts come on nk_cli.py's RUNNING compile
+ * lines, and only those stay out of it; a WARN or FAIL with a count is a line like any other. */
+static void test_counted_warning_stays_in_the_log(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest 3e: a warning that carries a count stays in the log\n");
+    static const char running[] = "{\"stage\":\"compile\",\"status\":\"RUNNING\","
+                                  "\"message\":\"Compiling part 2 of 4\",\"completed\":1,\"total\":4}";
+    static const char warn[] = "{\"stage\":\"compile\",\"status\":\"WARN\","
+                               "\"message\":\"Warning TAIL\",\"completed\":2,\"total\":4}";
+    static const char fail[] = "{\"stage\":\"compile\",\"status\":\"FAIL\","
+                               "\"message\":\"Stopped TAIL\",\"completed\":3,\"total\":4}";
+    PackageProgressEvent event;
+    PackageBuildSession session;
+    const char *sentence = NULL;
+    package_builder_init_session(&session, "TEST00001", "Count Test");
+    assert(package_builder_parse_progress_line(running, sizeof(running) - 1u, &event));
+    package_builder_apply_event(&session, &event);
+    assert(session.output_line_count == 0);
+    assert(session.parts_completed == 1 && session.parts_total == 4);
+    assert(package_builder_parse_progress_line(warn, sizeof(warn) - 1u, &event));
+    assert(event.parts_total == 4);
+    package_builder_apply_event(&session, &event);
+    assert(session.parts_completed == 2 && session.parts_total == 4);
+    assert(session.output_line_count == 1);
+    assert(strcmp(package_builder_get_output_line(&session, 0),
+                  "[compile] WARN: Warning TAIL") == 0);
+    assert(package_builder_get_output_mark(&session, 0, &sentence) == PACKAGE_BUILD_LINE_RAW);
+    assert(package_builder_parse_progress_line(fail, sizeof(fail) - 1u, &event));
+    package_builder_apply_event(&session, &event);
+    assert(session.output_line_count == 2);
+    assert(strcmp(package_builder_get_output_line(&session, 1),
+                  "[compile] FAIL: Stopped TAIL") == 0);
+    assert(package_builder_get_output_mark(&session, 1, &sentence) == PACKAGE_BUILD_LINE_FAILED);
+    assert(sentence != NULL && strcmp(sentence, "Stopped TAIL") == 0);
+    assert(session.is_failed && strcmp(session.failure_boundary, "Stopped TAIL") == 0);
 }
 
 static void test_python_and_cli_discovery(void) {
@@ -2606,6 +2944,21 @@ static int run_build_speed_probe(int argc, char *argv[]) {
     if (fclose(f) != 0) return 4;
     return released ? 0 : 5;
 }
+/* Runs `child_argv` as the session's build child and polls until it has ended. */
+static void run_failed_child(PackageBuildSession *session, const char *const *child_argv) {
+    session->is_building = true;
+    session->start_time_ms = 0;
+    bool spawned = nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL,
+                                          &session->process);
+    assert(spawned);
+    uint64_t deadline = route_now_ms() + 30000u;
+    while (session->is_building && route_now_ms() < deadline) {
+        package_builder_poll(session, route_now_ms());
+        if (session->is_building) route_pause_ms(10);
+    }
+    assert(!session->is_building);
+}
+
 /* Stand in for nk_cli.py. The last command spans more than one 512-byte log
  * read, so the old fallback reported just its tail as the reason (#4202). The other
  * modes are the logs five review rounds raised against reading the log's text for a
@@ -2880,6 +3233,81 @@ static void run_session_to_end(PackageBuildSession *session, const char *mode) {
         if (session->is_building) route_pause_ms(10);
     }
     assert(!session->is_building);
+}
+
+/* #4530 and #4202: only a FAIL event supplies a reason. The same long UTF-8 text
+ * in the log alone must leave the exact unexpected-exit message. With an event,
+ * keep the reason whole or end it at a character with an ellipsis. */
+static void test_failed_exit_reason_comes_from_progress(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed exit keeps the progress reason only\n");
+    assert(s_self_executable && s_self_executable[0]);
+    const char *child_argv[] = { s_self_executable, "--child-exit-three", NULL };
+    static char reason[600];
+    static char longer[PACKAGE_BUILD_MESSAGE_LEN + 400];
+    size_t used = (size_t)snprintf(reason, sizeof(reason), "[compile] FAIL: ");
+    while (used < 510u) {
+        reason[used] = (char)('0' + (int)(used % 10u));
+        ++used;
+    }
+    memcpy(reason + used, "\xC3\xA9TAIL", 7u);   /* the e-acute across the old 511-byte read */
+    used += 6u;
+    assert(strlen(reason) == used && used == 516u && whole_utf8(reason));
+    used = (size_t)snprintf(longer, sizeof(longer), "LONG_START ");
+    while (used + 3u < sizeof(longer)) {
+        memcpy(longer + used, "\xE2\x82\xAC", 3u);  /* a euro sign, three bytes each */
+        used += 3u;
+    }
+    longer[used] = '\0';
+    assert(used > PACKAGE_BUILD_MESSAGE_LEN && whole_utf8(longer));
+
+    for (int round = 0; round < 2; ++round) {
+        const char *last = round == 0 ? reason : longer;
+        PackageBuildSession session;
+        package_builder_init_session(&session, "TEST80012", "Failed Exit Log Fixture");
+        int n = snprintf(session.log_file_path, sizeof(session.log_file_path),
+                         "%s%cfailed-exit-%d.log", native_test_get_root(),
+                         nk_platform_path_separator(), round);
+        assert(n > 0 && (size_t)n < sizeof(session.log_file_path));
+        FILE *log = nk_fopen_utf8(session.log_file_path, "wb");
+        assert(log != NULL);
+        fputs("[preflight] PASS: an earlier line\r\n", log);
+        fputs(last, log);
+        fputs("\r\n\r\n\n", log);   /* the empty lines after it are not the reason */
+        assert(fclose(log) == 0);
+        run_failed_child(&session, child_argv);
+        assert(session.exit_code == 3 && session.is_failed);
+        assert(strcmp(session.failure_boundary,
+                      "The build helper ended unexpectedly during the build (exit 3). "
+                      "Run setup again to continue.") == 0);
+
+        (void)nk_remove_utf8(session.log_file_path);
+        package_builder_init_session(&session, "TEST80012", "Failed Exit Progress Fixture");
+        n = snprintf(session.progress_file_path, sizeof(session.progress_file_path),
+                     "%s%cfailed-exit-%d.jsonl", native_test_get_root(),
+                     nk_platform_path_separator(), round);
+        assert(n > 0 && (size_t)n < sizeof(session.progress_file_path));
+        FILE *progress = nk_fopen_utf8(session.progress_file_path, "wb");
+        assert(progress != NULL);
+        fprintf(progress, "{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"%s\"}\n", last);
+        assert(fclose(progress) == 0);
+        run_failed_child(&session, child_argv);
+        assert(session.exit_code == 3);
+        assert(session.is_failed);
+        assert(whole_utf8(session.failure_boundary));
+        if (round == 0) {
+            if (strcmp(session.failure_boundary, reason) != 0) {
+                fprintf(stderr, "failed exit reason: %s\n", session.failure_boundary);
+            }
+            assert(strcmp(session.failure_boundary, reason) == 0);
+        } else {
+            size_t len = strlen(session.failure_boundary);
+            assert(len > 1000u && len < PACKAGE_BUILD_MESSAGE_LEN);
+            assert(strncmp(session.failure_boundary, "LONG_START ", 11u) == 0);
+            assert(len >= 3u && strcmp(session.failure_boundary + len - 3u, "\xE2\x80\xA6") == 0);
+            assert(strncmp(session.failure_boundary, longer, len - 3u) == 0);
+        }
+        (void)nk_remove_utf8(session.progress_file_path);
+    }
 }
 
 /* #4202 round 7: a reused session starts without the previous run's reason or code. A
@@ -3246,6 +3674,17 @@ static void run_probe_build(PackageBuildSession *session, const char *self,
     char path[NK_MAX_PATH + 16];
     assert(package_builder_start(session, self, "--build-speed-probe", user_data_root,
                                  log_dir) == NK_OK);
+    {
+        /* The player's own start line is a step that starts (#4530 round 3): the Build
+           screen shows its sentence after the start mark, not its "[build] START:" wrapper. */
+        const char *sentence = NULL;
+        char want[64];
+        snprintf(want, sizeof(want), "Building package for %s", session->disc_id);
+        assert(session->output_line_count == 1);
+        assert(strncmp(package_builder_get_output_line(session, 0), "[build] START: ", 15u) == 0);
+        assert(package_builder_get_output_mark(session, 0, &sentence) == PACKAGE_BUILD_LINE_STARTED);
+        assert(sentence != NULL && strcmp(sentence, want) == 0);
+    }
     snprintf(path, sizeof(path), "%s.release", session->progress_file_path);
     {
         FILE *f = fopen(path, "wb");
@@ -3671,6 +4110,12 @@ int main(int argc, char *argv[]) {
     test_build_speed_reaches_the_child();
     test_android_export_reaches_the_child();
     test_output_line_circular_buffer();
+    test_output_line_keeps_whole_event();
+    test_output_marks_come_from_the_event();
+    test_compiler_failure_reason_reaches_the_player_whole();
+    test_event_names_are_read_whole();
+    test_counted_warning_stays_in_the_log();
+    test_failed_exit_reason_comes_from_progress();
     test_python_candidate_validation();
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
     test_python_versioned_names();

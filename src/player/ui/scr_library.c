@@ -250,6 +250,25 @@ bool player_ui_library_right_edge(const NkUi *ui, float *right) {
     return found;
 }
 
+/* Base status before launch, package check and rebuild notices take precedence. */
+void player_ui_library_status(PlayerUiTitle *title, const NkUiTheme *theme, bool package_ready,
+                              bool unrecorded, bool seen_boot) {
+    if (package_ready) {
+        title->library_status = NK_UI_STR(ADAPTER_LIBRARY_READY);
+        title->status_marker = "●";
+        title->status_rgba = nk_ui_theme_n1()->ready;
+    } else if (unrecorded) {
+        title->library_status = seen_boot ? NK_UI_STR(ADAPTER_COMPAT_EXPERIMENTAL)
+                                          : NK_UI_STR(ADAPTER_COMPAT_UNTESTED);
+        title->status_marker = seen_boot ? "◆" : "?";
+        title->status_rgba = seen_boot ? nk_ui_theme_n1()->info : theme->muted;
+    } else {
+        title->library_status = NK_UI_STR(ADAPTER_LIBRARY_NEEDS_SETUP);
+        title->status_marker = "▲";
+        title->status_rgba = nk_ui_theme_n1()->warning;
+    }
+}
+
 size_t player_ui_library_grid_count(const PlayerUiLibraryModel *model) {
     if (model == NULL || model->titles == NULL) return 0u;
     if (model->grid != NULL) return model->grid_count;
