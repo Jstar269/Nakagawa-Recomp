@@ -9463,6 +9463,16 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
             "Back to build", VIEW_BUILDING_PACKAGE);
         return false;
     }
+    /* Starting here would reset the session and drop the handle of a cancelled build
+       that has not ended (#4456). */
+    if (app->build_session.stop_pending) {
+        player_app_set_error(
+            app, "PACKAGE_BUILD_IN_PROGRESS", "Package build still stopping",
+            "A package build you cancelled has not stopped yet. Wait a moment, then start "
+            "the build again.",
+            "Back to library", VIEW_LIBRARY);
+        return false;
+    }
     if (game_index < 0 || game_index >= app->game_count) return false;
     /* A build for Android is the stock package, so the entry's enhancement has no say. */
     GameRecord target;
@@ -10240,6 +10250,25 @@ bool player_app_request_user_folder(PlayerApp *app, NkPathType kind) {
     return player_app_request_open_folder(app, path);
 }
 
+/* Remove build tools while something may still use them: which card for which state, first
+   match wins. A card names only what the player can do in that state; Pause only while the
+   queue screen offers it (player_app_build_queue_offers_pause, the same rule the screen
+   draws its rows by).
+   1. The tools download or install runs: wait for it, or cancel it.
+   2. A build runs, and the queue screen offers Pause (the queue lists a game and is neither
+      paused nor held): "Pause the queue". Waiting for this build is not enough, since the
+      queue starts its next game after it.
+   3. A build runs, and the queue screen offers no Pause (no queue, a paused or held queue, or
+      one whose games all left the library): wait for that build, named as the player knows
+      it: "the build for Android" for an Android export, else "the package build".
+   4. A cancelled build has not stopped yet: wait, or end its process by hand.
+   5. No build runs, but the queue screen offers Pause (between two queued builds): as 2.
+   6. Otherwise the removal goes ahead, unless a build lock is held or cannot be checked
+      (package_builder_remove_downloaded_tools says which). Its notice, on Build tools and
+      cache, adds the queue's next build when a game the queue would still build waits. */
+static const char k_remove_tools_queue_text[] =
+    "There are games in the build queue. Pause the queue before removing the build tools.";
+
 void player_app_remove_prerequisites(PlayerApp *app) {
     if (!app) return;
     /* The download comes first: it runs in the build session, so is_building is
@@ -10253,12 +10282,53 @@ void player_app_remove_prerequisites(PlayerApp *app) {
                              "Back to settings", VIEW_SETTINGS);
         return;
     }
-    /* Rebuild all can be running behind the confirmation card. */
+    /* The build queue goes on: it starts its next game once the one that builds has ended
+       and been checked, and that game would find the tools gone (#4457). A paused or held
+       queue starts nothing by itself, so its games alone do not hold the tools (#4449); the
+       notice below says what Resume will need then. Nor does a game that left the library:
+       the queue builds it no more (#4485 is the queue that stops on such a game). */
+    bool queue_goes_on = player_app_build_queue_offers_pause(app);
+    /* A build can be running behind the confirmation card. When it is one of the queue's
+       games, waiting for it alone is not enough. */
     if (app->build_session.is_building) {
         player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
-                             "Wait for the package build to finish, then remove the build tools.",
+                             queue_goes_on ? k_remove_tools_queue_text
+                             : player_app_build_session_is_android_export(app)
+                                 ? "Wait for the build for Android to finish, then remove "
+                                   "the build tools."
+                                 : "Wait for the package build to finish, then remove the "
+                                   "build tools.",
                              "Back to settings", VIEW_SETTINGS);
         return;
+    }
+    /* A cancelled build that had not ended keeps running until the build poll reaps
+       it (#4456). Name the process, so a build that never ends can be ended by hand. */
+    if (app->build_session.stop_pending) {
+        char why[400];
+        snprintf(why, sizeof(why),
+                 "A package build you cancelled has not stopped yet, so it may still be "
+                 "using the build tools. Wait a moment, then try again. If it does not "
+                 "stop, end process %d in your system's task manager or restart the "
+                 "computer, then remove the build tools.",
+                 app->build_session.process.process_id);
+        player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use", why,
+                             "Back to settings", VIEW_SETTINGS);
+        return;
+    }
+    /* Between two queued builds is_building is false: the one that ended waits for its
+       package check, and then the next waits for the queue's next step. */
+    if (queue_goes_on) {
+        player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
+                             k_remove_tools_queue_text, "Back to settings", VIEW_SETTINGS);
+        return;
+    }
+    /* A game the queue would still build waits: one the queue screen lists. */
+    bool queue_pending = false;
+    for (int i = 0; i < app->rebuild_queue.count; i++) {
+        if (app->rebuild_queue.entries[i].state == PLAYER_REBUILD_PENDING &&
+            player_app_build_queue_entry_game(app, i) >= 0) {
+            queue_pending = true;
+        }
     }
     char data_root[NK_MAX_PATH];
     char code[48];
@@ -10273,11 +10343,17 @@ void player_app_remove_prerequisites(PlayerApp *app) {
             app->prerequisites.items.items[i].installed = false;
         app->prerequisites.item_count = 0;
         app->prerequisites.phase = PLAYER_PREREQ_IDLE;
-        /* Either way the page the player lands on says what happened: Build tools and cache,
-           where they asked (#4762). */
+        /* No probe here of which tools the next build would use (that would start the
+           bundle's Python on this thread): the sentence holds for the bundle, tools on
+           PATH and a new download alike. Build tools and cache shows it, where the removal
+           was asked (#4762); with a game the queue would still build waiting, it says what
+           that build will need (#4457). */
         snprintf(app->settings_result, sizeof(app->settings_result), "%s",
                  message[0] ? message
-                            : "Build tools removed. The next build asks before downloading them again.");
+                 : queue_pending && package_builder_toolchain_download_available()
+                     ? "Build tools removed. The queue's next build looks for tools again and "
+                       "may ask to download them."
+                     : "Build tools removed. The next build asks before downloading them again.");
         player_app_set_view(app, VIEW_BUILD_CACHE);
         return;
     }
@@ -17894,6 +17970,26 @@ bool player_app_build_queue_has_waiting(const PlayerApp *app) {
     return false;
 }
 
+int player_app_build_queue_entry_game(const PlayerApp *app, int entry) {
+    if (!app || !app->rebuild_queue.active || entry < 0 || entry >= app->rebuild_queue.count ||
+        entry >= MAX_LIBRARY_GAMES ||
+        !player_rebuild_waiting(&app->rebuild_queue.entries[entry])) {
+        return -1;
+    }
+    return player_app_find_game_by_disc_id(app, app->rebuild_queue.entries[entry].disc_id);
+}
+
+bool player_app_build_queue_offers_pause(const PlayerApp *app) {
+    if (!app || !app->rebuild_queue.active || app->rebuild_queue.paused ||
+        app->rebuild_queue.held) {
+        return false;
+    }
+    for (int i = 0; i < app->rebuild_queue.count; i++) {
+        if (player_app_build_queue_entry_game(app, i) >= 0) return true;
+    }
+    return false;
+}
+
 int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int *out_total) {
     int place = 0;
     int total = 0;
@@ -18240,10 +18336,14 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         queue->deferred_start_error.error_code[0] = '\0';
     }
     /* Paused: the person's Pause, or a build that could not start. A build
-       that ran when Pause came was followed above; no next one starts. A finished
-       build whose package check has not reported keeps its session, whoever
-       started it: the next build would drop that check (#4558). */
+       that ran when Pause came was followed above; no next one starts. A cancelled
+       build whose process has not ended yet still owns the session, and a start now
+       would be refused and pause the queue: wait, and the next game starts by itself
+       once package_builder_poll has reaped it. A finished build whose package check
+       has not reported keeps its session, whoever started it: the next build would
+       drop that check (#4558). */
     if (queue->paused || queue->held || app->build_session.is_building ||
+        app->build_session.stop_pending ||
         player_app_build_check_outstanding(app) ||
         app->launch_pending || player_prerequisite_flow_active(app)) return;
     /* First, every waiting game the queue has nothing to build for leaves the

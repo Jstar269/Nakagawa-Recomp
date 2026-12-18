@@ -5747,6 +5747,34 @@ static void test_settings_pages(void) {
               strstr(dump, "\"REFRESH COVER ART\"") != NULL &&
               strstr(dump, "Shared library cache cleared.") != NULL,
           "build tools and cache shows the switch, tool removal, cover cache size, refresh, and clear notice");
+    /* #4456 review: Remove build tools returns here, and its longest notice (a paused queue
+       with a game waiting) reads whole, both its facts, in the smallest window, at the text
+       sizes test_game_page_text_is_never_cut reads this page at (at 100% its rows' sentences
+       are shortened by design). The text is player_app_remove_prerequisites'. Failing before:
+       at 150% the notice's two lines ended at "may". */
+    {
+        static const int text_sizes[] = {125, 150};
+        static const int heights[] = {540, 544};
+        static const char *const ends[] = {"removed.", "them."};
+        int saved_text = g_flow_text_size_pct;
+        g_build_cache_notice =
+            "Build tools removed. The queue's next build looks for tools again and may ask to "
+            "download them.";
+        for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+            g_flow_text_size_pct = text_sizes[t];
+            for (size_t h = 0u; h < sizeof(heights) / sizeof(heights[0]); ++h) {
+                char message[160];
+                (void)snprintf(message, sizeof(message),
+                               "the tool removal's queue notice reads whole at 960 x %d, %d%% text",
+                               heights[h], text_sizes[t]);
+                CHECK(flow_case_text_whole(FLOW_SETTINGS_BUILD_CACHE, 960, heights[h],
+                                           FLOW_ID_CARD, ends, sizeof(ends) / sizeof(ends[0])),
+                      message);
+            }
+        }
+        g_build_cache_notice = NULL;
+        g_flow_text_size_pct = saved_text;
+    }
     CHECK(flow_case_fits(FLOW_SETTINGS_BUILD_CACHE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"BUILD SPEED: BACKGROUND\"") != NULL,
           "build tools and cache shows the build speed at 960 x 540");
