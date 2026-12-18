@@ -2704,6 +2704,11 @@ typedef enum {
     SR_PAUSE_SRC_SCRIPT,
     SR_PAUSE_SRC_BACKGROUND
 } SrPauseSource;
+/* An interval of host time, [start_ns, end_ns), the app was away (SrPauseHost.take_away_periods). */
+typedef struct SrAwayPeriod {
+    uint64_t start_ns;
+    uint64_t end_ns;
+} SrAwayPeriod;
 typedef struct SrPauseHost {
     void (*audio_enter)(void);
     void (*audio_leave)(void);
@@ -2714,6 +2719,18 @@ typedef struct SrPauseHost {
     void (*enter)(void);
     SrPauseFrame (*frame)(void);
     void (*leave)(void);
+    /* The app can be away with or without a menu. Drain events while away and
+     * once before releasing the menu's input claim, then recheck the state. */
+    int (*backgrounded)(void);
+    void (*drain)(void);
+    /* Moves the away periods whose background and foreground edges came in one poll, so
+     * backgrounded() never reported them, into out[0..cap) and returns how many (each reported
+     * once). A period is [start_ns, end_ns) on the host monotonic clock the scheduler reads
+     * (SDL_GetTicksNS with SDL3, CLOCK_MONOTONIC or the performance counter without), and never
+     * begins before the end of the poll before it, because the game ran until then. The
+     * scheduler excludes the union of these intervals and of every held pump (#4335) from guest
+     * time, so a period that overlaps a hold is counted once (#4515). */
+    unsigned (*take_away_periods)(SrAwayPeriod *out, unsigned cap);
     /* A host pump the window system holds (#4335, sched_host_pump_held): audio_hold stops the
      * output device where it is, from inside the held pump, and audio_release restarts it once
      * the pump returns. Each returns 1 when the device did stop (is running again), 0 when it did
