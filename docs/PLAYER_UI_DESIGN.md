@@ -944,6 +944,20 @@ page) so every row fits 960 x 540. The proposed whole-Settings tabbed layout bel
 - Controls tab: a 30 px mapping header in `EYEBROW` and 38 px mapping rows; a row waiting for a press fills with
   `capture` and the prompt bar shows only CANCEL.
 
+### Cheat database page (built)
+
+Settings > Online and developer options > CHEAT DATABASE (#2639, #4755) is a settings sub-page in the order the
+Online play page uses: a SETTINGS eyebrow, the `TITLE`, a box with the status, the `BODY_S` `muted` consent text, then
+one row of buttons. The box's first line is the state before anything is pressed ("Not installed yet." or "Installed
+on 2026-12-16.", the day `cheat.db` was written) in `BODY`. Under it is the result of the last try as one line of its
+own in `BODY_S`: `ready` for "Cheats added for 1,234 games. All start off.", `error` for a refusal ("That file isn't a
+cheat database. Nothing was changed."), `muted` while a download or a check runs. A refusal's code and reason are a
+`CAPTION` `muted` line under it ("Detail: CHEAT_DB_NOT_A_DATABASE: ..."), never part of the explanation. The consent
+text sits right above the buttons it is about. The row is DOWNLOAD (the primary action, the default focus), USE MY OWN
+FILE and BACK, left to right; where the build cannot download, USE MY OWN FILE is the primary one. A result is not
+repeated on the next visit to the page. The confirmation page (source, maintainer and licence, then DOWNLOAD or IMPORT
+and CANCEL) keeps CANCEL as the default focus.
+
 ### Controller settings (built)
 
 From Settings, choose CONTROLLER AND KEYBOARD on the Controls row. It opens one page under the top bar with

@@ -33,7 +33,7 @@
    refused, or no room left) is drawn dimmed and does nothing; it keeps its focus
    stop, so the focus never jumps when the text fills up. */
 
-#include "nk_ui.h"
+#include "../../ui/nk_ui.h"
 
 #include <stdbool.h>
 #include <stddef.h>

@@ -663,10 +663,16 @@ typedef struct {
     char error_message[512];
     bool cancel_requested;
     bool bootstrap_python;
+    /* The consent card offers to download installed build tools again because files of
+       theirs are missing or empty (#4477), not to download them for the first time. */
+    bool repair;
     bool resume_build_pending;
     /* The build queue's own start opened this download, and the queue paused when it
        failed: Retry download makes the queue's game its build again (#4470). */
     bool queue_retry;
+    bool from_queue;
+    bool pinned;
+    char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     /* The verified release bundle (#1285) the About screen listed, or empty
        when it listed the per-user download; licence texts open from here. */
     char bundle_root[NK_MAX_PATH];
@@ -705,6 +711,44 @@ typedef struct {
        download ends, not for the PC. */
     bool resume_after_tools;
 } PlayerAndroidExport;
+
+/* The host's file pickers answer when the user is done, which can be after the player moved on
+   (SDL cannot cancel a dialog). Each request therefore gets a number and remembers the screen
+   it was asked on; a reply that is not the latest request's, or whose screen was left, is
+   dropped (player_app_pick_begin, player_app_pick_accept). */
+typedef enum {
+    PLAYER_PICK_DISC = 0,      /* Add disc, Choose another disc, the wizard's Choose */
+    PLAYER_PICK_APK,           /* Build for Android > Choose APK */
+    PLAYER_PICK_KIND_COUNT
+} PlayerPickKind;
+
+typedef struct {
+    unsigned serial;           /* the request now waiting for its reply; 0: none */
+    int view;                  /* PlayerView where it was asked */
+    int wizard_step;           /* WizardStep, for the setup wizard's view */
+    unsigned flow_serial;      /* PlayerApp.content_flow_serial then */
+    unsigned nav_serial;       /* player_ui_nk_nav_serial then */
+} PlayerPickTicket;
+
+/* The reply of one Choose APK request, held between the dialog's callback (which SDL may run on
+   a thread of its own) and the main thread. The request number, what was answered and the path
+   or error are one record: every call below runs under the caller's lock, so an older request's
+   callback can neither replace a newer request's reply nor lend its path to the newer number. */
+typedef enum {
+    PLAYER_PICK_REPLY_NONE = 0,
+    PLAYER_PICK_REPLY_PICKED,
+    PLAYER_PICK_REPLY_CANCELLED,
+    PLAYER_PICK_REPLY_FAILED,      /* the picker could not open: text is SDL's error */
+    PLAYER_PICK_REPLY_TOO_LONG     /* the picked path does not fit NK_MAX_PATH */
+} PlayerPickReplyState;
+
+typedef struct {
+    unsigned latest;               /* the request now waiting; older ones are dropped */
+    unsigned serial;               /* the request the held reply answers */
+    PlayerPickReplyState state;
+    char path[NK_MAX_PATH];
+    char error[256];
+} PlayerPickReply;
 
 /* Room for a diagnostic that names up to three searched paths plus
  * surrounding guidance (CLI_NOT_FOUND is the longest today). */
@@ -890,7 +934,9 @@ typedef struct {
    its own sentence; the developer message stays in the log. */
 const char *player_preflight_label(const PlayerPreflightCheck *check);
 const char *player_preflight_status_word(const PlayerPreflightCheck *check);
+const char *player_preflight_status_word_for_host(const PlayerPreflightCheck *check, NkHostKind host);
 const char *player_preflight_plain_message(const PlayerPreflightCheck *check);
+const char *player_preflight_plain_message_for_host(const PlayerPreflightCheck *check, NkHostKind host);
 /* True for a check that keeps the game out of the library in this version: an
    unreadable disc or an executable Nakagawa cannot use. Only these rows read as
    errors; the rest are steps for later, on a card that offers ADD TO LIBRARY. */
@@ -1008,6 +1054,9 @@ typedef struct {
 typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
     char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
+    /* At most three other buildable combinations of timing and culling. */
+    int other_count;
+    char others[3][NK_MAX_ENHANCEMENT_PACKAGE_ID];
     bool disc_missing;      /* its source disc image is not where the library says */
 } PlayerOutdatedTitle;
 
@@ -1057,29 +1106,31 @@ typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
     PlayerRebuildState state;
     PlayerQueueKind kind;
+    bool pinned;  /* false follows PLAY at start, true with "" means Authentic */
+    char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
 } PlayerRebuildEntry;
 
 /* The build queue: one queue for Add to queue and Rebuild all, one build at a
  * time, in its order. Its file, rebuild-queue.json beside settings.json:
- *   {"format": "nakagawa-rebuild-queue", "schema_version": 2,
+ *   {"format": "nakagawa-rebuild-queue", "schema_version": 3,
  *    "titles": [{"disc_id": "TEST00006", "kind": "build", "state": "pending"}, ...]}
  * The titles are in queue order. kind is "build" or "rebuild"; state is
  * "pending", "done", "missing_disc" or "failed", and a title whose build was
  * running when the player closed is saved as "pending" and starts again.
  * Schema 1 had no kind: every title in it is a rebuild, and the next save
- * writes schema 2. A file with another format or an unknown member is not
- * resumed. A file with a newer schema_version is not resumed and never
+ * writes schema 3. Schema 3 adds an optional "variant" for pinned rebuilds.
+ * Without it (including schemas 1 and 2), follow PLAY. A file with another
+ * format or an unknown member is not resumed. A file with a newer schema_version is not resumed and never
  * replaced or removed: this player's queue then lasts until it closes. The
  * file goes once nothing is pending.
  *
  * The queue screen's Pause lives beside it in rebuild-queue-paused, a marker
- * whose presence alone means "paused" (its bytes are never read). Keeping it
- * out of rebuild-queue.json leaves that file in the shape every released
- * player reads, so an older player resumes the queue and ignores the pause.
+ * whose presence alone means "paused" (its bytes are never read).
+ * A newer queue and its marker are left together for the newer player.
  * The marker exists only while a queue is paused; a marker with no queue file
  * beside it is stale (an older player finished the queue) and goes at start. */
 #define PLAYER_REBUILD_QUEUE_FORMAT "nakagawa-rebuild-queue"
-#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 2
+#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 3
 #define PLAYER_REBUILD_QUEUE_FILE "rebuild-queue.json"
 #define PLAYER_REBUILD_QUEUE_PAUSED_FILE "rebuild-queue-paused"
 
@@ -1148,7 +1199,11 @@ struct PlayerApp {
         NkCheatDbSource source;
         char import_path[NK_MAX_PATH];
         char destination[NK_MAX_PATH];
-        char status[256];
+        char status[256];   /* the page's result or progress line, in plain words */
+        char detail[256];   /* a refusal's code and reason, shown small beneath it */
+        char installed[16]; /* YYYY-MM-DD the installed database was written; "" when none */
+        bool status_ok;     /* the result line is a success */
+        bool status_seen;   /* the page was open when the result came */
         bool replace;
         bool download_available;
         bool picking;
@@ -1294,6 +1349,10 @@ struct PlayerApp {
        so it raises this and the event loop in main.c consumes it. */
     bool request_file_picker;
     unsigned content_flow_serial;
+    /* What each kind of file picker was last asked for (player_app_pick_begin): its reply is
+       used only while this is still the request and its screen is still showing. */
+    PlayerPickTicket pick_ticket[PLAYER_PICK_KIND_COUNT];
+    unsigned pick_serial;
     PlayerStageImportLease *pending_content_import;
     char pending_content_path[NK_MAX_PATH];
     char content_import_notice[96];
@@ -1388,7 +1447,13 @@ struct PlayerApp {
     /* Settings > PSP fonts was opened from a game's page (its font note's Get fonts from my
        PSP), so Back goes to that page rather than to Settings. Any other view clears it. */
     bool fonts_page_from_title;
-    char settings_notice[NK_MAX_PATH + 128]; /* Includes the folder of moved build tools. */
+    /* A warning about the settings file or the launcher window (load, fullscreen): every
+       Settings page shows it, and it stays while the cause does. */
+    char settings_notice[NK_MAX_PATH + 128];
+    /* What Clear shared library cache, Remove build tools or Refresh cover art just did, for
+       Settings > Build tools and cache alone (#4762, #4763). Another action or leaving the
+       page clears it (player_app_set_view). Includes the folder of moved build tools. */
+    char settings_result[NK_MAX_PATH + 128];
     /* Cover art cache state (#2632): generation bumps on cache refresh/clear so UI
        thumbnails invalidate and missing covers re-check once; size_label backs
        Settings > Build tools and cache without stat'ing every frame. */
@@ -2942,6 +3007,8 @@ bool player_psn_package_convert(const PlayerPsnPackage *package,
  * worker once it takes the request. finish restores the view the package was
  * picked from, so the ISO is then imported exactly as a picked disc. */
 void player_app_psn_conversion_begin(PlayerApp *app, const PlayerPsnPackage *package);
+void player_app_psn_conversion_begin_for_host(PlayerApp *app, const PlayerPsnPackage *package,
+                                              NkHostKind host);
 bool player_app_psn_conversion_take_request(PlayerApp *app);
 void player_app_psn_conversion_progress(PlayerApp *app, uint64_t done_bytes,
                                         uint64_t total_bytes);
@@ -2988,6 +3055,28 @@ void player_app_wizard_next(PlayerApp *app);
 /* An async pick can complete only in the same flow that started it. */
 bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
                                      WizardStep step, unsigned serial);
+/* A file picker is being opened: returns its request number (never 0) and remembers the screen
+   it was asked on, nav_serial being player_ui_nk_nav_serial (0 with no launcher). A newer
+   request of the same kind replaces it. */
+unsigned player_app_pick_begin(PlayerApp *app, PlayerPickKind kind, unsigned nav_serial);
+/* A picker answered request `serial`, and the player is now at nav_serial. True once, when
+   it is still the latest request of its kind and the screen that asked is still showing.
+   Otherwise false: the answer is dropped, with a log line saying why, and must not be used. */
+bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial,
+                            unsigned nav_serial);
+/* Names a picker reply that was not used (stderr and the developer log), without its path. */
+void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *why);
+/* A request began: whatever an older one left is dropped, and only `serial` may answer. True when
+   a held reply was dropped by it (the caller reports that with player_app_pick_dropped). */
+bool player_pick_reply_begin(PlayerPickReply *reply, unsigned serial);
+/* The dialog of request `serial` answered with `state` and, for PICKED or FAILED, its text.
+   False (nothing kept) when a newer request began. */
+bool player_pick_reply_put(PlayerPickReply *reply, unsigned serial, PlayerPickReplyState state,
+                           const char *text);
+/* Takes the held reply, once: its state (NONE when there is none), the request it answers and its
+   text copied into `text`. */
+PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *serial,
+                                            char *text, size_t text_size);
 bool player_app_content_import_matches(const PlayerApp *app, const char *path);
 void player_app_finish_content_import(PlayerApp *app, bool committed);
 void player_app_content_import_inspected(PlayerApp *app);
@@ -3109,21 +3198,20 @@ bool player_app_rebuild_package(PlayerApp *app, int game_index);
    and settings.rebuild_prompt_version is not player_version.
    A game is judged by the package PLAY would start: the one its settings select
    (GameRecord.enhancement_package_id: its authentic package, or an Ace build),
-   which is also the one a rebuild builds. Its other packages are not judged
-   (#4325). A change of that selection asks for a new scan. */
+   which is also the one a normal rebuild builds. Other ages only decide
+   which extra packages to offer at confirmation (#4328). A change of that
+   selection asks for a new scan. */
 typedef struct {
     char source_root[NK_MAX_PATH];
     char user_data_root[NK_MAX_PATH];
     bool identity_known;
     NkPackageBuildIdentity identity;
     int count;
-    char disc_ids[MAX_LIBRARY_GAMES][MAX_DISC_ID_LEN];
     char iso_paths[MAX_LIBRARY_GAMES][NK_MAX_PATH];
-    /* The package each game selects ("" is its authentic one). */
-    char variants[MAX_LIBRARY_GAMES][NK_MAX_ENHANCEMENT_PACKAGE_ID];
-    /* Results, written by player_outdated_scan_run. */
+    /* PLAY's package and its buildable alternatives. The worker keeps
+       only old alternatives and marks the selected package separately. */
+    PlayerOutdatedTitle packages[MAX_LIBRARY_GAMES];
     bool outdated[MAX_LIBRARY_GAMES];
-    bool disc_missing[MAX_LIBRARY_GAMES];
 } PlayerOutdatedScan;
 
 bool player_app_outdated_scan_begin(PlayerApp *app, PlayerOutdatedScan *scan);
@@ -3176,10 +3264,14 @@ bool player_app_set_nickname(PlayerApp *app, const char *nickname);
 /* PLAY for a game. An outdated game whose disc is in place asks first (the
    reminder: Rebuild now or Play anyway) unless Play anyway was chosen for it
    this session; anything else asks the event loop to launch. Returns true when
-   the launch was asked for. A game whose own rebuild runs never launches, and a
+   the launch was asked for. A game never launches while a build of it runs, and a
    build of that game starting under its open reminder closes the reminder (the
    next rebuild_queue_step, or Play anyway itself), as its page says it rebuilds. */
 bool player_app_request_play(PlayerApp *app, int game_index);
+/* A build of this game runs: any of its packages (the one PLAY starts or
+   another the build queue rebuilds) or its Android export. The game does not
+   launch until it ends, so the title page offers no PLAY meanwhile. */
+bool player_app_game_build_running(const PlayerApp *app, const GameRecord *game);
 bool player_app_rebuild_reminder_visible(const PlayerApp *app);
 void player_app_rebuild_reminder_play_anyway(PlayerApp *app);
 void player_app_rebuild_reminder_rebuild_now(PlayerApp *app);
@@ -3192,6 +3284,11 @@ void player_app_rebuild_reminder_rebuild_now(PlayerApp *app);
    none is pending. load reads the file at start (the queue resumes); a file
    from a newer player is not read. */
 bool player_app_rebuild_all(PlayerApp *app);
+/* NULL disc_id means the games in Rebuild all. */
+bool player_app_rebuild_has_others(const PlayerApp *app, const char *disc_id);
+bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id);
+/* Edit one visible package by queue index. Zero removes it, -1/+1 moves it. */
+bool player_app_build_queue_edit(PlayerApp *app, int index, int direction);
 bool player_app_rebuild_enqueue(PlayerApp *app, const char *disc_id);
 /* The title page's Add to queue: the game goes last in the build queue (a
    rebuild if an older Nakagawa built it), and the queue starts if it was idle.
@@ -3227,6 +3324,7 @@ bool player_app_rebuild_queue_path(const PlayerApp *app, char *out, size_t out_s
 /* The build session that runs belongs to the queue. Its outcome goes to the
    queue, not to a card, and the view stays where the user is. */
 bool player_app_rebuild_queue_owns_build(const PlayerApp *app);
+bool player_app_rebuild_check_target(const PlayerApp *app, int index, GameRecord *target);
 /* The check after a queue build finished: ok when the new package passed. */
 void player_app_rebuild_queue_build_checked(PlayerApp *app, bool ok);
 /* The queue's entry for a game, or NULL. */
@@ -3234,13 +3332,18 @@ const PlayerRebuildEntry *player_app_rebuild_entry(const PlayerApp *app,
                                                    const GameRecord *game);
 
 /* What a game's cards say about an older build: the library card's status
-   word, the title page's package sentence, and whether its rebuild runs (it
-   cannot launch then). fraction is the rebuild's compile share, or -1. Returns
-   false for a game with nothing to say (not outdated, not in the queue). */
+   word, the title page's package sentence, and whether its rebuild, or one of
+   its other packages', runs (it cannot launch then). fraction is the rebuild's
+   compile share, or -1. Returns false for a game with nothing to say (not
+   outdated, not in the queue, no other package rebuilding). */
 typedef struct {
     const char *word;
     const char *detail;
     bool rebuilding;
+    /* Another package of this game rebuilds (the build queue's Ace or
+       Authentic one). The package PLAY starts is untouched, but the game
+       waits for that build: the card says so and PLAY is off. */
+    bool other_building;
     /* Rebuild is offered on the title page: not while the game waits in the
        queue or rebuilds, and not without its disc. */
     bool can_rebuild;

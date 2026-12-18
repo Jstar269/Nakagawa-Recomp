@@ -4,11 +4,12 @@
 #ifndef PLAYER_UI_NK_H
 #define PLAYER_UI_NK_H
 
-#include "nk_ui.h"
-#include "nk_ui_input.h"  /* NkUiPromptAction: the Controls page's binding glyphs */
-#include "../../core/nk_title_manifest.h" /* NkInboxCopy */
+#include "../../ui/nk_ui.h"
+#include "../../core/nk_title_manifest.h" /* NkRuntimePackageStatus, NkInboxCopy */
+#include "../../ui/nk_ui_input.h"  /* NkUiPromptAction: the Controls page's binding glyphs */
 #include "../../core/nk_nickname.h" /* the nickname editor's default and cap (#2197) */
 #include "../../core/nk_platform.h" /* NkHostKind: the words a screen uses for the host */
+#include "../package_builder.h"
 #include "ui_keyboard.h"             /* its on-screen keyboard */
 
 #include <stdbool.h>
@@ -293,9 +294,11 @@ typedef enum {
     PLAYER_UI_REBUILD_TITLE          /* the title page's Rebuild (.title_index) */
 } PlayerUiRebuildOp;
 
-/* The once-per-update prompt (two choices) and the launch reminder: one
+/* The update, library, launch and game page confirmations: one
    sentence each, with the primary choice focused first. */
 typedef struct {
+    bool offer_others;
+    PlayerUiRebuildOp origin;   /* ALL or TITLE for the extra confirmation from a page */
     const char *title;          /* the reminder: the game's name; NULL for the prompt */
     const char *text;
     float logical_width;
@@ -436,12 +439,18 @@ typedef struct {
     bool can_build_for_android;
 } PlayerUiTitle;
 
-/* becomes package_builder_build_available_here() once that function lands */
+/* The adapter and state share this decision. When the on-device builder
+   lands, use package_builder_build_available_here() for the actual device.
+   A simulated Android host must not inherit the test PC's toolchain. */
 static inline bool title_page_can_build_here(NkHostKind host) {
     return host != NK_HOST_ANDROID;
 }
 
 void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy);
+
+/* A checked package that is missing, stale or incompatible. */
+void player_ui_package_action(PlayerUiTitle *title, bool can_build, NkRuntimePackageStatus status,
+                              bool import_ready, bool blocked);
 
 typedef struct {
     const PlayerUiTitle *titles;
@@ -604,6 +613,7 @@ typedef struct {
        offers Check again and Open folder instead of only choosing another disc. */
     PlayerUiInputGuide input_guide;
     NkHostKind host;                /* as PlayerUiLibraryModel.host */
+    bool build_unavailable;         /* independent of the device wording */
 } PlayerUiWizardModel;
 
 /* The card a disc gets when it is added from the library: checking it
@@ -650,6 +660,7 @@ typedef struct {
     /* Not every PSP font is the user's own: a card that offers Add to library has one
        line pointing to Settings, PSP fonts (#4031). */
     bool fonts_hint;
+    bool build_unavailable;
 } PlayerUiDiscModel;
 
 /* One server the Online play picker offers (#1139): its name, its host[:ports], where it is
@@ -988,6 +999,9 @@ typedef struct {
     /* Cheats (#2639): the stored switch, off by default. */
     bool cheats;
     const char *cheat_db_status;
+    const char *cheat_db_detail;     /* a refusal's code and reason, small under the status */
+    const char *cheat_db_installed;  /* YYYY-MM-DD the installed database was written, or "" */
+    bool cheat_db_status_ok;
     const char *cheat_db_source;
     const char *cheat_db_maintainer;
     const char *cheat_db_licence;
@@ -1059,6 +1073,7 @@ typedef struct {
     /* Third-party notices: "name version · licence" per downloaded tool */
     const char *tools[PLAYER_UI_SETTINGS_TOOLS];
     size_t tool_count;
+    bool tools_incomplete;
     /* PSP fonts: one status line per slot (Japanese, the 16 Latin indices,
        Korean) and the last import's result */
     const char *font_lines[18];
@@ -1077,6 +1092,7 @@ typedef struct {
     /* As PlayerUiLibraryModel.host: PSP fonts tells a device to copy the files to itself,
        and offers Get fonts from my PSP only on a PC (#4031). */
     NkHostKind host;
+    bool build_unavailable;
 } PlayerUiSettingsModel;
 
 /* Whether a display refresh rate (Hz) gives the game's 60 Hz (59.94 Hz) frames even motion.
@@ -1250,10 +1266,12 @@ typedef struct {
     unsigned long long bytes;
 } PlayerUiPrereqItem;
 
-/* The one-time build tool download: consent (VIEW_PREREQ_CONSENT) or progress
+/* The build tool download: consent (VIEW_PREREQ_CONSENT) or progress
    (VIEW_PREREQ_PROGRESS). */
 typedef struct {
     bool in_progress;
+    /* Installed tools were found incomplete: the card offers to download them again. */
+    bool repair;
     const PlayerUiPrereqItem *items;
     size_t item_count;
     unsigned long long total_bytes;
@@ -1342,6 +1360,7 @@ typedef struct {
        and Open folder (#308); file_count 0 when it waits for none. */
     PlayerUiInputGuide input_guide;
     NkHostKind host;        /* as PlayerUiLibraryModel.host */
+    bool build_unavailable;
 } PlayerUiTitleModel;
 
 typedef struct {
@@ -1487,6 +1506,7 @@ enum {
     PLAYER_UI_ID_LIBRARY_REBUILD_ALL = 0x4530u,       /* the older-build banner's Rebuild all */
     PLAYER_UI_ID_LIBRARY_REBUILD_HIDE = 0x4531u,      /* the older-build banner's Hide */
     PLAYER_UI_ID_REBUILD_PRIMARY = 0x4532u,           /* Rebuild all / Rebuild now */
+    PLAYER_UI_ID_REBUILD_OTHERS = 0x4534u,
     PLAYER_UI_ID_REBUILD_SECOND = 0x4533u,            /* Later / Play anyway */
     PLAYER_UI_ID_TITLE_REBUILD = 0x2021u,             /* the title page's Rebuild */
     PLAYER_UI_ID_TITLE_QUEUE = 0x2022u,               /* Add to / Remove from queue */
@@ -1555,6 +1575,7 @@ enum {
     PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN_CANCEL = 0x45B3u, /* its CANCEL */
     PLAYER_UI_ID_ACHIEVEMENTS_CONSENT_TEXT = 0x45B4u, /* RA's consent card: its scrolling text */
     PLAYER_UI_ID_ACHIEVEMENTS_AGREE = 0x45B5u,        /* RA's card: AGREE AND TURN ON */
+    PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT = 0x45C0u,  /* the Online play card's scrolling text */
     PLAYER_UI_ID_SETTINGS_CHEAT_DB = 0x45B6u,
     PLAYER_UI_ID_CHEAT_DB_DOWNLOAD = 0x45B7u,
     PLAYER_UI_ID_CHEAT_DB_IMPORT = 0x45B8u,
@@ -1639,6 +1660,9 @@ bool nk_ui_router_pop(NkUiRouter *router);
 bool nk_ui_router_handle_event(NkUiRouter *router, const NkUiEvent *event);
 PlayerUiRoute nk_ui_router_current(const NkUiRouter *router);
 size_t nk_ui_router_depth(const NkUiRouter *router);
+/* Moves whenever the current route changes (replace to another route, push, pop): a reply to a
+   file picker is used only if it has not moved since the picker was asked for. */
+unsigned nk_ui_router_generation(const NkUiRouter *router);
 void nk_ui_router_set_focus(NkUiRouter *router, NkUiId id);
 NkUiId nk_ui_router_take_focus_restore(NkUiRouter *router);
 
@@ -2048,6 +2072,9 @@ bool player_ui_nk_find_open(const PlayerUiNk *player);
 /* A pick belongs to the Saves card that opened it, through both Add questions. */
 bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app);
 void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app);
+/* Where the player is in its screens, for a file picker's request to remember (0 with no
+   launcher): it moves on every change of route. See player_app_pick_begin. */
+unsigned player_ui_nk_nav_serial(const PlayerUiNk *player);
 /* RetroAchievements' SIGN IN (#1316): hands the sign-in form's username and password to the one
    sign-in request (player_ui_sign_in_take: the form's password is wiped whatever the result). */
 bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t username_cap,
@@ -2074,9 +2101,14 @@ int player_ui_nk_test_route(const PlayerUiNk *player);
 int player_ui_nk_test_build_built(const PlayerUiNk *player);
 /* Test only: the control the next UI focuses, or 0. */
 unsigned player_ui_nk_test_focus(const PlayerUiNk *player);
+/* The window point at the centre of control `id` by the last frame's layout, as a scripted
+   mouse event takes it. False when the control's centre is outside the window. */
+bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, float *x, float *y);
 /* Test only: what the nickname editor holds and its count ("12 / 32 bytes") in
    count, or NULL (and "") while it is closed. */
 const char *player_ui_nk_test_nickname(const PlayerUiNk *player, char *count, size_t cap);
+/* Test only: true while the nickname editor is open and showing its refusal note. */
+bool player_ui_nk_test_nickname_refused(const PlayerUiNk *player);
 /* What the library's find box holds while it is open, else NULL. */
 const char *player_ui_nk_test_find(const PlayerUiNk *player);
 /* What the open editor's or find box's note says of the last paste (#4542): "part",

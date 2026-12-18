@@ -21,7 +21,7 @@ Use your own copy of *Hot Shots Tennis: Get a Grip* to build a Windows program a
 timing package targets one main update per guest VBLANK, where the stock game has one per two. The guest VBLANK clock
 is 60000/1001 Hz, so the target is about 59.94 updates per second against about 29.97 for the stock game, and "60" is
 the nominal label ([the rate](ENHANCEMENT_CONTRACT.md#91-purpose-and-invariants)). The target and the result are
-different things. The [README](../README.md#why-nakagawa-when-ppsspp-exists) says the version that ships is short of
+different things. [Compatibility](COMPATIBILITY.md#ace-mode-what-was-measured) says the version that ships is short of
 a steady 60, and gives the one measurement it rests on, for package 14.0.0-pre1; this page must report the candidate
 actually tested.
 
