@@ -3561,6 +3561,15 @@ static void test_device_tools_found_only_together(void) {
     assert(!package_builder_device_tools_at(tool_dir, NULL, &tools));
     assert(!package_builder_device_tools_at(tool_dir, toolchain_dir, NULL));
 
+    /* The screens' decision: an Android host builds only on the device, with its own tools;
+       a PC simulating one never does, whatever tools the PC has (#4869). */
+    assert(package_builder_can_build_on(NK_HOST_WINDOWS, NK_HOST_WINDOWS, false));
+    assert(package_builder_can_build_on(NK_HOST_LINUX, NK_HOST_LINUX, false));
+    assert(package_builder_can_build_on(NK_HOST_ANDROID, NK_HOST_ANDROID, true));
+    assert(!package_builder_can_build_on(NK_HOST_ANDROID, NK_HOST_ANDROID, false));
+    assert(!package_builder_can_build_on(NK_HOST_ANDROID, NK_HOST_WINDOWS, true));
+    assert(!package_builder_can_build_on(NK_HOST_ANDROID, NK_HOST_LINUX, true));
+
     /* This host has no bundled tool folder: a build is offered, and no device tools exist. */
     char host_tool_dir[NK_MAX_PATH];
     if (!nk_platform_get_tool_dir(host_tool_dir, sizeof(host_tool_dir))) {

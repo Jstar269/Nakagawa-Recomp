@@ -33,10 +33,11 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    inside the app's private storage ([#4871](https://github.com/Jstar269/nakagawa-recomp/issues/4871)). A
    matching title or disc ID is not evidence that two different revisions of the image match.
 
-   Until the package is copied over, the game's page on the phone shows **BUILD PACKAGE** (and setup may tell
-   you to build the package next). Do not choose **BUILD PACKAGE** on the phone: Android cannot build packages
-   yet ([#4869](https://github.com/Jstar269/nakagawa-recomp/issues/4869)). Build the package on your PC in
-   step 3 and copy it over in step 4.
+   Until the package is copied over, the game's page on the phone says the package is not ready yet and
+   to use Build for Android on a desktop or laptop: this APK cannot build packages
+   ([#4869](https://github.com/Jstar269/nakagawa-recomp/issues/4869)). Build the package on your PC in
+   step 3 and copy it over in step 4. An APK that carries the build tools offers **BUILD PACKAGE** on
+   the device itself instead ([Building on the device](#building-on-the-device-experimental)).
 3. **Build on the PC.** On a desktop Nakagawa build that offers Android export, open the game's page and choose
    **Build for Android (Experimental)** if it is offered. Choose **Choose APK**, select the same APK you
    installed on the handheld, then choose **Build**, or **Build again** if the dialog shows a ready export for
@@ -1146,16 +1147,24 @@ name the device and give no duration.
 `package_builder_build_available_here` (`src/player/package_builder.c`) says whether every piece
 is there: every program above in the native library folder, and in the unpack the build tree's
 `nk_cli.py`, both header folders (`SDL3_ttf/SDL_textengine.h` among them), the sysroot, clang's
-resource folder and Python's library. The build takes the device route only then. Without them
-(the default APK, a skipped or failed unpack), BUILD PACKAGE stops with a named reason
-(`CLI_NOT_FOUND`, "Build tools not found") and the game is built on a PC instead
-([Build the package on the PC](#build-the-package-on-the-pc-experimental)); showing BUILD PACKAGE
-on a phone only when that function says yes is
-[#4869](https://github.com/Jstar269/nakagawa-recomp/issues/4869). A desktop has no bundled tool
-folder and is unchanged.
+resource folder and Python's library. It is checked once, when the player starts, which is after
+the unpack. Every Android screen that offers a build asks `title_page_can_build_here`, which
+offers one only then (`package_builder_can_build_on`; a PC simulating an Android screen never
+does). Without them (the default APK, a skipped or failed unpack), the phone offers no BUILD
+PACKAGE and says to build the package on a PC instead, as
+[#4869](https://github.com/Jstar269/nakagawa-recomp/issues/4869) made it
+([Build the package on the PC](#build-the-package-on-the-pc-experimental)). With them, the
+device also checks its packages' age against its own build tree, as a PC does against its
+checkout: a package that an older version built (a PC-built one from another commit among them)
+offers **Rebuild**, and still plays. A desktop has no bundled tool folder and is unchanged.
 
-Not yet measured: the build's time, memory and storage on a device, and its temperature. The build
-uses the job count the planner picks from the device's processors and free memory, as on a PC.
+The build uses the job count the planner picks from the device's processors and free memory, as on
+a PC. One measurement, on a Retroid Pocket handheld (Android 16, 8 cores, 7.4 GB of memory, on USB
+power), with build speed **Balanced**: God of War: Chains of Olympus built from its disc image in
+14 minutes 43 seconds with two compilers at once. In the last quarter of the compile, where it
+was sampled, one compiler used up to about 340 MB; the app and its build stayed under 1 GB
+together throughout, and the processor between 52 and 61 °C. Two builds of the same
+disc on the device gave the same bytes. Other devices, speeds and titles are not measured.
 
 ## Storage
 

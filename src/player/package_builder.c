@@ -26,6 +26,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2751,10 +2752,25 @@ bool package_builder_device_tools(PackageDeviceTools *out) {
 }
 
 bool package_builder_build_available_here(void) {
-    char tool_dir[NK_MAX_PATH];
-    if (!nk_platform_get_tool_dir(tool_dir, sizeof(tool_dir))) return true;
-    PackageDeviceTools tools;
-    return package_builder_device_tools(&tools);
+    /* Asked by every frame of a screen that offers a build; the files do not change while
+       the player runs. 0 unknown, 1 yes, 2 no: two threads that ask at once find the same. */
+    static atomic_int answer = 0;
+    int known = atomic_load(&answer);
+    if (known == 0) {
+        char tool_dir[NK_MAX_PATH];
+        PackageDeviceTools tools;
+        known = !nk_platform_get_tool_dir(tool_dir, sizeof(tool_dir)) ||
+                        package_builder_device_tools(&tools)
+                    ? 1
+                    : 2;
+        atomic_store(&answer, known);
+    }
+    return known == 1;
+}
+
+bool package_builder_can_build_on(NkHostKind host, NkHostKind actual, bool device_tools) {
+    if (host != NK_HOST_ANDROID) return true;
+    return actual == NK_HOST_ANDROID && device_tools;
 }
 
 /* Append "<root>/<rel>" unless root is empty or the slots are full. */

@@ -166,8 +166,13 @@ bool package_builder_device_tools(PackageDeviceTools *out);
 /* Whether this player can offer a package build here. A host with no bundled tool folder
    (Windows, Linux, macOS) builds with the system's or the downloaded tools, and a missing
    tool is named when the build starts, so true; a host with one (Android) only when
-   package_builder_device_tools finds the on-device tools. */
+   package_builder_device_tools finds the on-device tools. The app unpacks them before the
+   player starts, so the answer is found once and kept for the process. */
 bool package_builder_build_available_here(void);
+/* Pure: whether a screen for *host* offers a package build on a player running on *actual*.
+   An Android host builds only on an Android device whose own tools were found
+   (*device_tools*); a PC simulating an Android host never does, whatever tools the PC has. */
+bool package_builder_can_build_on(NkHostKind host, NkHostKind actual, bool device_tools);
 
 typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];

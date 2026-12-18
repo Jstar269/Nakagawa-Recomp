@@ -17118,7 +17118,13 @@ bool player_app_build_source_root(const PlayerApp *app, char *out, size_t out_si
     char cli[NK_MAX_PATH];
     if (!out || out_size == 0) return false;
     out[0] = '\0';
-    if (!app || !package_builder_find_cli(app->install_root, cli, sizeof(cli))) return false;
+    if (!app) return false;
+    /* On the device, the tree a build there compiles: the app's own (#4900). */
+    PackageDeviceTools device_tools;
+    if (package_builder_device_tools(&device_tools)) {
+        return player_source_root_from_cli(device_tools.cli_path, out, out_size);
+    }
+    if (!package_builder_find_cli(app->install_root, cli, sizeof(cli))) return false;
     return player_source_root_from_cli(cli, out, out_size);
 }
 
