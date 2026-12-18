@@ -1180,7 +1180,7 @@ A file that covers both kana and Hangul, or neither, names no slot and is skippe
 
 If you already copied your own PSP's fonts into a folder for another program, point the import at that folder; replacement fonts that other programs ship in place of a PSP's are accepted too, but they are shown as stand-ins, never as your PSP's own.
 
-Your PSP's own system fonts must come only from your own device. The project provides no download links or third-party repositories. The import makes no network request, uses no key, and does no decryption, and it never uploads anything.
+Today the font import takes only plain `.pgf` files copied from your own PSP (fonts-only extraction from a firmware updater or game disc is not available yet; see [Your own firmware](#your-own-firmware)). The project provides no download links or third-party repositories. The import makes no network request, uses no key, and does no decryption, and it never uploads anything.
 
 #### Copying the fonts from your PSP
 
