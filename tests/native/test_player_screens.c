@@ -15358,6 +15358,69 @@ static bool dump_text_says(const char *dump, const char *sentence) {
     return strstr(text, sentence) != NULL;
 }
 
+/* Button text in draw order is the golden for each confirmation. The
+   second page action cancels without answering a launch or update prompt. */
+static void test_rebuild_choice_goldens(void) {
+    static const struct {
+        PlayerUiRebuildOp origin;
+        PlayerUiRebuildOp primary;
+        PlayerUiRebuildOp back;
+        const char *buttons;
+        const char *with_others;
+    } goldens[] = {
+        {PLAYER_UI_REBUILD_NONE, PLAYER_UI_REBUILD_ALL, PLAYER_UI_REBUILD_LATER,
+         "REBUILD ALL LATER", "REBUILD ALL LATER REBUILD EVERY OLD VERSION OF THESE GAMES"},
+        {PLAYER_UI_REBUILD_ALL, PLAYER_UI_REBUILD_ALL, PLAYER_UI_REBUILD_NONE,
+         "REBUILD ALL CANCEL", "REBUILD ALL CANCEL REBUILD EVERY OLD VERSION OF THESE GAMES"},
+        {PLAYER_UI_REBUILD_NONE, PLAYER_UI_REBUILD_NOW, PLAYER_UI_REBUILD_PLAY_ANYWAY,
+         "REBUILD NOW PLAY ANYWAY", "REBUILD NOW PLAY ANYWAY REBUILD ALL OLD VERSIONS"},
+        {PLAYER_UI_REBUILD_TITLE, PLAYER_UI_REBUILD_TITLE, PLAYER_UI_REBUILD_NONE,
+         "REBUILD NOW CANCEL", "REBUILD NOW CANCEL REBUILD ALL OLD VERSIONS"}
+    };
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (size_t i = 0; i < sizeof(goldens) / sizeof(goldens[0]); ++i) {
+        PlayerUiRebuildModel model = {0};
+        model.origin = goldens[i].origin;
+        model.title = goldens[i].primary == PLAYER_UI_REBUILD_ALL ? NULL : "Synthetic game";
+        model.text = "Built by an older Nakagawa.";
+        model.logical_width = 1280;
+        model.logical_height = 800;
+        for (int offer = 0; offer <= 1; ++offer) {
+            static char dump[CASE_DUMP_CAP];
+            NkUi *ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create the package choice UI");
+            if (!ui) return;
+            model.offer_others = offer != 0;
+            set_test_viewport(ui, 1280, 800);
+            nk_ui_focus(ui, PLAYER_UI_ID_REBUILD_PRIMARY);
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_rebuild(ui, &model);
+                (void)end_frame(ui);
+            }
+            (void)dump_frame(ui, dump, sizeof(dump));
+            CHECK(dump_text_says(dump, goldens[i].buttons) &&
+                  dump_text_says(dump, goldens[i].with_others) == model.offer_others,
+                  "the confirmation offers extra packages only when another build is old");
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_REBUILD_PRIMARY, "extra packages are opt-in");
+            nk_ui_destroy(ui);
+            PlayerUiAction primary = activate_rebuild_button(PLAYER_UI_ID_REBUILD_PRIMARY, &model);
+            CHECK(rebuild_op_is(primary, goldens[i].primary) && primary.choice_index == -1,
+                  "the usual action keeps the selected build");
+            CHECK(rebuild_op_is(activate_rebuild_button(PLAYER_UI_ID_REBUILD_SECOND, &model),
+                                goldens[i].back), "the second choice never rebuilds");
+            if (offer) {
+                PlayerUiAction extra = activate_rebuild_button(PLAYER_UI_ID_REBUILD_OTHERS, &model);
+                CHECK(rebuild_op_is(extra, goldens[i].primary) && extra.choice_index == 1,
+                      "only the extra action requests every old build");
+            }
+        }
+    }
+}
+
 /* Whether a text run containing `needle` is drawn whole in the window on the page's first,
    unscrolled frame: not clipped at all, by a scroll container or by the window's edge. */
 static void test_achievements_card_and_sign_in(void) {
@@ -15614,6 +15677,7 @@ int main(int argc, char **argv) {
     test_outcome_lines_take_their_colour();
     test_stop_game_asks_first();
     test_rebuild_prompt_reminder_and_banner();
+    test_rebuild_choice_goldens();
     test_build_queue_screens();
     test_disc_verify_line_badge_and_note();
     test_binding_labels_fit();
