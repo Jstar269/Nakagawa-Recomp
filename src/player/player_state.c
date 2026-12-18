@@ -10177,7 +10177,7 @@ void player_app_close_license_document(PlayerApp *app) {
 }
 
 bool player_app_open_license_document(PlayerApp *app, PlayerLicenseDocument doc) {
-    enum { MAX_DOC_BYTES = 262144u, WRAP_COLS = 88u };
+    enum { MAX_DOC_BYTES = 262144u };
     char path[NK_MAX_PATH];
     FILE *file;
     char *raw = NULL;
@@ -10225,8 +10225,8 @@ bool player_app_open_license_document(PlayerApp *app, PlayerLicenseDocument doc)
     } else {
         raw[raw_len] = '\0';
     }
-    /* Allocate output buffer with room for NUL terminators added by line wrapping. */
-    out = (char *)malloc(raw_len * 2u + 2u);
+    /* Allocate output buffer for logical lines (NUL-terminated; wrapping happens at render time). */
+    out = (char *)malloc(raw_len + 2u);
     if (!out) {
         free(raw);
         return false;
@@ -10251,51 +10251,25 @@ bool player_app_open_license_document(PlayerApp *app, PlayerLicenseDocument doc)
             while (line_end < raw_len && raw[line_end] != '\n' && raw[line_end] != '\r') {
                 line_end++;
             }
-            size_t seg = line_start;
-            do {
-                size_t rem = line_end - seg;
-                size_t take = rem;
-                if (take > (size_t)WRAP_COLS) {
-                    size_t cut = (size_t)WRAP_COLS;
-                    /* Back off to a word boundary when one exists after column 24. */
-                    while (cut > 24u && raw[seg + cut] != ' ' && raw[seg + cut] != '\t') {
-                        cut--;
-                    }
-                    if (raw[seg + cut] == ' ' || raw[seg + cut] == '\t') {
-                        take = cut;
-                    } else {
-                        /* Avoid splitting inside a UTF-8 continuation byte. */
-                        cut = (size_t)WRAP_COLS;
-                        while (cut > 1u && (((unsigned char)raw[seg + cut]) & 0xC0u) == 0x80u) {
-                            cut--;
-                        }
-                        take = cut;
-                    }
+            if (line_count == line_cap) {
+                size_t next_cap = line_cap * 2u;
+                const char **grown = (const char **)realloc(lines,
+                                                            next_cap * sizeof(const char *));
+                if (!grown) {
+                    free(lines);
+                    free(out);
+                    free(raw);
+                    return false;
                 }
-                if (line_count == line_cap) {
-                    size_t next_cap = line_cap * 2u;
-                    const char **grown = (const char **)realloc(lines,
-                                                                next_cap * sizeof(const char *));
-                    if (!grown) {
-                        free(lines);
-                        free(out);
-                        free(raw);
-                        return false;
-                    }
-                    lines = grown;
-                    line_cap = next_cap;
-                }
-                lines[line_count++] = out + out_len;
-                for (size_t k = 0u; k < take; ++k) {
-                    char c = raw[seg + k];
-                    out[out_len++] = (c == '\0' || c == '\t') ? ' ' : c;
-                }
-                out[out_len++] = '\0';
-                seg += take;
-                while (seg < line_end && (raw[seg] == ' ' || raw[seg] == '\t')) {
-                    seg++;
-                }
-            } while (seg < line_end);
+                lines = grown;
+                line_cap = next_cap;
+            }
+            lines[line_count++] = out + out_len;
+            for (size_t k = line_start; k < line_end; ++k) {
+                char c = raw[k];
+                out[out_len++] = (c == '\0' || c == '\t') ? ' ' : c;
+            }
+            out[out_len++] = '\0';
             if (line_end >= raw_len) break;
             pos = line_end + 1u;
             if (raw[line_end] == '\r' && pos < raw_len && raw[pos] == '\n') {

@@ -1399,6 +1399,103 @@ typedef struct {
 
 /* A thin thumb beside a list (or the panel's column) that scrolls: where the window on its
    content is. `id` is the track's, the thumb's ids its children. */
+/* Measure a byte slice of a licence document line at the active text scale. */
+static float settings_license_doc_measure_slice(const NkUi *ui, const NkUiTextStyle *style,
+                                                const char *s, size_t n) {
+    char buf[2048];
+    if (n == 0u) return 0.0f;
+    if (n >= sizeof(buf)) n = sizeof(buf) - 1u;
+    memcpy(buf, s, n);
+    buf[n] = '\0';
+    return nk_ui_text_width(ui, buf, style);
+}
+
+/* Advance one wrapped visual row from line[seg..len) using the active font metrics.
+   Returns the byte length of this row (without any consumed break space) and stores
+   the start offset of the next row in *out_next_seg. */
+static size_t settings_license_doc_wrap_next(const NkUi *ui, const NkUiTextStyle *style,
+                                             float max_width, const char *line, size_t len,
+                                             size_t seg, size_t *out_next_seg) {
+    enum { MAX_SLICE = 2047u };
+    size_t rem = len - seg;
+    size_t end;
+    size_t fits;
+    size_t over;
+    if (rem <= (size_t)MAX_SLICE &&
+        settings_license_doc_measure_slice(ui, style, line + seg, rem) <= max_width) {
+        *out_next_seg = len;
+        return rem;
+    }
+    end = rem <= (size_t)MAX_SLICE ? len : seg + (size_t)MAX_SLICE;
+    while (end > seg && (((unsigned char)line[end]) & 0xC0u) == 0x80u) --end;
+    if (end == seg) {
+        end = seg + 1u;
+        while (end < len && (((unsigned char)line[end]) & 0xC0u) == 0x80u) ++end;
+    }
+    fits = seg;
+    over = end;
+    for (;;) {
+        size_t mid = fits + (over - fits) / 2u;
+        while (mid > fits && (((unsigned char)line[mid]) & 0xC0u) == 0x80u) --mid;
+        if (mid == fits) {
+            mid = fits + 1u;
+            while (mid < over && (((unsigned char)line[mid]) & 0xC0u) == 0x80u) ++mid;
+            if (mid >= over) break;
+        }
+        if (settings_license_doc_measure_slice(ui, style, line + seg, mid - seg) <= max_width) {
+            fits = mid;
+        } else {
+            over = mid;
+        }
+    }
+    if (over == end &&
+        settings_license_doc_measure_slice(ui, style, line + seg, end - seg) <= max_width) {
+        fits = end;
+    }
+    if (fits == seg) {
+        fits = seg + 1u;
+        while (fits < end && (((unsigned char)line[fits]) & 0xC0u) == 0x80u) ++fits;
+    }
+    if (fits < len && line[fits] == ' ') {
+        *out_next_seg = fits + 1u;
+        return fits - seg;
+    }
+    if (fits < len) {
+        size_t break_at = 0u;
+        for (size_t at = fits; at > seg + 1u; --at) {
+            if (line[at - 1u] == ' ') {
+                size_t probe = at - 1u;
+                while (probe > seg && line[probe - 1u] == ' ') --probe;
+                if (probe > seg) {
+                    break_at = at;
+                    break;
+                }
+            }
+        }
+        if (break_at > 0u) {
+            *out_next_seg = break_at;
+            return (break_at - 1u) - seg;
+        }
+        /* No word break fits: prefer a URL/path separator in the second half of the row. */
+        {
+            size_t cut = fits;
+            for (size_t at = fits; at > seg + 1u; --at) {
+                char c = line[at - 1u];
+                if (c == '/' || c == '\\' || c == '_' || c == '-' || c == '.') {
+                    if (2u * (at - seg) >= fits - seg) {
+                        cut = at;
+                    }
+                    break;
+                }
+            }
+            *out_next_seg = cut;
+            return cut - seg;
+        }
+    }
+    *out_next_seg = fits;
+    return fits - seg;
+}
+
 static void settings_enhanced_scrollbar(NkUi *ui, NkUiId id, NkUiId list) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout track = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(ENHANCED_SCROLLBAR_ROOM),
@@ -3597,21 +3694,42 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 ? NK_UI_STR(SETTINGS_DOC_CREDITS)
                 : NK_UI_STR(SETTINGS_DOC_LICENCE);
         NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
+        NkUiStyle style = scr_flow_box_style(theme, theme->surface);
+        float text_width = inner - NK_UI_SPACE_2 - ENHANCED_SCROLLBAR_ROOM - 28.0f -
+                           2.0f * style.border_width;
         float line_h;
         float box_h;
         float end;
         float offset = 0.0f;
         NkUiScrollState scroll;
         NkUiNavDir page_dir;
-        size_t count = model->license_doc_lines != NULL ? model->license_doc_line_count : 0u;
+        size_t logical_count = model->license_doc_lines != NULL ? model->license_doc_line_count : 0u;
+        size_t total_rows = 0u;
         size_t first;
         size_t last;
+        if (text_width < 64.0f) text_width = 64.0f;
         data.line_height = 18.0f;
         line_h = nk_ui_line_height(ui, &data);
         box_h = height - NK_UI_TOP_BAR_HEIGHT - NK_UI_PROMPT_BAR_HEIGHT - 220.0f;
         if (box_h < 6.0f * line_h) box_h = 6.0f * line_h;
         if (box_h > 460.0f) box_h = 460.0f;
-        end = (float)count * line_h > box_h ? (float)count * line_h - box_h : 0.0f;
+        for (size_t i = 0u; i < logical_count; ++i) {
+            const char *line = model->license_doc_lines[i];
+            if (line == NULL || line[0] == '\0') {
+                total_rows++;
+            } else {
+                size_t len = strlen(line);
+                size_t seg = 0u;
+                while (seg < len) {
+                    size_t next_seg = len;
+                    (void)settings_license_doc_wrap_next(ui, &data, text_width, line, len, seg,
+                                                         &next_seg);
+                    total_rows++;
+                    seg = next_seg;
+                }
+            }
+        }
+        end = (float)total_rows * line_h > box_h ? (float)total_rows * line_h - box_h : 0.0f;
         if (nk_ui_scroll_state(ui, doc_box_id, &scroll)) offset = scroll.offset;
         while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page_dir)) {
             offset += page_dir == NK_UI_DIR_RIGHT ? box_h - line_h : line_h - box_h;
@@ -3624,8 +3742,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         if (offset > end) offset = end;
         first = (size_t)(offset / line_h);
         last = (size_t)ceilf((offset + box_h) / line_h) + 1u;
-        if (first > count) first = count;
-        if (last > count) last = count;
+        if (first > total_rows) first = total_rows;
+        if (last > total_rows) last = total_rows;
         scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_THIRD_PARTY_NOTICES), theme->accent_dark);
         nk_ui_text_role(ui, FLOW_ID_TITLE, title, NK_UI_TYPE_TITLE, theme->paper);
         {
@@ -3634,21 +3752,50 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             if (nk_ui_begin_container(ui, doc_row_id, &pair, NULL)) {
                 NkUiLayout box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(),
                                              sizing_fixed(box_h + 20.0f), 0.0f);
-                NkUiStyle style = scr_flow_box_style(theme, theme->surface);
                 box.padding_top = box.padding_bottom = 10.0f;
                 box.padding_left = box.padding_right = 14.0f;
                 box.scroll = true;
                 if (nk_ui_begin_container(ui, doc_box_id, &box, &style)) {
+                    size_t row_idx = 0u;
                     nk_ui_spacer(ui, doc_top_spacer, sizing_fixed(1.0f),
                                  sizing_fixed((float)first * line_h));
-                    for (size_t i = first; i < last; ++i) {
+                    for (size_t i = 0u; i < logical_count && row_idx < last; ++i) {
                         const char *line = model->license_doc_lines[i];
-                        nk_ui_text(ui, (NkUiId)(doc_lines_base + (NkUiId)i),
-                                   nk_ui_text_clamp(ui, (line != NULL && line[0] != '\0') ? line : " ",
-                                                    &data, inner - 40.0f, 1), &data);
+                        if (line == NULL || line[0] == '\0') {
+                            if (row_idx >= first) {
+                                nk_ui_text(ui, (NkUiId)(doc_lines_base + (NkUiId)row_idx), " ",
+                                           &data);
+                            }
+                            row_idx++;
+                        } else {
+                            size_t len = strlen(line);
+                            size_t seg = 0u;
+                            while (seg < len && row_idx < last) {
+                                size_t next_seg = len;
+                                size_t take = settings_license_doc_wrap_next(ui, &data, text_width,
+                                                                             line, len, seg,
+                                                                             &next_seg);
+                                if (row_idx >= first) {
+                                    char row_buf[2048];
+                                    size_t copy_len = take < sizeof(row_buf) - 1u
+                                        ? take : sizeof(row_buf) - 1u;
+                                    if (copy_len == 0u) {
+                                        nk_ui_text(ui, (NkUiId)(doc_lines_base + (NkUiId)row_idx),
+                                                   " ", &data);
+                                    } else {
+                                        memcpy(row_buf, line + seg, copy_len);
+                                        row_buf[copy_len] = '\0';
+                                        nk_ui_text(ui, (NkUiId)(doc_lines_base + (NkUiId)row_idx),
+                                                   row_buf, &data);
+                                    }
+                                }
+                                row_idx++;
+                                seg = next_seg;
+                            }
+                        }
                     }
                     nk_ui_spacer(ui, doc_bot_spacer, sizing_fixed(1.0f),
-                                 sizing_fixed((float)(count - last) * line_h));
+                                 sizing_fixed((float)(total_rows - last) * line_h));
                     nk_ui_end_container(ui);
                 }
                 settings_enhanced_scrollbar(ui, doc_track_id, doc_box_id);

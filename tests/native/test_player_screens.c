@@ -5783,6 +5783,90 @@ static void test_settings_pages(void) {
                   "Back leaves the in-app document viewer");
             nk_ui_destroy(ui);
         }
+        /* #4642: long licence lines wrap by measured width at Large (125%) and Larger (150%)
+           text sizes on 1280x720 without ellipsis truncation, and continuation rows are
+           reachable in the virtualized scroll range. */
+        {
+            static const int text_sizes[] = {125, 150};
+            const char *long_lines[36];
+            char filler[32][48];
+            long_lines[0] =
+                "Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/> Everyone "
+                "is permitted to copy and distribute verbatim copies of this license document.";
+            long_lines[1] =
+                "https://www.gnu.org/licenses/gpl-3.0-very-long-unbroken-reference-segment/"
+                "with/suffix/UNBROKEN_TAIL_TOKEN";
+            for (size_t i = 0u; i < 32u; ++i) {
+                int n = snprintf(filler[i], sizeof(filler[i]), "Filler licence line %02zu",
+                                 i + 1u);
+                CHECK(n > 0 && (size_t)n < sizeof(filler[i]), "filler licence line formatted");
+                long_lines[2u + i] = filler[i];
+            }
+            long_lines[34] =
+                "Final long line of the licence document that wraps across multiple visual rows "
+                "and ends with FINAL_LINE_REACHABLE_SUFFIX";
+            long_lines[35] = "END_OF_DOCUMENT_MARKER";
+            for (size_t s = 0u; s < sizeof(text_sizes) / sizeof(text_sizes[0]); ++s) {
+                NkUiConfig config;
+                NkUiViewport viewport = {1280, 720, 1.0f, 100, text_sizes[s], 0.0f, 0.0f};
+                PlayerUiSettingsModel model;
+                NkUi *ui;
+                bool saw_fsf = false;
+                bool saw_tail = false;
+                bool saw_unbroken = false;
+                bool saw_final_tail = false;
+                bool saw_end_marker = false;
+                bool saw_ellipsis = false;
+                memset(&config, 0, sizeof(config));
+                config.host = NK_UI_HOST_LAUNCHER;
+                ui = screen_ui_create(&config);
+                CHECK(ui != NULL, "license doc wrap regression ui created");
+                if (ui == NULL) continue;
+                nk_ui_set_viewport(ui, &viewport);
+                memset(&model, 0, sizeof(model));
+                model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+                model.host = NK_HOST_ANDROID;
+                model.license_doc_kind = PLAYER_UI_LICENSE_DOC_LICENSE;
+                model.license_doc_lines = long_lines;
+                model.license_doc_line_count = sizeof(long_lines) / sizeof(long_lines[0]);
+                model.logical_width = 1280.0f;
+                model.logical_height = 720.0f;
+                for (int page = 0; page < 20; ++page) {
+                    NkUiScrollState scroll;
+                    if (page > 0) {
+                        NkUiEvent ev;
+                        memset(&ev, 0, sizeof(ev));
+                        ev.type = NK_UI_EV_PAGE;
+                        ev.dir = NK_UI_DIR_RIGHT;
+                        ev.down = true;
+                        nk_ui_push_event(ui, &ev);
+                    }
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_settings(ui, &model);
+                    (void)end_frame(ui);
+                    (void)dump_frame(ui, dump, sizeof(dump));
+                    if (strstr(dump, "<https://fsf.org/>") != NULL) saw_fsf = true;
+                    if (strstr(dump, "license document.") != NULL) saw_tail = true;
+                    if (strstr(dump, "UNBROKEN_TAIL_TOKEN") != NULL) saw_unbroken = true;
+                    if (strstr(dump, "FINAL_LINE_REACHABLE_SUFFIX") != NULL) {
+                        saw_final_tail = true;
+                    }
+                    if (strstr(dump, "END_OF_DOCUMENT_MARKER") != NULL) saw_end_marker = true;
+                    if (strstr(dump, "\xE2\x80\xA6") != NULL) saw_ellipsis = true;
+                    if (page > 0 &&
+                        nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x002001u),
+                                           &scroll) &&
+                        scroll.offset >= scroll.max_offset - 0.5f) {
+                        break;
+                    }
+                }
+                CHECK(!saw_ellipsis && saw_fsf && saw_tail && saw_unbroken && saw_final_tail &&
+                          saw_end_marker,
+                      "in-app document viewer wraps long lines at Large/Larger text sizes and "
+                      "reaches every suffix by scrolling");
+                nk_ui_destroy(ui);
+            }
+        }
     }
     /* The About page's licence card: the program is GNU GPL version 3. The maintainer decided on
        2026-12-16 (#4754) that the detail (two included parts are version 3 only, Nakagawa's own
