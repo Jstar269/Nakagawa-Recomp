@@ -40,7 +40,7 @@ Games start in Authentic mode, as released, until you choose Enhanced or Ace
 
 ## What to expect today
 
-Nakagawa is a work in progress, and v0.1.0 is an early release. You bring your own game.
+Nakagawa is a work in progress, and you bring your own game.
 
 - **Games.** One retail game is fully playable so far: Hot Shots Tennis: Get a Grip, tested on its North American
   disc (UCUS-98701). Most others are untested or stop early ([which games work](docs/COMPATIBILITY.md)).
