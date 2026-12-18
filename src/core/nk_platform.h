@@ -215,6 +215,12 @@ bool nk_platform_mkdir_p(const char *dir_path);
  * any name the host gives it (on Win32 an 8.3 short name or a case-folded
  * spelling among them): NULL with errno EEXIST otherwise, never a truncation. */
 bool nk_platform_mkdir_p_private(const char *dir_path);
+/* Create a single private directory at `dir_path` only when nothing is at `dir_path` yet.
+ * The parent directory must already exist. POSIX uses owner-only permissions (0700) and
+ * refuses any existing entry (a symlink included); Win32 uses CreateDirectoryW.
+ * Returns 0 when created, 1 when an entry already exists at `dir_path`, -1 on any other
+ * failure. */
+int nk_platform_mkdir_exclusive_private(const char *dir_path);
 FILE *nk_platform_fopen_private(const char *path, const char *mode);
 
 /* The operating system's name and version for a User-Agent's system part, such as

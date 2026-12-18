@@ -516,6 +516,12 @@ bool nk_platform_mkdir_p_private(const char *dir_path) {
     return true;
 }
 
+int nk_platform_mkdir_exclusive_private(const char *dir_path) {
+    if (!dir_path || !*dir_path) return -1;
+    if (mkdir(dir_path, 0700) == 0) return 0;
+    return errno == EEXIST ? 1 : -1;
+}
+
 FILE *nk_platform_fopen_private(const char *path, const char *mode) {
     if (!path || !mode || mode[0] != 'w' || strchr(mode, '+') != NULL) return NULL;
     bool exclusive = strchr(mode, 'x') != NULL;

@@ -38,6 +38,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import zlib
@@ -3058,6 +3059,22 @@ class TestPsarFontReadAndPublishBoundaries(unittest.TestCase):
         cmd = [str(CC), "-std=c99", "-O2", "-Wall", "-Wextra", "-DNK_PSAR_FONT_TEST",
                "-I", str(ROOT / "src" / "core")]
         cmd.extend(str(ROOT / rel) for rel in decrypt_tool.CLI_SOURCES)
+        cls.wrap_dir_rename = sys.platform != "darwin"
+        if cls.wrap_dir_rename:
+            seam = Path(tmp.name) / "nk_psar_dir_rename_seam.c"
+            seam.write_text(
+                '#include <stdlib.h>\n'
+                '#include <string.h>\n'
+                '#include "nk_platform.h"\n'
+                'int __real_nk_rename_noreplace_utf8(const char *from, const char *to);\n'
+                'int __wrap_nk_rename_noreplace_utf8(const char *from, const char *to) {\n'
+                '    const char *mode = getenv("NK_PSAR_NO_DIR_RENAME");\n'
+                '    if (mode && strcmp(mode, "1") == 0 && nk_platform_dir_exists(from)) return -1;\n'
+                '    return __real_nk_rename_noreplace_utf8(from, to);\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            cmd.extend([str(seam), "-Wl,--wrap=nk_rename_noreplace_utf8"])
         cmd.extend(decrypt_tool.HOST_LIBS)
         cmd.extend(["-o", str(cls.exe)])
         built = run_bounded(cmd, timeout=COMPILE_TIMEOUT_S, capture_output=True, text=True)
@@ -3246,6 +3263,92 @@ class TestPsarFontReadAndPublishBoundaries(unittest.TestCase):
         entries = json.loads(manifest.read_bytes())["latin_indices"]
         self.assertEqual(set(entries), {"ltn0.pgf", "ltn1.pgf"})
         self.assertEqual((cache / "ltn1.pgf").read_bytes(), pgfs["ltn1.pgf"])
+        self.assertEqual(inspect_font_cache(self.data)[0], "OK")
+
+    def test_firmware_directory_fallback_preserves_no_overwrite_and_recovery(self):
+        from tools.nk_core.fonts import inspect_font_cache
+        from tools.test_font_provisioning import latin_strike_pgf
+
+        pgfs = psar_pgfs()
+        archive, _ = synthetic_psar(psar_font_entries(pgfs))
+        pbp = wrap_psar(archive)
+        version = PSAR_TEST_VERSION.decode("ascii")
+        no_dir_env = {"NK_PSAR_NO_DIR_RENAME": "1"} if self.wrap_dir_rename else {
+            "NK_PSAR_FAIL": "firmware-rename-dir-unsupported",
+        }
+
+        # 1. Fresh install succeeds when no-replace rename rejects directories.
+        self.data = self.folder / "fallback-fresh"
+        run = self.run_pbp(pbp, **no_dir_env)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("PSAR_FONT_OK", run.stderr)
+        self.assertIn("import count=18", run.stderr)
+        fw_fonts = self.data / "firmware" / version / "flash0" / "font"
+        self.assertEqual({p.name: p.read_bytes() for p in fw_fonts.iterdir()}, pgfs)
+        self.assertEqual(inspect_font_cache(self.data)[0], "OK")
+
+        # 2. Conflicting destinations are still refused without overwriting or creating cache.
+        for case in ("different-file", "empty-dir", "regular-file"):
+            with self.subTest(conflict=case):
+                self.data = self.folder / f"fallback-conflict-{case}"
+                target = self.data / "firmware" / version / "flash0" / "font"
+                if case == "regular-file":
+                    target.parent.mkdir(parents=True)
+                    target.write_bytes(b"not a directory")
+                else:
+                    target.mkdir(parents=True)
+                    if case == "different-file":
+                        (target / "kr0.pgf").write_bytes(b"previous contents")
+                run = self.run_pbp(pbp, **no_dir_env)
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertIn("PSAR_FONT_FIRMWARE_CONFLICT", run.stderr)
+                self.assertIn("import count=0", run.stderr)
+                self.assertFalse((self.data / "fonts").exists())
+                if case == "regular-file":
+                    self.assertEqual(target.read_bytes(), b"not a directory")
+                elif case == "different-file":
+                    self.assertEqual((target / "kr0.pgf").read_bytes(), b"previous contents")
+
+        # 3. Clean failure mid-move rolls back the new firmware folder so retry finishes cleanly.
+        self.data = self.folder / "fallback-rollback"
+        fail_env = dict(no_dir_env)
+        fail_key = "NK_PSAR_FAIL_ALSO" if "NK_PSAR_FAIL" in fail_env else "NK_PSAR_FAIL"
+        fail_env[fail_key] = "firmware-file-ltn2.pgf"
+        run = self.run_pbp(pbp, **fail_env)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("PSAR_FONT_INSTALLED_WITH_WARNING", run.stderr)
+        self.assertIn("import count=18", run.stderr)
+        self.assertIn("Retry to save the firmware copy", run.stderr)
+        fw_fonts = self.data / "firmware" / version / "flash0" / "font"
+        self.assertFalse(fw_fonts.exists())
+        retry = self.run_pbp(pbp, **no_dir_env)
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn("PSAR_FONT_OK", retry.stderr)
+        self.assertEqual({p.name: p.read_bytes() for p in fw_fonts.iterdir()}, pgfs)
+
+        # 4. Hard interruption mid-move leaves an incomplete marker; conflicts stay refused
+        #    and retrying the same updater completes the firmware copy cleanly.
+        self.data = self.folder / "fallback-interrupt"
+        interrupted = self.run_pbp(pbp, **no_dir_env, NK_PSAR_INTERRUPT="firmware-file-ltn2.pgf")
+        self.assertEqual(interrupted.returncode, 86, interrupted.stdout + interrupted.stderr)
+        fw_fonts = self.data / "firmware" / version / "flash0" / "font"
+        self.assertTrue((fw_fonts / ".psar-fonts-incomplete").is_file())
+        self.assertEqual((fw_fonts / "ltn1.pgf").read_bytes(), pgfs["ltn1.pgf"])
+        self.assertFalse((fw_fonts / "ltn2.pgf").exists())
+
+        other_ltn1 = latin_strike_pgf("Different fallback PGF", 9 * 64)
+        conflicting, _ = synthetic_psar(psar_font_entries({"ltn1.pgf": other_ltn1}))
+        refused = self.run_pbp(wrap_psar(conflicting), **no_dir_env)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn("PSAR_FONT_FIRMWARE_CONFLICT", refused.stderr)
+        self.assertEqual((fw_fonts / "ltn1.pgf").read_bytes(), pgfs["ltn1.pgf"])
+
+        resumed = self.run_pbp(pbp, **no_dir_env)
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertIn("PSAR_FONT_OK", resumed.stderr)
+        self.assertIn("import count=18", resumed.stderr)
+        self.assertEqual({p.name: p.read_bytes() for p in fw_fonts.iterdir()}, pgfs)
+        self.assertFalse((self.data / "fonts" / "v2" / ".psar-fonts-pending").exists())
         self.assertEqual(inspect_font_cache(self.data)[0], "OK")
 
 

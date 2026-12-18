@@ -480,16 +480,108 @@ static bool install_preflight(const char *cache, const char *stage, const char *
     return true;
 }
 
+/* Publish the staged firmware font directory without ever replacing an existing
+ * destination. Prefer an atomic no-replace directory rename; where the host or
+ * file system cannot do that for a directory (e.g. WSL 9p, POSIX without
+ * SYS_renameat2), create the destination exclusively and move each validated
+ * font file with no-replace rename, rolling back on failure and marking the
+ * directory incomplete while moves are in flight so a hard interruption can
+ * be resumed cleanly without weakening conflict detection. */
+static const char *publish_firmware_dir(const char *fw, const char *fw_version,
+                                        const char *flash, const char *fw_fonts,
+                                        const char *fw_incomplete, const char *source,
+                                        bool fw_resume,
+                                        const bool accepted[NK_FONT_PSP_FONT_COUNT],
+                                        const FontData fonts[NK_FONT_PSP_FONT_COUNT]) {
+    char from[NK_MAX_PATH], path[NK_MAX_PATH];
+    if (install_fault("firmware-mkdir") || !install_directory(fw) ||
+        !install_directory(fw_version) || !install_directory(flash) ||
+        install_fault("firmware-rename"))
+        return ". Retry to save the firmware copy";
+
+    if (!fw_resume) {
+        int moved = install_fault("firmware-rename-dir-unsupported") ? -1
+                    : nk_rename_noreplace_utf8(source, fw_fonts);
+        if (moved == 0) {
+            if (install_fault("firmware-sync") || !nk_platform_sync_dir(flash))
+                return ". Could not sync the firmware copy";
+            return "";
+        }
+        if (moved == 1) return ". Retry to save the firmware copy";
+    }
+
+    bool created_dir = false;
+    if (!fw_resume) {
+        if (install_fault("firmware-fallback-mkdir") ||
+            nk_platform_mkdir_exclusive_private(fw_fonts) != 0)
+            return ". Retry to save the firmware copy";
+        created_dir = true;
+        if (install_fault("firmware-fallback-marker") || !install_write(fw_incomplete, "", 0)) {
+            (void)nk_platform_remove_empty_dir(fw_fonts);
+            return ". Retry to save the firmware copy";
+        }
+        (void)nk_platform_sync_dir(fw_fonts);
+    }
+
+    bool fw_moved[NK_FONT_PSP_FONT_COUNT] = {0};
+    bool ok = true;
+    for (size_t i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i) {
+        if (!accepted[i]) continue;
+        if (!install_path(from, source, font_names[i]) ||
+            !install_path(path, fw_fonts, font_names[i])) {
+            ok = false;
+            break;
+        }
+        if (fw_resume && install_entry(path) != NK_ENTRY_MISSING) {
+            if (!install_same_font(path, &fonts[i])) {
+                ok = false;
+                break;
+            }
+            continue;
+        }
+        char fault_name[64];
+        snprintf(fault_name, sizeof(fault_name), "firmware-file-%s", font_names[i]);
+        if (install_fault("firmware-file") || install_fault(fault_name) ||
+            nk_rename_noreplace_utf8(from, path) != 0) {
+            ok = false;
+            break;
+        }
+        fw_moved[i] = true;
+    }
+
+    if (!ok) {
+        bool rolled_back = true;
+        for (size_t i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i) {
+            if (fw_moved[i] && (!install_path(path, fw_fonts, font_names[i]) ||
+                !install_same_font(path, &fonts[i]) || nk_remove_utf8(path) != 0))
+                rolled_back = false;
+        }
+        if (rolled_back && created_dir && nk_remove_utf8(fw_incomplete) == 0)
+            (void)nk_platform_remove_empty_dir(fw_fonts);
+        return ". Retry to save the firmware copy";
+    }
+
+    if (install_fault("firmware-sync") || !nk_platform_sync_dir(fw_fonts))
+        return ". Could not sync the firmware copy";
+    if (install_fault("firmware-marker-remove") || nk_remove_utf8(fw_incomplete) != 0)
+        return ". Retry to save the firmware copy";
+    if (!nk_platform_sync_dir(fw_fonts) || !nk_platform_sync_dir(flash))
+        return ". Could not sync the firmware copy";
+    return "";
+}
+
 static bool publish_fonts(const char *root, const char *version, FontData fonts[NK_FONT_PSP_FONT_COUNT],
                           NkPsarFontResult *result) {
     char data_root[NK_MAX_PATH], stage[NK_MAX_PATH], source[NK_MAX_PATH];
     char cache_parent[NK_MAX_PATH], cache[NK_MAX_PATH];
     char stage_fonts[NK_MAX_PATH], stage_cache[NK_MAX_PATH];
     char fw[NK_MAX_PATH], fw_version[NK_MAX_PATH], flash[NK_MAX_PATH], fw_fonts[NK_MAX_PATH];
+    char fw_incomplete[NK_MAX_PATH];
     char live_manifest[NK_MAX_PATH], stage_manifest[NK_MAX_PATH], lock_path[NK_MAX_PATH];
     char stage_leaf[64], pending[NK_MAX_PATH], stage_pending[NK_MAX_PATH];
     PendingFonts record = {0};
     bool journaled = false, new_lock = false, new_cache = false, new_parent = false;
+    bool fw_resume = false;
     bool added[NK_FONT_PSP_FONT_COUNT] = {0};
     bool cache_synced = false, record_removed = false;
     const char *firmware_warning = "";
@@ -548,12 +640,24 @@ static bool publish_fonts(const char *root, const char *version, FontData fonts[
     if (!install_path(fw, data_root, "firmware") || !install_directory_or_missing(fw) ||
         !install_path(fw_version, fw, version) || !install_directory_or_missing(fw_version) ||
         !install_path(flash, fw_version, "flash0") || !install_directory_or_missing(flash) ||
-        !install_path(fw_fonts, flash, "font")) goto done;
+        !install_path(fw_fonts, flash, "font") ||
+        !install_path(fw_incomplete, fw_fonts, ".psar-fonts-incomplete")) goto done;
     NkEntryKind fw_kind = install_entry(fw_fonts);
     if (fw_kind != NK_ENTRY_MISSING) {
         bool same = fw_kind == NK_ENTRY_DIRECTORY;
+        if (same) {
+            NkEntryKind marker_kind = install_entry(fw_incomplete);
+            if (marker_kind == NK_ENTRY_FILE) fw_resume = true;
+            else if (marker_kind != NK_ENTRY_MISSING) same = false;
+        }
         for (size_t i = 0; same && i < NK_FONT_PSP_FONT_COUNT; ++i) {
-            if (accepted[i]) same = install_path(path, fw_fonts, font_names[i]) && install_same_font(path, &fonts[i]);
+            if (!accepted[i]) continue;
+            if (!install_path(path, fw_fonts, font_names[i])) {
+                same = false;
+                break;
+            }
+            if (fw_resume && install_entry(path) == NK_ENTRY_MISSING) continue;
+            same = install_same_font(path, &fonts[i]);
         }
         if (!same) {
             status = "PSAR_FONT_FIRMWARE_CONFLICT";
@@ -644,13 +748,10 @@ static bool publish_fonts(const char *root, const char *version, FontData fonts[
     committed = true;
     result->count = count;
     cache_synced = !install_fault("manifest-sync") && nk_platform_sync_dir(cache);
-    if (fw_kind == NK_ENTRY_MISSING) {
-        if (install_fault("firmware-mkdir") || !install_directory(fw) ||
-            !install_directory(fw_version) || !install_directory(flash) ||
-            install_fault("firmware-rename") || nk_rename_noreplace_utf8(source, fw_fonts) != 0)
-            firmware_warning = ". Retry to save the firmware copy";
-        else if (install_fault("firmware-sync") || !nk_platform_sync_dir(flash))
-            firmware_warning = ". Could not sync the firmware copy";
+    if (fw_kind == NK_ENTRY_MISSING || fw_resume) {
+        firmware_warning = publish_firmware_dir(fw, fw_version, flash, fw_fonts,
+                                                fw_incomplete, source, fw_resume,
+                                                accepted, fonts);
     }
     record_removed = !install_fault("journal-remove") && nk_remove_utf8(pending) == 0;
 

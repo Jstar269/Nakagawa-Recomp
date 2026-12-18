@@ -780,6 +780,14 @@ bool nk_platform_mkdir_p_private(const char *dir_path) {
     return nk_platform_mkdir_p(dir_path);
 }
 
+int nk_platform_mkdir_exclusive_private(const char *dir_path) {
+    if (!dir_path || !*dir_path) return -1;
+    WCHAR wpath[32768];
+    if (!utf8_to_wide(dir_path, wpath, sizeof(wpath) / sizeof(wpath[0]))) return -1;
+    if (CreateDirectoryW(wpath, NULL)) return 0;
+    return GetLastError() == ERROR_ALREADY_EXISTS ? 1 : -1;
+}
+
 FILE *nk_platform_fopen_private(const char *path, const char *mode) {
     if (!path || !mode || mode[0] != 'w' || strchr(mode, '+') != NULL) return NULL;
     WCHAR wpath[32768];
