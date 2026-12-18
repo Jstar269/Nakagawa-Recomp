@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Copyright (c) 2026- PPSSPP Project
+ * Copyright (c) 2013- PPSSPP Project (PBPReader.h)
+ * Copyright (c) 2026- PPSSPP Project (PSARUnpack.cpp)
  * Copyright (C) 2026 the Nakagawa Recomp authors
  *
  * Experimental, explicit font import only. Format and block transformations
  * derived from PPSSPP 22ceb12c0afa96a801a48feb4f9f69bcbb986d19
  * (docs/PsarFileFormat.md, Core/Util/PSARUnpack.cpp, Core/ELF/PBPReader.h
- * and Core/ELF/PrxDecrypter.cpp). See PROVENANCE.md for the differences.
+ * and Core/ELF/PrxDecrypter.cpp, GPL-2.0-or-later). Modified for bounded
+ * direct-name records and staged font installation. See PROVENANCE.md.
  */
 #include "nk_psp_psar_fonts.h"
 

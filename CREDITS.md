@@ -23,6 +23,14 @@ Nakagawa has since substantially extended and modified that codebase. This repos
   `b4386554795949491a26e51b7d74082bb9b2470f` (`Core/ELF/PrxDecrypter.cpp`, GPL-2.0-or-later, and
   `ext/libkirk/kirk_engine.c`, KIRK-ENGINE by Draan, GPL-3.0-or-later), with no key for the kernel, VSH,
   updater, Media Engine or system-menu tags on Nakagawa's refusal list.
+- **PPSSPP updater font reader — PPSSPP Project and Draan** — the Experimental
+  [fonts-only reader and its two tables](src/core/PROVENANCE.md) adapt PPSSPP revision
+  `22ceb12c0afa96a801a48feb4f9f69bcbb986d19`. The record and package formats follow
+  `docs/PsarFileFormat.md`, `Core/Util/PSARUnpack.cpp` (Copyright (c) 2026- PPSSPP Project) and
+  `Core/ELF/PBPReader.h` (Copyright (c) 2013- PPSSPP Project). The block recipe
+  `psar_updater_key` comes from `Core/ELF/PrxDecrypter.cpp` (all GPL-2.0-or-later).
+  The header table `psar_demangle_key` comes from Draan and contributors' KIRK-ENGINE
+  in `ext/libkirk/kirk_engine.c` (GPL-3.0-or-later).
 - **PPSSPP PSN image reader** — the PSN UMD image (NPUMDIMG) reader in [`src/core/`](src/core/PROVENANCE.md) is
   adapted from PPSSPP at `b4386554795949491a26e51b7d74082bb9b2470f`: the DRM BB MAC and cipher from
   `ext/libkirk/amctrl.c` (amctrl.prx reverse engineering by tpu), the LZRC decoder from

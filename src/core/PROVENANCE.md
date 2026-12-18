@@ -16,11 +16,11 @@ tags `0x00000000`, `0x02000000` and `0x4467415D` decrypt from any source whateve
 Derived work below uses the `derived-translated` classification
 (`docs/provenance/INDEPENDENCE_MODEL.md`); none is "independent". The project-authored files are listed last.
 
-## Experimental updater fonts ([#4314](https://github.com/Jstar269/nakagawa-recomp/issues/4314))
+## Experimental updater fonts (`LOCAL DELTA`, [#4314](https://github.com/Jstar269/nakagawa-recomp/issues/4314))
 
 The following sources refer to PPSSPP revision `22ceb12c0afa96a801a48feb4f9f69bcbb986d19`.
-The updater reader and new tables are `derived-translated`. Codex wrote the C implementation and its
-project-specific interface, staging and tests. Admission of the new paths is a separate maintainer action.
+The updater reader and both adapted tables are `derived-translated`, conveyed under GPL-3.0-or-later.
+Codex wrote the C implementation and its project-specific interface, staging and tests.
 
 - `nk_psp_psar_fonts.c` and `.h` use the archive descriptions in `docs/PsarFileFormat.md`,
   `Core/ELF/PBPReader.h` and `Core/Util/PSARUnpack.cpp` (PPSSPP Project, GPL-2.0-or-later).
