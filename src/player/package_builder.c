@@ -3726,8 +3726,7 @@ static void poll_build_exit(PackageBuildSession *session) {
                 const char *stage = session->current_stage_name;
                 const char *stage_name = stage[0] && strcmp(stage, "idle") != 0 ? stage : "the build";
                 snprintf(session->failure_boundary, sizeof(session->failure_boundary),
-                         "The build helper ended unexpectedly during %s (exit %d). "
-                         "Run setup again to continue.",
+                         "The build helper ended unexpectedly during %s (exit %d).",
                          stage_name, session->exit_code);
             }
         } else if (!session->is_complete && !session->prerequisite_install_complete &&
