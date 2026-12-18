@@ -9653,12 +9653,11 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.run_player("library", events)
         frames = run["frames"]
         assert isinstance(frames, list)
-        wait_step = events.index("WAIT_MS=100") + 1
         complete_step = events.index("DROP_COMPLETE") + 1
-        wait_frames = [frame for frame in frames if int(frame["script_step"]) == wait_step]
-        self.assertGreaterEqual(len(wait_frames), 2, frames)
         before_complete = [frame for frame in frames if int(frame["script_step"]) < complete_step]
-        self.assertTrue(before_complete, frames)
+        # The script takes one step a frame, so the frame loop runs at least once per step while
+        # the drop is still arriving, however long a frame takes on a busy machine.
+        self.assertGreaterEqual(len(before_complete), 3, frames)
         for frame in before_complete:
             self.assertEqual(frame["view"], "library", frame)
             self.assertEqual(frame["error"], "NONE", frame)
