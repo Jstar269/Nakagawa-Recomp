@@ -1406,7 +1406,7 @@ TREE_IN = (
     "third_party/fidelityfx_sdk/a.h", "third_party/portable-snippets/a.h", "third_party/stb/a.h",
     "third_party/xbrz/xbrz.c", "third_party/licenses/sdl3/LICENSE.txt",
     "third_party/rcheevos/LICENSE", "third_party/kenney/input-prompts/License.txt",
-    "third_party/monocypher/LICENCE.md", "third_party/spdx/LICENSE",
+    "third_party/monocypher/LICENCE.md", "third_party/spdx/LICENSE", "tools/hle_registry_meta.py",
 )
 TREE_OUT = (
     "tools/test_nk_cli.py", "tools/nk_core/test_launcher.py", "tools/notes.txt", "tools/psp_oracle/x.py",
@@ -1419,12 +1419,16 @@ TREE_OUT = (
     "android/app/build.gradle.kts", ".github/workflows/ci.yml", "build/x.c", "place_game_here/g.iso",
 )
 SDL_HEADERS = {"SDL3": ("SDL.h", "SDL_version.h"), "SDL3_ttf": ("SDL_ttf.h", "SDL_textengine.h")}
+#: The HLE metadata the title build checks the evidence of (android_toolchain.HLE_EVIDENCE_TABLE).
+HLE_TABLE = "tools/hle_registry_meta.py"
 
 
 class BuildTreeTests(unittest.TestCase):
     """--build-tree: build-tree.tar (the tracked files the title build needs) and sdl3-include.tar."""
 
     components = json.dumps({"native": {"rcheevos": {"license_texts": [{"file": "third_party/rcheevos/LICENSE"}]}}})
+    #: tools/hle_registry_meta.py: the HLE metadata, which cites no file here.
+    hle_evidence = "HANDLER_EVIDENCE = {}\n"
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="nk-tc-tree-")
@@ -1436,6 +1440,7 @@ class BuildTreeTests(unittest.TestCase):
         for path in (*TREE_IN, *TREE_OUT):
             self._write(path, path.encode())
         self._write("assets/third_party_components.json", self.components.encode())
+        self._write(HLE_TABLE, self.hle_evidence.encode())
         (self.repo / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
         _git(self.repo, "add", "-A")
         _git(self.repo, "commit", "-q", "-m", "tree")
@@ -1477,6 +1482,39 @@ class BuildTreeTests(unittest.TestCase):
         self.assertEqual(toolchain.build_tree_selected("docs/odd/TERMS.txt", frozenset({"docs/odd/TERMS.txt"})),
                          "licence text")
 
+    def test_the_files_the_hle_metadata_cites_go_in_wherever_they_are(self) -> None:
+        """Every title build checks that each file the HLE metadata cites as evidence exists
+        (hle_manifest.validate_meta). Failing before: the first build on a Retroid stopped with
+        "handler 'h_SetCompiledSdkVersion' cites non-existent evidence file
+        'tests/native/sdkver_selftest.c'"."""
+        self._write(HLE_TABLE, (
+            'HANDLER_EVIDENCE = {"h_a": ["tests/native/a_selftest.c:h_a", "PSP SDK documentation: sceA"],\n'
+            '                    "h_b": ["tools/test_b.py", "tests/fixtures/psp_oracle/probe.c:probe_b"]}\n'
+        ).encode())
+        cited = ("tests/native/a_selftest.c", "tools/test_b.py", "tests/fixtures/psp_oracle/probe.c")
+        for path in cited:
+            self._write(path, path.encode())
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-q", "-m", "evidence")
+        self._run()
+        names = set(self._names(self.out / "build-tree.tar"))
+        for path in cited:
+            self.assertIn(f"source/{path}", names)
+        self.assertNotIn("source/tests/native/test_x.c", names)
+        self.assertEqual(toolchain.build_tree_selected("tools/test_b.py", evidence=frozenset(cited)),
+                         "HLE evidence")
+        self.assertIsNone(toolchain.build_tree_selected("tools/test_b.py"))
+
+    def test_hle_metadata_that_cannot_be_read_is_refused_by_name(self) -> None:
+        for text in ("HANDLER_EVIDENCE = {\n", "OTHER = 1\n"):
+            with self.subTest(text=text):
+                self._write(HLE_TABLE, text.encode())
+                with self.assertRaisesRegex(toolchain.ToolchainError, "hle_registry_meta.py: cannot read"):
+                    toolchain.build_tree_source(self.repo)
+        (self.repo / HLE_TABLE).unlink()
+        with self.assertRaisesRegex(toolchain.ToolchainError, "no HLE metadata"):
+            toolchain.build_tree_source(self.repo)
+
     def test_third_party_keeps_licence_texts_of_what_it_leaves_out(self) -> None:
         for path in ("third_party/rcheevos/LICENSE", "third_party/dr_libs/LICENSE.txt",
                      "third_party/kenney/interface-sounds/License.txt", "third_party/spdx/NOTICE.md",
@@ -1494,7 +1532,8 @@ class BuildTreeTests(unittest.TestCase):
         self.assertEqual(names, {*(f"source/{path}" for path in TREE_IN), ".nakagawa-install.json"})
         with tarfile.open(self.out / "build-tree.tar") as tar:
             for path in TREE_IN:
-                expected = self.components.encode() if path == "assets/third_party_components.json" else path.encode()
+                expected = {"assets/third_party_components.json": self.components.encode(),
+                            HLE_TABLE: self.hle_evidence.encode()}.get(path, path.encode())
                 self.assertEqual(tar.extractfile(f"source/{path}").read(), expected, path)
 
     def test_the_archives_have_fixed_metadata_and_regular_members_only(self) -> None:

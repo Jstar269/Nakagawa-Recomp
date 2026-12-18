@@ -1080,7 +1080,9 @@ building it and putting it in the APK.
    standard library and the notices. Gradle's `stageBuildTree` step adds two more archives
    there, written by `tools/android_toolchain.py --build-tree` from the checkout's tracked files:
    `build-tree.tar` (the project source a package build compiles, under `source/`, with the
-   `.nakagawa-install.json` that names its commit) and `sdl3-include.tar` (the SDL3 and SDL3_ttf
+   `.nakagawa-install.json` that names its commit; it also carries the files the HLE metadata in
+   `tools/hle_registry_meta.py` cites as evidence, because every title build checks that they
+   exist) and `sdl3-include.tar` (the SDL3 and SDL3_ttf
    headers of the pinned SDL checkouts). The toolchain is arm64 only, so Gradle refuses it with any other ABI, and also
    refuses a folder without the `toolchain-manifest.json` that staging writes.
 

@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -747,11 +748,13 @@ BUILD_TREE_THIRD_PARTY = ("libchdr", "clay", "fidelityfx_sdk", "portable-snippet
                           "licenses")
 
 
-def build_tree_selected(path: str, licence_texts: frozenset[str] = frozenset()) -> str | None:
+def build_tree_selected(path: str, licence_texts: frozenset[str] = frozenset(),
+                        evidence: frozenset[str] = frozenset()) -> str | None:
     """Why the tracked *path* goes into build-tree.tar's source/, as a rule label; None when it stays out.
 
     *licence_texts* are the files assets/third_party_components.json requires (package_notices
-    fails the build when one is missing); they go in wherever they are.
+    fails the build when one is missing); *evidence* the files the HLE metadata cites
+    (_hle_evidence_files). Both go in wherever they are.
     """
     parts = path.split("/")
     if path in BUILD_TREE_FILES:
@@ -770,7 +773,9 @@ def build_tree_selected(path: str, licence_texts: frozenset[str] = frozenset()) 
             return f"third_party/{parts[1]}"
         if _LICENCE_NAME.match(base):
             return "third_party licence text"
-    return "licence text" if path in licence_texts else None
+    if path in licence_texts:
+        return "licence text"
+    return "HLE evidence" if path in evidence else None
 
 
 def _build_tree_labels() -> list[str]:
@@ -814,6 +819,30 @@ def _licence_texts(repo: Path) -> frozenset[str]:
     return frozenset(found)
 
 
+#: The HLE metadata. Every title build checks that each file it cites as evidence exists
+#: (tools/hle_manifest.py validate_meta, run by the codegen plan), so those files go in too.
+HLE_EVIDENCE_TABLE = "tools/hle_registry_meta.py"
+
+
+def _hle_evidence_files(repo: Path) -> frozenset[str]:
+    """The paths HLE_EVIDENCE_TABLE's HANDLER_EVIDENCE cites (the part of each entry before ':').
+
+    An entry that names no tracked file (a public document, an oracle id) selects nothing.
+    """
+    path = repo / HLE_EVIDENCE_TABLE
+    spec = importlib.util.spec_from_file_location("_nk_build_tree_hle_registry_meta", path)
+    if spec is None or spec.loader is None or not path.is_file():
+        raise ToolchainError(f"{path}: no HLE metadata; the title build checks the evidence it cites")
+    try:
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        evidence = module.HANDLER_EVIDENCE
+        return frozenset(entry.partition(":")[0].strip() for entries in evidence.values()
+                         for entry in entries if isinstance(entry, str))
+    except (OSError, SyntaxError, ImportError, NameError, AttributeError, TypeError) as error:
+        raise ToolchainError(f"{path}: cannot read HANDLER_EVIDENCE: {error!r}") from error
+
+
 def build_tree_source(repo: Path) -> dict[str, android_sysroot.Entry]:
     """The tracked files of *repo* the title build needs under source/, and the install record at the root."""
     repo = repo.resolve()
@@ -825,10 +854,11 @@ def build_tree_source(repo: Path) -> dict[str, android_sysroot.Entry]:
     except UnicodeError as error:  # pragma: no cover - fsdecode does not fail on POSIX or Windows
         raise ToolchainError(f"{repo}: a tracked path is not text: {error}") from error
     licences = _licence_texts(repo)
+    evidence = _hle_evidence_files(repo)
     entries: dict[str, android_sysroot.Entry] = {}
     hit: set[str] = set()
     for path in tracked:
-        label = build_tree_selected(path, licences)
+        label = build_tree_selected(path, licences, evidence)
         if label is None:
             continue
         hit.add(label)
