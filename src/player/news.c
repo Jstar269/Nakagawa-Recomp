@@ -8,7 +8,7 @@
 
 const char *nk_news_status_name(NkNewsStatus status) {
     switch (status) {
-        case NK_NEWS_OK: return "NEWS_OK";
+        case NK_NEWS_OK: return "ok";
         case NK_NEWS_INVALID: return "NEWS_INVALID";
         case NK_NEWS_VERSION: return "NEWS_VERSION";
         case NK_NEWS_TOO_LARGE: return "NEWS_TOO_LARGE";
@@ -17,7 +17,7 @@ const char *nk_news_status_name(NkNewsStatus status) {
         case NK_NEWS_REDIRECT_REFUSED: return "NEWS_REDIRECT_REFUSED";
         case NK_NEWS_HTTP_STATUS: return "NEWS_HTTP_STATUS";
     }
-    return "NEWS_UNKNOWN";
+    return "unknown";
 }
 
 static NkNewsStatus result(NkNewsStatus status, char *error, size_t size) {

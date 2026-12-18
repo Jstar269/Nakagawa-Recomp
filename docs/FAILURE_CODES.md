@@ -422,6 +422,13 @@ Do not rename, remove or rewrite modules in the original image.
 | `LIBRARY_WRITE_FAILED` | player | The library could not be saved. |
 | `LINK_OPEN_FAILED` | player | A web link could not be opened in the browser. |
 | `MANIFEST_INVALID` | player | A prerequisite's pinned download entry (URL, size or SHA-256) is invalid. |
+| `NEWS_HTTP_STATUS` | player | The news host answered with an HTTP status other than 200. |
+| `NEWS_INVALID` | player | The news feed is not a valid project news file; nothing was changed. |
+| `NEWS_NOT_REACHED` | player | The news host did not answer. |
+| `NEWS_REDIRECT_REFUSED` | player | The news answer came from a host other than the news host. |
+| `NEWS_TOO_LARGE` | player | The news feed is larger than allowed. |
+| `NEWS_TRUNCATED` | player | The news feed download broke off before its declared length. |
+| `NEWS_VERSION` | player | The news feed is a version this player does not read. |
 | `OFFLINE_OR_NETWORK_ERROR` | player | A download failed because the network is unavailable. |
 | `PATH_TOO_LONG` | player | A path is longer than the system allows. |
 | `PLATFORM_UNSUPPORTED` | player | Prerequisite downloads and their checks run on Windows only. |

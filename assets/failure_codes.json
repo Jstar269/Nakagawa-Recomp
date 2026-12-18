@@ -1194,6 +1194,48 @@
         "report"
       ]
     },
+    "NEWS_HTTP_STATUS": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_INVALID": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_NOT_REACHED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_REDIRECT_REFUSED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_TOO_LARGE": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_TRUNCATED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_VERSION": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "NO_FRAME_SUBMISSIONS": {
       "stage": "run",
       "in": [
