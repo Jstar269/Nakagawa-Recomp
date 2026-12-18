@@ -1066,7 +1066,7 @@ static bool hb_walk(const char *from, const char *rel, const char *to, unsigned 
     } else if (skipped > 0u) {
         hb_problem(walk->problem, walk->problem_size,
                    "%.400s holds something other than plain files and folders (a link, a "
-                   "junction, a file kept in the cloud and not on this computer, or an "
+                   "junction, a file kept in the cloud and not on this device, or an "
                    "entry that could not be read), which the import would leave out.", from);
         ok = false;
     } else if (list.count > 1u) {

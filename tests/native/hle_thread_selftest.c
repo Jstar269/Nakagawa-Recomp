@@ -68,6 +68,10 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include "iso.h"
 #include "title_config.h"
 #include "nid_names.h"
+#include "nk_psp_amctrl.h"
+#include "nk_psp_keystore.h"
+#include "nk_psp_kirk.h"
+#include "pgd_api.h"
 #include "nk_input_profile.h"   /* NK_PSP_BTN_*_BIT: the buttons a route may name */
 #include "osk_text_entry.h"     /* the keyboard's text-entry seam, stubbed below */
 #include "osk_overlay.h"        /* the in-window keyboard the integration test drives */
@@ -90,6 +94,7 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include "../core/nk_adhoc_net.h"
 #include "../core/nk_adhoc_relay.h"
 #include "../core/nk_adhoc_relay_client.h"
+#include "../core/nk_adhoc_lan_host.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -276,6 +281,7 @@ extern uint32_t sr_hle_test_io_dclose(CpuState *s);
 extern uint32_t sr_hle_test_vfs_initial_find_error(unsigned long error, int *found);
 extern uint32_t sr_hle_test_io_ioctl(CpuState *s);
 extern void sr_hle_test_register_iofilemgr(void);
+extern void hle_fd_init(void);
 extern void sr_hle_test_io_write_fault(uint32_t fd, uint32_t limit, int refuse_seek);
 extern uint32_t sr_hle_test_io_devctl_callback_count(void);
 extern uint32_t sr_hle_test_io_devctl_callback_at(uint32_t index);
@@ -331,6 +337,13 @@ extern int sr_hle_test_data_state(void);
 extern size_t sr_hle_test_data_entry_count(void);
 extern int sr_hle_test_data_key_seen(const char *key_prefix);
 extern void sr_hle_test_data_reset(int pace_ms);
+extern void sr_hle_test_data_archive_open_pace(int ms);
+extern void sr_hle_test_data_archive_open_threads(int threads, int fail_slot);
+extern void sr_hle_test_data_archive_open_faults(int no_helpers);
+extern void sr_archive_vfs_test_fail_adopt(int nth);
+extern void sr_hle_test_data_archive_open_stats(long *helpers_started, long *retry_held,
+                                                long *retry_mounts, long *retry_capacity);
+extern long sr_hle_test_data_archive_opens_peak(void);
 extern void sr_hle_test_saves_claims_reset(void);
 extern void sr_hle_test_data_set_archive_walk_hook(void (*hook)(const wchar_t *dir));
 extern unsigned long long sr_hle_test_data_phase_ms(unsigned int phase);
@@ -1131,7 +1144,8 @@ static uint32_t s_psmf_synthetic_size;
 static int s_psmf_synthetic_enabled;
 static int s_umd_io_synthetic_enabled;
 static const uint32_t s_pgd_fixture_lba = 47u;
-static const uint8_t s_pgd_fixture[0x90] = {0u, 'P', 'G', 'D'};
+static uint8_t s_pgd_fixture[0x90 + 80];
+static uint32_t s_pgd_size = sizeof(s_pgd_fixture);
 static int s_umd_io_ms0_alias_enabled;
 static const char *const s_psmf_synthetic_path = "disc0:/media/synthetic.psmf";
 /* Disc files the module-identity test loads by path, present only while it asks: the
@@ -1160,7 +1174,7 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
     if (s_umd_io_synthetic_enabled && guest_path &&
         strcmp(guest_path, "disc0:/synthetic-pgd.bin") == 0) {
         if (out_lba) *out_lba = s_pgd_fixture_lba;
-        if (out_size) *out_size = sizeof(s_pgd_fixture);
+        if (out_size) *out_size = s_pgd_size;
         return 0;
     }
     if (s_umd_io_synthetic_enabled && guest_path) {
@@ -4567,12 +4581,12 @@ static void test_data_guest_key_keeps_sjis_pairs(void) {
 
 /* #3428: sceIoRead's decrypt-on-read (PGD) branch clamps without wrapping, checks the whole
  * guest destination before writing, and turns a block size of 0 into a named I/O error. The
- * linked backend is the fail-closed one (block size 0), so a read that passes the clamp and
+ * test view reports block size 0, so a read that passes the clamp and
  * the span check ends at that error; a wrapped clamp or a missing span check shows up as
  * 0x80010016 or a division fault instead. No guest byte changes on any of these refusals. */
 static void test_io_pgd_read_checks(void) {
     extern int sr_hle_test_io_pgd_view(uint32_t guest_fd, int attach, uint32_t size, uint32_t off);
-    enum { PATH_ADDR = 0x09018000u, BUF_ADDR = 0x09018800u, PGD_SIZE = 0x100u, PGD_OFF = 0x10u };
+    enum { PATH_ADDR = 0x09018000u, BUF_ADDR = 0x09018800u, PGD_SIZE = UINT32_MAX, PGD_OFF = UINT32_MAX - 0xf0u };
     static const char guest[] = "ms0:/NKPGD/VIEW.BIN";
     char host[256];
     CpuState cpu;
@@ -4586,16 +4600,16 @@ static void test_io_pgd_read_checks(void) {
     expect(fd >= 3u && fd < 64u, "PGD read checks: the fixture file opens");
     if (fd >= 64u) return;
     int attached = sr_hle_test_io_pgd_view(fd, 1, PGD_SIZE, PGD_OFF);
-    expect(attached == 1, "PGD read checks: the fail-closed backend takes a test view");
+    expect(attached == 1, "PGD read checks: the backend takes a zero-size test view");
     if (attached == 1) {
-        for (uint32_t i = 0; i < PGD_SIZE; i++) MEM_W8(BUF_ADDR + i, 0xA5u);
+        for (uint32_t i = 0; i < PGD_SIZE - PGD_OFF; i++) MEM_W8(BUF_ADDR + i, 0xA5u);
         static const struct {
             uint32_t dst, count, want;
             const char *what;
         } cases[] = {
             {BUF_ADDR, 0x40u, 0x80010005u,
              "a PGD read with block size 0 is a named I/O error, not a division fault"},
-            {BUF_ADDR, 0xFFFFFFF8u, 0x80010005u,
+            {SR_GUEST_RAM_END - 0xf0u, 0x100u, 0x80010005u,
              "a PGD read count that would wrap off + count clamps to the logical size"},
             {0x0BFFFFFCu, 0x40u, 0x80010016u,
              "a PGD read whose destination leaves guest memory is refused before any write"},
@@ -4609,7 +4623,7 @@ static void test_io_pgd_read_checks(void) {
             expect(sr_hle_test_io_read(&cpu) == cases[i].want, cases[i].what);
         }
         int untouched = 1;
-        for (uint32_t i = 0; untouched && i < PGD_SIZE; i++) untouched = MEM_R8(BUF_ADDR + i) == 0xA5u;
+        for (uint32_t i = 0; untouched && i < PGD_SIZE - PGD_OFF; i++) untouched = MEM_R8(BUF_ADDR + i) == 0xA5u;
         expect(untouched, "PGD read checks: no refused read wrote guest memory");
         (void)sr_hle_test_io_pgd_view(fd, 0, 0u, 0u);
     }
@@ -5878,86 +5892,160 @@ static void test_io_memory_stick_cells_through_syscall(void) {
 #define IOCTL_DISC0_SENTINEL     0xa5a5a5a5u
 #define IOCTL_DISC0_OUT_OF_RANGE 0x80010005u
 
-/* The public runtime refuses a PGD setup on a disc-backed descriptor without
- * reading the file or changing its position. The fixture has only a format marker. */
-extern void sr_hle_test_set_pgd_keys_available(int available);
-extern unsigned sr_hle_test_pgd_host_header_reads(void);
-static void test_io_ioctl_pgd_unavailable(void) {
+/* Make the whole payload in one cipher pass. Random-access reads must reconstruct
+ * the counter independently, including the final five plaintext bytes. */
+static int pgd_fixture_mac(NkPspCtx *ctx, int type, int end, const uint8_t *key) {
+    MAC_KEY mac;
+    uint8_t *tag = s_pgd_fixture + end;
+    if (sceDrmBBMacInit(ctx, &mac, type) ||
+        sceDrmBBMacUpdate(ctx, &mac, s_pgd_fixture, end) ||
+        sceDrmBBMacFinal(ctx, &mac, tag, key)) return 0;
+    return type == 1 || kirk4(ctx, tag, tag, 16, 0x63) == KIRK_OPERATION_SUCCESS;
+}
+
+static int pgd_fixture_make(NkPspCtx *ctx, int type, uint8_t block, const uint8_t *key) {
+    const uint8_t *fixed = NULL;
+    size_t len = 0;
+    uint8_t *h = s_pgd_fixture;
+    CIPHER_KEY cipher;
+    memset(h, 0, sizeof(s_pgd_fixture));
+    memcpy(h, "\0PGD", 4);
+    h[4] = type == 1 ? 1 : 2;
+    h[8] = 1;
+    for (unsigned i = 0; i < 16; i++) {
+        h[0x10 + i] = (uint8_t)(42 + i);
+        h[0x30 + i] = (uint8_t)(90 - i);
+    }
+    h[0x44] = 69;
+    h[0x48] = block;
+    h[0x4c] = 0x90;
+    for (unsigned i = 0; i < 69; i++) h[0x90 + i] = (uint8_t)(3 * i + 7);
+    return !sceDrmBBCipherInit(ctx, &cipher, 1, 2, h + 0x30, key, 0) &&
+           !sceDrmBBCipherUpdate(ctx, &cipher, h + 0x90, 80) &&
+           !sceDrmBBCipherFinal(&cipher) &&
+           !sceDrmBBCipherInit(ctx, &cipher, 1, 2, h + 0x10, key, 0) &&
+           !sceDrmBBCipherUpdate(ctx, &cipher, h + 0x30, 0x30) &&
+           !sceDrmBBCipherFinal(&cipher) &&
+           pgd_fixture_mac(ctx, type, 0x70, key) &&
+           !nk_psp_need(ctx, "amctrl.dnas_key1A90", &fixed, &len) && len == 16 &&
+           pgd_fixture_mac(ctx, type, 0x80, fixed);
+}
+
+static uint32_t pgd_setup_call(uint32_t fd, uint32_t addr, uint32_t length) {
+    CpuState cpu = {0};
+    cpu.r[4] = fd;
+    cpu.r[5] = 0x04100001u;
+    cpu.r[6] = addr;
+    cpu.r[7] = length;
+    return sr_syscall(&cpu, NID_IO_IOCTL_DISC0);
+}
+
+static void pgd_refusal(uint32_t fd, uint32_t error, const char *cause) {
+    FILE *capture = NULL;
+    int saved = -1;
+    char output[2048] = "";
+    int capturing = hle_data_stderr_capture_begin(&capture, &saved);
+    uint32_t first = pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16);
+    uint32_t second = pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16);
+    if (capturing) hle_data_stderr_capture_end(capture, saved, output, sizeof(output));
+    const char *line = strstr(output, cause);
+    expect(first == error && second == error && line && !strstr(line + 1, cause), cause);
+}
+
+static uint32_t pgd_open_fixture(void) {
+    uint32_t fd = ms_cell_path_call(MS_CELL_OPEN, "disc0:/synthetic-pgd.bin", 0x40000001u);
+    expect(fd >= 3 && fd < 64, "PGD synthetic disc member opens");
+    return fd;
+}
+
+static void test_io_ioctl_pgd(void) {
     sr_hle_init();
     sr_hle_test_register_iofilemgr();
     s_umd_io_synthetic_enabled = 1;
-    const uint32_t fd = ms_cell_path_call(MS_CELL_OPEN, "disc0:/synthetic-pgd.bin", 0x40000001u);
-    expect(fd >= 3u && fd < 64u, "PGD boundary: synthetic protected open produces a descriptor");
-    if (fd < 3u || fd >= 64u) {
-        s_umd_io_synthetic_enabled = 0;
-        return;
+    uint32_t fd = pgd_open_fixture(), high;
+    const uint32_t invalid = 0x80510204u;
+    const uint32_t mismatch = 0x80510204u;
+    uint8_t key[16];
+    for (unsigned i = 0; i < sizeof(key); i++) key[i] = (uint8_t)(5 * i + 1);
+    fd_guest_copy(MS_CELL_IOCTL_IN, key, sizeof(key));
+    expect(ms_cell_seek64(fd, 8, 0, &high) == 8, "PGD seek before setup");
+    if (!sr_pgd_keys_available()) {
+        pgd_refusal(fd, invalid, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE");
+        expect(ms_cell_seek64(fd, 0, 1, &high) == 8, "PGD excluded keeps position");
     }
-
-    uint32_t high = UINT32_MAX;
-    expect(ms_cell_seek64(fd, 8, 0u, &high) == 8u && high == 0u,
-           "PGD boundary: the test starts at byte eight");
-    const unsigned reads = atomic_load(&s_umd_synthetic_reads);
-    FILE *capture = NULL;
-    int saved_fd = -1;
-    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
-    expect(capturing, "PGD boundary: capture production diagnostics");
-    uint32_t rc[2];
-    for (unsigned attempt = 0; attempt < 2u; attempt++) {
-        CpuState cpu = {0};
-        cpu.r[4] = fd;
-        cpu.r[5] = 0x04100001u;
-        cpu.r[6] = MS_CELL_IOCTL_IN;
-        cpu.r[7] = 16u;
-        rc[attempt] = sr_syscall(&cpu, NID_IO_IOCTL_DISC0);
+    expect(sr_pgd_selftest(), "PGD backend cipher selftest");
+    NkKeystore *ks = nk_keystore_create();
+    NkPspCtx ctx;
+    char err[160];
+    int loaded = ks && !nk_keystore_load_builtin(ks, err, sizeof(err));
+    expect(loaded, "PGD built-in KeyStore loads");
+    if (!loaded) goto finish;
+    nk_psp_ctx_init(&ctx, ks);
+    int made = pgd_fixture_make(&ctx, 1, 32, key);
+    expect(made, "PGD type 1 fixture signs both header MACs");
+    if (!made) goto finish;
+    expect(pgd_setup_call(fd, MS_CELL_IOCTL_IN, 15) == invalid &&
+           pgd_setup_call(fd, MS_CELL_IOCTL_IN, 17) == invalid &&
+           pgd_setup_call(fd, SR_GUEST_RAM_END - 8u, 16) == invalid, "PGD requires exactly 16 readable bytes");
+    s_pgd_fixture[0] = 1;
+    pgd_refusal(fd, invalid, "SEMANTIC_BOUNDARY: PGD_HEADER_INVALID");
+    s_pgd_fixture[0] = 0;
+    s_pgd_fixture[8] = 2;
+    pgd_refusal(fd, invalid, "SEMANTIC_BOUNDARY: PGD_CONTEXT_REQUIRED");
+    s_pgd_fixture[8] = 1;
+    s_pgd_fixture[0x80] ^= 1;
+    pgd_refusal(fd, mismatch, "SEMANTIC_BOUNDARY: PGD_MAC_MISMATCH");
+    s_pgd_fixture[0x80] ^= 1;
+    MEM_W8(MS_CELL_IOCTL_IN, key[0] ^ 1);
+    pgd_refusal(fd, mismatch, "SEMANTIC_BOUNDARY: PGD_KEY_WRONG");
+    MEM_W8(MS_CELL_IOCTL_IN, key[0]);
+    expect(pgd_fixture_make(&ctx, 1, 0, key) && pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16) == invalid,
+           "PGD rejects authenticated zero block size");
+    expect(pgd_fixture_make(&ctx, 1, 48, key) && pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16) == invalid,
+           "PGD rejects non-power-of-two block size");
+    expect(ms_cell_seek64(fd, 0, 1, &high) == 8, "PGD failed setup preserves position");
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    expect(pgd_fixture_make(&ctx, 1, 32, key), "PGD rebuild after malformed cases");
+    s_pgd_size = 0x8f;
+    fd = pgd_open_fixture();
+    pgd_refusal(fd, invalid, "SEMANTIC_BOUNDARY: PGD_TRUNCATED");
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    s_pgd_size = 0x90 + 68;
+    fd = pgd_open_fixture();
+    expect(pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16) == invalid, "PGD truncated data refused");
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    s_pgd_size = sizeof(s_pgd_fixture);
+    for (int type = 1; type <= 3; type += 2) {
+        fd = pgd_open_fixture();
+        expect(pgd_fixture_make(&ctx, type, 32, key) && !pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16),
+               "PGD setup accepts authenticated header");
+        expect(ms_cell_fd_call(MS_CELL_IOCTL, fd, 0x04100010u, 0) == 69, "PGD logical size");
+        expect(ms_cell_seek64(fd, 29, 0, &high) == 29, "PGD seek before boundary");
+        MEM_W8(SR_GUEST_RAM_END - 4u, 0xab);
+        expect(ms_cell_fd_call(MS_CELL_READ, fd, SR_GUEST_RAM_END - 4u, 8) == 0x80010016u &&
+               MEM_R8(SR_GUEST_RAM_END - 4u) == 0xab && ms_cell_seek64(fd, 0, 1, &high) == 29,
+               "PGD rejects a split guest span without a write or advance");
+        expect(ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 35) == 35,
+               "PGD cross-block read");
+        expect(ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK + 35, UINT32_MAX) == 5,
+               "PGD wrapping count clamps to last short block");
+        int same = 1;
+        for (unsigned i = 0; i < 40; i++)
+            if (MEM_R8(MS_CELL_BACK + i) != (29 + i) * 3 + 7) same = 0;
+        expect(same, "PGD plaintext across blocks and final counter");
+        expect(!ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 1), "PGD logical EOF");
+        (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
     }
-    char output[2048] = "";
-    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, output, sizeof(output));
-    /* Checked after the capture ends, so a failure's name reaches the log. */
-    expect(rc[0] == 0x80510204u && rc[1] == 0x80510204u,
-           "PGD boundary: setup refuses with the established guest error");
-    if (capturing) {
-        const char *notice = strstr(output, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE:");
-        expect(notice && !strstr(notice + 1, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE:"),
-               "PGD boundary: two refused requests produce one named diagnostic");
-    }
-    expect(atomic_load(&s_umd_synthetic_reads) == reads &&
-               ms_cell_seek64(fd, 0, 1u, &high) == 8u && high == 0u,
-           "PGD boundary: refusal leaves the file untouched");
-
-    /* With a backend that reports its keys available (the selftest seam: it answers "available"
-     * and nothing else), a disc-backed descriptor has no host file to read the header from: the
-     * setup refuses with the same error, names no unavailable backend, reads nothing and keeps
-     * the position. MUTANT: drop `if (!f->host) return 0x80510204u;` -- the setup tries to read
-     * the header through a NULL host file (the header-read count moves). */
-    const unsigned header_reads = sr_hle_test_pgd_host_header_reads();
-    sr_hle_test_set_pgd_keys_available(1);
-    capture = NULL;
-    saved_fd = -1;
-    const int capturing2 = hle_data_stderr_capture_begin(&capture, &saved_fd);
-    expect(capturing2, "PGD boundary: capture production diagnostics with keys available");
-    uint32_t rc_keys;
-    {
-        CpuState cpu = {0};
-        cpu.r[4] = fd;
-        cpu.r[5] = 0x04100001u;
-        cpu.r[6] = MS_CELL_IOCTL_IN;
-        cpu.r[7] = 16u;
-        rc_keys = sr_syscall(&cpu, NID_IO_IOCTL_DISC0);
-    }
-    char output2[2048] = "";
-    if (capturing2) hle_data_stderr_capture_end(capture, saved_fd, output2, sizeof(output2));
-    sr_hle_test_set_pgd_keys_available(0);
-    expect(rc_keys == 0x80510204u,
-           "PGD boundary: with keys available a disc-backed setup still refuses with 0x80510204");
-    expect(capturing2 && !strstr(output2, "PGD_SETUP_UNAVAILABLE") && !strstr(output2, "PGD "),
-           "PGD boundary: and names neither an unavailable backend nor a PGD open");
-    expect(sr_hle_test_pgd_host_header_reads() == header_reads,
-           "PGD boundary: and reads no PGD header from a host file it does not have");
-    expect(atomic_load(&s_umd_synthetic_reads) == reads &&
-               ms_cell_seek64(fd, 0, 1u, &high) == 8u && high == 0u,
-           "PGD boundary: and reads nothing and keeps the position");
-    expect(ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u) == 0u,
-           "PGD boundary: the descriptor closes after refusal");
+    fd = ms_cell_path_call(MS_CELL_OPEN, "ms0:/PGDTEST.BIN", 0x0603u);
+    expect(fd >= 3 && fd < 64, "PGD host refusal fixture opens");
+    fd_guest_copy(MS_CELL_BACK, s_pgd_fixture, sizeof(s_pgd_fixture));
+    expect(ms_cell_fd_call(MS_CELL_WRITE, fd, MS_CELL_BACK, sizeof(s_pgd_fixture)) ==
+           sizeof(s_pgd_fixture), "PGD host fixture has authentic ciphertext");
+    pgd_refusal(fd, invalid, "SEMANTIC_BOUNDARY: PGD_DISC_REQUIRED");
+finish:
+    nk_keystore_free(ks);
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    (void)ms_cell_path_call(MS_CELL_REMOVE, "ms0:/PGDTEST.BIN", 0);
     s_umd_io_synthetic_enabled = 0;
 }
 
@@ -7342,7 +7430,7 @@ static void test_fd_namespace(void) {
     test_io_assign_through_syscall();
     test_io_memory_stick_cells_through_syscall();
     test_io_ioctl_disc0_seek_range_and_position();
-    test_io_ioctl_pgd_unavailable();
+    test_io_ioctl_pgd();
     test_io_open_async_notifies_later_callback();
     test_io_enhancement_data_file();
     test_io_pgd_read_checks();
@@ -14390,6 +14478,155 @@ static void test_adhoc_online_real_tcp_loopback_e2e(void) {
     if (pt_ok) pthread_join(th, NULL);
 #endif
     s_adh_p2_tcp_srv = NULL;
+}
+
+/* ---- #4085 Local play: a game hosts the room only when the launcher says so ---------------- */
+static int s_lp_wait_connected;
+static int s_lp_connected;
+static int s_lp_freed_at_term;
+static uint16_t s_lp_ports[2];
+
+/* Whether nothing has 127.0.0.1:port bound: a bind of it succeeds. */
+static bool lp_port_free(uint16_t port) {
+    adh_p2_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa;
+    if (s == ADH_P2_BAD_SOCK) return false;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(port);
+    const bool ok = bind(s, (struct sockaddr *)&sa, sizeof(sa)) == 0;
+    adh_p2_close_sock(s);
+    return ok;
+}
+
+
+/* The game's ad hoc session as a game opens it: Net, Adhocctl, a handler and Create; with
+ * s_lp_wait_connected, the wait for CONNECTED; then Term, which ends the session. */
+static void lp_main_fn(CpuState *cpu) {
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    s_adh_events = 0u;
+    s_lp_connected = 0;
+    const bool started = net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+                         adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+                         adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
+                         adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
+                         adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u;
+    if (started && s_lp_wait_connected) adh_p2_wait_state(cpu, 1u, 1u);
+    s_lp_connected = started && adh_state() == 1u && s_adh_events >= 1u &&
+                     ADH_AT(0).event == 1 && ADH_AT(0).error == 0u;
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    /* Term ends the session, and the room with it. */
+    s_lp_freed_at_term = lp_port_free(s_lp_ports[0]) && lp_port_free(s_lp_ports[1]);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+}
+
+/* A listener on 127.0.0.1 and an ephemeral port, its port in *port. */
+static adh_p2_sock_t lp_listen(uint16_t *port) {
+    adh_p2_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa;
+    socklen_t len = sizeof(sa);
+    if (s == ADH_P2_BAD_SOCK) return s;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(s, 4) != 0 ||
+        getsockname(s, (struct sockaddr *)&sa, &len) != 0) {
+        adh_p2_close_sock(s);
+        return ADH_P2_BAD_SOCK;
+    }
+    *port = ntohs(sa.sin_port);
+    return s;
+}
+
+/* Whether a connection waits on the listener (select, no wait). */
+static bool lp_inbound(adh_p2_sock_t lsn) {
+    fd_set set;
+    struct timeval tv = {0, 0};
+    FD_ZERO(&set);
+    FD_SET(lsn, &set);
+    return select((int)lsn + 1, &set, NULL, NULL, &tv) > 0;
+}
+
+static void lp_run(const char *enabled, const char *server, const char *host, int wait) {
+    const uint32_t loaded_end = adh_fixture_begin();
+    hle_test_setenv("SR_ADHOC_ENABLED", enabled);
+    hle_test_setenv("SR_ADHOC_SERVER", server);
+    hle_test_setenv("SR_LOCAL_PLAY_HOST", host);
+    hle_net_reset();
+    s_lp_wait_connected = wait;
+    adh_run(ADH_P2_MAIN, lp_main_fn);
+    hle_net_reset();
+    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+    hle_test_setenv("SR_ADHOC_SERVER", NULL);
+    hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL);
+    adh_fixture_end(loaded_end);
+}
+
+static void test_local_play_host_lifecycle(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "local play: WSAStartup");
+#endif
+    char spec[64];
+    uint16_t seen = 0u, other = 0u;
+    adh_p2_sock_t watch = lp_listen(&seen);
+    adh_p2_sock_t spare = lp_listen(&other);
+    expect(watch != ADH_P2_BAD_SOCK && spare != ADH_P2_BAD_SOCK, "local play: test listeners bound");
+    if (watch == ADH_P2_BAD_SOCK || spare == ADH_P2_BAD_SOCK) return;
+    snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)seen, (unsigned)other);
+    unsigned opened = nk_lan_host_listeners_opened();
+
+    /* Off: ad hoc play not opted in. The host address alone neither listens nor connects; the
+     * game plays alone as before (its Create completes offline, so Term ends no request in
+     * flight and the library's thread ends with it). */
+    lp_run(NULL, spec, "127.0.0.1/8", 1);
+    expect(s_lp_connected, "local play: off, the game's group still completes offline");
+    expect(nk_lan_host_listeners_opened() == opened,
+           "local play: without SR_ADHOC_ENABLED=1 the host address opens no listener");
+    expect(!lp_inbound(watch), "local play: without SR_ADHOC_ENABLED=1 nothing connects");
+
+    /* Refused: the host address is not the server's. Nothing listens and the game's client is
+     * never made, so nothing connects. */
+    lp_run("1", spec, "127.0.0.2/8", 0);
+    expect(nk_lan_host_listeners_opened() == opened,
+           "local play: a host address that is not SR_ADHOC_SERVER's opens no listener");
+    expect(!lp_inbound(watch),
+           "local play: a refused host address leaves the game's client unmade (nothing connects)");
+    lp_run("1", spec, "127.0.0.1", 0);
+    expect(nk_lan_host_listeners_opened() == opened && !lp_inbound(watch),
+           "local play: a host address without its prefix is refused the same way");
+
+    /* Not hosting: Online play as before; no listener of the runtime's. */
+    lp_run("1", spec, NULL, 0);
+    expect(nk_lan_host_listeners_opened() == opened,
+           "local play: SR_LOCAL_PLAY_HOST unset or empty opens no listener");
+    adh_p2_close_listener(watch);
+    adh_p2_close_listener(spare);
+
+    /* On: the game hosts on the server's address and its own client joins there. */
+    uint16_t lp = 0u, dp = 0u;
+    adh_p2_sock_t a = lp_listen(&lp);
+    adh_p2_sock_t b = lp_listen(&dp);
+    expect(a != ADH_P2_BAD_SOCK && b != ADH_P2_BAD_SOCK, "local play: two free ports found");
+    if (a != ADH_P2_BAD_SOCK) adh_p2_close_listener(a);
+    if (b != ADH_P2_BAD_SOCK) adh_p2_close_listener(b);
+    snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)lp, (unsigned)dp);
+    s_lp_ports[0] = lp;
+    s_lp_ports[1] = dp;
+    s_lp_freed_at_term = 0;
+    lp_run("1", spec, "127.0.0.1/8", 1);
+    expect(nk_lan_host_listeners_opened() == opened + 2u,
+           "local play: SR_LOCAL_PLAY_HOST naming the server's address opens the two listeners");
+    expect(s_lp_connected,
+           "local play: the game's own client creates its group on its own host (CONNECTED)");
+    expect(s_lp_freed_at_term,
+           "local play: sceNetAdhocctlTerm stops the host and frees both ports");
+#ifdef _WIN32
+    WSACleanup();
+#endif
 }
 
 /* ---- D2 & D12.{2,3,4,5} regressions -------------------------------------------------------- */
@@ -30781,6 +31018,141 @@ static void test_archive_discovery_skips_unpack_folders_only(void) {
         snprintf(dir, sizeof dir, "%s%s", base, s_xb_unpack_dirs[i]);
         rmdir(dir);
     }
+}
+
+/* 2c-bis. #4813: Windows discovery opens archives on several threads (Defender scans each
+ * one it has no verdict for as it is opened, about 10 ms, so one at a time cost 13-25 s
+ * for a staged title) and then mounts them in sorted order on one thread. The index, the
+ * winner of a duplicate member and the refusal on a bad archive stay what mounting one at
+ * a time gave. POSIX opens them in turn and must give the same results. */
+static void test_archive_discovery_parallel_open_keeps_order(void) {
+    enum { PARALLEL_ARCHIVES = 64 };
+    char scratch[MAX_PATH], base[MAX_PATH + 40], good[MAX_PATH + 48], bad[MAX_PATH + 48];
+    expect(hle_scratch_root(scratch, sizeof scratch), "the parallel-open fixture has a scratch root");
+    nk_platform_mkdir_p(HLE_BUILD_ROOT);
+    snprintf(base, sizeof base, "%s/xb_parallel_%lu", scratch, (unsigned long)getpid());
+    snprintf(good, sizeof good, "%s/good", base);
+    snprintf(bad, sizeof bad, "%s/bad", base);
+    int made = nk_platform_mkdir_p(good) && nk_platform_mkdir_p(bad);
+    for (unsigned i = 0; made && i < PARALLEL_ARCHIVES; i++) {
+        char relative[64], member[64], body[32];
+        /* Two archives, early and late in sorted order, carry the same member. */
+        if (i == 5u || i == 60u) snprintf(member, sizeof member, "data/dup.to");
+        else snprintf(member, sizeof member, "data/p/m%03u.to", i);
+        snprintf(body, sizeof body, "body-%03u", i);
+        snprintf(relative, sizeof relative, "/good/a%03u.xb", i);
+        made = xb_unpack_write_archive(base, relative, member, body);
+        if (made && i != 30u) {
+            snprintf(relative, sizeof relative, "/bad/a%03u.xb", i);
+            made = xb_unpack_write_archive(base, relative, member, body);
+        }
+    }
+    char broken[MAX_PATH + 64];
+    snprintf(broken, sizeof broken, "%s/a030.xb", bad);
+    const uint8_t truncated[] = { 0x78, 0x65, 0x00, 0x01, 0x01, 0x00, 0x00 };
+    FILE *file = made ? fopen(broken, "wb") : NULL;
+    made = file != NULL && fwrite(truncated, 1u, sizeof truncated, file) == sizeof truncated;
+    if (file) made = fclose(file) == 0 && made;
+    expect(made, "the parallel-open fixture was created");
+
+    /* Forced 4 threads (opens overlap); forced 1 (one at a time, the fallback); 4 threads with
+     * no helper able to start; 4 threads where the 10th archive's parallel open fails as out of
+     * memory (every archive opened ahead is closed and the rest, 55, opened again, mount one at
+     * a time after the 9 earlier mounts); and 4 threads where adding the 10th archive to the
+     * index fails on a name copy after the index has grown (the index is emptied and all 64 are
+     * mounted again one at a time). Each gives the same READY index and the same winner of the
+     * duplicate member. POSIX discovery opens in turn and has none of these seams. */
+    static const struct {
+        int threads, fail_open, fail_adopt, no_helpers;
+        unsigned long long opens;
+        const char *name;
+    } modes[] = {
+        { 4, 0, 0, 0, PARALLEL_ARCHIVES, "4 threads" },
+        { 1, 0, 0, 0, PARALLEL_ARCHIVES, "one at a time" },
+        { 4, 0, 0, 1, PARALLEL_ARCHIVES, "4 threads, no helper started" },
+        { 4, 10, 0, 0, PARALLEL_ARCHIVES - 1u + 55u, "4 threads, open 10 failed" },
+        { 4, 0, 10, 0, PARALLEL_ARCHIVES * 2u, "4 threads, mount 10 failed" },
+    };
+    for (size_t m = 0; m < sizeof modes / sizeof modes[0]; m++) {
+        char what[160];
+        prewarm_env_restore();
+        hle_test_setenv("SR_DATAROOT", good);
+        sr_hle_test_data_reset(0);
+        sr_hle_test_data_archive_open_pace(3);
+        sr_hle_test_data_archive_open_threads(modes[m].threads, modes[m].fail_open);
+        sr_hle_test_data_archive_open_faults(modes[m].no_helpers);
+#ifdef _WIN32
+        sr_archive_vfs_test_fail_adopt(modes[m].fail_adopt);
+#endif
+        nk_xb_test_reset_lazy_path_calls();
+        snprintf(what, sizeof what, "%s: a root of 64 archives reaches READY", modes[m].name);
+        expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY, what);
+        snprintf(what, sizeof what, "%s: every archive's member is in the index", modes[m].name);
+        expect(sr_hle_test_data_entry_count() == PARALLEL_ARCHIVES, what);
+        snprintf(what, sizeof what, "%s: each archive is opened once, and again only after a "
+                 "takeover", modes[m].name);
+#ifdef _WIN32
+        expect(nk_xb_test_lazy_path_calls() == modes[m].opens, what);
+#else
+        expect(nk_xb_test_lazy_path_calls() == PARALLEL_ARCHIVES, what);  /* POSIX opens in turn */
+#endif
+#ifdef _WIN32
+        long helpers = 0, held = 0, retry_mounts = 0, retry_capacity = 0;
+        sr_hle_test_data_archive_open_stats(&helpers, &held, &retry_mounts, &retry_capacity);
+        bool parallel = modes[m].threads > 1 && !modes[m].no_helpers;
+        snprintf(what, sizeof what, "%s: helper threads started only when asked and able "
+                 "(otherwise the overlap below is not tested)", modes[m].name);
+        expect(parallel ? helpers >= 1 : helpers == 0, what);
+        snprintf(what, sizeof what, "%s: Windows discovery opens archives side by side only "
+                 "with helpers", modes[m].name);
+        expect(parallel ? sr_hle_test_data_archive_opens_peak() >= 2
+                        : sr_hle_test_data_archive_opens_peak() < 2, what);
+        snprintf(what, sizeof what, "%s: the one-at-a-time mount takes over only after a "
+                 "failure, holding none of the archives opened ahead", modes[m].name);
+        expect((modes[m].fail_open || modes[m].fail_adopt) ? held == 0 : held == -1, what);
+        snprintf(what, sizeof what, "%s: after a failed open the takeover keeps the 9 earlier "
+                 "mounts; after a failed mount it starts from an emptied index", modes[m].name);
+        expect(modes[m].fail_adopt ? retry_mounts == 0 && retry_capacity == 0
+               : modes[m].fail_open ? retry_mounts == 9 && retry_capacity > 0
+                                    : retry_mounts == -1, what);
+#endif
+        snprintf(what, sizeof what, "%s: the first archive in sorted order still wins a duplicate "
+                 "member", modes[m].name);
+        expect(hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/dup.to", "body-005"),
+               what);
+        snprintf(what, sizeof what, "%s: members from the first, middle and last archives are "
+                 "served from their own archive", modes[m].name);
+        expect(hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m000.to", "body-000") &&
+                   hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m009.to",
+                                                  "body-009") &&
+                   hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m031.to",
+                                                  "body-031") &&
+                   hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m063.to",
+                                                  "body-063"),
+               what);
+    }
+
+    hle_test_setenv("SR_DATAROOT", bad);
+    sr_hle_test_data_reset(0);
+    sr_hle_test_data_archive_open_pace(3);
+    sr_hle_test_data_archive_open_threads(4, 0);
+    expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_FAILED,
+           "a malformed archive among 64 still fails the archive route closed");
+    expect(sr_hle_test_data_state() == SR_DATA_TEST_STATE_FAILED,
+           "the malformed archive among many leaves no READY index");
+
+    prewarm_env_restore();
+    sr_hle_test_data_reset(0);
+    for (unsigned i = 0; i < PARALLEL_ARCHIVES; i++) {
+        char path[MAX_PATH + 64];
+        snprintf(path, sizeof path, "%s/a%03u.xb", good, i);
+        nk_remove_utf8(path);
+        snprintf(path, sizeof path, "%s/a%03u.xb", bad, i);
+        nk_remove_utf8(path);
+    }
+    rmdir(good);
+    rmdir(bad);
+    rmdir(base);
 }
 
 /* 2d. A directory that vanishes between archive discovery pushing it and opening it (a
@@ -62230,6 +62602,102 @@ static uint32_t std_handle_call(uint32_t nid, uint32_t fd, uint32_t a1, uint32_t
     return sr_syscall(&cpu, nid);
 }
 
+/* Guest output shares stderr with the player's startup events. Exercise each
+ * registered writer, including completion of queued standard-stream writes. */
+static void test_guest_log_framing(void) {
+    static const char text[] = "diagnostic\nSEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail"
+                               "\nBOOT_EVENT phase=first_frame source=gpu presented=1\r\n";
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    char *saved = hle_test_env_save("SR_HLELOG");
+    hle_test_setenv("SR_HLELOG", "1");
+    const uint32_t buf = FIXTURE_LOW_RAM(0x00240c00u);
+    fd_guest_copy(buf, text, sizeof(text));
+    const uint32_t out = std_handle_call(0xa6bab2e9u, 0, 0, 0);
+    const uint32_t err = std_handle_call(0xf78ba90au, 0, 0, 0);
+    const struct { uint32_t nid, arg; const char *prefix, *name; } writers[] = {
+        {0x13a5abefu, buf, "GAMELOG: ", "sceKernelPrintf"},
+        {0xcab439dfu, buf, "GAMELOG: ", "printf"},
+        {0x00061e74u, buf, "MODULE_LOG: ", "newlibModuleStreamWrite"},
+        {0x42ec03acu, out, "SCETYPEWRITE[1]: ", "sceIoWrite stdout"},
+        {0x42ec03acu, err, "SCETYPEWRITE[2]: ", "sceIoWrite stderr"},
+        {0x0facab19u, out, "SCETYPEWRITE[1]: ", "sceIoWriteAsync stdout"},
+        {0x0facab19u, err, "SCETYPEWRITE[2]: ", "sceIoWriteAsync stderr"},
+    };
+    for (size_t i = 0; i < sizeof(writers) / sizeof(writers[0]); ++i) {
+        rt_capture_begin();
+        uint32_t rc = std_handle_call(writers[i].nid, writers[i].arg, buf, sizeof(text) - 1u);
+        if (writers[i].nid == 0x0facab19u) {
+            expect(rc == 0, "guest log: queued the standard stream write");
+            sr_hle_test_io_async_import_boundary();
+            const uint32_t result = buf + 0x400u;
+            expect(std_handle_call(0x3251ea56u, writers[i].arg, result, 0u) == 0u &&
+                   MEM_R32(result) == sizeof(text) - 1u && MEM_R32(result + 4u) == 0u,
+                   "guest log: collect the queued write's unchanged byte count");
+        } else {
+            expect(rc == sizeof(text) - 1u, "guest log: unchanged guest byte count");
+        }
+        const char *log = rt_capture_end();
+        expect(strstr(log, writers[i].prefix) && strstr(log, "diagnostic") &&
+               strstr(log, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE") &&
+               strstr(log, "BOOT_EVENT phase=first_frame") &&
+               !strstr(log, "\nSEMANTIC_BOUNDARY:") && !strstr(log, "\nBOOT_EVENT "), writers[i].name);
+    }
+    /* A full printf buffer plus its prefix crosses the Android pump's line limit. */
+    char long_line[1024];
+    memset(long_line, 'x', sizeof(long_line) - 1u);
+    long_line[sizeof(long_line) - 1u] = '\0';
+    fd_guest_copy(buf, long_line, sizeof(long_line));
+    rt_capture_begin();
+    expect(std_handle_call(0xcab439dfu, buf, 0, 0) == sizeof(long_line) - 1u,
+           "guest log: full printf count");
+    const char *full = rt_capture_end();
+    expect(count_occurrences(full, "GAMELOG: ") == 2 &&
+           strcspn(full, "\r\n") < 1023u, "guest log: Android pump cannot split off a bare continuation");
+
+    /* A diagnostic argument such as a missing guest path also shares the stream. */
+    fd_guest_copy(buf, text, sizeof(text));
+    rt_capture_begin();
+    expect(std_handle_call(0x109f50bcu, buf, 1u, 0) == 0x80010002u, "guest log: missing path");
+    const char *log = rt_capture_end();
+    expect(strstr(log, "sceIoOpen: not found:") && strstr(log, "PGD_SETUP_UNAVAILABLE") &&
+           !strstr(log, "\nSEMANTIC_BOUNDARY:") && !strstr(log, "\nBOOT_EVENT "),
+           "guest log: sceIoOpen path stays diagnostic text");
+    char path[256];
+    snprintf(path, sizeof(path), "flash0:/%s", text);
+    fd_guest_copy(buf, path, strlen(path) + 1u);
+    rt_capture_begin();
+    (void)std_handle_call(0x109f50bcu, buf, 1u, 0);
+    log = rt_capture_end();
+    expect(strstr(log, "flash0: refused") && strstr(log, "PGD_SETUP_UNAVAILABLE") &&
+           !strstr(log, "\nSEMANTIC_BOUNDARY:") && !strstr(log, "\nBOOT_EVENT "),
+           "guest log: flash0 refusal keeps the guest path framed");
+
+    uint32_t rc, reg = sysreg_open_registry(1u, &rc);
+    rt_capture_begin();
+    (void)sysreg_open_category(reg, text, 1u, &rc);
+    log = rt_capture_end();
+    expect(rc && strstr(log, "sceRegOpenCategory: refused") && strstr(log, "PGD_SETUP_UNAVAILABLE") &&
+           !strstr(log, "\nSEMANTIC_BOUNDARY:") && !strstr(log, "\nBOOT_EVENT "),
+           "guest log: rejected registry path stays diagnostic text");
+    sysreg_call(NID_SCE_REG_CLOSE_REGISTRY, reg, 0u, 0u, 0u, 0u);
+
+    /* Kernel object names fit only the shorter raw boundary. */
+    const char name[] = "x\nSEMANTIC_BOUNDARY: X: test";
+    fd_guest_copy(buf, name, sizeof(name));
+    rt_capture_begin();
+    uint32_t pipe = selftest_msgpipe_create(buf, 0u, 0u);
+    log = rt_capture_end();
+    expect(strstr(log, "CreateMsgPipe") && strstr(log, "SEMANTIC_BOUNDARY: X: test") &&
+           !strstr(log, "\nSEMANTIC_BOUNDARY:"), "guest log: Message Pipe name stays diagnostic text");
+    std_handle_call(NID_SCE_KERNEL_DELETE_MSG_PIPE, pipe, 0u, 0u);
+    hle_test_env_restore("SR_HLELOG", saved);
+    /* Poll leaves the completed result on a still-open descriptor. Restore
+     * fresh standard streams for the no-request assertions in other fixtures. */
+    hle_fd_init();
+}
+
 /* PSP-HLE-STDIO-001 (docs/HARDWARE_ORACLE.md, hle-std-handles, PSP-3000), measured in two launch
  * contexts: from the XMB (boots 135 and 222) and in the game context (boot 200).
  * Both contexts agree, and the cells marked "both contexts" hold for each: sceKernelStdin,
@@ -82641,6 +83109,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_audit_20261117_u02();
         test_adhoc_audit_20261117_u02_scan();
         test_adhoc_online_real_tcp_loopback_e2e();
+        test_local_play_host_lifecycle();
         test_adhoc_d2_d12_regressions();
         test_adhoc_d1_lifetime_across_term();
         test_adhoc_d4_ptp_open_connect_regression();
@@ -82701,6 +83170,16 @@ static int hle_selftest_main(int argc, char **argv) {
         return s_failures ? 1 : 0;
     }
 #endif
+
+    if (argc > 1 && strcmp(argv[1], "--io-pgd") == 0) {
+        nk_platform_mkdir_p(HLE_BUILD_ROOT "/hle_fd_namespace_ms");
+        hle_test_setenv("SR_MEMSTICK", HLE_BUILD_ROOT "/hle_fd_namespace_ms");
+        test_io_ioctl_pgd();
+        test_io_pgd_read_checks();
+        fprintf(stderr, "io-pgd: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
 
     if (argc > 1 && strcmp(argv[1], "--io-host-progress") == 0) {
         test_fd_host_progress();
@@ -82875,6 +83354,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_audit_20261117_u02();
     test_adhoc_audit_20261117_u02_scan();
     test_adhoc_online_real_tcp_loopback_e2e();
+    test_local_play_host_lifecycle();
     test_adhoc_d2_d12_regressions();
     test_adhoc_d1_lifetime_across_term();
     test_adhoc_d4_ptp_open_connect_regression();
@@ -83145,6 +83625,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_extracted_data_prepares_before_guest_and_lookup_never_builds();
     test_disc_route_serves_archive_and_loose_content_in_one_namespace();
     test_archive_discovery_skips_unpack_folders_only();
+    test_archive_discovery_parallel_open_keeps_order();
     test_archive_discovery_walks_past_a_vanished_directory();
     test_primary_extracted_archive_duplicates_match_main();
     test_direct_xb_read_precedence_and_listing();
@@ -83354,6 +83835,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_pool_delete_tears_down_before_waking();
     test_pool_priority_attribute_orders_waiters();
     test_fpl_calls_are_quiet_without_trace();
+    test_guest_log_framing();
     test_std_handles_measured();
     test_std_handles_unmeasured_are_named();
     test_kernel_pool_bounds_measured();

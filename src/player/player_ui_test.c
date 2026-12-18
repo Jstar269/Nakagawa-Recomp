@@ -441,6 +441,13 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.timestamp = timeout;
         return 1;
     }
+    if (strcmp(token, "FAIL_JOB_WITH_RETURN") == 0 ||
+        strcmp(token, "FINISH_JOB_WITH_RETURN") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_JOB_RESULT;
+        event->user.windowID = strcmp(token, "FINISH_JOB_WITH_RETURN") == 0;
+        return 1;
+    }
     if (strcmp(token, "INVALIDATE_PACKAGE_CACHE") == 0) {
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_INVALIDATE_PACKAGE_CACHE;
@@ -958,12 +965,15 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
     bool backdrop_shown = false;
     int backdrop_index = g_ui_test_next_ui != NULL
         ? player_ui_nk_test_backdrop(g_ui_test_next_ui, &backdrop_shown) : -1;
+    /* Where the focused control is drawn, so a mouse walk clicks it there. */
+    NkUiRect focus_rect = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (g_ui_test_next_ui != NULL) (void)player_ui_nk_test_focus_rect(g_ui_test_next_ui, &focus_rect);
     printf("[PLAYER_UI_TEST] frame=%d ticks_ms=%llu view=%s "
            "selected=%d selected_disc=%s selected_title_id=%s "
            "wizard_step=%s "
            "font_confirmed=%d extracting=%d extraction_percent=%d extraction_cancel=%d error=%s "
            "bad_disc_notice=%d "
-           "picker=%d package_building=%d package_cancelled=%d profile_fallback=%d "
+           "picker=%d package_building=%d package_cancelled=%d download_cancel=%d profile_fallback=%d "
            "controller_capturing=%d controller_conflicts=%d calibrating=%d "
            "calib_stage=%d calib_samples=%d calib_elapsed=%d "
            "error_details_available=%d "
@@ -986,6 +996,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "next_at_root=%d next_route=%d "
            "error_title=%s error_badge=%s error_retry=%s error_copied=%d "
            "next_package=%d next_expect=%s launch_pending=%d next_focus=%u "
+           "next_focus_rect=%d,%d,%d,%d "
            "outdated=%d outdated_scanned=%d rebuild_prompt=%d rebuild_banner=%d "
            "rebuild_reminder=%d rebuild_queue=%d rebuild_queue_active=%d "
            "rebuild_queue_paused=%d prompt_version=%s "
@@ -1007,6 +1018,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            app->request_file_picker ? 1 : 0,
            app->build_session.is_building ? 1 : 0,
            app->build_session.is_cancelled ? 1 : 0,
+           app->prerequisites.cancel_requested ? 1 : 0,
            app->input_settings.has_load_diagnostic ? 1 : 0,
            input_settings_is_capturing(&app->input_settings) ? 1 : 0,
            input_settings_has_conflicts(&app->input_settings) ? 1 : 0,
@@ -1062,6 +1074,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            app->last_error.details_copied ? 1 : 0,
            next_package, next_expect, app->launch_pending ? 1 : 0,
            g_ui_test_next_ui != NULL ? player_ui_nk_test_focus(g_ui_test_next_ui) : 0u,
+           (int)focus_rect.x, (int)focus_rect.y, (int)focus_rect.w, (int)focus_rect.h,
            player_app_outdated_count(app), app->outdated.scanned ? 1 : 0,
            player_app_rebuild_prompt_visible(app) ? 1 : 0,
            player_app_rebuild_banner_visible(app) ? 1 : 0,
@@ -1545,6 +1558,14 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
                      "12 achievements available.");
         }
     }
+    const char *tools = getenv("NK_UI_TEST_TOOLS");
+    if (t->mode && tools && player_app_prereq_begin(app, 0, false, true) &&
+        strcmp(tools, "progress") == 0) {
+        /* Hold the download between bootstrap and fetch. No network or child. */
+        player_app_prereq_accept(app, false);
+        app->prerequisite_job_started = true;
+        player_app_prereq_update_progress(app, "Synthetic tool", 30, 100, 30, 100);
+    }
     if (t->error_code) {
         if (strcmp(t->error_code, "CLI_NOT_FOUND") == 0) {
             player_app_set_cli_not_found_error(app, "Back to library",
@@ -1743,6 +1764,18 @@ static void player_ui_test_push_modal_expose(SDL_Window *window) {
 void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
                                 bool background_pending) {
     if (!t->mode) return;
+    if (t->fake_game_running && app->is_game_running && !app->boot_event_file_path[0] &&
+        player_ui_nk_test_route(g_ui_test_next_ui) == PLAYER_UI_ROUTE_TITLE) {
+        const char *events = getenv("NK_UI_TEST_GAME_EVENTS");
+        if (events && strlen(events) < sizeof(app->boot_event_file_path) &&
+            strlen(events) < sizeof(app->launch_session.boot_event_file_path)) {
+            /* As on a launch from the title page, the normal window handoff
+               reads the file live, and GAME_EXIT takes the final drain. */
+            memcpy(app->boot_event_file_path, events, strlen(events) + 1u);
+            memcpy(app->launch_session.boot_event_file_path, events, strlen(events) + 1u);
+            app->child_window_ready = false;
+        }
+    }
     if (app->active_view == VIEW_ONLINE_SETTINGS && app->cheat_db.busy) {
         SDL_SetAtomicInt(&s_ui_test_cheat_db_background, 1);
     }
@@ -1914,6 +1947,29 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         t->events, &t->event_cursor, &scripted_event);
     if (next_event > 0) {
         t->script_step++;
+        if (scripted_event.type == SDL_EVENT_USER &&
+            scripted_event.user.code == PLAYER_UI_TEST_ACTION_JOB_RESULT) {
+            /* Deliver Enter as the synthetic worker reports its result. */
+            bool success = scripted_event.user.windowID != 0;
+            size_t cursor = 0;
+            if (app->active_view == VIEW_PREREQ_PROGRESS) {
+                app->prerequisite_job_started = false;
+                if (success) {
+                    /* Resume for a missing title, so no real build starts. */
+                    app->prerequisites.disc_id[0] = '\0';
+                    player_app_prereq_complete(app);
+                } else {
+                    player_app_prereq_fail(app, "PREREQUISITE_INSTALL_FAILED",
+                                           "Synthetic download failure.");
+                }
+            } else if (app->active_view == VIEW_BUILDING_PACKAGE) {
+                /* A package PASS is visible while the helper is still exiting. */
+                app->build_session.is_building = success;
+                app->build_session.is_complete = success;
+                app->build_session.is_failed = !success;
+            }
+            (void)player_ui_test_next_event("KEY_RETURN", &cursor, &scripted_event);
+        }
         if (scripted_event.type == SDL_EVENT_USER &&
             (scripted_event.user.code == PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN ||
              scripted_event.user.code == PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT)) {
@@ -2624,6 +2680,12 @@ void player_ui_test_report_quit_dialog(const SDL_MessageBoxData *dialog) {
 
 bool player_ui_test_messagebox_fails(void) {
     return getenv("NK_UI_TEST_MESSAGEBOX_FAIL") != NULL;
+}
+
+bool player_ui_test_window_fails(void) {
+    if (getenv("NK_UI_TEST_WINDOW_FAIL") == NULL) return false;
+    SDL_SetError("Window creation failed for the UI test");
+    return true;
 }
 
 void player_ui_test_report_open_url(const char *url) {

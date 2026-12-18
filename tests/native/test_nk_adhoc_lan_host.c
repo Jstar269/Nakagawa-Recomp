@@ -1,0 +1,1531 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (C) 2026 the Nakagawa Recomp authors */
+/* Local play's LAN host (src/core/nk_adhoc_lan_host.c, #4085) on 127.0.0.1 with system-picked
+ * ports, never another address: the real relay client (nk_adhoc_relay_client.c) as two and four
+ * players (meet, see each other, PDP and PTP both ways, leave), then raw sockets sending what a
+ * hostile peer would (oversized, truncated, wrong-state, flood, slow, over the limits, from
+ * outside the network, a stolen MAC), each checked by the host's own counters and the peer's
+ * view. Addresses other than 127.0.0.1 appear only through the host's test hook, which relabels
+ * a loopback connection's source; nothing connects anywhere but 127.0.0.1. */
+
+#ifndef _WIN32
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#endif
+
+/* The hook is declared, and compiled into the host, only with this switch: lan-host-selftest
+ * builds both with it (mk/native_ui_tests.mk), and a production build has neither. */
+#ifndef NK_LAN_HOST_TEST_HOOKS
+#  define NK_LAN_HOST_TEST_HOOKS 1
+#endif
+
+#include "nk_adhoc_lan_host.h"
+#include "nk_adhoc_relay_client.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#  include <windows.h>
+typedef SOCKET TSock;
+#  define T_INV INVALID_SOCKET
+#  define TSND 0
+static void test_sleep_ms(unsigned ms) { Sleep((DWORD)ms); }
+static uint64_t test_now_ms(void) { return (uint64_t)GetTickCount64(); }
+static void t_close(TSock s) {
+    if (s != T_INV) closesocket(s);
+}
+static bool t_would_block(void) {
+    const int e = WSAGetLastError();
+    return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS;
+}
+static void t_nonblock(TSock s) {
+    u_long on = 1u;
+    ioctlsocket(s, FIONBIO, &on);
+}
+#else
+#  include <arpa/inet.h>
+#  include <errno.h>
+#  include <fcntl.h>
+#  include <netinet/in.h>
+#  include <netinet/tcp.h>
+#  include <sys/socket.h>
+#  include <time.h>
+#  include <unistd.h>
+typedef int TSock;
+#  define T_INV (-1)
+#  ifdef MSG_NOSIGNAL
+#    define TSND MSG_NOSIGNAL
+#  else
+#    define TSND 0
+#  endif
+static void test_sleep_ms(unsigned ms) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000u);
+    ts.tv_nsec = (long)((ms % 1000u) * 1000000u);
+    (void)nanosleep(&ts, NULL);
+}
+static uint64_t test_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000) + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+static void t_close(TSock s) {
+    if (s != T_INV) close(s);
+}
+static bool t_would_block(void) { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
+static void t_nonblock(TSock s) {
+    const int f = fcntl(s, F_GETFL, 0);
+    if (f >= 0) fcntl(s, F_SETFL, f | O_NONBLOCK);
+}
+#endif
+
+static int g_failures;
+static int g_checks;
+
+static void check_fn(int cond, const char *fmt, ...) {
+    g_checks++;
+    if (cond) return;
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "FAIL: ");
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+    g_failures++;
+}
+#define CHECK(cond, ...) check_fn((cond) != 0, __VA_ARGS__)
+
+#define PRODUCT "ULUS10000"
+#define OTHER_PRODUCT "ULES10000"
+#define LOOPBACK_IP 0x7f000001u
+
+/* ---- the host's log and the address hook --------------------------------------------------- */
+
+static char g_log[64][256];
+static unsigned g_log_n;
+
+static void capture_log(void *ctx, const char *line) {
+    (void)ctx;
+    if (g_log_n < 64u) snprintf(g_log[g_log_n++], sizeof g_log[0], "%s", line);
+}
+
+static bool log_has(const char *needle) {
+    for (unsigned i = 0u; i < g_log_n; i++)
+        if (strstr(g_log[i], needle)) return true;
+    return false;
+}
+
+typedef struct AddrMap {
+    uint16_t port;
+    uint32_t addr;
+} AddrMap;
+static AddrMap g_map[64];
+static unsigned g_map_n;
+
+static uint32_t map_hook(uint32_t real, uint16_t port, void *ctx) {
+    (void)ctx;
+    for (unsigned i = 0u; i < g_map_n; i++)
+        if (g_map[i].port == port) return g_map[i].addr;
+    return real;
+}
+
+/* ---- the rig: a host on 127.0.0.1 and the clients pumped with it ---------------------------- */
+
+typedef struct Rig {
+    NkLanHost *h;
+    NkAdhocRelayClient *c[6];
+    unsigned nc;
+} Rig;
+
+static bool rig_start(Rig *r, const NkLanHostLimits *lim) {
+    memset(r, 0, sizeof *r);
+    g_log_n = 0u;
+    g_map_n = 0u;
+    NkLanHostConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.address = "127.0.0.1";
+    cfg.any_port_for_test = true;
+    if (lim) cfg.limits = *lim;
+    cfg.log = capture_log;
+    char err[160];
+    r->h = nk_lan_host_start(&cfg, err, sizeof err);
+    CHECK(r->h != NULL, "host starts on 127.0.0.1 (%s)", err);
+    return r->h != NULL;
+}
+
+static NkAdhocTransport *rig_client(Rig *r) {
+    NkAdhocRelayConfig cfg = {"127.0.0.1", nk_lan_host_lobby_port(r->h), nk_lan_host_data_port(r->h),
+                              NK_RELAY_PORT_OFFSET};
+    NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
+    if (!c) return NULL;
+    r->c[r->nc++] = c;
+    return nk_relay_client_transport(c);
+}
+
+static void rig_pump(Rig *r) {
+    if (r->h) nk_lan_host_pump(r->h);
+    for (unsigned i = 0u; i < r->nc; i++) {
+        NkAdhocTransport *t = nk_relay_client_transport(r->c[i]);
+        t->ops->pump(t);
+    }
+}
+
+static void rig_spin(Rig *r, unsigned ms) {
+    const uint64_t end = test_now_ms() + ms;
+    while (test_now_ms() < end) {
+        rig_pump(r);
+        test_sleep_ms(1u);
+    }
+}
+
+#define SPIN_UNTIL(rig, cond, ms)                                                                  \
+    do {                                                                                           \
+        const uint64_t spin_end_ = test_now_ms() + (ms);                                           \
+        while (!(cond) && test_now_ms() < spin_end_) {                                             \
+            rig_pump(rig);                                                                         \
+            test_sleep_ms(1u);                                                                     \
+        }                                                                                          \
+    } while (0)
+
+static void rig_stop(Rig *r) {
+    for (unsigned i = 0u; i < r->nc; i++) nk_relay_client_destroy(r->c[i]);
+    r->nc = 0u;
+    nk_lan_host_stop(r->h);
+    r->h = NULL;
+}
+
+static NkLanHostStats stats(const Rig *r) {
+    NkLanHostStats s;
+    nk_lan_host_stats(r->h, &s);
+    return s;
+}
+
+/* Lobby events a client has received, kept across calls. */
+typedef struct Events {
+    NkLobbyEvent ev[64];
+    size_t n;
+} Events;
+
+static void take(NkAdhocTransport *t, Events *e) {
+    if (e->n < 64u) e->n += t->ops->take_events(t, e->ev + e->n, 64u - e->n);
+}
+
+static size_t count_kind(const Events *e, NkLobbyOpcode kind) {
+    size_t n = 0u;
+    for (size_t i = 0u; i < e->n; i++)
+        if (e->ev[i].kind == kind) n++;
+    return n;
+}
+
+static const NkLobbyEvent *find_connect(const Events *e, const uint8_t mac[6]) {
+    for (size_t i = 0u; i < e->n; i++)
+        if (e->ev[i].kind == NK_LOBBY_CONNECT && memcmp(e->ev[i].mac, mac, 6) == 0) return &e->ev[i];
+    return NULL;
+}
+
+static bool has_disconnect(const Events *e, uint32_t id) {
+    for (size_t i = 0u; i < e->n; i++)
+        if (e->ev[i].kind == NK_LOBBY_DISCONNECT && e->ev[i].peer_id == id) return true;
+    return false;
+}
+
+/* ---- raw sockets: what a peer that does not follow the protocol sends --------------------- */
+
+typedef struct Raw {
+    TSock fd;
+    uint16_t local_port;
+    uint8_t in[4096];
+    size_t in_len;
+    size_t in_total;
+    int closed;
+} Raw;
+
+/* Connects to 127.0.0.1:port; with map_to set, the host sees the connection come from map_to. */
+static void raw_open(Raw *r, uint16_t port, uint32_t map_to, int rcvbuf) {
+    memset(r, 0, sizeof *r);
+    r->fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (r->fd == T_INV) {
+        r->closed = 1;
+        return;
+    }
+    if (rcvbuf > 0) (void)setsockopt(r->fd, SOL_SOCKET, SO_RCVBUF, (const char *)&rcvbuf, sizeof rcvbuf);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(LOOPBACK_IP);
+    sa.sin_port = 0u;
+    /* Bind first, so the hook's entry exists before the host can accept the connection. */
+    socklen_t len = (socklen_t)sizeof sa;
+    if (bind(r->fd, (struct sockaddr *)&sa, (socklen_t)sizeof sa) != 0 ||
+        getsockname(r->fd, (struct sockaddr *)&sa, &len) != 0) {
+        r->closed = 1;
+        return;
+    }
+    r->local_port = ntohs(sa.sin_port);
+    if (map_to && g_map_n < 64u) {
+        g_map[g_map_n].port = r->local_port;
+        g_map[g_map_n].addr = map_to;
+        g_map_n++;
+    }
+    sa.sin_port = htons(port);
+    if (connect(r->fd, (struct sockaddr *)&sa, (socklen_t)sizeof sa) != 0) {
+        r->closed = 1;
+        return;
+    }
+    int nodelay = 1;
+    (void)setsockopt(r->fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof nodelay);
+    t_nonblock(r->fd);
+}
+
+static void raw_close(Raw *r) {
+    t_close(r->fd);
+    r->fd = T_INV;
+    r->closed = 1;
+}
+
+/* Reads what has arrived; sets closed on EOF or a reset. */
+static void raw_poll(Raw *r) {
+    if (r->fd == T_INV) return;
+    for (;;) {
+        uint8_t tmp[4096];
+#ifdef _WIN32
+        const int got = recv(r->fd, (char *)tmp, (int)sizeof tmp, 0);
+#else
+        const ssize_t got = recv(r->fd, tmp, sizeof tmp, 0);
+#endif
+        if (got > 0) {
+            const size_t room = sizeof r->in - r->in_len;
+            const size_t keep = (size_t)got < room ? (size_t)got : room;
+            memcpy(r->in + r->in_len, tmp, keep);
+            r->in_len += keep;
+            r->in_total += (size_t)got;
+            continue;
+        }
+        if (got < 0 && t_would_block()) return;
+        r->closed = 1;
+        return;
+    }
+}
+
+static bool raw_closed(Raw *r) {
+    raw_poll(r);
+    return r->closed != 0;
+}
+
+static bool raw_has(Raw *r, size_t n) {
+    raw_poll(r);
+    return r->in_len >= n;
+}
+
+static void raw_consume(Raw *r, size_t n) {
+    if (n >= r->in_len) {
+        r->in_len = 0u;
+        return;
+    }
+    memmove(r->in, r->in + n, r->in_len - n);
+    r->in_len -= n;
+}
+
+/* Sends everything, pumping the rig while the socket is full. False if the host closed it. */
+static bool raw_send(Rig *rig, Raw *r, const void *data, size_t n) {
+    const uint8_t *p = (const uint8_t *)data;
+    const uint64_t end = test_now_ms() + 5000u;
+    while (n > 0u && test_now_ms() < end) {
+#ifdef _WIN32
+        const int sent = send(r->fd, (const char *)p, (int)n, TSND);
+#else
+        const ssize_t sent = send(r->fd, p, n, TSND);
+#endif
+        if (sent > 0) {
+            p += sent;
+            n -= (size_t)sent;
+            continue;
+        }
+        if (sent < 0 && t_would_block()) {
+            rig_pump(rig);
+            continue;
+        }
+        r->closed = 1;
+        return false;
+    }
+    return n == 0u;
+}
+
+static const uint8_t MAC_A[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x01};
+static const uint8_t MAC_B[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x02};
+static const uint8_t MAC_C[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x03};
+static const uint8_t MAC_D[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x04};
+static const uint8_t MAC_E[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x05};
+static const uint8_t TEST_GROUP[8] = {'L', 'A', 'N', 'T', 'E', 'S', 'T', '1'};
+
+/* A raw player: connects to the lobby and logs in; true once the host counts one more player. */
+static bool raw_login(Rig *rig, Raw *r, const uint8_t mac[6], const char *nick, const char *product,
+                      uint32_t map_to) {
+    const unsigned before = stats(rig).players;
+    raw_open(r, nk_lan_host_lobby_port(rig->h), map_to, 0);
+    uint8_t pkt[NK_LOBBY_LOGIN_SIZE];
+    if (nk_lobby_login(pkt, mac, nick, product) != NK_LOBBY_LOGIN_SIZE) return false;
+    if (!raw_send(rig, r, pkt, sizeof pkt)) return false;
+    SPIN_UNTIL(rig, stats(rig).players > before || raw_closed(r), 2000u);
+    return stats(rig).players > before;
+}
+
+/* A raw data connection: connects and sends the opening packet. */
+static void raw_data(Rig *rig, Raw *r, NkRelayInit kind, const uint8_t src[6], uint16_t sport,
+                     const uint8_t *dst, uint16_t dport, uint32_t map_to, int rcvbuf) {
+    raw_open(r, nk_lan_host_data_port(rig->h), map_to, rcvbuf);
+    uint8_t init[NK_RELAY_INIT_SIZE];
+    (void)nk_relay_init(init, kind, src, sport, dst, dport);
+    (void)raw_send(rig, r, init, sizeof init);
+}
+
+static bool raw_pdp_send(Rig *rig, Raw *r, const uint8_t dst[6], uint16_t dport, const void *data,
+                         uint32_t len) {
+    uint8_t hdr[NK_RELAY_PDP_HEADER_SIZE];
+    if (nk_relay_pdp_header(hdr, dst, dport, len) != NK_RELAY_PDP_HEADER_SIZE) return false;
+    return raw_send(rig, r, hdr, sizeof hdr) && (len == 0u || raw_send(rig, r, data, len));
+}
+
+/* ---- address rules ------------------------------------------------------------------------- */
+
+static uint32_t ip(unsigned a, unsigned b, unsigned c, unsigned d) {
+    return ((uint32_t)a << 24) | ((uint32_t)b << 16) | ((uint32_t)c << 8) | (uint32_t)d;
+}
+
+static void test_address_rules(void) {
+    uint32_t v = 0u;
+    CHECK(nk_relay_parse_ipv4("192.168.1.20", &v) && v == ip(192, 168, 1, 20), "parses a dotted address");
+    CHECK(nk_relay_parse_ipv4("0.0.0.0", &v) && v == 0u, "parses zeros");
+    static const char *const bad[] = {"", "1.2.3", "1.2.3.4.5", "256.1.1.1", "01.2.3.4", "1.2.3.4 ",
+                                      "1..2.3", "a.b.c.d", "1.2.3.-4", "1.2.3.4:27312", "1234.1.1.1"};
+    for (size_t i = 0u; i < sizeof bad / sizeof bad[0]; i++)
+        CHECK(!nk_relay_parse_ipv4(bad[i], &v), "refuses \"%s\"", bad[i]);
+    CHECK(!nk_relay_parse_ipv4(NULL, &v), "refuses NULL");
+
+    const char *why = NULL;
+    CHECK(nk_relay_lan_address_ok(ip(127, 0, 0, 1), 0u, &why) && why == NULL, "loopback may host");
+    CHECK(nk_relay_lan_address_ok(ip(192, 168, 1, 20), 24u, NULL), "192.168/16 may host");
+    CHECK(nk_relay_lan_address_ok(ip(10, 1, 2, 3), 8u, NULL), "10/8 may host");
+    CHECK(nk_relay_lan_address_ok(ip(172, 20, 0, 5), 16u, NULL), "172.16/12 may host");
+    CHECK(nk_relay_lan_address_ok(ip(169, 254, 7, 9), 16u, NULL), "link-local may host");
+    CHECK(!nk_relay_lan_address_ok(ip(8, 8, 8, 8), 24u, &why) && why != NULL, "a public address may not host");
+    CHECK(!nk_relay_lan_address_ok(ip(172, 32, 0, 5), 16u, NULL), "172.32 is not private");
+    CHECK(!nk_relay_lan_address_ok(ip(0, 0, 0, 0), 8u, NULL), "every interface (0.0.0.0) may not host");
+    CHECK(!nk_relay_lan_address_ok(ip(192, 168, 1, 20), 7u, NULL), "prefix below 8 refused");
+    CHECK(!nk_relay_lan_address_ok(ip(192, 168, 1, 20), 33u, NULL), "prefix above 32 refused");
+    CHECK(!nk_relay_lan_address_ok(ip(192, 168, 1, 0), 24u, NULL), "the network address refused");
+    CHECK(!nk_relay_lan_address_ok(ip(192, 168, 1, 255), 24u, NULL), "the broadcast address refused");
+    CHECK(nk_relay_lan_address_ok(ip(192, 168, 1, 255), 32u, NULL), "a /32 has no broadcast address");
+
+    const uint32_t served = ip(192, 168, 1, 20);
+    CHECK(nk_relay_lan_peer_ok(served, 24u, ip(192, 168, 1, 77)), "a peer in the subnet is local");
+    CHECK(nk_relay_lan_peer_ok(served, 24u, ip(127, 0, 0, 1)), "a loopback peer is local");
+    CHECK(!nk_relay_lan_peer_ok(served, 24u, ip(192, 168, 2, 77)), "another subnet is not local");
+    CHECK(!nk_relay_lan_peer_ok(served, 24u, ip(8, 8, 8, 8)), "a public peer is not local");
+    CHECK(!nk_relay_lan_peer_ok(ip(10, 0, 0, 5), 8u, ip(11, 0, 0, 5)), "outside 10/8 is not local");
+    CHECK(!nk_relay_lan_peer_ok(served, 0u, ip(192, 168, 1, 77)), "a bad prefix accepts nobody but loopback");
+    CHECK(!nk_relay_lan_peer_ok(ip(127, 0, 0, 1), 8u, ip(192, 168, 1, 77)),
+          "a loopback host accepts no network peer");
+    CHECK(nk_relay_lan_peer_ok(ip(169, 254, 1, 1), 16u, ip(169, 254, 200, 3)), "link-local peers are local");
+    CHECK(!nk_relay_lan_peer_ok(ip(100, 64, 0, 1), 10u, ip(100, 64, 0, 2)), "carrier NAT space is not local");
+
+    unsigned prefix = 99u;
+    CHECK(nk_relay_parse_ipv4_prefix("192.168.1.20/24", &v, &prefix) && v == ip(192, 168, 1, 20) && prefix == 24u,
+          "parses an address with its prefix");
+    CHECK(nk_relay_parse_ipv4_prefix("10.0.0.1/0", &v, &prefix) && prefix == 0u, "prefix 0 parses");
+    CHECK(nk_relay_parse_ipv4_prefix("10.0.0.1/32", &v, &prefix) && prefix == 32u, "prefix 32 parses");
+    static const char *const bad_cidr[] = {"192.168.1.20", "192.168.1.20/", "/24", "192.168.1.20/33",
+                                           "192.168.1.20/024", "192.168.1.20/24x", "192.168.1.256/24",
+                                           "192.168.1.20/24/8", "192.168.001.20/24", " 192.168.1.20/24"};
+    for (size_t i = 0u; i < sizeof bad_cidr / sizeof bad_cidr[0]; i++)
+        CHECK(!nk_relay_parse_ipv4_prefix(bad_cidr[i], &v, &prefix), "refuses \"%s\"", bad_cidr[i]);
+    CHECK(!nk_relay_parse_ipv4_prefix(NULL, &v, &prefix), "refuses NULL");
+
+    /* This machine's own list: whatever it holds, each entry may host and none is loopback. */
+    NkLanHostAddress mine[NK_LAN_HOST_MAX_ADDRESSES];
+    const size_t n = nk_lan_host_local_addresses(mine, NK_LAN_HOST_MAX_ADDRESSES);
+    CHECK(n <= NK_LAN_HOST_MAX_ADDRESSES, "the address list stays in its bounds");
+    for (size_t i = 0u; i < n; i++) {
+        uint32_t a = 0u;
+        unsigned pl = 0u;
+        CHECK(nk_relay_lan_address_ok(mine[i].address, mine[i].prefix_len, NULL) &&
+                  (mine[i].address >> 24) != 127u && nk_relay_parse_ipv4_prefix(mine[i].text, &a, &pl) &&
+                  a == mine[i].address && pl == mine[i].prefix_len,
+              "local address %s may host and reads back", mine[i].text);
+    }
+    CHECK(nk_lan_host_local_addresses(mine, 0u) == 0u && nk_lan_host_local_addresses(NULL, 4u) == 0u,
+          "no room, no addresses");
+    printf("test_nk_adhoc_lan_host: this machine offers %u home-network address(es)\n", (unsigned)n);
+}
+
+/* A refused configuration opens no socket. */
+static void test_refused_start_opens_nothing(void) {
+    const unsigned before = nk_lan_host_listeners_opened();
+    static const char *const refused[] = {"8.8.8.8", "0.0.0.0", "192.168.1.0", "255.255.255.255",
+                                          "localhost", "", "127.0.0.1:27312", "::1"};
+    for (size_t i = 0u; i < sizeof refused / sizeof refused[0]; i++) {
+        NkLanHostConfig cfg;
+        memset(&cfg, 0, sizeof cfg);
+        cfg.address = refused[i];
+        cfg.prefix_len = 24u;
+        char err[160] = "unset";
+        CHECK(nk_lan_host_start(&cfg, err, sizeof err) == NULL && err[0] != '\0',
+              "start on \"%s\" is refused with a reason", refused[i]);
+    }
+    NkLanHostConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.address = "192.168.1.20";
+    cfg.prefix_len = 24u;
+    cfg.any_port_for_test = true;
+    CHECK(nk_lan_host_start(&cfg, NULL, 0u) == NULL, "a system-picked port is refused off loopback");
+    cfg.address = "127.0.0.1";
+    cfg.any_port_for_test = false;
+    cfg.lobby_port = 40000u;
+    cfg.data_port = 40000u;
+    CHECK(nk_lan_host_start(&cfg, NULL, 0u) == NULL, "equal lobby and data ports are refused");
+    CHECK(nk_lan_host_start(NULL, NULL, 0u) == NULL, "no configuration is refused");
+    CHECK(nk_lan_host_listeners_opened() == before, "a refused start opened no socket (%u -> %u)",
+          before, nk_lan_host_listeners_opened());
+}
+
+/* ---- the real client as two players -------------------------------------------------------- */
+
+static int pdp_recv_wait(Rig *r, NkAdhocTransport *t, int h, uint8_t mac[6], uint16_t *port,
+                         uint8_t *buf, uint32_t cap, uint32_t *len) {
+    int rc = NK_NET_AGAIN;
+    const uint64_t end = test_now_ms() + 2000u;
+    while (rc == NK_NET_AGAIN && test_now_ms() < end) {
+        rig_pump(r);
+        rc = t->ops->pdp_recv(t, h, mac, port, buf, cap, len);
+        if (rc == NK_NET_AGAIN) test_sleep_ms(1u);
+    }
+    return rc;
+}
+
+static void test_two_real_clients(void) {
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    NkAdhocTransport *ta = rig_client(&r);
+    NkAdhocTransport *tb = rig_client(&r);
+    CHECK(ta && tb, "two relay clients");
+    if (!ta || !tb) {
+        rig_stop(&r);
+        return;
+    }
+    CHECK(ta->ops->login(ta, MAC_A, "PlayerA", PRODUCT) == NK_NET_OK, "A logs in");
+    CHECK(tb->ops->login(tb, MAC_B, "PlayerB", PRODUCT) == NK_NET_OK, "B logs in");
+    SPIN_UNTIL(&r, stats(&r).players == 2u, 3000u);
+    CHECK(stats(&r).players == 2u, "the host counts two players");
+
+    Events ea, eb;
+    memset(&ea, 0, sizeof ea);
+    memset(&eb, 0, sizeof eb);
+    CHECK(ta->ops->connect(ta, TEST_GROUP) == NK_NET_OK, "A creates the group");
+    SPIN_UNTIL(&r, (take(ta, &ea), count_kind(&ea, NK_LOBBY_CONNECT_BSSID) == 1u), 2000u);
+    CHECK(ea.n == 1u && ea.ev[0].kind == NK_LOBBY_CONNECT_BSSID && ea.ev[0].bssid[0] == 0x02u,
+          "A hears the group's own BSSID");
+    uint8_t bssid[6];
+    memcpy(bssid, ea.ev[0].bssid, 6);
+
+    CHECK(tb->ops->scan(tb) == NK_NET_OK, "B scans");
+    SPIN_UNTIL(&r, (take(tb, &eb), count_kind(&eb, NK_LOBBY_SCAN_COMPLETE) == 1u), 2000u);
+    CHECK(eb.n == 2u && eb.ev[0].kind == NK_LOBBY_SCAN && memcmp(eb.ev[0].group, TEST_GROUP, 8) == 0 &&
+              memcmp(eb.ev[0].bssid, bssid, 6) == 0 && eb.ev[1].kind == NK_LOBBY_SCAN_COMPLETE,
+          "B's scan lists A's group with its BSSID, then completes");
+    eb.n = 0u;
+
+    CHECK(tb->ops->connect(tb, TEST_GROUP) == NK_NET_OK, "B joins");
+    SPIN_UNTIL(&r, (take(ta, &ea), take(tb, &eb), count_kind(&eb, NK_LOBBY_CONNECT_BSSID) == 1u &&
+                                                       count_kind(&ea, NK_LOBBY_CONNECT) == 1u),
+               2000u);
+    const NkLobbyEvent *a_sees_b = find_connect(&ea, MAC_B);
+    const NkLobbyEvent *b_sees_a = find_connect(&eb, MAC_A);
+    CHECK(a_sees_b && strcmp(a_sees_b->nickname, "PlayerB") == 0, "A hears PlayerB joined");
+    CHECK(b_sees_a && strcmp(b_sees_a->nickname, "PlayerA") == 0, "B hears PlayerA is there");
+    CHECK(eb.n == 2u && eb.ev[0].kind == NK_LOBBY_CONNECT && eb.ev[1].kind == NK_LOBBY_CONNECT_BSSID &&
+              memcmp(eb.ev[1].bssid, bssid, 6) == 0,
+          "B hears the member first, then the BSSID");
+    const uint32_t id_a = b_sees_a ? b_sees_a->peer_id : 0u;
+    const uint32_t id_b = a_sees_b ? a_sees_b->peer_id : 0u;
+    CHECK(id_a != 0u && id_b != 0u && id_a != id_b, "peer ids are distinct and not zero");
+
+    /* PDP both ways. */
+    const int pa = ta->ops->pdp_open(ta, 0x1234u);
+    const int pb = tb->ops->pdp_open(tb, 0x2345u);
+    CHECK(pa >= 0 && pb >= 0, "both PDP sockets open");
+    SPIN_UNTIL(&r, stats(&r).data_conns == 2u, 2000u);
+    rig_spin(&r, 30u);
+    CHECK(ta->ops->pdp_send(ta, pa, MAC_B, 0x2345u, "serve-to-b", 10u) == NK_NET_OK, "A sends to B");
+    uint8_t mac[6], buf[128];
+    uint16_t port = 0u;
+    uint32_t len = 0u;
+    int rc = pdp_recv_wait(&r, tb, pb, mac, &port, buf, sizeof buf, &len);
+    CHECK(rc == NK_NET_OK && len == 10u && memcmp(buf, "serve-to-b", 10) == 0 &&
+              memcmp(mac, MAC_A, 6) == 0 && port == 0x1234u,
+          "B receives A's datagram with A's MAC and port");
+    CHECK(tb->ops->pdp_send(tb, pb, MAC_A, 0x1234u, "return-to-a!", 12u) == NK_NET_OK, "B sends to A");
+    rc = pdp_recv_wait(&r, ta, pa, mac, &port, buf, sizeof buf, &len);
+    CHECK(rc == NK_NET_OK && len == 12u && memcmp(buf, "return-to-a!", 12) == 0 &&
+              memcmp(mac, MAC_B, 6) == 0 && port == 0x2345u,
+          "A receives B's datagram with B's MAC and port");
+    CHECK(stats(&r).pdp_delivered == 2u, "the host delivered two datagrams");
+
+    /* PTP: A listens, B connects, both ways, B closes. */
+    const int ls = ta->ops->ptp_listen(ta, 0x3000u, 2);
+    CHECK(ls >= 0, "A listens");
+    SPIN_UNTIL(&r, stats(&r).data_conns == 3u, 2000u);
+    rig_spin(&r, 30u);
+    const int cs = tb->ops->ptp_open(tb, 0x4001u, MAC_A, 0x3000u);
+    CHECK(cs >= 0, "B connects");
+    int cstat = 0;
+    SPIN_UNTIL(&r, (cstat = tb->ops->ptp_connect_poll(tb, cs)) != 0, 3000u);
+    CHECK(cstat == 1, "B's connect is accepted through the host");
+    int as = NK_NET_AGAIN;
+    SPIN_UNTIL(&r, (as = ta->ops->ptp_accept(ta, ls, mac, &port)) != NK_NET_AGAIN, 2000u);
+    CHECK(as >= 0 && memcmp(mac, MAC_B, 6) == 0 && port == 0x4001u, "A accepts B, port 0x4001");
+    uint32_t sent = 0u;
+    CHECK(tb->ops->ptp_send(tb, cs, "stream-to-a", 11u, &sent) == NK_NET_OK && sent == 11u, "B streams");
+    rc = NK_NET_AGAIN;
+    SPIN_UNTIL(&r, (rc = ta->ops->ptp_recv(ta, as, buf, sizeof buf, &len)) != NK_NET_AGAIN, 2000u);
+    CHECK(rc == NK_NET_OK && len == 11u && memcmp(buf, "stream-to-a", 11) == 0, "A reads B's stream");
+    CHECK(ta->ops->ptp_send(ta, as, "stream-to-b", 11u, &sent) == NK_NET_OK && sent == 11u, "A streams");
+    rc = NK_NET_AGAIN;
+    SPIN_UNTIL(&r, (rc = tb->ops->ptp_recv(tb, cs, buf, sizeof buf, &len)) != NK_NET_AGAIN, 2000u);
+    CHECK(rc == NK_NET_OK && len == 11u && memcmp(buf, "stream-to-b", 11) == 0, "B reads A's stream");
+    tb->ops->ptp_close(tb, cs);
+    SPIN_UNTIL(&r, ta->ops->ptp_is_dead(ta, as), 2000u);
+    CHECK(ta->ops->ptp_is_dead(ta, as), "A sees B's stream end");
+    ta->ops->ptp_close(ta, as);
+
+    /* A leaves the group: B hears it. Then both log out and the host is empty. */
+    eb.n = 0u;
+    CHECK(ta->ops->disconnect(ta) == NK_NET_OK, "A leaves the group");
+    SPIN_UNTIL(&r, (take(tb, &eb), has_disconnect(&eb, id_a)), 2000u);
+    CHECK(has_disconnect(&eb, id_a), "B hears A left, by A's id");
+    ta->ops->logout(ta);
+    tb->ops->logout(tb);
+    SPIN_UNTIL(&r, stats(&r).lobby_conns == 0u && stats(&r).data_conns == 0u, 3000u);
+    const NkLanHostStats s = stats(&r);
+    CHECK(s.players == 0u && s.lobby_conns == 0u && s.data_conns == 0u && s.groups == 0u,
+          "after both log out the host holds nothing (%u players, %u lobby, %u data, %u groups)",
+          s.players, s.lobby_conns, s.data_conns, s.groups);
+    CHECK(s.closed_bad_packet == 0u && s.closed_wrong_state == 0u && s.closed_flood == 0u &&
+              s.closed_slow == 0u && s.closed_handshake == 0u && s.refused_not_local == 0u,
+          "the real client never trips a hostile-input rule");
+    rig_stop(&r);
+}
+
+/* A block sent just before its sender closes the stream still arrives, and before the receiver
+ * hears the end: the review of #4085 found the host ended both ends before sending it on. */
+static void test_ptp_send_then_close(void) {
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    NkAdhocTransport *ta = rig_client(&r);
+    NkAdhocTransport *tb = rig_client(&r);
+    if (!ta || !tb) {
+        rig_stop(&r);
+        return;
+    }
+    CHECK(ta->ops->login(ta, MAC_A, "PlayerA", PRODUCT) == NK_NET_OK &&
+              tb->ops->login(tb, MAC_B, "PlayerB", PRODUCT) == NK_NET_OK,
+          "send-then-close: both log in");
+    SPIN_UNTIL(&r, stats(&r).players == 2u, 3000u);
+    CHECK(ta->ops->connect(ta, TEST_GROUP) == NK_NET_OK && tb->ops->connect(tb, TEST_GROUP) == NK_NET_OK,
+          "send-then-close: both join the group");
+    SPIN_UNTIL(&r, stats(&r).groups == 1u, 2000u);
+    const int ls = ta->ops->ptp_listen(ta, 0x3000u, 2);
+    CHECK(ls >= 0, "send-then-close: A listens");
+    SPIN_UNTIL(&r, stats(&r).data_conns == 1u, 2000u);
+    rig_spin(&r, 30u);
+    for (unsigned round = 0u; ls >= 0 && round < 3u; round++) {
+        const int cs = tb->ops->ptp_open(tb, (uint16_t)(0x4001u + round), MAC_A, 0x3000u);
+        int cstat = 0;
+        SPIN_UNTIL(&r, cs < 0 || (cstat = tb->ops->ptp_connect_poll(tb, cs)) != 0, 3000u);
+        uint8_t mac[6];
+        uint16_t port = 0u;
+        int as = NK_NET_AGAIN;
+        SPIN_UNTIL(&r, (as = ta->ops->ptp_accept(ta, ls, mac, &port)) != NK_NET_AGAIN, 2000u);
+        CHECK(cs >= 0 && cstat == 1 && as >= 0, "send-then-close round %u: the stream opens", round);
+        if (cs < 0 || as < 0) break;
+        uint32_t sent = 0u;
+        CHECK(tb->ops->ptp_send(tb, cs, "last", 4u, &sent) == NK_NET_OK && sent == 4u,
+              "send-then-close round %u: B sends its last block", round);
+        CHECK(tb->ops->ptp_close(tb, cs) == NK_NET_OK, "send-then-close round %u: B closes at once", round);
+        test_sleep_ms(20u); /* the block and the end both reach the host before its next pump */
+        uint8_t buf[16];
+        uint32_t len = 0u;
+        int rc = NK_NET_AGAIN;
+        SPIN_UNTIL(&r, (rc = ta->ops->ptp_recv(ta, as, buf, sizeof buf, &len)) != NK_NET_AGAIN, 2000u);
+        CHECK(rc == NK_NET_OK && len == 4u && memcmp(buf, "last", 4) == 0,
+              "send-then-close round %u: A reads B's last block before the end (rc %d, %u bytes)", round, rc,
+              (unsigned)len);
+        SPIN_UNTIL(&r, ta->ops->ptp_is_dead(ta, as), 2000u);
+        CHECK(ta->ops->ptp_is_dead(ta, as), "send-then-close round %u: then A sees the end", round);
+        ta->ops->ptp_close(ta, as);
+    }
+    ta->ops->logout(ta);
+    tb->ops->logout(tb);
+    rig_stop(&r);
+}
+
+/* ---- the real client as four players, and one from another game ------------------------------ */
+
+static void test_four_real_clients(void) {
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    const uint8_t *macs[4] = {MAC_A, MAC_B, MAC_C, MAC_D};
+    static const char *const nicks[4] = {"One", "Two", "Three", "Four"};
+    NkAdhocTransport *t[4];
+    Events ev[4];
+    memset(ev, 0, sizeof ev);
+    for (unsigned i = 0u; i < 4u; i++) {
+        t[i] = rig_client(&r);
+        CHECK(t[i] && t[i]->ops->login(t[i], macs[i], nicks[i], PRODUCT) == NK_NET_OK, "player %u logs in", i);
+    }
+    SPIN_UNTIL(&r, stats(&r).players == 4u, 3000u);
+    CHECK(stats(&r).players == 4u, "four players");
+    for (unsigned i = 0u; i < 4u; i++) {
+        CHECK(t[i]->ops->connect(t[i], TEST_GROUP) == NK_NET_OK, "player %u joins", i);
+        SPIN_UNTIL(&r, (take(t[i], &ev[i]), count_kind(&ev[i], NK_LOBBY_CONNECT_BSSID) == 1u), 2000u);
+    }
+    SPIN_UNTIL(&r, (take(t[0], &ev[0]), take(t[1], &ev[1]), take(t[2], &ev[2]), take(t[3], &ev[3]),
+                    count_kind(&ev[0], NK_LOBBY_CONNECT) == 3u && count_kind(&ev[1], NK_LOBBY_CONNECT) == 3u &&
+                        count_kind(&ev[2], NK_LOBBY_CONNECT) == 3u && count_kind(&ev[3], NK_LOBBY_CONNECT) == 3u),
+               2000u);
+    uint32_t ids[4] = {0u, 0u, 0u, 0u};
+    for (unsigned i = 0u; i < 4u; i++) {
+        CHECK(count_kind(&ev[i], NK_LOBBY_CONNECT) == 3u, "player %u hears of three others", i);
+        for (unsigned j = 0u; j < 4u; j++) {
+            if (i == j) continue;
+            const NkLobbyEvent *c = find_connect(&ev[i], macs[j]);
+            CHECK(c && strcmp(c->nickname, nicks[j]) == 0, "player %u sees %s", i, nicks[j]);
+            if (c) {
+                CHECK(ids[j] == 0u || ids[j] == c->peer_id, "everyone hears one id for %s", nicks[j]);
+                ids[j] = c->peer_id;
+            }
+        }
+    }
+    /* The fourth joiner hears the members newest first: Three, Two, One. */
+    CHECK(ev[3].n == 4u && ev[3].ev[0].kind == NK_LOBBY_CONNECT && memcmp(ev[3].ev[0].mac, MAC_C, 6) == 0 &&
+              memcmp(ev[3].ev[1].mac, MAC_B, 6) == 0 && memcmp(ev[3].ev[2].mac, MAC_A, 6) == 0,
+          "the last joiner hears the members newest first");
+
+    /* Every player sends one datagram to every other; each arrives once, from its sender. */
+    int ph[4];
+    for (unsigned i = 0u; i < 4u; i++) ph[i] = t[i]->ops->pdp_open(t[i], 0x5000u);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 4u, 2000u);
+    rig_spin(&r, 30u);
+    for (unsigned i = 0u; i < 4u; i++)
+        for (unsigned j = 0u; j < 4u; j++) {
+            if (i == j) continue;
+            uint8_t msg[2] = {(uint8_t)i, (uint8_t)j};
+            CHECK(t[i]->ops->pdp_send(t[i], ph[i], macs[j], 0x5000u, msg, 2u) == NK_NET_OK, "%u -> %u", i, j);
+        }
+    for (unsigned j = 0u; j < 4u; j++) {
+        unsigned seen = 0u;
+        for (unsigned k = 0u; k < 3u; k++) {
+            uint8_t mac[6], buf[16];
+            uint16_t port = 0u;
+            uint32_t len = 0u;
+            const int rc = pdp_recv_wait(&r, t[j], ph[j], mac, &port, buf, sizeof buf, &len);
+            if (rc != NK_NET_OK || len != 2u || buf[1] != j || buf[0] >= 4u || buf[0] == j ||
+                memcmp(mac, macs[buf[0]], 6) != 0 || port != 0x5000u)
+                continue;
+            seen |= 1u << buf[0];
+        }
+        CHECK(seen == (0xfu & ~(1u << j)), "player %u got one datagram from each other player (%x)", j, seen);
+    }
+    CHECK(stats(&r).pdp_delivered == 12u, "twelve datagrams delivered (%u)", stats(&r).pdp_delivered);
+
+    /* A player of another game sees no group and reaches nobody. */
+    NkAdhocTransport *other = rig_client(&r);
+    Events eo;
+    memset(&eo, 0, sizeof eo);
+    CHECK(other && other->ops->login(other, MAC_E, "Elsewhere", OTHER_PRODUCT) == NK_NET_OK, "other game logs in");
+    SPIN_UNTIL(&r, stats(&r).players == 5u, 2000u);
+    CHECK(other->ops->scan(other) == NK_NET_OK, "other game scans");
+    SPIN_UNTIL(&r, (take(other, &eo), count_kind(&eo, NK_LOBBY_SCAN_COMPLETE) == 1u), 2000u);
+    CHECK(eo.n == 1u && eo.ev[0].kind == NK_LOBBY_SCAN_COMPLETE, "another game's scan lists no group");
+    const int po = other->ops->pdp_open(other, 0x5000u);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 5u, 2000u);
+    rig_spin(&r, 30u);
+    const uint32_t missed = stats(&r).pdp_no_receiver;
+    CHECK(other->ops->pdp_send(other, po, MAC_A, 0x5000u, "x", 1u) == NK_NET_OK, "other game sends");
+    SPIN_UNTIL(&r, stats(&r).pdp_no_receiver == missed + 1u, 2000u);
+    CHECK(stats(&r).pdp_no_receiver == missed + 1u && stats(&r).pdp_delivered == 12u,
+          "a datagram to a player of another game is not delivered");
+
+    /* Four leaves the group, Three logs out: the rest hear each by its id. */
+    for (unsigned i = 0u; i < 4u; i++) ev[i].n = 0u;
+    CHECK(t[3]->ops->disconnect(t[3]) == NK_NET_OK, "Four leaves");
+    SPIN_UNTIL(&r, (take(t[0], &ev[0]), take(t[1], &ev[1]), take(t[2], &ev[2]),
+                    has_disconnect(&ev[0], ids[3]) && has_disconnect(&ev[1], ids[3]) &&
+                        has_disconnect(&ev[2], ids[3])),
+               2000u);
+    for (unsigned i = 0u; i < 3u; i++) CHECK(has_disconnect(&ev[i], ids[3]), "player %u hears Four left", i);
+    t[2]->ops->logout(t[2]);
+    SPIN_UNTIL(&r, (take(t[0], &ev[0]), take(t[1], &ev[1]), take(t[3], &ev[3]),
+                    has_disconnect(&ev[0], ids[2]) && has_disconnect(&ev[1], ids[2])),
+               2000u);
+    CHECK(has_disconnect(&ev[0], ids[2]) && has_disconnect(&ev[1], ids[2]), "One and Two hear Three logged out");
+    CHECK(!has_disconnect(&ev[3], ids[2]), "Four, out of the group, hears nothing");
+    rig_stop(&r);
+}
+
+/* ---- timeouts ------------------------------------------------------------------------------ */
+
+static void test_idle_timeout_and_stalled_host(void) {
+    NkLanHostLimits lim;
+    memset(&lim, 0, sizeof lim);
+    lim.idle_ms = 600u;
+    Rig r;
+    if (!rig_start(&r, &lim)) return;
+    Raw a, b;
+    CHECK(raw_login(&r, &a, MAC_A, "Quiet", PRODUCT, 0u), "a raw player logs in");
+    CHECK(raw_login(&r, &b, MAC_B, "Chatty", PRODUCT, 0u), "a second raw player logs in");
+    uint8_t join[NK_LOBBY_CONNECT_SIZE], ping = NK_LOBBY_PING;
+    (void)nk_lobby_connect(join, TEST_GROUP);
+    (void)raw_send(&r, &a, join, sizeof join);
+    SPIN_UNTIL(&r, raw_has(&a, NK_LOBBY_S2C_CONNECT_BSSID_SIZE), 2000u);
+    (void)raw_send(&r, &b, join, sizeof join);
+    SPIN_UNTIL(&r, raw_has(&b, NK_LOBBY_S2C_CONNECT_SIZE + NK_LOBBY_S2C_CONNECT_BSSID_SIZE), 2000u);
+    CHECK(b.in_len == NK_LOBBY_S2C_CONNECT_SIZE + NK_LOBBY_S2C_CONNECT_BSSID_SIZE && b.in[0] == NK_LOBBY_CONNECT,
+          "B hears A in the group");
+    const uint32_t id_a = (uint32_t)b.in[135] | ((uint32_t)b.in[136] << 8) | ((uint32_t)b.in[137] << 16) |
+                          ((uint32_t)b.in[138] << 24);
+    raw_consume(&b, b.in_len);
+
+    /* The host itself stalls for longer than the idle limit: nobody is logged out for it. */
+    test_sleep_ms(1500u);
+    nk_lan_host_pump(r.h);
+    CHECK(stats(&r).players == 2u && stats(&r).closed_idle == 0u,
+          "a stalled host does not count its own stall as its players' silence");
+
+    /* Then A stays silent while B pings: A is logged out and B hears it. */
+    const uint64_t end = test_now_ms() + 3000u;
+    while (test_now_ms() < end && stats(&r).closed_idle == 0u) {
+        (void)raw_send(&r, &b, &ping, 1u);
+        rig_spin(&r, 50u);
+    }
+    CHECK(stats(&r).closed_idle == 1u && stats(&r).players == 1u, "the silent player is logged out");
+    SPIN_UNTIL(&r, raw_has(&b, NK_LOBBY_S2C_DISCONNECT_SIZE), 1000u);
+    CHECK(b.in_len >= NK_LOBBY_S2C_DISCONNECT_SIZE && b.in[0] == NK_LOBBY_DISCONNECT &&
+              ((uint32_t)b.in[1] | ((uint32_t)b.in[2] << 8) | ((uint32_t)b.in[3] << 16) |
+               ((uint32_t)b.in[4] << 24)) == id_a,
+          "the group hears the silent player leave");
+    CHECK(raw_closed(&a), "the silent player's connection is closed");
+    CHECK(log_has("silent for too long"), "the host logs the idle timeout by name");
+    raw_close(&a);
+    raw_close(&b);
+    rig_stop(&r);
+}
+
+/* ---- hostile lobby input ------------------------------------------------------------------- */
+
+static bool closed_after(Rig *r, Raw *x, const void *bytes, size_t n) {
+    (void)raw_send(r, x, bytes, n);
+    SPIN_UNTIL(r, raw_closed(x), 2000u);
+    return raw_closed(x);
+}
+
+static void test_hostile_lobby(void) {
+    NkLanHostLimits lim;
+    memset(&lim, 0, sizeof lim);
+    lim.handshake_ms = 400u;
+    lim.lobby_packets_per_s = 40u;
+    Rig r;
+    if (!rig_start(&r, &lim)) return;
+    const uint16_t lp = nk_lan_host_lobby_port(r.h);
+    Raw x;
+
+    raw_open(&x, lp, 0u, 0);
+    const uint8_t unknown = 0x09u;
+    CHECK(closed_after(&r, &x, &unknown, 1u) && stats(&r).closed_bad_packet == 1u,
+          "an opcode the protocol does not have closes the connection");
+    raw_close(&x);
+
+    raw_open(&x, lp, 0u, 0);
+    uint8_t join[NK_LOBBY_CONNECT_SIZE];
+    (void)nk_lobby_connect(join, TEST_GROUP);
+    CHECK(closed_after(&r, &x, join, sizeof join) && stats(&r).closed_wrong_state == 1u,
+          "a join before a login closes the connection");
+    raw_close(&x);
+
+    raw_open(&x, lp, 0u, 0);
+    const uint8_t scan = NK_LOBBY_SCAN;
+    CHECK(closed_after(&r, &x, &scan, 1u) && stats(&r).closed_wrong_state == 2u,
+          "a scan before a login closes the connection");
+    raw_close(&x);
+
+    /* Bad logins: each field the host checks. */
+    uint8_t login[NK_LOBBY_LOGIN_SIZE];
+    struct {
+        const char *what;
+        int field; /* 0 product, 1 MAC, 2 nickname */
+        const uint8_t *bytes;
+        size_t n;
+    } bad[] = {
+        {"a product code with a lower-case letter", 0, (const uint8_t *)"ulus10000", 9u},
+        {"a product code with a space", 0, (const uint8_t *)"ULUS 0000", 9u},
+        {"the all-zero MAC", 1, (const uint8_t *)"\0\0\0\0\0\0", 6u},
+        {"the all-ones MAC", 1, (const uint8_t *)"\xff\xff\xff\xff\xff\xff", 6u},
+        {"a group MAC", 1, (const uint8_t *)"\x01\x10\x20\x30\x40\x09", 6u},
+        {"an empty nickname", 2, (const uint8_t *)"\0", 1u},
+        {"a nickname with a bell", 2, (const uint8_t *)"Ring\x07", 6u},
+        {"a nickname with a newline", 2, (const uint8_t *)"Two\nLines", 10u},
+        {"a nickname with DEL", 2, (const uint8_t *)"Del\x7f", 5u},
+    };
+    for (size_t i = 0u; i < sizeof bad / sizeof bad[0]; i++) {
+        (void)nk_lobby_login(login, MAC_C, "Fine", PRODUCT);
+        if (bad[i].field == 0) memcpy(login + 135, bad[i].bytes, 9u);
+        if (bad[i].field == 1) memcpy(login + 1, bad[i].bytes, 6u);
+        if (bad[i].field == 2) {
+            memset(login + 7, 0, 128u);
+            memcpy(login + 7, bad[i].bytes, bad[i].n);
+        }
+        raw_open(&x, lp, 0u, 0);
+        const uint32_t before = stats(&r).closed_bad_login;
+        CHECK(closed_after(&r, &x, login, sizeof login) && stats(&r).closed_bad_login == before + 1u &&
+                  stats(&r).players == 0u,
+              "a login with %s is refused", bad[i].what);
+        raw_close(&x);
+    }
+
+    /* A MAC already playing is refused; the first player stays. */
+    Raw a, dup;
+    CHECK(raw_login(&r, &a, MAC_A, "First", PRODUCT, 0u), "a first player logs in");
+    (void)nk_lobby_login(login, MAC_A, "Second", PRODUCT);
+    raw_open(&dup, lp, 0u, 0);
+    CHECK(closed_after(&r, &dup, login, sizeof login) && stats(&r).players == 1u && !raw_closed(&a),
+          "a second login with the same MAC is refused; the first player stays");
+    raw_close(&dup);
+
+    /* Wrong-state requests from a logged-in player end it, as PPSSPP's server does. */
+    const uint32_t ws = stats(&r).closed_wrong_state;
+    CHECK(closed_after(&r, &a, login, sizeof login) && stats(&r).closed_wrong_state == ws + 1u,
+          "a second LOGIN on a logged-in connection closes it");
+    raw_close(&a);
+    Raw p;
+    CHECK(raw_login(&r, &p, MAC_B, "Leaver", PRODUCT, 0u), "a player logs in");
+    const uint8_t leave = NK_LOBBY_DISCONNECT;
+    CHECK(closed_after(&r, &p, &leave, 1u) && stats(&r).closed_wrong_state == ws + 2u,
+          "a leave outside a group closes the connection");
+    raw_close(&p);
+    CHECK(raw_login(&r, &p, MAC_B, "Joiner", PRODUCT, 0u), "a player logs in");
+    (void)raw_send(&r, &p, join, sizeof join);
+    SPIN_UNTIL(&r, raw_has(&p, NK_LOBBY_S2C_CONNECT_BSSID_SIZE), 2000u);
+    CHECK(closed_after(&r, &p, &scan, 1u) && stats(&r).closed_wrong_state == ws + 3u,
+          "a scan inside a group closes the connection");
+    raw_close(&p);
+    CHECK(stats(&r).groups == 0u, "the group went with its last member");
+    CHECK(raw_login(&r, &p, MAC_B, "BadGroup", PRODUCT, 0u), "a player logs in");
+    uint8_t bad_join[NK_LOBBY_CONNECT_SIZE] = {NK_LOBBY_CONNECT, 'A', 'B', '-', 'C', 0, 0, 0, 0};
+    const uint32_t bp = stats(&r).closed_bad_packet;
+    CHECK(closed_after(&r, &p, bad_join, sizeof bad_join) && stats(&r).closed_bad_packet == bp + 1u &&
+              stats(&r).groups == 0u,
+          "a group name with a character outside A-Z, a-z and 0-9 closes the connection");
+    raw_close(&p);
+
+    /* Truncated: half a login, then silence, is closed at the handshake limit and never parsed. */
+    raw_open(&x, lp, 0u, 0);
+    (void)nk_lobby_login(login, MAC_D, "Half", PRODUCT);
+    const uint32_t hs = stats(&r).closed_handshake;
+    (void)raw_send(&r, &x, login, 100u);
+    SPIN_UNTIL(&r, raw_closed(&x), 3000u);
+    CHECK(raw_closed(&x) && stats(&r).closed_handshake == hs + 1u && stats(&r).players == 0u,
+          "half a login is closed at the handshake limit");
+    raw_close(&x);
+    raw_open(&x, lp, 0u, 0);
+    (void)raw_send(&r, &x, login, 100u);
+    rig_spin(&r, 30u);
+    raw_close(&x);
+    SPIN_UNTIL(&r, stats(&r).lobby_conns == 0u, 2000u);
+    CHECK(stats(&r).lobby_conns == 0u && stats(&r).players == 0u, "half a login then a close leaves nothing");
+
+    /* Flood: more lobby packets per second than the limit. */
+    CHECK(raw_login(&r, &p, MAC_E, "Flooder", PRODUCT, 0u), "a player logs in");
+    uint8_t pings[60];
+    memset(pings, NK_LOBBY_PING, sizeof pings);
+    const uint32_t fl = stats(&r).closed_flood;
+    CHECK(closed_after(&r, &p, pings, sizeof pings) && stats(&r).closed_flood == fl + 1u,
+          "sixty pings in a second against a limit of forty close the connection");
+    CHECK(log_has("too many packets per second"), "the host logs the flood by name");
+    raw_close(&p);
+    rig_stop(&r);
+}
+
+/* A lobby peer that never reads what it asked for is dropped at its queue's limit. */
+static void test_slow_lobby_reader(void) {
+    NkLanHostLimits lim;
+    memset(&lim, 0, sizeof lim);
+    lim.lobby_packets_per_s = 1000000u;
+    lim.slow_ms = 1000u; /* four pumps' worth of host clock, so a loaded machine does not trip it */
+    Rig r;
+    if (!rig_start(&r, &lim)) return;
+    Raw makers[6];
+    const char *names[6] = {"G0", "G1", "G2", "G3", "G4", "G5"};
+    for (unsigned i = 0u; i < 6u; i++) {
+        uint8_t mac[6] = {0x02, 0x50, 0, 0, 0, (uint8_t)(i + 1u)};
+        uint8_t join[NK_LOBBY_CONNECT_SIZE];
+        uint8_t group[8] = {'G', 'R', 'O', 'U', 'P', (uint8_t)('0' + i), 0, 0};
+        (void)nk_lobby_connect(join, group);
+        CHECK(raw_login(&r, &makers[i], mac, names[i], PRODUCT, 0u), "group maker %u logs in", i);
+        (void)raw_send(&r, &makers[i], join, sizeof join);
+    }
+    SPIN_UNTIL(&r, stats(&r).groups == 6u, 2000u);
+    /* Sixty-four scans a round, each answered with six groups (91 bytes): one round's answers fit
+     * the host's queue, so only a peer that does not read can fill it. */
+    uint8_t scans[64];
+    memset(scans, NK_LOBBY_SCAN, sizeof scans);
+
+    /* A peer that reads keeps up for 400 rounds (2.3 MB of answers) and stays. */
+    Raw reader;
+    raw_open(&reader, nk_lan_host_lobby_port(r.h), 0u, 2048);
+    uint8_t login[NK_LOBBY_LOGIN_SIZE];
+    (void)nk_lobby_login(login, MAC_B, "Reads", PRODUCT);
+    (void)raw_send(&r, &reader, login, sizeof login);
+    SPIN_UNTIL(&r, stats(&r).players == 7u, 2000u);
+    for (unsigned i = 0u; i < 400u && !reader.closed; i++) {
+        (void)raw_send(&r, &reader, scans, sizeof scans);
+        for (unsigned k = 0u; k < 4u; k++) {
+            nk_lan_host_pump(r.h);
+            raw_poll(&reader);
+            raw_consume(&reader, reader.in_len);
+        }
+    }
+    CHECK(!raw_closed(&reader) && stats(&r).closed_slow == 0u && reader.in_total >= 300u * 64u * 91u,
+          "a lobby peer that reads its answers stays (%u bytes read)", (unsigned)reader.in_total);
+    raw_close(&reader);
+    SPIN_UNTIL(&r, stats(&r).players == 6u, 2000u);
+
+    Raw slow;
+    raw_open(&slow, nk_lan_host_lobby_port(r.h), 0u, 2048);
+    (void)nk_lobby_login(login, MAC_A, "NeverReads", PRODUCT);
+    (void)raw_send(&r, &slow, login, sizeof login);
+    SPIN_UNTIL(&r, stats(&r).players == 7u, 2000u);
+    const uint64_t end = test_now_ms() + 20000u;
+    unsigned rounds = 0u;
+    while (stats(&r).closed_slow == 0u && test_now_ms() < end) {
+        /* Never read: only send. A send the host refuses means it closed the connection. */
+#ifdef _WIN32
+        (void)send(slow.fd, (const char *)scans, (int)sizeof scans, TSND);
+#else
+        (void)send(slow.fd, scans, sizeof scans, TSND);
+#endif
+        nk_lan_host_pump(r.h);
+        if (++rounds % 64u == 0u) test_sleep_ms(1u);
+    }
+    CHECK(stats(&r).closed_slow == 1u, "a lobby peer that never reads is disconnected (after %u rounds)", rounds);
+    CHECK(stats(&r).players == 6u, "the other players stay");
+    for (unsigned i = 0u; i < 6u; i++) raw_close(&makers[i]);
+    raw_close(&slow);
+    rig_stop(&r);
+}
+
+/* ---- hostile data relay input -------------------------------------------------------------- */
+
+static void test_hostile_data(void) {
+    NkLanHostLimits lim;
+    memset(&lim, 0, sizeof lim);
+    lim.handshake_ms = 400u;
+    lim.ptp_accept_ms = 400u;
+    lim.data_frames_per_s = 50u;
+    Rig r;
+    if (!rig_start(&r, &lim)) return;
+    nk_lan_host_set_peer_addr_hook_for_test(map_hook, NULL);
+    const uint16_t dp = nk_lan_host_data_port(r.h);
+    Raw a, b;
+    CHECK(raw_login(&r, &a, MAC_A, "DataA", PRODUCT, 0u), "player A");
+    CHECK(raw_login(&r, &b, MAC_B, "DataB", PRODUCT, 0u), "player B");
+    Raw x;
+
+    /* Opening packets the host refuses. */
+    uint8_t init[NK_RELAY_INIT_SIZE];
+    (void)nk_relay_init(init, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u);
+    init[0] = 4u; /* PDP over ENet/UDP: not served */
+    raw_open(&x, dp, 0u, 0);
+    CHECK(closed_after(&r, &x, init, sizeof init) && stats(&r).closed_bad_packet == 1u,
+          "an opening packet of type 4 is refused");
+    raw_close(&x);
+    init[0] = 0x77u;
+    raw_open(&x, dp, 0u, 0);
+    CHECK(closed_after(&r, &x, init, sizeof init) && stats(&r).closed_bad_packet == 2u,
+          "an unknown opening type is refused");
+    raw_close(&x);
+    (void)nk_relay_init(init, NK_RELAY_INIT_PDP, MAC_A, 0u, NULL, 0u);
+    raw_open(&x, dp, 0u, 0);
+    CHECK(closed_after(&r, &x, init, sizeof init) && stats(&r).closed_bad_packet == 3u,
+          "port 0 is refused");
+    raw_close(&x);
+    static const uint8_t zero_mac[6] = {0, 0, 0, 0, 0, 0};
+    (void)nk_relay_init(init, NK_RELAY_INIT_PTP_CONNECT, MAC_A, 0x5000u, zero_mac, 0x6000u);
+    raw_open(&x, dp, 0u, 0);
+    CHECK(closed_after(&r, &x, init, sizeof init) && stats(&r).closed_bad_packet == 4u,
+          "a connect to the all-zero MAC is refused");
+    raw_close(&x);
+
+    /* Truncated opening, then silence: the handshake limit. A MAC nobody logged in: the same. */
+    raw_open(&x, dp, 0u, 0);
+    (void)raw_send(&r, &x, init, 10u);
+    SPIN_UNTIL(&r, raw_closed(&x), 3000u);
+    CHECK(raw_closed(&x) && stats(&r).closed_handshake == 1u, "half an opening packet times out");
+    raw_close(&x);
+    raw_data(&r, &x, NK_RELAY_INIT_PDP, MAC_E, 0x5000u, NULL, 0u, 0u, 0);
+    SPIN_UNTIL(&r, raw_closed(&x), 3000u);
+    CHECK(raw_closed(&x) && stats(&r).closed_handshake == 2u, "a socket for a MAC nobody logged in times out");
+    raw_close(&x);
+
+    /* B's PDP socket, and a stranger at another (loopback) address claiming A's MAC. */
+    Raw pb, spoof;
+    raw_data(&r, &pb, NK_RELAY_INIT_PDP, MAC_B, 0x5000u, NULL, 0u, 0u, 0);
+    raw_data(&r, &spoof, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0x7f000002u, 0);
+    rig_spin(&r, 50u);
+    (void)raw_pdp_send(&r, &spoof, MAC_B, 0x5000u, "stolen", 6u);
+    SPIN_UNTIL(&r, raw_closed(&spoof), 3000u);
+    raw_poll(&pb);
+    CHECK(raw_closed(&spoof) && stats(&r).closed_handshake == 3u && pb.in_total == 0u &&
+              stats(&r).pdp_delivered == 0u,
+          "a MAC claimed from another address never binds and delivers nothing");
+    raw_close(&spoof);
+
+    /* A's real PDP socket: one datagram reaches B; an oversized header ends A's socket. */
+    Raw pa;
+    raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
+    rig_spin(&r, 50u);
+    CHECK(raw_pdp_send(&r, &pa, MAC_B, 0x5000u, "hello", 5u), "A sends");
+    SPIN_UNTIL(&r, raw_has(&pb, NK_RELAY_PDP_HEADER_SIZE + 5u), 2000u);
+    uint8_t mac[6];
+    uint16_t port = 0u;
+    uint32_t size = 0u;
+    CHECK(pb.in_len == NK_RELAY_PDP_HEADER_SIZE + 5u && nk_relay_parse_pdp_header(pb.in, mac, &port, &size) &&
+              memcmp(mac, MAC_A, 6) == 0 && port == 0x5000u && size == 5u &&
+              memcmp(pb.in + NK_RELAY_PDP_HEADER_SIZE, "hello", 5) == 0,
+          "B gets A's datagram, named as A's");
+    raw_consume(&pb, pb.in_len);
+    uint8_t huge[NK_RELAY_PDP_HEADER_SIZE];
+    (void)nk_relay_pdp_header(huge, MAC_B, 0x5000u, 0u);
+    huge[10] = 0x01u; /* size 10241 */
+    huge[11] = 0x28u;
+    const uint32_t bp = stats(&r).closed_bad_packet;
+    CHECK(closed_after(&r, &pa, huge, sizeof huge) && stats(&r).closed_bad_packet == bp + 1u,
+          "a PDP length over 10240 closes the socket");
+    raw_close(&pa);
+
+    /* A truncated datagram, then a close: nothing reaches B. */
+    raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
+    rig_spin(&r, 50u);
+    uint8_t part[NK_RELAY_PDP_HEADER_SIZE + 3];
+    (void)nk_relay_pdp_header(part, MAC_B, 0x5000u, 100u);
+    memcpy(part + NK_RELAY_PDP_HEADER_SIZE, "abc", 3);
+    (void)raw_send(&r, &pa, part, sizeof part);
+    rig_spin(&r, 30u);
+    raw_close(&pa);
+    rig_spin(&r, 50u);
+    raw_poll(&pb);
+    CHECK(pb.in_len == 0u, "a datagram cut short is never delivered");
+
+    /* Flood: more datagrams per second than the limit closes the sender, not the receiver. */
+    raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
+    rig_spin(&r, 50u);
+    uint8_t burst[60 * (NK_RELAY_PDP_HEADER_SIZE + 1u)];
+    for (unsigned i = 0u; i < 60u; i++) {
+        (void)nk_relay_pdp_header(burst + i * (NK_RELAY_PDP_HEADER_SIZE + 1u), MAC_B, 0x5000u, 1u);
+        burst[i * (NK_RELAY_PDP_HEADER_SIZE + 1u) + NK_RELAY_PDP_HEADER_SIZE] = (uint8_t)i;
+    }
+    CHECK(closed_after(&r, &pa, burst, sizeof burst) && stats(&r).closed_flood == 1u && !raw_closed(&pb),
+          "sixty datagrams in a second against a limit of fifty close the sender only");
+    raw_close(&pa);
+
+    /* PTP: a connect with no listener is refused; one nobody accepts times out; a listener that
+     * sends is closed; an oversized block ends both ends of a stream. */
+    raw_data(&r, &x, NK_RELAY_INIT_PTP_CONNECT, MAC_A, 0x4001u, MAC_B, 0x3000u, 0u, 0);
+    SPIN_UNTIL(&r, raw_closed(&x), 2000u);
+    CHECK(raw_closed(&x) && stats(&r).ptp_refused == 1u, "a connect with no listener is refused");
+    raw_close(&x);
+    Raw lb;
+    raw_data(&r, &lb, NK_RELAY_INIT_PTP_LISTEN, MAC_B, 0x3000u, NULL, 0u, 0u, 0);
+    rig_spin(&r, 50u);
+    raw_data(&r, &x, NK_RELAY_INIT_PTP_CONNECT, MAC_A, 0x4001u, MAC_B, 0x3000u, 0u, 0);
+    SPIN_UNTIL(&r, raw_has(&lb, NK_RELAY_PTP_CONNECT_SIZE), 2000u);
+    CHECK(lb.in_len == NK_RELAY_PTP_CONNECT_SIZE && memcmp(lb.in, MAC_A, 6) == 0 &&
+              lb.in[8] == 0x01u && lb.in[9] == 0x40u,
+          "the listener hears the connector's MAC and port");
+    raw_consume(&lb, lb.in_len);
+    SPIN_UNTIL(&r, raw_closed(&x), 3000u);
+    CHECK(raw_closed(&x) && stats(&r).ptp_unanswered == 1u, "a connect nobody accepts times out");
+    raw_close(&x);
+
+    Raw ca, ab;
+    raw_data(&r, &ca, NK_RELAY_INIT_PTP_CONNECT, MAC_A, 0x4002u, MAC_B, 0x3000u, 0u, 0);
+    SPIN_UNTIL(&r, raw_has(&lb, NK_RELAY_PTP_CONNECT_SIZE), 2000u);
+    raw_consume(&lb, lb.in_len);
+    raw_data(&r, &ab, NK_RELAY_INIT_PTP_ACCEPT, MAC_B, 0x3000u, MAC_A, 0x4002u, 0u, 0);
+    SPIN_UNTIL(&r, raw_has(&ca, NK_RELAY_PTP_CONNECT_SIZE) && raw_has(&ab, NK_RELAY_PTP_CONNECT_SIZE), 2000u);
+    CHECK(ca.in_len == NK_RELAY_PTP_CONNECT_SIZE && memcmp(ca.in, MAC_B, 6) == 0 &&
+              ab.in_len == NK_RELAY_PTP_CONNECT_SIZE && memcmp(ab.in, MAC_A, 6) == 0,
+          "the accept pairs with its connect and both ends are acknowledged");
+    raw_consume(&ca, ca.in_len);
+    raw_consume(&ab, ab.in_len);
+    uint8_t block[NK_RELAY_PTP_DATA_HEADER_SIZE + 4];
+    (void)nk_relay_ptp_data_header(block, 4u);
+    memcpy(block + NK_RELAY_PTP_DATA_HEADER_SIZE, "ping", 4);
+    (void)raw_send(&r, &ca, block, sizeof block);
+    SPIN_UNTIL(&r, raw_has(&ab, sizeof block), 2000u);
+    CHECK(ab.in_len == sizeof block && memcmp(ab.in, block, sizeof block) == 0, "a block crosses the stream");
+    uint8_t big[NK_RELAY_PTP_DATA_HEADER_SIZE];
+    (void)nk_relay_ptp_data_header(big, 0u);
+    big[0] = 0x01u; /* 51201 */
+    big[1] = 0xc8u;
+    const uint32_t bp2 = stats(&r).closed_bad_packet;
+    CHECK(closed_after(&r, &ca, big, sizeof big) && stats(&r).closed_bad_packet == bp2 + 1u,
+          "a PTP block over 51200 closes the stream");
+    SPIN_UNTIL(&r, raw_closed(&ab), 2000u);
+    CHECK(raw_closed(&ab), "and the other end hears it end");
+    raw_close(&ca);
+    raw_close(&ab);
+    const uint32_t ws = stats(&r).closed_wrong_state;
+    const uint8_t stray = 0x55u;
+    CHECK(closed_after(&r, &lb, &stray, 1u) && stats(&r).closed_wrong_state == ws + 1u,
+          "a byte from a listener closes it");
+    raw_close(&lb);
+
+    /* Leaving the lobby ends the player's data sockets. */
+    raw_close(&b);
+    SPIN_UNTIL(&r, raw_closed(&pb), 2000u);
+    CHECK(raw_closed(&pb), "a player's data socket goes when the player does");
+    raw_close(&pb);
+    raw_close(&a);
+    nk_lan_host_set_peer_addr_hook_for_test(NULL, NULL);
+    rig_stop(&r);
+}
+
+/* A PDP receiver that never reads loses datagrams, not the host's memory, and is then dropped;
+ * the sender is untouched. */
+static void test_slow_pdp_reader(void) {
+    NkLanHostLimits lim;
+    memset(&lim, 0, sizeof lim);
+    lim.slow_ms = 300u;
+    lim.data_frames_per_s = 1000000u;
+    lim.data_bytes_per_s = 0x7fffffffu;
+    Rig r;
+    if (!rig_start(&r, &lim)) return;
+    Raw a, b, pa, pb;
+    CHECK(raw_login(&r, &a, MAC_A, "Sender", PRODUCT, 0u), "sender logs in");
+    CHECK(raw_login(&r, &b, MAC_B, "Sleeper", PRODUCT, 0u), "sleeper logs in");
+    raw_data(&r, &pb, NK_RELAY_INIT_PDP, MAC_B, 0x5000u, NULL, 0u, 0u, 2048);
+    raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
+    rig_spin(&r, 50u);
+    static uint8_t frame[NK_RELAY_PDP_HEADER_SIZE + NK_RELAY_PDP_MAX];
+    (void)nk_relay_pdp_header(frame, MAC_B, 0x5000u, NK_RELAY_PDP_MAX);
+    memset(frame + NK_RELAY_PDP_HEADER_SIZE, 0x5a, NK_RELAY_PDP_MAX);
+    unsigned sent = 0u;
+    while (stats(&r).pdp_dropped_full == 0u && sent < 6400u) {
+        if (!raw_send(&r, &pa, frame, sizeof frame)) break;
+        sent++;
+        nk_lan_host_pump(r.h);
+    }
+    CHECK(stats(&r).pdp_dropped_full > 0u, "datagrams to a full receiver are dropped (after %u)", sent);
+    SPIN_UNTIL(&r, stats(&r).closed_slow == 1u, 3000u);
+    CHECK(stats(&r).closed_slow == 1u, "the receiver that never reads is disconnected");
+    CHECK(!raw_closed(&pa) && stats(&r).closed_flood == 0u, "the sender is not");
+    raw_close(&pa);
+    raw_close(&pb);
+    raw_close(&a);
+    raw_close(&b);
+    rig_stop(&r);
+}
+
+/* ---- a stream end with blocks still queued to it ------------------------------------------- */
+
+#define DRAIN_BLOCK 4096u
+#define DRAIN_FRAME (NK_RELAY_PTP_DATA_HEADER_SIZE + DRAIN_BLOCK)
+
+/* Byte p of a stream of DRAIN_BLOCK-byte blocks whose contents count up modulo 251. */
+static uint8_t drain_byte(size_t p) {
+    const size_t q = p % DRAIN_FRAME;
+    if (q < NK_RELAY_PTP_DATA_HEADER_SIZE) {
+        uint8_t hdr[NK_RELAY_PTP_DATA_HEADER_SIZE];
+        (void)nk_relay_ptp_data_header(hdr, DRAIN_BLOCK);
+        return hdr[q];
+    }
+    return (uint8_t)(((p / DRAIN_FRAME) * DRAIN_BLOCK + (q - NK_RELAY_PTP_DATA_HEADER_SIZE)) % 251u);
+}
+
+/* Sends what the socket takes of the stream from byte *sent on, without waiting. */
+static void drain_send(Raw *x, size_t *sent) {
+    uint8_t tmp[8192];
+    while (*sent < 64u * 1024u * 1024u) {
+        for (size_t i = 0u; i < sizeof tmp; i++) tmp[i] = drain_byte(*sent + i);
+#ifdef _WIN32
+        const int got = send(x->fd, (const char *)tmp, (int)sizeof tmp, TSND);
+#else
+        const ssize_t got = send(x->fd, tmp, sizeof tmp, TSND);
+#endif
+        if (got <= 0) return;
+        *sent += (size_t)got;
+    }
+}
+
+typedef struct DrainRx {
+    size_t got;
+    size_t wrong;
+    int ended; /* EOF or a reset */
+} DrainRx;
+
+/* Reads at most `most` bytes, checking each against the stream. */
+static void drain_read(Raw *x, DrainRx *s, size_t most) {
+    uint8_t tmp[8192];
+    while (most > 0u && !s->ended) {
+        const size_t want = most < sizeof tmp ? most : sizeof tmp;
+#ifdef _WIN32
+        const int n = recv(x->fd, (char *)tmp, (int)want, 0);
+#else
+        const ssize_t n = recv(x->fd, tmp, want, 0);
+#endif
+        if (n > 0) {
+            for (size_t i = 0u; i < (size_t)n; i++)
+                if (tmp[i] != drain_byte(s->got + i)) s->wrong++;
+            s->got += (size_t)n;
+            most -= (size_t)n;
+            continue;
+        }
+        if (n < 0 && t_would_block()) return;
+        s->ended = 1;
+    }
+}
+
+/* B streams to A, which reads nothing, until every queue on the way is full: A's queue on the host
+ * then holds more than its limit less one block, and A's socket takes no more. B's player leaves,
+ * which ends B's end of the stream. A's end stays open until everything queued to it is written,
+ * over as many writes as A's reading allows, and then closes, so A reads whole blocks in order
+ * and then the end. When A never reads (reads false, slow_ms short), the slow-reader timer still
+ * ends the drain. */
+static void test_stream_drain(bool reads) {
+    const char *what = reads ? "drain" : "drain to a reader that never reads";
+    NkLanHostLimits lim;
+    memset(&lim, 0, sizeof lim);
+    lim.slow_ms = 1000u;
+    Rig r;
+    if (!rig_start(&r, reads ? NULL : &lim)) return;
+    Raw a, b, lb, snd, rcv;
+    CHECK(raw_login(&r, &a, MAC_A, "Sender", PRODUCT, 0u) && raw_login(&r, &b, MAC_B, "Reader", PRODUCT, 0u),
+          "%s: both log in", what);
+    raw_data(&r, &lb, NK_RELAY_INIT_PTP_LISTEN, MAC_B, 0x3000u, NULL, 0u, 0u, 0);
+    rig_spin(&r, 50u);
+    raw_data(&r, &snd, NK_RELAY_INIT_PTP_CONNECT, MAC_A, 0x4002u, MAC_B, 0x3000u, 0u, 0);
+    SPIN_UNTIL(&r, raw_has(&lb, NK_RELAY_PTP_CONNECT_SIZE), 2000u);
+    raw_consume(&lb, lb.in_len);
+    raw_data(&r, &rcv, NK_RELAY_INIT_PTP_ACCEPT, MAC_B, 0x3000u, MAC_A, 0x4002u, 0u, 2048);
+    SPIN_UNTIL(&r, raw_has(&snd, NK_RELAY_PTP_CONNECT_SIZE) && raw_has(&rcv, NK_RELAY_PTP_CONNECT_SIZE), 2000u);
+    CHECK(snd.in_len == NK_RELAY_PTP_CONNECT_SIZE && rcv.in_len == NK_RELAY_PTP_CONNECT_SIZE &&
+              stats(&r).data_conns == 3u,
+          "%s: the stream opens", what);
+    raw_consume(&snd, snd.in_len);
+    raw_consume(&rcv, rcv.in_len);
+
+    /* B's socket stays full only once the host stops reading it, which it does only when A's queue
+     * has no room for B's next block. */
+    size_t sent = 0u;
+    uint64_t moved = test_now_ms();
+    const uint64_t fill_end = moved + 5000u;
+    while (test_now_ms() - moved < 50u && test_now_ms() < fill_end) {
+        const size_t before = sent;
+        drain_send(&snd, &sent);
+        nk_lan_host_pump(r.h);
+        if (sent != before) moved = test_now_ms();
+    }
+    CHECK(test_now_ms() - moved >= 50u && sent > NK_LAN_HOST_DATA_TX_CAP,
+          "%s: B's socket fills (%u bytes) while A reads nothing", what, (unsigned)sent);
+
+    raw_close(&a);
+    SPIN_UNTIL(&r, stats(&r).data_conns < 3u, 2000u);
+    rig_spin(&r, 100u);
+    CHECK(stats(&r).players == 1u && stats(&r).data_conns == 2u,
+          "%s: B's player and its end are gone, and A's end stays open while its queue waits", what);
+
+    DrainRx rx;
+    memset(&rx, 0, sizeof rx);
+    const uint64_t end = test_now_ms() + 15000u;
+    while (!rx.ended && test_now_ms() < end) {
+        nk_lan_host_pump(r.h);
+        if (reads) drain_read(&rcv, &rx, 64u * 1024u);
+        else if (stats(&r).data_conns < 2u) break;
+        test_sleep_ms(1u);
+    }
+    if (reads) {
+        CHECK(rx.ended && rx.wrong == 0u && rx.got % DRAIN_FRAME == 0u &&
+                  rx.got > NK_LAN_HOST_DATA_TX_CAP - DRAIN_FRAME && stats(&r).closed_slow == 0u,
+              "drain: A reads every block queued to it, whole and in order, then the end (%u bytes, %u wrong)",
+              (unsigned)rx.got, (unsigned)rx.wrong);
+    } else {
+        CHECK(stats(&r).data_conns == 1u && stats(&r).closed_slow == 1u,
+              "%s: the drain ends as slow", what);
+    }
+    CHECK(stats(&r).data_conns == 1u, "%s: only the listener is left", what);
+    raw_close(&rcv);
+    raw_close(&snd);
+    raw_close(&lb);
+    raw_close(&b);
+    rig_stop(&r);
+}
+
+/* ---- bounds and sources -------------------------------------------------------------------- */
+
+static void test_limits(void) {
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    nk_lan_host_set_peer_addr_hook_for_test(map_hook, NULL);
+    const uint16_t lp = nk_lan_host_lobby_port(r.h);
+    const uint16_t dp = nk_lan_host_data_port(r.h);
+
+    /* One address holds at most eight lobby connections. */
+    Raw same[NK_LAN_HOST_MAX_LOBBY_PER_ADDR + 1u];
+    for (unsigned i = 0u; i <= NK_LAN_HOST_MAX_LOBBY_PER_ADDR; i++) raw_open(&same[i], lp, 0u, 0);
+    rig_spin(&r, 100u);
+    CHECK(stats(&r).lobby_conns == NK_LAN_HOST_MAX_LOBBY_PER_ADDR && stats(&r).refused_full == 1u &&
+              raw_closed(&same[NK_LAN_HOST_MAX_LOBBY_PER_ADDR]),
+          "a ninth lobby connection from one address is refused (%u held)", stats(&r).lobby_conns);
+    for (unsigned i = 0u; i <= NK_LAN_HOST_MAX_LOBBY_PER_ADDR; i++) raw_close(&same[i]);
+    SPIN_UNTIL(&r, stats(&r).lobby_conns == 0u, 2000u);
+
+    /* Sixteen in all, from different (loopback) addresses. */
+    Raw many[NK_LAN_HOST_MAX_LOBBY + 1u];
+    uint32_t full = stats(&r).refused_full;
+    for (unsigned i = 0u; i <= NK_LAN_HOST_MAX_LOBBY; i++) raw_open(&many[i], lp, 0x7f000100u + i, 0);
+    rig_spin(&r, 100u);
+    CHECK(stats(&r).lobby_conns == NK_LAN_HOST_MAX_LOBBY && stats(&r).refused_full == full + 1u,
+          "a seventeenth lobby connection is refused (%u held)", stats(&r).lobby_conns);
+    for (unsigned i = 0u; i <= NK_LAN_HOST_MAX_LOBBY; i++) raw_close(&many[i]);
+    SPIN_UNTIL(&r, stats(&r).lobby_conns == 0u, 2000u);
+
+    /* Data connections that belong to nobody yet: eight per address. */
+    Raw loose[NK_LAN_HOST_MAX_UNBOUND_PER_ADDR + 1u];
+    full = stats(&r).refused_full;
+    for (unsigned i = 0u; i <= NK_LAN_HOST_MAX_UNBOUND_PER_ADDR; i++) raw_open(&loose[i], dp, 0u, 0);
+    rig_spin(&r, 100u);
+    CHECK(stats(&r).data_conns == NK_LAN_HOST_MAX_UNBOUND_PER_ADDR && stats(&r).refused_full == full + 1u,
+          "a ninth unopened data connection from one address is refused (%u held)", stats(&r).data_conns);
+    for (unsigned i = 0u; i <= NK_LAN_HOST_MAX_UNBOUND_PER_ADDR; i++) raw_close(&loose[i]);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 0u, 2000u);
+
+    /* One player holds at most forty data connections. */
+    Raw a;
+    CHECK(raw_login(&r, &a, MAC_A, "Hoarder", PRODUCT, 0u), "a player logs in");
+    static Raw socks[NK_LAN_HOST_MAX_DATA_PER_PLAYER + 1u];
+    full = stats(&r).refused_full;
+    for (unsigned i = 0u; i <= NK_LAN_HOST_MAX_DATA_PER_PLAYER; i++) {
+        raw_data(&r, &socks[i], NK_RELAY_INIT_PDP, MAC_A, (uint16_t)(0x6000u + i), NULL, 0u, 0u, 0);
+        rig_spin(&r, 2u);
+    }
+    rig_spin(&r, 100u);
+    CHECK(stats(&r).data_conns == NK_LAN_HOST_MAX_DATA_PER_PLAYER && stats(&r).refused_full == full + 1u,
+          "a forty-first data socket of one player is refused (%u held)", stats(&r).data_conns);
+    for (unsigned i = 0u; i <= NK_LAN_HOST_MAX_DATA_PER_PLAYER; i++) raw_close(&socks[i]);
+    raw_close(&a);
+    nk_lan_host_set_peer_addr_hook_for_test(NULL, NULL);
+    rig_stop(&r);
+}
+
+static void test_sources_outside_the_network(void) {
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    nk_lan_host_set_peer_addr_hook_for_test(map_hook, NULL);
+    const uint16_t lp = nk_lan_host_lobby_port(r.h);
+    uint8_t login[NK_LOBBY_LOGIN_SIZE];
+    (void)nk_lobby_login(login, MAC_A, "Outsider", PRODUCT);
+    static const uint32_t outside[] = {0x08080808u /* 8.8.8.8 */, 0xc0a80114u /* 192.168.1.20 */,
+                                       0x0a000005u /* 10.0.0.5 */};
+    for (unsigned i = 0u; i < 3u; i++) {
+        Raw x;
+        raw_open(&x, lp, outside[i], 0);
+        (void)raw_send(&r, &x, login, sizeof login);
+        SPIN_UNTIL(&r, raw_closed(&x), 2000u);
+        CHECK(raw_closed(&x) && stats(&r).refused_not_local == i + 1u && stats(&r).players == 0u &&
+                  stats(&r).lobby_conns == 0u,
+              "a connection from outside the served network is closed unread (%u)", i);
+        raw_close(&x);
+    }
+    Raw d;
+    raw_open(&d, nk_lan_host_data_port(r.h), 0x08080808u, 0);
+    SPIN_UNTIL(&r, raw_closed(&d), 2000u);
+    CHECK(raw_closed(&d) && stats(&r).refused_not_local == 4u && stats(&r).data_conns == 0u,
+          "a data connection from outside is closed unread");
+    raw_close(&d);
+    CHECK(log_has("not on this network"), "the host logs the refusal by name");
+    Raw ok;
+    CHECK(raw_login(&r, &ok, MAC_A, "Local", PRODUCT, 0x7f000002u), "another loopback address may play");
+    raw_close(&ok);
+    nk_lan_host_set_peer_addr_hook_for_test(NULL, NULL);
+    rig_stop(&r);
+}
+
+/* Stopping the host ends every connection and leaves nothing listening. */
+static void test_stop_ends_everything(void) {
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    NkAdhocTransport *t = rig_client(&r);
+    CHECK(t && t->ops->login(t, MAC_A, "Stays", PRODUCT) == NK_NET_OK, "a player logs in");
+    SPIN_UNTIL(&r, stats(&r).players == 1u, 2000u);
+    const int ph = t->ops->pdp_open(t, 0x5000u);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 1u, 2000u);
+    const uint16_t lp = nk_lan_host_lobby_port(r.h);
+    nk_lan_host_stop(r.h);
+    r.h = NULL;
+    SPIN_UNTIL(&r, nk_relay_client_lobby_dead(r.c[0]), 2000u);
+    CHECK(nk_relay_client_lobby_dead(r.c[0]), "the player's lobby ends when hosting stops");
+    uint8_t mac[6], buf[8];
+    uint16_t port = 0u;
+    uint32_t len = 0u;
+    int rc = NK_NET_AGAIN;
+    SPIN_UNTIL(&r, (rc = t->ops->pdp_recv(t, ph, mac, &port, buf, sizeof buf, &len)) == NK_NET_DEAD, 2000u);
+    CHECK(rc == NK_NET_DEAD, "and so does its PDP socket");
+    Raw x;
+    raw_open(&x, lp, 0u, 0);
+    CHECK(x.closed, "nothing listens on the lobby port any more");
+    raw_close(&x);
+    nk_lan_host_stop(NULL);
+    rig_stop(&r);
+}
+
+int main(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stderr, "FAIL: WSAStartup\n");
+        return 1;
+    }
+#endif
+    test_address_rules();
+    test_refused_start_opens_nothing();
+    test_two_real_clients();
+    test_ptp_send_then_close();
+    test_four_real_clients();
+    test_idle_timeout_and_stalled_host();
+    test_hostile_lobby();
+    test_slow_lobby_reader();
+    test_hostile_data();
+    test_slow_pdp_reader();
+    test_stream_drain(true);
+    test_stream_drain(false);
+    test_limits();
+    test_sources_outside_the_network();
+    test_stop_ends_everything();
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    if (g_failures) {
+        fprintf(stderr, "test_nk_adhoc_lan_host: %d of %d checks FAILED\n", g_failures, g_checks);
+        return 1;
+    }
+    printf("test_nk_adhoc_lan_host: all %d checks passed\n", g_checks);
+    return 0;
+}

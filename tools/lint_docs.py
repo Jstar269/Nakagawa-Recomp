@@ -426,6 +426,36 @@ def lint_readme(readme_path: pathlib.Path) -> list[str]:
     return errors
 
 
+# The packaged README also uses linked badges and a plain HTML image.
+_BADGE_LINK_RE = re.compile(r"(?<=\)\])\(\s*(<[^>]+>|[^)\s]+)")
+_HTML_LINK_RE = re.compile(r"""(?i)<[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["']""")
+
+
+def relocate_doc_links(text: str, prefix: str, *, keep_local: pathlib.Path | None = None) -> str:
+    """Point relative links into the bundled source, keeping any targets also staged beside the page."""
+    def link(match: re.Match[str]) -> str:
+        raw = match[1].strip("<>")
+        if raw.startswith("#") or raw.lower().startswith(EXTERNAL_LINK_PREFIXES):
+            return match[0]
+        target = unquote(raw.partition("#")[0])
+        if keep_local is not None and (keep_local / target).exists():
+            return match[0]
+        start = match.start(1) - match.start() + int(match[1].startswith("<"))
+        return match[0][:start] + prefix + "/" + match[0][start:]
+
+    lines = text.splitlines(keepends=True)
+    in_fence = False
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+        elif not in_fence:
+            line = MARKDOWN_LINK_RE.sub(link, line)
+            line = MARKDOWN_REF_DEF_RE.sub(link, line)
+            line = _BADGE_LINK_RE.sub(link, line)
+            lines[i] = _HTML_LINK_RE.sub(link, line)
+    return "".join(lines)
+
+
 def lint_doc_links_and_topology(
     doc_path: pathlib.Path, repo_root: pathlib.Path = ROOT
 ) -> list[str]:
@@ -462,7 +492,8 @@ def lint_doc_links_and_topology(
                 )
         if in_fence:
             continue
-        destinations = [match.group(1) for match in MARKDOWN_LINK_RE.finditer(line)]
+        destinations = [match.group(1) for pattern in (MARKDOWN_LINK_RE, _BADGE_LINK_RE, _HTML_LINK_RE)
+                        for match in pattern.finditer(line)]
         ref_def = MARKDOWN_REF_DEF_RE.match(line)
         if ref_def:
             destinations.append(ref_def.group(1))

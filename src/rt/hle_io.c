@@ -89,7 +89,7 @@ static void hle_mark_dynamic_unsupported(HleEntry *entry, uint32_t error) {
 static void hle_note_devctl_refusal(const char *device, uint32_t command,
                                    uint32_t error) {
     if (hle_devctl_refusal_first(device, command)) {
-        fprintf(stderr,
+        nk_guest_log(
                 "HLE: sceIoDevctl refused device '%s' command 0x%08x -> 0x%08x; in the works (#341)\n",
                 device, command, error);
 #ifdef SR_HLE_THREAD_SELFTEST
@@ -424,7 +424,7 @@ uint32_t h_IoWrite(CpuState *s) {
         for (uint32_t k = 0; k < n; k++) buf[k] = (uint8_t)MEM_R8(src + k);
         buf[n] = 0;
         if (hle_log_on()) {
-            fprintf(stderr, "SCETYPEWRITE[%u]: %s\n", fd, (char*)buf);
+            nk_guest_log("SCETYPEWRITE[%u]: %s\n", fd, (char*)buf);
             fflush(stderr);
         }
         return count;
@@ -551,7 +551,7 @@ static uint32_t io_read_payload(CpuState *s) {
     }
     if (f->pgd) {
         /* Decrypt-on-read: f->off/f->size are the logical (decrypted) view; the
-         * ciphertext is read from f->host at physical block offsets by pgd.c. */
+         * ciphertext comes from the original ISO member at physical offsets. */
         if (f->off >= f->size || count == 0u) return 0u;
         /* #3428: the clamp subtracts so a large count cannot wrap past it, the whole guest
          * destination is checked before any byte is written, and a backend that reports
@@ -565,12 +565,16 @@ static uint32_t io_read_payload(CpuState *s) {
         }
         while (done < count) {
             uint32_t L = f->off + done, bidx = L / bs, boff = L % bs;
-            const uint8_t *blk = sr_pgd_block(f->pgd, f->host, bidx);
-            if (!blk) break;
+            const uint8_t *blk = sr_pgd_block(f->pgd, f->lba, bidx);
             uint32_t blen = sr_pgd_block_len(f->pgd, bidx);
-            if (boff >= blen) break;
+            if (!blk || boff >= blen) {
+                static atomic_flag noted = ATOMIC_FLAG_INIT;
+                if (!atomic_flag_test_and_set_explicit(&noted, memory_order_relaxed))
+                    fprintf(stderr, "SEMANTIC_BOUNDARY: PGD_BLOCK_READ_FAILED: sceIoRead (0x80010005)\n");
+                return 0x80010005u;
+            }
             uint32_t n = blen - boff; if (n > count - done) n = count - done;
-            for (uint32_t k = 0; k < n; k++) MEM_W8(dst + done + k, blk[boff + k]);
+            if (!sr_guest_copy_out(dst + done, blk + boff, n)) return 0x80010016u;
             done += n;
         }
         f->off += done;
@@ -1012,7 +1016,7 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
     if (st != SR_CD_OK) {
         sr_cd_root_close(&root);
         if (st == SR_CD_NOT_FOUND) return 0;
-        fprintf(stderr, "sceIoDopen: contained directory %s refused (%s)\n",
+        nk_guest_log("sceIoDopen: contained directory %s refused (%s)\n",
                 guest_path, sr_cd_status_name(st));
         return sr_cd_psp_error(st);
     }
@@ -1022,7 +1026,7 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
     sr_cd_root_close(&root);
     if (st == SR_CD_NOT_FOUND) return 0;
     if (st != SR_CD_OK) {
-        fprintf(stderr, "sceIoDopen: refusing '%s': no directory reachable without a link "
+        nk_guest_log("sceIoDopen: refusing '%s': no directory reachable without a link "
                         "inside the configured Memory Stick root (%s)\n",
                 guest_path, sr_cd_status_name(st));
         fflush(stderr);
@@ -1041,7 +1045,7 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
         struct dirent *entry = readdir(dir);
         if (!entry) {
             if (errno != 0) {
-                fprintf(stderr, "sceIoDopen: host enumeration of '%s' ended early (errno=%d); "
+                nk_guest_log("sceIoDopen: host enumeration of '%s' ended early (errno=%d); "
                                 "refusing a short listing\n", guest_path, errno);
                 rc = 0x80010005u;
             }
@@ -1052,7 +1056,7 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
 #ifdef SR_CD_BACKEND_3DS
         char child_rel[SR_CD_REL_MAX];
         if (!sr_cd_entry_name_is_acceptable(entry->d_name, strlen(entry->d_name))) {
-            fprintf(stderr, "sceIoDopen: host name '%s' in '%s' is not a contained Memory Stick "
+            nk_guest_log("sceIoDopen: host name '%s' in '%s' is not a contained Memory Stick "
                             "name; skipping one entry\n", entry->d_name, guest_path);
             list->skipped++;
             continue;
@@ -1064,7 +1068,7 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
 #else
         if (fstatat(dirfd(dir), entry->d_name, &child, AT_SYMLINK_NOFOLLOW) != 0) {
             if (errno == ENOENT) continue; /* removed since readdir named it */
-            fprintf(stderr, "sceIoDopen: host child of '%s' cannot be classified (errno=%d); "
+            nk_guest_log("sceIoDopen: host child of '%s' cannot be classified (errno=%d); "
                             "refusing a short listing\n", guest_path, errno);
             rc = 0x80010005u;
             break;
@@ -1072,7 +1076,7 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
 #endif
         int is_dir = S_ISDIR(child.st_mode);
         if (!is_dir && (uint64_t)child.st_size > UINT32_MAX) {
-            fprintf(stderr, "sceIoDopen: host file '%s' exceeds the guest size limit; "
+            nk_guest_log("sceIoDopen: host file '%s' exceeds the guest size limit; "
                             "skipping one entry\n", entry->d_name);
             list->skipped++;
         } else if (!sr_vfs_dirlist_merge(list, entry->d_name, is_dir,
@@ -1130,7 +1134,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
             int contained = ms_ok && sr_vfs_handle_is_contained(h_dir, canonical_ms);
             CloseHandle(h_dir);
             if (!contained) {
-                fprintf(stderr,
+                nk_guest_log(
                         "sceIoDopen: refusing '%s': host directory resolves outside the "
                         "configured Memory Stick root\n", guest_path);
                 fflush(stderr);
@@ -1149,12 +1153,12 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
                             int is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                             char *child = NULL;
                             if (!sr_wide_to_utf8_alloc(fd.cFileName, &child)) {
-                                fprintf(stderr,
+                                nk_guest_log(
                                         "sceIoDopen: host child name is not convertible in '%s'; "
                                         "skipping one entry\n", guest_path);
                                 list->skipped++;
                             } else if (!is_dir && fd.nFileSizeHigh != 0u) {
-                                fprintf(stderr,
+                                nk_guest_log(
                                         "sceIoDopen: host file '%s' exceeds the guest size limit; "
                                         "skipping one entry\n", child);
                                 list->skipped++;
@@ -1171,7 +1175,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
                     DWORD last_err = GetLastError();
                     FindClose(h_find);
                     if (rc == 0 && !more && last_err != ERROR_NO_MORE_FILES) {
-                        fprintf(stderr,
+                        nk_guest_log(
                                 "sceIoDopen: host enumeration of '%s' ended early (error=%lu); "
                                 "refusing a short listing\n", guest_path, last_err);
                         rc = 0x80010005u;
@@ -1180,7 +1184,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
                     DWORD first_error = GetLastError();
                     rc = vfs_overlay_initial_find_error(first_error, found);
                     if (rc != 0) {
-                        fprintf(stderr,
+                        nk_guest_log(
                                 "sceIoDopen: initial host enumeration of '%s' failed "
                                 "(error=%lu); refusing a short listing\n",
                                 guest_path, (unsigned long)first_error);
@@ -1215,7 +1219,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
                                     DWORD lattrs = GetFileAttributesW(wlegacy);
                                     if (lattrs != INVALID_FILE_ATTRIBUTES &&
                                         (lattrs & FILE_ATTRIBUTE_DIRECTORY)) {
-                                        fprintf(stderr,
+                                        nk_guest_log(
                                                 "sceIoDopen: '%s' exists under legacy SR_FSDIR "
                                                 "but not the unified Memory Stick root; "
                                                 "automatic migration is refused\n",
@@ -1247,7 +1251,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
 
 static uint32_t h_io_dopen_path(const char *path) {
     if (!path) return 0x80010016u;
-    if (io_iolog_on()) fprintf(stderr, "HLE_IoDopen: path='%s'\n", path);
+    if (io_iolog_on()) nk_guest_log("HLE_IoDopen: path='%s'\n", path);
     if (io_path_equals_ci(path, "disc0:")) return 0x80010016u;
     IoRawDevicePath raw_device = io_raw_device_path(path);
     if (raw_device != IO_RAW_DEVICE_NONE) {
@@ -1388,7 +1392,7 @@ static uint32_t h_io_dopen_path(const char *path) {
         return 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND */
     }
     if (d->list.skipped != 0u) {
-        fprintf(stderr,
+        nk_guest_log(
                 "sceIoDopen: '%s' listing omits %zu entry/entries the guest "
                 "namespace cannot represent\n", path, d->list.skipped);
     }
@@ -1775,7 +1779,7 @@ static uint32_t io_memstick_write_admitted(const char *guest, uint64_t old_end, 
     const int fits = io_memstick_card_admits(old_end, new_end, &need, &avail);
     if (fits > 0) return 0u;
     if (fits < 0) return 0x80010005u;   /* the folder could not be read: named above */
-    fprintf(stderr, "HLE: MEMSTICK_FULL: sceIoWrite to %s would grow it to %llu bytes, which "
+    nk_guest_log("HLE: MEMSTICK_FULL: sceIoWrite to %s would grow it to %llu bytes, which "
                     "needs %llu more 32 KiB clusters; the card has %llu free: answering "
                     "0x%08x (no free space), nothing written\n",
             guest, (unsigned long long)new_end, (unsigned long long)need,
@@ -2819,12 +2823,9 @@ uint32_t sr_hle_test_io_set_async_callback(CpuState *s) {
 uint32_t sr_hle_test_io_rename(CpuState *s) { return h_IoRename(s); }
 uint32_t sr_hle_test_io_mkdir(CpuState *s) { return h_IoMkdir(s); }
 uint32_t sr_hle_test_io_remove(CpuState *s) { return h_IoRemove(s); }
-/* #3428: give an open file a PGD view so sceIoRead takes the decrypt-on-read branch. The
- * handle is a sentinel, valid only with the fail-closed backend (pgd_unavailable.c), which
- * never dereferences it and reports block size 0; the seam refuses under any other backend.
- * Detach (attach = 0) before the descriptor closes. Returns 1 when the view changed. */
+/* #3428: the backend supplies an empty view to exercise the zero-divisor
+ * guard. Detach this borrowed view before closing the descriptor. */
 int sr_hle_test_io_pgd_view(uint32_t guest_fd, int attach, uint32_t size, uint32_t off) {
-    static unsigned char sentinel;
     uint32_t fd = hle_io_guest_fd(guest_fd);
     if (!hle_fd_is_file(fd)) return 0;
     Fd *f = &s_fds[fd];
@@ -2832,8 +2833,7 @@ int sr_hle_test_io_pgd_view(uint32_t guest_fd, int attach, uint32_t size, uint32
         f->pgd = NULL;
         return 1;
     }
-    if (strcmp(sr_pgd_keys_path(), "PGD backend excluded") != 0) return 0;
-    f->pgd = (SrPgd *)(void *)&sentinel;
+    f->pgd = sr_pgd_test_zero_view();
     f->size = size;
     f->off = off;
     return 1;
@@ -2856,7 +2856,7 @@ static int data_stat_write(uint32_t st, uint64_t size, uint32_t lbn) {
  * st_private is left as the caller had it. */
 static void ms0_stat_write(const char *path, uint32_t st, int is_dir, uint64_t fsize) {
     if (io_statlog_on())
-        fprintf(stderr, "Getstat(%s) -> ms0 host size=0x%llx dir=%d\n",
+        nk_guest_log("Getstat(%s) -> ms0 host size=0x%llx dir=%d\n",
                 path, (unsigned long long)fsize, is_dir);
     for (int i = 0; i < 0x40; i++) MEM_W8(st + (uint32_t)i, 0);
     MEM_W32(st + 0, is_dir ? 0x11ffu : 0x21ffu);
@@ -2948,7 +2948,7 @@ static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uin
     if (st != SR_CD_OK && st != SR_CD_NOT_FOUND) { *error = sr_cd_psp_error(st); return -1; }
 #endif
     if (st == SR_CD_NOT_CONTAINED) {
-        fprintf(stderr, "sceIoGetstat: refusing '%s': it is reachable only through a link "
+        nk_guest_log("sceIoGetstat: refusing '%s': it is reachable only through a link "
                         "inside the configured Memory Stick root\n", path);
         fflush(stderr);
         *error = sr_cd_psp_error(st);
@@ -3043,13 +3043,13 @@ static uint32_t h_IoGetstat(CpuState *s) {
             uint32_t actual_size = 0;
             if (!probe || !sr_stream_size_u32(probe, &actual_size)) {
                 if (probe) fclose(probe);
-                fprintf(stderr, "host_data: indexed asset stat failed for %s (errno=%d)\n",
+                nk_guest_log("host_data: indexed asset stat failed for %s (errno=%d)\n",
                         path, errno);
                 return 0x80010002;
             }
             fclose(probe);
             if (io_statlog_on())
-                fprintf(stderr, "Getstat(%s) -> data-root %s size=0x%x\n", path,
+                nk_guest_log("Getstat(%s) -> data-root %s size=0x%x\n", path,
                         entry->host, (unsigned)actual_size);
             (void)data_stat_write(st, actual_size, 0u);
             return 0;
@@ -3062,10 +3062,10 @@ static uint32_t h_IoGetstat(CpuState *s) {
             }
             free(key);
         }
-        if (io_statlog_on()) fprintf(stderr, "Getstat(%s) -> NOT FOUND\n", path);
+        if (io_statlog_on()) nk_guest_log("Getstat(%s) -> NOT FOUND\n", path);
         return 0x80010002;
     }
-    if (io_statlog_on()) fprintf(stderr, "Getstat(%s) -> lba=0x%x size=0x%x\n", path, lba, size);
+    if (io_statlog_on()) nk_guest_log("Getstat(%s) -> lba=0x%x size=0x%x\n", path, lba, size);
     (void)data_stat_write(st, size, iso_physical_lba(lba));
     return 0;
 }
@@ -3176,7 +3176,7 @@ uint32_t hle_io_assign_path_check(const char *path) {
     char name[IO_ASSIGN_NAME_MAX + 1];
     if (!path || !s_io_aliases_ready || !io_assign_alias_name(path, name)) return 0u;
     if (!io_assign_lookup(name, IO_ASSIGN_UNMOUNTED)) return 0u;
-    fprintf(stderr, "IO_ASSIGN: \"%s\" -> 0x%08x (%s: was unassigned by sceIoUnassign, so its "
+    nk_guest_log("IO_ASSIGN: \"%s\" -> 0x%08x (%s: was unassigned by sceIoUnassign, so its "
             "mount is gone)\n", path, HLE_KERNEL_ERROR_NO_SUCH_DEVICE, name);
     return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
 }
@@ -3227,7 +3227,7 @@ static const char *io_assign_cstr_why(uint32_t error, const char *what) {
 }
 
 static uint32_t io_assign_refuse(const char *call, uint32_t rc, const char *why) {
-    fprintf(stderr, "IO_ASSIGN: %s -> 0x%08x (%s)\n", call, rc, why);
+    nk_guest_log("IO_ASSIGN: %s -> 0x%08x (%s)\n", call, rc, why);
     return rc;
 }
 
@@ -3276,12 +3276,12 @@ static uint32_t h_IoAssign(CpuState *s) {
         return io_assign_refuse(call, HLE_KERNEL_ERROR_NO_SUCH_DEVICE,
                                 "the alias name has no ':' within 31 characters");
     if (block_addr == 0u || !io_assign_is_memstick_mount(name, block, fs, mode, arg)) {
-        fprintf(stderr, "SEMANTIC_BOUNDARY: IO_ASSIGN: %s would need the VFS to serve a mount "
+        nk_guest_log("SEMANTIC_BOUNDARY: IO_ASSIGN: %s would need the VFS to serve a mount "
                 "it does not; not supported yet (0x80010086)\n", call);
         return IO_ASSIGN_UNSUPPORTED;
     }
     io_assign_mount(name, false);
-    fprintf(stderr, "IO_ASSIGN: %s -> 0 (alias %s: is the VFS Memory Stick)\n", call, name);
+    nk_guest_log("IO_ASSIGN: %s -> 0 (alias %s: is the VFS Memory Stick)\n", call, name);
     return 0u;
 }
 
@@ -3301,12 +3301,12 @@ static uint32_t h_IoUnassign(CpuState *s) {
     IoAssignAlias *alias = io_assign_lookup(name, IO_ASSIGN_MOUNTED);
     if (!alias) return io_assign_refuse(call, HLE_KERNEL_ERROR_NO_SUCH_DEVICE, "no such alias");
     if (alias->boot) {
-        fprintf(stderr, "SEMANTIC_BOUNDARY: IO_ASSIGN: %s would remove a device the VFS keeps "
+        nk_guest_log("SEMANTIC_BOUNDARY: IO_ASSIGN: %s would remove a device the VFS keeps "
                 "serving; not supported yet (0x80010086)\n", call);
         return IO_ASSIGN_UNSUPPORTED;
     }
     alias->state = IO_ASSIGN_UNMOUNTED;
-    fprintf(stderr, "IO_ASSIGN: %s -> 0 (%s: is unmounted; paths on it are NO_SUCH_DEVICE until "
+    nk_guest_log("IO_ASSIGN: %s -> 0 (%s: is unmounted; paths on it are NO_SUCH_DEVICE until "
             "it is assigned again)\n", call, alias->name);
     return 0u;
 }
